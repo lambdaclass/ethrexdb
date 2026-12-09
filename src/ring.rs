@@ -1,0 +1,413 @@
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
+use thiserror::Error;
+
+use crate::codec::{FlatAccountRow, FlatStorageRow, NodeValue, StorageNodeRow};
+use crate::key::{AccountHash, DbKey, H256, NibblePath, SlotHash};
+use crate::page::{PageId, PageRef};
+use crate::tree::TreeOp;
+
+/// Canonical block identity tying block height, block hash, and Ethereum state root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct BlockId {
+    pub number: u64,
+    pub hash: H256,
+    pub state_root: H256,
+}
+
+/// Immutable durable disk root version kept alive by readers via `Arc<DiskVersion>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskVersion {
+    pub generation: u64,
+    pub block: BlockId,
+    pub physical_root: PageRef,
+    pub free_list_head: PageRef,
+    pub next_id: PageId,
+}
+
+/// Immutable per-block overlay delta stored inside the reorg ring.
+#[derive(Clone, Debug)]
+pub struct CommitOverlay {
+    pub block: BlockId,
+    pub parent: BlockId,
+    pub state_nodes: HashMap<NibblePath, Option<NodeValue>>,
+    pub accounts: HashMap<AccountHash, Option<FlatAccountRow>>,
+    /// Owner accounts whose storage was wiped or deleted in this block.
+    /// Value is the new `storage_generation` (`0` if the account was deleted).
+    pub wiped_owners: HashMap<AccountHash, u64>,
+    pub storage_nodes: HashMap<(AccountHash, NibblePath), Option<StorageNodeRow>>,
+    pub storage_slots: HashMap<(AccountHash, SlotHash), Option<FlatStorageRow>>,
+    pub approx_bytes: usize,
+}
+
+impl CommitOverlay {
+    pub fn estimate_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>();
+        total += self.accounts.len() * 128;
+        total += self.wiped_owners.len() * 48;
+        total += self.storage_slots.len() * 128;
+        for (p, v) in &self.state_nodes {
+            total += p.packed_len() + 64 + v.as_ref().map_or(0, |n| n.rlp.len() + 48);
+        }
+        for ((_, p), v) in &self.storage_nodes {
+            total += 32 + p.packed_len() + 64 + v.as_ref().map_or(0, |n| n.node.rlp.len() + 56);
+        }
+        total
+    }
+}
+
+/// Complete lock-free published descriptor read by `begin_read` via `ArcSwap`.
+#[derive(Clone, Debug)]
+pub struct Published {
+    pub disk: Arc<DiskVersion>,
+    pub overlays: Arc<[Arc<CommitOverlay>]>,
+    /// Number of active overlays (`overlays[..tip]`); `0` means active head == `disk`.
+    pub tip: usize,
+    /// Sealed prefix length (`overlays[..rollback_floor]` cannot be rolled back).
+    pub rollback_floor: usize,
+}
+
+impl Published {
+    #[inline]
+    pub fn head_block(&self) -> BlockId {
+        if self.tip == 0 {
+            self.disk.block
+        } else {
+            self.overlays[self.tip - 1].block
+        }
+    }
+
+    #[inline]
+    pub fn active_overlays(&self) -> &[Arc<CommitOverlay>] {
+        &self.overlays[..self.tip]
+    }
+
+    #[inline]
+    pub fn active_overlay_bytes(&self) -> usize {
+        self.overlays[..self.tip]
+            .iter()
+            .map(|o| o.approx_bytes)
+            .sum()
+    }
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum RingError {
+    #[error("rollback depth {depth} exceeds rollbackable window {available}")]
+    BeyondRollbackFloor { depth: usize, available: usize },
+    #[error("block {0} is not retained in active reorg window")]
+    BlockNotFound(H256),
+    #[error("overlay memory budget exceeded ({used} > {budget} bytes)")]
+    OverlayBudgetExceeded { used: usize, budget: usize },
+}
+
+/// Sealed checkpoint input: durable base version plus ordered overlays to flush.
+pub type SealedPrefix = (Arc<DiskVersion>, Vec<Arc<CommitOverlay>>);
+
+/// Lock-free MVCC publication & `O(1)` rollback ring (ARCHITECTURE.md §5).
+pub struct ReorgRing {
+    published: ArcSwap<Published>,
+    max_window: usize,
+    overlay_budget_bytes: usize,
+}
+
+impl ReorgRing {
+    pub fn new(disk: Arc<DiskVersion>, max_window: usize, overlay_budget_bytes: usize) -> Self {
+        let initial = Published {
+            disk,
+            overlays: Arc::from([]),
+            tip: 0,
+            rollback_floor: 0,
+        };
+        Self {
+            published: ArcSwap::from_pointee(initial),
+            max_window: max_window.max(1),
+            overlay_budget_bytes,
+        }
+    }
+
+    /// Lock-free snapshot descriptor load.
+    #[inline]
+    pub fn load(&self) -> Arc<Published> {
+        self.published.load_full()
+    }
+
+    /// Publish a new overlay on top of the active tip (caller holds writer lock).
+    /// Returns `(new_head, sealed_block_hash_if_overflowed)`.
+    pub fn append_overlay(
+        &self,
+        overlay: Arc<CommitOverlay>,
+    ) -> Result<(BlockId, Option<H256>), RingError> {
+        let cur = self.published.load_full();
+        let projected_bytes = cur.active_overlay_bytes() + overlay.approx_bytes;
+        if self.overlay_budget_bytes > 0 && projected_bytes > self.overlay_budget_bytes {
+            return Err(RingError::OverlayBudgetExceeded {
+                used: projected_bytes,
+                budget: self.overlay_budget_bytes,
+            });
+        }
+
+        let mut next_vec = Vec::with_capacity(cur.tip + 1);
+        next_vec.extend_from_slice(&cur.overlays[..cur.tip]);
+        let head = overlay.block;
+        next_vec.push(overlay);
+
+        let new_tip = next_vec.len();
+        let mut new_floor = cur.rollback_floor.min(new_tip);
+        let mut overflow_seal_hash = None;
+        if new_tip > self.max_window {
+            let need_seal = new_tip - self.max_window;
+            if need_seal > new_floor {
+                new_floor = need_seal;
+            }
+            overflow_seal_hash = Some(next_vec[new_floor - 1].block.hash);
+        }
+
+        let next = Published {
+            disk: cur.disk.clone(),
+            overlays: Arc::from(next_vec.into_boxed_slice()),
+            tip: new_tip,
+            rollback_floor: new_floor,
+        };
+        self.published.store(Arc::new(next));
+        Ok((head, overflow_seal_hash))
+    }
+
+    /// `O(1)` rollback sharing the immutable overlay array with a smaller `tip` index.
+    /// Does not undo keys, touch disk, or synchronously drop discarded deltas.
+    pub fn rollback(&self, depth: usize) -> Result<BlockId, RingError> {
+        let cur = self.published.load_full();
+        let available = cur.tip.saturating_sub(cur.rollback_floor);
+        if depth > available {
+            return Err(RingError::BeyondRollbackFloor { depth, available });
+        }
+        let new_tip = cur.tip - depth;
+        let next = Published {
+            disk: cur.disk.clone(),
+            overlays: cur.overlays.clone(),
+            tip: new_tip,
+            rollback_floor: cur.rollback_floor,
+        };
+        let head = next.head_block();
+        self.published.store(Arc::new(next));
+        Ok(head)
+    }
+
+    /// Seal overlays through `block_hash`, advancing `rollback_floor` so concurrent rollbacks
+    /// cannot discard them while checkpoint I/O runs.
+    /// Returns `(base_disk, sealed_overlays)` if there are uncheckpointed blocks to flush,
+    /// or `None` if `block_hash` is already durable at `disk.block`.
+    pub fn seal_through(
+        &self,
+        block_hash: H256,
+    ) -> Result<Option<SealedPrefix>, RingError> {
+        let cur = self.published.load_full();
+        if cur.disk.block.hash == block_hash {
+            return Ok(None);
+        }
+        let pos = cur.overlays[..cur.tip]
+            .iter()
+            .position(|o| o.block.hash == block_hash)
+            .ok_or(RingError::BlockNotFound(block_hash))?;
+        let seal_len = pos + 1;
+        let sealed: Vec<Arc<CommitOverlay>> = cur.overlays[..seal_len].to_vec();
+        let new_floor = cur.rollback_floor.max(seal_len);
+
+        if new_floor != cur.rollback_floor {
+            let next = Published {
+                disk: cur.disk.clone(),
+                overlays: cur.overlays.clone(),
+                tip: cur.tip,
+                rollback_floor: new_floor,
+            };
+            self.published.store(Arc::new(next));
+        }
+
+        Ok(Some((cur.disk.clone(), sealed)))
+    }
+
+    /// Rebase the **current** active suffix onto `new_disk` after checkpoint durability succeeds.
+    /// Crucially preserves any concurrent `rollback()` that shortened `tip` during checkpoint I/O!
+    pub fn rebase_after_checkpoint(&self, new_disk: Arc<DiskVersion>, sealed_count: usize) {
+        let cur = self.published.load_full();
+        debug_assert!(sealed_count <= cur.rollback_floor);
+        debug_assert!(sealed_count <= cur.tip);
+
+        let remaining_tip = cur.tip.saturating_sub(sealed_count);
+        let remaining_floor = cur.rollback_floor.saturating_sub(sealed_count);
+        let remaining_overlays: Vec<Arc<CommitOverlay>> =
+            cur.overlays[sealed_count..cur.tip].to_vec();
+
+        let next = Published {
+            disk: new_disk,
+            overlays: Arc::from(remaining_overlays.into_boxed_slice()),
+            tip: remaining_tip,
+            rollback_floor: remaining_floor,
+        };
+        self.published.store(Arc::new(next));
+    }
+}
+
+// ============================================================================
+// Overlay lookup resolution (enforcing post-wipe-before-barrier rule!)
+// ============================================================================
+
+/// Outcome of probing a snapshot's overlay slice before falling back to disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayHit<T> {
+    /// Resolved in overlays (`Some(v)` = present, `None` = tombstone or wipe barrier).
+    Resolved(Option<T>),
+    /// Not resolved in overlays; fall back to disk.
+    Fallthrough,
+}
+
+pub fn lookup_account_in_overlays(
+    overlays: &[Arc<CommitOverlay>],
+    account: AccountHash,
+) -> OverlayHit<FlatAccountRow> {
+    for layer in overlays.iter().rev() {
+        if let Some(val) = layer.accounts.get(&account) {
+            return OverlayHit::Resolved(*val);
+        }
+    }
+    OverlayHit::Fallthrough
+}
+
+pub fn lookup_state_node_in_overlays(
+    overlays: &[Arc<CommitOverlay>],
+    path: &NibblePath,
+) -> OverlayHit<NodeValue> {
+    for layer in overlays.iter().rev() {
+        if let Some(val) = layer.state_nodes.get(path) {
+            return OverlayHit::Resolved(val.clone());
+        }
+    }
+    OverlayHit::Fallthrough
+}
+
+/// Resolve a storage slot in overlays: checks same-layer post-wipe writes BEFORE that layer's
+/// wipe/delete barrier (ARCHITECTURE.md §2).
+pub fn lookup_storage_slot_in_overlays(
+    overlays: &[Arc<CommitOverlay>],
+    account: AccountHash,
+    slot: SlotHash,
+) -> OverlayHit<FlatStorageRow> {
+    for layer in overlays.iter().rev() {
+        if let Some(val) = layer.storage_slots.get(&(account, slot)) {
+            return OverlayHit::Resolved(*val);
+        }
+        if layer.wiped_owners.contains_key(&account)
+            || matches!(layer.accounts.get(&account), Some(None))
+        {
+            return OverlayHit::Resolved(None);
+        }
+    }
+    OverlayHit::Fallthrough
+}
+
+/// Resolve a storage MPT node in overlays: checks same-layer post-wipe writes BEFORE barrier.
+pub fn lookup_storage_node_in_overlays(
+    overlays: &[Arc<CommitOverlay>],
+    account: AccountHash,
+    path: &NibblePath,
+) -> OverlayHit<StorageNodeRow> {
+    for layer in overlays.iter().rev() {
+        if let Some(val) = layer.storage_nodes.get(&(account, *path)) {
+            return OverlayHit::Resolved(val.clone());
+        }
+        if layer.wiped_owners.contains_key(&account)
+            || matches!(layer.accounts.get(&account), Some(None))
+        {
+            return OverlayHit::Resolved(None);
+        }
+    }
+    OverlayHit::Fallthrough
+}
+
+/// Fold a chronological slice of sealed `CommitOverlay`s into `(wiped_owners, sorted_tree_ops)`
+/// for CoW B+ tree checkpoint application.
+pub fn fold_overlays_for_checkpoint(
+    overlays: &[Arc<CommitOverlay>],
+) -> (Vec<AccountHash>, Vec<(DbKey, TreeOp)>) {
+    let mut wiped_set: HashSet<AccountHash> = HashSet::new();
+    let mut ops: BTreeMap<DbKey, TreeOp> = BTreeMap::new();
+
+    for layer in overlays {
+        // 1. Apply wipe/account-delete barriers FIRST: discard any prior staged storage rows
+        //    for those owners and schedule physical range deletion on disk!
+        for &owner in layer.wiped_owners.keys() {
+            wiped_set.insert(owner);
+            let (lo, hi) = DbKey::storage_range_bounds(owner);
+            ops.retain(|k, _| *k < lo || *k > hi);
+        }
+        for (&owner, acc_opt) in &layer.accounts {
+            if acc_opt.is_none() {
+                wiped_set.insert(owner);
+                let (lo, hi) = DbKey::storage_range_bounds(owner);
+                ops.retain(|k, _| *k < lo || *k > hi);
+            }
+        }
+
+        // 2. Apply state MPT nodes.
+        for (path, val_opt) in &layer.state_nodes {
+            let key = DbKey::state_node(*path).expect("validated state node path");
+            match val_opt {
+                Some(nv) => {
+                    ops.insert(key, TreeOp::Put(nv.encode()));
+                }
+                None => {
+                    ops.insert(key, TreeOp::Delete);
+                }
+            }
+        }
+
+        // 3. Apply flat account rows.
+        for (&account, row_opt) in &layer.accounts {
+            let key = DbKey::flat_account(account);
+            match row_opt {
+                Some(row) => {
+                    ops.insert(key, TreeOp::Put(row.encode()));
+                }
+                None => {
+                    ops.insert(key, TreeOp::Delete);
+                }
+            }
+        }
+
+        // 4. Apply surviving post-wipe storage MPT nodes.
+        for ((account, path), row_opt) in &layer.storage_nodes {
+            let key = DbKey::storage_node(*account, *path).expect("validated storage node path");
+            match row_opt {
+                Some(row) => {
+                    ops.insert(key, TreeOp::Put(row.encode()));
+                }
+                None => {
+                    ops.insert(key, TreeOp::Delete);
+                }
+            }
+        }
+
+        // 5. Apply surviving post-wipe flat storage slots.
+        for ((account, slot), row_opt) in &layer.storage_slots {
+            let key = DbKey::flat_storage(*account, *slot);
+            match row_opt {
+                Some(row) => {
+                    let encoded = row.encode().expect("non-zero storage value");
+                    ops.insert(key, TreeOp::Put(encoded));
+                }
+                None => {
+                    ops.insert(key, TreeOp::Delete);
+                }
+            }
+        }
+    }
+
+    let mut wiped_owners: Vec<AccountHash> = wiped_set.into_iter().collect();
+    wiped_owners.sort();
+    let sorted_ops: Vec<(DbKey, TreeOp)> = ops.into_iter().collect();
+    (wiped_owners, sorted_ops)
+}

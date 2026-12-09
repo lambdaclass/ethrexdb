@@ -1,0 +1,774 @@
+#![forbid(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use ethrexdb::{
+    AccountHash, AccountState, At, BlockId, Config, Database, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH,
+    PageStore, PathUpdate, PosixFileStore, SlotHash, StateDiff, U256, keccak256,
+};
+
+#[cfg(target_os = "linux")]
+use ethrexdb::IoUringDirectStore;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Posix,
+    UringDirect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Workload {
+    MultiGet,
+    RandomWrite,
+    BlockCommit,
+}
+
+#[derive(Clone, Debug)]
+struct Args {
+    backend: Backend,
+    workload: Workload,
+    seed: u64,
+    cache_bytes: usize,
+    queue_depth: usize,
+    workers: usize,
+    readers: usize,
+    num_accounts: usize,
+    num_slots: usize,
+    batch_size: usize,
+    batches: usize,
+    cold: bool,
+    warm_upper: bool,
+    cold_leaves: bool,
+    blocks: usize,
+    slots_per_block: usize,
+    db_path: Option<PathBuf>,
+    reuse_db: bool,
+    json: bool,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            backend: Backend::Posix,
+            workload: Workload::MultiGet,
+            seed: 42,
+            cache_bytes: 64 * 1024 * 1024,
+            queue_depth: 512,
+            workers: 1,
+            readers: 1,
+            num_accounts: 50_000,
+            num_slots: 200_000,
+            batch_size: 64,
+            batches: 200,
+            cold: false,
+            warm_upper: false,
+            cold_leaves: false,
+            blocks: 50,
+            slots_per_block: 1000,
+            db_path: None,
+            reuse_db: false,
+            json: false,
+        }
+    }
+}
+
+fn parse_args() -> Args {
+    let mut args = Args::default();
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < raw.len() {
+        let key = raw[i].as_str();
+        let next = |idx: &mut usize| -> String {
+            *idx += 1;
+            raw.get(*idx)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing value for {key}"))
+        };
+        match key {
+            "--backend" => {
+                args.backend = match next(&mut i).as_str() {
+                    "posix" => Backend::Posix,
+                    "uring-direct" => Backend::UringDirect,
+                    other => panic!("unknown backend: {other}"),
+                };
+            }
+            "--workload" => {
+                args.workload = match next(&mut i).as_str() {
+                    "multiget" => Workload::MultiGet,
+                    "random-write" => Workload::RandomWrite,
+                    "block-commit" => Workload::BlockCommit,
+                    other => panic!("unknown workload: {other}"),
+                };
+            }
+            "--seed" => args.seed = next(&mut i).parse().unwrap(),
+            "--cache-bytes" => args.cache_bytes = next(&mut i).parse().unwrap(),
+            "--queue-depth" => args.queue_depth = next(&mut i).parse().unwrap(),
+            "--workers" => args.workers = next(&mut i).parse().unwrap(),
+            "--readers" => args.readers = next(&mut i).parse().unwrap(),
+            "--num-accounts" => args.num_accounts = next(&mut i).parse().unwrap(),
+            "--num-slots" => args.num_slots = next(&mut i).parse().unwrap(),
+            "--batch-size" => args.batch_size = next(&mut i).parse().unwrap(),
+            "--batches" => args.batches = next(&mut i).parse().unwrap(),
+            "--cold" => args.cold = true,
+            "--warm-upper" => args.warm_upper = true,
+            "--cold-leaves" => args.cold_leaves = true,
+            "--blocks" => args.blocks = next(&mut i).parse().unwrap(),
+            "--slots-per-block" => args.slots_per_block = next(&mut i).parse().unwrap(),
+            "--db-path" => args.db_path = Some(PathBuf::from(next(&mut i))),
+            "--reuse-db" => args.reuse_db = true,
+            "--json" => args.json = true,
+            "--help" | "-h" => {
+                println!(
+                    "ethrexdb-bench [--backend posix|uring-direct] [--workload multiget|random-write|block-commit]\n\
+                     [--seed N] [--cache-bytes N] [--queue-depth N] [--workers N] [--readers N]\n\
+                     [--num-accounts N] [--num-slots N] [--batch-size N] [--batches N] [--cold] [--warm-upper]\n\
+                     [--blocks N] [--slots-per-block N] [--db-path PATH] [--reuse-db] [--json]"
+                );
+                std::process::exit(0);
+            }
+            other => panic!("unknown argument: {other}"),
+        }
+        i += 1;
+    }
+    args
+}
+
+/// Fast deterministic SplitMix64 PRNG.
+struct Rng64(u64);
+
+impl Rng64 {
+    fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9e37_79b9_7f4a_7c15)
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn gen_range(&mut self, upper: usize) -> usize {
+        (self.next_u64() as usize) % upper
+    }
+}
+
+#[inline]
+fn acct_key(idx: usize) -> AccountHash {
+    let mut buf = [0u8; 16];
+    buf[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+    buf[8..16].copy_from_slice(b"ETHRXACT");
+    AccountHash(keccak256(&buf))
+}
+
+#[inline]
+fn slot_key(acct_idx: usize, slot_idx: usize) -> SlotHash {
+    let mut buf = [0u8; 16];
+    buf[..8].copy_from_slice(&(acct_idx as u64).to_le_bytes());
+    buf[8..16].copy_from_slice(&(slot_idx as u64).to_le_bytes());
+    SlotHash(keccak256(&buf))
+}
+
+fn open_store(
+    backend: Backend,
+    path: &Path,
+    create_new: bool,
+    queue_depth: usize,
+    workers: usize,
+) -> Arc<dyn PageStore> {
+    match backend {
+        Backend::Posix => {
+            if create_new {
+                Arc::new(PosixFileStore::create_new(path).expect("create POSIX store"))
+            } else {
+                Arc::new(PosixFileStore::open(path).expect("open POSIX store"))
+            }
+        }
+        Backend::UringDirect => {
+            #[cfg(target_os = "linux")]
+            {
+                if create_new {
+                    Arc::new(
+                        IoUringDirectStore::create_new(path, queue_depth, workers)
+                            .expect("create IoUringDirectStore"),
+                    )
+                } else {
+                    Arc::new(
+                        IoUringDirectStore::open(path, queue_depth, workers)
+                            .expect("open IoUringDirectStore"),
+                    )
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (queue_depth, workers, create_new);
+                panic!("uring-direct backend is only supported on Linux");
+            }
+        }
+    }
+}
+
+fn populate_database(path: &Path, args: &Args) -> Database {
+    if path.exists() {
+        std::fs::remove_file(path).expect("remove old db file");
+    }
+    let store = open_store(
+        args.backend,
+        path,
+        true,
+        args.queue_depth,
+        args.workers,
+    );
+    let genesis = BlockId {
+        number: 0,
+        hash: keccak256(b"ethrexdb-bench-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+
+    let mut state_updates = Vec::with_capacity(args.num_accounts);
+    for a in 0..args.num_accounts {
+        state_updates.push(PathUpdate::FlatAccount {
+            account: acct_key(a),
+            state: Some(AccountState {
+                nonce: (a as u64) + 1,
+                balance: U256::from_u64(((a as u64) + 1) * 1_000_000),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        });
+    }
+
+    let mut storage_map: Vec<(AccountHash, Vec<PathUpdate>)> = Vec::new();
+    if args.num_accounts > 0 && args.num_slots > 0 {
+        let slots_per_acct = (args.num_slots / args.num_accounts).max(1);
+        let mut remaining = args.num_slots;
+        for a in 0..args.num_accounts {
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(slots_per_acct);
+            let mut ups = Vec::with_capacity(take);
+            for s in 0..take {
+                ups.push(PathUpdate::FlatStorage {
+                    slot: slot_key(a, s),
+                    value: Some(U256::from_u64(((a * 1009 + s + 1) as u64) | 1)),
+                });
+            }
+            storage_map.push((acct_key(a), ups));
+            remaining -= take;
+        }
+    }
+
+    let init_diff = StateDiff {
+        parent: genesis,
+        block: genesis,
+        state_updates,
+        storage_updates: storage_map,
+        wiped_storages: Vec::new(),
+    };
+
+    let cfg = Config {
+        cache_bytes: args.cache_bytes,
+        ring_capacity: 64,
+        overlay_budget_bytes: 512 * 1024 * 1024,
+        auto_checkpoint: false,
+    };
+    Database::create(store, cfg, genesis, Some(init_diff)).expect("create populated db")
+}
+
+fn percentile_us(sorted: &[u64], pct: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = (((sorted.len() - 1) as f64) * pct).round() as usize;
+    sorted[idx.min(sorted.len() - 1)] as f64 / 1_000.0
+}
+
+fn peak_rss_kib() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("VmHWM:")
+                    && let Some(tok) = rest.split_whitespace().next()
+                    && let Ok(v) = tok.parse::<u64>()
+                {
+                    return v;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn main() {
+    let args = parse_args();
+    let db_path = args.db_path.clone().unwrap_or_else(|| {
+        PathBuf::from(format!("/tmp/ethrexdb-bench-{}.db", std::process::id()))
+    });
+    let cleanup = args.db_path.is_none();
+
+    let t_setup = Instant::now();
+    let db = if args.reuse_db && db_path.exists() {
+        let store = open_store(
+            args.backend,
+            &db_path,
+            false,
+            args.queue_depth,
+            args.workers,
+        );
+        let cfg = Config {
+            cache_bytes: args.cache_bytes,
+            ring_capacity: 64,
+            overlay_budget_bytes: 512 * 1024 * 1024,
+            auto_checkpoint: false,
+        };
+        Database::open(store, cfg).expect("open existing db")
+    } else {
+        populate_database(&db_path, &args)
+    };
+    let setup_ms = t_setup.elapsed().as_secs_f64() * 1000.0;
+    let tree_stats = db.tree_stats().expect("tree stats");
+
+    match args.workload {
+        Workload::MultiGet => run_multiget(&db, &args, tree_stats, setup_ms),
+        Workload::RandomWrite => run_random_write(&db, &args, tree_stats, setup_ms),
+        Workload::BlockCommit => run_block_commit(&db, &args, tree_stats, setup_ms),
+    }
+
+    drop(db);
+    if cleanup {
+        let _ = std::fs::remove_file(&db_path);
+    }
+}
+
+fn run_multiget(db: &Database, args: &Args, tree_stats: ethrexdb::TreeStats, setup_ms: f64) {
+    let mut rng = Rng64::new(args.seed);
+    let slots_per_acct = if args.num_accounts > 0 {
+        (args.num_slots / args.num_accounts).max(1)
+    } else {
+        1
+    };
+
+    // Pre-generate deterministic storage batch queries (uniform distinct owners & slots).
+    let mut batches: Vec<Vec<(AccountHash, SlotHash)>> = Vec::with_capacity(args.batches);
+    for _ in 0..args.batches {
+        let mut q = Vec::with_capacity(args.batch_size);
+        for _ in 0..args.batch_size {
+            let a = rng.gen_range(args.num_accounts.max(1));
+            let s = rng.gen_range(slots_per_acct);
+            q.push((acct_key(a), slot_key(a, s)));
+        }
+        batches.push(q);
+    }
+
+    if args.warm_upper {
+        // Warm branch levels by doing a small scan of keys distributed across the keyspace
+        let snap = db.begin_read(At::Head).unwrap();
+        let warm_q: Vec<(AccountHash, SlotHash)> = (0..256)
+            .map(|i| {
+                let a = (i * 997) % args.num_accounts.max(1);
+                (acct_key(a), slot_key(a, 0))
+            })
+            .collect();
+        let _ = snap.multi_get_storage(&warm_q);
+        if args.cold_leaves {
+            let _ = db.advise_dontneed();
+        }
+    }
+
+    if args.cold {
+        db.clear_cache();
+        let _ = db.advise_dontneed();
+    }
+    db.reset_io_stats();
+
+    let snap = db.begin_read(At::Head).unwrap();
+    let mut latencies_ns = Vec::with_capacity(args.batches);
+    let mut total_rounds = 0u64;
+    let mut min_rounds = u64::MAX;
+    let mut max_rounds = 0u64;
+    let mut total_pages_fetched = 0u64;
+    let mut total_hits = 0u64;
+    let mut total_misses = 0u64;
+    let mut found_count = 0usize;
+
+    let wall_start = Instant::now();
+    for q in &batches {
+        if args.cold {
+            db.clear_cache();
+            let _ = db.advise_dontneed();
+        } else if args.cold_leaves {
+            let _ = db.advise_dontneed();
+        }
+        let t0 = Instant::now();
+        let (res, tstats) = snap.multi_get_storage_with_stats(q);
+        let dt = t0.elapsed().as_nanos() as u64;
+        latencies_ns.push(dt);
+        total_rounds += tstats.dependent_rounds;
+        min_rounds = min_rounds.min(tstats.dependent_rounds);
+        max_rounds = max_rounds.max(tstats.dependent_rounds);
+        total_pages_fetched += tstats.pages_fetched;
+        total_hits += tstats.cache_hits;
+        total_misses += tstats.cache_misses;
+        found_count += res.iter().filter(|r| matches!(r, Ok(Some(_)))).count();
+    }
+    let wall_s = wall_start.elapsed().as_secs_f64();
+    let io = db.io_stats();
+    let cstats = db.cache_stats();
+
+    latencies_ns.sort_unstable();
+    let p50 = percentile_us(&latencies_ns, 0.50);
+    let p95 = percentile_us(&latencies_ns, 0.95);
+    let p99 = percentile_us(&latencies_ns, 0.99);
+    let avg_us =
+        (latencies_ns.iter().sum::<u64>() as f64) / (latencies_ns.len().max(1) as f64) / 1_000.0;
+    let total_keys = args.batches * args.batch_size;
+    let keys_per_sec = total_keys as f64 / wall_s;
+    let avg_rounds = total_rounds as f64 / args.batches.max(1) as f64;
+    let avg_pages = total_pages_fetched as f64 / args.batches.max(1) as f64;
+    let sqes_per_enter = if io.uring_enters > 0 {
+        io.uring_sqes_submitted as f64 / io.uring_enters as f64
+    } else {
+        0.0
+    };
+    let rss_kib = peak_rss_kib();
+
+    if args.json {
+        println!(
+            "{{\"workload\":\"multiget\",\"backend\":\"{:?}\",\"batch_size\":{},\"batches\":{},\"cold\":{},\"warm_upper\":{},\"cache_bytes\":{},\"queue_depth\":{},\"setup_ms\":{:.2},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},\"avg_us\":{:.2},\"keys_per_sec\":{:.1},\"found\":{},\"rounds_avg\":{:.2},\"rounds_min\":{},\"rounds_max\":{},\"pages_per_batch\":{:.2},\"read_calls\":{},\"uring_enters\":{},\"uring_sqes\":{},\"sqes_per_enter\":{:.2},\"cache_hits\":{},\"cache_misses\":{},\"read_bytes\":{},\"tree_height\":{},\"leaf_pages\":{},\"branch_pages\":{},\"total_entries\":{},\"fill_factor\":{:.4},\"peak_rss_kib\":{}}}",
+            args.backend,
+            args.batch_size,
+            args.batches,
+            args.cold,
+            args.warm_upper,
+            args.cache_bytes,
+            args.queue_depth,
+            setup_ms,
+            p50,
+            p95,
+            p99,
+            avg_us,
+            keys_per_sec,
+            found_count,
+            avg_rounds,
+            min_rounds,
+            max_rounds,
+            avg_pages,
+            io.read_calls,
+            io.uring_enters,
+            io.uring_sqes_submitted,
+            sqes_per_enter,
+            total_hits,
+            total_misses,
+            io.read_bytes,
+            tree_stats.height,
+            tree_stats.leaf_pages,
+            tree_stats.branch_pages,
+            tree_stats.total_entries,
+            tree_stats.avg_fill_factor,
+            rss_kib
+        );
+    } else {
+        println!(
+            "MultiGet-{} [{:?}] cold={} warm_upper={} cache={}B | p50={:.1}us p95={:.1}us p99={:.1}us avg={:.1}us | {:.0} keys/s | rounds={:.2} [{},{}] | pages/batch={:.1} | uring_enters={} sqes/enter={:.1} | tree H={} leaves={} fill={:.1}% | hits={} misses={} | RSS={} KiB (found={}/{})",
+            args.batch_size,
+            args.backend,
+            args.cold,
+            args.warm_upper,
+            cstats.budget_bytes,
+            p50,
+            p95,
+            p99,
+            avg_us,
+            keys_per_sec,
+            avg_rounds,
+            min_rounds,
+            max_rounds,
+            avg_pages,
+            io.uring_enters,
+            sqes_per_enter,
+            tree_stats.height,
+            tree_stats.leaf_pages,
+            tree_stats.avg_fill_factor * 100.0,
+            total_hits,
+            total_misses,
+            rss_kib,
+            found_count,
+            total_keys,
+        );
+    }
+}
+
+fn run_block_commit(db: &Database, args: &Args, initial_stats: ethrexdb::TreeStats, setup_ms: f64) {
+    let mut rng = Rng64::new(args.seed ^ 0xbeef);
+    let slots_per_acct = if args.num_accounts > 0 {
+        (args.num_slots / args.num_accounts).max(1)
+    } else {
+        1
+    };
+
+    db.reset_io_stats();
+    let mut parent = db.head_block();
+    let mut publish_ns = Vec::with_capacity(args.blocks);
+    let mut ckpt_ns = Vec::with_capacity(args.blocks);
+    let mut logical_bytes = 0u64;
+    let mut total_splits = 0u64;
+    let mut total_merges = 0u64;
+    let mut total_dirty_pages = 0u64;
+
+    let wall_start = Instant::now();
+    for b in 1..=args.blocks {
+        let mut state_updates = Vec::new();
+        let mut storage_updates = Vec::new();
+        let accts_touched = (args.slots_per_block / 4).max(1);
+        for i in 0..accts_touched {
+            let a_idx = rng.gen_range(args.num_accounts.max(1));
+            let a = acct_key(a_idx);
+            state_updates.push(PathUpdate::FlatAccount {
+                account: a,
+                state: Some(AccountState {
+                    nonce: (b as u64) * 1000 + i as u64,
+                    balance: U256::from_u64(((b * 97 + i + 1) as u64) * 1000),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            });
+            logical_bytes += 48;
+
+            let slots_here = (args.slots_per_block / accts_touched).max(1);
+            let mut supds = Vec::with_capacity(slots_here);
+            for _ in 0..slots_here {
+                let s_idx = rng.gen_range(slots_per_acct + 16);
+                let val = U256::from_u64(rng.next_u64() | 1);
+                supds.push(PathUpdate::FlatStorage {
+                    slot: slot_key(a_idx, s_idx),
+                    value: Some(val),
+                });
+                logical_bytes += 80;
+            }
+            storage_updates.push((a, supds));
+        }
+
+        let num = parent.number + 1;
+        let block = BlockId {
+            number: num,
+            hash: keccak256(&num.to_le_bytes()),
+            state_root: keccak256(&(num ^ 0x1234).to_le_bytes()),
+        };
+        let diff = StateDiff {
+            parent,
+            block,
+            state_updates,
+            storage_updates,
+            wiped_storages: Vec::new(),
+        };
+
+        let t0 = Instant::now();
+        db.commit_block(diff).expect("commit block");
+        publish_ns.push(t0.elapsed().as_nanos() as u64);
+
+        let t1 = Instant::now();
+        db.checkpoint_through(block.hash).expect("checkpoint block");
+        ckpt_ns.push(t1.elapsed().as_nanos() as u64);
+
+        let mm = db.last_mutation_metrics();
+        total_splits += mm.data_splits + mm.branch_splits;
+        total_merges += mm.merges;
+        total_dirty_pages += mm.dirty_pages;
+        parent = block;
+    }
+    let wall_s = wall_start.elapsed().as_secs_f64();
+    let io = db.io_stats();
+    let final_stats = db.tree_stats().expect("final tree stats");
+
+    publish_ns.sort_unstable();
+    ckpt_ns.sort_unstable();
+    let pub_p50 = percentile_us(&publish_ns, 0.50);
+    let pub_p95 = percentile_us(&publish_ns, 0.95);
+    let pub_p99 = percentile_us(&publish_ns, 0.99);
+    let ckpt_p50 = percentile_us(&ckpt_ns, 0.50);
+    let ckpt_p95 = percentile_us(&ckpt_ns, 0.95);
+    let ckpt_p99 = percentile_us(&ckpt_ns, 0.99);
+    let blocks_per_sec = args.blocks as f64 / wall_s;
+    let write_amp = if logical_bytes > 0 {
+        io.write_bytes as f64 / logical_bytes as f64
+    } else {
+        0.0
+    };
+    let sync_avg_us = if io.sync_calls > 0 {
+        (io.sync_total_ns as f64 / io.sync_calls as f64) / 1_000.0
+    } else {
+        0.0
+    };
+    let rss_kib = peak_rss_kib();
+
+    if args.json {
+        println!(
+            "{{\"workload\":\"block-commit\",\"backend\":\"{:?}\",\"blocks\":{},\"slots_per_block\":{},\"setup_ms\":{:.2},\"publish_p50_us\":{:.2},\"publish_p95_us\":{:.2},\"publish_p99_us\":{:.2},\"checkpoint_p50_us\":{:.2},\"checkpoint_p95_us\":{:.2},\"checkpoint_p99_us\":{:.2},\"blocks_per_sec\":{:.2},\"logical_bytes\":{},\"write_bytes\":{},\"write_amp\":{:.2},\"sync_calls\":{},\"sync_avg_us\":{:.2},\"dirty_pages\":{},\"splits\":{},\"merges\":{},\"tree_height_start\":{},\"tree_height_end\":{},\"fill_factor\":{:.4},\"peak_rss_kib\":{}}}",
+            args.backend,
+            args.blocks,
+            args.slots_per_block,
+            setup_ms,
+            pub_p50,
+            pub_p95,
+            pub_p99,
+            ckpt_p50,
+            ckpt_p95,
+            ckpt_p99,
+            blocks_per_sec,
+            logical_bytes,
+            io.write_bytes,
+            write_amp,
+            io.sync_calls,
+            sync_avg_us,
+            total_dirty_pages,
+            total_splits,
+            total_merges,
+            initial_stats.height,
+            final_stats.height,
+            final_stats.avg_fill_factor,
+            rss_kib
+        );
+    } else {
+        println!(
+            "BlockCommit ({} slots/blk x {} blks) [{:?}] | publish p50={:.1}us p99={:.1}us | durable ckpt p50={:.1}us p95={:.1}us p99={:.1}us | {:.1} blocks/s | write_amp={:.2}x ({} MiB) | sync_avg={:.1}us | splits={} merges={} | H={} fill={:.1}% | RSS={} KiB",
+            args.slots_per_block,
+            args.blocks,
+            args.backend,
+            pub_p50,
+            pub_p99,
+            ckpt_p50,
+            ckpt_p95,
+            ckpt_p99,
+            blocks_per_sec,
+            write_amp,
+            io.write_bytes / (1024 * 1024),
+            sync_avg_us,
+            total_splits,
+            total_merges,
+            final_stats.height,
+            final_stats.avg_fill_factor * 100.0,
+            rss_kib,
+        );
+    }
+}
+
+fn run_random_write(db: &Database, args: &Args, initial_stats: ethrexdb::TreeStats, setup_ms: f64) {
+    // RandomWrite exercises uniform + skewed updates + deletes and reports write amp, splits/merges, fill.
+    let mut rng = Rng64::new(args.seed ^ 0x5555);
+    let slots_per_acct = if args.num_accounts > 0 {
+        (args.num_slots / args.num_accounts).max(1)
+    } else {
+        1
+    };
+
+    db.reset_io_stats();
+    let mut parent = db.head_block();
+    let mut logical_bytes = 0u64;
+    let mut total_splits = 0u64;
+    let mut total_merges = 0u64;
+    let mut total_dirty = 0u64;
+    let mut ckpt_ns = Vec::with_capacity(args.blocks);
+
+    let wall_start = Instant::now();
+    for _b in 1..=args.blocks {
+        let mut storage_updates = Vec::new();
+        for _ in 0..args.slots_per_block {
+            // 50% hot skewed accounts (first 1%), 50% uniform across all accounts
+            let a_idx = if (rng.next_u64() & 1) == 0 {
+                rng.gen_range((args.num_accounts / 100).max(1))
+            } else {
+                rng.gen_range(args.num_accounts.max(1))
+            };
+            let s_idx = rng.gen_range(slots_per_acct + 8);
+            let is_delete = rng.next_u64().is_multiple_of(10);
+            let val = if is_delete {
+                None
+            } else {
+                Some(U256::from_u64(rng.next_u64() | 1))
+            };
+            storage_updates.push((acct_key(a_idx), vec![PathUpdate::FlatStorage { slot: slot_key(a_idx, s_idx), value: val }]));
+            logical_bytes += if is_delete { 64 } else { 80 };
+        }
+        let num = parent.number + 1;
+        let block = BlockId {
+            number: num,
+            hash: keccak256(&(num + 999_999).to_le_bytes()),
+            state_root: keccak256(&(num ^ 0x9999).to_le_bytes()),
+        };
+        db.commit_block(StateDiff {
+            parent,
+            block,
+            state_updates: Vec::new(),
+            storage_updates,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+        let t0 = Instant::now();
+        db.checkpoint_through(block.hash).unwrap();
+        ckpt_ns.push(t0.elapsed().as_nanos() as u64);
+        let mm = db.last_mutation_metrics();
+        total_splits += mm.data_splits + mm.branch_splits;
+        total_merges += mm.merges;
+        total_dirty += mm.dirty_pages;
+        parent = block;
+    }
+    let wall_s = wall_start.elapsed().as_secs_f64();
+    let io = db.io_stats();
+    let final_stats = db.tree_stats().unwrap();
+    ckpt_ns.sort_unstable();
+    let write_amp = if logical_bytes > 0 {
+        io.write_bytes as f64 / logical_bytes as f64
+    } else {
+        0.0
+    };
+    let ops_per_sec = (args.blocks * args.slots_per_block) as f64 / wall_s;
+    let rss_kib = peak_rss_kib();
+
+    if args.json {
+        println!(
+            "{{\"workload\":\"random-write\",\"backend\":\"{:?}\",\"batches\":{},\"ops_per_batch\":{},\"setup_ms\":{:.2},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},\"ops_per_sec\":{:.1},\"logical_bytes\":{},\"write_bytes\":{},\"write_amp\":{:.2},\"dirty_pages\":{},\"splits\":{},\"merges\":{},\"tree_height_start\":{},\"tree_height_end\":{},\"fill_factor\":{:.4},\"peak_rss_kib\":{}}}",
+            args.backend,
+            args.blocks,
+            args.slots_per_block,
+            setup_ms,
+            percentile_us(&ckpt_ns, 0.50),
+            percentile_us(&ckpt_ns, 0.95),
+            percentile_us(&ckpt_ns, 0.99),
+            ops_per_sec,
+            logical_bytes,
+            io.write_bytes,
+            write_amp,
+            total_dirty,
+            total_splits,
+            total_merges,
+            initial_stats.height,
+            final_stats.height,
+            final_stats.avg_fill_factor,
+            rss_kib,
+        );
+    } else {
+        println!(
+            "RandomWrite ({} ops x {}) [{:?}] | p50={:.1}us p99={:.1}us | {:.0} ops/s | write_amp={:.2}x | dirty_pages={} splits={} merges={} | H={} fill={:.1}% | RSS={} KiB",
+            args.slots_per_block,
+            args.blocks,
+            args.backend,
+            percentile_us(&ckpt_ns, 0.50),
+            percentile_us(&ckpt_ns, 0.99),
+            ops_per_sec,
+            write_amp,
+            total_dirty,
+            total_splits,
+            total_merges,
+            final_stats.height,
+            final_stats.avg_fill_factor * 100.0,
+            rss_kib,
+        );
+    }
+}

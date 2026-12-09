@@ -34,20 +34,20 @@ This eliminates ~50% of storage-engine surface area while delivering ~95% of the
 ### Phase 1 — v0.1 MVP & Benchmark Proof *(Now → 3–4 Weeks)*
 **Goal:** Ship a real, crash-safe, verifiable v0.1 engine in `lambdaclass/ethrexdb` and prove its cold `O_DIRECT` `MultiGet` and block-commit advantage head-to-head against RocksDB `#7872` (`8 KiB` SST + `r=8` + `HyperClock`) on `concrete-ci2`.
 
-- [ ] **Architecture Specification ([`ARCHITECTURE.md`](./ARCHITECTURE.md)):** Complete 4 KiB binary layouts, double-root CRC32C superblock, packed key/slim-account codecs, CoW page-split & epoch reclamation invariants, and `PageStore` / `Db` contracts.
-- [ ] **v0.1 Core Engine Implementation:**
-  - [ ] 4 KiB page format (`RootPage`, `BranchPage`, `DataPage`, `FreeListPage`) with CRC32C checksums.
-  - [ ] Double-buffered atomic root flip (`Page 0` / `Page 1`, strict `fdatasync` ordering, zero WAL).
-  - [ ] Epoch-based CoW page allocator & free-page reclamation (safe with active MVCC readers).
-  - [ ] Fixed-budget userspace page cache (S3-FIFO / Clock) immune to OS page-cache eviction.
-  - [ ] In-RAM `O(1)` reorg ring + wipe-safe storage generations (`SELFDESTRUCT` / recreate safety).
-  - [ ] `PageStore` backends: `PosixFileStore`, Linux `IoUringDirectStore` (`O_DIRECT` batched cross-page `read_pages`), and `FaultInjectingMemoryStore`.
-- [ ] **Day-1 Verification & Correctness Gates:**
-  - [ ] Randomized differential equivalence tests against reference `BTreeMap` state model (accounts, storage, zero-deletes, wipes/recreates, multi-block reorgs).
-  - [ ] Deterministic power-loss crash simulator dropping/reordering unsynced writes at every commit boundary and asserting exact recovery to `gen` or `gen - 1`.
-  - [ ] Zero-leak page accounting invariant (`reachable_pages + free_pages + retired_pages == allocated_pages`).
+- [x] **Architecture Specification ([`ARCHITECTURE.md`](./ARCHITECTURE.md)):** Complete 4 KiB binary layouts, double-root CRC32C superblock, packed key/slim-account codecs, CoW page-split & epoch reclamation invariants, and `PageStore` / `Db` contracts.
+- [x] **v0.1 Core Engine Implementation:**
+  - [x] 4 KiB page format (`RootPage`, `BranchPage`, `DataPage`, `FreeListPage`) with CRC32C checksums.
+  - [x] Double-buffered atomic root flip (`Page 0` / `Page 1`, strict `fdatasync` ordering, zero WAL).
+  - [x] Epoch-based CoW page allocator & free-page reclamation (safe with active MVCC readers).
+  - [x] Fixed-budget userspace page cache (S3-FIFO / Clock) immune to OS page-cache eviction.
+  - [x] In-RAM `O(1)` reorg ring + wipe-safe storage generations (`SELFDESTRUCT` / recreate safety).
+  - [x] `PageStore` backends: `PosixFileStore`, Linux `IoUringDirectStore` (`O_DIRECT` batched cross-page `read_pages`), and `FaultInjectingMemoryStore`.
+- [x] **Day-1 Verification & Correctness Gates:**
+  - [x] Randomized differential equivalence tests against reference `BTreeMap` state model (accounts, storage, zero-deletes, wipes/recreates, multi-block reorgs).
+  - [x] Deterministic power-loss crash simulator dropping/reordering unsynced writes at every commit boundary and asserting exact recovery to `gen` or `gen - 1`.
+  - [x] Zero-leak page accounting invariant (`reachable_pages + free_pages + retired_pages == allocated_pages`).
 - [ ] **Head-to-Head Micro & Macro Benchmarks:**
-  - [ ] Built-in `MultiGet-64` / `MultiGet-256` (cold `O_DIRECT`, constrained cache, warm) and `BlockCommit` (500–2,000 mutated slots/block) benchmark suite.
+  - [x] Built-in `MultiGet-64` / `MultiGet-256` (cold `O_DIRECT`, constrained cache, warm) and `BlockCommit` (500–2,000 mutated slots/block) benchmark suite.
   - [ ] Mainnet snapshot converter (`RocksDB -> ethrexdb`) + `ethrex` `Store` adapter prototype on `concrete-ci2` (`ccd16`, `mask6t`, `cold_mask6t`).
 - [ ] **Phase-1 Exit Gate:** Prove **`>= 25%` faster cold `MultiGet-64` / `cold_mask6t` `45M+`** with zero `SIGMA` RSS bloat and `128/128` bit-identical mainnet state roots before investing in Phase 2.
 

@@ -1,0 +1,174 @@
+#![deny(unsafe_code)]
+
+pub mod fault;
+pub mod posix;
+#[cfg(target_os = "linux")]
+pub mod uring;
+
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use thiserror::Error;
+
+use crate::page::{AlignedPage, PAGE_SIZE, PageError, PageId};
+
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub fn next_instance_id() -> u64 {
+    NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Debug, Error)]
+pub enum IoError {
+    #[error("OS I/O error: {0}")]
+    Os(#[from] io::Error),
+    #[error("unexpected EOF reading page {page_id} (got {got} bytes, expected {PAGE_SIZE})")]
+    UnexpectedEof { page_id: PageId, got: usize },
+    #[error("short write on page {page_id} (wrote {wrote} bytes, expected {PAGE_SIZE})")]
+    ShortWrite { page_id: PageId, wrote: usize },
+    #[error("page validation error: {0}")]
+    CorruptPage(#[from] PageError),
+    #[error("O_DIRECT / io_uring unsupported: {0}")]
+    DirectIoUnsupported(String),
+    #[error("file is already exclusively locked by another process")]
+    FileLocked,
+    #[error("page offset overflow for page {0}")]
+    OffsetOverflow(PageId),
+    #[error("injected fault: {0}")]
+    Injected(String),
+    #[error("no space left on device (ENOSPC)")]
+    NoSpace,
+}
+
+impl IoError {
+    pub fn clone_kind(&self) -> Self {
+        match self {
+            Self::Os(e) => Self::Os(io::Error::new(e.kind(), e.to_string())),
+            Self::UnexpectedEof { page_id, got } => Self::UnexpectedEof {
+                page_id: *page_id,
+                got: *got,
+            },
+            Self::ShortWrite { page_id, wrote } => Self::ShortWrite {
+                page_id: *page_id,
+                wrote: *wrote,
+            },
+            Self::CorruptPage(e) => Self::CorruptPage(e.clone()),
+            Self::DirectIoUnsupported(s) => Self::DirectIoUnsupported(s.clone()),
+            Self::FileLocked => Self::FileLocked,
+            Self::OffsetOverflow(id) => Self::OffsetOverflow(*id),
+            Self::Injected(s) => Self::Injected(s.clone()),
+            Self::NoSpace => Self::NoSpace,
+        }
+    }
+}
+
+/// Checked byte offset for a page ID (`page_id * 4096`).
+#[inline]
+pub fn page_offset(id: PageId) -> Result<u64, IoError> {
+    id.checked_mul(PAGE_SIZE as u64)
+        .ok_or(IoError::OffsetOverflow(id))
+}
+
+/// Page write descriptor carrying page ID and an exact 4,096-byte aligned buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct WritePage<'a> {
+    pub id: PageId,
+    pub data: &'a AlignedPage,
+}
+
+/// Owned indexed outcomes for a `PageStore::read_pages` batch.
+#[derive(Debug)]
+pub struct ReadBatch {
+    pub outcomes: Vec<Result<Box<AlignedPage>, IoError>>,
+}
+
+/// Atomic I/O counters shared by all backends.
+#[derive(Debug, Default)]
+pub struct IoTelemetry {
+    pub read_calls: AtomicU64,
+    pub read_pages_requested: AtomicU64,
+    pub read_pages_completed: AtomicU64,
+    pub read_bytes: AtomicU64,
+    pub write_calls: AtomicU64,
+    pub write_pages: AtomicU64,
+    pub write_bytes: AtomicU64,
+    pub sync_calls: AtomicU64,
+    pub sync_total_ns: AtomicU64,
+    pub uring_enters: AtomicU64,
+    pub uring_sqes_submitted: AtomicU64,
+    pub uring_extra_enters: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IoStatsSnapshot {
+    pub read_calls: u64,
+    pub read_pages_requested: u64,
+    pub read_pages_completed: u64,
+    pub read_bytes: u64,
+    pub write_calls: u64,
+    pub write_pages: u64,
+    pub write_bytes: u64,
+    pub sync_calls: u64,
+    pub sync_total_ns: u64,
+    pub uring_enters: u64,
+    pub uring_sqes_submitted: u64,
+    pub uring_extra_enters: u64,
+}
+
+impl IoTelemetry {
+    pub fn snapshot(&self) -> IoStatsSnapshot {
+        IoStatsSnapshot {
+            read_calls: self.read_calls.load(Ordering::Relaxed),
+            read_pages_requested: self.read_pages_requested.load(Ordering::Relaxed),
+            read_pages_completed: self.read_pages_completed.load(Ordering::Relaxed),
+            read_bytes: self.read_bytes.load(Ordering::Relaxed),
+            write_calls: self.write_calls.load(Ordering::Relaxed),
+            write_pages: self.write_pages.load(Ordering::Relaxed),
+            write_bytes: self.write_bytes.load(Ordering::Relaxed),
+            sync_calls: self.sync_calls.load(Ordering::Relaxed),
+            sync_total_ns: self.sync_total_ns.load(Ordering::Relaxed),
+            uring_enters: self.uring_enters.load(Ordering::Relaxed),
+            uring_sqes_submitted: self.uring_sqes_submitted.load(Ordering::Relaxed),
+            uring_extra_enters: self.uring_extra_enters.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.read_calls.store(0, Ordering::Relaxed);
+        self.read_pages_requested.store(0, Ordering::Relaxed);
+        self.read_pages_completed.store(0, Ordering::Relaxed);
+        self.read_bytes.store(0, Ordering::Relaxed);
+        self.write_calls.store(0, Ordering::Relaxed);
+        self.write_pages.store(0, Ordering::Relaxed);
+        self.write_bytes.store(0, Ordering::Relaxed);
+        self.sync_calls.store(0, Ordering::Relaxed);
+        self.sync_total_ns.store(0, Ordering::Relaxed);
+        self.uring_enters.store(0, Ordering::Relaxed);
+        self.uring_sqes_submitted.store(0, Ordering::Relaxed);
+        self.uring_extra_enters.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Storage backend contract per ARCHITECTURE.md §4.
+pub trait PageStore: Send + Sync {
+    fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError>;
+    fn write_pages(&self, pages: &[WritePage<'_>]) -> Result<(), IoError>;
+    fn sync_data(&self) -> Result<(), IoError>;
+    fn ensure_len(&self, pages: u64) -> Result<(), IoError>;
+    fn len_bytes(&self) -> Result<u64, IoError>;
+
+    /// Unique runtime identity of this store instance for cache-key isolation.
+    fn instance_id(&self) -> u64;
+
+    /// Read cumulative I/O telemetry counters.
+    fn stats(&self) -> IoStatsSnapshot;
+
+    /// Reset I/O telemetry counters (for benchmark phase isolation).
+    fn reset_stats(&self);
+
+    /// Advise the OS to drop buffered page-cache entries for this file (used by cold benchmarks).
+    fn advise_dontneed(&self) -> Result<(), IoError> {
+        Ok(())
+    }
+}

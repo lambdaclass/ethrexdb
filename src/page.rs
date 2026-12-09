@@ -1,0 +1,1009 @@
+#![forbid(unsafe_code)]
+
+use std::cmp::Ordering;
+use std::ops::{Deref, DerefMut};
+
+use thiserror::Error;
+
+use crate::key::{DbKey, H256, KeyError, KeyTag, MAX_NIBBLES, NibblePath};
+
+pub const PAGE_SIZE: usize = 4096;
+pub const PAGE_SHIFT: u8 = 12;
+pub const ROOT_MAGIC: &[u8; 8] = b"ETHRXDB\0";
+pub const PAGE_MAGIC: &[u8; 4] = b"EDP1";
+pub const FORMAT_MAJOR: u16 = 1;
+pub const FORMAT_MINOR: u16 = 0;
+pub const ROOT_HEADER_LEN: u16 = 192;
+pub const ORDINARY_HEADER_LEN: usize = 64;
+pub const DIR_SLOT_BYTES: usize = 6;
+pub const EXTENT_BYTES: usize = 24;
+pub const MAX_EXTENTS_PER_PAGE: usize = (PAGE_SIZE - ORDINARY_HEADER_LEN) / EXTENT_BYTES; // 168
+
+pub type PageId = u64;
+
+/// 4,096-byte aligned page buffer suitable for `O_DIRECT` I/O without `unsafe`.
+#[repr(C, align(4096))]
+#[derive(Clone, PartialEq, Eq)]
+pub struct AlignedPage(pub [u8; PAGE_SIZE]);
+
+impl AlignedPage {
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self([0u8; PAGE_SIZE])
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Default for AlignedPage {
+    #[inline]
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+impl Deref for AlignedPage {
+    type Target = [u8; PAGE_SIZE];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for AlignedPage {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl std::fmt::Debug for AlignedPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AlignedPage(4096B, magic={:?})", &self.0[..4])
+    }
+}
+
+/// 16-byte durable reference to an ordinary page `(id, birth_generation)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PageRef {
+    pub id: PageId,
+    pub birth_generation: u64,
+}
+
+impl PageRef {
+    pub const NULL: Self = Self {
+        id: 0,
+        birth_generation: 0,
+    };
+
+    #[inline]
+    pub const fn new(id: PageId, birth_generation: u64) -> Self {
+        Self {
+            id,
+            birth_generation,
+        }
+    }
+
+    #[inline]
+    pub const fn is_null(&self) -> bool {
+        self.id == 0 && self.birth_generation == 0
+    }
+
+    #[inline]
+    pub fn encode(&self, dst: &mut [u8]) {
+        dst[0..8].copy_from_slice(&self.id.to_le_bytes());
+        dst[8..16].copy_from_slice(&self.birth_generation.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn decode(src: &[u8]) -> Self {
+        let id = u64::from_le_bytes(src[0..8].try_into().unwrap());
+        let birth_generation = u64::from_le_bytes(src[8..16].try_into().unwrap());
+        Self {
+            id,
+            birth_generation,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PageKind {
+    Root = 0,
+    Data = 1,
+    Branch = 2,
+    FreeList = 3,
+}
+
+impl TryFrom<u8> for PageKind {
+    type Error = PageError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Root),
+            1 => Ok(Self::Data),
+            2 => Ok(Self::Branch),
+            3 => Ok(Self::FreeList),
+            other => Err(PageError::InvalidKind(other)),
+        }
+    }
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum PageError {
+    #[error("invalid magic bytes")]
+    InvalidMagic,
+    #[error("unsupported format version {major}.{minor}")]
+    UnsupportedVersion { major: u16, minor: u16 },
+    #[error("invalid page kind: {0}")]
+    InvalidKind(u8),
+    #[error("unexpected page kind: expected {expected:?}, got {actual:?}")]
+    UnexpectedKind { expected: PageKind, actual: PageKind },
+    #[error("invalid page shift: {0}")]
+    InvalidPageShift(u8),
+    #[error("invalid header length: {0}")]
+    InvalidHeaderLen(u16),
+    #[error("CRC32C mismatch: stored 0x{stored:08x}, computed 0x{computed:08x}")]
+    CrcMismatch { stored: u32, computed: u32 },
+    #[error("unsupported required features bitmask: 0x{0:08x}")]
+    UnsupportedFeatures(u32),
+    #[error("root slot parity mismatch: slot {slot}, generation {generation}")]
+    RootSlotParity { slot: u64, generation: u64 },
+    #[error("non-zero reserved or padding bytes")]
+    NonZeroPadding,
+    #[error("invalid layout version: {0}")]
+    InvalidLayoutVersion(u8),
+    #[error("invalid tree level: {0}")]
+    InvalidTreeLevel(u8),
+    #[error("page reference mismatch: expected {expected:?}, got {actual:?}")]
+    PageRefMismatch { expected: PageRef, actual: PageRef },
+    #[error("invalid page reference {0:?}")]
+    InvalidPageRef(PageRef),
+    #[error("page reference out of bounds: {page_ref:?} (next_id={next_id})")]
+    PageRefOutOfBounds { page_ref: PageRef, next_id: PageId },
+    #[error("invalid directory bounds: lo={lo}, hi={hi}, expected_lo={expected_lo}")]
+    InvalidDirectoryBounds { lo: u16, hi: u16, expected_lo: usize },
+    #[error("invalid cell layout at slot {index}: offset={offset}, len={len}")]
+    InvalidCellLayout { index: usize, offset: u16, len: u16 },
+    #[error("keys not strictly increasing at slot {0}")]
+    KeysOutOfOrder(usize),
+    #[error("branch cell value must be 16-byte PageRef, got {0} bytes")]
+    InvalidBranchValueLen(usize),
+    #[error("page overflow: {needed} bytes exceeds {PAGE_SIZE}")]
+    PageOverflow { needed: usize },
+    #[error("invalid free extent at index {0}")]
+    InvalidFreeExtent(usize),
+    #[error("free extents out of order or overlapping at index {0}")]
+    FreeExtentsOutOfOrder(usize),
+    #[error("non-zero prefix nibbles ({0}) on empty or free-list page")]
+    InvalidPrefixLen(u8),
+    #[error("invalid next_id: {0}")]
+    InvalidNextId(u64),
+    #[error("key error: {0}")]
+    Key(#[from] KeyError),
+}
+
+/// Compute CRC32C over a 4,096-byte page with bytes `[crc_offset..crc_offset+4]` treated as zero.
+pub fn page_crc32c(buf: &[u8; PAGE_SIZE], crc_offset: usize) -> u32 {
+    let mut crc = crc32c::crc32c(&buf[..crc_offset]);
+    crc = crc32c::crc32c_append(crc, &[0u8; 4]);
+    crc32c::crc32c_append(crc, &buf[crc_offset + 4..])
+}
+
+/// Decoded superblock (`Page 0` or `Page 1`) per ARCHITECTURE.md §2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootPage {
+    pub generation: u64,
+    pub db_uuid: [u8; 16],
+    pub genesis_hash: H256,
+    pub block_number: u64,
+    pub block_hash: H256,
+    pub state_root: H256,
+    pub physical_root: PageRef,
+    pub free_list_head: PageRef,
+    pub next_id: PageId,
+}
+
+impl RootPage {
+    pub fn encode(&self) -> Result<AlignedPage, PageError> {
+        if self.next_id < 3 {
+            return Err(PageError::InvalidNextId(self.next_id));
+        }
+        validate_ordinary_ref(self.physical_root, self.next_id, self.generation)?;
+        if !self.free_list_head.is_null() {
+            validate_ordinary_ref(self.free_list_head, self.next_id, self.generation)?;
+        }
+
+        let mut page = AlignedPage::zeroed();
+        let b = &mut page.0;
+        b[0..8].copy_from_slice(ROOT_MAGIC);
+        b[8..10].copy_from_slice(&FORMAT_MAJOR.to_le_bytes());
+        b[10..12].copy_from_slice(&FORMAT_MINOR.to_le_bytes());
+        b[12] = PageKind::Root as u8;
+        b[13] = PAGE_SHIFT;
+        b[14..16].copy_from_slice(&ROOT_HEADER_LEN.to_le_bytes());
+        // 16..20 CRC filled below
+        // 20..24 required_features = 0
+        b[24..32].copy_from_slice(&self.generation.to_le_bytes());
+        b[32..48].copy_from_slice(&self.db_uuid);
+        b[48..80].copy_from_slice(self.genesis_hash.as_bytes());
+        b[80..88].copy_from_slice(&self.block_number.to_le_bytes());
+        b[88..120].copy_from_slice(self.block_hash.as_bytes());
+        b[120..152].copy_from_slice(self.state_root.as_bytes());
+        self.physical_root.encode(&mut b[152..168]);
+        self.free_list_head.encode(&mut b[168..184]);
+        b[184..192].copy_from_slice(&self.next_id.to_le_bytes());
+
+        let crc = page_crc32c(b, 16);
+        b[16..20].copy_from_slice(&crc.to_le_bytes());
+        Ok(page)
+    }
+
+    pub fn decode(page: &AlignedPage, expected_slot: u64) -> Result<Self, PageError> {
+        let b = &page.0;
+        if &b[0..8] != ROOT_MAGIC {
+            return Err(PageError::InvalidMagic);
+        }
+        let major = u16::from_le_bytes([b[8], b[9]]);
+        let minor = u16::from_le_bytes([b[10], b[11]]);
+        if major != FORMAT_MAJOR || minor != FORMAT_MINOR {
+            return Err(PageError::UnsupportedVersion { major, minor });
+        }
+        let kind = PageKind::try_from(b[12])?;
+        if kind != PageKind::Root {
+            return Err(PageError::UnexpectedKind {
+                expected: PageKind::Root,
+                actual: kind,
+            });
+        }
+        if b[13] != PAGE_SHIFT {
+            return Err(PageError::InvalidPageShift(b[13]));
+        }
+        let header_len = u16::from_le_bytes([b[14], b[15]]);
+        if header_len != ROOT_HEADER_LEN {
+            return Err(PageError::InvalidHeaderLen(header_len));
+        }
+        let stored_crc = u32::from_le_bytes(b[16..20].try_into().unwrap());
+        let computed_crc = page_crc32c(b, 16);
+        if stored_crc != computed_crc {
+            return Err(PageError::CrcMismatch {
+                stored: stored_crc,
+                computed: computed_crc,
+            });
+        }
+        let req_features = u32::from_le_bytes(b[20..24].try_into().unwrap());
+        if req_features != 0 {
+            return Err(PageError::UnsupportedFeatures(req_features));
+        }
+        if b[192..PAGE_SIZE].iter().any(|&x| x != 0) {
+            return Err(PageError::NonZeroPadding);
+        }
+
+        let generation = u64::from_le_bytes(b[24..32].try_into().unwrap());
+        if generation % 2 != expected_slot {
+            return Err(PageError::RootSlotParity {
+                slot: expected_slot,
+                generation,
+            });
+        }
+        let mut db_uuid = [0u8; 16];
+        db_uuid.copy_from_slice(&b[32..48]);
+        let genesis_hash = H256(b[48..80].try_into().unwrap());
+        let block_number = u64::from_le_bytes(b[80..88].try_into().unwrap());
+        let block_hash = H256(b[88..120].try_into().unwrap());
+        let state_root = H256(b[120..152].try_into().unwrap());
+        let physical_root = PageRef::decode(&b[152..168]);
+        let free_list_head = PageRef::decode(&b[168..184]);
+        let next_id = u64::from_le_bytes(b[184..192].try_into().unwrap());
+
+        if next_id < 3 {
+            return Err(PageError::InvalidNextId(next_id));
+        }
+        validate_ordinary_ref(physical_root, next_id, generation)?;
+        if !free_list_head.is_null() {
+            validate_ordinary_ref(free_list_head, next_id, generation)?;
+        }
+
+        Ok(Self {
+            generation,
+            db_uuid,
+            genesis_hash,
+            block_number,
+            block_hash,
+            state_root,
+            physical_root,
+            free_list_head,
+            next_id,
+        })
+    }
+}
+
+fn validate_ordinary_ref(
+    page_ref: PageRef,
+    next_id: PageId,
+    max_birth_gen: u64,
+) -> Result<(), PageError> {
+    if page_ref.id < 2 {
+        return Err(PageError::InvalidPageRef(page_ref));
+    }
+    if page_ref.id >= next_id {
+        return Err(PageError::PageRefOutOfBounds { page_ref, next_id });
+    }
+    if page_ref.birth_generation > max_birth_gen {
+        return Err(PageError::InvalidPageRef(page_ref));
+    }
+    Ok(())
+}
+
+/// Decoded common 64-byte ordinary page header (`EDP1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrdinaryHeader {
+    pub kind: PageKind,
+    pub tree_level: u8,
+    pub prefix_nibbles: u8,
+    pub entry_count: u16,
+    pub lo: u16,
+    pub hi: u16,
+    pub own_ref: PageRef,
+    pub aux_ref: PageRef,
+}
+
+impl OrdinaryHeader {
+    pub fn decode_and_verify(
+        page: &AlignedPage,
+        expected_ref: Option<PageRef>,
+    ) -> Result<Self, PageError> {
+        let b = &page.0;
+        if &b[0..4] != PAGE_MAGIC {
+            return Err(PageError::InvalidMagic);
+        }
+        let kind = PageKind::try_from(b[4])?;
+        if kind == PageKind::Root {
+            return Err(PageError::InvalidKind(0));
+        }
+        if b[5] != 1 {
+            return Err(PageError::InvalidLayoutVersion(b[5]));
+        }
+        let tree_level = b[6];
+        let prefix_nibbles = b[7];
+        let stored_crc = u32::from_le_bytes(b[8..12].try_into().unwrap());
+        let computed_crc = page_crc32c(b, 8);
+        if stored_crc != computed_crc {
+            return Err(PageError::CrcMismatch {
+                stored: stored_crc,
+                computed: computed_crc,
+            });
+        }
+        let entry_count = u16::from_le_bytes([b[12], b[13]]);
+        let lo = u16::from_le_bytes([b[14], b[15]]);
+        let hi = u16::from_le_bytes([b[16], b[17]]);
+        if b[18..24].iter().any(|&x| x != 0) || b[56..64].iter().any(|&x| x != 0) {
+            return Err(PageError::NonZeroPadding);
+        }
+        let own_id = u64::from_le_bytes(b[24..32].try_into().unwrap());
+        let birth_generation = u64::from_le_bytes(b[32..40].try_into().unwrap());
+        let own_ref = PageRef::new(own_id, birth_generation);
+        if own_ref.id < 2 {
+            return Err(PageError::InvalidPageRef(own_ref));
+        }
+        if let Some(exp) = expected_ref
+            && own_ref != exp
+        {
+            return Err(PageError::PageRefMismatch {
+                expected: exp,
+                actual: own_ref,
+            });
+        }
+        let aux_ref = PageRef::decode(&b[40..56]);
+
+        Ok(Self {
+            kind,
+            tree_level,
+            prefix_nibbles,
+            entry_count,
+            lo,
+            hi,
+            own_ref,
+            aux_ref,
+        })
+    }
+
+    fn write_to(&self, page: &mut AlignedPage) {
+        let b = &mut page.0;
+        b[0..4].copy_from_slice(PAGE_MAGIC);
+        b[4] = self.kind as u8;
+        b[5] = 1;
+        b[6] = self.tree_level;
+        b[7] = self.prefix_nibbles;
+        b[12..14].copy_from_slice(&self.entry_count.to_le_bytes());
+        b[14..16].copy_from_slice(&self.lo.to_le_bytes());
+        b[16..18].copy_from_slice(&self.hi.to_le_bytes());
+        b[24..32].copy_from_slice(&self.own_ref.id.to_le_bytes());
+        b[32..40].copy_from_slice(&self.own_ref.birth_generation.to_le_bytes());
+        self.aux_ref.encode(&mut b[40..56]);
+        let crc = page_crc32c(b, 8);
+        b[8..12].copy_from_slice(&crc.to_le_bytes());
+    }
+}
+
+/// Compute the longest common nibble prefix of a non-empty sorted slice of keys.
+pub fn common_prefix_of_sorted_keys<F>(count: usize, get_key: F) -> NibblePath
+where
+    F: Fn(usize) -> DbKey,
+{
+    if count == 0 {
+        return NibblePath::empty();
+    }
+    let first = get_key(0);
+    if count == 1 {
+        return first.path;
+    }
+    let last = get_key(count - 1);
+    let lcp = first.path.common_prefix_len(&last.path);
+    first.path.slice(0, lcp)
+}
+
+/// Exact encoded byte size for a DataPage or BranchPage with sorted `(key, value_len)` entries.
+pub fn encoded_directory_page_bytes<F>(count: usize, get_entry: F) -> usize
+where
+    F: Fn(usize) -> (DbKey, usize),
+{
+    if count == 0 {
+        return ORDINARY_HEADER_LEN;
+    }
+    let first = get_entry(0).0;
+    let last = get_entry(count - 1).0;
+    let prefix_len = if count == 1 {
+        first.path.len()
+    } else {
+        first.path.common_prefix_len(&last.path)
+    };
+    let prefix_bytes = prefix_len.div_ceil(2);
+    let mut total = ORDINARY_HEADER_LEN + prefix_bytes + count * DIR_SLOT_BYTES;
+    for i in 0..count {
+        let (k, val_len) = get_entry(i);
+        let suffix_nibbles = k.path.len() - prefix_len;
+        total += suffix_nibbles.div_ceil(2) + val_len;
+    }
+    total
+}
+
+/// Encode a sorted `DataPage` (level 0) into a 4 KiB `AlignedPage`.
+pub fn encode_data_page(
+    own_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+) -> Result<AlignedPage, PageError> {
+    encode_kv_page(PageKind::Data, 0, own_ref, PageRef::NULL, entries)
+}
+
+/// Encode a sorted `BranchPage` (`level >= 1`) into a 4 KiB `AlignedPage`.
+pub fn encode_branch_page(
+    level: u8,
+    own_ref: PageRef,
+    leftmost: PageRef,
+    entries: &[(DbKey, PageRef)],
+) -> Result<AlignedPage, PageError> {
+    if level == 0 {
+        return Err(PageError::InvalidTreeLevel(0));
+    }
+    if leftmost.id < 2 {
+        return Err(PageError::InvalidPageRef(leftmost));
+    }
+    let mut encoded_refs = Vec::with_capacity(entries.len());
+    for (_, child) in entries {
+        if child.id < 2 {
+            return Err(PageError::InvalidPageRef(*child));
+        }
+        let mut buf = [0u8; 16];
+        child.encode(&mut buf);
+        encoded_refs.push(buf);
+    }
+    let slice_entries: Vec<(DbKey, &[u8])> = entries
+        .iter()
+        .zip(encoded_refs.iter())
+        .map(|((k, _), r)| (*k, r.as_slice()))
+        .collect();
+    encode_kv_page(PageKind::Branch, level, own_ref, leftmost, &slice_entries)
+}
+
+fn encode_kv_page(
+    kind: PageKind,
+    tree_level: u8,
+    own_ref: PageRef,
+    aux_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+) -> Result<AlignedPage, PageError> {
+    if own_ref.id < 2 {
+        return Err(PageError::InvalidPageRef(own_ref));
+    }
+    for i in 1..entries.len() {
+        if entries[i - 1].0 >= entries[i].0 {
+            return Err(PageError::KeysOutOfOrder(i));
+        }
+    }
+    if kind == PageKind::Data {
+        for (k, _) in entries {
+            k.validate_data_key()?;
+        }
+    }
+
+    let prefix = common_prefix_of_sorted_keys(entries.len(), |i| entries[i].0);
+    let prefix_bytes = prefix.packed_bytes();
+    let dir_start = ORDINARY_HEADER_LEN + prefix_bytes.len();
+    let lo = dir_start + entries.len() * DIR_SLOT_BYTES;
+
+    let mut total_cells = 0usize;
+    for (k, v) in entries {
+        let suffix_nibbles = k.path.len() - prefix.len();
+        total_cells += suffix_nibbles.div_ceil(2) + v.len();
+    }
+    if lo + total_cells > PAGE_SIZE {
+        return Err(PageError::PageOverflow {
+            needed: lo + total_cells,
+        });
+    }
+
+    let mut page = AlignedPage::zeroed();
+    let b = &mut page.0;
+    b[ORDINARY_HEADER_LEN..dir_start].copy_from_slice(prefix_bytes);
+
+    let mut cursor = PAGE_SIZE;
+    for (i, (k, v)) in entries.iter().enumerate() {
+        let suffix = k.path.slice(prefix.len(), k.path.len());
+        let suffix_packed = suffix.packed_bytes();
+        let cell_len = suffix_packed.len() + v.len();
+        cursor -= cell_len;
+
+        b[cursor..cursor + suffix_packed.len()].copy_from_slice(suffix_packed);
+        b[cursor + suffix_packed.len()..cursor + cell_len].copy_from_slice(v);
+
+        let slot_off = dir_start + i * DIR_SLOT_BYTES;
+        b[slot_off..slot_off + 2].copy_from_slice(&(cursor as u16).to_le_bytes());
+        b[slot_off + 2..slot_off + 4].copy_from_slice(&(cell_len as u16).to_le_bytes());
+        b[slot_off + 4] = suffix.len() as u8;
+        b[slot_off + 5] = k.tag as u8;
+    }
+
+    let header = OrdinaryHeader {
+        kind,
+        tree_level,
+        prefix_nibbles: prefix.len() as u8,
+        entry_count: entries.len() as u16,
+        lo: lo as u16,
+        hi: cursor as u16,
+        own_ref,
+        aux_ref,
+    };
+    header.write_to(&mut page);
+    Ok(page)
+}
+
+/// Verified borrowed view over a `DataPage` or `BranchPage`.
+#[derive(Clone, Debug)]
+pub struct KvPageView<'a> {
+    pub header: OrdinaryHeader,
+    pub prefix: NibblePath,
+    page: &'a AlignedPage,
+    dir_start: usize,
+}
+
+impl<'a> KvPageView<'a> {
+    /// Decode and fully validate a `DataPage` or `BranchPage` before any value access.
+    pub fn decode(
+        page: &'a AlignedPage,
+        expected_ref: Option<PageRef>,
+        expected_kind: Option<PageKind>,
+        max_next_id: Option<PageId>,
+    ) -> Result<Self, PageError> {
+        let header = OrdinaryHeader::decode_and_verify(page, expected_ref)?;
+        if let Some(exp_kind) = expected_kind
+            && header.kind != exp_kind
+        {
+            return Err(PageError::UnexpectedKind {
+                expected: exp_kind,
+                actual: header.kind,
+            });
+        }
+        match header.kind {
+            PageKind::Data => {
+                if header.tree_level != 0 {
+                    return Err(PageError::InvalidTreeLevel(header.tree_level));
+                }
+                if !header.aux_ref.is_null() {
+                    return Err(PageError::InvalidPageRef(header.aux_ref));
+                }
+            }
+            PageKind::Branch => {
+                if header.tree_level == 0 {
+                    return Err(PageError::InvalidTreeLevel(0));
+                }
+                if header.aux_ref.id < 2
+                    || header.aux_ref.birth_generation > header.own_ref.birth_generation
+                {
+                    return Err(PageError::InvalidPageRef(header.aux_ref));
+                }
+                if let Some(next_id) = max_next_id
+                    && header.aux_ref.id >= next_id
+                {
+                    return Err(PageError::PageRefOutOfBounds {
+                        page_ref: header.aux_ref,
+                        next_id,
+                    });
+                }
+            }
+            other => {
+                return Err(PageError::UnexpectedKind {
+                    expected: PageKind::Data,
+                    actual: other,
+                });
+            }
+        }
+
+        let n = header.entry_count as usize;
+        if n == 0 && header.prefix_nibbles != 0 {
+            return Err(PageError::InvalidPrefixLen(header.prefix_nibbles));
+        }
+        if header.prefix_nibbles as usize > MAX_NIBBLES {
+            return Err(PageError::InvalidPrefixLen(header.prefix_nibbles));
+        }
+        let prefix_bytes_len = (header.prefix_nibbles as usize).div_ceil(2);
+        let dir_start = ORDINARY_HEADER_LEN + prefix_bytes_len;
+        let expected_lo = dir_start + n * DIR_SLOT_BYTES;
+        if expected_lo > PAGE_SIZE
+            || header.lo as usize != expected_lo
+            || header.hi < header.lo
+            || header.hi as usize > PAGE_SIZE
+        {
+            return Err(PageError::InvalidDirectoryBounds {
+                lo: header.lo,
+                hi: header.hi,
+                expected_lo,
+            });
+        }
+
+        let b = &page.0;
+        let prefix = NibblePath::from_packed_checked(
+            &b[ORDINARY_HEADER_LEN..dir_start],
+            header.prefix_nibbles as usize,
+        )?;
+
+        if b[header.lo as usize..header.hi as usize]
+            .iter()
+            .any(|&x| x != 0)
+        {
+            return Err(PageError::NonZeroPadding);
+        }
+
+        // Verify tight downward cell packing, suffix validity, strict ordering, and child refs.
+        let mut expected_end = PAGE_SIZE;
+        let mut prev_key: Option<DbKey> = None;
+        for i in 0..n {
+            let slot_off = dir_start + i * DIR_SLOT_BYTES;
+            let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]);
+            let cell_bytes = u16::from_le_bytes([b[slot_off + 2], b[slot_off + 3]]);
+            let suffix_nibbles = b[slot_off + 4] as usize;
+            let tag = KeyTag::try_from(b[slot_off + 5])?;
+
+            let start = cell_offset as usize;
+            let len = cell_bytes as usize;
+            if start + len != expected_end || start < header.hi as usize {
+                return Err(PageError::InvalidCellLayout {
+                    index: i,
+                    offset: cell_offset,
+                    len: cell_bytes,
+                });
+            }
+            expected_end = start;
+
+            let suffix_bytes = suffix_nibbles.div_ceil(2);
+            if suffix_bytes > len {
+                return Err(PageError::InvalidCellLayout {
+                    index: i,
+                    offset: cell_offset,
+                    len: cell_bytes,
+                });
+            }
+            let suffix = NibblePath::from_packed_checked(&b[start..start + suffix_bytes], suffix_nibbles)?;
+            let full_path = prefix.concat(&suffix)?;
+            let key = DbKey {
+                path: full_path,
+                tag,
+            };
+            if header.kind == PageKind::Data {
+                key.validate_data_key()?;
+            }
+            if let Some(prev) = prev_key
+                && prev >= key
+            {
+                return Err(PageError::KeysOutOfOrder(i));
+            }
+            prev_key = Some(key);
+
+            if header.kind == PageKind::Branch {
+                let val_len = len - suffix_bytes;
+                if val_len != 16 {
+                    return Err(PageError::InvalidBranchValueLen(val_len));
+                }
+                let child = PageRef::decode(&b[start + suffix_bytes..start + len]);
+                if child.id < 2 || child.birth_generation > header.own_ref.birth_generation {
+                    return Err(PageError::InvalidPageRef(child));
+                }
+                if let Some(next_id) = max_next_id
+                    && child.id >= next_id
+                {
+                    return Err(PageError::PageRefOutOfBounds {
+                        page_ref: child,
+                        next_id,
+                    });
+                }
+            }
+        }
+        if expected_end != header.hi as usize {
+            return Err(PageError::InvalidDirectoryBounds {
+                lo: header.lo,
+                hi: header.hi,
+                expected_lo,
+            });
+        }
+
+        Ok(Self {
+            header,
+            prefix,
+            page,
+            dir_start,
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.header.entry_count as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.header.entry_count == 0
+    }
+
+    /// Reconstruct key and value slice at directory index `idx`.
+    pub fn entry(&self, idx: usize) -> (DbKey, &'a [u8]) {
+        debug_assert!(idx < self.len());
+        let b = &self.page.0;
+        let slot_off = self.dir_start + idx * DIR_SLOT_BYTES;
+        let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
+        let cell_bytes = u16::from_le_bytes([b[slot_off + 2], b[slot_off + 3]]) as usize;
+        let suffix_nibbles = b[slot_off + 4] as usize;
+        let tag = KeyTag::try_from(b[slot_off + 5]).unwrap();
+        let suffix_bytes = suffix_nibbles.div_ceil(2);
+        let suffix =
+            NibblePath::from_packed_checked(&b[cell_offset..cell_offset + suffix_bytes], suffix_nibbles)
+                .unwrap();
+        let path = self.prefix.concat(&suffix).unwrap();
+        let value = &b[cell_offset + suffix_bytes..cell_offset + cell_bytes];
+        (DbKey { path, tag }, value)
+    }
+
+    /// Reconstruct key at directory index `idx`.
+    #[inline]
+    pub fn key_at(&self, idx: usize) -> DbKey {
+        self.entry(idx).0
+    }
+
+    /// Binary search for exact key in a `DataPage`.
+    pub fn get(&self, target: &DbKey) -> Option<&'a [u8]> {
+        debug_assert_eq!(self.header.kind, PageKind::Data);
+        let mut lo = 0usize;
+        let mut hi = self.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (k, v) = self.entry(mid);
+            match k.cmp(target) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return Some(v),
+            }
+        }
+        None
+    }
+
+    /// Route a key through a `BranchPage`: descend through last fence `<= key`, else `aux_ref`.
+    pub fn child_for(&self, target: &DbKey) -> PageRef {
+        debug_assert_eq!(self.header.kind, PageKind::Branch);
+        let n = self.len();
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let k = self.key_at(mid);
+            if k <= *target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            self.header.aux_ref
+        } else {
+            let (_, val) = self.entry(lo - 1);
+            PageRef::decode(val)
+        }
+    }
+
+    /// Return all `(DbKey, Vec<u8>)` entries (for CoW scratch loading).
+    pub fn to_data_entries(&self) -> Vec<(DbKey, Vec<u8>)> {
+        debug_assert_eq!(self.header.kind, PageKind::Data);
+        (0..self.len())
+            .map(|i| {
+                let (k, v) = self.entry(i);
+                (k, v.to_vec())
+            })
+            .collect()
+    }
+
+    /// Return all `(DbKey, PageRef)` entries (for CoW scratch loading).
+    pub fn to_branch_entries(&self) -> Vec<(DbKey, PageRef)> {
+        debug_assert_eq!(self.header.kind, PageKind::Branch);
+        (0..self.len())
+            .map(|i| {
+                let (k, v) = self.entry(i);
+                (k, PageRef::decode(v))
+            })
+            .collect()
+    }
+
+    /// Occupied bytes (header + prefix + directory + cells) for fill-factor reporting.
+    pub fn occupied_bytes(&self) -> usize {
+        self.header.lo as usize + (PAGE_SIZE - self.header.hi as usize)
+    }
+}
+
+/// 24-byte free/quarantined extent stored in `FreeListPage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeExtent {
+    pub first_id: PageId,
+    pub page_count: u64,
+    pub death_generation: u64,
+}
+
+impl FreeExtent {
+    #[inline]
+    pub fn end_id(&self) -> Option<PageId> {
+        self.first_id.checked_add(self.page_count)
+    }
+}
+
+/// Decoded `FreeListPage` per ARCHITECTURE.md §2.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreeListPage {
+    pub own_ref: PageRef,
+    pub next_page: PageRef,
+    pub extents: Vec<FreeExtent>,
+}
+
+impl FreeListPage {
+    pub fn encode(&self) -> Result<AlignedPage, PageError> {
+        if self.own_ref.id < 2 {
+            return Err(PageError::InvalidPageRef(self.own_ref));
+        }
+        if self.extents.len() > MAX_EXTENTS_PER_PAGE {
+            return Err(PageError::PageOverflow {
+                needed: ORDINARY_HEADER_LEN + self.extents.len() * EXTENT_BYTES,
+            });
+        }
+        let mut prev_end = 0u64;
+        for (i, ext) in self.extents.iter().enumerate() {
+            let end = ext.end_id().ok_or(PageError::InvalidFreeExtent(i))?;
+            if ext.first_id < 2 || ext.page_count == 0 {
+                return Err(PageError::InvalidFreeExtent(i));
+            }
+            if i > 0 && ext.first_id < prev_end {
+                return Err(PageError::FreeExtentsOutOfOrder(i));
+            }
+            prev_end = end;
+        }
+
+        let mut page = AlignedPage::zeroed();
+        let b = &mut page.0;
+        for (i, ext) in self.extents.iter().enumerate() {
+            let off = ORDINARY_HEADER_LEN + i * EXTENT_BYTES;
+            b[off..off + 8].copy_from_slice(&ext.first_id.to_le_bytes());
+            b[off + 8..off + 16].copy_from_slice(&ext.page_count.to_le_bytes());
+            b[off + 16..off + 24].copy_from_slice(&ext.death_generation.to_le_bytes());
+        }
+        let lo = (ORDINARY_HEADER_LEN + self.extents.len() * EXTENT_BYTES) as u16;
+        let header = OrdinaryHeader {
+            kind: PageKind::FreeList,
+            tree_level: 0,
+            prefix_nibbles: 0,
+            entry_count: self.extents.len() as u16,
+            lo,
+            hi: PAGE_SIZE as u16,
+            own_ref: self.own_ref,
+            aux_ref: self.next_page,
+        };
+        header.write_to(&mut page);
+        Ok(page)
+    }
+
+    pub fn decode(
+        page: &AlignedPage,
+        expected_ref: Option<PageRef>,
+        next_id: PageId,
+    ) -> Result<Self, PageError> {
+        let header = OrdinaryHeader::decode_and_verify(page, expected_ref)?;
+        if header.kind != PageKind::FreeList {
+            return Err(PageError::UnexpectedKind {
+                expected: PageKind::FreeList,
+                actual: header.kind,
+            });
+        }
+        if header.tree_level != 0 {
+            return Err(PageError::InvalidTreeLevel(header.tree_level));
+        }
+        if header.prefix_nibbles != 0 {
+            return Err(PageError::InvalidPrefixLen(header.prefix_nibbles));
+        }
+        let n = header.entry_count as usize;
+        if n > MAX_EXTENTS_PER_PAGE {
+            return Err(PageError::InvalidDirectoryBounds {
+                lo: header.lo,
+                hi: header.hi,
+                expected_lo: ORDINARY_HEADER_LEN + n * EXTENT_BYTES,
+            });
+        }
+        let expected_lo = ORDINARY_HEADER_LEN + n * EXTENT_BYTES;
+        if header.lo as usize != expected_lo || header.hi as usize != PAGE_SIZE {
+            return Err(PageError::InvalidDirectoryBounds {
+                lo: header.lo,
+                hi: header.hi,
+                expected_lo,
+            });
+        }
+        if !header.aux_ref.is_null() {
+            validate_ordinary_ref(header.aux_ref, next_id, header.own_ref.birth_generation)?;
+        }
+
+        let b = &page.0;
+        if b[expected_lo..PAGE_SIZE].iter().any(|&x| x != 0) {
+            return Err(PageError::NonZeroPadding);
+        }
+
+        let mut extents = Vec::with_capacity(n);
+        let mut prev_end = 0u64;
+        for i in 0..n {
+            let off = ORDINARY_HEADER_LEN + i * EXTENT_BYTES;
+            let first_id = u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+            let page_count = u64::from_le_bytes(b[off + 8..off + 16].try_into().unwrap());
+            let death_generation = u64::from_le_bytes(b[off + 16..off + 24].try_into().unwrap());
+            let ext = FreeExtent {
+                first_id,
+                page_count,
+                death_generation,
+            };
+            let end = ext.end_id().ok_or(PageError::InvalidFreeExtent(i))?;
+            if first_id < 2 || page_count == 0 || end > next_id {
+                return Err(PageError::InvalidFreeExtent(i));
+            }
+            if i > 0 && first_id < prev_end {
+                return Err(PageError::FreeExtentsOutOfOrder(i));
+            }
+            prev_end = end;
+            extents.push(ext);
+        }
+
+        Ok(Self {
+            own_ref: header.own_ref,
+            next_page: header.aux_ref,
+            extents,
+        })
+    }
+}

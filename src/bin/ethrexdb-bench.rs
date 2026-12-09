@@ -33,6 +33,10 @@ struct Args {
     workload: Workload,
     seed: u64,
     cache_bytes: usize,
+    row_cache_bytes: usize,
+    owner_gen_cache_bytes: usize,
+    pin_upper_branches: bool,
+    hot_pct: usize,
     queue_depth: usize,
     workers: usize,
     readers: usize,
@@ -63,6 +67,10 @@ impl Default for Args {
             workload: Workload::MultiGet,
             seed: 42,
             cache_bytes: 64 * 1024 * 1024,
+            row_cache_bytes: 0,
+            owner_gen_cache_bytes: 0,
+            pin_upper_branches: true,
+            hot_pct: 0,
             queue_depth: 512,
             workers: 1,
             readers: 1,
@@ -118,6 +126,10 @@ fn parse_args() -> Args {
             }
             "--seed" => args.seed = next(&mut i).parse().unwrap(),
             "--cache-bytes" => args.cache_bytes = next(&mut i).parse().unwrap(),
+            "--row-cache-bytes" => args.row_cache_bytes = next(&mut i).parse().unwrap(),
+            "--owner-gen-bytes" => args.owner_gen_cache_bytes = next(&mut i).parse().unwrap(),
+            "--no-pin-upper" => args.pin_upper_branches = false,
+            "--hot-pct" => args.hot_pct = next(&mut i).parse().unwrap(),
             "--queue-depth" => args.queue_depth = next(&mut i).parse().unwrap(),
             "--workers" => args.workers = next(&mut i).parse().unwrap(),
             "--readers" => args.readers = next(&mut i).parse().unwrap(),
@@ -254,6 +266,9 @@ fn populate_database(path: &Path, args: &Args) -> Database {
 
     let cfg = Config {
         cache_bytes: args.cache_bytes,
+        row_cache_bytes: args.row_cache_bytes,
+        owner_gen_cache_bytes: args.owner_gen_cache_bytes,
+        pin_upper_branches: args.pin_upper_branches,
         ring_capacity: 64,
         overlay_budget_bytes: 512 * 1024 * 1024,
         auto_checkpoint: args.async_checkpoint,
@@ -401,6 +416,9 @@ fn main() {
         );
         let cfg = Config {
             cache_bytes: args.cache_bytes,
+            row_cache_bytes: args.row_cache_bytes,
+            owner_gen_cache_bytes: args.owner_gen_cache_bytes,
+            pin_upper_branches: args.pin_upper_branches,
             ring_capacity: 64,
             overlay_budget_bytes: 512 * 1024 * 1024,
             auto_checkpoint: args.async_checkpoint,
@@ -434,17 +452,31 @@ fn run_multiget(db: &Database, args: &Args, tree_stats: ethrexdb::TreeStats, set
         .checked_div(args.num_accounts)
         .map_or(1, |v| v.max(1));
 
-    // Pre-generate deterministic storage batch queries (uniform distinct owners & slots).
-    let mut batches: Vec<Vec<(AccountHash, SlotHash)>> = Vec::with_capacity(args.batches);
-    for _ in 0..args.batches {
-        let mut q = Vec::with_capacity(args.batch_size);
-        for _ in 0..args.batch_size {
-            let a = rng.gen_range(args.num_accounts.max(1));
-            let s = rng.gen_range(slots_per_acct);
-            q.push((acct_key(a), slot_key(a, s)));
+    let num_readers = args.readers.max(1);
+    let hot_accts = (args.num_accounts / 50).max(1); // 2% hot working set when `--hot-pct > 0`
+
+    // Pre-generate per-reader deterministic storage batch queries.
+    let mut reader_batches: Vec<Vec<Vec<(AccountHash, SlotHash)>>> =
+        Vec::with_capacity(num_readers);
+    for r in 0..num_readers {
+        let mut trng = Rng64::new(args.seed.wrapping_add((r as u64).wrapping_mul(0x9e37_79b9)));
+        let mut batches: Vec<Vec<(AccountHash, SlotHash)>> = Vec::with_capacity(args.batches);
+        for _ in 0..args.batches {
+            let mut q = Vec::with_capacity(args.batch_size);
+            for _ in 0..args.batch_size {
+                let a = if args.hot_pct > 0 && trng.gen_range(100) < args.hot_pct {
+                    trng.gen_range(hot_accts)
+                } else {
+                    trng.gen_range(args.num_accounts.max(1))
+                };
+                let s = trng.gen_range(slots_per_acct);
+                q.push((acct_key(a), slot_key(a, s)));
+            }
+            batches.push(q);
         }
-        batches.push(q);
+        reader_batches.push(batches);
     }
+    let _ = &mut rng;
 
     if args.warm_upper {
         // Warm branch levels by doing a small scan of keys distributed across the keyspace
@@ -467,8 +499,7 @@ fn run_multiget(db: &Database, args: &Args, tree_stats: ethrexdb::TreeStats, set
     }
     db.reset_io_stats();
 
-    let snap = db.begin_read(At::Head).unwrap();
-    let mut latencies_ns = Vec::with_capacity(args.batches);
+    let mut latencies_ns = Vec::with_capacity(args.batches * num_readers);
     let mut total_rounds = 0u64;
     let mut min_rounds = u64::MAX;
     let mut max_rounds = 0u64;
@@ -478,24 +509,68 @@ fn run_multiget(db: &Database, args: &Args, tree_stats: ethrexdb::TreeStats, set
     let mut found_count = 0usize;
 
     let wall_start = Instant::now();
-    for q in &batches {
-        if args.cold {
-            db.clear_cache();
-            let _ = db.advise_dontneed();
-        } else if args.cold_leaves {
-            let _ = db.advise_dontneed();
+    if num_readers == 1 {
+        let snap = db.begin_read(At::Head).unwrap();
+        for q in &reader_batches[0] {
+            if args.cold {
+                db.clear_cache();
+                let _ = db.advise_dontneed();
+            } else if args.cold_leaves {
+                let _ = db.advise_dontneed();
+            }
+            let t0 = Instant::now();
+            let (res, tstats) = snap.multi_get_storage_with_stats(q);
+            let dt = t0.elapsed().as_nanos() as u64;
+            latencies_ns.push(dt);
+            total_rounds += tstats.dependent_rounds;
+            min_rounds = min_rounds.min(tstats.dependent_rounds);
+            max_rounds = max_rounds.max(tstats.dependent_rounds);
+            total_pages_fetched += tstats.pages_fetched;
+            total_hits += tstats.cache_hits;
+            total_misses += tstats.cache_misses;
+            found_count += res.iter().filter(|r| matches!(r, Ok(Some(_)))).count();
         }
-        let t0 = Instant::now();
-        let (res, tstats) = snap.multi_get_storage_with_stats(q);
-        let dt = t0.elapsed().as_nanos() as u64;
-        latencies_ns.push(dt);
-        total_rounds += tstats.dependent_rounds;
-        min_rounds = min_rounds.min(tstats.dependent_rounds);
-        max_rounds = max_rounds.max(tstats.dependent_rounds);
-        total_pages_fetched += tstats.pages_fetched;
-        total_hits += tstats.cache_hits;
-        total_misses += tstats.cache_misses;
-        found_count += res.iter().filter(|r| matches!(r, Ok(Some(_)))).count();
+    } else {
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(num_readers);
+            for batches in &reader_batches {
+                handles.push(s.spawn(move || {
+                    let snap = db.begin_read(At::Head).unwrap();
+                    let mut lats = Vec::with_capacity(batches.len());
+                    let mut rounds = 0u64;
+                    let mut rmin = u64::MAX;
+                    let mut rmax = 0u64;
+                    let mut pf = 0u64;
+                    let mut hits = 0u64;
+                    let mut misses = 0u64;
+                    let mut found = 0usize;
+                    for q in batches {
+                        let t0 = Instant::now();
+                        let (res, tstats) = snap.multi_get_storage_with_stats(q);
+                        lats.push(t0.elapsed().as_nanos() as u64);
+                        rounds += tstats.dependent_rounds;
+                        rmin = rmin.min(tstats.dependent_rounds);
+                        rmax = rmax.max(tstats.dependent_rounds);
+                        pf += tstats.pages_fetched;
+                        hits += tstats.cache_hits;
+                        misses += tstats.cache_misses;
+                        found += res.iter().filter(|r| matches!(r, Ok(Some(_)))).count();
+                    }
+                    (lats, rounds, rmin, rmax, pf, hits, misses, found)
+                }));
+            }
+            for h in handles {
+                let (lats, rounds, rmin, rmax, pf, hits, misses, found) = h.join().unwrap();
+                latencies_ns.extend(lats);
+                total_rounds += rounds;
+                min_rounds = min_rounds.min(rmin);
+                max_rounds = max_rounds.max(rmax);
+                total_pages_fetched += pf;
+                total_hits += hits;
+                total_misses += misses;
+                found_count += found;
+            }
+        });
     }
     let wall_s = wall_start.elapsed().as_secs_f64();
     let io = db.io_stats();
@@ -507,10 +582,11 @@ fn run_multiget(db: &Database, args: &Args, tree_stats: ethrexdb::TreeStats, set
     let p99 = percentile_us(&latencies_ns, 0.99);
     let avg_us =
         (latencies_ns.iter().sum::<u64>() as f64) / (latencies_ns.len().max(1) as f64) / 1_000.0;
-    let total_keys = args.batches * args.batch_size;
+    let total_batches = args.batches * num_readers;
+    let total_keys = total_batches * args.batch_size;
     let keys_per_sec = total_keys as f64 / wall_s;
-    let avg_rounds = total_rounds as f64 / args.batches.max(1) as f64;
-    let avg_pages = total_pages_fetched as f64 / args.batches.max(1) as f64;
+    let avg_rounds = total_rounds as f64 / total_batches.max(1) as f64;
+    let avg_pages = total_pages_fetched as f64 / total_batches.max(1) as f64;
     let sqes_per_enter = if io.uring_enters > 0 {
         io.uring_sqes_submitted as f64 / io.uring_enters as f64
     } else {

@@ -1,0 +1,342 @@
+use std::sync::Arc;
+use std::thread;
+
+use ethrexdb::{
+    AccountHash, AccountState, At, BlockId, BulkConfig, BulkRecord, Config, Database,
+    EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, EthrexStateStore, FaultInjectingMemoryStore, H256,
+    PageStore, PathUpdate, SlotHash, StateDiff, U256, hash_address, keccak256,
+};
+
+#[cfg(target_os = "linux")]
+use ethrexdb::{IoError, IoUringDirectStore};
+
+fn block_id(num: u64, salt: u64, root: H256) -> BlockId {
+    let mut pre = [0u8; 16];
+    pre[..8].copy_from_slice(&num.to_le_bytes());
+    pre[8..16].copy_from_slice(&salt.to_le_bytes());
+    BlockId {
+        number: num,
+        hash: keccak256(&pre),
+        state_root: root,
+    }
+}
+
+fn build_populated_db(
+    store: Arc<dyn PageStore>,
+    config: Config,
+    num_accounts: u64,
+    slots_per_acct: u64,
+) -> (Database, Vec<AccountHash>, Vec<(AccountHash, SlotHash)>) {
+    let genesis = block_id(0, 0, EMPTY_TRIE_HASH);
+    let mut accts = Vec::with_capacity(num_accounts as usize);
+    let mut pairs = Vec::with_capacity((num_accounts * slots_per_acct) as usize);
+    let mut records: Vec<BulkRecord> =
+        Vec::with_capacity((num_accounts * (1 + slots_per_acct)) as usize);
+
+    for i in 0..num_accounts {
+        let a = AccountHash(keccak256(&i.to_le_bytes()));
+        accts.push(a);
+        records.push(BulkRecord::FlatAccount {
+            account: a,
+            state: AccountState {
+                nonce: i + 1,
+                balance: U256::from_u64((i + 1) * 100),
+                storage_root: keccak256(&(i + 9999).to_le_bytes()),
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            storage_generation: 1,
+        });
+        for j in 0..slots_per_acct {
+            let mut sbuf = [0u8; 16];
+            sbuf[..8].copy_from_slice(&i.to_le_bytes());
+            sbuf[8..16].copy_from_slice(&j.to_le_bytes());
+            let s = SlotHash(keccak256(&sbuf));
+            pairs.push((a, s));
+            records.push(BulkRecord::FlatStorage {
+                account: a,
+                slot: s,
+                storage_generation: 1,
+                value: U256::from_u64(i * 1000 + j + 1),
+            });
+        }
+    }
+
+    let mut raw: Vec<_> = records.into_iter().map(BulkRecord::into_raw).collect();
+    raw.sort_by_key(|a| a.as_ref().unwrap().0);
+
+    let (db, _) = Database::bulk_load(store, config, genesis, BulkConfig::default(), raw).unwrap();
+    (db, accts, pairs)
+}
+
+#[test]
+fn pinned_upper_branches_survive_cold_leaf_flood_and_keep_1_round() {
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    // Tight 512 KiB page cache (smaller than the leaf set) with upper-branch pinning enabled.
+    let cfg = Config {
+        cache_bytes: 512 * 1024,
+        row_cache_bytes: 0,
+        pin_upper_branches: true,
+        ..Default::default()
+    };
+    let (db, accts, pairs) = build_populated_db(store, cfg, 600, 12);
+    let tree_stats = db.tree_stats().unwrap();
+    assert!(
+        tree_stats.height >= 3 && tree_stats.branch_pages >= 2,
+        "expected height >= 3, got {:?}",
+        tree_stats
+    );
+
+    let snap = db.begin_read(At::Head).unwrap();
+    // Flood the cache across ALL 7,200 slots in small batches to trigger heavy leaf evictions.
+    for chunk in pairs.chunks(64) {
+        let res = snap.multi_get_storage(chunk);
+        assert!(res.iter().all(|r| r.as_ref().unwrap().is_some()));
+    }
+
+    let cstats = db.cache_stats();
+    assert!(
+        cstats.pinned_upper_frames > 0,
+        "upper branch pages must be pinned in protected tier"
+    );
+    assert!(cstats.evictions > 0, "leaf flood must exercise evictions");
+
+    // Subsequent batches across the entire dataset must resolve upper levels from pinned cache
+    // with ZERO upper-level misses (dependent_rounds <= 1)!
+    for chunk in accts.chunks(32) {
+        let (res, tstats) = snap.multi_get_accounts_with_stats(chunk);
+        assert!(res.iter().all(|r| r.as_ref().unwrap().is_some()));
+        assert!(
+            tstats.dependent_rounds <= 1,
+            "pinned upper branches must guarantee <= 1 cold round, got {}",
+            tstats.dependent_rounds
+        );
+        assert_eq!(
+            tstats.level_misses[1..].iter().sum::<u32>(),
+            0,
+            "zero upper-level misses expected after branches are pinned"
+        );
+    }
+}
+
+#[test]
+fn hot_row_cache_is_mvcc_safe_wipe_safe_and_eliminates_disk_io() {
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let cfg = Config::with_two_tier_cache(256 * 1024, 2 * 1024 * 1024);
+    let (db, accts, pairs) = build_populated_db(store, cfg, 100, 4);
+
+    let target_acct = accts[7];
+    let target_slot = pairs[7 * 4].1;
+    let initial_val = U256::from_u64(7 * 1000 + 1);
+
+    // Warm HotRowCache via initial reads.
+    let snap0 = db.begin_read(At::Head).unwrap();
+    assert_eq!(snap0.account(target_acct).unwrap().unwrap().nonce, 8);
+    assert_eq!(snap0.storage(target_acct, target_slot).unwrap(), Some(initial_val));
+
+    // Repeat read MUST hit HotRowCache with ZERO store I/O!
+    db.reset_io_stats();
+    assert_eq!(snap0.account(target_acct).unwrap().unwrap().nonce, 8);
+    assert_eq!(snap0.storage(target_acct, target_slot).unwrap(), Some(initial_val));
+    assert_eq!(db.io_stats().read_calls, 0);
+    let rstats = db.row_cache_stats();
+    assert!(rstats.account_hits >= 1);
+    assert!(rstats.storage_hits >= 1);
+
+    // Commit a wipe + recreate of `target_acct` (bumps storage_generation!) and checkpoint to gen 1,
+    // while `snap0` remains open at gen 0!
+    let b1 = block_id(1, 1, keccak256(b"r1"));
+    let new_slot = SlotHash(keccak256(b"post-wipe-slot"));
+    let new_val = U256::from_u64(424_242);
+    db.commit_block(StateDiff {
+        parent: db.head_block(),
+        block: b1,
+        state_updates: vec![PathUpdate::FlatAccount {
+            account: target_acct,
+            state: Some(AccountState {
+                nonce: 999,
+                balance: U256::from_u64(777),
+                storage_root: keccak256(b"new-sr"),
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        }],
+        storage_updates: vec![(
+            target_acct,
+            vec![PathUpdate::FlatStorage {
+                slot: new_slot,
+                value: Some(new_val),
+            }],
+        )],
+        wiped_storages: vec![target_acct],
+    })
+    .unwrap();
+    db.checkpoint_through(b1.hash).unwrap();
+
+    // Historical snapshot `snap0` (gen 0) must still see pre-wipe state!
+    assert_eq!(snap0.account(target_acct).unwrap().unwrap().nonce, 8);
+    assert_eq!(snap0.storage(target_acct, target_slot).unwrap(), Some(initial_val));
+    assert_eq!(snap0.storage(target_acct, new_slot).unwrap(), None);
+
+    // New head snapshot `snap1` (gen 1) must see wiped old slot as None and new slot as `new_val`!
+    let snap1 = db.begin_read(At::Head).unwrap();
+    assert_eq!(snap1.account(target_acct).unwrap().unwrap().nonce, 999);
+    assert_eq!(snap1.storage(target_acct, target_slot).unwrap(), None);
+    assert_eq!(snap1.storage(target_acct, new_slot).unwrap(), Some(new_val));
+}
+
+#[test]
+fn coalesced_prefetch_warms_pages_so_subsequent_reads_do_zero_io() {
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let cfg = Config {
+        cache_bytes: 4 * 1024 * 1024,
+        row_cache_bytes: 0,
+        pin_upper_branches: true,
+        ..Default::default()
+    };
+    let (db, accts, pairs) = build_populated_db(store, cfg, 120, 4);
+    db.clear_cache();
+    db.reset_io_stats();
+
+    let ethrex_store = EthrexStateStore::new(Arc::new(db));
+    let view = ethrex_store.state_view(At::Head).unwrap();
+
+    // Prefetch a batch of storage slots (plus raw addresses) from cold cache.
+    let raw_addrs: Vec<[u8; 20]> = (0..10u8).map(|i| [i + 1; 20]).collect();
+    let prefetch_stats = view.prefetch_block_access_hints(&raw_addrs, &pairs[..80], &[]);
+    assert!(prefetch_stats.pages_fetched > 0);
+    assert!(ethrex_store.database().io_stats().read_calls > 0);
+
+    // Now reading those exact slots + accounts must hit the warmed page cache with ZERO disk I/O!
+    ethrex_store.database().reset_io_stats();
+    let (slot_res, tstats) = view.storage_slots_batch_with_stats(&pairs[..80]);
+    assert_eq!(tstats.dependent_rounds, 0);
+    assert_eq!(tstats.pages_fetched, 0);
+    assert_eq!(ethrex_store.database().io_stats().read_calls, 0);
+    assert!(slot_res.iter().all(|r| r.as_ref().unwrap().is_some()));
+
+    // Prefetching accounts directly via ReadSnapshot also yields zero-IO reads afterward.
+    let snap = ethrex_store.database().begin_read(At::Head).unwrap();
+    let _ = snap.prefetch_accounts(&accts[..50]);
+    ethrex_store.database().reset_io_stats();
+    let (acct_res, astats) = snap.multi_get_accounts_with_stats(&accts[..50]);
+    assert_eq!(astats.dependent_rounds, 0);
+    assert_eq!(ethrex_store.database().io_stats().read_calls, 0);
+    assert!(acct_res.iter().all(|r| r.as_ref().unwrap().is_some()));
+    let _ = hash_address(&raw_addrs[0]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_io_uring_16_threads_fixed_buffers_and_contiguous_coalescing() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let db_path = dir.path().join("uring_16t.db");
+    let store = match IoUringDirectStore::create_new(&db_path, 512, 4) {
+        Ok(s) => Arc::new(s),
+        Err(IoError::DirectIoUnsupported(reason)) => {
+            eprintln!("Skipping O_DIRECT 16t test: {reason}");
+            return;
+        }
+        Err(e) => panic!("unexpected error creating IoUringDirectStore: {e}"),
+    };
+
+    let cfg = Config::with_two_tier_cache(4 * 1024 * 1024, 2 * 1024 * 1024);
+    let (db, accts, pairs) = build_populated_db(store.clone(), cfg, 200, 4);
+    let db = Arc::new(db);
+
+    // Bulk load writes sequential pages, so ascending write coalescing must have fired!
+    let load_stats = store.stats();
+    assert!(
+        load_stats.uring_coalesced_pages > 0,
+        "sequential bulk-load writes must coalesce contiguous runs, got {:?}",
+        load_stats
+    );
+
+    // Spawn 16 concurrent threads reading from the SAME IoUringDirectStore (verifying
+    // per-thread SINGLE_ISSUER slots never collide or return -EEXIST!).
+    db.clear_cache();
+    store.reset_stats();
+    let mut handles = Vec::new();
+    for t in 0..16usize {
+        let db_c = Arc::clone(&db);
+        let accts_c = accts.clone();
+        let pairs_c = pairs.clone();
+        handles.push(thread::spawn(move || {
+            let snap = db_c.begin_read(At::Head).unwrap();
+            for round in 0..10 {
+                let start = (t * 13 + round * 7) % (accts_c.len() - 16);
+                let a_res = snap.multi_get_accounts(&accts_c[start..start + 16]);
+                assert!(a_res.iter().all(|r| r.as_ref().unwrap().is_some()));
+                let s_start = (start * 4).min(pairs_c.len() - 32);
+                let s_res = snap.multi_get_storage(&pairs_c[s_start..s_start + 32]);
+                assert!(s_res.iter().all(|r| r.as_ref().unwrap().is_some()));
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let final_io = store.stats();
+    assert!(final_io.read_pages_completed > 0);
+    assert!(db.audit_allocator().is_ok());
+}
+
+#[test]
+fn owner_gen_index_halves_cold_storage_leaf_fetches_and_stays_wipe_safe() {
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    // Tiny page cache (only enough for upper branches), ZERO row_cache_bytes,
+    // dedicated 256 KiB OwnerGen index!
+    let cfg = Config {
+        cache_bytes: 256 * 1024,
+        row_cache_bytes: 0,
+        owner_gen_cache_bytes: 256 * 1024,
+        pin_upper_branches: true,
+        ..Default::default()
+    };
+    let (db, accts, pairs) = build_populated_db(store, cfg, 300, 10);
+
+    // Warm ONLY OwnerGen by reading accounts once, then flush page cache while keeping OwnerGen?
+    // Even simpler: read slot 0 of each contract (populates OwnerGen), then read slot 5 of 64
+    // distinct contracts — OwnerGen resolves ALL 64 owners in RAM so only storage leaf pages
+    // are fetched from disk!
+    let snap = db.begin_read(At::Head).unwrap();
+    let warm_slot0: Vec<_> = (0..64).map(|i| pairs[i * 10]).collect();
+    let _ = snap.multi_get_storage(&warm_slot0);
+    assert!(db.row_cache_stats().owner_gen_entries >= 64);
+
+    let cold_slot5: Vec<_> = (0..64).map(|i| pairs[i * 10 + 5]).collect();
+    let before_hits = db.row_cache_stats().owner_gen_hits;
+    let (res, tstats) = snap.multi_get_storage_with_stats(&cold_slot5);
+    assert!(res.iter().all(|r| r.as_ref().unwrap().is_some()));
+    let after_hits = db.row_cache_stats().owner_gen_hits;
+    assert_eq!(
+        after_hits - before_hits,
+        64,
+        "all 64 storage owners must resolve from compact OwnerGen table"
+    );
+    assert!(
+        tstats.pages_fetched <= 64,
+        "must fetch at most 1 leaf page per cold slot (no extra owner account fetches), got {}",
+        tstats.pages_fetched
+    );
+
+    // Wipe contract 0 and checkpoint: OwnerGen must invalidate contract 0 cleanly!
+    let b1 = block_id(1, 7, keccak256(b"og-wipe"));
+    db.commit_block(StateDiff {
+        parent: db.head_block(),
+        block: b1,
+        state_updates: vec![PathUpdate::FlatAccount {
+            account: accts[0],
+            state: None,
+        }],
+        storage_updates: vec![],
+        wiped_storages: vec![accts[0]],
+    })
+    .unwrap();
+    db.checkpoint_through(b1.hash).unwrap();
+
+    let snap_after = db.begin_read(At::Head).unwrap();
+    assert_eq!(snap_after.storage(pairs[5].0, pairs[5].1).unwrap(), None);
+    // Old snapshot `snap` still sees contract 0's slot 5 intact!
+    assert!(snap.storage(pairs[5].0, pairs[5].1).unwrap().is_some());
+}
+

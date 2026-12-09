@@ -6,6 +6,7 @@ pub mod posix;
 pub mod uring;
 
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
@@ -84,9 +85,12 @@ pub struct WritePage<'a> {
 }
 
 /// Owned indexed outcomes for a `PageStore::read_pages` batch.
+///
+/// Returned as `Arc<AlignedPage>` so cold NVMe reads admit directly into `S3FifoPageCache`
+/// with zero intermediate `Box -> Arc` 4 KiB copy.
 #[derive(Debug)]
 pub struct ReadBatch {
-    pub outcomes: Vec<Result<Box<AlignedPage>, IoError>>,
+    pub outcomes: Vec<Result<Arc<AlignedPage>, IoError>>,
 }
 
 /// Atomic I/O counters shared by all backends.
@@ -104,6 +108,8 @@ pub struct IoTelemetry {
     pub uring_enters: AtomicU64,
     pub uring_sqes_submitted: AtomicU64,
     pub uring_extra_enters: AtomicU64,
+    pub uring_fixed_sqes: AtomicU64,
+    pub uring_coalesced_pages: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -120,6 +126,8 @@ pub struct IoStatsSnapshot {
     pub uring_enters: u64,
     pub uring_sqes_submitted: u64,
     pub uring_extra_enters: u64,
+    pub uring_fixed_sqes: u64,
+    pub uring_coalesced_pages: u64,
 }
 
 impl IoTelemetry {
@@ -137,6 +145,8 @@ impl IoTelemetry {
             uring_enters: self.uring_enters.load(Ordering::Relaxed),
             uring_sqes_submitted: self.uring_sqes_submitted.load(Ordering::Relaxed),
             uring_extra_enters: self.uring_extra_enters.load(Ordering::Relaxed),
+            uring_fixed_sqes: self.uring_fixed_sqes.load(Ordering::Relaxed),
+            uring_coalesced_pages: self.uring_coalesced_pages.load(Ordering::Relaxed),
         }
     }
 
@@ -153,6 +163,8 @@ impl IoTelemetry {
         self.uring_enters.store(0, Ordering::Relaxed);
         self.uring_sqes_submitted.store(0, Ordering::Relaxed);
         self.uring_extra_enters.store(0, Ordering::Relaxed);
+        self.uring_fixed_sqes.store(0, Ordering::Relaxed);
+        self.uring_coalesced_pages.store(0, Ordering::Relaxed);
     }
 }
 

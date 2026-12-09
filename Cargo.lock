@@ -155,6 +155,7 @@ dependencies = [
  "bytes",
  "crc32c",
  "io-uring",
+ "libc",
  "proptest",
  "rand 0.8.8",
  "rustix",

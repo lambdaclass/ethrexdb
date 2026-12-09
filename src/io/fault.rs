@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 
 use crate::io::{
@@ -351,7 +351,7 @@ impl PageStore for FaultInjectingMemoryStore {
                     self.telemetry
                         .read_bytes
                         .fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
-                    outcomes.push(Ok(page));
+                    outcomes.push(Ok(Arc::from(page)));
                 }
                 Err(e) => outcomes.push(Err(e)),
             }

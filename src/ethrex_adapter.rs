@@ -226,6 +226,32 @@ impl EthrexStateView {
             snapshot: &self.snapshot,
         }
     }
+
+    /// Pre-BAL / BAL coalesced account prefetcher: hashes each 20-byte address once and warms
+    /// all missing leaf pages into `S3FifoPageCache` in a single `io_uring` wave.
+    pub fn prefetch_accounts(&self, addresses: &[Address]) -> TraversalStats {
+        let hashed: Vec<AccountHash> = addresses.iter().map(hash_address).collect();
+        self.snapshot.prefetch_accounts(&hashed)
+    }
+
+    /// Pre-BAL / BAL coalesced storage prefetcher (warms both unresolved owner accounts and
+    /// storage leaf pages in the SAME `io_uring` wave).
+    #[inline]
+    pub fn prefetch_storage_slots(&self, keys: &[(AccountHash, SlotHash)]) -> TraversalStats {
+        self.snapshot.prefetch_storage(keys)
+    }
+
+    /// Whole-block access-hint prefetcher (usable today for pre-BAL speculative tx warming +
+    /// EIP-2930 access lists, and directly for EIP-7928 BAL post-fork).
+    pub fn prefetch_block_access_hints(
+        &self,
+        addresses: &[Address],
+        storage: &[(AccountHash, SlotHash)],
+        trie_nodes: &[NodeKey],
+    ) -> TraversalStats {
+        let hashed: Vec<AccountHash> = addresses.iter().map(hash_address).collect();
+        self.snapshot.prefetch_mixed(&hashed, storage, trie_nodes)
+    }
 }
 
 /// Zero-copy borrowed `TrieDB` adapter mirroring `ethrex_trie::TrieDB`.
@@ -288,6 +314,11 @@ impl EthrexStateStore {
     #[inline]
     pub fn state_view(&self, at: At) -> Result<EthrexStateView> {
         Ok(EthrexStateView::new(self.db.begin_read(at)?))
+    }
+
+    #[inline]
+    pub fn row_cache_stats(&self) -> crate::row_cache::RowCacheStats {
+        self.db.row_cache_stats()
     }
 
     #[inline]

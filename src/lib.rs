@@ -13,6 +13,7 @@ pub mod io;
 pub mod key;
 pub mod page;
 pub mod ring;
+pub mod row_cache;
 pub mod tree;
 
 pub use alloc::{AllocError, AuditReport};
@@ -40,4 +41,5 @@ pub use key::{
 };
 pub use page::{AlignedPage, FreeExtent, PAGE_SIZE, PageError, PageId, PageKind, PageRef, RootPage};
 pub use ring::{BlockId, RingError};
+pub use row_cache::{HotRowCache, RowCacheStats};
 pub use tree::{MutationMetrics, TraversalStats, TreeError, TreeStats};

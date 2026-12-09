@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::alloc::{AllocError, AuditReport, EpochAllocator, audit_partition};
 use crate::bulk::{BulkConfig, BulkError, BulkLoadStats, BulkRecord, bulk_load_into_store};
-use crate::cache::{CacheStats, S3FifoPageCache};
+use crate::cache::{CacheStats, FastBuildHasher, S3FifoPageCache};
 use crate::codec::{
     AccountState, CodecError, FlatAccountRow, FlatStorageRow, NodeValue, StorageNodeRow,
 };
@@ -21,13 +21,14 @@ use crate::diff::{
 use crate::io::{IoError, IoStatsSnapshot, PageStore, WritePage};
 use crate::key::{AccountHash, DbKey, EMPTY_TRIE_HASH, H256, NibblePath, SlotHash, U256};
 use crate::page::{
-    AlignedPage, KvPageView, PAGE_SIZE, PageError, PageRef, RootPage,
+    AlignedPage, KvPageView, PAGE_SIZE, PageError, PageKind, PageRef, RootPage,
 };
 use crate::ring::{
     BlockId, CommitOverlay, DiskVersion, OverlayHit, Published, ReorgRing, RingError,
     fold_overlays_for_checkpoint, lookup_account_in_overlays, lookup_state_node_in_overlays,
     lookup_storage_node_in_overlays, lookup_storage_slot_in_overlays,
 };
+use crate::row_cache::{HotRowCache, RowCacheStats};
 use crate::tree::{
     self, MutationMetrics, TraversalStats, TreeError, TreeStats,
 };
@@ -100,6 +101,16 @@ pub struct Durable {
 pub struct Config {
     /// Fixed userspace page cache byte budget (strictly bounded).
     pub cache_bytes: usize,
+    /// Optional fixed byte budget for the compact decoded hot-row cache (~32–40× denser than
+    /// 4 KiB pages for hot accounts & storage slots; `0` disables the row cache).
+    pub row_cache_bytes: usize,
+    /// Optional dedicated byte budget for the ultra-compact `AccountHash -> Option<u64>`
+    /// owner-generation table (~56 B/contract: eliminates the extra `flat_account` NVMe page
+    /// read on cold storage slot lookups; `0` uses only the 15% slice of `row_cache_bytes`).
+    pub owner_gen_cache_bytes: usize,
+    /// Protect upper-tree `BranchPage`s (`level >= 1`) from cold leaf eviction inside
+    /// `S3FifoPageCache`, guaranteeing strictly 1 NVMe I/O per cold leaf lookup.
+    pub pin_upper_branches: bool,
     /// Maximum uncheckpointed reorg ring window `K` (default 64).
     pub ring_capacity: usize,
     /// Maximum aggregate bytes for active in-RAM overlays (default 512 MiB).
@@ -122,6 +133,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             cache_bytes: 64 * 1024 * 1024,
+            row_cache_bytes: 0,
+            owner_gen_cache_bytes: 0,
+            pin_upper_branches: true,
             ring_capacity: 64,
             overlay_budget_bytes: 512 * 1024 * 1024,
             auto_checkpoint: true,
@@ -136,6 +150,32 @@ impl Config {
     pub fn cache_bytes(mut self, bytes: usize) -> Self {
         self.cache_bytes = bytes;
         self
+    }
+
+    pub fn row_cache_bytes(mut self, bytes: usize) -> Self {
+        self.row_cache_bytes = bytes;
+        self
+    }
+
+    pub fn owner_gen_cache_bytes(mut self, bytes: usize) -> Self {
+        self.owner_gen_cache_bytes = bytes;
+        self
+    }
+
+    pub fn pin_upper_branches(mut self, enabled: bool) -> Self {
+        self.pin_upper_branches = enabled;
+        self
+    }
+
+    /// Convenience builder enabling the two-tier ethPandaOps `SIGMA`/`UTILITY` cache layout:
+    /// pinned upper branches in the 4 KiB page cache + a compact decoded hot-row cache.
+    pub fn with_two_tier_cache(page_cache_bytes: usize, row_cache_bytes: usize) -> Self {
+        Self {
+            cache_bytes: page_cache_bytes,
+            row_cache_bytes,
+            pin_upper_branches: true,
+            ..Default::default()
+        }
     }
 
     pub fn ring_capacity(mut self, cap: usize) -> Self {
@@ -390,6 +430,7 @@ impl WorkerCoord {
 struct DbInner {
     store: Arc<dyn PageStore>,
     cache: Arc<S3FifoPageCache>,
+    row_cache: Arc<HotRowCache>,
     ring: ReorgRing,
     config: Config,
     /// Exclusive ownership lease for `store.instance_id()`, shared with every `ReadSnapshot`.
@@ -601,6 +642,42 @@ impl DbInner {
             return Err(err.into());
         }
 
+        // Pre-admit newly committed CoW BranchPages into the pinned upper tier so reads
+        // immediately after the checkpoint flip suffer zero cold branch misses.
+        if self.cache.capacity_frames() > 0 {
+            let instance_id = self.store.instance_id();
+            for (pid, page) in tree_out.dirty_pages {
+                if page.0[4] == PageKind::Branch as u8 {
+                    let level = page.0[6];
+                    self.cache.insert_arc(
+                        crate::cache::CacheKey {
+                            instance_id,
+                            page_id: pid,
+                            birth_generation: new_gen,
+                        },
+                        Arc::new(page),
+                        level,
+                    );
+                }
+            }
+        }
+
+        // Advance the hot-row & OwnerGen cache generation atomically, invalidating only keys
+        // mutated by the sealed overlays before publishing `new_disk` to new readers.
+        if self.row_cache.is_enabled() {
+            let dirty_accounts = sealed_overlays.iter().flat_map(|ov| {
+                ov.accounts
+                    .keys()
+                    .copied()
+                    .chain(ov.wiped_owners.keys().copied())
+            });
+            let dirty_slots = sealed_overlays
+                .iter()
+                .flat_map(|ov| ov.storage_slots.keys().copied());
+            self.row_cache
+                .advance_generation(new_gen, dirty_accounts, dirty_slots);
+        }
+
         // Publish durable version and rebase current active suffix atomically with waiter &
         // durable_blocks completion under strict lock order: checkpoint_lock -> pub_lock -> coord_lock.
         let new_disk = Arc::new(DiskVersion {
@@ -789,9 +866,15 @@ impl Database {
         };
         let initial_metrics = ckpt.last_metrics;
         let initial_reused = ckpt.allocator.reused_pages();
+        let row_cache = Arc::new(HotRowCache::with_owner_gen_budget(
+            config.row_cache_bytes,
+            config.owner_gen_cache_bytes,
+            initial_disk.generation,
+        ));
         let inner = Arc::new(DbInner {
             store,
             cache,
+            row_cache,
             ring,
             config,
             lease,
@@ -965,7 +1048,10 @@ impl Database {
             return Err(DbError::AlreadyInitialized);
         }
 
-        let cache = Arc::new(S3FifoPageCache::new(config.cache_bytes));
+        let cache = Arc::new(S3FifoPageCache::with_options(
+            config.cache_bytes,
+            config.pin_upper_branches,
+        ));
         let db_uuid = *uuid::Uuid::new_v4().as_bytes();
         let mut allocator = EpochAllocator::new(2);
 
@@ -1107,7 +1193,10 @@ impl Database {
         }])?;
         store.sync_data()?;
 
-        let cache = Arc::new(S3FifoPageCache::new(config.cache_bytes));
+        let cache = Arc::new(S3FifoPageCache::with_options(
+            config.cache_bytes,
+            config.pin_upper_branches,
+        ));
         let allocator = EpochAllocator::new(next_id);
         let disk_ver = Arc::new(DiskVersion {
             generation: 0,
@@ -1217,12 +1306,13 @@ impl Database {
         // Verify physical root page is readable and valid before enabling reads/writes.
         let root_tree_batch = store.read_pages(&[winner.physical_root.id])?;
         let root_tree_page = root_tree_batch.outcomes.into_iter().next().unwrap()?;
-        let _ = KvPageView::decode(
+        let root_view = KvPageView::decode(
             &root_tree_page,
             Some(winner.physical_root),
             None,
             Some(winner.next_id),
         )?;
+        let root_level = root_view.header.tree_level;
 
         // Verify and load free-list chain.
         let allocator = EpochAllocator::load(store.as_ref(), &winner)?;
@@ -1240,7 +1330,19 @@ impl Database {
         }])?;
         store.sync_data()?;
 
-        let cache = Arc::new(S3FifoPageCache::new(config.cache_bytes));
+        let cache = Arc::new(S3FifoPageCache::with_options(
+            config.cache_bytes,
+            config.pin_upper_branches,
+        ));
+        cache.insert_arc(
+            crate::cache::CacheKey {
+                instance_id: store.instance_id(),
+                page_id: winner.physical_root.id,
+                birth_generation: winner.physical_root.birth_generation,
+            },
+            root_tree_page,
+            root_level,
+        );
         let disk_ver = Arc::new(DiskVersion {
             generation: winner.generation,
             block: BlockId {
@@ -1309,6 +1411,7 @@ impl Database {
             overlay_end,
             store: Arc::clone(&self.inner.store),
             cache: Arc::clone(&self.inner.cache),
+            row_cache: Arc::clone(&self.inner.row_cache),
             _lease: Arc::clone(&self.inner.lease),
         })
     }
@@ -1529,6 +1632,7 @@ impl Database {
                         published: cur,
                         store: Arc::clone(&self.inner.store),
                         cache: Arc::clone(&self.inner.cache),
+                        row_cache: Arc::clone(&self.inner.row_cache),
                         _lease: Arc::clone(&self.inner.lease),
                     };
                     (Some((head, snap)), None)
@@ -1881,10 +1985,17 @@ impl Database {
         self.inner.cache.stats()
     }
 
-    /// Clear the userspace page cache (for cold-cache benchmark isolation).
+    /// Current compact decoded hot-row & `OwnerGen` cache statistics.
+    pub fn row_cache_stats(&self) -> RowCacheStats {
+        self.inner.row_cache.stats()
+    }
+
+    /// Clear both userspace caches (for cold-cache benchmark isolation).
     pub fn clear_cache(&self) {
         self.inner.cache.clear();
         self.inner.cache.reset_stats();
+        self.inner.row_cache.clear();
+        self.inner.row_cache.reset_stats();
     }
 
     /// Current I/O telemetry counters from the underlying `PageStore`.
@@ -1942,6 +2053,7 @@ pub struct ReadSnapshot {
     overlay_end: usize,
     store: Arc<dyn PageStore>,
     cache: Arc<S3FifoPageCache>,
+    row_cache: Arc<HotRowCache>,
     _lease: Arc<StoreLease>,
 }
 
@@ -1979,6 +2091,10 @@ impl ReadSnapshot {
         match lookup_account_in_overlays(self.overlays(), a) {
             OverlayHit::Resolved(opt) => Ok(opt),
             OverlayHit::Fallthrough => {
+                let disk_gen = self.published.disk.generation;
+                if let Some(hit) = self.row_cache.get_account(disk_gen, a) {
+                    return Ok(hit);
+                }
                 let key = DbKey::flat_account(a);
                 let (mut res, _) = tree::multi_get(
                     self.published.disk.physical_root,
@@ -1987,10 +2103,14 @@ impl ReadSnapshot {
                     self.store.as_ref(),
                     &self.cache,
                 );
-                match res.pop().unwrap()? {
-                    Some(bytes) => Ok(Some(FlatAccountRow::decode(&bytes)?)),
-                    None => Ok(None),
-                }
+                let decoded = match res.pop().unwrap()? {
+                    Some(bytes) => Some(FlatAccountRow::decode(&bytes)?),
+                    None => None,
+                };
+                self.row_cache
+                    .insert_owner_gen(disk_gen, a, decoded.map(|r| r.storage_generation));
+                self.row_cache.insert_account(disk_gen, a, decoded);
+                Ok(decoded)
             }
         }
     }
@@ -2020,6 +2140,8 @@ impl ReadSnapshot {
         accounts: &[AccountHash],
     ) -> (Batch<AccountState>, TraversalStats) {
         let mut out: Batch<AccountState> = (0..accounts.len()).map(|_| Ok(None)).collect();
+        let disk_gen = self.published.disk.generation;
+        let row_cache_on = self.row_cache.is_enabled();
         let mut disk_keys = Vec::new();
         let mut disk_positions = Vec::new();
 
@@ -2029,8 +2151,14 @@ impl ReadSnapshot {
                     out[i] = Ok(opt.map(|r| r.account));
                 }
                 OverlayHit::Fallthrough => {
+                    if row_cache_on
+                        && let Some(hit) = self.row_cache.get_account(disk_gen, acct)
+                    {
+                        out[i] = Ok(hit.map(|r| r.account));
+                        continue;
+                    }
                     disk_keys.push(DbKey::flat_account(acct));
-                    disk_positions.push(i);
+                    disk_positions.push((i, acct));
                 }
             }
         }
@@ -2039,28 +2167,44 @@ impl ReadSnapshot {
             return (out, TraversalStats::default());
         }
 
-        let (disk_res, stats) = tree::multi_get(
+        let stats = tree::multi_get_with(
             self.published.disk.physical_root,
             self.published.disk.next_id,
             &disk_keys,
             self.store.as_ref(),
             &self.cache,
+            |disk_idx, res| {
+                let (pos, acct) = disk_positions[disk_idx];
+                out[pos] = match res {
+                    Ok(Some(bytes)) => match FlatAccountRow::decode(bytes) {
+                        Ok(row) => {
+                            if row_cache_on {
+                                self.row_cache
+                                    .insert_owner_gen(disk_gen, acct, Some(row.storage_generation));
+                                self.row_cache.insert_account(disk_gen, acct, Some(row));
+                            }
+                            Ok(Some(row.account))
+                        }
+                        Err(e) => Err(DbError::from(e)),
+                    },
+                    Ok(None) => {
+                        if row_cache_on {
+                            self.row_cache.insert_owner_gen(disk_gen, acct, None);
+                            self.row_cache.insert_account(disk_gen, acct, None);
+                        }
+                        Ok(None)
+                    }
+                    Err(e) => Err(DbError::from(e)),
+                };
+            },
         );
-        for (pos, res) in disk_positions.into_iter().zip(disk_res) {
-            out[pos] = match res {
-                Ok(Some(bytes)) => FlatAccountRow::decode(&bytes)
-                    .map(|r| Some(r.account))
-                    .map_err(DbError::from),
-                Ok(None) => Ok(None),
-                Err(e) => Err(DbError::from(e)),
-            };
-        }
         (out, stats)
     }
 
-    /// Batched storage slot lookup: resolves overlays first, then schedules unresolved owner
-    /// account lookups AND storage slot lookups in the **SAME** level-by-level physical
-    /// traversal, joining by owner and `storage_generation` afterward (ARCHITECTURE.md §4).
+    /// Batched storage slot lookup: resolves overlays, `OwnerGen`, and `HotRowCache` first, then
+    /// schedules unresolved owner account lookups AND storage slot lookups in the **SAME**
+    /// zero-allocation level-by-level physical traversal, joining by owner and
+    /// `storage_generation` afterward (ARCHITECTURE.md §4).
     pub fn multi_get_storage(&self, keys: &[(AccountHash, SlotHash)]) -> Batch<U256> {
         self.multi_get_storage_with_stats(keys).0
     }
@@ -2074,43 +2218,69 @@ impl ReadSnapshot {
             return (out, TraversalStats::default());
         }
 
-        // Step 1: Resolve owners and slots in overlays; collect all disk keys for ONE traversal.
-        let mut overlay_owners: HashMap<AccountHash, Option<FlatAccountRow>> = HashMap::new();
-        let mut disk_owner_index: HashMap<AccountHash, usize> = HashMap::new();
-        let mut disk_keys: Vec<DbKey> = Vec::new();
+        let disk_gen = self.published.disk.generation;
+        let row_cache_on = self.row_cache.is_enabled();
+
+        let mut resolved_owner_gens: HashMap<AccountHash, Option<u64>, FastBuildHasher> =
+            HashMap::with_capacity_and_hasher(keys.len().min(64), FastBuildHasher);
+        let mut disk_owner_index: HashMap<AccountHash, usize, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher);
+        let mut disk_keys: Vec<DbKey> = Vec::with_capacity(keys.len());
 
         enum SlotState {
-            ImmediateNone,
+            Immediate(Option<U256>),
             OverlayRow(FlatStorageRow),
             DiskIndex(usize),
         }
         let mut slot_states: Vec<SlotState> = Vec::with_capacity(keys.len());
 
         for &(owner, slot) in keys {
-            // Check owner in overlays first (memoized per unique owner).
-            if !overlay_owners.contains_key(&owner) && !disk_owner_index.contains_key(&owner) {
+            if !resolved_owner_gens.contains_key(&owner) && !disk_owner_index.contains_key(&owner) {
                 match lookup_account_in_overlays(self.overlays(), owner) {
                     OverlayHit::Resolved(opt) => {
-                        overlay_owners.insert(owner, opt);
+                        resolved_owner_gens.insert(owner, opt.map(|r| r.storage_generation));
                     }
                     OverlayHit::Fallthrough => {
-                        let idx = disk_keys.len();
-                        disk_keys.push(DbKey::flat_account(owner));
-                        disk_owner_index.insert(owner, idx);
+                        if row_cache_on
+                            && let Some(og) = self.row_cache.get_owner_gen(disk_gen, owner)
+                        {
+                            resolved_owner_gens.insert(owner, og);
+                        } else if row_cache_on
+                            && let Some(hit) = self.row_cache.get_account(disk_gen, owner)
+                        {
+                            let og = hit.map(|r| r.storage_generation);
+                            self.row_cache.insert_owner_gen(disk_gen, owner, og);
+                            resolved_owner_gens.insert(owner, og);
+                        } else {
+                            let idx = disk_keys.len();
+                            disk_keys.push(DbKey::flat_account(owner));
+                            disk_owner_index.insert(owner, idx);
+                        }
                     }
                 }
             }
 
-            // If owner is known deleted in overlays, slot is immediately absent.
-            if matches!(overlay_owners.get(&owner), Some(None)) {
-                slot_states.push(SlotState::ImmediateNone);
-                continue;
-            }
+            let known_owner_gen = match resolved_owner_gens.get(&owner) {
+                Some(None) => {
+                    slot_states.push(SlotState::Immediate(None));
+                    continue;
+                }
+                Some(Some(g)) => Some(*g),
+                None => None,
+            };
 
             match lookup_storage_slot_in_overlays(self.overlays(), owner, slot) {
-                OverlayHit::Resolved(None) => slot_states.push(SlotState::ImmediateNone),
+                OverlayHit::Resolved(None) => slot_states.push(SlotState::Immediate(None)),
                 OverlayHit::Resolved(Some(row)) => slot_states.push(SlotState::OverlayRow(row)),
                 OverlayHit::Fallthrough => {
+                    if row_cache_on
+                        && let Some(owner_gen) = known_owner_gen
+                        && let Some(hit) =
+                            self.row_cache.get_storage(disk_gen, owner, owner_gen, slot)
+                    {
+                        slot_states.push(SlotState::Immediate(hit));
+                        continue;
+                    }
                     let idx = disk_keys.len();
                     disk_keys.push(DbKey::flat_storage(owner, slot));
                     slot_states.push(SlotState::DiskIndex(idx));
@@ -2118,45 +2288,80 @@ impl ReadSnapshot {
             }
         }
 
-        // Step 2: Single combined physical traversal for both owners and slots!
-        let (disk_res, stats) = if disk_keys.is_empty() {
-            (Vec::new(), TraversalStats::default())
+        enum DecodedDiskItem {
+            Empty,
+            Owner(Result<Option<u64>>),
+            Slot(Result<Option<FlatStorageRow>>),
+        }
+        let mut decoded_disk: Vec<DecodedDiskItem> =
+            (0..disk_keys.len()).map(|_| DecodedDiskItem::Empty).collect();
+        let mut is_owner_idx = vec![false; disk_keys.len()];
+        let mut owner_at_idx: Vec<AccountHash> = vec![AccountHash::default(); disk_keys.len()];
+        for (&owner, &idx) in &disk_owner_index {
+            is_owner_idx[idx] = true;
+            owner_at_idx[idx] = owner;
+        }
+
+        let stats = if disk_keys.is_empty() {
+            TraversalStats::default()
         } else {
-            tree::multi_get(
+            tree::multi_get_with(
                 self.published.disk.physical_root,
                 self.published.disk.next_id,
                 &disk_keys,
                 self.store.as_ref(),
                 &self.cache,
+                |disk_idx, res| {
+                    if is_owner_idx[disk_idx] {
+                        let owner = owner_at_idx[disk_idx];
+                        let dec = match res {
+                            Ok(Some(bytes)) => match FlatAccountRow::decode(bytes) {
+                                Ok(row) => {
+                                    if row_cache_on {
+                                        self.row_cache.insert_owner_gen(
+                                            disk_gen,
+                                            owner,
+                                            Some(row.storage_generation),
+                                        );
+                                        self.row_cache.insert_account(disk_gen, owner, Some(row));
+                                    }
+                                    Ok(Some(row.storage_generation))
+                                }
+                                Err(e) => Err(DbError::from(e)),
+                            },
+                            Ok(None) => {
+                                if row_cache_on {
+                                    self.row_cache.insert_owner_gen(disk_gen, owner, None);
+                                    self.row_cache.insert_account(disk_gen, owner, None);
+                                }
+                                Ok(None)
+                            }
+                            Err(e) => Err(DbError::Tree(e)),
+                        };
+                        decoded_disk[disk_idx] = DecodedDiskItem::Owner(dec);
+                    } else {
+                        let dec = match res {
+                            Ok(Some(bytes)) => FlatStorageRow::decode(bytes)
+                                .map(Some)
+                                .map_err(DbError::from),
+                            Ok(None) => Ok(None),
+                            Err(e) => Err(DbError::Tree(e)),
+                        };
+                        decoded_disk[disk_idx] = DecodedDiskItem::Slot(dec);
+                    }
+                },
             )
         };
 
-        // Decode disk owners once.
-        let mut resolved_disk_owners: HashMap<AccountHash, Result<Option<FlatAccountRow>>> =
-            HashMap::with_capacity(disk_owner_index.len());
-        for (owner, idx) in disk_owner_index {
-            let decoded = match &disk_res[idx] {
-                Ok(Some(bytes)) => FlatAccountRow::decode(bytes)
-                    .map(Some)
-                    .map_err(DbError::from),
-                Ok(None) => Ok(None),
-                Err(e) => Err(DbError::Tree(clone_tree_err(e))),
-            };
-            resolved_disk_owners.insert(owner, decoded);
-        }
-
-        // Step 3: Join each slot with its owner's storage_generation.
-        for (i, ((owner, _), state)) in keys.iter().zip(slot_states).enumerate() {
-            let owner_gen = if let Some(opt) = overlay_owners.get(owner) {
-                match opt {
-                    Some(r) => Ok(Some(r.storage_generation)),
-                    None => Ok(None),
-                }
+        for (i, (&(owner, slot), state)) in keys.iter().zip(slot_states).enumerate() {
+            let owner_gen = if let Some(&opt) = resolved_owner_gens.get(&owner) {
+                Ok(opt)
             } else {
-                match resolved_disk_owners.get(owner).unwrap() {
-                    Ok(Some(r)) => Ok(Some(r.storage_generation)),
-                    Ok(None) => Ok(None),
-                    Err(e) => Err(clone_db_err(e)),
+                let oidx = disk_owner_index[&owner];
+                match &decoded_disk[oidx] {
+                    DecodedDiskItem::Owner(Ok(opt)) => Ok(*opt),
+                    DecodedDiskItem::Owner(Err(e)) => Err(clone_db_err(e)),
+                    _ => Ok(None),
                 }
             };
 
@@ -2173,7 +2378,7 @@ impl ReadSnapshot {
             };
 
             out[i] = match state {
-                SlotState::ImmediateNone => Ok(None),
+                SlotState::Immediate(v) => Ok(v),
                 SlotState::OverlayRow(row) => {
                     if row.storage_generation == owner_gen {
                         Ok(Some(row.value))
@@ -2181,19 +2386,163 @@ impl ReadSnapshot {
                         Ok(None)
                     }
                 }
-                SlotState::DiskIndex(idx) => match &disk_res[idx] {
-                    Ok(Some(bytes)) => match FlatStorageRow::decode(bytes) {
-                        Ok(row) if row.storage_generation == owner_gen => Ok(Some(row.value)),
-                        Ok(_) => Ok(None),
-                        Err(e) => Err(DbError::from(e)),
-                    },
-                    Ok(None) => Ok(None),
-                    Err(e) => Err(DbError::Tree(clone_tree_err(e))),
+                SlotState::DiskIndex(idx) => match &decoded_disk[idx] {
+                    DecodedDiskItem::Slot(Ok(Some(row))) => {
+                        let val = (row.storage_generation == owner_gen).then_some(row.value);
+                        if row_cache_on {
+                            self.row_cache
+                                .insert_storage(disk_gen, owner, owner_gen, slot, val);
+                        }
+                        Ok(val)
+                    }
+                    DecodedDiskItem::Slot(Ok(None)) | DecodedDiskItem::Empty => {
+                        if row_cache_on {
+                            self.row_cache
+                                .insert_storage(disk_gen, owner, owner_gen, slot, None);
+                        }
+                        Ok(None)
+                    }
+                    DecodedDiskItem::Slot(Err(e)) => Err(clone_db_err(e)),
+                    DecodedDiskItem::Owner(_) => Ok(None),
                 },
             };
         }
 
         (out, stats)
+    }
+
+    /// Zero-decoding coalesced page prefetcher for flat accounts (pre-BAL speculative warming
+    /// and EIP-7928 BAL). Skips overlay-resolved and `HotRowCache`-resident accounts.
+    pub fn prefetch_accounts(&self, accounts: &[AccountHash]) -> TraversalStats {
+        self.prefetch_mixed(accounts, &[], &[])
+    }
+
+    /// Zero-decoding coalesced page prefetcher for storage slots (automatically includes
+    /// unresolved owner account keys in the SAME `io_uring` wave).
+    pub fn prefetch_storage(&self, keys: &[(AccountHash, SlotHash)]) -> TraversalStats {
+        self.prefetch_mixed(&[], keys, &[])
+    }
+
+    /// Zero-decoding coalesced page prefetcher for raw MPT trie nodes.
+    pub fn prefetch_trie_nodes(&self, keys: &[NodeKey]) -> TraversalStats {
+        self.prefetch_mixed(&[], &[], keys)
+    }
+
+    /// Combined zero-decoding coalesced prefetcher across accounts, storage slots, and MPT nodes.
+    pub fn prefetch_mixed(
+        &self,
+        accounts: &[AccountHash],
+        storage: &[(AccountHash, SlotHash)],
+        trie_nodes: &[NodeKey],
+    ) -> TraversalStats {
+        if self.cache.capacity_frames() == 0 {
+            return TraversalStats::default();
+        }
+        let disk_gen = self.published.disk.generation;
+        let row_cache_on = self.row_cache.is_enabled();
+        let mut disk_keys: Vec<DbKey> =
+            Vec::with_capacity(accounts.len() + storage.len() * 2 + trie_nodes.len());
+        let mut seen_owners: HashSet<AccountHash> = HashSet::new();
+
+        for &acct in accounts {
+            if !seen_owners.insert(acct) {
+                continue;
+            }
+            if matches!(
+                lookup_account_in_overlays(self.overlays(), acct),
+                OverlayHit::Fallthrough
+            ) && (!row_cache_on || self.row_cache.get_account(disk_gen, acct).is_none())
+            {
+                disk_keys.push(DbKey::flat_account(acct));
+            }
+        }
+
+        for &(owner, slot) in storage {
+            let mut known_owner_gen: Option<Option<u64>> = None;
+            if seen_owners.insert(owner) {
+                match lookup_account_in_overlays(self.overlays(), owner) {
+                    OverlayHit::Resolved(opt) => {
+                        known_owner_gen = Some(opt.map(|r| r.storage_generation));
+                    }
+                    OverlayHit::Fallthrough => {
+                        if row_cache_on
+                            && let Some(og) = self.row_cache.get_owner_gen(disk_gen, owner)
+                        {
+                            known_owner_gen = Some(og);
+                        } else if row_cache_on
+                            && let Some(hit) = self.row_cache.get_account(disk_gen, owner)
+                        {
+                            known_owner_gen = Some(hit.map(|r| r.storage_generation));
+                        } else {
+                            disk_keys.push(DbKey::flat_account(owner));
+                        }
+                    }
+                }
+            }
+            if matches!(known_owner_gen, Some(None)) {
+                continue;
+            }
+            if matches!(
+                lookup_storage_slot_in_overlays(self.overlays(), owner, slot),
+                OverlayHit::Fallthrough
+            ) {
+                if row_cache_on
+                    && let Some(Some(owner_gen)) = known_owner_gen
+                    && self
+                        .row_cache
+                        .get_storage(disk_gen, owner, owner_gen, slot)
+                        .is_some()
+                {
+                    continue;
+                }
+                disk_keys.push(DbKey::flat_storage(owner, slot));
+            }
+        }
+
+        for key in trie_nodes {
+            match key {
+                NodeKey::State(path) => {
+                    if matches!(
+                        lookup_state_node_in_overlays(self.overlays(), path),
+                        OverlayHit::Fallthrough
+                    ) && let Ok(k) = DbKey::state_node(*path)
+                    {
+                        disk_keys.push(k);
+                    }
+                }
+                NodeKey::Storage { account, path } => {
+                    if seen_owners.insert(*account)
+                        && matches!(
+                            lookup_account_in_overlays(self.overlays(), *account),
+                            OverlayHit::Fallthrough
+                        )
+                        && (!row_cache_on
+                            || self.row_cache.get_account(disk_gen, *account).is_none())
+                    {
+                        disk_keys.push(DbKey::flat_account(*account));
+                    }
+                    if matches!(
+                        lookup_storage_node_in_overlays(self.overlays(), *account, path),
+                        OverlayHit::Fallthrough
+                    ) && let Ok(k) = DbKey::storage_node(*account, *path)
+                    {
+                        disk_keys.push(k);
+                    }
+                }
+            }
+        }
+
+        if disk_keys.is_empty() {
+            return TraversalStats::default();
+        }
+
+        tree::prefetch_keys(
+            self.published.disk.physical_root,
+            self.published.disk.next_id,
+            &disk_keys,
+            self.store.as_ref(),
+            &self.cache,
+        )
     }
 
     /// Batched MPT node lookup (combining state and storage nodes + owner checks in ONE traversal).

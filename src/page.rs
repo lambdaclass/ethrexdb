@@ -448,6 +448,44 @@ impl OrdinaryHeader {
         })
     }
 
+    /// Fast O(1) header decode for an immutable page that already passed full
+    /// `KvPageView::decode` (including CRC32C and cell-by-cell validation) on cache admission.
+    #[inline]
+    pub fn decode_verified_fast(
+        page: &AlignedPage,
+        expected_ref: Option<PageRef>,
+    ) -> Result<Self, PageError> {
+        let b = &page.0;
+        let kind = PageKind::try_from(b[4])?;
+        let tree_level = b[6];
+        let prefix_nibbles = b[7];
+        let entry_count = u16::from_le_bytes([b[12], b[13]]);
+        let lo = u16::from_le_bytes([b[14], b[15]]);
+        let hi = u16::from_le_bytes([b[16], b[17]]);
+        let own_id = u64::from_le_bytes(b[24..32].try_into().unwrap());
+        let birth_generation = u64::from_le_bytes(b[32..40].try_into().unwrap());
+        let own_ref = PageRef::new(own_id, birth_generation);
+        if let Some(exp) = expected_ref
+            && own_ref != exp
+        {
+            return Err(PageError::PageRefMismatch {
+                expected: exp,
+                actual: own_ref,
+            });
+        }
+        let aux_ref = PageRef::decode(&b[40..56]);
+        Ok(Self {
+            kind,
+            tree_level,
+            prefix_nibbles,
+            entry_count,
+            lo,
+            hi,
+            own_ref,
+            aux_ref,
+        })
+    }
+
     fn write_to(&self, page: &mut AlignedPage) {
         let b = &mut page.0;
         b[0..4].copy_from_slice(PAGE_MAGIC);
@@ -464,6 +502,29 @@ impl OrdinaryHeader {
         let crc = page_crc32c(b, 8);
         b[8..12].copy_from_slice(&crc.to_le_bytes());
     }
+}
+
+/// Compare the first `common_nibbles` of two packed high-nibble-first byte slices using
+/// word-wide slice comparison for full bytes plus a single masked high-nibble check if odd.
+#[inline]
+fn cmp_packed_nibbles_common(a: &[u8], b: &[u8], common_nibbles: usize) -> Ordering {
+    let full_bytes = common_nibbles >> 1;
+    let ord = a[..full_bytes].cmp(&b[..full_bytes]);
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    if (common_nibbles & 1) == 1 {
+        (a[full_bytes] & 0xf0).cmp(&(b[full_bytes] & 0xf0))
+    } else {
+        Ordering::Equal
+    }
+}
+
+/// Lexicographically compare two packed high-nibble-first nibble paths without unpacking.
+#[inline]
+fn cmp_packed_nibbles(a: &[u8], a_nibbles: usize, b: &[u8], b_nibbles: usize) -> Ordering {
+    let common = a_nibbles.min(b_nibbles);
+    cmp_packed_nibbles_common(a, b, common).then_with(|| a_nibbles.cmp(&b_nibbles))
 }
 
 /// Compute the longest common nibble prefix of a non-empty sorted slice of keys.
@@ -811,6 +872,28 @@ impl<'a> KvPageView<'a> {
         })
     }
 
+    /// O(1) view over an immutable cached page that already passed full `KvPageView::decode`
+    /// upon disk admission, additionally verifying `header.own_ref == expected_ref`.
+    #[inline]
+    pub fn from_verified_cached_checked(
+        page: &'a AlignedPage,
+        expected_ref: PageRef,
+    ) -> Result<Self, PageError> {
+        let header = OrdinaryHeader::decode_verified_fast(page, Some(expected_ref))?;
+        let prefix_bytes_len = (header.prefix_nibbles as usize).div_ceil(2);
+        let dir_start = ORDINARY_HEADER_LEN + prefix_bytes_len;
+        let prefix = NibblePath::from_packed_checked(
+            &page.0[ORDINARY_HEADER_LEN..dir_start],
+            header.prefix_nibbles as usize,
+        )?;
+        Ok(Self {
+            header,
+            prefix,
+            page,
+            dir_start,
+        })
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.header.entry_count as usize
@@ -845,18 +928,91 @@ impl<'a> KvPageView<'a> {
         self.entry(idx).0
     }
 
-    /// Binary search for exact key in a `DataPage`.
+    /// Read raw value slice at directory index `idx` in O(1) without decoding its key.
+    #[inline]
+    pub fn value_at(&self, idx: usize) -> &'a [u8] {
+        debug_assert!(idx < self.len());
+        let b = &self.page.0;
+        let slot_off = self.dir_start + idx * DIR_SLOT_BYTES;
+        let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
+        let cell_bytes = u16::from_le_bytes([b[slot_off + 2], b[slot_off + 3]]) as usize;
+        let suffix_nibbles = b[slot_off + 4] as usize;
+        let suffix_bytes = suffix_nibbles.div_ceil(2);
+        &b[cell_offset + suffix_bytes..cell_offset + cell_bytes]
+    }
+
+    /// Compare a page entry's stored suffix + tag directly against a pre-sliced target suffix + tag
+    /// using raw packed-byte comparison (zero nibble unpacking, zero `prefix.concat`).
+    #[inline]
+    fn cmp_entry_suffix(&self, idx: usize, target_suffix: &[u8], target_nibbles: usize, target_tag: u8) -> Ordering {
+        let b = &self.page.0;
+        let slot_off = self.dir_start + idx * DIR_SLOT_BYTES;
+        let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
+        let entry_nibbles = b[slot_off + 4] as usize;
+        let entry_tag = b[slot_off + 5];
+        let entry_bytes_len = entry_nibbles.div_ceil(2);
+        let entry_suffix = &b[cell_offset..cell_offset + entry_bytes_len];
+        cmp_packed_nibbles(entry_suffix, entry_nibbles, target_suffix, target_nibbles)
+            .then_with(|| entry_tag.cmp(&target_tag))
+    }
+
+    /// Compare `self.prefix` against `target.path` in O(prefix_len/2) bytes.
+    /// Returns `Equal` if `target.path` starts with `self.prefix`, `Less` if every entry in this
+    /// page is strictly `< target`, or `Greater` if every entry in this page is strictly `> target`.
+    #[inline]
+    fn cmp_prefix_against_target(&self, target: &DbKey) -> Ordering {
+        let p = self.prefix.len();
+        if p == 0 {
+            return Ordering::Equal;
+        }
+        let t_len = target.path.len();
+        let min_n = p.min(t_len);
+        let ord = cmp_packed_nibbles_common(
+            self.prefix.packed_bytes(),
+            target.path.packed_bytes(),
+            min_n,
+        );
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        if t_len < p {
+            // `self.prefix` is strictly longer than `target.path`, so every entry > target.
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+
+    /// Binary search for exact key in a `DataPage` using raw packed-byte suffix comparisons.
     pub fn get(&self, target: &DbKey) -> Option<&'a [u8]> {
         debug_assert_eq!(self.header.kind, PageKind::Data);
+        let n = self.len();
+        if n == 0 {
+            return None;
+        }
+        if self.cmp_prefix_against_target(target) != Ordering::Equal {
+            return None;
+        }
+
+        let p = self.prefix.len();
+        let target_nibbles = target.path.len() - p;
+        let target_tag = target.tag as u8;
+        let sliced_buf: NibblePath;
+        let target_suffix: &[u8] = if (p & 1) == 0 {
+            &target.path.packed_bytes()[p / 2..]
+        } else {
+            sliced_buf = target.path.slice(p, target.path.len());
+            sliced_buf.packed_bytes()
+        };
+
         let mut lo = 0usize;
-        let mut hi = self.len();
+        let mut hi = n;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let (k, v) = self.entry(mid);
-            match k.cmp(target) {
+            match self.cmp_entry_suffix(mid, target_suffix, target_nibbles, target_tag) {
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,
-                Ordering::Equal => return Some(v),
+                Ordering::Equal => return Some(self.value_at(mid)),
             }
         }
         None
@@ -866,12 +1022,33 @@ impl<'a> KvPageView<'a> {
     pub fn child_for(&self, target: &DbKey) -> PageRef {
         debug_assert_eq!(self.header.kind, PageKind::Branch);
         let n = self.len();
+        if n == 0 {
+            return self.header.aux_ref;
+        }
+        match self.cmp_prefix_against_target(target) {
+            Ordering::Greater => return self.header.aux_ref,
+            Ordering::Less => return PageRef::decode(self.value_at(n - 1)),
+            Ordering::Equal => {}
+        }
+
+        let p = self.prefix.len();
+        let target_nibbles = target.path.len() - p;
+        let target_tag = target.tag as u8;
+        let sliced_buf: NibblePath;
+        let target_suffix: &[u8] = if (p & 1) == 0 {
+            &target.path.packed_bytes()[p / 2..]
+        } else {
+            sliced_buf = target.path.slice(p, target.path.len());
+            sliced_buf.packed_bytes()
+        };
+
         let mut lo = 0usize;
         let mut hi = n;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let k = self.key_at(mid);
-            if k <= *target {
+            if self.cmp_entry_suffix(mid, target_suffix, target_nibbles, target_tag)
+                != Ordering::Greater
+            {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -880,8 +1057,7 @@ impl<'a> KvPageView<'a> {
         if lo == 0 {
             self.header.aux_ref
         } else {
-            let (_, val) = self.entry(lo - 1);
-            PageRef::decode(val)
+            PageRef::decode(self.value_at(lo - 1))
         }
     }
 

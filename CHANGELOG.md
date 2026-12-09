@@ -1,0 +1,84 @@
+# Changelog
+
+All notable changes to `ethrexdb` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased] — `feat/perf-stack` (Unprivileged ethPandaOps Performance Stack)
+
+All optimizations below run 100% unprivileged on standard Linux filesystems (`ext4`/`xfs`/`btrfs`) with zero raw block devices or root privileges, targeting ethPandaOps `SIGMA` (32 GiB / 6–8c) and `UTILITY` (64–128 GiB / 16c) hardware.
+
+### Added
+- **Compact MVCC- & Wipe-Safe `HotRowCache` + `OwnerGen` Index (`src/row_cache.rs`):**
+  - Sharded (`RwLock` + fast non-cryptographic integer hasher + `AtomicU8` Clock) decoded cache for hot `FlatAccountRow`s, `U256` storage slots (~32–40× denser than 4 KiB pages), and an ultra-compact `AccountHash -> Option<u64>` `OwnerGen` table (~56 B/contract, ~85× denser than 4 KiB pages) that eliminates the extra `flat_account` NVMe page read on cold storage slot lookups.
+  - Even/odd seqlock generation guard ensures historical MVCC snapshots bypass the row cache in 1 atomic load and checkpoint invalidations are strictly linearizable.
+  - Storage entries bind `verified_owner_gen`, making `SELFDESTRUCT` / storage wipes instantaneously stale-proof in `O(1)` without scanning evicted slots.
+  - Configurable via `Config::row_cache_bytes`, `Config::owner_gen_cache_bytes`, and `Config::with_two_tier_cache(page_bytes, row_bytes)`, observable via `Database::row_cache_stats()` and `EthrexStateStore::row_cache_stats()`.
+- **Pinned Upper-Branch Tier (`src/cache.rs`, `Config::pin_upper_branches`):**
+  - Protects `BranchPage`s (`level >= 1`) from cold leaf scan eviction while keeping 100% of unused upper capacity available for leaves, guaranteeing strictly 1 NVMe read per cold leaf lookup once upper levels are warm.
+  - Automatically pre-admits verified root pages on `Database::open` and newly written CoW `BranchPage`s after Barrier 2 on checkpoint.
+- **Zero-Decoding Coalesced Prefetch API (`src/tree.rs`, `src/db.rs`, `src/ethrex_adapter.rs`):**
+  - `tree::prefetch_keys`, `ReadSnapshot::prefetch_{accounts,storage,trie_nodes,mixed}`, and `EthrexStateView::prefetch_{accounts,storage_slots,block_access_hints}` skip overlay/row-cache/page-cache hits and fetch remaining missing leaf pages in 1 coalesced `io_uring` wave without allocating or decoding return values.
+  - Supports pre-BAL speculative parallel tx warming today and upgrades seamlessly to EIP-7928 Block Access Lists (BAL).
+- **Multi-Threaded & Zipfian Benchmark Controls (`src/bin/ethrexdb-bench.rs`):**
+  - Added true concurrent `--readers N` execution, `--row-cache-bytes N`, `--no-pin-upper`, and `--hot-pct N` (Zipfian 2% hot working set).
+- **Integration Test Suite (`tests/perf_stack.rs`):**
+  - Verifies pinned upper-branch survival under leaf floods (`<= 1` cold round), `HotRowCache` MVCC + `SELFDESTRUCT` wipe soundness, zero-I/O post-prefetch reads, and 16-thread Linux `io_uring` `SINGLE_ISSUER` + `ReadFixed`/`WriteFixed` + contiguous coalescing.
+
+### Changed
+- **Per-Thread Zero-Copy `IoUringDirectStore` (`src/io/uring.rs`, `src/io/mod.rs`):**
+  - Replaced mutex round-robin workers with 64 dense per-thread `SINGLE_ISSUER | COOP_TASKRUN | DEFER_TASKRUN` ring slots (graceful older-kernel & overflow fallback, synchronous `unregister_buffers`/`unregister_files` + `flock` unlock on `Drop`).
+  - Registered the DB fd (`register_files` / `types::Fixed(0)`) and aligned page pool (`register_buffers` / `ReadFixed` / `WriteFixed`, graceful fallback on tight `RLIMIT_MEMLOCK`).
+  - Added ascending contiguous page run coalescing (up to `16` pages / `64 KiB` per SQE) on reads and writes with exact per-page error isolation fallback.
+  - Added `uring_fixed_sqes` and `uring_coalesced_pages` counters to `IoStatsSnapshot`.
+- **Adaptive Chunked `fallocate` Extent Preallocation (`src/io/posix.rs`, `src/io/uring.rs`):**
+  - Extended `ensure_len` on Linux to allocate contiguous extents via `fallocate` + adaptive `KEEP_SIZE` lookahead (4 MiB / 32 MiB chunks above 1 MiB) and atomic logical length tracking to avoid redundant `fstat` syscalls and `ext4`/`xfs` journal stalls on `fdatasync`.
+- **Zero-Copy, Read-Mostly `S3FifoPageCache`, Fast Raw-Byte Search, Zero-Alloc `multi_get_with` & Parallel CoW Encoding (`src/cache.rs`, `src/page.rs`, `src/tree.rs`, `src/io/`):**
+  - Changed `ReadBatch` to return `Arc<AlignedPage>` directly, eliminating the intermediate `Box -> Arc` 4 KiB heap allocation and `memcpy` on every cold NVMe read.
+  - Switched page cache shards from `Mutex` + SipHash + 4 KiB `memcpy` to 64-shard `RwLock` + fast non-cryptographic integer hasher + immutable `Arc<AlignedPage>` frames + saturated read-before-write `AtomicU8` frequency counters.
+  - Added `KvPageView::from_verified_cached` (O(1) cached view skipping redundant CRC32C/O(n) re-scans) and raw packed-byte suffix binary search in `KvPageView::get` / `child_for` (eliminating nibble unpacking and `prefix.concat` on every probe step).
+  - Added `tree::multi_get_with` with a flat sorted frontier and zero-`Vec<u8>` inline value decoding directly from borrowed 4 KiB page slices.
+  - Parallelized dirty 4 KiB page encoding & CRC32C checksum computation during checkpoints (`std::thread::scope` when `>= 64` dirty pages) and sorted dirty pages ascending by `PageId` to maximize `io_uring` `WriteFixed` run coalescing.
+
+### Performance (Measured on Linux 6.18 NVMe, 500k rows / 43 MiB bulk-loaded DB, `MultiGet-64`)
+- **1-thread warm-upper (`4 MiB` cache, cold leaves):** p50 `834.7 µs` → **`497.4 µs` (-40.4%)**, p99 `1,088.3 µs` → **`603.9 µs` (-44.5%)**, throughput `75,035` → **`127,608 keys/s` (+70.1%)**, max rounds `4` → **`2`**.
+- **1-thread warm (`64 MiB` cache):** p50 `795.5 µs` → **`386.2 µs` (-51.5%)**, throughput `79,780` → **`160,415 keys/s` (2.01× faster)**.
+- **16-thread concurrent (`64 MiB` / `8 MiB` cache):** **`3.86M keys/s`** at **`116.8 µs` p50** (warm) / **`725.9k keys/s`** (`8 MiB` constrained).
+- **16-thread Zipfian 80% hot set (same `8 MiB` total budget):** splitting `4 MiB` page cache + `4 MiB` `HotRowCache` vs `8 MiB` page-only improved p50 `631.2 µs` → **`338.7 µs` (-46.3%)**, throughput `1.45M` → **`2.49M keys/s` (+71.8%)**, and cut NVMe page reads `21.2` → **`14.3 pages/batch` (-32.5%)**.
+- **Crash test suite (`tests/crash.rs`):** `3.05 s` → **`0.02 s` (~150× faster)** from eliminating redundant CRC32C/O(n) re-scans on cache hits.
+
+---
+
+## [0.3.0] — 2026-12-09
+
+### Added
+- **Async Background Checkpoint Worker (`src/db.rs`, `tests/async_ckpt.rs`):** Off-critical-path 4-step CoW checkpoint worker with configurable `checkpoint_lag`, bounded backpressure (`max_pending_sealed` + `overlay_budget_bytes`), per-request completion waiters, mid-I/O rollback-safe rebasing, `wait_idle()`, sync fallback (`Config::async_checkpoint(false)`), and graceful serialized `shutdown()`/`Drop`.
+- **Prevalidated Fast Commit Path (`commit_block_prevalidated`):** Avoids redundant MPT checks for already-authenticated `ethrex` merkleizer commits.
+- **Zero-Rescan Cached Page Routing & Audit Hardening:** Exclusive per-backing-store `StoreLease` held through worker exit & last `ReadSnapshot`, recovery root rewrite + `sync_data()` barrier on `open()`, CRC-before-version/features root validation, out-of-lock diff normalization, crate-private `ReorgRing` mutators, and reentrant shutdown protection.
+
+### Performance (`fede` NVMe `O_DIRECT`, `BlockCommit` `500`/`1,000`/`2,000` slots/block)
+- **`commit_block` critical-path p50:** `11.3–40.7 ms` → **`0.30–1.07 ms` (`37.5×–38.1×` faster)**.
+- **Sustained durable block rate:** **`+82%` to `+95%`**, physical write amplification **`-35%` to `-44%`**.
+
+---
+
+## [0.2.0] — 2026-12-09
+
+### Added
+- **Streaming Sorted Bottom-Up Bulk Loader (`src/bulk.rs`, `tests/bulk.rs`):** `O(height)` RAM (~2–4 MiB) 4 KiB page builder targeting 88% leaf / 90% branch fill (`1.50M rows/s`, `-42.7%` DB file size vs random inserts) with streaming v1 codec + owner/incarnation + root-hash validation.
+- **`ethrex` Storage & Trie Integration Adapter (`src/ethrex_adapter.rs`, `tests/adapter.rs`):** `EthrexStateStore`, `EthrexStateView`, and `EthrexTrieDb` mirroring `ethrex`'s batch read, `TrieDB` canonical full-RLP boundary, and producer-ordered `AccountUpdate` contracts.
+- **Head-to-Head NVMe Benchmarks vs RocksDB `#7872` (`README.md`):** Verified `-27.3%` avg / `-33.3%` to `-53.2%` p99 on constrained-RAM 128-block mainnet gas/tx profile replay (`26539878..=26540005`) and `-23%` to `-45%` lower NVMe read I/O.
+
+### Fixed
+- Resolved all P0/P1/P2 findings from the independent security & soundness audit (including `STATX_DIOALIGN` validation, sound `io_uring` worker retirement on fatal submission errors, and store initialization leases).
+
+---
+
+## [0.1.0] — 2026-12-09
+
+### Added
+- Initial pure-Rust 4 KiB CoW live-state database engine (`src/key.rs`, `src/codec.rs`, `src/page.rs`, `src/tree.rs`, `src/alloc.rs`, `src/cache.rs`, `src/ring.rs`, `src/diff.rs`, `src/db.rs`).
+- Double-buffered CRC32C-checksummed alternating `RootPage` superblocks (`Page 0` / `Page 1`, zero WAL) with strict 2-barrier `fdatasync` commit protocol.
+- Pluggable `PageStore` backends: Linux `IoUringDirectStore` (`O_DIRECT` + batched `io_uring`), portable `PosixFileStore`, and deterministic 512-byte sector-tear `FaultInjectingMemoryStore`.
+- Epoch-based CoW page allocator with `[2, next_id)` partition auditor, fixed-budget `S3FifoPageCache`, lock-free MVCC via `ArcSwap`, and `O(1)` in-RAM reorg ring (`K=64`) with wipe-safe `storage_generation` incarnation tokens.
+- Verification suites (`tests/format.rs`, `tests/io.rs`, `tests/model.rs`, `tests/crash.rs`) and `ethrexdb-bench` CLI.

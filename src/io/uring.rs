@@ -1,16 +1,18 @@
+use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread::{self, ThreadId};
 use std::time::Instant;
 
-use io_uring::{IoUring, opcode, types};
+use io_uring::{IoUring, opcode, squeue, types};
 use rustix::fs::{AtFlags, OFlags, StatxFlags, statx};
 
-use crate::io::posix::{lock_exclusive, sync_parent_dir};
+use crate::io::posix::{ensure_file_len_preallocated, lock_exclusive, sync_parent_dir};
 use crate::io::{
     IoError, IoStatsSnapshot, IoTelemetry, PageStore, ReadBatch, WritePage, next_instance_id,
     page_offset,
@@ -20,10 +22,77 @@ use crate::page::{AlignedPage, PAGE_SIZE, PageId};
 /// Minimum queue/pool depth so 256-slot lookups with distinct owners fit in 1 enter.
 pub const DEFAULT_URING_QUEUE_DEPTH: usize = 512;
 
+/// Maximum number of threads that get dedicated zero-contention `SINGLE_ISSUER` rings per store.
+const MAX_FAST_THREAD_SLOTS: usize = 64;
+
+/// Maximum contiguous ascending pages merged into a single `ReadFixed`/`WriteFixed` SQE (64 KiB).
+const MAX_COALESCE_PAGES: usize = 16;
+
 /// Maximum bounded attempts when cancelling/reaping kernel-accepted SQEs after a fatal enter error.
 const MAX_DRAIN_ATTEMPTS: usize = 16;
 
+// ============================================================================
+// Dense per-thread slot allocator (recycled cleanly on thread exit)
+// ============================================================================
+
+struct SlotAllocator {
+    next: usize,
+    free: Vec<usize>,
+}
+
+static THREAD_SLOT_ALLOC: OnceLock<Mutex<SlotAllocator>> = OnceLock::new();
+
+fn slot_alloc() -> &'static Mutex<SlotAllocator> {
+    THREAD_SLOT_ALLOC.get_or_init(|| {
+        Mutex::new(SlotAllocator {
+            next: 0,
+            free: Vec::new(),
+        })
+    })
+}
+
+struct ThreadSlot(Option<usize>);
+
+impl ThreadSlot {
+    fn acquire() -> Self {
+        let mut alloc = slot_alloc().lock().unwrap();
+        if let Some(id) = alloc.free.pop() {
+            Self(Some(id))
+        } else if alloc.next < MAX_FAST_THREAD_SLOTS {
+            let id = alloc.next;
+            alloc.next += 1;
+            Self(Some(id))
+        } else {
+            Self(None)
+        }
+    }
+}
+
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        if let Some(id) = self.0
+            && let Ok(mut alloc) = slot_alloc().lock()
+        {
+            alloc.free.push(id);
+        }
+    }
+}
+
+thread_local! {
+    static CURRENT_THREAD_SLOT: RefCell<ThreadSlot> = RefCell::new(ThreadSlot::acquire());
+}
+
+#[inline]
+fn current_thread_slot() -> Option<usize> {
+    CURRENT_THREAD_SLOT.with(|cell| cell.borrow().0)
+}
+
+// ============================================================================
+// Per-thread UringWorker with registered fixed file + registered fixed buffer
+// ============================================================================
+
 struct UringWorker {
+    /// Declared FIRST so `ring` drops and unregisters kernel DMA refs BEFORE `pool` frees!
     ring: IoUring,
     /// Fixed heap-allocated pool of 4,096-byte aligned page buffers whose addresses remain
     /// stable for the lifetime of the worker. Wrapped in `Option` so if the kernel fails to
@@ -31,6 +100,12 @@ struct UringWorker {
     /// memory still referenced by kernel DMA.
     pool: Option<Box<[AlignedPage]>>,
     capacity: usize,
+    /// Thread that owns this `SINGLE_ISSUER` ring (`None` for shared overflow workers).
+    owner: Option<ThreadId>,
+    /// True if `register_files(&[raw_fd])` succeeded (SQEs use `types::Fixed(0)`).
+    use_fixed_fd: bool,
+    /// True if `register_buffers(&[pool_iov])` succeeded (SQEs use `ReadFixed`/`WriteFixed`).
+    use_fixed_buf: bool,
     /// Set if the worker hit an unrecoverable submission error and must be replaced before reuse.
     retired: bool,
     /// Number of kernel-accepted ops that could not be reaped before retirement.
@@ -38,17 +113,62 @@ struct UringWorker {
 }
 
 impl UringWorker {
-    fn new(queue_depth: usize) -> Result<Self, IoError> {
+    #[allow(unsafe_code)]
+    fn new(
+        queue_depth: usize,
+        raw_fd: std::os::fd::RawFd,
+        owner: Option<ThreadId>,
+    ) -> Result<Self, IoError> {
         let depth = queue_depth.max(64).next_power_of_two().min(4096) as u32;
-        let ring = IoUring::builder()
-            .setup_cqsize(depth * 2)
-            .build(depth)
-            .map_err(|e| IoError::DirectIoUnsupported(format!("io_uring setup failed: {e}")))?;
-        let pool = vec![AlignedPage::zeroed(); depth as usize].into_boxed_slice();
+        let single_issuer = owner.is_some();
+
+        // Try modern unprivileged low-overhead flags first (Linux 6.1+), falling back gracefully
+        // on older kernels so common users never fail on setup.
+        let ring = if single_issuer {
+            IoUring::builder()
+                .setup_single_issuer()
+                .setup_coop_taskrun()
+                .setup_defer_taskrun()
+                .setup_cqsize(depth * 2)
+                .build(depth)
+                .or_else(|_| {
+                    IoUring::builder()
+                        .setup_single_issuer()
+                        .setup_coop_taskrun()
+                        .setup_cqsize(depth * 2)
+                        .build(depth)
+                })
+                .or_else(|_| IoUring::builder().setup_cqsize(depth * 2).build(depth))
+        } else {
+            IoUring::builder()
+                .setup_coop_taskrun()
+                .setup_cqsize(depth * 2)
+                .build(depth)
+                .or_else(|_| IoUring::builder().setup_cqsize(depth * 2).build(depth))
+        }
+        .map_err(|e| IoError::DirectIoUnsupported(format!("io_uring setup failed: {e}")))?;
+
+        let mut pool = vec![AlignedPage::zeroed(); depth as usize].into_boxed_slice();
+        let use_fixed_fd = ring.submitter().register_files(&[raw_fd]).is_ok();
+
+        // Register the entire contiguous aligned page pool as fixed buffer index 0.
+        // Gracefully fall back if unprivileged RLIMIT_MEMLOCK is tight.
+        let iov = libc::iovec {
+            iov_base: pool.as_mut_ptr().cast(),
+            iov_len: (depth as usize) * PAGE_SIZE,
+        };
+        // SAFETY: `pool` is heap-allocated, stable for the worker's lifetime, and declared
+        // after `ring` so `ring` is dropped (unregistering kernel pins) before `pool` frees;
+        // on non-quiesced retirement `pool` is intentionally leaked via `mem::forget`.
+        let use_fixed_buf = unsafe { ring.submitter().register_buffers(&[iov]) }.is_ok();
+
         Ok(Self {
             ring,
             pool: Some(pool),
             capacity: depth as usize,
+            owner,
+            use_fixed_fd,
+            use_fixed_buf,
             retired: false,
             unreaped_inflight: 0,
         })
@@ -115,25 +235,117 @@ impl UringWorker {
 
 impl Drop for UringWorker {
     fn drop(&mut self) {
-        if self.unreaped_inflight > 0
-            && let Some(pool) = self.pool.take()
-        {
-            std::mem::forget(pool);
+        if self.unreaped_inflight > 0 {
+            if let Some(pool) = self.pool.take() {
+                std::mem::forget(pool);
+            }
+            return;
+        }
+        // Synchronously unregister fixed buffers and fixed file so kernel `struct file`
+        // refcounts (and any exclusive `flock`) are released immediately before `close(fd)`,
+        // rather than waiting on asynchronous kernel `io_uring` teardown.
+        if self.use_fixed_buf {
+            let _ = self.ring.submitter().unregister_buffers();
+        }
+        if self.use_fixed_fd {
+            let _ = self.ring.submitter().unregister_files();
+        }
+    }
+}
+
+#[inline]
+fn build_read_sqe(
+    use_fixed_fd: bool,
+    use_fixed_buf: bool,
+    raw_fd: std::os::fd::RawFd,
+    ptr: *mut u8,
+    len: u32,
+    offset: u64,
+    user_data: u64,
+) -> squeue::Entry {
+    match (use_fixed_fd, use_fixed_buf) {
+        (true, true) => opcode::ReadFixed::new(types::Fixed(0), ptr, len, 0)
+            .offset(offset)
+            .build()
+            .user_data(user_data),
+        (false, true) => opcode::ReadFixed::new(types::Fd(raw_fd), ptr, len, 0)
+            .offset(offset)
+            .build()
+            .user_data(user_data),
+        (true, false) => opcode::Read::new(types::Fixed(0), ptr, len)
+            .offset(offset)
+            .build()
+            .user_data(user_data),
+        (false, false) => opcode::Read::new(types::Fd(raw_fd), ptr, len)
+            .offset(offset)
+            .build()
+            .user_data(user_data),
+    }
+}
+
+#[inline]
+fn build_write_sqe(
+    use_fixed_fd: bool,
+    use_fixed_buf: bool,
+    raw_fd: std::os::fd::RawFd,
+    ptr: *const u8,
+    len: u32,
+    offset: u64,
+    user_data: u64,
+) -> squeue::Entry {
+    match (use_fixed_fd, use_fixed_buf) {
+        (true, true) => opcode::WriteFixed::new(types::Fixed(0), ptr, len, 0)
+            .offset(offset)
+            .build()
+            .user_data(user_data),
+        (false, true) => opcode::WriteFixed::new(types::Fd(raw_fd), ptr, len, 0)
+            .offset(offset)
+            .build()
+            .user_data(user_data),
+        (true, false) => opcode::Write::new(types::Fixed(0), ptr, len)
+            .offset(offset)
+            .build()
+            .user_data(user_data),
+        (false, false) => opcode::Write::new(types::Fd(raw_fd), ptr, len)
+            .offset(offset)
+            .build()
+            .user_data(user_data),
+    }
+}
+
+/// Guard abstracting over dedicated per-thread fast slots vs overflow workers.
+enum WorkerLease<'a> {
+    Fast(MutexGuard<'a, Option<UringWorker>>),
+    Overflow(MutexGuard<'a, UringWorker>),
+}
+
+impl WorkerLease<'_> {
+    #[inline]
+    fn get_mut(&mut self) -> &mut UringWorker {
+        match self {
+            Self::Fast(g) => g.as_mut().expect("initialized fast worker"),
+            Self::Overflow(g) => g,
         }
     }
 }
 
 /// Linux `O_DIRECT` + `io_uring` batched cross-page `PageStore` per ARCHITECTURE.md §4.
 ///
-/// Submits all `n` independent 4 KiB `READ` (or `WRITE`) SQEs in a chunk (up to queue depth)
-/// in a single `io_uring_enter` (`submit_and_wait(n)`), eliminating per-page syscalls and
-/// bypassing the OS page cache.
+/// Uses dedicated per-thread `SINGLE_ISSUER | COOP_TASKRUN | DEFER_TASKRUN` rings with
+/// registered fixed files (`types::Fixed(0)`), registered fixed page buffers (`ReadFixed` /
+/// `WriteFixed`), ascending contiguous run coalescing (up to 64 KiB), and adaptive `fallocate`
+/// extent preallocation — all 100% unprivileged on standard `ext4`/`xfs`/`btrfs` files.
 pub struct IoUringDirectStore {
+    /// Declared BEFORE `file` so every worker unregisters `raw_fd` and closes its ring
+    /// before `file` (and its exclusive `flock`) is closed on drop!
+    fast_slots: Box<[Mutex<Option<UringWorker>>]>,
+    overflow_workers: Vec<Mutex<UringWorker>>,
+    next_overflow: AtomicUsize,
     file: File,
     dio_align: usize,
     queue_depth: usize,
-    workers: Vec<Mutex<UringWorker>>,
-    next_worker: AtomicUsize,
+    logical_len: AtomicU64,
+    prealloc_len: AtomicU64,
     instance_id: u64,
     telemetry: IoTelemetry,
 }
@@ -173,30 +385,71 @@ impl IoUringDirectStore {
         queue_depth: usize,
         worker_count: usize,
     ) -> Result<Self, IoError> {
-        let count = worker_count.max(1);
         let depth = queue_depth.max(64);
-        let mut workers = Vec::with_capacity(count);
-        for _ in 0..count {
-            workers.push(Mutex::new(UringWorker::new(depth)?));
+        let raw_fd = file.as_raw_fd();
+        let cur_len = file.metadata()?.len();
+
+        // Validate that io_uring is supported immediately at construction time by initializing
+        // the overflow worker pool (at least 1 non-SINGLE_ISSUER worker).
+        let overflow_count = worker_count.clamp(1, 8);
+        let mut overflow_workers = Vec::with_capacity(overflow_count);
+        for _ in 0..overflow_count {
+            overflow_workers.push(Mutex::new(UringWorker::new(depth, raw_fd, None)?));
         }
+
+        let fast_slots: Box<[Mutex<Option<UringWorker>>]> = (0..MAX_FAST_THREAD_SLOTS)
+            .map(|_| Mutex::new(None))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
         Ok(Self {
+            fast_slots,
+            overflow_workers,
+            next_overflow: AtomicUsize::new(0),
             file,
             dio_align,
             queue_depth: depth,
-            workers,
-            next_worker: AtomicUsize::new(0),
+            logical_len: AtomicU64::new(cur_len),
+            prealloc_len: AtomicU64::new(cur_len),
             instance_id: next_instance_id(),
             telemetry: IoTelemetry::default(),
         })
     }
 
-    fn acquire_worker(&self) -> Result<std::sync::MutexGuard<'_, UringWorker>, IoError> {
-        let idx = self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
-        let mut guard = self.workers[idx].lock().unwrap();
-        if guard.retired {
-            *guard = UringWorker::new(self.queue_depth)?;
+    fn acquire_worker(&self) -> Result<WorkerLease<'_>, IoError> {
+        let raw_fd = self.file.as_raw_fd();
+        if let Some(slot) = current_thread_slot() {
+            let tid = thread::current().id();
+            let mut guard = self.fast_slots[slot].lock().unwrap();
+            let needs_init = match guard.as_ref() {
+                Some(w) => w.retired || w.owner != Some(tid),
+                None => true,
+            };
+            if needs_init {
+                *guard = Some(UringWorker::new(self.queue_depth, raw_fd, Some(tid))?);
+            }
+            return Ok(WorkerLease::Fast(guard));
         }
-        Ok(guard)
+
+        let idx = self.next_overflow.fetch_add(1, Ordering::Relaxed) % self.overflow_workers.len();
+        let mut guard = self.overflow_workers[idx].lock().unwrap();
+        if guard.retired {
+            *guard = UringWorker::new(self.queue_depth, raw_fd, None)?;
+        }
+        Ok(WorkerLease::Overflow(guard))
+    }
+}
+
+impl Drop for IoUringDirectStore {
+    fn drop(&mut self) {
+        // Drop all workers first so fixed files/buffers unregister cleanly before unlocking `file`.
+        for slot in self.fast_slots.iter_mut() {
+            if let Ok(guard) = slot.get_mut() {
+                *guard = None;
+            }
+        }
+        self.overflow_workers.clear();
+        let _ = rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock);
     }
 }
 
@@ -226,7 +479,7 @@ fn verify_direct_alignment(file: &File) -> Result<usize, IoError> {
         ));
     }
     let meta = file.metadata()?;
-    if meta.len() % (PAGE_SIZE as u64) != 0 {
+    if !meta.len().is_multiple_of(PAGE_SIZE as u64) {
         return Err(IoError::DirectIoUnsupported(format!(
             "file length {} is not a multiple of {PAGE_SIZE}",
             meta.len()
@@ -287,6 +540,14 @@ fn submit_and_wait_retry(
     }
 }
 
+#[derive(Clone, Copy)]
+struct IoRun {
+    start_slot: usize,
+    count: usize,
+    start_offset: u64,
+    done_bytes: usize,
+}
+
 impl PageStore for IoUringDirectStore {
     #[allow(unsafe_code)]
     fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
@@ -301,48 +562,85 @@ impl PageStore for IoUringDirectStore {
             });
         }
 
-        let fd = types::Fd(self.file.as_raw_fd());
-        let mut worker = self.acquire_worker()?;
+        let raw_fd = self.file.as_raw_fd();
+        let mut lease = self.acquire_worker()?;
+        let worker = lease.get_mut();
         let cap = worker.capacity();
         let dio_align = self.dio_align;
-        let mut all_outcomes: Vec<Result<Box<AlignedPage>, IoError>> =
+        let use_fixed_fd = worker.use_fixed_fd;
+        let use_fixed_buf = worker.use_fixed_buf;
+        let mut all_outcomes: Vec<Result<Arc<AlignedPage>, IoError>> =
             Vec::with_capacity(ids.len());
 
         for chunk in ids.chunks(cap) {
             let n = chunk.len();
-            let mut done_bytes = vec![0usize; n];
-            let mut offsets = vec![0u64; n];
-            let mut chunk_outcomes: Vec<Option<Result<Box<AlignedPage>, IoError>>> =
+            let mut chunk_outcomes: Vec<Option<Result<Arc<AlignedPage>, IoError>>> =
                 (0..n).map(|_| None).collect();
+
+            // Coalesce strictly ascending contiguous page runs (up to 64 KiB) into single SQEs.
+            // Reverse or scattered runs remain 1 page per SQE, preserving exact per-page order.
+            let mut runs: Vec<IoRun> = Vec::with_capacity(n);
+            let mut slot = 0usize;
+            while slot < n {
+                match page_offset(chunk[slot]) {
+                    Err(e) => {
+                        chunk_outcomes[slot] = Some(Err(e));
+                        slot += 1;
+                    }
+                    Ok(start_offset) => {
+                        let mut count = 1usize;
+                        while slot + count < n && count < MAX_COALESCE_PAGES {
+                            let prev = chunk[slot + count - 1];
+                            let next = chunk[slot + count];
+                            if next == prev.wrapping_add(1) && page_offset(next).is_ok() {
+                                count += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if count > 1 {
+                            self.telemetry
+                                .uring_coalesced_pages
+                                .fetch_add((count - 1) as u64, Ordering::Relaxed);
+                        }
+                        runs.push(IoRun {
+                            start_slot: slot,
+                            count,
+                            start_offset,
+                            done_bytes: 0,
+                        });
+                        slot += count;
+                    }
+                }
+            }
+
             let mut queued_sqes = 0usize;
             let mut accepted_in_flight = 0usize;
 
-            // 1. Enqueue all valid independent READ SQEs for this chunk.
-            {
-                let UringWorker { ring, pool, .. } = &mut *worker;
+            // 1. Enqueue all READ / ReadFixed SQEs for this chunk.
+            if !runs.is_empty() {
+                let UringWorker { ring, pool, .. } = worker;
                 let pool_slice = pool.as_mut().expect("active worker owns pool");
                 let mut sq = ring.submission();
-                for (slot, &page_id) in chunk.iter().enumerate() {
-                    match page_offset(page_id) {
-                        Ok(off) => {
-                            offsets[slot] = off;
-                            let ptr = pool_slice[slot].0.as_mut_ptr();
-                            let sqe = opcode::Read::new(fd, ptr, PAGE_SIZE as u32)
-                                .offset(off)
-                                .build()
-                                .user_data(slot as u64);
-                            // SAFETY: `pool_slice[slot]` is a heap-pinned 4096-byte aligned buffer
-                            // that remains untouched and alive until its CQE is reaped below (or
-                            // leaked if the worker is retired without quiescence).
-                            unsafe {
-                                sq.push(&sqe).expect("SQ capacity >= chunk len");
-                            }
-                            queued_sqes += 1;
-                        }
-                        Err(e) => {
-                            chunk_outcomes[slot] = Some(Err(e));
-                        }
+                for (run_idx, run) in runs.iter().enumerate() {
+                    let ptr = pool_slice[run.start_slot].0.as_mut_ptr();
+                    let len = (run.count * PAGE_SIZE) as u32;
+                    let sqe = build_read_sqe(
+                        use_fixed_fd,
+                        use_fixed_buf,
+                        raw_fd,
+                        ptr,
+                        len,
+                        run.start_offset,
+                        run_idx as u64,
+                    );
+                    // SAFETY: `pool_slice[run.start_slot..run.start_slot + run.count]` is a
+                    // contiguous 4096-byte aligned slice within registered buffer 0 that stays
+                    // untouched and alive until its CQE is reaped below (or leaked on retirement).
+                    unsafe {
+                        sq.push(&sqe).expect("SQ capacity >= runs len");
                     }
+                    queued_sqes += 1;
                 }
             }
 
@@ -350,6 +648,11 @@ impl PageStore for IoUringDirectStore {
                 self.telemetry
                     .uring_sqes_submitted
                     .fetch_add(queued_sqes as u64, Ordering::Relaxed);
+                if use_fixed_buf {
+                    self.telemetry
+                        .uring_fixed_sqes
+                        .fetch_add(queued_sqes as u64, Ordering::Relaxed);
+                }
 
                 // 2. Single `io_uring_enter` to submit and wait for all pending reads.
                 let mut first_submit = true;
@@ -368,8 +671,6 @@ impl PageStore for IoUringDirectStore {
                             accepted_in_flight += newly_accepted;
                         }
                         Err(e) => {
-                            // Drain only kernel-accepted ops; retire worker so unaccepted SQEs
-                            // cannot cause an infinite hang and buffers cannot be unsafely reused.
                             worker.retire_and_drain(accepted_in_flight);
                             fatal_err = Some(e);
                             break;
@@ -378,68 +679,143 @@ impl PageStore for IoUringDirectStore {
                     first_submit = false;
 
                     let mut resubs: Vec<usize> = Vec::new();
+                    let mut split_runs: Vec<IoRun> = Vec::new();
                     {
-                        let UringWorker { ring, pool, .. } = &mut *worker;
+                        let UringWorker { ring, pool, .. } = worker;
                         let pool_slice = pool.as_mut().expect("active worker owns pool");
                         let mut cq = ring.completion();
                         for cqe in &mut cq {
-                            let slot = cqe.user_data() as usize;
+                            let run_idx = cqe.user_data() as usize;
                             let res = cqe.result();
                             accepted_in_flight = accepted_in_flight.saturating_sub(1);
+
+                            let run = &mut runs[run_idx];
+                            let target_bytes = run.count * PAGE_SIZE;
 
                             if res < 0 {
                                 let errno = -res;
                                 if errno == 4 || errno == 11 {
-                                    // EINTR or EAGAIN: resubmit remaining read for this slot.
-                                    resubs.push(slot);
+                                    resubs.push(run_idx);
+                                } else if run.count > 1 {
+                                    // Split failed multi-page run into 1-page runs for exact
+                                    // per-page error isolation.
+                                    for k in 0..run.count {
+                                        let s = run.start_slot + k;
+                                        if chunk_outcomes[s].is_none() {
+                                            split_runs.push(IoRun {
+                                                start_slot: s,
+                                                count: 1,
+                                                start_offset: run.start_offset
+                                                    + (k * PAGE_SIZE) as u64,
+                                                done_bytes: 0,
+                                            });
+                                        }
+                                    }
                                 } else {
-                                    chunk_outcomes[slot] =
+                                    chunk_outcomes[run.start_slot] =
                                         Some(Err(IoError::Os(io::Error::from_raw_os_error(errno))));
                                 }
                             } else if res == 0 {
-                                chunk_outcomes[slot] = Some(Err(IoError::UnexpectedEof {
-                                    page_id: chunk[slot],
-                                    got: done_bytes[slot],
-                                }));
+                                if run.count > 1 {
+                                    let full_pages = run.done_bytes / PAGE_SIZE;
+                                    for k in 0..full_pages {
+                                        let s = run.start_slot + k;
+                                        if chunk_outcomes[s].is_none() {
+                                            let mut page = Arc::new(AlignedPage::zeroed());
+                                            Arc::get_mut(&mut page)
+                                                .unwrap()
+                                                .0
+                                                .copy_from_slice(&pool_slice[s].0);
+                                            chunk_outcomes[s] = Some(Ok(page));
+                                            self.telemetry
+                                                .read_pages_completed
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            self.telemetry
+                                                .read_bytes
+                                                .fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
+                                        }
+                                    }
+                                    for k in full_pages..run.count {
+                                        let s = run.start_slot + k;
+                                        if chunk_outcomes[s].is_none() {
+                                            let got = if k == full_pages {
+                                                run.done_bytes % PAGE_SIZE
+                                            } else {
+                                                0
+                                            };
+                                            chunk_outcomes[s] =
+                                                Some(Err(IoError::UnexpectedEof {
+                                                    page_id: chunk[s],
+                                                    got,
+                                                }));
+                                        }
+                                    }
+                                } else {
+                                    chunk_outcomes[run.start_slot] =
+                                        Some(Err(IoError::UnexpectedEof {
+                                            page_id: chunk[run.start_slot],
+                                            got: run.done_bytes,
+                                        }));
+                                }
                             } else {
-                                done_bytes[slot] += res as usize;
-                                if done_bytes[slot] >= PAGE_SIZE {
-                                    let mut page = Box::new(AlignedPage::zeroed());
-                                    page.0.copy_from_slice(&pool_slice[slot].0);
-                                    chunk_outcomes[slot] = Some(Ok(page));
+                                run.done_bytes += res as usize;
+                                if run.done_bytes >= target_bytes {
+                                    for k in 0..run.count {
+                                        let s = run.start_slot + k;
+                                        if chunk_outcomes[s].is_none() {
+                                            let mut page = Arc::new(AlignedPage::zeroed());
+                                            Arc::get_mut(&mut page)
+                                                .unwrap()
+                                                .0
+                                                .copy_from_slice(&pool_slice[s].0);
+                                            chunk_outcomes[s] = Some(Ok(page));
+                                        }
+                                    }
                                     self.telemetry
                                         .read_pages_completed
-                                        .fetch_add(1, Ordering::Relaxed);
+                                        .fetch_add(run.count as u64, Ordering::Relaxed);
                                     self.telemetry
                                         .read_bytes
-                                        .fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
+                                        .fetch_add(target_bytes as u64, Ordering::Relaxed);
                                 } else {
-                                    // Enforce O_DIRECT alignment on short-read retry: if `done`
-                                    // is not aligned to `dio_align`, retry the whole aligned page.
-                                    if !done_bytes[slot].is_multiple_of(dio_align) {
-                                        done_bytes[slot] = 0;
+                                    if !run.done_bytes.is_multiple_of(dio_align) {
+                                        run.done_bytes = 0;
                                     }
-                                    resubs.push(slot);
+                                    resubs.push(run_idx);
                                 }
                             }
                         }
                     }
 
+                    // Append any split runs to `runs` and enqueue them alongside `resubs`.
+                    for sr in split_runs {
+                        let idx = runs.len();
+                        runs.push(sr);
+                        resubs.push(idx);
+                    }
+
                     if !resubs.is_empty() {
-                        let UringWorker { ring, pool, .. } = &mut *worker;
+                        let UringWorker { ring, pool, .. } = worker;
                         let pool_slice = pool.as_mut().expect("active worker owns pool");
                         let mut sq = ring.submission();
                         let added = resubs.len();
-                        for slot in resubs {
-                            let done = done_bytes[slot];
-                            let rem = PAGE_SIZE - done;
-                            // SAFETY: `done < PAGE_SIZE`, aligned to `dio_align`, buffer stays
-                            // pinned until reaped or leaked on retirement.
-                            let ptr = unsafe { pool_slice[slot].0.as_mut_ptr().add(done) };
-                            let sqe = opcode::Read::new(fd, ptr, rem as u32)
-                                .offset(offsets[slot] + done as u64)
-                                .build()
-                                .user_data(slot as u64);
+                        for run_idx in resubs {
+                            let run = &runs[run_idx];
+                            let done = run.done_bytes;
+                            let rem = run.count * PAGE_SIZE - done;
+                            // SAFETY: `done < run.count * PAGE_SIZE`, aligned to `dio_align`,
+                            // buffer stays pinned within registered buffer 0.
+                            let ptr =
+                                unsafe { pool_slice[run.start_slot].0.as_mut_ptr().add(done) };
+                            let sqe = build_read_sqe(
+                                use_fixed_fd,
+                                use_fixed_buf,
+                                raw_fd,
+                                ptr,
+                                rem as u32,
+                                run.start_offset + done as u64,
+                                run_idx as u64,
+                            );
                             unsafe {
                                 sq.push(&sqe).expect("SQ has room for resubmission");
                             }
@@ -448,12 +824,15 @@ impl PageStore for IoUringDirectStore {
                         self.telemetry
                             .uring_sqes_submitted
                             .fetch_add(added as u64, Ordering::Relaxed);
+                        if use_fixed_buf {
+                            self.telemetry
+                                .uring_fixed_sqes
+                                .fetch_add(added as u64, Ordering::Relaxed);
+                        }
                     }
                 }
 
                 if let Some(err) = fatal_err {
-                    // Preserve already-completed outcomes from earlier chunks and resolved slots
-                    // in this chunk; mark only unresolved/remaining slots with `err`.
                     for out in chunk_outcomes {
                         all_outcomes.push(out.unwrap_or_else(|| Err(err.clone_kind())));
                     }
@@ -483,15 +862,17 @@ impl PageStore for IoUringDirectStore {
         }
         self.telemetry.write_calls.fetch_add(1, Ordering::Relaxed);
 
-        let fd = types::Fd(self.file.as_raw_fd());
-        let mut worker = self.acquire_worker()?;
+        let raw_fd = self.file.as_raw_fd();
+        let mut lease = self.acquire_worker()?;
+        let worker = lease.get_mut();
         let cap = worker.capacity();
         let dio_align = self.dio_align;
+        let use_fixed_fd = worker.use_fixed_fd;
+        let use_fixed_buf = worker.use_fixed_buf;
 
         for chunk in pages.chunks(cap) {
             let n = chunk.len();
-            let mut offsets = vec![0u64; n];
-            let mut done_bytes = vec![0usize; n];
+            let mut runs: Vec<IoRun> = Vec::with_capacity(n);
             let mut queued_sqes = 0usize;
             let mut accepted_in_flight = 0usize;
             let mut first_err: Option<IoError> = None;
@@ -499,25 +880,60 @@ impl PageStore for IoUringDirectStore {
             {
                 let pool_slice = worker.pool_mut();
                 for (slot, wp) in chunk.iter().enumerate() {
-                    offsets[slot] = page_offset(wp.id)?;
+                    let _ = page_offset(wp.id)?;
                     pool_slice[slot].0.copy_from_slice(&wp.data.0);
                 }
             }
 
+            // Coalesce ascending contiguous runs (up to 64 KiB) — turns bulk/checkpoint writes
+            // of 512 sequential pages into just 32 `WriteFixed` SQEs in 1 enter!
+            let mut slot = 0usize;
+            while slot < n {
+                let start_offset = page_offset(chunk[slot].id)?;
+                let mut count = 1usize;
+                while slot + count < n && count < MAX_COALESCE_PAGES {
+                    let prev = chunk[slot + count - 1].id;
+                    let next = chunk[slot + count].id;
+                    if next == prev.wrapping_add(1) && page_offset(next).is_ok() {
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if count > 1 {
+                    self.telemetry
+                        .uring_coalesced_pages
+                        .fetch_add((count - 1) as u64, Ordering::Relaxed);
+                }
+                runs.push(IoRun {
+                    start_slot: slot,
+                    count,
+                    start_offset,
+                    done_bytes: 0,
+                });
+                slot += count;
+            }
+
             {
-                let UringWorker { ring, pool, .. } = &mut *worker;
+                let UringWorker { ring, pool, .. } = worker;
                 let pool_slice = pool.as_mut().expect("active worker owns pool");
                 let mut sq = ring.submission();
-                for (slot, &off) in offsets.iter().enumerate() {
-                    let ptr = pool_slice[slot].0.as_ptr();
-                    let sqe = opcode::Write::new(fd, ptr, PAGE_SIZE as u32)
-                        .offset(off)
-                        .build()
-                        .user_data(slot as u64);
-                    // SAFETY: `pool_slice[slot]` is 4096-aligned and pinned until reaped or
-                    // leaked on worker retirement.
+                for (run_idx, run) in runs.iter().enumerate() {
+                    let ptr = pool_slice[run.start_slot].0.as_ptr();
+                    let len = (run.count * PAGE_SIZE) as u32;
+                    let sqe = build_write_sqe(
+                        use_fixed_fd,
+                        use_fixed_buf,
+                        raw_fd,
+                        ptr,
+                        len,
+                        run.start_offset,
+                        run_idx as u64,
+                    );
+                    // SAFETY: `pool_slice[run.start_slot..run.start_slot + run.count]` is
+                    // 4096-aligned and pinned within registered buffer 0 until reaped or leaked.
                     unsafe {
-                        sq.push(&sqe).expect("SQ capacity >= chunk len");
+                        sq.push(&sqe).expect("SQ capacity >= runs len");
                     }
                     queued_sqes += 1;
                 }
@@ -526,6 +942,11 @@ impl PageStore for IoUringDirectStore {
             self.telemetry
                 .uring_sqes_submitted
                 .fetch_add(queued_sqes as u64, Ordering::Relaxed);
+            if use_fixed_buf {
+                self.telemetry
+                    .uring_fixed_sqes
+                    .fetch_add(queued_sqes as u64, Ordering::Relaxed);
+            }
 
             let mut first_submit = true;
             while queued_sqes + accepted_in_flight > 0 {
@@ -552,14 +973,16 @@ impl PageStore for IoUringDirectStore {
                 {
                     let mut cq = worker.ring.completion();
                     for cqe in &mut cq {
-                        let slot = cqe.user_data() as usize;
+                        let run_idx = cqe.user_data() as usize;
                         let res = cqe.result();
                         accepted_in_flight = accepted_in_flight.saturating_sub(1);
+                        let run = &mut runs[run_idx];
+                        let target_bytes = run.count * PAGE_SIZE;
 
                         if res < 0 {
                             let errno = -res;
                             if errno == 4 || errno == 11 {
-                                resubs.push(slot);
+                                resubs.push(run_idx);
                             } else if first_err.is_none() {
                                 first_err = Some(if errno == 28 {
                                     IoError::NoSpace
@@ -569,24 +992,28 @@ impl PageStore for IoUringDirectStore {
                             }
                         } else if res == 0 {
                             if first_err.is_none() {
+                                let failing_slot = run.start_slot + (run.done_bytes / PAGE_SIZE);
                                 first_err = Some(IoError::ShortWrite {
-                                    page_id: chunk[slot].id,
-                                    wrote: done_bytes[slot],
+                                    page_id: chunk[failing_slot.min(n - 1)].id,
+                                    wrote: run.done_bytes % PAGE_SIZE,
                                 });
                             }
                         } else {
-                            done_bytes[slot] += res as usize;
-                            if done_bytes[slot] >= PAGE_SIZE {
-                                self.telemetry.write_pages.fetch_add(1, Ordering::Relaxed);
+                            run.done_bytes += res as usize;
+                            if run.done_bytes >= target_bytes {
+                                self.telemetry
+                                    .write_pages
+                                    .fetch_add(run.count as u64, Ordering::Relaxed);
                                 self.telemetry
                                     .write_bytes
-                                    .fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
-                            } else if done_bytes[slot].is_multiple_of(dio_align) {
-                                resubs.push(slot);
+                                    .fetch_add(target_bytes as u64, Ordering::Relaxed);
+                            } else if run.done_bytes.is_multiple_of(dio_align) {
+                                resubs.push(run_idx);
                             } else if first_err.is_none() {
+                                let failing_slot = run.start_slot + (run.done_bytes / PAGE_SIZE);
                                 first_err = Some(IoError::ShortWrite {
-                                    page_id: chunk[slot].id,
-                                    wrote: done_bytes[slot],
+                                    page_id: chunk[failing_slot.min(n - 1)].id,
+                                    wrote: run.done_bytes % PAGE_SIZE,
                                 });
                             }
                         }
@@ -594,19 +1021,25 @@ impl PageStore for IoUringDirectStore {
                 }
 
                 if first_err.is_none() && !resubs.is_empty() {
-                    let UringWorker { ring, pool, .. } = &mut *worker;
+                    let UringWorker { ring, pool, .. } = worker;
                     let pool_slice = pool.as_mut().expect("active worker owns pool");
                     let mut sq = ring.submission();
                     let added = resubs.len();
-                    for slot in resubs {
-                        let done = done_bytes[slot];
-                        let rem = PAGE_SIZE - done;
-                        // SAFETY: `done < PAGE_SIZE`, aligned to `dio_align`, buffer pinned.
-                        let ptr = unsafe { pool_slice[slot].0.as_ptr().add(done) };
-                        let sqe = opcode::Write::new(fd, ptr, rem as u32)
-                            .offset(offsets[slot] + done as u64)
-                            .build()
-                            .user_data(slot as u64);
+                    for run_idx in resubs {
+                        let run = &runs[run_idx];
+                        let done = run.done_bytes;
+                        let rem = run.count * PAGE_SIZE - done;
+                        // SAFETY: `done < run.count * PAGE_SIZE`, aligned to `dio_align`, pinned.
+                        let ptr = unsafe { pool_slice[run.start_slot].0.as_ptr().add(done) };
+                        let sqe = build_write_sqe(
+                            use_fixed_fd,
+                            use_fixed_buf,
+                            raw_fd,
+                            ptr,
+                            rem as u32,
+                            run.start_offset + done as u64,
+                            run_idx as u64,
+                        );
                         unsafe {
                             sq.push(&sqe).expect("SQ has room for write resubmission");
                         }
@@ -615,6 +1048,11 @@ impl PageStore for IoUringDirectStore {
                     self.telemetry
                         .uring_sqes_submitted
                         .fetch_add(added as u64, Ordering::Relaxed);
+                    if use_fixed_buf {
+                        self.telemetry
+                            .uring_fixed_sqes
+                            .fetch_add(added as u64, Ordering::Relaxed);
+                    }
                 }
             }
 
@@ -638,11 +1076,7 @@ impl PageStore for IoUringDirectStore {
 
     fn ensure_len(&self, pages: u64) -> Result<(), IoError> {
         let target = page_offset(pages)?;
-        let cur = self.file.metadata()?.len();
-        if cur < target {
-            self.file.set_len(target)?;
-        }
-        Ok(())
+        ensure_file_len_preallocated(&self.file, target, &self.logical_len, &self.prealloc_len)
     }
 
     fn len_bytes(&self) -> Result<u64, IoError> {

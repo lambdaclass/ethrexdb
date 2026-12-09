@@ -4,10 +4,13 @@ use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rustix::fs::{FlockOperation, flock};
+#[cfg(target_os = "linux")]
+use rustix::fs::{FallocateFlags, fallocate};
 
 use crate::io::{
     IoError, IoStatsSnapshot, IoTelemetry, PageStore, ReadBatch, WritePage, next_instance_id,
@@ -19,6 +22,8 @@ use crate::page::{AlignedPage, PAGE_SIZE, PageId};
 pub struct PosixFileStore {
     file: File,
     instance_id: u64,
+    logical_len: AtomicU64,
+    prealloc_len: AtomicU64,
     telemetry: IoTelemetry,
 }
 
@@ -37,6 +42,8 @@ impl PosixFileStore {
         Ok(Self {
             file,
             instance_id: next_instance_id(),
+            logical_len: AtomicU64::new(0),
+            prealloc_len: AtomicU64::new(0),
             telemetry: IoTelemetry::default(),
         })
     }
@@ -64,6 +71,8 @@ impl PosixFileStore {
         let store = Self {
             file,
             instance_id: next_instance_id(),
+            logical_len: AtomicU64::new(0),
+            prealloc_len: AtomicU64::new(0),
             telemetry: IoTelemetry::default(),
         };
         if let Err(err) = init(&store) {
@@ -80,12 +89,73 @@ impl PosixFileStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, IoError> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         lock_exclusive(&file)?;
+        let cur_len = file.metadata()?.len();
         Ok(Self {
             file,
             instance_id: next_instance_id(),
+            logical_len: AtomicU64::new(cur_len),
+            prealloc_len: AtomicU64::new(cur_len),
             telemetry: IoTelemetry::default(),
         })
     }
+}
+
+/// Extend `file` to at least `target` bytes using contiguous extent preallocation (`fallocate`)
+/// on Linux to avoid `ext4`/`xfs` sparse-hole allocation stalls and metadata journal flushes
+/// during `O_DIRECT` writes and `fdatasync`.
+pub(crate) fn ensure_file_len_preallocated(
+    file: &File,
+    target: u64,
+    logical_len: &AtomicU64,
+    prealloc_len: &AtomicU64,
+) -> Result<(), IoError> {
+    if target <= logical_len.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let cur = file.metadata()?.len();
+    if cur < target {
+        #[cfg(target_os = "linux")]
+        {
+            match fallocate(file, FallocateFlags::empty(), cur, target - cur) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::NOSPC) => return Err(IoError::NoSpace),
+                Err(_) => {
+                    // Graceful fallback for filesystems that reject fallocate (e.g. tmpfs/older FS).
+                    file.set_len(target)?;
+                }
+            }
+
+            // Adaptive contiguous lookahead using KEEP_SIZE so `len_bytes()` stays exact
+            // while avoiding extent fragmentation on larger live databases.
+            const ONE_MIB: u64 = 1024 * 1024;
+            const FOUR_MIB: u64 = 4 * ONE_MIB;
+            const THIRTY_TWO_MIB: u64 = 32 * ONE_MIB;
+            const SIXTY_FOUR_MIB: u64 = 64 * ONE_MIB;
+
+            if target >= ONE_MIB {
+                let chunk = if target < SIXTY_FOUR_MIB {
+                    FOUR_MIB
+                } else {
+                    THIRTY_TWO_MIB
+                };
+                let want = target.div_ceil(chunk).saturating_mul(chunk);
+                if want > target
+                    && want > prealloc_len.load(Ordering::Relaxed)
+                    && fallocate(file, FallocateFlags::KEEP_SIZE, target, want - target).is_ok()
+                {
+                    prealloc_len.fetch_max(want, Ordering::Relaxed);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            file.set_len(target)?;
+        }
+    }
+    let new_len = cur.max(target);
+    logical_len.fetch_max(new_len, Ordering::Release);
+    prealloc_len.fetch_max(new_len, Ordering::Relaxed);
+    Ok(())
 }
 
 pub(crate) fn lock_exclusive(file: &File) -> Result<(), IoError> {
@@ -128,11 +198,12 @@ impl PageStore for PosixFileStore {
                     continue;
                 }
             };
-            let mut buf = Box::new(AlignedPage::zeroed());
+            let mut buf = Arc::new(AlignedPage::zeroed());
+            let slice = Arc::get_mut(&mut buf).expect("unique newly allocated page");
             let mut done = 0usize;
             let mut outcome = Ok(());
             while done < PAGE_SIZE {
-                match self.file.read_at(&mut buf.0[done..], offset + done as u64) {
+                match self.file.read_at(&mut slice.0[done..], offset + done as u64) {
                     Ok(0) => {
                         outcome = Err(IoError::UnexpectedEof {
                             page_id: id,
@@ -216,11 +287,7 @@ impl PageStore for PosixFileStore {
 
     fn ensure_len(&self, pages: u64) -> Result<(), IoError> {
         let target = page_offset(pages)?;
-        let cur = self.file.metadata()?.len();
-        if cur < target {
-            self.file.set_len(target)?;
-        }
-        Ok(())
+        ensure_file_len_preallocated(&self.file, target, &self.logical_len, &self.prealloc_len)
     }
 
     fn len_bytes(&self) -> Result<u64, IoError> {

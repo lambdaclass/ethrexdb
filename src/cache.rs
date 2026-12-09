@@ -1,10 +1,57 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use crate::page::{AlignedPage, PAGE_SIZE, PageId};
+
+/// Fast non-cryptographic hasher for internal fixed-size integer cache keys
+/// (`(instance_id, page_id, birth_generation)`), avoiding SipHash overhead on hot hits.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FastBuildHasher;
+
+pub(crate) struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            let v = u64::from_le_bytes(buf);
+            self.0 = (self.0 ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0x517c_c1b7_2722_0a95)
+    }
+}
 
 /// Identity key for a cached immutable page per ARCHITECTURE.md §4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -19,12 +66,12 @@ enum QueueKind {
     Free,
     Small,
     Main,
+    PinnedUpper,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct FrameMeta {
     key: CacheKey,
-    freq: u8,
     level: u8,
     queue: QueueKind,
 }
@@ -37,7 +84,6 @@ impl Default for FrameMeta {
                 page_id: 0,
                 birth_generation: 0,
             },
-            freq: 0,
             level: 0,
             queue: QueueKind::Free,
         }
@@ -45,92 +91,93 @@ impl Default for FrameMeta {
 }
 
 struct Shard {
-    frames: Vec<AlignedPage>,
+    /// Immutable shared pages: zero 4 KiB `memcpy` on reads AND on `Arc<AlignedPage>` admissions.
+    frames: Vec<Option<Arc<AlignedPage>>>,
+    /// Per-frame 2-bit hit counters (`0..=3`), updated atomically under a shared read lock.
+    freqs: Vec<AtomicU8>,
     meta: Vec<FrameMeta>,
     free_slots: Vec<usize>,
-    index: HashMap<CacheKey, usize>,
+    index: HashMap<CacheKey, usize, FastBuildHasher>,
     small: VecDeque<usize>,
     main: VecDeque<usize>,
-    small_cap: usize,
+    /// Dedicated protected FIFO/Clock queue for pinned upper-tree `BranchPage`s (`level >= 1`).
+    /// Cold leaf scans (`level == 0`) NEVER evict frames from `pinned_upper`.
+    pinned_upper: VecDeque<usize>,
     main_cap: usize,
+    upper_pin_cap: usize,
     ghost_queue: VecDeque<CacheKey>,
-    ghost_set: HashSet<CacheKey>,
+    ghost_set: HashSet<CacheKey, FastBuildHasher>,
     ghost_cap: usize,
     level_counts: [u64; 8],
 }
 
 impl Shard {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, pin_upper_branches: bool) -> Self {
         let small_cap = if cap >= 2 { (cap / 10).max(1) } else { cap };
         let main_cap = cap.saturating_sub(small_cap);
+        // Protect up to 50% of shard frames for upper branches (`level >= 1`); unused upper
+        // capacity remains 100% available to leaf pages (zero wasted RAM!).
+        let upper_pin_cap = if pin_upper_branches && cap >= 2 {
+            (cap / 2).max(1)
+        } else {
+            0
+        };
         let ghost_cap = cap;
-        let frames = vec![AlignedPage::zeroed(); cap];
+        let frames = (0..cap).map(|_| None).collect();
+        let freqs = (0..cap).map(|_| AtomicU8::new(0)).collect();
         let meta = vec![FrameMeta::default(); cap];
         let free_slots = (0..cap).rev().collect();
         Self {
             frames,
+            freqs,
             meta,
             free_slots,
-            index: HashMap::with_capacity(cap),
+            index: HashMap::with_capacity_and_hasher(cap, FastBuildHasher),
             small: VecDeque::with_capacity(small_cap + 1),
             main: VecDeque::with_capacity(main_cap + 1),
-            small_cap,
+            pinned_upper: VecDeque::with_capacity(upper_pin_cap.min(256) + 1),
             main_cap,
+            upper_pin_cap,
             ghost_queue: VecDeque::with_capacity(ghost_cap + 1),
-            ghost_set: HashSet::with_capacity(ghost_cap),
+            ghost_set: HashSet::with_capacity_and_hasher(ghost_cap, FastBuildHasher),
             ghost_cap,
             level_counts: [0; 8],
         }
     }
 
+    fn release_slot(&mut self, slot: usize, evictions: &AtomicU64) -> usize {
+        let old = self.meta[slot];
+        self.index.remove(&old.key);
+        let lvl = (old.level as usize).min(7);
+        self.level_counts[lvl] = self.level_counts[lvl].saturating_sub(1);
+        self.meta[slot].queue = QueueKind::Free;
+        self.frames[slot] = None;
+        self.freqs[slot].store(0, Ordering::Relaxed);
+        evictions.fetch_add(1, Ordering::Relaxed);
+        slot
+    }
+
     fn evict_main(&mut self, evictions: &AtomicU64) -> Option<usize> {
         while let Some(slot) = self.main.pop_front() {
-            if self.meta[slot].freq > 0 {
-                self.meta[slot].freq -= 1;
+            let f = self.freqs[slot].load(Ordering::Relaxed);
+            if f > 0 {
+                self.freqs[slot].store(f - 1, Ordering::Relaxed);
                 self.main.push_back(slot);
             } else {
-                let old = self.meta[slot];
-                self.index.remove(&old.key);
-                let lvl = (old.level as usize).min(7);
-                self.level_counts[lvl] = self.level_counts[lvl].saturating_sub(1);
-                self.meta[slot].queue = QueueKind::Free;
-                evictions.fetch_add(1, Ordering::Relaxed);
-                return Some(slot);
+                return Some(self.release_slot(slot, evictions));
             }
         }
         None
     }
 
-    fn evict_small(
-        &mut self,
-        evictions: &AtomicU64,
-        promotions: &AtomicU64,
-    ) -> Option<usize> {
-        while let Some(slot) = self.small.pop_front() {
-            if self.meta[slot].freq >= 2 && self.main_cap > 0 {
-                // Promote hot page from small FIFO to main FIFO.
-                self.meta[slot].freq = 0;
-                self.meta[slot].queue = QueueKind::Main;
-                promotions.fetch_add(1, Ordering::Relaxed);
-                if self.main.len() >= self.main_cap
-                    && let Some(victim) = self.evict_main(evictions)
-                {
-                    self.free_slots.push(victim);
-                }
-                self.main.push_back(slot);
-                if let Some(freed) = self.free_slots.pop() {
-                    return Some(freed);
-                }
+    fn evict_pinned_upper(&mut self, evictions: &AtomicU64) -> Option<usize> {
+        while let Some(slot) = self.pinned_upper.pop_front() {
+            let f = self.freqs[slot].load(Ordering::Relaxed);
+            if f > 0 {
+                self.freqs[slot].store(f - 1, Ordering::Relaxed);
+                self.pinned_upper.push_back(slot);
             } else {
-                // Evict from small FIFO and record key in ghost FIFO.
-                let old = self.meta[slot];
-                self.index.remove(&old.key);
-                let lvl = (old.level as usize).min(7);
-                self.level_counts[lvl] = self.level_counts[lvl].saturating_sub(1);
-                self.meta[slot].queue = QueueKind::Free;
-                evictions.fetch_add(1, Ordering::Relaxed);
-                self.push_ghost(old.key);
-                return Some(slot);
+                return Some(self.release_slot(slot, evictions));
             }
         }
         None
@@ -149,31 +196,96 @@ impl Shard {
         self.ghost_set.insert(key);
     }
 
+    fn evict_small(&mut self, evictions: &AtomicU64, promotions: &AtomicU64) -> Option<usize> {
+        while let Some(slot) = self.small.pop_front() {
+            if self.freqs[slot].load(Ordering::Relaxed) > 0 && self.main_cap > 0 {
+                self.freqs[slot].store(0, Ordering::Relaxed);
+                if self.main.len() >= self.main_cap
+                    && let Some(evicted_slot) = self.evict_main(evictions)
+                {
+                    self.free_slots.push(evicted_slot);
+                }
+                self.meta[slot].queue = QueueKind::Main;
+                self.main.push_back(slot);
+                promotions.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let key = self.meta[slot].key;
+                let evicted = self.release_slot(slot, evictions);
+                self.push_ghost(key);
+                return Some(evicted);
+            }
+        }
+        None
+    }
+
     fn insert(
         &mut self,
         key: CacheKey,
-        page: &AlignedPage,
+        page: Arc<AlignedPage>,
         level: u8,
         evictions: &AtomicU64,
         promotions: &AtomicU64,
         ghost_hits: &AtomicU64,
     ) {
-        if self.frames.is_empty() {
-            return;
-        }
         if let Some(&slot) = self.index.get(&key) {
-            self.meta[slot].freq = (self.meta[slot].freq + 1).min(3);
+            let f = self.freqs[slot].load(Ordering::Relaxed);
+            if f < 3 {
+                self.freqs[slot].store(f + 1, Ordering::Relaxed);
+            }
             return;
         }
 
+        // Upper-tree branch page admission (`level >= 1`): admit into protected pinned tier
+        // whenever upper-branch pinning is enabled, so cold leaf scans can NEVER evict branches!
+        if level >= 1 && self.upper_pin_cap > 0 {
+            let slot = if self.pinned_upper.len() >= self.upper_pin_cap {
+                self.evict_pinned_upper(evictions)
+                    .or_else(|| self.free_slots.pop())
+                    .or_else(|| self.evict_small(evictions, promotions))
+                    .or_else(|| self.evict_main(evictions))
+            } else {
+                self.free_slots
+                    .pop()
+                    .or_else(|| self.evict_small(evictions, promotions))
+                    .or_else(|| self.evict_main(evictions))
+                    .or_else(|| self.evict_pinned_upper(evictions))
+            };
+            let Some(slot) = slot else {
+                return;
+            };
+            self.frames[slot] = Some(page);
+            self.freqs[slot].store(3, Ordering::Relaxed);
+            self.meta[slot] = FrameMeta {
+                key,
+                level,
+                queue: QueueKind::PinnedUpper,
+            };
+            self.pinned_upper.push_back(slot);
+            self.index.insert(key, slot);
+            let lvl = (level as usize).min(7);
+            self.level_counts[lvl] += 1;
+            return;
+        }
+
+        // Standard S3-FIFO admission for leaf pages (`level == 0`) or unpinned mode.
         let in_ghost = self.ghost_set.remove(&key);
         if in_ghost {
             ghost_hits.fetch_add(1, Ordering::Relaxed);
         }
         let target_main = in_ghost && self.main_cap > 0;
 
-        let slot = if target_main {
-            if self.main.len() >= self.main_cap {
+        // Effective dynamic leaf capacity shrinks only by the currently resident pinned branches,
+        // so 100% of unused upper capacity stays available for leaves!
+        let leaf_avail = self.frames.len().saturating_sub(self.pinned_upper.len());
+        let eff_small_cap = if leaf_avail >= 2 {
+            (leaf_avail / 10).max(1)
+        } else {
+            leaf_avail
+        };
+        let eff_main_cap = leaf_avail.saturating_sub(eff_small_cap);
+
+        let slot = if target_main && eff_main_cap > 0 {
+            if self.main.len() >= eff_main_cap {
                 self.evict_main(evictions)
                     .or_else(|| self.free_slots.pop())
                     .or_else(|| self.evict_small(evictions, promotions))
@@ -183,7 +295,7 @@ impl Shard {
                     .or_else(|| self.evict_small(evictions, promotions))
                     .or_else(|| self.evict_main(evictions))
             }
-        } else if self.small.len() >= self.small_cap {
+        } else if self.small.len() >= eff_small_cap && eff_small_cap > 0 {
             self.evict_small(evictions, promotions)
                 .or_else(|| self.free_slots.pop())
                 .or_else(|| self.evict_main(evictions))
@@ -195,23 +307,20 @@ impl Shard {
         };
 
         let Some(slot) = slot else {
+            // Only pinned upper pages exist in this tiny shard; do NOT evict pinned branches for a leaf!
             return;
         };
 
-        self.frames[slot].0.copy_from_slice(&page.0);
-        let queue = if target_main {
+        self.frames[slot] = Some(page);
+        self.freqs[slot].store(0, Ordering::Relaxed);
+        let queue = if target_main && eff_main_cap > 0 {
             self.main.push_back(slot);
             QueueKind::Main
         } else {
             self.small.push_back(slot);
             QueueKind::Small
         };
-        self.meta[slot] = FrameMeta {
-            key,
-            freq: 0,
-            level,
-            queue,
-        };
+        self.meta[slot] = FrameMeta { key, level, queue };
         self.index.insert(key, slot);
         let lvl = (level as usize).min(7);
         self.level_counts[lvl] += 1;
@@ -221,12 +330,14 @@ impl Shard {
         self.index.clear();
         self.small.clear();
         self.main.clear();
+        self.pinned_upper.clear();
         self.ghost_queue.clear();
         self.ghost_set.clear();
         self.free_slots.clear();
         for i in (0..self.frames.len()).rev() {
+            self.frames[i] = None;
+            self.freqs[i].store(0, Ordering::Relaxed);
             self.meta[i].queue = QueueKind::Free;
-            self.meta[i].freq = 0;
             self.free_slots.push(i);
         }
         self.level_counts = [0; 8];
@@ -239,6 +350,7 @@ pub struct CacheStats {
     pub budget_bytes: usize,
     pub capacity_frames: usize,
     pub resident_frames: usize,
+    pub pinned_upper_frames: usize,
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
@@ -247,14 +359,21 @@ pub struct CacheStats {
     pub resident_by_level: [u64; 8],
 }
 
-/// Fixed-budget sharded S3-FIFO page cache per ARCHITECTURE.md §4.
+/// Fixed-budget sharded, read-mostly, zero-copy S3-FIFO page cache with pinned upper-branch
+/// protection.
 ///
-/// Charges page frames, metadata, hash table slots, queue nodes, and ghost keys
-/// strictly against `cache_bytes` at construction time.
+/// - **Zero-copy hits:** Pages are stored as immutable `Arc<AlignedPage>`, avoiding 4 KiB
+///   `memcpy` on cache hits and on `Arc`-owned disk admissions.
+/// - **Concurrent readers (`RwLock` + saturated `AtomicU8`):** All reader threads access the
+///   root and internal `BranchPage`s concurrently under shared read locks with read-before-write
+///   frequency counters (eliminating cache-line ping-pong across 16+ cores).
+/// - **Pinned upper-branch tier:** `BranchPage`s (`level >= 1`) are protected from cold leaf
+///   eviction while letting 100% of unused upper capacity serve leaves.
 pub struct S3FifoPageCache {
-    shards: Vec<Mutex<Shard>>,
+    shards: Vec<RwLock<Shard>>,
     budget_bytes: usize,
     capacity_frames: usize,
+    pin_upper_branches: bool,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -262,17 +381,23 @@ pub struct S3FifoPageCache {
     ghost_hits: AtomicU64,
 }
 
-/// Conservative per-frame memory overhead (page + meta + HashMap + queues + ghost key).
+/// Conservative per-frame memory overhead (page + Arc + meta + HashMap + queues + ghost key).
 const BYTES_PER_FRAME_BUDGET: usize = PAGE_SIZE + 256;
 
 impl S3FifoPageCache {
+    /// Construct a cache with upper-branch pinning enabled by default.
     pub fn new(cache_bytes: usize) -> Self {
+        Self::with_options(cache_bytes, true)
+    }
+
+    pub fn with_options(cache_bytes: usize, pin_upper_branches: bool) -> Self {
         let total_frames = cache_bytes / BYTES_PER_FRAME_BUDGET;
         if total_frames == 0 {
             return Self {
                 shards: Vec::new(),
                 budget_bytes: cache_bytes,
                 capacity_frames: 0,
+                pin_upper_branches,
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
                 evictions: AtomicU64::new(0),
@@ -281,7 +406,9 @@ impl S3FifoPageCache {
             };
         }
 
-        let shard_count = if total_frames >= 64 {
+        let shard_count = if total_frames >= 256 {
+            64
+        } else if total_frames >= 64 {
             16
         } else if total_frames >= 16 {
             4
@@ -294,13 +421,14 @@ impl S3FifoPageCache {
         let mut shards = Vec::with_capacity(shard_count);
         for i in 0..shard_count {
             let cap = base + usize::from(i < rem);
-            shards.push(Mutex::new(Shard::new(cap)));
+            shards.push(RwLock::new(Shard::new(cap, pin_upper_branches)));
         }
 
         Self {
             shards,
             budget_bytes: cache_bytes,
             capacity_frames: total_frames,
+            pin_upper_branches,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -315,14 +443,53 @@ impl S3FifoPageCache {
     }
 
     #[inline]
+    pub fn pin_upper_branches(&self) -> bool {
+        self.pin_upper_branches
+    }
+
+    #[inline]
     fn shard_idx(&self, key: CacheKey) -> usize {
         let mut h = key.page_id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         h ^= key.birth_generation.wrapping_mul(0xbf58_476d_1ce4_e5b9);
         h ^= key.instance_id;
-        ((h ^ (h >> 32)) as usize) % self.shards.len()
+        ((h ^ (h >> 32)) as usize) & (self.shards.len() - 1)
     }
 
-    /// Probe the cache and run `f(&AlignedPage)` under a short shard lock without copying the page.
+    /// Check whether a page is currently resident without modifying hit/miss counters.
+    #[inline]
+    pub fn contains(&self, key: CacheKey) -> bool {
+        if self.shards.is_empty() {
+            return false;
+        }
+        let shard = self.shards[self.shard_idx(key)].read().unwrap();
+        shard.index.contains_key(&key)
+    }
+
+    /// Zero-copy cache probe returning a shared `Arc<AlignedPage>` under a shared read lock.
+    #[inline]
+    pub fn get(&self, key: CacheKey) -> Option<Arc<AlignedPage>> {
+        if self.shards.is_empty() {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let shard = self.shards[self.shard_idx(key)].read().unwrap();
+        if let Some(&slot) = shard.index.get(&key)
+            && let Some(ref page) = shard.frames[slot]
+        {
+            let cur = shard.freqs[slot].load(Ordering::Relaxed);
+            if cur < 3 {
+                shard.freqs[slot].store(cur + 1, Ordering::Relaxed);
+            }
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(Arc::clone(page));
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    /// Probe the cache and run `f(&AlignedPage)` under a shared read lock (zero copy,
+    /// concurrent across all reader threads even on the exact same root/branch page).
+    #[inline]
     pub fn get_with<T, F>(&self, key: CacheKey, f: F) -> Option<T>
     where
         F: FnOnce(&AlignedPage) -> T,
@@ -331,22 +498,28 @@ impl S3FifoPageCache {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let mut shard = self.shards[self.shard_idx(key)].lock().unwrap();
-        if let Some(&slot) = shard.index.get(&key) {
-            shard.meta[slot].freq = (shard.meta[slot].freq + 1).min(3);
+        let shard = self.shards[self.shard_idx(key)].read().unwrap();
+        if let Some(&slot) = shard.index.get(&key)
+            && let Some(ref page) = shard.frames[slot]
+        {
+            // Read-before-write avoids cache-line dirtying on hot saturated root/branch pages.
+            let cur = shard.freqs[slot].load(Ordering::Relaxed);
+            if cur < 3 {
+                shard.freqs[slot].store(cur + 1, Ordering::Relaxed);
+            }
             self.hits.fetch_add(1, Ordering::Relaxed);
-            return Some(f(&shard.frames[slot]));
+            return Some(f(page));
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
-    /// Admit a verified committed page with its tree level (`0` = data, `>=1` = branch).
-    pub fn insert(&self, key: CacheKey, page: &AlignedPage, level: u8) {
+    /// Zero-copy admission of a verified committed `Arc<AlignedPage>` with its tree level.
+    pub fn insert_arc(&self, key: CacheKey, page: Arc<AlignedPage>, level: u8) {
         if self.shards.is_empty() {
             return;
         }
-        let mut shard = self.shards[self.shard_idx(key)].lock().unwrap();
+        let mut shard = self.shards[self.shard_idx(key)].write().unwrap();
         shard.insert(
             key,
             page,
@@ -357,10 +530,18 @@ impl S3FifoPageCache {
         );
     }
 
+    /// Admit a verified committed page with its tree level (`0` = data, `>=1` = branch).
+    pub fn insert(&self, key: CacheKey, page: &AlignedPage, level: u8) {
+        if self.shards.is_empty() {
+            return;
+        }
+        self.insert_arc(key, Arc::new(page.clone()), level);
+    }
+
     /// Clear all cached pages (useful for cold-cache benchmarks).
     pub fn clear(&self) {
         for shard in &self.shards {
-            shard.lock().unwrap().clear();
+            shard.write().unwrap().clear();
         }
     }
 
@@ -375,10 +556,12 @@ impl S3FifoPageCache {
 
     pub fn stats(&self) -> CacheStats {
         let mut resident_frames = 0usize;
+        let mut pinned_upper_frames = 0usize;
         let mut resident_by_level = [0u64; 8];
         for shard in &self.shards {
-            let s = shard.lock().unwrap();
+            let s = shard.read().unwrap();
             resident_frames += s.index.len();
+            pinned_upper_frames += s.pinned_upper.len();
             for (dst, src) in resident_by_level.iter_mut().zip(s.level_counts.iter()) {
                 *dst += *src;
             }
@@ -387,6 +570,7 @@ impl S3FifoPageCache {
             budget_bytes: self.budget_bytes,
             capacity_frames: self.capacity_frames,
             resident_frames,
+            pinned_upper_frames,
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),

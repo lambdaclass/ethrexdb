@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::{JoinHandle, ThreadId};
 
+use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use thiserror::Error;
 
@@ -30,7 +31,7 @@ use crate::ring::{
 };
 use crate::row_cache::{HotRowCache, RowCacheStats};
 use crate::tree::{
-    self, CompactionReport, MutationMetrics, TraversalStats, TreeError, TreeStats,
+    self, CompactionReport, MutationMetrics, PrefixJumpTable, TraversalStats, TreeError, TreeStats,
 };
 
 #[derive(Debug, Error)]
@@ -482,6 +483,8 @@ struct DbInner {
     store: Arc<dyn PageStore>,
     cache: Arc<S3FifoPageCache>,
     row_cache: Arc<HotRowCache>,
+    /// Lock-free O(1) 16-bit upper-tree prefix jump index for the active `DiskVersion`.
+    jump_table: ArcSwapOption<PrefixJumpTable>,
     ring: ReorgRing,
     config: Config,
     /// Exclusive ownership lease for `store.instance_id()`, shared with every `ReadSnapshot`.
@@ -586,6 +589,27 @@ impl Drop for WaiterCleanupGuard<'_> {
 }
 
 impl DbInner {
+    #[inline]
+    fn try_load_jump_table(&self, disk: &DiskVersion) -> Option<Arc<PrefixJumpTable>> {
+        let cur = self.jump_table.load_full()?;
+        if cur.physical_root == disk.physical_root {
+            Some(cur)
+        } else {
+            None
+        }
+    }
+
+    fn refresh_jump_table(&self, disk: &DiskVersion) {
+        let jt = tree::build_prefix_jump_table(
+            disk.physical_root,
+            disk.next_id,
+            self.store.as_ref(),
+            &self.cache,
+        )
+        .map(Arc::new);
+        self.jump_table.store(jt);
+    }
+
     fn lock_ckpt(&self) -> Result<MutexGuard<'_, CheckpointState>> {
         self.checkpoint_lock
             .lock()
@@ -738,6 +762,7 @@ impl DbInner {
             free_list_head: fl_head,
             next_id: new_next_id,
         });
+        self.refresh_jump_table(&new_disk);
         let receipt = Durable {
             generation: new_gen,
             block: target_block,
@@ -929,10 +954,18 @@ impl Database {
             eff_og_bytes,
             initial_disk.generation,
         ));
+        let initial_jump = tree::build_prefix_jump_table(
+            initial_disk.physical_root,
+            initial_disk.next_id,
+            store.as_ref(),
+            &cache,
+        )
+        .map(Arc::new);
         let inner = Arc::new(DbInner {
             store,
             cache,
             row_cache,
+            jump_table: ArcSwapOption::new(initial_jump),
             ring,
             config,
             lease,
@@ -1475,12 +1508,14 @@ impl Database {
             }
         };
 
+        let jump_table = self.inner.try_load_jump_table(&published.disk);
         Ok(ReadSnapshot {
             published,
             overlay_end,
             store: Arc::clone(&self.inner.store),
             cache: Arc::clone(&self.inner.cache),
             row_cache: Arc::clone(&self.inner.row_cache),
+            jump_table,
             _lease: Arc::clone(&self.inner.lease),
         })
     }
@@ -1696,12 +1731,14 @@ impl Database {
                         break;
                     }
                 } else {
+                    let jump_table = self.inner.try_load_jump_table(&cur.disk);
                     let snap = ReadSnapshot {
                         overlay_end: cur.tip,
                         published: cur,
                         store: Arc::clone(&self.inner.store),
                         cache: Arc::clone(&self.inner.cache),
                         row_cache: Arc::clone(&self.inner.row_cache),
+                        jump_table,
                         _lease: Arc::clone(&self.inner.lease),
                     };
                     (Some((head, snap)), None)
@@ -2155,6 +2192,7 @@ impl Database {
             free_list_head: fl_head,
             next_id: new_next_id,
         });
+        self.inner.refresh_jump_table(&new_disk);
         let tail_reclaimed = next_alloc.tail_reclaimed_pages().saturating_sub(tail_before);
         ckpt.live_versions.push(Arc::downgrade(&new_disk));
         ckpt.valid_slot_gens[root_slot as usize] = Some(new_gen);
@@ -2241,6 +2279,21 @@ impl Database {
         self.inner.cache.reset_stats();
         self.inner.row_cache.clear();
         self.inner.row_cache.reset_stats();
+        self.inner.jump_table.store(None);
+    }
+
+    /// Rebuild the lock-free O(1) upper-prefix jump table for the current durable disk root.
+    pub fn rebuild_prefix_jump_table(&self) {
+        let disk = self.inner.ring.load().disk.clone();
+        self.inner.refresh_jump_table(&disk);
+    }
+
+    /// Inspect the active O(1) upper-prefix jump table's `(target_count, min_target_level)`.
+    pub fn prefix_jump_table_info(&self) -> Option<(usize, u8)> {
+        self.inner
+            .jump_table
+            .load_full()
+            .map(|jt| (jt.target_count(), jt.min_target_level()))
     }
 
     /// Current I/O telemetry counters from the underlying `PageStore`.
@@ -2299,6 +2352,7 @@ pub struct ReadSnapshot {
     store: Arc<dyn PageStore>,
     cache: Arc<S3FifoPageCache>,
     row_cache: Arc<HotRowCache>,
+    jump_table: Option<Arc<PrefixJumpTable>>,
     _lease: Arc<StoreLease>,
 }
 
@@ -2328,8 +2382,46 @@ impl ReadSnapshot {
     }
 
     /// Lookup a single flat account state.
+    #[inline]
     pub fn account(&self, a: AccountHash) -> Result<Option<AccountState>> {
         Ok(self.account_row(a)?.map(|r| r.account))
+    }
+
+    /// Ultra-fast native zero-RLP typed account lookup backed directly by `HotRowCache` +
+    /// O(1) prefix-jump `point_get_with_jump` (zero `Vec<u8>`, zero RLP encode/decode).
+    #[inline]
+    pub fn get_account_direct(&self, hashed_addr: AccountHash) -> Result<Option<AccountState>> {
+        self.account(hashed_addr)
+    }
+
+    /// Native zero-RLP typed account lookup accepting raw 32-byte `keccak256(address)`.
+    #[inline]
+    pub fn get_account_by_bytes(&self, hashed_addr: &[u8; 32]) -> Result<Option<AccountState>> {
+        self.account(AccountHash(H256(*hashed_addr)))
+    }
+
+    /// Ultra-fast native zero-RLP typed storage lookup returning big-endian `[u8; 32]` directly
+    /// from `HotRowCache` / `OwnerGen` / `point_get_with_jump` (zero `Vec<u8>`, zero RLP).
+    #[inline]
+    pub fn get_storage_direct(
+        &self,
+        hashed_addr: AccountHash,
+        hashed_slot: SlotHash,
+    ) -> Result<Option<[u8; 32]>> {
+        Ok(self.storage(hashed_addr, hashed_slot)?.map(|v| v.0))
+    }
+
+    /// Native zero-RLP typed storage lookup accepting raw 32-byte hashed address and slot.
+    #[inline]
+    pub fn get_storage_by_bytes(
+        &self,
+        hashed_addr: &[u8; 32],
+        hashed_slot: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>> {
+        self.get_storage_direct(
+            AccountHash(H256(*hashed_addr)),
+            SlotHash(H256(*hashed_slot)),
+        )
     }
 
     fn account_row(&self, a: AccountHash) -> Result<Option<FlatAccountRow>> {
@@ -2342,12 +2434,13 @@ impl ReadSnapshot {
                     return Ok(hit);
                 }
                 let key = DbKey::flat_account(a);
-                let decoded = tree::point_get_with(
+                let decoded = tree::point_get_with_jump(
                     self.published.disk.physical_root,
                     self.published.disk.next_id,
                     &key,
                     self.store.as_ref(),
                     &self.cache,
+                    self.jump_table.as_deref(),
                     |opt| match opt {
                         Some(bytes) => FlatAccountRow::decode(bytes)
                             .map(Some)
@@ -2370,7 +2463,7 @@ impl ReadSnapshot {
     }
 
     /// Resolve only the live `storage_generation` of `a` using the ultra-compact `OwnerGen`
-    /// index before falling back to a single zero-alloc `point_get_with` disk walk.
+    /// index before falling back to a single zero-alloc `point_get_with_jump` disk walk.
     #[inline]
     fn owner_storage_gen(&self, a: AccountHash) -> Result<Option<u64>> {
         match lookup_account_in_overlays(self.overlays(), a) {
@@ -2393,12 +2486,13 @@ impl ReadSnapshot {
             }
         }
         let key = DbKey::flat_account(a);
-        let decoded = tree::point_get_with(
+        let decoded = tree::point_get_with_jump(
             self.published.disk.physical_root,
             self.published.disk.next_id,
             &key,
             self.store.as_ref(),
             &self.cache,
+            self.jump_table.as_deref(),
             |opt| match opt {
                 Some(bytes) => FlatAccountRow::decode(bytes)
                     .map(Some)
@@ -2452,12 +2546,13 @@ impl ReadSnapshot {
                     return Ok(hit);
                 }
                 let key = DbKey::flat_storage(a, s);
-                let row = tree::point_get_with(
+                let row = tree::point_get_with_jump(
                     self.published.disk.physical_root,
                     self.published.disk.next_id,
                     &key,
                     self.store.as_ref(),
                     &self.cache,
+                    self.jump_table.as_deref(),
                     |opt| match opt {
                         Some(bytes) => FlatStorageRow::decode(bytes)
                             .map(Some)
@@ -2492,12 +2587,13 @@ impl ReadSnapshot {
                 match lookup_state_node_in_overlays(self.overlays(), path) {
                     OverlayHit::Resolved(Some(node)) => Ok(f(Some(node.rlp.as_ref()))),
                     OverlayHit::Resolved(None) => Ok(f(None)),
-                    OverlayHit::Fallthrough => tree::point_get_with(
+                    OverlayHit::Fallthrough => tree::point_get_with_jump(
                         self.published.disk.physical_root,
                         self.published.disk.next_id,
                         &db_key,
                         self.store.as_ref(),
                         &self.cache,
+                        self.jump_table.as_deref(),
                         |opt| match opt {
                             Some(bytes) => {
                                 let rlp = NodeValue::decode_rlp_fast(bytes)?;
@@ -2548,12 +2644,13 @@ impl ReadSnapshot {
                             let Some(owner_gen) = self.owner_storage_gen(*account)? else {
                                 return Ok(f(None));
                             };
-                            tree::point_get_with(
+                            tree::point_get_with_jump(
                                 self.published.disk.physical_root,
                                 self.published.disk.next_id,
                                 &db_key,
                                 self.store.as_ref(),
                                 &self.cache,
+                                self.jump_table.as_deref(),
                                 |opt| match opt {
                                     Some(bytes) => {
                                         let (sg, rlp) = StorageNodeRow::decode_fast(bytes)?;
@@ -2568,12 +2665,13 @@ impl ReadSnapshot {
                                 return Ok(f(None));
                             };
                             let synth_empty = owner_row.account.storage_root == EMPTY_TRIE_HASH;
-                            tree::point_get_with(
+                            tree::point_get_with_jump(
                                 self.published.disk.physical_root,
                                 self.published.disk.next_id,
                                 &db_key,
                                 self.store.as_ref(),
                                 &self.cache,
+                                self.jump_table.as_deref(),
                                 |opt| match opt {
                                     Some(bytes) => {
                                         let (sg, rlp) = StorageNodeRow::decode_fast(bytes)?;
@@ -2648,12 +2746,13 @@ impl ReadSnapshot {
             return (out, TraversalStats::default());
         }
 
-        let stats = tree::multi_get_with(
+        let stats = tree::multi_get_with_jump(
             self.published.disk.physical_root,
             self.published.disk.next_id,
             &disk_keys,
             self.store.as_ref(),
             &self.cache,
+            self.jump_table.as_deref(),
             |disk_idx, res| {
                 let (pos, acct) = disk_positions[disk_idx];
                 out[pos] = match res {
@@ -2786,12 +2885,13 @@ impl ReadSnapshot {
         let stats = if disk_keys.is_empty() {
             TraversalStats::default()
         } else {
-            tree::multi_get_with(
+            tree::multi_get_with_jump(
                 self.published.disk.physical_root,
                 self.published.disk.next_id,
                 &disk_keys,
                 self.store.as_ref(),
                 &self.cache,
+                self.jump_table.as_deref(),
                 |disk_idx, res| {
                     if is_owner_idx[disk_idx] {
                         let owner = owner_at_idx[disk_idx];
@@ -3017,12 +3117,13 @@ impl ReadSnapshot {
             return TraversalStats::default();
         }
 
-        tree::prefetch_keys(
+        tree::prefetch_keys_with_jump(
             self.published.disk.physical_root,
             self.published.disk.next_id,
             &disk_keys,
             self.store.as_ref(),
             &self.cache,
+            self.jump_table.as_deref(),
         )
     }
 
@@ -3162,12 +3263,13 @@ impl ReadSnapshot {
         let stats = if disk_keys.is_empty() {
             TraversalStats::default()
         } else {
-            tree::multi_get_with(
+            tree::multi_get_with_jump(
                 self.published.disk.physical_root,
                 self.published.disk.next_id,
                 &disk_keys,
                 self.store.as_ref(),
                 &self.cache,
+                self.jump_table.as_deref(),
                 |disk_idx, res| match disk_kinds[disk_idx] {
                     DiskKind::Owner(owner) => {
                         let dec = match res {
@@ -3618,12 +3720,13 @@ impl ReadSnapshot {
         let stats = if disk_keys.is_empty() {
             TraversalStats::default()
         } else {
-            tree::multi_get_with(
+            tree::multi_get_with_jump(
                 self.published.disk.physical_root,
                 self.published.disk.next_id,
                 &disk_keys,
                 self.store.as_ref(),
                 &self.cache,
+                self.jump_table.as_deref(),
                 |disk_idx, res| match disk_kinds[disk_idx] {
                     TrieDiskKind::Owner(owner) => {
                         let dec = match res {
@@ -3884,12 +3987,13 @@ impl ParentStateView for ReadSnapshot {
         }
         if !disk_keys.is_empty() {
             let mut first_err: Option<DiffError> = None;
-            let _ = tree::multi_get_with(
+            let _ = tree::multi_get_with_jump(
                 self.published.disk.physical_root,
                 self.published.disk.next_id,
                 &disk_keys,
                 self.store.as_ref(),
                 &self.cache,
+                self.jump_table.as_deref(),
                 |disk_idx, res| {
                     if first_err.is_some() {
                         return;
@@ -3936,12 +4040,13 @@ impl ParentStateView for ReadSnapshot {
             OverlayHit::Resolved(opt) => Ok(opt),
             OverlayHit::Fallthrough => {
                 let key = DbKey::state_node(*path)?;
-                tree::point_get_with(
+                tree::point_get_with_jump(
                     self.published.disk.physical_root,
                     self.published.disk.next_id,
                     &key,
                     self.store.as_ref(),
                     &self.cache,
+                    self.jump_table.as_deref(),
                     |opt| match opt {
                         Some(bytes) => Ok(Some(NodeValue::decode(bytes)?)),
                         None => Ok(None),
@@ -3964,12 +4069,13 @@ impl ParentStateView for ReadSnapshot {
             OverlayHit::Resolved(opt) => Ok(opt.filter(|r| r.storage_generation == owner.storage_generation)),
             OverlayHit::Fallthrough => {
                 let key = DbKey::storage_node(account, *path)?;
-                tree::point_get_with(
+                tree::point_get_with_jump(
                     self.published.disk.physical_root,
                     self.published.disk.next_id,
                     &key,
                     self.store.as_ref(),
                     &self.cache,
+                    self.jump_table.as_deref(),
                     |opt| match opt {
                         Some(bytes) => {
                             let sr = StorageNodeRow::decode(bytes)?;

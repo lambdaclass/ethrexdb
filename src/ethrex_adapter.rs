@@ -129,6 +129,38 @@ impl EthrexStateView {
         self.snapshot.account(hash_address(address))
     }
 
+    /// Native zero-RLP typed account lookup by pre-hashed `AccountHash`.
+    #[inline]
+    pub fn get_account_direct(&self, hashed_addr: AccountHash) -> Result<Option<AccountState>> {
+        self.snapshot.get_account_direct(hashed_addr)
+    }
+
+    /// Native zero-RLP typed account lookup by raw 32-byte `keccak256(address)`.
+    #[inline]
+    pub fn get_account_by_bytes(&self, hashed_addr: &[u8; 32]) -> Result<Option<AccountState>> {
+        self.snapshot.get_account_by_bytes(hashed_addr)
+    }
+
+    /// Native zero-RLP typed storage lookup returning big-endian `[u8; 32]`.
+    #[inline]
+    pub fn get_storage_direct(
+        &self,
+        hashed_addr: AccountHash,
+        hashed_slot: SlotHash,
+    ) -> Result<Option<[u8; 32]>> {
+        self.snapshot.get_storage_direct(hashed_addr, hashed_slot)
+    }
+
+    /// Native zero-RLP typed storage lookup accepting raw 32-byte hashed address and slot.
+    #[inline]
+    pub fn get_storage_by_bytes(
+        &self,
+        hashed_addr: &[u8; 32],
+        hashed_slot: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>> {
+        self.snapshot.get_storage_by_bytes(hashed_addr, hashed_slot)
+    }
+
     /// Mirrors `ethrex_storage::StateView::account_states_batch`: hashes each 20-byte address
     /// once and resolves all accounts in a single batched physical traversal.
     pub fn account_states_batch(&self, addresses: &[Address]) -> Batch<AccountState> {

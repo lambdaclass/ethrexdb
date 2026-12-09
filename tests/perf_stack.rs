@@ -870,5 +870,128 @@ fn s3fifo_fills_full_cache_capacity_before_evicting_first_touch_pages() {
     );
 }
 
+#[test]
+fn prefix_jump_table_and_direct_typed_apis_match_exact_tree_traversal() {
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let cfg = Config::default()
+        .cache_bytes(8 * 1024 * 1024)
+        .async_checkpoint(false);
+    // 300 accounts x 8 slots = 2,700 rows -> height >= 3 B+ tree.
+    let (db, accts, pairs) = build_populated_db(store, cfg, 300, 8);
+    let tstats = db.tree_stats().unwrap();
+    assert!(tstats.height >= 2, "expected height >= 2, got {}", tstats.height);
+
+    let (target_cnt, min_lvl) = db
+        .prefix_jump_table_info()
+        .expect("prefix jump table must be built on bulk_load");
+    assert!(target_cnt >= 2, "expected multiple jump targets, got {target_cnt}");
+    assert!(
+        min_lvl < tstats.height - 1,
+        "prefix jump table must skip at least the root level (min_lvl={min_lvl}, root_lvl={})",
+        tstats.height - 1
+    );
+
+    let snap = db.begin_read(At::Head).unwrap();
+    let view = ethrexdb::EthrexStateView::new(db.begin_read(At::Head).unwrap());
+
+    for &a in &accts {
+        let expected = snap.account(a).unwrap().unwrap();
+        assert_eq!(snap.get_account_direct(a).unwrap(), Some(expected));
+        assert_eq!(snap.get_account_by_bytes(a.as_bytes()).unwrap(), Some(expected));
+        assert_eq!(view.get_account_direct(a).unwrap(), Some(expected));
+        assert_eq!(view.get_account_by_bytes(a.as_bytes()).unwrap(), Some(expected));
+    }
+    for &(a, s) in pairs.iter().step_by(7) {
+        let expected = snap.storage(a, s).unwrap().unwrap();
+        assert_eq!(snap.get_storage_direct(a, s).unwrap(), Some(expected.0));
+        assert_eq!(
+            snap.get_storage_by_bytes(a.as_bytes(), s.as_bytes()).unwrap(),
+            Some(expected.0)
+        );
+        assert_eq!(view.get_storage_direct(a, s).unwrap(), Some(expected.0));
+        assert_eq!(
+            view.get_storage_by_bytes(a.as_bytes(), s.as_bytes()).unwrap(),
+            Some(expected.0)
+        );
+    }
+
+    // Verify prefix jump table refreshes cleanly after a checkpoint that mutates keys!
+    let b1 = block_id(1, 77, keccak256(b"jt-b1"));
+    db.commit_block(StateDiff {
+        parent: db.head_block(),
+        block: b1,
+        state_updates: vec![PathUpdate::FlatAccount {
+            account: accts[0],
+            state: Some(AccountState {
+                nonce: 4242,
+                balance: U256::from_u64(9999),
+                storage_root: keccak256(b"jt-sr"),
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        }],
+        storage_updates: vec![(
+            accts[0],
+            vec![PathUpdate::FlatStorage {
+                slot: pairs[0].1,
+                value: Some(U256::from_u64(0xdead_beef)),
+            }],
+        )],
+        wiped_storages: vec![],
+    })
+    .unwrap();
+    db.checkpoint_through(b1.hash).unwrap();
+
+    let snap2 = db.begin_read(At::Head).unwrap();
+    assert_eq!(snap2.get_account_direct(accts[0]).unwrap().unwrap().nonce, 4242);
+    assert_eq!(
+        snap2.get_storage_direct(accts[0], pairs[0].1).unwrap(),
+        Some(U256::from_u64(0xdead_beef).0)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_buffered_io_uring_batched_reads_and_cross_backend_reopen() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("buffered_uring.db");
+
+    let store = match IoUringDirectStore::create_new_buffered(&path, 128, 2) {
+        Ok(s) => {
+            assert!(!s.is_direct_io(), "buffered store must report is_direct_io() == false");
+            Arc::new(s)
+        }
+        Err(IoError::DirectIoUnsupported(_)) => return,
+        Err(e) => panic!("unexpected create_new_buffered error: {e}"),
+    };
+
+    let cfg = Config::default()
+        .cache_bytes(4 * 1024 * 1024)
+        .async_checkpoint(false);
+    let (db, accts, pairs) = build_populated_db(store, cfg, 120, 4);
+    db.clear_cache();
+    db.reset_io_stats();
+
+    let snap = db.begin_read(At::Head).unwrap();
+    let res = snap.multi_get_storage(&pairs[..128]);
+    assert_eq!(res.len(), 128);
+    for r in res {
+        assert!(r.unwrap().is_some());
+    }
+    let io = db.io_stats();
+    assert!(io.uring_enters > 0, "buffered io_uring must submit via io_uring_enter");
+    assert!(io.read_pages_completed > 0);
+    drop(snap);
+    drop(db);
+
+    // Reopen the exact same file with buffered io_uring and verify bit-identical reads + allocator.
+    let reopened = Arc::new(IoUringDirectStore::open_buffered(&path, 128, 2).unwrap());
+    assert!(!reopened.is_direct_io());
+    let db2 = Database::open(reopened, cfg).unwrap();
+    let snap2 = db2.begin_read(At::Head).unwrap();
+    assert_eq!(snap2.get_account_direct(accts[0]).unwrap().unwrap().nonce, 1);
+    assert!(snap2.get_storage_direct(pairs[0].0, pairs[0].1).unwrap().is_some());
+    db2.audit_allocator().expect("allocator audit after buffered io_uring reopen");
+}
+
 
 

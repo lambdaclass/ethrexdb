@@ -91,6 +91,8 @@ impl Default for FrameMeta {
 }
 
 struct Shard {
+    /// Maximum frame capacity for this shard (frames/metadata grow lazily on demand up to `cap`).
+    cap: usize,
     /// Immutable shared pages: zero 4 KiB `memcpy` on reads AND on `Arc<AlignedPage>` admissions.
     frames: Vec<Option<Arc<AlignedPage>>>,
     /// Optional L1-cache-resident `ParsedBranch` materialized for admitted `BranchPage`s (`level >= 1`).
@@ -116,8 +118,6 @@ struct Shard {
 
 impl Shard {
     fn new(cap: usize, pin_upper_branches: bool) -> Self {
-        let small_cap = if cap >= 2 { (cap / 10).max(1) } else { cap };
-        let main_cap = cap.saturating_sub(small_cap);
         // Protect up to 50% of shard frames for upper branches (`level >= 1`); unused upper
         // capacity remains 100% available to leaf pages (zero wasted RAM!).
         let upper_pin_cap = if pin_upper_branches && cap >= 2 {
@@ -126,29 +126,44 @@ impl Shard {
             0
         };
         let ghost_cap = cap;
-        let frames = (0..cap).map(|_| None).collect();
-        let branches = (0..cap).map(|_| None).collect();
-        let freqs = (0..cap).map(|_| AtomicU8::new(0)).collect();
-        let meta = vec![FrameMeta::default(); cap];
-        let free_slots = (0..cap).rev().collect();
+        // Demand-grow all backing vectors/maps lazily up to `cap` so startup & small working
+        // sets commit zero unused RSS!
         Self {
-            frames,
-            branches,
-            freqs,
-            meta,
-            free_slots,
-            index: HashMap::with_capacity_and_hasher(cap, FastBuildHasher),
-            small: VecDeque::with_capacity(small_cap + 1),
-            main: VecDeque::with_capacity(main_cap + 1),
-            pinned_upper: VecDeque::with_capacity(upper_pin_cap.min(256) + 1),
+            cap,
+            frames: Vec::new(),
+            branches: Vec::new(),
+            freqs: Vec::new(),
+            meta: Vec::new(),
+            free_slots: Vec::new(),
+            index: HashMap::with_hasher(FastBuildHasher),
+            small: VecDeque::new(),
+            main: VecDeque::new(),
+            pinned_upper: VecDeque::new(),
             upper_pin_cap,
-            ghost_queue: VecDeque::with_capacity(ghost_cap + 1),
-            ghost_set: HashSet::with_capacity_and_hasher(ghost_cap, FastBuildHasher),
+            ghost_queue: VecDeque::new(),
+            ghost_set: HashSet::with_hasher(FastBuildHasher),
             ghost_cap,
             level_counts: [0; 8],
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
+    }
+
+    /// Obtain a free slot by popping recycled slots first, otherwise lazily growing up to `cap`.
+    #[inline]
+    fn alloc_slot(&mut self) -> Option<usize> {
+        if let Some(slot) = self.free_slots.pop() {
+            return Some(slot);
+        }
+        if self.frames.len() < self.cap {
+            let slot = self.frames.len();
+            self.frames.push(None);
+            self.branches.push(None);
+            self.freqs.push(AtomicU8::new(0));
+            self.meta.push(FrameMeta::default());
+            return Some(slot);
+        }
+        None
     }
 
     fn release_slot(&mut self, slot: usize, evictions: &AtomicU64) -> usize {
@@ -252,7 +267,7 @@ impl Shard {
             return;
         }
 
-        let leaf_avail = self.frames.len().saturating_sub(self.pinned_upper.len());
+        let leaf_avail = self.cap.saturating_sub(self.pinned_upper.len());
         let eff_small_cap = if leaf_avail >= 2 {
             (leaf_avail / 10).max(1)
         } else {
@@ -265,12 +280,11 @@ impl Shard {
         if level >= 1 && self.upper_pin_cap > 0 {
             let slot = if self.pinned_upper.len() >= self.upper_pin_cap {
                 self.evict_pinned_upper(evictions)
-                    .or_else(|| self.free_slots.pop())
+                    .or_else(|| self.alloc_slot())
                     .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
                     .or_else(|| self.evict_main(evictions))
             } else {
-                self.free_slots
-                    .pop()
+                self.alloc_slot()
                     .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
                     .or_else(|| self.evict_main(evictions))
                     .or_else(|| self.evict_pinned_upper(evictions))
@@ -301,9 +315,9 @@ impl Shard {
         let target_main = in_ghost && eff_main_cap > 0;
 
         // S3-FIFO invariant (SOSP '23): NEVER evict a resident frame while free capacity remains!
-        // Only once the shard reaches 100% occupancy (`free_slots.is_empty()`) do we evict from
-        // `small` (whenever `small.len() >= eff_small_cap`) or `main`.
-        let slot = if let Some(free) = self.free_slots.pop() {
+        // Only once the shard reaches 100% occupancy (`alloc_slot()` returns `None`) do we evict
+        // from `small` (whenever `small.len() >= eff_small_cap`) or `main`.
+        let slot = if let Some(free) = self.alloc_slot() {
             Some(free)
         } else if target_main {
             if self.main.len() >= eff_main_cap {
@@ -350,13 +364,10 @@ impl Shard {
         self.ghost_queue.clear();
         self.ghost_set.clear();
         self.free_slots.clear();
-        for i in (0..self.frames.len()).rev() {
-            self.frames[i] = None;
-            self.branches[i] = None;
-            self.freqs[i].store(0, Ordering::Relaxed);
-            self.meta[i].queue = QueueKind::Free;
-            self.free_slots.push(i);
-        }
+        self.frames.clear();
+        self.branches.clear();
+        self.freqs.clear();
+        self.meta.clear();
         self.level_counts = [0; 8];
     }
 }

@@ -64,6 +64,7 @@ struct ClockEntry<K, V> {
 }
 
 struct ClockShard<K, V> {
+    cap: usize,
     entries: Vec<ClockEntry<K, V>>,
     freqs: Vec<AtomicU8>,
     index: HashMap<K, usize, FastBuildHasher>,
@@ -73,20 +74,14 @@ struct ClockShard<K, V> {
 
 impl<K: Copy + Eq + std::hash::Hash + Default, V: Clone + Default> ClockShard<K, V> {
     fn new(cap: usize) -> Self {
-        let entries = (0..cap)
-            .map(|_| ClockEntry {
-                key: K::default(),
-                val: V::default(),
-                occupied: false,
-            })
-            .collect();
-        let freqs = (0..cap).map(|_| AtomicU8::new(0)).collect();
-        let free_slots = (0..cap).rev().collect();
+        // Demand-grow entries/freqs/index lazily up to `cap` so unused row-cache budget commits
+        // zero RSS at startup or on small working sets!
         Self {
-            entries,
-            freqs,
-            index: HashMap::with_capacity_and_hasher(cap, FastBuildHasher),
-            free_slots,
+            cap,
+            entries: Vec::new(),
+            freqs: Vec::new(),
+            index: HashMap::with_hasher(FastBuildHasher),
+            free_slots: Vec::new(),
             hand: 0,
         }
     }
@@ -102,7 +97,7 @@ impl<K: Copy + Eq + std::hash::Hash + Default, V: Clone + Default> ClockShard<K,
     }
 
     fn insert(&mut self, key: K, val: V, evictions: &AtomicU64) {
-        if self.entries.is_empty() {
+        if self.cap == 0 {
             return;
         }
         if let Some(&slot) = self.index.get(&key) {
@@ -114,24 +109,43 @@ impl<K: Copy + Eq + std::hash::Hash + Default, V: Clone + Default> ClockShard<K,
             return;
         }
 
-        let slot = if let Some(s) = self.free_slots.pop() {
-            s
-        } else {
-            let cap = self.entries.len();
-            loop {
-                let s = self.hand;
-                self.hand = (self.hand + 1) % cap;
-                let f = self.freqs[s].load(Ordering::Relaxed);
-                if f > 0 {
-                    self.freqs[s].store(f - 1, Ordering::Relaxed);
-                } else {
-                    if self.entries[s].occupied {
-                        let old_key = self.entries[s].key;
-                        self.index.remove(&old_key);
-                        evictions.fetch_add(1, Ordering::Relaxed);
-                    }
-                    break s;
+        if let Some(slot) = self.free_slots.pop() {
+            self.entries[slot] = ClockEntry {
+                key,
+                val,
+                occupied: true,
+            };
+            self.freqs[slot].store(1, Ordering::Relaxed);
+            self.index.insert(key, slot);
+            return;
+        }
+
+        if self.entries.len() < self.cap {
+            let slot = self.entries.len();
+            self.entries.push(ClockEntry {
+                key,
+                val,
+                occupied: true,
+            });
+            self.freqs.push(AtomicU8::new(1));
+            self.index.insert(key, slot);
+            return;
+        }
+
+        let len = self.entries.len();
+        let slot = loop {
+            let s = self.hand;
+            self.hand = (self.hand + 1) % len;
+            let f = self.freqs[s].load(Ordering::Relaxed);
+            if f > 0 {
+                self.freqs[s].store(f - 1, Ordering::Relaxed);
+            } else {
+                if self.entries[s].occupied {
+                    let old_key = self.entries[s].key;
+                    self.index.remove(&old_key);
+                    evictions.fetch_add(1, Ordering::Relaxed);
                 }
+                break s;
             }
         };
 
@@ -156,12 +170,9 @@ impl<K: Copy + Eq + std::hash::Hash + Default, V: Clone + Default> ClockShard<K,
     fn clear(&mut self) {
         self.index.clear();
         self.free_slots.clear();
+        self.entries.clear();
+        self.freqs.clear();
         self.hand = 0;
-        for i in (0..self.entries.len()).rev() {
-            self.entries[i].occupied = false;
-            self.freqs[i].store(0, Ordering::Relaxed);
-            self.free_slots.push(i);
-        }
     }
 }
 

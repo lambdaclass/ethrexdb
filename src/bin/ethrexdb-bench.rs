@@ -18,6 +18,7 @@ use ethrexdb::IoUringDirectStore;
 enum Backend {
     Posix,
     UringDirect,
+    UringBuffered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +115,7 @@ fn parse_args() -> Args {
                 args.backend = match next(&mut i).as_str() {
                     "posix" => Backend::Posix,
                     "uring-direct" => Backend::UringDirect,
+                    "uring-buffered" => Backend::UringBuffered,
                     other => panic!("unknown backend: {other}"),
                 };
             }
@@ -225,25 +227,36 @@ fn open_store(
                 Arc::new(PosixFileStore::open(path).expect("open POSIX store"))
             }
         }
-        Backend::UringDirect => {
+        Backend::UringDirect | Backend::UringBuffered => {
+            let direct_io = matches!(backend, Backend::UringDirect);
             #[cfg(target_os = "linux")]
             {
                 if create_new {
                     Arc::new(
-                        IoUringDirectStore::create_new(path, queue_depth, workers)
-                            .expect("create IoUringDirectStore"),
+                        IoUringDirectStore::create_new_with_options(
+                            path,
+                            queue_depth,
+                            workers,
+                            direct_io,
+                        )
+                        .expect("create IoUringDirectStore"),
                     )
                 } else {
                     Arc::new(
-                        IoUringDirectStore::open(path, queue_depth, workers)
-                            .expect("open IoUringDirectStore"),
+                        IoUringDirectStore::open_with_options(
+                            path,
+                            queue_depth,
+                            workers,
+                            direct_io,
+                        )
+                        .expect("open IoUringDirectStore"),
                     )
                 }
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (queue_depth, workers, create_new);
-                panic!("uring-direct backend is only supported on Linux");
+                let _ = (queue_depth, workers, create_new, direct_io);
+                panic!("io_uring backend is only supported on Linux");
             }
         }
     }

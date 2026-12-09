@@ -342,6 +342,7 @@ pub struct IoUringDirectStore {
     overflow_workers: Vec<Mutex<UringWorker>>,
     next_overflow: AtomicUsize,
     file: File,
+    direct_io: bool,
     dio_align: usize,
     queue_depth: usize,
     logical_len: AtomicU64,
@@ -358,11 +359,7 @@ impl IoUringDirectStore {
         queue_depth: usize,
         worker_count: usize,
     ) -> Result<Self, IoError> {
-        let path = path.as_ref();
-        let file = open_direct(path, false)?;
-        lock_exclusive(&file)?;
-        let dio_align = verify_direct_alignment(&file)?;
-        Self::from_file(file, dio_align, queue_depth, worker_count)
+        Self::open_with_options(path, queue_depth, worker_count, true)
     }
 
     /// Create a brand-new database file with `O_DIRECT`, exclusive `flock`, and parent dir fsync.
@@ -371,16 +368,78 @@ impl IoUringDirectStore {
         queue_depth: usize,
         worker_count: usize,
     ) -> Result<Self, IoError> {
+        Self::create_new_with_options(path, queue_depth, worker_count, true)
+    }
+
+    /// Open an existing database file with buffered `io_uring` (`direct_io = false`), combining
+    /// Linux OS page-cache hits & readahead with batched 1-syscall `io_uring` `ReadFixed` I/O.
+    pub fn open_buffered(
+        path: impl AsRef<Path>,
+        queue_depth: usize,
+        worker_count: usize,
+    ) -> Result<Self, IoError> {
+        Self::open_with_options(path, queue_depth, worker_count, false)
+    }
+
+    /// Create a brand-new database file with buffered `io_uring` (`direct_io = false`).
+    pub fn create_new_buffered(
+        path: impl AsRef<Path>,
+        queue_depth: usize,
+        worker_count: usize,
+    ) -> Result<Self, IoError> {
+        Self::create_new_with_options(path, queue_depth, worker_count, false)
+    }
+
+    /// Open an existing database file using Linux `io_uring` with explicit `direct_io` control.
+    ///
+    /// - `direct_io = true`: opens with `O_DIRECT` (bypasses OS page cache, deterministic RSS).
+    /// - `direct_io = false`: buffered `io_uring` (uses OS page cache + readahead AND batched
+    ///   coalesced `io_uring` `ReadFixed`/`WriteFixed` multi-page submission in 1 syscall).
+    pub fn open_with_options(
+        path: impl AsRef<Path>,
+        queue_depth: usize,
+        worker_count: usize,
+        direct_io: bool,
+    ) -> Result<Self, IoError> {
         let path = path.as_ref();
-        let file = open_direct(path, true)?;
+        let file = open_uring_file(path, false, direct_io)?;
         lock_exclusive(&file)?;
-        let dio_align = verify_direct_alignment(&file)?;
+        let dio_align = if direct_io {
+            verify_direct_alignment(&file)?
+        } else {
+            verify_buffered_alignment(&file)?
+        };
+        Self::from_file(file, direct_io, dio_align, queue_depth, worker_count)
+    }
+
+    /// Create a brand-new database file using Linux `io_uring` with explicit `direct_io` control.
+    pub fn create_new_with_options(
+        path: impl AsRef<Path>,
+        queue_depth: usize,
+        worker_count: usize,
+        direct_io: bool,
+    ) -> Result<Self, IoError> {
+        let path = path.as_ref();
+        let file = open_uring_file(path, true, direct_io)?;
+        lock_exclusive(&file)?;
+        let dio_align = if direct_io {
+            verify_direct_alignment(&file)?
+        } else {
+            verify_buffered_alignment(&file)?
+        };
         sync_parent_dir(path)?;
-        Self::from_file(file, dio_align, queue_depth, worker_count)
+        Self::from_file(file, direct_io, dio_align, queue_depth, worker_count)
+    }
+
+    /// Returns `true` when this store uses `O_DIRECT`, or `false` in buffered `io_uring` mode.
+    #[inline]
+    pub fn is_direct_io(&self) -> bool {
+        self.direct_io
     }
 
     fn from_file(
         file: File,
+        direct_io: bool,
         dio_align: usize,
         queue_depth: usize,
         worker_count: usize,
@@ -407,6 +466,7 @@ impl IoUringDirectStore {
             overflow_workers,
             next_overflow: AtomicUsize::new(0),
             file,
+            direct_io,
             dio_align,
             queue_depth: depth,
             logical_len: AtomicU64::new(cur_len),
@@ -453,15 +513,17 @@ impl Drop for IoUringDirectStore {
     }
 }
 
-fn open_direct(path: &Path, create_new: bool) -> Result<File, IoError> {
+fn open_uring_file(path: &Path, create_new: bool, direct_io: bool) -> Result<File, IoError> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true);
     if create_new {
         opts.create_new(true);
     }
-    opts.custom_flags(OFlags::DIRECT.bits() as i32);
+    if direct_io {
+        opts.custom_flags(OFlags::DIRECT.bits() as i32);
+    }
     opts.open(path).map_err(|e| {
-        if e.raw_os_error() == Some(22) {
+        if direct_io && e.raw_os_error() == Some(22) {
             IoError::DirectIoUnsupported(format!(
                 "filesystem at {} rejected O_DIRECT (EINVAL)",
                 path.display()
@@ -470,6 +532,17 @@ fn open_direct(path: &Path, create_new: bool) -> Result<File, IoError> {
             IoError::Os(e)
         }
     })
+}
+
+fn verify_buffered_alignment(file: &File) -> Result<usize, IoError> {
+    let meta = file.metadata()?;
+    if !meta.len().is_multiple_of(PAGE_SIZE as u64) {
+        return Err(IoError::DirectIoUnsupported(format!(
+            "file length {} is not a multiple of {PAGE_SIZE}",
+            meta.len()
+        )));
+    }
+    Ok(1)
 }
 
 fn verify_direct_alignment(file: &File) -> Result<usize, IoError> {

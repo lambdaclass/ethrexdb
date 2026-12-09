@@ -20,14 +20,25 @@ use crate::diff::{
     normalize_diff_prevalidated, translate_ethrex_key,
 };
 use crate::io::{IoError, IoStatsSnapshot, PageStore, WritePage};
-use crate::key::{AccountHash, DbKey, EMPTY_TRIE_HASH, H256, NibblePath, SlotHash, U256};
+use crate::key::{
+    AccountHash, DbKey, EMPTY_TRIE_HASH, H256, KeyTag, NibblePath, SlotHash, U256,
+};
+use crate::merkle_v2::{
+    DEFAULT_STATE_ANCHOR_DEPTH, LARGE_STORAGE_ANCHOR_DEPTH, STORAGE_ANCHOR_THRESHOLD,
+    SubtreeSummary, bucket_index_from_path, combine_bucket_summaries_to_root,
+    compute_root_from_sorted_accounts, compute_root_from_sorted_slots,
+    compute_summary_from_sorted_accounts, compute_summary_from_sorted_slots,
+    prefix_from_bucket_index,
+};
 use crate::page::{
-    AlignedPage, KvPageView, PAGE_SIZE, PageError, PageKind, PageRef, RootPage,
+    AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, KvPageView, PAGE_SIZE, PageError, PageKind,
+    PageRef, RootPage,
 };
 use crate::ring::{
     BlockId, CommitOverlay, DiskVersion, OverlayHit, Published, ReorgRing, RingError,
-    fold_overlays_for_checkpoint, lookup_account_in_overlays, lookup_state_node_in_overlays,
-    lookup_storage_node_in_overlays, lookup_storage_slot_in_overlays,
+    fold_overlays_for_checkpoint, lookup_account_in_overlays, lookup_state_anchor_in_overlays,
+    lookup_state_node_in_overlays, lookup_storage_node_in_overlays,
+    lookup_storage_slot_in_overlays,
 };
 use crate::row_cache::{HotRowCache, RowCacheStats};
 use crate::tree::{
@@ -82,6 +93,42 @@ pub enum At {
     Head,
     BlockHash(H256),
     StateRoot(H256),
+}
+
+/// Returned by [`Database::commit_flat_v2`] with the newly computed canonical Ethereum state root
+/// and per-contract storage roots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V2CommitReceipt {
+    pub visible: Visible,
+    pub state_root: H256,
+    pub updated_storage_roots: Vec<(AccountHash, H256)>,
+    pub dirty_state_buckets: usize,
+}
+
+/// Per-account flat storage slot delta list for Format v2 commits.
+pub type AccountStorageDelta = (AccountHash, Vec<(SlotHash, Option<U256>)>);
+
+/// Bulk-load input record for Format v2: `(account_hash, account_state, storage_slots)`.
+pub type BulkFlatAccount = (AccountHash, AccountState, Vec<(SlotHash, U256)>);
+
+/// Pure flat-state block mutation input for Format v2 Unified Inline-Merkle commits.
+///
+/// Callers supply ONLY flat accounts, flat storage slots, and wiped accounts — `ethrexdb`
+/// automatically computes every modified contract's canonical Yellow Paper `storage_root` and the
+/// exact block `state_root` directly from co-located 4 KiB pages + compact `Tag 4`/`Tag 5` anchors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlatBlockUpdate {
+    pub parent: BlockId,
+    pub block_number: u64,
+    pub block_hash: H256,
+    /// Flat account puts (`Some(AccountState)`) or deletes (`None`) in producer order.
+    /// Note: `storage_root` on `AccountState` is automatically maintained by `ethrexdb` from live
+    /// storage (preserved for untouched contracts, recomputed for modified/wiped contracts).
+    pub accounts: Vec<(AccountHash, Option<AccountState>)>,
+    /// Per-account flat storage puts (`Some(v)`, with `U256::ZERO` normalized to delete) or deletes (`None`).
+    pub storage: Vec<AccountStorageDelta>,
+    /// Accounts whose prior storage trie is wiped (`SELFDESTRUCT` / recreate) before applying `storage`.
+    pub wiped_storages: Vec<AccountHash>,
 }
 
 /// Receipt proving a block is visible to new readers via the reorg ring.
@@ -485,6 +532,8 @@ struct DbInner {
     row_cache: Arc<HotRowCache>,
     /// Lock-free O(1) 16-bit upper-tree prefix jump index for the active `DiskVersion`.
     jump_table: ArcSwapOption<PrefixJumpTable>,
+    /// On-disk format major version (`FORMAT_MAJOR` = 1, `FORMAT_MAJOR_V2` = 2 inline-Merkle).
+    format_major: u16,
     ring: ReorgRing,
     config: Config,
     /// Exclusive ownership lease for `store.instance_id()`, shared with every `ReadSnapshot`.
@@ -702,7 +751,7 @@ impl DbInner {
             free_list_head: fl_head,
             next_id: new_next_id,
         };
-        let encoded_root = root_page.encode()?;
+        let encoded_root = root_page.encode_with_major(self.format_major)?;
         if let Err(err) = self.store.write_pages(&[WritePage {
             id: root_slot,
             data: &encoded_root,
@@ -940,6 +989,7 @@ impl Database {
         config: Config,
         ckpt: CheckpointState,
         lease: Arc<StoreLease>,
+        format_major: u16,
     ) -> Result<Self> {
         let initial_disk = ring.load().disk.clone();
         let initial_durable = Durable {
@@ -966,6 +1016,7 @@ impl Database {
             cache,
             row_cache,
             jump_table: ArcSwapOption::new(initial_jump),
+            format_major,
             ring,
             config,
             lease,
@@ -1224,7 +1275,267 @@ impl Database {
             total_checkpoints: 0,
         };
 
-        Self::from_parts(store, cache, ring, config, ckpt, lease)
+        Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR)
+    }
+
+    /// Create an empty Format v2 (`FORMAT_MAJOR_V2 = 2`) Unified Inline-Merkle database with
+    /// genesis state root `EMPTY_TRIE_HASH` and zero separate `StateTrieNodes`/`StorageTrieNodes`.
+    pub fn create_v2(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        mut genesis: BlockId,
+    ) -> Result<Self> {
+        genesis.state_root = EMPTY_TRIE_HASH;
+        let lease = StoreLease::try_acquire(store.instance_id())?;
+        if store.len_bytes()? > 0 {
+            return Err(DbError::AlreadyInitialized);
+        }
+
+        let (eff_page_bytes, _, _) = config.effective_cache_budgets();
+        let cache = Arc::new(S3FifoPageCache::with_options(
+            eff_page_bytes,
+            config.pin_upper_branches,
+        ));
+        let db_uuid = *uuid::Uuid::new_v4().as_bytes();
+        let mut allocator = EpochAllocator::new(2);
+        let built = tree::build_initial_tree(&[], store.as_ref(), &cache, &mut allocator, 0)?;
+        let next_id = allocator.next_id();
+        store.ensure_len(next_id)?;
+
+        let zero_slot1 = AlignedPage::zeroed();
+        let mut write_batch: Vec<WritePage<'_>> = Vec::with_capacity(built.dirty_pages.len() + 1);
+        write_batch.push(WritePage {
+            id: 1,
+            data: &zero_slot1,
+        });
+        for (pid, page) in &built.dirty_pages {
+            write_batch.push(WritePage { id: *pid, data: page });
+        }
+        store.write_pages(&write_batch)?;
+        store.sync_data()?;
+
+        let root_page = RootPage {
+            generation: 0,
+            db_uuid,
+            genesis_hash: genesis.hash,
+            block_number: genesis.number,
+            block_hash: genesis.hash,
+            state_root: genesis.state_root,
+            physical_root: built.new_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        };
+        let encoded_root = root_page.encode_with_major(FORMAT_MAJOR_V2)?;
+        store.write_pages(&[WritePage {
+            id: 0,
+            data: &encoded_root,
+        }])?;
+        store.sync_data()?;
+
+        let disk_ver = Arc::new(DiskVersion {
+            generation: 0,
+            block: genesis,
+            physical_root: built.new_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        });
+        let live_versions = vec![Arc::downgrade(&disk_ver)];
+        let ring = ReorgRing::new(
+            disk_ver,
+            config.effective_checkpoint_lag(),
+            config.overlay_budget_bytes,
+        );
+
+        let ckpt = CheckpointState {
+            db_uuid,
+            genesis_hash: genesis.hash,
+            allocator,
+            valid_slot_gens: [Some(0), None],
+            valid_slot_next_ids: [Some(next_id), None],
+            live_versions,
+            tainted: false,
+            last_metrics: built.metrics,
+            total_checkpoints: 0,
+        };
+
+        Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V2)
+    }
+
+    /// Streaming bottom-up bulk loader for Format v2 Unified Inline-Merkle databases.
+    ///
+    /// Accepts flat `(AccountHash, AccountState, Vec<(SlotHash, U256)>)` entries (any order),
+    /// automatically computes every contract's canonical Yellow Paper `storage_root`, builds
+    /// compact `Tag 4`/`Tag 5` inline-Merkle anchors (~0.1% overhead vs ~260% for v1 RLP trie
+    /// nodes), computes the exact Ethereum `state_root`, and bulk-loads all co-located flat rows
+    /// into 4 KiB pages. Returns `(Database, BulkLoadStats, state_root)`.
+    pub fn bulk_load_v2(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        bulk_config: BulkConfig,
+        mut flat_accounts: Vec<BulkFlatAccount>,
+    ) -> Result<(Self, BulkLoadStats, H256)> {
+        let lease = StoreLease::try_acquire(store.instance_id())?;
+        if store.len_bytes()? > 0 {
+            return Err(DbError::AlreadyInitialized);
+        }
+
+        flat_accounts.sort_unstable_by_key(|(a, _, _)| *a);
+        let mut records: Vec<(DbKey, Vec<u8>)> = Vec::new();
+        let mut sorted_acct_states: Vec<(NibblePath, AccountState)> =
+            Vec::with_capacity(flat_accounts.len());
+
+        for (acct, mut state, mut slots) in flat_accounts {
+            slots.retain(|(_, v)| !v.is_zero());
+            slots.sort_unstable_by_key(|(s, _)| *s);
+            slots.dedup_by_key(|(s, _)| *s);
+
+            let sorted_slots: Vec<(NibblePath, U256)> = slots
+                .iter()
+                .map(|&(s, v)| (NibblePath::from_h256(&s.0), v))
+                .collect();
+            state.storage_root = compute_root_from_sorted_slots(&sorted_slots);
+
+            let acct_row = FlatAccountRow {
+                storage_generation: 1,
+                account: state,
+            };
+            records.push((DbKey::flat_account(acct), acct_row.encode()));
+            sorted_acct_states.push((NibblePath::from_account(acct), state));
+
+            for &(slot, val) in &slots {
+                let srow = FlatStorageRow {
+                    storage_generation: 1,
+                    value: val,
+                };
+                records.push((
+                    DbKey::flat_storage(acct, slot),
+                    srow.encode().expect("non-zero storage value"),
+                ));
+            }
+
+            if sorted_slots.len() > STORAGE_ANCHOR_THRESHOLD {
+                let mut per_bucket: [Vec<(NibblePath, U256)>; 16] = Default::default();
+                for (p, v) in sorted_slots {
+                    let b = bucket_index_from_path(&p, LARGE_STORAGE_ANCHOR_DEPTH);
+                    per_bucket[b].push((p, v));
+                }
+                for (b_idx, entries) in per_bucket.iter().enumerate() {
+                    let summary = compute_summary_from_sorted_slots(entries);
+                    if !matches!(summary, SubtreeSummary::Empty) {
+                        let prefix = prefix_from_bucket_index(b_idx, LARGE_STORAGE_ANCHOR_DEPTH);
+                        records.push((
+                            DbKey::storage_merkle_anchor(acct, prefix)
+                                .expect("valid storage anchor key"),
+                            summary.encode_storage(1),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let num_buckets = 1usize << (DEFAULT_STATE_ANCHOR_DEPTH * 4);
+        let mut acct_buckets: Vec<Vec<(NibblePath, AccountState)>> =
+            (0..num_buckets).map(|_| Vec::new()).collect();
+        for (p, st) in sorted_acct_states {
+            let b = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
+            acct_buckets[b].push((p, st));
+        }
+        let mut summaries = Vec::with_capacity(num_buckets);
+        for (b_idx, entries) in acct_buckets.iter().enumerate() {
+            let summary = compute_summary_from_sorted_accounts(entries);
+            if !matches!(summary, SubtreeSummary::Empty) {
+                let prefix = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
+                records.push((
+                    DbKey::state_merkle_anchor(prefix).expect("valid state anchor key"),
+                    summary.encode(),
+                ));
+            }
+            summaries.push(summary);
+        }
+        let state_root = combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &summaries);
+        let genesis = BlockId {
+            number: block_number,
+            hash: block_hash,
+            state_root,
+        };
+
+        records.sort_unstable_by_key(|(k, _)| *k);
+
+        let built = bulk_load_into_store(
+            store.as_ref(),
+            0,
+            state_root,
+            bulk_config,
+            records.into_iter().map(Ok::<_, BulkError>),
+        )?;
+        let db_uuid = *uuid::Uuid::new_v4().as_bytes();
+        let next_id = built.next_id;
+        store.ensure_len(next_id)?;
+
+        // Write zeroed slot 1 and flush Barrier 1 before installing RootPage slot 0.
+        let zero_slot1 = AlignedPage::zeroed();
+        store.write_pages(&[WritePage {
+            id: 1,
+            data: &zero_slot1,
+        }])?;
+        store.sync_data()?;
+
+        let root_page = RootPage {
+            generation: 0,
+            db_uuid,
+            genesis_hash: genesis.hash,
+            block_number: genesis.number,
+            block_hash: genesis.hash,
+            state_root: genesis.state_root,
+            physical_root: built.physical_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        };
+        let encoded_root = root_page.encode_with_major(FORMAT_MAJOR_V2)?;
+        store.write_pages(&[WritePage {
+            id: 0,
+            data: &encoded_root,
+        }])?;
+        store.sync_data()?;
+
+        let (eff_page_bytes, _, _) = config.effective_cache_budgets();
+        let cache = Arc::new(S3FifoPageCache::with_options(
+            eff_page_bytes,
+            config.pin_upper_branches,
+        ));
+        let allocator = EpochAllocator::new(next_id);
+        let disk_ver = Arc::new(DiskVersion {
+            generation: 0,
+            block: genesis,
+            physical_root: built.physical_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        });
+        let live_versions = vec![Arc::downgrade(&disk_ver)];
+        let ring = ReorgRing::new(
+            disk_ver,
+            config.effective_checkpoint_lag(),
+            config.overlay_budget_bytes,
+        );
+        let ckpt = CheckpointState {
+            db_uuid,
+            genesis_hash: genesis.hash,
+            allocator,
+            valid_slot_gens: [Some(0), None],
+            valid_slot_next_ids: [Some(next_id), None],
+            live_versions,
+            tainted: false,
+            last_metrics: MutationMetrics {
+                dirty_pages: built.stats.leaf_pages + built.stats.branch_pages,
+                ..MutationMetrics::default()
+            },
+            total_checkpoints: 0,
+        };
+
+        let db = Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V2)?;
+        Ok((db, built.stats, state_root))
     }
 
     /// Create a new database by streaming a strictly sorted `(DbKey, Vec<u8>)` iterator
@@ -1321,7 +1632,7 @@ impl Database {
             total_checkpoints: 0,
         };
 
-        let db = Self::from_parts(store, cache, ring, config, ckpt, lease)?;
+        let db = Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR)?;
         Ok((db, built.stats))
     }
 
@@ -1358,16 +1669,16 @@ impl Database {
         }
 
         let batch = store.read_pages(&[0, 1])?;
-        let mut decoded_slots: [Option<RootPage>; 2] = [None, None];
+        let mut decoded_slots: [Option<(RootPage, u16)>; 2] = [None, None];
         for (slot, outcome) in batch.outcomes.into_iter().enumerate() {
             // Propagate slot I/O errors immediately: never fall back to an older generation
             // because the newer root slot suffered a transient/permanent read error.
             let page = outcome?;
-            match RootPage::decode(&page, slot as u64) {
-                Ok(root) => {
+            match RootPage::decode_with_major(&page, slot as u64) {
+                Ok((root, major)) => {
                     let req_bytes = root.next_id.saturating_mul(PAGE_SIZE as u64);
                     if file_len >= req_bytes {
-                        decoded_slots[slot] = Some(root);
+                        decoded_slots[slot] = Some((root, major));
                     }
                 }
                 Err(
@@ -1381,22 +1692,33 @@ impl Database {
             }
         }
 
-        let (winner, valid_slot_gens, valid_slot_next_ids) =
+        let (winner, format_major, valid_slot_gens, valid_slot_next_ids) =
             match (decoded_slots[0], decoded_slots[1]) {
                 (None, None) => return Err(DbError::NoValidRoot),
-                (Some(r0), None) => (r0, [Some(r0.generation), None], [Some(r0.next_id), None]),
-                (None, Some(r1)) => (r1, [None, Some(r1.generation)], [None, Some(r1.next_id)]),
-                (Some(r0), Some(r1)) => {
+                (Some((r0, m0)), None) => (
+                    r0,
+                    m0,
+                    [Some(r0.generation), None],
+                    [Some(r0.next_id), None],
+                ),
+                (None, Some((r1, m1))) => (
+                    r1,
+                    m1,
+                    [None, Some(r1.generation)],
+                    [None, Some(r1.next_id)],
+                ),
+                (Some((r0, m0)), Some((r1, m1))) => {
                     if r0.db_uuid != r1.db_uuid {
                         return Err(DbError::UuidMismatch);
                     }
-                    let win = if r1.generation > r0.generation {
-                        r1
+                    let (win, maj) = if r1.generation > r0.generation {
+                        (r1, m1)
                     } else {
-                        r0
+                        (r0, m0)
                     };
                     (
                         win,
+                        maj,
                         [Some(r0.generation), Some(r1.generation)],
                         [Some(r0.next_id), Some(r1.next_id)],
                     )
@@ -1423,7 +1745,7 @@ impl Database {
         // untouched) re-dirties the page on buffered filesystems after any prior writeback
         // failure before `sync_data()` commits it to stable storage.
         let winning_slot = winner.generation % 2;
-        let encoded_winner = winner.encode()?;
+        let encoded_winner = winner.encode_with_major(format_major)?;
         store.write_pages(&[WritePage {
             id: winning_slot,
             data: &encoded_winner,
@@ -1474,7 +1796,19 @@ impl Database {
             total_checkpoints: 0,
         };
 
-        Self::from_parts(store, cache, ring, config, ckpt, lease)
+        Self::from_parts(store, cache, ring, config, ckpt, lease, format_major)
+    }
+
+    /// Return the on-disk format major version (`1` = v1, `2` = v2 unified inline-Merkle).
+    #[inline]
+    pub fn format_major(&self) -> u16 {
+        self.inner.format_major
+    }
+
+    /// Returns `true` if this database uses Format v2 Unified Inline-Merkle pages.
+    #[inline]
+    pub fn is_format_v2(&self) -> bool {
+        self.inner.format_major == FORMAT_MAJOR_V2
     }
 
     /// Lock-free read snapshot acquisition.
@@ -1775,6 +2109,201 @@ impl Database {
         }
 
         Ok(Visible { block: diff.block })
+    }
+
+    /// Format v2 Unified Inline-Merkle commit: accepts pure flat account/storage deltas (zero RLP
+    /// trie nodes required), incrementally recomputes every modified contract's canonical Yellow
+    /// Paper `storage_root` and the exact block `state_root` directly from co-located 4 KiB pages
+    /// + compact `Tag 4`/`Tag 5` anchors, and publishes the block atomically into the reorg ring.
+    pub fn commit_flat_v2(&self, update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
+        let async_auto = self.inner.config.auto_checkpoint && self.inner.config.async_checkpoint;
+        let sync_auto = self.inner.config.auto_checkpoint && !self.inner.config.async_checkpoint;
+        let budget = self.inner.config.overlay_budget_bytes;
+
+        let mut cached_build: Option<CachedV2Build> = None;
+        let mut sync_seal_target: Option<H256> = None;
+        let mut sync_guard: Option<SyncInFlightGuard<'_>> = None;
+        let final_block: BlockId;
+        let final_storage_roots: Vec<(AccountHash, H256)>;
+        let final_dirty_buckets: usize;
+
+        loop {
+            let (parent_snap, need_wait_bytes) = {
+                let _pub_guard = self.inner.lock_pub()?;
+                let mut coord = self.inner.lock_coord()?;
+
+                if coord.is_closing() {
+                    return Err(DbError::Shutdown);
+                }
+                if coord.tainted {
+                    return Err(DbError::WriterTainted);
+                }
+                if async_auto && coord.worker_exited {
+                    return Err(DbError::Shutdown);
+                }
+
+                let cur = self.inner.ring.load();
+                let head = cur.head_block();
+                if head != update.parent {
+                    return Err(DbError::ParentMismatch {
+                        expected: Box::new(head),
+                        got: Box::new(update.parent),
+                    });
+                }
+
+                if async_auto && cur.rollback_floor >= self.inner.config.max_pending_sealed {
+                    (None, Some(None))
+                } else if let Some((norm_parent, ref overlay, ref sroots, dbuckets)) = cached_build
+                    && norm_parent == head
+                {
+                    if budget > 0 && overlay.approx_bytes > budget {
+                        return Err(DbError::Ring(RingError::OverlayBudgetExceeded {
+                            used: overlay.approx_bytes,
+                            budget,
+                        }));
+                    }
+                    let projected_bytes = cur.active_overlay_bytes() + overlay.approx_bytes;
+                    if async_auto
+                        && budget > 0
+                        && projected_bytes > budget
+                        && cur.rollback_floor > 0
+                    {
+                        (None, Some(Some(overlay.approx_bytes)))
+                    } else {
+                        let block = overlay.block;
+                        let overlay = Arc::clone(overlay);
+                        let (_, seal_hash) = self.inner.ring.append_overlay(overlay)?;
+                        coord.last_committed = Some((update.parent, block));
+                        final_block = block;
+                        final_storage_roots = sroots.clone();
+                        final_dirty_buckets = dbuckets;
+
+                        if async_auto {
+                            let updated = self.inner.ring.load();
+                            if updated.rollback_floor > 0 {
+                                let newest_sealed =
+                                    updated.overlays[updated.rollback_floor - 1].block.hash;
+                                coord.advance_requested_target(
+                                    &updated.overlays[..updated.rollback_floor],
+                                    newest_sealed,
+                                );
+                                self.inner.worker_cvar.notify_one();
+                            }
+                        } else if sync_auto
+                            && let Some(sh) = seal_hash
+                        {
+                            let tid = std::thread::current().id();
+                            coord.sync_in_flight += 1;
+                            coord.sync_owner_tids.push(tid);
+                            coord.pending_sync_auto_seal = Some(sh);
+                            sync_guard = Some(SyncInFlightGuard {
+                                inner: &self.inner,
+                                tid,
+                            });
+                            sync_seal_target = Some(sh);
+                        }
+                        break;
+                    }
+                } else {
+                    let jump_table = self.inner.try_load_jump_table(&cur.disk);
+                    let snap = ReadSnapshot {
+                        overlay_end: cur.tip,
+                        published: cur,
+                        store: Arc::clone(&self.inner.store),
+                        cache: Arc::clone(&self.inner.cache),
+                        row_cache: Arc::clone(&self.inner.row_cache),
+                        jump_table,
+                        _lease: Arc::clone(&self.inner.lease),
+                    };
+                    (Some((head, snap)), None)
+                }
+            };
+
+            if let Some(req_bytes) = need_wait_bytes {
+                self.wait_for_backpressure(update.parent, req_bytes)?;
+                continue;
+            }
+
+            if let Some((snap_head, snap)) = parent_snap {
+                let (overlay, sroots, dbuckets) = build_v2_inline_merkle_overlay(&update, &snap)?;
+                if budget > 0 && overlay.approx_bytes > budget {
+                    return Err(DbError::Ring(RingError::OverlayBudgetExceeded {
+                        used: overlay.approx_bytes,
+                        budget,
+                    }));
+                }
+                cached_build = Some((snap_head, Arc::new(overlay), sroots, dbuckets));
+            }
+        }
+
+        if let Some(seal_hash) = sync_seal_target {
+            let _guard = sync_guard;
+            self.checkpoint_through_sync_registered(seal_hash)?;
+        }
+
+        Ok(V2CommitReceipt {
+            visible: Visible { block: final_block },
+            state_root: final_block.state_root,
+            updated_storage_roots: final_storage_roots,
+            dirty_state_buckets: final_dirty_buckets,
+        })
+    }
+
+    /// Independently recompute EVERY contract's canonical Yellow Paper `storage_root` AND the full
+    /// `state_root` from scratch off the durable Format v2 flat CoW pages, verifying 100% bit-for-bit
+    /// agreement with `durable_head().state_root` and every stored `AccountState.storage_root`.
+    pub fn verify_inline_merkle_v2(&self) -> Result<H256> {
+        let disk = self.inner.ring.load().disk.clone();
+        let all = tree::dump_all_entries(
+            disk.physical_root,
+            disk.next_id,
+            self.inner.store.as_ref(),
+        )?;
+
+        let mut accounts: Vec<(NibblePath, AccountHash, FlatAccountRow)> = Vec::new();
+        let mut slots_by_acct: HashMap<AccountHash, Vec<(NibblePath, U256)>, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher);
+
+        for (key, val) in all {
+            match key.tag {
+                KeyTag::FlatAccount => {
+                    let row = FlatAccountRow::decode(&val)?;
+                    let acct = AccountHash(key.path.prefix_h256().expect("64-nibble account"));
+                    accounts.push((key.path, acct, row));
+                }
+                KeyTag::FlatStorage => {
+                    let row = FlatStorageRow::decode(&val)?;
+                    let acct = AccountHash(key.path.prefix_h256().expect("storage owner"));
+                    let slot = key.path.slice(64, 128);
+                    slots_by_acct.entry(acct).or_default().push((slot, row.value));
+                }
+                _ => {}
+            }
+        }
+
+        let mut flat_states: Vec<(NibblePath, AccountState)> = Vec::with_capacity(accounts.len());
+        for (path, acct, row) in accounts {
+            let expected_sroot = row.account.storage_root;
+            let live_slots = slots_by_acct.remove(&acct).unwrap_or_default();
+            let actual_sroot = compute_root_from_sorted_slots(&live_slots);
+            if actual_sroot != expected_sroot {
+                return Err(DbError::Diff(DiffError::StorageRootMismatch {
+                    account: acct,
+                    expected: expected_sroot,
+                    actual: actual_sroot,
+                }));
+            }
+            flat_states.push((path, row.account));
+        }
+
+        let actual_state_root = compute_root_from_sorted_accounts(&flat_states);
+        if actual_state_root != disk.block.state_root {
+            return Err(DbError::Diff(DiffError::StateRootMismatch {
+                expected: disk.block.state_root,
+                actual: actual_state_root,
+            }));
+        }
+        Ok(actual_state_root)
     }
 
     /// Explicitly seal through `block` and wait for it to become durable using the strict
@@ -2146,7 +2675,7 @@ impl Database {
             free_list_head: fl_head,
             next_id: new_next_id,
         };
-        let encoded_root = root_page.encode()?;
+        let encoded_root = root_page.encode_with_major(self.inner.format_major)?;
         if let Err(err) = self.inner.store.write_pages(&[WritePage {
             id: root_slot,
             data: &encoded_root,
@@ -4162,4 +4691,490 @@ fn clone_db_err(e: &DbError) -> DbError {
         DbError::Shutdown => DbError::Shutdown,
         other => DbError::Io(IoError::Injected(other.to_string())),
     }
+}
+
+// ============================================================================
+// Format v2 Unified Inline-Merkle Incremental Overlay Builder
+// ============================================================================
+
+fn bucket_account_bounds(prefix: NibblePath) -> (DbKey, DbKey) {
+    let mut lo_packed = [0u8; 64];
+    let mut hi_packed = [0xffu8; 64];
+    let p_len = prefix.len();
+    for i in 0..p_len {
+        let nib = prefix.get(i);
+        if (i & 1) == 0 {
+            lo_packed[i >> 1] = nib << 4;
+            hi_packed[i >> 1] = (nib << 4) | 0x0f;
+        } else {
+            lo_packed[i >> 1] |= nib;
+            hi_packed[i >> 1] = (hi_packed[i >> 1] & 0xf0) | nib;
+        }
+    }
+    let lo_path = NibblePath::from_packed_checked(&lo_packed[..32], 64).expect("64-nibble lo");
+    let hi_path = NibblePath::from_packed_checked(&hi_packed[..32], 64).expect("64-nibble hi");
+    (
+        DbKey {
+            path: lo_path,
+            tag: KeyTag::FlatAccount,
+        },
+        DbKey {
+            path: hi_path,
+            tag: KeyTag::FlatAccount,
+        },
+    )
+}
+
+fn scan_account_storage_for_v2(
+    snap: &ReadSnapshot,
+    acct: AccountHash,
+    expected_gen: u64,
+) -> Result<std::collections::BTreeMap<NibblePath, U256>> {
+    let mut map = std::collections::BTreeMap::new();
+    let lo = DbKey::flat_storage(acct, SlotHash(H256([0x00u8; 32])));
+    let hi = DbKey::flat_storage(acct, SlotHash(H256([0xffu8; 32])));
+    let mut decode_err: Option<DbError> = None;
+
+    tree::scan_range(
+        snap.published.disk.physical_root,
+        snap.published.disk.next_id,
+        lo,
+        hi,
+        snap.store.as_ref(),
+        &snap.cache,
+        |key, val| {
+            if decode_err.is_some() || key.tag != KeyTag::FlatStorage {
+                return;
+            }
+            match FlatStorageRow::decode(val) {
+                Ok(row) => {
+                    if row.storage_generation == expected_gen {
+                        map.insert(key.path.slice(64, 128), row.value);
+                    }
+                }
+                Err(e) => decode_err = Some(DbError::from(e)),
+            }
+        },
+    )?;
+    if let Some(e) = decode_err {
+        return Err(e);
+    }
+
+    for layer in snap.overlays() {
+        if layer.wiped_owners.contains_key(&acct)
+            || matches!(layer.accounts.get(&acct), Some(None))
+        {
+            map.clear();
+        }
+        for (&(a, s), row_opt) in &layer.storage_slots {
+            if a != acct {
+                continue;
+            }
+            let sp = NibblePath::from_h256(&s.0);
+            match row_opt {
+                Some(r) if r.storage_generation == expected_gen => {
+                    map.insert(sp, r.value);
+                }
+                _ => {
+                    map.remove(&sp);
+                }
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn scan_state_bucket_for_v2(
+    snap: &ReadSnapshot,
+    prefix: NibblePath,
+) -> Result<std::collections::BTreeMap<NibblePath, AccountState>> {
+    let mut map = std::collections::BTreeMap::new();
+    let (lo, hi) = bucket_account_bounds(prefix);
+    let mut decode_err: Option<DbError> = None;
+
+    tree::scan_range(
+        snap.published.disk.physical_root,
+        snap.published.disk.next_id,
+        lo,
+        hi,
+        snap.store.as_ref(),
+        &snap.cache,
+        |key, val| {
+            if decode_err.is_some() || key.tag != KeyTag::FlatAccount {
+                return;
+            }
+            match FlatAccountRow::decode(val) {
+                Ok(row) => {
+                    map.insert(key.path, row.account);
+                }
+                Err(e) => decode_err = Some(DbError::from(e)),
+            }
+        },
+    )?;
+    if let Some(e) = decode_err {
+        return Err(e);
+    }
+
+    for layer in snap.overlays() {
+        for (&acct, row_opt) in &layer.accounts {
+            let p = NibblePath::from_account(acct);
+            if !p.starts_with(&prefix) {
+                continue;
+            }
+            match row_opt {
+                Some(r) => {
+                    map.insert(p, r.account);
+                }
+                None => {
+                    map.remove(&p);
+                }
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn load_state_bucket_anchors_v2(snap: &ReadSnapshot, depth: usize) -> Result<Vec<SubtreeSummary>> {
+    let num_buckets = 1usize << (depth * 4);
+    let mut summaries: Vec<SubtreeSummary> = vec![SubtreeSummary::Empty; num_buckets];
+    let mut disk_keys: Vec<DbKey> = Vec::new();
+    let mut disk_buckets: Vec<usize> = Vec::new();
+
+    for (b_idx, slot) in summaries.iter_mut().enumerate() {
+        let prefix = prefix_from_bucket_index(b_idx, depth);
+        match lookup_state_anchor_in_overlays(snap.overlays(), &prefix) {
+            OverlayHit::Resolved(Some(bytes)) => {
+                *slot = SubtreeSummary::decode(&bytes)?;
+            }
+            OverlayHit::Resolved(None) => {
+                *slot = SubtreeSummary::Empty;
+            }
+            OverlayHit::Fallthrough => {
+                disk_keys.push(
+                    DbKey::state_merkle_anchor(prefix).expect("validated v2 state anchor prefix"),
+                );
+                disk_buckets.push(b_idx);
+            }
+        }
+    }
+
+    if !disk_keys.is_empty() {
+        let mut first_err: Option<DbError> = None;
+        let _ = tree::multi_get_with_jump(
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            &disk_keys,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+            |idx, res| {
+                if first_err.is_some() {
+                    return;
+                }
+                match res {
+                    Ok(Some(bytes)) => match SubtreeSummary::decode(bytes) {
+                        Ok(s) => summaries[disk_buckets[idx]] = s,
+                        Err(e) => first_err = Some(DbError::from(e)),
+                    },
+                    Ok(None) => {}
+                    Err(e) => first_err = Some(DbError::Tree(e)),
+                }
+            },
+        );
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+    }
+    Ok(summaries)
+}
+
+type CachedV2Build = (BlockId, Arc<CommitOverlay>, Vec<(AccountHash, H256)>, usize);
+type V2OverlayBuild = (CommitOverlay, Vec<(AccountHash, H256)>, usize);
+
+fn build_v2_inline_merkle_overlay(
+    update: &FlatBlockUpdate,
+    snap: &ReadSnapshot,
+) -> Result<V2OverlayBuild> {
+    let mut wiped_set: HashSet<AccountHash> = update.wiped_storages.iter().copied().collect();
+    let mut acct_updates: HashMap<AccountHash, Option<AccountState>> = HashMap::new();
+    for &(acct, st_opt) in &update.accounts {
+        acct_updates.insert(acct, st_opt);
+    }
+
+    let mut slot_updates: HashMap<AccountHash, HashMap<SlotHash, Option<U256>>> = HashMap::new();
+    for (acct, slots) in &update.storage {
+        let entry = slot_updates.entry(*acct).or_default();
+        for &(slot, val_opt) in slots {
+            let norm = val_opt.filter(|v| !v.is_zero());
+            entry.insert(slot, norm);
+        }
+    }
+
+    let mut wiped_owners: HashMap<AccountHash, u64> = HashMap::new();
+    let mut overlay_accounts: HashMap<AccountHash, Option<FlatAccountRow>> = HashMap::new();
+    let mut overlay_storage_slots: HashMap<(AccountHash, SlotHash), Option<FlatStorageRow>> =
+        HashMap::new();
+    let mut overlay_storage_anchors: HashMap<(AccountHash, NibblePath), Option<Vec<u8>>> =
+        HashMap::new();
+    let mut updated_storage_roots: Vec<(AccountHash, H256)> = Vec::new();
+
+    // Collect every touched account deterministically.
+    let mut all_touched: HashSet<AccountHash> = HashSet::new();
+    all_touched.extend(acct_updates.keys().copied());
+    all_touched.extend(slot_updates.keys().copied());
+    all_touched.extend(wiped_set.iter().copied());
+
+    for acct in all_touched {
+        let parent_row = snap.account_row(acct)?;
+
+        // Account deleted in this block: wipe entire storage namespace.
+        if matches!(acct_updates.get(&acct), Some(None)) {
+            overlay_accounts.insert(acct, None);
+            wiped_owners.insert(acct, 0);
+            wiped_set.insert(acct);
+            continue;
+        }
+
+        let is_wiped = wiped_set.contains(&acct);
+        let has_slot_writes = slot_updates.contains_key(&acct);
+
+        // Determine surviving / new storage_generation.
+        let new_gen = if is_wiped {
+            let prev = parent_row.map_or(0, |r| r.storage_generation);
+            let next = prev
+                .checked_add(1)
+                .ok_or(DbError::Diff(DiffError::GenerationOverflow(prev)))?;
+            wiped_owners.insert(acct, next);
+            next
+        } else {
+            parent_row.map_or(1, |r| r.storage_generation)
+        };
+
+        let mut acct_state = match acct_updates.get(&acct) {
+            Some(Some(st)) => {
+                let mut s = *st;
+                if !is_wiped && !has_slot_writes {
+                    // Preserve canonical parent storage_root when storage wasn't touched.
+                    s.storage_root = parent_row.map_or(EMPTY_TRIE_HASH, |r| r.account.storage_root);
+                }
+                s
+            }
+            _ => match parent_row {
+                Some(r) => r.account,
+                None => AccountState::default(),
+            },
+        };
+
+        if is_wiped || has_slot_writes {
+            let mut live_slots = if is_wiped || parent_row.is_none() {
+                std::collections::BTreeMap::new()
+            } else {
+                scan_account_storage_for_v2(snap, acct, new_gen)?
+            };
+
+            if let Some(muts) = slot_updates.get(&acct) {
+                for (&slot, &val_opt) in muts {
+                    let sp = NibblePath::from_h256(&slot.0);
+                    match val_opt {
+                        Some(v) => {
+                            live_slots.insert(sp, v);
+                            overlay_storage_slots.insert(
+                                (acct, slot),
+                                Some(FlatStorageRow {
+                                    storage_generation: new_gen,
+                                    value: v,
+                                }),
+                            );
+                        }
+                        None => {
+                            live_slots.remove(&sp);
+                            overlay_storage_slots.insert((acct, slot), None);
+                        }
+                    }
+                }
+            }
+
+            let sorted_slots: Vec<(NibblePath, U256)> = live_slots.into_iter().collect();
+            let sroot = compute_root_from_sorted_slots(&sorted_slots);
+            acct_state.storage_root = sroot;
+            updated_storage_roots.push((acct, sroot));
+
+            if sorted_slots.len() > STORAGE_ANCHOR_THRESHOLD {
+                let mut per_bucket: [Vec<(NibblePath, U256)>; 16] = Default::default();
+                for (p, v) in sorted_slots {
+                    let b = bucket_index_from_path(&p, LARGE_STORAGE_ANCHOR_DEPTH);
+                    per_bucket[b].push((p, v));
+                }
+                for (b_idx, entries) in per_bucket.iter().enumerate() {
+                    let prefix = prefix_from_bucket_index(b_idx, LARGE_STORAGE_ANCHOR_DEPTH);
+                    let summary = compute_summary_from_sorted_slots(entries);
+                    let encoded = if matches!(summary, SubtreeSummary::Empty) {
+                        None
+                    } else {
+                        Some(summary.encode_storage(new_gen))
+                    };
+                    overlay_storage_anchors.insert((acct, prefix), encoded);
+                }
+            }
+        }
+
+        overlay_accounts.insert(
+            acct,
+            Some(FlatAccountRow {
+                storage_generation: new_gen,
+                account: acct_state,
+            }),
+        );
+    }
+
+    // Recompute ONLY dirty state-trie buckets (`D = 2`, 256 buckets) from co-located FlatAccount pages.
+    let mut dirty_buckets: Vec<usize> = overlay_accounts
+        .keys()
+        .map(|&a| bucket_index_from_path(&NibblePath::from_account(a), DEFAULT_STATE_ANCHOR_DEPTH))
+        .collect();
+    dirty_buckets.sort_unstable();
+    dirty_buckets.dedup();
+
+    let mut buckets = load_state_bucket_anchors_v2(snap, DEFAULT_STATE_ANCHOR_DEPTH)?;
+    let mut overlay_state_anchors: HashMap<NibblePath, Option<Vec<u8>>> =
+        HashMap::with_capacity(dirty_buckets.len());
+
+    // Recompute dirty state-trie buckets in parallel across CPU cores when >= 8 dirty buckets.
+    let recomputed: Result<Vec<(usize, NibblePath, SubtreeSummary)>> = if dirty_buckets.len() >= 8 {
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(8)
+            .min(dirty_buckets.len());
+        if threads > 1 {
+            let chunk_size = dirty_buckets.len().div_ceil(threads);
+            let overlay_ref = &overlay_accounts;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(threads);
+                for chunk in dirty_buckets.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || -> Result<Vec<(usize, NibblePath, SubtreeSummary)>> {
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for &b_idx in chunk {
+                            let prefix = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
+                            let mut bucket_map = scan_state_bucket_for_v2(snap, prefix)?;
+                            for (&acct, row_opt) in overlay_ref {
+                                let p = NibblePath::from_account(acct);
+                                if !p.starts_with(&prefix) {
+                                    continue;
+                                }
+                                match row_opt {
+                                    Some(r) => {
+                                        bucket_map.insert(p, r.account);
+                                    }
+                                    None => {
+                                        bucket_map.remove(&p);
+                                    }
+                                }
+                            }
+                            let sorted_accts: Vec<(NibblePath, AccountState)> =
+                                bucket_map.into_iter().collect();
+                            let summary = compute_summary_from_sorted_accounts(&sorted_accts);
+                            local.push((b_idx, prefix, summary));
+                        }
+                        Ok(local)
+                    }));
+                }
+                let mut merged = Vec::with_capacity(dirty_buckets.len());
+                for h in handles {
+                    merged.extend(h.join().expect("v2 bucket worker panic")?);
+                }
+                Ok(merged)
+            })
+        } else {
+            dirty_buckets
+                .iter()
+                .map(|&b_idx| {
+                    let prefix = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
+                    let mut bucket_map = scan_state_bucket_for_v2(snap, prefix)?;
+                    for (&acct, row_opt) in &overlay_accounts {
+                        let p = NibblePath::from_account(acct);
+                        if !p.starts_with(&prefix) {
+                            continue;
+                        }
+                        match row_opt {
+                            Some(r) => {
+                                bucket_map.insert(p, r.account);
+                            }
+                            None => {
+                                bucket_map.remove(&p);
+                            }
+                        }
+                    }
+                    let sorted_accts: Vec<(NibblePath, AccountState)> =
+                        bucket_map.into_iter().collect();
+                    Ok((
+                        b_idx,
+                        prefix,
+                        compute_summary_from_sorted_accounts(&sorted_accts),
+                    ))
+                })
+                .collect()
+        }
+    } else {
+        dirty_buckets
+            .iter()
+            .map(|&b_idx| {
+                let prefix = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
+                let mut bucket_map = scan_state_bucket_for_v2(snap, prefix)?;
+                for (&acct, row_opt) in &overlay_accounts {
+                    let p = NibblePath::from_account(acct);
+                    if !p.starts_with(&prefix) {
+                        continue;
+                    }
+                    match row_opt {
+                        Some(r) => {
+                            bucket_map.insert(p, r.account);
+                        }
+                        None => {
+                            bucket_map.remove(&p);
+                        }
+                    }
+                }
+                let sorted_accts: Vec<(NibblePath, AccountState)> =
+                    bucket_map.into_iter().collect();
+                Ok((
+                    b_idx,
+                    prefix,
+                    compute_summary_from_sorted_accounts(&sorted_accts),
+                ))
+            })
+            .collect()
+    };
+
+    for (b_idx, prefix, summary) in recomputed? {
+        let encoded = if matches!(summary, SubtreeSummary::Empty) {
+            None
+        } else {
+            Some(summary.encode())
+        };
+        overlay_state_anchors.insert(prefix, encoded);
+        buckets[b_idx] = summary;
+    }
+
+    let state_root = combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &buckets);
+    let block = BlockId {
+        number: update.block_number,
+        hash: update.block_hash,
+        state_root,
+    };
+
+    let mut overlay = CommitOverlay {
+        block,
+        parent: update.parent,
+        state_nodes: HashMap::new(),
+        accounts: overlay_accounts,
+        wiped_owners,
+        storage_nodes: HashMap::new(),
+        storage_slots: overlay_storage_slots,
+        state_anchors: overlay_state_anchors,
+        storage_anchors: overlay_storage_anchors,
+        approx_bytes: 0,
+    };
+    overlay.approx_bytes = overlay.estimate_bytes();
+    Ok((overlay, updated_storage_roots, dirty_buckets.len()))
 }

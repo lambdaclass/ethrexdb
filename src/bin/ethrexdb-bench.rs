@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use ethrexdb::{
     AccountHash, AccountState, At, BlockId, BulkConfig, BulkError, Config, Database, DbKey,
-    EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, PageStore, PathUpdate, PosixFileStore, SlotHash, StateDiff,
-    U256, keccak256,
+    EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, FlatBlockUpdate, PageStore, PathUpdate, PosixFileStore,
+    SlotHash, StateDiff, U256, keccak256,
 };
 use ethrexdb::codec::{FlatAccountRow, FlatStorageRow};
 
@@ -27,6 +27,7 @@ enum Workload {
     PointGet,
     RandomWrite,
     BlockCommit,
+    MerkleV2,
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +126,7 @@ fn parse_args() -> Args {
                     "point-get" => Workload::PointGet,
                     "random-write" => Workload::RandomWrite,
                     "block-commit" => Workload::BlockCommit,
+                    "merkle-v2" => Workload::MerkleV2,
                     other => panic!("unknown workload: {other}"),
                 };
             }
@@ -420,6 +422,14 @@ fn main() {
     });
     let cleanup = args.db_path.is_none();
 
+    if args.workload == Workload::MerkleV2 {
+        run_merkle_v2(&db_path, &args);
+        if cleanup {
+            let _ = std::fs::remove_file(&db_path);
+        }
+        return;
+    }
+
     let t_setup = Instant::now();
     let db = if args.reuse_db && db_path.exists() {
         let store = open_store(
@@ -453,6 +463,7 @@ fn main() {
         Workload::PointGet => run_point_get(&db, &args, tree_stats, setup_ms),
         Workload::RandomWrite => run_random_write(&db, &args, tree_stats, setup_ms),
         Workload::BlockCommit => run_block_commit(&db, &args, tree_stats, setup_ms),
+        Workload::MerkleV2 => unreachable!(),
     }
 
     drop(db);
@@ -1097,5 +1108,140 @@ fn run_point_get(db: &Database, args: &Args, tree_stats: ethrexdb::TreeStats, se
         batch1_s / storage_s.max(1e-9),
         rstats.owner_gen_hits,
         rstats.storage_hits,
+    );
+}
+
+/// Format v2 Unified Inline-Merkle benchmark: bulk-loads co-located flat accounts + storage
+/// (ZERO separate StateTrieNodes / StorageTrieNodes RLP blobs) and commits `args.blocks` blocks
+/// computing exact Ethereum Yellow Paper `storage_root`s + `state_root` incrementally in-page!
+fn run_merkle_v2(db_path: &Path, args: &Args) {
+    if db_path.exists() {
+        let _ = std::fs::remove_file(db_path);
+    }
+    let slots_per_acct = args
+        .num_slots
+        .checked_div(args.num_accounts)
+        .map_or(1, |v| v.max(1));
+
+    let t_gen = Instant::now();
+    let mut flat_accounts = Vec::with_capacity(args.num_accounts);
+    for a_idx in 0..args.num_accounts {
+        let a = acct_key(a_idx);
+        let mut slots = Vec::with_capacity(slots_per_acct);
+        for s_idx in 0..slots_per_acct {
+            slots.push((slot_key(a_idx, s_idx), U256::from_u64((a_idx * 100 + s_idx + 1) as u64)));
+        }
+        let st = AccountState {
+            nonce: (a_idx as u64) + 1,
+            balance: U256::from_u64(((a_idx + 1) * 1000) as u64),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        flat_accounts.push((a, st, slots));
+    }
+
+    let store = open_store(args.backend, db_path, true, args.queue_depth, args.workers);
+    let cfg = Config {
+        cache_bytes: args.cache_bytes,
+        row_cache_bytes: args.row_cache_bytes,
+        owner_gen_cache_bytes: args.owner_gen_cache_bytes,
+        pin_upper_branches: args.pin_upper_branches,
+        ring_capacity: 64,
+        overlay_budget_bytes: 512 * 1024 * 1024,
+        auto_checkpoint: args.async_checkpoint,
+        async_checkpoint: args.async_checkpoint,
+        checkpoint_lag: Some(args.checkpoint_lag),
+        max_pending_sealed: args.max_pending_sealed,
+    };
+    let bulk_cfg = BulkConfig {
+        target_leaf_fill: args.target_fill,
+        ..Default::default()
+    };
+    let (db, bstats, gen_root) = Database::bulk_load_v2(
+        store,
+        cfg,
+        0,
+        keccak256(b"merkle-v2-genesis"),
+        bulk_cfg,
+        flat_accounts,
+    )
+    .expect("bulk_load_v2");
+    let setup_ms = t_gen.elapsed().as_secs_f64() * 1000.0;
+    let file_bytes = std::fs::metadata(db_path).map_or(0, |m| m.len());
+
+    let mut rng = Rng64::new(args.seed);
+    let mut commit_ns = Vec::with_capacity(args.blocks);
+    let mut total_dirty_buckets = 0usize;
+    let t_run = Instant::now();
+
+    for b in 1..=args.blocks {
+        let mut accounts = Vec::new();
+        let mut storage = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let ops_in_block = args.slots_per_block.max(1);
+        for _ in 0..ops_in_block {
+            let a_idx = rng.gen_range(args.num_accounts);
+            let a = acct_key(a_idx);
+            let s_idx = rng.gen_range(slots_per_acct);
+            let s = slot_key(a_idx, s_idx);
+            let val = U256::from_u64(rng.next_u64() | 1);
+            if seen.insert(a) {
+                accounts.push((
+                    a,
+                    Some(AccountState {
+                        nonce: (b as u64) + (a_idx as u64),
+                        balance: U256::from_u64((b as u64) * 1000),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                ));
+            }
+            storage.push((a, vec![(s, Some(val))]));
+        }
+        let parent = db.head_block();
+        let t0 = Instant::now();
+        let receipt = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent,
+                block_number: b as u64,
+                block_hash: keccak256(&(b as u64).to_le_bytes()),
+                accounts,
+                storage,
+                wiped_storages: vec![],
+            })
+            .expect("commit_flat_v2");
+        commit_ns.push(t0.elapsed().as_nanos() as u64);
+        total_dirty_buckets += receipt.dirty_state_buckets;
+    }
+
+    let head = db.head_block();
+    db.checkpoint_through(head.hash).expect("final checkpoint");
+    let wall_s = t_run.elapsed().as_secs_f64();
+    let verified_root = db.verify_inline_merkle_v2().expect("verify_inline_merkle_v2");
+    assert_eq!(verified_root, head.state_root);
+    let rss_kib = peak_rss_kib();
+
+    println!(
+        "MerkleV2 ({} blocks x {} ops, {} accts / {} slots, H={}, format=v{}) [{:?}] | bulk={:.0}ms file={:.2}MiB entries={} fill={:.1}% | commit_v2 p50={:.2}ms p95={:.2}ms p99={:.2}ms avg_dirty_buckets={:.1} | wall={:.2}s ({:.1} blks/s) | verified_root={:?} gen_root={:?} | RSS={} KiB",
+        args.blocks,
+        args.slots_per_block,
+        args.num_accounts,
+        args.num_slots,
+        bstats.tree_height,
+        db.format_major(),
+        args.backend,
+        setup_ms,
+        file_bytes as f64 / (1024.0 * 1024.0),
+        bstats.entries,
+        bstats.leaf_fill_factor * 100.0,
+        percentile_us(&commit_ns, 0.50) / 1000.0,
+        percentile_us(&commit_ns, 0.95) / 1000.0,
+        percentile_us(&commit_ns, 0.99) / 1000.0,
+        total_dirty_buckets as f64 / args.blocks.max(1) as f64,
+        wall_s,
+        args.blocks as f64 / wall_s.max(1e-9),
+        verified_root,
+        gen_root,
+        rss_kib,
     );
 }

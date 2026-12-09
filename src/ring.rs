@@ -41,6 +41,10 @@ pub struct CommitOverlay {
     pub wiped_owners: HashMap<AccountHash, u64>,
     pub storage_nodes: HashMap<(AccountHash, NibblePath), Option<StorageNodeRow>>,
     pub storage_slots: HashMap<(AccountHash, SlotHash), Option<FlatStorageRow>>,
+    /// Format v2 compact state inline-Merkle anchors (`Tag 4`).
+    pub state_anchors: HashMap<NibblePath, Option<Vec<u8>>>,
+    /// Format v2 compact storage inline-Merkle anchors (`Tag 5`: `storage_gen || summary`).
+    pub storage_anchors: HashMap<(AccountHash, NibblePath), Option<Vec<u8>>>,
     pub approx_bytes: usize,
 }
 
@@ -55,6 +59,12 @@ impl CommitOverlay {
         }
         for ((_, p), v) in &self.storage_nodes {
             total += 32 + p.packed_len() + 64 + v.as_ref().map_or(0, |n| n.node.rlp.len() + 56);
+        }
+        for (p, v) in &self.state_anchors {
+            total += p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
+        }
+        for ((_, p), v) in &self.storage_anchors {
+            total += 32 + p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
         }
         total
     }
@@ -384,6 +394,38 @@ pub fn lookup_storage_node_in_overlays(
     OverlayHit::Fallthrough
 }
 
+/// Resolve a Format v2 state inline-Merkle anchor in overlays.
+pub fn lookup_state_anchor_in_overlays(
+    overlays: &[Arc<CommitOverlay>],
+    prefix: &NibblePath,
+) -> OverlayHit<Vec<u8>> {
+    for layer in overlays.iter().rev() {
+        if let Some(val) = layer.state_anchors.get(prefix) {
+            return OverlayHit::Resolved(val.clone());
+        }
+    }
+    OverlayHit::Fallthrough
+}
+
+/// Resolve a Format v2 storage inline-Merkle anchor in overlays (respecting wipe barriers).
+pub fn lookup_storage_anchor_in_overlays(
+    overlays: &[Arc<CommitOverlay>],
+    account: AccountHash,
+    prefix: &NibblePath,
+) -> OverlayHit<Vec<u8>> {
+    for layer in overlays.iter().rev() {
+        if let Some(val) = layer.storage_anchors.get(&(account, *prefix)) {
+            return OverlayHit::Resolved(val.clone());
+        }
+        if layer.wiped_owners.contains_key(&account)
+            || matches!(layer.accounts.get(&account), Some(None))
+        {
+            return OverlayHit::Resolved(None);
+        }
+    }
+    OverlayHit::Fallthrough
+}
+
 /// Fold a chronological slice of sealed `CommitOverlay`s into `(wiped_owners, sorted_tree_ops)`
 /// for CoW B+ tree checkpoint application.
 pub fn fold_overlays_for_checkpoint(
@@ -454,6 +496,33 @@ pub fn fold_overlays_for_checkpoint(
                 Some(row) => {
                     let encoded = row.encode().expect("non-zero storage value");
                     ops.insert(key, TreeOp::Put(encoded));
+                }
+                None => {
+                    ops.insert(key, TreeOp::Delete);
+                }
+            }
+        }
+
+        // 6. Apply Format v2 state inline-Merkle anchors (`Tag 4`).
+        for (prefix, val_opt) in &layer.state_anchors {
+            let key = DbKey::state_merkle_anchor(*prefix).expect("validated v2 state anchor");
+            match val_opt {
+                Some(bytes) => {
+                    ops.insert(key, TreeOp::Put(bytes.clone()));
+                }
+                None => {
+                    ops.insert(key, TreeOp::Delete);
+                }
+            }
+        }
+
+        // 7. Apply surviving post-wipe Format v2 storage inline-Merkle anchors (`Tag 5`).
+        for ((account, prefix), val_opt) in &layer.storage_anchors {
+            let key = DbKey::storage_merkle_anchor(*account, *prefix)
+                .expect("validated v2 storage anchor");
+            match val_opt {
+                Some(bytes) => {
+                    ops.insert(key, TreeOp::Put(bytes.clone()));
                 }
                 None => {
                     ops.insert(key, TreeOp::Delete);

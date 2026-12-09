@@ -591,6 +591,29 @@ impl<'a> StreamingTreeBuilder<'a> {
                     _ => return Err(BulkError::OrphanStorageRow { account: acct }),
                 }
             }
+            KeyTag::StateMerkleAnchor => {
+                let _ = crate::merkle_v2::SubtreeSummary::decode(value)?;
+            }
+            KeyTag::StorageMerkleAnchor => {
+                let (row_gen, _) = crate::merkle_v2::SubtreeSummary::decode_storage(value)?;
+                let acct = AccountHash(
+                    key.path
+                        .prefix_h256()
+                        .expect("validated storage anchor owner"),
+                );
+                match self.current_owner {
+                    Some((owner, owner_gen, _)) if owner == acct => {
+                        if row_gen != owner_gen {
+                            return Err(BulkError::StorageGenerationMismatch {
+                                account: acct,
+                                owner_gen,
+                                row_gen,
+                            });
+                        }
+                    }
+                    _ => return Err(BulkError::OrphanStorageRow { account: acct }),
+                }
+            }
         }
         Ok(())
     }

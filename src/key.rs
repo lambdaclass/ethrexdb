@@ -578,14 +578,18 @@ impl fmt::Debug for NibblePath {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u8)]
 pub enum KeyTag {
-    /// State MPT node (`p`, `0..=64` nibbles).
+    /// State MPT node (`p`, `0..=64` nibbles) — Format v1.
     StateNode = 0,
-    /// Flat account (`A`, 64 nibbles).
+    /// Flat account (`A`, 64 nibbles) — Format v1 & v2.
     FlatAccount = 1,
-    /// Storage MPT node (`A || q`, `q` in `0..=64` nibbles).
+    /// Storage MPT node (`A || q`, `q` in `0..=64` nibbles) — Format v1.
     StorageNode = 2,
-    /// Flat storage slot (`A || S`, 128 nibbles).
+    /// Flat storage slot (`A || S`, 128 nibbles) — Format v1 & v2.
     FlatStorage = 3,
+    /// Compact Format v2 state inline-Merkle branch anchor (`p`, `0..=63` nibbles).
+    StateMerkleAnchor = 4,
+    /// Compact Format v2 storage inline-Merkle branch anchor (`A || q`, `q` in `0..=63` nibbles).
+    StorageMerkleAnchor = 5,
 }
 
 impl TryFrom<u8> for KeyTag {
@@ -598,6 +602,8 @@ impl TryFrom<u8> for KeyTag {
             1 => Ok(Self::FlatAccount),
             2 => Ok(Self::StorageNode),
             3 => Ok(Self::FlatStorage),
+            4 => Ok(Self::StateMerkleAnchor),
+            5 => Ok(Self::StorageMerkleAnchor),
             other => Err(KeyError::InvalidKeyTag(other)),
         }
     }
@@ -667,7 +673,35 @@ impl DbKey {
         }
     }
 
-    /// Inclusive key bounds `(lo, hi)` covering strictly tags 2 and 3 for `account`.
+    /// Format v2 compact state inline-Merkle branch anchor (`0..=63` nibbles).
+    pub fn state_merkle_anchor(prefix: NibblePath) -> Result<Self, KeyError> {
+        if prefix.len() > 63 {
+            return Err(KeyError::InvalidTagPathLen {
+                tag: KeyTag::StateMerkleAnchor,
+                len: prefix.len(),
+            });
+        }
+        Ok(Self {
+            path: prefix,
+            tag: KeyTag::StateMerkleAnchor,
+        })
+    }
+
+    /// Format v2 compact storage inline-Merkle branch anchor (`A || prefix`, `prefix` in `0..=63` nibbles).
+    pub fn storage_merkle_anchor(account: AccountHash, prefix: NibblePath) -> Result<Self, KeyError> {
+        if prefix.len() > 63 {
+            return Err(KeyError::InvalidTagPathLen {
+                tag: KeyTag::StorageMerkleAnchor,
+                len: 64 + prefix.len(),
+            });
+        }
+        Ok(Self {
+            path: NibblePath::from_account_and_path(account, &prefix)?,
+            tag: KeyTag::StorageMerkleAnchor,
+        })
+    }
+
+    /// Inclusive key bounds `(lo, hi)` covering strictly tags 2, 3, and 5 for `account`.
     #[inline]
     pub fn storage_range_bounds(account: AccountHash) -> (Self, Self) {
         let lo = Self {
@@ -689,6 +723,8 @@ impl DbKey {
             KeyTag::FlatAccount => len == 64,
             KeyTag::StorageNode => (64..=128).contains(&len),
             KeyTag::FlatStorage => len == 128,
+            KeyTag::StateMerkleAnchor => len <= 63,
+            KeyTag::StorageMerkleAnchor => (64..=127).contains(&len),
         };
         if !valid {
             return Err(KeyError::InvalidTagPathLen { tag: self.tag, len });

@@ -12,6 +12,7 @@ pub const PAGE_SHIFT: u8 = 12;
 pub const ROOT_MAGIC: &[u8; 8] = b"ETHRXDB\0";
 pub const PAGE_MAGIC: &[u8; 4] = b"EDP1";
 pub const FORMAT_MAJOR: u16 = 1;
+pub const FORMAT_MAJOR_V2: u16 = 2;
 pub const FORMAT_MINOR: u16 = 0;
 pub const ROOT_HEADER_LEN: u16 = 192;
 pub const ORDINARY_HEADER_LEN: usize = 64;
@@ -215,7 +216,20 @@ pub struct RootPage {
 }
 
 impl RootPage {
+    /// Encode as Format v1 (`FORMAT_MAJOR = 1`) superblock.
     pub fn encode(&self) -> Result<AlignedPage, PageError> {
+        self.encode_with_major(FORMAT_MAJOR)
+    }
+
+    /// Encode with an explicit supported format major version (`FORMAT_MAJOR` = v1,
+    /// `FORMAT_MAJOR_V2` = v2 unified inline-Merkle).
+    pub fn encode_with_major(&self, format_major: u16) -> Result<AlignedPage, PageError> {
+        if format_major != FORMAT_MAJOR && format_major != FORMAT_MAJOR_V2 {
+            return Err(PageError::UnsupportedVersion {
+                major: format_major,
+                minor: FORMAT_MINOR,
+            });
+        }
         if self.next_id < 3 {
             return Err(PageError::InvalidNextId(self.next_id));
         }
@@ -227,7 +241,7 @@ impl RootPage {
         let mut page = AlignedPage::zeroed();
         let b = &mut page.0;
         b[0..8].copy_from_slice(ROOT_MAGIC);
-        b[8..10].copy_from_slice(&FORMAT_MAJOR.to_le_bytes());
+        b[8..10].copy_from_slice(&format_major.to_le_bytes());
         b[10..12].copy_from_slice(&FORMAT_MINOR.to_le_bytes());
         b[12] = PageKind::Root as u8;
         b[13] = PAGE_SHIFT;
@@ -250,6 +264,15 @@ impl RootPage {
     }
 
     pub fn decode(page: &AlignedPage, expected_slot: u64) -> Result<Self, PageError> {
+        Self::decode_with_major(page, expected_slot).map(|(root, _)| root)
+    }
+
+    /// Decode and return `(RootPage, format_major)` supporting both Format v1 (`1.0`) and
+    /// Format v2 (`2.0`) while rejecting unknown versions and unknown required feature bits.
+    pub fn decode_with_major(
+        page: &AlignedPage,
+        expected_slot: u64,
+    ) -> Result<(Self, u16), PageError> {
         let b = &page.0;
         if &b[0..8] != ROOT_MAGIC {
             return Err(PageError::InvalidMagic);
@@ -267,7 +290,7 @@ impl RootPage {
         }
         let major = u16::from_le_bytes([b[8], b[9]]);
         let minor = u16::from_le_bytes([b[10], b[11]]);
-        if major != FORMAT_MAJOR || minor != FORMAT_MINOR {
+        if (major != FORMAT_MAJOR && major != FORMAT_MAJOR_V2) || minor != FORMAT_MINOR {
             return Err(PageError::UnsupportedVersion { major, minor });
         }
         // Check required features immediately after CRC and version so a future feature that
@@ -320,17 +343,20 @@ impl RootPage {
             validate_ordinary_ref(free_list_head, next_id, generation)?;
         }
 
-        Ok(Self {
-            generation,
-            db_uuid,
-            genesis_hash,
-            block_number,
-            block_hash,
-            state_root,
-            physical_root,
-            free_list_head,
-            next_id,
-        })
+        Ok((
+            Self {
+                generation,
+                db_uuid,
+                genesis_hash,
+                block_number,
+                block_hash,
+                state_root,
+                physical_root,
+                free_list_head,
+                next_id,
+            },
+            major,
+        ))
     }
 }
 

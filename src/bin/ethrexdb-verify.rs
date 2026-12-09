@@ -108,6 +108,7 @@ fn main() -> ExitCode {
     };
 
     let head = db.durable_head();
+    let format_major = db.format_major();
     let audit = match db.audit_allocator() {
         Ok(r) => r,
         Err(e) => {
@@ -122,11 +123,18 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if db.is_format_v2()
+        && let Err(e) = db.verify_inline_merkle_v2()
+    {
+        eprintln!("VERIFY FAILED (inline_merkle_v2): {e}");
+        return ExitCode::FAILURE;
+    }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     if json {
         println!(
-            "{{\"status\":\"ok\",\"path\":{:?},\"file_bytes\":{},\"file_pages\":{},\"generation\":{},\"block_number\":{},\"next_id\":{},\"reachable_tree_pages\":{},\"free_list_pages\":{},\"free_or_quarantined_pages\":{},\"tree_height\":{},\"leaf_pages\":{},\"branch_pages\":{},\"total_entries\":{},\"avg_fill_factor\":{:.4},\"elapsed_ms\":{:.2}}}",
+            "{{\"status\":\"ok\",\"format_major\":{},\"path\":{:?},\"file_bytes\":{},\"file_pages\":{},\"generation\":{},\"block_number\":{},\"next_id\":{},\"reachable_tree_pages\":{},\"free_list_pages\":{},\"free_or_quarantined_pages\":{},\"tree_height\":{},\"leaf_pages\":{},\"branch_pages\":{},\"total_entries\":{},\"avg_fill_factor\":{:.4},\"elapsed_ms\":{:.2}}}",
+            format_major,
             db_path.display().to_string(),
             file_bytes,
             file_bytes / PAGE_SIZE as u64,
@@ -145,12 +153,13 @@ fn main() -> ExitCode {
         );
     } else {
         println!(
-            "VERIFY PASS: {} ({:.2} ms)\n\
+            "VERIFY PASS: {} (format=v{}, {:.2} ms)\n\
              - Durable head: gen={} block=#{} state_root={:?}\n\
              - File size: {} bytes ({} pages), next_id={}\n\
              - Allocator partition [2, {}): tree={} + free_list={} + free_or_quarantined={} (0 leaks)\n\
              - Tree shape: H={} leaves={} branches={} entries={} avg_fill={:.1}%",
             db_path.display(),
+            format_major,
             elapsed_ms,
             head.generation,
             head.block.number,

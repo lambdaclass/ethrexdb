@@ -447,6 +447,8 @@ fn normalize_diff_inner(
         wiped_owners,
         storage_nodes,
         storage_slots,
+        state_anchors: HashMap::new(),
+        storage_anchors: HashMap::new(),
         approx_bytes: 0,
     };
     overlay.approx_bytes = overlay.estimate_bytes();

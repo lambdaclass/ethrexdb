@@ -11,6 +11,7 @@ pub mod diff;
 pub mod ethrex_adapter;
 pub mod io;
 pub mod key;
+pub mod merkle_v2;
 pub mod page;
 pub mod ring;
 pub mod row_cache;
@@ -23,7 +24,10 @@ pub use bulk::{
 };
 pub use cache::{CacheStats, S3FifoPageCache};
 pub use codec::{AccountState, CodecError, NodeKind, NodeValue};
-pub use db::{At, Batch, Config, Database, DbError, Durable, ReadSnapshot, Result, Visible};
+pub use db::{
+    At, Batch, Config, Database, DbError, Durable, FlatBlockUpdate, ReadSnapshot, Result,
+    V2CommitReceipt, Visible,
+};
 pub use diff::{DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key};
 pub use ethrex_adapter::{
     Address, EthrexAccountUpdate, EthrexStateStore, EthrexStateView, EthrexTrieBatch, EthrexTrieDb,
@@ -40,8 +44,8 @@ pub use key::{
     SlotHash, U256, hash_address, hash_slot, keccak256,
 };
 pub use page::{
-    AlignedPage, FreeExtent, PAGE_SIZE, PageError, PageId, PageKind, PageRef, ParsedBranch,
-    RootPage,
+    AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, FreeExtent, PAGE_SIZE, PageError, PageId,
+    PageKind, PageRef, ParsedBranch, RootPage,
 };
 pub use ring::{BlockId, RingError};
 pub use row_cache::{HotRowCache, RowCacheStats};

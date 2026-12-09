@@ -45,6 +45,7 @@ fn differential_model_multi_block_splits_merges_rollbacks_and_checkpoints() {
         ring_capacity: 16,
         overlay_budget_bytes: 64 * 1024 * 1024,
         auto_checkpoint: false,
+        ..Default::default()
     };
     let db = Database::create(store.clone(), cfg, genesis, None).unwrap();
 
@@ -461,6 +462,7 @@ fn mvcc_reader_protects_pages_across_two_root_flips_then_allows_reuse() {
             ring_capacity: 8,
             overlay_budget_bytes: 16 * 1024 * 1024,
             auto_checkpoint: false,
+            ..Default::default()
         },
         genesis,
         None,

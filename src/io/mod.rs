@@ -44,7 +44,13 @@ pub enum IoError {
 impl IoError {
     pub fn clone_kind(&self) -> Self {
         match self {
-            Self::Os(e) => Self::Os(io::Error::new(e.kind(), e.to_string())),
+            Self::Os(e) => {
+                if let Some(code) = e.raw_os_error() {
+                    Self::Os(io::Error::from_raw_os_error(code))
+                } else {
+                    Self::Os(io::Error::new(e.kind(), e.to_string()))
+                }
+            }
             Self::UnexpectedEof { page_id, got } => Self::UnexpectedEof {
                 page_id: *page_id,
                 got: *got,
@@ -159,6 +165,9 @@ pub trait PageStore: Send + Sync {
     fn len_bytes(&self) -> Result<u64, IoError>;
 
     /// Unique runtime identity of this store instance for cache-key isolation.
+    /// Unique backing-store identity used for S3-FIFO cache keying and exclusive writer-lease
+    /// arbitration. Wrappers forwarding I/O to an underlying `PageStore` MUST delegate
+    /// `instance_id()` to that underlying store so concurrent aliases share one writer lease.
     fn instance_id(&self) -> u64;
 
     /// Read cumulative I/O telemetry counters.

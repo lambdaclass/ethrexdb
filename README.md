@@ -10,12 +10,13 @@ Rather than replacing an entire general-purpose archival database, `ethrexdb` ex
 
 Cold/archival data (`HEADERS`, `BODIES`, `RECEIPTS`, `TRANSACTION_LOCATIONS`, `CODE`) remains cleanly on RocksDB.
 
-## Architecture & Module Map (v0.2)
-- **4 KiB CoW Page Format (`src/page.rs`, `src/key.rs`, `src/codec.rs`):** CRC32C-checksummed alternating `RootPage` superblocks (`Page 0` / `Page 1`, `g % 2` parity, zero WAL), prefix-compressed `BranchPage` / `DataPage`, and `FreeListPage` (up to `168 × 24 B` extents).
+## Architecture & Module Map (v0.3)
+- **4 KiB CoW Page Format (`src/page.rs`, `src/key.rs`, `src/codec.rs`):** CRC32C-checksummed alternating `RootPage` superblocks (`Page 0` / `Page 1`, `g % 2` parity, zero WAL), prefix-compressed `BranchPage` / `DataPage` (with zero-CRC-rescan `KvPageView::from_verified_cached` on already-verified `S3FifoPageCache` hits), and `FreeListPage` (up to `168 × 24 B` extents).
 - **Unified CoW B+ Tree (`src/tree.rs`):** Writer-private scratch reuse, byte-balanced splits & merges, shortest-fence generation, range deletion for storage wipes, and **level-by-level batched `MultiGet` frontier traversal** scheduling owner-account and storage-slot reads in the same traversal.
 - **Streaming Sorted Bottom-Up Bulk Loader (`src/bulk.rs`, v0.2):** `O(height)` RAM (~2–4 MiB) bottom-up 4 KiB page builder with configurable target fill (`88%` leaves / `90%` branches), 1-page lookbehind rebalancing, large batched writes (`512` pages / `2 MiB`), streaming v1 codec + owner/incarnation + root-hash validation, and 100% `[2, next_id)` allocator partition integrity.
-- **`ethrex` Storage & Trie Integration Adapter (`src/ethrex_adapter.rs`, v0.2):** Zero-copy-friendly `EthrexStateStore` / `EthrexStateView` / `EthrexTrieDb` mirroring `ethrex`'s exact `StateView` (`account_states_batch(&[[u8; 20]])`, `storage_slots_batch(&[(AccountHash, SlotHash)])`, `storage_values_batch_raw`, `trie_nodes_batch(&[NodeKey])`), native 65-byte / 131-byte / 66-byte `TrieDB` keys returning canonical full `AccountState` RLP vs on-disk `SlimAccount`, and producer-ordered `apply_account_updates` with `removed` + `removed_storage` wipe barriers.
-- **Epoch Allocator (`src/alloc.rs`):** `safe_floor = min(valid disk slots, live MVCC DiskVersions)` reclamation with non-recursive metadata reservation (`ceil(E/168)`) and full `[2, next_id)` partition auditing.
+- **Async Background Checkpoint Worker (`src/db.rs`, `src/ring.rs`, v0.3):** `commit_block` normalizes outside `pub_lock`, publishes immutable `CommitOverlay`s into `ArcSwap<Published>` (`0.30–1.07 ms` p50 on the `engine_newPayload` critical path), and signals a dedicated background checkpoint worker whenever sealed overlays exceed retention (`K=64` or configurable `checkpoint_lag`). Bounded backpressure (`max_pending_sealed` + `overlay_budget_bytes`) bounds RAM without stalling readers or `O(1)` rollbacks, rebasing never undoes mid-I/O `rollback(depth)`, per-request completion waiters guarantee zero lost notifications, `Config::async_checkpoint(false)` preserves synchronous fallback, and `shutdown()`/`Drop` drain cleanly with zero dangling I/O or page leaks.
+- **`ethrex` Storage & Trie Integration Adapter (`src/ethrex_adapter.rs`, v0.2–v0.3):** Zero-copy-friendly `EthrexStateStore` / `EthrexStateView` / `EthrexTrieDb` mirroring `ethrex`'s exact `StateView` (`account_states_batch(&[[u8; 20]])`, `storage_slots_batch(&[(AccountHash, SlotHash)])`, `storage_values_batch_raw`, `trie_nodes_batch(&[NodeKey])`), native 65-byte / 131-byte / 66-byte `TrieDB` keys returning canonical full `AccountState` RLP vs on-disk `SlimAccount`, prevalidated merkleizer commits (`commit_block_prevalidated`), and producer-ordered `apply_account_updates` with `removed` + `removed_storage` wipe barriers.
+- **Epoch Allocator (`src/alloc.rs`):** `safe_floor = min(valid disk slots, live MVCC DiskVersions)` reclamation with non-recursive metadata reservation (`ceil(E/168)`), exclusive per-backing-store `StoreLease` held through worker exit and last `ReadSnapshot`, and full `[2, next_id)` partition auditing.
 - **Pluggable `PageStore` Backends (`src/io/`):**
   - `IoUringDirectStore` (`src/io/uring.rs`, Linux): real `O_DIRECT` (`STATX_DIOALIGN` checked) + 4 KiB aligned fixed buffer pool submitting `N` independent `READ`/`WRITE` SQEs in **1 `io_uring_enter`** syscall per cold tree level, with sound worker retirement on fatal submission errors.
   - `PosixFileStore` (`src/io/posix.rs`): portable positional `pread`/`pwrite`, exclusive `flock`, and `fdatasync`.
@@ -27,7 +28,7 @@ Cold/archival data (`HEADERS`, `BODIES`, `RECEIPTS`, `TRANSACTION_LOCATIONS`, `C
 ## Quickstart
 
 ```bash
-# Run all 21 tests across 6 suites (format/proptest, bulk loader, ethrex adapter, differential model/wipes/MVCC, power-loss crash fuzzer, POSIX + Linux io_uring O_DIRECT)
+# Run all 26 tests across 7 suites (format/proptest, bulk loader, ethrex adapter, async background checkpointing, differential model/wipes/MVCC, power-loss crash fuzzer, POSIX + Linux io_uring O_DIRECT)
 cargo test --release
 
 # Lint with zero warnings
@@ -107,21 +108,23 @@ Replaying the exact 128-block Ethereum mainnet gas & tx distribution (`8..=60 Mg
 
 *(Amortized durable checkpoint cost measured separately off the block critical path: `5.5–6.4 s` across 4 × 32-block checkpoints; moving checkpointing onto a dedicated background thread flushing every 4–8 blocks is the #1 v0.3 priority to bound checkpoint scratch RSS and overlap disk writes completely with execution.)*
 
-### 5. Durable `BlockCommit` (`500` / `1,000` / `2,000` Mutated Slots/Block × 30 Blocks, `64 MiB` Cache)
+### 5. `BlockCommit` (`500` / `1,000` / `2,000` Mutated Slots/Block × 30 Blocks, `64 MiB` Cache, `fede` NVMe)
 
-| Slots/Block | Engine | Commit p50 / p95 / p99 | Throughput | `fdatasync` Avg | Peak RSS |
+#### v0.3 Async Background Checkpoint Worker (`uring-direct` `O_DIRECT`, `lag = 4`, `workers = 2`) vs v0.2 Synchronous CoW & RocksDB `#7872`
+
+| Slots/Block | Engine / Mode | `commit_block` Critical Path (`p50 / p95 / p99`) | Foreground Rate | Sustained Durable Rate | Write Amp (`MiB`) |
 |---:|---|---:|---:|---:|---:|
-| `500` | **`ethrexdb` v0.2 (`uring-direct`, full CoW ckpt)** | `11.30 / 13.24 / 14.69 ms` | `76.1 blk/s` | **`12.1 µs`** | `82.2 MiB` |
-| `500` | `ethrexdb` v0.2 (`posix`, full CoW ckpt) | `10.65 / 11.70 / 14.65 ms` | `88.2 blk/s` | `1,494.4 µs` | `80.5 MiB` |
-| `500` | RocksDB `#7872` (`sync=true` WAL append only) | `0.89 / 1.02 / 1.04 ms` | `288.4 blk/s` | — | `35.2 MiB` |
-| `1,000` | **`ethrexdb` v0.2 (`uring-direct`, full CoW ckpt)** | `21.82 / 23.85 / 24.03 ms` | `42.1 blk/s` | **`23.8 µs`** | `90.4 MiB` |
-| `1,000` | `ethrexdb` v0.2 (`posix`, full CoW ckpt) | `20.73 / 46.95 / 52.52 ms` | `43.0 blk/s` | `3,938.2 µs` | `88.5 MiB` |
-| `1,000` | RocksDB `#7872` (`sync=true` WAL append only) | `1.36 / 1.72 / 1.86 ms` | `247.7 blk/s` | — | `37.0 MiB` |
-| `2,000` | **`ethrexdb` v0.2 (`uring-direct`, full CoW ckpt)** | `40.72 / 43.43 / 47.84 ms` | `23.4 blk/s` | **`16.7 µs`** | `106.4 MiB` |
-| `2,000` | `ethrexdb` v0.2 (`posix`, full CoW ckpt) | `39.26 / 42.42 / 42.89 ms` | `25.0 blk/s` | `5,421.5 µs` | `104.2 MiB` |
-| `2,000` | RocksDB `#7872` (`sync=true` WAL append only) | `2.48 / 2.86 / 3.19 ms` | `200.6 blk/s` | — | `42.2 MiB` |
+| **`500`** | **`ethrexdb` v0.3 (`uring-direct`, async worker)** | **`0.30 / 0.80 / 1.60 ms` (`37.5×` vs v0.2)** | **`481.9 blk/s`** | **`148.4 blk/s` (`1.95×`)** | **`13.41× (17 MiB, -37%)`** |
+| `500` | `ethrexdb` v0.2 (`uring-direct`, sync CoW ckpt) | `11.30 / 13.24 / 14.69 ms` | `76.1 blk/s` | `76.1 blk/s` | `20.52× (27 MiB)` |
+| `500` | RocksDB `#7872` (`sync=true` WAL append only) | `0.89 / 1.02 / 1.04 ms` | `288.4 blk/s` | `288.4 blk/s` | *(WAL only; L0→L6 deferred)* |
+| **`1,000`** | **`ethrexdb` v0.3 (`uring-direct`, async worker)** | **`0.58 / 1.45 / 2.10 ms` (`37.8×` vs v0.2)** | **`288.6 blk/s`** | **`79.5 blk/s` (`1.89×`)** | **`12.43× (32 MiB, -35%)`** |
+| `1,000` | `ethrexdb` v0.2 (`uring-direct`, sync CoW ckpt) | `21.82 / 23.85 / 24.03 ms` | `42.1 blk/s` | `42.1 blk/s` | `18.64× (49 MiB)` |
+| `1,000` | RocksDB `#7872` (`sync=true` WAL append only) | `1.36 / 1.72 / 1.86 ms` | `247.7 blk/s` | `247.7 blk/s` | *(WAL only; L0→L6 deferred)* |
+| **`2,000`** | **`ethrexdb` v0.3 (`uring-direct`, async worker)** | **`1.07 / 1.58 / 1.68 ms` (`38.1×` vs v0.2)** | **`206.5 blk/s`** | **`42.6 blk/s` (`1.82×`)** | **`10.20× (53 MiB, -44%)`** |
+| `2,000` | `ethrexdb` v0.2 (`uring-direct`, sync CoW ckpt) | `40.72 / 43.43 / 47.84 ms` | `23.4 blk/s` | `23.4 blk/s` | `17.87× (94 MiB)` |
+| `2,000` | RocksDB `#7872` (`sync=true` WAL append only) | `2.48 / 2.86 / 3.19 ms` | `200.6 blk/s` | `200.6 blk/s` | *(WAL only; L0→L6 deferred)* |
 
-> **Zero Page-Cache Fsync Tail Spikes:** `ethrexdb` `uring-direct` achieves **`12–24 µs`** average `fdatasync` latency (**`123×–325×` faster** than POSIX's `1.5–5.4 ms`) while writing all modified CoW B+ tree pages directly to their final on-disk location (zero deferred L0→L6 compaction storms).
+> **Sub-Millisecond Critical Path + Coalesced CoW Endurance:** Moving 4-step CoW checkpoints onto the v0.3 async background worker + zero-rescan cached page routing cuts `commit_block` p50 by **`37.5×–38.1×`** (`0.30 / 0.58 / 1.07 ms` — **`2.3×–3.0×` lower p50 than RocksDB's WAL append!**), boosts sustained durable throughput by **`1.82×–1.95×`** via multi-block overlay coalescing, and slashes physical NVMe write amplification by **`-35%` to `-44%`** with **`~60–180 µs`** `O_DIRECT` `fdatasync` latency (zero page-cache fsync spikes and zero deferred L0→L6 compaction storms).
 
 ## Documents
 - [`ARCHITECTURE.md`](./ARCHITECTURE.md) — Full binary page format v1, CoW tree/split algorithms, crash-safety argument, and crate specification.
@@ -130,4 +133,5 @@ Replaying the exact 128-block Ethereum mainnet gas & tx distribution (`8..=60 Mg
 ## Status
 - **v0.1 MVP Complete:** Core 4 KiB CoW engine, Linux `io_uring` `O_DIRECT` + POSIX + fault-injecting backends, S3-FIFO cache, `O(1)` reorg ring, and crash/model/format/io verification suites.
 - **v0.2 Complete:** Streaming bottom-up bulk loader (`~86.3–89.2%` fill, `1.50M rows/s`), `ethrex` `StateView`/`TrieDB`/`AccountUpdate` integration adapter (verified against native 65/131/66-byte `ethrex` keys), independent `gpt-6.2-astra` `xhigh` security/soundness audit (all P0/P1/P2 findings resolved), and head-to-head NVMe benchmarks vs RocksDB `#7872` proving **`-27.3%` faster constrained-RAM mainnet block latency (`-33.3%` to `-53.2%` p99)** and **`-23%` to `-45%` lower NVMe read I/O**.
-- **Next (v0.3):** Asynchronous background checkpoint worker, incremental detached-subtree wipe reclamation, and live opt-in `--storage-backend ethrexdb` wiring in `ethrex/crates/storage/`.
+- **v0.3 Async Worker Complete:** Dedicated off-critical-path background checkpoint worker (`0.30–1.07 ms` p50 `BlockCommit` critical path, `37.5×–38.1×` faster than v0.2 sync, `1.82×–1.95×` higher sustained durable throughput, `-35%` to `-44%` lower write amp), zero-rescan cached page routing (`KvPageView::from_verified_cached`), bounded backpressure (`max_pending_sealed` + `overlay_budget_bytes`), per-request completion waiters, exclusive per-store `StoreLease`, recovery root durability barrier, two rounds of independent `gpt-6.2-astra` `xhigh` concurrency/soundness audits with all P0/P1 findings resolved, and `26/26` passing tests across 7 suites (`0` clippy warnings, `#![forbid(unsafe_code)]` across all core modules).
+- **Next (v0.3 Part B):** End-to-end `ethrex import-bench` real 128-block mainnet replay (`26539878..=26540005`) proving `128/128` bit-identical block hashes & state roots against RocksDB `#7872` on `concrete-ci2`.

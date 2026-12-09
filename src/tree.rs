@@ -118,7 +118,7 @@ pub fn multi_get(
                 birth_generation: page_ref.birth_generation,
             };
             let hit = cache.get_with(ckey, |page| {
-                route_verified_page(page, page_ref, expected_level, max_next_id, keys, &positions)
+                route_cached_page(page, expected_level, keys, &positions)
             });
 
             match hit {
@@ -270,6 +270,16 @@ enum RouteOutcome {
     },
 }
 
+fn route_cached_page(
+    page: &AlignedPage,
+    expected_level: Option<u8>,
+    keys: &[DbKey],
+    positions: &[usize],
+) -> Result<RouteOutcome, TreeError> {
+    let view = KvPageView::from_verified_cached(page)?;
+    route_view(&view, expected_level, keys, positions)
+}
+
 fn route_verified_page(
     page: &AlignedPage,
     expected_ref: PageRef,
@@ -279,6 +289,15 @@ fn route_verified_page(
     positions: &[usize],
 ) -> Result<RouteOutcome, TreeError> {
     let view = KvPageView::decode(page, Some(expected_ref), None, Some(max_next_id))?;
+    route_view(&view, expected_level, keys, positions)
+}
+
+fn route_view(
+    view: &KvPageView<'_>,
+    expected_level: Option<u8>,
+    keys: &[DbKey],
+    positions: &[usize],
+) -> Result<RouteOutcome, TreeError> {
     if let Some(exp) = expected_level
         && view.header.tree_level != exp
     {

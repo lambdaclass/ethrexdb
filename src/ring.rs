@@ -109,6 +109,9 @@ pub enum RingError {
 pub type SealedPrefix = (Arc<DiskVersion>, Vec<Arc<CommitOverlay>>);
 
 /// Lock-free MVCC publication & `O(1)` rollback ring (ARCHITECTURE.md §5).
+///
+/// All mutators are crate-private and MUST be called under `Database`'s `pub_lock` so concurrent
+/// `rollback` and `rebase_after_checkpoint` are strictly serialized.
 pub struct ReorgRing {
     published: ArcSwap<Published>,
     max_window: usize,
@@ -116,7 +119,11 @@ pub struct ReorgRing {
 }
 
 impl ReorgRing {
-    pub fn new(disk: Arc<DiskVersion>, max_window: usize, overlay_budget_bytes: usize) -> Self {
+    pub(crate) fn new(
+        disk: Arc<DiskVersion>,
+        max_window: usize,
+        overlay_budget_bytes: usize,
+    ) -> Self {
         let initial = Published {
             disk,
             overlays: Arc::from([]),
@@ -125,9 +132,34 @@ impl ReorgRing {
         };
         Self {
             published: ArcSwap::from_pointee(initial),
-            max_window: max_window.max(1),
+            max_window,
             overlay_budget_bytes,
         }
+    }
+
+    #[inline]
+    pub fn max_window(&self) -> usize {
+        self.max_window
+    }
+
+    #[inline]
+    pub fn overlay_budget_bytes(&self) -> usize {
+        self.overlay_budget_bytes
+    }
+
+    /// Snapshot the sealed prefix through `target_hash` (which MUST lie within
+    /// `overlays[..rollback_floor]`), or `None` if `rollback_floor == 0` or `target_hash` is
+    /// already durable. Used by the background checkpoint worker under `pub_lock`.
+    pub(crate) fn snapshot_sealed_through(&self, target_hash: H256) -> Option<SealedPrefix> {
+        let cur = self.published.load_full();
+        if cur.rollback_floor == 0 || cur.disk.block.hash == target_hash {
+            return None;
+        }
+        let pos = cur.overlays[..cur.rollback_floor]
+            .iter()
+            .position(|o| o.block.hash == target_hash)?;
+        let sealed: Vec<Arc<CommitOverlay>> = cur.overlays[..=pos].to_vec();
+        Some((cur.disk.clone(), sealed))
     }
 
     /// Lock-free snapshot descriptor load.
@@ -136,9 +168,9 @@ impl ReorgRing {
         self.published.load_full()
     }
 
-    /// Publish a new overlay on top of the active tip (caller holds writer lock).
+    /// Publish a new overlay on top of the active tip (caller holds `pub_lock`).
     /// Returns `(new_head, sealed_block_hash_if_overflowed)`.
-    pub fn append_overlay(
+    pub(crate) fn append_overlay(
         &self,
         overlay: Arc<CommitOverlay>,
     ) -> Result<(BlockId, Option<H256>), RingError> {
@@ -179,7 +211,7 @@ impl ReorgRing {
 
     /// `O(1)` rollback sharing the immutable overlay array with a smaller `tip` index.
     /// Does not undo keys, touch disk, or synchronously drop discarded deltas.
-    pub fn rollback(&self, depth: usize) -> Result<BlockId, RingError> {
+    pub(crate) fn rollback(&self, depth: usize) -> Result<BlockId, RingError> {
         let cur = self.published.load_full();
         let available = cur.tip.saturating_sub(cur.rollback_floor);
         if depth > available {
@@ -197,14 +229,10 @@ impl ReorgRing {
         Ok(head)
     }
 
-    /// Seal overlays through `block_hash`, advancing `rollback_floor` so concurrent rollbacks
-    /// cannot discard them while checkpoint I/O runs.
-    /// Returns `(base_disk, sealed_overlays)` if there are uncheckpointed blocks to flush,
-    /// or `None` if `block_hash` is already durable at `disk.block`.
-    pub fn seal_through(
-        &self,
-        block_hash: H256,
-    ) -> Result<Option<SealedPrefix>, RingError> {
+    /// Advance `rollback_floor` through `block_hash` without cloning the overlay slice.
+    /// Returns `Ok(Some(pos))` if `block_hash` is at overlay index `pos` (`0`-based),
+    /// or `Ok(None)` if `block_hash` is already `disk.block.hash`.
+    pub(crate) fn seal_only_through(&self, block_hash: H256) -> Result<Option<usize>, RingError> {
         let cur = self.published.load_full();
         if cur.disk.block.hash == block_hash {
             return Ok(None);
@@ -214,7 +242,6 @@ impl ReorgRing {
             .position(|o| o.block.hash == block_hash)
             .ok_or(RingError::BlockNotFound(block_hash))?;
         let seal_len = pos + 1;
-        let sealed: Vec<Arc<CommitOverlay>> = cur.overlays[..seal_len].to_vec();
         let new_floor = cur.rollback_floor.max(seal_len);
 
         if new_floor != cur.rollback_floor {
@@ -227,12 +254,28 @@ impl ReorgRing {
             self.published.store(Arc::new(next));
         }
 
+        Ok(Some(pos))
+    }
+
+    /// Seal overlays through `block_hash`, advancing `rollback_floor` so concurrent rollbacks
+    /// cannot discard them while checkpoint I/O runs.
+    /// Returns `(base_disk, sealed_overlays)` if there are uncheckpointed blocks to flush,
+    /// or `None` if `block_hash` is already durable at `disk.block`.
+    pub(crate) fn seal_through(
+        &self,
+        block_hash: H256,
+    ) -> Result<Option<SealedPrefix>, RingError> {
+        let Some(pos) = self.seal_only_through(block_hash)? else {
+            return Ok(None);
+        };
+        let cur = self.published.load_full();
+        let sealed: Vec<Arc<CommitOverlay>> = cur.overlays[..=pos].to_vec();
         Ok(Some((cur.disk.clone(), sealed)))
     }
 
     /// Rebase the **current** active suffix onto `new_disk` after checkpoint durability succeeds.
     /// Crucially preserves any concurrent `rollback()` that shortened `tip` during checkpoint I/O!
-    pub fn rebase_after_checkpoint(&self, new_disk: Arc<DiskVersion>, sealed_count: usize) {
+    pub(crate) fn rebase_after_checkpoint(&self, new_disk: Arc<DiskVersion>, sealed_count: usize) {
         let cur = self.published.load_full();
         debug_assert!(sealed_count <= cur.rollback_floor);
         debug_assert!(sealed_count <= cur.tip);

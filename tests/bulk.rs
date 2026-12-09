@@ -109,7 +109,8 @@ fn bulk_load_empty_and_single_key_edge_cases() {
     assert_eq!(audit.total_entries, 0);
     assert_eq!(audit.next_id, 3);
 
-    // Reopen empty DB cleanly
+    // Reopen empty DB cleanly after closing the first handle
+    drop(db_empty);
     let reopened = Database::open(store_empty, Config::default()).expect("reopen empty bulk db");
     let snap = reopened.begin_read(At::Head).unwrap();
     assert_eq!(snap.account(make_account(0).0).unwrap(), None);
@@ -406,6 +407,7 @@ fn bulk_loaded_db_supports_live_commits_wipes_rollback_checkpoint_and_crash_reco
             ring_capacity: 16,
             overlay_budget_bytes: 32 * 1024 * 1024,
             auto_checkpoint: false,
+            ..Default::default()
         },
         genesis,
         BulkConfig::with_fill(0.88),

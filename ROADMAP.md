@@ -50,7 +50,8 @@ This eliminates ~50% of storage-engine surface area while delivering ~95% of the
   - [x] Built-in `MultiGet-64` / `MultiGet-256` (cold `O_DIRECT`, constrained cache, warm) and `BlockCommit` (500–2,000 mutated slots/block) benchmark suite.
   - [x] Streaming sorted bottom-up bulk loader (`src/bulk.rs`, `~86.3–89.2%` fill, `1.50M rows/s`) + `ethrex` `StateView` / `TrieDB` / `AccountUpdate` adapter (`src/ethrex_adapter.rs`).
   - [x] Head-to-head 2M-row NVMe benchmark + 128-block real mainnet gas/tx profile (`26539878..=26540005`) vs RocksDB `#7872` (`8 KiB` + `r=8` + `HyperClock 8K` + `io_uring`): **`-27.3%` avg / `-33.3%` p99 (`-26.8%` avg / `-41.4%` p99 on `45M+`)** under `16 MiB` constrained RAM.
-- [ ] **Phase-1 Exit Gate (v0.3 live `ethrex` integration):** Wire opt-in `--storage-backend ethrexdb` in `ethrex/crates/storage/` with `RocksDB -> ethrexdb` mainnet snapshot converter and verify `128/128` bit-identical mainnet state roots on `concrete-ci2` (`ccd16`, `mask6t`, `cold_mask6t`).
+  - [x] **v0.3 Async Background Checkpoint Worker (`src/db.rs`, `tests/async_ckpt.rs`):** Off-critical-path 4-step CoW checkpoint worker with configurable `checkpoint_lag`, bounded backpressure, mid-I/O rollback-safe rebasing, zero-rescan cached page routing, clean `shutdown()`/`Drop`, and two-round `gpt-6.2-astra` `xhigh` concurrency audit — slashing `BlockCommit` critical-path p50 **`37.5×–38.1×`** (`11.3–40.7 ms` → **`0.30–1.07 ms`**) while boosting sustained durable block rate **`1.82×–1.95×`** and cutting write amplification **`-35%` to `-44%`**.
+- [ ] **Phase-1 Exit Gate (v0.3 Part B live `ethrex` integration):** Wire opt-in `--storage-backend ethrexdb` in `ethrex/crates/storage/` with `RocksDB -> ethrexdb` mainnet snapshot converter and verify `128/128` bit-identical mainnet state roots on `concrete-ci2` (`ccd16`, `mask6t`, `cold_mask6t`).
 
 ---
 

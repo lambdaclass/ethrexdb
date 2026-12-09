@@ -49,6 +49,10 @@ struct Args {
     reuse_db: bool,
     bulk_load: bool,
     target_fill: f64,
+    async_checkpoint: bool,
+    checkpoint_lag: usize,
+    max_pending_sealed: usize,
+    warm_cache: bool,
     json: bool,
 }
 
@@ -75,6 +79,10 @@ impl Default for Args {
             reuse_db: false,
             bulk_load: true,
             target_fill: 0.88,
+            async_checkpoint: false,
+            checkpoint_lag: 4,
+            max_pending_sealed: 16,
+            warm_cache: false,
             json: false,
         }
     }
@@ -127,6 +135,11 @@ fn parse_args() -> Args {
             "--bulk-load" => args.bulk_load = true,
             "--no-bulk-load" => args.bulk_load = false,
             "--target-fill" => args.target_fill = next(&mut i).parse().unwrap(),
+            "--async-checkpoint" => args.async_checkpoint = true,
+            "--sync-checkpoint" => args.async_checkpoint = false,
+            "--checkpoint-lag" => args.checkpoint_lag = next(&mut i).parse().unwrap(),
+            "--max-pending-sealed" => args.max_pending_sealed = next(&mut i).parse().unwrap(),
+            "--warm-cache" => args.warm_cache = true,
             "--json" => args.json = true,
             "--help" | "-h" => {
                 println!(
@@ -243,7 +256,10 @@ fn populate_database(path: &Path, args: &Args) -> Database {
         cache_bytes: args.cache_bytes,
         ring_capacity: 64,
         overlay_budget_bytes: 512 * 1024 * 1024,
-        auto_checkpoint: false,
+        auto_checkpoint: args.async_checkpoint,
+        async_checkpoint: args.async_checkpoint,
+        checkpoint_lag: Some(args.checkpoint_lag),
+        max_pending_sealed: args.max_pending_sealed,
     };
 
     if args.bulk_load {
@@ -387,7 +403,10 @@ fn main() {
             cache_bytes: args.cache_bytes,
             ring_capacity: 64,
             overlay_budget_bytes: 512 * 1024 * 1024,
-            auto_checkpoint: false,
+            auto_checkpoint: args.async_checkpoint,
+            async_checkpoint: args.async_checkpoint,
+            checkpoint_lag: Some(args.checkpoint_lag),
+            max_pending_sealed: args.max_pending_sealed,
         };
         Database::open(store, cfg).expect("open existing db")
     } else {
@@ -628,21 +647,52 @@ fn run_block_commit(db: &Database, args: &Args, initial_stats: ethrexdb::TreeSta
             wiped_storages: Vec::new(),
         };
 
+        if args.warm_cache {
+            // Mirror real Ethereum execution: EVM reads touched accounts into S3FifoPageCache
+            // before calling commit_block at the end of engine_newPayload!
+            let touched: Vec<AccountHash> = diff
+                .state_updates
+                .iter()
+                .filter_map(|u| match u {
+                    PathUpdate::FlatAccount { account, .. } => Some(*account),
+                    _ => None,
+                })
+                .collect();
+            let snap = db.begin_read(At::Head).expect("begin_read warm");
+            let _ = snap.multi_get_accounts(&touched);
+        }
+
         let t0 = Instant::now();
         db.commit_block(diff).expect("commit block");
         publish_ns.push(t0.elapsed().as_nanos() as u64);
 
-        let t1 = Instant::now();
-        db.checkpoint_through(block.hash).expect("checkpoint block");
-        ckpt_ns.push(t1.elapsed().as_nanos() as u64);
+        if !args.async_checkpoint {
+            let t1 = Instant::now();
+            db.checkpoint_through(block.hash).expect("checkpoint block");
+            ckpt_ns.push(t1.elapsed().as_nanos() as u64);
 
+            let mm = db.last_mutation_metrics();
+            total_splits += mm.data_splits + mm.branch_splits;
+            total_merges += mm.merges;
+            total_dirty_pages += mm.dirty_pages;
+        }
+        parent = block;
+    }
+    let commit_wall_s = wall_start.elapsed().as_secs_f64();
+    let final_drain_ms = if args.async_checkpoint {
+        let td = Instant::now();
+        db.checkpoint_through(parent.hash)
+            .expect("final async checkpoint drain");
         let mm = db.last_mutation_metrics();
         total_splits += mm.data_splits + mm.branch_splits;
         total_merges += mm.merges;
         total_dirty_pages += mm.dirty_pages;
-        parent = block;
-    }
+        td.elapsed().as_secs_f64() * 1000.0
+    } else {
+        0.0
+    };
     let wall_s = wall_start.elapsed().as_secs_f64();
+    let total_ckpts = db.total_checkpoints();
     let io = db.io_stats();
     let final_stats = db.tree_stats().expect("final tree stats");
 
@@ -655,6 +705,7 @@ fn run_block_commit(db: &Database, args: &Args, initial_stats: ethrexdb::TreeSta
     let ckpt_p95 = percentile_us(&ckpt_ns, 0.95);
     let ckpt_p99 = percentile_us(&ckpt_ns, 0.99);
     let blocks_per_sec = args.blocks as f64 / wall_s;
+    let commit_blocks_per_sec = args.blocks as f64 / commit_wall_s;
     let write_amp = if logical_bytes > 0 {
         io.write_bytes as f64 / logical_bytes as f64
     } else {
@@ -669,8 +720,10 @@ fn run_block_commit(db: &Database, args: &Args, initial_stats: ethrexdb::TreeSta
 
     if args.json {
         println!(
-            "{{\"workload\":\"block-commit\",\"backend\":\"{:?}\",\"blocks\":{},\"slots_per_block\":{},\"setup_ms\":{:.2},\"publish_p50_us\":{:.2},\"publish_p95_us\":{:.2},\"publish_p99_us\":{:.2},\"checkpoint_p50_us\":{:.2},\"checkpoint_p95_us\":{:.2},\"checkpoint_p99_us\":{:.2},\"blocks_per_sec\":{:.2},\"logical_bytes\":{},\"write_bytes\":{},\"write_amp\":{:.2},\"sync_calls\":{},\"sync_avg_us\":{:.2},\"dirty_pages\":{},\"splits\":{},\"merges\":{},\"tree_height_start\":{},\"tree_height_end\":{},\"fill_factor\":{:.4},\"peak_rss_kib\":{}}}",
+            "{{\"workload\":\"block-commit\",\"backend\":\"{:?}\",\"async_checkpoint\":{},\"checkpoint_lag\":{},\"blocks\":{},\"slots_per_block\":{},\"setup_ms\":{:.2},\"publish_p50_us\":{:.2},\"publish_p95_us\":{:.2},\"publish_p99_us\":{:.2},\"checkpoint_p50_us\":{:.2},\"checkpoint_p95_us\":{:.2},\"checkpoint_p99_us\":{:.2},\"commit_blocks_per_sec\":{:.2},\"blocks_per_sec\":{:.2},\"final_drain_ms\":{:.2},\"total_checkpoints\":{},\"logical_bytes\":{},\"write_bytes\":{},\"write_amp\":{:.2},\"sync_calls\":{},\"sync_avg_us\":{:.2},\"dirty_pages\":{},\"splits\":{},\"merges\":{},\"tree_height_start\":{},\"tree_height_end\":{},\"fill_factor\":{:.4},\"peak_rss_kib\":{}}}",
             args.backend,
+            args.async_checkpoint,
+            args.checkpoint_lag,
             args.blocks,
             args.slots_per_block,
             setup_ms,
@@ -680,7 +733,10 @@ fn run_block_commit(db: &Database, args: &Args, initial_stats: ethrexdb::TreeSta
             ckpt_p50,
             ckpt_p95,
             ckpt_p99,
+            commit_blocks_per_sec,
             blocks_per_sec,
+            final_drain_ms,
+            total_ckpts,
             logical_bytes,
             io.write_bytes,
             write_amp,
@@ -696,21 +752,25 @@ fn run_block_commit(db: &Database, args: &Args, initial_stats: ethrexdb::TreeSta
         );
     } else {
         println!(
-            "BlockCommit ({} slots/blk x {} blks) [{:?}] | publish p50={:.1}us p99={:.1}us | durable ckpt p50={:.1}us p95={:.1}us p99={:.1}us | {:.1} blocks/s | write_amp={:.2}x ({} MiB) | sync_avg={:.1}us | splits={} merges={} | H={} fill={:.1}% | RSS={} KiB",
+            "BlockCommit ({} slots/blk x {} blks, async={} lag={}) [{:?}] | publish p50={:.1}us p95={:.1}us p99={:.1}us | durable ckpt p50={:.1}us p95={:.1}us p99={:.1}us | commit={:.1} blk/s durable={:.1} blk/s (ckpts={}, drain={:.1}ms) | write_amp={:.2}x ({} MiB) | sync_avg={:.1}us | H={} fill={:.1}% | RSS={} KiB",
             args.slots_per_block,
             args.blocks,
+            args.async_checkpoint,
+            args.checkpoint_lag,
             args.backend,
             pub_p50,
+            pub_p95,
             pub_p99,
             ckpt_p50,
             ckpt_p95,
             ckpt_p99,
+            commit_blocks_per_sec,
             blocks_per_sec,
+            total_ckpts,
+            final_drain_ms,
             write_amp,
             io.write_bytes / (1024 * 1024),
             sync_avg_us,
-            total_splits,
-            total_merges,
             final_stats.height,
             final_stats.avg_fill_factor * 100.0,
             rss_kib,

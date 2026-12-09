@@ -30,6 +30,24 @@ pub enum AllocError {
     InvalidChildLevel { parent: u8, child: u8 },
 }
 
+impl AllocError {
+    pub fn clone_kind(&self) -> Self {
+        match self {
+            Self::Io(e) => Self::Io(e.clone_kind()),
+            Self::Page(e) => Self::Page(e.clone()),
+            Self::FreeListCycle(id) => Self::FreeListCycle(*id),
+            Self::ExtentsNotOrdered(id) => Self::ExtentsNotOrdered(*id),
+            Self::DuplicateOwnership(id) => Self::DuplicateOwnership(*id),
+            Self::LeakedPage(a, b) => Self::LeakedPage(*a, *b),
+            Self::PageOutOfRange(a, b) => Self::PageOutOfRange(*a, *b),
+            Self::InvalidChildLevel { parent, child } => Self::InvalidChildLevel {
+                parent: *parent,
+                child: *child,
+            },
+        }
+    }
+}
+
 /// Epoch-based extent allocator with non-recursive metadata reservation per ARCHITECTURE.md §5.
 #[derive(Clone, Debug)]
 pub struct EpochAllocator {

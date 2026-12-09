@@ -1,6 +1,6 @@
 [package]
 name = "ethrexdb"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Ethereum-native 4 KiB CoW + Linux io_uring O_DIRECT live-state database for ethrex"
 license = "MIT OR Apache-2.0"

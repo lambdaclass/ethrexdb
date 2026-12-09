@@ -158,6 +158,27 @@ pub fn normalize_diff(
     parent_view: &dyn ParentStateView,
     is_genesis: bool,
 ) -> Result<CommitOverlay, DiffError> {
+    normalize_diff_inner(diff, parent_view, is_genesis, true)
+}
+
+/// Normalize a `StateDiff` produced by an already-authenticated merkleizer (e.g. `ethrex`'s
+/// `commit_to_disk` where obsolete node deletions and state/storage roots were already computed
+/// and verified), skipping redundant parent-sibling MPT walks while still enforcing storage
+/// incarnation tokens, wipe barriers, zero-slot deletions, and root-node hash checks.
+pub fn normalize_diff_prevalidated(
+    diff: &StateDiff,
+    parent_view: &dyn ParentStateView,
+    is_genesis: bool,
+) -> Result<CommitOverlay, DiffError> {
+    normalize_diff_inner(diff, parent_view, is_genesis, false)
+}
+
+fn normalize_diff_inner(
+    diff: &StateDiff,
+    parent_view: &dyn ParentStateView,
+    is_genesis: bool,
+    reconcile_mpt: bool,
+) -> Result<CommitOverlay, DiffError> {
     let new_incarnation = if is_genesis {
         1u64
     } else {
@@ -289,12 +310,14 @@ pub fn normalize_diff(
                 actual: supplied_hash,
             });
         }
-        reconcile_mpt_scope(
-            &raw_state_nodes,
-            &|p| parent_view.parent_state_node(p),
-            false,
-            &mut state_nodes,
-        )?;
+        if reconcile_mpt {
+            reconcile_mpt_scope(
+                &raw_state_nodes,
+                &|p| parent_view.parent_state_node(p),
+                false,
+                &mut state_nodes,
+            )?;
+        }
     }
 
     // 3. Apply per-owner storage updates in order (resolving owner's final storage_generation).
@@ -367,21 +390,23 @@ pub fn normalize_diff(
                     actual: supplied_hash,
                 });
             }
-            let was_wiped = wiped_owners.contains_key(owner);
-            reconcile_mpt_scope(
-                &raw_owner_nodes,
-                &|p| {
-                    if was_wiped {
-                        Ok(None)
-                    } else {
-                        Ok(parent_view
-                            .parent_storage_node(*owner, p)?
-                            .map(|r| r.node))
-                    }
-                },
-                was_wiped,
-                &mut reconciled_owner_nodes,
-            )?;
+            if reconcile_mpt {
+                let was_wiped = wiped_owners.contains_key(owner);
+                reconcile_mpt_scope(
+                    &raw_owner_nodes,
+                    &|p| {
+                        if was_wiped {
+                            Ok(None)
+                        } else {
+                            Ok(parent_view
+                                .parent_storage_node(*owner, p)?
+                                .map(|r| r.node))
+                        }
+                    },
+                    was_wiped,
+                    &mut reconciled_owner_nodes,
+                )?;
+            }
         }
 
         for (path, nv_opt) in reconciled_owner_nodes {

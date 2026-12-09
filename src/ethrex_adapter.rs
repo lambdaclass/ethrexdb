@@ -300,6 +300,16 @@ impl EthrexStateStore {
         self.db.rollback(depth)
     }
 
+    #[inline]
+    pub fn wait_idle(&self) -> Result<()> {
+        self.db.wait_idle()
+    }
+
+    #[inline]
+    pub fn shutdown(&self) -> Result<()> {
+        self.db.shutdown()
+    }
+
     /// Translate an ordered slice of `EthrexAccountUpdate`s (plus optional merkleizer MPT nodes /
     /// terminated flat leaves) into a normalized `StateDiff` and publish it atomically into the
     /// reorg ring.

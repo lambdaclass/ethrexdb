@@ -254,10 +254,28 @@ impl RootPage {
         if &b[0..8] != ROOT_MAGIC {
             return Err(PageError::InvalidMagic);
         }
+        // Check CRC32C before version/feature checks so a torn/corrupt slot always reports
+        // `CrcMismatch` (safe fallback) while a CRC-valid newer format reports
+        // `UnsupportedVersion` / `UnsupportedFeatures` (hard open error).
+        let stored_crc = u32::from_le_bytes(b[16..20].try_into().unwrap());
+        let computed_crc = page_crc32c(b, 16);
+        if stored_crc != computed_crc {
+            return Err(PageError::CrcMismatch {
+                stored: stored_crc,
+                computed: computed_crc,
+            });
+        }
         let major = u16::from_le_bytes([b[8], b[9]]);
         let minor = u16::from_le_bytes([b[10], b[11]]);
         if major != FORMAT_MAJOR || minor != FORMAT_MINOR {
             return Err(PageError::UnsupportedVersion { major, minor });
+        }
+        // Check required features immediately after CRC and version so a future feature that
+        // extends `header_len` or other header fields reports `UnsupportedFeatures` rather than
+        // looking like a corrupt fallback slot.
+        let req_features = u32::from_le_bytes(b[20..24].try_into().unwrap());
+        if req_features != 0 {
+            return Err(PageError::UnsupportedFeatures(req_features));
         }
         let kind = PageKind::try_from(b[12])?;
         if kind != PageKind::Root {
@@ -272,18 +290,6 @@ impl RootPage {
         let header_len = u16::from_le_bytes([b[14], b[15]]);
         if header_len != ROOT_HEADER_LEN {
             return Err(PageError::InvalidHeaderLen(header_len));
-        }
-        let stored_crc = u32::from_le_bytes(b[16..20].try_into().unwrap());
-        let computed_crc = page_crc32c(b, 16);
-        if stored_crc != computed_crc {
-            return Err(PageError::CrcMismatch {
-                stored: stored_crc,
-                computed: computed_crc,
-            });
-        }
-        let req_features = u32::from_le_bytes(b[20..24].try_into().unwrap());
-        if req_features != 0 {
-            return Err(PageError::UnsupportedFeatures(req_features));
         }
         if b[192..PAGE_SIZE].iter().any(|&x| x != 0) {
             return Err(PageError::NonZeroPadding);
@@ -359,6 +365,30 @@ pub struct OrdinaryHeader {
 }
 
 impl OrdinaryHeader {
+    /// Fast header decode for an immutable page that already passed full CRC32C and structural
+    /// verification before admission into `S3FifoPageCache` (zero CRC recomputation).
+    pub fn decode_cached(page: &AlignedPage) -> Result<Self, PageError> {
+        let b = &page.0;
+        let kind = PageKind::try_from(b[4])?;
+        let tree_level = b[6];
+        let prefix_nibbles = b[7];
+        let entry_count = u16::from_le_bytes([b[12], b[13]]);
+        let lo = u16::from_le_bytes([b[14], b[15]]);
+        let hi = u16::from_le_bytes([b[16], b[17]]);
+        let own_ref = PageRef::decode(&b[24..40]);
+        let aux_ref = PageRef::decode(&b[40..56]);
+        Ok(Self {
+            kind,
+            tree_level,
+            prefix_nibbles,
+            entry_count,
+            lo,
+            hi,
+            own_ref,
+            aux_ref,
+        })
+    }
+
     pub fn decode_and_verify(
         page: &AlignedPage,
         expected_ref: Option<PageRef>,
@@ -598,6 +628,23 @@ pub struct KvPageView<'a> {
 }
 
 impl<'a> KvPageView<'a> {
+    /// Construct a `KvPageView` over an immutable page already admitted to `S3FifoPageCache`
+    /// after passing full [`KvPageView::decode`] CRC32C + structural verification.
+    /// Avoids recomputing CRC32C and rescanning all `n` directory cells on every cache hit!
+    pub fn from_verified_cached(page: &'a AlignedPage) -> Result<Self, PageError> {
+        let header = OrdinaryHeader::decode_cached(page)?;
+        let prefix_len = header.prefix_nibbles as usize;
+        let prefix_bytes_len = prefix_len.div_ceil(2);
+        let dir_start = ORDINARY_HEADER_LEN + prefix_bytes_len;
+        let prefix = NibblePath::from_packed_checked(&page.0[ORDINARY_HEADER_LEN..dir_start], prefix_len)?;
+        Ok(Self {
+            header,
+            prefix,
+            page,
+            dir_start,
+        })
+    }
+
     /// Decode and fully validate a `DataPage` or `BranchPage` before any value access.
     pub fn decode(
         page: &'a AlignedPage,

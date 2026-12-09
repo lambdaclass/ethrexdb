@@ -1,6 +1,6 @@
 #![deny(unsafe_code)]
 
-//! `ethrexdb` v0.2 — Ethereum-native 4 KiB CoW + Linux `io_uring` `O_DIRECT` live-state database.
+//! `ethrexdb` v0.3 — Ethereum-native 4 KiB CoW + Linux `io_uring` `O_DIRECT` live-state database.
 
 pub mod alloc;
 pub mod bulk;

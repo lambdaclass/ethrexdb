@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::thread::{JoinHandle, ThreadId};
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -14,7 +16,7 @@ use crate::codec::{
 };
 use crate::diff::{
     DiffError, NodeKey, ParentStateView, StateDiff, TranslatedEthrexKey, normalize_diff,
-    translate_ethrex_key,
+    normalize_diff_prevalidated, translate_ethrex_key,
 };
 use crate::io::{IoError, IoStatsSnapshot, PageStore, WritePage};
 use crate::key::{AccountHash, DbKey, EMPTY_TRIE_HASH, H256, NibblePath, SlotHash, U256};
@@ -65,6 +67,8 @@ pub enum DbError {
     StateUnavailable,
     #[error("durable writer tainted after ambiguous root write/sync; reopen database to recover")]
     WriterTainted,
+    #[error("database has been shut down")]
+    Shutdown,
 }
 
 pub type Result<T> = std::result::Result<T, DbError>;
@@ -100,8 +104,18 @@ pub struct Config {
     pub ring_capacity: usize,
     /// Maximum aggregate bytes for active in-RAM overlays (default 512 MiB).
     pub overlay_budget_bytes: usize,
-    /// Automatically checkpoint sealed prefix when `commit_block` pushes beyond `ring_capacity`.
+    /// Automatically checkpoint sealed prefix when `commit_block` pushes beyond retention.
     pub auto_checkpoint: bool,
+    /// Run durable checkpoints on a dedicated background worker thread (default `true`).
+    /// When `false`, `checkpoint_through` and auto-checkpoints flush synchronously.
+    pub async_checkpoint: bool,
+    /// Optional retention lag overriding `ring_capacity` for when sealed overlays are queued
+    /// for checkpointing. `None` uses `ring_capacity` (`K=64`); `Some(0)` seals every block
+    /// immediately for off-critical-path background persistence.
+    pub checkpoint_lag: Option<usize>,
+    /// Maximum number of sealed-but-not-yet-durable overlays queued before `commit_block`
+    /// applies bounded backpressure (default 16).
+    pub max_pending_sealed: usize,
 }
 
 impl Default for Config {
@@ -111,7 +125,53 @@ impl Default for Config {
             ring_capacity: 64,
             overlay_budget_bytes: 512 * 1024 * 1024,
             auto_checkpoint: true,
+            async_checkpoint: true,
+            checkpoint_lag: None,
+            max_pending_sealed: 16,
         }
+    }
+}
+
+impl Config {
+    pub fn cache_bytes(mut self, bytes: usize) -> Self {
+        self.cache_bytes = bytes;
+        self
+    }
+
+    pub fn ring_capacity(mut self, cap: usize) -> Self {
+        self.ring_capacity = cap;
+        self
+    }
+
+    pub fn overlay_budget_bytes(mut self, bytes: usize) -> Self {
+        self.overlay_budget_bytes = bytes;
+        self
+    }
+
+    pub fn auto_checkpoint(mut self, enabled: bool) -> Self {
+        self.auto_checkpoint = enabled;
+        self
+    }
+
+    pub fn async_checkpoint(mut self, enabled: bool) -> Self {
+        self.async_checkpoint = enabled;
+        self
+    }
+
+    pub fn checkpoint_lag(mut self, lag: usize) -> Self {
+        self.checkpoint_lag = Some(lag);
+        self
+    }
+
+    pub fn max_pending_sealed(mut self, max_blocks: usize) -> Self {
+        self.max_pending_sealed = max_blocks.max(1);
+        self
+    }
+
+    /// Effective number of unsealed overlays retained before sealing for checkpointing.
+    #[inline]
+    pub fn effective_checkpoint_lag(&self) -> usize {
+        self.checkpoint_lag.unwrap_or(self.ring_capacity)
     }
 }
 
@@ -144,451 +204,327 @@ impl CheckpointState {
     }
 }
 
-static ACTIVE_STORE_INITS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+static ACTIVE_STORES: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
 
-struct StoreInitLease(u64);
+/// Exclusive per-`PageStore` instance ownership lease held across the entire lifetime of
+/// `Database`, its background checkpoint worker, and every outstanding `ReadSnapshot`.
+/// Prevents two `Database` instances from concurrently mutating the same `PageStore` instance
+/// or reusing pages still pinned by an older snapshot after reopen.
+struct StoreLease(u64);
 
-impl StoreInitLease {
-    fn try_acquire(instance_id: u64) -> Result<Self> {
-        let map = ACTIVE_STORE_INITS.get_or_init(|| Mutex::new(HashSet::new()));
-        let mut guard = map.lock().unwrap();
+impl StoreLease {
+    fn try_acquire(instance_id: u64) -> Result<Arc<Self>> {
+        let map = ACTIVE_STORES.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.insert(instance_id) {
             return Err(DbError::AlreadyInitialized);
         }
-        Ok(Self(instance_id))
+        Ok(Arc::new(Self(instance_id)))
     }
 }
 
-impl Drop for StoreInitLease {
+impl Drop for StoreLease {
     fn drop(&mut self) {
-        if let Some(map) = ACTIVE_STORE_INITS.get()
-            && let Ok(mut guard) = map.lock()
-        {
+        if let Some(map) = ACTIVE_STORES.get() {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
             guard.remove(&self.0);
         }
     }
 }
 
-/// Core `ethrexdb` database handle: one exclusive file owner, serialized durable checkpoints,
-/// lock-free MVCC readers via `ArcSwap` + immutable overlays.
-pub struct Database {
+const MAX_DURABLE_HISTORY: usize = 4096;
+
+#[derive(Debug)]
+struct PendingWaiter {
+    target: H256,
+    outcome: Option<Result<Durable>>,
+}
+
+#[derive(Debug)]
+enum ShutdownState {
+    Open,
+    Closing,
+    Closed(Option<DbError>),
+}
+
+struct WorkerCoord {
+    /// Newest sealed block hash requested for durable persistence (either by `commit_block`
+    /// auto-sealing or explicit `checkpoint_through`). Cleared ONLY when that exact block (or a
+    /// descendant) becomes durable.
+    requested_sealed_hash: Option<H256>,
+    /// Monotonically incremented whenever a caller requests a new checkpoint or retries after a
+    /// transient failure.
+    retry_nonce: u64,
+    /// If the most recent attempt failed transiently, records the `(retry_nonce, target)` at
+    /// which it failed so the worker pauses instead of busy-spinning until a new request/retry.
+    paused_on_error: Option<(u64, Option<H256>)>,
+    /// True while the background worker is actively executing a 4-step checkpoint.
+    in_flight: bool,
+    /// Count of in-flight synchronous checkpoints / synchronous auto-commits so `shutdown()`
+    /// waits for all admitted sync work before returning.
+    sync_in_flight: usize,
+    /// Active synchronous checkpoint owner thread IDs (prevents self-wait on reentrant shutdown).
+    sync_owner_tids: Vec<ThreadId>,
+    /// True after an ambiguous Step 3/4 root write/sync failure or panic during checkpoint.
+    tainted: bool,
+    /// Causal error for the most recent failed checkpoint attempt.
+    last_error: Option<DbError>,
+    /// Lifecycle state for serialized closing and concurrent `shutdown()` callers.
+    shutdown_state: ShutdownState,
+    /// True once an external caller has taken ownership of joining and publishing `Closed`.
+    joiner_active: bool,
+    /// True once the background worker thread has exited (including on unexpected panic).
+    worker_exited: bool,
+    /// Worker thread ID recorded at startup to prevent self-join from a `PageStore` callback.
+    worker_tid: Option<ThreadId>,
+    /// Last committed `(parent, block)` pair so exact tip retries remain idempotent even after
+    /// the background worker rebases the tip overlay to disk (`cur.tip == 0`).
+    last_committed: Option<(BlockId, BlockId)>,
+    /// Durable tip's `(parent, block)` identity preserved independently across rollbacks back
+    /// to `cur.tip == 0`.
+    durable_tip_parent: Option<(BlockId, BlockId)>,
+    /// Pending sealed target from a failed synchronous auto-checkpoint, retried on exact tip retry.
+    pending_sync_auto_seal: Option<H256>,
+    /// Next unique waiter ID for `pending_waiters`.
+    next_waiter_id: u64,
+    /// Per-request completion slots for live `checkpoint_through` / `wait_idle` callers.
+    /// Never evicted by the bounded historical receipt cache!
+    pending_waiters: HashMap<u64, PendingWaiter>,
+    /// Bounded historical cache of recently persisted blocks -> `Durable` receipt for
+    /// idempotent `checkpoint_through(ancestor_block)` after background rebasing.
+    durable_blocks: HashMap<H256, Durable>,
+    durable_order: VecDeque<H256>,
+}
+
+impl WorkerCoord {
+    fn new(initial: Durable) -> Self {
+        let mut durable_blocks = HashMap::with_capacity(64);
+        let mut durable_order = VecDeque::with_capacity(64);
+        durable_blocks.insert(initial.block.hash, initial);
+        durable_order.push_back(initial.block.hash);
+        Self {
+            requested_sealed_hash: None,
+            retry_nonce: 0,
+            paused_on_error: None,
+            in_flight: false,
+            sync_in_flight: 0,
+            sync_owner_tids: Vec::new(),
+            tainted: false,
+            last_error: None,
+            shutdown_state: ShutdownState::Open,
+            joiner_active: false,
+            worker_exited: false,
+            worker_tid: None,
+            last_committed: None,
+            durable_tip_parent: None,
+            pending_sync_auto_seal: None,
+            next_waiter_id: 1,
+            pending_waiters: HashMap::new(),
+            durable_blocks,
+            durable_order,
+        }
+    }
+
+    #[inline]
+    fn is_closing(&self) -> bool {
+        !matches!(self.shutdown_state, ShutdownState::Open)
+    }
+
+    fn record_durable(&mut self, block_hash: H256, receipt: Durable) {
+        if self.durable_blocks.insert(block_hash, receipt).is_none() {
+            self.durable_order.push_back(block_hash);
+            while self.durable_order.len() > MAX_DURABLE_HISTORY {
+                if let Some(oldest) = self.durable_order.pop_front() {
+                    self.durable_blocks.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    /// Update `requested_sealed_hash` monotonically to whichever of the existing target or
+    /// `candidate_hash` is deeper in `overlays[..rollback_floor]`.
+    fn advance_requested_target(&mut self, overlays: &[Arc<CommitOverlay>], candidate_hash: H256) {
+        let cand_pos = overlays.iter().position(|o| o.block.hash == candidate_hash);
+        let cur_pos = self
+            .requested_sealed_hash
+            .and_then(|h| overlays.iter().position(|o| o.block.hash == h));
+        match (cur_pos, cand_pos) {
+            (Some(c), Some(n)) if n <= c => {}
+            (_, Some(_)) => {
+                self.requested_sealed_hash = Some(candidate_hash);
+            }
+            _ => {}
+        }
+    }
+
+    fn register_waiter(&mut self, target: H256) -> u64 {
+        let id = self.next_waiter_id;
+        self.next_waiter_id = self.next_waiter_id.wrapping_add(1).max(1);
+        self.pending_waiters.insert(
+            id,
+            PendingWaiter {
+                target,
+                outcome: None,
+            },
+        );
+        id
+    }
+
+    fn complete_persisted_waiters(&mut self, persisted: &HashSet<H256>, receipt: Durable) {
+        for waiter in self.pending_waiters.values_mut() {
+            if waiter.outcome.is_none() && persisted.contains(&waiter.target) {
+                waiter.outcome = Some(Ok(receipt));
+            }
+        }
+    }
+
+    fn fail_covered_waiters(&mut self, captured: &HashSet<H256>, err: &DbError, tainted: bool) {
+        for waiter in self.pending_waiters.values_mut() {
+            if waiter.outcome.is_none() && (tainted || captured.contains(&waiter.target)) {
+                waiter.outcome = Some(Err(clone_db_err(err)));
+            }
+        }
+    }
+}
+
+struct DbInner {
     store: Arc<dyn PageStore>,
     cache: Arc<S3FifoPageCache>,
     ring: ReorgRing,
     config: Config,
-    /// Brief lock serializing overlay publications and rollbacks (never held across disk I/O).
+    /// Exclusive ownership lease for `store.instance_id()`, shared with every `ReadSnapshot`.
+    lease: Arc<StoreLease>,
+    /// Brief lock serializing overlay publications, sealing, rebasing, rollbacks, and closing.
+    /// NEVER held across disk I/O or condvar waits.
+    /// Strict lock order: `checkpoint_lock` -> `pub_lock` -> `coord_lock`.
     pub_lock: Mutex<()>,
-    /// Lock serializing durable checkpoints (disk writes and root flips).
+    /// Lock serializing durable checkpoints (disk writes, allocator state, and root flips).
     checkpoint_lock: Mutex<CheckpointState>,
+    /// Lightweight coordination state for background worker, `checkpoint_through`,
+    /// bounded backpressure, `wait_idle`, and graceful `shutdown()`.
+    coord_lock: Mutex<WorkerCoord>,
+    /// Condvar signaled ONLY to wake the background checkpoint worker.
+    worker_cvar: Condvar,
+    /// Condvar signaled ONLY to wake caller threads (waiters, backpressured producers, shutdown).
+    caller_cvar: Condvar,
+    /// Lock-free / poison-free telemetry counters.
+    total_checkpoints: AtomicU64,
+    allocator_reused_pages: AtomicU64,
+    last_metrics: Mutex<MutationMetrics>,
 }
 
-impl Database {
-    /// Create a new database in an empty `PageStore`, building optional genesis state and
-    /// installing generation 0 in RootPage slot 0 (slot 1 zeroed).
-    pub fn create(
-        store: Arc<dyn PageStore>,
-        config: Config,
-        genesis: BlockId,
-        initial_diff: Option<StateDiff>,
-    ) -> Result<Self> {
-        let _init_lease = StoreInitLease::try_acquire(store.instance_id())?;
-        if store.len_bytes()? > 0 {
-            return Err(DbError::AlreadyInitialized);
-        }
+struct WorkerExitGuard {
+    inner: Arc<DbInner>,
+}
 
-        let cache = Arc::new(S3FifoPageCache::new(config.cache_bytes));
-        let db_uuid = *uuid::Uuid::new_v4().as_bytes();
-        let mut allocator = EpochAllocator::new(2);
-
-        let ops = if let Some(diff) = initial_diff {
-            let empty_parent = EmptyParentView;
-            let overlay = normalize_diff(&diff, &empty_parent, true)?;
-            let (_, sorted_ops) = fold_overlays_for_checkpoint(&[Arc::new(overlay)]);
-            sorted_ops
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let mut coord = self
+            .inner
+            .coord_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        coord.in_flight = false;
+        coord.worker_exited = true;
+        if std::thread::panicking() {
+            coord.tainted = true;
+            let err = DbError::WriterTainted;
+            let empty = HashSet::new();
+            coord.fail_covered_waiters(&empty, &err, true);
+            if coord.last_error.is_none() {
+                coord.last_error = Some(err);
+            }
         } else {
-            Vec::new()
-        };
-
-        let built = tree::build_initial_tree(&ops, store.as_ref(), &cache, &mut allocator, 0)?;
-        let next_id = allocator.next_id();
-        store.ensure_len(next_id)?;
-
-        // Step 2: write all ordinary genesis pages + zeroed slot 1, then sync_data.
-        let zero_slot1 = AlignedPage::zeroed();
-        let mut write_batch: Vec<WritePage<'_>> = Vec::with_capacity(built.dirty_pages.len() + 1);
-        write_batch.push(WritePage {
-            id: 1,
-            data: &zero_slot1,
-        });
-        for (pid, page) in &built.dirty_pages {
-            write_batch.push(WritePage { id: *pid, data: page });
+            let shutdown_err = DbError::Shutdown;
+            for waiter in coord.pending_waiters.values_mut() {
+                if waiter.outcome.is_none() {
+                    waiter.outcome = Some(Err(clone_db_err(&shutdown_err)));
+                }
+            }
         }
-        store.write_pages(&write_batch)?;
-        store.sync_data()?;
+        self.inner.caller_cvar.notify_all();
+    }
+}
 
-        // Step 3 & 4: write RootPage generation 0 into slot 0, then sync_data.
-        let root_page = RootPage {
-            generation: 0,
-            db_uuid,
-            genesis_hash: genesis.hash,
-            block_number: genesis.number,
-            block_hash: genesis.hash,
-            state_root: genesis.state_root,
-            physical_root: built.new_root,
-            free_list_head: PageRef::NULL,
-            next_id,
-        };
-        let encoded_root = root_page.encode()?;
-        store.write_pages(&[WritePage {
-            id: 0,
-            data: &encoded_root,
-        }])?;
-        store.sync_data()?;
+struct SyncInFlightGuard<'a> {
+    inner: &'a DbInner,
+    tid: ThreadId,
+}
 
-        let disk_ver = Arc::new(DiskVersion {
-            generation: 0,
-            block: genesis,
-            physical_root: built.new_root,
-            free_list_head: PageRef::NULL,
-            next_id,
-        });
-        let live_versions = vec![Arc::downgrade(&disk_ver)];
-        let ring = ReorgRing::new(disk_ver, config.ring_capacity, config.overlay_budget_bytes);
+impl Drop for SyncInFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut coord = self
+            .inner
+            .coord_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = coord.sync_owner_tids.iter().rposition(|&t| t == self.tid) {
+            coord.sync_owner_tids.swap_remove(pos);
+        }
+        if std::thread::panicking() {
+            coord.tainted = true;
+            if coord.last_error.is_none() {
+                coord.last_error = Some(DbError::WriterTainted);
+            }
+        }
+        coord.sync_in_flight = coord.sync_in_flight.saturating_sub(1);
+        if coord.sync_in_flight == 0 {
+            self.inner.caller_cvar.notify_all();
+        }
+    }
+}
 
-        let ckpt = CheckpointState {
-            db_uuid,
-            genesis_hash: genesis.hash,
-            allocator,
-            valid_slot_gens: [Some(0), None],
-            live_versions,
-            tainted: false,
-            last_metrics: built.metrics,
-            total_checkpoints: 0,
-        };
+struct WaiterCleanupGuard<'a> {
+    inner: &'a DbInner,
+    waiter_id: u64,
+    active: bool,
+}
 
-        Ok(Self {
-            store,
-            cache,
-            ring,
-            config,
-            pub_lock: Mutex::new(()),
-            checkpoint_lock: Mutex::new(ckpt),
-        })
+impl Drop for WaiterCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut coord = self
+                .inner
+                .coord_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            coord.pending_waiters.remove(&self.waiter_id);
+        }
+    }
+}
+
+impl DbInner {
+    fn lock_ckpt(&self) -> Result<MutexGuard<'_, CheckpointState>> {
+        self.checkpoint_lock
+            .lock()
+            .map_err(|_| DbError::WriterTainted)
     }
 
-    /// Create a new database by streaming a strictly sorted `(DbKey, Vec<u8>)` iterator
-    /// bottom-up into dense 4 KiB CoW pages (~85–90% fill factor) in `O(height)` RAM.
+    fn lock_pub(&self) -> Result<MutexGuard<'_, ()>> {
+        self.pub_lock.lock().map_err(|_| DbError::WriterTainted)
+    }
+
+    fn lock_coord(&self) -> Result<MutexGuard<'_, WorkerCoord>> {
+        self.coord_lock.lock().map_err(|_| DbError::WriterTainted)
+    }
+
+    /// Execute a single durable checkpoint of `sealed_overlays` on top of `base_disk` using the
+    /// strict 4-step double-buffered CoW commit protocol (ARCHITECTURE.md §5).
     ///
-    /// Preserves every format v1 invariant, writes zeroed slot 1 + all tree pages + `sync_data`,
-    /// then writes `RootPage` generation 0 to slot 0 + `sync_data`.
-    pub fn bulk_load<I, E>(
-        store: Arc<dyn PageStore>,
-        config: Config,
-        genesis: BlockId,
-        bulk_config: BulkConfig,
-        sorted_entries: I,
-    ) -> Result<(Self, BulkLoadStats)>
-    where
-        I: IntoIterator<Item = std::result::Result<(DbKey, Vec<u8>), E>>,
-        BulkError: From<E>,
-    {
-        let _init_lease = StoreInitLease::try_acquire(store.instance_id())?;
-        if store.len_bytes()? > 0 {
-            return Err(DbError::AlreadyInitialized);
-        }
-
-        let db_uuid = *uuid::Uuid::new_v4().as_bytes();
-        let built = bulk_load_into_store(
-            store.as_ref(),
-            0,
-            genesis.state_root,
-            bulk_config,
-            sorted_entries,
-        )?;
-        let next_id = built.next_id;
-        store.ensure_len(next_id)?;
-
-        // Write zeroed slot 1 and flush Barrier 1 before installing RootPage slot 0.
-        let zero_slot1 = AlignedPage::zeroed();
-        store.write_pages(&[WritePage {
-            id: 1,
-            data: &zero_slot1,
-        }])?;
-        store.sync_data()?;
-
-        // Encode and write RootPage generation 0 into slot 0, then flush Barrier 2.
-        let root_page = RootPage {
-            generation: 0,
-            db_uuid,
-            genesis_hash: genesis.hash,
-            block_number: genesis.number,
-            block_hash: genesis.hash,
-            state_root: genesis.state_root,
-            physical_root: built.physical_root,
-            free_list_head: PageRef::NULL,
-            next_id,
-        };
-        let encoded_root = root_page.encode()?;
-        store.write_pages(&[WritePage {
-            id: 0,
-            data: &encoded_root,
-        }])?;
-        store.sync_data()?;
-
-        let cache = Arc::new(S3FifoPageCache::new(config.cache_bytes));
-        let allocator = EpochAllocator::new(next_id);
-        let disk_ver = Arc::new(DiskVersion {
-            generation: 0,
-            block: genesis,
-            physical_root: built.physical_root,
-            free_list_head: PageRef::NULL,
-            next_id,
-        });
-        let live_versions = vec![Arc::downgrade(&disk_ver)];
-        let ring = ReorgRing::new(disk_ver, config.ring_capacity, config.overlay_budget_bytes);
-
-        let ckpt = CheckpointState {
-            db_uuid,
-            genesis_hash: genesis.hash,
-            allocator,
-            valid_slot_gens: [Some(0), None],
-            live_versions,
-            tainted: false,
-            last_metrics: MutationMetrics {
-                dirty_pages: built.stats.total_pages,
-                ..MutationMetrics::default()
-            },
-            total_checkpoints: 0,
-        };
-
-        let db = Self {
-            store,
-            cache,
-            ring,
-            config,
-            pub_lock: Mutex::new(()),
-            checkpoint_lock: Mutex::new(ckpt),
-        };
-        Ok((db, built.stats))
-    }
-
-    /// Convenience wrapper around [`Database::bulk_load`] accepting typed [`BulkRecord`] items
-    /// in strictly increasing `(nibble_path, tag)` order.
-    pub fn bulk_load_records<I>(
-        store: Arc<dyn PageStore>,
-        config: Config,
-        genesis: BlockId,
-        bulk_config: BulkConfig,
-        sorted_records: I,
-    ) -> Result<(Self, BulkLoadStats)>
-    where
-        I: IntoIterator<Item = BulkRecord>,
-    {
-        Self::bulk_load(
-            store,
-            config,
-            genesis,
-            bulk_config,
-            sorted_records.into_iter().map(BulkRecord::into_raw),
-        )
-    }
-
-    /// Open an existing database, validating both root slots independently, selecting the
-    /// highest valid generation, verifying the physical root and free-list chain.
-    /// Never initializes an empty file.
-    pub fn open(store: Arc<dyn PageStore>, config: Config) -> Result<Self> {
-        let file_len = store.len_bytes()?;
-        if file_len < (2 * PAGE_SIZE) as u64 {
-            return Err(DbError::NoValidRoot);
-        }
-
-        let batch = store.read_pages(&[0, 1])?;
-        let mut decoded_slots: [Option<RootPage>; 2] = [None, None];
-        for (slot, outcome) in batch.outcomes.into_iter().enumerate() {
-            if let Ok(page) = outcome
-                && let Ok(root) = RootPage::decode(&page, slot as u64)
-            {
-                let req_bytes = root.next_id.saturating_mul(PAGE_SIZE as u64);
-                if file_len >= req_bytes {
-                    decoded_slots[slot] = Some(root);
-                }
-            }
-        }
-
-        let (winner, valid_slot_gens) = match (decoded_slots[0], decoded_slots[1]) {
-            (None, None) => return Err(DbError::NoValidRoot),
-            (Some(r0), None) => (r0, [Some(r0.generation), None]),
-            (None, Some(r1)) => (r1, [None, Some(r1.generation)]),
-            (Some(r0), Some(r1)) => {
-                if r0.db_uuid != r1.db_uuid {
-                    return Err(DbError::UuidMismatch);
-                }
-                let win = if r1.generation > r0.generation {
-                    r1
-                } else {
-                    r0
-                };
-                (win, [Some(r0.generation), Some(r1.generation)])
-            }
-        };
-
-        // Verify physical root page is readable and valid before enabling reads/writes.
-        let root_tree_batch = store.read_pages(&[winner.physical_root.id])?;
-        let root_tree_page = root_tree_batch.outcomes.into_iter().next().unwrap()?;
-        let _ = KvPageView::decode(
-            &root_tree_page,
-            Some(winner.physical_root),
-            None,
-            Some(winner.next_id),
-        )?;
-
-        // Verify and load free-list chain.
-        let allocator = EpochAllocator::load(store.as_ref(), &winner)?;
-
-        let cache = Arc::new(S3FifoPageCache::new(config.cache_bytes));
-        let disk_ver = Arc::new(DiskVersion {
-            generation: winner.generation,
-            block: BlockId {
-                number: winner.block_number,
-                hash: winner.block_hash,
-                state_root: winner.state_root,
-            },
-            physical_root: winner.physical_root,
-            free_list_head: winner.free_list_head,
-            next_id: winner.next_id,
-        });
-        let live_versions = vec![Arc::downgrade(&disk_ver)];
-        let ring = ReorgRing::new(disk_ver, config.ring_capacity, config.overlay_budget_bytes);
-
-        let ckpt = CheckpointState {
-            db_uuid: winner.db_uuid,
-            genesis_hash: winner.genesis_hash,
-            allocator,
-            valid_slot_gens,
-            live_versions,
-            tainted: false,
-            last_metrics: MutationMetrics::default(),
-            total_checkpoints: 0,
-        };
-
-        Ok(Self {
-            store,
-            cache,
-            ring,
-            config,
-            pub_lock: Mutex::new(()),
-            checkpoint_lock: Mutex::new(ckpt),
-        })
-    }
-
-    /// Lock-free read snapshot acquisition.
-    pub fn begin_read(&self, at: At) -> Result<ReadSnapshot> {
-        let published = self.ring.load();
-        let overlay_end = match at {
-            At::Head => published.tip,
-            At::BlockHash(hash) => {
-                if let Some(pos) = published.overlays[..published.tip]
-                    .iter()
-                    .rposition(|o| o.block.hash == hash)
-                {
-                    pos + 1
-                } else if published.disk.block.hash == hash {
-                    0
-                } else {
-                    return Err(DbError::StateUnavailable);
-                }
-            }
-            At::StateRoot(root) => {
-                if let Some(pos) = published.overlays[..published.tip]
-                    .iter()
-                    .rposition(|o| o.block.state_root == root)
-                {
-                    pos + 1
-                } else if published.disk.block.state_root == root {
-                    0
-                } else {
-                    return Err(DbError::StateUnavailable);
-                }
-            }
-        };
-
-        Ok(ReadSnapshot {
-            published,
-            overlay_end,
-            store: Arc::clone(&self.store),
-            cache: Arc::clone(&self.cache),
-        })
-    }
-
-    /// Publish a validated block diff into the reorg ring, returning `Visible`.
-    /// Idempotent on exact retry of the current tip block.
-    pub fn commit_block(&self, diff: StateDiff) -> Result<Visible> {
-        let overflow_seal = {
-            let _guard = self.pub_lock.lock().unwrap();
-            let cur = self.ring.load();
-            let head = cur.head_block();
-
-            // Idempotent retry check for identical tip block commitment.
-            if cur.tip > 0 {
-                let tip_overlay = &cur.overlays[cur.tip - 1];
-                if tip_overlay.block == diff.block && tip_overlay.parent == diff.parent {
-                    return Ok(Visible { block: diff.block });
-                }
-            }
-
-            if diff.parent != head {
-                return Err(DbError::ParentMismatch {
-                    expected: Box::new(head),
-                    got: Box::new(diff.parent),
-                });
-            }
-
-            let parent_snap = ReadSnapshot {
-                overlay_end: cur.tip,
-                published: cur,
-                store: Arc::clone(&self.store),
-                cache: Arc::clone(&self.cache),
-            };
-            let overlay = Arc::new(normalize_diff(&diff, &parent_snap, false)?);
-            let (_, seal_hash) = self.ring.append_overlay(overlay)?;
-            seal_hash
-        };
-
-        if let Some(seal_hash) = overflow_seal
-            && self.config.auto_checkpoint
-        {
-            self.checkpoint_through(seal_hash)?;
-        }
-
-        Ok(Visible { block: diff.block })
-    }
-
-    /// Explicitly seal through `block` and persist a durable checkpoint using the strict
-    /// 4-step double-buffered commit protocol (ARCHITECTURE.md §5).
-    ///
-    /// Disk I/O executes OUTSIDE `pub_lock` so concurrent readers and `rollback()` never stall.
-    pub fn checkpoint_through(&self, block: H256) -> Result<Durable> {
-        let mut ckpt = self.checkpoint_lock.lock().unwrap();
-        if ckpt.tainted {
-            return Err(DbError::WriterTainted);
-        }
-
-        // Seal prefix under brief pub_lock so rollbacks cannot cross sealed prefix.
-        let sealed_work = {
-            let _pub_guard = self.pub_lock.lock().unwrap();
-            self.ring.seal_through(block)?
-        };
-
-        let Some((base_disk, sealed_overlays)) = sealed_work else {
-            let cur = self.ring.load();
-            return Ok(Durable {
-                generation: cur.disk.generation,
-                block: cur.disk.block,
-            });
-        };
-
+    /// Caller MUST hold `checkpoint_lock` and MUST NOT hold `pub_lock` or `coord_lock`.
+    fn run_durable_checkpoint_locked(
+        &self,
+        ckpt: &mut CheckpointState,
+        base_disk: Arc<DiskVersion>,
+        sealed_overlays: Vec<Arc<CommitOverlay>>,
+    ) -> Result<Durable> {
         let target_block = sealed_overlays.last().unwrap().block;
-        let new_gen = base_disk.generation + 1;
+        let new_gen = base_disk
+            .generation
+            .checked_add(1)
+            .ok_or(DbError::Diff(DiffError::GenerationOverflow(
+                base_disk.generation,
+            )))?;
         let safe_floor = ckpt.compute_safe_floor();
 
         // Fold overlays into wipes + sorted tree ops and work on a tentative allocator copy.
@@ -665,7 +601,8 @@ impl Database {
             return Err(err.into());
         }
 
-        // Publish durable version and rebase current active suffix under brief pub_lock.
+        // Publish durable version and rebase current active suffix atomically with waiter &
+        // durable_blocks completion under strict lock order: checkpoint_lock -> pub_lock -> coord_lock.
         let new_disk = Arc::new(DiskVersion {
             generation: new_gen,
             block: target_block,
@@ -673,43 +610,1238 @@ impl Database {
             free_list_head: fl_head,
             next_id: new_next_id,
         });
+        let receipt = Durable {
+            generation: new_gen,
+            block: target_block,
+        };
         ckpt.live_versions.push(Arc::downgrade(&new_disk));
         ckpt.valid_slot_gens[root_slot as usize] = Some(new_gen);
+        let reused = next_alloc.reused_pages();
         ckpt.allocator = next_alloc;
         ckpt.last_metrics = tree_out.metrics;
         ckpt.total_checkpoints += 1;
 
-        {
-            let _pub_guard = self.pub_lock.lock().unwrap();
-            self.ring
-                .rebase_after_checkpoint(Arc::clone(&new_disk), sealed_overlays.len());
+        self.total_checkpoints
+            .store(ckpt.total_checkpoints, Ordering::Relaxed);
+        self.allocator_reused_pages.store(reused, Ordering::Relaxed);
+        if let Ok(mut lm) = self.last_metrics.lock() {
+            *lm = tree_out.metrics;
         }
 
-        Ok(Durable {
-            generation: new_gen,
-            block: target_block,
+        let persisted: HashSet<H256> = sealed_overlays.iter().map(|o| o.block.hash).collect();
+        let last_ov = sealed_overlays.last().unwrap();
+        let tip_pair = (last_ov.parent, last_ov.block);
+        {
+            let _pub_guard = self.lock_pub()?;
+            let mut coord = self.lock_coord()?;
+            for &h in &persisted {
+                coord.record_durable(h, receipt);
+            }
+            coord.durable_tip_parent = Some(tip_pair);
+            coord.complete_persisted_waiters(&persisted, receipt);
+            if coord
+                .requested_sealed_hash
+                .is_some_and(|req| persisted.contains(&req))
+            {
+                coord.requested_sealed_hash = None;
+            }
+            if coord
+                .pending_sync_auto_seal
+                .is_some_and(|req| persisted.contains(&req))
+            {
+                coord.pending_sync_auto_seal = None;
+            }
+            self.ring
+                .rebase_after_checkpoint(Arc::clone(&new_disk), sealed_overlays.len());
+            if coord.pending_sync_auto_seal.is_none() {
+                coord.last_error = None;
+            }
+            coord.paused_on_error = None;
+            self.caller_cvar.notify_all();
+        }
+
+        Ok(receipt)
+    }
+
+    fn background_worker_loop(self: Arc<Self>) {
+        let _exit_guard = WorkerExitGuard {
+            inner: Arc::clone(&self),
+        };
+        {
+            let mut coord = self.coord_lock.lock().unwrap_or_else(|e| e.into_inner());
+            coord.worker_tid = Some(std::thread::current().id());
+        }
+
+        loop {
+            let (target_hash, attempt_nonce) = {
+                let mut coord = self.coord_lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if coord.tainted {
+                        return;
+                    }
+                    let req = coord.requested_sealed_hash;
+                    let is_paused = coord.paused_on_error.is_some_and(|(p_nonce, p_target)| {
+                        p_nonce == coord.retry_nonce && p_target == req
+                    });
+                    if let Some(target) = req
+                        && !is_paused
+                    {
+                        coord.in_flight = true;
+                        break (target, coord.retry_nonce);
+                    }
+                    if coord.is_closing() {
+                        return;
+                    }
+                    coord = self
+                        .worker_cvar
+                        .wait(coord)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            };
+
+            // Execute checkpoint under checkpoint_lock, capturing sealed prefix through the
+            // newest requested target under brief pub_lock -> coord_lock.
+            let attempt_res: Option<(Result<Durable>, bool, HashSet<H256>)> = {
+                match self.lock_ckpt() {
+                    Err(e) => Some((Err(e), true, HashSet::new())),
+                    Ok(mut ckpt) => {
+                        if ckpt.tainted {
+                            Some((Err(DbError::WriterTainted), true, HashSet::new()))
+                        } else {
+                            let sealed_opt = {
+                                let _pub_guard =
+                                    self.pub_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                let latest_target = {
+                                    let coord = self
+                                        .coord_lock
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    coord.requested_sealed_hash.unwrap_or(target_hash)
+                                };
+                                self.ring.snapshot_sealed_through(latest_target)
+                            };
+                            sealed_opt.map(|(base_disk, sealed_overlays)| {
+                                let captured: HashSet<H256> =
+                                    sealed_overlays.iter().map(|o| o.block.hash).collect();
+                                let res = self.run_durable_checkpoint_locked(
+                                    &mut ckpt,
+                                    base_disk,
+                                    sealed_overlays,
+                                );
+                                (res, ckpt.tainted, captured)
+                            })
+                        }
+                    }
+                }
+            };
+
+            // Update worker coordination state and wake caller waiters (strictly outside checkpoint_lock).
+            let mut coord = self.coord_lock.lock().unwrap_or_else(|e| e.into_inner());
+            coord.in_flight = false;
+            match attempt_res {
+                None => {
+                    if coord.requested_sealed_hash == Some(target_hash) {
+                        coord.requested_sealed_hash = None;
+                    }
+                }
+                Some((Ok(_), _, _)) => {}
+                Some((Err(err), tainted, captured)) => {
+                    if tainted {
+                        coord.tainted = true;
+                    }
+                    coord.fail_covered_waiters(&captured, &err, tainted);
+                    coord.paused_on_error = Some((attempt_nonce, Some(target_hash)));
+                    coord.last_error = Some(err);
+                }
+            }
+            self.caller_cvar.notify_all();
+        }
+    }
+}
+
+/// Core `ethrexdb` database handle: one exclusive file owner, serialized durable checkpoints
+/// (running on an asynchronous background worker thread by default in v0.3), and lock-free MVCC
+/// readers via `ArcSwap` + immutable overlays.
+pub struct Database {
+    inner: Arc<DbInner>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        let _ = self.shutdown_inner(true);
+    }
+}
+
+impl Database {
+    fn from_parts(
+        store: Arc<dyn PageStore>,
+        cache: Arc<S3FifoPageCache>,
+        ring: ReorgRing,
+        config: Config,
+        ckpt: CheckpointState,
+        lease: Arc<StoreLease>,
+    ) -> Result<Self> {
+        let initial_disk = ring.load().disk.clone();
+        let initial_durable = Durable {
+            generation: initial_disk.generation,
+            block: initial_disk.block,
+        };
+        let initial_metrics = ckpt.last_metrics;
+        let initial_reused = ckpt.allocator.reused_pages();
+        let inner = Arc::new(DbInner {
+            store,
+            cache,
+            ring,
+            config,
+            lease,
+            pub_lock: Mutex::new(()),
+            checkpoint_lock: Mutex::new(ckpt),
+            coord_lock: Mutex::new(WorkerCoord::new(initial_durable)),
+            worker_cvar: Condvar::new(),
+            caller_cvar: Condvar::new(),
+            total_checkpoints: AtomicU64::new(0),
+            allocator_reused_pages: AtomicU64::new(initial_reused),
+            last_metrics: Mutex::new(initial_metrics),
+        });
+
+        let handle = if config.async_checkpoint {
+            let worker_inner = Arc::clone(&inner);
+            let h = std::thread::Builder::new()
+                .name("ethrexdb-ckpt".to_string())
+                .spawn(move || worker_inner.background_worker_loop())
+                .map_err(IoError::Os)?;
+            Some(h)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            inner,
+            worker: Mutex::new(handle),
         })
+    }
+
+    fn shutdown_inner(&self, from_drop: bool) -> Result<()> {
+        let cur_tid = std::thread::current().id();
+
+        // Transition Open -> Closing atomically under `pub_lock -> coord_lock` so no concurrent
+        // `commit_block` / `rollback` / `checkpoint_through` can sneak in after closing begins.
+        let is_joiner = {
+            let _pub_guard = self.inner.pub_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut coord = self
+                .inner
+                .coord_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+
+            let is_reentrant =
+                coord.worker_tid == Some(cur_tid) || coord.sync_owner_tids.contains(&cur_tid);
+            if is_reentrant {
+                // Reject explicit reentrant shutdown BEFORE altering lifecycle state so the DB
+                // can never be stranded in `Closing` without an elected joiner!
+                if !from_drop {
+                    return Err(DbError::Io(IoError::Injected(
+                        "cannot call shutdown() reentrantly from active checkpoint thread".into(),
+                    )));
+                }
+                if matches!(coord.shutdown_state, ShutdownState::Open) {
+                    coord.shutdown_state = ShutdownState::Closing;
+                    self.inner.worker_cvar.notify_one();
+                    self.inner.caller_cvar.notify_all();
+                }
+                return Ok(());
+            }
+
+            match coord.shutdown_state {
+                ShutdownState::Open => {
+                    coord.shutdown_state = ShutdownState::Closing;
+                    coord.joiner_active = true;
+                    self.inner.worker_cvar.notify_one();
+                    self.inner.caller_cvar.notify_all();
+                    true
+                }
+                ShutdownState::Closing if !coord.joiner_active => {
+                    // Take over as joiner if a worker-thread Drop set Closing without joining.
+                    coord.joiner_active = true;
+                    true
+                }
+                ShutdownState::Closing => false,
+                ShutdownState::Closed(ref err_opt) => {
+                    return match err_opt {
+                        Some(e) => Err(clone_db_err(e)),
+                        None => Ok(()),
+                    };
+                }
+            }
+        };
+
+        if !is_joiner {
+            // Concurrent shutdown caller: wait until the elected joiner publishes `Closed(res)`.
+            let mut coord = self
+                .inner
+                .coord_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            loop {
+                match coord.shutdown_state {
+                    ShutdownState::Closed(ref err_opt) => {
+                        return match err_opt {
+                            Some(e) => Err(clone_db_err(e)),
+                            None => Ok(()),
+                        };
+                    }
+                    _ => {
+                        coord = self
+                            .inner
+                            .caller_cvar
+                            .wait(coord)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            }
+        }
+
+        // Elected joiner: join background worker (if any) outside locks, then wait for any
+        // in-flight synchronous checkpoints / auto-commits to finish.
+        let handle = self
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let worker_panicked = if let Some(h) = handle {
+            h.join().is_err()
+        } else {
+            false
+        };
+
+        let mut coord = self
+            .inner
+            .coord_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while coord.sync_in_flight > 0 {
+            coord = self
+                .inner
+                .caller_cvar
+                .wait(coord)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+
+        let terminal_err = if let Some(ref err) = coord.last_error {
+            Some(clone_db_err(err))
+        } else if coord.tainted || worker_panicked {
+            Some(DbError::WriterTainted)
+        } else if coord.requested_sealed_hash.is_some() || coord.pending_sync_auto_seal.is_some() {
+            Some(DbError::Shutdown)
+        } else {
+            None
+        };
+
+        coord.shutdown_state = ShutdownState::Closed(terminal_err.as_ref().map(clone_db_err));
+        self.inner.caller_cvar.notify_all();
+
+        match terminal_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Gracefully shut down the database, draining any already-requested sealed checkpoints and
+    /// joining the background checkpoint worker thread safely with zero dangling I/O.
+    pub fn shutdown(&self) -> Result<()> {
+        self.shutdown_inner(false)
+    }
+    /// Create a new database in an empty `PageStore`, building optional genesis state and
+    /// installing generation 0 in RootPage slot 0 (slot 1 zeroed).
+    pub fn create(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        genesis: BlockId,
+        initial_diff: Option<StateDiff>,
+    ) -> Result<Self> {
+        let lease = StoreLease::try_acquire(store.instance_id())?;
+        if store.len_bytes()? > 0 {
+            return Err(DbError::AlreadyInitialized);
+        }
+
+        let cache = Arc::new(S3FifoPageCache::new(config.cache_bytes));
+        let db_uuid = *uuid::Uuid::new_v4().as_bytes();
+        let mut allocator = EpochAllocator::new(2);
+
+        let ops = if let Some(diff) = initial_diff {
+            if diff.block != genesis {
+                return Err(DbError::ParentMismatch {
+                    expected: Box::new(genesis),
+                    got: Box::new(diff.block),
+                });
+            }
+            let empty_parent = EmptyParentView;
+            let overlay = normalize_diff(&diff, &empty_parent, true)?;
+            let (_, sorted_ops) = fold_overlays_for_checkpoint(&[Arc::new(overlay)]);
+            sorted_ops
+        } else {
+            Vec::new()
+        };
+
+        let built = tree::build_initial_tree(&ops, store.as_ref(), &cache, &mut allocator, 0)?;
+        let next_id = allocator.next_id();
+        store.ensure_len(next_id)?;
+
+        // Step 2: write all ordinary genesis pages + zeroed slot 1, then sync_data.
+        let zero_slot1 = AlignedPage::zeroed();
+        let mut write_batch: Vec<WritePage<'_>> = Vec::with_capacity(built.dirty_pages.len() + 1);
+        write_batch.push(WritePage {
+            id: 1,
+            data: &zero_slot1,
+        });
+        for (pid, page) in &built.dirty_pages {
+            write_batch.push(WritePage { id: *pid, data: page });
+        }
+        store.write_pages(&write_batch)?;
+        store.sync_data()?;
+
+        // Step 3 & 4: write RootPage generation 0 into slot 0, then sync_data.
+        let root_page = RootPage {
+            generation: 0,
+            db_uuid,
+            genesis_hash: genesis.hash,
+            block_number: genesis.number,
+            block_hash: genesis.hash,
+            state_root: genesis.state_root,
+            physical_root: built.new_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        };
+        let encoded_root = root_page.encode()?;
+        store.write_pages(&[WritePage {
+            id: 0,
+            data: &encoded_root,
+        }])?;
+        store.sync_data()?;
+
+        let disk_ver = Arc::new(DiskVersion {
+            generation: 0,
+            block: genesis,
+            physical_root: built.new_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        });
+        let live_versions = vec![Arc::downgrade(&disk_ver)];
+        let ring = ReorgRing::new(
+            disk_ver,
+            config.effective_checkpoint_lag(),
+            config.overlay_budget_bytes,
+        );
+
+        let ckpt = CheckpointState {
+            db_uuid,
+            genesis_hash: genesis.hash,
+            allocator,
+            valid_slot_gens: [Some(0), None],
+            live_versions,
+            tainted: false,
+            last_metrics: built.metrics,
+            total_checkpoints: 0,
+        };
+
+        Self::from_parts(store, cache, ring, config, ckpt, lease)
+    }
+
+    /// Create a new database by streaming a strictly sorted `(DbKey, Vec<u8>)` iterator
+    /// bottom-up into dense 4 KiB CoW pages (~85–90% fill factor) in `O(height)` RAM.
+    ///
+    /// Preserves every format v1 invariant, writes zeroed slot 1 + all tree pages + `sync_data`,
+    /// then writes `RootPage` generation 0 to slot 0 + `sync_data`.
+    pub fn bulk_load<I, E>(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        genesis: BlockId,
+        bulk_config: BulkConfig,
+        sorted_entries: I,
+    ) -> Result<(Self, BulkLoadStats)>
+    where
+        I: IntoIterator<Item = std::result::Result<(DbKey, Vec<u8>), E>>,
+        BulkError: From<E>,
+    {
+        let lease = StoreLease::try_acquire(store.instance_id())?;
+        if store.len_bytes()? > 0 {
+            return Err(DbError::AlreadyInitialized);
+        }
+
+        let db_uuid = *uuid::Uuid::new_v4().as_bytes();
+        let built = bulk_load_into_store(
+            store.as_ref(),
+            0,
+            genesis.state_root,
+            bulk_config,
+            sorted_entries,
+        )?;
+        let next_id = built.next_id;
+        store.ensure_len(next_id)?;
+
+        // Write zeroed slot 1 and flush Barrier 1 before installing RootPage slot 0.
+        let zero_slot1 = AlignedPage::zeroed();
+        store.write_pages(&[WritePage {
+            id: 1,
+            data: &zero_slot1,
+        }])?;
+        store.sync_data()?;
+
+        // Encode and write RootPage generation 0 into slot 0, then flush Barrier 2.
+        let root_page = RootPage {
+            generation: 0,
+            db_uuid,
+            genesis_hash: genesis.hash,
+            block_number: genesis.number,
+            block_hash: genesis.hash,
+            state_root: genesis.state_root,
+            physical_root: built.physical_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        };
+        let encoded_root = root_page.encode()?;
+        store.write_pages(&[WritePage {
+            id: 0,
+            data: &encoded_root,
+        }])?;
+        store.sync_data()?;
+
+        let cache = Arc::new(S3FifoPageCache::new(config.cache_bytes));
+        let allocator = EpochAllocator::new(next_id);
+        let disk_ver = Arc::new(DiskVersion {
+            generation: 0,
+            block: genesis,
+            physical_root: built.physical_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        });
+        let live_versions = vec![Arc::downgrade(&disk_ver)];
+        let ring = ReorgRing::new(
+            disk_ver,
+            config.effective_checkpoint_lag(),
+            config.overlay_budget_bytes,
+        );
+
+        let ckpt = CheckpointState {
+            db_uuid,
+            genesis_hash: genesis.hash,
+            allocator,
+            valid_slot_gens: [Some(0), None],
+            live_versions,
+            tainted: false,
+            last_metrics: MutationMetrics {
+                dirty_pages: built.stats.total_pages,
+                ..MutationMetrics::default()
+            },
+            total_checkpoints: 0,
+        };
+
+        let db = Self::from_parts(store, cache, ring, config, ckpt, lease)?;
+        Ok((db, built.stats))
+    }
+
+    /// Convenience wrapper around [`Database::bulk_load`] accepting typed [`BulkRecord`] items
+    /// in strictly increasing `(nibble_path, tag)` order.
+    pub fn bulk_load_records<I>(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        genesis: BlockId,
+        bulk_config: BulkConfig,
+        sorted_records: I,
+    ) -> Result<(Self, BulkLoadStats)>
+    where
+        I: IntoIterator<Item = BulkRecord>,
+    {
+        Self::bulk_load(
+            store,
+            config,
+            genesis,
+            bulk_config,
+            sorted_records.into_iter().map(BulkRecord::into_raw),
+        )
+    }
+
+    /// Open an existing database, validating both root slots independently, selecting the
+    /// highest valid generation, verifying the physical root and free-list chain, and
+    /// establishing recovery durability via `sync_data()` before advertising `durable_head`.
+    /// Never initializes an empty file.
+    pub fn open(store: Arc<dyn PageStore>, config: Config) -> Result<Self> {
+        let lease = StoreLease::try_acquire(store.instance_id())?;
+        let file_len = store.len_bytes()?;
+        if file_len < (2 * PAGE_SIZE) as u64 {
+            return Err(DbError::NoValidRoot);
+        }
+
+        let batch = store.read_pages(&[0, 1])?;
+        let mut decoded_slots: [Option<RootPage>; 2] = [None, None];
+        for (slot, outcome) in batch.outcomes.into_iter().enumerate() {
+            // Propagate slot I/O errors immediately: never fall back to an older generation
+            // because the newer root slot suffered a transient/permanent read error.
+            let page = outcome?;
+            match RootPage::decode(&page, slot as u64) {
+                Ok(root) => {
+                    let req_bytes = root.next_id.saturating_mul(PAGE_SIZE as u64);
+                    if file_len >= req_bytes {
+                        decoded_slots[slot] = Some(root);
+                    }
+                }
+                Err(
+                    e @ (PageError::UnsupportedFeatures(_) | PageError::UnsupportedVersion { .. }),
+                ) => {
+                    return Err(DbError::Page(e));
+                }
+                Err(_) => {
+                    // Demonstrably torn/zeroed/corrupt slot -> fall back to the other slot if valid.
+                }
+            }
+        }
+
+        let (winner, valid_slot_gens) = match (decoded_slots[0], decoded_slots[1]) {
+            (None, None) => return Err(DbError::NoValidRoot),
+            (Some(r0), None) => (r0, [Some(r0.generation), None]),
+            (None, Some(r1)) => (r1, [None, Some(r1.generation)]),
+            (Some(r0), Some(r1)) => {
+                if r0.db_uuid != r1.db_uuid {
+                    return Err(DbError::UuidMismatch);
+                }
+                let win = if r1.generation > r0.generation {
+                    r1
+                } else {
+                    r0
+                };
+                (win, [Some(r0.generation), Some(r1.generation)])
+            }
+        };
+
+        // Verify physical root page is readable and valid before enabling reads/writes.
+        let root_tree_batch = store.read_pages(&[winner.physical_root.id])?;
+        let root_tree_page = root_tree_batch.outcomes.into_iter().next().unwrap()?;
+        let _ = KvPageView::decode(
+            &root_tree_page,
+            Some(winner.physical_root),
+            None,
+            Some(winner.next_id),
+        )?;
+
+        // Verify and load free-list chain.
+        let allocator = EpochAllocator::load(store.as_ref(), &winner)?;
+
+        // Establish recovery durability on media BEFORE advertising the winning root via
+        // `durable_head()` or the historical receipt cache: re-writing the identical winning
+        // root page into its OWN slot (`winner.generation % 2`, leaving the fallback slot
+        // untouched) re-dirties the page on buffered filesystems after any prior writeback
+        // failure before `sync_data()` commits it to stable storage.
+        let winning_slot = winner.generation % 2;
+        let encoded_winner = winner.encode()?;
+        store.write_pages(&[WritePage {
+            id: winning_slot,
+            data: &encoded_winner,
+        }])?;
+        store.sync_data()?;
+
+        let cache = Arc::new(S3FifoPageCache::new(config.cache_bytes));
+        let disk_ver = Arc::new(DiskVersion {
+            generation: winner.generation,
+            block: BlockId {
+                number: winner.block_number,
+                hash: winner.block_hash,
+                state_root: winner.state_root,
+            },
+            physical_root: winner.physical_root,
+            free_list_head: winner.free_list_head,
+            next_id: winner.next_id,
+        });
+        let live_versions = vec![Arc::downgrade(&disk_ver)];
+        let ring = ReorgRing::new(
+            disk_ver,
+            config.effective_checkpoint_lag(),
+            config.overlay_budget_bytes,
+        );
+
+        let ckpt = CheckpointState {
+            db_uuid: winner.db_uuid,
+            genesis_hash: winner.genesis_hash,
+            allocator,
+            valid_slot_gens,
+            live_versions,
+            tainted: false,
+            last_metrics: MutationMetrics::default(),
+            total_checkpoints: 0,
+        };
+
+        Self::from_parts(store, cache, ring, config, ckpt, lease)
+    }
+
+    /// Lock-free read snapshot acquisition.
+    pub fn begin_read(&self, at: At) -> Result<ReadSnapshot> {
+        let published = self.inner.ring.load();
+        let overlay_end = match at {
+            At::Head => published.tip,
+            At::BlockHash(hash) => {
+                if let Some(pos) = published.overlays[..published.tip]
+                    .iter()
+                    .rposition(|o| o.block.hash == hash)
+                {
+                    pos + 1
+                } else if published.disk.block.hash == hash {
+                    0
+                } else {
+                    return Err(DbError::StateUnavailable);
+                }
+            }
+            At::StateRoot(root) => {
+                if let Some(pos) = published.overlays[..published.tip]
+                    .iter()
+                    .rposition(|o| o.block.state_root == root)
+                {
+                    pos + 1
+                } else if published.disk.block.state_root == root {
+                    0
+                } else {
+                    return Err(DbError::StateUnavailable);
+                }
+            }
+        };
+
+        Ok(ReadSnapshot {
+            published,
+            overlay_end,
+            store: Arc::clone(&self.inner.store),
+            cache: Arc::clone(&self.inner.cache),
+            _lease: Arc::clone(&self.inner.lease),
+        })
+    }
+
+    /// Wait for the background worker to drain sealed overlays when bounded backpressure
+    /// (`max_pending_sealed` or `overlay_budget_bytes`) is engaged.
+    /// Caller MUST NOT hold `pub_lock` or `checkpoint_lock`.
+    fn wait_for_backpressure(
+        &self,
+        expected_parent: BlockId,
+        required_bytes_for_new: Option<usize>,
+    ) -> Result<()> {
+        let max_sealed = self.inner.config.max_pending_sealed.max(1);
+        let budget = self.inner.config.overlay_budget_bytes;
+        let mut coord = self.inner.lock_coord()?;
+
+        loop {
+            if coord.is_closing() {
+                return Err(DbError::Shutdown);
+            }
+            if coord.tainted {
+                return Err(DbError::WriterTainted);
+            }
+            if coord.worker_exited {
+                return Err(DbError::Shutdown);
+            }
+            if let Some(ref err) = coord.last_error
+                && !coord.in_flight
+            {
+                return Err(clone_db_err(err));
+            }
+
+            let cur = self.inner.ring.load();
+            // If head changed (e.g. concurrent rollback/commit invalidated our parent), stop
+            // waiting immediately so the caller observes `ParentMismatch` without stalling!
+            if cur.head_block() != expected_parent {
+                return Ok(());
+            }
+
+            let count_pressured = cur.rollback_floor >= max_sealed;
+            let bytes_pressured = match required_bytes_for_new {
+                Some(new_bytes) if budget > 0 => {
+                    cur.active_overlay_bytes() + new_bytes > budget && cur.rollback_floor > 0
+                }
+                _ => false,
+            };
+
+            if !count_pressured && !bytes_pressured {
+                return Ok(());
+            }
+
+            // Ensure the worker has a target covering the current sealed prefix; only wake the
+            // worker condvar (never broadcast `caller_cvar`, avoiding producer-to-producer storms).
+            if cur.rollback_floor > 0 {
+                let newest_sealed = cur.overlays[cur.rollback_floor - 1].block.hash;
+                let prev_target = coord.requested_sealed_hash;
+                coord.advance_requested_target(&cur.overlays[..cur.rollback_floor], newest_sealed);
+                if coord.requested_sealed_hash != prev_target {
+                    self.inner.worker_cvar.notify_one();
+                }
+            }
+
+            coord = self
+                .inner
+                .caller_cvar
+                .wait(coord)
+                .map_err(|_| DbError::WriterTainted)?;
+        }
+    }
+
+    /// Publish a validated block diff into the reorg ring, returning `Visible`.
+    /// Idempotent on exact retry of the current tip block.
+    ///
+    /// With `Config::async_checkpoint == true` (default in v0.3), this method ONLY publishes
+    /// the immutable `CommitOverlay` into `ArcSwap<Published>` (running diff normalization
+    /// outside `pub_lock`) and wakes the background checkpoint worker when sealed overlays exceed
+    /// retention (`K=64` or `checkpoint_lag`), applying bounded backpressure only when the sealed
+    /// backlog reaches `max_pending_sealed` or `overlay_budget_bytes`.
+    pub fn commit_block(&self, diff: StateDiff) -> Result<Visible> {
+        self.commit_block_inner(diff, true)
+    }
+
+    /// Publish a block diff whose MPT node puts/deletes and root hashes were already produced by
+    /// an authenticated merkleizer (such as `ethrex`'s `commit_to_disk`), skipping redundant
+    /// sibling-subtree parent walks while still enforcing storage incarnations, wipe barriers,
+    /// zero-slot deletions, and root-node hash checks.
+    pub fn commit_block_prevalidated(&self, diff: StateDiff) -> Result<Visible> {
+        self.commit_block_inner(diff, false)
+    }
+
+    fn commit_block_inner(&self, diff: StateDiff, reconcile_mpt: bool) -> Result<Visible> {
+        let async_auto = self.inner.config.async_checkpoint && self.inner.config.auto_checkpoint;
+        let sync_auto = !self.inner.config.async_checkpoint && self.inner.config.auto_checkpoint;
+        let max_sealed = self.inner.config.max_pending_sealed.max(1);
+        let budget = self.inner.config.overlay_budget_bytes;
+
+        let mut cached_norm: Option<(BlockId, Arc<CommitOverlay>)> = None;
+        let mut sync_seal_target: Option<H256> = None;
+        let mut sync_guard: Option<SyncInFlightGuard<'_>> = None;
+
+        loop {
+            // Phase 1: Under brief `pub_lock -> coord_lock`, check closing, exact tip retry
+            // (BEFORE capacity/backpressure checks!), parent match, worker health, and capture
+            // a pinned parent snapshot for out-of-lock normalization.
+            let (parent_snap, need_wait_bytes) = {
+                let _pub_guard = self.inner.lock_pub()?;
+                let mut coord = self.inner.lock_coord()?;
+
+                if coord.is_closing() {
+                    return Err(DbError::Shutdown);
+                }
+
+                let cur = self.inner.ring.load();
+                let head = cur.head_block();
+
+                // Exact tip retry check (works even after worker rebased tip to disk!).
+                let is_tip_retry = if cur.tip > 0 {
+                    let tip_overlay = &cur.overlays[cur.tip - 1];
+                    tip_overlay.block == diff.block && tip_overlay.parent == diff.parent
+                } else {
+                    head == diff.block
+                        && coord
+                            .last_committed
+                            .is_some_and(|(p, b)| p == diff.parent && b == diff.block)
+                };
+                if is_tip_retry {
+                    if sync_auto
+                        && let Some(pending_hash) = coord.pending_sync_auto_seal
+                    {
+                        let tid = std::thread::current().id();
+                        coord.sync_in_flight += 1;
+                        coord.sync_owner_tids.push(tid);
+                        sync_guard = Some(SyncInFlightGuard {
+                            inner: &self.inner,
+                            tid,
+                        });
+                        sync_seal_target = Some(pending_hash);
+                        break;
+                    }
+                    return Ok(Visible { block: diff.block });
+                }
+
+                if diff.parent != head {
+                    return Err(DbError::ParentMismatch {
+                        expected: Box::new(head),
+                        got: Box::new(diff.parent),
+                    });
+                }
+
+                if (async_auto || sync_auto) && coord.tainted {
+                    return Err(DbError::WriterTainted);
+                }
+                if async_auto {
+                    if coord.worker_exited {
+                        return Err(DbError::Shutdown);
+                    }
+                    if let Some(ref err) = coord.last_error
+                        && !coord.in_flight
+                    {
+                        return Err(clone_db_err(err));
+                    }
+                }
+
+                if async_auto && cur.rollback_floor >= max_sealed {
+                    (None, Some(None))
+                } else if let Some((norm_parent, ref overlay)) = cached_norm
+                    && norm_parent == head
+                {
+                    // Reject individually oversized overlays immediately without waiting!
+                    if budget > 0 && overlay.approx_bytes > budget {
+                        return Err(DbError::Ring(RingError::OverlayBudgetExceeded {
+                            used: overlay.approx_bytes,
+                            budget,
+                        }));
+                    }
+                    let projected_bytes = cur.active_overlay_bytes() + overlay.approx_bytes;
+                    if async_auto
+                        && budget > 0
+                        && projected_bytes > budget
+                        && cur.rollback_floor > 0
+                    {
+                        (None, Some(Some(overlay.approx_bytes)))
+                    } else {
+                        // Admit overlay atomically while holding `pub_lock -> coord_lock`!
+                        let overlay = Arc::clone(overlay);
+                        let (_, seal_hash) = self.inner.ring.append_overlay(overlay)?;
+                        coord.last_committed = Some((diff.parent, diff.block));
+
+                        if async_auto {
+                            let updated = self.inner.ring.load();
+                            if updated.rollback_floor > 0 {
+                                let newest_sealed =
+                                    updated.overlays[updated.rollback_floor - 1].block.hash;
+                                coord.advance_requested_target(
+                                    &updated.overlays[..updated.rollback_floor],
+                                    newest_sealed,
+                                );
+                                self.inner.worker_cvar.notify_one();
+                            }
+                        } else if sync_auto
+                            && let Some(sh) = seal_hash
+                        {
+                            let tid = std::thread::current().id();
+                            coord.sync_in_flight += 1;
+                            coord.sync_owner_tids.push(tid);
+                            coord.pending_sync_auto_seal = Some(sh);
+                            sync_guard = Some(SyncInFlightGuard {
+                                inner: &self.inner,
+                                tid,
+                            });
+                            sync_seal_target = Some(sh);
+                        }
+                        break;
+                    }
+                } else {
+                    let snap = ReadSnapshot {
+                        overlay_end: cur.tip,
+                        published: cur,
+                        store: Arc::clone(&self.inner.store),
+                        cache: Arc::clone(&self.inner.cache),
+                        _lease: Arc::clone(&self.inner.lease),
+                    };
+                    (Some((head, snap)), None)
+                }
+            };
+
+            if let Some(req_bytes) = need_wait_bytes {
+                self.wait_for_backpressure(diff.parent, req_bytes)?;
+                continue;
+            }
+
+            // Phase 2: Normalize diff OUTSIDE `pub_lock` so cold parent reads never stall
+            // concurrent `rollback()` or post-barrier checkpoint publication!
+            if let Some((snap_head, snap)) = parent_snap {
+                let norm = if reconcile_mpt {
+                    normalize_diff(&diff, &snap, false)?
+                } else {
+                    normalize_diff_prevalidated(&diff, &snap, false)?
+                };
+                if budget > 0 && norm.approx_bytes > budget {
+                    return Err(DbError::Ring(RingError::OverlayBudgetExceeded {
+                        used: norm.approx_bytes,
+                        budget,
+                    }));
+                }
+                cached_norm = Some((snap_head, Arc::new(norm)));
+            }
+        }
+
+        if let Some(seal_hash) = sync_seal_target {
+            // `_guard` stays alive until synchronous auto-checkpoint completes!
+            let _guard = sync_guard;
+            self.checkpoint_through_sync_registered(seal_hash)?;
+        }
+
+        Ok(Visible { block: diff.block })
+    }
+
+    /// Explicitly seal through `block` and wait for it to become durable using the strict
+    /// 4-step double-buffered commit protocol (ARCHITECTURE.md §5).
+    ///
+    /// - When `Config::async_checkpoint == true` (default), seals through `block` under brief
+    ///   `pub_lock`, registers a per-request completion slot, wakes the background worker, and
+    ///   waits for the worker to publish `Durable`.
+    /// - When `Config::async_checkpoint == false`, flushes synchronously on the calling thread.
+    ///
+    /// Disk I/O always executes OUTSIDE `pub_lock` so concurrent readers and `rollback()` never stall.
+    pub fn checkpoint_through(&self, block: H256) -> Result<Durable> {
+        if !self.inner.config.async_checkpoint {
+            return self.checkpoint_through_sync(block);
+        }
+
+        // Atomically check shutdown/taint/durable history, seal through `block` (without cloning
+        // overlays), register per-request completion waiter, and wake worker under strict lock
+        // order `pub_lock -> coord_lock`.
+        let (waiter_id, mut coord) = {
+            let _pub_guard = self.inner.lock_pub()?;
+            let mut coord = self.inner.lock_coord()?;
+
+            if coord.is_closing() {
+                return Err(DbError::Shutdown);
+            }
+            if coord.tainted {
+                return Err(DbError::WriterTainted);
+            }
+            if coord.worker_exited {
+                return Err(DbError::Shutdown);
+            }
+
+            let cur = self.inner.ring.load();
+            if cur.disk.block.hash == block {
+                return Ok(Durable {
+                    generation: cur.disk.generation,
+                    block: cur.disk.block,
+                });
+            }
+            if let Some(&receipt) = coord.durable_blocks.get(&block) {
+                return Ok(receipt);
+            }
+
+            // Advance rollback_floor through `block` without copying the overlay slice.
+            let pos_opt = self.inner.ring.seal_only_through(block)?;
+            let Some(_) = pos_opt else {
+                let cur_now = self.inner.ring.load();
+                return Ok(Durable {
+                    generation: cur_now.disk.generation,
+                    block: cur_now.disk.block,
+                });
+            };
+
+            let updated = self.inner.ring.load();
+            coord.advance_requested_target(&updated.overlays[..updated.rollback_floor], block);
+            // Clear any paused transient error and bump retry_nonce so the worker wakes to run.
+            coord.retry_nonce = coord.retry_nonce.saturating_add(1);
+            coord.paused_on_error = None;
+            coord.last_error = None;
+            let waiter_id = coord.register_waiter(block);
+            self.inner.worker_cvar.notify_one();
+            (waiter_id, coord)
+        };
+
+        let mut cleanup = WaiterCleanupGuard {
+            inner: &self.inner,
+            waiter_id,
+            active: true,
+        };
+
+        // `pub_lock` is now dropped; wait while holding ONLY `coord_lock`.
+        loop {
+            if let Some(outcome) = coord
+                .pending_waiters
+                .get_mut(&waiter_id)
+                .and_then(|w| w.outcome.take())
+            {
+                coord.pending_waiters.remove(&waiter_id);
+                cleanup.active = false;
+                return outcome;
+            }
+            if coord.tainted {
+                coord.pending_waiters.remove(&waiter_id);
+                cleanup.active = false;
+                return Err(DbError::WriterTainted);
+            }
+            if coord.worker_exited {
+                coord.pending_waiters.remove(&waiter_id);
+                cleanup.active = false;
+                return Err(DbError::Shutdown);
+            }
+            coord = self
+                .inner
+                .caller_cvar
+                .wait(coord)
+                .map_err(|_| DbError::WriterTainted)?;
+        }
+    }
+
+    fn checkpoint_through_sync(&self, block: H256) -> Result<Durable> {
+        // Atomically check closing and register sync_in_flight under `pub_lock -> coord_lock`
+        // BEFORE releasing admission, so `shutdown()` cannot return while sync I/O is running.
+        let _sync_guard = {
+            let _pub_guard = self.inner.lock_pub()?;
+            let mut coord = self.inner.lock_coord()?;
+            if coord.is_closing() {
+                return Err(DbError::Shutdown);
+            }
+            if coord.tainted {
+                return Err(DbError::WriterTainted);
+            }
+            let tid = std::thread::current().id();
+            coord.sync_in_flight += 1;
+            coord.sync_owner_tids.push(tid);
+            SyncInFlightGuard {
+                inner: &self.inner,
+                tid,
+            }
+        };
+
+        self.checkpoint_through_sync_registered(block)
+    }
+
+    fn checkpoint_through_sync_registered(&self, block: H256) -> Result<Durable> {
+        let mut ckpt = self.inner.lock_ckpt()?;
+        if ckpt.tainted {
+            return Err(DbError::WriterTainted);
+        }
+
+        // Seal prefix under brief `pub_lock -> coord_lock`.
+        let sealed_work = {
+            let _pub_guard = self.inner.lock_pub()?;
+            let coord = self.inner.lock_coord()?;
+            let cur = self.inner.ring.load();
+            if cur.disk.block.hash == block {
+                return Ok(Durable {
+                    generation: cur.disk.generation,
+                    block: cur.disk.block,
+                });
+            }
+            if let Some(&receipt) = coord.durable_blocks.get(&block) {
+                return Ok(receipt);
+            }
+            drop(coord);
+            self.inner.ring.seal_through(block)?
+        };
+
+        let Some((base_disk, sealed_overlays)) = sealed_work else {
+            let cur = self.inner.ring.load();
+            return Ok(Durable {
+                generation: cur.disk.generation,
+                block: cur.disk.block,
+            });
+        };
+
+        let res = self
+            .inner
+            .run_durable_checkpoint_locked(&mut ckpt, base_disk, sealed_overlays);
+        if let Err(ref err) = res {
+            let mut coord = self
+                .inner
+                .coord_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if ckpt.tainted {
+                coord.tainted = true;
+            }
+            coord.last_error = Some(clone_db_err(err));
+            self.inner.caller_cvar.notify_all();
+        }
+        res
+    }
+
+    /// Wait until all currently requested sealed background checkpoints (captured at entry so
+    /// continuous commits never starve this call) have completed, or return the causal error.
+    /// No-op when `async_checkpoint` is disabled.
+    pub fn wait_idle(&self) -> Result<()> {
+        if !self.inner.config.async_checkpoint {
+            return Ok(());
+        }
+
+        let (waiter_id, mut coord) = {
+            let _pub_guard = self.inner.lock_pub()?;
+            let mut coord = self.inner.lock_coord()?;
+
+            if let Some(ref err) = coord.last_error
+                && !coord.in_flight
+            {
+                return Err(clone_db_err(err));
+            }
+            if coord.tainted {
+                return Err(DbError::WriterTainted);
+            }
+
+            if let Some(target) = coord.requested_sealed_hash {
+                let id = coord.register_waiter(target);
+                self.inner.worker_cvar.notify_one();
+                (id, coord)
+            } else {
+                // All previously requested sealed blocks are already durable on disk!
+                return Ok(());
+            }
+        };
+
+        let mut cleanup = WaiterCleanupGuard {
+            inner: &self.inner,
+            waiter_id,
+            active: true,
+        };
+        loop {
+            if let Some(outcome) = coord
+                .pending_waiters
+                .get_mut(&waiter_id)
+                .and_then(|w| w.outcome.take())
+            {
+                coord.pending_waiters.remove(&waiter_id);
+                cleanup.active = false;
+                return outcome.map(|_| ());
+            }
+            if coord.tainted {
+                coord.pending_waiters.remove(&waiter_id);
+                cleanup.active = false;
+                return Err(coord
+                    .last_error
+                    .as_ref()
+                    .map(clone_db_err)
+                    .unwrap_or(DbError::WriterTainted));
+            }
+            if coord.worker_exited {
+                coord.pending_waiters.remove(&waiter_id);
+                cleanup.active = false;
+                return Err(DbError::Shutdown);
+            }
+            coord = self
+                .inner
+                .caller_cvar
+                .wait(coord)
+                .map_err(|_| DbError::WriterTainted)?;
+        }
     }
 
     /// `O(1)` rollback of `depth` blocks within the unsealed reorg window.
     pub fn rollback(&self, depth: usize) -> Result<BlockId> {
-        let _guard = self.pub_lock.lock().unwrap();
-        Ok(self.ring.rollback(depth)?)
+        let _pub_guard = self.inner.lock_pub()?;
+        let mut coord = self.inner.lock_coord()?;
+        if coord.is_closing() {
+            return Err(DbError::Shutdown);
+        }
+        let head = self.inner.ring.rollback(depth)?;
+        if depth > 0 {
+            let cur = self.inner.ring.load();
+            coord.last_committed = if cur.tip > 0 {
+                let ov = &cur.overlays[cur.tip - 1];
+                Some((ov.parent, ov.block))
+            } else {
+                coord.durable_tip_parent
+            };
+            // Wake any byte-backpressure waiters whose overlay budget or parent predicate changed!
+            self.inner.caller_cvar.notify_all();
+        }
+        Ok(head)
     }
 
     /// Current head Ethereum state root.
     pub fn state_root(&self) -> H256 {
-        self.ring.load().head_block().state_root
+        self.inner.ring.load().head_block().state_root
     }
 
     /// Current head block identity.
     pub fn head_block(&self) -> BlockId {
-        self.ring.load().head_block()
+        self.inner.ring.load().head_block()
     }
 
     /// Latest acknowledged durable checkpoint receipt.
     pub fn durable_head(&self) -> Durable {
-        let disk = &self.ring.load().disk;
+        let disk = &self.inner.ring.load().disk;
         Durable {
             generation: disk.generation,
             block: disk.block,
@@ -718,8 +1850,8 @@ impl Database {
 
     /// Verify full `[2, next_id)` page ownership partition on the latest durable root.
     pub fn audit_allocator(&self) -> Result<AuditReport> {
-        let ckpt = self.checkpoint_lock.lock().unwrap();
-        let disk = self.ring.load().disk.clone();
+        let ckpt = self.inner.lock_ckpt()?;
+        let disk = self.inner.ring.load().disk.clone();
         let root = RootPage {
             generation: disk.generation,
             db_uuid: ckpt.db_uuid,
@@ -731,67 +1863,86 @@ impl Database {
             free_list_head: disk.free_list_head,
             next_id: disk.next_id,
         };
-        Ok(audit_partition(self.store.as_ref(), &root)?)
+        Ok(audit_partition(self.inner.store.as_ref(), &root)?)
     }
 
     /// Inspect current durable tree shape and fill factor.
     pub fn tree_stats(&self) -> Result<TreeStats> {
-        let disk = self.ring.load().disk.clone();
+        let disk = self.inner.ring.load().disk.clone();
         Ok(tree::collect_tree_stats(
             disk.physical_root,
             disk.next_id,
-            self.store.as_ref(),
+            self.inner.store.as_ref(),
         )?)
     }
 
     /// Current userspace page cache statistics.
     pub fn cache_stats(&self) -> CacheStats {
-        self.cache.stats()
+        self.inner.cache.stats()
     }
 
     /// Clear the userspace page cache (for cold-cache benchmark isolation).
     pub fn clear_cache(&self) {
-        self.cache.clear();
-        self.cache.reset_stats();
+        self.inner.cache.clear();
+        self.inner.cache.reset_stats();
     }
 
     /// Current I/O telemetry counters from the underlying `PageStore`.
     pub fn io_stats(&self) -> IoStatsSnapshot {
-        self.store.stats()
+        self.inner.store.stats()
     }
 
     /// Reset I/O telemetry counters.
     pub fn reset_io_stats(&self) {
-        self.store.reset_stats();
+        self.inner.store.reset_stats();
     }
 
     /// Ask the OS to drop buffered page-cache pages for POSIX cold-cache benchmarks.
     pub fn advise_dontneed(&self) -> Result<()> {
-        Ok(self.store.advise_dontneed()?)
+        Ok(self.inner.store.advise_dontneed()?)
     }
 
-    /// Return allocator reuse & mutation metrics from the most recent checkpoint.
+    /// Return allocator reuse count from the most recent checkpoint (poison-free).
     pub fn allocator_reused_pages(&self) -> u64 {
-        self.checkpoint_lock.lock().unwrap().allocator.reused_pages()
+        self.inner.allocator_reused_pages.load(Ordering::Relaxed)
     }
 
     pub fn last_mutation_metrics(&self) -> MutationMetrics {
-        self.checkpoint_lock.lock().unwrap().last_metrics
+        *self
+            .inner
+            .last_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Test helper: trigger checkpoint with a hook right between Seal and I/O (or run normal
-    /// checkpoint) — normal callers use `checkpoint_through`.
+    /// Total number of durable checkpoints completed since open/create (poison-free).
+    pub fn total_checkpoints(&self) -> u64 {
+        self.inner.total_checkpoints.load(Ordering::Relaxed)
+    }
+
+    /// Whether the background asynchronous checkpoint worker is enabled.
+    pub fn is_async_checkpoint_enabled(&self) -> bool {
+        self.inner.config.async_checkpoint
+    }
+
+    /// Number of currently sealed overlays awaiting durable checkpoint completion.
+    pub fn pending_sealed_count(&self) -> usize {
+        self.inner.ring.load().rollback_floor
+    }
+
+    /// Active overlay count in the reorg ring (sealed + unsealed).
     pub fn active_overlay_count(&self) -> usize {
-        self.ring.load().tip
+        self.inner.ring.load().tip
     }
 }
 
-/// Immutable point-in-time read snapshot owning its `DiskVersion` and overlay slice.
+/// Immutable point-in-time read snapshot owning its `DiskVersion`, overlay slice, and store lease.
 pub struct ReadSnapshot {
     published: Arc<Published>,
     overlay_end: usize,
     store: Arc<dyn PageStore>,
     cache: Arc<S3FifoPageCache>,
+    _lease: Arc<StoreLease>,
 }
 
 impl ReadSnapshot {
@@ -1741,9 +2892,15 @@ fn clone_db_err(e: &DbError) -> DbError {
         DbError::Io(io) => DbError::Io(io.clone_kind()),
         DbError::Page(p) => DbError::Page(p.clone()),
         DbError::Codec(c) => DbError::Codec(c.clone()),
+        DbError::Alloc(a) => DbError::Alloc(a.clone_kind()),
         DbError::Tree(t) => DbError::Tree(clone_tree_err(t)),
+        DbError::Ring(r) => DbError::Ring(r.clone()),
+        DbError::Diff(DiffError::GenerationOverflow(g)) => {
+            DbError::Diff(DiffError::GenerationOverflow(*g))
+        }
         DbError::StateUnavailable => DbError::StateUnavailable,
         DbError::WriterTainted => DbError::WriterTainted,
+        DbError::Shutdown => DbError::Shutdown,
         other => DbError::Io(IoError::Injected(other.to_string())),
     }
 }

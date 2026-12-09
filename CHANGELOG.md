@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased] — Phase 2 Hardening, Online Compaction, `ParsedBranch` & Real `SIGKILL` Harness
 
+### Fixed
+- **S3-FIFO Premature Eviction Below 100% Occupancy (`src/cache.rs`, `tests/perf_stack.rs`):**
+  - Fixed leaf admission in `Shard::insert` to consume all `free_slots` before triggering `evict_small`, and updated `evict_small` to return an evicted `main` slot immediately rather than double-evicting while free capacity remains. Previously, first-touch cold pages were evicted into `ghost` as soon as `small` hit 10% of cache capacity (leaving up to 90% of `free_slots` empty on first pass, hurting `O_DIRECT` warmup on `ccd16` and `cold_mask6t`).
+  - Improved 1-thread `MultiGet-64` (`64 MiB` cache, 500k rows) p50 `386.2 µs` → **`298.0 µs` (-22.8%)**, `160.4k` → **`176.5k keys/s`**, and 160k `PointGet` (`80%` hot) to **`14.54 ms` (`91 ns/op`, `11.00M ops/s`, `6.3×` faster)** / `trie_db_get_with` **`21.44 ms` (`134 ns/op`, `7.46M ops/s`, `5.1×` faster)**.
+
 ### Added
 - **Zero-Allocation Single-Key Point-Read Fast Path & `get_pinned`-Style Callbacks (`src/tree.rs`, `src/db.rs`, `src/ethrex_adapter.rs`, `src/codec.rs`, `src/diff.rs`):**
   - Added stack-only `tree::point_get_with` (zero `Vec`s, zero `HashMap`s, zero heap allocations on cache hits) routing cached `BranchPage`s through `ParsedBranch` and probing `DataPage`s via raw packed-byte suffix binary search.

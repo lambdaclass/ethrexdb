@@ -105,7 +105,6 @@ struct Shard {
     /// Dedicated protected FIFO/Clock queue for pinned upper-tree `BranchPage`s (`level >= 1`).
     /// Cold leaf scans (`level == 0`) NEVER evict frames from `pinned_upper`.
     pinned_upper: VecDeque<usize>,
-    main_cap: usize,
     upper_pin_cap: usize,
     ghost_queue: VecDeque<CacheKey>,
     ghost_set: HashSet<CacheKey, FastBuildHasher>,
@@ -142,7 +141,6 @@ impl Shard {
             small: VecDeque::with_capacity(small_cap + 1),
             main: VecDeque::with_capacity(main_cap + 1),
             pinned_upper: VecDeque::with_capacity(upper_pin_cap.min(256) + 1),
-            main_cap,
             upper_pin_cap,
             ghost_queue: VecDeque::with_capacity(ghost_cap + 1),
             ghost_set: HashSet::with_capacity_and_hasher(ghost_cap, FastBuildHasher),
@@ -205,18 +203,26 @@ impl Shard {
         self.ghost_set.insert(key);
     }
 
-    fn evict_small(&mut self, evictions: &AtomicU64, promotions: &AtomicU64) -> Option<usize> {
+    fn evict_small(
+        &mut self,
+        eff_main_cap: usize,
+        evictions: &AtomicU64,
+        promotions: &AtomicU64,
+    ) -> Option<usize> {
         while let Some(slot) = self.small.pop_front() {
-            if self.freqs[slot].load(Ordering::Relaxed) > 0 && self.main_cap > 0 {
+            if self.freqs[slot].load(Ordering::Relaxed) > 0 && eff_main_cap > 0 {
                 self.freqs[slot].store(0, Ordering::Relaxed);
-                if self.main.len() >= self.main_cap
-                    && let Some(evicted_slot) = self.evict_main(evictions)
-                {
-                    self.free_slots.push(evicted_slot);
-                }
+                let evicted_main = if self.main.len() >= eff_main_cap {
+                    self.evict_main(evictions)
+                } else {
+                    None
+                };
                 self.meta[slot].queue = QueueKind::Main;
                 self.main.push_back(slot);
                 promotions.fetch_add(1, Ordering::Relaxed);
+                if let Some(evicted_slot) = evicted_main {
+                    return Some(evicted_slot);
+                }
             } else {
                 let key = self.meta[slot].key;
                 let evicted = self.release_slot(slot, evictions);
@@ -246,18 +252,26 @@ impl Shard {
             return;
         }
 
+        let leaf_avail = self.frames.len().saturating_sub(self.pinned_upper.len());
+        let eff_small_cap = if leaf_avail >= 2 {
+            (leaf_avail / 10).max(1)
+        } else {
+            leaf_avail
+        };
+        let eff_main_cap = leaf_avail.saturating_sub(eff_small_cap);
+
         // Upper-tree branch page admission (`level >= 1`): admit into protected pinned tier
         // whenever upper-branch pinning is enabled, so cold leaf scans can NEVER evict branches!
         if level >= 1 && self.upper_pin_cap > 0 {
             let slot = if self.pinned_upper.len() >= self.upper_pin_cap {
                 self.evict_pinned_upper(evictions)
                     .or_else(|| self.free_slots.pop())
-                    .or_else(|| self.evict_small(evictions, promotions))
+                    .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
                     .or_else(|| self.evict_main(evictions))
             } else {
                 self.free_slots
                     .pop()
-                    .or_else(|| self.evict_small(evictions, promotions))
+                    .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
                     .or_else(|| self.evict_main(evictions))
                     .or_else(|| self.evict_pinned_upper(evictions))
             };
@@ -284,38 +298,27 @@ impl Shard {
         if in_ghost {
             ghost_hits.fetch_add(1, Ordering::Relaxed);
         }
-        let target_main = in_ghost && self.main_cap > 0;
+        let target_main = in_ghost && eff_main_cap > 0;
 
-        // Effective dynamic leaf capacity shrinks only by the currently resident pinned branches,
-        // so 100% of unused upper capacity stays available for leaves!
-        let leaf_avail = self.frames.len().saturating_sub(self.pinned_upper.len());
-        let eff_small_cap = if leaf_avail >= 2 {
-            (leaf_avail / 10).max(1)
-        } else {
-            leaf_avail
-        };
-        let eff_main_cap = leaf_avail.saturating_sub(eff_small_cap);
-
-        let slot = if target_main && eff_main_cap > 0 {
+        // S3-FIFO invariant (SOSP '23): NEVER evict a resident frame while free capacity remains!
+        // Only once the shard reaches 100% occupancy (`free_slots.is_empty()`) do we evict from
+        // `small` (whenever `small.len() >= eff_small_cap`) or `main`.
+        let slot = if let Some(free) = self.free_slots.pop() {
+            Some(free)
+        } else if target_main {
             if self.main.len() >= eff_main_cap {
                 self.evict_main(evictions)
-                    .or_else(|| self.free_slots.pop())
-                    .or_else(|| self.evict_small(evictions, promotions))
+                    .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
             } else {
-                self.free_slots
-                    .pop()
-                    .or_else(|| self.evict_small(evictions, promotions))
+                self.evict_small(eff_main_cap, evictions, promotions)
                     .or_else(|| self.evict_main(evictions))
             }
         } else if self.small.len() >= eff_small_cap && eff_small_cap > 0 {
-            self.evict_small(evictions, promotions)
-                .or_else(|| self.free_slots.pop())
+            self.evict_small(eff_main_cap, evictions, promotions)
                 .or_else(|| self.evict_main(evictions))
         } else {
-            self.free_slots
-                .pop()
-                .or_else(|| self.evict_small(evictions, promotions))
-                .or_else(|| self.evict_main(evictions))
+            self.evict_main(evictions)
+                .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
         };
 
         let Some(slot) = slot else {

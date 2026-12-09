@@ -840,5 +840,35 @@ fn auto_owner_gen_carve_stays_within_cache_budget() {
     );
 }
 
+#[test]
+fn s3fifo_fills_full_cache_capacity_before_evicting_first_touch_pages() {
+    use ethrexdb::cache::{CacheKey, S3FifoPageCache};
+    use ethrexdb::page::{AlignedPage, PAGE_SIZE};
+
+    // 256 frames (1 MiB) across shards: inserting 160 unique first-touch leaf pages must NOT
+    // prematurely evict once `small` crosses 10% (25 frames) while free slots remain!
+    let cache = S3FifoPageCache::with_options(256 * PAGE_SIZE, true);
+    let page = Arc::new(AlignedPage::zeroed());
+    for pid in 2..162u64 {
+        cache.insert_arc(
+            CacheKey {
+                instance_id: 1,
+                page_id: pid,
+                birth_generation: 0,
+            },
+            Arc::clone(&page),
+            0,
+        );
+    }
+    let stats = cache.stats();
+    assert!(
+        stats.resident_frames >= 140,
+        "S3-FIFO must fill free capacity rather than capping first-touch pages at 10% small queue (resident={}, cap={}, evictions={})",
+        stats.resident_frames,
+        stats.capacity_frames,
+        stats.evictions
+    );
+}
+
 
 

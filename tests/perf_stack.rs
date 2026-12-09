@@ -340,3 +340,151 @@ fn owner_gen_index_halves_cold_storage_leaf_fetches_and_stays_wipe_safe() {
     assert!(snap.storage(pairs[5].0, pairs[5].1).unwrap().is_some());
 }
 
+#[test]
+fn online_compaction_preserves_overlays_increases_fill_and_shrinks_file_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("compact_tail.db");
+    let store = Arc::new(ethrexdb::PosixFileStore::create_new(&db_path).unwrap());
+
+    let cfg = Config::with_two_tier_cache(2 * 1024 * 1024, 1024 * 1024).async_checkpoint(false);
+    // Build a 400-account × 10-slot DB (~4,400 rows, many leaf pages).
+    let (db, accts, pairs) = build_populated_db(store.clone(), cfg, 400, 10);
+    let peak_bytes = store.len_bytes().unwrap();
+
+    // Delete 80% of accounts & wipe their storage across two blocks to create fragmented leaves
+    // and reclaimable tail pages.
+    let mut del_accts = Vec::new();
+    let mut wiped = Vec::new();
+    for &a in &accts[80..] {
+        del_accts.push(PathUpdate::FlatAccount {
+            account: a,
+            state: None,
+        });
+        wiped.push(a);
+    }
+    let b1 = block_id(1, 11, keccak256(b"del-b1"));
+    db.commit_block(StateDiff {
+        parent: db.head_block(),
+        block: b1,
+        state_updates: del_accts,
+        storage_updates: vec![],
+        wiped_storages: wiped,
+    })
+    .unwrap();
+    db.checkpoint_through(b1.hash).unwrap();
+
+    // Put an active uncheckpointed overlay on top before calling online compaction — compaction
+    // MUST preserve uncheckpointed overlays intact!
+    let b2 = block_id(2, 22, keccak256(b"ov-b2"));
+    db.commit_block(StateDiff {
+        parent: b1,
+        block: b2,
+        state_updates: vec![PathUpdate::FlatAccount {
+            account: accts[0],
+            state: Some(AccountState {
+                nonce: 7777,
+                balance: U256::from_u64(8888),
+                storage_root: keccak256(b"sr-ov"),
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        }],
+        storage_updates: vec![],
+        wiped_storages: vec![],
+    })
+    .unwrap();
+
+    // Run online compaction (may merge leaves and shrink next_id); run a second checkpoint so
+    // BOTH alternating root slots advance below the peak `next_id`, triggering physical truncate!
+    let report = db.compact_underfilled_pages(88, 500).unwrap();
+    assert!(report.pages_scanned > 0);
+    assert!(
+        report.fill_after >= report.fill_before,
+        "compaction must not worsen fill factor: before={} after={}",
+        report.fill_before,
+        report.fill_after
+    );
+
+    // Active overlay block b2 MUST still be visible!
+    assert_eq!(db.head_block(), b2);
+    {
+        let snap = db.begin_read(At::Head).unwrap();
+        assert_eq!(snap.account(accts[0]).unwrap().unwrap().nonce, 7777);
+        for i in 1..80 {
+            assert_eq!(snap.account(accts[i]).unwrap().unwrap().nonce, i as u64 + 1);
+            assert!(snap.storage(pairs[i * 10].0, pairs[i * 10].1).unwrap().is_some());
+        }
+        for &acct in &accts[80..120] {
+            assert_eq!(snap.account(acct).unwrap(), None);
+        }
+    }
+
+    // Checkpoint b2 so gen 0's deleted low pages (`death = 1`) become eligible (`safe_floor = 1`),
+    // then run a tail-relocating compaction pass + one more checkpoint so BOTH alternating root
+    // slots advance below the old peak high-water mark, triggering physical file truncation!
+    db.checkpoint_through(b2.hash).unwrap();
+    let _ = db.compact_underfilled_pages(88, 500).unwrap();
+    let b3 = block_id(3, 33, keccak256(b"shrink-b3"));
+    db.commit_block(StateDiff {
+        parent: b2,
+        block: b3,
+        state_updates: vec![PathUpdate::FlatAccount {
+            account: accts[1],
+            state: Some(AccountState {
+                nonce: 9999,
+                balance: U256::from_u64(1111),
+                storage_root: keccak256(b"sr-b3"),
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        }],
+        storage_updates: vec![],
+        wiped_storages: vec![],
+    })
+    .unwrap();
+    db.checkpoint_through(b3.hash).unwrap();
+    let b4 = block_id(4, 44, keccak256(b"shrink-b4"));
+    db.commit_block(StateDiff {
+        parent: b3,
+        block: b4,
+        state_updates: vec![PathUpdate::FlatAccount {
+            account: accts[2],
+            state: Some(AccountState {
+                nonce: 4444,
+                balance: U256::from_u64(2222),
+                storage_root: keccak256(b"sr-b4"),
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        }],
+        storage_updates: vec![],
+        wiped_storages: vec![],
+    })
+    .unwrap();
+    db.checkpoint_through(b4.hash).unwrap();
+    let b5 = block_id(5, 55, keccak256(b"shrink-b5"));
+    db.commit_block(StateDiff {
+        parent: b4,
+        block: b5,
+        state_updates: vec![PathUpdate::FlatAccount {
+            account: accts[3],
+            state: Some(AccountState {
+                nonce: 5555,
+                balance: U256::from_u64(3333),
+                storage_root: keccak256(b"sr-b5"),
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        }],
+        storage_updates: vec![],
+        wiped_storages: vec![],
+    })
+    .unwrap();
+    db.checkpoint_through(b5.hash).unwrap();
+
+    let shrunk_bytes = store.len_bytes().unwrap();
+    assert!(
+        shrunk_bytes < peak_bytes,
+        "physical file must shrink below initial bulk-loaded size after 80% delete + tail relocation (peak={peak_bytes}, now={shrunk_bytes})"
+    );
+    db.audit_allocator()
+        .expect("allocator audit must pass after online compaction and tail shrink");
+}
+
+

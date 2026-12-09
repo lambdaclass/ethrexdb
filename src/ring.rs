@@ -293,6 +293,19 @@ impl ReorgRing {
         };
         self.published.store(Arc::new(next));
     }
+
+    /// Atomically swap the durable `DiskVersion` after an online compaction pass (which is a
+    /// logical identity transformation preserving all active overlays and rollback floor).
+    pub(crate) fn replace_disk_version(&self, new_disk: Arc<DiskVersion>) {
+        let cur = self.published.load_full();
+        let next = Published {
+            disk: new_disk,
+            overlays: cur.overlays.clone(),
+            tip: cur.tip,
+            rollback_floor: cur.rollback_floor,
+        };
+        self.published.store(Arc::new(next));
+    }
 }
 
 // ============================================================================

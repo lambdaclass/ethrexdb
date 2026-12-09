@@ -65,10 +65,12 @@ This eliminates ~50% of storage-engine surface area while delivering ~95% of the
 
 - [ ] **Inline Merkle-Trie Recomputation Inside 4 KiB Pages:** Eliminate redundant flat-vs-trie I/O completely by storing path-addressed branch hashes alongside leaf entries and recomputing dirty subtrees directly in page memory.
 - [x] **Bulk Snap-Sync / State Loader (`src/bulk.rs`):** Streaming sorted bottom-up 4 KiB page builder (`O(height)` RAM, `~86–89%` fill, `1.50M rows/s`, full v1 codec + owner/incarnation + root-hash validation).
-- [ ] **Online Page Compaction & Defragmentation:** Merge underfilled sibling pages and reclaim sparse extents so disk size stays flat over months of continuous mainnet mutations.
+- [x] **Online Page Compaction, Defragmentation & Crash-Safe Tail Shrink (`src/tree.rs`, `src/alloc.rs`, `src/db.rs`, `src/io/`):** `Database::compact_underfilled_pages` merges underfilled sibling leaves, relocates stranded high-`PageId` tail pages into low free holes while preserving active overlays and MVCC snapshots, and shrinks the physical file via `PageStore::truncate_len` once both alternating root slots and all live snapshots advance past the old high-water mark.
+- [x] **Zero-Alloc `TrieDB`/MPT Reads & L1-Resident `ParsedBranch` Index (`src/page.rs`, `src/cache.rs`, `src/db.rs`):** Upgraded `multi_get_trie_nodes`, `multi_get_trie_db_keys`, and `parent_accounts_batch` to zero-alloc `tree::multi_get_with` + `HotRowCache`/`FastBuildHasher`, and materialized compact `u64`-accelerated `ParsedBranch` routing tables for cached `BranchPage`s.
 - [ ] **Concurrent Lock-Free MVCC Snapshots:** Full concurrent `eth_call` / `eth_getProof` / `debug_trace` isolation against the last `64–128` blocks without stalling `engine_newPayload`.
 - [ ] **Adversarial Verification:**
-  - [ ] Continuous `SIGKILL` / `dm-flakey` power-loss loop harness.
+  - [x] Real OS-level `SIGKILL` (`kill -9`) crash-recovery harness (`tests/sigkill_crash.rs`) across both `PosixFileStore` and Linux `IoUringDirectStore` (`O_DIRECT`) with full state & `[2, next_id)` allocator verification.
+  - [ ] `dm-flakey` kernel block-layer power-loss loop harness.
   - [ ] Full Hive / Ethereum Execution Spec Test (EEST) + `Storage integrity checker` + BAL / stateless witness parity.
 - [ ] **24/7 Live Shadow Nodes:** Run opt-in `--storage-backend ethrexdb` on Hoodi and live mainnet `SIGMA` (32 GiB / 6t) and `UTILITY` (64+ GiB / 16t) nodes, tracking `avg/p50/p95/p99`, RSS, disk growth, and zero corruption.
 
@@ -78,7 +80,7 @@ This eliminates ~50% of storage-engine surface area while delivering ~95% of the
 **Goal:** Graduate `ethrexdb` to production-ready default for `ethrex` L1 & L2 nodes.
 
 - [ ] **Multi-Month Zero-Corruption Soak:** Verified zero disk creep, zero RSS creep, and clean restart/recovery across upgrades on both `amd64` and `arm64`.
-- [ ] **Zero-Downtime Tooling:** Online checkpoint/backup, DB version migration, and `ethrex db verify` offline integrity scrubber.
+- [ ] **Zero-Downtime Tooling:** Online checkpoint/backup, DB version migration, and [x] `ethrexdb-verify` offline integrity scrubber CLI (`src/bin/ethrexdb-verify.rs`).
 - [ ] **Glamsterdam / BAL & Gigagas Tuning:** Parallel BAL-driven multi-page `io_uring` prefetch + lock-free parallel state-root commits targeting `100–1000 Mgas/s` sustained throughput with flat `p99` latency.
 
 ---

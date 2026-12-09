@@ -26,3 +26,7 @@ tempfile = "3"
 [[bin]]
 name = "ethrexdb-bench"
 path = "src/bin/ethrexdb-bench.rs"
+
+[[bin]]
+name = "ethrexdb-verify"
+path = "src/bin/ethrexdb-verify.rs"

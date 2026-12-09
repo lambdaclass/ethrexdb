@@ -39,7 +39,10 @@ pub use key::{
     AccountHash, DbKey, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, KeyError, KeyTag, NibblePath,
     SlotHash, U256, hash_address, hash_slot, keccak256,
 };
-pub use page::{AlignedPage, FreeExtent, PAGE_SIZE, PageError, PageId, PageKind, PageRef, RootPage};
+pub use page::{
+    AlignedPage, FreeExtent, PAGE_SIZE, PageError, PageId, PageKind, PageRef, ParsedBranch,
+    RootPage,
+};
 pub use ring::{BlockId, RingError};
 pub use row_cache::{HotRowCache, RowCacheStats};
-pub use tree::{MutationMetrics, TraversalStats, TreeError, TreeStats};
+pub use tree::{CompactionReport, MutationMetrics, TraversalStats, TreeError, TreeStats};

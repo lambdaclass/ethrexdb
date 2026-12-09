@@ -504,6 +504,109 @@ impl OrdinaryHeader {
     }
 }
 
+/// Pack up to the first 8 bytes of a packed high-nibble-first slice into a big-endian `u64`
+/// (right-padded with zeroes).
+///
+/// Soundness theorem: because packed nibbles are unsigned and odd trailing nibbles are zero,
+/// `pack_first_u64_be(a) < pack_first_u64_be(b)` strictly implies `a < b` lexicographically
+/// (and `>` implies `>`), regardless of nibble lengths; only exact `u64` ties need full compare.
+#[inline]
+fn pack_first_u64_be(bytes: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    let take = bytes.len().min(8);
+    buf[..take].copy_from_slice(&bytes[..take]);
+    u64::from_be_bytes(buf)
+}
+
+/// Compact L1-cache-resident routing index materialized when a `BranchPage` enters
+/// `S3FifoPageCache`, turning upper-tree binary search into dense `u64` comparisons.
+#[derive(Clone, Debug)]
+pub struct ParsedBranch {
+    pub own_ref: PageRef,
+    pub tree_level: u8,
+    pub leftmost: PageRef,
+    pub prefix: NibblePath,
+    dir_start: usize,
+    fast_keys: Box<[u64]>,
+    children: Box<[PageRef]>,
+}
+
+impl ParsedBranch {
+    /// Route `target` through this pre-parsed branch using L1-resident `u64` binary search,
+    /// falling back to exact suffix comparison in `page` only on a 64-bit prefix tie.
+    #[inline]
+    pub fn child_for(&self, page: &AlignedPage, target: &DbKey) -> PageRef {
+        let n = self.fast_keys.len();
+        if n == 0 {
+            return self.leftmost;
+        }
+        let p = self.prefix.len();
+        if p > 0 {
+            let t_len = target.path.len();
+            let min_n = p.min(t_len);
+            let ord = cmp_packed_nibbles_common(
+                self.prefix.packed_bytes(),
+                target.path.packed_bytes(),
+                min_n,
+            );
+            match ord {
+                Ordering::Greater => return self.leftmost,
+                Ordering::Less => return self.children[n - 1],
+                Ordering::Equal if t_len < p => return self.leftmost,
+                Ordering::Equal => {}
+            }
+        }
+
+        let target_nibbles = target.path.len() - p;
+        let target_tag = target.tag as u8;
+        let sliced_buf: NibblePath;
+        let target_suffix: &[u8] = if (p & 1) == 0 {
+            &target.path.packed_bytes()[p / 2..]
+        } else {
+            sliced_buf = target.path.slice(p, target.path.len());
+            sliced_buf.packed_bytes()
+        };
+        let target_u64 = pack_first_u64_be(target_suffix);
+
+        let b = &page.0;
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let k_u64 = self.fast_keys[mid];
+            let ord = if k_u64 < target_u64 {
+                Ordering::Less
+            } else if k_u64 > target_u64 {
+                Ordering::Greater
+            } else {
+                // Exact 64-bit tie: compare full packed suffix + tag directly in `page`.
+                let slot_off = self.dir_start + mid * DIR_SLOT_BYTES;
+                let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
+                let entry_nibbles = b[slot_off + 4] as usize;
+                let entry_tag = b[slot_off + 5];
+                let entry_bytes = entry_nibbles.div_ceil(2);
+                cmp_packed_nibbles(
+                    &b[cell_offset..cell_offset + entry_bytes],
+                    entry_nibbles,
+                    target_suffix,
+                    target_nibbles,
+                )
+                .then_with(|| entry_tag.cmp(&target_tag))
+            };
+            if ord != Ordering::Greater {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            self.leftmost
+        } else {
+            self.children[lo - 1]
+        }
+    }
+}
+
 /// Compare the first `common_nibbles` of two packed high-nibble-first byte slices using
 /// word-wide slice comparison for full bytes plus a single masked high-nibble check if odd.
 #[inline]
@@ -1059,6 +1162,37 @@ impl<'a> KvPageView<'a> {
         } else {
             PageRef::decode(self.value_at(lo - 1))
         }
+    }
+
+    /// Build a compact L1-cache-resident `ParsedBranch` index for pinned upper-tree routing.
+    pub fn to_parsed_branch(&self) -> Option<ParsedBranch> {
+        if self.header.kind != PageKind::Branch {
+            return None;
+        }
+        let n = self.len();
+        let b = &self.page.0;
+        let mut fast_keys = Vec::with_capacity(n);
+        let mut children = Vec::with_capacity(n);
+        for idx in 0..n {
+            let slot_off = self.dir_start + idx * DIR_SLOT_BYTES;
+            let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
+            let cell_bytes = u16::from_le_bytes([b[slot_off + 2], b[slot_off + 3]]) as usize;
+            let suffix_nibbles = b[slot_off + 4] as usize;
+            let suffix_bytes = suffix_nibbles.div_ceil(2);
+            fast_keys.push(pack_first_u64_be(&b[cell_offset..cell_offset + suffix_bytes]));
+            children.push(PageRef::decode(
+                &b[cell_offset + suffix_bytes..cell_offset + cell_bytes],
+            ));
+        }
+        Some(ParsedBranch {
+            own_ref: self.header.own_ref,
+            tree_level: self.header.tree_level,
+            leftmost: self.header.aux_ref,
+            prefix: self.prefix,
+            dir_start: self.dir_start,
+            fast_keys: fast_keys.into_boxed_slice(),
+            children: children.into_boxed_slice(),
+        })
     }
 
     /// Return all `(DbKey, Vec<u8>)` entries (for CoW scratch loading).

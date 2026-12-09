@@ -290,6 +290,17 @@ impl PageStore for PosixFileStore {
         ensure_file_len_preallocated(&self.file, target, &self.logical_len, &self.prealloc_len)
     }
 
+    fn truncate_len(&self, pages: u64) -> Result<(), IoError> {
+        let target = page_offset(pages)?;
+        let cur = self.file.metadata()?.len();
+        if cur > target {
+            self.file.set_len(target)?;
+            self.logical_len.store(target, Ordering::Release);
+            self.prealloc_len.store(target, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     fn len_bytes(&self) -> Result<u64, IoError> {
         Ok(self.file.metadata()?.len())
     }

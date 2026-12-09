@@ -5,7 +5,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use crate::page::{AlignedPage, PAGE_SIZE, PageId};
+use crate::page::{AlignedPage, KvPageView, PAGE_SIZE, PageId, ParsedBranch};
 
 /// Fast non-cryptographic hasher for internal fixed-size integer cache keys
 /// (`(instance_id, page_id, birth_generation)`), avoiding SipHash overhead on hot hits.
@@ -93,6 +93,8 @@ impl Default for FrameMeta {
 struct Shard {
     /// Immutable shared pages: zero 4 KiB `memcpy` on reads AND on `Arc<AlignedPage>` admissions.
     frames: Vec<Option<Arc<AlignedPage>>>,
+    /// Optional L1-cache-resident `ParsedBranch` materialized for admitted `BranchPage`s (`level >= 1`).
+    branches: Vec<Option<ParsedBranch>>,
     /// Per-frame 2-bit hit counters (`0..=3`), updated atomically under a shared read lock.
     freqs: Vec<AtomicU8>,
     meta: Vec<FrameMeta>,
@@ -124,11 +126,13 @@ impl Shard {
         };
         let ghost_cap = cap;
         let frames = (0..cap).map(|_| None).collect();
+        let branches = (0..cap).map(|_| None).collect();
         let freqs = (0..cap).map(|_| AtomicU8::new(0)).collect();
         let meta = vec![FrameMeta::default(); cap];
         let free_slots = (0..cap).rev().collect();
         Self {
             frames,
+            branches,
             freqs,
             meta,
             free_slots,
@@ -152,6 +156,7 @@ impl Shard {
         self.level_counts[lvl] = self.level_counts[lvl].saturating_sub(1);
         self.meta[slot].queue = QueueKind::Free;
         self.frames[slot] = None;
+        self.branches[slot] = None;
         self.freqs[slot].store(0, Ordering::Relaxed);
         evictions.fetch_add(1, Ordering::Relaxed);
         slot
@@ -218,10 +223,12 @@ impl Shard {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert(
         &mut self,
         key: CacheKey,
         page: Arc<AlignedPage>,
+        parsed_branch: Option<ParsedBranch>,
         level: u8,
         evictions: &AtomicU64,
         promotions: &AtomicU64,
@@ -254,6 +261,7 @@ impl Shard {
                 return;
             };
             self.frames[slot] = Some(page);
+            self.branches[slot] = parsed_branch;
             self.freqs[slot].store(3, Ordering::Relaxed);
             self.meta[slot] = FrameMeta {
                 key,
@@ -312,6 +320,7 @@ impl Shard {
         };
 
         self.frames[slot] = Some(page);
+        self.branches[slot] = parsed_branch;
         self.freqs[slot].store(0, Ordering::Relaxed);
         let queue = if target_main && eff_main_cap > 0 {
             self.main.push_back(slot);
@@ -336,6 +345,7 @@ impl Shard {
         self.free_slots.clear();
         for i in (0..self.frames.len()).rev() {
             self.frames[i] = None;
+            self.branches[i] = None;
             self.freqs[i].store(0, Ordering::Relaxed);
             self.meta[i].queue = QueueKind::Free;
             self.free_slots.push(i);
@@ -514,15 +524,51 @@ impl S3FifoPageCache {
         None
     }
 
+    /// Probe the cache and run `f(&AlignedPage, Option<&ParsedBranch>)` under a shared read lock.
+    /// Cached `BranchPage`s provide a pre-parsed L1-resident routing index, bypassing header
+    /// parsing and page-directory reads completely.
+    #[inline]
+    pub fn get_with_branch<T, F>(&self, key: CacheKey, f: F) -> Option<T>
+    where
+        F: FnOnce(&AlignedPage, Option<&ParsedBranch>) -> T,
+    {
+        if self.shards.is_empty() {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let shard = self.shards[self.shard_idx(key)].read().unwrap();
+        if let Some(&slot) = shard.index.get(&key)
+            && let Some(ref page) = shard.frames[slot]
+        {
+            let cur = shard.freqs[slot].load(Ordering::Relaxed);
+            if cur < 3 {
+                shard.freqs[slot].store(cur + 1, Ordering::Relaxed);
+            }
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(f(page, shard.branches[slot].as_ref()));
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
     /// Zero-copy admission of a verified committed `Arc<AlignedPage>` with its tree level.
     pub fn insert_arc(&self, key: CacheKey, page: Arc<AlignedPage>, level: u8) {
         if self.shards.is_empty() {
             return;
         }
+        // Materialize L1-resident `ParsedBranch` outside the shard write lock for `level >= 1`.
+        let parsed_branch = if level >= 1 {
+            KvPageView::from_verified_cached(&page)
+                .ok()
+                .and_then(|v| v.to_parsed_branch())
+        } else {
+            None
+        };
         let mut shard = self.shards[self.shard_idx(key)].write().unwrap();
         shard.insert(
             key,
             page,
+            parsed_branch,
             level,
             &self.evictions,
             &self.promotions,

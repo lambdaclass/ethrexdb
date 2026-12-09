@@ -153,7 +153,30 @@ where
                 birth_generation: page_ref.birth_generation,
             };
 
-            let hit = cache.get_with(ckey, |page| {
+            let hit = cache.get_with_branch(ckey, |page, parsed_branch| {
+                if let Some(branch) = parsed_branch {
+                    if branch.own_ref != page_ref {
+                        return Err(TreeError::Page(PageError::PageRefMismatch {
+                            expected: page_ref,
+                            actual: branch.own_ref,
+                        }));
+                    }
+                    if let Some(exp) = expected_level
+                        && branch.tree_level != exp
+                    {
+                        return Err(TreeError::LevelMismatch {
+                            expected: exp,
+                            actual: branch.tree_level,
+                        });
+                    }
+                    let level = branch.tree_level;
+                    let child_lvl = level - 1;
+                    for &pos in positions {
+                        next_routes.push((branch.child_for(page, &keys[pos]), child_lvl, pos));
+                    }
+                    return Ok(Some(level));
+                }
+
                 let view = KvPageView::from_verified_cached_checked(page, page_ref)?;
                 if let Some(exp) = expected_level
                     && view.header.tree_level != exp
@@ -395,7 +418,28 @@ pub fn prefetch_keys(
                 continue;
             }
 
-            let hit = cache.get_with(ckey, |page| {
+            let hit = cache.get_with_branch(ckey, |page, parsed_branch| {
+                if let Some(branch) = parsed_branch {
+                    if branch.own_ref != page_ref {
+                        return Err(TreeError::Page(PageError::PageRefMismatch {
+                            expected: page_ref,
+                            actual: branch.own_ref,
+                        }));
+                    }
+                    if let Some(exp) = expected_level
+                        && branch.tree_level != exp
+                    {
+                        return Err(TreeError::LevelMismatch {
+                            expected: exp,
+                            actual: branch.tree_level,
+                        });
+                    }
+                    let mut children = Vec::with_capacity(positions.len());
+                    for &pos in &positions {
+                        children.push((branch.child_for(page, &keys[pos]), pos));
+                    }
+                    return Ok(Some((branch.tree_level, children)));
+                }
                 route_cached_branch_only(page, page_ref, expected_level, keys, &positions)
             });
 
@@ -1692,6 +1736,300 @@ pub fn collect_tree_stats(
         stats.avg_fill_factor = total_occupied as f64 / stats.physical_bytes as f64;
     }
     Ok(stats)
+}
+
+/// Summary of an online sibling compaction / defragmentation pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CompactionReport {
+    pub pages_scanned: u64,
+    pub pages_merged: u64,
+    pub pages_freed: u64,
+    pub tail_pages_reclaimed: u64,
+    pub fill_before: f64,
+    pub fill_after: f64,
+}
+
+/// Online sibling compaction pass: scans up to `max_merges` adjacent underfilled leaf siblings
+/// (`occupied_bytes < 60%` of 4 KiB) and merges them into dense CoW pages up to `target_fill_pct`
+/// (`50..=95`), preserving strict B+ tree balance, key order, and format v1 invariants.
+///
+/// Returns `(Some(TreeCommitOutput), pages_scanned, pages_merged)` when at least one merge
+/// occurred, or `(None, pages_scanned, 0)` when the tree is already dense (zero disk writes).
+#[allow(clippy::too_many_arguments)]
+pub fn compact_underfilled(
+    root: PageRef,
+    max_next_id: PageId,
+    target_fill_pct: u8,
+    max_merges: usize,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    allocator: &mut EpochAllocator,
+    new_gen: u64,
+    safe_floor: u64,
+) -> Result<(Option<TreeCommitOutput>, u64, u64), TreeError> {
+    if max_merges == 0 {
+        return Ok((None, 0, 0));
+    }
+    let target_max_bytes = (PAGE_SIZE * target_fill_pct.clamp(50, 95) as usize) / 100;
+    let underfill_bytes = (PAGE_SIZE * 60) / 100;
+
+    let mut tx = CowTx::new(store, cache, max_next_id);
+    let mut pages_scanned = 0u64;
+    let mut pages_merged = 0u64;
+    let relocate_above = allocator.lowest_eligible_free_id(safe_floor);
+
+    let (new_handle, changed) = compact_recursive(
+        &mut tx,
+        root,
+        true,
+        target_max_bytes,
+        underfill_bytes,
+        relocate_above,
+        max_merges,
+        &mut pages_scanned,
+        &mut pages_merged,
+    )?;
+
+    if !changed || pages_merged == 0 {
+        return Ok((None, pages_scanned, 0));
+    }
+
+    let collapsed = tx.collapse_root(new_handle)?;
+    let mut dirty_pages = Vec::new();
+    let new_root = tx.finalize(collapsed, allocator, new_gen, safe_floor, &mut dirty_pages)?;
+    tx.metrics.dirty_pages = dirty_pages.len() as u64;
+    tx.metrics.retired_pages = tx.retired_pages.len() as u64;
+    tx.metrics.merges += pages_merged;
+
+    Ok((
+        Some(TreeCommitOutput {
+            new_root,
+            dirty_pages,
+            retired_pages: tx.retired_pages,
+            metrics: tx.metrics,
+        }),
+        pages_scanned,
+        pages_merged,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_recursive(
+    tx: &mut CowTx<'_>,
+    page_ref: PageRef,
+    is_root: bool,
+    target_max_bytes: usize,
+    underfill_bytes: usize,
+    relocate_above: Option<PageId>,
+    max_merges: usize,
+    pages_scanned: &mut u64,
+    pages_merged: &mut u64,
+) -> Result<(NodeHandle, bool), TreeError> {
+    if (*pages_merged as usize) >= max_merges {
+        return Ok((NodeHandle::Committed(page_ref), false));
+    }
+    let page = tx.read_committed(page_ref)?;
+    let view = KvPageView::from_verified_cached_checked(&page, page_ref)?;
+    if view.header.kind != PageKind::Branch {
+        *pages_scanned += 1;
+        // Relocate a single-leaf root if it sits stranded above low free holes!
+        if let Some(lo) = relocate_above
+            && page_ref.id > lo
+            && (*pages_merged as usize) < max_merges
+        {
+            tx.retired_pages.push(page_ref.id);
+            let sid = tx.alloc_scratch(MutableNode::Data {
+                entries: view.to_data_entries(),
+            });
+            *pages_merged += 1;
+            return Ok((NodeHandle::Dirty(sid), true));
+        }
+        return Ok((NodeHandle::Committed(page_ref), false));
+    }
+
+    let level = view.header.tree_level;
+    let leftmost_ref = view.header.aux_ref;
+    let branch_entries = view.to_branch_entries();
+
+    if level == 1 {
+        // Level-1 branch: children are leaf DataPages.
+        let mut child_refs = Vec::with_capacity(branch_entries.len() + 1);
+        child_refs.push(leftmost_ref);
+        let mut fences = Vec::with_capacity(branch_entries.len());
+        for (fence, cref) in branch_entries {
+            fences.push(fence);
+            child_refs.push(cref);
+        }
+        *pages_scanned += child_refs.len() as u64;
+
+        // Read each child leaf's occupied bytes.
+        let mut leaf_pages = Vec::with_capacity(child_refs.len());
+        let mut leaf_occupied = Vec::with_capacity(child_refs.len());
+        for &cref in &child_refs {
+            let lp = tx.read_committed(cref)?;
+            let lv = KvPageView::from_verified_cached_checked(&lp, cref)?;
+            leaf_occupied.push(lv.occupied_bytes());
+            leaf_pages.push(lp);
+        }
+
+        // Non-root branches must retain at least 2 children so tree height stays uniform.
+        let min_children = if is_root { 1 } else { 2 };
+        let mut new_children: Vec<NodeHandle> = Vec::with_capacity(child_refs.len());
+        let mut new_fences: Vec<DbKey> = Vec::with_capacity(fences.len());
+        let mut any_merged = false;
+
+        let mut i = 0usize;
+        while i < child_refs.len() {
+            let remaining_after = child_refs.len() - i - 1;
+            let current_total_if_merge = new_children.len() + 1 + remaining_after.saturating_sub(1);
+
+            if (*pages_merged as usize) < max_merges
+                && i + 1 < child_refs.len()
+                && current_total_if_merge >= min_children
+                && (leaf_occupied[i] < underfill_bytes || leaf_occupied[i + 1] < underfill_bytes)
+            {
+                let lv0 = KvPageView::from_verified_cached_checked(&leaf_pages[i], child_refs[i])?;
+                let mut combined = lv0.to_data_entries();
+                let mut merged_here = 0usize;
+                let mut j = i + 1;
+
+                while j < child_refs.len() && (*pages_merged as usize) + merged_here < max_merges {
+                    let rem_after_j = child_refs.len() - j - 1;
+                    if new_children.len() + 1 + rem_after_j < min_children {
+                        break;
+                    }
+                    let lv_next =
+                        KvPageView::from_verified_cached_checked(&leaf_pages[j], child_refs[j])?;
+                    let next_entries = lv_next.to_data_entries();
+                    let cand_len = combined.len() + next_entries.len();
+                    let est_bytes = encoded_directory_page_bytes(cand_len, |idx| {
+                        if idx < combined.len() {
+                            (combined[idx].0, combined[idx].1.len())
+                        } else {
+                            let e = &next_entries[idx - combined.len()];
+                            (e.0, e.1.len())
+                        }
+                    });
+                    if est_bytes <= target_max_bytes {
+                        combined.extend(next_entries);
+                        merged_here += 1;
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                if merged_here > 0 {
+                    // Retire all old leaves `[i..j]` and allocate one dirty merged leaf.
+                    for &old_ref in &child_refs[i..j] {
+                        tx.retired_pages.push(old_ref.id);
+                    }
+                    if !new_children.is_empty() {
+                        new_fences.push(fences[i - 1]);
+                    }
+                    let sid = tx.alloc_scratch(MutableNode::Data { entries: combined });
+                    new_children.push(NodeHandle::Dirty(sid));
+                    *pages_merged += merged_here as u64;
+                    any_merged = true;
+                    i = j;
+                    continue;
+                }
+            }
+
+            if !new_children.is_empty() {
+                new_fences.push(fences[i - 1]);
+            }
+            // Tail relocation: if this surviving leaf is stranded at a high PageId while lower
+            // eligible free holes exist, relocate it into a low PageId so the file tail shrinks!
+            if let Some(lo) = relocate_above
+                && child_refs[i].id > lo
+                && (*pages_merged as usize) < max_merges
+            {
+                let lv = KvPageView::from_verified_cached_checked(&leaf_pages[i], child_refs[i])?;
+                tx.retired_pages.push(child_refs[i].id);
+                let sid = tx.alloc_scratch(MutableNode::Data {
+                    entries: lv.to_data_entries(),
+                });
+                new_children.push(NodeHandle::Dirty(sid));
+                *pages_merged += 1;
+                any_merged = true;
+            } else {
+                new_children.push(NodeHandle::Committed(child_refs[i]));
+            }
+            i += 1;
+        }
+
+        // Also relocate this level-1 branch itself if it sits above low free holes.
+        if !any_merged {
+            if let Some(lo) = relocate_above
+                && page_ref.id > lo
+                && (*pages_merged as usize) < max_merges
+            {
+                *pages_merged += 1;
+            } else {
+                return Ok((NodeHandle::Committed(page_ref), false));
+            }
+        }
+
+        tx.retired_pages.push(page_ref.id);
+        let mut iter = new_children.into_iter();
+        let new_leftmost = iter.next().expect("at least one child");
+        let new_entries: Vec<(DbKey, NodeHandle)> = new_fences.into_iter().zip(iter).collect();
+        let sid = tx.alloc_scratch(MutableNode::Branch {
+            level: 1,
+            leftmost: new_leftmost,
+            entries: new_entries,
+        });
+        return Ok((NodeHandle::Dirty(sid), true));
+    }
+
+    // Higher branch (`level >= 2`): recurse into children.
+    let (new_leftmost, mut any_changed) = compact_recursive(
+        tx,
+        leftmost_ref,
+        false,
+        target_max_bytes,
+        underfill_bytes,
+        relocate_above,
+        max_merges,
+        pages_scanned,
+        pages_merged,
+    )?;
+    let mut new_entries = Vec::with_capacity(branch_entries.len());
+    for (fence, cref) in branch_entries {
+        let (updated, ch) = compact_recursive(
+            tx,
+            cref,
+            false,
+            target_max_bytes,
+            underfill_bytes,
+            relocate_above,
+            max_merges,
+            pages_scanned,
+            pages_merged,
+        )?;
+        any_changed |= ch;
+        new_entries.push((fence, updated));
+    }
+
+    if !any_changed {
+        if let Some(lo) = relocate_above
+            && page_ref.id > lo
+            && (*pages_merged as usize) < max_merges
+        {
+            *pages_merged += 1;
+        } else {
+            return Ok((NodeHandle::Committed(page_ref), false));
+        }
+    }
+
+    tx.retired_pages.push(page_ref.id);
+    let sid = tx.alloc_scratch(MutableNode::Branch {
+        level,
+        leftmost: new_leftmost,
+        entries: new_entries,
+    });
+    Ok((NodeHandle::Dirty(sid), true))
 }
 
 /// Dump every `(DbKey, Vec<u8>)` in the tree in sorted order (for differential & crash tests).

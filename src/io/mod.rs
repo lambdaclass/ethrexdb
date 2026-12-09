@@ -176,6 +176,12 @@ pub trait PageStore: Send + Sync {
     fn ensure_len(&self, pages: u64) -> Result<(), IoError>;
     fn len_bytes(&self) -> Result<u64, IoError>;
 
+    /// Shrink the backing file down to `pages * PAGE_SIZE` bytes after BOTH durable root slots
+    /// and all live MVCC snapshots have advanced to `next_id <= pages` (crash-safe tail shrink).
+    fn truncate_len(&self, _pages: u64) -> Result<(), IoError> {
+        Ok(())
+    }
+
     /// Unique runtime identity of this store instance for cache-key isolation.
     /// Unique backing-store identity used for S3-FIFO cache keying and exclusive writer-lease
     /// arbitration. Wrappers forwarding I/O to an underlying `PageStore` MUST delegate

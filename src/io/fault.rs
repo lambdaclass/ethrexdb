@@ -454,6 +454,23 @@ impl PageStore for FaultInjectingMemoryStore {
         Ok(())
     }
 
+    fn truncate_len(&self, pages: u64) -> Result<(), IoError> {
+        let target = page_offset(pages)?;
+        let mut st = self.state.lock().unwrap();
+        if target < st.stable_len {
+            st.stable_len = target;
+            if st.stable_media.len() > target as usize {
+                st.stable_media.truncate(target as usize);
+            }
+        }
+        if target < st.pending_len {
+            st.pending_len = target;
+        }
+        st.pending_sectors
+            .retain(|s| (s.page_id + 1).saturating_mul(PAGE_SIZE as u64) <= target);
+        Ok(())
+    }
+
     fn len_bytes(&self) -> Result<u64, IoError> {
         Ok(self.state.lock().unwrap().live_len())
     }

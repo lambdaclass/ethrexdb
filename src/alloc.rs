@@ -61,6 +61,8 @@ pub struct EpochAllocator {
     reused_pages: u64,
     /// Telemetry: total pages allocated by extending `next_id`.
     tail_allocated_pages: u64,
+    /// Telemetry: total trailing pages reclaimed by shrinking `next_id`.
+    tail_reclaimed_pages: u64,
 }
 
 impl EpochAllocator {
@@ -72,6 +74,7 @@ impl EpochAllocator {
             free_list_pages: Vec::new(),
             reused_pages: 0,
             tail_allocated_pages: 0,
+            tail_reclaimed_pages: 0,
         }
     }
 
@@ -114,6 +117,7 @@ impl EpochAllocator {
             free_list_pages,
             reused_pages: 0,
             tail_allocated_pages: 0,
+            tail_reclaimed_pages: 0,
         })
     }
 
@@ -140,6 +144,21 @@ impl EpochAllocator {
     #[inline]
     pub fn tail_allocated_pages(&self) -> u64 {
         self.tail_allocated_pages
+    }
+
+    #[inline]
+    pub fn tail_reclaimed_pages(&self) -> u64 {
+        self.tail_reclaimed_pages
+    }
+
+    /// Lowest `PageId` currently available for reuse (`death_generation <= safe_floor`), used by
+    /// online compaction to relocate stranded high-ID tail pages down into low free holes.
+    pub fn lowest_eligible_free_id(&self, safe_floor: u64) -> Option<PageId> {
+        self.extents
+            .iter()
+            .filter(|e| e.death_generation <= safe_floor && e.page_count > 0)
+            .map(|e| e.first_id)
+            .min()
     }
 
     /// Total pages currently in free/quarantined extents.
@@ -198,6 +217,21 @@ impl EpochAllocator {
         }
         self.free_list_pages.clear();
         self.coalesce();
+
+        // Reclaim any eligible (`death_generation <= safe_floor`) trailing extents flush against
+        // `self.next_id` so logical file size shrinks cleanly when tail pages empty!
+        while let Some(last) = self.extents.last().copied() {
+            if last.death_generation <= safe_floor
+                && last.first_id >= 2
+                && last.first_id + last.page_count == self.next_id
+            {
+                self.extents.pop();
+                self.next_id = last.first_id;
+                self.tail_reclaimed_pages += last.page_count;
+            } else {
+                break;
+            }
+        }
 
         if self.extents.is_empty() {
             return Ok((Vec::new(), PageRef::NULL));

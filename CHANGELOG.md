@@ -4,7 +4,26 @@ All notable changes to `ethrexdb` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased] — `feat/perf-stack` (Unprivileged ethPandaOps Performance Stack)
+## [Unreleased] — Phase 2 Hardening, Online Compaction, `ParsedBranch` & Real `SIGKILL` Harness
+
+### Added
+- **L1-Cache-Resident `ParsedBranch` Index (`src/page.rs`, `src/cache.rs`, `src/tree.rs`):**
+  - Materializes a compact big-endian `u64` separator-prefix + `PageRef` routing table whenever a `BranchPage` (`level >= 1`) enters `S3FifoPageCache`, turning pinned upper-tree routing into dense `u64` L1-cache binary search (falling back to exact packed suffix comparison only on 64-bit ties).
+- **Online Sibling Compaction, Tail Relocation & Crash-Safe Physical File Truncation (`src/tree.rs`, `src/alloc.rs`, `src/db.rs`, `src/io/`):**
+  - Added `Database::compact_underfilled_pages(target_fill_pct, max_merges) -> Result<CompactionReport>` merging underfilled sibling leaves and relocating stranded high-`PageId` tail pages into low eligible free holes without disturbing active uncheckpointed overlays or live MVCC snapshots.
+  - Added `EpochAllocator::lowest_eligible_free_id` + automatic tail `next_id` reclamation in `finalize_checkpoint`, plus `PageStore::truncate_len` invoked strictly after BOTH alternating root slots and all live MVCC snapshots advance below the old high-water mark (100% crash- & MVCC-safe).
+- **Offline Integrity Scrubber CLI (`src/bin/ethrexdb-verify.rs`):**
+  - Standalone `ethrexdb-verify <DB_PATH> [--uring] [--json]` binary verifying both alternating `RootPage` superblocks, full `[2, next_id)` allocator partition (0 leaks/cycles/corrupt pages), and CoW B+ tree shape & fill factor.
+- **Real OS-Level `SIGKILL` (`kill -9`) Crash-Recovery Test Suite (`tests/sigkill_crash.rs`):**
+  - Spawns real child processes committing & async-checkpointing blocks to on-disk `PosixFileStore` and Linux `IoUringDirectStore` (`O_DIRECT`) files, kills them mid-flight with `SIGKILL`, and verifies exact deterministic state recovery, `[2, next_id)` allocator integrity, and post-recovery continuation across multiple kill cycles.
+
+### Changed
+- **Zero-Alloc `TrieDB` / MPT & Diff-Normalization Reads (`src/db.rs`):**
+  - Upgraded `ReadSnapshot::multi_get_trie_nodes_with_stats`, `multi_get_trie_db_keys_with_stats`, and `ParentStateView::parent_accounts_batch` to use zero-allocation `tree::multi_get_with`, `FastBuildHasher`, and `HotRowCache` / `OwnerGen`.
+
+---
+
+## [0.3.1] — 2026-12-09 (Unprivileged ethPandaOps Performance Stack)
 
 All optimizations below run 100% unprivileged on standard Linux filesystems (`ext4`/`xfs`/`btrfs`) with zero raw block devices or root privileges, targeting ethPandaOps `SIGMA` (32 GiB / 6–8c) and `UTILITY` (64–128 GiB / 16c) hardware.
 

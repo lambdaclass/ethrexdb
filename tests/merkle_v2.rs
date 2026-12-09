@@ -4,9 +4,10 @@ use std::sync::Arc;
 use ethrexdb::codec::{rlp_encode_bytes, rlp_encode_list_header, rlp_encode_u256};
 use ethrexdb::merkle_v2::{SubtreeSummary, compute_root_from_sorted_flat};
 use ethrexdb::{
-    AccountHash, AccountState, At, BlockId, BulkConfig, Config, Database, EMPTY_KECCAK_HASH,
-    EMPTY_TRIE_HASH, FORMAT_MAJOR_V2, FaultInjectingMemoryStore, FlatBlockUpdate, H256, NibblePath,
-    PosixFileStore, SlotHash, U256, keccak256,
+    AccountHash, AccountState, At, BlockId, BulkConfig, BulkError, BulkFlatAccount, Config,
+    Database, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, FORMAT_MAJOR_V2, FaultInjectingMemoryStore,
+    FlatBlockUpdate, H256, NibblePath, PosixFileStore, ProofError, SlotHash, U256, keccak256,
+    verify_mpt_proof,
 };
 
 // ============================================================================
@@ -498,4 +499,575 @@ fn format_v2_bulk_load_matches_oracle_and_dramatically_shrinks_storage_vs_v1_tri
         "Format v2 must eliminate separate trie node rows (got {} rows)",
         stats.entries
     );
+}
+
+fn account_with_prefix_abc(idx: u32) -> AccountHash {
+    let mut b = [0u8; 32];
+    b[0] = 0xab;
+    b[1] = 0xc0 | ((idx >> 12) as u8 & 0x0f);
+    b[2] = ((idx >> 4) & 0xff) as u8;
+    b[3] = ((idx & 0x0f) as u8) << 4;
+    b[28..32].copy_from_slice(&idx.to_be_bytes());
+    AccountHash(H256(b))
+}
+
+#[test]
+fn format_v2_adaptive_split_state_buckets_and_mega_contract_incremental_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("adaptive_v2.db");
+    let store = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+
+    let mut model_accounts: BTreeMap<AccountHash, AccountState> = BTreeMap::new();
+    let mut model_storages: BTreeMap<AccountHash, BTreeMap<SlotHash, U256>> = BTreeMap::new();
+    let mut flat_input: Vec<BulkFlatAccount> = Vec::new();
+
+    // 1. Create 220 accounts ALL sharing the SAME 3-nibble prefix `0xabc` (> 128 triggers
+    //    adaptive Tag 4 `SplitBranchAt` at D=3 -> D=4!).
+    for i in 0..220u32 {
+        let a = account_with_prefix_abc(i);
+        let st = AccountState {
+            nonce: i as u64 + 1,
+            balance: U256::from_u64((i as u64 + 1) * 500),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        model_accounts.insert(a, st);
+        flat_input.push((a, st, Vec::new()));
+    }
+
+    // 2. Create a mega-contract with 260 storage slots (> 64 triggers adaptive Tag 5
+    //    `SplitBranchAt` at D=0 -> D=1!).
+    let mega = AccountHash(H256([0x11u8; 32]));
+    let mut mega_slots_vec = Vec::new();
+    let mut mega_slots_map = BTreeMap::new();
+    for s_idx in 0..260u64 {
+        let s = SlotHash(keccak256(&format!("mega-slot-{s_idx}").into_bytes()));
+        let v = U256::from_u64(s_idx * 77 + 1);
+        mega_slots_vec.push((s, v));
+        mega_slots_map.insert(s, v);
+    }
+    let mega_st = AccountState {
+        nonce: 9,
+        balance: U256::from_u64(999_999),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: keccak256(b"mega-contract-code"),
+    };
+    model_accounts.insert(mega, mega_st);
+    model_storages.insert(mega, mega_slots_map);
+    flat_input.push((mega, mega_st, mega_slots_vec));
+
+    // Sort strictly ascending by AccountHash and stream through `bulk_load_v2_streaming`!
+    flat_input.sort_unstable_by_key(|(a, _, _)| *a);
+    let expected_root0 = oracle_state_root(&model_accounts, &model_storages);
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .async_checkpoint(false);
+    let (db, _stats, got_root0) = Database::bulk_load_v2_streaming(
+        store,
+        cfg,
+        0,
+        keccak256(b"adaptive-gen"),
+        BulkConfig::default(),
+        flat_input.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(got_root0, expected_root0);
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), expected_root0);
+
+    // Block 1: Mutate ONLY 1 slot on the 260-slot mega-contract + 1 account in the 220-account
+    // `0xabc` bucket! Must hit adaptive `SplitBranchAt` paths and match Yellow Paper oracle!
+    let target_slot = SlotHash(keccak256(b"mega-slot-42"));
+    let new_slot_val = U256::from_u64(0xdead_beef);
+    model_storages
+        .get_mut(&mega)
+        .unwrap()
+        .insert(target_slot, new_slot_val);
+    let target_abc = account_with_prefix_abc(77);
+    model_accounts.get_mut(&target_abc).unwrap().nonce = 7777;
+
+    let r1 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db.head_block(),
+            block_number: 1,
+            block_hash: keccak256(b"adaptive-b1"),
+            accounts: vec![(target_abc, Some(*model_accounts.get(&target_abc).unwrap()))],
+            storage: vec![(mega, vec![(target_slot, Some(new_slot_val))])],
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    let exp1 = oracle_state_root(&model_accounts, &model_storages);
+    assert_eq!(r1.state_root, exp1);
+    assert_eq!(
+        r1.updated_storage_roots[0].1,
+        oracle_storage_root(model_storages.get(&mega).unwrap())
+    );
+
+    // Block 2 (uncheckpointed overlay on top of Block 1!): add 5 new slots to mega-contract
+    // and delete 219 of the 220 `0xabc` accounts so the split `0xabc` bucket collapses to 1 leaf!
+    let mut del_accts = Vec::new();
+    for i in 1..220u32 {
+        let a = account_with_prefix_abc(i);
+        model_accounts.remove(&a);
+        del_accts.push((a, None));
+    }
+    let mut extra_slots = Vec::new();
+    for k in 0..5u64 {
+        let s = SlotHash(keccak256(&format!("mega-new-{k}").into_bytes()));
+        let v = U256::from_u64(k + 9000);
+        model_storages.get_mut(&mega).unwrap().insert(s, v);
+        extra_slots.push((s, Some(v)));
+    }
+    let r2 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: r1.visible.block,
+            block_number: 2,
+            block_hash: keccak256(b"adaptive-b2"),
+            accounts: del_accts,
+            storage: vec![(mega, extra_slots)],
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    let exp2 = oracle_state_root(&model_accounts, &model_storages);
+    assert_eq!(r2.state_root, exp2);
+
+    // Checkpoint Block 2, verify full inline-Merkle + allocator, then Block 3 deletes ALL 265
+    // mega-contract slots down to 1 slot (collapsing `SplitBranchAt` storage root!).
+    db.checkpoint_through(r2.visible.block.hash).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), exp2);
+
+    let survivor_slot = SlotHash(keccak256(b"mega-slot-0"));
+    let mut mega_deletes = Vec::new();
+    for &s in model_storages.get(&mega).unwrap().keys() {
+        if s != survivor_slot {
+            mega_deletes.push((s, None));
+        }
+    }
+    model_storages
+        .get_mut(&mega)
+        .unwrap()
+        .retain(|&s, _| s == survivor_slot);
+
+    let r3 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: r2.visible.block,
+            block_number: 3,
+            block_hash: keccak256(b"adaptive-b3"),
+            accounts: Vec::new(),
+            storage: vec![(mega, mega_deletes)],
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    let exp3 = oracle_state_root(&model_accounts, &model_storages);
+    assert_eq!(r3.state_root, exp3);
+    db.checkpoint_through(r3.visible.block.hash).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), exp3);
+    db.audit_allocator().unwrap();
+}
+
+#[test]
+fn format_v2_on_demand_yellow_paper_proofs_inclusion_exclusion_and_tamper_rejection() {
+    // 1. Empty Format v2 trie proof.
+    let empty_store = Arc::new(FaultInjectingMemoryStore::new());
+    let empty_db = Database::create_v2(
+        empty_store,
+        Config::default().async_checkpoint(false),
+        BlockId {
+            number: 0,
+            hash: keccak256(b"empty-proof-gen"),
+            state_root: EMPTY_TRIE_HASH,
+        },
+    )
+    .unwrap();
+    let empty_snap = empty_db.begin_read(At::Head).unwrap();
+    let empty_acct = AccountHash(keccak256(b"missing-empty"));
+    let empty_proof = empty_snap.get_proof_v2(empty_acct, &[]).unwrap();
+    assert!(empty_proof.state.is_none());
+    assert!(empty_proof.account_proof.is_empty());
+    assert_eq!(
+        verify_mpt_proof(
+            empty_snap.state_root(),
+            &NibblePath::from_account(empty_acct),
+            &empty_proof.account_proof,
+        )
+        .unwrap(),
+        None
+    );
+
+    // 2. Single-account trie: inclusion + exclusion proof.
+    let single_acct = AccountHash(keccak256(b"solo-acct"));
+    let solo_state = AccountState {
+        nonce: 7,
+        balance: U256::from_u64(42),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    let r1 = empty_db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: empty_db.head_block(),
+            block_number: 1,
+            block_hash: keccak256(b"solo-b1"),
+            accounts: vec![(single_acct, Some(solo_state))],
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    let solo_snap = empty_db.begin_read(At::Head).unwrap();
+    let p_inc = solo_snap.get_proof_v2(single_acct, &[]).unwrap();
+    assert_eq!(
+        verify_mpt_proof(
+            r1.state_root,
+            &NibblePath::from_account(single_acct),
+            &p_inc.account_proof,
+        )
+        .unwrap(),
+        Some(solo_state.encode_rlp())
+    );
+    let absent_solo = AccountHash(keccak256(b"solo-absent"));
+    let p_exc = solo_snap.get_proof_v2(absent_solo, &[]).unwrap();
+    assert_eq!(
+        verify_mpt_proof(
+            r1.state_root,
+            &NibblePath::from_account(absent_solo),
+            &p_exc.account_proof,
+        )
+        .unwrap(),
+        None
+    );
+
+    // 3. Rich multi-account DB with both normal buckets & dense SplitBranchAt bucket + inline &
+    //    large storage slots + uncheckpointed overlay mutations!
+    let mut flat_input: Vec<BulkFlatAccount> = Vec::new();
+    let mut present_accts = Vec::new();
+    for i in 0..300u64 {
+        let a = if i < 150 {
+            account_with_prefix_abc(i as u32)
+        } else {
+            AccountHash(keccak256(&format!("proof-acct-{i}").into_bytes()))
+        };
+        let mut slots = Vec::new();
+        if i % 5 == 0 {
+            // Mix tiny inline RLP values (1..5) and full 32-byte values!
+            for j in 0..8u64 {
+                let s = SlotHash(keccak256(&format!("p-slot-{i}-{j}").into_bytes()));
+                let v = if j % 2 == 0 {
+                    U256::from_u64(j + 1)
+                } else {
+                    U256::from_be_bytes(keccak256(&format!("big-val-{i}-{j}").into_bytes()).0)
+                };
+                slots.push((s, v));
+            }
+        }
+        let st = AccountState {
+            nonce: i + 1,
+            balance: U256::from_u64((i + 1) * 100),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        present_accts.push((a, slots.clone()));
+        flat_input.push((a, st, slots));
+    }
+
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .async_checkpoint(false);
+    let (db, _, root0) = Database::bulk_load_v2(
+        store,
+        cfg,
+        0,
+        keccak256(b"proof-bulk-gen"),
+        BulkConfig::default(),
+        flat_input,
+    )
+    .unwrap();
+
+    // Add an uncheckpointed overlay block mutating one account + one slot to verify overlay proofs!
+    let mut_acct = present_accts[0].0;
+    let mut_slot = present_accts[0].1[0].0;
+    let new_val = U256::from_u64(0xCAFE_BABE);
+    let r_ov = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db.head_block(),
+            block_number: 1,
+            block_hash: keccak256(b"proof-ov-b1"),
+            accounts: vec![(
+                mut_acct,
+                Some(AccountState {
+                    nonce: 999,
+                    balance: U256::from_u64(888_888),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            )],
+            storage: vec![(mut_acct, vec![(mut_slot, Some(new_val))])],
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    assert_ne!(r_ov.state_root, root0);
+
+    let snap = db.begin_read(At::Head).unwrap();
+    let head_root = snap.state_root();
+    assert_eq!(head_root, r_ov.state_root);
+
+    // Verify inclusion proofs for 25 accounts (covering both `0xabc` split bucket and normal buckets)
+    // plus inclusion AND exclusion proofs for storage slots!
+    let missing_slot = SlotHash(keccak256(b"definitely-missing-slot"));
+    for (idx, (a, slots)) in present_accts.iter().step_by(12).enumerate() {
+        let mut query_slots: Vec<SlotHash> = slots.iter().map(|(s, _)| *s).collect();
+        query_slots.push(missing_slot);
+
+        let proof = snap.get_proof_v2(*a, &query_slots).unwrap();
+        let st = proof.state.expect("present account must have Some(state)");
+        let verified_acct = verify_mpt_proof(
+            head_root,
+            &NibblePath::from_account(*a),
+            &proof.account_proof,
+        )
+        .unwrap_or_else(|e| panic!("account proof failed for idx {idx}: {e}"));
+        assert_eq!(verified_acct, Some(st.encode_rlp()));
+
+        for sp in &proof.storage_proofs {
+            let verified_slot = verify_mpt_proof(
+                st.storage_root,
+                &NibblePath::from_h256(&sp.slot.0),
+                &sp.proof,
+            )
+            .unwrap_or_else(|e| panic!("storage proof failed for idx {idx}: {e}"));
+            if sp.slot == missing_slot {
+                assert_eq!(sp.value, U256::ZERO);
+                assert_eq!(verified_slot, None);
+            } else {
+                assert_ne!(sp.value, U256::ZERO);
+                let mut expected_rlp = Vec::new();
+                rlp_encode_u256(&sp.value, &mut expected_rlp);
+                assert_eq!(verified_slot, Some(expected_rlp));
+            }
+        }
+    }
+
+    // Verify cryptographic non-existence proofs for absent accounts:
+    // (a) inside the densely populated `0xabc` bucket,
+    // (b) in empty buckets across diverse prefixes!
+    let absent_accounts = [
+        account_with_prefix_abc(999_999),
+        AccountHash(H256([0xffu8; 32])),
+        AccountHash(H256([0x00u8; 32])),
+        AccountHash(keccak256(b"never-existed-1")),
+        AccountHash(keccak256(b"never-existed-2")),
+    ];
+    for absent in absent_accounts {
+        let proof = snap.get_proof_v2(absent, &[missing_slot]).unwrap();
+        assert!(proof.state.is_none());
+        let verified = verify_mpt_proof(
+            head_root,
+            &NibblePath::from_account(absent),
+            &proof.account_proof,
+        )
+        .unwrap();
+        assert_eq!(verified, None);
+        assert!(proof.storage_proofs[0].proof.is_empty());
+    }
+
+    // Tamper detection: flipping 1 bit in the root proof node MUST return `ProofError::HashMismatch`!
+    let mut tampered = snap.get_proof_v2(mut_acct, &[]).unwrap().account_proof;
+    assert!(!tampered.is_empty());
+    let last_byte = tampered[0].len() - 1;
+    tampered[0][last_byte] ^= 0x01;
+    let err = verify_mpt_proof(head_root, &NibblePath::from_account(mut_acct), &tampered)
+        .expect_err("tampered proof must be rejected");
+    assert!(matches!(err, ProofError::HashMismatch { step: 0, .. }));
+}
+
+#[test]
+fn format_v2_background_auto_compaction_reclaims_deleted_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("auto_compact_v2.db");
+    let store = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+
+    let mut flat_input = Vec::new();
+    let mut model_accounts = BTreeMap::new();
+    let mut model_storages: BTreeMap<AccountHash, BTreeMap<SlotHash, U256>> = BTreeMap::new();
+    let mut all_accts = Vec::new();
+    for i in 0..800u64 {
+        let a = AccountHash(keccak256(&format!("compact-acct-{i}").into_bytes()));
+        let mut slots = Vec::new();
+        let mut smap = BTreeMap::new();
+        for j in 0..4u64 {
+            let s = SlotHash(keccak256(&format!("compact-slot-{i}-{j}").into_bytes()));
+            let v = U256::from_u64(i * 10 + j + 1);
+            slots.push((s, v));
+            smap.insert(s, v);
+        }
+        let st = AccountState {
+            nonce: i + 1,
+            balance: U256::from_u64((i + 1) * 10),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        all_accts.push(a);
+        model_accounts.insert(a, st);
+        model_storages.insert(a, smap);
+        flat_input.push((a, st, slots));
+    }
+
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .async_checkpoint(true)
+        .checkpoint_lag(0);
+    let (db, _, _) = Database::bulk_load_v2(
+        store,
+        cfg,
+        0,
+        keccak256(b"auto-compact-gen"),
+        BulkConfig::default(),
+        flat_input,
+    )
+    .unwrap();
+
+    // Enable automatic background compaction whenever fill factor drops below 70%.
+    db.set_auto_compact_policy(Some(70), 512);
+
+    // Delete 85% of accounts to fragment leaf pages, then commit & checkpoint!
+    let mut deletes = Vec::new();
+    for &a in &all_accts[..680] {
+        model_accounts.remove(&a);
+        model_storages.remove(&a);
+        deletes.push((a, None));
+    }
+    let r1 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db.head_block(),
+            block_number: 1,
+            block_hash: keccak256(b"auto-compact-b1"),
+            accounts: deletes,
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db.checkpoint_through(r1.visible.block.hash).unwrap();
+
+    // Wait up to 3s for the background worker's idle auto-compaction pass to complete.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while db.total_checkpoints() < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let stats_after = db.tree_stats().unwrap();
+    assert!(
+        stats_after.avg_fill_factor >= 0.55,
+        "auto-compaction must keep post-deletion fill factor healthy (got {:.2}%)",
+        stats_after.avg_fill_factor * 100.0
+    );
+    let exp_root = oracle_state_root(&model_accounts, &model_storages);
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), exp_root);
+    db.audit_allocator().unwrap();
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn format_v2_concurrent_16_thread_readers_proofs_and_async_writer_stress() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("concurrent_v2.db");
+    let store = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+
+    let mut flat_input = Vec::new();
+    let mut accts = Vec::new();
+    for i in 0..200u64 {
+        let a = AccountHash(keccak256(&format!("conc-v2-acct-{i}").into_bytes()));
+        let s = SlotHash(keccak256(&format!("conc-v2-slot-{i}").into_bytes()));
+        let st = AccountState {
+            nonce: 1,
+            balance: U256::from_u64(1000 + i),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        accts.push((a, s));
+        flat_input.push((a, st, vec![(s, U256::from_u64(i + 1))]));
+    }
+
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .async_checkpoint(true)
+        .checkpoint_lag(2)
+        .max_pending_sealed(8);
+    let (db, _, _) = Database::bulk_load_v2(
+        store,
+        cfg,
+        0,
+        keccak256(b"conc-v2-gen"),
+        BulkConfig::default(),
+        flat_input,
+    )
+    .unwrap();
+    let db = Arc::new(db);
+    let accts = Arc::new(accts);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    std::thread::scope(|scope| {
+        let mut readers = Vec::new();
+        for tid in 0..16usize {
+            let db_r = Arc::clone(&db);
+            let accts_r = Arc::clone(&accts);
+            let stop_r = Arc::clone(&stop);
+            readers.push(scope.spawn(move || {
+                let mut ops = 0u64;
+                while !stop_r.load(std::sync::atomic::Ordering::Relaxed) || ops < 10 {
+                    let snap = db_r.begin_read(At::Head).unwrap();
+                    let (a, s) = accts_r[(tid * 13 + ops as usize) % accts_r.len()];
+                    let st = snap.get_account_direct(a).unwrap().expect("acct exists");
+                    let val = snap.get_storage_direct(a, s).unwrap().expect("slot exists");
+                    assert_ne!(val, [0u8; 32]);
+                    if ops.is_multiple_of(5) {
+                        let proof = snap.get_proof_v2(a, &[s]).unwrap();
+                        let verified = verify_mpt_proof(
+                            snap.state_root(),
+                            &NibblePath::from_account(a),
+                            &proof.account_proof,
+                        )
+                        .unwrap();
+                        assert_eq!(verified, Some(st.encode_rlp()));
+                    }
+                    ops += 1;
+                }
+            }));
+        }
+
+        for b in 1..=25u64 {
+            let mut acct_muts = Vec::new();
+            let mut slot_muts = Vec::new();
+            for k in 0..8usize {
+                let (a, s) = accts[(b as usize * 7 + k) % accts.len()];
+                acct_muts.push((
+                    a,
+                    Some(AccountState {
+                        nonce: b + 1,
+                        balance: U256::from_u64(10_000 + b * 100 + k as u64),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                ));
+                slot_muts.push((a, vec![(s, Some(U256::from_u64(b * 1000 + k as u64 + 1)))]));
+            }
+            db.commit_flat_v2(FlatBlockUpdate {
+                parent: db.head_block(),
+                block_number: b,
+                block_hash: keccak256(&format!("conc-v2-b-{b}").into_bytes()),
+                accounts: acct_muts,
+                storage: slot_muts,
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        }
+        let head_hash = db.head_block().hash;
+        db.checkpoint_through(head_hash).unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        for r in readers {
+            r.join().unwrap();
+        }
+    });
+
+    db.verify_inline_merkle_v2().unwrap();
+    db.audit_allocator().unwrap();
+    db.shutdown().unwrap();
 }

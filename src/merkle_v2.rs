@@ -12,8 +12,16 @@
 //!    Ethereum `state_root` and per-account `storage_root` values across inserts, updates,
 //!    deletions (branch collapse), and `SELFDESTRUCT` storage wipes.
 
-use crate::codec::{AccountState, CodecError, rlp_encode_u256_stack};
-use crate::key::{EMPTY_TRIE_HASH, H256, NibblePath, U256, keccak256};
+use std::collections::HashMap;
+
+use thiserror::Error;
+
+use crate::cache::FastBuildHasher;
+use crate::codec::{
+    AccountState, CodecError, rlp_decode_bytes, rlp_decode_list, rlp_encode_u256_stack,
+};
+use crate::key::{AccountHash, EMPTY_TRIE_HASH, H256, NibblePath, SlotHash, U256, keccak256};
+use crate::page::PageRef;
 
 /// Default upper anchor depth for the Format v2 state trie (`D = 3` -> `4,096` prefix buckets,
 /// at most `~155 KiB` total anchor metadata — <0.5% of DB size while keeping every dirty bucket
@@ -23,9 +31,19 @@ pub const DEFAULT_STATE_ANCHOR_DEPTH: usize = 3;
 /// Anchor depth for huge storage tries (`D = 1` -> `16` buckets, ~600 B total metadata).
 pub const LARGE_STORAGE_ANCHOR_DEPTH: usize = 1;
 
-/// Threshold (number of slots in an account) above which Format v2 maintains per-account
+/// Threshold (number of slots in an account) above which Format v2 maintains adaptive per-account
 /// `Tag 5` storage anchors instead of hashing the single co-located page directly.
 pub const STORAGE_ANCHOR_THRESHOLD: usize = 64;
+
+/// Adaptive split threshold for Format v2 `Tag 4` state buckets: buckets exceeding this count
+/// automatically split into 16 child `Tag 4` anchors at `depth + 1` (up to `MAX_ADAPTIVE_DEPTH`).
+pub const ADAPTIVE_STATE_SPLIT_THRESHOLD: usize = 128;
+
+/// Adaptive split threshold for Format v2 `Tag 5` storage buckets on mega-contracts (USDT/WETH).
+pub const ADAPTIVE_STORAGE_SPLIT_THRESHOLD: usize = 64;
+
+/// Maximum adaptive anchor depth (`16^6 = 16.7M` buckets => ~18 entries / 1 page even at 300M rows).
+pub const MAX_ADAPTIVE_DEPTH: usize = 6;
 
 /// Exact Ethereum Yellow Paper MPT child reference (Eq. 194):
 /// - `Empty`: empty slot (`0x80` in Branch RLP)
@@ -145,11 +163,37 @@ pub enum SubtreeSummary {
         branch_path: NibblePath,
         branch_ref: MptChildRef,
     },
+    /// Adaptive split marker: identical MPT semantics to `BranchAt`, AND signals that this
+    /// prefix exceeded the adaptive split threshold so its 16 child prefixes (`prefix || 0..15`)
+    /// maintain independent `Tag 4` / `Tag 5` `SubtreeSummary` anchors for O(1) incremental updates.
+    SplitBranchAt {
+        branch_path: NibblePath,
+        branch_ref: MptChildRef,
+    },
 }
 
 impl SubtreeSummary {
+    #[inline]
+    pub fn is_split(&self) -> bool {
+        matches!(self, Self::SplitBranchAt { .. })
+    }
+
+    #[inline]
+    pub fn into_split(self) -> Self {
+        match self {
+            Self::BranchAt {
+                branch_path,
+                branch_ref,
+            } => Self::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            },
+            other => other,
+        }
+    }
+
     /// Compact binary wire encoding for Format v2 `Tag 4` / `Tag 5` anchor records.
-    /// Typical size for a populated bucket (`BranchAt`): **35–42 bytes**!
+    /// Typical size for a populated bucket (`BranchAt`/`SplitBranchAt`): **35–42 bytes**!
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Self::Empty => vec![0u8],
@@ -165,10 +209,19 @@ impl SubtreeSummary {
             Self::BranchAt {
                 branch_path,
                 branch_ref,
+            }
+            | Self::SplitBranchAt {
+                branch_path,
+                branch_ref,
             } => {
+                let tag_byte = if matches!(self, Self::SplitBranchAt { .. }) {
+                    3u8
+                } else {
+                    2u8
+                };
                 let p_bytes = branch_path.packed_bytes();
                 let mut out = Vec::with_capacity(2 + p_bytes.len() + 33);
-                out.push(2u8);
+                out.push(tag_byte);
                 out.push(branch_path.len() as u8);
                 out.extend_from_slice(p_bytes);
                 match *branch_ref {
@@ -229,7 +282,8 @@ impl SubtreeSummary {
                     value_rlp: input[35..expected].to_vec(),
                 })
             }
-            2 => {
+            2 | 3 => {
+                let is_split = input[0] == 3;
                 if input.len() < 3 {
                     return Err(CodecError::Truncated {
                         expected: 3,
@@ -277,10 +331,17 @@ impl SubtreeSummary {
                 if input.len() > end {
                     return Err(CodecError::TrailingBytes(input.len() - end));
                 }
-                Ok(Self::BranchAt {
-                    branch_path,
-                    branch_ref,
-                })
+                if is_split {
+                    Ok(Self::SplitBranchAt {
+                        branch_path,
+                        branch_ref,
+                    })
+                } else {
+                    Ok(Self::BranchAt {
+                        branch_path,
+                        branch_ref,
+                    })
+                }
             }
             _ => Err(CodecError::MalformedRlp("unknown SubtreeSummary tag")),
         }
@@ -318,6 +379,10 @@ impl SubtreeSummary {
                 encode_leaf_mpt_ref(&key.slice(child_depth, 64), value_rlp)
             }
             Self::BranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | Self::SplitBranchAt {
                 branch_path,
                 branch_ref,
             } => {
@@ -703,4 +768,719 @@ pub fn encode_extension_mpt_ref(shared_path: &NibblePath, child: MptChildRef) ->
     pos = child.write_rlp_item(&mut buf, pos);
     let start = write_rlp_list_header_prefix(&mut buf, 3, pos - 3);
     MptChildRef::from_node_rlp(&buf[start..pos])
+}
+
+/// Encode canonical MPT Branch RLP bytes `[c0..c15, 0x80]` into a `Vec<u8>` (for proof nodes).
+pub fn encode_branch_rlp_vec(children: &[MptChildRef; 16]) -> Vec<u8> {
+    let mut buf = [0u8; 544];
+    let mut pos = 3usize;
+    for &child in children {
+        pos = child.write_rlp_item(&mut buf, pos);
+    }
+    buf[pos] = 0x80;
+    pos += 1;
+    let start = write_rlp_list_header_prefix(&mut buf, 3, pos - 3);
+    buf[start..pos].to_vec()
+}
+
+/// Encode canonical MPT Leaf RLP bytes `[hp(remaining, true), value_rlp]` into a `Vec<u8>`.
+pub fn encode_leaf_rlp_vec(remaining_path: &NibblePath, value_rlp: &[u8]) -> Vec<u8> {
+    let mut hp_buf = [0u8; 33];
+    let hp = encode_hp_stack(remaining_path, true, &mut hp_buf);
+    let mut buf = vec![0u8; 64 + value_rlp.len()];
+    let mut pos = 3usize;
+    pos = write_rlp_bytes(hp, &mut buf, pos);
+    pos = write_rlp_bytes(value_rlp, &mut buf, pos);
+    let start = write_rlp_list_header_prefix(&mut buf, 3, pos - 3);
+    buf[start..pos].to_vec()
+}
+
+/// Encode canonical MPT Extension RLP bytes `[hp(shared, false), child]` into a `Vec<u8>`.
+pub fn encode_extension_rlp_vec(shared_path: &NibblePath, child: MptChildRef) -> Vec<u8> {
+    let mut hp_buf = [0u8; 33];
+    let hp = encode_hp_stack(shared_path, false, &mut hp_buf);
+    let mut buf = [0u8; 96];
+    let mut pos = 3usize;
+    pos = write_rlp_bytes(hp, &mut buf, pos);
+    pos = child.write_rlp_item(&mut buf, pos);
+    let start = write_rlp_list_header_prefix(&mut buf, 3, pos - 3);
+    buf[start..pos].to_vec()
+}
+
+// ============================================================================
+// In-RAM Cached Upper State-Anchor Tree (`D = 3`, ~200 KiB, Dirty-Only Bubbling)
+// ============================================================================
+
+/// In-RAM cache of the `4,096` `D = 3` state-trie bucket summaries and their precomputed upper
+/// parent levels (`D = 2` [256], `D = 1` [16], `D = 0` [1]) for an immutable `DiskVersion`.
+///
+/// Eliminates reloading 4,096 `Tag 4` anchors from the B+ tree on every `commit_flat_v2` block
+/// and bubbles ONLY dirty parent nodes (`D=3 -> 2 -> 1 -> 0`) without cloning the 4,096 table!
+#[derive(Clone, Debug)]
+pub struct V2StateAnchorCache {
+    pub physical_root: PageRef,
+    pub level3: Vec<SubtreeSummary>, // 4,096 entries
+    pub level2: Vec<SubtreeSummary>, // 256 entries
+    pub level1: [SubtreeSummary; 16],
+    pub root: SubtreeSummary,
+}
+
+impl V2StateAnchorCache {
+    /// Build a complete in-RAM upper anchor tree from `4,096` `D = 3` bucket summaries.
+    pub fn from_level3(physical_root: PageRef, level3: Vec<SubtreeSummary>) -> Self {
+        debug_assert_eq!(level3.len(), 4096);
+        let mut level2 = Vec::with_capacity(256);
+        for p2 in 0..256 {
+            let prefix = prefix_from_bucket_index(p2, 2);
+            let ch: &[SubtreeSummary; 16] = level3[p2 * 16..(p2 + 1) * 16]
+                .try_into()
+                .expect("16 l3 children");
+            level2.push(combine_children(prefix, ch));
+        }
+        let mut level1: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+        for (p1, slot) in level1.iter_mut().enumerate() {
+            let prefix = prefix_from_bucket_index(p1, 1);
+            let ch: &[SubtreeSummary; 16] = level2[p1 * 16..(p1 + 1) * 16]
+                .try_into()
+                .expect("16 l2 children");
+            *slot = combine_children(prefix, ch);
+        }
+        let root = combine_children(NibblePath::empty(), &level1);
+        Self {
+            physical_root,
+            level3,
+            level2,
+            level1,
+            root,
+        }
+    }
+
+    /// Compute the exact new Ethereum `state_root` given sparse `D = 3` bucket overrides
+    /// (`overrides`) WITHOUT cloning the 4,096-entry table — bubbles ONLY dirty ancestors!
+    pub fn compute_root_with_overrides<S: std::hash::BuildHasher>(
+        &self,
+        overrides: &HashMap<usize, SubtreeSummary, S>,
+    ) -> H256 {
+        if overrides.is_empty() {
+            return self.root.to_root_hash();
+        }
+        let mut dirty_l2: Vec<usize> = overrides.keys().map(|&b| b >> 4).collect();
+        dirty_l2.sort_unstable();
+        dirty_l2.dedup();
+
+        let mut l2_overrides: HashMap<usize, SubtreeSummary, FastBuildHasher> =
+            HashMap::with_capacity_and_hasher(dirty_l2.len(), FastBuildHasher);
+        let mut dirty_l1: Vec<usize> = Vec::with_capacity(16);
+
+        for &p2 in &dirty_l2 {
+            let prefix = prefix_from_bucket_index(p2, 2);
+            let base = p2 * 16;
+            let children: [SubtreeSummary; 16] = std::array::from_fn(|c| {
+                let idx = base + c;
+                overrides.get(&idx).unwrap_or(&self.level3[idx]).clone()
+            });
+            l2_overrides.insert(p2, combine_children(prefix, &children));
+            dirty_l1.push(p2 >> 4);
+        }
+
+        dirty_l1.sort_unstable();
+        dirty_l1.dedup();
+
+        let mut l1_final = self.level1.clone();
+        for &p1 in &dirty_l1 {
+            let prefix = prefix_from_bucket_index(p1, 1);
+            let base = p1 * 16;
+            let children: [SubtreeSummary; 16] = std::array::from_fn(|c| {
+                let idx = base + c;
+                l2_overrides.get(&idx).unwrap_or(&self.level2[idx]).clone()
+            });
+            l1_final[p1] = combine_children(prefix, &children);
+        }
+
+        combine_children(NibblePath::empty(), &l1_final).to_root_hash()
+    }
+
+    /// Incrementally update this cache in-place after a checkpoint publishes `new_root`,
+    /// rebubbling ONLY the modified `D = 3` buckets!
+    pub fn apply_committed_updates(
+        &mut self,
+        new_root: PageRef,
+        updates: &[(usize, SubtreeSummary)],
+    ) {
+        self.physical_root = new_root;
+        if updates.is_empty() {
+            return;
+        }
+        let mut dirty_l2 = Vec::with_capacity(updates.len());
+        for (idx, summary) in updates {
+            self.level3[*idx] = summary.clone();
+            dirty_l2.push(*idx >> 4);
+        }
+        dirty_l2.sort_unstable();
+        dirty_l2.dedup();
+
+        let mut dirty_l1 = Vec::with_capacity(16);
+        for &p2 in &dirty_l2 {
+            let prefix = prefix_from_bucket_index(p2, 2);
+            let ch: &[SubtreeSummary; 16] = self.level3[p2 * 16..(p2 + 1) * 16]
+                .try_into()
+                .expect("16 l3 children");
+            self.level2[p2] = combine_children(prefix, ch);
+            dirty_l1.push(p2 >> 4);
+        }
+        dirty_l1.sort_unstable();
+        dirty_l1.dedup();
+
+        for &p1 in &dirty_l1 {
+            let prefix = prefix_from_bucket_index(p1, 1);
+            let ch: &[SubtreeSummary; 16] = self.level2[p1 * 16..(p1 + 1) * 16]
+                .try_into()
+                .expect("16 l2 children");
+            self.level1[p1] = combine_children(prefix, ch);
+        }
+        self.root = combine_children(NibblePath::empty(), &self.level1);
+    }
+}
+
+// ============================================================================
+// On-Demand Yellow Paper Merkle Proof Generation & Independent Verification
+// ============================================================================
+
+/// Error returned when verifying an Ethereum Yellow Paper MPT proof.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ProofError {
+    #[error("empty proof for non-empty root {0}")]
+    EmptyProof(H256),
+    #[error("proof node hash mismatch at depth {step}: expected {expected}, got {actual}")]
+    HashMismatch {
+        step: usize,
+        expected: H256,
+        actual: H256,
+    },
+    #[error("malformed proof RLP at depth {step}: {msg}")]
+    MalformedRlp { step: usize, msg: String },
+    #[error("unexpected proof termination at depth {step}")]
+    TruncatedProof { step: usize },
+}
+
+/// Canonical Ethereum `eth_getProof` storage slot proof generated on demand from Format v2 pages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageProofV2 {
+    pub slot: SlotHash,
+    pub value: U256,
+    /// RLP-encoded MPT nodes from the account's `storage_root` down to the slot leaf or exclusion node.
+    pub proof: Vec<Vec<u8>>,
+}
+
+/// Canonical Ethereum `eth_getProof` account + storage proof generated on demand from Format v2 pages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountProofV2 {
+    pub account: AccountHash,
+    pub state: Option<AccountState>,
+    /// RLP-encoded MPT nodes from the block's `state_root` down to the account leaf or exclusion node.
+    pub account_proof: Vec<Vec<u8>>,
+    pub storage_proofs: Vec<StorageProofV2>,
+}
+
+/// Synthesize canonical Yellow Paper MPT proof RLP nodes from root (`depth = 0`) down to `target`
+/// over a sorted flat `(64-nibble key, value_rlp)` slice.
+///
+/// Works for BOTH inclusion (`target` present) AND cryptographic non-existence (`target` absent)!
+pub fn build_mpt_proof_from_sorted_flat(
+    entries: &[(NibblePath, Vec<u8>)],
+    target: &NibblePath,
+) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if entries.is_empty() {
+        return out;
+    }
+    build_proof_recursive(entries, 0, target, true, &mut out);
+    out
+}
+
+fn build_proof_recursive(
+    entries: &[(NibblePath, Vec<u8>)],
+    depth: usize,
+    target: &NibblePath,
+    is_root: bool,
+    out: &mut Vec<Vec<u8>>,
+) -> MptChildRef {
+    if entries.len() == 1 {
+        let leaf_rlp = encode_leaf_rlp_vec(&entries[0].0.slice(depth, 64), &entries[0].1);
+        let child_ref = MptChildRef::from_node_rlp(&leaf_rlp);
+        if is_root || leaf_rlp.len() >= 32 {
+            out.push(leaf_rlp);
+        }
+        return child_ref;
+    }
+
+    let lcp = entries[0]
+        .0
+        .common_prefix_len(&entries[entries.len() - 1].0);
+
+    let target_matches_prefix = (depth..lcp).all(|i| target.get(i) == entries[0].0.get(i));
+
+    let mut branch = InlineBranchNode::default();
+    let mut sub_proof_nodes: Vec<Vec<u8>> = Vec::new();
+    let target_nib = if target_matches_prefix && lcp < 64 {
+        Some(target.get(lcp) as usize)
+    } else {
+        None
+    };
+
+    let mut i = 0usize;
+    let n = entries.len();
+    while i < n {
+        let nib = entries[i].0.get(lcp) as usize;
+        let start = i;
+        i += 1;
+        while i < n && entries[i].0.get(lcp) as usize == nib {
+            i += 1;
+        }
+        let sub = &entries[start..i];
+        if Some(nib) == target_nib {
+            branch.children[nib] =
+                build_proof_recursive(sub, lcp + 1, target, false, &mut sub_proof_nodes);
+        } else {
+            branch.children[nib] = if sub.len() == 1 {
+                encode_leaf_mpt_ref(&sub[0].0.slice(lcp + 1, 64), &sub[0].1)
+            } else {
+                let sub_lcp = sub[0].0.common_prefix_len(&sub[sub.len() - 1].0);
+                let sub_b = compute_branch_ref_sorted(sub, sub_lcp);
+                if sub_lcp > lcp + 1 {
+                    encode_extension_mpt_ref(&sub[0].0.slice(lcp + 1, sub_lcp), sub_b)
+                } else {
+                    sub_b
+                }
+            };
+        }
+    }
+
+    let branch_rlp = encode_branch_rlp_vec(&branch.children);
+    let branch_ref = MptChildRef::from_node_rlp(&branch_rlp);
+
+    if lcp > depth {
+        let ext_rlp = encode_extension_rlp_vec(&entries[0].0.slice(depth, lcp), branch_ref);
+        let ext_ref = MptChildRef::from_node_rlp(&ext_rlp);
+        if is_root || ext_rlp.len() >= 32 {
+            out.push(ext_rlp);
+        }
+        if target_matches_prefix {
+            if branch_rlp.len() >= 32 {
+                out.push(branch_rlp);
+            }
+            out.extend(sub_proof_nodes);
+        }
+        ext_ref
+    } else {
+        if is_root || branch_rlp.len() >= 32 {
+            out.push(branch_rlp);
+        }
+        out.extend(sub_proof_nodes);
+        branch_ref
+    }
+}
+
+/// Build an on-demand Ethereum Yellow Paper MPT proof for `target` combining the upper `D = 3`
+/// anchor tree (`level3` 4,096 summaries) with the single target bucket's sorted flat entries!
+///
+/// Only scans **1 single bucket** (~1–2 co-located 4 KiB pages) instead of the entire state trie!
+pub fn build_mpt_proof_with_level3_anchors(
+    level3: &[SubtreeSummary],
+    target: &NibblePath,
+    target_bucket_entries: &[(NibblePath, Vec<u8>)],
+) -> Vec<Vec<u8>> {
+    debug_assert_eq!(level3.len(), 4096);
+    let b3 = bucket_index_from_path(target, 3);
+    let b2 = b3 >> 4;
+    let b1 = b2 >> 4;
+
+    let mut level2 = Vec::with_capacity(256);
+    for p2 in 0..256 {
+        let prefix = prefix_from_bucket_index(p2, 2);
+        let ch: &[SubtreeSummary; 16] = level3[p2 * 16..(p2 + 1) * 16].try_into().unwrap();
+        level2.push(combine_children(prefix, ch));
+    }
+    let mut level1: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+    for (p1, slot) in level1.iter_mut().enumerate() {
+        let prefix = prefix_from_bucket_index(p1, 1);
+        let ch: &[SubtreeSummary; 16] = level2[p1 * 16..(p1 + 1) * 16].try_into().unwrap();
+        *slot = combine_children(prefix, ch);
+    }
+
+    let mut out = Vec::new();
+    let root_summary = combine_children(NibblePath::empty(), &level1);
+    if matches!(root_summary, SubtreeSummary::Empty) {
+        return out;
+    }
+
+    emit_upper_proof(
+        &level1,
+        &level2,
+        level3,
+        0,
+        0,
+        b1,
+        b2,
+        b3,
+        target,
+        target_bucket_entries,
+        true,
+        &mut out,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_upper_proof(
+    level1: &[SubtreeSummary; 16],
+    level2: &[SubtreeSummary],
+    level3: &[SubtreeSummary],
+    cur_depth: usize,
+    cur_idx: usize,
+    b1: usize,
+    b2: usize,
+    b3: usize,
+    target: &NibblePath,
+    target_bucket_entries: &[(NibblePath, Vec<u8>)],
+    is_root: bool,
+    out: &mut Vec<Vec<u8>>,
+) {
+    let children_slice: &[SubtreeSummary] = match cur_depth {
+        0 => level1,
+        1 => &level2[cur_idx * 16..(cur_idx + 1) * 16],
+        2 => &level3[cur_idx * 16..(cur_idx + 1) * 16],
+        _ => unreachable!(),
+    };
+    let children: &[SubtreeSummary; 16] = children_slice.try_into().unwrap();
+
+    let mut non_empty = 0usize;
+    let mut only_nib = 0usize;
+    for (i, ch) in children.iter().enumerate() {
+        if !matches!(ch, SubtreeSummary::Empty) {
+            non_empty += 1;
+            only_nib = i;
+        }
+    }
+    if non_empty == 0 {
+        return;
+    }
+    if non_empty == 1 {
+        let next_idx = cur_idx * 16 + only_nib;
+        let on_target_path = match cur_depth {
+            0 => next_idx == b1,
+            1 => next_idx == b2,
+            2 => next_idx == b3,
+            _ => false,
+        };
+        if cur_depth < 2 && on_target_path {
+            emit_upper_proof(
+                level1,
+                level2,
+                level3,
+                cur_depth + 1,
+                next_idx,
+                b1,
+                b2,
+                b3,
+                target,
+                target_bucket_entries,
+                is_root,
+                out,
+            );
+        } else if cur_depth == 2 && on_target_path {
+            let start_depth = if is_root { 0 } else { cur_depth };
+            build_proof_recursive(target_bucket_entries, start_depth, target, is_root, out);
+        } else {
+            let start_depth = if is_root { 0 } else { cur_depth };
+            match &children[only_nib] {
+                SubtreeSummary::SingleLeaf { key, value_rlp } => {
+                    let leaf_rlp = encode_leaf_rlp_vec(&key.slice(start_depth, 64), value_rlp);
+                    if is_root || leaf_rlp.len() >= 32 {
+                        out.push(leaf_rlp);
+                    }
+                }
+                SubtreeSummary::BranchAt {
+                    branch_path,
+                    branch_ref,
+                }
+                | SubtreeSummary::SplitBranchAt {
+                    branch_path,
+                    branch_ref,
+                } => {
+                    if branch_path.len() > start_depth {
+                        let ext_rlp = encode_extension_rlp_vec(
+                            &branch_path.slice(start_depth, branch_path.len()),
+                            *branch_ref,
+                        );
+                        if is_root || ext_rlp.len() >= 32 {
+                            out.push(ext_rlp);
+                        }
+                    }
+                }
+                SubtreeSummary::Empty => {}
+            }
+        }
+        return;
+    }
+
+    let branch_prefix = prefix_from_bucket_index(cur_idx, cur_depth);
+    let child_depth = cur_depth + 1;
+    let mut branch = InlineBranchNode::default();
+    for (i, ch) in children.iter().enumerate() {
+        branch.children[i] = ch.to_child_ref(child_depth);
+    }
+    let branch_rlp = encode_branch_rlp_vec(&branch.children);
+    let branch_ref = MptChildRef::from_node_rlp(&branch_rlp);
+
+    if is_root && cur_depth > 0 {
+        let ext_rlp = encode_extension_rlp_vec(&branch_prefix, branch_ref);
+        out.push(ext_rlp);
+        if branch_rlp.len() >= 32 {
+            out.push(branch_rlp);
+        }
+    } else if is_root || branch_rlp.len() >= 32 {
+        out.push(branch_rlp);
+    }
+
+    let target_nib = target.get(cur_depth) as usize;
+    if matches!(children[target_nib], SubtreeSummary::Empty) {
+        return;
+    }
+
+    let next_idx = cur_idx * 16 + target_nib;
+    if cur_depth < 2 {
+        match &children[target_nib] {
+            SubtreeSummary::SingleLeaf { key, value_rlp } => {
+                let leaf_rlp = encode_leaf_rlp_vec(&key.slice(child_depth, 64), value_rlp);
+                if leaf_rlp.len() >= 32 {
+                    out.push(leaf_rlp);
+                }
+            }
+            SubtreeSummary::BranchAt { branch_path, .. }
+            | SubtreeSummary::SplitBranchAt { branch_path, .. } => {
+                if branch_path.len() == child_depth {
+                    emit_upper_proof(
+                        level1,
+                        level2,
+                        level3,
+                        cur_depth + 1,
+                        next_idx,
+                        b1,
+                        b2,
+                        b3,
+                        target,
+                        target_bucket_entries,
+                        false,
+                        out,
+                    );
+                } else {
+                    let bp3 = bucket_index_from_path(branch_path, branch_path.len().min(3));
+                    if branch_path.len() >= 3 && bp3 == b3 {
+                        build_proof_recursive(
+                            target_bucket_entries,
+                            child_depth,
+                            target,
+                            false,
+                            out,
+                        );
+                    } else if branch_path.len() < 3 {
+                        let target_matches_ext = (child_depth..branch_path.len())
+                            .all(|i| target.get(i) == branch_path.get(i));
+                        let sub_b2 = bucket_index_from_path(branch_path, 2);
+                        let sub_branch_ref = match &children[target_nib] {
+                            SubtreeSummary::BranchAt { branch_ref, .. }
+                            | SubtreeSummary::SplitBranchAt { branch_ref, .. } => *branch_ref,
+                            _ => unreachable!(),
+                        };
+                        let ext_rlp = encode_extension_rlp_vec(
+                            &branch_path.slice(child_depth, branch_path.len()),
+                            sub_branch_ref,
+                        );
+                        if ext_rlp.len() >= 32 {
+                            out.push(ext_rlp);
+                        }
+                        if target_matches_ext {
+                            emit_upper_proof(
+                                level1,
+                                level2,
+                                level3,
+                                2,
+                                sub_b2,
+                                b1,
+                                b2,
+                                b3,
+                                target,
+                                target_bucket_entries,
+                                false,
+                                out,
+                            );
+                        }
+                    } else {
+                        let sub_branch_ref = match &children[target_nib] {
+                            SubtreeSummary::BranchAt { branch_ref, .. }
+                            | SubtreeSummary::SplitBranchAt { branch_ref, .. } => *branch_ref,
+                            _ => unreachable!(),
+                        };
+                        let ext_rlp = encode_extension_rlp_vec(
+                            &branch_path.slice(child_depth, branch_path.len()),
+                            sub_branch_ref,
+                        );
+                        if ext_rlp.len() >= 32 {
+                            out.push(ext_rlp);
+                        }
+                    }
+                }
+            }
+            SubtreeSummary::Empty => {}
+        }
+    } else {
+        build_proof_recursive(target_bucket_entries, 3, target, false, out);
+    }
+}
+
+/// Independent Ethereum Yellow Paper MPT proof verifier.
+///
+/// Cryptographically verifies `proof` against `expected_root` for `key_64_nibbles`:
+/// - Returns `Ok(Some(value_rlp))` for a valid inclusion proof.
+/// - Returns `Ok(None)` for a valid non-existence (exclusion) proof.
+/// - Returns `Err(ProofError)` if ANY hash, inline embedding, or RLP node is tampered with!
+pub fn verify_mpt_proof(
+    expected_root: H256,
+    key_64_nibbles: &NibblePath,
+    proof: &[Vec<u8>],
+) -> Result<Option<Vec<u8>>, ProofError> {
+    if expected_root == EMPTY_TRIE_HASH {
+        return Ok(None);
+    }
+    if proof.is_empty() {
+        return Err(ProofError::EmptyProof(expected_root));
+    }
+
+    let mut step = 0usize;
+    let mut key_pos = 0usize;
+    let mut expected_hash = Some(expected_root);
+    let mut inline_node: Option<Vec<u8>> = None;
+
+    loop {
+        let node_rlp: &[u8] = if let Some(ref inl) = inline_node {
+            inl.as_slice()
+        } else {
+            let Some(raw) = proof.get(step) else {
+                return Err(ProofError::TruncatedProof { step });
+            };
+            if let Some(exp) = expected_hash {
+                let actual = keccak256(raw);
+                if actual != exp {
+                    return Err(ProofError::HashMismatch {
+                        step,
+                        expected: exp,
+                        actual,
+                    });
+                }
+            }
+            step += 1;
+            raw.as_slice()
+        };
+
+        let items = rlp_decode_list(node_rlp).map_err(|e| ProofError::MalformedRlp {
+            step,
+            msg: e.to_string(),
+        })?;
+
+        match items.len() {
+            17 => {
+                if key_pos >= key_64_nibbles.len() {
+                    let val = rlp_decode_bytes(items[16]).map_err(|e| ProofError::MalformedRlp {
+                        step,
+                        msg: e.to_string(),
+                    })?;
+                    return Ok(if val.is_empty() { None } else { Some(val.to_vec()) });
+                }
+                let nib = key_64_nibbles.get(key_pos) as usize;
+                key_pos += 1;
+                let child = items[nib];
+                if child == [0x80] {
+                    return Ok(None);
+                }
+                if child.len() == 33 && child[0] == 0xa0 {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&child[1..33]);
+                    expected_hash = Some(H256(h));
+                    inline_node = None;
+                } else {
+                    expected_hash = None;
+                    inline_node = Some(child.to_vec());
+                }
+            }
+            2 => {
+                let hp = rlp_decode_bytes(items[0]).map_err(|e| ProofError::MalformedRlp {
+                    step,
+                    msg: e.to_string(),
+                })?;
+                if hp.is_empty() {
+                    return Err(ProofError::MalformedRlp {
+                        step,
+                        msg: "empty HP path".into(),
+                    });
+                }
+                let flag = hp[0] >> 4;
+                let is_leaf = matches!(flag, 2 | 3);
+                let is_odd = matches!(flag, 1 | 3);
+                if flag > 3 {
+                    return Err(ProofError::MalformedRlp {
+                        step,
+                        msg: "invalid HP flag".into(),
+                    });
+                }
+                let mut path_nibs = Vec::with_capacity(hp.len() * 2);
+                if is_odd {
+                    path_nibs.push(hp[0] & 0x0f);
+                }
+                for &b in &hp[1..] {
+                    path_nibs.push(b >> 4);
+                    path_nibs.push(b & 0x0f);
+                }
+
+                let matches = key_pos + path_nibs.len() <= key_64_nibbles.len()
+                    && path_nibs
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &n)| key_64_nibbles.get(key_pos + i) == n);
+
+                if is_leaf {
+                    if matches && key_pos + path_nibs.len() == key_64_nibbles.len() {
+                        let val =
+                            rlp_decode_bytes(items[1]).map_err(|e| ProofError::MalformedRlp {
+                                step,
+                                msg: e.to_string(),
+                            })?;
+                        return Ok(Some(val.to_vec()));
+                    }
+                    return Ok(None);
+                }
+
+                if !matches {
+                    return Ok(None);
+                }
+                key_pos += path_nibs.len();
+                let child = items[1];
+                if child.len() == 33 && child[0] == 0xa0 {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&child[1..33]);
+                    expected_hash = Some(H256(h));
+                    inline_node = None;
+                } else {
+                    expected_hash = None;
+                    inline_node = Some(child.to_vec());
+                }
+            }
+            _ => {
+                return Err(ProofError::MalformedRlp {
+                    step,
+                    msg: format!("invalid MPT node arity {}", items.len()),
+                });
+            }
+        }
+    }
 }

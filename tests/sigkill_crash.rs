@@ -17,8 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ethrexdb::{
-    AccountHash, AccountState, At, BlockId, Config, Database, EMPTY_KECCAK_HASH,
-    H256, PageStore, PathUpdate, PosixFileStore, SlotHash, StateDiff, U256, keccak256,
+    AccountHash, AccountState, At, BlockId, Config, Database, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH,
+    FORMAT_MAJOR_V2, FlatBlockUpdate, H256, NibblePath, PageStore, PathUpdate, PosixFileStore,
+    SlotHash, StateDiff, U256, keccak256, verify_mpt_proof,
 };
 
 #[cfg(target_os = "linux")]
@@ -275,4 +276,196 @@ fn real_os_sigkill_crash_recovery_uring_direct() {
         return;
     }
     run_sigkill_loop(true, 4);
+}
+
+fn build_v2_block_update(parent: BlockId, num: u64) -> FlatBlockUpdate {
+    let mut accounts = Vec::with_capacity(NUM_ACCOUNTS as usize);
+    let mut storage = Vec::with_capacity(NUM_ACCOUNTS as usize);
+    for i in 0..NUM_ACCOUNTS {
+        let a = acct(i);
+        accounts.push((
+            a,
+            Some(AccountState {
+                nonce: num * 100 + i + 1,
+                balance: U256::from_u64(num * 10_000 + i + 7),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+        let mut slots = Vec::with_capacity(SLOTS_PER_ACCT as usize);
+        for j in 0..SLOTS_PER_ACCT {
+            slots.push((
+                slot(i, j),
+                Some(U256::from_u64(num * 1_000_000 + i * 100 + j + 1)),
+            ));
+        }
+        storage.push((a, slots));
+    }
+    FlatBlockUpdate {
+        parent,
+        block_number: num,
+        block_hash: keccak256(&format!("sigkill-v2-block-{num}").into_bytes()),
+        accounts,
+        storage,
+        wiped_storages: Vec::new(),
+    }
+}
+
+fn open_v2_sigkill_store(path: &Path) -> Arc<dyn PageStore> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut attempt = 0u32;
+        loop {
+            match IoUringDirectStore::open_buffered(path, 256, 2) {
+                Ok(s) => break Arc::new(s),
+                Err(IoError::FileLocked) if attempt < 50 => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("reopen buffered uring v2 db after SIGKILL failed: {e}"),
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Arc::new(PosixFileStore::open(path).expect("reopen posix v2 db"))
+    }
+}
+
+fn run_child_writer_v2(path: &Path) {
+    let store = open_v2_sigkill_store(path);
+    let cfg = Config::with_two_tier_cache(2 * 1024 * 1024, 1024 * 1024)
+        .async_checkpoint(true)
+        .checkpoint_lag(0)
+        .max_pending_sealed(4);
+    let db = Database::open(store, cfg).expect("child open v2 db");
+    let start_num = db.durable_head().block.number + 1;
+
+    for next_num in start_num..start_num + 5_000 {
+        let update = build_v2_block_update(db.head_block(), next_num);
+        let receipt = db.commit_flat_v2(update).unwrap();
+        if next_num.is_multiple_of(3) {
+            let _ = db.checkpoint_through(receipt.visible.block.hash);
+        }
+    }
+}
+
+fn verify_recovered_v2_db(path: &Path) -> u64 {
+    let store = open_v2_sigkill_store(path);
+    let cfg = Config::with_two_tier_cache(2 * 1024 * 1024, 1024 * 1024).async_checkpoint(false);
+    let db = Database::open(store, cfg).expect("Database::open v2 after SIGKILL must succeed");
+    assert_eq!(db.format_major(), FORMAT_MAJOR_V2);
+    assert!(db.is_format_v2());
+
+    // 1. Full [2, next_id) allocator partition audit must pass with zero leaks/corruption!
+    db.audit_allocator()
+        .expect("v2 allocator audit after SIGKILL must pass");
+
+    // 2. Full Yellow Paper inline-Merkle recomputation must match durable state_root bit-for-bit!
+    let verified_root = db
+        .verify_inline_merkle_v2()
+        .expect("v2 inline-Merkle verify after SIGKILL must pass");
+    assert_eq!(verified_root, db.durable_head().block.state_root);
+
+    let recovered_num = db.durable_head().block.number;
+    let snap = db.begin_read(At::Head).unwrap();
+    if recovered_num > 0 {
+        for i in 0..NUM_ACCOUNTS {
+            let a = acct(i);
+            let st = snap
+                .get_account_direct(a)
+                .unwrap()
+                .expect("recovered v2 account must exist");
+            assert_eq!(st.nonce, recovered_num * 100 + i + 1);
+            assert_eq!(st.balance, U256::from_u64(recovered_num * 10_000 + i + 7));
+            for j in 0..SLOTS_PER_ACCT {
+                let v = snap
+                    .storage(a, slot(i, j))
+                    .unwrap()
+                    .expect("recovered v2 slot must exist");
+                assert_eq!(
+                    v,
+                    U256::from_u64(recovered_num * 1_000_000 + i * 100 + j + 1)
+                );
+            }
+        }
+        // Verify on-demand Yellow Paper proof after SIGKILL recovery!
+        let a0 = acct(0);
+        let p0 = snap.get_proof_v2(a0, &[slot(0, 0)]).unwrap();
+        let st0 = p0.state.unwrap();
+        assert_eq!(
+            verify_mpt_proof(verified_root, &NibblePath::from_account(a0), &p0.account_proof)
+                .unwrap(),
+            Some(st0.encode_rlp())
+        );
+    }
+
+    // 3. Verify continued Format v2 commits & checkpoints succeed cleanly after crash recovery!
+    let next_num = recovered_num + 1;
+    let receipt = db
+        .commit_flat_v2(build_v2_block_update(db.head_block(), next_num))
+        .unwrap();
+    db.checkpoint_through(receipt.visible.block.hash).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), receipt.state_root);
+    db.audit_allocator()
+        .expect("v2 allocator audit after post-recovery commit must pass");
+
+    next_num
+}
+
+#[test]
+fn real_os_sigkill_crash_recovery_v2_inline_merkle() {
+    if let Ok(path) = std::env::var("ETHREXDB_SIGKILL_V2_CHILD_DB") {
+        run_child_writer_v2(Path::new(&path));
+        return;
+    }
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let db_path = dir.path().join("sigkill_v2_inline_merkle.db");
+
+    {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> =
+            Arc::new(IoUringDirectStore::create_new_buffered(&db_path, 256, 2).unwrap());
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+
+        let db = Database::create_v2(
+            store,
+            Config::default().async_checkpoint(false),
+            BlockId {
+                number: 0,
+                hash: keccak256(b"sigkill-v2-block-0"),
+                state_root: EMPTY_TRIE_HASH,
+            },
+        )
+        .unwrap();
+        let r1 = db
+            .commit_flat_v2(build_v2_block_update(db.head_block(), 1))
+            .unwrap();
+        db.checkpoint_through(r1.visible.block.hash).unwrap();
+    }
+
+    let exe = std::env::current_exe().expect("current test binary path");
+    let mut prev_block = 1u64;
+    for cycle in 0..4usize {
+        let mut child = Command::new(&exe)
+            .arg("--exact")
+            .arg("real_os_sigkill_crash_recovery_v2_inline_merkle")
+            .arg("--nocapture")
+            .env("ETHREXDB_SIGKILL_V2_CHILD_DB", &db_path)
+            .spawn()
+            .expect("spawn v2 child writer");
+
+        std::thread::sleep(Duration::from_millis(45 + (cycle as u64) * 25));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let new_tip = verify_recovered_v2_db(&db_path);
+        assert!(
+            new_tip > prev_block,
+            "recovered v2 tip {new_tip} must advance past prior durable block {prev_block}"
+        );
+        prev_block = new_tip;
+    }
 }

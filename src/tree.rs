@@ -111,6 +111,137 @@ pub fn multi_get(
     (results, stats)
 }
 
+/// Zero-allocation single-key point lookup against a physical B+ tree root.
+///
+/// Walks the tree strictly on the stack (zero `Vec`s, zero `HashMap`s, zero heap allocations
+/// on cache hits), routing cached `BranchPage`s through the L1-resident `ParsedBranch` index
+/// and probing cached `DataPage`s via raw packed-byte suffix binary search, passing the raw
+/// value slice directly into `on_leaf` under a shared cache shard read lock.
+pub fn point_get_with<R, F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    key: &DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    on_leaf: F,
+) -> Result<R, TreeError>
+where
+    F: FnOnce(Option<&[u8]>) -> R,
+{
+    enum PointStep<R> {
+        Branch(PageRef, u8),
+        Leaf(R),
+    }
+
+    let instance_id = store.instance_id();
+    let mut cur_ref = physical_root;
+    let mut expected_level: Option<u8> = None;
+    let mut on_leaf = Some(on_leaf);
+
+    loop {
+        let ckey = CacheKey {
+            instance_id,
+            page_id: cur_ref.id,
+            birth_generation: cur_ref.birth_generation,
+        };
+
+        let cached = cache.get_with_branch(ckey, |page, parsed_branch| {
+            if let Some(branch) = parsed_branch {
+                if branch.own_ref != cur_ref {
+                    return Err(TreeError::Page(PageError::PageRefMismatch {
+                        expected: cur_ref,
+                        actual: branch.own_ref,
+                    }));
+                }
+                if let Some(exp) = expected_level
+                    && branch.tree_level != exp
+                {
+                    return Err(TreeError::LevelMismatch {
+                        expected: exp,
+                        actual: branch.tree_level,
+                    });
+                }
+                let next_ref = branch.child_for(page, key);
+                return Ok(PointStep::Branch(next_ref, branch.tree_level - 1));
+            }
+
+            let view = KvPageView::from_verified_cached_checked(page, cur_ref)?;
+            if let Some(exp) = expected_level
+                && view.header.tree_level != exp
+            {
+                return Err(TreeError::LevelMismatch {
+                    expected: exp,
+                    actual: view.header.tree_level,
+                });
+            }
+            match view.header.kind {
+                PageKind::Branch => Ok(PointStep::Branch(
+                    view.child_for(key),
+                    view.header.tree_level - 1,
+                )),
+                PageKind::Data => {
+                    let f = on_leaf.take().expect("point_get_with leaf invoked once");
+                    Ok(PointStep::Leaf(f(view.get(key))))
+                }
+                _ => Err(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Data,
+                    actual: view.header.kind,
+                })),
+            }
+        });
+
+        match cached {
+            Some(Ok(PointStep::Branch(next_ref, next_lvl))) => {
+                cur_ref = next_ref;
+                expected_level = Some(next_lvl);
+                continue;
+            }
+            Some(Ok(PointStep::Leaf(val))) => return Ok(val),
+            Some(Err(err)) => return Err(err),
+            None => {}
+        }
+
+        // Cold cache miss: fetch single 4 KiB page, verify CRC32C/bounds, insert into cache.
+        let mut batch = store.read_pages(&[cur_ref.id]).map_err(TreeError::Io)?;
+        let page = batch
+            .outcomes
+            .pop()
+            .expect("single-page read_pages returns one outcome")
+            .map_err(TreeError::Io)?;
+        let view = KvPageView::decode(&page, Some(cur_ref), None, Some(max_next_id))
+            .map_err(TreeError::Page)?;
+        if let Some(exp) = expected_level
+            && view.header.tree_level != exp
+        {
+            return Err(TreeError::LevelMismatch {
+                expected: exp,
+                actual: view.header.tree_level,
+            });
+        }
+        let level = view.header.tree_level;
+        match view.header.kind {
+            PageKind::Branch => {
+                let next_ref = view.child_for(key);
+                cache.insert_arc(ckey, page, level);
+                cur_ref = next_ref;
+                expected_level = Some(level - 1);
+            }
+            PageKind::Data => {
+                let f = on_leaf.take().expect("point_get_with leaf invoked once");
+                let out = f(view.get(key));
+                cache.insert_arc(ckey, page, 0);
+                return Ok(out);
+            }
+            _ => {
+                return Err(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Data,
+                    actual: view.header.kind,
+                }));
+            }
+        }
+    }
+}
+
 /// Zero-allocation level-by-level frontier traversal calling `on_leaf(pos, Result<Option<&[u8]>, TreeError>)`
 /// directly on borrowed 4 KiB page slices without allocating per-row `Vec<u8>`s or per-page `HashMap`s.
 pub fn multi_get_with<F>(

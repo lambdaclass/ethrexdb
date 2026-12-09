@@ -7,6 +7,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased] — Phase 2 Hardening, Online Compaction, `ParsedBranch` & Real `SIGKILL` Harness
 
 ### Added
+- **Zero-Allocation Single-Key Point-Read Fast Path & `get_pinned`-Style Callbacks (`src/tree.rs`, `src/db.rs`, `src/ethrex_adapter.rs`, `src/codec.rs`, `src/diff.rs`):**
+  - Added stack-only `tree::point_get_with` (zero `Vec`s, zero `HashMap`s, zero heap allocations on cache hits) routing cached `BranchPage`s through `ParsedBranch` and probing `DataPage`s via raw packed-byte suffix binary search.
+  - Wired `ReadSnapshot::{account_row, storage, trie_node, trie_db_get}` and `ParentStateView::{parent_state_node, parent_storage_node}` directly onto `tree::point_get_with` instead of wrapping 1-key lookups in `multi_get_*`.
+  - Added zero-copy callback APIs `ReadSnapshot::{trie_node_with, trie_db_get_with}`, `EthrexStateView::trie_node_with`, and `EthrexTrieDb::get_with`, backed by stack-only RLP encoders (`AccountState::encode_rlp_stack`, `rlp_encode_u256_stack`) and direct `pack_64_nibbles_to_h256` ethrex key translation (`4.6×` faster key translation).
+  - Added `NodeValue::decode_rlp_fast` / `StorageNodeRow::decode_fast` to extract MPT node RLP slices directly from hardware-CRC32C-verified 4 KiB pages without redundant per-read `keccak256(rlp)` (preserving full `NodeValue::decode` keccak verification for bulk load & `ethrexdb-verify`).
+  - Added `Config::effective_cache_budgets()` auto-carving `HotRowCache` (`15%`, capped at `64 MiB`) + `OwnerGen` (`5%`, capped at `16 MiB`) strictly inside `cache_bytes` when `cache_bytes >= 32 MiB` (and `5%` `OwnerGen` for `16..32 MiB`) whenever explicit row/owner-gen budgets are `0` — zero extra RAM while giving every caller ~`100 ns/op` warm `storage()` / `account()` reads out of the box.
+  - Sharded `S3FifoPageCache` hit/miss atomic counters per shard (`src/cache.rs`) to eliminate cross-thread atomic cache-line bouncing on hot upper branches.
+  - Added `--workload point-get` benchmark to `ethrexdb-bench`: on 160,000 single-key `exec`-style `SLOAD`s (500k-row `H=4` DB, default `64 MiB` cache, 80% hot set), `storage()` dropped from `91.70 ms` (`573 ns/op`) → **`16.49 ms` (`103 ns/op`, `9.70M ops/s`, `5.56×` faster)** and `trie_db_get` / `trie_db_get_with` dropped from `109.78 ms` (`686 ns/op`) → **`22.56–23.64 ms` (`141–148 ns/op`, `6.77–7.09M ops/s`, `4.7×–4.9×` faster)**.
 - **L1-Cache-Resident `ParsedBranch` Index (`src/page.rs`, `src/cache.rs`, `src/tree.rs`):**
   - Materializes a compact big-endian `u64` separator-prefix + `PageRef` routing table whenever a `BranchPage` (`level >= 1`) enters `S3FifoPageCache`, turning pinned upper-tree routing into dense `u64` L1-cache binary search (falling back to exact packed suffix comparison only on 64-bit ties).
 - **Online Sibling Compaction, Tail Relocation & Crash-Safe Physical File Truncation (`src/tree.rs`, `src/alloc.rs`, `src/db.rs`, `src/io/`):**

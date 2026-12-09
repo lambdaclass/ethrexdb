@@ -61,18 +61,70 @@ impl Default for AccountState {
 }
 
 impl AccountState {
+    /// Encode as canonical full Ethereum `AccountState` RLP list into a fixed stack buffer
+    /// with **zero heap allocations**: `[nonce, balance, storage_root, code_hash]`.
+    ///
+    /// Payload length is always in `68..=108` (`> 55` and `<= 255`), so the RLP list header
+    /// is unconditionally 2 bytes (`[0xf8, payload_len]`).
+    #[inline]
+    pub fn encode_rlp_stack<'a>(&self, buf: &'a mut [u8; 112]) -> &'a [u8] {
+        let mut pos = 2usize;
+
+        // 1. nonce (u64)
+        if self.nonce == 0 {
+            buf[pos] = 0x80;
+            pos += 1;
+        } else {
+            let be = self.nonce.to_be_bytes();
+            let start = be.iter().position(|&b| b != 0).unwrap_or(8);
+            let slice = &be[start..];
+            if slice.len() == 1 && slice[0] < 0x80 {
+                buf[pos] = slice[0];
+                pos += 1;
+            } else {
+                buf[pos] = 0x80 + slice.len() as u8;
+                pos += 1;
+                buf[pos..pos + slice.len()].copy_from_slice(slice);
+                pos += slice.len();
+            }
+        }
+
+        // 2. balance (U256)
+        let bal_min = self.balance.to_minimal_be_bytes();
+        if bal_min.len() == 1 && bal_min[0] < 0x80 {
+            buf[pos] = bal_min[0];
+            pos += 1;
+        } else {
+            buf[pos] = 0x80 + bal_min.len() as u8;
+            pos += 1;
+            buf[pos..pos + bal_min.len()].copy_from_slice(bal_min);
+            pos += bal_min.len();
+        }
+
+        // 3. storage_root (32 bytes -> 0xa0 || bytes)
+        buf[pos] = 0xa0;
+        pos += 1;
+        buf[pos..pos + 32].copy_from_slice(self.storage_root.as_bytes());
+        pos += 32;
+
+        // 4. code_hash (32 bytes -> 0xa0 || bytes)
+        buf[pos] = 0xa0;
+        pos += 1;
+        buf[pos..pos + 32].copy_from_slice(self.code_hash.as_bytes());
+        pos += 32;
+
+        let payload_len = pos - 2;
+        debug_assert!((68..=108).contains(&payload_len));
+        buf[0] = 0xf8;
+        buf[1] = payload_len as u8;
+        &buf[..pos]
+    }
+
     /// Encode as canonical full Ethereum `AccountState` RLP list:
     /// `[nonce, balance, storage_root, code_hash]`.
     pub fn encode_rlp(&self) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(110);
-        rlp_encode_u64(self.nonce, &mut payload);
-        rlp_encode_u256(&self.balance, &mut payload);
-        rlp_encode_bytes(self.storage_root.as_bytes(), &mut payload);
-        rlp_encode_bytes(self.code_hash.as_bytes(), &mut payload);
-        let mut out = Vec::with_capacity(payload.len() + 3);
-        rlp_encode_list_header(payload.len(), &mut out);
-        out.extend_from_slice(&payload);
-        out
+        let mut buf = [0u8; 112];
+        self.encode_rlp_stack(&mut buf).to_vec()
     }
 
     /// Decode canonical full Ethereum `AccountState` RLP list.
@@ -392,6 +444,36 @@ impl NodeValue {
         out
     }
 
+    /// Zero-copy, zero-keccak fast path for extracting the canonical MPT node RLP slice from a
+    /// hardware-CRC32C-verified 4 KiB page.
+    ///
+    /// Validates the 35-byte `NodeValue` framing header (`kind`, `child_bitmap`, and `[0x80]` for
+    /// `EmptyRoot`) without recomputing `keccak256(rlp)` on every hot read (the hash was computed
+    /// and checked at write time, and `NodeValue::decode` / `ethrexdb-verify` remain available for
+    /// full deep scrubbing).
+    #[inline]
+    pub fn decode_rlp_fast(input: &[u8]) -> Result<&[u8], CodecError> {
+        if input.len() < 35 {
+            return Err(CodecError::Truncated {
+                expected: 35,
+                actual: input.len(),
+            });
+        }
+        let kind = NodeKind::try_from(input[0])?;
+        let child_bitmap = u16::from_le_bytes([input[1], input[2]]);
+        if kind != NodeKind::Branch && child_bitmap != 0 {
+            return Err(CodecError::NonBranchBitmap {
+                kind,
+                bitmap: child_bitmap,
+            });
+        }
+        let rlp_slice = &input[35..];
+        if kind == NodeKind::EmptyRoot && rlp_slice != [0x80] {
+            return Err(CodecError::InvalidEmptyRootRlp);
+        }
+        Ok(rlp_slice)
+    }
+
     pub fn decode(input: &[u8]) -> Result<Self, CodecError> {
         if input.len() < 35 {
             return Err(CodecError::Truncated {
@@ -443,6 +525,21 @@ impl StorageNodeRow {
         out
     }
 
+    /// Zero-copy, zero-keccak fast path decoding `(storage_generation, rlp_slice)` from a
+    /// hardware-CRC32C-verified 4 KiB page.
+    #[inline]
+    pub fn decode_fast(input: &[u8]) -> Result<(u64, &[u8]), CodecError> {
+        if input.len() < 8 {
+            return Err(CodecError::Truncated {
+                expected: 8,
+                actual: input.len(),
+            });
+        }
+        let storage_generation = u64::from_le_bytes(input[0..8].try_into().unwrap());
+        let rlp = NodeValue::decode_rlp_fast(&input[8..])?;
+        Ok((storage_generation, rlp))
+    }
+
     pub fn decode(input: &[u8]) -> Result<Self, CodecError> {
         if input.len() < 8 {
             return Err(CodecError::Truncated {
@@ -489,6 +586,21 @@ pub fn rlp_encode_u64(v: u64, out: &mut Vec<u8>) {
 
 pub fn rlp_encode_u256(v: &U256, out: &mut Vec<u8>) {
     rlp_encode_bytes(v.to_minimal_be_bytes(), out);
+}
+
+/// Encode a canonical Ethereum `U256` RLP item into a 33-byte stack buffer with **zero heap
+/// allocations**.
+#[inline]
+pub fn rlp_encode_u256_stack<'a>(v: &U256, buf: &'a mut [u8; 33]) -> &'a [u8] {
+    let data = v.to_minimal_be_bytes();
+    if data.len() == 1 && data[0] < 0x80 {
+        buf[0] = data[0];
+        &buf[..1]
+    } else {
+        buf[0] = 0x80 + data.len() as u8;
+        buf[1..1 + data.len()].copy_from_slice(data);
+        &buf[..1 + data.len()]
+    }
 }
 
 pub fn rlp_encode_list_header(payload_len: usize, out: &mut Vec<u8>) {

@@ -23,6 +23,7 @@ enum Backend {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Workload {
     MultiGet,
+    PointGet,
     RandomWrite,
     BlockCommit,
 }
@@ -119,6 +120,7 @@ fn parse_args() -> Args {
             "--workload" => {
                 args.workload = match next(&mut i).as_str() {
                     "multiget" => Workload::MultiGet,
+                    "point-get" => Workload::PointGet,
                     "random-write" => Workload::RandomWrite,
                     "block-commit" => Workload::BlockCommit,
                     other => panic!("unknown workload: {other}"),
@@ -435,6 +437,7 @@ fn main() {
 
     match args.workload {
         Workload::MultiGet => run_multiget(&db, &args, tree_stats, setup_ms),
+        Workload::PointGet => run_point_get(&db, &args, tree_stats, setup_ms),
         Workload::RandomWrite => run_random_write(&db, &args, tree_stats, setup_ms),
         Workload::BlockCommit => run_block_commit(&db, &args, tree_stats, setup_ms),
     }
@@ -965,4 +968,121 @@ fn run_random_write(db: &Database, args: &Args, initial_stats: ethrexdb::TreeSta
             rss_kib,
         );
     }
+}
+
+/// Single-key `ethrex` `exec`-style point-read benchmark (simulating ~160k individual `storage()`,
+/// `account()`, `trie_db_get()`, and zero-copy `trie_db_get_with()` calls per block).
+fn run_point_get(db: &Database, args: &Args, tree_stats: ethrexdb::TreeStats, setup_ms: f64) {
+    let mut rng = Rng64::new(args.seed);
+    let slots_per_acct = args
+        .num_slots
+        .checked_div(args.num_accounts)
+        .map_or(1, |v| v.max(1));
+    let total_ops = args.batches * args.batch_size;
+    let hot_accts = (args.num_accounts / 50).max(1);
+
+    let mut pairs: Vec<(AccountHash, SlotHash)> = Vec::with_capacity(total_ops);
+    let mut tdb_keys: Vec<Vec<u8>> = Vec::with_capacity(total_ops);
+    for _ in 0..total_ops {
+        let a_idx = if args.hot_pct > 0 && rng.gen_range(100) < args.hot_pct {
+            rng.gen_range(hot_accts)
+        } else {
+            rng.gen_range(args.num_accounts)
+        };
+        let s_idx = rng.gen_range(slots_per_acct);
+        let a = acct_key(a_idx);
+        let s = slot_key(a_idx, s_idx);
+        pairs.push((a, s));
+        let mut nibs = Vec::with_capacity(131);
+        for &b in a.as_bytes() {
+            nibs.push(b >> 4);
+            nibs.push(b & 0x0f);
+        }
+        nibs.push(16);
+        nibs.push(17);
+        for &b in s.as_bytes() {
+            nibs.push(b >> 4);
+            nibs.push(b & 0x0f);
+        }
+        nibs.push(16);
+        tdb_keys.push(nibs);
+    }
+
+    let snap = db.begin_read(At::Head).expect("begin_read");
+    if args.warm_cache {
+        for &(a, s) in &pairs {
+            let _ = snap.storage(a, s).expect("warmup storage");
+        }
+    }
+    if args.cold {
+        db.clear_cache();
+    }
+
+    // 1. Direct `snap.storage(a, s)` point reads
+    let t0 = Instant::now();
+    let mut found_storage = 0usize;
+    for &(a, s) in &pairs {
+        if snap.storage(a, s).expect("storage").is_some() {
+            found_storage += 1;
+        }
+    }
+    let storage_s = t0.elapsed().as_secs_f64();
+
+    // 2. Zero-copy `snap.trie_db_get_with(raw_nibbles, |opt| ...)` (`get_pinned` style)
+    let t1 = Instant::now();
+    let mut tdb_with_bytes = 0usize;
+    for rk in &tdb_keys {
+        tdb_with_bytes += snap
+            .trie_db_get_with(rk, |opt| opt.map_or(0, <[u8]>::len))
+            .expect("trie_db_get_with");
+    }
+    let tdb_with_s = t1.elapsed().as_secs_f64();
+
+    // 3. Allocating `snap.trie_db_get(raw_nibbles)`
+    let t2 = Instant::now();
+    let mut tdb_bytes = 0usize;
+    for rk in &tdb_keys {
+        if let Some(b) = snap.trie_db_get(rk).expect("trie_db_get") {
+            tdb_bytes += b.len();
+        }
+    }
+    let tdb_s = t2.elapsed().as_secs_f64();
+
+    // 4. Legacy 1-key `multi_get_storage(&[(a, s)])` baseline for direct apples-to-apples comparison
+    let t3 = Instant::now();
+    let mut found_batch1 = 0usize;
+    for &(a, s) in &pairs {
+        if snap.multi_get_storage(&[(a, s)]).pop().unwrap().unwrap().is_some() {
+            found_batch1 += 1;
+        }
+    }
+    let batch1_s = t3.elapsed().as_secs_f64();
+    assert_eq!(found_storage, found_batch1);
+    assert_eq!(tdb_with_bytes, tdb_bytes);
+
+    let ns_per = |secs: f64| (secs * 1e9) / (total_ops.max(1) as f64);
+    let mops = |secs: f64| (total_ops as f64) / secs.max(1e-9) / 1e6;
+    let rstats = db.row_cache_stats();
+    println!(
+        "PointGet ({} ops, H={}, setup={:.0}ms) [{:?}] | storage={:.2}ms ({:.0}ns/op, {:.2}M/s) | trie_db_get_with={:.2}ms ({:.0}ns/op, {:.2}M/s) | trie_db_get={:.2}ms ({:.0}ns/op, {:.2}M/s) | old_batch1={:.2}ms ({:.0}ns/op, {:.2}M/s) | speedup={:.2}x | og_hits={} row_hits={}",
+        total_ops,
+        tree_stats.height,
+        setup_ms,
+        args.backend,
+        storage_s * 1e3,
+        ns_per(storage_s),
+        mops(storage_s),
+        tdb_with_s * 1e3,
+        ns_per(tdb_with_s),
+        mops(tdb_with_s),
+        tdb_s * 1e3,
+        ns_per(tdb_s),
+        mops(tdb_s),
+        batch1_s * 1e3,
+        ns_per(batch1_s),
+        mops(batch1_s),
+        batch1_s / storage_s.max(1e-9),
+        rstats.owner_gen_hits,
+        rstats.storage_hits,
+    );
 }

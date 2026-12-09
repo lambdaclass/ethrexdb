@@ -208,6 +208,16 @@ impl EthrexStateView {
         (out, stats)
     }
 
+    /// Zero-copy, zero-allocation single raw MPT node RLP lookup invoking `f(Option<&[u8]>)`
+    /// directly on the borrowed cached 4 KiB page slice.
+    #[inline]
+    pub fn trie_node_with<R, F>(&self, key: &NodeKey, f: F) -> Result<R>
+    where
+        F: FnOnce(Option<&[u8]>) -> R,
+    {
+        self.snapshot.trie_node_with(key, f)
+    }
+
     /// Batched raw MPT node lookup (combining state and storage nodes in one physical traversal).
     #[inline]
     pub fn trie_nodes_batch(&self, keys: &[NodeKey]) -> Batch<Bytes> {
@@ -273,6 +283,16 @@ impl<'a> EthrexTrieDb<'a> {
     #[inline]
     pub fn flatkeyvalue_computed(&self) -> bool {
         true
+    }
+
+    /// Zero-copy, zero-allocation `TrieDB::get` invoking `f(Option<&[u8]>)` directly on a
+    /// stack-encoded RLP buffer or borrowed cached 4 KiB page slice (`get_pinned`-style).
+    #[inline]
+    pub fn get_with<R, F>(&self, ethrex_nibbles: &[u8], f: F) -> Result<R>
+    where
+        F: FnOnce(Option<&[u8]>) -> R,
+    {
+        self.snapshot.trie_db_get_with(ethrex_nibbles, f)
     }
 
     /// Single-key `TrieDB::get` returning canonical full RLP for flat leaves or raw MPT node RLP.

@@ -111,6 +111,8 @@ struct Shard {
     ghost_set: HashSet<CacheKey, FastBuildHasher>,
     ghost_cap: usize,
     level_counts: [u64; 8],
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 impl Shard {
@@ -146,6 +148,8 @@ impl Shard {
             ghost_set: HashSet::with_capacity_and_hasher(ghost_cap, FastBuildHasher),
             ghost_cap,
             level_counts: [0; 8],
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
         }
     }
 
@@ -490,10 +494,10 @@ impl S3FifoPageCache {
             if cur < 3 {
                 shard.freqs[slot].store(cur + 1, Ordering::Relaxed);
             }
-            self.hits.fetch_add(1, Ordering::Relaxed);
+            shard.hits.fetch_add(1, Ordering::Relaxed);
             return Some(Arc::clone(page));
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        shard.misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -517,10 +521,10 @@ impl S3FifoPageCache {
             if cur < 3 {
                 shard.freqs[slot].store(cur + 1, Ordering::Relaxed);
             }
-            self.hits.fetch_add(1, Ordering::Relaxed);
+            shard.hits.fetch_add(1, Ordering::Relaxed);
             return Some(f(page));
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        shard.misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -544,10 +548,10 @@ impl S3FifoPageCache {
             if cur < 3 {
                 shard.freqs[slot].store(cur + 1, Ordering::Relaxed);
             }
-            self.hits.fetch_add(1, Ordering::Relaxed);
+            shard.hits.fetch_add(1, Ordering::Relaxed);
             return Some(f(page, shard.branches[slot].as_ref()));
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        shard.misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -595,6 +599,11 @@ impl S3FifoPageCache {
     pub fn reset_stats(&self) {
         self.hits.store(0, Ordering::Relaxed);
         self.misses.store(0, Ordering::Relaxed);
+        for shard in &self.shards {
+            let s = shard.read().unwrap();
+            s.hits.store(0, Ordering::Relaxed);
+            s.misses.store(0, Ordering::Relaxed);
+        }
         self.evictions.store(0, Ordering::Relaxed);
         self.promotions.store(0, Ordering::Relaxed);
         self.ghost_hits.store(0, Ordering::Relaxed);
@@ -604,10 +613,14 @@ impl S3FifoPageCache {
         let mut resident_frames = 0usize;
         let mut pinned_upper_frames = 0usize;
         let mut resident_by_level = [0u64; 8];
+        let mut hits = self.hits.load(Ordering::Relaxed);
+        let mut misses = self.misses.load(Ordering::Relaxed);
         for shard in &self.shards {
             let s = shard.read().unwrap();
             resident_frames += s.index.len();
             pinned_upper_frames += s.pinned_upper.len();
+            hits += s.hits.load(Ordering::Relaxed);
+            misses += s.misses.load(Ordering::Relaxed);
             for (dst, src) in resident_by_level.iter_mut().zip(s.level_counts.iter()) {
                 *dst += *src;
             }
@@ -617,8 +630,8 @@ impl S3FifoPageCache {
             capacity_frames: self.capacity_frames,
             resident_frames,
             pinned_upper_frames,
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
+            hits,
+            misses,
             evictions: self.evictions.load(Ordering::Relaxed),
             promotions: self.promotions.load(Ordering::Relaxed),
             ghost_hits: self.ghost_hits.load(Ordering::Relaxed),

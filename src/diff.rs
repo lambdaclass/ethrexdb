@@ -93,30 +93,49 @@ pub enum TranslatedEthrexKey {
     },
 }
 
+/// Fast zero-copy packer for 64 validated nibbles into a 32-byte `H256` without allocating
+/// an intermediate 64-byte `NibblePath`.
+#[inline]
+fn pack_64_nibbles_to_h256(nibbles: &[u8]) -> Result<H256, DiffError> {
+    debug_assert_eq!(nibbles.len(), 64);
+    let mut out = [0u8; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        let hi = nibbles[i * 2];
+        let lo = nibbles[i * 2 + 1];
+        if ((hi | lo) & 0xf0) != 0 {
+            let bad = if hi >= 16 { hi } else { lo };
+            return Err(DiffError::Key(KeyError::InvalidNibble(bad)));
+        }
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    Ok(H256(out))
+}
+
 /// Translate native `ethrex` `layering.rs` terminated nibble keys:
 /// - `64 nibbles + [16]` -> `FlatAccount` (65 bytes)
 /// - `64 nibbles + [16] + [17] + 64 nibbles + [16]` -> `FlatStorage` (131 bytes)
 /// - `64 nibbles + [16] + [17] + q (0..=64 nibbles)` -> `StorageNode` (66..=130 bytes)
 /// - `p (0..=64 nibbles)` -> `StateNode` (0..=64 bytes)
+#[inline]
 pub fn translate_ethrex_key(nibbles: &[u8]) -> Result<TranslatedEthrexKey, DiffError> {
-    if nibbles.len() == 65 && nibbles[64] == 16 {
-        let p = NibblePath::from_nibbles(&nibbles[..64])?;
-        let h = p.prefix_h256().ok_or(DiffError::InvalidTerminatedKey)?;
+    let len = nibbles.len();
+    if len == 65 && nibbles[64] == 16 {
+        let h = pack_64_nibbles_to_h256(&nibbles[..64])?;
         return Ok(TranslatedEthrexKey::FlatAccount(AccountHash(h)));
     }
-    if nibbles.len() >= 66 && nibbles[64] == 16 && nibbles[65] == 17 {
-        let acct_p = NibblePath::from_nibbles(&nibbles[..64])?;
-        let acct = AccountHash(acct_p.prefix_h256().ok_or(DiffError::InvalidTerminatedKey)?);
+    if len >= 66 && nibbles[64] == 16 && nibbles[65] == 17 {
+        let acct = AccountHash(pack_64_nibbles_to_h256(&nibbles[..64])?);
         let rest = &nibbles[66..];
         if rest.len() == 65 && rest[64] == 16 {
-            let slot_p = NibblePath::from_nibbles(&rest[..64])?;
-            let slot = SlotHash(slot_p.prefix_h256().ok_or(DiffError::InvalidTerminatedKey)?);
+            let slot = SlotHash(pack_64_nibbles_to_h256(&rest[..64])?);
             return Ok(TranslatedEthrexKey::FlatStorage {
                 account: acct,
                 slot,
             });
         }
-        if rest.len() <= 64 && rest.iter().all(|&n| n < 16) {
+        if rest.len() <= 64 {
             let path = NibblePath::from_nibbles(rest)?;
             return Ok(TranslatedEthrexKey::StorageNode {
                 account: acct,
@@ -125,7 +144,7 @@ pub fn translate_ethrex_key(nibbles: &[u8]) -> Result<TranslatedEthrexKey, DiffE
         }
         return Err(DiffError::InvalidTerminatedKey);
     }
-    if nibbles.len() <= 64 && nibbles.iter().all(|&n| n < 16) {
+    if len <= 64 {
         return Ok(TranslatedEthrexKey::StateNode(NibblePath::from_nibbles(
             nibbles,
         )?));

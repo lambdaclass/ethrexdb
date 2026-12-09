@@ -487,4 +487,358 @@ fn online_compaction_preserves_overlays_increases_fill_and_shrinks_file_tail() {
         .expect("allocator audit must pass after online compaction and tail shrink");
 }
 
+#[test]
+fn point_reads_and_zero_copy_callbacks_match_batch_across_overlays_wipes_and_disk() {
+    use bytes::Bytes;
+    use ethrexdb::codec::{AccountState, rlp_encode_u256, rlp_encode_u256_stack};
+    use ethrexdb::diff::NodeKey;
+    use ethrexdb::key::NibblePath;
+
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let cfg = Config::default()
+        .cache_bytes(4 * 1024 * 1024)
+        .row_cache_bytes(512 * 1024)
+        .async_checkpoint(false);
+    let genesis = block_id(0, 0, keccak256(b"point-gen"));
+    let db = Database::create(store, cfg, genesis, None).unwrap();
+
+    let mk_acct = |id: u64| AccountHash(keccak256(&id.to_le_bytes()));
+    let mk_slot = |a: u64, s: u64| {
+        let mut buf = [0u8; 16];
+        buf[..8].copy_from_slice(&a.to_le_bytes());
+        buf[8..16].copy_from_slice(&s.to_le_bytes());
+        SlotHash(keccak256(&buf))
+    };
+
+    let a_live = mk_acct(1);
+    let a_empty_trie = mk_acct(2);
+    let a_wiped = mk_acct(3);
+    let a_missing = mk_acct(99);
+    let s1 = mk_slot(1, 1);
+    let s2 = mk_slot(1, 2);
+    let sw = mk_slot(3, 1);
+
+    let empty_path = NibblePath::empty();
+    let non_root_path = NibblePath::from_nibbles(&[1, 2, 3]).unwrap();
+    // Valid 2-item leaf node RLP: list([compact_path(0x20), value(0x01)]) = 0xc2 0x20 0x01
+    let leaf_rlp = Bytes::from_static(&[0xc2, 0x20, 0x01]);
+    let leaf_hash = keccak256(&leaf_rlp);
+
+    let b1 = block_id(1, 1, EMPTY_TRIE_HASH);
+    db.commit_block(StateDiff {
+        parent: genesis,
+        block: b1,
+        state_updates: vec![
+            PathUpdate::FlatAccount {
+                account: a_live,
+                state: Some(AccountState {
+                    nonce: 12,
+                    balance: U256::from_u64(500),
+                    storage_root: leaf_hash,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            },
+            PathUpdate::FlatAccount {
+                account: a_empty_trie,
+                state: Some(AccountState {
+                    nonce: 1,
+                    balance: U256::from_u64(0),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            },
+            PathUpdate::FlatAccount {
+                account: a_wiped,
+                state: Some(AccountState {
+                    nonce: 3,
+                    balance: U256::from_u64(77),
+                    storage_root: keccak256(b"sr-wiped"),
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            },
+            PathUpdate::Node {
+                path: empty_path,
+                value: Some(Bytes::from_static(&[0x80])),
+            },
+            PathUpdate::Node {
+                path: non_root_path,
+                value: Some(leaf_rlp.clone()),
+            },
+        ],
+        storage_updates: vec![
+            (
+                a_live,
+                vec![
+                    PathUpdate::FlatStorage {
+                        slot: s1,
+                        value: Some(U256::from_u64(0x42)),
+                    },
+                    PathUpdate::Node {
+                        path: empty_path,
+                        value: Some(leaf_rlp.clone()),
+                    },
+                    PathUpdate::Node {
+                        path: non_root_path,
+                        value: Some(leaf_rlp.clone()),
+                    },
+                ],
+            ),
+            (
+                a_wiped,
+                vec![
+                    PathUpdate::FlatStorage {
+                        slot: sw,
+                        value: Some(U256::from_u64(999)),
+                    },
+                    PathUpdate::Node {
+                        path: non_root_path,
+                        value: Some(leaf_rlp.clone()),
+                    },
+                ],
+            ),
+        ],
+        wiped_storages: vec![],
+    })
+    .unwrap();
+    db.checkpoint_through(b1.hash).unwrap();
+
+    // Overlay block b2: wipe a_wiped (leaving EMPTY_TRIE_HASH), add overlay slot s2 on a_live.
+    let b2 = block_id(2, 2, keccak256(b"point-b2"));
+    db.commit_block(StateDiff {
+        parent: b1,
+        block: b2,
+        state_updates: vec![PathUpdate::FlatAccount {
+            account: a_wiped,
+            state: Some(AccountState {
+                nonce: 4,
+                balance: U256::from_u64(88),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        }],
+        storage_updates: vec![(
+            a_live,
+            vec![PathUpdate::FlatStorage {
+                slot: s2,
+                value: Some(U256::from_u64(0x1234)),
+            }],
+        )],
+        wiped_storages: vec![a_wiped],
+    })
+    .unwrap();
+
+    // Helper to build ethrex terminated nibble keys.
+    let acct_nibbles = |a: AccountHash| -> Vec<u8> {
+        let mut out = Vec::with_capacity(65);
+        for &b in a.as_bytes() {
+            out.push(b >> 4);
+            out.push(b & 0x0f);
+        }
+        out.push(16);
+        out
+    };
+    let slot_nibbles = |a: AccountHash, s: SlotHash| -> Vec<u8> {
+        let mut out = Vec::with_capacity(131);
+        for &b in a.as_bytes() {
+            out.push(b >> 4);
+            out.push(b & 0x0f);
+        }
+        out.push(16);
+        out.push(17);
+        for &b in s.as_bytes() {
+            out.push(b >> 4);
+            out.push(b & 0x0f);
+        }
+        out.push(16);
+        out
+    };
+    let storage_node_nibbles = |a: AccountHash, path: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(66 + path.len());
+        for &b in a.as_bytes() {
+            out.push(b >> 4);
+            out.push(b & 0x0f);
+        }
+        out.push(16);
+        out.push(17);
+        out.extend_from_slice(path);
+        out
+    };
+
+    // Test at both Head (with active overlay) and after checkpointing b2 (pure disk).
+    for pass in 0..2 {
+        if pass == 1 {
+            db.checkpoint_through(b2.hash).unwrap();
+        }
+        let snap = db.begin_read(At::Head).unwrap();
+
+        // 1. Accounts: point vs batch
+        let accts_to_check = [a_live, a_empty_trie, a_wiped, a_missing];
+        let batch_accts = snap.multi_get_accounts(&accts_to_check);
+        for (a, expected) in accts_to_check.iter().zip(batch_accts) {
+            assert_eq!(snap.account(*a).unwrap(), expected.unwrap());
+        }
+
+        // 2. Storage: point vs batch (including disk hit, overlay hit, wiped slot, missing owner)
+        let slots_to_check = [(a_live, s1), (a_live, s2), (a_wiped, sw), (a_missing, s1)];
+        let batch_slots = snap.multi_get_storage(&slots_to_check);
+        for (&(a, s), expected) in slots_to_check.iter().zip(batch_slots) {
+            assert_eq!(snap.storage(a, s).unwrap(), expected.unwrap());
+        }
+        assert_eq!(snap.storage(a_wiped, sw).unwrap(), None);
+
+        // 3. Trie nodes: point (`trie_node` + `trie_node_with`) vs batch (`multi_get_trie_nodes`)
+        let nodes = vec![
+            NodeKey::State(empty_path),
+            NodeKey::State(non_root_path),
+            NodeKey::Storage {
+                account: a_live,
+                path: empty_path,
+            },
+            NodeKey::Storage {
+                account: a_live,
+                path: non_root_path,
+            },
+            NodeKey::Storage {
+                account: a_empty_trie,
+                path: empty_path,
+            },
+            NodeKey::Storage {
+                account: a_wiped,
+                path: empty_path,
+            },
+            NodeKey::Storage {
+                account: a_wiped,
+                path: non_root_path,
+            },
+            NodeKey::Storage {
+                account: a_missing,
+                path: empty_path,
+            },
+        ];
+        let batch_nodes = snap.multi_get_trie_nodes(&nodes);
+        for (k, expected) in nodes.iter().zip(batch_nodes) {
+            let expected = expected.unwrap();
+            assert_eq!(snap.trie_node(k).unwrap(), expected);
+            let via_with = snap
+                .trie_node_with(k, |opt| opt.map(Bytes::copy_from_slice))
+                .unwrap();
+            assert_eq!(via_with, expected);
+        }
+        // Empty storage root synthesis check
+        assert_eq!(
+            snap.trie_node(&NodeKey::Storage {
+                account: a_wiped,
+                path: empty_path
+            })
+            .unwrap(),
+            Some(Bytes::from_static(&[0x80]))
+        );
+        // Wiped non-root storage node must return None
+        assert_eq!(
+            snap.trie_node(&NodeKey::Storage {
+                account: a_wiped,
+                path: non_root_path
+            })
+            .unwrap(),
+            None
+        );
+
+        // 4. TrieDB keys: `trie_db_get` + `trie_db_get_with` vs `multi_get_trie_db_keys`
+        let raw_keys: Vec<Vec<u8>> = vec![
+            acct_nibbles(a_live),
+            acct_nibbles(a_empty_trie),
+            acct_nibbles(a_missing),
+            slot_nibbles(a_live, s1),
+            slot_nibbles(a_live, s2),
+            slot_nibbles(a_wiped, sw),
+            vec![],
+            vec![1, 2, 3],
+            storage_node_nibbles(a_live, &[]),
+            storage_node_nibbles(a_live, &[1, 2, 3]),
+            storage_node_nibbles(a_wiped, &[]),
+            storage_node_nibbles(a_wiped, &[1, 2, 3]),
+        ];
+        let key_refs: Vec<&[u8]> = raw_keys.iter().map(|v| v.as_slice()).collect();
+        let batch_tdb = snap.multi_get_trie_db_keys(&key_refs);
+        for (&rk, expected) in key_refs.iter().zip(batch_tdb) {
+            let expected = expected.unwrap();
+            assert_eq!(snap.trie_db_get(rk).unwrap(), expected);
+            let via_with = snap
+                .trie_db_get_with(rk, |opt| opt.map(Bytes::copy_from_slice))
+                .unwrap();
+            assert_eq!(via_with, expected);
+        }
+    }
+
+    // 5. Stack RLP encoders match canonical encoders byte-for-byte on edge cases.
+    for val in [
+        U256::ZERO,
+        U256::from_u64(1),
+        U256::from_u64(0x7f),
+        U256::from_u64(0x80),
+        U256::from_u64(0xff),
+        U256::from_u64(u64::MAX),
+        U256([0xff; 32]),
+    ] {
+        let mut expected = Vec::new();
+        rlp_encode_u256(&val, &mut expected);
+        let mut buf = [0u8; 33];
+        assert_eq!(rlp_encode_u256_stack(&val, &mut buf), expected.as_slice());
+    }
+    for nonce in [0u64, 1, 0x7f, 0x80, 0x1234, u64::MAX] {
+        let st = AccountState {
+            nonce,
+            balance: U256::from_u64(nonce.wrapping_mul(17)),
+            storage_root: if nonce % 2 == 0 {
+                EMPTY_TRIE_HASH
+            } else {
+                keccak256(&nonce.to_be_bytes())
+            },
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let mut buf = [0u8; 112];
+        let stack_rlp = st.encode_rlp_stack(&mut buf);
+        assert_eq!(AccountState::decode_rlp(stack_rlp).unwrap(), st);
+        assert_eq!(st.encode_rlp(), stack_rlp);
+    }
+}
+
+#[test]
+fn auto_owner_gen_carve_stays_within_cache_budget() {
+    // Small cache (< 16 MiB): exact budget preserved, no auto carve.
+    let small = Config::default().cache_bytes(8 * 1024 * 1024);
+    assert_eq!(small.effective_cache_budgets(), (8 * 1024 * 1024, 0, 0));
+
+    // Mid cache (16..32 MiB): 5% OwnerGen carved strictly inside budget.
+    let mid = Config::default().cache_bytes(20 * 1024 * 1024);
+    let (page, row, og) = mid.effective_cache_budgets();
+    assert_eq!(page + row + og, mid.cache_bytes);
+    assert_eq!(row, 0);
+    assert_eq!(og, mid.cache_bytes / 20);
+
+    // Production default (64 MiB): 15% HotRowCache + 5% OwnerGen strictly inside 64 MiB.
+    let def = Config::default();
+    let (page, row, og) = def.effective_cache_budgets();
+    assert_eq!(page + row + og, def.cache_bytes);
+    assert_eq!(row, (def.cache_bytes / 20) * 3);
+    assert_eq!(og, def.cache_bytes / 20);
+
+    // Large cache (1 GiB): HotRowCache capped at 64 MiB, OwnerGen capped at 16 MiB.
+    let big = Config::default().cache_bytes(1024 * 1024 * 1024);
+    let (page, row, og) = big.effective_cache_budgets();
+    assert_eq!(page + row + og, big.cache_bytes);
+    assert_eq!(row, 64 * 1024 * 1024);
+    assert_eq!(og, 16 * 1024 * 1024);
+
+    // Explicit row_cache_bytes or owner_gen_cache_bytes: caller's exact numbers respected.
+    let explicit = Config::default()
+        .cache_bytes(64 * 1024 * 1024)
+        .row_cache_bytes(4 * 1024 * 1024);
+    assert_eq!(
+        explicit.effective_cache_budgets(),
+        (64 * 1024 * 1024, 4 * 1024 * 1024, 0)
+    );
+}
+
+
 

@@ -9,7 +9,7 @@ use ethrexdb::{
     AccountState, Address, At, BlockId, Config, Database, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH,
     EthrexAccountUpdate, EthrexStateStore, EthrexTrieBatch, FaultInjectingMemoryStore, H256,
     NibblePath, NodeKey, U256, encode_ethrex_flat_account_key, encode_ethrex_flat_storage_key,
-    encode_ethrex_storage_node_key, hash_address, hash_slot, keccak256,
+    encode_ethrex_storage_node_key, hash_address, hash_slot, keccak256, verify_mpt_proof,
 };
 
 fn addr(n: u8) -> Address {
@@ -322,4 +322,143 @@ fn ethrex_adapter_state_view_trie_db_and_apply_account_updates_end_to_end() {
         assert_eq!(v3.storage_at(&a2, &s1).unwrap(), Some(U256::from_u64(888)));
     }
     assert!(adapter.database().audit_allocator().is_ok());
+}
+
+#[test]
+fn ethrex_adapter_v2_buffered_uring_apply_updates_proofs_and_reopen() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let db_path = dir.path().join("adapter_v2.db");
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .async_checkpoint(false);
+    let genesis = BlockId {
+        number: 0,
+        hash: keccak256(b"v2-adapter-gen"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+
+    let store = EthrexStateStore::create_v2_buffered_path(&db_path, cfg, genesis).unwrap();
+    assert!(store.is_format_v2());
+
+    let a1 = addr(1);
+    let a2 = addr(2);
+    let s1 = raw_slot(10);
+    let s2 = raw_slot(20);
+
+    // Block 1: create two accounts with storage slots via `apply_account_updates_v2` (zero trie nodes!).
+    let r1 = store
+        .apply_account_updates_v2(
+            genesis,
+            1,
+            keccak256(b"v2-adapter-b1"),
+            &[
+                EthrexAccountUpdate {
+                    address: a1,
+                    removed: false,
+                    info: Some(AccountState {
+                        nonce: 1,
+                        balance: U256::from_u64(10_000),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                    added_storage: vec![(s1, U256::from_u64(111)), (s2, U256::from_u64(222))],
+                    removed_storage: false,
+                },
+                EthrexAccountUpdate {
+                    address: a2,
+                    removed: false,
+                    info: Some(AccountState {
+                        nonce: 2,
+                        balance: U256::from_u64(20_000),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                    added_storage: vec![(s1, U256::from_u64(333))],
+                    removed_storage: false,
+                },
+            ],
+        )
+        .unwrap();
+    assert_ne!(r1.state_root, EMPTY_TRIE_HASH);
+
+    // Block 2: same-block delete + recreate on a1, zero-slot delete on a2!
+    let r2 = store
+        .apply_account_updates_v2(
+            r1.visible.block,
+            2,
+            keccak256(b"v2-adapter-b2"),
+            &[
+                EthrexAccountUpdate::removed(a1),
+                EthrexAccountUpdate {
+                    address: a1,
+                    removed: false,
+                    info: Some(AccountState {
+                        nonce: 9,
+                        balance: U256::from_u64(99_999),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                    added_storage: vec![(s1, U256::from_u64(777))],
+                    removed_storage: false,
+                },
+                EthrexAccountUpdate {
+                    address: a2,
+                    removed: false,
+                    info: None,
+                    added_storage: vec![(s1, U256::ZERO)],
+                    removed_storage: false,
+                },
+            ],
+        )
+        .unwrap();
+
+    // Verify direct typed reads + on-demand Yellow Paper proofs before checkpoint!
+    let view = store.state_view(At::Head).unwrap();
+    let st1 = view.get_account_direct(hash_address(&a1)).unwrap().unwrap();
+    assert_eq!(st1.nonce, 9);
+    assert_eq!(
+        view.get_storage_direct(hash_address(&a1), hash_slot(s1.as_bytes()))
+            .unwrap(),
+        Some(U256::from_u64(777).0)
+    );
+    assert_eq!(
+        view.get_storage_direct(hash_address(&a1), hash_slot(s2.as_bytes()))
+            .unwrap(),
+        None
+    );
+    let st2 = view.get_account_direct(hash_address(&a2)).unwrap().unwrap();
+    assert_eq!(st2.storage_root, EMPTY_TRIE_HASH);
+
+    let proof1 = view.get_proof_v2(&a1, &[s1, s2]).unwrap();
+    assert_eq!(
+        verify_mpt_proof(
+            r2.state_root,
+            &NibblePath::from_account(hash_address(&a1)),
+            &proof1.account_proof,
+        )
+        .unwrap(),
+        Some(st1.encode_rlp())
+    );
+    assert_eq!(proof1.storage_proofs[0].value, U256::from_u64(777));
+    assert_eq!(proof1.storage_proofs[1].value, U256::ZERO);
+    assert_eq!(
+        verify_mpt_proof(
+            st1.storage_root,
+            &NibblePath::from_h256(&hash_slot(s2.as_bytes()).0),
+            &proof1.storage_proofs[1].proof,
+        )
+        .unwrap(),
+        None
+    );
+
+    // Checkpoint, streaming verify, close & reopen via `open_buffered_path`!
+    store.checkpoint_through(r2.visible.block.hash).unwrap();
+    assert_eq!(store.verify_inline_merkle_v2().unwrap(), r2.state_root);
+    drop(view);
+    drop(store);
+
+    let reopened = EthrexStateStore::open_buffered_path(&db_path, cfg).unwrap();
+    assert!(reopened.is_format_v2());
+    assert_eq!(reopened.verify_inline_merkle_v2().unwrap(), r2.state_root);
+    reopened.database().audit_allocator().unwrap();
 }

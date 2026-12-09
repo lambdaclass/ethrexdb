@@ -558,13 +558,13 @@ pub struct ParsedBranch {
 }
 
 impl ParsedBranch {
-    /// Route `target` through this pre-parsed branch using L1-resident `u64` binary search,
-    /// falling back to exact suffix comparison in `page` only on a 64-bit prefix tie.
+    /// Route `target` through this pre-parsed branch returning child slot index `0..=n`
+    /// (`0` = `leftmost`, `i + 1` = `children[i]`).
     #[inline]
-    pub fn child_for(&self, page: &AlignedPage, target: &DbKey) -> PageRef {
+    pub fn child_index(&self, page: &AlignedPage, target: &DbKey) -> usize {
         let n = self.fast_keys.len();
         if n == 0 {
-            return self.leftmost;
+            return 0;
         }
         let p = self.prefix.len();
         if p > 0 {
@@ -576,9 +576,9 @@ impl ParsedBranch {
                 min_n,
             );
             match ord {
-                Ordering::Greater => return self.leftmost,
-                Ordering::Less => return self.children[n - 1],
-                Ordering::Equal if t_len < p => return self.leftmost,
+                Ordering::Greater => return 0,
+                Ordering::Less => return n,
+                Ordering::Equal if t_len < p => return 0,
                 Ordering::Equal => {}
             }
         }
@@ -625,11 +625,36 @@ impl ParsedBranch {
                 hi = mid;
             }
         }
-        if lo == 0 {
+        lo
+    }
+
+    /// Route `target` through this pre-parsed branch using L1-resident `u64` binary search,
+    /// falling back to exact suffix comparison in `page` only on a 64-bit prefix tie.
+    #[inline]
+    pub fn child_for(&self, page: &AlignedPage, target: &DbKey) -> PageRef {
+        let idx = self.child_index(page, target);
+        if idx == 0 {
             self.leftmost
         } else {
-            self.children[lo - 1]
+            self.children[idx - 1]
         }
+    }
+
+    /// Return all child `PageRef`s whose key interval overlaps `[lo, hi]` using two O(log n)
+    /// L1-resident `u64` binary searches (zero linear key decoding!).
+    #[inline]
+    pub fn overlapping_children(&self, page: &AlignedPage, lo: &DbKey, hi: &DbKey) -> Vec<PageRef> {
+        let i_lo = self.child_index(page, lo);
+        let i_hi = self.child_index(page, hi);
+        let mut out = Vec::with_capacity(i_hi - i_lo + 1);
+        for idx in i_lo..=i_hi {
+            if idx == 0 {
+                out.push(self.leftmost);
+            } else {
+                out.push(self.children[idx - 1]);
+            }
+        }
+        out
     }
 }
 
@@ -1145,6 +1170,98 @@ impl<'a> KvPageView<'a> {
             }
         }
         None
+    }
+
+    /// Raw packed-byte binary search returning the smallest directory index `0..=len()` whose
+    /// key is `>= target` (zero `NibblePath` allocations during range scans!).
+    pub fn lower_bound(&self, target: &DbKey) -> usize {
+        let n = self.len();
+        if n == 0 {
+            return 0;
+        }
+        match self.cmp_prefix_against_target(target) {
+            Ordering::Greater => return 0,
+            Ordering::Less => return n,
+            Ordering::Equal => {}
+        }
+
+        let p = self.prefix.len();
+        let target_nibbles = target.path.len() - p;
+        let target_tag = target.tag as u8;
+        let sliced_buf: NibblePath;
+        let target_suffix: &[u8] = if (p & 1) == 0 {
+            &target.path.packed_bytes()[p / 2..]
+        } else {
+            sliced_buf = target.path.slice(p, target.path.len());
+            sliced_buf.packed_bytes()
+        };
+
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.cmp_entry_suffix(mid, target_suffix, target_nibbles, target_tag) == Ordering::Less
+            {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Route a key through a `BranchPage`, returning child slot index `0..=len()`.
+    pub fn child_index(&self, target: &DbKey) -> usize {
+        debug_assert_eq!(self.header.kind, PageKind::Branch);
+        let n = self.len();
+        if n == 0 {
+            return 0;
+        }
+        match self.cmp_prefix_against_target(target) {
+            Ordering::Greater => return 0,
+            Ordering::Less => return n,
+            Ordering::Equal => {}
+        }
+        let p = self.prefix.len();
+        let target_nibbles = target.path.len() - p;
+        let target_tag = target.tag as u8;
+        let sliced_buf: NibblePath;
+        let target_suffix: &[u8] = if (p & 1) == 0 {
+            &target.path.packed_bytes()[p / 2..]
+        } else {
+            sliced_buf = target.path.slice(p, target.path.len());
+            sliced_buf.packed_bytes()
+        };
+
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.cmp_entry_suffix(mid, target_suffix, target_nibbles, target_tag)
+                != Ordering::Greater
+            {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Return all child `PageRef`s of a `BranchPage` whose key interval overlaps `[lo, hi]` using
+    /// O(log n) packed-byte binary search.
+    pub fn overlapping_children(&self, lo: &DbKey, hi: &DbKey) -> Vec<PageRef> {
+        let i_lo = self.child_index(lo);
+        let i_hi = self.child_index(hi);
+        let mut out = Vec::with_capacity(i_hi - i_lo + 1);
+        for idx in i_lo..=i_hi {
+            if idx == 0 {
+                out.push(self.header.aux_ref);
+            } else {
+                out.push(PageRef::decode(self.value_at(idx - 1)));
+            }
+        }
+        out
     }
 
     /// Route a key through a `BranchPage`: descend through last fence `<= key`, else `aux_ref`.

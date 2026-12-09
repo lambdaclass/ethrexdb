@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use ethrexdb::{
     AccountHash, AccountState, At, BlockId, BulkConfig, BulkError, Config, Database, DbKey,
-    EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, FlatBlockUpdate, PageStore, PathUpdate, PosixFileStore,
-    SlotHash, StateDiff, U256, keccak256,
+    EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, FlatBlockUpdate, NibblePath, PageStore, PathUpdate,
+    PosixFileStore, SlotHash, StateDiff, U256, keccak256, verify_mpt_proof,
 };
 use ethrexdb::codec::{FlatAccountRow, FlatStorageRow};
 
@@ -28,6 +28,7 @@ enum Workload {
     RandomWrite,
     BlockCommit,
     MerkleV2,
+    GigagasV2,
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +128,7 @@ fn parse_args() -> Args {
                     "random-write" => Workload::RandomWrite,
                     "block-commit" => Workload::BlockCommit,
                     "merkle-v2" => Workload::MerkleV2,
+                    "gigagas-v2" => Workload::GigagasV2,
                     other => panic!("unknown workload: {other}"),
                 };
             }
@@ -429,6 +431,13 @@ fn main() {
         }
         return;
     }
+    if args.workload == Workload::GigagasV2 {
+        run_gigagas_v2(&db_path, &args);
+        if cleanup {
+            let _ = std::fs::remove_file(&db_path);
+        }
+        return;
+    }
 
     let t_setup = Instant::now();
     let db = if args.reuse_db && db_path.exists() {
@@ -463,7 +472,7 @@ fn main() {
         Workload::PointGet => run_point_get(&db, &args, tree_stats, setup_ms),
         Workload::RandomWrite => run_random_write(&db, &args, tree_stats, setup_ms),
         Workload::BlockCommit => run_block_commit(&db, &args, tree_stats, setup_ms),
-        Workload::MerkleV2 => unreachable!(),
+        Workload::MerkleV2 | Workload::GigagasV2 => unreachable!(),
     }
 
     drop(db);
@@ -1172,6 +1181,10 @@ fn run_merkle_v2(db_path: &Path, args: &Args) {
     let mut rng = Rng64::new(args.seed);
     let mut commit_ns = Vec::with_capacity(args.blocks);
     let mut total_dirty_buckets = 0usize;
+    if args.cold {
+        db.clear_cache();
+        let _ = db.advise_dontneed();
+    }
     let t_run = Instant::now();
 
     for b in 1..=args.blocks {
@@ -1217,12 +1230,15 @@ fn run_merkle_v2(db_path: &Path, args: &Args) {
     let head = db.head_block();
     db.checkpoint_through(head.hash).expect("final checkpoint");
     let wall_s = t_run.elapsed().as_secs_f64();
+    commit_ns.sort_unstable();
+    let t_ver = Instant::now();
     let verified_root = db.verify_inline_merkle_v2().expect("verify_inline_merkle_v2");
+    let verify_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(verified_root, head.state_root);
     let rss_kib = peak_rss_kib();
 
     println!(
-        "MerkleV2 ({} blocks x {} ops, {} accts / {} slots, H={}, format=v{}) [{:?}] | bulk={:.0}ms file={:.2}MiB entries={} fill={:.1}% | commit_v2 p50={:.2}ms p95={:.2}ms p99={:.2}ms avg_dirty_buckets={:.1} | wall={:.2}s ({:.1} blks/s) | verified_root={:?} gen_root={:?} | RSS={} KiB",
+        "MerkleV2 ({} blocks x {} ops, {} accts / {} slots, H={}, format=v{}) [{:?}] | bulk={:.0}ms file={:.2}MiB entries={} fill={:.1}% | commit_v2 p50={:.2}ms p95={:.2}ms p99={:.2}ms avg_dirty_buckets={:.1} | wall={:.2}s ({:.1} blks/s) | verify={:.1}ms root={:?} gen_root={:?} | RSS={} KiB",
         args.blocks,
         args.slots_per_block,
         args.num_accounts,
@@ -1240,8 +1256,257 @@ fn run_merkle_v2(db_path: &Path, args: &Args) {
         total_dirty_buckets as f64 / args.blocks.max(1) as f64,
         wall_s,
         args.blocks as f64 / wall_s.max(1e-9),
+        verify_ms,
         verified_root,
         gen_root,
+        rss_kib,
+    );
+}
+
+/// Glamsterdam / Gigagas Format v2 stress benchmark:
+/// - `args.num_accounts` normal accounts + 4 mega-contracts with `10,000` storage slots EACH
+///   (exercising multi-level adaptive `Tag 5` `SplitBranchAt` anchors).
+/// - Heavy `args.slots_per_block` (e.g. `1,000–2,000`) mutated slots/block (20% hitting the
+///   10,000-slot mega-contracts, 80% across normal accounts) with block-wide coalesced prefetch +
+///   parallel storage & state merkleization.
+/// - Concurrent `args.readers` threads running `get_account_direct`, `get_storage_direct`, and
+///   verified `get_proof_v2` alongside active async checkpoints.
+fn run_gigagas_v2(db_path: &Path, args: &Args) {
+    if db_path.exists() {
+        let _ = std::fs::remove_file(db_path);
+    }
+    const NUM_MEGA: usize = 4;
+    const MEGA_SLOTS: usize = 10_000;
+    let slots_per_acct = args
+        .num_slots
+        .checked_div(args.num_accounts)
+        .map_or(1, |v| v.max(1));
+
+    let t_gen = Instant::now();
+    let mut flat_accounts = Vec::with_capacity(args.num_accounts + NUM_MEGA);
+    let mut mega_accts = Vec::with_capacity(NUM_MEGA);
+    for m in 0..NUM_MEGA {
+        let a = AccountHash(keccak256(&format!("gigagas-mega-{m}").into_bytes()));
+        mega_accts.push(a);
+        let mut slots = Vec::with_capacity(MEGA_SLOTS);
+        for s_idx in 0..MEGA_SLOTS {
+            let mut buf = [0u8; 16];
+            buf[..8].copy_from_slice(&(m as u64 + 1_000_000).to_le_bytes());
+            buf[8..16].copy_from_slice(&(s_idx as u64).to_le_bytes());
+            slots.push((SlotHash(keccak256(&buf)), U256::from_u64((s_idx + 1) as u64)));
+        }
+        flat_accounts.push((
+            a,
+            AccountState {
+                nonce: 1,
+                balance: U256::from_u64(1_000_000),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: keccak256(b"mega-erc20"),
+            },
+            slots,
+        ));
+    }
+    for a_idx in 0..args.num_accounts {
+        let a = acct_key(a_idx);
+        let mut slots = Vec::with_capacity(slots_per_acct);
+        for s_idx in 0..slots_per_acct {
+            slots.push((
+                slot_key(a_idx, s_idx),
+                U256::from_u64((a_idx * 100 + s_idx + 1) as u64),
+            ));
+        }
+        flat_accounts.push((
+            a,
+            AccountState {
+                nonce: (a_idx as u64) + 1,
+                balance: U256::from_u64(((a_idx + 1) * 1000) as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            slots,
+        ));
+    }
+
+    flat_accounts.sort_unstable_by_key(|(a, _, _)| *a);
+    let store = open_store(args.backend, db_path, true, args.queue_depth, args.workers);
+    let cfg = Config {
+        cache_bytes: args.cache_bytes,
+        row_cache_bytes: args.row_cache_bytes,
+        owner_gen_cache_bytes: args.owner_gen_cache_bytes,
+        pin_upper_branches: args.pin_upper_branches,
+        ring_capacity: 64,
+        overlay_budget_bytes: 512 * 1024 * 1024,
+        auto_checkpoint: args.async_checkpoint,
+        async_checkpoint: args.async_checkpoint,
+        checkpoint_lag: Some(args.checkpoint_lag),
+        max_pending_sealed: args.max_pending_sealed,
+    };
+    let bulk_cfg = BulkConfig {
+        target_leaf_fill: args.target_fill,
+        ..Default::default()
+    };
+    let (db, bstats, _gen_root) = Database::bulk_load_v2_streaming(
+        store,
+        cfg,
+        0,
+        keccak256(b"gigagas-v2-genesis"),
+        bulk_cfg,
+        flat_accounts.into_iter().map(Ok::<_, BulkError>),
+    )
+    .expect("bulk_load_v2_streaming");
+    let setup_ms = t_gen.elapsed().as_secs_f64() * 1000.0;
+    let file_bytes = std::fs::metadata(db_path).map_or(0, |m| m.len());
+
+    if args.cold {
+        db.clear_cache();
+        let _ = db.advise_dontneed();
+    }
+
+    let db = Arc::new(db);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_ops = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let proof_ops = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let num_readers = args.readers;
+
+    let mut commit_ns = Vec::with_capacity(args.blocks);
+    let mut total_dirty_buckets = 0usize;
+    let t_run = Instant::now();
+
+    std::thread::scope(|scope| {
+        let mut r_handles = Vec::with_capacity(num_readers);
+        for rid in 0..num_readers {
+            let db_r = Arc::clone(&db);
+            let stop_r = Arc::clone(&stop);
+            let rops_r = Arc::clone(&reader_ops);
+            let pops_r = Arc::clone(&proof_ops);
+            let num_accts = args.num_accounts;
+            let seed = args.seed;
+            r_handles.push(scope.spawn(move || {
+                let mut trng = Rng64::new(seed ^ ((rid as u64 + 1) * 0x9e37_79b9));
+                let mut local_ops = 0u64;
+                let mut local_proofs = 0u64;
+                while !stop_r.load(std::sync::atomic::Ordering::Relaxed) {
+                    let snap = db_r.begin_read(At::Head).expect("reader begin_read");
+                    for step in 0..64u64 {
+                        let a_idx = trng.gen_range(num_accts);
+                        let a = acct_key(a_idx);
+                        let s = slot_key(a_idx, trng.gen_range(slots_per_acct));
+                        let _ = snap.get_account_direct(a).expect("reader acct");
+                        let _ = snap.get_storage_direct(a, s).expect("reader slot");
+                        local_ops += 2;
+                        if step == 0 {
+                            let proof = snap.get_proof_v2(a, &[]).expect("reader proof");
+                            let st = proof.state.expect("acct exists");
+                            let ok = verify_mpt_proof(
+                                snap.state_root(),
+                                &NibblePath::from_account(a),
+                                &proof.account_proof,
+                            )
+                            .expect("verify proof");
+                            assert_eq!(ok, Some(st.encode_rlp()));
+                            local_proofs += 1;
+                        }
+                    }
+                }
+                rops_r.fetch_add(local_ops, std::sync::atomic::Ordering::Relaxed);
+                pops_r.fetch_add(local_proofs, std::sync::atomic::Ordering::Relaxed);
+            }));
+        }
+
+        let mut rng = Rng64::new(args.seed);
+        for b in 1..=args.blocks {
+            let mut accounts = Vec::new();
+            let mut storage = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let ops_in_block = args.slots_per_block.max(1);
+            for op in 0..ops_in_block {
+                if op.is_multiple_of(5) {
+                    // 20% hit the 10,000-slot USDT/WETH-style mega-contracts!
+                    let m = rng.gen_range(NUM_MEGA);
+                    let a = mega_accts[m];
+                    let s_idx = rng.gen_range(MEGA_SLOTS);
+                    let mut buf = [0u8; 16];
+                    buf[..8].copy_from_slice(&(m as u64 + 1_000_000).to_le_bytes());
+                    buf[8..16].copy_from_slice(&(s_idx as u64).to_le_bytes());
+                    let s = SlotHash(keccak256(&buf));
+                    storage.push((a, vec![(s, Some(U256::from_u64(rng.next_u64() | 1)))]));
+                } else {
+                    let a_idx = rng.gen_range(args.num_accounts);
+                    let a = acct_key(a_idx);
+                    let s = slot_key(a_idx, rng.gen_range(slots_per_acct));
+                    if seen.insert(a) {
+                        accounts.push((
+                            a,
+                            Some(AccountState {
+                                nonce: (b as u64) + (a_idx as u64),
+                                balance: U256::from_u64((b as u64) * 1000),
+                                storage_root: EMPTY_TRIE_HASH,
+                                code_hash: EMPTY_KECCAK_HASH,
+                            }),
+                        ));
+                    }
+                    storage.push((a, vec![(s, Some(U256::from_u64(rng.next_u64() | 1)))]));
+                }
+            }
+            let parent = db.head_block();
+            let t0 = Instant::now();
+            let receipt = db
+                .commit_flat_v2(FlatBlockUpdate {
+                    parent,
+                    block_number: b as u64,
+                    block_hash: keccak256(&(b as u64 + 0x4444).to_le_bytes()),
+                    accounts,
+                    storage,
+                    wiped_storages: vec![],
+                })
+                .expect("commit_flat_v2 gigagas");
+            commit_ns.push(t0.elapsed().as_nanos() as u64);
+            total_dirty_buckets += receipt.dirty_state_buckets;
+        }
+
+        let head = db.head_block();
+        db.checkpoint_through(head.hash).expect("final gigagas checkpoint");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for h in r_handles {
+            h.join().expect("reader thread");
+        }
+    });
+
+    let wall_s = t_run.elapsed().as_secs_f64();
+    commit_ns.sort_unstable();
+    let head = db.head_block();
+    let t_ver = Instant::now();
+    let verified_root = db.verify_inline_merkle_v2().expect("streaming verify_inline_merkle_v2");
+    let verify_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(verified_root, head.state_root);
+    let rss_kib = peak_rss_kib();
+    let rops = reader_ops.load(std::sync::atomic::Ordering::Relaxed);
+    let pops = proof_ops.load(std::sync::atomic::Ordering::Relaxed);
+    let total_write_ops = (args.blocks * args.slots_per_block.max(1)) as f64;
+
+    println!(
+        "GigagasV2 ({} blks x {} ops, {} accts + {}x{}k mega-contracts, {} readers, cold={}) [{:?}] | bulk={:.0}ms file={:.2}MiB entries={} fill={:.1}% | commit_v2 p50={:.2}ms p95={:.2}ms p99={:.2}ms dirty_b={:.1} | {:.1} blks/s ({:.0} writes/s) | readers={:.0} ops/s ({} proofs verified) | stream_verify={:.1}ms | RSS={} KiB",
+        args.blocks,
+        args.slots_per_block,
+        args.num_accounts,
+        NUM_MEGA,
+        MEGA_SLOTS / 1000,
+        num_readers,
+        args.cold,
+        args.backend,
+        setup_ms,
+        file_bytes as f64 / (1024.0 * 1024.0),
+        bstats.entries,
+        bstats.leaf_fill_factor * 100.0,
+        percentile_us(&commit_ns, 0.50) / 1000.0,
+        percentile_us(&commit_ns, 0.95) / 1000.0,
+        percentile_us(&commit_ns, 0.99) / 1000.0,
+        total_dirty_buckets as f64 / args.blocks.max(1) as f64,
+        args.blocks as f64 / wall_s.max(1e-9),
+        total_write_ops / wall_s.max(1e-9),
+        rops as f64 / wall_s.max(1e-9),
+        pops,
+        verify_ms,
         rss_kib,
     );
 }

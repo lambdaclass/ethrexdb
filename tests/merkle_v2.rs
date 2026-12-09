@@ -1071,3 +1071,131 @@ fn format_v2_concurrent_16_thread_readers_proofs_and_async_writer_stress() {
     db.audit_allocator().unwrap();
     db.shutdown().unwrap();
 }
+
+#[test]
+fn format_v2_streaming_cursor_and_parallel_storage_merkleization_on_multi_mega_contracts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("m4_parallel_stream.db");
+    let store = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+
+    let mut model_accounts: BTreeMap<AccountHash, AccountState> = BTreeMap::new();
+    let mut model_storages: BTreeMap<AccountHash, BTreeMap<SlotHash, U256>> = BTreeMap::new();
+    let mut flat_input: Vec<BulkFlatAccount> = Vec::new();
+
+    // 4 mega-contracts (200 slots each -> SplitBranchAt Tag 5) + 400 regular contracts.
+    let mut megas = Vec::new();
+    for m in 0..4u64 {
+        let a = AccountHash(keccak256(&format!("m4-mega-{m}").into_bytes()));
+        megas.push(a);
+        let mut svec = Vec::new();
+        let mut smap = BTreeMap::new();
+        for s_idx in 0..200u64 {
+            let s = SlotHash(keccak256(&format!("m4-ms-{m}-{s_idx}").into_bytes()));
+            let v = U256::from_u64(m * 10_000 + s_idx + 1);
+            svec.push((s, v));
+            smap.insert(s, v);
+        }
+        let st = AccountState {
+            nonce: m + 1,
+            balance: U256::from_u64(500_000 + m),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: keccak256(b"m4-mega-code"),
+        };
+        model_accounts.insert(a, st);
+        model_storages.insert(a, smap);
+        flat_input.push((a, st, svec));
+    }
+
+    let mut regulars = Vec::new();
+    for i in 0..400u64 {
+        let a = AccountHash(keccak256(&format!("m4-reg-{i}").into_bytes()));
+        regulars.push(a);
+        let mut svec = Vec::new();
+        let mut smap = BTreeMap::new();
+        for j in 0..5u64 {
+            let s = SlotHash(keccak256(&format!("m4-rs-{i}-{j}").into_bytes()));
+            let v = U256::from_u64(i * 10 + j + 1);
+            svec.push((s, v));
+            smap.insert(s, v);
+        }
+        let st = AccountState {
+            nonce: i + 1,
+            balance: U256::from_u64(i * 100 + 7),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        model_accounts.insert(a, st);
+        model_storages.insert(a, smap);
+        flat_input.push((a, st, svec));
+    }
+
+    flat_input.sort_unstable_by_key(|(a, _, _)| *a);
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .async_checkpoint(false);
+    let (db, bstats, root0) = Database::bulk_load_v2_streaming(
+        store,
+        cfg,
+        0,
+        keccak256(b"m4-gen"),
+        BulkConfig::default(),
+        flat_input.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(root0, oracle_state_root(&model_accounts, &model_storages));
+
+    // Drop cache so block-wide `prefetch_ranges` + parallel storage merkleization runs cold!
+    db.clear_cache();
+
+    // Mutate ALL 4 mega-contracts + 32 regular contracts in ONE block (triggers parallel storage
+    // merkleization, batched sibling Tag 5 anchor loads, and zero-BTreeMap sorted merges!).
+    let mut storage_deltas = Vec::new();
+    for (m, &a) in megas.iter().enumerate() {
+        let s_upd = SlotHash(keccak256(&format!("m4-ms-{m}-42").into_bytes()));
+        let s_del = SlotHash(keccak256(&format!("m4-ms-{m}-7").into_bytes()));
+        let s_new = SlotHash(keccak256(&format!("m4-ms-new-{m}").into_bytes()));
+        let v_upd = U256::from_u64(0xbeef + m as u64);
+        let v_new = U256::from_u64(0xcafe + m as u64);
+        let smap = model_storages.get_mut(&a).unwrap();
+        smap.insert(s_upd, v_upd);
+        smap.remove(&s_del);
+        smap.insert(s_new, v_new);
+        storage_deltas.push((a, vec![(s_upd, Some(v_upd)), (s_del, None), (s_new, Some(v_new))]));
+    }
+    for (idx, &a) in regulars.iter().take(32).enumerate() {
+        let s = SlotHash(keccak256(&format!("m4-rs-{idx}-0").into_bytes()));
+        let v = U256::from_u64(999_000 + idx as u64);
+        model_storages.get_mut(&a).unwrap().insert(s, v);
+        storage_deltas.push((a, vec![(s, Some(v))]));
+    }
+
+    let r1 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db.head_block(),
+            block_number: 1,
+            block_hash: keccak256(b"m4-b1"),
+            accounts: Vec::new(),
+            storage: storage_deltas,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    let exp1 = oracle_state_root(&model_accounts, &model_storages);
+    assert_eq!(r1.state_root, exp1);
+    db.checkpoint_through(r1.visible.block.hash).unwrap();
+
+    // Verify constant-RAM streaming verifier AND streaming cursor strict key ordering!
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), exp1);
+    let mut prev_key: Option<ethrexdb::DbKey> = None;
+    let mut streamed_count = 0u64;
+    db.visit_durable_entries_streaming(|k, _v| {
+        if let Some(prev) = prev_key {
+            assert!(k > prev, "streamed keys must be strictly ascending");
+        }
+        prev_key = Some(k);
+        streamed_count += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert!(streamed_count >= bstats.entries);
+    db.audit_allocator().unwrap();
+}

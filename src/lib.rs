@@ -31,13 +31,17 @@ pub use db::{
 pub use diff::{DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key};
 pub use ethrex_adapter::{
     Address, EthrexAccountUpdate, EthrexStateStore, EthrexStateView, EthrexTrieBatch, EthrexTrieDb,
-    build_state_diff_from_account_updates, encode_ethrex_flat_account_key,
-    encode_ethrex_flat_storage_key, encode_ethrex_storage_node_key,
+    build_flat_block_update_from_account_updates, build_state_diff_from_account_updates,
+    encode_ethrex_flat_account_key, encode_ethrex_flat_storage_key,
+    encode_ethrex_storage_node_key,
 };
 pub use io::fault::{FaultInjectingMemoryStore, InjectedFault};
 pub use io::posix::PosixFileStore;
 #[cfg(target_os = "linux")]
-pub use io::uring::{DEFAULT_URING_QUEUE_DEPTH, IoUringDirectStore};
+pub use io::uring::{
+    DEFAULT_URING_QUEUE_DEPTH, IoUringDirectStore, RECOMMENDED_ETHREX_QUEUE_DEPTH,
+    RECOMMENDED_ETHREX_WORKERS,
+};
 pub use io::{IoError, IoStatsSnapshot, PageStore, ReadBatch, WritePage};
 pub use key::{
     AccountHash, DbKey, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, KeyError, KeyTag, NibblePath,

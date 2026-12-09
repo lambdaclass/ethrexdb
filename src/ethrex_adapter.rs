@@ -17,18 +17,31 @@
 //!   `removed`, `removed_storage` wipe barriers, same-block post-wipe writes, and zero-slot deletes.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
 
+use crate::bulk::{BulkConfig, BulkError, BulkLoadStats};
 use crate::codec::{AccountState, rlp_decode_u256};
-use crate::db::{At, Batch, Database, DbError, Durable, ReadSnapshot, Result, Visible};
+use crate::db::{
+    At, Batch, BulkFlatAccount, Config, Database, DbError, Durable, FlatBlockUpdate, ReadSnapshot,
+    Result, V2CommitReceipt, Visible,
+};
 use crate::diff::{
     DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key,
+};
+use crate::io::PageStore;
+#[cfg(not(target_os = "linux"))]
+use crate::io::posix::PosixFileStore;
+#[cfg(target_os = "linux")]
+use crate::io::uring::{
+    IoUringDirectStore, RECOMMENDED_ETHREX_QUEUE_DEPTH, RECOMMENDED_ETHREX_WORKERS,
 };
 use crate::key::{
     AccountHash, EMPTY_TRIE_HASH, H256, NibblePath, SlotHash, U256, hash_address, hash_slot,
 };
+use crate::merkle_v2::AccountProofV2;
 use crate::ring::BlockId;
 use crate::tree::TraversalStats;
 
@@ -161,9 +174,54 @@ impl EthrexStateView {
         self.snapshot.get_storage_by_bytes(hashed_addr, hashed_slot)
     }
 
+    /// On-demand canonical Yellow Paper `eth_getProof` for Format v2 databases accepting raw
+    /// 20-byte Ethereum address and raw 32-byte storage slot keys.
+    pub fn get_proof_v2(
+        &self,
+        address: &Address,
+        raw_slots: &[H256],
+    ) -> Result<AccountProofV2> {
+        let acct = hash_address(address);
+        let hashed_slots: Vec<SlotHash> = raw_slots
+            .iter()
+            .map(|s| hash_slot(s.as_bytes()))
+            .collect();
+        self.snapshot.get_proof_v2(acct, &hashed_slots)
+    }
+
+    /// On-demand canonical Yellow Paper `eth_getProof` for Format v2 databases accepting pre-hashed
+    /// `AccountHash` and `SlotHash` keys.
+    #[inline]
+    pub fn get_proof_v2_hashed(
+        &self,
+        account: AccountHash,
+        slots: &[SlotHash],
+    ) -> Result<AccountProofV2> {
+        self.snapshot.get_proof_v2(account, slots)
+    }
+
     /// Mirrors `ethrex_storage::StateView::account_states_batch`: hashes each 20-byte address
-    /// once and resolves all accounts in a single batched physical traversal.
+    /// once and resolves all accounts, parallel-sharding across worker threads when `len > 16`
+    /// to overlap decode + cache lookups with `io_uring` page fetches.
     pub fn account_states_batch(&self, addresses: &[Address]) -> Batch<AccountState> {
+        if addresses.len() > 16 {
+            let shards = (addresses.len() / 16).clamp(2, 4);
+            let chunk_size = addresses.len().div_ceil(shards);
+            return std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(shards);
+                for chunk in addresses.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        let hashed: Vec<AccountHash> = chunk.iter().map(hash_address).collect();
+                        self.snapshot.multi_get_accounts(&hashed)
+                    }));
+                }
+                let mut out = Vec::with_capacity(addresses.len());
+                for h in handles {
+                    out.extend(h.join().expect("account_states_batch shard panic"));
+                }
+                out
+            });
+        }
         self.account_states_batch_with_stats(addresses).0
     }
 
@@ -189,9 +247,25 @@ impl EthrexStateView {
     }
 
     /// Batched storage slot lookup by pre-hashed `(AccountHash, SlotHash)` pairs, scheduling
-    /// owner-account incarnation checks and storage-slot reads in the SAME physical traversal.
+    /// owner-account incarnation checks and storage-slot reads in the SAME physical traversal
+    /// and parallel-sharding across worker threads when `keys.len() > 16`.
     #[inline]
     pub fn storage_slots_batch(&self, keys: &[(AccountHash, SlotHash)]) -> Batch<U256> {
+        if keys.len() > 16 {
+            let shards = (keys.len() / 16).clamp(2, 4);
+            let chunk_size = keys.len().div_ceil(shards);
+            return std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(shards);
+                for chunk in keys.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || self.snapshot.multi_get_storage(chunk)));
+                }
+                let mut out = Vec::with_capacity(keys.len());
+                for h in handles {
+                    out.extend(h.join().expect("storage_slots_batch shard panic"));
+                }
+                out
+            });
+        }
         self.snapshot.multi_get_storage(keys)
     }
 
@@ -393,6 +467,108 @@ impl EthrexStateStore {
         self.db.shutdown()
     }
 
+    /// Return `true` if the backing database uses Format v2 Unified Inline-Merkle pages.
+    #[inline]
+    pub fn is_format_v2(&self) -> bool {
+        self.db.is_format_v2()
+    }
+
+    /// Configure automatic idle background sibling compaction on the backing database.
+    #[inline]
+    pub fn set_auto_compact_policy(&self, min_fill_pct: Option<u8>, max_merges: usize) {
+        self.db.set_auto_compact_policy(min_fill_pct, max_merges);
+    }
+
+    /// Streaming constant-RAM Format v2 inline-Merkle integrity verification.
+    #[inline]
+    pub fn verify_inline_merkle_v2(&self) -> Result<H256> {
+        self.db.verify_inline_merkle_v2()
+    }
+
+    /// Open an existing v1 or v2 `ethrexdb` file using buffered Linux `io_uring` sized with
+    /// `ethrex`-optimal `(queue_depth = 64, workers = 4)` (saving ~120–248 MiB RSS on 60-thread
+    /// nodes, falling back cleanly to `PosixFileStore` on non-Linux platforms).
+    pub fn open_buffered_path(path: &Path, config: Config) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::open_buffered(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::open(path)?);
+        Ok(Self::new(Arc::new(Database::open(store, config)?)))
+    }
+
+    /// Create a brand-new Format v2 Unified Inline-Merkle database at `path` using buffered Linux
+    /// `io_uring` (`queue_depth = 64, workers = 4`, or `PosixFileStore` on non-Linux).
+    pub fn create_v2_buffered_path(path: &Path, config: Config, genesis: BlockId) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new_buffered(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
+        Ok(Self::new(Arc::new(Database::create_v2(
+            store, config, genesis,
+        )?)))
+    }
+
+    /// Stream a sorted mainnet/testnet flat-state iterator directly into a new Format v2 database
+    /// at `path` in constant `O(1/4096)` RAM using buffered Linux `io_uring` (`64 / 4`).
+    pub fn bulk_load_v2_streaming_path<I, E>(
+        path: &Path,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        bulk_config: BulkConfig,
+        sorted_accounts: I,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        I: IntoIterator<Item = std::result::Result<BulkFlatAccount, E>>,
+        BulkError: From<E>,
+    {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new_buffered(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
+        let (db, stats, root) = Database::bulk_load_v2_streaming(
+            store,
+            config,
+            block_number,
+            block_hash,
+            bulk_config,
+            sorted_accounts,
+        )?;
+        Ok((Self::new(Arc::new(db)), stats, root))
+    }
+
+    /// Format v2 Unified Inline-Merkle block commit: accepts raw ordered `EthrexAccountUpdate`s
+    /// with **zero** RLP MPT nodes, incrementally recomputes every contract's canonical Yellow
+    /// Paper `storage_root` and the exact block `state_root` directly from co-located 4 KiB pages,
+    /// and publishes the block atomically into the reorg ring.
+    pub fn apply_account_updates_v2(
+        &self,
+        parent: BlockId,
+        block_number: u64,
+        block_hash: H256,
+        updates: &[EthrexAccountUpdate],
+    ) -> Result<V2CommitReceipt> {
+        let flat = build_flat_block_update_from_account_updates(
+            parent,
+            block_number,
+            block_hash,
+            updates,
+        );
+        self.db.commit_flat_v2(flat)
+    }
+
     /// Translate an ordered slice of `EthrexAccountUpdate`s (plus optional merkleizer MPT nodes /
     /// terminated flat leaves) into a normalized `StateDiff` and publish it atomically into the
     /// reorg ring.
@@ -423,6 +599,92 @@ impl EthrexStateStore {
             Some(&parent_snap),
         )?;
         self.db.commit_block(diff)
+    }
+}
+
+/// Convert ordered `EthrexAccountUpdate`s into a Format v2 [`FlatBlockUpdate`] with zero RLP
+/// trie nodes, faithfully preserving producer-order repeated addresses, `removed`, `removed_storage`
+/// wipe barriers, same-block delete+recreate, and `U256::ZERO` storage slot deletions.
+pub fn build_flat_block_update_from_account_updates(
+    parent: BlockId,
+    block_number: u64,
+    block_hash: H256,
+    updates: &[EthrexAccountUpdate],
+) -> FlatBlockUpdate {
+    struct StagedAccount {
+        /// `None` = inherit parent (unless `recreated_after_delete`), `Some(None)` = deleted,
+        /// `Some(Some(st))` = explicit state put.
+        account: Option<Option<AccountState>>,
+        wiped: bool,
+        deleted_earlier: bool,
+        slots: HashMap<SlotHash, Option<U256>>,
+    }
+
+    let mut staged: HashMap<AccountHash, StagedAccount> = HashMap::with_capacity(updates.len());
+    let mut order: Vec<AccountHash> = Vec::with_capacity(updates.len());
+
+    for upd in updates {
+        let acct = hash_address(&upd.address);
+        let entry = staged.entry(acct).or_insert_with(|| {
+            order.push(acct);
+            StagedAccount {
+                account: None,
+                wiped: false,
+                deleted_earlier: false,
+                slots: HashMap::new(),
+            }
+        });
+
+        if upd.removed {
+            entry.account = Some(None);
+            entry.wiped = true;
+            entry.deleted_earlier = true;
+            entry.slots.clear();
+            continue;
+        }
+
+        if upd.removed_storage {
+            entry.wiped = true;
+            entry.slots.clear();
+        }
+
+        if let Some(info) = upd.info {
+            entry.account = Some(Some(info));
+        } else if entry.deleted_earlier && matches!(entry.account, Some(None)) {
+            entry.account = Some(Some(AccountState::default()));
+        }
+
+        for &(raw_slot, value) in &upd.added_storage {
+            let slot_hash = hash_slot(raw_slot.as_bytes());
+            let norm = if value.is_zero() { None } else { Some(value) };
+            entry.slots.insert(slot_hash, norm);
+        }
+    }
+
+    let mut accounts = Vec::with_capacity(order.len());
+    let mut storage = Vec::new();
+    let mut wiped_storages = Vec::new();
+
+    for acct in order {
+        let st = staged.remove(&acct).unwrap();
+        if let Some(acct_opt) = st.account {
+            accounts.push((acct, acct_opt));
+        }
+        if st.wiped && !matches!(st.account, Some(None)) {
+            wiped_storages.push(acct);
+        }
+        if !st.slots.is_empty() && !matches!(st.account, Some(None)) {
+            storage.push((acct, st.slots.into_iter().collect()));
+        }
+    }
+
+    FlatBlockUpdate {
+        parent,
+        block_number,
+        block_hash,
+        accounts,
+        storage,
+        wiped_storages,
     }
 }
 

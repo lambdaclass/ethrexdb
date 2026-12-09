@@ -2563,6 +2563,34 @@ pub fn scan_range<F>(
     hi: DbKey,
     store: &dyn PageStore,
     cache: &S3FifoPageCache,
+    on_entry: F,
+) -> Result<(), TreeError>
+where
+    F: FnMut(DbKey, &[u8]),
+{
+    scan_range_with_jump(
+        physical_root,
+        max_next_id,
+        lo,
+        hi,
+        store,
+        cache,
+        None,
+        on_entry,
+    )
+}
+
+/// Ordered inclusive range scan `[lo, hi]` accelerated by an optional [`PrefixJumpTable`],
+/// O(log n) `ParsedBranch::overlapping_children` routing, and `KvPageView::lower_bound` leaf seek!
+#[allow(clippy::too_many_arguments)]
+pub fn scan_range_with_jump<F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    lo: DbKey,
+    hi: DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
     mut on_entry: F,
 ) -> Result<(), TreeError>
 where
@@ -2572,18 +2600,30 @@ where
         return Ok(());
     }
     let instance_id = store.instance_id();
-    let mut leaf_refs: Vec<PageRef> = Vec::new();
-    collect_range_leaves(
-        physical_root,
-        None,
-        max_next_id,
-        &lo,
-        &hi,
-        instance_id,
-        store,
-        cache,
-        &mut leaf_refs,
-    )?;
+    let (start_ref, start_lvl) = match jump_table
+        .and_then(|jt| jt.lookup(&lo).zip(jt.lookup(&hi)))
+        .filter(|&(a, b)| a == b)
+    {
+        Some(((r, lvl), _)) => (r, Some(lvl)),
+        None => (physical_root, None),
+    };
+
+    let mut leaf_refs: Vec<PageRef> = Vec::with_capacity(4);
+    if start_lvl == Some(0) {
+        leaf_refs.push(start_ref);
+    } else {
+        collect_range_leaves(
+            start_ref,
+            start_lvl,
+            max_next_id,
+            &lo,
+            &hi,
+            instance_id,
+            store,
+            cache,
+            &mut leaf_refs,
+        )?;
+    }
 
     // Batch-fetch any uncached leaf pages in ONE `read_pages` call (coalesced `io_uring` wave!).
     let mut missing: Vec<PageRef> = Vec::new();
@@ -2633,11 +2673,9 @@ where
                     actual: view.header.kind,
                 }));
             }
-            for i in 0..view.len() {
+            let start_i = view.lower_bound(&lo);
+            for i in start_i..view.len() {
                 let (k, v) = view.entry(i);
-                if k < lo {
-                    continue;
-                }
                 if k > hi {
                     break;
                 }
@@ -2654,11 +2692,9 @@ where
                 let view =
                     KvPageView::decode(&page, Some(lref), Some(PageKind::Data), Some(max_next_id))
                         .map_err(TreeError::Page)?;
-                for i in 0..view.len() {
+                let start_i = view.lower_bound(&lo);
+                for i in start_i..view.len() {
                     let (k, v) = view.entry(i);
-                    if k < lo {
-                        continue;
-                    }
                     if k > hi {
                         break;
                     }
@@ -2693,7 +2729,26 @@ fn collect_range_leaves(
         Children(u8, Vec<PageRef>),
     }
 
-    let step = match cache.get_with(ckey, |page| {
+    let step = match cache.get_with_branch(ckey, |page, parsed_branch| {
+        if let Some(branch) = parsed_branch {
+            if branch.own_ref != page_ref {
+                return Err(TreeError::Page(PageError::PageRefMismatch {
+                    expected: page_ref,
+                    actual: branch.own_ref,
+                }));
+            }
+            if let Some(exp) = expected_level
+                && branch.tree_level != exp
+            {
+                return Err(TreeError::LevelMismatch {
+                    expected: exp,
+                    actual: branch.tree_level,
+                });
+            }
+            let child_lvl = branch.tree_level - 1;
+            let children = branch.overlapping_children(page, lo, hi);
+            return Ok(BranchOrLeaf::Children(child_lvl, children));
+        }
         let view = KvPageView::from_verified_cached_checked(page, page_ref)?;
         if let Some(exp) = expected_level
             && view.header.tree_level != exp
@@ -2707,7 +2762,7 @@ fn collect_range_leaves(
             PageKind::Data => Ok(BranchOrLeaf::Leaf),
             PageKind::Branch => {
                 let child_lvl = view.header.tree_level - 1;
-                let children = overlapping_children(&view, lo, hi);
+                let children = view.overlapping_children(lo, hi);
                 Ok(BranchOrLeaf::Children(child_lvl, children))
             }
             other => Err(TreeError::Page(PageError::UnexpectedKind {
@@ -2734,7 +2789,7 @@ fn collect_range_leaves(
             let res = match view.header.kind {
                 PageKind::Data => BranchOrLeaf::Leaf,
                 PageKind::Branch => {
-                    let children = overlapping_children(&view, lo, hi);
+                    let children = view.overlapping_children(lo, hi);
                     BranchOrLeaf::Children(lvl - 1, children)
                 }
                 other => {
@@ -2774,27 +2829,281 @@ fn collect_range_leaves(
     Ok(())
 }
 
-/// Return all child `PageRef`s of a `BranchPage` whose key interval overlaps `[lo, hi]`.
-fn overlapping_children(view: &KvPageView<'_>, lo: &DbKey, hi: &DbKey) -> Vec<PageRef> {
-    let n = view.len();
-    let mut children = Vec::new();
-    // Child 0 covers `(-inf, fence_0)`. Overlaps `[lo, hi]` iff `n == 0 || lo < fence_0`.
-    if n == 0 || *lo < view.entry(0).0 {
-        children.push(view.header.aux_ref);
+/// Batch-prefetch all level-0 leaf pages overlapping ANY of `ranges` (`(lo, hi)` inclusive)
+/// across a full block in ONE deduplicated, ascending-sorted `PageStore::read_pages` wave,
+/// verifying CRC32C + page structure in parallel when `>= 16` cold pages are fetched!
+///
+/// Eliminates serial per-bucket / per-contract cold NVMe stalls during Format v2 `commit_flat_v2`!
+pub fn prefetch_ranges(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    ranges: &[(DbKey, DbKey)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+) -> Result<usize, TreeError> {
+    if ranges.is_empty() || cache.capacity_frames() == 0 {
+        return Ok(0);
     }
-    for i in 0..n {
-        let (fence_i, val_i) = view.entry(i);
-        // Child `i + 1` covers `[fence_i, fence_{i+1})`.
-        // Since `fence_i` is increasing, once `fence_i > hi` no later child can overlap `[lo, hi]`.
-        if fence_i > *hi {
-            break;
+    let instance_id = store.instance_id();
+    let mut leaf_refs: Vec<PageRef> = Vec::with_capacity(ranges.len() * 2);
+    for &(lo, hi) in ranges {
+        if lo > hi {
+            continue;
         }
-        // Overlaps iff `i + 1 == n || lo < fence_{i+1}`.
-        if i + 1 == n || *lo < view.entry(i + 1).0 {
-            children.push(PageRef::decode(val_i));
+        let (start_ref, start_lvl) = match jump_table
+            .and_then(|jt| jt.lookup(&lo).zip(jt.lookup(&hi)))
+            .filter(|&(a, b)| a == b)
+        {
+            Some(((r, lvl), _)) => (r, Some(lvl)),
+            None => (physical_root, None),
+        };
+        if start_lvl == Some(0) {
+            leaf_refs.push(start_ref);
+        } else {
+            collect_range_leaves(
+                start_ref,
+                start_lvl,
+                max_next_id,
+                &lo,
+                &hi,
+                instance_id,
+                store,
+                cache,
+                &mut leaf_refs,
+            )?;
         }
     }
-    children
+    if leaf_refs.is_empty() {
+        return Ok(0);
+    }
+    leaf_refs.sort_unstable_by_key(|r| r.id);
+    leaf_refs.dedup();
+
+    let missing: Vec<PageRef> = leaf_refs
+        .into_iter()
+        .filter(|r| {
+            !cache.contains(CacheKey {
+                instance_id,
+                page_id: r.id,
+                birth_generation: r.birth_generation,
+            })
+        })
+        .collect();
+    if missing.is_empty() {
+        return Ok(0);
+    }
+
+    let pids: Vec<PageId> = missing.iter().map(|r| r.id).collect();
+    let fetched = pids.len();
+    let batch = store.read_pages(&pids).map_err(TreeError::Io)?;
+    let pairs: Vec<(PageRef, Result<Arc<AlignedPage>, IoError>)> =
+        missing.into_iter().zip(batch.outcomes).collect();
+
+    if pairs.len() >= 16 {
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(8)
+            .min(pairs.len() / 4);
+        if threads > 1 {
+            type VerifiedPageBatch = Vec<(PageRef, Arc<AlignedPage>)>;
+            let chunk_size = pairs.len().div_ceil(threads);
+            let verified: Result<Vec<VerifiedPageBatch>, TreeError> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(threads);
+                    for chunk in pairs.chunks(chunk_size) {
+                        handles.push(scope.spawn(move || -> Result<VerifiedPageBatch, TreeError> {
+                            let mut ok_pages = Vec::with_capacity(chunk.len());
+                            for (lref, outcome) in chunk {
+                                let page = match outcome {
+                                    Ok(p) => Arc::clone(p),
+                                    Err(e) => return Err(TreeError::Io(e.clone_kind())),
+                                };
+                                let _ = KvPageView::decode(
+                                    &page,
+                                    Some(*lref),
+                                    Some(PageKind::Data),
+                                    Some(max_next_id),
+                                )
+                                .map_err(TreeError::Page)?;
+                                ok_pages.push((*lref, page));
+                            }
+                            Ok(ok_pages)
+                        }));
+                    }
+                    let mut all = Vec::with_capacity(threads);
+                    for h in handles {
+                        all.push(h.join().expect("prefetch verify panic")?);
+                    }
+                    Ok(all)
+                });
+            for batch_ok in verified? {
+                for (lref, page) in batch_ok {
+                    cache.insert_arc(
+                        CacheKey {
+                            instance_id,
+                            page_id: lref.id,
+                            birth_generation: lref.birth_generation,
+                        },
+                        page,
+                        0,
+                    );
+                }
+            }
+            return Ok(fetched);
+        }
+    }
+
+    for (lref, outcome) in pairs {
+        let page = outcome.map_err(TreeError::Io)?;
+        let _ = KvPageView::decode(&page, Some(lref), Some(PageKind::Data), Some(max_next_id))
+            .map_err(TreeError::Page)?;
+        cache.insert_arc(
+            CacheKey {
+                instance_id,
+                page_id: lref.id,
+                birth_generation: lref.birth_generation,
+            },
+            page,
+            0,
+        );
+    }
+    Ok(fetched)
+}
+
+/// Constant-RAM (`O(height)`) streaming in-order B+ tree leaf visitor with 64-page batched
+/// read-ahead for 500 GB+ mainnet verification, zero-downtime backups, and snap-sync export.
+///
+/// Uses only ~300 KiB of RAM regardless of DB size and invokes `on_entry(DbKey, &[u8])` directly
+/// on borrowed CRC32C-verified 4 KiB page slices with zero per-entry heap allocations.
+pub fn visit_all_entries_streaming<E, F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    store: &dyn PageStore,
+    mut on_entry: F,
+) -> Result<(), E>
+where
+    E: From<TreeError>,
+    F: FnMut(DbKey, &[u8]) -> Result<(), E>,
+{
+    const LEAF_READAHEAD_BATCH: usize = 64;
+
+    let flush_leaves = |leaf_batch: &mut Vec<PageRef>, on_entry: &mut F| -> Result<(), E> {
+        if leaf_batch.is_empty() {
+            return Ok(());
+        }
+        let pids: Vec<PageId> = leaf_batch.iter().map(|r| r.id).collect();
+        let batch = store
+            .read_pages(&pids)
+            .map_err(TreeError::Io)
+            .map_err(E::from)?;
+        for (lref, outcome) in leaf_batch.drain(..).zip(batch.outcomes) {
+            let page = outcome.map_err(TreeError::Io).map_err(E::from)?;
+            let view = KvPageView::decode(&page, Some(lref), Some(PageKind::Data), Some(max_next_id))
+                .map_err(TreeError::Page)
+                .map_err(E::from)?;
+            for i in 0..view.len() {
+                let (k, v) = view.entry(i);
+                on_entry(k, v)?;
+            }
+        }
+        Ok(())
+    };
+
+    // Inspect root page first.
+    let root_page = store
+        .read_pages(&[physical_root.id])
+        .map_err(TreeError::Io)
+        .map_err(E::from)?
+        .outcomes
+        .pop()
+        .unwrap()
+        .map_err(TreeError::Io)
+        .map_err(E::from)?;
+    let root_view = KvPageView::decode(&root_page, Some(physical_root), None, Some(max_next_id))
+        .map_err(TreeError::Page)
+        .map_err(E::from)?;
+
+    let mut leaf_batch: Vec<PageRef> = Vec::with_capacity(LEAF_READAHEAD_BATCH);
+    let mut stack: Vec<(u8, Vec<PageRef>, usize)> = Vec::with_capacity(8);
+
+    match root_view.header.kind {
+        PageKind::Data => {
+            for i in 0..root_view.len() {
+                let (k, v) = root_view.entry(i);
+                on_entry(k, v)?;
+            }
+            return Ok(());
+        }
+        PageKind::Branch => {
+            let mut children = Vec::with_capacity(root_view.len() + 1);
+            children.push(root_view.header.aux_ref);
+            for i in 0..root_view.len() {
+                let (_, val) = root_view.entry(i);
+                children.push(PageRef::decode(val));
+            }
+            let child_lvl = root_view.header.tree_level - 1;
+            stack.push((child_lvl, children, 0));
+        }
+        other => {
+            return Err(E::from(TreeError::Page(PageError::UnexpectedKind {
+                expected: PageKind::Data,
+                actual: other,
+            })));
+        }
+    }
+
+    while let Some((child_lvl, children, cursor)) = stack.last_mut() {
+        if *cursor >= children.len() {
+            stack.pop();
+            continue;
+        }
+        let next_ref = children[*cursor];
+        *cursor += 1;
+
+        if *child_lvl == 0 {
+            leaf_batch.push(next_ref);
+            if leaf_batch.len() >= LEAF_READAHEAD_BATCH {
+                flush_leaves(&mut leaf_batch, &mut on_entry)?;
+            }
+        } else {
+            let exp_lvl = *child_lvl;
+            let page = store
+                .read_pages(&[next_ref.id])
+                .map_err(TreeError::Io)
+                .map_err(E::from)?
+                .outcomes
+                .pop()
+                .unwrap()
+                .map_err(TreeError::Io)
+                .map_err(E::from)?;
+            let view = KvPageView::decode(
+                &page,
+                Some(next_ref),
+                Some(PageKind::Branch),
+                Some(max_next_id),
+            )
+            .map_err(TreeError::Page)
+            .map_err(E::from)?;
+            if view.header.tree_level != exp_lvl {
+                return Err(E::from(TreeError::LevelMismatch {
+                    expected: exp_lvl,
+                    actual: view.header.tree_level,
+                }));
+            }
+            let mut sub_children = Vec::with_capacity(view.len() + 1);
+            sub_children.push(view.header.aux_ref);
+            for i in 0..view.len() {
+                let (_, val) = view.entry(i);
+                sub_children.push(PageRef::decode(val));
+            }
+            stack.push((exp_lvl - 1, sub_children, 0));
+        }
+    }
+
+    flush_leaves(&mut leaf_batch, &mut on_entry)?;
+    Ok(())
 }
 
 /// Dump every `(DbKey, Vec<u8>)` in the tree in sorted order (for differential & crash tests).

@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -21,6 +21,13 @@ use crate::page::{AlignedPage, PAGE_SIZE, PageId};
 
 /// Minimum queue/pool depth so 256-slot lookups with distinct owners fit in 1 enter.
 pub const DEFAULT_URING_QUEUE_DEPTH: usize = 512;
+
+/// Recommended `io_uring` queue depth for `ethrex` (~60 worker threads): saves ~120–248 MiB Peak
+/// RSS in per-thread fixed-buffer pools with zero throughput loss on `stabileo-ci1`.
+pub const RECOMMENDED_ETHREX_QUEUE_DEPTH: usize = 64;
+
+/// Recommended fallback `io_uring` worker count for `ethrex`.
+pub const RECOMMENDED_ETHREX_WORKERS: usize = 4;
 
 /// Maximum number of threads that get dedicated zero-contention `SINGLE_ISSUER` rings per store.
 const MAX_FAST_THREAD_SLOTS: usize = 64;
@@ -632,6 +639,53 @@ impl PageStore for IoUringDirectStore {
         if ids.is_empty() {
             return Ok(ReadBatch {
                 outcomes: Vec::new(),
+            });
+        }
+
+        // Warm 1-page buffered fast path: direct `pread` skips `io_uring_enter`, fixed-buffer
+        // memcpy, and lazy per-thread ring setup while keeping batched `io_uring` `ReadFixed`
+        // for all multi-page (`len >= 2`) and `O_DIRECT` reads.
+        if !self.direct_io && ids.len() == 1 {
+            let pid = ids[0];
+            let outcome = match page_offset(pid) {
+                Err(e) => Err(e),
+                Ok(off) => {
+                    let mut page = AlignedPage::zeroed();
+                    let mut done = 0usize;
+                    let mut err_out: Option<IoError> = None;
+                    while done < PAGE_SIZE {
+                        match self.file.read_at(&mut page.0[done..], off + done as u64) {
+                            Ok(0) => {
+                                err_out = Some(IoError::UnexpectedEof {
+                                    page_id: pid,
+                                    got: done,
+                                });
+                                break;
+                            }
+                            Ok(n) => done += n,
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                err_out = Some(IoError::Os(e));
+                                break;
+                            }
+                        }
+                    }
+                    match err_out {
+                        Some(e) => Err(e),
+                        None => {
+                            self.telemetry
+                                .read_pages_completed
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.telemetry
+                                .read_bytes
+                                .fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
+                            Ok(Arc::new(page))
+                        }
+                    }
+                }
+            };
+            return Ok(ReadBatch {
+                outcomes: vec![outcome],
             });
         }
 

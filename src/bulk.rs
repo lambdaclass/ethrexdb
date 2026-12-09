@@ -1,0 +1,922 @@
+#![forbid(unsafe_code)]
+
+//! Streaming sorted bottom-up 4 KiB CoW B+ tree bulk loader.
+//!
+//! Builds dense `DataPage` (level 0) and `BranchPage` (level >= 1) trees directly from a
+//! strictly sorted `(DbKey, Vec<u8>)` stream in `O(height)` RAM (~2–4 MiB including write
+//! batching) at a configurable target page fill factor (default `88%` leaves / `90%` branches),
+//! preserving every `ethrexdb` format v1 invariant and passing the full `[2, next_id)`
+//! allocator partition audit.
+
+use std::time::Instant;
+
+use thiserror::Error;
+
+use crate::codec::{AccountState, CodecError, FlatAccountRow, FlatStorageRow, NodeValue, StorageNodeRow};
+use crate::io::{IoError, PageStore, WritePage};
+use crate::key::{AccountHash, DbKey, EMPTY_TRIE_HASH, H256, KeyError, KeyTag, NibblePath, SlotHash, U256};
+use crate::page::{
+    AlignedPage, DIR_SLOT_BYTES, ORDINARY_HEADER_LEN, PAGE_SIZE, PageError, PageId, PageRef,
+    encode_branch_page, encode_data_page, encoded_directory_page_bytes,
+};
+
+/// Default target fill factor for bulk-loaded leaf `DataPage`s (leaving ~12% headroom for
+/// near-term updates without immediate split cascades).
+pub const DEFAULT_BULK_LEAF_FILL: f64 = 0.88;
+
+/// Default target fill factor for bulk-loaded `BranchPage`s.
+pub const DEFAULT_BULK_BRANCH_FILL: f64 = 0.90;
+
+/// Default number of 4 KiB pages buffered before flushing a single batched `PageStore::write_pages`
+/// call (512 pages = 2 MiB, matching `DEFAULT_URING_QUEUE_DEPTH`).
+pub const DEFAULT_BULK_WRITE_BATCH_PAGES: usize = 512;
+
+#[derive(Debug, Error)]
+pub enum BulkError {
+    #[error("invalid target fill factor {0} (must be in (0.10, 1.0])")]
+    InvalidFillFactor(f64),
+    #[error("keys are not strictly increasing: previous {prev:?}, got {got:?}")]
+    KeysNotStrictlyIncreasing { prev: Box<DbKey>, got: Box<DbKey> },
+    #[error("entry too large for a single 4 KiB page: key {key:?}, encoded size {needed} bytes")]
+    EntryTooLarge { key: Box<DbKey>, needed: usize },
+    #[error("orphan storage row for {account:?} without preceding flat account owner")]
+    OrphanStorageRow { account: AccountHash },
+    #[error("storage generation mismatch for {account:?}: owner has {owner_gen}, row has {row_gen}")]
+    StorageGenerationMismatch {
+        account: AccountHash,
+        owner_gen: u64,
+        row_gen: u64,
+    },
+    #[error("state root mismatch: expected {expected}, supplied root node {actual}")]
+    StateRootMismatch { expected: H256, actual: H256 },
+    #[error("storage root mismatch for {account:?}: owner has {expected}, supplied root node {actual}")]
+    StorageRootMismatch {
+        account: AccountHash,
+        expected: H256,
+        actual: H256,
+    },
+    #[error("empty bulk load requires EMPTY_TRIE_HASH state root, got {0}")]
+    NonEmptyRootForEmptyImport(H256),
+    #[error("key error: {0}")]
+    Key(#[from] KeyError),
+    #[error("codec error: {0}")]
+    Codec(#[from] CodecError),
+    #[error("page error: {0}")]
+    Page(#[from] PageError),
+    #[error("I/O error: {0}")]
+    Io(#[from] IoError),
+    #[error("maximum tree height exceeded")]
+    MaxHeightExceeded,
+}
+
+/// Configuration for streaming bottom-up bulk loading.
+#[derive(Clone, Copy, Debug)]
+pub struct BulkConfig {
+    /// Target fill factor for level-0 `DataPage`s in `(0.10, 1.0]` (default `0.88`).
+    pub target_leaf_fill: f64,
+    /// Target fill factor for `BranchPage`s in `(0.10, 1.0]` (default `0.90`).
+    pub target_branch_fill: f64,
+    /// Number of 4 KiB pages accumulated before each batched `PageStore::write_pages` flush.
+    pub write_batch_pages: usize,
+}
+
+impl Default for BulkConfig {
+    fn default() -> Self {
+        Self {
+            target_leaf_fill: DEFAULT_BULK_LEAF_FILL,
+            target_branch_fill: DEFAULT_BULK_BRANCH_FILL,
+            write_batch_pages: DEFAULT_BULK_WRITE_BATCH_PAGES,
+        }
+    }
+}
+
+impl BulkConfig {
+    pub fn with_fill(fill: f64) -> Self {
+        let branch_fill = if fill.is_finite() {
+            fill.clamp(DEFAULT_BULK_BRANCH_FILL, 1.0)
+        } else {
+            fill
+        };
+        Self {
+            target_leaf_fill: fill,
+            target_branch_fill: branch_fill,
+            write_batch_pages: DEFAULT_BULK_WRITE_BATCH_PAGES,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(usize, usize, usize), BulkError> {
+        if !self.target_leaf_fill.is_finite()
+            || self.target_leaf_fill <= 0.10
+            || self.target_leaf_fill > 1.0
+        {
+            return Err(BulkError::InvalidFillFactor(self.target_leaf_fill));
+        }
+        if !self.target_branch_fill.is_finite()
+            || self.target_branch_fill <= 0.10
+            || self.target_branch_fill > 1.0
+        {
+            return Err(BulkError::InvalidFillFactor(self.target_branch_fill));
+        }
+        let leaf_bytes = ((PAGE_SIZE as f64) * self.target_leaf_fill)
+            .floor()
+            .clamp((ORDINARY_HEADER_LEN + 64) as f64, PAGE_SIZE as f64)
+            as usize;
+        let branch_bytes = ((PAGE_SIZE as f64) * self.target_branch_fill)
+            .floor()
+            .clamp((ORDINARY_HEADER_LEN + 64) as f64, PAGE_SIZE as f64)
+            as usize;
+        let batch_pages = self.write_batch_pages.max(1);
+        Ok((leaf_bytes, branch_bytes, batch_pages))
+    }
+}
+
+/// High-level typed Ethereum record that can be encoded into a physical `(DbKey, Vec<u8>)` pair
+/// for sorted bulk loading.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BulkRecord {
+    StateNode {
+        path: NibblePath,
+        node: NodeValue,
+    },
+    FlatAccount {
+        account: AccountHash,
+        storage_generation: u64,
+        state: AccountState,
+    },
+    StorageNode {
+        account: AccountHash,
+        path: NibblePath,
+        storage_generation: u64,
+        node: NodeValue,
+    },
+    FlatStorage {
+        account: AccountHash,
+        slot: SlotHash,
+        storage_generation: u64,
+        value: U256,
+    },
+}
+
+impl BulkRecord {
+    /// Encode a typed Ethereum record into its physical `(DbKey, inline_bytes)` representation,
+    /// checking singleton 4 KiB page fit before allocating large node buffers.
+    pub fn into_raw(self) -> Result<(DbKey, Vec<u8>), BulkError> {
+        match self {
+            Self::StateNode { path, node } => {
+                let key = DbKey::state_node(path)?;
+                let needed = ORDINARY_HEADER_LEN
+                    + key.path.packed_len()
+                    + DIR_SLOT_BYTES
+                    + 35
+                    + node.rlp.len();
+                if needed > PAGE_SIZE {
+                    return Err(BulkError::EntryTooLarge {
+                        key: Box::new(key),
+                        needed,
+                    });
+                }
+                Ok((key, node.encode()))
+            }
+            Self::FlatAccount {
+                account,
+                storage_generation,
+                state,
+            } => {
+                let row = FlatAccountRow {
+                    storage_generation,
+                    account: state,
+                };
+                Ok((DbKey::flat_account(account), row.encode()))
+            }
+            Self::StorageNode {
+                account,
+                path,
+                storage_generation,
+                node,
+            } => {
+                let key = DbKey::storage_node(account, path)?;
+                let needed = ORDINARY_HEADER_LEN
+                    + key.path.packed_len()
+                    + DIR_SLOT_BYTES
+                    + 8
+                    + 35
+                    + node.rlp.len();
+                if needed > PAGE_SIZE {
+                    return Err(BulkError::EntryTooLarge {
+                        key: Box::new(key),
+                        needed,
+                    });
+                }
+                let row = StorageNodeRow {
+                    storage_generation,
+                    node,
+                };
+                Ok((key, row.encode()))
+            }
+            Self::FlatStorage {
+                account,
+                slot,
+                storage_generation,
+                value,
+            } => {
+                let row = FlatStorageRow {
+                    storage_generation,
+                    value,
+                };
+                Ok((DbKey::flat_storage(account, slot), row.encode()?))
+            }
+        }
+    }
+}
+
+/// Telemetry returned upon completion of a bulk load.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BulkLoadStats {
+    pub entries: u64,
+    pub leaf_pages: u64,
+    pub branch_pages: u64,
+    pub total_pages: u64,
+    pub tree_height: u8,
+    pub logical_bytes: u64,
+    pub physical_bytes: u64,
+    pub leaf_fill_factor: f64,
+    pub branch_fill_factor: f64,
+    pub avg_fill_factor: f64,
+    pub elapsed_ms: f64,
+    pub rows_per_sec: f64,
+}
+
+/// Output of `bulk_load_into_store` before root installation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BulkBuildOutput {
+    pub physical_root: PageRef,
+    pub next_id: PageId,
+    pub stats: BulkLoadStats,
+}
+
+/// Metadata propagated upward to a parent branch when a child page is emitted.
+#[derive(Clone, Copy, Debug)]
+struct ChildSummary {
+    page_ref: PageRef,
+    min_key: DbKey,
+    max_key: DbKey,
+}
+
+/// Open level-0 leaf accumulator with incremental exact byte-size tracking.
+#[derive(Default)]
+struct LeafBuffer {
+    entries: Vec<(DbKey, Vec<u8>)>,
+    prefix_len: usize,
+    encoded_bytes: usize,
+}
+
+impl LeafBuffer {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(64),
+            prefix_len: 0,
+            encoded_bytes: ORDINARY_HEADER_LEN,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Exact encoded byte size of this leaf if `(key, val_len)` were appended.
+    fn projected_bytes_with(&self, key: DbKey, val_len: usize) -> usize {
+        if self.entries.is_empty() {
+            return ORDINARY_HEADER_LEN + key.path.packed_len() + DIR_SLOT_BYTES + val_len;
+        }
+        let first_path = self.entries[0].0.path;
+        let new_prefix_len = first_path.common_prefix_len(&key.path);
+        if new_prefix_len == self.prefix_len {
+            let suffix_nibbles = key.path.len() - new_prefix_len;
+            self.encoded_bytes + DIR_SLOT_BYTES + suffix_nibbles.div_ceil(2) + val_len
+        } else {
+            let count = self.entries.len() + 1;
+            let prefix_bytes = new_prefix_len.div_ceil(2);
+            let mut total = ORDINARY_HEADER_LEN + prefix_bytes + count * DIR_SLOT_BYTES;
+            for (k, v) in &self.entries {
+                total += (k.path.len() - new_prefix_len).div_ceil(2) + v.len();
+            }
+            total += (key.path.len() - new_prefix_len).div_ceil(2) + val_len;
+            total
+        }
+    }
+
+    fn push(&mut self, key: DbKey, val: Vec<u8>, projected_bytes: usize) {
+        if self.entries.is_empty() {
+            self.prefix_len = key.path.len();
+        } else {
+            self.prefix_len = self.entries[0].0.path.common_prefix_len(&key.path);
+        }
+        self.entries.push((key, val));
+        self.encoded_bytes = projected_bytes;
+    }
+
+    fn take(&mut self) -> Vec<(DbKey, Vec<u8>)> {
+        self.prefix_len = 0;
+        self.encoded_bytes = ORDINARY_HEADER_LEN;
+        std::mem::take(&mut self.entries)
+    }
+}
+
+/// Open level-`L` (`L >= 1`) branch accumulator with 1-page lookbehind support.
+struct BranchLevel {
+    level: u8,
+    /// Previous completed branch waiting only in case the final branch at EOF needs rebalancing.
+    pending_prev: Option<Vec<ChildSummary>>,
+    /// Currently filling branch children (`children[0]` is leftmost, `children[1..]` have fences).
+    current: Vec<ChildSummary>,
+    /// Precomputed fences for `current[1..]`.
+    current_fences: Vec<DbKey>,
+    prefix_len: usize,
+    encoded_bytes: usize,
+    /// Whether any branch at this level has already been emitted to `level + 1`.
+    emitted_any: bool,
+}
+
+impl BranchLevel {
+    fn new(level: u8) -> Self {
+        Self {
+            level,
+            pending_prev: None,
+            current: Vec::with_capacity(160),
+            current_fences: Vec::with_capacity(160),
+            prefix_len: 0,
+            encoded_bytes: ORDINARY_HEADER_LEN,
+            emitted_any: false,
+        }
+    }
+
+    /// Exact encoded byte size of `current` if `child` were appended.
+    fn projected_bytes_with(&self, child: ChildSummary) -> (usize, Option<DbKey>) {
+        if self.current.is_empty() {
+            return (ORDINARY_HEADER_LEN, None);
+        }
+        let prev_max = self.current.last().unwrap().max_key;
+        let fence = DbKey::shortest_fence(&prev_max, &child.min_key);
+        if self.current_fences.is_empty() {
+            let bytes = ORDINARY_HEADER_LEN + fence.path.packed_len() + DIR_SLOT_BYTES + 16;
+            return (bytes, Some(fence));
+        }
+        let first_fence_path = self.current_fences[0].path;
+        let new_prefix_len = first_fence_path.common_prefix_len(&fence.path);
+        if new_prefix_len == self.prefix_len {
+            let suffix_nibbles = fence.path.len() - new_prefix_len;
+            let bytes = self.encoded_bytes + DIR_SLOT_BYTES + suffix_nibbles.div_ceil(2) + 16;
+            (bytes, Some(fence))
+        } else {
+            let count = self.current_fences.len() + 1;
+            let prefix_bytes = new_prefix_len.div_ceil(2);
+            let mut total = ORDINARY_HEADER_LEN + prefix_bytes + count * DIR_SLOT_BYTES;
+            for f in &self.current_fences {
+                total += (f.path.len() - new_prefix_len).div_ceil(2) + 16;
+            }
+            total += (fence.path.len() - new_prefix_len).div_ceil(2) + 16;
+            (total, Some(fence))
+        }
+    }
+
+    fn push_current(&mut self, child: ChildSummary, fence_opt: Option<DbKey>, projected_bytes: usize) {
+        if let Some(fence) = fence_opt {
+            if self.current_fences.is_empty() {
+                self.prefix_len = fence.path.len();
+            } else {
+                self.prefix_len = self.current_fences[0].path.common_prefix_len(&fence.path);
+            }
+            self.current_fences.push(fence);
+        }
+        self.current.push(child);
+        self.encoded_bytes = projected_bytes;
+    }
+
+    fn take_current(&mut self) -> Vec<ChildSummary> {
+        self.current_fences.clear();
+        self.prefix_len = 0;
+        self.encoded_bytes = ORDINARY_HEADER_LEN;
+        std::mem::take(&mut self.current)
+    }
+}
+
+/// Streaming bottom-up B+ tree builder writing batched 4 KiB pages directly to a `PageStore`.
+struct StreamingTreeBuilder<'a> {
+    store: &'a dyn PageStore,
+    generation: u64,
+    expected_state_root: H256,
+    leaf_target_bytes: usize,
+    branch_target_bytes: usize,
+    write_batch_pages: usize,
+
+    next_id: PageId,
+    write_buf: Vec<(PageId, AlignedPage)>,
+
+    last_key: Option<DbKey>,
+    /// Most recent `FlatAccount` owner seen in sorted `(path, tag)` order:
+    /// `(account_hash, storage_generation, storage_root)`.
+    /// Because `FlatAccount(A)` (`tag = 1`) immediately precedes `StorageNode(A, q)` (`tag = 2`)
+    /// and `FlatStorage(A, S)` (`tag = 3`), tracking this single owner verifies storage ownership,
+    /// incarnation tokens, and storage-root node hashes in `O(1)` memory.
+    current_owner: Option<(AccountHash, u64, H256)>,
+    leaf_pending_prev: Option<Vec<(DbKey, Vec<u8>)>>,
+    leaf_current: LeafBuffer,
+    leaf_emitted_any: bool,
+
+    branches: Vec<BranchLevel>,
+
+    // Telemetry accumulators
+    entries: u64,
+    leaf_pages: u64,
+    branch_pages: u64,
+    leaf_used_bytes: u64,
+    branch_used_bytes: u64,
+    logical_bytes: u64,
+}
+
+impl<'a> StreamingTreeBuilder<'a> {
+    fn new(
+        store: &'a dyn PageStore,
+        generation: u64,
+        expected_state_root: H256,
+        config: BulkConfig,
+    ) -> Result<Self, BulkError> {
+        let (leaf_target_bytes, branch_target_bytes, write_batch_pages) = config.validate()?;
+        Ok(Self {
+            store,
+            generation,
+            expected_state_root,
+            leaf_target_bytes,
+            branch_target_bytes,
+            write_batch_pages,
+            next_id: 2,
+            write_buf: Vec::with_capacity(write_batch_pages),
+            last_key: None,
+            current_owner: None,
+            leaf_pending_prev: None,
+            leaf_current: LeafBuffer::new(),
+            leaf_emitted_any: false,
+            branches: Vec::new(),
+            entries: 0,
+            leaf_pages: 0,
+            branch_pages: 0,
+            leaf_used_bytes: 0,
+            branch_used_bytes: 0,
+            logical_bytes: 0,
+        })
+    }
+
+    fn alloc_ref(&mut self) -> PageRef {
+        let id = self.next_id;
+        self.next_id += 1;
+        PageRef::new(id, self.generation)
+    }
+
+    fn enqueue_page(&mut self, id: PageId, page: AlignedPage) -> Result<(), BulkError> {
+        self.write_buf.push((id, page));
+        if self.write_buf.len() >= self.write_batch_pages {
+            self.flush_writes()?;
+        }
+        Ok(())
+    }
+
+    fn flush_writes(&mut self) -> Result<(), BulkError> {
+        if self.write_buf.is_empty() {
+            return Ok(());
+        }
+        self.store.ensure_len(self.next_id)?;
+        let batch: Vec<WritePage<'_>> = self
+            .write_buf
+            .iter()
+            .map(|(id, page)| WritePage { id: *id, data: page })
+            .collect();
+        self.store.write_pages(&batch)?;
+        self.write_buf.clear();
+        Ok(())
+    }
+
+    fn push(&mut self, key: DbKey, value: Vec<u8>) -> Result<(), BulkError> {
+        key.validate_data_key()?;
+        if let Some(prev) = self.last_key
+            && key <= prev
+        {
+            return Err(BulkError::KeysNotStrictlyIncreasing {
+                prev: Box::new(prev),
+                got: Box::new(key),
+            });
+        }
+        let single_needed =
+            ORDINARY_HEADER_LEN + key.path.packed_len() + DIR_SLOT_BYTES + value.len();
+        if single_needed > PAGE_SIZE {
+            return Err(BulkError::EntryTooLarge {
+                key: Box::new(key),
+                needed: single_needed,
+            });
+        }
+        self.validate_row_value(&key, &value)?;
+        self.last_key = Some(key);
+        self.entries += 1;
+        self.logical_bytes += (key.path.packed_len() + 1 + value.len()) as u64;
+
+        let projected = self.leaf_current.projected_bytes_with(key, value.len());
+        if !self.leaf_current.is_empty() && projected > self.leaf_target_bytes {
+            // Seal `leaf_current`. If we already had a `leaf_pending_prev`, emit it now!
+            let sealed = self.leaf_current.take();
+            if let Some(prev) = self.leaf_pending_prev.replace(sealed) {
+                let summary = self.emit_leaf_page(&prev)?;
+                self.leaf_emitted_any = true;
+                self.push_to_branch(0, summary)?;
+            }
+            let fresh_projected = self.leaf_current.projected_bytes_with(key, value.len());
+            self.leaf_current.push(key, value, fresh_projected);
+        } else {
+            self.leaf_current.push(key, value, projected);
+        }
+        Ok(())
+    }
+
+    fn validate_row_value(&mut self, key: &DbKey, value: &[u8]) -> Result<(), BulkError> {
+        match key.tag {
+            KeyTag::StateNode => {
+                let node = NodeValue::decode(value)?;
+                if key.path.is_empty() && node.hash != self.expected_state_root {
+                    return Err(BulkError::StateRootMismatch {
+                        expected: self.expected_state_root,
+                        actual: node.hash,
+                    });
+                }
+            }
+            KeyTag::FlatAccount => {
+                let row = FlatAccountRow::decode(value)?;
+                let acct = AccountHash(key.path.prefix_h256().expect("validated 64-nibble account"));
+                self.current_owner = Some((acct, row.storage_generation, row.account.storage_root));
+            }
+            KeyTag::StorageNode => {
+                let row = StorageNodeRow::decode(value)?;
+                let acct = AccountHash(key.path.prefix_h256().expect("validated storage node owner"));
+                match self.current_owner {
+                    Some((owner, owner_gen, owner_root)) if owner == acct => {
+                        if row.storage_generation != owner_gen {
+                            return Err(BulkError::StorageGenerationMismatch {
+                                account: acct,
+                                owner_gen,
+                                row_gen: row.storage_generation,
+                            });
+                        }
+                        if key.path.len() == 64 && row.node.hash != owner_root {
+                            return Err(BulkError::StorageRootMismatch {
+                                account: acct,
+                                expected: owner_root,
+                                actual: row.node.hash,
+                            });
+                        }
+                    }
+                    _ => return Err(BulkError::OrphanStorageRow { account: acct }),
+                }
+            }
+            KeyTag::FlatStorage => {
+                let row = FlatStorageRow::decode(value)?;
+                let acct = AccountHash(key.path.prefix_h256().expect("validated storage slot owner"));
+                match self.current_owner {
+                    Some((owner, owner_gen, _)) if owner == acct => {
+                        if row.storage_generation != owner_gen {
+                            return Err(BulkError::StorageGenerationMismatch {
+                                account: acct,
+                                owner_gen,
+                                row_gen: row.storage_generation,
+                            });
+                        }
+                    }
+                    _ => return Err(BulkError::OrphanStorageRow { account: acct }),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_leaf_page(&mut self, entries: &[(DbKey, Vec<u8>)]) -> Result<ChildSummary, BulkError> {
+        let own_ref = self.alloc_ref();
+        let slices: Vec<(DbKey, &[u8])> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        let page = encode_data_page(own_ref, &slices)?;
+        let used = used_bytes_of_page(&page);
+        self.leaf_pages += 1;
+        self.leaf_used_bytes += used as u64;
+        self.enqueue_page(own_ref.id, page)?;
+
+        let min_key = entries.first().expect("non-empty leaf").0;
+        let max_key = entries.last().expect("non-empty leaf").0;
+        Ok(ChildSummary {
+            page_ref: own_ref,
+            min_key,
+            max_key,
+        })
+    }
+
+    fn push_to_branch(&mut self, branch_idx: usize, child: ChildSummary) -> Result<(), BulkError> {
+        if branch_idx >= 64 {
+            return Err(BulkError::MaxHeightExceeded);
+        }
+        while self.branches.len() <= branch_idx {
+            let level = (self.branches.len() + 1) as u8;
+            self.branches.push(BranchLevel::new(level));
+        }
+
+        let (projected, fence_opt) = self.branches[branch_idx].projected_bytes_with(child);
+        // Never seal a branch with < 2 children unless impossible (2 children always fit in 4 KiB).
+        let can_seal = self.branches[branch_idx].current.len() >= 2;
+        if can_seal && projected > self.branch_target_bytes {
+            let sealed = self.branches[branch_idx].take_current();
+            let to_emit = self.branches[branch_idx].pending_prev.replace(sealed);
+            if let Some(prev_children) = to_emit {
+                let level = self.branches[branch_idx].level;
+                let summary = self.emit_branch_page(level, &prev_children)?;
+                self.branches[branch_idx].emitted_any = true;
+                self.push_to_branch(branch_idx + 1, summary)?;
+            }
+            let (fresh_proj, fresh_fence) = self.branches[branch_idx].projected_bytes_with(child);
+            self.branches[branch_idx].push_current(child, fresh_fence, fresh_proj);
+        } else {
+            self.branches[branch_idx].push_current(child, fence_opt, projected);
+        }
+        Ok(())
+    }
+
+    fn emit_branch_page(
+        &mut self,
+        level: u8,
+        children: &[ChildSummary],
+    ) -> Result<ChildSummary, BulkError> {
+        debug_assert!(!children.is_empty());
+        let own_ref = self.alloc_ref();
+        let leftmost = children[0].page_ref;
+        let mut entries = Vec::with_capacity(children.len().saturating_sub(1));
+        for i in 1..children.len() {
+            let fence = DbKey::shortest_fence(&children[i - 1].max_key, &children[i].min_key);
+            entries.push((fence, children[i].page_ref));
+        }
+        let page = encode_branch_page(level, own_ref, leftmost, &entries)?;
+        let used = used_bytes_of_page(&page);
+        self.branch_pages += 1;
+        self.branch_used_bytes += used as u64;
+        self.enqueue_page(own_ref.id, page)?;
+
+        Ok(ChildSummary {
+            page_ref: own_ref,
+            min_key: children.first().unwrap().min_key,
+            max_key: children.last().unwrap().max_key,
+        })
+    }
+
+    fn finish(mut self, start: Instant) -> Result<BulkBuildOutput, BulkError> {
+        // Case 0: Empty database -> require EMPTY_TRIE_HASH and write single empty level-0 DataPage.
+        if self.entries == 0 {
+            if self.expected_state_root != EMPTY_TRIE_HASH {
+                return Err(BulkError::NonEmptyRootForEmptyImport(
+                    self.expected_state_root,
+                ));
+            }
+            let own_ref = self.alloc_ref();
+            let page = encode_data_page(own_ref, &[])?;
+            self.leaf_pages = 1;
+            self.leaf_used_bytes = ORDINARY_HEADER_LEN as u64;
+            self.enqueue_page(own_ref.id, page)?;
+            self.flush_writes()?;
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(BulkBuildOutput {
+                physical_root: own_ref,
+                next_id: self.next_id,
+                stats: BulkLoadStats {
+                    entries: 0,
+                    leaf_pages: 1,
+                    branch_pages: 0,
+                    total_pages: 1,
+                    tree_height: 1,
+                    logical_bytes: 0,
+                    physical_bytes: PAGE_SIZE as u64,
+                    leaf_fill_factor: ORDINARY_HEADER_LEN as f64 / PAGE_SIZE as f64,
+                    branch_fill_factor: 0.0,
+                    avg_fill_factor: ORDINARY_HEADER_LEN as f64 / PAGE_SIZE as f64,
+                    elapsed_ms,
+                    rows_per_sec: 0.0,
+                },
+            });
+        }
+
+        // Step 1: Finalize level 0 (DataPages), rebalancing trailing pair if needed.
+        let cur_leaf = self.leaf_current.take();
+        let maybe_root = match (self.leaf_emitted_any, self.leaf_pending_prev.take()) {
+            (false, None) => {
+                // Entire database fits in 1 single DataPage -> height 1!
+                let summary = self.emit_leaf_page(&cur_leaf)?;
+                Some((summary.page_ref, 1u8))
+            }
+            (emitted_any, Some(prev_leaf)) => {
+                let mut combined = prev_leaf;
+                combined.extend(cur_leaf);
+                let combined_bytes = data_entries_encoded_bytes(&combined);
+                if combined_bytes <= PAGE_SIZE {
+                    // Merge into a single dense final leaf!
+                    let summary = self.emit_leaf_page(&combined)?;
+                    if !emitted_any {
+                        Some((summary.page_ref, 1u8))
+                    } else {
+                        self.push_to_branch(0, summary)?;
+                        None
+                    }
+                } else {
+                    // Rebalance across two leaves so the final leaf isn't tiny.
+                    let split = choose_balanced_leaf_split(&combined)?;
+                    let left_summary = self.emit_leaf_page(&combined[..split])?;
+                    let right_summary = self.emit_leaf_page(&combined[split..])?;
+                    self.push_to_branch(0, left_summary)?;
+                    self.push_to_branch(0, right_summary)?;
+                    None
+                }
+            }
+            (true, None) => {
+                // Unreachable in normal flow, but handle cleanly.
+                let summary = self.emit_leaf_page(&cur_leaf)?;
+                self.push_to_branch(0, summary)?;
+                None
+            }
+        };
+
+        let (physical_root, tree_height) = if let Some((root, h)) = maybe_root {
+            (root, h)
+        } else {
+            // Step 2: Finalize branch levels bottom-up until a single root branch remains.
+            let mut idx = 0usize;
+            loop {
+                let level = self.branches[idx].level;
+                let emitted_any = self.branches[idx].emitted_any;
+                let prev_opt = self.branches[idx].pending_prev.take();
+                let cur = self.branches[idx].take_current();
+
+                match (emitted_any, prev_opt) {
+                    (false, None) => {
+                        debug_assert!(cur.len() >= 2, "root branch must have >= 2 children");
+                        let summary = self.emit_branch_page(level, &cur)?;
+                        break (summary.page_ref, level + 1);
+                    }
+                    (emitted, Some(mut prev)) => {
+                        prev.extend(cur);
+                        let combined_bytes = branch_children_encoded_bytes(&prev);
+                        if combined_bytes <= PAGE_SIZE {
+                            let summary = self.emit_branch_page(level, &prev)?;
+                            if !emitted {
+                                break (summary.page_ref, level + 1);
+                            }
+                            self.push_to_branch(idx + 1, summary)?;
+                        } else {
+                            let split = choose_balanced_branch_split(&prev)?;
+                            let left_summary = self.emit_branch_page(level, &prev[..split])?;
+                            let right_summary = self.emit_branch_page(level, &prev[split..])?;
+                            self.push_to_branch(idx + 1, left_summary)?;
+                            self.push_to_branch(idx + 1, right_summary)?;
+                        }
+                    }
+                    (true, None) => {
+                        debug_assert!(cur.len() >= 2);
+                        let summary = self.emit_branch_page(level, &cur)?;
+                        self.push_to_branch(idx + 1, summary)?;
+                    }
+                }
+                idx += 1;
+            }
+        };
+
+        self.flush_writes()?;
+
+        let elapsed_s = start.elapsed().as_secs_f64();
+        let total_pages = self.leaf_pages + self.branch_pages;
+        let physical_bytes = total_pages * PAGE_SIZE as u64;
+        let leaf_fill_factor = if self.leaf_pages > 0 {
+            self.leaf_used_bytes as f64 / (self.leaf_pages as f64 * PAGE_SIZE as f64)
+        } else {
+            0.0
+        };
+        let branch_fill_factor = if self.branch_pages > 0 {
+            self.branch_used_bytes as f64 / (self.branch_pages as f64 * PAGE_SIZE as f64)
+        } else {
+            0.0
+        };
+        let avg_fill_factor = if total_pages > 0 {
+            (self.leaf_used_bytes + self.branch_used_bytes) as f64 / physical_bytes as f64
+        } else {
+            0.0
+        };
+        let rows_per_sec = if elapsed_s > 0.0 {
+            self.entries as f64 / elapsed_s
+        } else {
+            0.0
+        };
+
+        Ok(BulkBuildOutput {
+            physical_root,
+            next_id: self.next_id,
+            stats: BulkLoadStats {
+                entries: self.entries,
+                leaf_pages: self.leaf_pages,
+                branch_pages: self.branch_pages,
+                total_pages,
+                tree_height,
+                logical_bytes: self.logical_bytes,
+                physical_bytes,
+                leaf_fill_factor,
+                branch_fill_factor,
+                avg_fill_factor,
+                elapsed_ms: elapsed_s * 1000.0,
+                rows_per_sec,
+            },
+        })
+    }
+}
+
+/// Stream a strictly sorted `(DbKey, Vec<u8>)` iterator directly into `store` as dense 4 KiB
+/// CoW B+ tree pages. Returns the physical root, `next_id`, and bulk-load telemetry.
+pub(crate) fn bulk_load_into_store<I, E>(
+    store: &dyn PageStore,
+    generation: u64,
+    expected_state_root: H256,
+    config: BulkConfig,
+    iter: I,
+) -> Result<BulkBuildOutput, BulkError>
+where
+    I: IntoIterator<Item = Result<(DbKey, Vec<u8>), E>>,
+    BulkError: From<E>,
+{
+    let start = Instant::now();
+    let mut builder = StreamingTreeBuilder::new(store, generation, expected_state_root, config)?;
+    for item in iter {
+        let (k, v) = item?;
+        builder.push(k, v)?;
+    }
+    builder.finish(start)
+}
+
+#[inline]
+fn used_bytes_of_page(page: &AlignedPage) -> usize {
+    let lo = u16::from_le_bytes([page.0[14], page.0[15]]) as usize;
+    let hi = u16::from_le_bytes([page.0[16], page.0[17]]) as usize;
+    PAGE_SIZE - (hi - lo)
+}
+
+fn data_entries_encoded_bytes(entries: &[(DbKey, Vec<u8>)]) -> usize {
+    encoded_directory_page_bytes(entries.len(), |i| (entries[i].0, entries[i].1.len()))
+}
+
+fn branch_children_encoded_bytes(children: &[ChildSummary]) -> usize {
+    if children.len() <= 1 {
+        return ORDINARY_HEADER_LEN;
+    }
+    let fences: Vec<DbKey> = (1..children.len())
+        .map(|i| DbKey::shortest_fence(&children[i - 1].max_key, &children[i].min_key))
+        .collect();
+    encoded_directory_page_bytes(fences.len(), |i| (fences[i], 16))
+}
+
+fn choose_balanced_leaf_split(entries: &[(DbKey, Vec<u8>)]) -> Result<usize, BulkError> {
+    let mut best: Option<(usize, usize)> = None;
+    for split in 1..entries.len() {
+        let left_bytes = data_entries_encoded_bytes(&entries[..split]);
+        if left_bytes > PAGE_SIZE {
+            break;
+        }
+        let right_bytes = data_entries_encoded_bytes(&entries[split..]);
+        if right_bytes <= PAGE_SIZE {
+            let max_side = left_bytes.max(right_bytes);
+            match best {
+                None => best = Some((max_side, split)),
+                Some((best_max, _)) if max_side < best_max => best = Some((max_side, split)),
+                _ => {}
+            }
+        }
+    }
+    best.map(|(_, s)| s).ok_or(BulkError::Page(PageError::PageOverflow {
+        needed: data_entries_encoded_bytes(entries),
+    }))
+}
+
+fn choose_balanced_branch_split(children: &[ChildSummary]) -> Result<usize, BulkError> {
+    let mut best: Option<(usize, usize)> = None;
+    // Require at least 2 children on each side.
+    for split in 2..=children.len().saturating_sub(2) {
+        let left_bytes = branch_children_encoded_bytes(&children[..split]);
+        if left_bytes > PAGE_SIZE {
+            break;
+        }
+        let right_bytes = branch_children_encoded_bytes(&children[split..]);
+        if right_bytes <= PAGE_SIZE {
+            let max_side = left_bytes.max(right_bytes);
+            match best {
+                None => best = Some((max_side, split)),
+                Some((best_max, _)) if max_side < best_max => best = Some((max_side, split)),
+                _ => {}
+            }
+        }
+    }
+    best.map(|(_, s)| s).ok_or(BulkError::Page(PageError::PageOverflow {
+        needed: branch_children_encoded_bytes(children),
+    }))
+}

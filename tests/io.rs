@@ -16,7 +16,7 @@ fn run_backend_logical_suite(store: Arc<dyn PageStore>) {
     let mut pages = Vec::new();
     for id in 0..16u64 {
         let mut p = AlignedPage::zeroed();
-        for chunk in p.0.chunks_exact_mut(8) {
+        for chunk in p.0.as_chunks_mut::<8>().0 {
             chunk.copy_from_slice(&id.to_le_bytes());
         }
         pages.push((id, p));

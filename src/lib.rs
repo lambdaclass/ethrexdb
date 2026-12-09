@@ -1,12 +1,14 @@
 #![deny(unsafe_code)]
 
-//! `ethrexdb` v0.1 — Ethereum-native 4 KiB CoW + Linux `io_uring` `O_DIRECT` live-state database.
+//! `ethrexdb` v0.2 — Ethereum-native 4 KiB CoW + Linux `io_uring` `O_DIRECT` live-state database.
 
 pub mod alloc;
+pub mod bulk;
 pub mod cache;
 pub mod codec;
 pub mod db;
 pub mod diff;
+pub mod ethrex_adapter;
 pub mod io;
 pub mod key;
 pub mod page;
@@ -14,10 +16,19 @@ pub mod ring;
 pub mod tree;
 
 pub use alloc::{AllocError, AuditReport};
+pub use bulk::{
+    BulkConfig, BulkError, BulkLoadStats, BulkRecord, DEFAULT_BULK_BRANCH_FILL,
+    DEFAULT_BULK_LEAF_FILL, DEFAULT_BULK_WRITE_BATCH_PAGES,
+};
 pub use cache::{CacheStats, S3FifoPageCache};
 pub use codec::{AccountState, CodecError, NodeKind, NodeValue};
 pub use db::{At, Batch, Config, Database, DbError, Durable, ReadSnapshot, Result, Visible};
 pub use diff::{DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key};
+pub use ethrex_adapter::{
+    Address, EthrexAccountUpdate, EthrexStateStore, EthrexStateView, EthrexTrieBatch, EthrexTrieDb,
+    build_state_diff_from_account_updates, encode_ethrex_flat_account_key,
+    encode_ethrex_flat_storage_key, encode_ethrex_storage_node_key,
+};
 pub use io::fault::{FaultInjectingMemoryStore, InjectedFault};
 pub use io::posix::PosixFileStore;
 #[cfg(target_os = "linux")]

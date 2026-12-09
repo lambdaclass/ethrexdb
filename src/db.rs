@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use bytes::Bytes;
 use thiserror::Error;
 
 use crate::alloc::{AllocError, AuditReport, EpochAllocator, audit_partition};
+use crate::bulk::{BulkConfig, BulkError, BulkLoadStats, BulkRecord, bulk_load_into_store};
 use crate::cache::{CacheStats, S3FifoPageCache};
 use crate::codec::{
     AccountState, CodecError, FlatAccountRow, FlatStorageRow, NodeValue, StorageNodeRow,
@@ -45,6 +46,8 @@ pub enum DbError {
     Ring(#[from] RingError),
     #[error("diff validation error: {0}")]
     Diff(#[from] DiffError),
+    #[error("bulk load error: {0}")]
+    Bulk(#[from] BulkError),
     #[error("database file already initialized")]
     AlreadyInitialized,
     #[error("no valid root page found on open")]
@@ -141,6 +144,31 @@ impl CheckpointState {
     }
 }
 
+static ACTIVE_STORE_INITS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+struct StoreInitLease(u64);
+
+impl StoreInitLease {
+    fn try_acquire(instance_id: u64) -> Result<Self> {
+        let map = ACTIVE_STORE_INITS.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = map.lock().unwrap();
+        if !guard.insert(instance_id) {
+            return Err(DbError::AlreadyInitialized);
+        }
+        Ok(Self(instance_id))
+    }
+}
+
+impl Drop for StoreInitLease {
+    fn drop(&mut self) {
+        if let Some(map) = ACTIVE_STORE_INITS.get()
+            && let Ok(mut guard) = map.lock()
+        {
+            guard.remove(&self.0);
+        }
+    }
+}
+
 /// Core `ethrexdb` database handle: one exclusive file owner, serialized durable checkpoints,
 /// lock-free MVCC readers via `ArcSwap` + immutable overlays.
 pub struct Database {
@@ -163,6 +191,7 @@ impl Database {
         genesis: BlockId,
         initial_diff: Option<StateDiff>,
     ) -> Result<Self> {
+        let _init_lease = StoreInitLease::try_acquire(store.instance_id())?;
         if store.len_bytes()? > 0 {
             return Err(DbError::AlreadyInitialized);
         }
@@ -245,6 +274,123 @@ impl Database {
             pub_lock: Mutex::new(()),
             checkpoint_lock: Mutex::new(ckpt),
         })
+    }
+
+    /// Create a new database by streaming a strictly sorted `(DbKey, Vec<u8>)` iterator
+    /// bottom-up into dense 4 KiB CoW pages (~85–90% fill factor) in `O(height)` RAM.
+    ///
+    /// Preserves every format v1 invariant, writes zeroed slot 1 + all tree pages + `sync_data`,
+    /// then writes `RootPage` generation 0 to slot 0 + `sync_data`.
+    pub fn bulk_load<I, E>(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        genesis: BlockId,
+        bulk_config: BulkConfig,
+        sorted_entries: I,
+    ) -> Result<(Self, BulkLoadStats)>
+    where
+        I: IntoIterator<Item = std::result::Result<(DbKey, Vec<u8>), E>>,
+        BulkError: From<E>,
+    {
+        let _init_lease = StoreInitLease::try_acquire(store.instance_id())?;
+        if store.len_bytes()? > 0 {
+            return Err(DbError::AlreadyInitialized);
+        }
+
+        let db_uuid = *uuid::Uuid::new_v4().as_bytes();
+        let built = bulk_load_into_store(
+            store.as_ref(),
+            0,
+            genesis.state_root,
+            bulk_config,
+            sorted_entries,
+        )?;
+        let next_id = built.next_id;
+        store.ensure_len(next_id)?;
+
+        // Write zeroed slot 1 and flush Barrier 1 before installing RootPage slot 0.
+        let zero_slot1 = AlignedPage::zeroed();
+        store.write_pages(&[WritePage {
+            id: 1,
+            data: &zero_slot1,
+        }])?;
+        store.sync_data()?;
+
+        // Encode and write RootPage generation 0 into slot 0, then flush Barrier 2.
+        let root_page = RootPage {
+            generation: 0,
+            db_uuid,
+            genesis_hash: genesis.hash,
+            block_number: genesis.number,
+            block_hash: genesis.hash,
+            state_root: genesis.state_root,
+            physical_root: built.physical_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        };
+        let encoded_root = root_page.encode()?;
+        store.write_pages(&[WritePage {
+            id: 0,
+            data: &encoded_root,
+        }])?;
+        store.sync_data()?;
+
+        let cache = Arc::new(S3FifoPageCache::new(config.cache_bytes));
+        let allocator = EpochAllocator::new(next_id);
+        let disk_ver = Arc::new(DiskVersion {
+            generation: 0,
+            block: genesis,
+            physical_root: built.physical_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        });
+        let live_versions = vec![Arc::downgrade(&disk_ver)];
+        let ring = ReorgRing::new(disk_ver, config.ring_capacity, config.overlay_budget_bytes);
+
+        let ckpt = CheckpointState {
+            db_uuid,
+            genesis_hash: genesis.hash,
+            allocator,
+            valid_slot_gens: [Some(0), None],
+            live_versions,
+            tainted: false,
+            last_metrics: MutationMetrics {
+                dirty_pages: built.stats.total_pages,
+                ..MutationMetrics::default()
+            },
+            total_checkpoints: 0,
+        };
+
+        let db = Self {
+            store,
+            cache,
+            ring,
+            config,
+            pub_lock: Mutex::new(()),
+            checkpoint_lock: Mutex::new(ckpt),
+        };
+        Ok((db, built.stats))
+    }
+
+    /// Convenience wrapper around [`Database::bulk_load`] accepting typed [`BulkRecord`] items
+    /// in strictly increasing `(nibble_path, tag)` order.
+    pub fn bulk_load_records<I>(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        genesis: BlockId,
+        bulk_config: BulkConfig,
+        sorted_records: I,
+    ) -> Result<(Self, BulkLoadStats)>
+    where
+        I: IntoIterator<Item = BulkRecord>,
+    {
+        Self::bulk_load(
+            store,
+            config,
+            genesis,
+            bulk_config,
+            sorted_records.into_iter().map(BulkRecord::into_raw),
+        )
     }
 
     /// Open an existing database, validating both root slots independently, selecting the
@@ -849,7 +995,7 @@ impl ReadSnapshot {
         }
 
         // Step 3: Join each slot with its owner's storage_generation.
-        for (i, ((owner, _), state)) in keys.iter().zip(slot_states.into_iter()).enumerate() {
+        for (i, ((owner, _), state)) in keys.iter().zip(slot_states).enumerate() {
             let owner_gen = if let Some(opt) = overlay_owners.get(owner) {
                 match opt {
                     Some(r) => Ok(Some(r.storage_generation)),
@@ -1102,22 +1248,329 @@ impl ReadSnapshot {
     /// - canonical RLP-encoded minimal storage value for terminated flat storage keys,
     /// - raw MPT node RLP for state/storage node keys.
     pub fn trie_db_get(&self, ethrex_nibbles: &[u8]) -> Result<Option<Bytes>> {
-        match translate_ethrex_key(ethrex_nibbles)? {
-            TranslatedEthrexKey::FlatAccount(acct) => {
-                Ok(self.account(acct)?.map(|s| Bytes::from(s.encode_rlp())))
+        let mut batch = self.multi_get_trie_db_keys(&[ethrex_nibbles]);
+        batch.pop().unwrap()
+    }
+
+    /// Batched `TrieDB`-boundary lookup accepting arbitrary mixed ethrex nibble keys (flat accounts,
+    /// flat storage slots, state MPT nodes, and storage MPT nodes), resolving ALL disk misses and
+    /// storage owner checks in **ONE combined level-by-level physical traversal** while preserving
+    /// input order, duplicates, misses, and per-key errors.
+    pub fn multi_get_trie_db_keys(&self, ethrex_keys: &[&[u8]]) -> Batch<Bytes> {
+        self.multi_get_trie_db_keys_with_stats(ethrex_keys).0
+    }
+
+    pub fn multi_get_trie_db_keys_with_stats(
+        &self,
+        ethrex_keys: &[&[u8]],
+    ) -> (Batch<Bytes>, TraversalStats) {
+        let mut out: Batch<Bytes> = (0..ethrex_keys.len()).map(|_| Ok(None)).collect();
+        if ethrex_keys.is_empty() {
+            return (out, TraversalStats::default());
+        }
+
+        let mut overlay_owners: HashMap<AccountHash, Option<FlatAccountRow>> = HashMap::new();
+        let mut disk_owner_index: HashMap<AccountHash, usize> = HashMap::new();
+        let mut disk_keys: Vec<DbKey> = Vec::new();
+
+        enum EntryState {
+            Immediate(Result<Option<Bytes>>),
+            DiskFlatAccount(usize),
+            OverlayFlatStorage {
+                owner: AccountHash,
+                row: FlatStorageRow,
+            },
+            DiskFlatStorage {
+                owner: AccountHash,
+                idx: usize,
+            },
+            DiskStateNode(usize),
+            OverlayStorageNode {
+                owner: AccountHash,
+                is_root: bool,
+                row: Option<StorageNodeRow>,
+            },
+            DiskStorageNode {
+                owner: AccountHash,
+                is_root: bool,
+                idx: usize,
+            },
+        }
+
+        let mut states: Vec<EntryState> = Vec::with_capacity(ethrex_keys.len());
+
+        let ensure_owner = |owner: AccountHash,
+                            overlays: &[Arc<CommitOverlay>],
+                            overlay_owners: &mut HashMap<AccountHash, Option<FlatAccountRow>>,
+                            disk_owner_index: &mut HashMap<AccountHash, usize>,
+                            disk_keys: &mut Vec<DbKey>| {
+            if !overlay_owners.contains_key(&owner) && !disk_owner_index.contains_key(&owner) {
+                match lookup_account_in_overlays(overlays, owner) {
+                    OverlayHit::Resolved(opt) => {
+                        overlay_owners.insert(owner, opt);
+                    }
+                    OverlayHit::Fallthrough => {
+                        let idx = disk_keys.len();
+                        disk_keys.push(DbKey::flat_account(owner));
+                        disk_owner_index.insert(owner, idx);
+                    }
+                }
             }
-            TranslatedEthrexKey::FlatStorage { account, slot } => {
-                Ok(self.storage(account, slot)?.map(|v| {
-                    let mut buf = Vec::with_capacity(34);
-                    crate::codec::rlp_encode_u256(&v, &mut buf);
-                    Bytes::from(buf)
-                }))
-            }
-            TranslatedEthrexKey::StateNode(path) => self.trie_node(&NodeKey::State(path)),
-            TranslatedEthrexKey::StorageNode { account, path } => {
-                self.trie_node(&NodeKey::Storage { account, path })
+        };
+
+        for &raw in ethrex_keys {
+            let translated = match translate_ethrex_key(raw) {
+                Ok(t) => t,
+                Err(e) => {
+                    states.push(EntryState::Immediate(Err(DbError::Diff(e))));
+                    continue;
+                }
+            };
+
+            match translated {
+                TranslatedEthrexKey::FlatAccount(acct) => {
+                    match lookup_account_in_overlays(self.overlays(), acct) {
+                        OverlayHit::Resolved(opt) => {
+                            let encoded = opt.map(|r| Bytes::from(r.account.encode_rlp()));
+                            states.push(EntryState::Immediate(Ok(encoded)));
+                        }
+                        OverlayHit::Fallthrough => {
+                            let idx = disk_keys.len();
+                            disk_keys.push(DbKey::flat_account(acct));
+                            states.push(EntryState::DiskFlatAccount(idx));
+                        }
+                    }
+                }
+                TranslatedEthrexKey::FlatStorage { account, slot } => {
+                    ensure_owner(
+                        account,
+                        self.overlays(),
+                        &mut overlay_owners,
+                        &mut disk_owner_index,
+                        &mut disk_keys,
+                    );
+                    if matches!(overlay_owners.get(&account), Some(None)) {
+                        states.push(EntryState::Immediate(Ok(None)));
+                        continue;
+                    }
+                    match lookup_storage_slot_in_overlays(self.overlays(), account, slot) {
+                        OverlayHit::Resolved(None) => states.push(EntryState::Immediate(Ok(None))),
+                        OverlayHit::Resolved(Some(row)) => {
+                            states.push(EntryState::OverlayFlatStorage {
+                                owner: account,
+                                row,
+                            });
+                        }
+                        OverlayHit::Fallthrough => {
+                            let idx = disk_keys.len();
+                            disk_keys.push(DbKey::flat_storage(account, slot));
+                            states.push(EntryState::DiskFlatStorage {
+                                owner: account,
+                                idx,
+                            });
+                        }
+                    }
+                }
+                TranslatedEthrexKey::StateNode(path) => {
+                    let db_key = match DbKey::state_node(path) {
+                        Ok(k) => k,
+                        Err(e) => {
+                            states.push(EntryState::Immediate(Err(DbError::Diff(
+                                DiffError::Key(e),
+                            ))));
+                            continue;
+                        }
+                    };
+                    match lookup_state_node_in_overlays(self.overlays(), &path) {
+                        OverlayHit::Resolved(opt) => {
+                            states.push(EntryState::Immediate(Ok(opt.map(|n| n.rlp))));
+                        }
+                        OverlayHit::Fallthrough => {
+                            let idx = disk_keys.len();
+                            disk_keys.push(db_key);
+                            states.push(EntryState::DiskStateNode(idx));
+                        }
+                    }
+                }
+                TranslatedEthrexKey::StorageNode { account, path } => {
+                    let db_key = match DbKey::storage_node(account, path) {
+                        Ok(k) => k,
+                        Err(e) => {
+                            states.push(EntryState::Immediate(Err(DbError::Diff(
+                                DiffError::Key(e),
+                            ))));
+                            continue;
+                        }
+                    };
+                    let is_root = path.is_empty();
+                    match lookup_storage_node_in_overlays(self.overlays(), account, &path) {
+                        OverlayHit::Resolved(None) if !is_root => {
+                            states.push(EntryState::Immediate(Ok(None)));
+                        }
+                        OverlayHit::Resolved(opt) => {
+                            ensure_owner(
+                                account,
+                                self.overlays(),
+                                &mut overlay_owners,
+                                &mut disk_owner_index,
+                                &mut disk_keys,
+                            );
+                            states.push(EntryState::OverlayStorageNode {
+                                owner: account,
+                                is_root,
+                                row: opt,
+                            });
+                        }
+                        OverlayHit::Fallthrough => {
+                            ensure_owner(
+                                account,
+                                self.overlays(),
+                                &mut overlay_owners,
+                                &mut disk_owner_index,
+                                &mut disk_keys,
+                            );
+                            let idx = disk_keys.len();
+                            disk_keys.push(db_key);
+                            states.push(EntryState::DiskStorageNode {
+                                owner: account,
+                                is_root,
+                                idx,
+                            });
+                        }
+                    }
+                }
             }
         }
+
+        let (disk_res, stats) = if disk_keys.is_empty() {
+            (Vec::new(), TraversalStats::default())
+        } else {
+            tree::multi_get(
+                self.published.disk.physical_root,
+                self.published.disk.next_id,
+                &disk_keys,
+                self.store.as_ref(),
+                &self.cache,
+            )
+        };
+
+        let mut resolved_disk_owners: HashMap<AccountHash, Result<Option<FlatAccountRow>>> =
+            HashMap::with_capacity(disk_owner_index.len());
+        for (owner, idx) in disk_owner_index {
+            let decoded = match &disk_res[idx] {
+                Ok(Some(bytes)) => FlatAccountRow::decode(bytes)
+                    .map(Some)
+                    .map_err(DbError::from),
+                Ok(None) => Ok(None),
+                Err(e) => Err(DbError::Tree(clone_tree_err(e))),
+            };
+            resolved_disk_owners.insert(owner, decoded);
+        }
+
+        let encode_slot_rlp = |v: U256| -> Bytes {
+            let mut buf = Vec::with_capacity(34);
+            crate::codec::rlp_encode_u256(&v, &mut buf);
+            Bytes::from(buf)
+        };
+
+        for (i, st) in states.into_iter().enumerate() {
+            out[i] = match st {
+                EntryState::Immediate(r) => r,
+                EntryState::DiskFlatAccount(idx) => match &disk_res[idx] {
+                    Ok(Some(bytes)) => FlatAccountRow::decode(bytes)
+                        .map(|r| Some(Bytes::from(r.account.encode_rlp())))
+                        .map_err(DbError::from),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(DbError::Tree(clone_tree_err(e))),
+                },
+                EntryState::OverlayFlatStorage { owner, row } => {
+                    match resolve_owner_ref(&owner, &overlay_owners, &resolved_disk_owners) {
+                        Err(e) => Err(e),
+                        Ok(Some(owner_row))
+                            if row.storage_generation == owner_row.storage_generation =>
+                        {
+                            Ok(Some(encode_slot_rlp(row.value)))
+                        }
+                        Ok(_) => Ok(None),
+                    }
+                }
+                EntryState::DiskFlatStorage { owner, idx } => {
+                    match resolve_owner_ref(&owner, &overlay_owners, &resolved_disk_owners) {
+                        Err(e) => Err(e),
+                        Ok(None) => Ok(None),
+                        Ok(Some(owner_row)) => match &disk_res[idx] {
+                            Ok(Some(bytes)) => match FlatStorageRow::decode(bytes) {
+                                Ok(row)
+                                    if row.storage_generation == owner_row.storage_generation =>
+                                {
+                                    Ok(Some(encode_slot_rlp(row.value)))
+                                }
+                                Ok(_) => Ok(None),
+                                Err(e) => Err(DbError::from(e)),
+                            },
+                            Ok(None) => Ok(None),
+                            Err(e) => Err(DbError::Tree(clone_tree_err(e))),
+                        },
+                    }
+                }
+                EntryState::DiskStateNode(idx) => match &disk_res[idx] {
+                    Ok(Some(bytes)) => NodeValue::decode(bytes)
+                        .map(|n| Some(n.rlp))
+                        .map_err(DbError::from),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(DbError::Tree(clone_tree_err(e))),
+                },
+                EntryState::OverlayStorageNode {
+                    owner,
+                    is_root,
+                    row,
+                } => match resolve_owner_ref(&owner, &overlay_owners, &resolved_disk_owners) {
+                    Err(e) => Err(e),
+                    Ok(None) => Ok(None),
+                    Ok(Some(owner_row)) => match row {
+                        Some(sr) if sr.storage_generation == owner_row.storage_generation => {
+                            Ok(Some(sr.node.rlp))
+                        }
+                        _ if is_root && owner_row.account.storage_root == EMPTY_TRIE_HASH => {
+                            Ok(Some(Bytes::from_static(&[0x80])))
+                        }
+                        _ => Ok(None),
+                    },
+                },
+                EntryState::DiskStorageNode {
+                    owner,
+                    is_root,
+                    idx,
+                } => match resolve_owner_ref(&owner, &overlay_owners, &resolved_disk_owners) {
+                    Err(e) => Err(e),
+                    Ok(None) => Ok(None),
+                    Ok(Some(owner_row)) => match &disk_res[idx] {
+                        Ok(Some(bytes)) => match StorageNodeRow::decode(bytes) {
+                            Ok(sr) if sr.storage_generation == owner_row.storage_generation => {
+                                Ok(Some(sr.node.rlp))
+                            }
+                            Ok(_)
+                                if is_root
+                                    && owner_row.account.storage_root == EMPTY_TRIE_HASH =>
+                            {
+                                Ok(Some(Bytes::from_static(&[0x80])))
+                            }
+                            Ok(_) => Ok(None),
+                            Err(e) => Err(DbError::from(e)),
+                        },
+                        Ok(None)
+                            if is_root && owner_row.account.storage_root == EMPTY_TRIE_HASH =>
+                        {
+                            Ok(Some(Bytes::from_static(&[0x80])))
+                        }
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(DbError::Tree(clone_tree_err(e))),
+                    },
+                },
+            };
+        }
+
+        (out, stats)
     }
 }
 

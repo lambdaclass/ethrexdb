@@ -5,9 +5,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ethrexdb::{
-    AccountHash, AccountState, At, BlockId, Config, Database, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH,
-    PageStore, PathUpdate, PosixFileStore, SlotHash, StateDiff, U256, keccak256,
+    AccountHash, AccountState, At, BlockId, BulkConfig, BulkError, Config, Database, DbKey,
+    EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, PageStore, PathUpdate, PosixFileStore, SlotHash, StateDiff,
+    U256, keccak256,
 };
+use ethrexdb::codec::{FlatAccountRow, FlatStorageRow};
 
 #[cfg(target_os = "linux")]
 use ethrexdb::IoUringDirectStore;
@@ -45,6 +47,8 @@ struct Args {
     slots_per_block: usize,
     db_path: Option<PathBuf>,
     reuse_db: bool,
+    bulk_load: bool,
+    target_fill: f64,
     json: bool,
 }
 
@@ -69,6 +73,8 @@ impl Default for Args {
             slots_per_block: 1000,
             db_path: None,
             reuse_db: false,
+            bulk_load: true,
+            target_fill: 0.88,
             json: false,
         }
     }
@@ -118,6 +124,9 @@ fn parse_args() -> Args {
             "--slots-per-block" => args.slots_per_block = next(&mut i).parse().unwrap(),
             "--db-path" => args.db_path = Some(PathBuf::from(next(&mut i))),
             "--reuse-db" => args.reuse_db = true,
+            "--bulk-load" => args.bulk_load = true,
+            "--no-bulk-load" => args.bulk_load = false,
+            "--target-fill" => args.target_fill = next(&mut i).parse().unwrap(),
             "--json" => args.json = true,
             "--help" | "-h" => {
                 println!(
@@ -230,6 +239,64 @@ fn populate_database(path: &Path, args: &Args) -> Database {
         state_root: EMPTY_TRIE_HASH,
     };
 
+    let cfg = Config {
+        cache_bytes: args.cache_bytes,
+        ring_capacity: 64,
+        overlay_budget_bytes: 512 * 1024 * 1024,
+        auto_checkpoint: false,
+    };
+
+    if args.bulk_load {
+        let mut entries: Vec<(DbKey, Vec<u8>)> =
+            Vec::with_capacity(args.num_accounts + args.num_slots);
+        let slots_per_acct = args
+            .num_slots
+            .checked_div(args.num_accounts)
+            .map_or(0, |v| v.max(1));
+        let mut remaining = args.num_slots;
+        for a in 0..args.num_accounts {
+            let acct = acct_key(a);
+            let st = AccountState {
+                nonce: (a as u64) + 1,
+                balance: U256::from_u64(((a as u64) + 1) * 1_000_000),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            entries.push((
+                DbKey::flat_account(acct),
+                FlatAccountRow {
+                    storage_generation: 1,
+                    account: st,
+                }
+                .encode(),
+            ));
+            let take = remaining.min(slots_per_acct);
+            for s in 0..take {
+                let val = U256::from_u64(((a * 1009 + s + 1) as u64) | 1);
+                entries.push((
+                    DbKey::flat_storage(acct, slot_key(a, s)),
+                    FlatStorageRow {
+                        storage_generation: 1,
+                        value: val,
+                    }
+                    .encode()
+                    .unwrap(),
+                ));
+            }
+            remaining -= take;
+        }
+        entries.sort_unstable_by_key(|(ka, _)| *ka);
+        let (db, _stats) = Database::bulk_load(
+            store,
+            cfg,
+            genesis,
+            BulkConfig::with_fill(args.target_fill),
+            entries.into_iter().map(Ok::<_, BulkError>),
+        )
+        .expect("bulk load populated db");
+        return db;
+    }
+
     let mut state_updates = Vec::with_capacity(args.num_accounts);
     for a in 0..args.num_accounts {
         state_updates.push(PathUpdate::FlatAccount {
@@ -272,12 +339,6 @@ fn populate_database(path: &Path, args: &Args) -> Database {
         wiped_storages: Vec::new(),
     };
 
-    let cfg = Config {
-        cache_bytes: args.cache_bytes,
-        ring_capacity: 64,
-        overlay_budget_bytes: 512 * 1024 * 1024,
-        auto_checkpoint: false,
-    };
     Database::create(store, cfg, genesis, Some(init_diff)).expect("create populated db")
 }
 
@@ -349,11 +410,10 @@ fn main() {
 
 fn run_multiget(db: &Database, args: &Args, tree_stats: ethrexdb::TreeStats, setup_ms: f64) {
     let mut rng = Rng64::new(args.seed);
-    let slots_per_acct = if args.num_accounts > 0 {
-        (args.num_slots / args.num_accounts).max(1)
-    } else {
-        1
-    };
+    let slots_per_acct = args
+        .num_slots
+        .checked_div(args.num_accounts)
+        .map_or(1, |v| v.max(1));
 
     // Pre-generate deterministic storage batch queries (uniform distinct owners & slots).
     let mut batches: Vec<Vec<(AccountHash, SlotHash)>> = Vec::with_capacity(args.batches);
@@ -507,11 +567,10 @@ fn run_multiget(db: &Database, args: &Args, tree_stats: ethrexdb::TreeStats, set
 
 fn run_block_commit(db: &Database, args: &Args, initial_stats: ethrexdb::TreeStats, setup_ms: f64) {
     let mut rng = Rng64::new(args.seed ^ 0xbeef);
-    let slots_per_acct = if args.num_accounts > 0 {
-        (args.num_slots / args.num_accounts).max(1)
-    } else {
-        1
-    };
+    let slots_per_acct = args
+        .num_slots
+        .checked_div(args.num_accounts)
+        .map_or(1, |v| v.max(1));
 
     db.reset_io_stats();
     let mut parent = db.head_block();
@@ -662,11 +721,10 @@ fn run_block_commit(db: &Database, args: &Args, initial_stats: ethrexdb::TreeSta
 fn run_random_write(db: &Database, args: &Args, initial_stats: ethrexdb::TreeStats, setup_ms: f64) {
     // RandomWrite exercises uniform + skewed updates + deletes and reports write amp, splits/merges, fill.
     let mut rng = Rng64::new(args.seed ^ 0x5555);
-    let slots_per_acct = if args.num_accounts > 0 {
-        (args.num_slots / args.num_accounts).max(1)
-    } else {
-        1
-    };
+    let slots_per_acct = args
+        .num_slots
+        .checked_div(args.num_accounts)
+        .map_or(1, |v| v.max(1));
 
     db.reset_io_stats();
     let mut parent = db.head_block();

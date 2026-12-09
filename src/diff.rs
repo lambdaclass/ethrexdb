@@ -93,21 +93,21 @@ pub enum TranslatedEthrexKey {
     },
 }
 
-/// Translate ethrex `layering.rs` terminated nibble keys:
-/// - `64 nibbles + [16]` -> `FlatAccount`
-/// - `64 nibbles + [17] + 64 nibbles + [16]` -> `FlatStorage`
-/// - `64 nibbles + [17] + q (0..=64 nibbles)` -> `StorageNode`
-/// - `p (0..=64 nibbles)` -> `StateNode`
+/// Translate native `ethrex` `layering.rs` terminated nibble keys:
+/// - `64 nibbles + [16]` -> `FlatAccount` (65 bytes)
+/// - `64 nibbles + [16] + [17] + 64 nibbles + [16]` -> `FlatStorage` (131 bytes)
+/// - `64 nibbles + [16] + [17] + q (0..=64 nibbles)` -> `StorageNode` (66..=130 bytes)
+/// - `p (0..=64 nibbles)` -> `StateNode` (0..=64 bytes)
 pub fn translate_ethrex_key(nibbles: &[u8]) -> Result<TranslatedEthrexKey, DiffError> {
     if nibbles.len() == 65 && nibbles[64] == 16 {
         let p = NibblePath::from_nibbles(&nibbles[..64])?;
         let h = p.prefix_h256().ok_or(DiffError::InvalidTerminatedKey)?;
         return Ok(TranslatedEthrexKey::FlatAccount(AccountHash(h)));
     }
-    if nibbles.len() >= 65 && nibbles[64] == 17 {
+    if nibbles.len() >= 66 && nibbles[64] == 16 && nibbles[65] == 17 {
         let acct_p = NibblePath::from_nibbles(&nibbles[..64])?;
         let acct = AccountHash(acct_p.prefix_h256().ok_or(DiffError::InvalidTerminatedKey)?);
-        let rest = &nibbles[65..];
+        let rest = &nibbles[66..];
         if rest.len() == 65 && rest[64] == 16 {
             let slot_p = NibblePath::from_nibbles(&rest[..64])?;
             let slot = SlotHash(slot_p.prefix_h256().ok_or(DiffError::InvalidTerminatedKey)?);
@@ -260,9 +260,11 @@ pub fn normalize_diff(
             Some(None) => 0,
             None => {
                 // Account was wiped without an explicit FlatAccount update in state_updates:
-                // if it existed in parent, bump its incarnation token in accounts as well.
+                // if it existed in parent, bump its incarnation token and reset its storage_root
+                // to EMPTY_TRIE_HASH so stale pre-wipe roots are never retained.
                 if let Some(mut parent_row) = parent_accts.get(&owner).copied().flatten() {
                     parent_row.storage_generation = new_incarnation;
+                    parent_row.account.storage_root = EMPTY_TRIE_HASH;
                     accounts.insert(owner, Some(parent_row));
                     new_incarnation
                 } else {

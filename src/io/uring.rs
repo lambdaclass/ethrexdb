@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use io_uring::{IoUring, opcode, types};
-use rustix::fs::OFlags;
+use rustix::fs::{AtFlags, OFlags, StatxFlags, statx};
 
 use crate::io::posix::{lock_exclusive, sync_parent_dir};
 use crate::io::{
@@ -20,11 +20,21 @@ use crate::page::{AlignedPage, PAGE_SIZE, PageId};
 /// Minimum queue/pool depth so 256-slot lookups with distinct owners fit in 1 enter.
 pub const DEFAULT_URING_QUEUE_DEPTH: usize = 512;
 
+/// Maximum bounded attempts when cancelling/reaping kernel-accepted SQEs after a fatal enter error.
+const MAX_DRAIN_ATTEMPTS: usize = 16;
+
 struct UringWorker {
     ring: IoUring,
     /// Fixed heap-allocated pool of 4,096-byte aligned page buffers whose addresses remain
-    /// stable for the lifetime of the worker.
-    pool: Box<[AlignedPage]>,
+    /// stable for the lifetime of the worker. Wrapped in `Option` so if the kernel fails to
+    /// quiesce accepted in-flight ops on fatal error, we can leak the pool rather than freeing
+    /// memory still referenced by kernel DMA.
+    pool: Option<Box<[AlignedPage]>>,
+    capacity: usize,
+    /// Set if the worker hit an unrecoverable submission error and must be replaced before reuse.
+    retired: bool,
+    /// Number of kernel-accepted ops that could not be reaped before retirement.
+    unreaped_inflight: usize,
 }
 
 impl UringWorker {
@@ -35,12 +45,81 @@ impl UringWorker {
             .build(depth)
             .map_err(|e| IoError::DirectIoUnsupported(format!("io_uring setup failed: {e}")))?;
         let pool = vec![AlignedPage::zeroed(); depth as usize].into_boxed_slice();
-        Ok(Self { ring, pool })
+        Ok(Self {
+            ring,
+            pool: Some(pool),
+            capacity: depth as usize,
+            retired: false,
+            unreaped_inflight: 0,
+        })
     }
 
     #[inline]
     fn capacity(&self) -> usize {
-        self.pool.len()
+        self.capacity
+    }
+
+    #[inline]
+    fn pool_mut(&mut self) -> &mut [AlignedPage] {
+        self.pool.as_mut().expect("active worker owns pool")
+    }
+
+    /// Retire this worker on a fatal `io_uring_enter` error, draining ONLY ops already accepted
+    /// by the kernel (`accepted_in_flight`). Never spins infinitely on unaccepted SQEs.
+    #[allow(unsafe_code)]
+    fn retire_and_drain(&mut self, mut accepted_in_flight: usize) {
+        self.retired = true;
+        if accepted_in_flight == 0 {
+            return;
+        }
+        // Best-effort cancel-all + bounded reap of accepted requests.
+        {
+            let cancel_sqe = opcode::AsyncCancel2::new(types::CancelBuilder::any())
+                .build()
+                .user_data(u64::MAX);
+            // SAFETY: AsyncCancel2 holds no user buffer pointers.
+            let mut sq = self.ring.submission();
+            let _ = unsafe { sq.push(&cancel_sqe) };
+        }
+        let mut attempts = 0usize;
+        while accepted_in_flight > 0 && attempts < MAX_DRAIN_ATTEMPTS {
+            attempts += 1;
+            match self.ring.submit_and_wait(1) {
+                Ok(_) => {
+                    let mut cq = self.ring.completion();
+                    let mut reaped_any = false;
+                    for cqe in &mut cq {
+                        if cqe.user_data() != u64::MAX {
+                            accepted_in_flight = accepted_in_flight.saturating_sub(1);
+                            reaped_any = true;
+                        }
+                    }
+                    if !reaped_any && attempts >= 4 {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        self.unreaped_inflight = accepted_in_flight;
+        if self.unreaped_inflight > 0 {
+            // Retain DMA buffers forever rather than freeing memory that the kernel might still
+            // write into asynchronously.
+            if let Some(pool) = self.pool.take() {
+                std::mem::forget(pool);
+            }
+        }
+    }
+}
+
+impl Drop for UringWorker {
+    fn drop(&mut self) {
+        if self.unreaped_inflight > 0
+            && let Some(pool) = self.pool.take()
+        {
+            std::mem::forget(pool);
+        }
     }
 }
 
@@ -51,6 +130,8 @@ impl UringWorker {
 /// bypassing the OS page cache.
 pub struct IoUringDirectStore {
     file: File,
+    dio_align: usize,
+    queue_depth: usize,
     workers: Vec<Mutex<UringWorker>>,
     next_worker: AtomicUsize,
     instance_id: u64,
@@ -68,8 +149,8 @@ impl IoUringDirectStore {
         let path = path.as_ref();
         let file = open_direct(path, false)?;
         lock_exclusive(&file)?;
-        verify_direct_alignment(&file)?;
-        Self::from_file(file, queue_depth, worker_count)
+        let dio_align = verify_direct_alignment(&file)?;
+        Self::from_file(file, dio_align, queue_depth, worker_count)
     }
 
     /// Create a brand-new database file with `O_DIRECT`, exclusive `flock`, and parent dir fsync.
@@ -81,12 +162,17 @@ impl IoUringDirectStore {
         let path = path.as_ref();
         let file = open_direct(path, true)?;
         lock_exclusive(&file)?;
-        verify_direct_alignment(&file)?;
+        let dio_align = verify_direct_alignment(&file)?;
         sync_parent_dir(path)?;
-        Self::from_file(file, queue_depth, worker_count)
+        Self::from_file(file, dio_align, queue_depth, worker_count)
     }
 
-    fn from_file(file: File, queue_depth: usize, worker_count: usize) -> Result<Self, IoError> {
+    fn from_file(
+        file: File,
+        dio_align: usize,
+        queue_depth: usize,
+        worker_count: usize,
+    ) -> Result<Self, IoError> {
         let count = worker_count.max(1);
         let depth = queue_depth.max(64);
         let mut workers = Vec::with_capacity(count);
@@ -95,6 +181,8 @@ impl IoUringDirectStore {
         }
         Ok(Self {
             file,
+            dio_align,
+            queue_depth: depth,
             workers,
             next_worker: AtomicUsize::new(0),
             instance_id: next_instance_id(),
@@ -102,10 +190,13 @@ impl IoUringDirectStore {
         })
     }
 
-    #[inline]
-    fn acquire_worker(&self) -> std::sync::MutexGuard<'_, UringWorker> {
+    fn acquire_worker(&self) -> Result<std::sync::MutexGuard<'_, UringWorker>, IoError> {
         let idx = self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
-        self.workers[idx].lock().unwrap()
+        let mut guard = self.workers[idx].lock().unwrap();
+        if guard.retired {
+            *guard = UringWorker::new(self.queue_depth)?;
+        }
+        Ok(guard)
     }
 }
 
@@ -128,9 +219,7 @@ fn open_direct(path: &Path, create_new: bool) -> Result<File, IoError> {
     })
 }
 
-fn verify_direct_alignment(file: &File) -> Result<(), IoError> {
-    // Verify file length is a multiple of 4096 when already populated, and verify
-    // AlignedPage alignment satisfies 4096-byte O_DIRECT buffer requirements.
+fn verify_direct_alignment(file: &File) -> Result<usize, IoError> {
     if std::mem::align_of::<AlignedPage>() < PAGE_SIZE {
         return Err(IoError::DirectIoUnsupported(
             "AlignedPage alignment < 4096".into(),
@@ -143,16 +232,44 @@ fn verify_direct_alignment(file: &File) -> Result<(), IoError> {
             meta.len()
         )));
     }
-    Ok(())
+
+    // Query kernel STATX_DIOALIGN when supported (Linux >= 6.1) to validate that both memory
+    // and file-offset/length alignment requirements permit 4 KiB direct I/O.
+    let mut dio_align = 512usize;
+    if let Ok(stx) = statx(file, "", AtFlags::EMPTY_PATH, StatxFlags::DIOALIGN)
+        && (stx.stx_mask & StatxFlags::DIOALIGN.bits()) != 0
+    {
+        let mem_align = stx.stx_dio_mem_align as usize;
+        let off_align = stx.stx_dio_offset_align as usize;
+        if mem_align == 0 || off_align == 0 {
+            return Err(IoError::DirectIoUnsupported(
+                "filesystem reports STATX_DIOALIGN = 0 (O_DIRECT unsupported)".into(),
+            ));
+        }
+        if mem_align > PAGE_SIZE || off_align > PAGE_SIZE {
+            return Err(IoError::DirectIoUnsupported(format!(
+                "O_DIRECT alignment (mem={mem_align}, offset={off_align}) exceeds {PAGE_SIZE}"
+            )));
+        }
+        if !PAGE_SIZE.is_multiple_of(mem_align) || !PAGE_SIZE.is_multiple_of(off_align) {
+            return Err(IoError::DirectIoUnsupported(format!(
+                "{PAGE_SIZE} is not a multiple of O_DIRECT alignment (mem={mem_align}, offset={off_align})"
+            )));
+        }
+        dio_align = mem_align.max(off_align);
+    }
+
+    Ok(dio_align)
 }
 
-/// Submit `n` SQEs and wait for at least `want` completions, retrying `EINTR` safely.
+/// Submit queued SQEs and wait for at least `want` completions, retrying `EINTR` safely.
+/// Returns the number of newly kernel-accepted SQEs from `io_uring_enter`.
 fn submit_and_wait_retry(
     ring: &mut IoUring,
     want: usize,
     telemetry: &IoTelemetry,
     is_extra: bool,
-) -> Result<(), IoError> {
+) -> Result<usize, IoError> {
     let mut extra = is_extra;
     loop {
         if extra {
@@ -160,7 +277,7 @@ fn submit_and_wait_retry(
         }
         telemetry.uring_enters.fetch_add(1, Ordering::Relaxed);
         match ring.submit_and_wait(want) {
-            Ok(_) => return Ok(()),
+            Ok(submitted) => return Ok(submitted),
             Err(e) if e.kind() == ErrorKind::Interrupted => {
                 extra = true;
                 continue;
@@ -185,8 +302,9 @@ impl PageStore for IoUringDirectStore {
         }
 
         let fd = types::Fd(self.file.as_raw_fd());
-        let mut worker = self.acquire_worker();
+        let mut worker = self.acquire_worker()?;
         let cap = worker.capacity();
+        let dio_align = self.dio_align;
         let mut all_outcomes: Vec<Result<Box<AlignedPage>, IoError>> =
             Vec::with_capacity(ids.len());
 
@@ -196,28 +314,30 @@ impl PageStore for IoUringDirectStore {
             let mut offsets = vec![0u64; n];
             let mut chunk_outcomes: Vec<Option<Result<Box<AlignedPage>, IoError>>> =
                 (0..n).map(|_| None).collect();
-            let mut in_flight = 0usize;
+            let mut queued_sqes = 0usize;
+            let mut accepted_in_flight = 0usize;
 
             // 1. Enqueue all valid independent READ SQEs for this chunk.
             {
-                let UringWorker { ring, pool } = &mut *worker;
+                let UringWorker { ring, pool, .. } = &mut *worker;
+                let pool_slice = pool.as_mut().expect("active worker owns pool");
                 let mut sq = ring.submission();
                 for (slot, &page_id) in chunk.iter().enumerate() {
                     match page_offset(page_id) {
                         Ok(off) => {
                             offsets[slot] = off;
-                            let ptr = pool[slot].0.as_mut_ptr();
+                            let ptr = pool_slice[slot].0.as_mut_ptr();
                             let sqe = opcode::Read::new(fd, ptr, PAGE_SIZE as u32)
                                 .offset(off)
                                 .build()
                                 .user_data(slot as u64);
-                            // SAFETY: `pool[slot]` is a heap-pinned 4096-byte aligned buffer
-                            // inside `worker.pool` that remains untouched and alive until
-                            // its corresponding CQE is reaped below before returning.
+                            // SAFETY: `pool_slice[slot]` is a heap-pinned 4096-byte aligned buffer
+                            // that remains untouched and alive until its CQE is reaped below (or
+                            // leaked if the worker is retired without quiescence).
                             unsafe {
                                 sq.push(&sqe).expect("SQ capacity >= chunk len");
                             }
-                            in_flight += 1;
+                            queued_sqes += 1;
                         }
                         Err(e) => {
                             chunk_outcomes[slot] = Some(Err(e));
@@ -226,34 +346,46 @@ impl PageStore for IoUringDirectStore {
                 }
             }
 
-            if in_flight > 0 {
+            if queued_sqes > 0 {
                 self.telemetry
                     .uring_sqes_submitted
-                    .fetch_add(in_flight as u64, Ordering::Relaxed);
+                    .fetch_add(queued_sqes as u64, Ordering::Relaxed);
 
-                // 2. Single `io_uring_enter` to submit and wait for all `in_flight` reads.
+                // 2. Single `io_uring_enter` to submit and wait for all pending reads.
                 let mut first_submit = true;
-                while in_flight > 0 {
-                    if let Err(e) = submit_and_wait_retry(
+                let mut fatal_err: Option<IoError> = None;
+                while queued_sqes + accepted_in_flight > 0 {
+                    let want = queued_sqes + accepted_in_flight;
+                    match submit_and_wait_retry(
                         &mut worker.ring,
-                        in_flight,
+                        want,
                         &self.telemetry,
                         !first_submit,
                     ) {
-                        // Must reap any already-submitted ops before releasing buffers!
-                        drain_remaining_cqes(&mut worker.ring, &mut in_flight);
-                        return Err(e);
+                        Ok(submitted) => {
+                            let newly_accepted = submitted.min(queued_sqes);
+                            queued_sqes -= newly_accepted;
+                            accepted_in_flight += newly_accepted;
+                        }
+                        Err(e) => {
+                            // Drain only kernel-accepted ops; retire worker so unaccepted SQEs
+                            // cannot cause an infinite hang and buffers cannot be unsafely reused.
+                            worker.retire_and_drain(accepted_in_flight);
+                            fatal_err = Some(e);
+                            break;
+                        }
                     }
                     first_submit = false;
 
                     let mut resubs: Vec<usize> = Vec::new();
                     {
-                        let UringWorker { ring, pool } = &mut *worker;
+                        let UringWorker { ring, pool, .. } = &mut *worker;
+                        let pool_slice = pool.as_mut().expect("active worker owns pool");
                         let mut cq = ring.completion();
                         for cqe in &mut cq {
                             let slot = cqe.user_data() as usize;
                             let res = cqe.result();
-                            in_flight -= 1;
+                            accepted_in_flight = accepted_in_flight.saturating_sub(1);
 
                             if res < 0 {
                                 let errno = -res;
@@ -273,7 +405,7 @@ impl PageStore for IoUringDirectStore {
                                 done_bytes[slot] += res as usize;
                                 if done_bytes[slot] >= PAGE_SIZE {
                                     let mut page = Box::new(AlignedPage::zeroed());
-                                    page.0.copy_from_slice(&pool[slot].0);
+                                    page.0.copy_from_slice(&pool_slice[slot].0);
                                     chunk_outcomes[slot] = Some(Ok(page));
                                     self.telemetry
                                         .read_pages_completed
@@ -282,6 +414,11 @@ impl PageStore for IoUringDirectStore {
                                         .read_bytes
                                         .fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
                                 } else {
+                                    // Enforce O_DIRECT alignment on short-read retry: if `done`
+                                    // is not aligned to `dio_align`, retry the whole aligned page.
+                                    if !done_bytes[slot].is_multiple_of(dio_align) {
+                                        done_bytes[slot] = 0;
+                                    }
                                     resubs.push(slot);
                                 }
                             }
@@ -289,13 +426,16 @@ impl PageStore for IoUringDirectStore {
                     }
 
                     if !resubs.is_empty() {
-                        let UringWorker { ring, pool } = &mut *worker;
+                        let UringWorker { ring, pool, .. } = &mut *worker;
+                        let pool_slice = pool.as_mut().expect("active worker owns pool");
                         let mut sq = ring.submission();
+                        let added = resubs.len();
                         for slot in resubs {
                             let done = done_bytes[slot];
                             let rem = PAGE_SIZE - done;
-                            // SAFETY: `done < PAGE_SIZE`, `pool[slot]` stays pinned until reaped.
-                            let ptr = unsafe { pool[slot].0.as_mut_ptr().add(done) };
+                            // SAFETY: `done < PAGE_SIZE`, aligned to `dio_align`, buffer stays
+                            // pinned until reaped or leaked on retirement.
+                            let ptr = unsafe { pool_slice[slot].0.as_mut_ptr().add(done) };
                             let sqe = opcode::Read::new(fd, ptr, rem as u32)
                                 .offset(offsets[slot] + done as u64)
                                 .build()
@@ -303,12 +443,26 @@ impl PageStore for IoUringDirectStore {
                             unsafe {
                                 sq.push(&sqe).expect("SQ has room for resubmission");
                             }
-                            in_flight += 1;
+                            queued_sqes += 1;
                         }
                         self.telemetry
                             .uring_sqes_submitted
-                            .fetch_add(in_flight as u64, Ordering::Relaxed);
+                            .fetch_add(added as u64, Ordering::Relaxed);
                     }
+                }
+
+                if let Some(err) = fatal_err {
+                    // Preserve already-completed outcomes from earlier chunks and resolved slots
+                    // in this chunk; mark only unresolved/remaining slots with `err`.
+                    for out in chunk_outcomes {
+                        all_outcomes.push(out.unwrap_or_else(|| Err(err.clone_kind())));
+                    }
+                    while all_outcomes.len() < ids.len() {
+                        all_outcomes.push(Err(err.clone_kind()));
+                    }
+                    return Ok(ReadBatch {
+                        outcomes: all_outcomes,
+                    });
                 }
             }
 
@@ -330,52 +484,67 @@ impl PageStore for IoUringDirectStore {
         self.telemetry.write_calls.fetch_add(1, Ordering::Relaxed);
 
         let fd = types::Fd(self.file.as_raw_fd());
-        let mut worker = self.acquire_worker();
+        let mut worker = self.acquire_worker()?;
         let cap = worker.capacity();
+        let dio_align = self.dio_align;
 
         for chunk in pages.chunks(cap) {
             let n = chunk.len();
             let mut offsets = vec![0u64; n];
             let mut done_bytes = vec![0usize; n];
-            let mut in_flight = 0usize;
+            let mut queued_sqes = 0usize;
+            let mut accepted_in_flight = 0usize;
             let mut first_err: Option<IoError> = None;
 
-            for (slot, wp) in chunk.iter().enumerate() {
-                offsets[slot] = page_offset(wp.id)?;
-                worker.pool[slot].0.copy_from_slice(&wp.data.0);
+            {
+                let pool_slice = worker.pool_mut();
+                for (slot, wp) in chunk.iter().enumerate() {
+                    offsets[slot] = page_offset(wp.id)?;
+                    pool_slice[slot].0.copy_from_slice(&wp.data.0);
+                }
             }
 
             {
-                let UringWorker { ring, pool } = &mut *worker;
+                let UringWorker { ring, pool, .. } = &mut *worker;
+                let pool_slice = pool.as_mut().expect("active worker owns pool");
                 let mut sq = ring.submission();
                 for (slot, &off) in offsets.iter().enumerate() {
-                    let ptr = pool[slot].0.as_ptr();
+                    let ptr = pool_slice[slot].0.as_ptr();
                     let sqe = opcode::Write::new(fd, ptr, PAGE_SIZE as u32)
                         .offset(off)
                         .build()
                         .user_data(slot as u64);
-                    // SAFETY: `pool[slot]` is 4096-aligned and pinned until reaped below.
+                    // SAFETY: `pool_slice[slot]` is 4096-aligned and pinned until reaped or
+                    // leaked on worker retirement.
                     unsafe {
                         sq.push(&sqe).expect("SQ capacity >= chunk len");
                     }
-                    in_flight += 1;
+                    queued_sqes += 1;
                 }
             }
 
             self.telemetry
                 .uring_sqes_submitted
-                .fetch_add(in_flight as u64, Ordering::Relaxed);
+                .fetch_add(queued_sqes as u64, Ordering::Relaxed);
 
             let mut first_submit = true;
-            while in_flight > 0 {
-                if let Err(e) = submit_and_wait_retry(
+            while queued_sqes + accepted_in_flight > 0 {
+                let want = queued_sqes + accepted_in_flight;
+                match submit_and_wait_retry(
                     &mut worker.ring,
-                    in_flight,
+                    want,
                     &self.telemetry,
                     !first_submit,
                 ) {
-                    drain_remaining_cqes(&mut worker.ring, &mut in_flight);
-                    return Err(e);
+                    Ok(submitted) => {
+                        let newly_accepted = submitted.min(queued_sqes);
+                        queued_sqes -= newly_accepted;
+                        accepted_in_flight += newly_accepted;
+                    }
+                    Err(e) => {
+                        worker.retire_and_drain(accepted_in_flight);
+                        return Err(e);
+                    }
                 }
                 first_submit = false;
 
@@ -385,7 +554,7 @@ impl PageStore for IoUringDirectStore {
                     for cqe in &mut cq {
                         let slot = cqe.user_data() as usize;
                         let res = cqe.result();
-                        in_flight -= 1;
+                        accepted_in_flight = accepted_in_flight.saturating_sub(1);
 
                         if res < 0 {
                             let errno = -res;
@@ -412,21 +581,28 @@ impl PageStore for IoUringDirectStore {
                                 self.telemetry
                                     .write_bytes
                                     .fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
-                            } else {
+                            } else if done_bytes[slot].is_multiple_of(dio_align) {
                                 resubs.push(slot);
+                            } else if first_err.is_none() {
+                                first_err = Some(IoError::ShortWrite {
+                                    page_id: chunk[slot].id,
+                                    wrote: done_bytes[slot],
+                                });
                             }
                         }
                     }
                 }
 
                 if first_err.is_none() && !resubs.is_empty() {
-                    let UringWorker { ring, pool } = &mut *worker;
+                    let UringWorker { ring, pool, .. } = &mut *worker;
+                    let pool_slice = pool.as_mut().expect("active worker owns pool");
                     let mut sq = ring.submission();
+                    let added = resubs.len();
                     for slot in resubs {
                         let done = done_bytes[slot];
                         let rem = PAGE_SIZE - done;
-                        // SAFETY: `done < PAGE_SIZE`, `pool[slot]` stays pinned until reaped.
-                        let ptr = unsafe { pool[slot].0.as_ptr().add(done) };
+                        // SAFETY: `done < PAGE_SIZE`, aligned to `dio_align`, buffer pinned.
+                        let ptr = unsafe { pool_slice[slot].0.as_ptr().add(done) };
                         let sqe = opcode::Write::new(fd, ptr, rem as u32)
                             .offset(offsets[slot] + done as u64)
                             .build()
@@ -434,11 +610,11 @@ impl PageStore for IoUringDirectStore {
                         unsafe {
                             sq.push(&sqe).expect("SQ has room for write resubmission");
                         }
-                        in_flight += 1;
+                        queued_sqes += 1;
                     }
                     self.telemetry
                         .uring_sqes_submitted
-                        .fetch_add(in_flight as u64, Ordering::Relaxed);
+                        .fetch_add(added as u64, Ordering::Relaxed);
                 }
             }
 
@@ -484,16 +660,5 @@ impl PageStore for IoUringDirectStore {
 
     fn reset_stats(&self) {
         self.telemetry.reset();
-    }
-}
-
-/// Reap all remaining in-flight CQEs on error so kernel never accesses freed buffers.
-fn drain_remaining_cqes(ring: &mut IoUring, in_flight: &mut usize) {
-    while *in_flight > 0 {
-        let _ = ring.submit_and_wait(*in_flight);
-        let mut cq = ring.completion();
-        for _ in &mut cq {
-            *in_flight = in_flight.saturating_sub(1);
-        }
     }
 }

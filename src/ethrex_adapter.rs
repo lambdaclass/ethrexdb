@@ -1,0 +1,617 @@
+#![forbid(unsafe_code)]
+
+//! Clean, zero-copy-friendly `ethrex` `StateView` / `TrieDB` / `Store` integration adapter.
+//!
+//! Mirrors `ethrex`'s exact batch read and block-update contracts (`crates/storage/store.rs`,
+//! `crates/common/trie/db.rs`, `crates/common/types/account_update.rs`) without pulling heavy
+//! workspace dependencies into `ethrexdb`, ready to drop into `ethrex/crates/storage/` as an
+//! opt-in live-state backend in v0.3:
+//!
+//! - `EthrexStateView::account_states_batch(&[[u8; 20]])` (hashes each raw address once)
+//! - `EthrexStateView::storage_slots_batch(&[(AccountHash, SlotHash)])`
+//! - `EthrexStateView::storage_values_batch_raw(&[(AccountHash, H256, H256)])`
+//! - `EthrexStateView::trie_nodes_batch(&[NodeKey])`
+//! - `EthrexTrieDb::get` / `EthrexTrieDb::multi_get` returning canonical full `AccountState` RLP
+//!   for flat account leaves (while storing `SlimAccount` on disk) and raw MPT node RLP
+//! - `EthrexStateStore::apply_account_updates` honoring producer order for repeated addresses,
+//!   `removed`, `removed_storage` wipe barriers, same-block post-wipe writes, and zero-slot deletes.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use bytes::Bytes;
+
+use crate::codec::{AccountState, rlp_decode_u256};
+use crate::db::{At, Batch, Database, DbError, Durable, ReadSnapshot, Result, Visible};
+use crate::diff::{
+    DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key,
+};
+use crate::key::{
+    AccountHash, EMPTY_TRIE_HASH, H256, NibblePath, SlotHash, U256, hash_address, hash_slot,
+};
+use crate::ring::BlockId;
+use crate::tree::TraversalStats;
+
+/// 20-byte raw Ethereum address matching `ethrex_common::Address`.
+pub type Address = [u8; 20];
+
+/// Mirrors `ethrex_common::types::AccountUpdate` for live-state mutation commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EthrexAccountUpdate {
+    /// Raw 20-byte Ethereum address (hashed once inside the adapter).
+    pub address: Address,
+    /// When true, deletes the account and erases its storage namespace.
+    pub removed: bool,
+    /// Optional updated canonical account state (`None` leaves existing account info unchanged
+    /// unless `removed == true`).
+    pub info: Option<AccountState>,
+    /// Raw 32-byte storage slot keys and post-execution values (`U256::ZERO` deletes the slot).
+    pub added_storage: Vec<(H256, U256)>,
+    /// When true, wipes the account's prior storage trie BEFORE applying `added_storage`.
+    pub removed_storage: bool,
+}
+
+impl EthrexAccountUpdate {
+    pub fn new(address: Address) -> Self {
+        Self {
+            address,
+            removed: false,
+            info: None,
+            added_storage: Vec::new(),
+            removed_storage: false,
+        }
+    }
+
+    pub fn removed(address: Address) -> Self {
+        Self {
+            address,
+            removed: true,
+            info: None,
+            added_storage: Vec::new(),
+            removed_storage: true,
+        }
+    }
+}
+
+/// Single MPT node update entry: `(unterminated_nibbles_or_ethrex_key, Some(node_rlp) | None)`.
+pub type TrieNodeUpdate = (Vec<u8>, Option<Bytes>);
+
+/// Optional batch of authenticated MPT node updates produced by `ethrex`'s merkleizer alongside
+/// `EthrexAccountUpdate`s.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EthrexTrieBatch {
+    /// State MPT node updates.
+    pub state_nodes: Vec<TrieNodeUpdate>,
+    /// Per-account storage MPT node updates.
+    pub storage_nodes: Vec<(AccountHash, Vec<TrieNodeUpdate>)>,
+}
+
+/// Snapshot-bound `ethrex` `StateView` adapter wrapping an immutable [`ReadSnapshot`].
+pub struct EthrexStateView {
+    snapshot: ReadSnapshot,
+}
+
+impl EthrexStateView {
+    #[inline]
+    pub fn new(snapshot: ReadSnapshot) -> Self {
+        Self { snapshot }
+    }
+
+    #[inline]
+    pub fn snapshot(&self) -> &ReadSnapshot {
+        &self.snapshot
+    }
+
+    #[inline]
+    pub fn into_snapshot(self) -> ReadSnapshot {
+        self.snapshot
+    }
+
+    #[inline]
+    pub fn state_root(&self) -> H256 {
+        self.snapshot.state_root()
+    }
+
+    #[inline]
+    pub fn block(&self) -> BlockId {
+        self.snapshot.block()
+    }
+
+    /// Advertises complete flat-KV coverage for this snapshot scope (ARCHITECTURE.md §6).
+    #[inline]
+    pub fn flatkeyvalue_computed(&self) -> bool {
+        true
+    }
+
+    /// Point account lookup by raw 20-byte Ethereum address (hashes address once).
+    #[inline]
+    pub fn account_state(&self, address: &Address) -> Result<Option<AccountState>> {
+        self.snapshot.account(hash_address(address))
+    }
+
+    /// Mirrors `ethrex_storage::StateView::account_states_batch`: hashes each 20-byte address
+    /// once and resolves all accounts in a single batched physical traversal.
+    pub fn account_states_batch(&self, addresses: &[Address]) -> Batch<AccountState> {
+        self.account_states_batch_with_stats(addresses).0
+    }
+
+    pub fn account_states_batch_with_stats(
+        &self,
+        addresses: &[Address],
+    ) -> (Batch<AccountState>, TraversalStats) {
+        let hashed: Vec<AccountHash> = addresses.iter().map(hash_address).collect();
+        self.snapshot.multi_get_accounts_with_stats(&hashed)
+    }
+
+    /// Point storage lookup by raw address and raw 32-byte slot key.
+    #[inline]
+    pub fn storage_at(&self, address: &Address, raw_slot: &H256) -> Result<Option<U256>> {
+        self.snapshot
+            .storage(hash_address(address), hash_slot(raw_slot.as_bytes()))
+    }
+
+    /// Point storage lookup by pre-hashed account and slot.
+    #[inline]
+    pub fn storage_at_hashed(&self, account: AccountHash, slot: SlotHash) -> Result<Option<U256>> {
+        self.snapshot.storage(account, slot)
+    }
+
+    /// Batched storage slot lookup by pre-hashed `(AccountHash, SlotHash)` pairs, scheduling
+    /// owner-account incarnation checks and storage-slot reads in the SAME physical traversal.
+    #[inline]
+    pub fn storage_slots_batch(&self, keys: &[(AccountHash, SlotHash)]) -> Batch<U256> {
+        self.snapshot.multi_get_storage(keys)
+    }
+
+    #[inline]
+    pub fn storage_slots_batch_with_stats(
+        &self,
+        keys: &[(AccountHash, SlotHash)],
+    ) -> (Batch<U256>, TraversalStats) {
+        self.snapshot.multi_get_storage_with_stats(keys)
+    }
+
+    /// Mirrors `ethrex_storage::StateView::storage_values_batch(&[(hashed_address, storage_root, raw_slot)])`:
+    /// short-circuits `storage_root == EMPTY_TRIE_HASH` without disk I/O and hashes each raw slot
+    /// once before issuing a single batched traversal for all non-empty storage roots.
+    pub fn storage_values_batch_raw(&self, slots: &[(AccountHash, H256, H256)]) -> Batch<U256> {
+        self.storage_values_batch_raw_with_stats(slots).0
+    }
+
+    pub fn storage_values_batch_raw_with_stats(
+        &self,
+        slots: &[(AccountHash, H256, H256)],
+    ) -> (Batch<U256>, TraversalStats) {
+        let mut out: Batch<U256> = (0..slots.len()).map(|_| Ok(None)).collect();
+        if slots.is_empty() {
+            return (out, TraversalStats::default());
+        }
+
+        let mut query_keys = Vec::with_capacity(slots.len());
+        let mut query_positions = Vec::with_capacity(slots.len());
+        for (i, &(acct, storage_root, raw_slot)) in slots.iter().enumerate() {
+            if storage_root == EMPTY_TRIE_HASH {
+                continue;
+            }
+            query_keys.push((acct, hash_slot(raw_slot.as_bytes())));
+            query_positions.push(i);
+        }
+
+        if query_keys.is_empty() {
+            return (out, TraversalStats::default());
+        }
+
+        let (batch_res, stats) = self.snapshot.multi_get_storage_with_stats(&query_keys);
+        for (pos, res) in query_positions.into_iter().zip(batch_res) {
+            out[pos] = res;
+        }
+        (out, stats)
+    }
+
+    /// Batched raw MPT node lookup (combining state and storage nodes in one physical traversal).
+    #[inline]
+    pub fn trie_nodes_batch(&self, keys: &[NodeKey]) -> Batch<Bytes> {
+        self.snapshot.multi_get_trie_nodes(keys)
+    }
+
+    #[inline]
+    pub fn trie_nodes_batch_with_stats(&self, keys: &[NodeKey]) -> (Batch<Bytes>, TraversalStats) {
+        self.snapshot.multi_get_trie_nodes_with_stats(keys)
+    }
+
+    /// Borrow a zero-copy `TrieDB` adapter over this snapshot.
+    #[inline]
+    pub fn open_trie_db(&self) -> EthrexTrieDb<'_> {
+        EthrexTrieDb {
+            snapshot: &self.snapshot,
+        }
+    }
+}
+
+/// Zero-copy borrowed `TrieDB` adapter mirroring `ethrex_trie::TrieDB`.
+///
+/// Serves ethrex terminated nibble keys (`64 + [16]` flat accounts, `64 + [17] + 64 + [16]`
+/// flat storage, `p` state nodes, `64 + [17] + q` storage nodes), converting on-disk `SlimAccount`
+/// rows into **canonical full `AccountState` RLP** at the `TrieDB` boundary.
+#[derive(Clone, Copy)]
+pub struct EthrexTrieDb<'a> {
+    snapshot: &'a ReadSnapshot,
+}
+
+impl<'a> EthrexTrieDb<'a> {
+    #[inline]
+    pub fn new(snapshot: &'a ReadSnapshot) -> Self {
+        Self { snapshot }
+    }
+
+    #[inline]
+    pub fn flatkeyvalue_computed(&self) -> bool {
+        true
+    }
+
+    /// Single-key `TrieDB::get` returning canonical full RLP for flat leaves or raw MPT node RLP.
+    #[inline]
+    pub fn get(&self, ethrex_nibbles: &[u8]) -> Result<Option<Bytes>> {
+        self.snapshot.trie_db_get(ethrex_nibbles)
+    }
+
+    /// Batched `TrieDB::multi_get` preserving input order, duplicates, misses, and per-key errors,
+    /// executing all unresolved disk reads in ONE combined level-by-level physical traversal.
+    #[inline]
+    pub fn multi_get(&self, ethrex_keys: &[&[u8]]) -> Batch<Bytes> {
+        self.snapshot.multi_get_trie_db_keys(ethrex_keys)
+    }
+
+    #[inline]
+    pub fn multi_get_with_stats(&self, ethrex_keys: &[&[u8]]) -> (Batch<Bytes>, TraversalStats) {
+        self.snapshot.multi_get_trie_db_keys_with_stats(ethrex_keys)
+    }
+}
+
+/// Live-state store facade wrapping `Arc<Database>` with `ethrex`-shaped read/write entry points.
+#[derive(Clone)]
+pub struct EthrexStateStore {
+    db: Arc<Database>,
+}
+
+impl EthrexStateStore {
+    #[inline]
+    pub fn new(db: Arc<Database>) -> Self {
+        Self { db }
+    }
+
+    #[inline]
+    pub fn database(&self) -> &Database {
+        &self.db
+    }
+
+    #[inline]
+    pub fn state_view(&self, at: At) -> Result<EthrexStateView> {
+        Ok(EthrexStateView::new(self.db.begin_read(at)?))
+    }
+
+    #[inline]
+    pub fn checkpoint_through(&self, block_hash: H256) -> Result<Durable> {
+        self.db.checkpoint_through(block_hash)
+    }
+
+    #[inline]
+    pub fn rollback(&self, depth: usize) -> Result<BlockId> {
+        self.db.rollback(depth)
+    }
+
+    /// Translate an ordered slice of `EthrexAccountUpdate`s (plus optional merkleizer MPT nodes /
+    /// terminated flat leaves) into a normalized `StateDiff` and publish it atomically into the
+    /// reorg ring.
+    ///
+    /// Faithfully mirrors `ethrex`'s producer-order semantics for repeated addresses:
+    /// - `removed == true` deletes the account, inserts a wipe barrier, discards earlier staged
+    ///   storage mutations for that address, and unconditionally advances to the next update record
+    ///   (a *subsequent* record for the same address can still recreate it).
+    /// - `removed_storage == true` inserts a wipe barrier, resets the working account's
+    ///   `storage_root` to `EMPTY_TRIE_HASH`, and discards earlier staged storage mutations before
+    ///   applying `added_storage`.
+    /// - Storage-only updates (`info: None`) inherit the parent account (or `AccountState::default()`
+    ///   if deleted earlier in the same block) so post-delete/post-wipe storage writes survive.
+    /// - `U256::ZERO` in `added_storage` removes the storage slot.
+    pub fn apply_account_updates(
+        &self,
+        parent: BlockId,
+        block: BlockId,
+        updates: &[EthrexAccountUpdate],
+        trie_batch: Option<EthrexTrieBatch>,
+    ) -> Result<Visible> {
+        let parent_snap = self.db.begin_read(At::BlockHash(parent.hash))?;
+        let diff = build_state_diff_from_account_updates_with_parent(
+            parent,
+            block,
+            updates,
+            trie_batch,
+            Some(&parent_snap),
+        )?;
+        self.db.commit_block(diff)
+    }
+}
+
+/// Convert ordered `EthrexAccountUpdate`s + optional `EthrexTrieBatch` into an `ethrexdb`
+/// `StateDiff`, honoring repeated addresses, `removed`, `removed_storage` wipe barriers, and
+/// zero-value slot deletions.
+pub fn build_state_diff_from_account_updates(
+    parent: BlockId,
+    block: BlockId,
+    updates: &[EthrexAccountUpdate],
+    trie_batch: Option<EthrexTrieBatch>,
+) -> Result<StateDiff> {
+    build_state_diff_from_account_updates_with_parent(parent, block, updates, trie_batch, None)
+}
+
+fn build_state_diff_from_account_updates_with_parent(
+    parent: BlockId,
+    block: BlockId,
+    updates: &[EthrexAccountUpdate],
+    trie_batch: Option<EthrexTrieBatch>,
+    parent_snap: Option<&ReadSnapshot>,
+) -> Result<StateDiff> {
+    // Batch-load parent accounts once if a parent snapshot is available (for storage-only /
+    // wipe-only updates with `info: None`).
+    let mut parent_accounts: HashMap<AccountHash, Option<AccountState>> = HashMap::new();
+    if let Some(snap) = parent_snap
+        && !updates.is_empty()
+    {
+        let mut unique: Vec<AccountHash> = Vec::with_capacity(updates.len());
+        for upd in updates {
+            let h = hash_address(&upd.address);
+            if parent_accounts.insert(h, None).is_none() {
+                unique.push(h);
+            }
+        }
+        let fetched = snap.multi_get_accounts(&unique);
+        for (h, res) in unique.into_iter().zip(fetched) {
+            parent_accounts.insert(h, res?);
+        }
+    }
+
+    let mut state_updates: Vec<PathUpdate> = Vec::with_capacity(updates.len());
+    let mut wiped_storages: Vec<AccountHash> = Vec::new();
+    let mut per_owner_storage: HashMap<AccountHash, Vec<PathUpdate>> = HashMap::new();
+    let mut owner_order: Vec<AccountHash> = Vec::new();
+    // Working account state for addresses touched in this block (`Some(None)` = deleted earlier
+    // in this block, `Some(Some(st))` = live working account state).
+    let mut working_accounts: HashMap<AccountHash, Option<AccountState>> = HashMap::new();
+
+    for upd in updates {
+        let acct_hash = hash_address(&upd.address);
+
+        // Mirrors ethrex `store.rs`: `removed` unconditionally deletes the account, clears
+        // staged storage, records a wipe barrier, and advances to the next record.
+        if upd.removed {
+            state_updates.push(PathUpdate::FlatAccount {
+                account: acct_hash,
+                state: None,
+            });
+            wiped_storages.push(acct_hash);
+            working_accounts.insert(acct_hash, None);
+            if let Some(slots) = per_owner_storage.get_mut(&acct_hash) {
+                slots.clear();
+            }
+            continue;
+        }
+
+        if upd.removed_storage {
+            wiped_storages.push(acct_hash);
+            if let Some(slots) = per_owner_storage.get_mut(&acct_hash) {
+                slots.clear();
+            }
+            if upd.info.is_none() {
+                let mut base = match working_accounts.get(&acct_hash) {
+                    Some(Some(st)) => Some(*st),
+                    Some(None) => None,
+                    None => parent_accounts.get(&acct_hash).copied().flatten(),
+                };
+                if let Some(ref mut st) = base {
+                    st.storage_root = EMPTY_TRIE_HASH;
+                    working_accounts.insert(acct_hash, Some(*st));
+                    state_updates.push(PathUpdate::FlatAccount {
+                        account: acct_hash,
+                        state: Some(*st),
+                    });
+                }
+            }
+        }
+
+        if let Some(acc_state) = upd.info {
+            working_accounts.insert(acct_hash, Some(acc_state));
+            state_updates.push(PathUpdate::FlatAccount {
+                account: acct_hash,
+                state: Some(acc_state),
+            });
+        } else if !upd.added_storage.is_empty() {
+            // Storage-only update (`info: None`): ensure a live owner exists (recreating a
+            // default AccountState if the account was deleted earlier in this block or absent,
+            // matching ethrex `store.rs`).
+            let needs_default_owner = match working_accounts.get(&acct_hash) {
+                Some(Some(_)) => false,
+                Some(None) => true,
+                None => parent_accounts.get(&acct_hash).copied().flatten().is_none(),
+            };
+            if needs_default_owner {
+                let def = AccountState::default();
+                working_accounts.insert(acct_hash, Some(def));
+                state_updates.push(PathUpdate::FlatAccount {
+                    account: acct_hash,
+                    state: Some(def),
+                });
+            }
+        }
+
+        if !upd.added_storage.is_empty() {
+            let entry = per_owner_storage.entry(acct_hash).or_insert_with(|| {
+                owner_order.push(acct_hash);
+                Vec::new()
+            });
+            for &(raw_slot, val) in &upd.added_storage {
+                let slot_hash = hash_slot(raw_slot.as_bytes());
+                let opt_val = if val.is_zero() { None } else { Some(val) };
+                entry.push(PathUpdate::FlatStorage {
+                    slot: slot_hash,
+                    value: opt_val,
+                });
+            }
+        }
+    }
+
+    if let Some(batch) = trie_batch {
+        let mut saw_state_root_node = false;
+        let had_state_nodes = !batch.state_nodes.is_empty();
+
+        for (raw_path, val) in batch.state_nodes {
+            match translate_ethrex_key(&raw_path)? {
+                TranslatedEthrexKey::StateNode(path) => {
+                    if path.is_empty() {
+                        saw_state_root_node = true;
+                    }
+                    state_updates.push(PathUpdate::Node { path, value: val });
+                }
+                TranslatedEthrexKey::FlatAccount(account) => {
+                    // Native merkleizer terminated flat-account leaf emission (`64 + [16]`).
+                    let decoded = match val {
+                        None => None,
+                        Some(ref b) if b.is_empty() => None,
+                        Some(ref b) => Some(AccountState::decode_rlp(b)?),
+                    };
+                    working_accounts.insert(account, decoded);
+                    state_updates.push(PathUpdate::FlatAccount {
+                        account,
+                        state: decoded,
+                    });
+                }
+                TranslatedEthrexKey::FlatStorage { account, slot } => {
+                    let entry = per_owner_storage.entry(account).or_insert_with(|| {
+                        owner_order.push(account);
+                        Vec::new()
+                    });
+                    let decoded = match val {
+                        None => None,
+                        Some(ref b) if b.is_empty() => None,
+                        Some(ref b) => {
+                            let v = rlp_decode_u256(b)?;
+                            if v.is_zero() { None } else { Some(v) }
+                        }
+                    };
+                    entry.push(PathUpdate::FlatStorage {
+                        slot,
+                        value: decoded,
+                    });
+                }
+                TranslatedEthrexKey::StorageNode { account, path } => {
+                    let entry = per_owner_storage.entry(account).or_insert_with(|| {
+                        owner_order.push(account);
+                        Vec::new()
+                    });
+                    entry.push(PathUpdate::Node { path, value: val });
+                }
+            }
+        }
+
+        // If a trie batch changed state nodes for a new state root, verify that it isn't
+        // silently omitting the updated state root node when the parent already had a trie root.
+        if had_state_nodes
+            && block.state_root != parent.state_root
+            && !saw_state_root_node
+            && let Some(snap) = parent_snap
+            && snap.trie_node(&NodeKey::State(NibblePath::empty()))?.is_some()
+        {
+            return Err(DbError::Diff(DiffError::StateRootMismatch {
+                expected: block.state_root,
+                actual: parent.state_root,
+            }));
+        }
+
+        for (acct_hash, node_updates) in batch.storage_nodes {
+            let entry = per_owner_storage.entry(acct_hash).or_insert_with(|| {
+                owner_order.push(acct_hash);
+                Vec::new()
+            });
+            for (raw_path, val) in node_updates {
+                if raw_path.len() <= 64 && raw_path.iter().all(|&n| n < 16) {
+                    let path = NibblePath::from_nibbles(&raw_path).map_err(DiffError::Key)?;
+                    entry.push(PathUpdate::Node { path, value: val });
+                } else {
+                    match translate_ethrex_key(&raw_path)? {
+                        TranslatedEthrexKey::StorageNode { account, path }
+                            if account == acct_hash =>
+                        {
+                            entry.push(PathUpdate::Node { path, value: val });
+                        }
+                        TranslatedEthrexKey::FlatStorage { account, slot }
+                            if account == acct_hash =>
+                        {
+                            let decoded = match val {
+                                None => None,
+                                Some(ref b) if b.is_empty() => None,
+                                Some(ref b) => {
+                                    let v = rlp_decode_u256(b)?;
+                                    if v.is_zero() { None } else { Some(v) }
+                                }
+                            };
+                            entry.push(PathUpdate::FlatStorage {
+                                slot,
+                                value: decoded,
+                            });
+                        }
+                        _ => return Err(DbError::Diff(DiffError::InvalidTerminatedKey)),
+                    }
+                }
+            }
+        }
+    }
+
+    let mut storage_updates = Vec::with_capacity(owner_order.len());
+    for owner in owner_order {
+        if let Some(ups) = per_owner_storage.remove(&owner)
+            && !ups.is_empty()
+        {
+            storage_updates.push((owner, ups));
+        }
+    }
+
+    Ok(StateDiff {
+        parent,
+        block,
+        state_updates,
+        storage_updates,
+        wiped_storages,
+    })
+}
+
+/// Build an ethrex terminated flat-account nibble key (`64 nibbles + [16]`, 65 bytes),
+/// byte-identical to `ethrex_storage::layering::account_leaf_key`.
+pub fn encode_ethrex_flat_account_key(account: AccountHash) -> Vec<u8> {
+    let mut out = NibblePath::from_account(account).to_nibbles();
+    out.push(16);
+    out
+}
+
+/// Build an ethrex terminated flat-storage nibble key
+/// (`64 nibbles + [16] + [17] + 64 nibbles + [16]`, 131 bytes),
+/// byte-identical to `ethrex_storage::layering::prefixed_storage_leaf_key`.
+pub fn encode_ethrex_flat_storage_key(account: AccountHash, slot: SlotHash) -> Vec<u8> {
+    let mut out = Vec::with_capacity(131);
+    out.extend_from_slice(&NibblePath::from_account(account).to_nibbles());
+    out.push(16);
+    out.push(17);
+    out.extend_from_slice(&NibblePath::from_h256(&slot.0).to_nibbles());
+    out.push(16);
+    out
+}
+
+/// Build an ethrex storage MPT node nibble key (`64 nibbles + [16] + [17] + q`, `66..=130` bytes),
+/// byte-identical to `ethrex_storage::layering::apply_prefix(Some(account), q)`.
+pub fn encode_ethrex_storage_node_key(account: AccountHash, path: &NibblePath) -> Vec<u8> {
+    let mut out = Vec::with_capacity(66 + path.len());
+    out.extend_from_slice(&NibblePath::from_account(account).to_nibbles());
+    out.push(16);
+    out.push(17);
+    out.extend_from_slice(&path.to_nibbles());
+    out
+}

@@ -176,7 +176,7 @@ pub fn multi_get(
                 }
                 Ok(batch) => {
                     for ((page_ref, expected_level, positions), outcome) in
-                        cold_work.into_iter().zip(batch.outcomes.into_iter())
+                        cold_work.into_iter().zip(batch.outcomes)
                     {
                         match outcome {
                             Err(io_err) => {

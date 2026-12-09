@@ -1,0 +1,86 @@
+# `ethrexdb` Roadmap
+
+> **Mission:** Build an Ethereum-native, 4 KiB copy-on-write (CoW) + `io_uring` `O_DIRECT` live-state database in Rust for [`ethrex`](https://github.com/lambdaclass/ethrex) — eliminating LSM read/write amplification and background compaction storms on 32 GiB `SIGMA` nodes and scaling cleanly into the **Glamsterdam / Gigagas** era.
+
+## Core Strategy: The Smart Shortcut
+`ethrexdb` does **not** replace all of RocksDB. Instead, RocksDB remains responsible for cold/archival data (`HEADERS`, `BODIES`, `RECEIPTS`, `TRANSACTION_LOCATIONS`, `CODE`), while **`ethrexdb` exclusively owns live Ethereum state**:
+- **Accounts** (packed 32-byte `keccak256(address)` keys + slim account encoding omitting empty storage root / empty code hash)
+- **Storage Slots** (packed 64-byte `keccak256(address) || keccak256(slot)` keys + wipe-safe storage generations)
+- **Path-Addressed Merkle Trie Nodes / Hashes** (co-located in 4 KiB CoW pages alongside flat state for single-read locality)
+
+This eliminates ~50% of storage-engine surface area while delivering ~95% of the `SIGMA` (32 GiB / 6t), `UTILITY` (64+ GiB / 16t), and Gigagas performance upside.
+
+---
+
+## Target Module & LOC Budget (Reference: Nethermind Paprika ≈ 16–18k core LOC / 27–30k total LOC)
+
+| Module | Phase 1 (v0.1 MVP Prototype) | Phase 2–3 (Mainnet Production) |
+|---|---:|---:|
+| 4 KiB page store + `io_uring` `O_DIRECT` + double-buffered atomic root commit | `~900` | `~2,000` |
+| CoW page allocator + epoch-based free-list reclamation | `~500` | `~1,800` |
+| Unified 4 KiB page format (packed flat acct/slot + inline nibble routing + splits) | `~1,500` | `~3,000` |
+| Fixed-budget userspace page cache (S3-FIFO / Clock, zero OS page-cache thrash) | `~400` | `~1,000` |
+| In-RAM `O(1)` reorg ring (`64–128` blocks) + lock-free MVCC read snapshots | `~400` | `~1,800` |
+| Bulk snap-sync / fast sorted initial state importer | *(snapshot converter)* | `~1,500` |
+| `ethrex` `Store` / `TrieDB` adapter + BAL / stateless witness hooks | `~800` | `~1,500` |
+| **Core Rust Engine Total** | **`~4,500` LOC** | **`~12,600` LOC** |
+| Crash/power-loss fault-injection + differential + reorg + parity test suites | `~1,500` | `~10,000` |
+| **Grand Total** | **`~6,000` LOC** | **`~22,000–25,000` LOC** |
+
+---
+
+## Phased Delivery Plan
+
+### Phase 1 — v0.1 MVP & Benchmark Proof *(Now → 3–4 Weeks)*
+**Goal:** Ship a real, crash-safe, verifiable v0.1 engine in `lambdaclass/ethrexdb` and prove its cold `O_DIRECT` `MultiGet` and block-commit advantage head-to-head against RocksDB `#7872` (`8 KiB` SST + `r=8` + `HyperClock`) on `concrete-ci2`.
+
+- [ ] **Architecture Specification ([`ARCHITECTURE.md`](./ARCHITECTURE.md)):** Complete 4 KiB binary layouts, double-root CRC32C superblock, packed key/slim-account codecs, CoW page-split & epoch reclamation invariants, and `PageStore` / `Db` contracts.
+- [ ] **v0.1 Core Engine Implementation:**
+  - [ ] 4 KiB page format (`RootPage`, `BranchPage`, `DataPage`, `FreeListPage`) with CRC32C checksums.
+  - [ ] Double-buffered atomic root flip (`Page 0` / `Page 1`, strict `fdatasync` ordering, zero WAL).
+  - [ ] Epoch-based CoW page allocator & free-page reclamation (safe with active MVCC readers).
+  - [ ] Fixed-budget userspace page cache (S3-FIFO / Clock) immune to OS page-cache eviction.
+  - [ ] In-RAM `O(1)` reorg ring + wipe-safe storage generations (`SELFDESTRUCT` / recreate safety).
+  - [ ] `PageStore` backends: `PosixFileStore`, Linux `IoUringDirectStore` (`O_DIRECT` batched cross-page `read_pages`), and `FaultInjectingMemoryStore`.
+- [ ] **Day-1 Verification & Correctness Gates:**
+  - [ ] Randomized differential equivalence tests against reference `BTreeMap` state model (accounts, storage, zero-deletes, wipes/recreates, multi-block reorgs).
+  - [ ] Deterministic power-loss crash simulator dropping/reordering unsynced writes at every commit boundary and asserting exact recovery to `gen` or `gen - 1`.
+  - [ ] Zero-leak page accounting invariant (`reachable_pages + free_pages + retired_pages == allocated_pages`).
+- [ ] **Head-to-Head Micro & Macro Benchmarks:**
+  - [ ] Built-in `MultiGet-64` / `MultiGet-256` (cold `O_DIRECT`, constrained cache, warm) and `BlockCommit` (500–2,000 mutated slots/block) benchmark suite.
+  - [ ] Mainnet snapshot converter (`RocksDB -> ethrexdb`) + `ethrex` `Store` adapter prototype on `concrete-ci2` (`ccd16`, `mask6t`, `cold_mask6t`).
+- [ ] **Phase-1 Exit Gate:** Prove **`>= 25%` faster cold `MultiGet-64` / `cold_mask6t` `45M+`** with zero `SIGMA` RSS bloat and `128/128` bit-identical mainnet state roots before investing in Phase 2.
+
+---
+
+### Phase 2 — Mainnet Hardening & Live Shadow Node *(Months 2–4)*
+**Goal:** Harden all 5 database failure modes (crash safety, page defragmentation, concurrent RPC readers, bulk snap-sync, and consensus edge cases) under real 24/7 live traffic.
+
+- [ ] **Inline Merkle-Trie Recomputation Inside 4 KiB Pages:** Eliminate redundant flat-vs-trie I/O completely by storing path-addressed branch hashes alongside leaf entries and recomputing dirty subtrees directly in page memory.
+- [ ] **Bulk Snap-Sync / State Loader:** Streaming sorted bottom-up 4 KiB page builder capable of importing ~1B+ mainnet accounts & storage slots in hours with minimal write amplification.
+- [ ] **Online Page Compaction & Defragmentation:** Merge underfilled sibling pages and reclaim sparse extents so disk size stays flat over months of continuous mainnet mutations.
+- [ ] **Concurrent Lock-Free MVCC Snapshots:** Full concurrent `eth_call` / `eth_getProof` / `debug_trace` isolation against the last `64–128` blocks without stalling `engine_newPayload`.
+- [ ] **Adversarial Verification:**
+  - [ ] Continuous `SIGKILL` / `dm-flakey` power-loss loop harness.
+  - [ ] Full Hive / Ethereum Execution Spec Test (EEST) + `Storage integrity checker` + BAL / stateless witness parity.
+- [ ] **24/7 Live Shadow Nodes:** Run opt-in `--storage-backend ethrexdb` on Hoodi and live mainnet `SIGMA` (32 GiB / 6t) and `UTILITY` (64+ GiB / 16t) nodes, tracking `avg/p50/p95/p99`, RSS, disk growth, and zero corruption.
+
+---
+
+### Phase 3 — Production Default & Glamsterdam / Gigagas Scale *(Months 4–6+)*
+**Goal:** Graduate `ethrexdb` to production-ready default for `ethrex` L1 & L2 nodes.
+
+- [ ] **Multi-Month Zero-Corruption Soak:** Verified zero disk creep, zero RSS creep, and clean restart/recovery across upgrades on both `amd64` and `arm64`.
+- [ ] **Zero-Downtime Tooling:** Online checkpoint/backup, DB version migration, and `ethrex db verify` offline integrity scrubber.
+- [ ] **Glamsterdam / BAL & Gigagas Tuning:** Parallel BAL-driven multi-page `io_uring` prefetch + lock-free parallel state-root commits targeting `100–1000 Mgas/s` sustained throughput with flat `p99` latency.
+
+---
+
+## Expected Performance Trajectory
+
+| Target | Tuned RocksDB (`8 KB` + packed keys + leaf recon) | `ethrexdb` (Production) |
+|---|---|---|
+| **Warm `UTILITY` (16t, 64+ GiB)** | `~11.5–13.5 ms` | **`~10–12 ms`** (`-5% to -15%`, flatter `p99`) |
+| **32 GiB `SIGMA` (6t)** | `~15.5–18.5 ms` | **`~11–14 ms`** (`-25% to -40%`, `45M+` `-40% to -60%`, zero compaction storms) |
+| **Disk / RAM Footprint** | Separate `FLATKV` + `TRIE_NODES` + LSM space amp | **`40–60%` smaller**, fixed userspace cache budget |
+| **Gigagas Sustained Throughput** | LSM write/compaction amplification wall | **`2–4×` higher** sustained throughput & NVMe endurance |

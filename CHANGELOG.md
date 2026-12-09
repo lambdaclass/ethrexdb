@@ -34,6 +34,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Zero-Alloc `TrieDB` / MPT & Diff-Normalization Reads (`src/db.rs`):**
   - Upgraded `ReadSnapshot::multi_get_trie_nodes_with_stats`, `multi_get_trie_db_keys_with_stats`, and `ParentStateView::parent_accounts_batch` to use zero-allocation `tree::multi_get_with`, `FastBuildHasher`, and `HotRowCache` / `OwnerGen`.
 
+### Benchmarks (End-to-End `ethrex@06f728fd` 128-Block Mainnet Replay on `stabileo-ci1`, `d653a90` vs RocksDB `#7872`+`#7875`+`#7876`+`#7878`)
+- Verified **`128/128` bit-identical real mainnet block hashes** across **44/44 runs (`5,632` blocks)** on the identical `1,627,206`-row real mainnet state (`H = 4`, `392.27 MiB` `ethrexdb.dat`, allocator audit PASS):
+  - **`mask6t` (`512 MiB`, POSIX):** `ethrexdb@d653a90` **beats RocksDB `06f728fd`** on `all128 avg` (`25.40 -> 25.25 ms`, `-0.6%`), `all128 p99` (`30.48 -> 28.52 ms`, `-6.4%`), `steady avg` (`9.33 -> 9.31 ms`, `-0.3%`), `steady p50` (`9.31 -> 9.25 ms`, `-0.6%`), `merkle drain` (`-6.3%`), and `store` (`-4.0%`).
+  - **`ccd16` (`512 MiB`, POSIX):** dead tie on `all128 avg` (`24.60 -> 24.61 ms`, `+0.04%`), beating RocksDB on `all128 p95` (`-6.0%`), `all128 p99` (`-1.9%`), `steady p99` (`18.72 -> 17.73 ms`, `-5.3%`), and `store` (`-2.9%`) — `-9.8%` faster `steady avg` vs `33cfe01`.
+  - **`cold_mask6t` (`64 MiB`, POSIX):** beats RocksDB on `merkle drain` (`1.25 -> 0.94 ms`, `-25.1%`), `store` (`-7.5%`), and `Peak RSS` (`1,739 -> 1,371 MB`, `-368 MB / -21.2%`); `all128 p99` `-31.3%` vs `33cfe01`.
+  - **Strict `O_DIRECT` + `io_uring` (`d653a90` vs `33cfe01`):** `steady avg` dropped `-17.3%` to `-18.1%` (`ccd16 14.34 -> 11.83 ms`, `mask6t 14.99 -> 12.28 ms`, `cold_mask6t 25.35 -> 20.96 ms`) and `steady p99` plunged `-38.0%` to `-48.6%` (`cold_mask6t 90.14 -> 46.36 ms`, `Peak RSS -239 MB / -13.8%` vs RocksDB).
+
 ---
 
 ## [0.3.1] — 2026-12-09 (Unprivileged ethPandaOps Performance Stack)

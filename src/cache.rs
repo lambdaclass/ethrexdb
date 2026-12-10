@@ -437,13 +437,14 @@ impl S3FifoPageCache {
             1
         };
 
-        // Milestone 9 (`H = 5` 500 GB Mainnet branch pinning):
+        // Milestone 9/10 (`H = 5` 500 GB Mainnet branch pinning):
         // Full Ethereum Mainnet (`435.64M` accounts / `1.703B` slots) has `356,279` `BranchPage`s
-        // (`1.36 GiB`). Scaling `upper_pin_cap` to `75%` when `cache_bytes >= 1 GiB` keeps ALL
-        // `356k` `H = 5` branches 100% pinned at `2 GiB` cache (`1.50 GiB` pin cap = strictly
-        // 1.00 NVMe I/O per cold leaf under `O_DIRECT`!), while unused pin slots remain 100%
-        // available to leaf pages (zero wasted RAM). Smaller caches (`< 1 GiB`) keep `50%`.
-        let high_pin_ratio = cache_bytes >= 1024 * 1024 * 1024;
+        // (`1.36 GiB`). Scaling `upper_pin_cap` to `75%` when `cache_bytes >= 512 MiB` ensures
+        // BOTH `1 GiB` hybrid configs (which carve `8 MiB` for `owner_gen` -> `1,016 MiB`) AND
+        // `2 GiB` configs pin all touched `H = 5` branches (`1.50 GiB` pin cap at `2 GiB` =
+        // strictly 1.00 NVMe I/O per cold leaf under `O_DIRECT`!), while unused pin slots remain
+        // 100% available to leaf pages (zero wasted RAM). Smaller caches (`< 512 MiB`) keep `50%`.
+        let high_pin_ratio = cache_bytes >= 512 * 1024 * 1024;
         let base = total_frames / shard_count;
         let rem = total_frames % shard_count;
         let mut shards = Vec::with_capacity(shard_count);

@@ -2613,20 +2613,29 @@ fn format_v2_deep_split_mega_contract_prefetch_avoids_d2_flood() {
 fn milestone9_deep_anchor_cache_d4_d5_tag5_coherence_across_reorgs_async_ckpt_wipes_and_h5_pin() {
     use ethrexdb::S3FifoPageCache;
 
-    // 1. Verify H=5 500 GB Mainnet branch-pinning ratio (`>= 1 GiB` scales to 75% pin cap,
-    //    so 2 GiB pins > 356,279 branches — with ZERO eager RAM allocation!).
-    let small = S3FifoPageCache::with_options(512 * 1024 * 1024, true);
-    let large_1g = S3FifoPageCache::with_options(1024 * 1024 * 1024, true);
+    // 1. Verify H=5 500 GB Mainnet branch-pinning ratio (`>= 512 MiB` scales to 75% pin cap,
+    //    so BOTH `1 GiB` hybrid `1,016 MiB` configs AND `2 GiB` configs get 75% pinning, with
+    //    2 GiB pinning >= 356,279 branches — with ZERO eager RAM allocation!).
+    let small = S3FifoPageCache::with_options(256 * 1024 * 1024, true);
+    let mid_512m = S3FifoPageCache::with_options(512 * 1024 * 1024, true);
+    let hybrid_1g = S3FifoPageCache::with_options(1016 * 1024 * 1024, true);
     let large_2g = S3FifoPageCache::with_options(2 * 1024 * 1024 * 1024, true);
     let small_ratio = small.upper_pin_capacity_frames() as f64 / small.capacity_frames() as f64;
-    let g1_ratio = large_1g.upper_pin_capacity_frames() as f64 / large_1g.capacity_frames() as f64;
+    let m512_ratio =
+        mid_512m.upper_pin_capacity_frames() as f64 / mid_512m.capacity_frames() as f64;
+    let g1_ratio =
+        hybrid_1g.upper_pin_capacity_frames() as f64 / hybrid_1g.capacity_frames() as f64;
     assert!(
         (0.48..=0.52).contains(&small_ratio),
-        "expected ~50% upper pin cap below 1 GiB, got {small_ratio:.3}"
+        "expected ~50% upper pin cap below 512 MiB, got {small_ratio:.3}"
+    );
+    assert!(
+        (0.73..=0.76).contains(&m512_ratio),
+        "expected ~75% upper pin cap at 512 MiB, got {m512_ratio:.3}"
     );
     assert!(
         (0.73..=0.76).contains(&g1_ratio),
-        "expected ~75% upper pin cap at >= 1 GiB, got {g1_ratio:.3}"
+        "expected ~75% upper pin cap at 1,016 MiB hybrid 1 GiB, got {g1_ratio:.3}"
     );
     assert!(
         large_2g.upper_pin_capacity_frames() >= 356_279,
@@ -2649,6 +2658,27 @@ fn milestone9_deep_anchor_cache_d4_d5_tag5_coherence_across_reorgs_async_ckpt_wi
     let mut oracle_slots: BTreeMap<AccountHash, BTreeMap<SlotHash, U256>> = BTreeMap::new();
 
     let mut dense_accts: Vec<AccountHash> = Vec::new();
+    // First 60 accounts share the exact `D = 5` prefix `0xabc01` so a REAL live `D = 5`
+    // `SplitBranch16` `Tag 4` anchor exists on disk (not a tombstone!).
+    for i in 0..60u32 {
+        let mut h = keccak256(&format!("m9-d5-hot-acct-{i}").into_bytes()).0;
+        h[0] = 0xab;
+        h[1] = 0xc0;
+        h[2] = (h[2] & 0x0f) | 0x10; // Exact D=5 prefix `0xabc01` -> forces D=5 SplitBranch16!
+        let a = AccountHash(H256(h));
+        if oracle_accts.contains_key(&a) {
+            continue;
+        }
+        let st = AccountState {
+            nonce: i as u64 + 1,
+            balance: U256::from_u64(20_000 + i as u64),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        oracle_accts.insert(a, st);
+        dense_accts.push(a);
+        bulk_records.push((a, st, Vec::new()));
+    }
     for i in 0..2_000u32 {
         let mut h = keccak256(&format!("m9-dense-acct-{i}").into_bytes()).0;
         h[0] = 0xab;
@@ -2922,6 +2952,227 @@ fn milestone9_deep_anchor_cache_d4_d5_tag5_coherence_across_reorgs_async_ckpt_wi
     );
     drop(snap);
 
+    let audit = db.audit_allocator().unwrap();
+    assert_eq!(
+        audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages,
+        audit.next_id - 2
+    );
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn milestone10_depth_guided_tag5_zero_tombstones_and_parallel_frontier_prefetch() {
+    use ethrexdb::merkle_v2::V2DeepAnchorCache;
+
+    // 1. Verify `V2DeepAnchorCache` scales `D = 5` and `Tag 5` caps to 65,536 at >= 900 MiB
+    //    (covering Ethrex's `1 GiB` hybrid `1,016 MiB` config!) with zero eager allocation.
+    let dc_1g = V2DeepAnchorCache::new_for_cache_bytes(1016 * 1024 * 1024).unwrap();
+    let st_1g = dc_1g.stats();
+    assert_eq!(st_1g.d4_capacity, 65_536);
+    assert_eq!(st_1g.d5_capacity, 65_536);
+    assert_eq!(st_1g.storage_capacity, 65_536);
+    assert_eq!(st_1g.d4_entries, 0);
+    assert_eq!(st_1g.d5_entries, 0);
+    assert_eq!(st_1g.storage_entries, 0);
+
+    // 2. Build a DB with:
+    //    - A strictly `D = 2` split contract (`d2_contract`): 600 slots spread uniformly across
+    //      `0x00..=0xff` so `D = 0` splits to `D = 1` (~37 slots/nibble), `D = 1` splits to `D = 2`
+    //      (~2-3 slots per D=2 sub-nibble -> NEVER splits to D=3/4/5!).
+    //    - 90 normal accounts spread across distinct `D = 3` buckets (so mutating all 90 exercises
+    //      the `>= 64` parallel `V2WorkerPool` frontier prefetch & batch lookup paths!).
+    //    - 80 accounts under one `D = 3` bucket `0x333` so `D = 3` splits to `D = 4` (~5 accounts
+    //      per D=4 nibble -> NEVER splits to D=5!).
+    type BulkAcctRec = (AccountHash, AccountState, Vec<(SlotHash, U256)>);
+    let mut bulk: Vec<BulkAcctRec> = Vec::new();
+    let mut oracle_accts: BTreeMap<AccountHash, AccountState> = BTreeMap::new();
+    let mut oracle_slots: BTreeMap<AccountHash, BTreeMap<SlotHash, U256>> = BTreeMap::new();
+
+    let d2_contract = AccountHash(keccak256(b"m10-d2-only-contract"));
+    let mut d2_slots: Vec<(SlotHash, U256)> = Vec::new();
+    for nib0 in 0u8..16 {
+        for nib1 in 0u8..16 {
+            for k in 0u8..2 {
+                let mut h = keccak256(&[nib0, nib1, k, 0xAA]).0;
+                h[0] = (nib0 << 4) | nib1;
+                d2_slots.push((
+                    SlotHash(H256(h)),
+                    U256::from_u64(1_000 + u64::from(nib0) * 100 + u64::from(nib1) * 10 + u64::from(k)),
+                ));
+            }
+        }
+    }
+    d2_slots.sort_by_key(|(s, _)| *s);
+    d2_slots.dedup_by_key(|(s, _)| *s);
+    let d2_st = AccountState {
+        nonce: 1,
+        balance: U256::from_u64(500_000),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    oracle_accts.insert(d2_contract, d2_st);
+    oracle_slots.insert(d2_contract, d2_slots.iter().copied().collect());
+    bulk.push((d2_contract, d2_st, d2_slots.clone()));
+
+    let mut wide_accts: Vec<AccountHash> = Vec::new();
+    for i in 0..90u32 {
+        let a = AccountHash(keccak256(&format!("m10-wide-{i}").into_bytes()));
+        let st = AccountState {
+            nonce: 1,
+            balance: U256::from_u64(100 + i as u64),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        oracle_accts.insert(a, st);
+        wide_accts.push(a);
+        bulk.push((a, st, Vec::new()));
+    }
+
+    let mut d4_only_accts: Vec<AccountHash> = Vec::new();
+    for nib3 in 0u8..16 {
+        for k in 0u8..5 {
+            let mut h = keccak256(&[0x33, 0x30 | nib3, k, 0xBB]).0;
+            h[0] = 0x33;
+            h[1] = 0x30 | nib3; // Shared D=3 prefix `0x333`, 5 accts per D=4 nibble -> NEVER D=5!
+            let a = AccountHash(H256(h));
+            let st = AccountState {
+                nonce: 2,
+                balance: U256::from_u64(200 + u64::from(nib3) * 10 + u64::from(k)),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            oracle_accts.insert(a, st);
+            d4_only_accts.push(a);
+            bulk.push((a, st, Vec::new()));
+        }
+    }
+    bulk.sort_by_key(|(a, _, _)| *a);
+    bulk.dedup_by_key(|(a, _, _)| *a);
+
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let cfg = Config {
+        cache_bytes: 1016 * 1024 * 1024, // 1 GiB hybrid -> 65,536 deep anchor cache!
+        row_cache_bytes: 4 * 1024 * 1024,
+        auto_checkpoint: false,
+        async_checkpoint: false,
+        ring_capacity: 16,
+        ..Config::default()
+    };
+    let (db, _, init_root) = Database::bulk_load_v2_streaming(
+        store,
+        cfg,
+        0,
+        keccak256(b"m10-genesis"),
+        BulkConfig::default(),
+        bulk.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(init_root, oracle_state_root(&oracle_accts, &oracle_slots));
+
+    // 3. Commit 4 blocks (checkpointing after every block so disk is queried on every block)
+    //    mutating 16 slots across ALL 16 nibbles of `d2_contract` + 80 wide accounts + D=4 accounts!
+    for blk in 1..=4u64 {
+        let parent = db.head_block();
+        let bhash = keccak256(&format!("m10-blk-{blk}").into_bytes());
+        let mut sess = db.begin_v2_block_session(parent, blk, bhash).unwrap();
+
+        let mut upd_accts = Vec::new();
+        let mut stor_muts = Vec::new();
+        // Touch 1 slot in EVERY D=1 nibble (0..16) of `d2_contract`!
+        for nib0 in 0usize..16 {
+            let s = d2_slots[nib0 * 32 + (blk as usize % 32)].0;
+            let v = U256::from_u64(900_000 + blk * 100 + nib0 as u64);
+            stor_muts.push((s, Some(v)));
+            oracle_slots.get_mut(&d2_contract).unwrap().insert(s, v);
+        }
+        let next_d2_st = AccountState {
+            nonce: blk + 1,
+            balance: U256::from_u64(500_000 + blk),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        oracle_accts.insert(d2_contract, next_d2_st);
+        upd_accts.push((d2_contract, Some(next_d2_st)));
+
+        // Touch 80 wide accounts (>= 64 ranges -> exercises parallel frontier prefetch!)
+        let mut touched = vec![d2_contract];
+        for &a in &wide_accts[..80] {
+            let st = AccountState {
+                nonce: blk + 10,
+                balance: U256::from_u64(10_000 + blk),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            oracle_accts.insert(a, st);
+            upd_accts.push((a, Some(st)));
+            touched.push(a);
+        }
+        for &a in &d4_only_accts[..8] {
+            let st = AccountState {
+                nonce: blk + 20,
+                balance: U256::from_u64(20_000 + blk),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            oracle_accts.insert(a, st);
+            upd_accts.push((a, Some(st)));
+            touched.push(a);
+        }
+
+        sess.prefetch_touched_owned(touched);
+        // Submit half during exec, leave half for `finish()` so BOTH paths run!
+        sess.submit_account_deltas_owned(upd_accts[1..40].to_vec());
+        if blk % 2 == 1 {
+            sess.submit_contract_update_owned(
+                d2_contract,
+                Some(next_d2_st),
+                stor_muts.clone(),
+                false,
+            );
+        }
+
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bhash,
+                accounts: upd_accts,
+                storage: vec![(d2_contract, stor_muts)],
+                wiped_storages: vec![],
+            })
+            .unwrap();
+        assert_eq!(
+            rec.state_root,
+            oracle_state_root(&oracle_accts, &oracle_slots),
+            "M10 block {blk} state_root mismatch"
+        );
+        db.checkpoint_through(bhash).unwrap();
+    }
+
+    // 4. Verify ZERO `None` tombstones & ZERO nonexistent d=2..5 lookups!
+    //    `d2_contract` has AT MOST 1 root (`D=0`) + 16 (`D=1`) = 17 live `Tag 5` anchors!
+    //    Previously (M9), querying `d=1..5` unconditionally inserted 65+ `None` tombstones!
+    let deep = db.v2_deep_anchor_stats().unwrap();
+    assert_eq!(deep.d5_capacity, 65_536);
+    assert_eq!(deep.storage_capacity, 65_536);
+    assert!(
+        deep.storage_entries <= 17,
+        "M10 depth-guided batching MUST NOT cache nonexistent d=2..5 tombstones! got {} entries (expected <= 17): {deep:?}",
+        deep.storage_entries
+    );
+    assert_eq!(
+        deep.d5_entries, 0,
+        "D=4-only state buckets MUST NOT insert any D=5 tombstones! {deep:?}"
+    );
+    assert!(
+        deep.storage_hits > 0 && deep.storage_hits > deep.storage_misses,
+        "expected >50% steady storage anchor cache hit rate without tombstone pollution: {deep:?}"
+    );
+
+    assert_eq!(
+        db.verify_inline_merkle_v2().unwrap(),
+        oracle_state_root(&oracle_accts, &oracle_slots)
+    );
     let audit = db.audit_allocator().unwrap();
     assert_eq!(
         audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages,

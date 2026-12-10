@@ -1971,8 +1971,35 @@ fn run_deep_d6_v2(db_path: &Path, args: &Args) {
         let steady_cnt = args.blocks.saturating_sub(steady_start).max(1);
         let mut steady = lat_ns[steady_start..].to_vec();
         steady.sort_unstable();
+        let deep_str = match deep {
+            None => "None".to_string(),
+            Some(d) => {
+                let pct = |h: u64, m: u64| -> f64 {
+                    if h + m == 0 {
+                        0.0
+                    } else {
+                        100.0 * h as f64 / (h + m) as f64
+                    }
+                };
+                format!(
+                    "d4={}/{}({:.1}%) d5={}/{}({:.1}%) stor={}/{}({:.1}%) ents=({},{},{})",
+                    d.d4_hits,
+                    d.d4_hits + d.d4_misses,
+                    pct(d.d4_hits, d.d4_misses),
+                    d.d5_hits,
+                    d.d5_hits + d.d5_misses,
+                    pct(d.d5_hits, d.d5_misses),
+                    d.storage_hits,
+                    d.storage_hits + d.storage_misses,
+                    pct(d.storage_hits, d.storage_misses),
+                    d.d4_entries,
+                    d.d5_entries,
+                    d.storage_entries,
+                )
+            }
+        };
         println!(
-            "DeepD6V2 [{label}] ({} blks x {} ops, {} dense D=6 accts + {}x{}k D=5 mega, [{:?}]) | bulk={:.0}ms leaves={} | steady p50={:.2}ms p95={:.2}ms p99={:.2}ms | steady_page_reads/blk={:.1} | deep={:?}",
+            "DeepD6V2 [{label}] ({} blks x {} ops, {} dense D=6 accts + {}x{}k D=5 mega, [{:?}]) | bulk={:.0}ms leaves={} | steady p50={:.2}ms p95={:.2}ms p99={:.2}ms | steady_page_reads/blk={:.1} | {deep_str}",
             args.blocks,
             ops_per_blk,
             dense_accts.len(),
@@ -1985,26 +2012,25 @@ fn run_deep_d6_v2(db_path: &Path, args: &Args) {
             percentile_us(&steady, 0.95) / 1000.0,
             percentile_us(&steady, 0.99) / 1000.0,
             steady_pages_read as f64 / steady_cnt as f64,
-            deep.map(|d| (d.d4_hits, d.d5_hits, d.storage_hits, d.d4_entries, d.d5_entries, d.storage_entries)),
         );
         db.shutdown().expect("shutdown");
         let _ = std::fs::remove_file(path);
     };
 
     let p_uncached = db_path.with_extension("d6_uncached.dat");
-    let p_m9_plain = db_path.with_extension("d6_m9_plain.dat");
-    let p_m9_sess = db_path.with_extension("d6_m9_sess.dat");
+    let p_m10_plain = db_path.with_extension("d6_m10_plain.dat");
+    let p_m10_sess = db_path.with_extension("d6_m10_sess.dat");
     run_mode("uncached_plain", &p_uncached, 0, false);
     run_mode(
-        "M9_deep_cache_plain",
-        &p_m9_plain,
-        args.cache_bytes.max(256 * 1024 * 1024),
+        "M10_guided_plain",
+        &p_m10_plain,
+        args.cache_bytes.max(1016 * 1024 * 1024),
         false,
     );
     run_mode(
-        "M9_deep_cache_session",
-        &p_m9_sess,
-        args.cache_bytes.max(256 * 1024 * 1024),
+        "M10_guided_session",
+        &p_m10_sess,
+        args.cache_bytes.max(1016 * 1024 * 1024),
         true,
     );
 }

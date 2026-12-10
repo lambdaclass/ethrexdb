@@ -6406,11 +6406,13 @@ fn lookup_storage_anchor_v2_with_prefetched(
                     .as_ref()
                     .and_then(|(g, s)| (*g == expected_gen).then(|| s.clone())));
             }
-            let deep = (prefix.len() < MAX_ADAPTIVE_DEPTH).then(|| snap_deep_cache(snap)).flatten();
+            let deep = (prefix.len() < MAX_ADAPTIVE_DEPTH)
+                .then(|| snap_deep_cache(snap))
+                .flatten();
             if let Some(d) = deep
-                && let Some(cached) = d.get_storage(acct, prefix)
+                && let Some((g, s)) = d.get_storage(acct, prefix)
             {
-                return Ok(cached.and_then(|(g, s)| (g == expected_gen).then_some(s)));
+                return Ok((g == expected_gen).then_some(s));
             }
             let key = DbKey::storage_merkle_anchor(acct, prefix)
                 .expect("valid v2 storage anchor prefix");
@@ -6429,82 +6431,68 @@ fn lookup_storage_anchor_v2_with_prefetched(
                 },
             )
             .map_err(DbError::Tree)??;
-            if let Some(d) = deep {
-                d.insert_storage(acct, prefix, fetched.clone());
+            // Milestone 10: NEVER insert `None` tombstones into `V2DeepAnchorCache`!
+            if let Some(d) = deep
+                && let Some((g, ref s)) = fetched
+            {
+                d.insert_storage(acct, prefix, g, s.clone());
             }
             Ok(fetched.and_then(|(g, s)| (g == expected_gen).then_some(s)))
         }
     }
 }
 
-/// Milestone 9: Coalesced wave-level batch loader for `D = 0..5` `Tag 5` storage anchors.
-/// Skips keys already resolved in overlays or `V2DeepAnchorCache`, fetches all remaining misses in
-/// ONE batched `tree::multi_get_with_jump` (`io_uring` round), and populates `V2DeepAnchorCache`!
-fn batch_prefetch_storage_anchors_v2(
-    snap: &ReadSnapshot,
-    queries: &[(AccountHash, NibblePath)],
-) -> Result<PrefetchedStorageAnchors> {
-    let mut out: PrefetchedStorageAnchors =
-        HashMap::with_capacity_and_hasher(queries.len(), FastBuildHasher);
-    if queries.is_empty() {
-        return Ok(out);
-    }
-    let deep = snap_deep_cache(snap);
-    let mut seen: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
-        HashSet::with_capacity_and_hasher(queries.len(), FastBuildHasher);
-    let mut disk_keys: Vec<DbKey> = Vec::with_capacity(queries.len());
-    let mut disk_meta: Vec<(AccountHash, NibblePath)> = Vec::with_capacity(queries.len());
+type FetchedStorageAnchorRow = (AccountHash, NibblePath, Option<(u64, SubtreeSummary)>);
+type StorageAnchorFetchTask = (Vec<DbKey>, Vec<(AccountHash, NibblePath)>);
 
-    for &(acct, prefix) in queries {
-        if prefix.len() >= MAX_ADAPTIVE_DEPTH || !seen.insert((acct, prefix)) {
-            continue;
-        }
-        if !matches!(
-            lookup_storage_anchor_in_overlays(snap.overlays(), acct, &prefix),
-            OverlayHit::Fallthrough
-        ) {
-            continue;
-        }
-        if let Some(d) = deep
-            && let Some(hit) = d.get_storage(acct, prefix)
-        {
-            out.insert((acct, prefix), hit);
-            continue;
-        }
-        if let Ok(k) = DbKey::storage_merkle_anchor(acct, prefix) {
-            disk_keys.push(k);
-            disk_meta.push((acct, prefix));
-        }
+/// Milestone 10: Parallel `V2WorkerPool`-sharded `tree::multi_get_with_jump` for `Tag 5` storage
+/// anchors (`>= 64` keys -> up to `8` concurrent workers), populating `V2DeepAnchorCache` ONLY
+/// with existing live anchors (ZERO `None` tombstones!).
+fn parallel_fetch_storage_anchor_keys(
+    snap: &ReadSnapshot,
+    v2_pool: Option<&V2WorkerPool>,
+    disk_keys: Vec<DbKey>,
+    disk_meta: Vec<(AccountHash, NibblePath)>,
+) -> Result<Vec<FetchedStorageAnchorRow>> {
+    if disk_keys.is_empty() {
+        return Ok(Vec::new());
     }
-    if !disk_keys.is_empty() {
+    type ChunkOut = Vec<FetchedStorageAnchorRow>;
+    let fetch_chunk = |snap_ref: &ReadSnapshot,
+                       keys: &[DbKey],
+                       meta: &[(AccountHash, NibblePath)]|
+     -> Result<ChunkOut> {
+        let deep = snap_deep_cache(snap_ref);
+        let mut results: ChunkOut = meta
+            .iter()
+            .map(|&(acct, prefix)| (acct, prefix, None))
+            .collect();
         let mut first_err: Option<DbError> = None;
         let _ = tree::multi_get_with_jump(
-            snap.published.disk.physical_root,
-            snap.published.disk.next_id,
-            &disk_keys,
-            snap.store.as_ref(),
-            &snap.cache,
-            snap.jump_table.as_deref(),
+            snap_ref.published.disk.physical_root,
+            snap_ref.published.disk.next_id,
+            keys,
+            snap_ref.store.as_ref(),
+            &snap_ref.cache,
+            snap_ref.jump_table.as_deref(),
             |idx, res| {
                 if first_err.is_some() {
                     return;
                 }
-                let (acct, prefix) = disk_meta[idx];
+                let (acct, prefix) = meta[idx];
                 match res {
                     Ok(Some(bytes)) => match SubtreeSummary::decode_storage(bytes) {
                         Ok((g, s)) => {
                             if let Some(d) = deep {
-                                d.insert_storage(acct, prefix, Some((g, s.clone())));
+                                d.insert_storage(acct, prefix, g, s.clone());
                             }
-                            out.insert((acct, prefix), Some((g, s)));
+                            results[idx].2 = Some((g, s));
                         }
                         Err(e) => first_err = Some(DbError::from(e)),
                     },
                     Ok(None) => {
-                        if let Some(d) = deep {
-                            d.insert_storage(acct, prefix, None);
-                        }
-                        out.insert((acct, prefix), None);
+                        // NEVER insert `None` tombstones into `V2DeepAnchorCache`!
+                        results[idx].2 = None;
                     }
                     Err(e) => first_err = Some(DbError::Tree(e)),
                 }
@@ -6513,8 +6501,238 @@ fn batch_prefetch_storage_anchors_v2(
         if let Some(e) = first_err {
             return Err(e);
         }
+        Ok(results)
+    };
+
+    if disk_keys.len() >= 64
+        && let Some(pool) = v2_pool
+    {
+        let shards = (disk_keys.len() / 32).clamp(2, 8);
+        let chunk_size = disk_keys.len().div_ceil(shards);
+        let mut tasks: Vec<StorageAnchorFetchTask> = Vec::with_capacity(shards);
+        let mut k_iter = disk_keys.into_iter();
+        let mut m_iter = disk_meta.into_iter();
+        loop {
+            let kc: Vec<DbKey> = k_iter.by_ref().take(chunk_size).collect();
+            if kc.is_empty() {
+                break;
+            }
+            let mc: Vec<(AccountHash, NibblePath)> = m_iter.by_ref().take(kc.len()).collect();
+            tasks.push((kc, mc));
+        }
+        let snap_c = snap.clone();
+        let max_c = tasks.len().min(8);
+        let chunks = pool.map_batch(tasks, max_c, move |(kc, mc)| {
+            fetch_chunk(&snap_c, &kc, &mc)
+        })?;
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let mut merged = Vec::with_capacity(total);
+        for c in chunks {
+            merged.extend(c);
+        }
+        return Ok(merged);
     }
+
+    fetch_chunk(snap, &disk_keys, &disk_meta)
+}
+
+/// Milestone 10: Depth-guided level-by-level `Tag 5` (`D = 1..5`) storage anchor batcher.
+///
+/// Starting from slots whose `D = 0` root child `is_split()`, walks `d = 1 -> 2 -> 3 -> 4 -> 5`
+/// ONLY descending where the fetched parent `SplitBranch16` actually has `children[nib].is_split()`:
+/// - Issues **ZERO** nonexistent `d = 2..5` anchor queries on `D = 2/3` contracts!
+/// - Inserts **ZERO** `None` tombstones into `V2DeepAnchorCache`!
+/// - Emits exact unsplit leaf scan ranges (`storage_prefix_bounds(acct, sp.slice(0, leaf_d))`,
+///   strictly `<= 20` slots = ~1–2 pages, NEVER `D = 2` on a deep mega-contract!) when
+///   `out_leaf_ranges` is `Some(...)`.
+fn batch_prefetch_storage_anchors_guided(
+    snap: &ReadSnapshot,
+    v2_pool: Option<&V2WorkerPool>,
+    seeds: &[(AccountHash, u64, NibblePath)],
+    mut out_leaf_ranges: Option<&mut Vec<(DbKey, DbKey)>>,
+) -> Result<PrefetchedStorageAnchors> {
+    let mut out: PrefetchedStorageAnchors =
+        HashMap::with_capacity_and_hasher(seeds.len() * 2, FastBuildHasher);
+    if seeds.is_empty() {
+        return Ok(out);
+    }
+    let deep = snap_deep_cache(snap);
+    let mut active: Vec<(AccountHash, u64, NibblePath)> = seeds.to_vec();
+    let mut seen_leaf: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
+        HashSet::with_hasher(FastBuildHasher);
+
+    for d in 1..MAX_ADAPTIVE_DEPTH {
+        if active.is_empty() {
+            break;
+        }
+        let mut seen_lvl: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
+            HashSet::with_capacity_and_hasher(active.len(), FastBuildHasher);
+        let mut level_resolved: HashMap<(AccountHash, NibblePath), SubtreeSummary, FastBuildHasher> =
+            HashMap::with_capacity_and_hasher(active.len(), FastBuildHasher);
+        let mut disk_keys: Vec<DbKey> = Vec::new();
+        let mut disk_meta: Vec<(AccountHash, NibblePath)> = Vec::new();
+        let mut expected_gens: HashMap<(AccountHash, NibblePath), u64, FastBuildHasher> =
+            HashMap::with_capacity_and_hasher(active.len(), FastBuildHasher);
+
+        for &(acct, expected_gen, sp) in &active {
+            let prefix = sp.slice(0, d);
+            if !seen_lvl.insert((acct, prefix)) {
+                continue;
+            }
+            expected_gens.insert((acct, prefix), expected_gen);
+            match lookup_storage_anchor_in_overlays(snap.overlays(), acct, &prefix) {
+                OverlayHit::Resolved(Some(bytes)) => {
+                    let (g, s) = SubtreeSummary::decode_storage(&bytes)?;
+                    if g == expected_gen {
+                        level_resolved.insert((acct, prefix), s);
+                    }
+                }
+                OverlayHit::Resolved(None) => {}
+                OverlayHit::Fallthrough => {
+                    if let Some(dc) = deep
+                        && let Some((g, s)) = dc.get_storage(acct, prefix)
+                    {
+                        out.insert((acct, prefix), Some((g, s.clone())));
+                        if g == expected_gen {
+                            level_resolved.insert((acct, prefix), s);
+                        }
+                        continue;
+                    }
+                    if let Ok(k) = DbKey::storage_merkle_anchor(acct, prefix) {
+                        disk_keys.push(k);
+                        disk_meta.push((acct, prefix));
+                    }
+                }
+            }
+        }
+
+        if !disk_keys.is_empty() {
+            let fetched = parallel_fetch_storage_anchor_keys(snap, v2_pool, disk_keys, disk_meta)?;
+            for (acct, prefix, val) in fetched {
+                if let Some((g, ref s)) = val
+                    && expected_gens.get(&(acct, prefix)).copied() == Some(g)
+                {
+                    level_resolved.insert((acct, prefix), s.clone());
+                }
+                out.insert((acct, prefix), val);
+            }
+        }
+
+        // Advance ONLY slots whose fetched `d` anchor has `children[sp[d]].is_split()`!
+        let mut next_active: Vec<(AccountHash, u64, NibblePath)> = Vec::new();
+        for (acct, expected_gen, sp) in active {
+            let prefix = sp.slice(0, d);
+            let next_nib = sp.get(d) as usize;
+            let child_is_split = level_resolved
+                .get(&(acct, prefix))
+                .and_then(SubtreeSummary::inline_children)
+                .is_some_and(|ch| ch[next_nib].is_split());
+            if child_is_split && d + 1 < MAX_ADAPTIVE_DEPTH {
+                next_active.push((acct, expected_gen, sp));
+            } else if let Some(ref mut ranges) = out_leaf_ranges {
+                let leaf_prefix = if level_resolved
+                    .get(&(acct, prefix))
+                    .and_then(SubtreeSummary::inline_children)
+                    .is_some()
+                {
+                    sp.slice(0, d + 1)
+                } else {
+                    sp.slice(0, MAX_ADAPTIVE_DEPTH)
+                };
+                if seen_leaf.insert((acct, leaf_prefix)) {
+                    ranges.push(storage_prefix_bounds(acct, leaf_prefix));
+                }
+            }
+        }
+        active = next_active;
+    }
+
     Ok(out)
+}
+
+/// Milestone 10: Parallel `V2WorkerPool`-sharded `tree::prefetch_ranges` /
+/// `tree::prefetch_account_ranges` using level-by-level frontier branch deduplication + ONE
+/// coalesced ascending `io_uring` leaf-read wave!
+fn parallel_prefetch_ranges_v2(
+    snap: &ReadSnapshot,
+    v2_pool: Option<&V2WorkerPool>,
+    mut ranges: Vec<(DbKey, DbKey)>,
+    account_only: bool,
+) -> Result<()> {
+    if ranges.is_empty() || snap.cache.capacity_frames() == 0 {
+        return Ok(());
+    }
+    if ranges.len() >= 64
+        && let Some(pool) = v2_pool
+    {
+        // Sort ascending by `lo` so adjacent ranges in each shard share upper `BranchPage`s!
+        ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        ranges.dedup();
+        if ranges.len() >= 64 {
+            let shards = (ranges.len() / 32).clamp(2, 8);
+            let chunk_size = ranges.len().div_ceil(shards);
+            let mut tasks: Vec<Vec<(DbKey, DbKey)>> = Vec::with_capacity(shards);
+            let mut iter = ranges.into_iter();
+            loop {
+                let chunk: Vec<(DbKey, DbKey)> = iter.by_ref().take(chunk_size).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                tasks.push(chunk);
+            }
+            let snap_c = snap.clone();
+            let max_c = tasks.len().min(8);
+            let leaf_chunks = pool
+                .map_batch(tasks, max_c, move |chunk| {
+                    tree::collect_range_leaves_frontier(
+                        snap_c.published.disk.physical_root,
+                        snap_c.published.disk.next_id,
+                        &chunk,
+                        snap_c.store.as_ref(),
+                        &snap_c.cache,
+                        snap_c.jump_table.as_deref(),
+                        account_only,
+                    )
+                    .map_err(DbError::Tree)
+                })?;
+            let total: usize = leaf_chunks.iter().map(Vec::len).sum();
+            let mut all_leaves: Vec<PageRef> = Vec::with_capacity(total);
+            for chunk in leaf_chunks {
+                all_leaves.extend(chunk);
+            }
+            tree::admit_missing_leaves(
+                snap.published.disk.next_id,
+                all_leaves,
+                snap.store.as_ref(),
+                &snap.cache,
+            )
+            .map_err(DbError::Tree)?;
+            return Ok(());
+        }
+    }
+
+    if account_only {
+        tree::prefetch_account_ranges(
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            &ranges,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+        )
+        .map_err(DbError::Tree)?;
+    } else {
+        tree::prefetch_ranges(
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            &ranges,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+        )
+        .map_err(DbError::Tree)?;
+    }
+    Ok(())
 }
 
 /// Batched sibling `Tag 5` storage anchor lookup (replaces up to 15 serial point lookups with
@@ -6599,12 +6817,12 @@ fn lookup_state_anchor_v2_with_prefetched(
             if let Some(d) = deep {
                 if dlen == 4 {
                     if let Some(cached) = d.get_d4(bucket_index_from_path(&prefix, 4)) {
-                        return Ok(cached);
+                        return Ok(Some(cached));
                     }
                 } else if dlen == 5
                     && let Some(cached) = d.get_d5(bucket_index_from_path(&prefix, 5) as u32)
                 {
-                    return Ok(cached);
+                    return Ok(Some(cached));
                 }
             }
             let key = DbKey::state_merkle_anchor(prefix).expect("valid v2 state anchor prefix");
@@ -6623,11 +6841,14 @@ fn lookup_state_anchor_v2_with_prefetched(
                 },
             )
             .map_err(DbError::Tree)??;
-            if let Some(d) = deep {
+            // Milestone 10: NEVER insert `None` tombstones into `V2DeepAnchorCache`!
+            if let Some(d) = deep
+                && let Some(ref s) = fetched
+            {
                 if dlen == 4 {
-                    d.insert_d4(bucket_index_from_path(&prefix, 4), fetched.clone());
+                    d.insert_d4(bucket_index_from_path(&prefix, 4), s.clone());
                 } else if dlen == 5 {
-                    d.insert_d5(bucket_index_from_path(&prefix, 5) as u32, fetched.clone());
+                    d.insert_d5(bucket_index_from_path(&prefix, 5) as u32, s.clone());
                 }
             }
             Ok(fetched)
@@ -6635,97 +6856,58 @@ fn lookup_state_anchor_v2_with_prefetched(
     }
 }
 
-/// Milestone 9: Coalesced wave-level batch loader for `D = 4, 5` `Tag 4` state anchors.
-/// Skips prefixes already resolved in overlays or `V2DeepAnchorCache`, fetches all remaining
-/// misses in ONE batched `tree::multi_get_with_jump` (`io_uring` round), and populates `deep`!
-fn batch_prefetch_state_anchors_v2(
+/// Milestone 10: Parallel `V2WorkerPool`-sharded `tree::multi_get_with_jump` for `Tag 4` (`D = 4, 5`)
+/// state anchors (`>= 64` keys -> up to `8` concurrent workers), tombstone-free!
+fn parallel_fetch_state_anchor_keys(
     snap: &ReadSnapshot,
-    prefixes: &[NibblePath],
-) -> Result<PrefetchedStateAnchors> {
-    let mut out: PrefetchedStateAnchors =
-        HashMap::with_capacity_and_hasher(prefixes.len(), FastBuildHasher);
-    if prefixes.is_empty() {
-        return Ok(out);
+    v2_pool: Option<&V2WorkerPool>,
+    disk_keys: Vec<DbKey>,
+    disk_prefixes: Vec<NibblePath>,
+) -> Result<Vec<(NibblePath, Option<SubtreeSummary>)>> {
+    if disk_keys.is_empty() {
+        return Ok(Vec::new());
     }
-    let deep = snap_deep_cache(snap);
-    let mut seen: HashSet<NibblePath, FastBuildHasher> =
-        HashSet::with_capacity_and_hasher(prefixes.len(), FastBuildHasher);
-    let mut disk_keys: Vec<DbKey> = Vec::with_capacity(prefixes.len());
-    let mut disk_prefixes: Vec<NibblePath> = Vec::with_capacity(prefixes.len());
-
-    for &prefix in prefixes {
-        let dlen = prefix.len();
-        if (dlen != 4 && dlen != 5) || !seen.insert(prefix) {
-            continue;
-        }
-        if !matches!(
-            lookup_state_anchor_in_overlays(snap.overlays(), &prefix),
-            OverlayHit::Fallthrough
-        ) {
-            continue;
-        }
-        if let Some(d) = deep {
-            if dlen == 4 {
-                if let Some(hit) = d.get_d4(bucket_index_from_path(&prefix, 4)) {
-                    out.insert(prefix, hit);
-                    continue;
-                }
-            } else if dlen == 5
-                && let Some(hit) = d.get_d5(bucket_index_from_path(&prefix, 5) as u32)
-            {
-                out.insert(prefix, hit);
-                continue;
-            }
-        }
-        if let Ok(k) = DbKey::state_merkle_anchor(prefix) {
-            disk_keys.push(k);
-            disk_prefixes.push(prefix);
-        }
-    }
-    if !disk_keys.is_empty() {
+    let fetch_chunk = |snap_ref: &ReadSnapshot,
+                       keys: &[DbKey],
+                       prefixes: &[NibblePath]|
+     -> Result<Vec<(NibblePath, Option<SubtreeSummary>)>> {
+        let deep = snap_deep_cache(snap_ref);
+        let mut results: Vec<(NibblePath, Option<SubtreeSummary>)> =
+            prefixes.iter().map(|&p| (p, None)).collect();
         let mut first_err: Option<DbError> = None;
         let _ = tree::multi_get_with_jump(
-            snap.published.disk.physical_root,
-            snap.published.disk.next_id,
-            &disk_keys,
-            snap.store.as_ref(),
-            &snap.cache,
-            snap.jump_table.as_deref(),
+            snap_ref.published.disk.physical_root,
+            snap_ref.published.disk.next_id,
+            keys,
+            snap_ref.store.as_ref(),
+            &snap_ref.cache,
+            snap_ref.jump_table.as_deref(),
             |idx, res| {
                 if first_err.is_some() {
                     return;
                 }
-                let prefix = disk_prefixes[idx];
+                let prefix = prefixes[idx];
                 let dlen = prefix.len();
                 match res {
                     Ok(Some(bytes)) => match SubtreeSummary::decode(bytes) {
                         Ok(s) => {
                             if let Some(d) = deep {
                                 if dlen == 4 {
-                                    d.insert_d4(
-                                        bucket_index_from_path(&prefix, 4),
-                                        Some(s.clone()),
-                                    );
+                                    d.insert_d4(bucket_index_from_path(&prefix, 4), s.clone());
                                 } else if dlen == 5 {
                                     d.insert_d5(
                                         bucket_index_from_path(&prefix, 5) as u32,
-                                        Some(s.clone()),
+                                        s.clone(),
                                     );
                                 }
                             }
-                            out.insert(prefix, Some(s));
+                            results[idx].1 = Some(s);
                         }
                         Err(e) => first_err = Some(DbError::from(e)),
                     },
                     Ok(None) => {
-                        if let Some(d) = deep {
-                            if dlen == 4 {
-                                d.insert_d4(bucket_index_from_path(&prefix, 4), None);
-                            } else if dlen == 5 {
-                                d.insert_d5(bucket_index_from_path(&prefix, 5) as u32, None);
-                            }
-                        }
-                        out.insert(prefix, None);
+                        // NEVER insert `None` tombstones into `V2DeepAnchorCache`!
+                        results[idx].1 = None;
                     }
                     Err(e) => first_err = Some(DbError::Tree(e)),
                 }
@@ -6734,7 +6916,171 @@ fn batch_prefetch_state_anchors_v2(
         if let Some(e) = first_err {
             return Err(e);
         }
+        Ok(results)
+    };
+
+    if disk_keys.len() >= 64
+        && let Some(pool) = v2_pool
+    {
+        let shards = (disk_keys.len() / 32).clamp(2, 8);
+        let chunk_size = disk_keys.len().div_ceil(shards);
+        let mut tasks: Vec<(Vec<DbKey>, Vec<NibblePath>)> = Vec::with_capacity(shards);
+        let mut k_iter = disk_keys.into_iter();
+        let mut p_iter = disk_prefixes.into_iter();
+        loop {
+            let kc: Vec<DbKey> = k_iter.by_ref().take(chunk_size).collect();
+            if kc.is_empty() {
+                break;
+            }
+            let pc: Vec<NibblePath> = p_iter.by_ref().take(kc.len()).collect();
+            tasks.push((kc, pc));
+        }
+        let snap_c = snap.clone();
+        let max_c = tasks.len().min(8);
+        let chunks = pool.map_batch(tasks, max_c, move |(kc, pc)| {
+            fetch_chunk(&snap_c, &kc, &pc)
+        })?;
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let mut merged = Vec::with_capacity(total);
+        for c in chunks {
+            merged.extend(c);
+        }
+        return Ok(merged);
     }
+
+    fetch_chunk(snap, &disk_keys, &disk_prefixes)
+}
+
+/// Milestone 10: Depth-guided level-by-level `Tag 4` (`D = 4 -> D = 5`) state anchor batcher.
+///
+/// Starting from full 64-nibble account paths whose `D = 3` anchor has `children[p[3]].is_split()`:
+/// - Level `D = 4`: resolves via overlays -> `V2DeepAnchorCache::get_d4` -> parallel
+///   `multi_get_with_jump` (tombstone-free!).
+/// - Level `D = 5`: ONLY fetches `p.slice(0, 5)` where the fetched `D = 4` `SplitBranch16` actually
+///   has `children[p[4]].is_split()` (ZERO nonexistent `D = 5` queries on `D = 4` buckets!).
+/// - Emits exact unsplit `FlatAccount` leaf spans (`D = 5` or `D = 6`) into `out_leaf_ranges`.
+fn batch_prefetch_state_anchors_guided(
+    snap: &ReadSnapshot,
+    v2_pool: Option<&V2WorkerPool>,
+    seeds: &[NibblePath],
+    mut out_leaf_ranges: Option<&mut Vec<(DbKey, DbKey)>>,
+) -> Result<PrefetchedStateAnchors> {
+    let mut out: PrefetchedStateAnchors =
+        HashMap::with_capacity_and_hasher(seeds.len() * 2, FastBuildHasher);
+    if seeds.is_empty() {
+        return Ok(out);
+    }
+    let deep = snap_deep_cache(snap);
+
+    // --- Level D = 4 ---
+    let mut seen4: HashSet<NibblePath, FastBuildHasher> =
+        HashSet::with_capacity_and_hasher(seeds.len(), FastBuildHasher);
+    let mut d4_resolved: HashMap<NibblePath, SubtreeSummary, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(seeds.len(), FastBuildHasher);
+    let mut disk_keys4: Vec<DbKey> = Vec::new();
+    let mut disk_pref4: Vec<NibblePath> = Vec::new();
+
+    for &p in seeds {
+        let p4 = p.slice(0, 4);
+        if !seen4.insert(p4) {
+            continue;
+        }
+        match lookup_state_anchor_in_overlays(snap.overlays(), &p4) {
+            OverlayHit::Resolved(Some(bytes)) => {
+                d4_resolved.insert(p4, SubtreeSummary::decode(&bytes)?);
+            }
+            OverlayHit::Resolved(None) => {}
+            OverlayHit::Fallthrough => {
+                if let Some(dc) = deep
+                    && let Some(hit) = dc.get_d4(bucket_index_from_path(&p4, 4))
+                {
+                    out.insert(p4, Some(hit.clone()));
+                    d4_resolved.insert(p4, hit);
+                    continue;
+                }
+                if let Ok(k) = DbKey::state_merkle_anchor(p4) {
+                    disk_keys4.push(k);
+                    disk_pref4.push(p4);
+                }
+            }
+        }
+    }
+    if !disk_keys4.is_empty() {
+        let fetched4 = parallel_fetch_state_anchor_keys(snap, v2_pool, disk_keys4, disk_pref4)?;
+        for (p4, val) in fetched4 {
+            if let Some(ref s) = val {
+                d4_resolved.insert(p4, s.clone());
+            }
+            out.insert(p4, val);
+        }
+    }
+
+    // --- Filter ONLY paths whose D = 4 child `is_split()` for Level D = 5 ---
+    let mut need_d5: Vec<NibblePath> = Vec::new();
+    let mut seen_leaf: HashSet<NibblePath, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+    for &p in seeds {
+        let p4 = p.slice(0, 4);
+        let nib4 = p.get(4) as usize;
+        let child_is_split = d4_resolved
+            .get(&p4)
+            .and_then(SubtreeSummary::inline_children)
+            .is_some_and(|ch| ch[nib4].is_split());
+        if child_is_split {
+            need_d5.push(p);
+        } else if let Some(ref mut ranges) = out_leaf_ranges {
+            let leaf_prefix = if d4_resolved
+                .get(&p4)
+                .and_then(SubtreeSummary::inline_children)
+                .is_some()
+            {
+                p.slice(0, 5)
+            } else {
+                p.slice(0, MAX_ADAPTIVE_DEPTH)
+            };
+            if seen_leaf.insert(leaf_prefix) {
+                ranges.push(bucket_account_bounds(leaf_prefix));
+            }
+        }
+    }
+
+    if !need_d5.is_empty() {
+        let mut seen5: HashSet<NibblePath, FastBuildHasher> =
+            HashSet::with_capacity_and_hasher(need_d5.len(), FastBuildHasher);
+        let mut disk_keys5: Vec<DbKey> = Vec::new();
+        let mut disk_pref5: Vec<NibblePath> = Vec::new();
+        for &p in &need_d5 {
+            let p5 = p.slice(0, 5);
+            if seen5.insert(p5) {
+                match lookup_state_anchor_in_overlays(snap.overlays(), &p5) {
+                    OverlayHit::Resolved(_) => {}
+                    OverlayHit::Fallthrough => {
+                        if let Some(dc) = deep
+                            && let Some(hit) = dc.get_d5(bucket_index_from_path(&p5, 5) as u32)
+                        {
+                            out.insert(p5, Some(hit));
+                        } else if let Ok(k) = DbKey::state_merkle_anchor(p5) {
+                            disk_keys5.push(k);
+                            disk_pref5.push(p5);
+                        }
+                    }
+                }
+            }
+            if let Some(ref mut ranges) = out_leaf_ranges {
+                let p6 = p.slice(0, MAX_ADAPTIVE_DEPTH);
+                if seen_leaf.insert(p6) {
+                    ranges.push(bucket_account_bounds(p6));
+                }
+            }
+        }
+        if !disk_keys5.is_empty() {
+            let fetched5 =
+                parallel_fetch_state_anchor_keys(snap, v2_pool, disk_keys5, disk_pref5)?;
+            for (p5, val) in fetched5 {
+                out.insert(p5, val);
+            }
+        }
+    }
+
     Ok(out)
 }
 
@@ -7387,18 +7733,18 @@ impl ActorHandler<SessionPrefetch> for V2SessionActor {
             return;
         }
         let mut ranges: Vec<(DbKey, DbKey)> = Vec::new();
-        let mut anchor_prefixes: Vec<NibblePath> = Vec::new();
+        let mut deep_state_paths: Vec<NibblePath> = Vec::new();
         for &acct in &msg.accounts {
             push_v2_prefetch_ranges_for_account(
                 acct,
                 &sess.anchor_cache,
                 &sess.l3_overrides,
                 &mut sess.prefetched_keys,
-                &mut anchor_prefixes,
+                &mut deep_state_paths,
                 &mut ranges,
             );
         }
-        if ranges.is_empty() && anchor_prefixes.is_empty() {
+        if ranges.is_empty() && deep_state_paths.is_empty() {
             return;
         }
         let snap = sess.snap.clone();
@@ -7408,8 +7754,16 @@ impl ActorHandler<SessionPrefetch> for V2SessionActor {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
-                if !anchor_prefixes.is_empty() {
-                    let _ = batch_prefetch_state_anchors_v2(&snap, &anchor_prefixes);
+                if !deep_state_paths.is_empty() {
+                    // Milestone 10: Depth-guided `D = 4 -> D = 5` anchor batching during `exec`
+                    // (ZERO nonexistent `D = 5` queries, tombstone-free, emits exact unsplit leaf
+                    // spans!).
+                    let _ = batch_prefetch_state_anchors_guided(
+                        &snap,
+                        None,
+                        &deep_state_paths,
+                        Some(&mut ranges),
+                    );
                 }
                 if cancelled.load(Ordering::Acquire) || ranges.is_empty() {
                     return;
@@ -7898,7 +8252,7 @@ fn push_v2_prefetch_ranges_for_account(
     anchor_cache: &V2StateAnchorCache,
     l3_overrides: &HashMap<usize, SubtreeSummary, FastBuildHasher>,
     seen: &mut HashSet<u64, FastBuildHasher>,
-    anchor_prefixes: &mut Vec<NibblePath>,
+    deep_state_paths: &mut Vec<NibblePath>,
     ranges: &mut Vec<(DbKey, DbKey)>,
 ) {
     let p = NibblePath::from_account(acct);
@@ -7908,24 +8262,12 @@ fn push_v2_prefetch_ranges_for_account(
     if let Some(children) = cur_summary.inline_children() {
         let c3 = p.get(3) as usize;
         if children[c3].is_split() {
-            // Deep mainnet split (`D >= 5`): batch-populate uncached `D = 4` / `D = 5` `Tag 4`
-            // anchors into `V2DeepAnchorCache` + prefetch ONLY the narrow `D = 6` account span
-            // (~1 single 4 KiB page!) without touching `FlatStorage`.
+            // Deep mainnet split (`D >= 5`): hand full path `p` to depth-guided `D = 4 -> D = 5`
+            // batcher (ZERO nonexistent `D = 5` lookups; emits exact unsplit leaf span!).
             let b6 = bucket_index_from_path(&p, MAX_ADAPTIVE_DEPTH);
             let tag_key = (3u64 << 60) | (b6 as u64);
             if seen.insert(tag_key) {
-                let p4 = p.slice(0, 4);
-                let p5 = p.slice(0, 5);
-                let deep = anchor_cache.deep.as_deref();
-                if !deep.is_some_and(|d| d.contains_d4(bucket_index_from_path(&p4, 4))) {
-                    anchor_prefixes.push(p4);
-                }
-                if !deep.is_some_and(|d| d.contains_d5(bucket_index_from_path(&p5, 5) as u32)) {
-                    anchor_prefixes.push(p5);
-                }
-                let p6 = p.slice(0, MAX_ADAPTIVE_DEPTH);
-                let (lo_acct, hi_acct) = bucket_account_bounds(p6);
-                ranges.push((lo_acct, hi_acct));
+                deep_state_paths.push(p);
             }
             return;
         }
@@ -8312,12 +8654,12 @@ fn compute_speculative_storage(
                 }
             }
 
-            // Milestone 9: Pre-resolve cached `D=1` hits, then batch-load ALL uncached `D = 1..5`
-            // `Tag 5` anchors + narrow `D = 6` leaf spans (NEVER `D = 2`!) in ONE coalesced round!
+            // Milestone 10: Pre-resolve cached `D=1` hits, then run depth-guided level-by-level
+            // `Tag 5` batching (`d = 1 -> 2 -> ...` ONLY where `is_split()`, ZERO nonexistent
+            // `d = 3..5` lookups, ZERO `None` tombstones, exact unsplit leaf spans!).
             let mut missed_nibs: Vec<(usize, usize, usize)> = Vec::new();
-            let mut deep_anchor_queries: Vec<(AccountHash, NibblePath)> = Vec::new();
+            let mut deep_stor_seeds: Vec<(AccountHash, u64, NibblePath)> = Vec::new();
             let mut leaf_ranges: Vec<(DbKey, DbKey)> = Vec::new();
-            let mut seen_d6: HashSet<u32, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
             let cache_on = snap.cache.capacity_frames() > 0;
             {
                 let wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -8333,18 +8675,7 @@ fn compute_speculative_storage(
                     } else {
                         if children[nib].is_split() {
                             for &(sp, _) in sub {
-                                for d in 1..MAX_ADAPTIVE_DEPTH {
-                                    deep_anchor_queries.push((account, sp.slice(0, d)));
-                                }
-                                if cache_on {
-                                    let b6 = bucket_index_from_path(&sp, MAX_ADAPTIVE_DEPTH) as u32;
-                                    if seen_d6.insert(b6) {
-                                        leaf_ranges.push(storage_prefix_bounds(
-                                            account,
-                                            sp.slice(0, MAX_ADAPTIVE_DEPTH),
-                                        ));
-                                    }
-                                }
+                                deep_stor_seeds.push((account, new_gen, sp));
                             }
                         } else if cache_on {
                             leaf_ranges.push(storage_prefix_bounds(
@@ -8357,8 +8688,13 @@ fn compute_speculative_storage(
                 }
             }
 
-            let prefetched_stor = if !deep_anchor_queries.is_empty() {
-                Some(batch_prefetch_storage_anchors_v2(snap, &deep_anchor_queries)?)
+            let prefetched_stor = if !deep_stor_seeds.is_empty() {
+                Some(batch_prefetch_storage_anchors_guided(
+                    snap,
+                    None,
+                    &deep_stor_seeds,
+                    cache_on.then_some(&mut leaf_ranges),
+                )?)
             } else {
                 None
             };
@@ -8494,35 +8830,28 @@ fn compute_speculative_state_prefix(
         }
     }
     sorted_muts.sort_unstable_by_key(|(p, _)| *p);
-    // Milestone 9: When `prefix` is a deep-split `D = 4` bucket (`known.is_none()`), batch-fetch
-    // its `D = 4` and dirty `D = 5` `Tag 4` anchors in ONE coalesced round (populating
-    // `V2DeepAnchorCache`) and coalesce-prefetch narrow `D = 6` account spans during `exec`!
+    // Milestone 10: When `prefix` is a deep-split `D = 4` bucket (`known.is_none()`), run
+    // depth-guided `D = 4 -> D = 5` batching (ZERO nonexistent `D = 5` queries, tombstone-free!)
+    // and prefetch exact unsplit account spans during `exec`!
     let prefetched_state = if known.is_none() && prefix.len() == 4 {
-        let mut q: Vec<NibblePath> = Vec::with_capacity(1 + sorted_muts.len());
-        q.push(prefix);
-        for &(p, _) in &sorted_muts {
-            q.push(p.slice(0, 5));
-        }
-        let map = batch_prefetch_state_anchors_v2(snap, &q)?;
-        if snap.cache.capacity_frames() > 0 {
-            let mut ranges: Vec<(DbKey, DbKey)> = Vec::with_capacity(sorted_muts.len());
-            let mut seen_d6: HashSet<u32, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
-            for &(p, _) in &sorted_muts {
-                let b6 = bucket_index_from_path(&p, MAX_ADAPTIVE_DEPTH) as u32;
-                if seen_d6.insert(b6) {
-                    ranges.push(bucket_account_bounds(p.slice(0, MAX_ADAPTIVE_DEPTH)));
-                }
-            }
-            if !ranges.is_empty() {
-                let _ = tree::prefetch_account_ranges(
-                    snap.published.disk.physical_root,
-                    snap.published.disk.next_id,
-                    &ranges,
-                    snap.store.as_ref(),
-                    &snap.cache,
-                    snap.jump_table.as_deref(),
-                );
-            }
+        let seeds: Vec<NibblePath> = sorted_muts.iter().map(|&(p, _)| p).collect();
+        let cache_on = snap.cache.capacity_frames() > 0;
+        let mut ranges: Vec<(DbKey, DbKey)> = Vec::new();
+        let map = batch_prefetch_state_anchors_guided(
+            snap,
+            None,
+            &seeds,
+            cache_on.then_some(&mut ranges),
+        )?;
+        if cache_on && !ranges.is_empty() {
+            let _ = tree::prefetch_account_ranges(
+                snap.published.disk.physical_root,
+                snap.published.disk.next_id,
+                &ranges,
+                snap.store.as_ref(),
+                &snap.cache,
+                snap.jump_table.as_deref(),
+            );
         }
         Some(map)
     } else {
@@ -8678,7 +9007,7 @@ fn build_v2_inline_merkle_overlay(
     let has_session = spec_bundle.is_some();
     if !has_session && snap.cache.capacity_frames() > 0 && !all_touched.is_empty() {
         let mut acct_ranges: Vec<(DbKey, DbKey)> = Vec::with_capacity(all_touched.len());
-        let mut _anchor_prefixes: Vec<NibblePath> = Vec::new();
+        let mut _deep_paths: Vec<NibblePath> = Vec::new();
         let mut seen: HashSet<u64, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
         for &acct in &all_touched {
             push_v2_prefetch_ranges_for_account(
@@ -8686,19 +9015,12 @@ fn build_v2_inline_merkle_overlay(
                 anchor_cache,
                 base_l3_overrides,
                 &mut seen,
-                &mut _anchor_prefixes,
+                &mut _deep_paths,
                 &mut acct_ranges,
             );
         }
         if !acct_ranges.is_empty() {
-            let _ = tree::prefetch_account_ranges(
-                snap.published.disk.physical_root,
-                snap.published.disk.next_id,
-                &acct_ranges,
-                snap.store.as_ref(),
-                &snap.cache,
-                snap.jump_table.as_deref(),
-            );
+            let _ = parallel_prefetch_ranges_v2(snap, v2_pool, acct_ranges, true);
         }
     }
 
@@ -8856,7 +9178,8 @@ fn build_v2_inline_merkle_overlay(
     if !storage_work.is_empty() {
         let deep_cache = snap_deep_cache(snap);
         let mut anchor_disk_keys: Vec<DbKey> = Vec::new();
-        let mut anchor_item_indices: Vec<(usize, AccountHash, u64)> = Vec::new();
+        let mut anchor_disk_meta: Vec<(AccountHash, NibblePath)> = Vec::new();
+        let mut anchor_item_indices: Vec<(usize, u64)> = Vec::new();
         for (idx, item) in storage_work.iter_mut().enumerate() {
             if item.is_fresh_or_wiped {
                 continue;
@@ -8878,11 +9201,9 @@ fn build_v2_inline_merkle_overlay(
                 OverlayHit::Resolved(None) => {}
                 OverlayHit::Fallthrough => {
                     if let Some(d) = deep_cache
-                        && let Some(cached) = d.get_storage(item.acct, NibblePath::empty())
+                        && let Some((g, s)) = d.get_storage(item.acct, NibblePath::empty())
                     {
-                        if let Some((g, s)) = cached
-                            && g == item.new_gen
-                        {
+                        if g == item.new_gen {
                             item.root_anchor = Some(s);
                         }
                         continue;
@@ -8891,47 +9212,26 @@ fn build_v2_inline_merkle_overlay(
                         DbKey::storage_merkle_anchor(item.acct, NibblePath::empty())
                             .expect("valid v2 root storage anchor"),
                     );
-                    anchor_item_indices.push((idx, item.acct, item.new_gen));
+                    anchor_disk_meta.push((item.acct, NibblePath::empty()));
+                    anchor_item_indices.push((idx, item.new_gen));
                 }
             }
         }
         if !anchor_disk_keys.is_empty() {
-            let mut first_err: Option<DbError> = None;
-            let _ = tree::multi_get_with_jump(
-                snap.published.disk.physical_root,
-                snap.published.disk.next_id,
-                &anchor_disk_keys,
-                snap.store.as_ref(),
-                &snap.cache,
-                snap.jump_table.as_deref(),
-                |k_idx, res| {
-                    if first_err.is_some() {
-                        return;
-                    }
-                    let (item_idx, acct, expected_gen) = anchor_item_indices[k_idx];
-                    match res {
-                        Ok(Some(bytes)) => match SubtreeSummary::decode_storage(bytes) {
-                            Ok((g, s)) => {
-                                if let Some(d) = deep_cache {
-                                    d.insert_storage(acct, NibblePath::empty(), Some((g, s.clone())));
-                                }
-                                if g == expected_gen {
-                                    storage_work[item_idx].root_anchor = Some(s);
-                                }
-                            }
-                            Err(e) => first_err = Some(DbError::from(e)),
-                        },
-                        Ok(None) => {
-                            if let Some(d) = deep_cache {
-                                d.insert_storage(acct, NibblePath::empty(), None);
-                            }
-                        }
-                        Err(e) => first_err = Some(DbError::Tree(e)),
-                    }
-                },
-            );
-            if let Some(e) = first_err {
-                return Err(e);
+            let fetched_roots = parallel_fetch_storage_anchor_keys(
+                snap,
+                v2_pool,
+                anchor_disk_keys,
+                anchor_disk_meta,
+            )?;
+            for ((item_idx, expected_gen), (_, _, val)) in
+                anchor_item_indices.into_iter().zip(fetched_roots)
+            {
+                if let Some((g, s)) = val
+                    && g == expected_gen
+                {
+                    storage_work[item_idx].root_anchor = Some(s);
+                }
             }
         }
 
@@ -8973,41 +9273,10 @@ fn build_v2_inline_merkle_overlay(
         let mut split_accums: Vec<SplitContractAccum> = Vec::new();
         let mut flat_tasks: Vec<FlatStorageTask> = Vec::with_capacity(storage_work.len() * 2);
         let mut stor_ranges: Vec<(DbKey, DbKey)> = Vec::new();
-        let mut stor_anchor_queries: Vec<(AccountHash, NibblePath)> = Vec::new();
-        let mut seen_deep_stor: HashSet<u64, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+        let mut stor_deep_seeds: Vec<(AccountHash, u64, NibblePath)> = Vec::new();
         let cache_on = snap.cache.capacity_frames() > 0;
 
-        // Milestone 9 helper for deep-split mega-contracts (`D >= 2`, up to `D = 6` on 50M-slot
-        // USDT/WETH): collect `D = 1..5` `Tag 5` keys for ONE coalesced `multi_get_with_jump`
-        // batch (populating `V2DeepAnchorCache` + local map, ZERO serial point lookups!) and push
-        // ONLY the narrow `D = 6` leaf span (~1-2 pages, NEVER `D = 2`!) for page-cache prefetch.
-        let mut collect_deep_storage_work =
-            |acct: AccountHash,
-             acct_idx: u64,
-             sp: &NibblePath,
-             queries: &mut Vec<(AccountHash, NibblePath)>,
-             ranges: &mut Vec<(DbKey, DbKey)>| {
-                for d in 1..MAX_ADAPTIVE_DEPTH {
-                    let b = bucket_index_from_path(sp, d) as u64;
-                    let key_id = (acct_idx << 32) | ((d as u64) << 28) | b;
-                    if seen_deep_stor.insert(key_id) {
-                        queries.push((acct, sp.slice(0, d)));
-                    }
-                }
-                if cache_on {
-                    let b6 = bucket_index_from_path(sp, MAX_ADAPTIVE_DEPTH) as u64;
-                    let leaf_id = (acct_idx << 32) | (7u64 << 28) | b6;
-                    if seen_deep_stor.insert(leaf_id) {
-                        ranges.push(storage_prefix_bounds(
-                            acct,
-                            sp.slice(0, MAX_ADAPTIVE_DEPTH),
-                        ));
-                    }
-                }
-            };
-
-        for (item_seq, item) in storage_work.into_iter().enumerate() {
-            let acct_idx = item_seq as u64;
+        for item in storage_work {
             if !item.is_fresh_or_wiped
                 && let Some(inline) = item
                     .root_anchor
@@ -9060,13 +9329,7 @@ fn build_v2_inline_merkle_overlay(
                             }
                         } else {
                             for &(sp, _) in sub {
-                                collect_deep_storage_work(
-                                    item.acct,
-                                    acct_idx,
-                                    &sp,
-                                    &mut stor_anchor_queries,
-                                    &mut stor_ranges,
-                                );
+                                stor_deep_seeds.push((item.acct, item.new_gen, sp));
                             }
                         }
                         let child_prefix = push_nibble(NibblePath::empty(), nib as u8);
@@ -9107,13 +9370,7 @@ fn build_v2_inline_merkle_overlay(
                                 stor_ranges.push(storage_prefix_bounds(item.acct, p1));
                             }
                         } else {
-                            collect_deep_storage_work(
-                                item.acct,
-                                acct_idx,
-                                &sp,
-                                &mut stor_anchor_queries,
-                                &mut stor_ranges,
-                            );
+                            stor_deep_seeds.push((item.acct, item.new_gen, sp));
                         }
                     }
                 } else if cache_on {
@@ -9123,27 +9380,22 @@ fn build_v2_inline_merkle_overlay(
             flat_tasks.push(FlatStorageTask::Whole(Box::new(item)));
         }
 
-        // Milestone 9: Fetch ALL uncached `D = 1..5` `Tag 5` anchors across ALL missed split
-        // contracts in ONE coalesced `multi_get_with_jump` (`io_uring` round!) and populate
-        // `V2DeepAnchorCache` so recursion does ZERO serial point lookups!
-        let prefetched_stor_anchors = if !stor_anchor_queries.is_empty() {
-            Some(Arc::new(batch_prefetch_storage_anchors_v2(
+        // Milestone 10: Depth-guided level-by-level `Tag 5` batching (`d = 1 -> 2 -> ...` ONLY
+        // where `is_split()`, parallelized across `V2WorkerPool`, ZERO nonexistent `d = 3..5`
+        // queries, ZERO `None` tombstones, exact unsplit leaf spans!) + parallel frontier prefetch!
+        let prefetched_stor_anchors = if !stor_deep_seeds.is_empty() {
+            Some(Arc::new(batch_prefetch_storage_anchors_guided(
                 snap,
-                &stor_anchor_queries,
+                v2_pool,
+                &stor_deep_seeds,
+                cache_on.then_some(&mut stor_ranges),
             )?))
         } else {
             None
         };
 
         if cache_on && !stor_ranges.is_empty() {
-            let _ = tree::prefetch_ranges(
-                snap.published.disk.physical_root,
-                snap.published.disk.next_id,
-                &stor_ranges,
-                snap.store.as_ref(),
-                &snap.cache,
-                snap.jump_table.as_deref(),
-            );
+            let _ = parallel_prefetch_ranges_v2(snap, v2_pool, stor_ranges, false);
         }
 
         let exec_flat_storage = |snap_ref: &ReadSnapshot,
@@ -9310,15 +9562,13 @@ fn build_v2_inline_merkle_overlay(
     let mut ready_results: Vec<BucketResult> = Vec::new();
     let mut pending_tasks: Vec<StateBucketTask> = Vec::with_capacity(dirty_work.len());
     let mut missed_state_ranges: Vec<(DbKey, DbKey)> = Vec::new();
-    let mut state_anchor_queries: Vec<NibblePath> = Vec::new();
-    let mut seen_state_d6: HashSet<u32, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+    let mut state_deep_seeds: Vec<NibblePath> = Vec::new();
     let state_cache_on = snap.cache.capacity_frames() > 0;
 
     // Reuse any exact matching pre-computed `D = 4` / `D = 3` state sub-bucket summaries from
     // `V2BlockCommitSession` in O(1), pushing `ReadySplit16` combine+encode into `pending_tasks`
     // so all ~442 hit buckets combine & encode IN PARALLEL on `V2WorkerPool` (zero Core-0 stall!)
-    // and collecting `D = 4, 5` anchor batch keys + narrow `D = 6` leaf spans STRICTLY for missed
-    // buckets!
+    // and collecting depth-guided `D = 4 -> D = 5` anchor seeds STRICTLY for missed buckets!
     for (b_idx, cur_summary, bucket_muts) in dirty_work {
         // Fast path (Milestone 8): O(1) swap-in of background pre-combined & pre-encoded `D = 3`
         // `SplitBranch16` buckets — ZERO `combine_children`, ZERO `split16.encode()`, ZERO worker
@@ -9361,22 +9611,12 @@ fn build_v2_inline_merkle_overlay(
                             hit_anchors.extend(hit.anchors.iter().cloned());
                         } else {
                             if !child_slot.is_split() {
-                                if state_cache_on {
+                                if state_cache_on && has_session {
                                     missed_state_ranges.push(bucket_account_bounds(prefix4));
                                 }
                             } else {
-                                state_anchor_queries.push(prefix4);
                                 for &(p, _) in sub {
-                                    state_anchor_queries.push(p.slice(0, 5));
-                                    if state_cache_on {
-                                        let b6 =
-                                            bucket_index_from_path(&p, MAX_ADAPTIVE_DEPTH) as u32;
-                                        if seen_state_d6.insert(b6) {
-                                            missed_state_ranges.push(bucket_account_bounds(
-                                                p.slice(0, MAX_ADAPTIVE_DEPTH),
-                                            ));
-                                        }
-                                    }
+                                    state_deep_seeds.push(p);
                                 }
                             }
                             missed_slices.push((nib, prefix4, sub.to_vec()));
@@ -9403,24 +9643,16 @@ fn build_v2_inline_merkle_overlay(
             for &(p, _) in &bucket_muts {
                 let nib = p.get(3) as usize;
                 if !inline[nib].is_split() {
-                    if state_cache_on && (seen_n & (1u16 << nib)) == 0 {
+                    if state_cache_on && has_session && (seen_n & (1u16 << nib)) == 0 {
                         seen_n |= 1u16 << nib;
                         let p4 = push_nibble(prefix3, nib as u8);
                         missed_state_ranges.push(bucket_account_bounds(p4));
                     }
                 } else {
-                    state_anchor_queries.push(p.slice(0, 4));
-                    state_anchor_queries.push(p.slice(0, 5));
-                    if state_cache_on {
-                        let b6 = bucket_index_from_path(&p, MAX_ADAPTIVE_DEPTH) as u32;
-                        if seen_state_d6.insert(b6) {
-                            missed_state_ranges
-                                .push(bucket_account_bounds(p.slice(0, MAX_ADAPTIVE_DEPTH)));
-                        }
-                    }
+                    state_deep_seeds.push(p);
                 }
             }
-        } else if state_cache_on {
+        } else if state_cache_on && has_session {
             missed_state_ranges.push(bucket_account_bounds(prefix3));
         }
         pending_tasks.push(StateBucketTask::Full {
@@ -9430,29 +9662,23 @@ fn build_v2_inline_merkle_overlay(
         });
     }
 
-    // Milestone 9: Fetch ALL uncached `D = 4, 5` `Tag 4` anchors across ALL missed deep-split
-    // buckets in ONE coalesced `multi_get_with_jump` (`io_uring` round!) and populate
-    // `V2DeepAnchorCache` so `update_state_prefix_adaptive` does ZERO serial point lookups!
-    let prefetched_state_anchors = if !state_anchor_queries.is_empty() {
-        Some(Arc::new(batch_prefetch_state_anchors_v2(
+    // Milestone 10: Depth-guided `D = 4 -> D = 5` `Tag 4` batching (parallelized across
+    // `V2WorkerPool`, ZERO nonexistent `D = 5` lookups, ZERO `None` tombstones, exact unsplit leaf
+    // spans!) + parallel frontier `FlatAccount` leaf-span prefetch!
+    let emit_state_leaves = has_session && state_cache_on;
+    let prefetched_state_anchors = if !state_deep_seeds.is_empty() {
+        Some(Arc::new(batch_prefetch_state_anchors_guided(
             snap,
-            &state_anchor_queries,
+            v2_pool,
+            &state_deep_seeds,
+            emit_state_leaves.then_some(&mut missed_state_ranges),
         )?))
     } else {
         None
     };
 
-    // Targeted miss-only `FlatAccount` leaf-span prefetch (skips interior `FlatStorage` subtrees!).
-    // (Plain `!has_session` already prefetched touched account spans above.)
-    if has_session && state_cache_on && !missed_state_ranges.is_empty() {
-        let _ = tree::prefetch_account_ranges(
-            snap.published.disk.physical_root,
-            snap.published.disk.next_id,
-            &missed_state_ranges,
-            snap.store.as_ref(),
-            &snap.cache,
-            snap.jump_table.as_deref(),
-        );
+    if emit_state_leaves && !missed_state_ranges.is_empty() {
+        let _ = parallel_prefetch_ranges_v2(snap, v2_pool, missed_state_ranges, true);
     }
 
     let exec_state_task = |snap_ref: &ReadSnapshot,

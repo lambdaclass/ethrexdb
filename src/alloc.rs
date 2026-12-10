@@ -6,8 +6,8 @@ use thiserror::Error;
 
 use crate::io::{IoError, PageStore};
 use crate::page::{
-    AlignedPage, FreeExtent, FreeListPage, KvPageView, MAX_EXTENTS_PER_PAGE, PageError, PageId,
-    PageKind, PageRef, RootPage,
+    AlignedPage, FanOutPageView, FreeExtent, FreeListPage, KvPageView, MAX_EXTENTS_PER_PAGE,
+    PageError, PageId, PageKind, PageRef, RootPage, page_kind_fast,
 };
 
 #[derive(Debug, Error)]
@@ -424,6 +424,25 @@ pub fn audit_partition(store: &dyn PageStore, root: &RootPage) -> Result<AuditRe
         }
         let batch = store.read_pages(&[page_ref.id])?;
         let page = batch.outcomes.into_iter().next().unwrap()?;
+        if page_kind_fast(&page) == Some(PageKind::FanOut) {
+            let fview = FanOutPageView::decode(&page, Some(page_ref), Some(root.next_id))?;
+            let lvl = fview.header.tree_level;
+            if let Some(exp) = expected_level {
+                if lvl != exp {
+                    return Err(AllocError::InvalidChildLevel {
+                        parent: exp + 1,
+                        child: lvl,
+                    });
+                }
+            } else {
+                tree_height = lvl + 1;
+            }
+            live_tree_pages += 1;
+            for (_, child_ref, child_lvl) in fview.iter_non_null() {
+                stack.push((child_ref, Some(child_lvl)));
+            }
+            continue;
+        }
         let view = KvPageView::decode(&page, Some(page_ref), None, Some(root.next_id))?;
         let lvl = view.header.tree_level;
         if let Some(exp) = expected_level {
@@ -441,12 +460,11 @@ pub fn audit_partition(store: &dyn PageStore, root: &RootPage) -> Result<AuditRe
             PageKind::Data => {
                 total_entries += view.len() as u64;
             }
-            PageKind::Branch => {
+            PageKind::Branch | PageKind::BranchV3 => {
                 let child_lvl = lvl - 1;
                 stack.push((view.header.aux_ref, Some(child_lvl)));
                 for i in 0..view.len() {
-                    let (_, val) = view.entry(i);
-                    stack.push((PageRef::decode(val), Some(child_lvl)));
+                    stack.push((view.child_ref_at(i), Some(child_lvl)));
                 }
             }
             _ => unreachable!(),

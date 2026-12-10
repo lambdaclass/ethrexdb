@@ -516,6 +516,55 @@ impl EthrexStateStore {
         )?)))
     }
 
+    /// Create a brand-new Format v3 (`FORMAT_MAJOR_V3 = 3`, Paprika `FanOutPage` root + compact
+    /// `BranchV3` + unified inline-Merkle) database at `path` using buffered Linux `io_uring` (`64 / 4`).
+    pub fn create_v3_buffered_path(path: &Path, config: Config, genesis: BlockId) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new_buffered(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
+        Ok(Self::new(Arc::new(Database::create_v3(
+            store, config, genesis,
+        )?)))
+    }
+
+    /// Stream a sorted mainnet/testnet flat-state iterator directly into a new Format v3 database
+    /// at `path` in constant `O(1/4096)` RAM using buffered Linux `io_uring` (`64 / 4`).
+    pub fn bulk_load_v3_streaming_path<I, E>(
+        path: &Path,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        bulk_config: BulkConfig,
+        sorted_accounts: I,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        I: IntoIterator<Item = std::result::Result<BulkFlatAccount, E>>,
+        BulkError: From<E>,
+    {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new_buffered(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
+        let (db, stats, root) = Database::bulk_load_v3_streaming(
+            store,
+            config,
+            block_number,
+            block_hash,
+            bulk_config,
+            sorted_accounts,
+        )?;
+        Ok((Self::new(Arc::new(db)), stats, root))
+    }
+
     /// Stream a sorted mainnet/testnet flat-state iterator directly into a new Format v2 database
     /// at `path` in constant `O(1/4096)` RAM using buffered Linux `io_uring` (`64 / 4`).
     pub fn bulk_load_v2_streaming_path<I, E>(

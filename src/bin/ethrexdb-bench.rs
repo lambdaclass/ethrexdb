@@ -31,6 +31,7 @@ enum Workload {
     GigagasV2,
     SessionV2,
     DeepD6V2,
+    V3VsV2,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +134,7 @@ fn parse_args() -> Args {
                     "gigagas-v2" => Workload::GigagasV2,
                     "session-v2" => Workload::SessionV2,
                     "deep-d6-v2" => Workload::DeepD6V2,
+                    "v3-vs-v2" => Workload::V3VsV2,
                     other => panic!("unknown workload: {other}"),
                 };
             }
@@ -456,6 +458,13 @@ fn main() {
         }
         return;
     }
+    if args.workload == Workload::V3VsV2 {
+        run_v3_vs_v2(&db_path, &args);
+        if cleanup {
+            let _ = std::fs::remove_file(&db_path);
+        }
+        return;
+    }
 
     let t_setup = Instant::now();
     let db = if args.reuse_db && db_path.exists() {
@@ -490,7 +499,11 @@ fn main() {
         Workload::PointGet => run_point_get(&db, &args, tree_stats, setup_ms),
         Workload::RandomWrite => run_random_write(&db, &args, tree_stats, setup_ms),
         Workload::BlockCommit => run_block_commit(&db, &args, tree_stats, setup_ms),
-        Workload::MerkleV2 | Workload::GigagasV2 | Workload::SessionV2 | Workload::DeepD6V2 => {
+        Workload::MerkleV2
+        | Workload::GigagasV2
+        | Workload::SessionV2
+        | Workload::DeepD6V2
+        | Workload::V3VsV2 => {
             unreachable!()
         }
     }
@@ -2033,4 +2046,142 @@ fn run_deep_d6_v2(db_path: &Path, args: &Args) {
         args.cache_bytes.max(1016 * 1024 * 1024),
         true,
     );
+}
+
+/// Head-to-head Format v2 vs Format v3 (`FanOutPage` + compact `BranchV3`) structural & latency benchmark.
+fn run_v3_vs_v2(db_path: &Path, args: &Args) {
+    let n_accts = args.num_accounts.max(100_000);
+    let n_slots_per_mega = 10_000usize;
+    let n_megas = 4usize;
+
+    let mut accounts: Vec<ethrexdb::BulkFlatAccount> = Vec::with_capacity(n_accts);
+    for i in 0..n_accts {
+        let ah = acct_key(i);
+        let mut slots = Vec::new();
+        if i < n_megas {
+            slots.reserve(n_slots_per_mega);
+            for s in 0..n_slots_per_mega {
+                slots.push((slot_key(i, s), U256::from_u64((s + 1) as u64)));
+            }
+        } else if i % 2 == 0 {
+            slots.push((slot_key(i, 0), U256::from_u64((i + 1) as u64)));
+        }
+        accounts.push((
+            ah,
+            AccountState {
+                nonce: (i as u64) % 100,
+                balance: U256::from_u64(1_000_000 + i as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            slots,
+        ));
+    }
+    accounts.sort_by_key(|(ah, _, _)| *ah);
+    let probe_accts: Vec<AccountHash> = (0..16_384)
+        .map(|i| accounts[(i * 7919) % accounts.len()].0)
+        .collect();
+    let bhash0 = keccak256(b"v3-vs-v2-genesis");
+
+    let run_fmt = |label: &str, v3: bool, path: &Path, keep_file: bool| -> ethrexdb::H256 {
+        let _ = std::fs::remove_file(path);
+        let store = open_store(args.backend, path, true, args.queue_depth, args.workers);
+        let cfg = Config::default()
+            .cache_bytes(args.cache_bytes)
+            .row_cache_bytes(0) // Measure pure B+tree + jump-table + BranchV3 routing!
+            .owner_gen_cache_bytes(0)
+            .pin_upper_branches(true)
+            .async_checkpoint(true)
+            .checkpoint_lag(16);
+
+        let t0 = Instant::now();
+        let (db, bstats, root) = if v3 {
+            Database::bulk_load_v3_streaming(
+                store,
+                cfg,
+                0,
+                bhash0,
+                BulkConfig::default(),
+                accounts.iter().cloned().map(Ok::<_, ethrexdb::BulkError>),
+            )
+            .expect("bulk_load_v3")
+        } else {
+            Database::bulk_load_v2_streaming(
+                store,
+                cfg,
+                0,
+                bhash0,
+                BulkConfig::default(),
+                accounts.iter().cloned().map(Ok::<_, ethrexdb::BulkError>),
+            )
+            .expect("bulk_load_v2")
+        };
+        let bulk_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Warm all leaves via 1 pass, then time 16-thread pure-tree point lookups (row_cache = 0)!
+        let snap = db.begin_read(At::Head).expect("snap");
+        for &a in &probe_accts {
+            let _ = snap.get_account_direct(a).expect("warm");
+        }
+        db.rebuild_prefix_jump_table();
+        let jt_info = db.prefix_jump_table_info().unwrap_or((0, 0));
+
+        let readers = args.readers.max(1);
+        let t_rd = Instant::now();
+        std::thread::scope(|s| {
+            for r in 0..readers {
+                let db_ref = &db;
+                let probes = &probe_accts;
+                s.spawn(move || {
+                    let sp = db_ref.begin_read(At::Head).expect("snap");
+                    let mut found = 0usize;
+                    for pass in 0..4 {
+                        for idx in (r..probes.len()).step_by(readers) {
+                            let a = probes[(idx + pass * 17) % probes.len()];
+                            if sp.get_account_direct(a).expect("read").is_some() {
+                                found += 1;
+                            }
+                        }
+                    }
+                    assert!(found > 0);
+                });
+            }
+        });
+        let rd_s = t_rd.elapsed().as_secs_f64();
+        let total_ops = (probe_accts.len() * 4) as f64;
+        let ops_per_s = total_ops / rd_s;
+        let ns_per_op = (rd_s * 1e9) / total_ops;
+        let fanout = if bstats.branch_pages > 0 {
+            bstats.leaf_pages as f64 / bstats.branch_pages as f64
+        } else {
+            0.0
+        };
+        println!(
+            "V3VsV2 [{label}] ({} accts, [{:?}], {}t pure-tree) | bulk={:.0}ms H={} leaves={} branches={} (leaves/branch={:.1}) fill={:.1}% jt=({},{}) | read={:.2}M ops/s ({:.0}ns/op)",
+            accounts.len(),
+            args.backend,
+            readers,
+            bulk_ms,
+            bstats.tree_height,
+            bstats.leaf_pages,
+            bstats.branch_pages,
+            fanout,
+            bstats.avg_fill_factor * 100.0,
+            jt_info.0,
+            jt_info.1,
+            ops_per_s / 1e6,
+            ns_per_op,
+        );
+        drop(snap);
+        db.shutdown().expect("shutdown");
+        if !keep_file {
+            let _ = std::fs::remove_file(path);
+        }
+        root
+    };
+
+    let p_v2 = db_path.with_extension("cmp_v2.dat");
+    let root_v2 = run_fmt("Format_v2", false, &p_v2, false);
+    let root_v3 = run_fmt("Format_v3", true, db_path, args.db_path.is_some());
+    assert_eq!(root_v2, root_v3, "Format v2 and Format v3 state roots MUST match!");
 }

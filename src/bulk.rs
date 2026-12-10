@@ -16,8 +16,10 @@ use crate::codec::{AccountState, CodecError, FlatAccountRow, FlatStorageRow, Nod
 use crate::io::{IoError, PageStore, WritePage};
 use crate::key::{AccountHash, DbKey, EMPTY_TRIE_HASH, H256, KeyError, KeyTag, NibblePath, SlotHash, U256};
 use crate::page::{
-    AlignedPage, DIR_SLOT_BYTES, ORDINARY_HEADER_LEN, PAGE_SIZE, PageError, PageId, PageRef,
-    encode_branch_page, encode_data_page, encoded_directory_page_bytes,
+    AlignedPage, BRANCH_V3_SLOT_BYTES, DIR_SLOT_BYTES, FANOUT_USED_BYTES, FanOutPage,
+    ORDINARY_HEADER_LEN, PAGE_REF_48_BYTES, PAGE_SIZE, PageError, PageId, PageRef,
+    encode_branch_page_for_format, encode_data_page, encoded_branch_page_bytes_for_format,
+    encoded_directory_page_bytes, fanout_bucket_for_key,
 };
 
 /// Default target fill factor for bulk-loaded leaf `DataPage`s (leaving ~12% headroom for
@@ -336,18 +338,20 @@ struct BranchLevel {
     encoded_bytes: usize,
     /// Whether any branch at this level has already been emitted to `level + 1`.
     emitted_any: bool,
+    compact_v3: bool,
 }
 
 impl BranchLevel {
-    fn new(level: u8) -> Self {
+    fn new(level: u8, compact_v3: bool) -> Self {
         Self {
             level,
             pending_prev: None,
-            current: Vec::with_capacity(160),
-            current_fences: Vec::with_capacity(160),
+            current: Vec::with_capacity(if compact_v3 { 208 } else { 160 }),
+            current_fences: Vec::with_capacity(if compact_v3 { 208 } else { 160 }),
             prefix_len: 0,
             encoded_bytes: ORDINARY_HEADER_LEN,
             emitted_any: false,
+            compact_v3,
         }
     }
 
@@ -356,26 +360,31 @@ impl BranchLevel {
         if self.current.is_empty() {
             return (ORDINARY_HEADER_LEN, None);
         }
+        let (slot_bytes, ref_bytes) = if self.compact_v3 {
+            (BRANCH_V3_SLOT_BYTES, PAGE_REF_48_BYTES)
+        } else {
+            (DIR_SLOT_BYTES, 16)
+        };
         let prev_max = self.current.last().unwrap().max_key;
         let fence = DbKey::shortest_fence(&prev_max, &child.min_key);
         if self.current_fences.is_empty() {
-            let bytes = ORDINARY_HEADER_LEN + fence.path.packed_len() + DIR_SLOT_BYTES + 16;
+            let bytes = ORDINARY_HEADER_LEN + fence.path.packed_len() + slot_bytes + ref_bytes;
             return (bytes, Some(fence));
         }
         let first_fence_path = self.current_fences[0].path;
         let new_prefix_len = first_fence_path.common_prefix_len(&fence.path);
         if new_prefix_len == self.prefix_len {
             let suffix_nibbles = fence.path.len() - new_prefix_len;
-            let bytes = self.encoded_bytes + DIR_SLOT_BYTES + suffix_nibbles.div_ceil(2) + 16;
+            let bytes = self.encoded_bytes + slot_bytes + suffix_nibbles.div_ceil(2) + ref_bytes;
             (bytes, Some(fence))
         } else {
             let count = self.current_fences.len() + 1;
             let prefix_bytes = new_prefix_len.div_ceil(2);
-            let mut total = ORDINARY_HEADER_LEN + prefix_bytes + count * DIR_SLOT_BYTES;
+            let mut total = ORDINARY_HEADER_LEN + prefix_bytes + count * slot_bytes;
             for f in &self.current_fences {
-                total += (f.path.len() - new_prefix_len).div_ceil(2) + 16;
+                total += (f.path.len() - new_prefix_len).div_ceil(2) + ref_bytes;
             }
-            total += (fence.path.len() - new_prefix_len).div_ceil(2) + 16;
+            total += (fence.path.len() - new_prefix_len).div_ceil(2) + ref_bytes;
             (total, Some(fence))
         }
     }
@@ -409,6 +418,7 @@ struct StreamingTreeBuilder<'a> {
     leaf_target_bytes: usize,
     branch_target_bytes: usize,
     write_batch_pages: usize,
+    compact_v3: bool,
 
     next_id: PageId,
     write_buf: Vec<(PageId, AlignedPage)>,
@@ -441,6 +451,7 @@ impl<'a> StreamingTreeBuilder<'a> {
         generation: u64,
         expected_state_root: H256,
         config: BulkConfig,
+        compact_v3: bool,
     ) -> Result<Self, BulkError> {
         let (leaf_target_bytes, branch_target_bytes, write_batch_pages) = config.validate()?;
         Ok(Self {
@@ -450,6 +461,7 @@ impl<'a> StreamingTreeBuilder<'a> {
             leaf_target_bytes,
             branch_target_bytes,
             write_batch_pages,
+            compact_v3,
             next_id: 2,
             write_buf: Vec::with_capacity(write_batch_pages),
             last_key: None,
@@ -642,7 +654,7 @@ impl<'a> StreamingTreeBuilder<'a> {
         }
         while self.branches.len() <= branch_idx {
             let level = (self.branches.len() + 1) as u8;
-            self.branches.push(BranchLevel::new(level));
+            self.branches.push(BranchLevel::new(level, self.compact_v3));
         }
 
         let (projected, fence_opt) = self.branches[branch_idx].projected_bytes_with(child);
@@ -678,7 +690,8 @@ impl<'a> StreamingTreeBuilder<'a> {
             let fence = DbKey::shortest_fence(&children[i - 1].max_key, &children[i].min_key);
             entries.push((fence, children[i].page_ref));
         }
-        let page = encode_branch_page(level, own_ref, leftmost, &entries)?;
+        let page =
+            encode_branch_page_for_format(self.compact_v3, level, own_ref, leftmost, &entries)?;
         let used = used_bytes_of_page(&page);
         self.branch_pages += 1;
         self.branch_used_bytes += used as u64;
@@ -689,6 +702,96 @@ impl<'a> StreamingTreeBuilder<'a> {
             min_key: children.first().unwrap().min_key,
             max_key: children.last().unwrap().max_key,
         })
+    }
+
+    /// Finalize the currently buffered leaf/branch levels into a single subtree `(root_ref, tree_level)`
+    /// and reset per-subtree buffers while preserving global `next_id`, `write_buf`, and telemetry
+    /// (used both by `finish()` and per-bucket in Format v3 `bulk_load_v3_into_store`!).
+    fn finish_subtree(&mut self) -> Result<Option<(PageRef, u8)>, BulkError> {
+        if self.leaf_current.is_empty() && self.leaf_pending_prev.is_none() && !self.leaf_emitted_any
+        {
+            return Ok(None);
+        }
+        let cur_leaf = self.leaf_current.take();
+        let emitted_any = self.leaf_emitted_any;
+        self.leaf_emitted_any = false;
+        let maybe_root = match (emitted_any, self.leaf_pending_prev.take()) {
+            (false, None) => {
+                let summary = self.emit_leaf_page(&cur_leaf)?;
+                Some((summary.page_ref, 0u8))
+            }
+            (emitted_any, Some(prev_leaf)) => {
+                let mut combined = prev_leaf;
+                combined.extend(cur_leaf);
+                let combined_bytes = data_entries_encoded_bytes(&combined);
+                if combined_bytes <= PAGE_SIZE {
+                    let summary = self.emit_leaf_page(&combined)?;
+                    if !emitted_any {
+                        Some((summary.page_ref, 0u8))
+                    } else {
+                        self.push_to_branch(0, summary)?;
+                        None
+                    }
+                } else {
+                    let split = choose_balanced_leaf_split(&combined)?;
+                    let left_summary = self.emit_leaf_page(&combined[..split])?;
+                    let right_summary = self.emit_leaf_page(&combined[split..])?;
+                    self.push_to_branch(0, left_summary)?;
+                    self.push_to_branch(0, right_summary)?;
+                    None
+                }
+            }
+            (true, None) => {
+                let summary = self.emit_leaf_page(&cur_leaf)?;
+                self.push_to_branch(0, summary)?;
+                None
+            }
+        };
+
+        let result = if let Some((root, lvl)) = maybe_root {
+            (root, lvl)
+        } else {
+            let mut idx = 0usize;
+            loop {
+                let level = self.branches[idx].level;
+                let emitted_any = self.branches[idx].emitted_any;
+                let prev_opt = self.branches[idx].pending_prev.take();
+                let cur = self.branches[idx].take_current();
+
+                match (emitted_any, prev_opt) {
+                    (false, None) => {
+                        debug_assert!(cur.len() >= 2, "root branch must have >= 2 children");
+                        let summary = self.emit_branch_page(level, &cur)?;
+                        break (summary.page_ref, level);
+                    }
+                    (emitted, Some(mut prev)) => {
+                        prev.extend(cur);
+                        let combined_bytes = branch_children_encoded_bytes(&prev, self.compact_v3);
+                        if combined_bytes <= PAGE_SIZE {
+                            let summary = self.emit_branch_page(level, &prev)?;
+                            if !emitted {
+                                break (summary.page_ref, level);
+                            }
+                            self.push_to_branch(idx + 1, summary)?;
+                        } else {
+                            let split = choose_balanced_branch_split(&prev, self.compact_v3)?;
+                            let left_summary = self.emit_branch_page(level, &prev[..split])?;
+                            let right_summary = self.emit_branch_page(level, &prev[split..])?;
+                            self.push_to_branch(idx + 1, left_summary)?;
+                            self.push_to_branch(idx + 1, right_summary)?;
+                        }
+                    }
+                    (true, None) => {
+                        debug_assert!(cur.len() >= 2);
+                        let summary = self.emit_branch_page(level, &cur)?;
+                        self.push_to_branch(idx + 1, summary)?;
+                    }
+                }
+                idx += 1;
+            }
+        };
+        self.branches.clear();
+        Ok(Some(result))
     }
 
     fn finish(mut self, start: Instant) -> Result<BulkBuildOutput, BulkError> {
@@ -726,89 +829,19 @@ impl<'a> StreamingTreeBuilder<'a> {
             });
         }
 
-        // Step 1: Finalize level 0 (DataPages), rebalancing trailing pair if needed.
-        let cur_leaf = self.leaf_current.take();
-        let maybe_root = match (self.leaf_emitted_any, self.leaf_pending_prev.take()) {
-            (false, None) => {
-                // Entire database fits in 1 single DataPage -> height 1!
-                let summary = self.emit_leaf_page(&cur_leaf)?;
-                Some((summary.page_ref, 1u8))
-            }
-            (emitted_any, Some(prev_leaf)) => {
-                let mut combined = prev_leaf;
-                combined.extend(cur_leaf);
-                let combined_bytes = data_entries_encoded_bytes(&combined);
-                if combined_bytes <= PAGE_SIZE {
-                    // Merge into a single dense final leaf!
-                    let summary = self.emit_leaf_page(&combined)?;
-                    if !emitted_any {
-                        Some((summary.page_ref, 1u8))
-                    } else {
-                        self.push_to_branch(0, summary)?;
-                        None
-                    }
-                } else {
-                    // Rebalance across two leaves so the final leaf isn't tiny.
-                    let split = choose_balanced_leaf_split(&combined)?;
-                    let left_summary = self.emit_leaf_page(&combined[..split])?;
-                    let right_summary = self.emit_leaf_page(&combined[split..])?;
-                    self.push_to_branch(0, left_summary)?;
-                    self.push_to_branch(0, right_summary)?;
-                    None
-                }
-            }
-            (true, None) => {
-                // Unreachable in normal flow, but handle cleanly.
-                let summary = self.emit_leaf_page(&cur_leaf)?;
-                self.push_to_branch(0, summary)?;
-                None
-            }
-        };
+        let (physical_root, root_level) = self
+            .finish_subtree()?
+            .expect("non-empty builder produces root");
+        let tree_height = root_level + 1;
+        self.finish_stats(physical_root, tree_height, start)
+    }
 
-        let (physical_root, tree_height) = if let Some((root, h)) = maybe_root {
-            (root, h)
-        } else {
-            // Step 2: Finalize branch levels bottom-up until a single root branch remains.
-            let mut idx = 0usize;
-            loop {
-                let level = self.branches[idx].level;
-                let emitted_any = self.branches[idx].emitted_any;
-                let prev_opt = self.branches[idx].pending_prev.take();
-                let cur = self.branches[idx].take_current();
-
-                match (emitted_any, prev_opt) {
-                    (false, None) => {
-                        debug_assert!(cur.len() >= 2, "root branch must have >= 2 children");
-                        let summary = self.emit_branch_page(level, &cur)?;
-                        break (summary.page_ref, level + 1);
-                    }
-                    (emitted, Some(mut prev)) => {
-                        prev.extend(cur);
-                        let combined_bytes = branch_children_encoded_bytes(&prev);
-                        if combined_bytes <= PAGE_SIZE {
-                            let summary = self.emit_branch_page(level, &prev)?;
-                            if !emitted {
-                                break (summary.page_ref, level + 1);
-                            }
-                            self.push_to_branch(idx + 1, summary)?;
-                        } else {
-                            let split = choose_balanced_branch_split(&prev)?;
-                            let left_summary = self.emit_branch_page(level, &prev[..split])?;
-                            let right_summary = self.emit_branch_page(level, &prev[split..])?;
-                            self.push_to_branch(idx + 1, left_summary)?;
-                            self.push_to_branch(idx + 1, right_summary)?;
-                        }
-                    }
-                    (true, None) => {
-                        debug_assert!(cur.len() >= 2);
-                        let summary = self.emit_branch_page(level, &cur)?;
-                        self.push_to_branch(idx + 1, summary)?;
-                    }
-                }
-                idx += 1;
-            }
-        };
-
+    fn finish_stats(
+        mut self,
+        physical_root: PageRef,
+        tree_height: u8,
+        start: Instant,
+    ) -> Result<BulkBuildOutput, BulkError> {
         self.flush_writes()?;
 
         let elapsed_s = start.elapsed().as_secs_f64();
@@ -857,7 +890,7 @@ impl<'a> StreamingTreeBuilder<'a> {
 }
 
 /// Stream a strictly sorted `(DbKey, Vec<u8>)` iterator directly into `store` as dense 4 KiB
-/// CoW B+ tree pages. Returns the physical root, `next_id`, and bulk-load telemetry.
+/// CoW B+ tree pages (Format v1 / v2). Returns the physical root, `next_id`, and telemetry.
 pub(crate) fn bulk_load_into_store<I, E>(
     store: &dyn PageStore,
     generation: u64,
@@ -870,12 +903,72 @@ where
     BulkError: From<E>,
 {
     let start = Instant::now();
-    let mut builder = StreamingTreeBuilder::new(store, generation, expected_state_root, config)?;
+    let mut builder =
+        StreamingTreeBuilder::new(store, generation, expected_state_root, config, false)?;
     for item in iter {
         let (k, v) = item?;
         builder.push(k, v)?;
     }
     builder.finish(start)
+}
+
+/// Stream a strictly sorted Format v3 `(DbKey, Vec<u8>)` iterator directly into `store` as
+/// `256` independent compact `BranchV3` (`4 B` slot + `12 B` `PageRef48`) subtrees capped by a
+/// single Paprika-inspired `256`-way `FanOutPage` root in `O(height)` RAM (~2–4 MiB)!
+pub(crate) fn bulk_load_v3_into_store<I, E>(
+    store: &dyn PageStore,
+    generation: u64,
+    expected_state_root: H256,
+    config: BulkConfig,
+    iter: I,
+) -> Result<BulkBuildOutput, BulkError>
+where
+    I: IntoIterator<Item = Result<(DbKey, Vec<u8>), E>>,
+    BulkError: From<E>,
+{
+    let start = Instant::now();
+    let mut builder =
+        StreamingTreeBuilder::new(store, generation, expected_state_root, config, true)?;
+    let mut fanout = FanOutPage::empty(PageRef::NULL);
+    let mut cur_bucket: Option<u8> = None;
+
+    for item in iter {
+        let (k, v) = item?;
+        let Some(b) = fanout_bucket_for_key(&k) else {
+            return Err(BulkError::Page(PageError::InvalidPrefixLen(
+                k.path.len() as u8,
+            )));
+        };
+        if let Some(prev_b) = cur_bucket
+            && prev_b != b
+            && let Some((sub_root, sub_lvl)) = builder.finish_subtree()?
+        {
+            fanout.children[prev_b as usize] = sub_root;
+            fanout.child_levels[prev_b as usize] = sub_lvl;
+        }
+        cur_bucket = Some(b);
+        builder.push(k, v)?;
+    }
+
+    if let Some(last_b) = cur_bucket
+        && let Some((sub_root, sub_lvl)) = builder.finish_subtree()?
+    {
+        fanout.children[last_b as usize] = sub_root;
+        fanout.child_levels[last_b as usize] = sub_lvl;
+    } else if builder.entries == 0 && builder.expected_state_root != EMPTY_TRIE_HASH {
+        return Err(BulkError::NonEmptyRootForEmptyImport(
+            builder.expected_state_root,
+        ));
+    }
+
+    let root_ref = builder.alloc_ref();
+    fanout.own_ref = root_ref;
+    let tree_height = fanout.tree_level() + 1;
+    let encoded_root = fanout.encode()?;
+    builder.branch_pages += 1;
+    builder.branch_used_bytes += FANOUT_USED_BYTES as u64;
+    builder.enqueue_page(root_ref.id, encoded_root)?;
+    builder.finish_stats(root_ref, tree_height, start)
 }
 
 #[inline]
@@ -889,14 +982,14 @@ fn data_entries_encoded_bytes(entries: &[(DbKey, Vec<u8>)]) -> usize {
     encoded_directory_page_bytes(entries.len(), |i| (entries[i].0, entries[i].1.len()))
 }
 
-fn branch_children_encoded_bytes(children: &[ChildSummary]) -> usize {
+fn branch_children_encoded_bytes(children: &[ChildSummary], compact_v3: bool) -> usize {
     if children.len() <= 1 {
         return ORDINARY_HEADER_LEN;
     }
     let fences: Vec<DbKey> = (1..children.len())
         .map(|i| DbKey::shortest_fence(&children[i - 1].max_key, &children[i].min_key))
         .collect();
-    encoded_directory_page_bytes(fences.len(), |i| (fences[i], 16))
+    encoded_branch_page_bytes_for_format(compact_v3, fences.len(), |i| fences[i])
 }
 
 fn choose_balanced_leaf_split(entries: &[(DbKey, Vec<u8>)]) -> Result<usize, BulkError> {
@@ -921,15 +1014,18 @@ fn choose_balanced_leaf_split(entries: &[(DbKey, Vec<u8>)]) -> Result<usize, Bul
     }))
 }
 
-fn choose_balanced_branch_split(children: &[ChildSummary]) -> Result<usize, BulkError> {
+fn choose_balanced_branch_split(
+    children: &[ChildSummary],
+    compact_v3: bool,
+) -> Result<usize, BulkError> {
     let mut best: Option<(usize, usize)> = None;
     // Require at least 2 children on each side.
     for split in 2..=children.len().saturating_sub(2) {
-        let left_bytes = branch_children_encoded_bytes(&children[..split]);
+        let left_bytes = branch_children_encoded_bytes(&children[..split], compact_v3);
         if left_bytes > PAGE_SIZE {
             break;
         }
-        let right_bytes = branch_children_encoded_bytes(&children[split..]);
+        let right_bytes = branch_children_encoded_bytes(&children[split..], compact_v3);
         if right_bytes <= PAGE_SIZE {
             let max_side = left_bytes.max(right_bytes);
             match best {
@@ -940,6 +1036,6 @@ fn choose_balanced_branch_split(children: &[ChildSummary]) -> Result<usize, Bulk
         }
     }
     best.map(|(_, s)| s).ok_or(BulkError::Page(PageError::PageOverflow {
-        needed: branch_children_encoded_bytes(children),
+        needed: branch_children_encoded_bytes(children, compact_v3),
     }))
 }

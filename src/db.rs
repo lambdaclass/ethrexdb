@@ -16,7 +16,10 @@ use spawned_concurrency::threads::{
 use thiserror::Error;
 
 use crate::alloc::{AllocError, AuditReport, EpochAllocator, audit_partition};
-use crate::bulk::{BulkConfig, BulkError, BulkLoadStats, BulkRecord, bulk_load_into_store};
+use crate::bulk::{
+    BulkConfig, BulkError, BulkLoadStats, BulkRecord, bulk_load_into_store,
+    bulk_load_v3_into_store,
+};
 use crate::cache::{CacheStats, FastBuildHasher, S3FifoPageCache};
 use crate::codec::{
     AccountState, CodecError, FlatAccountRow, FlatStorageRow, NodeValue, StorageNodeRow,
@@ -40,8 +43,8 @@ use crate::merkle_v2::{
     prefix_from_bucket_index,
 };
 use crate::page::{
-    AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, KvPageView, PAGE_SIZE, PageError, PageKind,
-    PageRef, RootPage,
+    AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FanOutPageView, KvPageView,
+    PAGE_SIZE, PageError, PageKind, PageRef, RootPage,
 };
 use crate::ring::{
     BlockId, CommitOverlay, DiskVersion, OverlayHit, Published, ReorgRing, RingError,
@@ -994,7 +997,7 @@ impl DbInner {
     }
 
     fn try_load_v2_anchors(&self, disk: &DiskVersion) -> Option<Arc<V2StateAnchorCache>> {
-        if self.format_major != FORMAT_MAJOR_V2 {
+        if self.format_major < FORMAT_MAJOR_V2 {
             return None;
         }
         let guard = self.v2_anchor_cache.read().ok()?;
@@ -1090,7 +1093,7 @@ impl DbInner {
         new_root: PageRef,
         sealed_overlays: &[Arc<CommitOverlay>],
     ) {
-        if self.format_major != FORMAT_MAJOR_V2 {
+        if self.format_major < FORMAT_MAJOR_V2 {
             return;
         }
         // Snapshot the matching base cache under a brief read lock, build the updated clone
@@ -1857,7 +1860,7 @@ impl Database {
             &cache,
         )
         .map(Arc::new);
-        let v2_pool = if format_major == FORMAT_MAJOR_V2 {
+        let v2_pool = if format_major >= FORMAT_MAJOR_V2 {
             let n = std::thread::available_parallelism()
                 .map(usize::from)
                 .unwrap_or(2)
@@ -1866,7 +1869,7 @@ impl Database {
         } else {
             None
         };
-        let v2_session_actor = if format_major == FORMAT_MAJOR_V2 {
+        let v2_session_actor = if format_major >= FORMAT_MAJOR_V2 {
             let actor = V2SessionActor::new(v2_pool.clone())
                 .with_options(StartOptions::new().label("ethrexdb-v2-sess"))
                 .start()
@@ -2246,6 +2249,229 @@ impl Database {
         Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V2)
     }
 
+    /// Create an empty Format v3 (`FORMAT_MAJOR_V3 = 3`) database: Paprika-inspired 256-way fixed
+    /// `FanOutPage` root (`O(1)` 1-byte routing) + compact `BranchV3` (`4 B` slot + `12 B`
+    /// `PageRef48`, `+30–45%` higher fanout) + unified inline-Merkle (`EMPTY_TRIE_HASH` genesis).
+    pub fn create_v3(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        mut genesis: BlockId,
+    ) -> Result<Self> {
+        genesis.state_root = EMPTY_TRIE_HASH;
+        let lease = StoreLease::try_acquire(store.instance_id())?;
+        if store.len_bytes()? > 0 {
+            return Err(DbError::AlreadyInitialized);
+        }
+
+        let (eff_page_bytes, _, _) = config.effective_cache_budgets();
+        let cache = Arc::new(S3FifoPageCache::with_options(
+            eff_page_bytes,
+            config.pin_upper_branches,
+        ));
+        let db_uuid = *uuid::Uuid::new_v4().as_bytes();
+        let mut allocator = EpochAllocator::new(2);
+        let built = tree::build_initial_fanout_tree(&mut allocator, 0)?;
+        let next_id = allocator.next_id();
+        store.ensure_len(next_id)?;
+
+        let zero_slot1 = AlignedPage::zeroed();
+        let mut write_batch: Vec<WritePage<'_>> = Vec::with_capacity(built.dirty_pages.len() + 1);
+        write_batch.push(WritePage {
+            id: 1,
+            data: &zero_slot1,
+        });
+        for (pid, page) in &built.dirty_pages {
+            write_batch.push(WritePage { id: *pid, data: page });
+        }
+        store.write_pages(&write_batch)?;
+        store.sync_data()?;
+
+        let root_page = RootPage {
+            generation: 0,
+            db_uuid,
+            genesis_hash: genesis.hash,
+            block_number: genesis.number,
+            block_hash: genesis.hash,
+            state_root: genesis.state_root,
+            physical_root: built.new_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        };
+        let encoded_root = root_page.encode_with_major(FORMAT_MAJOR_V3)?;
+        store.write_pages(&[WritePage {
+            id: 0,
+            data: &encoded_root,
+        }])?;
+        store.sync_data()?;
+
+        let disk_ver = Arc::new(DiskVersion {
+            generation: 0,
+            block: genesis,
+            physical_root: built.new_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        });
+        let live_versions = vec![Arc::downgrade(&disk_ver)];
+        let ring = ReorgRing::new(
+            disk_ver,
+            config.effective_checkpoint_lag(),
+            config.overlay_budget_bytes,
+        );
+
+        let ckpt = CheckpointState {
+            db_uuid,
+            genesis_hash: genesis.hash,
+            allocator,
+            valid_slot_gens: [Some(0), None],
+            valid_slot_next_ids: [Some(next_id), None],
+            live_versions,
+            tainted: false,
+            last_metrics: built.metrics,
+            total_checkpoints: 0,
+        };
+
+        Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V3)
+    }
+
+    /// True single-pass `O(1/4096)` streaming bulk loader for Format v3 (`FORMAT_MAJOR_V3 = 3`):
+    /// builds `256` independent compact `BranchV3` subtrees capped by a single `256`-way
+    /// `FanOutPage` root with identical Yellow Paper inline-Merkle roots!
+    pub fn bulk_load_v3_streaming<I, E>(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        bulk_config: BulkConfig,
+        sorted_accounts: I,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        I: IntoIterator<Item = std::result::Result<BulkFlatAccount, E>>,
+        BulkError: From<E>,
+    {
+        let lease = StoreLease::try_acquire(store.instance_id())?;
+        if store.len_bytes()? > 0 {
+            return Err(DbError::AlreadyInitialized);
+        }
+
+        let num_buckets = 1usize << (DEFAULT_STATE_ANCHOR_DEPTH * 4);
+        let shared_level3 = std::rc::Rc::new(std::cell::RefCell::new(vec![
+            SubtreeSummary::Empty;
+            num_buckets
+        ]));
+        let stream =
+            V2BulkRecordStream::new(sorted_accounts.into_iter(), std::rc::Rc::clone(&shared_level3));
+
+        let built = bulk_load_v3_into_store::<_, BulkError>(
+            store.as_ref(),
+            0,
+            EMPTY_TRIE_HASH,
+            bulk_config,
+            stream,
+        )?;
+
+        let level3 = std::mem::take(&mut *shared_level3.borrow_mut());
+        let state_root = combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &level3);
+        let preseeded_anchors = Arc::new(V2StateAnchorCache::from_level3_with_budget(
+            built.physical_root,
+            level3,
+            config.cache_bytes,
+        ));
+        let genesis = BlockId {
+            number: block_number,
+            hash: block_hash,
+            state_root,
+        };
+
+        let db_uuid = *uuid::Uuid::new_v4().as_bytes();
+        let next_id = built.next_id;
+        store.ensure_len(next_id)?;
+
+        let zero_slot1 = AlignedPage::zeroed();
+        store.write_pages(&[WritePage {
+            id: 1,
+            data: &zero_slot1,
+        }])?;
+        store.sync_data()?;
+
+        let root_page = RootPage {
+            generation: 0,
+            db_uuid,
+            genesis_hash: genesis.hash,
+            block_number: genesis.number,
+            block_hash: genesis.hash,
+            state_root: genesis.state_root,
+            physical_root: built.physical_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        };
+        let encoded_root = root_page.encode_with_major(FORMAT_MAJOR_V3)?;
+        store.write_pages(&[WritePage {
+            id: 0,
+            data: &encoded_root,
+        }])?;
+        store.sync_data()?;
+
+        let (eff_page_bytes, _, _) = config.effective_cache_budgets();
+        let cache = Arc::new(S3FifoPageCache::with_options(
+            eff_page_bytes,
+            config.pin_upper_branches,
+        ));
+        let allocator = EpochAllocator::new(next_id);
+        let disk_ver = Arc::new(DiskVersion {
+            generation: 0,
+            block: genesis,
+            physical_root: built.physical_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        });
+        let live_versions = vec![Arc::downgrade(&disk_ver)];
+        let ring = ReorgRing::new(
+            disk_ver,
+            config.effective_checkpoint_lag(),
+            config.overlay_budget_bytes,
+        );
+        let ckpt = CheckpointState {
+            db_uuid,
+            genesis_hash: genesis.hash,
+            allocator,
+            valid_slot_gens: [Some(0), None],
+            valid_slot_next_ids: [Some(next_id), None],
+            live_versions,
+            tainted: false,
+            last_metrics: MutationMetrics {
+                dirty_pages: built.stats.leaf_pages + built.stats.branch_pages,
+                ..MutationMetrics::default()
+            },
+            total_checkpoints: 0,
+        };
+
+        let db = Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V3)?;
+        if let Ok(mut guard) = db.inner.v2_anchor_cache.write() {
+            *guard = (Some(preseeded_anchors), None);
+        }
+        Ok((db, built.stats, state_root))
+    }
+
+    /// Convenience bulk loader for Format v3 accepting an unsorted `Vec<BulkFlatAccount>`.
+    pub fn bulk_load_v3(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        bulk_config: BulkConfig,
+        mut flat_accounts: Vec<BulkFlatAccount>,
+    ) -> Result<(Self, BulkLoadStats, H256)> {
+        flat_accounts.sort_by_key(|(addr, _, _)| *addr);
+        Self::bulk_load_v3_streaming(
+            store,
+            config,
+            block_number,
+            block_hash,
+            bulk_config,
+            flat_accounts.into_iter().map(Ok::<_, BulkError>),
+        )
+    }
+
     /// True single-pass `O(1/4096)` streaming bulk loader for Format v2 Unified Inline-Merkle
     /// databases (scales to 500 GB+ mainnet snapshots in constant memory!).
     ///
@@ -2584,13 +2810,22 @@ impl Database {
         // Verify physical root page is readable and valid before enabling reads/writes.
         let root_tree_batch = store.read_pages(&[winner.physical_root.id])?;
         let root_tree_page = root_tree_batch.outcomes.into_iter().next().unwrap()?;
-        let root_view = KvPageView::decode(
-            &root_tree_page,
-            Some(winner.physical_root),
-            None,
-            Some(winner.next_id),
-        )?;
-        let root_level = root_view.header.tree_level;
+        let root_level = if format_major == FORMAT_MAJOR_V3 {
+            let fview = FanOutPageView::decode(
+                &root_tree_page,
+                Some(winner.physical_root),
+                Some(winner.next_id),
+            )?;
+            fview.header.tree_level
+        } else {
+            let root_view = KvPageView::decode(
+                &root_tree_page,
+                Some(winner.physical_root),
+                None,
+                Some(winner.next_id),
+            )?;
+            root_view.header.tree_level
+        };
 
         // Verify and load free-list chain.
         let allocator = EpochAllocator::load(store.as_ref(), &winner)?;
@@ -2655,16 +2890,23 @@ impl Database {
         Self::from_parts(store, cache, ring, config, ckpt, lease, format_major)
     }
 
-    /// Return the on-disk format major version (`1` = v1, `2` = v2 unified inline-Merkle).
+    /// Return the on-disk format major version (`1` = v1, `2` = v2 inline-Merkle, `3` = v3
+    /// Paprika `FanOutPage` + compact `BranchV3` inline-Merkle).
     #[inline]
     pub fn format_major(&self) -> u16 {
         self.inner.format_major
     }
 
-    /// Returns `true` if this database uses Format v2 Unified Inline-Merkle pages.
+    /// Returns `true` if this database uses unified inline-Merkle pages (Format v2 or Format v3).
     #[inline]
     pub fn is_format_v2(&self) -> bool {
-        self.inner.format_major == FORMAT_MAJOR_V2
+        self.inner.format_major >= FORMAT_MAJOR_V2
+    }
+
+    /// Returns `true` if this database uses Format v3 (`FanOutPage` + compact `BranchV3`).
+    #[inline]
+    pub fn is_format_v3(&self) -> bool {
+        self.inner.format_major == FORMAT_MAJOR_V3
     }
 
     /// Lock-free read snapshot acquisition.

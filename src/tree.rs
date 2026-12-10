@@ -10,8 +10,10 @@ use crate::cache::{CacheKey, FastBuildHasher, S3FifoPageCache};
 use crate::io::{IoError, PageStore};
 use crate::key::{AccountHash, DbKey, KeyTag};
 use crate::page::{
-    AlignedPage, KvPageView, PAGE_SIZE, PageError, PageId, PageKind, PageRef, ParsedBranch,
-    encode_branch_page, encode_data_page, encoded_directory_page_bytes,
+    AlignedPage, FanOutPage, FanOutPageView, KvPageView, PAGE_SIZE, PageError, PageId, PageKind,
+    PageRef, ParsedBranch, encode_branch_page_for_format, encode_data_page,
+    encoded_branch_page_bytes_for_format, encoded_directory_page_bytes, fanout_bucket_bounds,
+    fanout_bucket_for_key, page_kind_fast,
 };
 
 #[derive(Debug, Error)]
@@ -258,32 +260,51 @@ pub fn build_prefix_jump_table(
     }
     let instance_id = store.instance_id();
 
-    // Ensure root page is loaded & determine `root_level`.
+    // Ensure root page is loaded & determine `root_level` (supporting Format v1/v2 `Branch` AND
+    // Format v3 Paprika 256-way `FanOutPage`!).
     let root_ckey = CacheKey {
         instance_id,
         page_id: physical_root.id,
         birth_generation: physical_root.birth_generation,
     };
+    let mut fanout_children: Option<Vec<(u8, PageRef, u8)>> = None;
     let root_level = match cache.get_with_branch(root_ckey, |page, parsed| {
         if let Some(b) = parsed {
             if b.own_ref == physical_root {
-                return Some(b.tree_level);
+                return Some((b.tree_level, None));
             }
             return None;
         }
+        if page_kind_fast(page) == Some(PageKind::FanOut) {
+            return FanOutPageView::from_verified_cached_checked(page, physical_root)
+                .ok()
+                .map(|fv| (fv.header.tree_level, Some(fv.iter_non_null().collect())));
+        }
         KvPageView::from_verified_cached_checked(page, physical_root)
             .ok()
-            .map(|v| v.header.tree_level)
+            .map(|v| (v.header.tree_level, None))
     }) {
-        Some(Some(lvl)) => lvl,
+        Some(Some((lvl, fc))) => {
+            fanout_children = fc;
+            lvl
+        }
         _ => {
             let mut batch = store.read_pages(&[physical_root.id]).ok()?;
             let page = batch.outcomes.pop()?.ok()?;
-            let view = KvPageView::decode(&page, Some(physical_root), None, Some(max_next_id))
-                .ok()?;
-            let lvl = view.header.tree_level;
-            cache.insert_arc(root_ckey, page, lvl);
-            lvl
+            if page_kind_fast(&page) == Some(PageKind::FanOut) {
+                let fv =
+                    FanOutPageView::decode(&page, Some(physical_root), Some(max_next_id)).ok()?;
+                let lvl = fv.header.tree_level;
+                fanout_children = Some(fv.iter_non_null().collect());
+                cache.insert_arc(root_ckey, page, lvl);
+                lvl
+            } else {
+                let view =
+                    KvPageView::decode(&page, Some(physical_root), None, Some(max_next_id)).ok()?;
+                let lvl = view.header.tree_level;
+                cache.insert_arc(root_ckey, page, lvl);
+                lvl
+            }
         }
     };
 
@@ -302,36 +323,77 @@ pub fn build_prefix_jump_table(
         .try_into()
         .expect("65536 u16 buckets");
 
-    let mut cur_work: Vec<(PageRef, u8, usize, usize)> = vec![(physical_root, root_level, 0, 65_535)];
+    let mut cur_work: Vec<(PageRef, u8, usize, usize)> = if let Some(fc) = fanout_children {
+        // Format v3 `FanOutPage`: map all 256 1-byte radix buckets straight into the 16-bit
+        // jump table in O(256) with ZERO binary search!
+        let mut init_work = Vec::with_capacity(fc.len());
+        for (bucket_byte, child_ref, child_lvl) in fc {
+            let target_idx = if let Some(&idx) = target_map.get(&(child_ref, child_lvl)) {
+                idx
+            } else {
+                if targets.len() >= u16::MAX as usize {
+                    continue;
+                }
+                let idx = targets.len() as u16;
+                targets.push((child_ref, child_lvl));
+                target_map.insert((child_ref, child_lvl), idx);
+                idx
+            };
+            let run_lo = (bucket_byte as usize) << 8;
+            let run_hi = run_lo + 255;
+            buckets[run_lo..=run_hi].fill(target_idx);
+            if child_lvl >= 1 {
+                init_work.push((child_ref, child_lvl, run_lo, run_hi));
+            }
+        }
+        // Respect cold/warm expansion budget before descending into the 256 subtrees.
+        let cold_count = init_work
+            .iter()
+            .filter(|&&(r, _, _, _)| {
+                !cache.contains(CacheKey {
+                    instance_id,
+                    page_id: r.id,
+                    birth_generation: r.birth_generation,
+                })
+            })
+            .count();
+        let max_expand = if cold_count == 0 { 4_096 } else { 256 };
+        if init_work.len() > max_expand || cold_count > 64 {
+            Vec::new()
+        } else {
+            init_work
+        }
+    } else {
+        vec![(physical_root, root_level, 0, 65_535)]
+    };
 
     while !cur_work.is_empty() {
-        let cur_level = cur_work[0].1;
-        if cur_level == 0 {
-            break;
-        }
-
-        // Batch-fetch any uncached branches at this upper level in ONE `read_pages` call.
-        let mut missing_refs: Vec<PageRef> = Vec::new();
-        for &(pref, _, _, _) in &cur_work {
+        // Batch-fetch any uncached branches in `cur_work` in ONE `read_pages` call.
+        let mut missing_refs: Vec<(PageRef, u8)> = Vec::new();
+        for &(pref, item_lvl, _, _) in &cur_work {
+            if item_lvl == 0 {
+                continue;
+            }
             let ckey = CacheKey {
                 instance_id,
                 page_id: pref.id,
                 birth_generation: pref.birth_generation,
             };
             if !cache.contains(ckey) {
-                missing_refs.push(pref);
+                missing_refs.push((pref, item_lvl));
             }
         }
         if !missing_refs.is_empty() {
-            missing_refs.sort_unstable_by_key(|r| r.id);
-            missing_refs.dedup();
-            let pids: Vec<PageId> = missing_refs.iter().map(|r| r.id).collect();
+            missing_refs.sort_unstable_by_key(|(r, _)| r.id);
+            missing_refs.dedup_by_key(|(r, _)| *r);
+            let pids: Vec<PageId> = missing_refs.iter().map(|(r, _)| r.id).collect();
             if let Ok(batch) = store.read_pages(&pids) {
-                for (pref, outcome) in missing_refs.into_iter().zip(batch.outcomes) {
+                for ((pref, item_lvl), outcome) in missing_refs.into_iter().zip(batch.outcomes) {
                     if let Ok(page) = outcome
                         && let Ok(view) =
-                            KvPageView::decode(&page, Some(pref), Some(PageKind::Branch), Some(max_next_id))
-                        && view.header.tree_level == cur_level
+                            KvPageView::decode(&page, Some(pref), None, Some(max_next_id))
+                        && view.is_branch()
+                        && view.header.tree_level == item_lvl
                     {
                         cache.insert_arc(
                             CacheKey {
@@ -340,7 +402,7 @@ pub fn build_prefix_jump_table(
                                 birth_generation: pref.birth_generation,
                             },
                             page,
-                            cur_level,
+                            item_lvl,
                         );
                     }
                 }
@@ -348,9 +410,12 @@ pub fn build_prefix_jump_table(
         }
 
         let mut next_work: Vec<(PageRef, u8, usize, usize)> = Vec::new();
-        let child_level = cur_level - 1;
 
-        for &(pref, _, lo_b, hi_b) in &cur_work {
+        for &(pref, item_lvl, lo_b, hi_b) in &cur_work {
+            if item_lvl == 0 {
+                continue;
+            }
+            let child_level = item_lvl - 1;
             let ckey = CacheKey {
                 instance_id,
                 page_id: pref.id,
@@ -389,12 +454,12 @@ pub fn build_prefix_jump_table(
                 }
 
                 if let Some(branch) = parsed {
-                    if branch.own_ref == pref && branch.tree_level == cur_level {
+                    if branch.own_ref == pref && branch.tree_level == item_lvl {
                         divide_and_assign(&|k| branch.child_for(page, k), lo_b, hi_b, &mut runs);
                     }
                 } else if let Ok(view) = KvPageView::from_verified_cached_checked(page, pref)
-                    && view.header.kind == PageKind::Branch
-                    && view.header.tree_level == cur_level
+                    && view.is_branch()
+                    && view.header.tree_level == item_lvl
                 {
                     divide_and_assign(&|k| view.child_for(k), lo_b, hi_b, &mut runs);
                 }
@@ -419,7 +484,7 @@ pub fn build_prefix_jump_table(
             }
         }
 
-        if next_work.is_empty() || child_level == 0 {
+        if next_work.is_empty() {
             break;
         }
         let cold_count = next_work
@@ -557,6 +622,25 @@ where
                 return Ok(PointStep::Branch(next_ref, branch.tree_level - 1));
             }
 
+            if page_kind_fast(page) == Some(PageKind::FanOut) {
+                let fview = FanOutPageView::from_verified_cached_checked(page, cur_ref)?;
+                if let Some(exp) = expected_level
+                    && fview.header.tree_level != exp
+                {
+                    return Err(TreeError::LevelMismatch {
+                        expected: exp,
+                        actual: fview.header.tree_level,
+                    });
+                }
+                if let Some(b) = fanout_bucket_for_key(key)
+                    && let Some((child_ref, child_lvl)) = fview.child(b)
+                {
+                    return Ok(PointStep::Branch(child_ref, child_lvl));
+                }
+                let f = on_leaf.take().expect("point_get_with leaf invoked once");
+                return Ok(PointStep::Leaf(f(None)));
+            }
+
             let view = KvPageView::from_verified_cached_checked(page, cur_ref)?;
             if let Some(exp) = expected_level
                 && view.header.tree_level != exp
@@ -567,7 +651,7 @@ where
                 });
             }
             match view.header.kind {
-                PageKind::Branch => Ok(PointStep::Branch(
+                PageKind::Branch | PageKind::BranchV3 => Ok(PointStep::Branch(
                     view.child_for(key),
                     view.header.tree_level - 1,
                 )),
@@ -600,6 +684,28 @@ where
             .pop()
             .expect("single-page read_pages returns one outcome")
             .map_err(TreeError::Io)?;
+        if page_kind_fast(&page) == Some(PageKind::FanOut) {
+            let fview = FanOutPageView::decode(&page, Some(cur_ref), Some(max_next_id))
+                .map_err(TreeError::Page)?;
+            if let Some(exp) = expected_level
+                && fview.header.tree_level != exp
+            {
+                return Err(TreeError::LevelMismatch {
+                    expected: exp,
+                    actual: fview.header.tree_level,
+                });
+            }
+            let lvl = fview.header.tree_level;
+            let next = fanout_bucket_for_key(key).and_then(|b| fview.child(b));
+            cache.insert_arc(ckey, page, lvl);
+            if let Some((child_ref, child_lvl)) = next {
+                cur_ref = child_ref;
+                expected_level = Some(child_lvl);
+                continue;
+            }
+            let f = on_leaf.take().expect("point_get_with leaf invoked once");
+            return Ok(f(None));
+        }
         let view = KvPageView::decode(&page, Some(cur_ref), None, Some(max_next_id))
             .map_err(TreeError::Page)?;
         if let Some(exp) = expected_level
@@ -612,7 +718,7 @@ where
         }
         let level = view.header.tree_level;
         match view.header.kind {
-            PageKind::Branch => {
+            PageKind::Branch | PageKind::BranchV3 => {
                 let next_ref = view.child_for(key);
                 cache.insert_arc(ckey, page, level);
                 cur_ref = next_ref;
@@ -752,6 +858,28 @@ where
                     return Ok(Some(level));
                 }
 
+                if page_kind_fast(page) == Some(PageKind::FanOut) {
+                    let fview = FanOutPageView::from_verified_cached_checked(page, page_ref)?;
+                    if let Some(exp) = expected_level
+                        && fview.header.tree_level != exp
+                    {
+                        return Err(TreeError::LevelMismatch {
+                            expected: exp,
+                            actual: fview.header.tree_level,
+                        });
+                    }
+                    for &pos in positions {
+                        if let Some(b) = fanout_bucket_for_key(&keys[pos])
+                            && let Some((child_ref, child_lvl)) = fview.child(b)
+                        {
+                            next_routes.push((child_ref, child_lvl, pos));
+                        } else {
+                            on_leaf(pos, Ok(None));
+                        }
+                    }
+                    return Ok(Some(fview.header.tree_level));
+                }
+
                 let view = KvPageView::from_verified_cached_checked(page, page_ref)?;
                 if let Some(exp) = expected_level
                     && view.header.tree_level != exp
@@ -762,7 +890,7 @@ where
                     });
                 }
                 match view.header.kind {
-                    PageKind::Branch => {
+                    PageKind::Branch | PageKind::BranchV3 => {
                         let level = view.header.tree_level;
                         let child_lvl = level - 1;
                         for &pos in positions {
@@ -838,6 +966,59 @@ where
                                 }
                             }
                             Ok(page) => {
+                                if page_kind_fast(&page) == Some(PageKind::FanOut) {
+                                    match FanOutPageView::decode(
+                                        &page,
+                                        Some(page_ref),
+                                        Some(max_next_id),
+                                    ) {
+                                        Err(err) => {
+                                            for &pos in positions {
+                                                on_leaf(pos, Err(TreeError::Page(err.clone())));
+                                            }
+                                        }
+                                        Ok(fview) => {
+                                            if let Some(exp) = expected_level
+                                                && fview.header.tree_level != exp
+                                            {
+                                                let err = TreeError::LevelMismatch {
+                                                    expected: exp,
+                                                    actual: fview.header.tree_level,
+                                                };
+                                                for &pos in positions {
+                                                    on_leaf(pos, Err(clone_tree_error(&err)));
+                                                }
+                                                continue;
+                                            }
+                                            let level = fview.header.tree_level;
+                                            let lvl_idx = (level as usize).min(7);
+                                            stats.level_misses[lvl_idx] += 1;
+                                            if stats.tree_height_observed == 0 {
+                                                stats.tree_height_observed = level + 1;
+                                            }
+                                            for &pos in positions {
+                                                if let Some(b) = fanout_bucket_for_key(&keys[pos])
+                                                    && let Some((child_ref, child_lvl)) =
+                                                        fview.child(b)
+                                                {
+                                                    next_routes.push((child_ref, child_lvl, pos));
+                                                } else {
+                                                    on_leaf(pos, Ok(None));
+                                                }
+                                            }
+                                            cache.insert_arc(
+                                                CacheKey {
+                                                    instance_id,
+                                                    page_id: page_ref.id,
+                                                    birth_generation: page_ref.birth_generation,
+                                                },
+                                                page,
+                                                level,
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
                                 match KvPageView::decode(
                                     &page,
                                     Some(page_ref),
@@ -864,7 +1045,7 @@ where
                                         }
                                         let level = view.header.tree_level;
                                         match view.header.kind {
-                                            PageKind::Branch => {
+                                            PageKind::Branch | PageKind::BranchV3 => {
                                                 let lvl_idx = (level as usize).min(7);
                                                 stats.level_misses[lvl_idx] += 1;
                                                 if stats.tree_height_observed == 0 {
@@ -1053,9 +1234,10 @@ pub fn prefetch_keys_with_jump(
                             actual: branch.tree_level,
                         });
                     }
+                    let child_lvl = branch.tree_level - 1;
                     let mut children = Vec::with_capacity(positions.len());
                     for &pos in &positions {
-                        children.push((branch.child_for(page, &keys[pos]), pos));
+                        children.push((branch.child_for(page, &keys[pos]), child_lvl, pos));
                     }
                     return Ok(Some((branch.tree_level, children)));
                 }
@@ -1070,8 +1252,7 @@ pub fn prefetch_keys_with_jump(
                     if stats.tree_height_observed == 0 {
                         stats.tree_height_observed = level + 1;
                     }
-                    let child_lvl = level - 1;
-                    for (child_ref, pos) in children {
+                    for (child_ref, child_lvl, pos) in children {
                         next_frontier_map
                             .entry(child_ref)
                             .or_insert_with(|| (child_lvl, Vec::new()))
@@ -1107,6 +1288,45 @@ pub fn prefetch_keys_with_jump(
                     let Ok(page) = outcome else {
                         continue;
                     };
+                    if page_kind_fast(&page) == Some(PageKind::FanOut) {
+                        let Ok(fview) =
+                            FanOutPageView::decode(&page, Some(page_ref), Some(max_next_id))
+                        else {
+                            continue;
+                        };
+                        if let Some(exp) = expected_level
+                            && fview.header.tree_level != exp
+                        {
+                            continue;
+                        }
+                        let level = fview.header.tree_level;
+                        let lvl_idx = (level as usize).min(7);
+                        stats.level_misses[lvl_idx] += 1;
+                        if stats.tree_height_observed == 0 {
+                            stats.tree_height_observed = level + 1;
+                        }
+                        for &pos in &positions {
+                            if let Some(b) = fanout_bucket_for_key(&keys[pos])
+                                && let Some((child_ref, child_lvl)) = fview.child(b)
+                            {
+                                next_frontier_map
+                                    .entry(child_ref)
+                                    .or_insert_with(|| (child_lvl, Vec::new()))
+                                    .1
+                                    .push(pos);
+                            }
+                        }
+                        cache.insert_arc(
+                            CacheKey {
+                                instance_id,
+                                page_id: page_ref.id,
+                                birth_generation: page_ref.birth_generation,
+                            },
+                            page,
+                            level,
+                        );
+                        continue;
+                    }
                     let Ok(view) =
                         KvPageView::decode(&page, Some(page_ref), None, Some(max_next_id))
                     else {
@@ -1123,7 +1343,7 @@ pub fn prefetch_keys_with_jump(
                     if stats.tree_height_observed == 0 {
                         stats.tree_height_observed = level + 1;
                     }
-                    if view.header.kind == PageKind::Branch {
+                    if view.is_branch() {
                         let child_lvl = level - 1;
                         for &pos in &positions {
                             let child_ref = view.child_for(&keys[pos]);
@@ -1158,7 +1378,7 @@ pub fn prefetch_keys_with_jump(
     stats
 }
 
-type BranchRoute = (u8, Vec<(PageRef, usize)>);
+type BranchRoute = (u8, Vec<(PageRef, u8, usize)>);
 
 fn route_cached_branch_only(
     page: &AlignedPage,
@@ -1167,6 +1387,26 @@ fn route_cached_branch_only(
     keys: &[DbKey],
     positions: &[usize],
 ) -> Result<Option<BranchRoute>, TreeError> {
+    if page_kind_fast(page) == Some(PageKind::FanOut) {
+        let fview = FanOutPageView::from_verified_cached_checked(page, expected_ref)?;
+        if let Some(exp) = expected_level
+            && fview.header.tree_level != exp
+        {
+            return Err(TreeError::LevelMismatch {
+                expected: exp,
+                actual: fview.header.tree_level,
+            });
+        }
+        let mut children = Vec::with_capacity(positions.len());
+        for &pos in positions {
+            if let Some(b) = fanout_bucket_for_key(&keys[pos])
+                && let Some((child_ref, child_lvl)) = fview.child(b)
+            {
+                children.push((child_ref, child_lvl, pos));
+            }
+        }
+        return Ok(Some((fview.header.tree_level, children)));
+    }
     let view = KvPageView::from_verified_cached_checked(page, expected_ref)?;
     if let Some(exp) = expected_level
         && view.header.tree_level != exp
@@ -1177,10 +1417,11 @@ fn route_cached_branch_only(
         });
     }
     match view.header.kind {
-        PageKind::Branch => {
+        PageKind::Branch | PageKind::BranchV3 => {
+            let child_lvl = view.header.tree_level - 1;
             let mut children = Vec::with_capacity(positions.len());
             for &pos in positions {
-                children.push((view.child_for(&keys[pos]), pos));
+                children.push((view.child_for(&keys[pos]), child_lvl, pos));
             }
             Ok(Some((view.header.tree_level, children)))
         }
@@ -1231,19 +1472,19 @@ enum MutableNode {
 }
 
 impl MutableNode {
-    fn encoded_bytes(&self) -> usize {
+    fn encoded_bytes(&self, compact_v3: bool) -> usize {
         match self {
             MutableNode::Data { entries } => {
                 encoded_directory_page_bytes(entries.len(), |i| (entries[i].0, entries[i].1.len()))
             }
             MutableNode::Branch { entries, .. } => {
-                encoded_directory_page_bytes(entries.len(), |i| (entries[i].0, 16))
+                encoded_branch_page_bytes_for_format(compact_v3, entries.len(), |i| entries[i].0)
             }
         }
     }
 
-    fn is_underfull(&self) -> bool {
-        self.encoded_bytes() < UNDERFLOW_THRESHOLD
+    fn is_underfull(&self, compact_v3: bool) -> bool {
+        self.encoded_bytes(compact_v3) < UNDERFLOW_THRESHOLD
     }
 }
 
@@ -1251,17 +1492,24 @@ struct CowTx<'a> {
     store: &'a dyn PageStore,
     cache: &'a S3FifoPageCache,
     max_next_id: PageId,
+    compact_v3: bool,
     scratch: Vec<Option<MutableNode>>,
     retired_pages: Vec<PageId>,
     metrics: MutationMetrics,
 }
 
 impl<'a> CowTx<'a> {
-    fn new(store: &'a dyn PageStore, cache: &'a S3FifoPageCache, max_next_id: PageId) -> Self {
+    fn new(
+        store: &'a dyn PageStore,
+        cache: &'a S3FifoPageCache,
+        max_next_id: PageId,
+        compact_v3: bool,
+    ) -> Self {
         Self {
             store,
             cache,
             max_next_id,
+            compact_v3,
             scratch: Vec::new(),
             retired_pages: Vec::new(),
             metrics: MutationMetrics::default(),
@@ -1307,7 +1555,7 @@ impl<'a> CowTx<'a> {
                     PageKind::Data => MutableNode::Data {
                         entries: view.to_data_entries(),
                     },
-                    PageKind::Branch => MutableNode::Branch {
+                    PageKind::Branch | PageKind::BranchV3 => MutableNode::Branch {
                         level: view.header.tree_level,
                         leftmost: NodeHandle::Committed(view.header.aux_ref),
                         entries: view
@@ -1350,11 +1598,10 @@ impl<'a> CowTx<'a> {
                 let view =
                     KvPageView::decode(&page, Some(page_ref), None, Some(self.max_next_id))?;
                 self.retired_pages.push(page_ref.id);
-                if view.header.kind == PageKind::Branch {
+                if view.is_branch() {
                     self.retire_subtree(NodeHandle::Committed(view.header.aux_ref))?;
                     for i in 0..view.len() {
-                        let (_, v) = view.entry(i);
-                        self.retire_subtree(NodeHandle::Committed(PageRef::decode(v)))?;
+                        self.retire_subtree(NodeHandle::Committed(view.child_ref_at(i)))?;
                     }
                 }
                 Ok(())
@@ -1375,7 +1622,7 @@ impl<'a> CowTx<'a> {
             NodeHandle::Committed(r) => {
                 let page = self.read_committed(r)?;
                 let view = KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
-                view.header.kind == PageKind::Branch
+                view.is_branch()
             }
         };
 
@@ -1484,7 +1731,11 @@ impl<'a> CowTx<'a> {
             }
 
             // Check if this branch now overflows and needs splitting.
-            let overflows = self.scratch[sid].as_ref().unwrap().encoded_bytes() > PAGE_SIZE;
+            let overflows = self.scratch[sid]
+                .as_ref()
+                .unwrap()
+                .encoded_bytes(self.compact_v3)
+                > PAGE_SIZE;
             if !overflows {
                 return Ok((NodeHandle::Dirty(sid), Vec::new()));
             }
@@ -1497,7 +1748,7 @@ impl<'a> CowTx<'a> {
             else {
                 unreachable!();
             };
-            let parts = split_branch_to_fit(leftmost, entries);
+            let parts = split_branch_to_fit(leftmost, entries, self.compact_v3);
             self.metrics.branch_splits += (parts.len() - 1) as u64;
 
             let mut iter = parts.into_iter();
@@ -1532,7 +1783,7 @@ impl<'a> CowTx<'a> {
             NodeHandle::Committed(r) => {
                 let page = self.read_committed(r)?;
                 let view = KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
-                view.header.kind == PageKind::Branch
+                view.is_branch()
             }
         };
 
@@ -1652,7 +1903,13 @@ impl<'a> CowTx<'a> {
             }
             NodeHandle::Committed(r) => {
                 let page = self.read_committed(r)?;
-                let view = KvPageView::decode(&page, Some(r), Some(PageKind::Branch), Some(self.max_next_id))?;
+                let view = KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
+                if !view.is_branch() {
+                    return Err(TreeError::Page(PageError::UnexpectedKind {
+                        expected: PageKind::Branch,
+                        actual: view.header.kind,
+                    }));
+                }
                 let mut lo = 0usize;
                 let mut hi = view.len();
                 while lo < hi {
@@ -1666,8 +1923,7 @@ impl<'a> CowTx<'a> {
                 if lo == 0 {
                     Ok((0, NodeHandle::Committed(view.header.aux_ref)))
                 } else {
-                    let (_, val) = view.entry(lo - 1);
-                    Ok((lo, NodeHandle::Committed(PageRef::decode(val))))
+                    Ok((lo, NodeHandle::Committed(view.child_ref_at(lo - 1))))
                 }
             }
         }
@@ -1689,7 +1945,13 @@ impl<'a> CowTx<'a> {
             }
             NodeHandle::Committed(r) => {
                 let page = self.read_committed(r)?;
-                let view = KvPageView::decode(&page, Some(r), Some(PageKind::Branch), Some(self.max_next_id))?;
+                let view = KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
+                if !view.is_branch() {
+                    return Err(TreeError::Page(PageError::UnexpectedKind {
+                        expected: PageKind::Branch,
+                        actual: view.header.kind,
+                    }));
+                }
                 Ok((
                     NodeHandle::Committed(view.header.aux_ref),
                     view.to_branch_entries()
@@ -1767,7 +2029,7 @@ impl<'a> CowTx<'a> {
 
     fn node_is_underfull(&self, handle: NodeHandle) -> Result<bool, TreeError> {
         match handle {
-            NodeHandle::Dirty(sid) => Ok(self.scratch[sid].as_ref().unwrap().is_underfull()),
+            NodeHandle::Dirty(sid) => Ok(self.scratch[sid].as_ref().unwrap().is_underfull(self.compact_v3)),
             NodeHandle::Committed(r) => {
                 let page = self.read_committed(r)?;
                 let view = KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
@@ -1886,7 +2148,8 @@ impl<'a> CowTx<'a> {
 
             l_ent.push((sep_fence, r_left));
             l_ent.extend(r_ent);
-            let combined_size = encoded_directory_page_bytes(l_ent.len(), |i| (l_ent[i].0, 16));
+            let combined_size =
+                encoded_branch_page_bytes_for_format(self.compact_v3, l_ent.len(), |i| l_ent[i].0);
             if combined_size <= PAGE_SIZE {
                 self.scratch[left_sid] = Some(MutableNode::Branch {
                     level,
@@ -1896,7 +2159,7 @@ impl<'a> CowTx<'a> {
                 self.free_scratch(right_sid);
                 self.remove_branch_child(parent_sid, right_idx);
                 self.metrics.merges += 1;
-            } else if let Some(pivot) = find_best_branch_split(&l_ent) {
+            } else if let Some(pivot) = find_best_branch_split(&l_ent, self.compact_v3) {
                 let mut right_entries = l_ent.split_off(pivot);
                 let (prom_fence, new_r_left) = right_entries.remove(0);
                 self.scratch[left_sid] = Some(MutableNode::Branch {
@@ -2071,6 +2334,7 @@ impl<'a> CowTx<'a> {
             return Ok(root_ref);
         }
 
+        let compact_v3 = self.compact_v3;
         const PARALLEL_ENCODE_THRESHOLD: usize = 64;
         let encode_one = |item: &PendingEncode| -> Result<(PageId, AlignedPage), TreeError> {
             match item {
@@ -2086,7 +2350,9 @@ impl<'a> CowTx<'a> {
                     leftmost,
                     entries,
                 } => {
-                    let page = encode_branch_page(*level, *own_ref, *leftmost, entries)?;
+                    let page = encode_branch_page_for_format(
+                        compact_v3, *level, *own_ref, *leftmost, entries,
+                    )?;
                     Ok((own_ref.id, page))
                 }
             }
@@ -2145,8 +2411,8 @@ enum PendingEncode {
     },
 }
 
-/// Build an initial generation-0 tree from sorted `(DbKey, Vec<u8>)` entries without retiring
-/// any prior pages (used by `Database::create`).
+/// Build an initial generation-0 Format v1/v2 tree from sorted `(DbKey, Vec<u8>)` entries without
+/// retiring any prior pages (used by `Database::create` / `Database::create_v2`).
 pub fn build_initial_tree(
     ops: &[(DbKey, TreeOp)],
     store: &dyn PageStore,
@@ -2154,7 +2420,7 @@ pub fn build_initial_tree(
     allocator: &mut EpochAllocator,
     generation: u64,
 ) -> Result<TreeCommitOutput, TreeError> {
-    let mut tx = CowTx::new(store, cache, allocator.next_id());
+    let mut tx = CowTx::new(store, cache, allocator.next_id(), false);
     let root_sid = tx.alloc_scratch(MutableNode::Data {
         entries: Vec::new(),
     });
@@ -2193,8 +2459,31 @@ pub fn build_initial_tree(
     })
 }
 
+/// Build an initial generation-0 Format v3 tree (`PageKind::FanOut` root + compact `BranchV3`
+/// subtrees) without retiring any prior pages (used by `Database::create_v3`).
+pub fn build_initial_fanout_tree(
+    allocator: &mut EpochAllocator,
+    generation: u64,
+) -> Result<TreeCommitOutput, TreeError> {
+    let pid = allocator.alloc_one_with_lifetime(0, PageLifetime::Hot);
+    let own_ref = PageRef::new(pid, generation);
+    let fanout = FanOutPage::empty(own_ref);
+    let encoded = fanout.encode()?;
+    let metrics = MutationMetrics {
+        dirty_pages: 1,
+        ..Default::default()
+    };
+    Ok(TreeCommitOutput {
+        new_root: own_ref,
+        dirty_pages: vec![(pid, encoded)],
+        retired_pages: Vec::new(),
+        metrics,
+    })
+}
+
 /// Apply storage wipes followed by sorted `(DbKey, TreeOp)` mutations to `root` in a single
-/// CoW checkpoint transaction.
+/// CoW checkpoint transaction (transparently supporting Format v1/v2 `Branch`/`Data` roots AND
+/// Format v3 Paprika 256-way `FanOutPage` + compact `BranchV3` roots!).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_mutations(
     root: PageRef,
@@ -2207,7 +2496,35 @@ pub fn apply_mutations(
     new_gen: u64,
     safe_floor: u64,
 ) -> Result<TreeCommitOutput, TreeError> {
-    let mut tx = CowTx::new(store, cache, max_next_id);
+    // Peek root page kind to detect Format v3 `FanOutPage`.
+    let root_ckey = CacheKey {
+        instance_id: store.instance_id(),
+        page_id: root.id,
+        birth_generation: root.birth_generation,
+    };
+    let cached_root = cache.get(root_ckey);
+    let root_page = if let Some(p) = cached_root {
+        p
+    } else {
+        let mut batch = store.read_pages(&[root.id])?;
+        batch.outcomes.pop().unwrap()?
+    };
+    if page_kind_fast(&root_page) == Some(PageKind::FanOut) {
+        let fview = FanOutPageView::decode(&root_page, Some(root), Some(max_next_id))?;
+        return apply_mutations_fanout(
+            fview.to_owned_fanout(),
+            max_next_id,
+            wiped_owners,
+            ops,
+            store,
+            cache,
+            allocator,
+            new_gen,
+            safe_floor,
+        );
+    }
+
+    let mut tx = CowTx::new(store, cache, max_next_id, false);
     let mut cur_root = NodeHandle::Committed(root);
 
     // 1. Erase old storage ranges for wiped owners first.
@@ -2268,6 +2585,234 @@ pub fn apply_mutations(
     })
 }
 
+/// Format v3 CoW mutation engine for `PageKind::FanOut` roots + compact `BranchV3` subtrees.
+///
+/// Groups wipes & mutations by `first_byte = 0..=255`, updates ONLY touched `1/256` subtrees,
+/// clears emptied buckets back to `PageRef::NULL`, and emits ONE updated `FanOutPage` root.
+#[allow(clippy::too_many_arguments)]
+fn apply_mutations_fanout(
+    mut fanout: FanOutPage,
+    max_next_id: PageId,
+    wiped_owners: &[AccountHash],
+    ops: &[(DbKey, TreeOp)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    allocator: &mut EpochAllocator,
+    new_gen: u64,
+    safe_floor: u64,
+) -> Result<TreeCommitOutput, TreeError> {
+    if wiped_owners.is_empty() && ops.is_empty() {
+        // Still produce a clean no-op CommitOutput (identical to v1/v2 empty mutation tx).
+        return Ok(TreeCommitOutput {
+            new_root: fanout.own_ref,
+            dirty_pages: Vec::new(),
+            retired_pages: Vec::new(),
+            metrics: MutationMetrics::default(),
+        });
+    }
+
+    let mut bucket_wipes: Vec<Vec<AccountHash>> = vec![Vec::new(); 256];
+    let mut bucket_ops: Vec<Vec<(DbKey, &TreeOp)>> = vec![Vec::new(); 256];
+    let mut touched = [false; 256];
+
+    for &owner in wiped_owners {
+        let b = owner.0.0[0] as usize;
+        bucket_wipes[b].push(owner);
+        touched[b] = true;
+    }
+    for (key, op) in ops {
+        let Some(b) = fanout_bucket_for_key(key) else {
+            return Err(TreeError::Page(PageError::InvalidPrefixLen(
+                key.path.len() as u8,
+            )));
+        };
+        bucket_ops[b as usize].push((*key, op));
+        touched[b as usize] = true;
+    }
+
+    let mut tx = CowTx::new(store, cache, max_next_id, true);
+    let mut dirty_roots: Vec<(usize, NodeHandle)> = Vec::new();
+    let mut any_changed = false;
+
+    for b in 0..256usize {
+        if !touched[b] {
+            continue;
+        }
+        let orig_ref = fanout.children[b];
+        let mut cur_handle: Option<NodeHandle> = if orig_ref.is_null() {
+            None
+        } else {
+            Some(NodeHandle::Committed(orig_ref))
+        };
+
+        // 1. Wipes in bucket `b`.
+        if let Some(mut h) = cur_handle {
+            for &owner in &bucket_wipes[b] {
+                let (lo, hi) = DbKey::storage_range_bounds(owner);
+                h = tx.apply_range_delete(h, &lo, &hi)?;
+                h = tx.collapse_root(h)?;
+            }
+            cur_handle = Some(h);
+        }
+
+        // 2. Sorted ops in bucket `b`.
+        for &(key, op) in &bucket_ops[b] {
+            match cur_handle {
+                None => {
+                    if matches!(op, TreeOp::Delete) {
+                        continue;
+                    }
+                    let sid = tx.alloc_scratch(MutableNode::Data {
+                        entries: Vec::new(),
+                    });
+                    let (updated, promoted) = tx.apply_op(NodeHandle::Dirty(sid), &key, op)?;
+                    debug_assert!(promoted.is_empty());
+                    cur_handle = Some(updated);
+                }
+                Some(h) => {
+                    let (updated, promoted) = tx.apply_op(h, &key, op)?;
+                    let next_h = if promoted.is_empty() {
+                        updated
+                    } else {
+                        let child_level = match updated {
+                            NodeHandle::Dirty(sid) => match tx.scratch[sid].as_ref().unwrap() {
+                                MutableNode::Data { .. } => 0,
+                                MutableNode::Branch { level, .. } => *level,
+                            },
+                            NodeHandle::Committed(r) => {
+                                let page = tx.read_committed(r)?;
+                                KvPageView::decode(&page, Some(r), None, Some(max_next_id))?
+                                    .header
+                                    .tree_level
+                            }
+                        };
+                        let new_sid = tx.alloc_scratch(MutableNode::Branch {
+                            level: child_level + 1,
+                            leftmost: updated,
+                            entries: promoted,
+                        });
+                        NodeHandle::Dirty(new_sid)
+                    };
+                    cur_handle = Some(tx.collapse_root(next_h)?);
+                }
+            }
+        }
+
+        match cur_handle {
+            None => {}
+            Some(NodeHandle::Committed(r)) => {
+                debug_assert_eq!(r, orig_ref);
+            }
+            Some(NodeHandle::Dirty(sid)) => {
+                any_changed = true;
+                // If the entire bucket became empty, clear the FanOut slot back to NULL!
+                if let Some(MutableNode::Data { entries }) = tx.scratch[sid].as_ref()
+                    && entries.is_empty()
+                {
+                    tx.free_scratch(sid);
+                    fanout.children[b] = PageRef::NULL;
+                    fanout.child_levels[b] = 0;
+                    continue;
+                }
+                let new_lvl = match tx.scratch[sid].as_ref().unwrap() {
+                    MutableNode::Data { .. } => 0,
+                    MutableNode::Branch { level, .. } => *level,
+                };
+                fanout.child_levels[b] = new_lvl;
+                dirty_roots.push((b, NodeHandle::Dirty(sid)));
+            }
+        }
+    }
+
+    if !any_changed {
+        return Ok(TreeCommitOutput {
+            new_root: fanout.own_ref,
+            dirty_pages: Vec::new(),
+            retired_pages: Vec::new(),
+            metrics: MutationMetrics::default(),
+        });
+    }
+
+    // Finalize all dirty subtrees in one batch + emit new FanOutPage root (PageLifetime::Hot)!
+    let mut pending = Vec::new();
+    for (b, h) in dirty_roots {
+        let new_sub_ref = tx.plan_finalize(h, allocator, new_gen, safe_floor, &mut pending, true);
+        fanout.children[b] = new_sub_ref;
+    }
+
+    let old_fanout_id = fanout.own_ref.id;
+    tx.retired_pages.push(old_fanout_id);
+    let new_fanout_pid = allocator.alloc_one_with_lifetime(safe_floor, PageLifetime::Hot);
+    let new_fanout_ref = PageRef::new(new_fanout_pid, new_gen);
+    fanout.own_ref = new_fanout_ref;
+    let encoded_fanout = fanout.encode()?;
+
+    let mut dirty_pages = Vec::with_capacity(pending.len() + 1);
+    let encode_one = |item: &PendingEncode| -> Result<(PageId, AlignedPage), TreeError> {
+        match item {
+            PendingEncode::Data { own_ref, entries } => {
+                let slice_entries: Vec<(DbKey, &[u8])> =
+                    entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+                let page = encode_data_page(*own_ref, &slice_entries)?;
+                Ok((own_ref.id, page))
+            }
+            PendingEncode::Branch {
+                level,
+                own_ref,
+                leftmost,
+                entries,
+            } => {
+                let page =
+                    encode_branch_page_for_format(true, *level, *own_ref, *leftmost, entries)?;
+                Ok((own_ref.id, page))
+            }
+        }
+    };
+    const PARALLEL_ENCODE_THRESHOLD: usize = 64;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    if pending.len() >= PARALLEL_ENCODE_THRESHOLD && threads > 1 {
+        let chunk_size = pending.len().div_ceil(threads);
+        let chunk_results: Vec<Result<Vec<(PageId, AlignedPage)>, TreeError>> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = pending
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for item in chunk {
+                                out.push(encode_one(item)?);
+                            }
+                            Ok(out)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+        for chunk_res in chunk_results {
+            dirty_pages.extend(chunk_res?);
+        }
+    } else {
+        for item in &pending {
+            dirty_pages.push(encode_one(item)?);
+        }
+    }
+    dirty_pages.push((new_fanout_pid, encoded_fanout));
+    dirty_pages.sort_unstable_by_key(|(pid, _)| *pid);
+
+    tx.metrics.dirty_pages = dirty_pages.len() as u64;
+    tx.metrics.retired_pages = tx.retired_pages.len() as u64;
+
+    Ok(TreeCommitOutput {
+        new_root: new_fanout_ref,
+        dirty_pages,
+        retired_pages: tx.retired_pages,
+        metrics: tx.metrics,
+    })
+}
+
 /// Evaluate all feasible nonempty data-page split points, minimizing `max(left_bytes, right_bytes)`
 /// and breaking ties at the smaller index (ARCHITECTURE.md §3).
 fn find_best_data_split(entries: &[(DbKey, Vec<u8>)]) -> Option<usize> {
@@ -2317,18 +2862,19 @@ fn split_data_entries_to_fit(entries: Vec<(DbKey, Vec<u8>)>) -> Vec<Vec<(DbKey, 
 /// Evaluate feasible branch pivots `j` where left has `>= 2` children (`entries[..j]`, so `j >= 1`)
 /// and right has `>= 2` children (`entries[j+1..]`, so `entries.len() - 1 - j >= 1`),
 /// minimizing `max(left_bytes, right_bytes)` (ARCHITECTURE.md §3).
-fn find_best_branch_split(entries: &[(DbKey, NodeHandle)]) -> Option<usize> {
+fn find_best_branch_split(entries: &[(DbKey, NodeHandle)], compact_v3: bool) -> Option<usize> {
     if entries.len() < 3 {
         return None;
     }
     let mut best: Option<(usize, usize)> = None;
     for pivot in 1..entries.len() - 1 {
-        let l_sz = encoded_directory_page_bytes(pivot, |i| (entries[i].0, 16));
+        let l_sz = encoded_branch_page_bytes_for_format(compact_v3, pivot, |i| entries[i].0);
         if l_sz > PAGE_SIZE {
             break;
         }
         let r_len = entries.len() - pivot - 1;
-        let r_sz = encoded_directory_page_bytes(r_len, |i| (entries[pivot + 1 + i].0, 16));
+        let r_sz =
+            encoded_branch_page_bytes_for_format(compact_v3, r_len, |i| entries[pivot + 1 + i].0);
         if r_sz <= PAGE_SIZE {
             let max_sz = l_sz.max(r_sz);
             if best.is_none_or(|(b_sz, _)| max_sz < b_sz) {
@@ -2344,12 +2890,13 @@ type BranchSplitPart = (Option<DbKey>, NodeHandle, Vec<(DbKey, NodeHandle)>);
 fn split_branch_to_fit(
     leftmost: NodeHandle,
     entries: Vec<(DbKey, NodeHandle)>,
+    compact_v3: bool,
 ) -> Vec<BranchSplitPart> {
-    let sz = encoded_directory_page_bytes(entries.len(), |i| (entries[i].0, 16));
+    let sz = encoded_branch_page_bytes_for_format(compact_v3, entries.len(), |i| entries[i].0);
     if sz <= PAGE_SIZE {
         return vec![(None, leftmost, entries)];
     }
-    if let Some(pivot) = find_best_branch_split(&entries) {
+    if let Some(pivot) = find_best_branch_split(&entries, compact_v3) {
         let mut left = entries;
         let mut right = left.split_off(pivot);
         let (prom_fence, r_left) = right.remove(0);
@@ -2359,8 +2906,8 @@ fn split_branch_to_fit(
     let mut left = entries;
     let mut right = left.split_off(mid);
     let (prom_fence, r_left) = right.remove(0);
-    let mut out = split_branch_to_fit(leftmost, left);
-    let mut r_parts = split_branch_to_fit(r_left, right);
+    let mut out = split_branch_to_fit(leftmost, left, compact_v3);
+    let mut r_parts = split_branch_to_fit(r_left, right, compact_v3);
     r_parts[0].0 = Some(prom_fence);
     out.extend(r_parts);
     out
@@ -2379,6 +2926,19 @@ pub fn collect_tree_stats(
     while let Some(page_ref) = stack.pop() {
         let batch = store.read_pages(&[page_ref.id])?;
         let page = batch.outcomes.into_iter().next().unwrap()?;
+        if page_kind_fast(&page) == Some(PageKind::FanOut) {
+            let fview = FanOutPageView::decode(&page, Some(page_ref), Some(max_next_id))?;
+            if stats.height == 0 {
+                stats.height = fview.header.tree_level + 1;
+            }
+            total_occupied += fview.header.hi as u64;
+            stats.physical_bytes += PAGE_SIZE as u64;
+            stats.branch_pages += 1;
+            for (_, child_ref, _) in fview.iter_non_null() {
+                stack.push(child_ref);
+            }
+            continue;
+        }
         let view = KvPageView::decode(&page, Some(page_ref), None, Some(max_next_id))?;
         if stats.height == 0 {
             stats.height = view.header.tree_level + 1;
@@ -2395,12 +2955,11 @@ pub fn collect_tree_stats(
                     stats.logical_bytes += (k.path.packed_len() + 1 + v.len()) as u64;
                 }
             }
-            PageKind::Branch => {
+            PageKind::Branch | PageKind::BranchV3 => {
                 stats.branch_pages += 1;
                 stack.push(view.header.aux_ref);
                 for i in 0..view.len() {
-                    let (_, val) = view.entry(i);
-                    stack.push(PageRef::decode(val));
+                    stack.push(view.child_ref_at(i));
                 }
             }
             _ => {}
@@ -2448,7 +3007,116 @@ pub fn compact_underfilled(
     let target_max_bytes = (PAGE_SIZE * target_fill_pct.clamp(50, 95) as usize) / 100;
     let underfill_bytes = (PAGE_SIZE * 60) / 100;
 
-    let mut tx = CowTx::new(store, cache, max_next_id);
+    // Detect Format v3 `FanOutPage` root and compact non-null subtrees seamlessly!
+    let root_ckey = CacheKey {
+        instance_id: store.instance_id(),
+        page_id: root.id,
+        birth_generation: root.birth_generation,
+    };
+    let root_page = if let Some(p) = cache.get(root_ckey) {
+        p
+    } else {
+        let mut batch = store.read_pages(&[root.id])?;
+        batch.outcomes.pop().unwrap()?
+    };
+    if page_kind_fast(&root_page) == Some(PageKind::FanOut) {
+        let fview = FanOutPageView::decode(&root_page, Some(root), Some(max_next_id))?;
+        let mut fanout = fview.to_owned_fanout();
+        let mut tx = CowTx::new(store, cache, max_next_id, true);
+        let mut pages_scanned = 1u64;
+        let mut pages_merged = 0u64;
+        let relocate_above = allocator.lowest_eligible_free_id(safe_floor);
+        let mut dirty_roots: Vec<(usize, NodeHandle)> = Vec::new();
+
+        for b in 0..256usize {
+            if (pages_merged as usize) >= max_merges {
+                break;
+            }
+            let cref = fanout.children[b];
+            if cref.is_null() {
+                continue;
+            }
+            let (new_h, changed) = compact_recursive(
+                &mut tx,
+                cref,
+                true,
+                target_max_bytes,
+                underfill_bytes,
+                relocate_above,
+                max_merges,
+                &mut pages_scanned,
+                &mut pages_merged,
+            )?;
+            if changed {
+                let collapsed = tx.collapse_root(new_h)?;
+                let new_lvl = match collapsed {
+                    NodeHandle::Dirty(sid) => match tx.scratch[sid].as_ref().unwrap() {
+                        MutableNode::Data { .. } => 0,
+                        MutableNode::Branch { level, .. } => *level,
+                    },
+                    NodeHandle::Committed(_) => fanout.child_levels[b],
+                };
+                fanout.child_levels[b] = new_lvl;
+                dirty_roots.push((b, collapsed));
+            }
+        }
+
+        if dirty_roots.is_empty() || pages_merged == 0 {
+            return Ok((None, pages_scanned, 0));
+        }
+
+        let mut pending = Vec::new();
+        for (b, h) in dirty_roots {
+            let new_sub_ref =
+                tx.plan_finalize(h, allocator, new_gen, safe_floor, &mut pending, false);
+            fanout.children[b] = new_sub_ref;
+        }
+        tx.retired_pages.push(fanout.own_ref.id);
+        let new_fanout_pid = allocator.alloc_one(safe_floor);
+        let new_fanout_ref = PageRef::new(new_fanout_pid, new_gen);
+        fanout.own_ref = new_fanout_ref;
+        let encoded_fanout = fanout.encode()?;
+
+        let mut dirty_pages = Vec::with_capacity(pending.len() + 1);
+        for item in &pending {
+            match item {
+                PendingEncode::Data { own_ref, entries } => {
+                    let slice_entries: Vec<(DbKey, &[u8])> =
+                        entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+                    dirty_pages.push((own_ref.id, encode_data_page(*own_ref, &slice_entries)?));
+                }
+                PendingEncode::Branch {
+                    level,
+                    own_ref,
+                    leftmost,
+                    entries,
+                } => {
+                    dirty_pages.push((
+                        own_ref.id,
+                        encode_branch_page_for_format(true, *level, *own_ref, *leftmost, entries)?,
+                    ));
+                }
+            }
+        }
+        dirty_pages.push((new_fanout_pid, encoded_fanout));
+        dirty_pages.sort_unstable_by_key(|(pid, _)| *pid);
+
+        tx.metrics.dirty_pages = dirty_pages.len() as u64;
+        tx.metrics.retired_pages = tx.retired_pages.len() as u64;
+        tx.metrics.merges += pages_merged;
+        return Ok((
+            Some(TreeCommitOutput {
+                new_root: new_fanout_ref,
+                dirty_pages,
+                retired_pages: tx.retired_pages,
+                metrics: tx.metrics,
+            }),
+            pages_scanned,
+            pages_merged,
+        ));
+    }
+
+    let mut tx = CowTx::new(store, cache, max_next_id, false);
     let mut pages_scanned = 0u64;
     let mut pages_merged = 0u64;
     let relocate_above = allocator.lowest_eligible_free_id(safe_floor);
@@ -2512,7 +3180,7 @@ fn compact_recursive(
     }
     let page = tx.read_committed(page_ref)?;
     let view = KvPageView::from_verified_cached_checked(&page, page_ref)?;
-    if view.header.kind != PageKind::Branch {
+    if !view.is_branch() {
         *pages_scanned += 1;
         // Relocate a single-leaf root if it sits stranded above low free holes!
         if let Some(lo) = relocate_above
@@ -3009,15 +3677,25 @@ fn collect_single_range_leaves_ordered(
     let mut cur_level: Vec<NodeItem> = vec![(start_ref, start_lvl, None, None)];
 
     while !cur_level.is_empty() {
+        // If every remaining item is already known to be a level-0 leaf, emit in exact order!
+        if cur_level.iter().all(|item| item.1 == Some(0)) {
+            out_leaves.extend(cur_level.into_iter().map(|item| item.0));
+            break;
+        }
         enum ResolvedNode {
             Leaf(PageRef),
-            Children(u8, Vec<(PageRef, Option<DbKey>, Option<DbKey>)>),
+            Children(Vec<(PageRef, u8, Option<DbKey>, Option<DbKey>)>),
         }
 
         let mut resolved: Vec<Option<ResolvedNode>> = Vec::with_capacity(cur_level.len());
         let mut cold_indices: Vec<usize> = Vec::new();
         for (idx, item) in cur_level.iter().enumerate() {
             let (page_ref, expected_level, ref p_lo, ref p_hi) = *item;
+            if expected_level == Some(0) {
+                // Already known leaf waiting for sibling higher-level buckets to finish descending.
+                resolved.push(Some(ResolvedNode::Leaf(page_ref)));
+                continue;
+            }
             let ckey = CacheKey {
                 instance_id,
                 page_id: page_ref.id,
@@ -3041,15 +3719,38 @@ fn collect_single_range_leaves_ordered(
                     }
                     let child_lvl = branch.tree_level - 1;
                     let children = if account_only {
-                        branch.overlapping_account_children(page, lo, hi, p_lo.as_ref(), p_hi.as_ref())
+                        branch
+                            .overlapping_account_children(page, lo, hi, p_lo.as_ref(), p_hi.as_ref())
+                            .into_iter()
+                            .map(|(r, cl, ch)| (r, child_lvl, cl, ch))
+                            .collect()
                     } else {
                         branch
                             .overlapping_children(page, lo, hi)
                             .into_iter()
-                            .map(|r| (r, None, None))
+                            .map(|r| (r, child_lvl, None, None))
                             .collect()
                     };
-                    return Ok(ResolvedNode::Children(child_lvl, children));
+                    return Ok(ResolvedNode::Children(children));
+                }
+                if page_kind_fast(page) == Some(PageKind::FanOut) {
+                    let fview = FanOutPageView::from_verified_cached_checked(page, page_ref)?;
+                    if let Some(exp) = expected_level
+                        && fview.header.tree_level != exp
+                    {
+                        return Err(TreeError::LevelMismatch {
+                            expected: exp,
+                            actual: fview.header.tree_level,
+                        });
+                    }
+                    let (b_lo, b_hi) = fanout_bucket_bounds(lo, hi);
+                    let mut children = Vec::new();
+                    for b in b_lo..=b_hi {
+                        if let Some((cref, clvl)) = fview.child(b) {
+                            children.push((cref, clvl, None, None));
+                        }
+                    }
+                    return Ok(ResolvedNode::Children(children));
                 }
                 let view = KvPageView::from_verified_cached_checked(page, page_ref)?;
                 if let Some(exp) = expected_level
@@ -3062,17 +3763,20 @@ fn collect_single_range_leaves_ordered(
                 }
                 match view.header.kind {
                     PageKind::Data => Ok(ResolvedNode::Leaf(page_ref)),
-                    PageKind::Branch => {
+                    PageKind::Branch | PageKind::BranchV3 => {
                         let child_lvl = view.header.tree_level - 1;
                         let children = if account_only {
                             view.overlapping_account_children(lo, hi, p_lo.as_ref(), p_hi.as_ref())
+                                .into_iter()
+                                .map(|(r, cl, ch)| (r, child_lvl, cl, ch))
+                                .collect()
                         } else {
                             view.overlapping_children(lo, hi)
                                 .into_iter()
-                                .map(|r| (r, None, None))
+                                .map(|r| (r, child_lvl, None, None))
                                 .collect()
                         };
-                        Ok(ResolvedNode::Children(child_lvl, children))
+                        Ok(ResolvedNode::Children(children))
                     }
                     other => Err(TreeError::Page(PageError::UnexpectedKind {
                         expected: PageKind::Data,
@@ -3095,6 +3799,37 @@ fn collect_single_range_leaves_ordered(
             for (idx, outcome) in cold_indices.into_iter().zip(batch.outcomes) {
                 let (page_ref, expected_level, ref p_lo, ref p_hi) = cur_level[idx];
                 let page = outcome.map_err(TreeError::Io)?;
+                if page_kind_fast(&page) == Some(PageKind::FanOut) {
+                    let fview = FanOutPageView::decode(&page, Some(page_ref), Some(max_next_id))
+                        .map_err(TreeError::Page)?;
+                    if let Some(exp) = expected_level
+                        && fview.header.tree_level != exp
+                    {
+                        return Err(TreeError::LevelMismatch {
+                            expected: exp,
+                            actual: fview.header.tree_level,
+                        });
+                    }
+                    let lvl = fview.header.tree_level;
+                    let (b_lo, b_hi) = fanout_bucket_bounds(lo, hi);
+                    let mut children = Vec::new();
+                    for b in b_lo..=b_hi {
+                        if let Some((cref, clvl)) = fview.child(b) {
+                            children.push((cref, clvl, None, None));
+                        }
+                    }
+                    cache.insert_arc(
+                        CacheKey {
+                            instance_id,
+                            page_id: page_ref.id,
+                            birth_generation: page_ref.birth_generation,
+                        },
+                        page,
+                        lvl,
+                    );
+                    resolved[idx] = Some(ResolvedNode::Children(children));
+                    continue;
+                }
                 let view = KvPageView::decode(&page, Some(page_ref), None, Some(max_next_id))
                     .map_err(TreeError::Page)?;
                 if let Some(exp) = expected_level
@@ -3108,16 +3843,20 @@ fn collect_single_range_leaves_ordered(
                 let lvl = view.header.tree_level;
                 let node = match view.header.kind {
                     PageKind::Data => ResolvedNode::Leaf(page_ref),
-                    PageKind::Branch => {
+                    PageKind::Branch | PageKind::BranchV3 => {
+                        let child_lvl = lvl - 1;
                         let children = if account_only {
                             view.overlapping_account_children(lo, hi, p_lo.as_ref(), p_hi.as_ref())
+                                .into_iter()
+                                .map(|(r, cl, ch)| (r, child_lvl, cl, ch))
+                                .collect()
                         } else {
                             view.overlapping_children(lo, hi)
                                 .into_iter()
-                                .map(|r| (r, None, None))
+                                .map(|r| (r, child_lvl, None, None))
                                 .collect()
                         };
-                        ResolvedNode::Children(lvl - 1, children)
+                        ResolvedNode::Children(children)
                     }
                     other => {
                         return Err(TreeError::Page(PageError::UnexpectedKind {
@@ -3140,19 +3879,25 @@ fn collect_single_range_leaves_ordered(
         }
 
         let mut next_level: Vec<NodeItem> = Vec::new();
+        let mut any_non_leaf = false;
         for node in resolved.into_iter().flatten() {
             match node {
-                ResolvedNode::Leaf(r) => out_leaves.push(r),
-                ResolvedNode::Children(child_lvl, children) => {
-                    if child_lvl == 0 {
-                        out_leaves.extend(children.into_iter().map(|(r, _, _)| r));
-                    } else {
-                        for (child, c_lo, c_hi) in children {
-                            next_level.push((child, Some(child_lvl), c_lo, c_hi));
+                ResolvedNode::Leaf(r) => {
+                    next_level.push((r, Some(0), None, None));
+                }
+                ResolvedNode::Children(children) => {
+                    for (child, child_lvl, c_lo, c_hi) in children {
+                        if child_lvl > 0 {
+                            any_non_leaf = true;
                         }
+                        next_level.push((child, Some(child_lvl), c_lo, c_hi));
                     }
                 }
             }
+        }
+        if !any_non_leaf {
+            out_leaves.extend(next_level.into_iter().map(|item| item.0));
+            break;
         }
         cur_level = next_level;
     }
@@ -3276,6 +4021,32 @@ pub fn collect_range_leaves_frontier(
                     return Ok(());
                 }
 
+                if page_kind_fast(page) == Some(PageKind::FanOut) {
+                    let fview = FanOutPageView::from_verified_cached_checked(page, page_ref)?;
+                    if let Some(exp) = expected_level
+                        && fview.header.tree_level != exp
+                    {
+                        return Err(TreeError::LevelMismatch {
+                            expected: exp,
+                            actual: fview.header.tree_level,
+                        });
+                    }
+                    for item in &frontier[run_start..run_end] {
+                        let (lo, hi) = &ranges[item.2];
+                        let (b_lo, b_hi) = fanout_bucket_bounds(lo, hi);
+                        for b in b_lo..=b_hi {
+                            if let Some((child, child_lvl)) = fview.child(b) {
+                                if child_lvl == 0 {
+                                    out_leaves.push(child);
+                                } else {
+                                    next_frontier.push((child, Some(child_lvl), item.2, None, None));
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+
                 let view = KvPageView::from_verified_cached_checked(page, page_ref)?;
                 if let Some(exp) = expected_level
                     && view.header.tree_level != exp
@@ -3290,7 +4061,7 @@ pub fn collect_range_leaves_frontier(
                         out_leaves.push(page_ref);
                         Ok(())
                     }
-                    PageKind::Branch => {
+                    PageKind::Branch | PageKind::BranchV3 => {
                         let child_lvl = view.header.tree_level - 1;
                         for item in &frontier[run_start..run_end] {
                             let (lo, hi) = &ranges[item.2];
@@ -3354,6 +4125,42 @@ pub fn collect_range_leaves_frontier(
                 cold_runs.into_iter().zip(batch.outcomes)
             {
                 let page = outcome.map_err(TreeError::Io)?;
+                if page_kind_fast(&page) == Some(PageKind::FanOut) {
+                    let fview = FanOutPageView::decode(&page, Some(page_ref), Some(max_next_id))
+                        .map_err(TreeError::Page)?;
+                    if let Some(exp) = expected_level
+                        && fview.header.tree_level != exp
+                    {
+                        return Err(TreeError::LevelMismatch {
+                            expected: exp,
+                            actual: fview.header.tree_level,
+                        });
+                    }
+                    let lvl = fview.header.tree_level;
+                    for item in &frontier[run_start..run_end] {
+                        let (lo, hi) = &ranges[item.2];
+                        let (b_lo, b_hi) = fanout_bucket_bounds(lo, hi);
+                        for b in b_lo..=b_hi {
+                            if let Some((child, child_lvl)) = fview.child(b) {
+                                if child_lvl == 0 {
+                                    out_leaves.push(child);
+                                } else {
+                                    next_frontier.push((child, Some(child_lvl), item.2, None, None));
+                                }
+                            }
+                        }
+                    }
+                    cache.insert_arc(
+                        CacheKey {
+                            instance_id,
+                            page_id: page_ref.id,
+                            birth_generation: page_ref.birth_generation,
+                        },
+                        page,
+                        lvl,
+                    );
+                    continue;
+                }
                 let view = KvPageView::decode(&page, Some(page_ref), None, Some(max_next_id))
                     .map_err(TreeError::Page)?;
                 if let Some(exp) = expected_level
@@ -3369,7 +4176,7 @@ pub fn collect_range_leaves_frontier(
                     PageKind::Data => {
                         out_leaves.push(page_ref);
                     }
-                    PageKind::Branch => {
+                    PageKind::Branch | PageKind::BranchV3 => {
                         let child_lvl = lvl - 1;
                         for item in &frontier[run_start..run_end] {
                             let (lo, hi) = &ranges[item.2];
@@ -3644,54 +4451,66 @@ where
         .unwrap()
         .map_err(TreeError::Io)
         .map_err(E::from)?;
-    let root_view = KvPageView::decode(&root_page, Some(physical_root), None, Some(max_next_id))
-        .map_err(TreeError::Page)
-        .map_err(E::from)?;
-
     let mut leaf_batch: Vec<PageRef> = Vec::with_capacity(LEAF_READAHEAD_BATCH);
-    let mut stack: Vec<(u8, Vec<PageRef>, usize)> = Vec::with_capacity(8);
+    // Stack frames hold `(children: Vec<(PageRef, u8)>, cursor)` so heterogeneous Format v3
+    // `FanOutPage` bucket heights stream in strict sorted key order with O(height) RAM!
+    let mut stack: Vec<(Vec<(PageRef, u8)>, usize)> = Vec::with_capacity(8);
 
-    match root_view.header.kind {
-        PageKind::Data => {
-            for i in 0..root_view.len() {
-                let (k, v) = root_view.entry(i);
-                on_entry(k, v)?;
-            }
-            return Ok(());
+    if page_kind_fast(&root_page) == Some(PageKind::FanOut) {
+        let fview = FanOutPageView::decode(&root_page, Some(physical_root), Some(max_next_id))
+            .map_err(TreeError::Page)
+            .map_err(E::from)?;
+        let children: Vec<(PageRef, u8)> = fview
+            .iter_non_null()
+            .map(|(_, cref, clvl)| (cref, clvl))
+            .collect();
+        if !children.is_empty() {
+            stack.push((children, 0));
         }
-        PageKind::Branch => {
-            let mut children = Vec::with_capacity(root_view.len() + 1);
-            children.push(root_view.header.aux_ref);
-            for i in 0..root_view.len() {
-                let (_, val) = root_view.entry(i);
-                children.push(PageRef::decode(val));
+    } else {
+        let root_view = KvPageView::decode(&root_page, Some(physical_root), None, Some(max_next_id))
+            .map_err(TreeError::Page)
+            .map_err(E::from)?;
+        match root_view.header.kind {
+            PageKind::Data => {
+                for i in 0..root_view.len() {
+                    let (k, v) = root_view.entry(i);
+                    on_entry(k, v)?;
+                }
+                return Ok(());
             }
-            let child_lvl = root_view.header.tree_level - 1;
-            stack.push((child_lvl, children, 0));
-        }
-        other => {
-            return Err(E::from(TreeError::Page(PageError::UnexpectedKind {
-                expected: PageKind::Data,
-                actual: other,
-            })));
+            PageKind::Branch | PageKind::BranchV3 => {
+                let child_lvl = root_view.header.tree_level - 1;
+                let mut children = Vec::with_capacity(root_view.len() + 1);
+                children.push((root_view.header.aux_ref, child_lvl));
+                for i in 0..root_view.len() {
+                    children.push((root_view.child_ref_at(i), child_lvl));
+                }
+                stack.push((children, 0));
+            }
+            other => {
+                return Err(E::from(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Data,
+                    actual: other,
+                })));
+            }
         }
     }
 
-    while let Some((child_lvl, children, cursor)) = stack.last_mut() {
+    while let Some((children, cursor)) = stack.last_mut() {
         if *cursor >= children.len() {
             stack.pop();
             continue;
         }
-        let next_ref = children[*cursor];
+        let (next_ref, exp_lvl) = children[*cursor];
         *cursor += 1;
 
-        if *child_lvl == 0 {
+        if exp_lvl == 0 {
             leaf_batch.push(next_ref);
             if leaf_batch.len() >= LEAF_READAHEAD_BATCH {
                 flush_leaves(&mut leaf_batch, &mut on_entry)?;
             }
         } else {
-            let exp_lvl = *child_lvl;
             let page = store
                 .read_pages(&[next_ref.id])
                 .map_err(TreeError::Io)
@@ -3701,27 +4520,28 @@ where
                 .unwrap()
                 .map_err(TreeError::Io)
                 .map_err(E::from)?;
-            let view = KvPageView::decode(
-                &page,
-                Some(next_ref),
-                Some(PageKind::Branch),
-                Some(max_next_id),
-            )
-            .map_err(TreeError::Page)
-            .map_err(E::from)?;
+            let view = KvPageView::decode(&page, Some(next_ref), None, Some(max_next_id))
+                .map_err(TreeError::Page)
+                .map_err(E::from)?;
+            if !view.is_branch() {
+                return Err(E::from(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Branch,
+                    actual: view.header.kind,
+                })));
+            }
             if view.header.tree_level != exp_lvl {
                 return Err(E::from(TreeError::LevelMismatch {
                     expected: exp_lvl,
                     actual: view.header.tree_level,
                 }));
             }
+            let sub_lvl = exp_lvl - 1;
             let mut sub_children = Vec::with_capacity(view.len() + 1);
-            sub_children.push(view.header.aux_ref);
+            sub_children.push((view.header.aux_ref, sub_lvl));
             for i in 0..view.len() {
-                let (_, val) = view.entry(i);
-                sub_children.push(PageRef::decode(val));
+                sub_children.push((view.child_ref_at(i), sub_lvl));
             }
-            stack.push((exp_lvl - 1, sub_children, 0));
+            stack.push((sub_children, 0));
         }
     }
 
@@ -3748,6 +4568,13 @@ fn dump_recursive(
 ) -> Result<(), TreeError> {
     let batch = store.read_pages(&[page_ref.id])?;
     let page = batch.outcomes.into_iter().next().unwrap()?;
+    if page_kind_fast(&page) == Some(PageKind::FanOut) {
+        let fview = FanOutPageView::decode(&page, Some(page_ref), Some(max_next_id))?;
+        for (_, cref, _) in fview.iter_non_null() {
+            dump_recursive(cref, max_next_id, store, out)?;
+        }
+        return Ok(());
+    }
     let view = KvPageView::decode(&page, Some(page_ref), None, Some(max_next_id))?;
     match view.header.kind {
         PageKind::Data => {
@@ -3756,11 +4583,10 @@ fn dump_recursive(
                 out.push((k, v.to_vec()));
             }
         }
-        PageKind::Branch => {
+        PageKind::Branch | PageKind::BranchV3 => {
             dump_recursive(view.header.aux_ref, max_next_id, store, out)?;
             for i in 0..view.len() {
-                let (_, val) = view.entry(i);
-                dump_recursive(PageRef::decode(val), max_next_id, store, out)?;
+                dump_recursive(view.child_ref_at(i), max_next_id, store, out)?;
             }
         }
         _ => {}

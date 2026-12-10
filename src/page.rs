@@ -13,10 +13,22 @@ pub const ROOT_MAGIC: &[u8; 8] = b"ETHRXDB\0";
 pub const PAGE_MAGIC: &[u8; 4] = b"EDP1";
 pub const FORMAT_MAJOR: u16 = 1;
 pub const FORMAT_MAJOR_V2: u16 = 2;
+pub const FORMAT_MAJOR_V3: u16 = 3;
 pub const FORMAT_MINOR: u16 = 0;
 pub const ROOT_HEADER_LEN: u16 = 192;
 pub const ORDINARY_HEADER_LEN: usize = 64;
 pub const DIR_SLOT_BYTES: usize = 6;
+/// Format v3 compact `BranchV3` directory slot: `[cell_off: u16, suffix_nibbles: u8, tag: u8]`.
+pub const BRANCH_V3_SLOT_BYTES: usize = 4;
+/// Format v3 compact 48-bit `(id, birth_generation)` `PageRef` (`1.0 Exabyte` address space,
+/// `2.8e14` checkpoints — full TigerBeetle misdirected & phantom write protection in 12 bytes!).
+pub const PAGE_REF_48_BYTES: usize = 12;
+pub const MAX_PAGE_REF_48_VAL: u64 = (1u64 << 48) - 1;
+/// Paprika-inspired 256-way fixed 1-byte radix upper `FanOutPage` constants.
+pub const FANOUT_CHILDREN: usize = 256;
+pub const FANOUT_REFS_OFFSET: usize = ORDINARY_HEADER_LEN;
+pub const FANOUT_LEVELS_OFFSET: usize = FANOUT_REFS_OFFSET + FANOUT_CHILDREN * PAGE_REF_48_BYTES; // 3136
+pub const FANOUT_USED_BYTES: usize = FANOUT_LEVELS_OFFSET + FANOUT_CHILDREN; // 3392
 pub const EXTENT_BYTES: usize = 24;
 pub const MAX_EXTENTS_PER_PAGE: usize = (PAGE_SIZE - ORDINARY_HEADER_LEN) / EXTENT_BYTES; // 168
 
@@ -114,6 +126,33 @@ impl PageRef {
             birth_generation,
         }
     }
+
+    /// Encode into 12 bytes (48-bit little-endian `id` + 48-bit little-endian `birth_generation`)
+    /// for Format v3 `FanOutPage` and compact `BranchV3` pages.
+    #[inline]
+    pub fn encode_48(&self, dst: &mut [u8]) -> Result<(), PageError> {
+        if self.id > MAX_PAGE_REF_48_VAL || self.birth_generation > MAX_PAGE_REF_48_VAL {
+            return Err(PageError::InvalidPageRef(*self));
+        }
+        let id_bytes = self.id.to_le_bytes();
+        let gen_bytes = self.birth_generation.to_le_bytes();
+        dst[0..6].copy_from_slice(&id_bytes[0..6]);
+        dst[6..12].copy_from_slice(&gen_bytes[0..6]);
+        Ok(())
+    }
+
+    /// Decode a 12-byte compact 48-bit `(id, birth_generation)` reference.
+    #[inline]
+    pub fn decode_48(src: &[u8]) -> Self {
+        let mut id_bytes = [0u8; 8];
+        let mut gen_bytes = [0u8; 8];
+        id_bytes[0..6].copy_from_slice(&src[0..6]);
+        gen_bytes[0..6].copy_from_slice(&src[6..12]);
+        Self {
+            id: u64::from_le_bytes(id_bytes),
+            birth_generation: u64::from_le_bytes(gen_bytes),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +162,10 @@ pub enum PageKind {
     Data = 1,
     Branch = 2,
     FreeList = 3,
+    /// Format v3 Paprika-inspired 256-way fixed 1-byte radix upper page (`O(1)` 1-byte routing).
+    FanOut = 4,
+    /// Format v3 compact B+ branch page (`4 B` slot directory + `12 B` `PageRef48`, `+30–45%` fanout).
+    BranchV3 = 5,
 }
 
 impl TryFrom<u8> for PageKind {
@@ -135,6 +178,8 @@ impl TryFrom<u8> for PageKind {
             1 => Ok(Self::Data),
             2 => Ok(Self::Branch),
             3 => Ok(Self::FreeList),
+            4 => Ok(Self::FanOut),
+            5 => Ok(Self::BranchV3),
             other => Err(PageError::InvalidKind(other)),
         }
     }
@@ -222,9 +267,13 @@ impl RootPage {
     }
 
     /// Encode with an explicit supported format major version (`FORMAT_MAJOR` = v1,
-    /// `FORMAT_MAJOR_V2` = v2 unified inline-Merkle).
+    /// `FORMAT_MAJOR_V2` = v2 unified inline-Merkle, `FORMAT_MAJOR_V3` = v3 Paprika `FanOut` +
+    /// compact `BranchV3`).
     pub fn encode_with_major(&self, format_major: u16) -> Result<AlignedPage, PageError> {
-        if format_major != FORMAT_MAJOR && format_major != FORMAT_MAJOR_V2 {
+        if format_major != FORMAT_MAJOR
+            && format_major != FORMAT_MAJOR_V2
+            && format_major != FORMAT_MAJOR_V3
+        {
             return Err(PageError::UnsupportedVersion {
                 major: format_major,
                 minor: FORMAT_MINOR,
@@ -290,7 +339,9 @@ impl RootPage {
         }
         let major = u16::from_le_bytes([b[8], b[9]]);
         let minor = u16::from_le_bytes([b[10], b[11]]);
-        if (major != FORMAT_MAJOR && major != FORMAT_MAJOR_V2) || minor != FORMAT_MINOR {
+        if (major != FORMAT_MAJOR && major != FORMAT_MAJOR_V2 && major != FORMAT_MAJOR_V3)
+            || minor != FORMAT_MINOR
+        {
             return Err(PageError::UnsupportedVersion { major, minor });
         }
         // Check required features immediately after CRC and version so a future feature that
@@ -557,6 +608,7 @@ pub struct ParsedBranch {
     pub leftmost: PageRef,
     pub prefix: NibblePath,
     dir_start: usize,
+    compact_v3: bool,
     has_hints: bool,
     hints: [u64; BRANCH_HINT_COUNT],
     hint_idx: [u16; BRANCH_HINT_COUNT],
@@ -636,10 +688,21 @@ impl ParsedBranch {
                 Ordering::Greater
             } else {
                 // Exact 64-bit tie: compare full packed suffix + tag directly in `page`.
-                let slot_off = self.dir_start + mid * DIR_SLOT_BYTES;
-                let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
-                let entry_nibbles = b[slot_off + 4] as usize;
-                let entry_tag = b[slot_off + 5];
+                let (cell_offset, entry_nibbles, entry_tag) = if self.compact_v3 {
+                    let slot_off = self.dir_start + mid * BRANCH_V3_SLOT_BYTES;
+                    (
+                        u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize,
+                        b[slot_off + 2] as usize,
+                        b[slot_off + 3],
+                    )
+                } else {
+                    let slot_off = self.dir_start + mid * DIR_SLOT_BYTES;
+                    (
+                        u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize,
+                        b[slot_off + 4] as usize,
+                        b[slot_off + 5],
+                    )
+                };
                 let entry_bytes = entry_nibbles.div_ceil(2);
                 cmp_packed_nibbles(
                     &b[cell_offset..cell_offset + entry_bytes],
@@ -691,10 +754,22 @@ impl ParsedBranch {
     #[inline]
     fn sep_key(&self, page: &AlignedPage, sep_idx: usize) -> DbKey {
         let b = &page.0;
-        let slot_off = self.dir_start + sep_idx * DIR_SLOT_BYTES;
-        let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
-        let suffix_nibbles = b[slot_off + 4] as usize;
-        let tag = KeyTag::try_from(b[slot_off + 5]).expect("validated cached branch tag");
+        let (cell_offset, suffix_nibbles, tag_byte) = if self.compact_v3 {
+            let slot_off = self.dir_start + sep_idx * BRANCH_V3_SLOT_BYTES;
+            (
+                u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize,
+                b[slot_off + 2] as usize,
+                b[slot_off + 3],
+            )
+        } else {
+            let slot_off = self.dir_start + sep_idx * DIR_SLOT_BYTES;
+            (
+                u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize,
+                b[slot_off + 4] as usize,
+                b[slot_off + 5],
+            )
+        };
+        let tag = KeyTag::try_from(tag_byte).expect("validated cached branch tag");
         let suffix_bytes = suffix_nibbles.div_ceil(2);
         let suffix =
             NibblePath::from_packed_checked(&b[cell_offset..cell_offset + suffix_bytes], suffix_nibbles)
@@ -825,6 +900,129 @@ where
         total += suffix_nibbles.div_ceil(2) + val_len;
     }
     total
+}
+
+/// Exact encoded byte size for a `BranchPage` (v1/v2 `6 B` slot + `16 B` `PageRef`) or Format v3
+/// compact `BranchV3` (`4 B` slot + `12 B` `PageRef48`, `+30–45%` higher fanout!).
+pub fn encoded_branch_page_bytes_for_format<F>(compact_v3: bool, count: usize, get_key: F) -> usize
+where
+    F: Fn(usize) -> DbKey,
+{
+    if count == 0 {
+        return ORDINARY_HEADER_LEN;
+    }
+    let first = get_key(0);
+    let last = get_key(count - 1);
+    let prefix_len = if count == 1 {
+        first.path.len()
+    } else {
+        first.path.common_prefix_len(&last.path)
+    };
+    let prefix_bytes = prefix_len.div_ceil(2);
+    let (slot_bytes, ref_bytes) = if compact_v3 {
+        (BRANCH_V3_SLOT_BYTES, PAGE_REF_48_BYTES)
+    } else {
+        (DIR_SLOT_BYTES, 16)
+    };
+    let mut total = ORDINARY_HEADER_LEN + prefix_bytes + count * slot_bytes;
+    for i in 0..count {
+        let k = get_key(i);
+        let suffix_nibbles = k.path.len() - prefix_len;
+        total += suffix_nibbles.div_ceil(2) + ref_bytes;
+    }
+    total
+}
+
+/// Encode a sorted `BranchPage` (`level >= 1`) using either Format v1/v2 (`Branch`) or Format v3
+/// compact (`BranchV3`: `4 B` slot + `12 B` `PageRef48`).
+pub fn encode_branch_page_for_format(
+    compact_v3: bool,
+    level: u8,
+    own_ref: PageRef,
+    leftmost: PageRef,
+    entries: &[(DbKey, PageRef)],
+) -> Result<AlignedPage, PageError> {
+    if compact_v3 {
+        encode_branch_v3_page(level, own_ref, leftmost, entries)
+    } else {
+        encode_branch_page(level, own_ref, leftmost, entries)
+    }
+}
+
+/// Encode a sorted Format v3 compact `BranchV3` page (`level >= 1`, `4 B` directory slot + `12 B`
+/// `PageRef48` = `+30–45%` higher fanout than Format v1/v2 `BranchPage`).
+pub fn encode_branch_v3_page(
+    level: u8,
+    own_ref: PageRef,
+    leftmost: PageRef,
+    entries: &[(DbKey, PageRef)],
+) -> Result<AlignedPage, PageError> {
+    if level == 0 {
+        return Err(PageError::InvalidTreeLevel(0));
+    }
+    if own_ref.id < 2 {
+        return Err(PageError::InvalidPageRef(own_ref));
+    }
+    if leftmost.id < 2 {
+        return Err(PageError::InvalidPageRef(leftmost));
+    }
+    for i in 1..entries.len() {
+        if entries[i - 1].0 >= entries[i].0 {
+            return Err(PageError::KeysOutOfOrder(i));
+        }
+    }
+
+    let prefix = common_prefix_of_sorted_keys(entries.len(), |i| entries[i].0);
+    let prefix_bytes = prefix.packed_bytes();
+    let dir_start = ORDINARY_HEADER_LEN + prefix_bytes.len();
+    let lo = dir_start + entries.len() * BRANCH_V3_SLOT_BYTES;
+
+    let mut total_cells = 0usize;
+    for (k, child) in entries {
+        if child.id < 2 {
+            return Err(PageError::InvalidPageRef(*child));
+        }
+        let suffix_nibbles = k.path.len() - prefix.len();
+        total_cells += suffix_nibbles.div_ceil(2) + PAGE_REF_48_BYTES;
+    }
+    if lo + total_cells > PAGE_SIZE {
+        return Err(PageError::PageOverflow {
+            needed: lo + total_cells,
+        });
+    }
+
+    let mut page = AlignedPage::zeroed();
+    let b = &mut page.0;
+    b[ORDINARY_HEADER_LEN..dir_start].copy_from_slice(prefix_bytes);
+
+    let mut cursor = PAGE_SIZE;
+    for (i, (k, child)) in entries.iter().enumerate() {
+        let suffix = k.path.slice(prefix.len(), k.path.len());
+        let suffix_packed = suffix.packed_bytes();
+        let cell_len = suffix_packed.len() + PAGE_REF_48_BYTES;
+        cursor -= cell_len;
+
+        b[cursor..cursor + suffix_packed.len()].copy_from_slice(suffix_packed);
+        child.encode_48(&mut b[cursor + suffix_packed.len()..cursor + cell_len])?;
+
+        let slot_off = dir_start + i * BRANCH_V3_SLOT_BYTES;
+        b[slot_off..slot_off + 2].copy_from_slice(&(cursor as u16).to_le_bytes());
+        b[slot_off + 2] = suffix.len() as u8;
+        b[slot_off + 3] = k.tag as u8;
+    }
+
+    let header = OrdinaryHeader {
+        kind: PageKind::BranchV3,
+        tree_level: level,
+        prefix_nibbles: prefix.len() as u8,
+        entry_count: entries.len() as u16,
+        lo: lo as u16,
+        hi: cursor as u16,
+        own_ref,
+        aux_ref: leftmost,
+    };
+    header.write_to(&mut page);
+    Ok(page)
 }
 
 /// Encode a sorted `DataPage` (level 0) into a 4 KiB `AlignedPage`.
@@ -989,7 +1187,7 @@ impl<'a> KvPageView<'a> {
                     return Err(PageError::InvalidPageRef(header.aux_ref));
                 }
             }
-            PageKind::Branch => {
+            PageKind::Branch | PageKind::BranchV3 => {
                 if header.tree_level == 0 {
                     return Err(PageError::InvalidTreeLevel(0));
                 }
@@ -1015,6 +1213,13 @@ impl<'a> KvPageView<'a> {
             }
         }
 
+        let compact_branch = header.kind == PageKind::BranchV3;
+        let slot_bytes = if compact_branch {
+            BRANCH_V3_SLOT_BYTES
+        } else {
+            DIR_SLOT_BYTES
+        };
+
         let n = header.entry_count as usize;
         if n == 0 && header.prefix_nibbles != 0 {
             return Err(PageError::InvalidPrefixLen(header.prefix_nibbles));
@@ -1024,7 +1229,7 @@ impl<'a> KvPageView<'a> {
         }
         let prefix_bytes_len = (header.prefix_nibbles as usize).div_ceil(2);
         let dir_start = ORDINARY_HEADER_LEN + prefix_bytes_len;
-        let expected_lo = dir_start + n * DIR_SLOT_BYTES;
+        let expected_lo = dir_start + n * slot_bytes;
         if expected_lo > PAGE_SIZE
             || header.lo as usize != expected_lo
             || header.hi < header.lo
@@ -1054,11 +1259,21 @@ impl<'a> KvPageView<'a> {
         let mut expected_end = PAGE_SIZE;
         let mut prev_key: Option<DbKey> = None;
         for i in 0..n {
-            let slot_off = dir_start + i * DIR_SLOT_BYTES;
-            let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]);
-            let cell_bytes = u16::from_le_bytes([b[slot_off + 2], b[slot_off + 3]]);
-            let suffix_nibbles = b[slot_off + 4] as usize;
-            let tag = KeyTag::try_from(b[slot_off + 5])?;
+            let (cell_offset, cell_bytes, suffix_nibbles, tag) = if compact_branch {
+                let slot_off = dir_start + i * BRANCH_V3_SLOT_BYTES;
+                let off = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]);
+                let sn = b[slot_off + 2] as usize;
+                let tg = KeyTag::try_from(b[slot_off + 3])?;
+                let cb = (sn.div_ceil(2) + PAGE_REF_48_BYTES) as u16;
+                (off, cb, sn, tg)
+            } else {
+                let slot_off = dir_start + i * DIR_SLOT_BYTES;
+                let off = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]);
+                let cb = u16::from_le_bytes([b[slot_off + 2], b[slot_off + 3]]);
+                let sn = b[slot_off + 4] as usize;
+                let tg = KeyTag::try_from(b[slot_off + 5])?;
+                (off, cb, sn, tg)
+            };
 
             let start = cell_offset as usize;
             let len = cell_bytes as usize;
@@ -1095,12 +1310,21 @@ impl<'a> KvPageView<'a> {
             }
             prev_key = Some(key);
 
-            if header.kind == PageKind::Branch {
+            if matches!(header.kind, PageKind::Branch | PageKind::BranchV3) {
+                let expected_ref_len = if compact_branch {
+                    PAGE_REF_48_BYTES
+                } else {
+                    16
+                };
                 let val_len = len - suffix_bytes;
-                if val_len != 16 {
+                if val_len != expected_ref_len {
                     return Err(PageError::InvalidBranchValueLen(val_len));
                 }
-                let child = PageRef::decode(&b[start + suffix_bytes..start + len]);
+                let child = if compact_branch {
+                    PageRef::decode_48(&b[start + suffix_bytes..start + len])
+                } else {
+                    PageRef::decode(&b[start + suffix_bytes..start + len])
+                };
                 if child.id < 2 || child.birth_generation > header.own_ref.birth_generation {
                     return Err(PageError::InvalidPageRef(child));
                 }
@@ -1162,15 +1386,48 @@ impl<'a> KvPageView<'a> {
         self.header.entry_count == 0
     }
 
+    #[inline]
+    pub fn is_branch(&self) -> bool {
+        matches!(self.header.kind, PageKind::Branch | PageKind::BranchV3)
+    }
+
+    #[inline]
+    fn slot_raw(&self, idx: usize) -> (usize, usize, usize, u8) {
+        let b = &self.page.0;
+        if self.header.kind == PageKind::BranchV3 {
+            let slot_off = self.dir_start + idx * BRANCH_V3_SLOT_BYTES;
+            let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
+            let suffix_nibbles = b[slot_off + 2] as usize;
+            let tag = b[slot_off + 3];
+            let cell_bytes = suffix_nibbles.div_ceil(2) + PAGE_REF_48_BYTES;
+            (cell_offset, cell_bytes, suffix_nibbles, tag)
+        } else {
+            let slot_off = self.dir_start + idx * DIR_SLOT_BYTES;
+            let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
+            let cell_bytes = u16::from_le_bytes([b[slot_off + 2], b[slot_off + 3]]) as usize;
+            let suffix_nibbles = b[slot_off + 4] as usize;
+            let tag = b[slot_off + 5];
+            (cell_offset, cell_bytes, suffix_nibbles, tag)
+        }
+    }
+
+    /// Decode child `PageRef` at directory index `idx` for both `Branch` (16 B) and `BranchV3` (12 B).
+    #[inline]
+    pub fn child_ref_at(&self, idx: usize) -> PageRef {
+        let val = self.value_at(idx);
+        if self.header.kind == PageKind::BranchV3 {
+            PageRef::decode_48(val)
+        } else {
+            PageRef::decode(val)
+        }
+    }
+
     /// Reconstruct key and value slice at directory index `idx`.
     pub fn entry(&self, idx: usize) -> (DbKey, &'a [u8]) {
         debug_assert!(idx < self.len());
         let b = &self.page.0;
-        let slot_off = self.dir_start + idx * DIR_SLOT_BYTES;
-        let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
-        let cell_bytes = u16::from_le_bytes([b[slot_off + 2], b[slot_off + 3]]) as usize;
-        let suffix_nibbles = b[slot_off + 4] as usize;
-        let tag = KeyTag::try_from(b[slot_off + 5]).unwrap();
+        let (cell_offset, cell_bytes, suffix_nibbles, tag_byte) = self.slot_raw(idx);
+        let tag = KeyTag::try_from(tag_byte).unwrap();
         let suffix_bytes = suffix_nibbles.div_ceil(2);
         let suffix =
             NibblePath::from_packed_checked(&b[cell_offset..cell_offset + suffix_bytes], suffix_nibbles)
@@ -1191,10 +1448,7 @@ impl<'a> KvPageView<'a> {
     pub fn value_at(&self, idx: usize) -> &'a [u8] {
         debug_assert!(idx < self.len());
         let b = &self.page.0;
-        let slot_off = self.dir_start + idx * DIR_SLOT_BYTES;
-        let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
-        let cell_bytes = u16::from_le_bytes([b[slot_off + 2], b[slot_off + 3]]) as usize;
-        let suffix_nibbles = b[slot_off + 4] as usize;
+        let (cell_offset, cell_bytes, suffix_nibbles, _) = self.slot_raw(idx);
         let suffix_bytes = suffix_nibbles.div_ceil(2);
         &b[cell_offset + suffix_bytes..cell_offset + cell_bytes]
     }
@@ -1204,10 +1458,7 @@ impl<'a> KvPageView<'a> {
     #[inline]
     fn cmp_entry_suffix(&self, idx: usize, target_suffix: &[u8], target_nibbles: usize, target_tag: u8) -> Ordering {
         let b = &self.page.0;
-        let slot_off = self.dir_start + idx * DIR_SLOT_BYTES;
-        let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
-        let entry_nibbles = b[slot_off + 4] as usize;
-        let entry_tag = b[slot_off + 5];
+        let (cell_offset, _, entry_nibbles, entry_tag) = self.slot_raw(idx);
         let entry_bytes_len = entry_nibbles.div_ceil(2);
         let entry_suffix = &b[cell_offset..cell_offset + entry_bytes_len];
         cmp_packed_nibbles(entry_suffix, entry_nibbles, target_suffix, target_nibbles)
@@ -1314,9 +1565,9 @@ impl<'a> KvPageView<'a> {
         lo
     }
 
-    /// Route a key through a `BranchPage`, returning child slot index `0..=len()`.
+    /// Route a key through a `BranchPage` / `BranchV3`, returning child slot index `0..=len()`.
     pub fn child_index(&self, target: &DbKey) -> usize {
-        debug_assert_eq!(self.header.kind, PageKind::Branch);
+        debug_assert!(self.is_branch());
         let n = self.len();
         if n == 0 {
             return 0;
@@ -1355,8 +1606,8 @@ impl<'a> KvPageView<'a> {
     /// Fast 1-byte `KeyTag` lookup for directory slot `idx` without decoding `NibblePath`.
     #[inline]
     pub fn entry_tag(&self, idx: usize) -> KeyTag {
-        let slot_off = self.dir_start + idx * DIR_SLOT_BYTES;
-        KeyTag::try_from(self.page.0[slot_off + 5]).expect("validated page tag")
+        let (_, _, _, tag_byte) = self.slot_raw(idx);
+        KeyTag::try_from(tag_byte).expect("validated page tag")
     }
 
     /// Return all child `PageRef`s of a `BranchPage` whose key interval overlaps `[lo, hi]` using
@@ -1369,7 +1620,7 @@ impl<'a> KvPageView<'a> {
             if idx == 0 {
                 out.push(self.header.aux_ref);
             } else {
-                out.push(PageRef::decode(self.value_at(idx - 1)));
+                out.push(self.child_ref_at(idx - 1));
             }
         }
         out
@@ -1403,7 +1654,7 @@ impl<'a> KvPageView<'a> {
                 let child = if idx == 0 {
                     self.header.aux_ref
                 } else {
-                    PageRef::decode(self.value_at(idx - 1))
+                    self.child_ref_at(idx - 1)
                 };
                 out.push((child, prev_sep, next_sep));
             }
@@ -1412,16 +1663,16 @@ impl<'a> KvPageView<'a> {
         out
     }
 
-    /// Route a key through a `BranchPage`: descend through last fence `<= key`, else `aux_ref`.
+    /// Route a key through a `BranchPage` / `BranchV3`: descend through last fence `<= key`, else `aux_ref`.
     pub fn child_for(&self, target: &DbKey) -> PageRef {
-        debug_assert_eq!(self.header.kind, PageKind::Branch);
+        debug_assert!(self.is_branch());
         let n = self.len();
         if n == 0 {
             return self.header.aux_ref;
         }
         match self.cmp_prefix_against_target(target) {
             Ordering::Greater => return self.header.aux_ref,
-            Ordering::Less => return PageRef::decode(self.value_at(n - 1)),
+            Ordering::Less => return self.child_ref_at(n - 1),
             Ordering::Equal => {}
         }
 
@@ -1451,29 +1702,31 @@ impl<'a> KvPageView<'a> {
         if lo == 0 {
             self.header.aux_ref
         } else {
-            PageRef::decode(self.value_at(lo - 1))
+            self.child_ref_at(lo - 1)
         }
     }
 
-    /// Build a compact L1-cache-resident `ParsedBranch` index for pinned upper-tree routing.
+    /// Build a compact L1-cache-resident `ParsedBranch` index for pinned upper-tree routing
+    /// (supports BOTH Format v1/v2 `Branch` and Format v3 compact `BranchV3`!).
     pub fn to_parsed_branch(&self) -> Option<ParsedBranch> {
-        if self.header.kind != PageKind::Branch {
+        if !self.is_branch() {
             return None;
         }
+        let compact_v3 = self.header.kind == PageKind::BranchV3;
         let n = self.len();
         let b = &self.page.0;
         let mut fast_keys = Vec::with_capacity(n);
         let mut children = Vec::with_capacity(n);
         for idx in 0..n {
-            let slot_off = self.dir_start + idx * DIR_SLOT_BYTES;
-            let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
-            let cell_bytes = u16::from_le_bytes([b[slot_off + 2], b[slot_off + 3]]) as usize;
-            let suffix_nibbles = b[slot_off + 4] as usize;
+            let (cell_offset, cell_bytes, suffix_nibbles, _) = self.slot_raw(idx);
             let suffix_bytes = suffix_nibbles.div_ceil(2);
             fast_keys.push(pack_first_u64_be(&b[cell_offset..cell_offset + suffix_bytes]));
-            children.push(PageRef::decode(
-                &b[cell_offset + suffix_bytes..cell_offset + cell_bytes],
-            ));
+            let raw_ref = &b[cell_offset + suffix_bytes..cell_offset + cell_bytes];
+            children.push(if compact_v3 {
+                PageRef::decode_48(raw_ref)
+            } else {
+                PageRef::decode(raw_ref)
+            });
         }
         let has_hints = n >= BRANCH_HINT_COUNT * 2;
         let mut hints = [0u64; BRANCH_HINT_COUNT];
@@ -1491,6 +1744,7 @@ impl<'a> KvPageView<'a> {
             leftmost: self.header.aux_ref,
             prefix: self.prefix,
             dir_start: self.dir_start,
+            compact_v3,
             has_hints,
             hints,
             hint_idx,
@@ -1510,14 +1764,11 @@ impl<'a> KvPageView<'a> {
             .collect()
     }
 
-    /// Return all `(DbKey, PageRef)` entries (for CoW scratch loading).
+    /// Return all `(DbKey, PageRef)` entries (for CoW scratch loading; supports `Branch` & `BranchV3`).
     pub fn to_branch_entries(&self) -> Vec<(DbKey, PageRef)> {
-        debug_assert_eq!(self.header.kind, PageKind::Branch);
+        debug_assert!(self.is_branch());
         (0..self.len())
-            .map(|i| {
-                let (k, v) = self.entry(i);
-                (k, PageRef::decode(v))
-            })
+            .map(|i| (self.entry(i).0, self.child_ref_at(i)))
             .collect()
     }
 
@@ -1666,5 +1917,300 @@ impl FreeListPage {
             next_page: header.aux_ref,
             extents,
         })
+    }
+}
+
+/// Fast 1-byte `PageKind` peek on an already-verified cached ordinary page.
+#[inline]
+pub fn page_kind_fast(page: &AlignedPage) -> Option<PageKind> {
+    PageKind::try_from(page.0[4]).ok()
+}
+
+/// Extract the 1-byte (`0..=255`) Format v3 `FanOutPage` radix bucket for `key` (nibbles `0..2`).
+/// Returns `None` iff `key.path.len() < 2`.
+#[inline]
+pub fn fanout_bucket_for_key(key: &DbKey) -> Option<u8> {
+    if key.path.len() < 2 {
+        None
+    } else {
+        Some(key.path.packed_bytes()[0])
+    }
+}
+
+/// Compute the inclusive `[b_lo, b_hi]` `FanOutPage` bucket range overlapping `[lo, hi]` for
+/// Format v3 range scans (handles short `path.len() < 2` bounds like `DbKey::min()` cleanly!).
+#[inline]
+pub fn fanout_bucket_bounds(lo: &DbKey, hi: &DbKey) -> (u8, u8) {
+    let b_lo = match lo.path.len() {
+        0 => 0u8,
+        1 => lo.path.packed_bytes()[0] & 0xF0,
+        _ => lo.path.packed_bytes()[0],
+    };
+    let b_hi = match hi.path.len() {
+        0 => 255u8,
+        1 => (hi.path.packed_bytes()[0] & 0xF0) | 0x0F,
+        _ => hi.path.packed_bytes()[0],
+    };
+    (b_lo, b_hi)
+}
+
+/// Format v3 Paprika-inspired **256-way fixed 1-byte radix `FanOutPage`** (`PageKind::FanOut = 4`).
+///
+/// Layout (`4,096` bytes):
+/// - `[0..64)`: `OrdinaryHeader` (`kind = FanOut`, `tree_level = max_child_level + 1` or `1`,
+///   `prefix_nibbles = 0`, `entry_count = active_buckets`, `lo = 64`, `hi = 3392`, `crc32c`).
+/// - `[64..3136)`: `256 × 12 B` packed `PageRef48` child table (`PageRef::NULL` = empty bucket).
+/// - `[3136..3392)`: `256 × 1 B` `child_levels` table (`0` = `DataPage`, `k >= 1` = `BranchV3`).
+/// - `[3392..4096)`: `704 B` reserved zeroed (strictly checked on decode).
+///
+/// Gives `O(1)` 1-byte root routing (zero binary search, zero separator comparisons) and partitions
+/// Ethereum state into `256` independent CoW `BranchV3` subtrees!
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FanOutPage {
+    pub own_ref: PageRef,
+    pub children: [PageRef; FANOUT_CHILDREN],
+    pub child_levels: [u8; FANOUT_CHILDREN],
+}
+
+impl FanOutPage {
+    /// Create an empty Format v3 root `FanOutPage` (`0` active buckets).
+    pub fn empty(own_ref: PageRef) -> Self {
+        Self {
+            own_ref,
+            children: [PageRef::NULL; FANOUT_CHILDREN],
+            child_levels: [0u8; FANOUT_CHILDREN],
+        }
+    }
+
+    #[inline]
+    pub fn child(&self, bucket: u8) -> Option<(PageRef, u8)> {
+        let r = self.children[bucket as usize];
+        if r.is_null() {
+            None
+        } else {
+            Some((r, self.child_levels[bucket as usize]))
+        }
+    }
+
+    /// Computed `tree_level` (`max_active_child_level + 1`, or `1` when empty).
+    #[inline]
+    pub fn tree_level(&self) -> u8 {
+        let mut max_child: Option<u8> = None;
+        for i in 0..FANOUT_CHILDREN {
+            if !self.children[i].is_null() {
+                let lvl = self.child_levels[i];
+                max_child = Some(max_child.map_or(lvl, |m| m.max(lvl)));
+            }
+        }
+        max_child.map_or(1, |m| m.saturating_add(1))
+    }
+
+    /// Number of non-empty radix buckets (`0..=256`).
+    #[inline]
+    pub fn active_count(&self) -> u16 {
+        let mut n = 0u16;
+        for r in &self.children {
+            if !r.is_null() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub fn encode(&self) -> Result<AlignedPage, PageError> {
+        if self.own_ref.id < 2 {
+            return Err(PageError::InvalidPageRef(self.own_ref));
+        }
+        let mut page = AlignedPage::zeroed();
+        let b = &mut page.0;
+        let mut active = 0u16;
+        let mut max_child: Option<u8> = None;
+
+        for i in 0..FANOUT_CHILDREN {
+            let child = self.children[i];
+            let lvl = self.child_levels[i];
+            if child.is_null() {
+                if lvl != 0 {
+                    return Err(PageError::InvalidTreeLevel(lvl));
+                }
+                continue;
+            }
+            if child.id < 2 || child.birth_generation > self.own_ref.birth_generation {
+                return Err(PageError::InvalidPageRef(child));
+            }
+            let off = FANOUT_REFS_OFFSET + i * PAGE_REF_48_BYTES;
+            child.encode_48(&mut b[off..off + PAGE_REF_48_BYTES])?;
+            b[FANOUT_LEVELS_OFFSET + i] = lvl;
+            active += 1;
+            max_child = Some(max_child.map_or(lvl, |m| m.max(lvl)));
+        }
+
+        let header = OrdinaryHeader {
+            kind: PageKind::FanOut,
+            tree_level: max_child.map_or(1, |m| m.saturating_add(1)),
+            prefix_nibbles: 0,
+            entry_count: active,
+            lo: FANOUT_REFS_OFFSET as u16,
+            hi: FANOUT_USED_BYTES as u16,
+            own_ref: self.own_ref,
+            aux_ref: PageRef::NULL,
+        };
+        header.write_to(&mut page);
+        Ok(page)
+    }
+
+    pub fn decode(
+        page: &AlignedPage,
+        expected_ref: Option<PageRef>,
+        max_next_id: Option<PageId>,
+    ) -> Result<Self, PageError> {
+        let view = FanOutPageView::decode(page, expected_ref, max_next_id)?;
+        let mut children = [PageRef::NULL; FANOUT_CHILDREN];
+        let mut child_levels = [0u8; FANOUT_CHILDREN];
+        for (bucket, cref, lvl) in view.iter_non_null() {
+            children[bucket as usize] = cref;
+            child_levels[bucket as usize] = lvl;
+        }
+        Ok(Self {
+            own_ref: view.header.own_ref,
+            children,
+            child_levels,
+        })
+    }
+}
+
+/// Zero-copy verified borrowed view over a Format v3 `FanOutPage`.
+#[derive(Clone, Copy, Debug)]
+pub struct FanOutPageView<'a> {
+    pub header: OrdinaryHeader,
+    page: &'a AlignedPage,
+}
+
+impl<'a> FanOutPageView<'a> {
+    /// Decode and fully verify CRC32C, `own_ref`, reserved zero bytes, `entry_count`, and every
+    /// non-null child `PageRef48` against `own_ref.birth_generation` & `max_next_id`.
+    pub fn decode(
+        page: &'a AlignedPage,
+        expected_ref: Option<PageRef>,
+        max_next_id: Option<PageId>,
+    ) -> Result<Self, PageError> {
+        let header = OrdinaryHeader::decode_and_verify(page, expected_ref)?;
+        if header.kind != PageKind::FanOut {
+            return Err(PageError::UnexpectedKind {
+                expected: PageKind::FanOut,
+                actual: header.kind,
+            });
+        }
+        if header.tree_level == 0 {
+            return Err(PageError::InvalidTreeLevel(0));
+        }
+        if header.prefix_nibbles != 0 {
+            return Err(PageError::InvalidPrefixLen(header.prefix_nibbles));
+        }
+        if !header.aux_ref.is_null() {
+            return Err(PageError::InvalidPageRef(header.aux_ref));
+        }
+        if header.lo as usize != FANOUT_REFS_OFFSET || header.hi as usize != FANOUT_USED_BYTES {
+            return Err(PageError::InvalidDirectoryBounds {
+                lo: header.lo,
+                hi: header.hi,
+                expected_lo: FANOUT_REFS_OFFSET,
+            });
+        }
+        let b = &page.0;
+        if b[FANOUT_USED_BYTES..PAGE_SIZE].iter().any(|&x| x != 0) {
+            return Err(PageError::NonZeroPadding);
+        }
+
+        let mut active = 0u16;
+        let mut max_child: Option<u8> = None;
+        for i in 0..FANOUT_CHILDREN {
+            let off = FANOUT_REFS_OFFSET + i * PAGE_REF_48_BYTES;
+            let child = PageRef::decode_48(&b[off..off + PAGE_REF_48_BYTES]);
+            let lvl = b[FANOUT_LEVELS_OFFSET + i];
+            if child.is_null() {
+                if lvl != 0 {
+                    return Err(PageError::InvalidTreeLevel(lvl));
+                }
+                continue;
+            }
+            if child.id < 2 || child.birth_generation > header.own_ref.birth_generation {
+                return Err(PageError::InvalidPageRef(child));
+            }
+            if let Some(next_id) = max_next_id
+                && child.id >= next_id
+            {
+                return Err(PageError::PageRefOutOfBounds {
+                    page_ref: child,
+                    next_id,
+                });
+            }
+            active += 1;
+            max_child = Some(max_child.map_or(lvl, |m| m.max(lvl)));
+        }
+        if active != header.entry_count {
+            return Err(PageError::InvalidDirectoryBounds {
+                lo: header.lo,
+                hi: header.hi,
+                expected_lo: active as usize,
+            });
+        }
+        let expected_tree_level = max_child.map_or(1, |m| m.saturating_add(1));
+        if header.tree_level != expected_tree_level {
+            return Err(PageError::InvalidTreeLevel(header.tree_level));
+        }
+        Ok(Self { header, page })
+    }
+
+    /// O(1) view over an immutable cached `FanOutPage` already verified upon cache admission.
+    #[inline]
+    pub fn from_verified_cached_checked(
+        page: &'a AlignedPage,
+        expected_ref: PageRef,
+    ) -> Result<Self, PageError> {
+        let header = OrdinaryHeader::decode_verified_fast(page, Some(expected_ref))?;
+        if header.kind != PageKind::FanOut {
+            return Err(PageError::UnexpectedKind {
+                expected: PageKind::FanOut,
+                actual: header.kind,
+            });
+        }
+        Ok(Self { header, page })
+    }
+
+    /// O(1) 1-byte radix lookup returning `Some((child_ref, child_tree_level))` for `first_byte`.
+    #[inline]
+    pub fn child(&self, first_byte: u8) -> Option<(PageRef, u8)> {
+        let idx = first_byte as usize;
+        let off = FANOUT_REFS_OFFSET + idx * PAGE_REF_48_BYTES;
+        let child = PageRef::decode_48(&self.page.0[off..off + PAGE_REF_48_BYTES]);
+        if child.is_null() {
+            None
+        } else {
+            Some((child, self.page.0[FANOUT_LEVELS_OFFSET + idx]))
+        }
+    }
+
+    /// Iterate all non-null `(bucket_byte, child_ref, child_tree_level)` entries in ascending order.
+    pub fn iter_non_null(&self) -> impl Iterator<Item = (u8, PageRef, u8)> + '_ {
+        (0..FANOUT_CHILDREN).filter_map(|i| {
+            let b = i as u8;
+            self.child(b).map(|(r, lvl)| (b, r, lvl))
+        })
+    }
+
+    /// Clone into an owned mutable `FanOutPage` for CoW updates.
+    pub fn to_owned_fanout(&self) -> FanOutPage {
+        let mut children = [PageRef::NULL; FANOUT_CHILDREN];
+        let mut child_levels = [0u8; FANOUT_CHILDREN];
+        for (bucket, cref, lvl) in self.iter_non_null() {
+            children[bucket as usize] = cref;
+            child_levels[bucket as usize] = lvl;
+        }
+        FanOutPage {
+            own_ref: self.header.own_ref,
+            children,
+            child_levels,
+        }
     }
 }

@@ -26,7 +26,7 @@ use crate::bulk::{BulkConfig, BulkError, BulkLoadStats};
 use crate::codec::{AccountState, rlp_decode_u256};
 use crate::db::{
     At, Batch, BulkFlatAccount, Config, Database, DbError, Durable, FlatBlockUpdate, ReadSnapshot,
-    Result, V2CommitReceipt, Visible,
+    Result, V2BlockCommitSession, V2CommitReceipt, Visible,
 };
 use crate::diff::{
     DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key,
@@ -547,6 +547,19 @@ impl EthrexStateStore {
             sorted_accounts,
         )?;
         Ok((Self::new(Arc::new(db)), stats, root))
+    }
+
+    /// Begin a streaming Format v2 block commit session overlapping background page prefetching &
+    /// speculative per-contract `storage_root` merkleization with `ethrex` EVM execution (`exec`).
+    #[inline]
+    pub fn begin_v2_block_session(
+        &self,
+        parent: BlockId,
+        block_number: u64,
+        block_hash: H256,
+    ) -> Result<V2BlockCommitSession<'_>> {
+        self.db
+            .begin_v2_block_session(parent, block_number, block_hash)
     }
 
     /// Format v2 Unified Inline-Merkle block commit: accepts raw ordered `EthrexAccountUpdate`s

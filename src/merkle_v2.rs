@@ -13,6 +13,7 @@
 //!    deletions (branch collapse), and `SELFDESTRUCT` storage wipes.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use thiserror::Error;
 
@@ -33,14 +34,15 @@ pub const LARGE_STORAGE_ANCHOR_DEPTH: usize = 1;
 
 /// Threshold (number of slots in an account) above which Format v2 maintains adaptive per-account
 /// `Tag 5` storage anchors instead of hashing the single co-located page directly.
-pub const STORAGE_ANCHOR_THRESHOLD: usize = 64;
+pub const STORAGE_ANCHOR_THRESHOLD: usize = 20;
 
 /// Adaptive split threshold for Format v2 `Tag 4` state buckets: buckets exceeding this count
-/// automatically split into 16 child `Tag 4` anchors at `depth + 1` (up to `MAX_ADAPTIVE_DEPTH`).
-pub const ADAPTIVE_STATE_SPLIT_THRESHOLD: usize = 128;
+/// automatically split into 16 inline child summaries (`SplitBranch16`) at `depth + 1` (up to
+/// `MAX_ADAPTIVE_DEPTH`), keeping dirty bucket scans to ~5–18 accounts instead of ~88–128!
+pub const ADAPTIVE_STATE_SPLIT_THRESHOLD: usize = 20;
 
-/// Adaptive split threshold for Format v2 `Tag 5` storage buckets on mega-contracts (USDT/WETH).
-pub const ADAPTIVE_STORAGE_SPLIT_THRESHOLD: usize = 64;
+/// Adaptive split threshold for Format v2 `Tag 5` storage buckets on contracts (USDT/WETH/ERC20).
+pub const ADAPTIVE_STORAGE_SPLIT_THRESHOLD: usize = 20;
 
 /// Maximum adaptive anchor depth (`16^6 = 16.7M` buckets => ~18 entries / 1 page even at 300M rows).
 pub const MAX_ADAPTIVE_DEPTH: usize = 6;
@@ -170,12 +172,48 @@ pub enum SubtreeSummary {
         branch_path: NibblePath,
         branch_ref: MptChildRef,
     },
+    /// Inline-16 adaptive split anchor (wire tag `4`): identical MPT semantics to `BranchAt` /
+    /// `SplitBranchAt`, AND embeds all 16 direct child summaries (`prefix || 0..15`, each stored in
+    /// compact non-nested form `Empty | SingleLeaf | BranchAt | SplitBranchAt`, ~600 B typical /
+    /// `<= 2.4 KiB` worst case) directly inside the parent anchor.
+    ///
+    /// Eliminates ALL 15 sibling anchor B+ tree lookups on every incremental dirty update!
+    SplitBranch16 {
+        branch_path: NibblePath,
+        branch_ref: MptChildRef,
+        children: Arc<[SubtreeSummary; 16]>,
+    },
 }
 
 impl SubtreeSummary {
     #[inline]
     pub fn is_split(&self) -> bool {
-        matches!(self, Self::SplitBranchAt { .. })
+        matches!(self, Self::SplitBranchAt { .. } | Self::SplitBranch16 { .. })
+    }
+
+    #[inline]
+    pub fn inline_children(&self) -> Option<&[SubtreeSummary; 16]> {
+        match self {
+            Self::SplitBranch16 { children, .. } => Some(children),
+            _ => None,
+        }
+    }
+
+    /// Return a strictly non-nested compact summary (`<= 147 B`, never `SplitBranch16`) suitable
+    /// for embedding inside a parent `SplitBranch16::children` slot or upper cache levels.
+    #[inline]
+    pub fn compact_child(&self) -> Self {
+        match self {
+            Self::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                ..
+            } => Self::SplitBranchAt {
+                branch_path: *branch_path,
+                branch_ref: *branch_ref,
+            },
+            other => other.clone(),
+        }
     }
 
     #[inline]
@@ -192,8 +230,35 @@ impl SubtreeSummary {
         }
     }
 
+    /// Wrap a combined `BranchAt`/`SplitBranchAt`/`SplitBranch16` with its 16 compact direct
+    /// child summaries into a `SplitBranch16` (zero sibling anchor reads on subsequent updates!).
+    pub fn into_split16(self, children: &[SubtreeSummary; 16]) -> Self {
+        let compact: Arc<[SubtreeSummary; 16]> =
+            Arc::new(std::array::from_fn(|i| children[i].compact_child()));
+        match self {
+            Self::BranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | Self::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | Self::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                ..
+            } => Self::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                children: compact,
+            },
+            other => other,
+        }
+    }
+
     /// Compact binary wire encoding for Format v2 `Tag 4` / `Tag 5` anchor records.
-    /// Typical size for a populated bucket (`BranchAt`/`SplitBranchAt`): **35–42 bytes**!
+    /// Typical size: `35–42 B` (`BranchAt`) or `~600 B` (`SplitBranch16` with 16 inline children).
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Self::Empty => vec![0u8],
@@ -236,6 +301,36 @@ impl SubtreeSummary {
                     MptChildRef::Empty => {
                         out.push(0xffu8);
                     }
+                }
+                out
+            }
+            Self::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                children,
+            } => {
+                let p_bytes = branch_path.packed_bytes();
+                let mut out = Vec::with_capacity(2 + p_bytes.len() + 33 + 16 * 40);
+                out.push(4u8);
+                out.push(branch_path.len() as u8);
+                out.extend_from_slice(p_bytes);
+                match *branch_ref {
+                    MptChildRef::Hash(h) => {
+                        out.push(0u8);
+                        out.extend_from_slice(h.as_bytes());
+                    }
+                    MptChildRef::Inline { len, bytes } => {
+                        out.push(len);
+                        out.extend_from_slice(&bytes[..len as usize]);
+                    }
+                    MptChildRef::Empty => {
+                        out.push(0xffu8);
+                    }
+                }
+                for ch in children.iter() {
+                    let enc = ch.compact_child().encode();
+                    out.extend_from_slice(&(enc.len() as u16).to_le_bytes());
+                    out.extend_from_slice(&enc);
                 }
                 out
             }
@@ -282,8 +377,8 @@ impl SubtreeSummary {
                     value_rlp: input[35..expected].to_vec(),
                 })
             }
-            2 | 3 => {
-                let is_split = input[0] == 3;
+            2..=4 => {
+                let kind_tag = input[0];
                 if input.len() < 3 {
                     return Err(CodecError::Truncated {
                         expected: 3,
@@ -302,7 +397,7 @@ impl SubtreeSummary {
                 let branch_path = NibblePath::from_packed_checked(&input[2..ref_off], plen)
                     .map_err(|_| CodecError::MalformedRlp("invalid BranchAt path"))?;
                 let tag = input[ref_off];
-                let (branch_ref, end) = if tag == 0 {
+                let (branch_ref, mut pos) = if tag == 0 {
                     let end = ref_off + 33;
                     if input.len() < end {
                         return Err(CodecError::Truncated {
@@ -328,19 +423,50 @@ impl SubtreeSummary {
                 } else {
                     return Err(CodecError::MalformedRlp("invalid BranchAt MptChildRef tag"));
                 };
-                if input.len() > end {
-                    return Err(CodecError::TrailingBytes(input.len() - end));
-                }
-                if is_split {
-                    Ok(Self::SplitBranchAt {
+                if kind_tag == 4 {
+                    let mut children_vec: Vec<SubtreeSummary> = Vec::with_capacity(16);
+                    for _ in 0..16 {
+                        if pos + 2 > input.len() {
+                            return Err(CodecError::Truncated {
+                                expected: pos + 2,
+                                actual: input.len(),
+                            });
+                        }
+                        let clen = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
+                        pos += 2;
+                        if pos + clen > input.len() {
+                            return Err(CodecError::Truncated {
+                                expected: pos + clen,
+                                actual: input.len(),
+                            });
+                        }
+                        children_vec.push(Self::decode(&input[pos..pos + clen])?);
+                        pos += clen;
+                    }
+                    if input.len() > pos {
+                        return Err(CodecError::TrailingBytes(input.len() - pos));
+                    }
+                    let arr: [SubtreeSummary; 16] = children_vec.try_into().expect("16 children");
+                    Ok(Self::SplitBranch16 {
                         branch_path,
                         branch_ref,
+                        children: Arc::new(arr),
                     })
                 } else {
-                    Ok(Self::BranchAt {
-                        branch_path,
-                        branch_ref,
-                    })
+                    if input.len() > pos {
+                        return Err(CodecError::TrailingBytes(input.len() - pos));
+                    }
+                    if kind_tag == 3 {
+                        Ok(Self::SplitBranchAt {
+                            branch_path,
+                            branch_ref,
+                        })
+                    } else {
+                        Ok(Self::BranchAt {
+                            branch_path,
+                            branch_ref,
+                        })
+                    }
                 }
             }
             _ => Err(CodecError::MalformedRlp("unknown SubtreeSummary tag")),
@@ -385,6 +511,11 @@ impl SubtreeSummary {
             | Self::SplitBranchAt {
                 branch_path,
                 branch_ref,
+            }
+            | Self::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                ..
             } => {
                 debug_assert!(branch_path.len() >= child_depth);
                 if branch_path.len() == child_depth {
@@ -417,7 +548,7 @@ pub fn combine_children(prefix: NibblePath, children: &[SubtreeSummary; 16]) -> 
     }
     match non_empty_count {
         0 => SubtreeSummary::Empty,
-        1 => children[only_idx].clone(),
+        1 => children[only_idx].compact_child(),
         _ => {
             let child_depth = prefix.len() + 1;
             let mut branch = InlineBranchNode::default();
@@ -611,6 +742,33 @@ fn compute_branch_ref_sorted_slots(
         };
     }
     branch.compute_mpt_ref()
+}
+
+/// Zero-clone borrowed variant of [`combine_children`] for fast upper-tree bubbling.
+fn combine_child_refs(prefix: NibblePath, children: &[&SubtreeSummary; 16]) -> SubtreeSummary {
+    let mut non_empty_count = 0usize;
+    let mut only_idx = 0usize;
+    for (i, ch) in children.iter().enumerate() {
+        if !matches!(ch, SubtreeSummary::Empty) {
+            non_empty_count += 1;
+            only_idx = i;
+        }
+    }
+    match non_empty_count {
+        0 => SubtreeSummary::Empty,
+        1 => children[only_idx].compact_child(),
+        _ => {
+            let child_depth = prefix.len() + 1;
+            let mut branch = InlineBranchNode::default();
+            for (i, ch) in children.iter().enumerate() {
+                branch.children[i] = ch.to_child_ref(child_depth);
+            }
+            SubtreeSummary::BranchAt {
+                branch_path: prefix,
+                branch_ref: branch.compute_mpt_ref(),
+            }
+        }
+    }
 }
 
 /// Combine a full flat slice of `16^depth` bucket summaries (`depth >= 1`) bottom-up into the
@@ -875,11 +1033,11 @@ impl V2StateAnchorCache {
         for &p2 in &dirty_l2 {
             let prefix = prefix_from_bucket_index(p2, 2);
             let base = p2 * 16;
-            let children: [SubtreeSummary; 16] = std::array::from_fn(|c| {
+            let children: [&SubtreeSummary; 16] = std::array::from_fn(|c| {
                 let idx = base + c;
-                overrides.get(&idx).unwrap_or(&self.level3[idx]).clone()
+                overrides.get(&idx).unwrap_or(&self.level3[idx])
             });
-            l2_overrides.insert(p2, combine_children(prefix, &children));
+            l2_overrides.insert(p2, combine_child_refs(prefix, &children));
             dirty_l1.push(p2 >> 4);
         }
 
@@ -890,11 +1048,11 @@ impl V2StateAnchorCache {
         for &p1 in &dirty_l1 {
             let prefix = prefix_from_bucket_index(p1, 1);
             let base = p1 * 16;
-            let children: [SubtreeSummary; 16] = std::array::from_fn(|c| {
+            let children: [&SubtreeSummary; 16] = std::array::from_fn(|c| {
                 let idx = base + c;
-                l2_overrides.get(&idx).unwrap_or(&self.level2[idx]).clone()
+                l2_overrides.get(&idx).unwrap_or(&self.level2[idx])
             });
-            l1_final[p1] = combine_children(prefix, &children);
+            l1_final[p1] = combine_child_refs(prefix, &children);
         }
 
         combine_children(NibblePath::empty(), &l1_final).to_root_hash()
@@ -1207,6 +1365,11 @@ fn emit_upper_proof(
                 | SubtreeSummary::SplitBranchAt {
                     branch_path,
                     branch_ref,
+                }
+                | SubtreeSummary::SplitBranch16 {
+                    branch_path,
+                    branch_ref,
+                    ..
                 } => {
                     if branch_path.len() > start_depth {
                         let ext_rlp = encode_extension_rlp_vec(
@@ -1258,7 +1421,8 @@ fn emit_upper_proof(
                 }
             }
             SubtreeSummary::BranchAt { branch_path, .. }
-            | SubtreeSummary::SplitBranchAt { branch_path, .. } => {
+            | SubtreeSummary::SplitBranchAt { branch_path, .. }
+            | SubtreeSummary::SplitBranch16 { branch_path, .. } => {
                 if branch_path.len() == child_depth {
                     emit_upper_proof(
                         level1,
@@ -1290,7 +1454,8 @@ fn emit_upper_proof(
                         let sub_b2 = bucket_index_from_path(branch_path, 2);
                         let sub_branch_ref = match &children[target_nib] {
                             SubtreeSummary::BranchAt { branch_ref, .. }
-                            | SubtreeSummary::SplitBranchAt { branch_ref, .. } => *branch_ref,
+                            | SubtreeSummary::SplitBranchAt { branch_ref, .. }
+                            | SubtreeSummary::SplitBranch16 { branch_ref, .. } => *branch_ref,
                             _ => unreachable!(),
                         };
                         let ext_rlp = encode_extension_rlp_vec(
@@ -1319,7 +1484,8 @@ fn emit_upper_proof(
                     } else {
                         let sub_branch_ref = match &children[target_nib] {
                             SubtreeSummary::BranchAt { branch_ref, .. }
-                            | SubtreeSummary::SplitBranchAt { branch_ref, .. } => *branch_ref,
+                            | SubtreeSummary::SplitBranchAt { branch_ref, .. }
+                            | SubtreeSummary::SplitBranch16 { branch_ref, .. } => *branch_ref,
                             _ => unreachable!(),
                         };
                         let ext_rlp = encode_extension_rlp_vec(

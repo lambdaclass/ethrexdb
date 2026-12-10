@@ -449,6 +449,9 @@ fn normalize_diff_inner(
         storage_slots,
         state_anchors: HashMap::new(),
         storage_anchors: HashMap::new(),
+        accounts_sorted: Vec::new(),
+        storage_by_account: HashMap::new(),
+        state_anchors_l3: Vec::new(),
         approx_bytes: 0,
     };
     overlay.approx_bytes = overlay.estimate_bytes();

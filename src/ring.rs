@@ -6,8 +6,9 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use thiserror::Error;
 
-use crate::codec::{FlatAccountRow, FlatStorageRow, NodeValue, StorageNodeRow};
+use crate::codec::{AccountState, FlatAccountRow, FlatStorageRow, NodeValue, StorageNodeRow};
 use crate::key::{AccountHash, DbKey, H256, NibblePath, SlotHash};
+use crate::merkle_v2::SubtreeSummary;
 use crate::page::{PageId, PageRef};
 use crate::tree::TreeOp;
 
@@ -45,15 +46,103 @@ pub struct CommitOverlay {
     pub state_anchors: HashMap<NibblePath, Option<Vec<u8>>>,
     /// Format v2 compact storage inline-Merkle anchors (`Tag 5`: `storage_gen || summary`).
     pub storage_anchors: HashMap<(AccountHash, NibblePath), Option<Vec<u8>>>,
+    /// Pre-sorted flat-account index (`(64-nibble path, Option<AccountState>)`) for O(log N)
+    /// prefix range queries across arbitrary overlay depths (eliminates O(L * A) full scans!).
+    pub accounts_sorted: Vec<(NibblePath, Option<AccountState>)>,
+    /// Pre-grouped per-account sorted storage slot index (`acct -> sorted (slot_path, Option<row>)`)
+    /// for O(1 + log K) per-contract overlay range lookups.
+    pub storage_by_account: HashMap<AccountHash, Vec<(NibblePath, Option<FlatStorageRow>)>>,
+    /// Pre-decoded `D = 3` state anchor deltas (`(bucket_idx, SubtreeSummary)`) so multi-overlay
+    /// Format v2 commits apply `l3_overrides` in O(dirty) with zero wire decoding.
+    pub state_anchors_l3: Vec<(usize, SubtreeSummary)>,
     pub approx_bytes: usize,
 }
 
+#[inline]
+fn prefix_bounds_64(prefix: &NibblePath) -> (NibblePath, NibblePath) {
+    let mut lo_packed = [0u8; 32];
+    let mut hi_packed = [0xffu8; 32];
+    let p_len = prefix.len().min(64);
+    for i in 0..p_len {
+        let nib = prefix.get(i);
+        if (i & 1) == 0 {
+            lo_packed[i >> 1] = nib << 4;
+            hi_packed[i >> 1] = (nib << 4) | 0x0f;
+        } else {
+            lo_packed[i >> 1] |= nib;
+            hi_packed[i >> 1] = (hi_packed[i >> 1] & 0xf0) | nib;
+        }
+    }
+    (
+        NibblePath::from_packed_checked(&lo_packed, 64).expect("64-nibble lo"),
+        NibblePath::from_packed_checked(&hi_packed, 64).expect("64-nibble hi"),
+    )
+}
+
 impl CommitOverlay {
+    /// Populate `accounts_sorted` and `storage_by_account` from `accounts` and `storage_slots`
+    /// once when publishing the immutable overlay.
+    pub fn build_range_indexes(&mut self) {
+        self.accounts_sorted.clear();
+        self.accounts_sorted.reserve(self.accounts.len());
+        for (&acct, row_opt) in &self.accounts {
+            self.accounts_sorted
+                .push((NibblePath::from_account(acct), row_opt.map(|r| r.account)));
+        }
+        self.accounts_sorted.sort_unstable_by_key(|(p, _)| *p);
+
+        self.storage_by_account.clear();
+        for (&(acct, slot), &row_opt) in &self.storage_slots {
+            self.storage_by_account
+                .entry(acct)
+                .or_default()
+                .push((NibblePath::from_h256(&slot.0), row_opt));
+        }
+        for vec in self.storage_by_account.values_mut() {
+            vec.sort_unstable_by_key(|(p, _)| *p);
+        }
+    }
+
+    /// O(log N) prefix slice over this overlay's modified accounts matching `prefix`.
+    #[inline]
+    pub fn accounts_in_prefix(&self, prefix: &NibblePath) -> &[(NibblePath, Option<AccountState>)] {
+        if self.accounts_sorted.is_empty() {
+            return &[];
+        }
+        if prefix.is_empty() {
+            return &self.accounts_sorted;
+        }
+        let (lo, hi) = prefix_bounds_64(prefix);
+        let start = self.accounts_sorted.partition_point(|(p, _)| *p < lo);
+        let end = start + self.accounts_sorted[start..].partition_point(|(p, _)| *p <= hi);
+        &self.accounts_sorted[start..end]
+    }
+
+    /// O(1 + log K) prefix slice over this overlay's modified storage slots for `(acct, prefix)`.
+    #[inline]
+    pub fn storage_in_prefix(
+        &self,
+        acct: AccountHash,
+        prefix: &NibblePath,
+    ) -> &[(NibblePath, Option<FlatStorageRow>)] {
+        let Some(vec) = self.storage_by_account.get(&acct) else {
+            return &[];
+        };
+        if prefix.is_empty() {
+            return vec;
+        }
+        let (lo, hi) = prefix_bounds_64(prefix);
+        let start = vec.partition_point(|(p, _)| *p < lo);
+        let end = start + vec[start..].partition_point(|(p, _)| *p <= hi);
+        &vec[start..end]
+    }
+
     pub fn estimate_bytes(&self) -> usize {
         let mut total = std::mem::size_of::<Self>();
         total += self.accounts.len() * 128;
+        total += self.accounts_sorted.len() * 160;
         total += self.wiped_owners.len() * 48;
-        total += self.storage_slots.len() * 128;
+        total += self.storage_slots.len() * 160;
         for (p, v) in &self.state_nodes {
             total += p.packed_len() + 64 + v.as_ref().map_or(0, |n| n.rlp.len() + 48);
         }

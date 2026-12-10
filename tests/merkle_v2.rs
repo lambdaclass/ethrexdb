@@ -1199,3 +1199,242 @@ fn format_v2_streaming_cursor_and_parallel_storage_merkleization_on_multi_mega_c
     assert!(streamed_count >= bstats.entries);
     db.audit_allocator().unwrap();
 }
+
+#[test]
+fn format_v2_split_branch16_and_lag20_indexed_overlays_match_oracle_bit_for_bit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("m5_split16_lag20.db");
+    let store = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+
+    let mut model_accounts: BTreeMap<AccountHash, AccountState> = BTreeMap::new();
+    let mut model_storages: BTreeMap<AccountHash, BTreeMap<SlotHash, U256>> = BTreeMap::new();
+    let mut flat_input: Vec<BulkFlatAccount> = Vec::new();
+
+    // 1. 400 accounts in prefix `0xabc` (splits D=3 -> D=4 -> D=5 via SplitBranch16!)
+    for i in 0..400u32 {
+        let a = account_with_prefix_abc(i);
+        let mut svec = Vec::new();
+        let mut smap = BTreeMap::new();
+        // First 4 accounts have 30 slots each (> 20 -> SplitBranch16 Tag 5!).
+        let num_s = if i < 4 { 30 } else { 2 };
+        for j in 0..num_s {
+            let s = SlotHash(keccak256(&format!("s16-s-{i}-{j}").into_bytes()));
+            let v = U256::from_u64((i as u64 + 1) * 100 + j + 1);
+            svec.push((s, v));
+            smap.insert(s, v);
+        }
+        let st = AccountState {
+            nonce: i as u64 + 1,
+            balance: U256::from_u64((i as u64 + 1) * 1000),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        model_accounts.insert(a, st);
+        model_storages.insert(a, smap);
+        flat_input.push((a, st, svec));
+    }
+
+    flat_input.sort_unstable_by_key(|(a, _, _)| *a);
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .async_checkpoint(false)
+        .checkpoint_lag(32);
+    let (db, _, root0) = Database::bulk_load_v2_streaming(
+        store,
+        cfg,
+        0,
+        keccak256(b"s16-gen"),
+        BulkConfig::default(),
+        flat_input.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(root0, oracle_state_root(&model_accounts, &model_storages));
+
+    // Commit 20 consecutive UNCHECKPOINTED blocks (testing 20 deep indexed CommitOverlay layers
+    // + SplitBranch16 updates, splits, wipes, and deletes)!
+    for b in 1..=20u64 {
+        let mut accts_upd = Vec::new();
+        let mut slots_upd = Vec::new();
+        let mut wiped = Vec::new();
+
+        for k in 0..10u32 {
+            let idx = ((b as u32) * 17 + k) % 400;
+            let a = account_with_prefix_abc(idx);
+            let st = model_accounts.get_mut(&a).unwrap();
+            st.nonce += 1;
+            st.balance = U256::from_u64(b * 10_000 + k as u64);
+            accts_upd.push((a, Some(*st)));
+
+            let s = SlotHash(keccak256(&format!("s16-s-{idx}-0").into_bytes()));
+            let v = if b % 5 == 0 && k == 0 {
+                model_storages.get_mut(&a).unwrap().remove(&s);
+                None
+            } else {
+                let nv = U256::from_u64(b * 999 + k as u64 + 1);
+                model_storages.get_mut(&a).unwrap().insert(s, nv);
+                Some(nv)
+            };
+            slots_upd.push((a, vec![(s, v)]));
+        }
+
+        // Block 10: wipe contract 0 (30-slot SplitBranch16!) and recreate with 2 slots!
+        if b == 10 {
+            let a0 = account_with_prefix_abc(0);
+            wiped.push(a0);
+            let smap = model_storages.get_mut(&a0).unwrap();
+            smap.clear();
+            let s_new = SlotHash(keccak256(b"s16-reborn-0"));
+            let v_new = U256::from_u64(0x123456);
+            smap.insert(s_new, v_new);
+            slots_upd.push((a0, vec![(s_new, Some(v_new))]));
+        }
+
+        let r = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: db.head_block(),
+                block_number: b,
+                block_hash: keccak256(&format!("s16-b-{b}").into_bytes()),
+                accounts: accts_upd,
+                storage: slots_upd,
+                wiped_storages: wiped,
+            })
+            .unwrap();
+        let exp = oracle_state_root(&model_accounts, &model_storages);
+        assert_eq!(r.state_root, exp, "state_root mismatch at uncheckpointed block {b}");
+    }
+
+    // Verify proof across 20 uncheckpointed overlay layers!
+    let snap = db.begin_read(At::Head).unwrap();
+    let probe = account_with_prefix_abc(1);
+    let proof = snap.get_proof_v2(probe, &[]).unwrap();
+    assert_eq!(
+        verify_mpt_proof(
+            snap.state_root(),
+            &NibblePath::from_account(probe),
+            &proof.account_proof,
+        )
+        .unwrap(),
+        Some(proof.state.unwrap().encode_rlp())
+    );
+
+    // Checkpoint all 20 blocks, verify streaming inline-Merkle, reopen, and verify again!
+    let final_head = db.head_block();
+    db.checkpoint_through(final_head.hash).unwrap();
+    let exp_final = oracle_state_root(&model_accounts, &model_storages);
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), exp_final);
+    db.audit_allocator().unwrap();
+    drop(snap);
+    drop(db);
+
+    let db2 = Database::open(Arc::new(PosixFileStore::open(&db_path).unwrap()), cfg).unwrap();
+    assert_eq!(db2.verify_inline_merkle_v2().unwrap(), exp_final);
+    db2.audit_allocator().unwrap();
+}
+
+#[test]
+fn format_v2_streaming_exec_overlap_session_matches_commit_flat_v2_bit_for_bit() {
+    let mut flat_input = Vec::new();
+    let mut accts = Vec::new();
+    for i in 0..100u64 {
+        let a = AccountHash(keccak256(&format!("sess-acct-{i}").into_bytes()));
+        let mut slots = Vec::new();
+        for j in 0..25u64 {
+            let s = SlotHash(keccak256(&format!("sess-slot-{i}-{j}").into_bytes()));
+            slots.push((s, U256::from_u64(i * 100 + j + 1)));
+        }
+        let st = AccountState {
+            nonce: i + 1,
+            balance: U256::from_u64(10_000 + i),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        accts.push((a, slots.clone()));
+        flat_input.push((a, st, slots));
+    }
+
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .async_checkpoint(false);
+    let (db_direct, _, r0_a) = Database::bulk_load_v2(
+        Arc::new(FaultInjectingMemoryStore::new()),
+        cfg,
+        0,
+        keccak256(b"sess-gen"),
+        BulkConfig::default(),
+        flat_input.clone(),
+    )
+    .unwrap();
+    let (db_session, _, r0_b) = Database::bulk_load_v2(
+        Arc::new(FaultInjectingMemoryStore::new()),
+        cfg,
+        0,
+        keccak256(b"sess-gen"),
+        BulkConfig::default(),
+        flat_input,
+    )
+    .unwrap();
+    assert_eq!(r0_a, r0_b);
+
+    let parent = db_session.head_block();
+    let bhash = keccak256(b"sess-b1");
+    let mut session = db_session.begin_v2_block_session(parent, 1, bhash).unwrap();
+
+    let mut final_accounts = Vec::new();
+    let mut final_storage = Vec::new();
+    let mut final_wiped = Vec::new();
+
+    // Simulate 16 txs executing: submit speculative prefetch + storage deltas as txs finish.
+    // Contract 0 gets touched by tx 0 AND modified AGAIN in the final block update (stale spec!),
+    // while contracts 1..16 match their speculative deltas exactly (O(1) reuse!).
+    for (idx, &(a, ref slots)) in accts.iter().enumerate().take(16) {
+        let s0 = slots[0].0;
+        let v0 = U256::from_u64(777_000 + idx as u64);
+        session.prefetch_touched(&[a]);
+        session.submit_storage_deltas(a, &[(s0, Some(v0))], idx == 5);
+        if idx == 5 {
+            final_wiped.push(a);
+        }
+        final_accounts.push((
+            a,
+            Some(AccountState {
+                nonce: 99,
+                balance: U256::from_u64(55_000 + idx as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+        if idx == 0 {
+            // Later tx overwrites slot 0 on contract 0 AND deletes slot 1 -> speculative entry MUST
+            // be rejected and recomputed cleanly!
+            final_storage.push((
+                a,
+                vec![
+                    (s0, Some(U256::from_u64(999_999))),
+                    (slots[1].0, None),
+                ],
+            ));
+        } else {
+            final_storage.push((a, vec![(s0, Some(v0))]));
+        }
+    }
+
+    let update = FlatBlockUpdate {
+        parent,
+        block_number: 1,
+        block_hash: bhash,
+        accounts: final_accounts,
+        storage: final_storage,
+        wiped_storages: final_wiped,
+    };
+
+    let receipt_direct = db_direct.commit_flat_v2(update.clone()).unwrap();
+    let receipt_session = session.finish(update).unwrap();
+    assert_eq!(receipt_session.state_root, receipt_direct.state_root);
+
+    db_session.checkpoint_through(bhash).unwrap();
+    assert_eq!(
+        db_session.verify_inline_merkle_v2().unwrap(),
+        receipt_direct.state_root
+    );
+    db_session.audit_allocator().unwrap();
+}

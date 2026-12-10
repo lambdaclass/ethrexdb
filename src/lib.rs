@@ -26,7 +26,7 @@ pub use cache::{CacheStats, S3FifoPageCache};
 pub use codec::{AccountState, CodecError, NodeKind, NodeValue};
 pub use db::{
     AccountStorageDelta, At, Batch, BulkFlatAccount, Config, Database, DbError, Durable,
-    FlatBlockUpdate, ReadSnapshot, Result, V2CommitReceipt, Visible,
+    FlatBlockUpdate, ReadSnapshot, Result, V2BlockCommitSession, V2CommitReceipt, Visible,
 };
 pub use diff::{DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key};
 pub use ethrex_adapter::{

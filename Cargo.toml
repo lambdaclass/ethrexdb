@@ -20,6 +20,7 @@ io-uring = "0.7"
 libc = "0.2"
 
 [dev-dependencies]
+loom = "0.7"
 proptest = "1"
 rand = "0.8"
 tempfile = "3"
@@ -31,3 +32,7 @@ path = "src/bin/ethrexdb-bench.rs"
 [[bin]]
 name = "ethrexdb-verify"
 path = "src/bin/ethrexdb-verify.rs"
+
+[[bin]]
+name = "ethrexdb-sim"
+path = "src/bin/ethrexdb-sim.rs"

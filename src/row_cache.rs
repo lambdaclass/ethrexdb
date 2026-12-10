@@ -167,6 +167,27 @@ impl<K: Copy + Eq + std::hash::Hash + Default, V: Clone + Default> ClockShard<K,
         }
     }
 
+    fn invalidate_matching(&mut self, mut pred: impl FnMut(&K) -> bool, invalidations: &AtomicU64) {
+        if self.index.is_empty() {
+            return;
+        }
+        let mut removed = 0u64;
+        self.index.retain(|k, &mut slot| {
+            if pred(k) {
+                self.entries[slot].occupied = false;
+                self.freqs[slot].store(0, Ordering::Relaxed);
+                self.free_slots.push(slot);
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if removed > 0 {
+            invalidations.fetch_add(removed, Ordering::Relaxed);
+        }
+    }
+
     fn clear(&mut self) {
         self.index.clear();
         self.free_slots.clear();
@@ -488,6 +509,25 @@ impl HotRowCache {
         dirty_accounts: impl IntoIterator<Item = AccountHash>,
         dirty_slots: impl IntoIterator<Item = (AccountHash, SlotHash)>,
     ) {
+        self.advance_generation_with_wipes(
+            new_gen,
+            dirty_accounts,
+            dirty_slots,
+            std::iter::empty(),
+        );
+    }
+
+    /// Atomically transition the active durable disk generation from `old_gen` to `new_gen`,
+    /// invalidating dirty accounts, dirty slots, AND all cached storage slots belonging to any
+    /// wiped/deleted owner (guaranteeing zero phantom pre-`SELFDESTRUCT` storage hits even if
+    /// an account is deleted and recreated across checkpoints).
+    pub fn advance_generation_with_wipes(
+        &self,
+        new_gen: u64,
+        dirty_accounts: impl IntoIterator<Item = AccountHash>,
+        dirty_slots: impl IntoIterator<Item = (AccountHash, SlotHash)>,
+        wiped_owners: impl IntoIterator<Item = AccountHash>,
+    ) {
         let odd = new_gen.wrapping_mul(2).wrapping_sub(1);
         self.gen_state.store(odd, Ordering::Release);
 
@@ -515,6 +555,14 @@ impl HotRowCache {
                     .write()
                     .unwrap();
                 shard.invalidate(&(acct, slot), &self.invalidations);
+            }
+            let wiped_set: std::collections::HashSet<AccountHash, FastBuildHasher> =
+                wiped_owners.into_iter().collect();
+            if !wiped_set.is_empty() {
+                for shard_lock in &self.storage_shards {
+                    let mut shard = shard_lock.write().unwrap();
+                    shard.invalidate_matching(|(acct, _)| wiped_set.contains(acct), &self.invalidations);
+                }
             }
         }
 

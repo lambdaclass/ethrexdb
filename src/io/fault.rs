@@ -82,6 +82,8 @@ struct MemoryState {
     /// Optional hook triggered after every write/sync to capture crash points.
     history_snapshots: Vec<HistorySnapshot>,
     record_history: bool,
+    /// When true, simulates the underlying storage device / node going completely offline.
+    offline: bool,
 }
 
 impl MemoryState {
@@ -99,6 +101,7 @@ impl MemoryState {
             trace: Vec::new(),
             history_snapshots: Vec::new(),
             record_history: false,
+            offline: false,
         }
     }
 
@@ -225,6 +228,37 @@ impl FaultInjectingMemoryStore {
         }
     }
 
+    /// Simulate the storage device / node going offline (`true`) or coming back online (`false`).
+    /// While offline, all reads, writes, syncs, and length mutations fail cleanly without
+    /// mutating durable media.
+    pub fn set_offline(&self, offline: bool) {
+        self.state.lock().unwrap().offline = offline;
+    }
+
+    /// Returns whether the store is currently simulating an offline outage.
+    pub fn is_offline(&self) -> bool {
+        self.state.lock().unwrap().offline
+    }
+
+    /// Clear any queued one-shot write/sync faults and per-page read faults.
+    pub fn clear_faults(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.write_faults.clear();
+        st.sync_faults.clear();
+        st.read_page_faults.clear();
+        st.offline = false;
+    }
+
+    /// Current durable media size in bytes (excluding unsynced tail extensions).
+    pub fn stable_media_len(&self) -> usize {
+        self.state.lock().unwrap().stable_media.len()
+    }
+
+    /// Current durable page count.
+    pub fn stable_page_count(&self) -> u64 {
+        (self.state.lock().unwrap().stable_media.len() / PAGE_SIZE) as u64
+    }
+
     /// Corrupt a raw byte directly in durable media (for CRC/corruption detection tests).
     pub fn corrupt_stable_byte(&self, byte_offset: usize, xor_mask: u8) {
         let mut st = self.state.lock().unwrap();
@@ -233,10 +267,79 @@ impl FaultInjectingMemoryStore {
         }
     }
 
+    /// Flip a single bit in durable media on `page_id` at `byte_in_page` (silent bit-rot).
+    pub fn flip_stable_bit(&self, page_id: PageId, byte_in_page: usize, bit: u8) -> bool {
+        if byte_in_page >= PAGE_SIZE {
+            return false;
+        }
+        let off = (page_id as usize)
+            .saturating_mul(PAGE_SIZE)
+            .saturating_add(byte_in_page);
+        let mut st = self.state.lock().unwrap();
+        if off < st.stable_media.len() {
+            st.stable_media[off] ^= 1u8 << (bit & 7);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Snapshot current durable media only (dropping ALL unsynced writes).
     pub fn crash_drop_all_unsynced(&self) -> Self {
         let st = self.state.lock().unwrap();
         Self::from_stable_media(st.stable_media.clone(), st.stable_len)
+    }
+
+    /// Simulate an immediate seeded power cut on the live store right now:
+    /// persists an arbitrary reordered subset of unsynced 512-byte sectors (simulating NVMe
+    /// out-of-order volatile write caches) and optionally injects a sub-512-byte partial tear
+    /// on any pending root-page write.
+    pub fn crash_random_power_loss(&self, seed: u64, allow_partial_root_tear: bool) -> Self {
+        let st = self.state.lock().unwrap();
+        let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        let persist_len = (next_u64() & 1) == 1;
+        let new_len = if persist_len {
+            st.live_len()
+        } else {
+            st.stable_len
+        };
+        let mut media = st.stable_media.clone();
+        if media.len() < new_len as usize {
+            media.resize(new_len as usize, 0);
+        }
+
+        // Permute unsynced sector indices to model out-of-order NVMe cache flushes.
+        let mut order: Vec<usize> = (0..st.pending_sectors.len()).collect();
+        for i in (1..order.len()).rev() {
+            let j = (next_u64() as usize) % (i + 1);
+            order.swap(i, j);
+        }
+
+        for idx in order {
+            if (next_u64() & 1) == 0 {
+                continue;
+            }
+            let sec = &st.pending_sectors[idx];
+            let off = (sec.page_id as usize) * PAGE_SIZE + sec.sector_idx * SECTOR_SIZE;
+            if off + SECTOR_SIZE <= media.len() {
+                if allow_partial_root_tear && sec.page_id <= 1 && sec.sector_idx == 0 && (next_u64() % 3) == 0 {
+                    // Tear inside the 192-byte RootPage header (bytes 1..191).
+                    let tear_len = 1 + ((next_u64() as usize) % 191);
+                    media[off..off + tear_len].copy_from_slice(&sec.data[..tear_len]);
+                } else {
+                    media[off..off + SECTOR_SIZE].copy_from_slice(&sec.data);
+                }
+            }
+        }
+        Self::from_stable_media(media, new_len)
     }
 
     /// Simulate power loss persisting an arbitrary subset of unsynced sectors selected by `keep`.
@@ -338,6 +441,12 @@ impl PageStore for FaultInjectingMemoryStore {
 
         let st = self.state.lock().unwrap();
         let mut outcomes = Vec::with_capacity(ids.len());
+        if st.offline {
+            for _ in ids {
+                outcomes.push(Err(IoError::Injected("storage offline".into())));
+            }
+            return Ok(ReadBatch { outcomes });
+        }
         for &id in ids {
             if let Some(fault) = st.read_page_faults.get(&id) {
                 outcomes.push(Err(fault.to_io_error(id)));
@@ -365,6 +474,9 @@ impl PageStore for FaultInjectingMemoryStore {
         }
         self.telemetry.write_calls.fetch_add(1, Ordering::Relaxed);
         let mut st = self.state.lock().unwrap();
+        if st.offline {
+            return Err(IoError::Injected("storage offline".into()));
+        }
         if let Some(Some(fault)) = st.write_faults.pop_front() {
             let pid = pages[0].id;
             // For ShortWrite, persist partial prefix (supporting both sub-sector and multi-sector tears) before failing!
@@ -420,6 +532,9 @@ impl PageStore for FaultInjectingMemoryStore {
 
     fn sync_data(&self) -> Result<(), IoError> {
         let mut st = self.state.lock().unwrap();
+        if st.offline {
+            return Err(IoError::Injected("storage offline".into()));
+        }
         if let Some(Some(fault)) = st.sync_faults.pop_front() {
             return Err(fault.to_io_error(0));
         }
@@ -447,6 +562,9 @@ impl PageStore for FaultInjectingMemoryStore {
     fn ensure_len(&self, pages: u64) -> Result<(), IoError> {
         let target = page_offset(pages)?;
         let mut st = self.state.lock().unwrap();
+        if st.offline {
+            return Err(IoError::Injected("storage offline".into()));
+        }
         if target > st.pending_len {
             st.pending_len = target;
         }
@@ -457,6 +575,9 @@ impl PageStore for FaultInjectingMemoryStore {
     fn truncate_len(&self, pages: u64) -> Result<(), IoError> {
         let target = page_offset(pages)?;
         let mut st = self.state.lock().unwrap();
+        if st.offline {
+            return Err(IoError::Injected("storage offline".into()));
+        }
         if target < st.stable_len {
             st.stable_len = target;
             if st.stable_media.len() > target as usize {

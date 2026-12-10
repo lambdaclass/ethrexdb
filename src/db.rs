@@ -1186,8 +1186,19 @@ impl DbInner {
             let dirty_slots = sealed_overlays
                 .iter()
                 .flat_map(|ov| ov.storage_slots.keys().copied());
-            self.row_cache
-                .advance_generation(new_gen, dirty_accounts, dirty_slots);
+            let wiped_owners = sealed_overlays.iter().flat_map(|ov| {
+                ov.wiped_owners.keys().copied().chain(
+                    ov.accounts
+                        .iter()
+                        .filter_map(|(&acct, row)| row.is_none().then_some(acct)),
+                )
+            });
+            self.row_cache.advance_generation_with_wipes(
+                new_gen,
+                dirty_accounts,
+                dirty_slots,
+                wiped_owners,
+            );
 
             if let Some(net_idx) = crate::ring::NetFlatOverlay::from_overlays(&sealed_overlays) {
                 for (&acct, &row_opt) in &net_idx.accounts {
@@ -7741,15 +7752,23 @@ fn build_v2_inline_merkle_overlay(
         let has_slot_writes = slot_updates.contains_key(&acct);
 
         // Determine surviving / new storage_generation.
+        // Freshly created or wiped accounts MUST receive a strictly fresh incarnation token
+        // (`>= block_number + 1` and strictly `> parent_row.storage_generation`) so deleted-then-
+        // recreated accounts never collide with stale pre-SELFDESTRUCT storage epochs.
+        let new_incarnation = update
+            .block_number
+            .checked_add(1)
+            .ok_or(DbError::Diff(DiffError::GenerationOverflow(update.block_number)))?;
         let new_gen = if is_wiped {
             let prev = parent_row.map_or(0, |r| r.storage_generation);
             let next = prev
+                .max(update.block_number)
                 .checked_add(1)
                 .ok_or(DbError::Diff(DiffError::GenerationOverflow(prev)))?;
             wiped_owners.insert(acct, next);
             next
         } else {
-            parent_row.map_or(1, |r| r.storage_generation)
+            parent_row.map_or(new_incarnation, |r| r.storage_generation)
         };
 
         let mut acct_state = match acct_updates.get(&acct) {

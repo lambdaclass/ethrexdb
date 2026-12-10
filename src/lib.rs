@@ -15,6 +15,7 @@ pub mod merkle_v2;
 pub mod page;
 pub mod ring;
 pub mod row_cache;
+pub mod sim;
 pub mod tree;
 
 pub use alloc::{AllocError, AuditReport};

@@ -199,6 +199,14 @@ impl SubtreeSummary {
         }
     }
 
+    #[inline]
+    pub fn inline_children_arc(&self) -> Option<Arc<[SubtreeSummary; 16]>> {
+        match self {
+            Self::SplitBranch16 { children, .. } => Some(Arc::clone(children)),
+            _ => None,
+        }
+    }
+
     /// Return a strictly non-nested compact summary (`<= 147 B`, never `SplitBranch16`) suitable
     /// for embedding inside a parent `SplitBranch16::children` slot or upper cache levels.
     #[inline]
@@ -1248,6 +1256,18 @@ pub fn build_mpt_proof_with_level3_anchors(
     target: &NibblePath,
     target_bucket_entries: &[(NibblePath, Vec<u8>)],
 ) -> Vec<Vec<u8>> {
+    build_mpt_proof_with_level3_and_split_chain(level3, &[], target, target_bucket_entries)
+}
+
+/// Build an on-demand Ethereum Yellow Paper MPT proof for `target` combining `level3` (`D = 0..2`)
+/// with a recursive `SplitBranch16` inline-child chain (`D = 3..=5`) and ONLY the final unsplit
+/// leaf sub-bucket (`<= 20` rows = 1 single 4 KiB page even on 300M-account mainnet!).
+pub fn build_mpt_proof_with_level3_and_split_chain(
+    level3: &[SubtreeSummary],
+    split_chain: &[(usize, Arc<[SubtreeSummary; 16]>)],
+    target: &NibblePath,
+    leaf_entries: &[(NibblePath, Vec<u8>)],
+) -> Vec<Vec<u8>> {
     debug_assert_eq!(level3.len(), 4096);
     let b3 = bucket_index_from_path(target, 3);
     let b2 = b3 >> 4;
@@ -1281,12 +1301,162 @@ pub fn build_mpt_proof_with_level3_anchors(
         b1,
         b2,
         b3,
+        split_chain,
         target,
-        target_bucket_entries,
+        leaf_entries,
         true,
         &mut out,
     );
     out
+}
+
+/// Build an on-demand Ethereum Yellow Paper MPT proof from root (`depth = 0`) down a recursive
+/// `SplitBranch16` inline-child chain (`D = 0..=5`, e.g., 10M-slot USDT/WETH mega-contract
+/// storage tries!) scanning ONLY the final unsplit leaf sub-bucket (`<= 20` slots = 1 single page!).
+pub fn build_mpt_proof_with_split_chain(
+    split_chain: &[(usize, Arc<[SubtreeSummary; 16]>)],
+    target: &NibblePath,
+    leaf_entries: &[(NibblePath, Vec<u8>)],
+) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if split_chain.is_empty() && leaf_entries.is_empty() {
+        return out;
+    }
+    emit_split_chain_proof(split_chain, 0, 0, target, leaf_entries, true, &mut out);
+    out
+}
+
+fn emit_split_chain_proof(
+    split_chain: &[(usize, Arc<[SubtreeSummary; 16]>)],
+    idx: usize,
+    entry_depth: usize,
+    target: &NibblePath,
+    leaf_entries: &[(NibblePath, Vec<u8>)],
+    is_root: bool,
+    out: &mut Vec<Vec<u8>>,
+) {
+    if idx >= split_chain.len() {
+        if !leaf_entries.is_empty() {
+            build_proof_recursive(leaf_entries, entry_depth, target, is_root, out);
+        }
+        return;
+    }
+
+    let (cur_depth, ref children_arc) = split_chain[idx];
+    let children: &[SubtreeSummary; 16] = children_arc.as_ref();
+
+    let mut non_empty = 0usize;
+    let mut only_nib = 0usize;
+    for (i, ch) in children.iter().enumerate() {
+        if !matches!(ch, SubtreeSummary::Empty) {
+            non_empty += 1;
+            only_nib = i;
+        }
+    }
+    if non_empty == 0 {
+        return;
+    }
+
+    let target_nib = target.get(cur_depth) as usize;
+
+    if non_empty == 1 {
+        if only_nib == target_nib {
+            match &children[only_nib] {
+                SubtreeSummary::SingleLeaf { key, value_rlp } => {
+                    let leaf_rlp = encode_leaf_rlp_vec(&key.slice(entry_depth, 64), value_rlp);
+                    if is_root || leaf_rlp.len() >= 32 {
+                        out.push(leaf_rlp);
+                    }
+                }
+                _ => {
+                    emit_split_chain_proof(
+                        split_chain,
+                        idx + 1,
+                        entry_depth,
+                        target,
+                        leaf_entries,
+                        is_root,
+                        out,
+                    );
+                }
+            }
+        } else {
+            match &children[only_nib] {
+                SubtreeSummary::SingleLeaf { key, value_rlp } => {
+                    let leaf_rlp = encode_leaf_rlp_vec(&key.slice(entry_depth, 64), value_rlp);
+                    if is_root || leaf_rlp.len() >= 32 {
+                        out.push(leaf_rlp);
+                    }
+                }
+                SubtreeSummary::BranchAt {
+                    branch_path,
+                    branch_ref,
+                }
+                | SubtreeSummary::SplitBranchAt {
+                    branch_path,
+                    branch_ref,
+                }
+                | SubtreeSummary::SplitBranch16 {
+                    branch_path,
+                    branch_ref,
+                    ..
+                } => {
+                    if branch_path.len() > entry_depth {
+                        let ext_rlp = encode_extension_rlp_vec(
+                            &branch_path.slice(entry_depth, branch_path.len()),
+                            *branch_ref,
+                        );
+                        if is_root || ext_rlp.len() >= 32 {
+                            out.push(ext_rlp);
+                        }
+                    }
+                }
+                SubtreeSummary::Empty => {}
+            }
+        }
+        return;
+    }
+
+    let child_depth = cur_depth + 1;
+    let mut branch = InlineBranchNode::default();
+    for (i, ch) in children.iter().enumerate() {
+        branch.children[i] = ch.to_child_ref(child_depth);
+    }
+    let branch_rlp = encode_branch_rlp_vec(&branch.children);
+    let branch_ref = MptChildRef::from_node_rlp(&branch_rlp);
+
+    if cur_depth > entry_depth {
+        let ext_rlp = encode_extension_rlp_vec(&target.slice(entry_depth, cur_depth), branch_ref);
+        if is_root || ext_rlp.len() >= 32 {
+            out.push(ext_rlp);
+        }
+        if branch_rlp.len() >= 32 {
+            out.push(branch_rlp);
+        }
+    } else if is_root || branch_rlp.len() >= 32 {
+        out.push(branch_rlp);
+    }
+
+    match &children[target_nib] {
+        SubtreeSummary::Empty => {}
+        SubtreeSummary::SingleLeaf { key, value_rlp } => {
+            let leaf_rlp = encode_leaf_rlp_vec(&key.slice(child_depth, 64), value_rlp);
+            if leaf_rlp.len() >= 32 {
+                out.push(leaf_rlp);
+            }
+        }
+        _ => {
+            emit_split_chain_proof(
+                split_chain,
+                idx + 1,
+                child_depth,
+                target,
+                leaf_entries,
+                false,
+                out,
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1299,8 +1469,9 @@ fn emit_upper_proof(
     b1: usize,
     b2: usize,
     b3: usize,
+    split_chain: &[(usize, Arc<[SubtreeSummary; 16]>)],
     target: &NibblePath,
-    target_bucket_entries: &[(NibblePath, Vec<u8>)],
+    leaf_entries: &[(NibblePath, Vec<u8>)],
     is_root: bool,
     out: &mut Vec<Vec<u8>>,
 ) {
@@ -1341,14 +1512,15 @@ fn emit_upper_proof(
                 b1,
                 b2,
                 b3,
+                split_chain,
                 target,
-                target_bucket_entries,
+                leaf_entries,
                 is_root,
                 out,
             );
         } else if cur_depth == 2 && on_target_path {
             let start_depth = if is_root { 0 } else { cur_depth };
-            build_proof_recursive(target_bucket_entries, start_depth, target, is_root, out);
+            emit_split_chain_proof(split_chain, 0, start_depth, target, leaf_entries, is_root, out);
         } else {
             let start_depth = if is_root { 0 } else { cur_depth };
             match &children[only_nib] {
@@ -1433,18 +1605,21 @@ fn emit_upper_proof(
                         b1,
                         b2,
                         b3,
+                        split_chain,
                         target,
-                        target_bucket_entries,
+                        leaf_entries,
                         false,
                         out,
                     );
                 } else {
                     let bp3 = bucket_index_from_path(branch_path, branch_path.len().min(3));
                     if branch_path.len() >= 3 && bp3 == b3 {
-                        build_proof_recursive(
-                            target_bucket_entries,
+                        emit_split_chain_proof(
+                            split_chain,
+                            0,
                             child_depth,
                             target,
+                            leaf_entries,
                             false,
                             out,
                         );
@@ -1475,8 +1650,9 @@ fn emit_upper_proof(
                                 b1,
                                 b2,
                                 b3,
+                                split_chain,
                                 target,
-                                target_bucket_entries,
+                                leaf_entries,
                                 false,
                                 out,
                             );
@@ -1501,7 +1677,7 @@ fn emit_upper_proof(
             SubtreeSummary::Empty => {}
         }
     } else {
-        build_proof_recursive(target_bucket_entries, 3, target, false, out);
+        emit_split_chain_proof(split_chain, 0, 3, target, leaf_entries, false, out);
     }
 }
 

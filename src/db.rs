@@ -28,9 +28,10 @@ use crate::merkle_v2::{
     ADAPTIVE_STATE_SPLIT_THRESHOLD, ADAPTIVE_STORAGE_SPLIT_THRESHOLD, AccountProofV2,
     DEFAULT_STATE_ANCHOR_DEPTH, MAX_ADAPTIVE_DEPTH, StorageProofV2, SubtreeSummary,
     V2StateAnchorCache, bucket_index_from_path, build_mpt_proof_from_sorted_flat,
-    build_mpt_proof_with_level3_anchors, combine_bucket_summaries_to_root, combine_children,
-    compute_root_from_sorted_slots, compute_summary_from_sorted_accounts,
-    compute_summary_from_sorted_slots, prefix_from_bucket_index,
+    build_mpt_proof_with_level3_and_split_chain, build_mpt_proof_with_split_chain,
+    combine_bucket_summaries_to_root, combine_children, compute_root_from_sorted_slots,
+    compute_summary_from_sorted_accounts, compute_summary_from_sorted_slots,
+    prefix_from_bucket_index,
 };
 use crate::page::{
     AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, KvPageView, PAGE_SIZE, PageError, PageKind,
@@ -1107,8 +1108,10 @@ impl DbInner {
             }
         }
 
-        // Advance the hot-row & OwnerGen cache generation atomically, invalidating only keys
-        // mutated by the sealed overlays before publishing `new_disk` to new readers.
+        // Advance the hot-row & OwnerGen cache generation atomically, invalidating dirty keys
+        // AND writing-through the final net accounts, `OwnerGen`s, and surviving storage slots
+        // from `sealed_overlays` directly at `new_gen` BEFORE publishing `new_disk` — keeping
+        // freshly mutated hot state warm in `HotRowCache` across checkpoint flips (zero misses!).
         if self.row_cache.is_enabled() {
             let dirty_accounts = sealed_overlays.iter().flat_map(|ov| {
                 ov.accounts
@@ -1121,6 +1124,41 @@ impl DbInner {
                 .flat_map(|ov| ov.storage_slots.keys().copied());
             self.row_cache
                 .advance_generation(new_gen, dirty_accounts, dirty_slots);
+
+            if let Some(net_idx) = crate::ring::NetFlatOverlay::from_overlays(&sealed_overlays) {
+                for (&acct, &row_opt) in &net_idx.accounts {
+                    self.row_cache.insert_owner_gen(
+                        new_gen,
+                        acct,
+                        row_opt.map(|r| r.storage_generation),
+                    );
+                    self.row_cache.insert_account(new_gen, acct, row_opt);
+                }
+                for (&(acct, slot), &srow_opt) in &net_idx.storage_slots {
+                    match srow_opt {
+                        Some(srow) => {
+                            self.row_cache.insert_storage(
+                                new_gen,
+                                acct,
+                                srow.storage_generation,
+                                slot,
+                                Some(srow.value),
+                            );
+                        }
+                        None => {
+                            if let Some(Some(owner_row)) = net_idx.accounts.get(&acct) {
+                                self.row_cache.insert_storage(
+                                    new_gen,
+                                    acct,
+                                    owner_row.storage_generation,
+                                    slot,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Publish durable version and rebase current active suffix atomically with waiter &
@@ -2635,16 +2673,18 @@ impl Database {
     /// Paper `storage_root` and the exact block `state_root` directly from co-located 4 KiB pages
     /// + compact `Tag 4`/`Tag 5` `SplitBranch16` anchors, and publishes atomically into the ring.
     pub fn commit_flat_v2(&self, update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
-        self.commit_flat_v2_inner(update, None)
+        self.commit_flat_v2_inner(update, None, None)
     }
 
-    /// Begin a streaming Format v2 block commit session overlapping background page prefetching &
-    /// speculative per-contract storage-root merkleization with `ethrex` EVM execution (`exec`).
+    /// Begin a streaming Format v2 block commit session overlapping background page prefetching,
+    /// speculative per-contract `storage_root` merkleization, AND speculative `D = 4` / `D = 3`
+    /// account sub-bucket hashing with `ethrex` EVM execution (`exec`).
     ///
-    /// Call [`V2BlockCommitSession::prefetch_touched`] and/or
-    /// [`V2BlockCommitSession::submit_storage_deltas`] during `exec`, then call
-    /// [`V2BlockCommitSession::finish`] post-exec to reuse every valid pre-computed `storage_root`
-    /// in O(1) and publish the block atomically!
+    /// Call [`V2BlockCommitSession::prefetch_touched`], [`V2BlockCommitSession::submit_storage_deltas`],
+    /// [`V2BlockCommitSession::submit_account_deltas`], and/or
+    /// [`V2BlockCommitSession::submit_contract_update`] during `exec`, then call
+    /// [`V2BlockCommitSession::finish`] post-exec to reuse every valid pre-computed storage root
+    /// and state sub-bucket summary in O(1) and publish the block atomically!
     pub fn begin_v2_block_session(
         &self,
         parent: BlockId,
@@ -2655,6 +2695,7 @@ impl Database {
         let anchor_cache = self
             .inner
             .get_or_load_v2_anchors(&snap.published.disk, snap.jump_table.as_deref())?;
+        let l3_overrides = Arc::new(collect_l3_overrides(&snap)?);
         Ok(V2BlockCommitSession {
             db: self,
             parent,
@@ -2662,15 +2703,18 @@ impl Database {
             block_hash,
             snap,
             anchor_cache,
+            l3_overrides,
             speculative: Arc::new(Mutex::new(SpeculativeV2State::default())),
-            prefetched_d4: HashSet::with_hasher(FastBuildHasher),
+            spec_cvar: Arc::new(Condvar::new()),
+            prefetched_keys: HashSet::with_hasher(FastBuildHasher),
         })
     }
 
     fn commit_flat_v2_inner(
         &self,
         update: FlatBlockUpdate,
-        speculative: Option<&SpeculativeStorageMap>,
+        spec_storage: Option<&SpeculativeStorageMap>,
+        spec_state: Option<&SpeculativeStateMap>,
     ) -> Result<V2CommitReceipt> {
         let async_auto = self.inner.config.auto_checkpoint && self.inner.config.async_checkpoint;
         let sync_auto = self.inner.config.auto_checkpoint && !self.inner.config.async_checkpoint;
@@ -2791,7 +2835,8 @@ impl Database {
                     &snap,
                     &anchor_cache,
                     self.inner.v2_pool.as_deref(),
-                    speculative,
+                    spec_storage,
+                    spec_state,
                 )?;
                 if budget > 0 && overlay.approx_bytes > budget {
                     return Err(DbError::Ring(RingError::OverlayBudgetExceeded {
@@ -3370,6 +3415,35 @@ impl ReadSnapshot {
     }
 
     #[inline]
+    fn lookup_account_fast(&self, a: AccountHash) -> OverlayHit<FlatAccountRow> {
+        if self.overlay_end == 0 {
+            return OverlayHit::Fallthrough;
+        }
+        if self.overlay_end == self.published.tip
+            && let Some(ref bloom) = self.published.bloom
+            && !bloom.might_contain_account(a)
+        {
+            return OverlayHit::Fallthrough;
+        }
+        lookup_account_in_overlays(self.overlays(), a)
+    }
+
+    #[inline]
+    fn lookup_storage_slot_fast(&self, a: AccountHash, s: SlotHash) -> OverlayHit<FlatStorageRow> {
+        if self.overlay_end == 0 {
+            return OverlayHit::Fallthrough;
+        }
+        if self.overlay_end == self.published.tip
+            && let Some(ref bloom) = self.published.bloom
+            && !bloom.might_contain_slot(a, s)
+            && !bloom.might_contain_wiped(a)
+        {
+            return OverlayHit::Fallthrough;
+        }
+        lookup_storage_slot_in_overlays(self.overlays(), a, s)
+    }
+
+    #[inline]
     pub fn block(&self) -> BlockId {
         if self.overlay_end == 0 {
             self.published.disk.block
@@ -3447,13 +3521,19 @@ impl ReadSnapshot {
         {
             let mut l3 = cached.level3.clone();
             for layer in self.overlays() {
-                for (prefix, val_opt) in &layer.state_anchors {
-                    if prefix.len() == DEFAULT_STATE_ANCHOR_DEPTH {
-                        let b_idx = bucket_index_from_path(prefix, DEFAULT_STATE_ANCHOR_DEPTH);
-                        l3[b_idx] = match val_opt {
-                            Some(bytes) => SubtreeSummary::decode(bytes)?,
-                            None => SubtreeSummary::Empty,
-                        };
+                if !layer.state_anchors_l3.is_empty() {
+                    for (b_idx, summary) in &layer.state_anchors_l3 {
+                        l3[*b_idx] = summary.clone();
+                    }
+                } else {
+                    for (prefix, val_opt) in &layer.state_anchors {
+                        if prefix.len() == DEFAULT_STATE_ANCHOR_DEPTH {
+                            let b_idx = bucket_index_from_path(prefix, DEFAULT_STATE_ANCHOR_DEPTH);
+                            l3[b_idx] = match val_opt {
+                                Some(bytes) => SubtreeSummary::decode(bytes)?,
+                                None => SubtreeSummary::Empty,
+                            };
+                        }
                     }
                 }
             }
@@ -3465,19 +3545,61 @@ impl ReadSnapshot {
         let acct_path = NibblePath::from_account(account);
         let b3_idx = bucket_index_from_path(&acct_path, DEFAULT_STATE_ANCHOR_DEPTH);
         let b3_prefix = prefix_from_bucket_index(b3_idx, DEFAULT_STATE_ANCHOR_DEPTH);
-        let sorted_accts = scan_state_bucket_sorted_v2(self, b3_prefix)?;
-        let bucket_entries: Vec<(NibblePath, Vec<u8>)> = sorted_accts
-            .iter()
-            .map(|(p, st)| (*p, st.encode_rlp()))
-            .collect();
 
-        // Keep `level3[b3_idx]` consistent even if called on an empty/freshly created DB.
-        if matches!(level3[b3_idx], SubtreeSummary::Empty) && !sorted_accts.is_empty() {
-            level3[b3_idx] = compute_summary_from_sorted_accounts(&sorted_accts);
+        // Walk recursive `SplitBranch16` anchors (`D = 3 -> 4 -> 5 -> 6`) so `eth_getProof` scans
+        // AT MOST one unsplit `<= 20`-account leaf sub-bucket (1 page even at 300M mainnet!) — or
+        // ZERO pages when the target nibble hits `Empty` or `SingleLeaf`!
+        let mut state_split_chain: Vec<(usize, Arc<[SubtreeSummary; 16]>)> = Vec::new();
+        let mut scan_prefix = b3_prefix;
+        let mut need_state_scan = true;
+        let mut cur_summary = level3[b3_idx].clone();
+        while let Some(children_arc) = cur_summary.inline_children_arc() {
+            let d = scan_prefix.len();
+            state_split_chain.push((d, Arc::clone(&children_arc)));
+            let nib = acct_path.get(d) as usize;
+            let child = &children_arc[nib];
+            scan_prefix = push_nibble(scan_prefix, nib as u8);
+            match child {
+                SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. } => {
+                    need_state_scan = false;
+                    break;
+                }
+                c if c.is_split() => {
+                    if let Some(next) = lookup_state_anchor_v2(self, scan_prefix)?
+                        && next.inline_children_arc().is_some()
+                    {
+                        cur_summary = next;
+                        continue;
+                    }
+                    break;
+                }
+                _ => break,
+            }
         }
 
-        let account_proof =
-            build_mpt_proof_with_level3_anchors(&level3, &acct_path, &bucket_entries);
+        let bucket_entries: Vec<(NibblePath, Vec<u8>)> = if need_state_scan {
+            let sorted_accts = scan_state_bucket_sorted_v2(self, scan_prefix)?;
+            // Keep `level3[b3_idx]` consistent even if called on an empty/freshly created DB.
+            if state_split_chain.is_empty()
+                && matches!(level3[b3_idx], SubtreeSummary::Empty)
+                && !sorted_accts.is_empty()
+            {
+                level3[b3_idx] = compute_summary_from_sorted_accounts(&sorted_accts);
+            }
+            sorted_accts
+                .iter()
+                .map(|(p, st)| (*p, st.encode_rlp()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let account_proof = build_mpt_proof_with_level3_and_split_chain(
+            &level3,
+            &state_split_chain,
+            &acct_path,
+            &bucket_entries,
+        );
 
         let acct_row = self.account_row(account)?;
         let state = acct_row.map(|r| r.account);
@@ -3486,28 +3608,114 @@ impl ReadSnapshot {
         if !slots.is_empty() {
             match acct_row {
                 Some(row) if row.account.storage_root != EMPTY_TRIE_HASH => {
-                    let live_slots = scan_account_storage_prefix_sorted_v2(
+                    let root_storage_anchor = lookup_storage_anchor_v2(
                         self,
                         account,
                         row.storage_generation,
                         NibblePath::empty(),
                     )?;
-                    let sorted_storage: Vec<(NibblePath, Vec<u8>)> = live_slots
-                        .iter()
-                        .map(|(p, v)| {
-                            let mut buf = [0u8; 33];
-                            let rlp = rlp_encode_u256_stack(v, &mut buf);
-                            (*p, rlp.to_vec())
-                        })
-                        .collect();
-                    for &slot in slots {
-                        let sp = NibblePath::from_h256(&slot.0);
-                        let value = live_slots
-                            .binary_search_by_key(&sp, |(p, _)| *p)
-                            .map(|idx| live_slots[idx].1)
-                            .unwrap_or(U256::ZERO);
-                        let proof = build_mpt_proof_from_sorted_flat(&sorted_storage, &sp);
-                        storage_proofs.push(StorageProofV2 { slot, value, proof });
+                    if let Some(root_anchor) = root_storage_anchor
+                        && root_anchor.inline_children_arc().is_some()
+                    {
+                        // O(1) recursive `SplitBranch16` storage proof walk (`D = 0..=6`) scanning
+                        // at most ONE `<= 20`-slot leaf page even on 10M-slot mega-contracts!
+                        for &slot in slots {
+                            let sp = NibblePath::from_h256(&slot.0);
+                            let mut st_chain: Vec<(usize, Arc<[SubtreeSummary; 16]>)> = Vec::new();
+                            let mut cur_s = root_anchor.clone();
+                            let mut s_prefix = NibblePath::empty();
+                            let mut need_slot_scan = true;
+                            let mut value = U256::ZERO;
+
+                            while let Some(ch_arc) = cur_s.inline_children_arc() {
+                                let d = s_prefix.len();
+                                st_chain.push((d, Arc::clone(&ch_arc)));
+                                let nib = sp.get(d) as usize;
+                                let child = &ch_arc[nib];
+                                s_prefix = push_nibble(s_prefix, nib as u8);
+                                match child {
+                                    SubtreeSummary::Empty => {
+                                        need_slot_scan = false;
+                                        break;
+                                    }
+                                    SubtreeSummary::SingleLeaf { key, .. } => {
+                                        need_slot_scan = false;
+                                        if *key == sp {
+                                            value = self.storage(account, slot)?.unwrap_or(U256::ZERO);
+                                        }
+                                        break;
+                                    }
+                                    c if c.is_split() => {
+                                        if let Some(next) = lookup_storage_anchor_v2(
+                                            self,
+                                            account,
+                                            row.storage_generation,
+                                            s_prefix,
+                                        )? && next.inline_children_arc().is_some()
+                                        {
+                                            cur_s = next;
+                                            continue;
+                                        }
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+
+                            let leaf_entries: Vec<(NibblePath, Vec<u8>)> = if need_slot_scan {
+                                let live_slots = scan_account_storage_prefix_sorted_v2(
+                                    self,
+                                    account,
+                                    row.storage_generation,
+                                    s_prefix,
+                                )?;
+                                value = live_slots
+                                    .binary_search_by_key(&sp, |(p, _)| *p)
+                                    .map(|idx| live_slots[idx].1)
+                                    .unwrap_or(U256::ZERO);
+                                live_slots
+                                    .iter()
+                                    .map(|(p, v)| {
+                                        let mut buf = [0u8; 33];
+                                        let rlp = rlp_encode_u256_stack(v, &mut buf);
+                                        (*p, rlp.to_vec())
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+
+                            let proof = build_mpt_proof_with_split_chain(
+                                &st_chain,
+                                &sp,
+                                &leaf_entries,
+                            );
+                            storage_proofs.push(StorageProofV2 { slot, value, proof });
+                        }
+                    } else {
+                        let live_slots = scan_account_storage_prefix_sorted_v2(
+                            self,
+                            account,
+                            row.storage_generation,
+                            NibblePath::empty(),
+                        )?;
+                        let sorted_storage: Vec<(NibblePath, Vec<u8>)> = live_slots
+                            .iter()
+                            .map(|(p, v)| {
+                                let mut buf = [0u8; 33];
+                                let rlp = rlp_encode_u256_stack(v, &mut buf);
+                                (*p, rlp.to_vec())
+                            })
+                            .collect();
+                        for &slot in slots {
+                            let sp = NibblePath::from_h256(&slot.0);
+                            let value = live_slots
+                                .binary_search_by_key(&sp, |(p, _)| *p)
+                                .map(|idx| live_slots[idx].1)
+                                .unwrap_or(U256::ZERO);
+                            let proof = build_mpt_proof_from_sorted_flat(&sorted_storage, &sp);
+                            storage_proofs.push(StorageProofV2 { slot, value, proof });
+                        }
                     }
                 }
                 _ => {
@@ -3531,7 +3739,7 @@ impl ReadSnapshot {
     }
 
     fn account_row(&self, a: AccountHash) -> Result<Option<FlatAccountRow>> {
-        match lookup_account_in_overlays(self.overlays(), a) {
+        match self.lookup_account_fast(a) {
             OverlayHit::Resolved(opt) => Ok(opt),
             OverlayHit::Fallthrough => {
                 let disk_gen = self.published.disk.generation;
@@ -3572,7 +3780,7 @@ impl ReadSnapshot {
     /// index before falling back to a single zero-alloc `point_get_with_jump` disk walk.
     #[inline]
     fn owner_storage_gen(&self, a: AccountHash) -> Result<Option<u64>> {
-        match lookup_account_in_overlays(self.overlays(), a) {
+        match self.lookup_account_fast(a) {
             OverlayHit::Resolved(opt) => Ok(opt.map(|r| r.storage_generation)),
             OverlayHit::Fallthrough => self.owner_storage_gen_disk(a),
         }
@@ -3618,12 +3826,12 @@ impl ReadSnapshot {
     /// Lookup a single storage slot (returning `None` for missing owner, absent slot,
     /// wiped slot, or mismatched `storage_generation`) on a zero-allocation stack path.
     pub fn storage(&self, a: AccountHash, s: SlotHash) -> Result<Option<U256>> {
-        let overlay_owner = lookup_account_in_overlays(self.overlays(), a);
+        let overlay_owner = self.lookup_account_fast(a);
         if matches!(overlay_owner, OverlayHit::Resolved(None)) {
             return Ok(None);
         }
 
-        match lookup_storage_slot_in_overlays(self.overlays(), a, s) {
+        match self.lookup_storage_slot_fast(a, s) {
             OverlayHit::Resolved(None) => Ok(None),
             OverlayHit::Resolved(Some(row)) => {
                 let owner_gen = match overlay_owner {
@@ -3901,7 +4109,7 @@ impl ReadSnapshot {
         let mut disk_positions = Vec::new();
 
         for (i, &acct) in accounts.iter().enumerate() {
-            match lookup_account_in_overlays(self.overlays(), acct) {
+            match self.lookup_account_fast(acct) {
                 OverlayHit::Resolved(opt) => {
                     out[i] = Ok(opt.map(|r| r.account));
                 }
@@ -3992,7 +4200,7 @@ impl ReadSnapshot {
 
         for &(owner, slot) in keys {
             if !resolved_owner_gens.contains_key(&owner) && !disk_owner_index.contains_key(&owner) {
-                match lookup_account_in_overlays(self.overlays(), owner) {
+                match self.lookup_account_fast(owner) {
                     OverlayHit::Resolved(opt) => {
                         resolved_owner_gens.insert(owner, opt.map(|r| r.storage_generation));
                     }
@@ -4025,7 +4233,7 @@ impl ReadSnapshot {
                 None => None,
             };
 
-            match lookup_storage_slot_in_overlays(self.overlays(), owner, slot) {
+            match self.lookup_storage_slot_fast(owner, slot) {
                 OverlayHit::Resolved(None) => slot_states.push(SlotState::Immediate(None)),
                 OverlayHit::Resolved(Some(row)) => slot_states.push(SlotState::OverlayRow(row)),
                 OverlayHit::Fallthrough => {
@@ -5147,7 +5355,7 @@ impl ParentStateView for ReadSnapshot {
         let mut disk_keys = Vec::new();
         let mut disk_positions = Vec::new();
         for (i, &acct) in accounts.iter().enumerate() {
-            match lookup_account_in_overlays(self.overlays(), acct) {
+            match self.lookup_account_fast(acct) {
                 OverlayHit::Resolved(opt) => out[i] = opt,
                 OverlayHit::Fallthrough => {
                     if row_cache_on
@@ -6319,25 +6527,162 @@ struct SpeculativeStorageEntry {
 
 type SpeculativeStorageMap = HashMap<AccountHash, SpeculativeStorageEntry, FastBuildHasher>;
 
+/// Exact speculative state-bucket summary result keyed by prefix (`D = 4` for `SplitBranch16`
+/// buckets, or `D = 3` for unsplit buckets), guarded by exact `sorted_muts` equality!
+struct SpeculativeStateEntry {
+    sorted_muts: Vec<(NibblePath, Option<AccountState>)>,
+    summary: SubtreeSummary,
+    anchors: AnchorDeltaVec,
+}
+
+type SpeculativeStateMap = HashMap<NibblePath, SpeculativeStateEntry, FastBuildHasher>;
+
 type StagedSlotEntry = (bool, HashMap<SlotHash, Option<U256>>);
 type StagedSlotMap = HashMap<AccountHash, StagedSlotEntry, FastBuildHasher>;
+type StagedAccountBucketMap =
+    HashMap<NibblePath, HashMap<AccountHash, Option<AccountState>, FastBuildHasher>, FastBuildHasher>;
 
 #[derive(Default)]
 struct SpeculativeV2State {
     in_flight: usize,
-    cvar_pending: bool,
     results: SpeculativeStorageMap,
+    state_results: SpeculativeStateMap,
     staged_slots: StagedSlotMap,
+    staged_by_prefix: StagedAccountBucketMap,
 }
 
-/// Streaming Format v2 block commit session enabling **exec / merkle pipeline overlap**:
-/// - Call [`Self::prefetch_touched`] during `exec` to warm dirty `D = 4` / `D = 3` co-located
-///   4 KiB pages asynchronously on the persistent `V2WorkerPool`.
-/// - Call [`Self::submit_storage_deltas`] as transactions finish to speculatively pre-compute
-///   contract `storage_root`s & `Tag 5` `SplitBranch16` anchors in the background while Core 0
-///   keeps executing remaining transactions.
-/// - Call [`Self::finish`] post-exec to reuse every valid pre-computed `storage_root` in O(1)
-///   and publish the canonical Yellow Paper `state_root` atomically into the reorg ring!
+fn collect_l3_overrides(snap: &ReadSnapshot) -> Result<HashMap<usize, SubtreeSummary, FastBuildHasher>> {
+    let mut l3_overrides: HashMap<usize, SubtreeSummary, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+    for layer in snap.overlays().iter().rev() {
+        if !layer.state_anchors_l3.is_empty() {
+            for (b_idx, summary) in &layer.state_anchors_l3 {
+                l3_overrides
+                    .entry(*b_idx)
+                    .or_insert_with(|| summary.clone());
+            }
+        } else {
+            for (prefix, val_opt) in &layer.state_anchors {
+                if prefix.len() == DEFAULT_STATE_ANCHOR_DEPTH {
+                    let b_idx = bucket_index_from_path(prefix, DEFAULT_STATE_ANCHOR_DEPTH);
+                    if let std::collections::hash_map::Entry::Vacant(e) = l3_overrides.entry(b_idx)
+                    {
+                        let summary = match val_opt {
+                            Some(bytes) => SubtreeSummary::decode(bytes)?,
+                            None => SubtreeSummary::Empty,
+                        };
+                        e.insert(summary);
+                    }
+                }
+            }
+        }
+    }
+    Ok(l3_overrides)
+}
+
+/// Push deep-split-aware co-located prefetch ranges for `acct`:
+/// - Unsplit `D = 3`: prefetch the `D = 3` flat span (~1 page).
+/// - Split `D = 3` (`SplitBranch16`) whose `D = 4` child is unsplit: prefetch the `D = 4` flat
+///   span (~1 page).
+/// - Deeply split `D = 4` (`children[c3].is_split()`, e.g., 300M-account mainnet!): NEVER prefetch
+///   all ~250 pages of `D = 4` — instead prefetch ONLY the `D = 4` & `D = 5` `Tag 4` anchor keys
+///   plus the narrow `D = 6` flat span (~1 page) and the account's own co-located `(acct, slots)`!
+fn push_v2_prefetch_ranges_for_account(
+    acct: AccountHash,
+    anchor_cache: &V2StateAnchorCache,
+    l3_overrides: &HashMap<usize, SubtreeSummary, FastBuildHasher>,
+    seen: &mut HashSet<u64, FastBuildHasher>,
+    ranges: &mut Vec<(DbKey, DbKey)>,
+) {
+    let p = NibblePath::from_account(acct);
+    let b3 = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
+    let cur_summary = l3_overrides.get(&b3).unwrap_or(&anchor_cache.level3[b3]);
+
+    if let Some(children) = cur_summary.inline_children() {
+        let c3 = p.get(3) as usize;
+        if children[c3].is_split() {
+            // Deep mainnet split (`D >= 5`): prefetch `D = 4` and `D = 5` anchor keys + narrow
+            // `D = 6` leaf span (~1 single 4 KiB page!) without amplifying reads across all of D=4!
+            let b6 = bucket_index_from_path(&p, MAX_ADAPTIVE_DEPTH);
+            let tag_key = (3u64 << 60) | (b6 as u64);
+            if seen.insert(tag_key) {
+                let p4 = p.slice(0, 4);
+                let p5 = p.slice(0, 5);
+                if let Ok(k4) = DbKey::state_merkle_anchor(p4) {
+                    ranges.push((k4, k4));
+                }
+                if let Ok(k5) = DbKey::state_merkle_anchor(p5) {
+                    ranges.push((k5, k5));
+                }
+                let p6 = p.slice(0, MAX_ADAPTIVE_DEPTH);
+                let (lo_acct, hi_acct) = bucket_account_bounds(p6);
+                let hi_owner = AccountHash(hi_acct.path.prefix_h256().unwrap());
+                let hi_storage = DbKey::flat_storage(hi_owner, SlotHash(H256([0xffu8; 32])));
+                ranges.push((lo_acct, hi_storage));
+            }
+            return;
+        }
+        let b4 = bucket_index_from_path(&p, 4);
+        let tag_key = (2u64 << 60) | (b4 as u64);
+        if seen.insert(tag_key) {
+            let prefix = prefix_from_bucket_index(b4, 4);
+            let (lo_acct, hi_acct) = bucket_account_bounds(prefix);
+            let hi_owner = AccountHash(hi_acct.path.prefix_h256().unwrap());
+            let hi_storage = DbKey::flat_storage(hi_owner, SlotHash(H256([0xffu8; 32])));
+            ranges.push((lo_acct, hi_storage));
+        }
+    } else if cur_summary.is_split() {
+        let b4 = bucket_index_from_path(&p, 4);
+        let tag_key = (2u64 << 60) | (b4 as u64);
+        if seen.insert(tag_key) {
+            let prefix = prefix_from_bucket_index(b4, 4);
+            let (lo_acct, hi_acct) = bucket_account_bounds(prefix);
+            let hi_owner = AccountHash(hi_acct.path.prefix_h256().unwrap());
+            let hi_storage = DbKey::flat_storage(hi_owner, SlotHash(H256([0xffu8; 32])));
+            ranges.push((lo_acct, hi_storage));
+        }
+    } else {
+        let tag_key = (1u64 << 60) | (b3 as u64);
+        if seen.insert(tag_key) {
+            let prefix = prefix_from_bucket_index(b3, DEFAULT_STATE_ANCHOR_DEPTH);
+            let (lo_acct, hi_acct) = bucket_account_bounds(prefix);
+            let hi_owner = AccountHash(hi_acct.path.prefix_h256().unwrap());
+            let hi_storage = DbKey::flat_storage(hi_owner, SlotHash(H256([0xffu8; 32])));
+            ranges.push((lo_acct, hi_storage));
+        }
+    }
+}
+
+/// Resolve the speculative state-bucket prefix (`D = 4` if `D = 3` is `SplitBranch16`, else `D = 3`)
+/// and any known existing child summary for `acct`.
+fn target_speculative_state_prefix(
+    acct: AccountHash,
+    anchor_cache: &V2StateAnchorCache,
+    l3_overrides: &HashMap<usize, SubtreeSummary, FastBuildHasher>,
+) -> (NibblePath, Option<SubtreeSummary>) {
+    let p = NibblePath::from_account(acct);
+    let b3 = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
+    let cur3 = l3_overrides.get(&b3).unwrap_or(&anchor_cache.level3[b3]);
+    if let Some(children) = cur3.inline_children() {
+        let c3 = p.get(3) as usize;
+        let p4 = p.slice(0, 4);
+        let known4 = (!children[c3].is_split()).then(|| children[c3].clone());
+        (p4, known4)
+    } else {
+        (p.slice(0, DEFAULT_STATE_ANCHOR_DEPTH), Some(cur3.clone()))
+    }
+}
+
+/// Streaming Format v2 block commit session enabling full **exec / merkle pipeline overlap**:
+/// - Call [`Self::prefetch_touched`] during `exec` to warm dirty co-located leaf pages
+///   asynchronously on the persistent `V2WorkerPool` (deep-split aware up to `D = 6`!).
+/// - Call [`Self::submit_storage_deltas`] as contracts mutate to pre-compute `storage_root`s.
+/// - Call [`Self::submit_account_deltas`] as EOAs / storage-unchanged accounts mutate to pre-hash
+///   dirty `D = 4` / `D = 3` state sub-buckets in the background during `exec`.
+/// - Call [`Self::submit_contract_update`] to pre-compute BOTH a contract's `storage_root` AND its
+///   `D = 4` / `D = 3` state sub-bucket in one background task!
+/// - Call [`Self::finish`] post-exec to reuse every exact matching `storage_root` AND state
+///   sub-bucket summary in O(1) and publish the canonical Yellow Paper `state_root` atomically!
 pub struct V2BlockCommitSession<'a> {
     db: &'a Database,
     parent: BlockId,
@@ -6345,34 +6690,28 @@ pub struct V2BlockCommitSession<'a> {
     block_hash: H256,
     snap: ReadSnapshot,
     anchor_cache: Arc<V2StateAnchorCache>,
+    l3_overrides: Arc<HashMap<usize, SubtreeSummary, FastBuildHasher>>,
     speculative: Arc<Mutex<SpeculativeV2State>>,
-    prefetched_d4: HashSet<usize, FastBuildHasher>,
+    spec_cvar: Arc<Condvar>,
+    prefetched_keys: HashSet<u64, FastBuildHasher>,
 }
 
 impl<'a> V2BlockCommitSession<'a> {
-    /// Non-blocking hint during `exec`: asynchronously warms co-located `D = 4` / `D = 3` leaf
-    /// pages for `accounts` on the persistent Format v2 worker pool.
+    /// Non-blocking hint during `exec`: asynchronously warms co-located leaf pages for `accounts`
+    /// on the persistent Format v2 worker pool (deep-split aware through `D = 6`).
     pub fn prefetch_touched(&mut self, accounts: &[AccountHash]) {
         if accounts.is_empty() || self.snap.cache.capacity_frames() == 0 {
             return;
         }
         let mut ranges: Vec<(DbKey, DbKey)> = Vec::new();
         for &acct in accounts {
-            let p = NibblePath::from_account(acct);
-            let b4 = bucket_index_from_path(&p, 4);
-            if !self.prefetched_d4.insert(b4) {
-                continue;
-            }
-            let b3 = b4 >> 4;
-            let prefix = if self.anchor_cache.level3[b3].is_split() {
-                prefix_from_bucket_index(b4, 4)
-            } else {
-                prefix_from_bucket_index(b3, DEFAULT_STATE_ANCHOR_DEPTH)
-            };
-            let (lo_acct, hi_acct) = bucket_account_bounds(prefix);
-            let hi_owner = AccountHash(hi_acct.path.prefix_h256().unwrap());
-            let hi_storage = DbKey::flat_storage(hi_owner, SlotHash(H256([0xffu8; 32])));
-            ranges.push((lo_acct, hi_storage));
+            push_v2_prefetch_ranges_for_account(
+                acct,
+                &self.anchor_cache,
+                &self.l3_overrides,
+                &mut self.prefetched_keys,
+                &mut ranges,
+            );
         }
         if ranges.is_empty() {
             return;
@@ -6428,51 +6767,9 @@ impl<'a> V2BlockCommitSession<'a> {
 
         let snap = self.snap.clone();
         let spec = Arc::clone(&self.speculative);
+        let cvar = Arc::clone(&self.spec_cvar);
         let job = move || {
-            let computed = (|| -> Result<(H256, AnchorDeltaVec)> {
-                let parent_row = snap.account_row(account)?;
-                let new_gen = if cur_wiped {
-                    parent_row.map_or(0, |r| r.storage_generation).wrapping_add(1)
-                } else {
-                    parent_row.map_or(1, |r| r.storage_generation)
-                };
-                let mut local_anchors = Vec::new();
-                let sroot = if cur_wiped || parent_row.is_none() {
-                    let live: Vec<(NibblePath, U256)> = sorted_muts
-                        .iter()
-                        .filter_map(|&(p, v_opt)| v_opt.map(|v| (p, v)))
-                        .collect();
-                    if live.len() > ADAPTIVE_STORAGE_SPLIT_THRESHOLD {
-                        let mut emitted = Vec::new();
-                        let split16 = emit_adaptive_storage_anchors_bulk(
-                            new_gen,
-                            NibblePath::empty(),
-                            &live,
-                            &mut emitted,
-                        );
-                        for (p, enc) in emitted {
-                            local_anchors.push((p, Some(enc)));
-                        }
-                        split16.to_root_hash()
-                    } else {
-                        compute_root_from_sorted_slots(&live)
-                    }
-                } else {
-                    let root_anchor =
-                        lookup_storage_anchor_v2(&snap, account, new_gen, NibblePath::empty())?;
-                    let summary = update_storage_prefix_adaptive(
-                        &snap,
-                        account,
-                        new_gen,
-                        NibblePath::empty(),
-                        Some(root_anchor.as_ref()),
-                        &sorted_muts,
-                        &mut local_anchors,
-                    )?;
-                    summary.to_root_hash()
-                };
-                Ok((sroot, local_anchors))
-            })();
+            let computed = compute_speculative_storage(&snap, account, cur_wiped, &sorted_muts);
 
             let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
             if let Ok((storage_root, anchors)) = computed {
@@ -6487,6 +6784,9 @@ impl<'a> V2BlockCommitSession<'a> {
                 );
             }
             st.in_flight = st.in_flight.saturating_sub(1);
+            if st.in_flight == 0 {
+                cvar.notify_all();
+            }
         };
 
         if let Some(ref pool) = self.db.inner.v2_pool {
@@ -6496,36 +6796,300 @@ impl<'a> V2BlockCommitSession<'a> {
         }
     }
 
-    /// Finalize the block post-exec: waits briefly for any in-flight speculative jobs, reuses
-    /// every matching pre-computed contract `storage_root` in O(1), completes remaining contracts
-    /// and dirty `D = 4` state buckets on `V2WorkerPool`, and publishes atomically!
+    /// Non-blocking during `exec`: record cumulative flat account deltas (EOAs or storage-unchanged
+    /// contracts) and dispatch speculative background `D = 4` / `D = 3` state sub-bucket hashing
+    /// onto `V2WorkerPool`.
+    pub fn submit_account_deltas(&mut self, deltas: &[(AccountHash, Option<AccountState>)]) {
+        if deltas.is_empty() {
+            return;
+        }
+        let addrs: Vec<AccountHash> = deltas.iter().map(|&(a, _)| a).collect();
+        self.prefetch_touched(&addrs);
+
+        let mut touched_prefixes: HashMap<NibblePath, Option<SubtreeSummary>, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher);
+        type SpecStateJob = (
+            NibblePath,
+            Option<SubtreeSummary>,
+            Vec<(AccountHash, Option<AccountState>)>,
+        );
+        let jobs: Vec<SpecStateJob> = {
+            let mut st = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
+            for &(acct, st_opt) in deltas {
+                let (prefix, known) =
+                    target_speculative_state_prefix(acct, &self.anchor_cache, &self.l3_overrides);
+                touched_prefixes.entry(prefix).or_insert(known);
+                st.staged_by_prefix
+                    .entry(prefix)
+                    .or_insert_with(|| HashMap::with_hasher(FastBuildHasher))
+                    .insert(acct, st_opt);
+            }
+            let mut out = Vec::with_capacity(touched_prefixes.len());
+            for (prefix, known) in touched_prefixes {
+                if let Some(bucket_map) = st.staged_by_prefix.get(&prefix) {
+                    let raw: Vec<(AccountHash, Option<AccountState>)> =
+                        bucket_map.iter().map(|(&a, &v)| (a, v)).collect();
+                    out.push((prefix, known, raw));
+                }
+            }
+            st.in_flight += out.len();
+            out
+        };
+
+        for (prefix, known, raw_muts) in jobs {
+            let snap = self.snap.clone();
+            let spec = Arc::clone(&self.speculative);
+            let cvar = Arc::clone(&self.spec_cvar);
+            let job = move || {
+                let computed =
+                    compute_speculative_state_prefix(&snap, prefix, known.as_ref(), &raw_muts);
+                let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok((sorted_muts, summary, anchors)) = computed {
+                    st.state_results.insert(
+                        prefix,
+                        SpeculativeStateEntry {
+                            sorted_muts,
+                            summary,
+                            anchors,
+                        },
+                    );
+                }
+                st.in_flight = st.in_flight.saturating_sub(1);
+                if st.in_flight == 0 {
+                    cvar.notify_all();
+                }
+            };
+            if let Some(ref pool) = self.db.inner.v2_pool {
+                pool.spawn(Box::new(job));
+            } else {
+                job();
+            }
+        }
+    }
+
+    /// Non-blocking during `exec`: pre-compute BOTH a contract's `storage_root` AND its `D = 4` /
+    /// `D = 3` state sub-bucket summary in a single background task on `V2WorkerPool`!
+    pub fn submit_contract_update(
+        &mut self,
+        account: AccountHash,
+        account_state: Option<AccountState>,
+        slots: &[(SlotHash, Option<U256>)],
+        wiped: bool,
+    ) {
+        self.prefetch_touched(&[account]);
+
+        let (prefix, known) =
+            target_speculative_state_prefix(account, &self.anchor_cache, &self.l3_overrides);
+        let (cur_wiped, sorted_slot_muts) = {
+            let mut st = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = st
+                .staged_slots
+                .entry(account)
+                .or_insert_with(|| (false, HashMap::new()));
+            if wiped {
+                entry.0 = true;
+                entry.1.clear();
+            }
+            for &(s, v_opt) in slots {
+                entry.1.insert(s, v_opt.filter(|v| !v.is_zero()));
+            }
+            let mut sm: Vec<(NibblePath, Option<U256>)> = entry
+                .1
+                .iter()
+                .map(|(&s, &v)| (NibblePath::from_h256(&s.0), v))
+                .collect();
+            sm.sort_unstable_by_key(|(p, _)| *p);
+            let is_wiped = entry.0;
+            st.in_flight += 1;
+            (is_wiped, sm)
+        };
+
+        let snap = self.snap.clone();
+        let spec = Arc::clone(&self.speculative);
+        let cvar = Arc::clone(&self.spec_cvar);
+        let job = move || {
+            let mut final_acct_state = account_state;
+            if final_acct_state.is_some()
+                && (cur_wiped || !sorted_slot_muts.is_empty())
+                && let Ok((storage_root, anchors)) =
+                    compute_speculative_storage(&snap, account, cur_wiped, &sorted_slot_muts)
+            {
+                if let Some(ref mut a) = final_acct_state {
+                    a.storage_root = storage_root;
+                }
+                let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
+                st.results.insert(
+                    account,
+                    SpeculativeStorageEntry {
+                        wiped: cur_wiped,
+                        sorted_muts: sorted_slot_muts,
+                        storage_root,
+                        anchors,
+                    },
+                );
+            }
+
+            let raw_muts: Vec<(AccountHash, Option<AccountState>)> = {
+                let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
+                let bmap = st
+                    .staged_by_prefix
+                    .entry(prefix)
+                    .or_insert_with(|| HashMap::with_hasher(FastBuildHasher));
+                bmap.insert(account, final_acct_state);
+                bmap.iter().map(|(&a, &v)| (a, v)).collect()
+            };
+
+            let state_computed =
+                compute_speculative_state_prefix(&snap, prefix, known.as_ref(), &raw_muts);
+
+            let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok((sorted_muts, summary, anchors)) = state_computed {
+                st.state_results.insert(
+                    prefix,
+                    SpeculativeStateEntry {
+                        sorted_muts,
+                        summary,
+                        anchors,
+                    },
+                );
+            }
+            st.in_flight = st.in_flight.saturating_sub(1);
+            if st.in_flight == 0 {
+                cvar.notify_all();
+            }
+        };
+
+        if let Some(ref pool) = self.db.inner.v2_pool {
+            pool.spawn(Box::new(job));
+        } else {
+            job();
+        }
+    }
+
+    /// Finalize the block post-exec: waits via `Condvar` for in-flight speculative jobs to finish,
+    /// reuses every exact matching pre-computed contract `storage_root` AND `D = 4` / `D = 3`
+    /// state sub-bucket summary in O(1), completes any remaining delta on `V2WorkerPool`, and
+    /// publishes atomically!
     pub fn finish(self, mut update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
         update.parent = self.parent;
         update.block_number = self.block_number;
         update.block_hash = self.block_hash;
 
-        // Drain any still-running speculative background jobs briefly (typically already 0!).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
-        loop {
-            let pending = self
-                .speculative
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .in_flight;
-            if pending == 0 || std::time::Instant::now() >= deadline {
-                break;
-            }
-            std::thread::yield_now();
-        }
-
-        let spec_results = {
+        // Wait cleanly on Condvar (wakes in microseconds when last speculative task finishes;
+        // bounded at 10 ms so a pathological caller never stalls indefinitely).
+        let (spec_storage, spec_state) = {
             let mut st = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
-            st.cvar_pending = false;
-            std::mem::take(&mut st.results)
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(10);
+            while st.in_flight > 0 {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (guard, timeout) = self
+                    .spec_cvar
+                    .wait_timeout(st, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+            (
+                std::mem::take(&mut st.results),
+                std::mem::take(&mut st.state_results),
+            )
         };
 
-        self.db.commit_flat_v2_inner(update, Some(&spec_results))
+        self.db
+            .commit_flat_v2_inner(update, Some(&spec_storage), Some(&spec_state))
     }
+}
+
+fn compute_speculative_storage(
+    snap: &ReadSnapshot,
+    account: AccountHash,
+    cur_wiped: bool,
+    sorted_muts: &[(NibblePath, Option<U256>)],
+) -> Result<(H256, AnchorDeltaVec)> {
+    let parent_row = snap.account_row(account)?;
+    let new_gen = if cur_wiped {
+        parent_row.map_or(0, |r| r.storage_generation).wrapping_add(1)
+    } else {
+        parent_row.map_or(1, |r| r.storage_generation)
+    };
+    let mut local_anchors = Vec::new();
+    let sroot = if cur_wiped || parent_row.is_none() {
+        let live: Vec<(NibblePath, U256)> = sorted_muts
+            .iter()
+            .filter_map(|&(p, v_opt)| v_opt.map(|v| (p, v)))
+            .collect();
+        if live.len() > ADAPTIVE_STORAGE_SPLIT_THRESHOLD {
+            let mut emitted = Vec::new();
+            let split16 = emit_adaptive_storage_anchors_bulk(
+                new_gen,
+                NibblePath::empty(),
+                &live,
+                &mut emitted,
+            );
+            for (p, enc) in emitted {
+                local_anchors.push((p, Some(enc)));
+            }
+            split16.to_root_hash()
+        } else {
+            compute_root_from_sorted_slots(&live)
+        }
+    } else {
+        let root_anchor =
+            lookup_storage_anchor_v2(snap, account, new_gen, NibblePath::empty())?;
+        let summary = update_storage_prefix_adaptive(
+            snap,
+            account,
+            new_gen,
+            NibblePath::empty(),
+            Some(root_anchor.as_ref()),
+            sorted_muts,
+            &mut local_anchors,
+        )?;
+        summary.to_root_hash()
+    };
+    Ok((sroot, local_anchors))
+}
+
+type SpecStateComputed = (
+    Vec<(NibblePath, Option<AccountState>)>,
+    SubtreeSummary,
+    AnchorDeltaVec,
+);
+
+fn compute_speculative_state_prefix(
+    snap: &ReadSnapshot,
+    prefix: NibblePath,
+    known: Option<&SubtreeSummary>,
+    raw_muts: &[(AccountHash, Option<AccountState>)],
+) -> Result<SpecStateComputed> {
+    let mut sorted_muts: Vec<(NibblePath, Option<AccountState>)> =
+        Vec::with_capacity(raw_muts.len());
+    for &(acct, st_opt) in raw_muts {
+        let resolved = match st_opt {
+            Some(mut s) => {
+                // Match `build_v2_inline_merkle_overlay`'s parent `storage_root` preservation when
+                // the caller passed `EMPTY_TRIE_HASH` for a storage-untouched contract.
+                if s.storage_root == EMPTY_TRIE_HASH
+                    && let Some(parent_row) = snap.account_row(acct)?
+                    && parent_row.account.storage_root != EMPTY_TRIE_HASH
+                {
+                    s.storage_root = parent_row.account.storage_root;
+                }
+                Some(s)
+            }
+            None => None,
+        };
+        sorted_muts.push((NibblePath::from_account(acct), resolved));
+    }
+    sorted_muts.sort_unstable_by_key(|(p, _)| *p);
+    let mut anchors = Vec::new();
+    let summary = update_state_prefix_adaptive(snap, prefix, known, &sorted_muts, &mut anchors)?;
+    Ok((sorted_muts, summary, anchors))
 }
 
 struct StorageWorkItem {
@@ -6595,6 +7159,7 @@ fn build_v2_inline_merkle_overlay(
     anchor_cache: &V2StateAnchorCache,
     v2_pool: Option<&V2WorkerPool>,
     speculative: Option<&SpeculativeStorageMap>,
+    spec_state: Option<&SpeculativeStateMap>,
 ) -> Result<V2OverlayBuild> {
     let mut wiped_set: HashSet<AccountHash> = update.wiped_storages.iter().copied().collect();
     let mut acct_updates: HashMap<AccountHash, Option<AccountState>> = HashMap::new();
@@ -6627,59 +7192,21 @@ fn build_v2_inline_merkle_overlay(
 
     // Collect pre-decoded uncheckpointed overlay `D = 3` anchor deltas newest->oldest (O(1) Arc
     // clone per unique dirty bucket, ZERO deep copies and ZERO wire decoding!).
-    let mut l3_overrides: HashMap<usize, SubtreeSummary, FastBuildHasher> =
-        HashMap::with_hasher(FastBuildHasher);
-    for layer in snap.overlays().iter().rev() {
-        if !layer.state_anchors_l3.is_empty() {
-            for (b_idx, summary) in &layer.state_anchors_l3 {
-                l3_overrides
-                    .entry(*b_idx)
-                    .or_insert_with(|| summary.clone());
-            }
-        } else {
-            for (prefix, val_opt) in &layer.state_anchors {
-                if prefix.len() == DEFAULT_STATE_ANCHOR_DEPTH {
-                    let b_idx = bucket_index_from_path(prefix, DEFAULT_STATE_ANCHOR_DEPTH);
-                    if let std::collections::hash_map::Entry::Vacant(e) = l3_overrides.entry(b_idx)
-                    {
-                        let summary = match val_opt {
-                            Some(bytes) => SubtreeSummary::decode(bytes)?,
-                            None => SubtreeSummary::Empty,
-                        };
-                        e.insert(summary);
-                    }
-                }
-            }
-        }
-    }
+    let mut l3_overrides = collect_l3_overrides(snap)?;
 
-    // Single unified co-located prefetch: for split `D = 3` buckets (`SplitBranch16`), prefetch
-    // ONLY the touched `D = 4` sub-bucket span (~1 single 4 KiB page!); for unsplit `D = 3`
-    // buckets, prefetch the `D = 3` span! Warms accounts, storage slots, and anchors in 1 wave!
+    // Single unified co-located prefetch (deep-split aware through `D = 6` so 300M-account mainnet
+    // never over-prefetches full `D = 4` spans!).
     if snap.cache.capacity_frames() > 0 && !all_touched.is_empty() {
         let mut unified_ranges: Vec<(DbKey, DbKey)> = Vec::with_capacity(all_touched.len());
-        let mut seen_d4: HashSet<usize, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
-        let mut seen_d3: HashSet<usize, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+        let mut seen: HashSet<u64, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
         for &acct in &all_touched {
-            let p = NibblePath::from_account(acct);
-            let b3 = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
-            let cur_summary = l3_overrides.get(&b3).unwrap_or(&anchor_cache.level3[b3]);
-            if cur_summary.is_split() {
-                let b4 = bucket_index_from_path(&p, 4);
-                if seen_d4.insert(b4) {
-                    let prefix = prefix_from_bucket_index(b4, 4);
-                    let (lo_acct, hi_acct) = bucket_account_bounds(prefix);
-                    let hi_owner = AccountHash(hi_acct.path.prefix_h256().unwrap());
-                    let hi_storage = DbKey::flat_storage(hi_owner, SlotHash(H256([0xffu8; 32])));
-                    unified_ranges.push((lo_acct, hi_storage));
-                }
-            } else if seen_d3.insert(b3) {
-                let prefix = prefix_from_bucket_index(b3, DEFAULT_STATE_ANCHOR_DEPTH);
-                let (lo_acct, hi_acct) = bucket_account_bounds(prefix);
-                let hi_owner = AccountHash(hi_acct.path.prefix_h256().unwrap());
-                let hi_storage = DbKey::flat_storage(hi_owner, SlotHash(H256([0xffu8; 32])));
-                unified_ranges.push((lo_acct, hi_storage));
-            }
+            push_v2_prefetch_ranges_for_account(
+                acct,
+                anchor_cache,
+                &l3_overrides,
+                &mut seen,
+                &mut unified_ranges,
+            );
         }
         if !unified_ranges.is_empty() {
             let _ = tree::prefetch_ranges(
@@ -6867,39 +7394,174 @@ fn build_v2_inline_merkle_overlay(
     type BucketResult = (usize, SubtreeSummary, Vec<(NibblePath, Option<Vec<u8>>)>);
     let dirty_bucket_count = dirty_work.len();
 
-    // Recompute ONLY dirty `D = 3` buckets (`SplitBranch16` -> ~5.5 accounts per dirty `D = 4`
-    // sub-bucket, ZERO sibling anchor reads!) on the persistent `V2WorkerPool`!
-    let recomputed: Result<Vec<BucketResult>> =
-        if dirty_work.len() >= 8 && let Some(pool) = v2_pool {
-            let snap_c = snap.clone();
-            let max_c = if dirty_work.len() >= 32 { 8 } else { 4 };
-            pool.map_batch(dirty_work, max_c, move |(b_idx, cur_summary, bucket_muts)| {
+    enum StateBucketTask {
+        Full {
+            b_idx: usize,
+            cur_summary: SubtreeSummary,
+            bucket_muts: BucketAccountMuts,
+        },
+        PartialSplit16 {
+            b_idx: usize,
+            prefix3: NibblePath,
+            children: Box<[SubtreeSummary; 16]>,
+            hit_anchors: AnchorDeltaVec,
+            missed_slices: Vec<(usize, NibblePath, BucketAccountMuts)>,
+        },
+    }
+
+    let mut ready_results: Vec<BucketResult> = Vec::new();
+    let mut pending_tasks: Vec<StateBucketTask> = Vec::with_capacity(dirty_work.len());
+
+    // Reuse any exact matching pre-computed `D = 4` / `D = 3` state sub-bucket summaries from
+    // `V2BlockCommitSession` in O(1) (ZERO B+ tree scan, ZERO Keccak!), dispatching only misses!
+    for (b_idx, cur_summary, bucket_muts) in dirty_work {
+        if let Some(ss) = spec_state {
+            let prefix3 = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
+            if !cur_summary.is_split() {
+                if let Some(hit) = ss.get(&prefix3)
+                    && hit.sorted_muts == bucket_muts
+                {
+                    ready_results.push((b_idx, hit.summary.clone(), hit.anchors.clone()));
+                    continue;
+                }
+            } else if let Some(inline) = cur_summary.inline_children() {
+                let mut children = Box::new(inline.clone());
+                let mut hit_anchors = Vec::new();
+                let mut missed_slices: Vec<(usize, NibblePath, BucketAccountMuts)> = Vec::new();
+                let mut cursor = 0usize;
+                let n = bucket_muts.len();
+                let mut any_hit = false;
+                for (nib, child_slot) in children.iter_mut().enumerate() {
+                    let start = cursor;
+                    while cursor < n && bucket_muts[cursor].0.get(3) as usize == nib {
+                        cursor += 1;
+                    }
+                    if cursor > start {
+                        let prefix4 = push_nibble(prefix3, nib as u8);
+                        let sub = &bucket_muts[start..cursor];
+                        if let Some(hit) = ss.get(&prefix4)
+                            && hit.sorted_muts == sub
+                        {
+                            any_hit = true;
+                            *child_slot = hit.summary.clone();
+                            hit_anchors.extend(hit.anchors.iter().cloned());
+                        } else {
+                            missed_slices.push((nib, prefix4, sub.to_vec()));
+                        }
+                    }
+                }
+                if missed_slices.is_empty() {
+                    let combined = combine_children(prefix3, &children);
+                    let final_summary = match combined {
+                        SubtreeSummary::BranchAt { .. }
+                        | SubtreeSummary::SplitBranchAt { .. }
+                        | SubtreeSummary::SplitBranch16 { .. } => {
+                            let split16 = combined.into_split16(&children);
+                            hit_anchors.push((prefix3, Some(split16.encode())));
+                            split16
+                        }
+                        SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. } => {
+                            let enc = if matches!(combined, SubtreeSummary::Empty) {
+                                None
+                            } else {
+                                Some(combined.encode())
+                            };
+                            hit_anchors.push((prefix3, enc));
+                            combined
+                        }
+                    };
+                    ready_results.push((b_idx, final_summary, hit_anchors));
+                    continue;
+                } else if any_hit {
+                    pending_tasks.push(StateBucketTask::PartialSplit16 {
+                        b_idx,
+                        prefix3,
+                        children,
+                        hit_anchors,
+                        missed_slices,
+                    });
+                    continue;
+                }
+            }
+        }
+        pending_tasks.push(StateBucketTask::Full {
+            b_idx,
+            cur_summary,
+            bucket_muts,
+        });
+    }
+
+    let exec_state_task = |snap_ref: &ReadSnapshot, task: StateBucketTask| -> Result<BucketResult> {
+        match task {
+            StateBucketTask::Full {
+                b_idx,
+                cur_summary,
+                bucket_muts,
+            } => {
                 let prefix = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
                 let mut anchors = Vec::new();
                 let summary = update_state_prefix_adaptive(
-                    &snap_c,
+                    snap_ref,
                     prefix,
                     Some(&cur_summary),
                     &bucket_muts,
                     &mut anchors,
                 )?;
                 Ok((b_idx, summary, anchors))
+            }
+            StateBucketTask::PartialSplit16 {
+                b_idx,
+                prefix3,
+                mut children,
+                mut hit_anchors,
+                missed_slices,
+            } => {
+                for (nib, prefix4, sub_muts) in missed_slices {
+                    let child_known = (!children[nib].is_split()).then_some(&children[nib]);
+                    children[nib] = update_state_prefix_adaptive(
+                        snap_ref,
+                        prefix4,
+                        child_known,
+                        &sub_muts,
+                        &mut hit_anchors,
+                    )?;
+                }
+                let combined = combine_children(prefix3, &children);
+                let final_summary = match combined {
+                    SubtreeSummary::BranchAt { .. }
+                    | SubtreeSummary::SplitBranchAt { .. }
+                    | SubtreeSummary::SplitBranch16 { .. } => {
+                        let split16 = combined.into_split16(&children);
+                        hit_anchors.push((prefix3, Some(split16.encode())));
+                        split16
+                    }
+                    SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. } => {
+                        let enc = if matches!(combined, SubtreeSummary::Empty) {
+                            None
+                        } else {
+                            Some(combined.encode())
+                        };
+                        hit_anchors.push((prefix3, enc));
+                        combined
+                    }
+                };
+                Ok((b_idx, final_summary, hit_anchors))
+            }
+        }
+    };
+
+    // Recompute ONLY missed dirty `D = 3` buckets / `D = 4` sub-buckets on `V2WorkerPool`!
+    let recomputed: Result<Vec<BucketResult>> =
+        if pending_tasks.len() >= 8 && let Some(pool) = v2_pool {
+            let snap_c = snap.clone();
+            let max_c = if pending_tasks.len() >= 32 { 8 } else { 4 };
+            pool.map_batch(pending_tasks, max_c, move |task| {
+                exec_state_task(&snap_c, task)
             })
         } else {
-            dirty_work
+            pending_tasks
                 .into_iter()
-                .map(|(b_idx, cur_summary, bucket_muts)| {
-                    let prefix = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
-                    let mut anchors = Vec::new();
-                    let summary = update_state_prefix_adaptive(
-                        snap,
-                        prefix,
-                        Some(&cur_summary),
-                        &bucket_muts,
-                        &mut anchors,
-                    )?;
-                    Ok((b_idx, summary, anchors))
-                })
+                .map(|task| exec_state_task(snap, task))
                 .collect()
         };
 
@@ -6908,7 +7570,7 @@ fn build_v2_inline_merkle_overlay(
     let mut state_anchors_l3: Vec<(usize, SubtreeSummary)> =
         Vec::with_capacity(dirty_bucket_count);
 
-    for (b_idx, summary, anchors) in recomputed? {
+    for (b_idx, summary, anchors) in ready_results.into_iter().chain(recomputed?) {
         for (p, enc) in anchors {
             overlay_state_anchors.insert(p, enc);
         }
@@ -6937,6 +7599,7 @@ fn build_v2_inline_merkle_overlay(
         accounts_sorted: Vec::new(),
         storage_by_account: HashMap::new(),
         state_anchors_l3,
+        bloom: Box::default(),
         approx_bytes: 0,
     };
     overlay.build_range_indexes();

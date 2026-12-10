@@ -1438,3 +1438,518 @@ fn format_v2_streaming_exec_overlap_session_matches_commit_flat_v2_bit_for_bit()
     );
     db_session.audit_allocator().unwrap();
 }
+
+#[test]
+fn format_v2_deep_d6_mainnet_density_split_branch16_and_o1_proofs_match_oracle() {
+    // Pack 550 accounts into a single `D = 4` prefix `0xabcd` (simulating 300M-account mainnet
+    // density forcing recursive `SplitBranch16` through `D = 3 -> 4 -> 5 -> 6`) PLUS a 500-slot
+    // mega-contract whose slots share prefix `0x12` (forcing deep `D = 0 -> 1 -> 2 -> 3 -> 4`
+    // storage `SplitBranch16` splits!). Verify exact Yellow Paper roots & O(1) `get_proof_v2`
+    // inclusion + non-existence proofs across every split depth!
+    let mut oracle_accts: BTreeMap<AccountHash, AccountState> = BTreeMap::new();
+    let mut oracle_slots: BTreeMap<AccountHash, BTreeMap<SlotHash, U256>> = BTreeMap::new();
+    let mut bulk: Vec<BulkFlatAccount> = Vec::new();
+
+    // 550 accounts under `0xabcd..` (spanning nibbles 4..6 so D=3, D=4, D=5 ALL split to SplitBranch16!)
+    let mut deep_accts = Vec::new();
+    for i in 0..550u32 {
+        let mut raw = [0u8; 32];
+        raw[0] = 0xab;
+        raw[1] = 0xcd;
+        // Spread across nibbles 4, 5, 6 so `0xabcd00..` has > 20 entries forcing D=6!
+        raw[2] = if i < 200 {
+            0x00
+        } else {
+            ((i - 200) / 16) as u8
+        };
+        raw[3] = (i & 0xff) as u8;
+        raw[31] = ((i >> 8) as u8) ^ 0x5a;
+        let a = AccountHash(H256(raw));
+        let st = AccountState {
+            nonce: i as u64 + 1,
+            balance: U256::from_u64(10_000 + i as u64),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let mut slots = Vec::new();
+        if i == 0 {
+            // Mega-contract at `0xabcd00...` with 500 slots sharing prefix `0x12` (forces deep
+            // recursive storage `SplitBranch16` at D=0, 1, 2, 3!)
+            for s in 0..500u32 {
+                let mut sraw = [0u8; 32];
+                sraw[0] = 0x12;
+                sraw[1] = if s < 150 { 0x34 } else { (s / 8) as u8 };
+                sraw[2] = (s & 0xff) as u8;
+                sraw[31] = (s >> 8) as u8;
+                slots.push((SlotHash(H256(sraw)), U256::from_u64(700 + s as u64)));
+            }
+            slots.sort_by_key(|(s, _)| *s);
+        }
+        oracle_accts.insert(a, st);
+        if !slots.is_empty() {
+            oracle_slots.insert(a, slots.iter().copied().collect());
+        }
+        bulk.push((a, st, slots));
+        deep_accts.push(a);
+    }
+    // Add one distant account in `0xef..` so upper `D = 0..2` branches are also populated.
+    let far_acct = AccountHash(H256([0xef; 32]));
+    let far_st = AccountState {
+        nonce: 7,
+        balance: U256::from_u64(42),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    oracle_accts.insert(far_acct, far_st);
+    bulk.push((far_acct, far_st, Vec::new()));
+    bulk.sort_by_key(|(a, _, _)| *a);
+
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let cfg = Config {
+        async_checkpoint: false,
+        auto_checkpoint: false,
+        ..Config::default()
+    };
+    let (db, _, init_root) = Database::bulk_load_v2_streaming(
+        store,
+        cfg,
+        0,
+        H256([0x01; 32]),
+        BulkConfig::default(),
+        bulk.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(init_root, oracle_state_root(&oracle_accts, &oracle_slots));
+    assert_eq!(db.head_block().state_root, init_root);
+
+    // Mutate accounts at D=6 + mutate mega-contract slots at D=4 + delete one deep account!
+    let mega = deep_accts[0];
+    let mut slot_hit = [0u8; 32];
+    slot_hit[0] = 0x12;
+    slot_hit[1] = 0x34;
+    slot_hit[2] = 5;
+    let slot_hit = SlotHash(H256(slot_hit));
+    let mut slot_miss = [0u8; 32];
+    slot_miss[0] = 0x12;
+    slot_miss[1] = 0x34;
+    slot_miss[2] = 0xfe;
+    let slot_miss = SlotHash(H256(slot_miss));
+    let mut slot_empty_nib = [0u8; 32];
+    slot_empty_nib[0] = 0x99;
+    let slot_empty_nib = SlotHash(H256(slot_empty_nib));
+
+    let upd = FlatBlockUpdate {
+        parent: db.head_block(),
+        block_number: 1,
+        block_hash: H256([0x11; 32]),
+        accounts: vec![
+            (
+                deep_accts[10],
+                Some(AccountState {
+                    nonce: 999,
+                    balance: U256::from_u64(888_888),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            ),
+            (deep_accts[11], None),
+        ],
+        storage: vec![(mega, vec![(slot_hit, Some(U256::from_u64(99_999)))])],
+        wiped_storages: Vec::new(),
+    };
+    oracle_accts.insert(
+        deep_accts[10],
+        AccountState {
+            nonce: 999,
+            balance: U256::from_u64(888_888),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        },
+    );
+    oracle_accts.remove(&deep_accts[11]);
+    oracle_slots.remove(&deep_accts[11]);
+    oracle_slots
+        .entry(mega)
+        .or_default()
+        .insert(slot_hit, U256::from_u64(99_999));
+    let expected_root = oracle_state_root(&oracle_accts, &oracle_slots);
+    let rec = db.commit_flat_v2(upd).unwrap();
+    assert_eq!(rec.state_root, expected_root);
+    db.checkpoint_through(H256([0x11; 32])).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), expected_root);
+
+    // Verify O(1) recursive `SplitBranch16` proofs:
+    // 1. Inclusion proof for deep D=6 mega-contract + inclusion & non-existence storage proofs!
+    let snap = db.begin_read(At::Head).unwrap();
+    let proof_mega = snap
+        .get_proof_v2(mega, &[slot_hit, slot_miss, slot_empty_nib])
+        .unwrap();
+    let acct_val = verify_mpt_proof(
+        rec.state_root,
+        &NibblePath::from_account(mega),
+        &proof_mega.account_proof,
+    )
+    .unwrap()
+    .expect("mega account inclusion");
+    assert_eq!(acct_val, proof_mega.state.unwrap().encode_rlp());
+    let sroot = proof_mega.state.unwrap().storage_root;
+
+    // slot_hit: present with updated value 99_999
+    assert_eq!(proof_mega.storage_proofs[0].value, U256::from_u64(99_999));
+    let verified_s0 = verify_mpt_proof(
+        sroot,
+        &NibblePath::from_h256(&slot_hit.0),
+        &proof_mega.storage_proofs[0].proof,
+    )
+    .unwrap()
+    .expect("slot_hit inclusion");
+    let mut rlp_buf = [0u8; 33];
+    assert_eq!(
+        verified_s0,
+        ethrexdb::codec::rlp_encode_u256_stack(&U256::from_u64(99_999), &mut rlp_buf)
+    );
+
+    // slot_miss (inside populated D=4 prefix `0x1234`): cryptographic non-existence!
+    assert_eq!(proof_mega.storage_proofs[1].value, U256::ZERO);
+    assert_eq!(
+        verify_mpt_proof(
+            sroot,
+            &NibblePath::from_h256(&slot_miss.0),
+            &proof_mega.storage_proofs[1].proof,
+        )
+        .unwrap(),
+        None
+    );
+
+    // slot_empty_nib (empty top nibble `0x99`): cryptographic non-existence with ZERO page scan!
+    assert_eq!(proof_mega.storage_proofs[2].value, U256::ZERO);
+    assert_eq!(
+        verify_mpt_proof(
+            sroot,
+            &NibblePath::from_h256(&slot_empty_nib.0),
+            &proof_mega.storage_proofs[2].proof,
+        )
+        .unwrap(),
+        None
+    );
+
+    // 2. Non-existence proof for deleted account `deep_accts[11]` inside deep D=6 bucket!
+    let proof_del = snap.get_proof_v2(deep_accts[11], &[]).unwrap();
+    assert!(proof_del.state.is_none());
+    assert_eq!(
+        verify_mpt_proof(
+            rec.state_root,
+            &NibblePath::from_account(deep_accts[11]),
+            &proof_del.account_proof,
+        )
+        .unwrap(),
+        None
+    );
+
+    // 3. Inclusion proof for updated account `deep_accts[10]` & distant `far_acct`.
+    for &acct in &[deep_accts[10], far_acct] {
+        let pr = snap.get_proof_v2(acct, &[]).unwrap();
+        let v = verify_mpt_proof(rec.state_root, &NibblePath::from_account(acct), &pr.account_proof)
+            .unwrap()
+            .expect("account present");
+        assert_eq!(v, pr.state.unwrap().encode_rlp());
+    }
+    db.audit_allocator().unwrap();
+}
+
+#[test]
+fn format_v2_full_state_and_contract_exec_overlap_session_matches_oracle() {
+    // Exercise EVERY V2BlockCommitSession overlap path simultaneously:
+    // - `submit_account_deltas` on SplitBranch16 (full hit + partial hit + stale overwrite miss!)
+    // - `submit_account_deltas` on unsplit D=3 bucket (exact hit)
+    // - `submit_contract_update` (combined background storage_root + D=4 state sub-bucket hash!)
+    let mut bulk: Vec<BulkFlatAccount> = Vec::new();
+    let mut split_accts = Vec::new();
+    for i in 0..80u32 {
+        let mut raw = [0u8; 32];
+        raw[0] = 0x55;
+        raw[1] = 0x50 | ((i % 16) as u8);
+        raw[2] = (i / 16) as u8;
+        let a = AccountHash(H256(raw));
+        let mut slots = Vec::new();
+        if i < 4 {
+            for s in 0..30u32 {
+                slots.push((
+                    SlotHash(keccak256(&[i as u8, s as u8, 0xaa])),
+                    U256::from_u64(100 + s as u64),
+                ));
+            }
+            slots.sort_by_key(|(s, _)| *s);
+        }
+        let st = AccountState {
+            nonce: i as u64 + 1,
+            balance: U256::from_u64(1_000 + i as u64),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        bulk.push((a, st, slots));
+        split_accts.push(a);
+    }
+    // Unsplit D=3 bucket `0x777..` (3 accounts <= 20)
+    let mut unsplit_accts = Vec::new();
+    for i in 0..3u8 {
+        let mut raw = [0u8; 32];
+        raw[0] = 0x77;
+        raw[1] = 0x70 | i;
+        let a = AccountHash(H256(raw));
+        let st = AccountState {
+            nonce: 1,
+            balance: U256::from_u64(500 + i as u64),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        bulk.push((a, st, Vec::new()));
+        unsplit_accts.push(a);
+    }
+    bulk.sort_by_key(|(a, _, _)| *a);
+
+    let cfg = Config {
+        async_checkpoint: false,
+        auto_checkpoint: false,
+        ..Config::default()
+    };
+    let s1 = Arc::new(FaultInjectingMemoryStore::new());
+    let s2 = Arc::new(FaultInjectingMemoryStore::new());
+    let (db_direct, _, _) = Database::bulk_load_v2_streaming(
+        s1,
+        cfg,
+        0,
+        H256([0x02; 32]),
+        BulkConfig::default(),
+        bulk.clone().into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    let (db_session, _, _) = Database::bulk_load_v2_streaming(
+        s2,
+        cfg,
+        0,
+        H256([0x02; 32]),
+        BulkConfig::default(),
+        bulk.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+
+    let parent = db_session.head_block();
+    let bhash = H256([0x44; 32]);
+    let mut session = db_session.begin_v2_block_session(parent, 1, bhash).unwrap();
+
+    // 1. Contract 0: exact `submit_contract_update` hit (storage + D=4 state sub-bucket!)
+    let c0_slot = SlotHash(keccak256(&[0u8, 0u8, 0xaa]));
+    let c0_state = AccountState {
+        nonce: 50,
+        balance: U256::from_u64(9_999),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    session.submit_contract_update(
+        split_accts[0],
+        Some(c0_state),
+        &[(c0_slot, Some(U256::from_u64(42_424)))],
+        false,
+    );
+
+    // 2. Contract 1: `submit_contract_update` with wipe, then final update changes a slot (stale
+    //    rejection must recompute cleanly!).
+    let c1_slot = SlotHash(keccak256(&[1u8, 0u8, 0xaa]));
+    let c1_state = AccountState {
+        nonce: 60,
+        balance: U256::from_u64(8_888),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    session.submit_contract_update(
+        split_accts[1],
+        Some(c1_state),
+        &[(c1_slot, Some(U256::from_u64(111)))],
+        true,
+    );
+
+    // 3. EOAs in SplitBranch16 (`split_accts[10]` exact hit; `split_accts[11]` omitted from
+    //    speculative submission -> partial hit on `0x555`!) + unsplit D=3 exact hit!
+    let eoa10 = AccountState {
+        nonce: 77,
+        balance: U256::from_u64(123_456),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    let eoa11 = AccountState {
+        nonce: 78,
+        balance: U256::from_u64(234_567),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    let unsplit0 = AccountState {
+        nonce: 9,
+        balance: U256::from_u64(999),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    // Contract 2: storage-unchanged contract updated via `submit_account_deltas` passing
+    // `EMPTY_TRIE_HASH` -> speculative helper MUST preserve parent `storage_root`!
+    let c2_unchanged_storage = AccountState {
+        nonce: 88,
+        balance: U256::from_u64(777),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    session.submit_account_deltas(&[
+        (split_accts[10], Some(eoa10)),
+        (split_accts[2], Some(c2_unchanged_storage)),
+        (unsplit_accts[0], Some(unsplit0)),
+    ]);
+
+    let final_update = FlatBlockUpdate {
+        parent,
+        block_number: 1,
+        block_hash: bhash,
+        accounts: vec![
+            (split_accts[0], Some(c0_state)),
+            (split_accts[1], Some(c1_state)),
+            (split_accts[2], Some(c2_unchanged_storage)),
+            (split_accts[10], Some(eoa10)),
+            (split_accts[11], Some(eoa11)),
+            (unsplit_accts[0], Some(unsplit0)),
+        ],
+        storage: vec![
+            (split_accts[0], vec![(c0_slot, Some(U256::from_u64(42_424)))]),
+            // Deliberately diverge from speculative `111` -> `222` on contract 1!
+            (split_accts[1], vec![(c1_slot, Some(U256::from_u64(222)))]),
+        ],
+        wiped_storages: vec![split_accts[1]],
+    };
+
+    let rec_direct = db_direct.commit_flat_v2(final_update.clone()).unwrap();
+    let rec_session = session.finish(final_update).unwrap();
+    assert_eq!(rec_session.state_root, rec_direct.state_root);
+
+    db_session.checkpoint_through(bhash).unwrap();
+    assert_eq!(
+        db_session.verify_inline_merkle_v2().unwrap(),
+        rec_direct.state_root
+    );
+}
+
+#[test]
+fn overlay_read_index_and_checkpoint_row_cache_write_through_stay_exact_across_wipes_and_rollbacks()
+{
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let mut cfg = Config::with_two_tier_cache(8 * 1024 * 1024, 4 * 1024 * 1024);
+    cfg.async_checkpoint = false;
+    cfg.auto_checkpoint = false;
+    cfg.ring_capacity = 32;
+    let db = Database::create_v2(
+        store,
+        cfg,
+        BlockId {
+            number: 0,
+            hash: H256([0x05; 32]),
+            state_root: EMPTY_TRIE_HASH,
+        },
+    )
+    .unwrap();
+
+    let a1 = AccountHash(keccak256(b"acct_wipe_test_1"));
+    let a2 = AccountHash(keccak256(b"acct_wipe_test_2"));
+    let s1 = SlotHash(keccak256(b"slot_1"));
+    let s2 = SlotHash(keccak256(b"slot_2"));
+    let s3 = SlotHash(keccak256(b"slot_3"));
+
+    // Block 1: create a1(s1=10, s2=20) & a2(s1=30).
+    let b1 = H256([0x11; 32]);
+    let st1 = AccountState {
+        nonce: 1,
+        balance: U256::from_u64(100),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    db.commit_flat_v2(FlatBlockUpdate {
+        parent: db.head_block(),
+        block_number: 1,
+        block_hash: b1,
+        accounts: vec![(a1, Some(st1)), (a2, Some(st1))],
+        storage: vec![
+            (a1, vec![(s1, Some(U256::from_u64(10))), (s2, Some(U256::from_u64(20)))]),
+            (a2, vec![(s1, Some(U256::from_u64(30)))]),
+        ],
+        wiped_storages: Vec::new(),
+    })
+    .unwrap();
+
+    // Blocks 2..=17: 16 more uncheckpointed overlays including wipe + post-wipe write + delete!
+    let mut last_hash = b1;
+    for blk in 2..=17u64 {
+        let mut bh = [0u8; 32];
+        bh[0] = blk as u8;
+        let bhash = H256(bh);
+        let mut upd = FlatBlockUpdate {
+            parent: db.head_block(),
+            block_number: blk,
+            block_hash: bhash,
+            accounts: vec![(
+                a2,
+                Some(AccountState {
+                    nonce: blk,
+                    balance: U256::from_u64(100 + blk),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            )],
+            storage: vec![(a2, vec![(s2, Some(U256::from_u64(blk * 10)))])],
+            wiped_storages: Vec::new(),
+        };
+        if blk == 8 {
+            // Wipe a1 (dropping s1=10 and s2=20) and write post-wipe s3=888!
+            upd.wiped_storages.push(a1);
+            upd.storage.push((a1, vec![(s3, Some(U256::from_u64(888)))]));
+        }
+        if blk == 17 {
+            // Delete a2 on block 17 (will be rolled back!).
+            upd.accounts = vec![(a2, None)];
+            upd.storage.clear();
+        }
+        db.commit_flat_v2(upd).unwrap();
+        last_hash = bhash;
+    }
+
+    // At block 17: OverlayReadIndex MUST report a1(s1=None, s2=None, s3=888) and a2=None!
+    let snap17 = db.begin_read(At::Head).unwrap();
+    assert_eq!(snap17.storage(a1, s1).unwrap(), None);
+    assert_eq!(snap17.storage(a1, s2).unwrap(), None);
+    assert_eq!(snap17.storage(a1, s3).unwrap(), Some(U256::from_u64(888)));
+    assert_eq!(snap17.account(a2).unwrap(), None);
+    assert_eq!(snap17.storage(a2, s1).unwrap(), None);
+
+    // Rollback block 17 -> OverlayReadIndex MUST restore block 16 state cleanly!
+    db.rollback(1).unwrap();
+    let snap16 = db.begin_read(At::Head).unwrap();
+    assert_eq!(snap16.account(a2).unwrap().unwrap().nonce, 16);
+    assert_eq!(snap16.storage(a2, s1).unwrap(), Some(U256::from_u64(30)));
+    assert_eq!(snap16.storage(a2, s2).unwrap(), Some(U256::from_u64(160)));
+    assert_eq!(snap16.storage(a1, s1).unwrap(), None);
+    assert_eq!(snap16.storage(a1, s3).unwrap(), Some(U256::from_u64(888)));
+    let _ = last_hash;
+
+    // Checkpoint through block 16 -> HotRowCache write-through MUST keep a1, a2, s1, s2, s3 warm
+    // with ZERO disk reads!
+    let b16_hash = db.head_block().hash;
+    db.checkpoint_through(b16_hash).unwrap();
+    db.reset_io_stats();
+    let snap_post = db.begin_read(At::Head).unwrap();
+    assert_eq!(snap_post.account(a2).unwrap().unwrap().nonce, 16);
+    assert_eq!(snap_post.storage(a2, s1).unwrap(), Some(U256::from_u64(30)));
+    assert_eq!(snap_post.storage(a2, s2).unwrap(), Some(U256::from_u64(160)));
+    assert_eq!(snap_post.storage(a1, s3).unwrap(), Some(U256::from_u64(888)));
+    assert_eq!(
+        db.io_stats().read_calls,
+        0,
+        "checkpoint HotRowCache write-through must serve freshly checkpointed accounts/slots with ZERO disk reads!"
+    );
+    // Wiped pre-wipe slots on a1 must remain strictly None!
+    assert_eq!(snap_post.storage(a1, s1).unwrap(), None);
+    assert_eq!(snap_post.storage(a1, s2).unwrap(), None);
+}

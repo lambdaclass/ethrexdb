@@ -452,8 +452,10 @@ fn normalize_diff_inner(
         accounts_sorted: Vec::new(),
         storage_by_account: HashMap::new(),
         state_anchors_l3: Vec::new(),
+        bloom: Box::default(),
         approx_bytes: 0,
     };
+    overlay.build_bloom();
     overlay.approx_bytes = overlay.estimate_bytes();
     Ok(overlay)
 }

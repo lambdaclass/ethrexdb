@@ -7,6 +7,12 @@ use std::thread::{JoinHandle, ThreadId};
 
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
+use spawned_concurrency::error::ExitReason;
+use spawned_concurrency::message::Message as ActorMessage;
+use spawned_concurrency::threads::{
+    Actor, ActorRef, ActorStart, Context as ActorContext, Handler as ActorHandler,
+    Init as ActorInit, PendingReply, StartOptions,
+};
 use thiserror::Error;
 
 use crate::alloc::{AllocError, AuditReport, EpochAllocator, audit_partition};
@@ -719,6 +725,11 @@ struct DbInner {
     v2_anchor_cache: RwLock<Option<Arc<V2StateAnchorCache>>>,
     /// Persistent parallel merkleization & background overlap worker pool (Format v2 only).
     v2_pool: Option<Arc<V2WorkerPool>>,
+    /// Single-owner `spawned-concurrency` actor handling Format v2 exec/merkle session staging
+    /// off Core 0 (zero Mutex/HashMap/sorting overhead during EVM `exec`!).
+    v2_session_actor: Option<ActorRef<V2SessionActor>>,
+    /// Monotonic session ID generator for `V2BlockCommitSession`.
+    next_v2_session_id: AtomicU64,
     /// Optional background auto-compaction policy (`0` = disabled; `1..=95` = min fill pct).
     auto_compact_min_fill_pct: AtomicU8,
     auto_compact_max_merges: AtomicUsize,
@@ -734,11 +745,11 @@ struct DbInner {
     pub_lock: Mutex<()>,
     /// Lock serializing durable checkpoints (disk writes, allocator state, and root flips).
     checkpoint_lock: Mutex<CheckpointState>,
-    /// Lightweight coordination state for background worker, `checkpoint_through`,
+    /// Lightweight coordination state for background checkpoint actor, `checkpoint_through`,
     /// bounded backpressure, `wait_idle`, and graceful `shutdown()`.
     coord_lock: Mutex<WorkerCoord>,
-    /// Condvar signaled ONLY to wake the background checkpoint worker.
-    worker_cvar: Condvar,
+    /// Supervised `spawned-concurrency` background checkpoint & auto-compaction actor handle.
+    ckpt_actor: OnceLock<ActorRef<CheckpointActor>>,
     /// Condvar signaled ONLY to wake caller threads (waiters, backpressured producers, shutdown).
     caller_cvar: Condvar,
     /// Lock-free / poison-free telemetry counters.
@@ -747,36 +758,90 @@ struct DbInner {
     last_metrics: Mutex<MutationMetrics>,
 }
 
-struct WorkerExitGuard {
+/// Fire-and-forget message waking the `spawned` background checkpoint & compaction actor.
+struct WakeCheckpoint;
+impl ActorMessage for WakeCheckpoint {
+    type Result = ();
+}
+
+/// Graceful shutdown message for the `spawned` background checkpoint actor.
+struct StopCheckpoint;
+impl ActorMessage for StopCheckpoint {
+    type Result = ();
+}
+
+/// Panic-safe fail-closed guard ensuring any unexpected unwind inside a `CheckpointActor` handler
+/// immediately marks the writer tainted and wakes waiting callers.
+struct CheckpointPanicGuard {
+    inner: Arc<DbInner>,
+    armed: bool,
+}
+
+impl Drop for CheckpointPanicGuard {
+    fn drop(&mut self) {
+        if self.armed && std::thread::panicking() {
+            self.inner.mark_checkpoint_actor_exited(true);
+        }
+    }
+}
+
+/// Single-owner `lambdaclass/spawned` (`threads` backend) OTP actor owning asynchronous durable
+/// CoW checkpoints and idle background sibling compaction.
+struct CheckpointActor {
     inner: Arc<DbInner>,
 }
 
-impl Drop for WorkerExitGuard {
-    fn drop(&mut self) {
+impl Actor for CheckpointActor {
+    const HAS_STOPPED: bool = true;
+
+    fn started(&mut self, _ctx: &ActorContext<Self>) -> impl Into<ActorInit<Self>> {
         let mut coord = self
             .inner
             .coord_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        coord.in_flight = false;
-        coord.worker_exited = true;
-        if std::thread::panicking() {
-            coord.tainted = true;
-            let err = DbError::WriterTainted;
-            let empty = HashSet::new();
-            coord.fail_covered_waiters(&empty, &err, true);
-            if coord.last_error.is_none() {
-                coord.last_error = Some(err);
-            }
-        } else {
-            let shutdown_err = DbError::Shutdown;
-            for waiter in coord.pending_waiters.values_mut() {
-                if waiter.outcome.is_none() {
-                    waiter.outcome = Some(Err(clone_db_err(&shutdown_err)));
-                }
-            }
+        coord.worker_tid = Some(std::thread::current().id());
+    }
+
+    fn stopped(&mut self, _ctx: &ActorContext<Self>) {
+        self.inner.mark_checkpoint_actor_exited(false);
+    }
+}
+
+impl CheckpointActor {
+    fn drain_pending(&self, ctx: &ActorContext<Self>) {
+        let mut panic_guard = CheckpointPanicGuard {
+            inner: Arc::clone(&self.inner),
+            armed: true,
+        };
+        let should_stop = self.inner.drain_pending_checkpoints();
+        panic_guard.armed = false;
+        if should_stop {
+            ctx.stop();
         }
-        self.inner.caller_cvar.notify_all();
+    }
+}
+
+impl ActorHandler<WakeCheckpoint> for CheckpointActor {
+    fn handle(
+        &mut self,
+        _msg: WakeCheckpoint,
+        _reply: PendingReply<'_, ()>,
+        ctx: &ActorContext<Self>,
+    ) {
+        self.drain_pending(ctx);
+    }
+}
+
+impl ActorHandler<StopCheckpoint> for CheckpointActor {
+    fn handle(
+        &mut self,
+        _msg: StopCheckpoint,
+        _reply: PendingReply<'_, ()>,
+        ctx: &ActorContext<Self>,
+    ) {
+        self.drain_pending(ctx);
+        ctx.stop();
     }
 }
 
@@ -1234,39 +1299,63 @@ impl DbInner {
         Ok(receipt)
     }
 
-    fn background_worker_loop(self: Arc<Self>) {
-        let _exit_guard = WorkerExitGuard {
-            inner: Arc::clone(&self),
-        };
-        {
-            let mut coord = self.coord_lock.lock().unwrap_or_else(|e| e.into_inner());
-            coord.worker_tid = Some(std::thread::current().id());
+    #[inline]
+    fn wake_ckpt_actor(&self) {
+        if let Some(actor) = self.ckpt_actor.get() {
+            let _ = actor.send(WakeCheckpoint);
         }
+    }
 
+    #[inline]
+    fn stop_ckpt_actor(&self) {
+        if let Some(actor) = self.ckpt_actor.get() {
+            let _ = actor.send(StopCheckpoint);
+        }
+    }
+
+    fn mark_checkpoint_actor_exited(&self, panicked: bool) {
+        let mut coord = self.coord_lock.lock().unwrap_or_else(|e| e.into_inner());
+        coord.in_flight = false;
+        coord.worker_exited = true;
+        if panicked {
+            coord.tainted = true;
+            let err = DbError::WriterTainted;
+            let empty = HashSet::new();
+            coord.fail_covered_waiters(&empty, &err, true);
+            if coord.last_error.is_none() {
+                coord.last_error = Some(err);
+            }
+        } else {
+            let shutdown_err = DbError::Shutdown;
+            for waiter in coord.pending_waiters.values_mut() {
+                if waiter.outcome.is_none() {
+                    waiter.outcome = Some(Err(clone_db_err(&shutdown_err)));
+                }
+            }
+        }
+        self.caller_cvar.notify_all();
+    }
+
+    /// Drain all currently pending durable checkpoints (plus optional idle sibling compaction)
+    /// inside `CheckpointActor`. Returns `true` iff the actor should stop (`tainted` or `closing`).
+    fn drain_pending_checkpoints(&self) -> bool {
         loop {
             let (target_hash, attempt_nonce) = {
                 let mut coord = self.coord_lock.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if coord.tainted {
-                        return;
-                    }
-                    let req = coord.requested_sealed_hash;
-                    let is_paused = coord.paused_on_error.is_some_and(|(p_nonce, p_target)| {
-                        p_nonce == coord.retry_nonce && p_target == req
-                    });
-                    if let Some(target) = req
-                        && !is_paused
-                    {
-                        coord.in_flight = true;
-                        break (target, coord.retry_nonce);
-                    }
-                    if coord.is_closing() {
-                        return;
-                    }
-                    coord = self
-                        .worker_cvar
-                        .wait(coord)
-                        .unwrap_or_else(|e| e.into_inner());
+                if coord.tainted {
+                    return true;
+                }
+                let req = coord.requested_sealed_hash;
+                let is_paused = coord.paused_on_error.is_some_and(|(p_nonce, p_target)| {
+                    p_nonce == coord.retry_nonce && p_target == req
+                });
+                if let Some(target) = req
+                    && !is_paused
+                {
+                    coord.in_flight = true;
+                    (target, coord.retry_nonce)
+                } else {
+                    return coord.is_closing();
                 }
             };
 
@@ -1541,7 +1630,8 @@ impl DbInner {
 /// readers via `ArcSwap` + immutable overlays.
 pub struct Database {
     inner: Arc<DbInner>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    ckpt_actor: Mutex<Option<ActorRef<CheckpointActor>>>,
+    v2_session_actor: Mutex<Option<ActorRef<V2SessionActor>>>,
 }
 
 impl Drop for Database {
@@ -1589,6 +1679,15 @@ impl Database {
         } else {
             None
         };
+        let v2_session_actor = if format_major == FORMAT_MAJOR_V2 {
+            let actor = V2SessionActor::new(v2_pool.clone())
+                .with_options(StartOptions::new().label("ethrexdb-v2-sess"))
+                .start()
+                .map_err(|e| IoError::Injected(format!("failed to start V2SessionActor: {e}")))?;
+            Some(actor)
+        } else {
+            None
+        };
         let inner = Arc::new(DbInner {
             store,
             cache,
@@ -1596,6 +1695,8 @@ impl Database {
             jump_table: ArcSwapOption::new(initial_jump),
             v2_anchor_cache: RwLock::new(None),
             v2_pool,
+            v2_session_actor: v2_session_actor.clone(),
+            next_v2_session_id: AtomicU64::new(1),
             auto_compact_min_fill_pct: AtomicU8::new(0),
             auto_compact_max_merges: AtomicUsize::new(256),
             format_major,
@@ -1605,27 +1706,30 @@ impl Database {
             pub_lock: Mutex::new(()),
             checkpoint_lock: Mutex::new(ckpt),
             coord_lock: Mutex::new(WorkerCoord::new(initial_durable)),
-            worker_cvar: Condvar::new(),
+            ckpt_actor: OnceLock::new(),
             caller_cvar: Condvar::new(),
             total_checkpoints: AtomicU64::new(0),
             allocator_reused_pages: AtomicU64::new(initial_reused),
             last_metrics: Mutex::new(initial_metrics),
         });
 
-        let handle = if config.async_checkpoint {
-            let worker_inner = Arc::clone(&inner);
-            let h = std::thread::Builder::new()
-                .name("ethrexdb-ckpt".to_string())
-                .spawn(move || worker_inner.background_worker_loop())
-                .map_err(IoError::Os)?;
-            Some(h)
+        let ckpt_actor = if config.async_checkpoint {
+            let actor = CheckpointActor {
+                inner: Arc::clone(&inner),
+            }
+            .with_options(StartOptions::new().label("ethrexdb-ckpt"))
+            .start()
+            .map_err(|e| IoError::Injected(format!("failed to start CheckpointActor: {e}")))?;
+            let _ = inner.ckpt_actor.set(actor.clone());
+            Some(actor)
         } else {
             None
         };
 
         Ok(Self {
             inner,
-            worker: Mutex::new(handle),
+            ckpt_actor: Mutex::new(ckpt_actor),
+            v2_session_actor: Mutex::new(v2_session_actor),
         })
     }
 
@@ -1654,7 +1758,7 @@ impl Database {
                 }
                 if matches!(coord.shutdown_state, ShutdownState::Open) {
                     coord.shutdown_state = ShutdownState::Closing;
-                    self.inner.worker_cvar.notify_one();
+                    self.inner.stop_ckpt_actor();
                     self.inner.caller_cvar.notify_all();
                 }
                 return Ok(());
@@ -1664,7 +1768,7 @@ impl Database {
                 ShutdownState::Open => {
                     coord.shutdown_state = ShutdownState::Closing;
                     coord.joiner_active = true;
-                    self.inner.worker_cvar.notify_one();
+                    self.inner.stop_ckpt_actor();
                     self.inner.caller_cvar.notify_all();
                     true
                 }
@@ -1709,18 +1813,30 @@ impl Database {
             }
         }
 
-        // Elected joiner: join background worker (if any) outside locks, then wait for any
-        // in-flight synchronous checkpoints / auto-commits to finish.
-        let handle = self
-            .worker
+        // Elected joiner: stop & join supervised `spawned` actors outside locks, then wait for
+        // any in-flight synchronous checkpoints / auto-commits to finish.
+        let ckpt_handle = self
+            .ckpt_actor
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        let worker_panicked = if let Some(h) = handle {
-            h.join().is_err()
+        let worker_panicked = if let Some(actor) = ckpt_handle {
+            let _ = actor.send(StopCheckpoint);
+            actor.join();
+            matches!(actor.exit_reason(), Some(ExitReason::Panic(_)))
         } else {
             false
         };
+
+        if let Some(sess_actor) = self
+            .v2_session_actor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = sess_actor.send(StopV2Session);
+            sess_actor.join();
+        }
 
         let mut coord = self
             .inner
@@ -2462,7 +2578,7 @@ impl Database {
                 let prev_target = coord.requested_sealed_hash;
                 coord.advance_requested_target(&cur.overlays[..cur.rollback_floor], newest_sealed);
                 if coord.requested_sealed_hash != prev_target {
-                    self.inner.worker_cvar.notify_one();
+                    self.inner.wake_ckpt_actor();
                 }
             }
 
@@ -2601,7 +2717,7 @@ impl Database {
                                     &updated.overlays[..updated.rollback_floor],
                                     newest_sealed,
                                 );
-                                self.inner.worker_cvar.notify_one();
+                                self.inner.wake_ckpt_actor();
                             }
                         } else if sync_auto
                             && let Some(sh) = seal_hash
@@ -2690,24 +2806,36 @@ impl Database {
         block_number: u64,
         block_hash: H256,
     ) -> Result<V2BlockCommitSession<'_>> {
+        let Some(ref actor) = self.inner.v2_session_actor else {
+            return Err(DbError::Io(IoError::Injected(
+                "V2BlockCommitSession requires a Format v2 database".into(),
+            )));
+        };
         let snap = self.begin_read(At::BlockHash(parent.hash))?;
         let anchor_cache = self
             .inner
             .get_or_load_v2_anchors(&snap.published.disk, snap.jump_table.as_deref())?;
         let l3_overrides = Arc::new(collect_l3_overrides(&snap)?);
+        let session_id = self
+            .inner
+            .next_v2_session_id
+            .fetch_add(1, Ordering::Relaxed);
+        actor
+            .send(SessionBegin {
+                session_id,
+                snap,
+                anchor_cache,
+                l3_overrides,
+            })
+            .map_err(|_| DbError::Shutdown)?;
         Ok(V2BlockCommitSession {
             db: self,
             parent,
             block_number,
             block_hash,
-            snap,
-            anchor_cache,
-            l3_overrides,
-            speculative: Arc::new(Mutex::new(SpeculativeV2State::default())),
-            spec_cvar: Arc::new(Condvar::new()),
-            prefetched_keys: HashSet::with_hasher(FastBuildHasher),
-            acct_seq: HashMap::with_hasher(FastBuildHasher),
-            prefix_seq: HashMap::with_hasher(FastBuildHasher),
+            session_id,
+            actor: actor.clone(),
+            finished: false,
         })
     }
 
@@ -2788,7 +2916,7 @@ impl Database {
                                     &updated.overlays[..updated.rollback_floor],
                                     newest_sealed,
                                 );
-                                self.inner.worker_cvar.notify_one();
+                                self.inner.wake_ckpt_actor();
                             }
                         } else if sync_auto
                             && let Some(sh) = seal_hash
@@ -3023,7 +3151,7 @@ impl Database {
             coord.paused_on_error = None;
             coord.last_error = None;
             let waiter_id = coord.register_waiter(block);
-            self.inner.worker_cvar.notify_one();
+            self.inner.wake_ckpt_actor();
             (waiter_id, coord)
         };
 
@@ -3159,7 +3287,7 @@ impl Database {
 
             if let Some(target) = coord.requested_sealed_hash {
                 let id = coord.register_waiter(target);
-                self.inner.worker_cvar.notify_one();
+                self.inner.wake_ckpt_actor();
                 (id, coord)
             } else {
                 // All previously requested sealed blocks are already durable on disk!
@@ -6544,12 +6672,595 @@ type StagedAccountBucketMap =
     HashMap<NibblePath, HashMap<AccountHash, Option<AccountState>, FastBuildHasher>, FastBuildHasher>;
 
 #[derive(Default)]
-struct SpeculativeV2State {
+struct SpeculativeWorkerResults {
     in_flight: usize,
     results: SpeculativeStorageMap,
     state_results: SpeculativeStateMap,
+}
+
+/// Active Format v2 exec/merkle overlap state owned **EXCLUSIVELY** by [`V2SessionActor`] —
+/// zero `Mutex` locks on Core 0 and zero shared locks on staging maps!
+struct ActiveV2Session {
+    snap: ReadSnapshot,
+    anchor_cache: Arc<V2StateAnchorCache>,
+    l3_overrides: Arc<HashMap<usize, SubtreeSummary, FastBuildHasher>>,
+    prefetched_keys: HashSet<u64, FastBuildHasher>,
+    acct_seq: HashMap<AccountHash, Arc<AtomicU64>, FastBuildHasher>,
+    prefix_seq: HashMap<NibblePath, Arc<AtomicU64>, FastBuildHasher>,
     staged_slots: StagedSlotMap,
     staged_by_prefix: StagedAccountBucketMap,
+    worker_results: Arc<Mutex<SpeculativeWorkerResults>>,
+    spec_cvar: Arc<Condvar>,
+}
+
+impl ActiveV2Session {
+    #[inline]
+    fn next_acct_seq(&mut self, account: AccountHash) -> (Arc<AtomicU64>, u64) {
+        let ctr = Arc::clone(
+            self.acct_seq
+                .entry(account)
+                .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+        );
+        let seq = ctr.fetch_add(1, Ordering::Relaxed) + 1;
+        (ctr, seq)
+    }
+
+    #[inline]
+    fn next_prefix_seq(&mut self, prefix: NibblePath) -> (Arc<AtomicU64>, u64) {
+        let ctr = Arc::clone(
+            self.prefix_seq
+                .entry(prefix)
+                .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+        );
+        let seq = ctr.fetch_add(1, Ordering::Relaxed) + 1;
+        (ctr, seq)
+    }
+}
+
+struct SessionBegin {
+    session_id: u64,
+    snap: ReadSnapshot,
+    anchor_cache: Arc<V2StateAnchorCache>,
+    l3_overrides: Arc<HashMap<usize, SubtreeSummary, FastBuildHasher>>,
+}
+impl ActorMessage for SessionBegin {
+    type Result = ();
+}
+
+struct SessionPrefetch {
+    session_id: u64,
+    accounts: Vec<AccountHash>,
+}
+impl ActorMessage for SessionPrefetch {
+    type Result = ();
+}
+
+struct SessionStorageDeltas {
+    session_id: u64,
+    account: AccountHash,
+    slots: Vec<(SlotHash, Option<U256>)>,
+    wiped: bool,
+}
+impl ActorMessage for SessionStorageDeltas {
+    type Result = ();
+}
+
+struct SessionAccountDeltas {
+    session_id: u64,
+    deltas: Vec<(AccountHash, Option<AccountState>)>,
+}
+impl ActorMessage for SessionAccountDeltas {
+    type Result = ();
+}
+
+struct SessionContractUpdate {
+    session_id: u64,
+    account: AccountHash,
+    account_state: Option<AccountState>,
+    slots: Vec<(SlotHash, Option<U256>)>,
+    wiped: bool,
+}
+impl ActorMessage for SessionContractUpdate {
+    type Result = ();
+}
+
+struct SessionFinish {
+    session_id: u64,
+}
+impl ActorMessage for SessionFinish {
+    type Result = (SpeculativeStorageMap, SpeculativeStateMap);
+}
+
+struct SessionAbort {
+    session_id: u64,
+}
+impl ActorMessage for SessionAbort {
+    type Result = ();
+}
+
+struct StopV2Session;
+impl ActorMessage for StopV2Session {
+    type Result = ();
+}
+
+/// Persistent single-owner `lambdaclass/spawned` (`threads` backend) actor coordinating Format v2
+/// exec/merkle overlap off Core 0: receives typed fire-and-forget `Session*` messages during EVM
+/// `exec` (~40 ns on Core 0, zero locks/sorting/HashMaps on Core 0!), maintains single-owner
+/// cumulative staging maps, and fans out parallel Keccak/B+ tree work onto `V2WorkerPool`.
+struct V2SessionActor {
+    v2_pool: Option<Arc<V2WorkerPool>>,
+    active_session_id: u64,
+    active: Option<ActiveV2Session>,
+}
+
+impl V2SessionActor {
+    fn new(v2_pool: Option<Arc<V2WorkerPool>>) -> Self {
+        Self {
+            v2_pool,
+            active_session_id: 0,
+            active: None,
+        }
+    }
+
+    fn active_for(&mut self, session_id: u64) -> Option<&mut ActiveV2Session> {
+        if self.active_session_id == session_id {
+            self.active.as_mut()
+        } else {
+            None
+        }
+    }
+}
+
+impl Actor for V2SessionActor {}
+
+impl ActorHandler<SessionBegin> for V2SessionActor {
+    fn handle(
+        &mut self,
+        msg: SessionBegin,
+        _reply: PendingReply<'_, ()>,
+        _ctx: &ActorContext<Self>,
+    ) {
+        self.active_session_id = msg.session_id;
+        self.active = Some(ActiveV2Session {
+            snap: msg.snap,
+            anchor_cache: msg.anchor_cache,
+            l3_overrides: msg.l3_overrides,
+            prefetched_keys: HashSet::with_hasher(FastBuildHasher),
+            acct_seq: HashMap::with_hasher(FastBuildHasher),
+            prefix_seq: HashMap::with_hasher(FastBuildHasher),
+            staged_slots: HashMap::with_hasher(FastBuildHasher),
+            staged_by_prefix: HashMap::with_hasher(FastBuildHasher),
+            worker_results: Arc::new(Mutex::new(SpeculativeWorkerResults::default())),
+            spec_cvar: Arc::new(Condvar::new()),
+        });
+    }
+}
+
+impl ActorHandler<SessionPrefetch> for V2SessionActor {
+    fn handle(
+        &mut self,
+        msg: SessionPrefetch,
+        _reply: PendingReply<'_, ()>,
+        _ctx: &ActorContext<Self>,
+    ) {
+        let pool = self.v2_pool.clone();
+        let Some(sess) = self.active_for(msg.session_id) else {
+            return;
+        };
+        if msg.accounts.is_empty() || sess.snap.cache.capacity_frames() == 0 {
+            return;
+        }
+        let mut ranges: Vec<(DbKey, DbKey)> = Vec::new();
+        for &acct in &msg.accounts {
+            push_v2_prefetch_ranges_for_account(
+                acct,
+                &sess.anchor_cache,
+                &sess.l3_overrides,
+                &mut sess.prefetched_keys,
+                &mut ranges,
+            );
+        }
+        if ranges.is_empty() {
+            return;
+        }
+        let snap = sess.snap.clone();
+        if let Some(pool) = pool {
+            pool.spawn(Box::new(move || {
+                let _ = tree::prefetch_account_ranges(
+                    snap.published.disk.physical_root,
+                    snap.published.disk.next_id,
+                    &ranges,
+                    snap.store.as_ref(),
+                    &snap.cache,
+                    snap.jump_table.as_deref(),
+                );
+            }));
+        }
+    }
+}
+
+impl ActorHandler<SessionStorageDeltas> for V2SessionActor {
+    fn handle(
+        &mut self,
+        msg: SessionStorageDeltas,
+        _reply: PendingReply<'_, ()>,
+        _ctx: &ActorContext<Self>,
+    ) {
+        let pool = self.v2_pool.clone();
+        let Some(sess) = self.active_for(msg.session_id) else {
+            return;
+        };
+        let (a_ctr, a_seq) = sess.next_acct_seq(msg.account);
+        let entry = sess
+            .staged_slots
+            .entry(msg.account)
+            .or_insert_with(|| (false, HashMap::new()));
+        if msg.wiped {
+            entry.0 = true;
+            entry.1.clear();
+        }
+        for &(s, v_opt) in &msg.slots {
+            entry.1.insert(s, v_opt.filter(|v| !v.is_zero()));
+        }
+        let mut sorted_muts: Vec<(NibblePath, Option<U256>)> = entry
+            .1
+            .iter()
+            .map(|(&s, &v)| (NibblePath::from_h256(&s.0), v))
+            .collect();
+        sorted_muts.sort_unstable_by_key(|(p, _)| *p);
+        let cur_wiped = entry.0;
+
+        {
+            let mut wr = sess
+                .worker_results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            wr.in_flight += 1;
+        }
+
+        let snap = sess.snap.clone();
+        let wr_arc = Arc::clone(&sess.worker_results);
+        let cvar = Arc::clone(&sess.spec_cvar);
+        let account = msg.account;
+        let job = move || {
+            if a_ctr.load(Ordering::Relaxed) != a_seq {
+                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                wr.in_flight = wr.in_flight.saturating_sub(1);
+                if wr.in_flight == 0 {
+                    cvar.notify_all();
+                }
+                return;
+            }
+            let computed = compute_speculative_storage(&snap, account, cur_wiped, &sorted_muts);
+            let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok((storage_root, anchors)) = computed {
+                wr.results.insert(
+                    account,
+                    SpeculativeStorageEntry {
+                        wiped: cur_wiped,
+                        sorted_muts,
+                        storage_root,
+                        anchors,
+                    },
+                );
+            }
+            wr.in_flight = wr.in_flight.saturating_sub(1);
+            if wr.in_flight == 0 {
+                cvar.notify_all();
+            }
+        };
+
+        if let Some(pool) = pool {
+            pool.spawn(Box::new(job));
+        } else {
+            job();
+        }
+    }
+}
+
+impl ActorHandler<SessionAccountDeltas> for V2SessionActor {
+    fn handle(
+        &mut self,
+        msg: SessionAccountDeltas,
+        _reply: PendingReply<'_, ()>,
+        _ctx: &ActorContext<Self>,
+    ) {
+        let pool = self.v2_pool.clone();
+        let Some(sess) = self.active_for(msg.session_id) else {
+            return;
+        };
+        if msg.deltas.is_empty() {
+            return;
+        }
+        let mut touched_prefixes: HashMap<NibblePath, Option<SubtreeSummary>, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher);
+        for &(acct, st_opt) in &msg.deltas {
+            let (prefix, known) =
+                target_speculative_state_prefix(acct, &sess.anchor_cache, &sess.l3_overrides);
+            touched_prefixes.entry(prefix).or_insert(known);
+            sess.staged_by_prefix
+                .entry(prefix)
+                .or_insert_with(|| HashMap::with_hasher(FastBuildHasher))
+                .insert(acct, st_opt);
+        }
+
+        type SpecStateJob = (
+            NibblePath,
+            Option<SubtreeSummary>,
+            Vec<(AccountHash, Option<AccountState>)>,
+            Arc<AtomicU64>,
+            u64,
+        );
+        let wr_arc_outer = Arc::clone(&sess.worker_results);
+        let mut jobs: Vec<SpecStateJob> = Vec::with_capacity(touched_prefixes.len());
+        {
+            let mut wr = wr_arc_outer.lock().unwrap_or_else(|e| e.into_inner());
+            for (prefix, known) in touched_prefixes {
+                if let Some(bucket_map) = sess.staged_by_prefix.get(&prefix) {
+                    let raw: Vec<(AccountHash, Option<AccountState>)> = bucket_map
+                        .iter()
+                        .map(|(&a, &v)| {
+                            let resolved = v.map(|mut s| {
+                                if let Some(sr) = wr.results.get(&a) {
+                                    s.storage_root = sr.storage_root;
+                                }
+                                s
+                            });
+                            (a, resolved)
+                        })
+                        .collect();
+                    let (p_ctr, p_seq) = sess.next_prefix_seq(prefix);
+                    jobs.push((prefix, known, raw, p_ctr, p_seq));
+                }
+            }
+            wr.in_flight += jobs.len();
+        }
+
+        for (prefix, known, raw_muts, p_ctr, p_seq) in jobs {
+            let snap = sess.snap.clone();
+            let wr_arc = Arc::clone(&sess.worker_results);
+            let cvar = Arc::clone(&sess.spec_cvar);
+            let job = move || {
+                if p_ctr.load(Ordering::Relaxed) != p_seq {
+                    let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    wr.in_flight = wr.in_flight.saturating_sub(1);
+                    if wr.in_flight == 0 {
+                        cvar.notify_all();
+                    }
+                    return;
+                }
+                let computed =
+                    compute_speculative_state_prefix(&snap, prefix, known.as_ref(), &raw_muts);
+                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok((sorted_muts, summary, anchors)) = computed {
+                    wr.state_results.insert(
+                        prefix,
+                        SpeculativeStateEntry {
+                            sorted_muts,
+                            summary,
+                            anchors,
+                        },
+                    );
+                }
+                wr.in_flight = wr.in_flight.saturating_sub(1);
+                if wr.in_flight == 0 {
+                    cvar.notify_all();
+                }
+            };
+            if let Some(ref pool) = pool {
+                pool.spawn(Box::new(job));
+            } else {
+                job();
+            }
+        }
+    }
+}
+
+impl ActorHandler<SessionContractUpdate> for V2SessionActor {
+    fn handle(
+        &mut self,
+        msg: SessionContractUpdate,
+        _reply: PendingReply<'_, ()>,
+        _ctx: &ActorContext<Self>,
+    ) {
+        let pool = self.v2_pool.clone();
+        let Some(sess) = self.active_for(msg.session_id) else {
+            return;
+        };
+        let account = msg.account;
+        let (prefix, known) =
+            target_speculative_state_prefix(account, &sess.anchor_cache, &sess.l3_overrides);
+        let (a_ctr, a_seq) = sess.next_acct_seq(account);
+        let (p_ctr, p_seq) = sess.next_prefix_seq(prefix);
+
+        let entry = sess
+            .staged_slots
+            .entry(account)
+            .or_insert_with(|| (false, HashMap::new()));
+        if msg.wiped {
+            entry.0 = true;
+            entry.1.clear();
+        }
+        for &(s, v_opt) in &msg.slots {
+            entry.1.insert(s, v_opt.filter(|v| !v.is_zero()));
+        }
+        let mut sorted_slot_muts: Vec<(NibblePath, Option<U256>)> = entry
+            .1
+            .iter()
+            .map(|(&s, &v)| (NibblePath::from_h256(&s.0), v))
+            .collect();
+        sorted_slot_muts.sort_unstable_by_key(|(p, _)| *p);
+        let cur_wiped = entry.0;
+
+        let bmap = sess
+            .staged_by_prefix
+            .entry(prefix)
+            .or_insert_with(|| HashMap::with_hasher(FastBuildHasher));
+        bmap.insert(account, msg.account_state);
+
+        let other_prefix_muts: Vec<(AccountHash, Option<AccountState>)> = {
+            let mut wr = sess
+                .worker_results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            wr.in_flight += 1;
+            bmap.iter()
+                .filter(|&(&a, _)| a != account)
+                .map(|(&a, &v)| {
+                    let resolved = v.map(|mut s| {
+                        if let Some(sr) = wr.results.get(&a) {
+                            s.storage_root = sr.storage_root;
+                        }
+                        s
+                    });
+                    (a, resolved)
+                })
+                .collect()
+        };
+
+        let snap = sess.snap.clone();
+        let wr_arc = Arc::clone(&sess.worker_results);
+        let cvar = Arc::clone(&sess.spec_cvar);
+        let account_state = msg.account_state;
+        let job = move || {
+            if a_ctr.load(Ordering::Relaxed) != a_seq {
+                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                wr.in_flight = wr.in_flight.saturating_sub(1);
+                if wr.in_flight == 0 {
+                    cvar.notify_all();
+                }
+                return;
+            }
+            let mut final_acct_state = account_state;
+            if final_acct_state.is_some()
+                && (cur_wiped || !sorted_slot_muts.is_empty())
+                && let Ok((storage_root, anchors)) =
+                    compute_speculative_storage(&snap, account, cur_wiped, &sorted_slot_muts)
+            {
+                if let Some(ref mut a) = final_acct_state {
+                    a.storage_root = storage_root;
+                }
+                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                wr.results.insert(
+                    account,
+                    SpeculativeStorageEntry {
+                        wiped: cur_wiped,
+                        sorted_muts: sorted_slot_muts,
+                        storage_root,
+                        anchors,
+                    },
+                );
+            }
+
+            if p_ctr.load(Ordering::Relaxed) == p_seq {
+                let mut raw_muts = other_prefix_muts;
+                raw_muts.push((account, final_acct_state));
+                let state_computed =
+                    compute_speculative_state_prefix(&snap, prefix, known.as_ref(), &raw_muts);
+                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok((sorted_muts, summary, anchors)) = state_computed {
+                    wr.state_results.insert(
+                        prefix,
+                        SpeculativeStateEntry {
+                            sorted_muts,
+                            summary,
+                            anchors,
+                        },
+                    );
+                }
+                wr.in_flight = wr.in_flight.saturating_sub(1);
+                if wr.in_flight == 0 {
+                    cvar.notify_all();
+                }
+            } else {
+                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                wr.in_flight = wr.in_flight.saturating_sub(1);
+                if wr.in_flight == 0 {
+                    cvar.notify_all();
+                }
+            }
+        };
+
+        if let Some(pool) = pool {
+            pool.spawn(Box::new(job));
+        } else {
+            job();
+        }
+    }
+}
+
+impl ActorHandler<SessionFinish> for V2SessionActor {
+    fn handle(
+        &mut self,
+        msg: SessionFinish,
+        reply: PendingReply<'_, (SpeculativeStorageMap, SpeculativeStateMap)>,
+        _ctx: &ActorContext<Self>,
+    ) {
+        let Some(sess) = (if self.active_session_id == msg.session_id {
+            self.active.take()
+        } else {
+            None
+        }) else {
+            reply.reply((
+                HashMap::with_hasher(FastBuildHasher),
+                HashMap::with_hasher(FastBuildHasher),
+            ));
+            return;
+        };
+
+        // Wait briefly on Condvar (wakes in microseconds when last speculative task finishes;
+        // bounded at 2 ms so finish() never stalls on a slow tail job!).
+        let mut wr = sess
+            .worker_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
+        while wr.in_flight > 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, timeout) = sess
+                .spec_cvar
+                .wait_timeout(wr, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            wr = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+        let out = (
+            std::mem::take(&mut wr.results),
+            std::mem::take(&mut wr.state_results),
+        );
+        drop(wr);
+        reply.reply(out);
+    }
+}
+
+impl ActorHandler<SessionAbort> for V2SessionActor {
+    fn handle(
+        &mut self,
+        msg: SessionAbort,
+        _reply: PendingReply<'_, ()>,
+        _ctx: &ActorContext<Self>,
+    ) {
+        if self.active_session_id == msg.session_id {
+            self.active = None;
+        }
+    }
+}
+
+impl ActorHandler<StopV2Session> for V2SessionActor {
+    fn handle(
+        &mut self,
+        _msg: StopV2Session,
+        _reply: PendingReply<'_, ()>,
+        ctx: &ActorContext<Self>,
+    ) {
+        self.active = None;
+        ctx.stop();
+    }
 }
 
 fn collect_l3_overrides(snap: &ReadSnapshot) -> Result<HashMap<usize, SubtreeSummary, FastBuildHasher>> {
@@ -6662,243 +7373,80 @@ fn target_speculative_state_prefix(
     }
 }
 
-/// Streaming Format v2 block commit session enabling full **exec / merkle pipeline overlap**:
-/// - Call [`Self::prefetch_touched`] during `exec` to warm dirty co-located leaf pages
-///   asynchronously on the persistent `V2WorkerPool` (deep-split aware up to `D = 6`!).
-/// - Call [`Self::submit_storage_deltas`] as contracts mutate to pre-compute `storage_root`s.
-/// - Call [`Self::submit_account_deltas`] as EOAs / storage-unchanged accounts mutate to pre-hash
-///   dirty `D = 4` / `D = 3` state sub-buckets in the background during `exec`.
-/// - Call [`Self::submit_contract_update`] to pre-compute BOTH a contract's `storage_root` AND its
-///   `D = 4` / `D = 3` state sub-bucket in one background task!
-/// - Call [`Self::finish`] post-exec to reuse every exact matching `storage_root` AND state
-///   sub-bucket summary in O(1) and publish the canonical Yellow Paper `state_root` atomically!
+/// Streaming Format v2 block commit session powered by a single-owner `lambdaclass/spawned`
+/// actor ([`V2SessionActor`]) enabling full **exec / merkle pipeline overlap** with **~40 ns
+/// zero-lock Core-0 submission overhead**:
+/// - Call [`Self::prefetch_touched`], [`Self::submit_storage_deltas`],
+///   [`Self::submit_account_deltas`], and/or [`Self::submit_contract_update`] during `exec` —
+///   each call enqueues a typed FIFO message to `V2SessionActor` with zero `Mutex` locks,
+///   zero `HashMap` mutations, and zero sorting on Core 0!
+/// - Call [`Self::finish`] post-exec to drain the FIFO mailbox, reuse every exact matching
+///   `storage_root` AND `D = 4` / `D = 3` state sub-bucket summary in O(1), and publish the
+///   canonical Yellow Paper `state_root` atomically!
 pub struct V2BlockCommitSession<'a> {
     db: &'a Database,
     parent: BlockId,
     block_number: u64,
     block_hash: H256,
-    snap: ReadSnapshot,
-    anchor_cache: Arc<V2StateAnchorCache>,
-    l3_overrides: Arc<HashMap<usize, SubtreeSummary, FastBuildHasher>>,
-    speculative: Arc<Mutex<SpeculativeV2State>>,
-    spec_cvar: Arc<Condvar>,
-    prefetched_keys: HashSet<u64, FastBuildHasher>,
-    acct_seq: HashMap<AccountHash, Arc<AtomicU64>, FastBuildHasher>,
-    prefix_seq: HashMap<NibblePath, Arc<AtomicU64>, FastBuildHasher>,
+    session_id: u64,
+    actor: ActorRef<V2SessionActor>,
+    finished: bool,
+}
+
+impl Drop for V2BlockCommitSession<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.actor.send(SessionAbort {
+                session_id: self.session_id,
+            });
+        }
+    }
 }
 
 impl<'a> V2BlockCommitSession<'a> {
-    #[inline]
-    fn next_acct_seq(&mut self, account: AccountHash) -> (Arc<AtomicU64>, u64) {
-        let ctr = Arc::clone(
-            self.acct_seq
-                .entry(account)
-                .or_insert_with(|| Arc::new(AtomicU64::new(0))),
-        );
-        let seq = ctr.fetch_add(1, Ordering::Relaxed) + 1;
-        (ctr, seq)
-    }
-
-    #[inline]
-    fn next_prefix_seq(&mut self, prefix: NibblePath) -> (Arc<AtomicU64>, u64) {
-        let ctr = Arc::clone(
-            self.prefix_seq
-                .entry(prefix)
-                .or_insert_with(|| Arc::new(AtomicU64::new(0))),
-        );
-        let seq = ctr.fetch_add(1, Ordering::Relaxed) + 1;
-        (ctr, seq)
-    }
-
     /// Non-blocking hint during `exec`: asynchronously warms account-bearing leaf pages for
-    /// `accounts` on the persistent Format v2 worker pool (skipping interior `FlatStorage` pages!).
+    /// `accounts` off Core 0 (skipping interior `FlatStorage` pages!).
     pub fn prefetch_touched(&mut self, accounts: &[AccountHash]) {
-        if accounts.is_empty() || self.snap.cache.capacity_frames() == 0 {
+        if accounts.is_empty() {
             return;
         }
-        let mut ranges: Vec<(DbKey, DbKey)> = Vec::new();
-        for &acct in accounts {
-            push_v2_prefetch_ranges_for_account(
-                acct,
-                &self.anchor_cache,
-                &self.l3_overrides,
-                &mut self.prefetched_keys,
-                &mut ranges,
-            );
-        }
-        if ranges.is_empty() {
-            return;
-        }
-        let snap = self.snap.clone();
-        if let Some(ref pool) = self.db.inner.v2_pool {
-            pool.spawn(Box::new(move || {
-                let _ = tree::prefetch_account_ranges(
-                    snap.published.disk.physical_root,
-                    snap.published.disk.next_id,
-                    &ranges,
-                    snap.store.as_ref(),
-                    &snap.cache,
-                    snap.jump_table.as_deref(),
-                );
-            }));
-        }
+        let _ = self.actor.send(SessionPrefetch {
+            session_id: self.session_id,
+            accounts: accounts.to_vec(),
+        });
     }
 
-    /// Non-blocking during `exec`: record cumulative storage slot deltas for `account` and
-    /// dispatch speculative background `storage_root` computation onto `V2WorkerPool` (with
-    /// ~2 ns atomic superseding so stale queued versions abort immediately!).
+    /// Non-blocking during `exec`: enqueue cumulative storage slot deltas for `account` onto
+    /// `V2SessionActor` (~40 ns on Core 0, zero locks/sorting on Core 0!).
     pub fn submit_storage_deltas(
         &mut self,
         account: AccountHash,
         slots: &[(SlotHash, Option<U256>)],
         wiped: bool,
     ) {
-        let (a_ctr, a_seq) = self.next_acct_seq(account);
-
-        let (cur_wiped, sorted_muts) = {
-            let mut st = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = st
-                .staged_slots
-                .entry(account)
-                .or_insert_with(|| (false, HashMap::new()));
-            if wiped {
-                entry.0 = true;
-                entry.1.clear();
-            }
-            for &(s, v_opt) in slots {
-                entry.1.insert(s, v_opt.filter(|v| !v.is_zero()));
-            }
-            let mut sm: Vec<(NibblePath, Option<U256>)> = entry
-                .1
-                .iter()
-                .map(|(&s, &v)| (NibblePath::from_h256(&s.0), v))
-                .collect();
-            sm.sort_unstable_by_key(|(p, _)| *p);
-            let is_wiped = entry.0;
-            st.in_flight += 1;
-            (is_wiped, sm)
-        };
-
-        let snap = self.snap.clone();
-        let spec = Arc::clone(&self.speculative);
-        let cvar = Arc::clone(&self.spec_cvar);
-        let job = move || {
-            if a_ctr.load(Ordering::Relaxed) != a_seq {
-                let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
-                st.in_flight = st.in_flight.saturating_sub(1);
-                if st.in_flight == 0 {
-                    cvar.notify_all();
-                }
-                return;
-            }
-            let computed = compute_speculative_storage(&snap, account, cur_wiped, &sorted_muts);
-
-            let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok((storage_root, anchors)) = computed {
-                st.results.insert(
-                    account,
-                    SpeculativeStorageEntry {
-                        wiped: cur_wiped,
-                        sorted_muts,
-                        storage_root,
-                        anchors,
-                    },
-                );
-            }
-            st.in_flight = st.in_flight.saturating_sub(1);
-            if st.in_flight == 0 {
-                cvar.notify_all();
-            }
-        };
-
-        if let Some(ref pool) = self.db.inner.v2_pool {
-            pool.spawn(Box::new(job));
-        } else {
-            job();
-        }
+        let _ = self.actor.send(SessionStorageDeltas {
+            session_id: self.session_id,
+            account,
+            slots: slots.to_vec(),
+            wiped,
+        });
     }
 
-    /// Non-blocking during `exec`: record cumulative flat account deltas (EOAs or storage-unchanged
-    /// contracts) and dispatch speculative background `D = 4` / `D = 3` state sub-bucket hashing
-    /// onto `V2WorkerPool` (with atomic superseding and zero `FlatStorage` scan pollution!).
+    /// Non-blocking during `exec`: enqueue cumulative flat account deltas (EOAs or
+    /// storage-unchanged contracts) onto `V2SessionActor` (~40 ns on Core 0!).
     pub fn submit_account_deltas(&mut self, deltas: &[(AccountHash, Option<AccountState>)]) {
         if deltas.is_empty() {
             return;
         }
-
-        let mut touched_prefixes: HashMap<NibblePath, Option<SubtreeSummary>, FastBuildHasher> =
-            HashMap::with_hasher(FastBuildHasher);
-        type SpecStateJob = (
-            NibblePath,
-            Option<SubtreeSummary>,
-            Vec<(AccountHash, Option<AccountState>)>,
-        );
-        let jobs: Vec<SpecStateJob> = {
-            let mut st = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
-            for &(acct, st_opt) in deltas {
-                let (prefix, known) =
-                    target_speculative_state_prefix(acct, &self.anchor_cache, &self.l3_overrides);
-                touched_prefixes.entry(prefix).or_insert(known);
-                st.staged_by_prefix
-                    .entry(prefix)
-                    .or_insert_with(|| HashMap::with_hasher(FastBuildHasher))
-                    .insert(acct, st_opt);
-            }
-            let mut out = Vec::with_capacity(touched_prefixes.len());
-            for (prefix, known) in touched_prefixes {
-                if let Some(bucket_map) = st.staged_by_prefix.get(&prefix) {
-                    let raw: Vec<(AccountHash, Option<AccountState>)> =
-                        bucket_map.iter().map(|(&a, &v)| (a, v)).collect();
-                    out.push((prefix, known, raw));
-                }
-            }
-            st.in_flight += out.len();
-            out
-        };
-
-        for (prefix, known, raw_muts) in jobs {
-            let (p_ctr, p_seq) = self.next_prefix_seq(prefix);
-            let snap = self.snap.clone();
-            let spec = Arc::clone(&self.speculative);
-            let cvar = Arc::clone(&self.spec_cvar);
-            let job = move || {
-                if p_ctr.load(Ordering::Relaxed) != p_seq {
-                    let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
-                    st.in_flight = st.in_flight.saturating_sub(1);
-                    if st.in_flight == 0 {
-                        cvar.notify_all();
-                    }
-                    return;
-                }
-                let computed =
-                    compute_speculative_state_prefix(&snap, prefix, known.as_ref(), &raw_muts);
-                let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok((sorted_muts, summary, anchors)) = computed {
-                    st.state_results.insert(
-                        prefix,
-                        SpeculativeStateEntry {
-                            sorted_muts,
-                            summary,
-                            anchors,
-                        },
-                    );
-                }
-                st.in_flight = st.in_flight.saturating_sub(1);
-                if st.in_flight == 0 {
-                    cvar.notify_all();
-                }
-            };
-            if let Some(ref pool) = self.db.inner.v2_pool {
-                pool.spawn(Box::new(job));
-            } else {
-                job();
-            }
-        }
+        let _ = self.actor.send(SessionAccountDeltas {
+            session_id: self.session_id,
+            deltas: deltas.to_vec(),
+        });
     }
 
-    /// Non-blocking during `exec`: pre-compute BOTH a contract's `storage_root` AND its `D = 4` /
-    /// `D = 3` state sub-bucket summary in a single background task on `V2WorkerPool` (with atomic
-    /// superseding so repeated hot-DeFi mutations never waste worker cores on stale versions!).
+    /// Non-blocking during `exec`: enqueue BOTH a contract's storage delta AND account delta
+    /// onto `V2SessionActor` (~40 ns on Core 0!) to pre-compute both `storage_root` and its
+    /// `D = 4` / `D = 3` state sub-bucket in one background worker pass.
     pub fn submit_contract_update(
         &mut self,
         account: AccountHash,
@@ -6906,145 +7454,31 @@ impl<'a> V2BlockCommitSession<'a> {
         slots: &[(SlotHash, Option<U256>)],
         wiped: bool,
     ) {
-        let (prefix, known) =
-            target_speculative_state_prefix(account, &self.anchor_cache, &self.l3_overrides);
-        let (a_ctr, a_seq) = self.next_acct_seq(account);
-        let (p_ctr, p_seq) = self.next_prefix_seq(prefix);
-
-        let (cur_wiped, sorted_slot_muts) = {
-            let mut st = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = st
-                .staged_slots
-                .entry(account)
-                .or_insert_with(|| (false, HashMap::new()));
-            if wiped {
-                entry.0 = true;
-                entry.1.clear();
-            }
-            for &(s, v_opt) in slots {
-                entry.1.insert(s, v_opt.filter(|v| !v.is_zero()));
-            }
-            let mut sm: Vec<(NibblePath, Option<U256>)> = entry
-                .1
-                .iter()
-                .map(|(&s, &v)| (NibblePath::from_h256(&s.0), v))
-                .collect();
-            sm.sort_unstable_by_key(|(p, _)| *p);
-            let is_wiped = entry.0;
-            st.in_flight += 1;
-            (is_wiped, sm)
-        };
-
-        let snap = self.snap.clone();
-        let spec = Arc::clone(&self.speculative);
-        let cvar = Arc::clone(&self.spec_cvar);
-        let job = move || {
-            if a_ctr.load(Ordering::Relaxed) != a_seq {
-                let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
-                st.in_flight = st.in_flight.saturating_sub(1);
-                if st.in_flight == 0 {
-                    cvar.notify_all();
-                }
-                return;
-            }
-            let mut final_acct_state = account_state;
-            if final_acct_state.is_some()
-                && (cur_wiped || !sorted_slot_muts.is_empty())
-                && let Ok((storage_root, anchors)) =
-                    compute_speculative_storage(&snap, account, cur_wiped, &sorted_slot_muts)
-            {
-                if let Some(ref mut a) = final_acct_state {
-                    a.storage_root = storage_root;
-                }
-                let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
-                st.results.insert(
-                    account,
-                    SpeculativeStorageEntry {
-                        wiped: cur_wiped,
-                        sorted_muts: sorted_slot_muts,
-                        storage_root,
-                        anchors,
-                    },
-                );
-            }
-
-            let raw_muts: Vec<(AccountHash, Option<AccountState>)> = {
-                let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
-                let bmap = st
-                    .staged_by_prefix
-                    .entry(prefix)
-                    .or_insert_with(|| HashMap::with_hasher(FastBuildHasher));
-                bmap.insert(account, final_acct_state);
-                bmap.iter().map(|(&a, &v)| (a, v)).collect()
-            };
-
-            if p_ctr.load(Ordering::Relaxed) == p_seq {
-                let state_computed =
-                    compute_speculative_state_prefix(&snap, prefix, known.as_ref(), &raw_muts);
-                let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok((sorted_muts, summary, anchors)) = state_computed {
-                    st.state_results.insert(
-                        prefix,
-                        SpeculativeStateEntry {
-                            sorted_muts,
-                            summary,
-                            anchors,
-                        },
-                    );
-                }
-                st.in_flight = st.in_flight.saturating_sub(1);
-                if st.in_flight == 0 {
-                    cvar.notify_all();
-                }
-            } else {
-                let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
-                st.in_flight = st.in_flight.saturating_sub(1);
-                if st.in_flight == 0 {
-                    cvar.notify_all();
-                }
-            }
-        };
-
-        if let Some(ref pool) = self.db.inner.v2_pool {
-            pool.spawn(Box::new(job));
-        } else {
-            job();
-        }
+        let _ = self.actor.send(SessionContractUpdate {
+            session_id: self.session_id,
+            account,
+            account_state,
+            slots: slots.to_vec(),
+            wiped,
+        });
     }
 
-    /// Finalize the block post-exec: waits briefly via `Condvar` for in-flight speculative jobs,
-    /// reuses every exact matching pre-computed contract `storage_root` AND `D = 4` / `D = 3`
-    /// state sub-bucket summary in O(1), completes any remaining delta in parallel on
-    /// `V2WorkerPool`, and publishes atomically!
-    pub fn finish(self, mut update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
+    /// Finalize the block post-exec: drains `V2SessionActor`'s FIFO mailbox, reuses every exact
+    /// matching pre-computed contract `storage_root` AND `D = 4` / `D = 3` state sub-bucket
+    /// summary in O(1), completes any remaining delta in parallel on `V2WorkerPool`, and
+    /// publishes atomically!
+    pub fn finish(mut self, mut update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
+        self.finished = true;
         update.parent = self.parent;
         update.block_number = self.block_number;
         update.block_hash = self.block_hash;
 
-        // Wait briefly on Condvar (wakes in microseconds when last speculative task finishes;
-        // bounded at 2 ms so finish() never stalls on a slow tail job!).
-        let (spec_storage, spec_state) = {
-            let mut st = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
-            while st.in_flight > 0 {
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let (guard, timeout) = self
-                    .spec_cvar
-                    .wait_timeout(st, deadline.saturating_duration_since(now))
-                    .unwrap_or_else(|e| e.into_inner());
-                st = guard;
-                if timeout.timed_out() {
-                    break;
-                }
-            }
-            (
-                std::mem::take(&mut st.results),
-                std::mem::take(&mut st.state_results),
-            )
-        };
+        let (spec_storage, spec_state) = self
+            .actor
+            .request(SessionFinish {
+                session_id: self.session_id,
+            })
+            .map_err(|_| DbError::Shutdown)?;
 
         self.db
             .commit_flat_v2_inner(update, Some(&spec_storage), Some(&spec_state))

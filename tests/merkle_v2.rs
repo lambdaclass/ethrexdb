@@ -2225,3 +2225,114 @@ fn format_v2_parallel_flat_d1_mega_contract_split_and_superseding_session_match_
         rec_direct.state_root
     );
 }
+
+#[test]
+fn spawned_v2_session_actor_abort_back_to_back_and_clean_shutdown_stay_exact() {
+    // Verify `V2SessionActor` + `CheckpointActor` (`spawned-concurrency::threads`) lifecycle:
+    // 1. Dropping an aborted session cleanly discards stale session_id messages via `SessionAbort`.
+    // 2. Rapid back-to-back sessions + async `CheckpointActor` + `auto_compact` match oracle
+    //    bit-for-bit.
+    // 3. Explicit `shutdown()` stops both `spawned` actors cleanly and subsequent
+    //    `begin_v2_block_session` returns `DbError::Shutdown`.
+    let mut oracle_accts: BTreeMap<AccountHash, AccountState> = BTreeMap::new();
+    let mut oracle_slots: BTreeMap<AccountHash, BTreeMap<SlotHash, U256>> = BTreeMap::new();
+
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let cfg = Config {
+        async_checkpoint: true,
+        auto_checkpoint: true,
+        checkpoint_lag: Some(2),
+        ..Config::default()
+    };
+    let db = Database::create_v2(
+        store,
+        cfg,
+        BlockId {
+            number: 0,
+            hash: H256([0xaa; 32]),
+            state_root: EMPTY_TRIE_HASH,
+        },
+    )
+    .unwrap();
+    db.set_auto_compact_policy(Some(60), 8);
+
+    // 1. Aborted session: submit bogus mutations, then drop WITHOUT calling finish().
+    let bogus_acct = AccountHash(keccak256(b"aborted_session_acct"));
+    let bogus_slot = SlotHash(keccak256(b"aborted_session_slot"));
+    {
+        let mut aborted = db
+            .begin_v2_block_session(db.head_block(), 1, H256([0xff; 32]))
+            .unwrap();
+        aborted.prefetch_touched(&[bogus_acct]);
+        aborted.submit_contract_update(
+            bogus_acct,
+            Some(AccountState {
+                nonce: 999,
+                balance: U256::from_u64(999_999),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+            &[(bogus_slot, Some(U256::from_u64(777)))],
+            false,
+        );
+        // Drop without finish() -> sends SessionAbort!
+    }
+
+    // 2. 6 rapid back-to-back sessions with async CheckpointActor active.
+    for blk in 1..=6u64 {
+        let parent = db.head_block();
+        let bhash = keccak256(&[0xbb, blk as u8]);
+        let mut sess = db.begin_v2_block_session(parent, blk, bhash).unwrap();
+
+        let mut upd_accts = Vec::new();
+        let mut upd_stor = Vec::new();
+        for i in 0..20u8 {
+            let a = AccountHash(keccak256(&[blk as u8, i, 0x33]));
+            let s = SlotHash(keccak256(&[blk as u8, i, 0x44]));
+            let st = AccountState {
+                nonce: blk + i as u64,
+                balance: U256::from_u64(1000 * blk + i as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            if i % 3 == 0 {
+                let v = U256::from_u64(500 + blk * 10 + i as u64);
+                sess.submit_contract_update(a, Some(st), &[(s, Some(v))], false);
+                upd_stor.push((a, vec![(s, Some(v))]));
+                oracle_slots.entry(a).or_default().insert(s, v);
+            } else {
+                sess.submit_account_deltas(&[(a, Some(st))]);
+            }
+            upd_accts.push((a, Some(st)));
+            oracle_accts.insert(a, st);
+        }
+
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bhash,
+                accounts: upd_accts,
+                storage: upd_stor,
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            rec.state_root,
+            oracle_state_root(&oracle_accts, &oracle_slots)
+        );
+    }
+
+    let head = db.head_block();
+    db.checkpoint_through(head.hash).unwrap();
+    assert_eq!(
+        db.verify_inline_merkle_v2().unwrap(),
+        oracle_state_root(&oracle_accts, &oracle_slots)
+    );
+    db.audit_allocator().unwrap();
+
+    // 3. Explicit shutdown stops both `CheckpointActor` and `V2SessionActor` cleanly!
+    db.shutdown().unwrap();
+    let post_shutdown = db.begin_v2_block_session(head, 7, H256([0x77; 32]));
+    assert!(matches!(post_shutdown, Err(ethrexdb::DbError::Shutdown)));
+}

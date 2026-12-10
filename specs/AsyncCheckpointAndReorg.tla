@@ -28,10 +28,11 @@ VARIABLES
     inFlightCount,  \* Number of sealed overlays currently being flushed by CheckpointActor
     storageOffline, \* TRUE when underlying storage/NVMe is offline
     closing,        \* TRUE when Database::shutdown() has been requested
-    tainted         \* TRUE on fatal unrecoverable write error (fail-closed)
+    tainted,        \* TRUE on fatal unrecoverable write error (fail-closed)
+    stoppedClean    \* TRUE iff actor stopped cleanly with storage online and zero taint
 
 vars == <<durableBlock, tip, rollbackFloor, workerState, inFlightCount,
-          storageOffline, closing, tainted>>
+          storageOffline, closing, tainted, stoppedClean>>
 
 Init ==
     /\ durableBlock = 0
@@ -42,6 +43,7 @@ Init ==
     /\ storageOffline = FALSE
     /\ closing = FALSE
     /\ tainted = FALSE
+    /\ stoppedClean = FALSE
 
 (* Commit a new block onto ReorgRing; auto-seal prefix beyond CheckpointLag *)
 CommitBlock ==
@@ -57,7 +59,7 @@ CommitBlock ==
                        ELSE rollbackFloor
        IN /\ tip' = newTip
           /\ rollbackFloor' = newFloor
-    /\ UNCHANGED <<durableBlock, workerState, inFlightCount, storageOffline, closing, tainted>>
+    /\ UNCHANGED <<durableBlock, workerState, inFlightCount, storageOffline, closing, tainted, stoppedClean>>
 
 (* Rollback 1..=(tip - rollbackFloor) unsealed overlays concurrently with CheckpointActor *)
 Rollback ==
@@ -67,7 +69,7 @@ Rollback ==
     /\ \E d \in 1..(tip - rollbackFloor) :
         tip' = tip - d
     /\ UNCHANGED <<durableBlock, rollbackFloor, workerState, inFlightCount,
-                   storageOffline, closing, tainted>>
+                   storageOffline, closing, tainted, stoppedClean>>
 
 (* Explicit checkpoint_through seals all current overlays *)
 ExplicitSeal ==
@@ -76,7 +78,7 @@ ExplicitSeal ==
     /\ tip > rollbackFloor
     /\ rollbackFloor' = tip
     /\ UNCHANGED <<durableBlock, tip, workerState, inFlightCount,
-                   storageOffline, closing, tainted>>
+                   storageOffline, closing, tainted, stoppedClean>>
 
 (* CheckpointActor wakes and snapshots a sealed prefix [0 .. inFlightCount - 1] *)
 ActorStartFlush ==
@@ -85,7 +87,7 @@ ActorStartFlush ==
     /\ rollbackFloor > 0
     /\ workerState' = "Flushing"
     /\ inFlightCount' = rollbackFloor
-    /\ UNCHANGED <<durableBlock, tip, rollbackFloor, storageOffline, closing, tainted>>
+    /\ UNCHANGED <<durableBlock, tip, rollbackFloor, storageOffline, closing, tainted, stoppedClean>>
 
 (* CheckpointActor finishes flush cleanly and atomically rebases current suffix *)
 ActorCompleteFlush ==
@@ -96,7 +98,7 @@ ActorCompleteFlush ==
     /\ rollbackFloor' = rollbackFloor - inFlightCount
     /\ inFlightCount' = 0
     /\ workerState' = "Idle"
-    /\ UNCHANGED <<storageOffline, closing, tainted>>
+    /\ UNCHANGED <<storageOffline, closing, tainted, stoppedClean>>
 
 (* CheckpointActor encounters transient offline storage error -> enters Retrying without losing seals *)
 ActorTransientFailure ==
@@ -104,25 +106,26 @@ ActorTransientFailure ==
     /\ storageOffline
     /\ inFlightCount' = 0
     /\ workerState' = "Retrying"
-    /\ UNCHANGED <<durableBlock, tip, rollbackFloor, storageOffline, closing, tainted>>
+    /\ UNCHANGED <<durableBlock, tip, rollbackFloor, storageOffline, closing, tainted, stoppedClean>>
 
 (* Nemesis toggles storage offline / back online *)
 ToggleOffline ==
     /\ storageOffline' = ~storageOffline
-    /\ UNCHANGED <<durableBlock, tip, rollbackFloor, workerState, inFlightCount, closing, tainted>>
+    /\ UNCHANGED <<durableBlock, tip, rollbackFloor, workerState, inFlightCount, closing, tainted, stoppedClean>>
 
 (* Database::shutdown requests clean stop once actor is idle *)
 RequestShutdown ==
     /\ ~closing
     /\ closing' = TRUE
     /\ UNCHANGED <<durableBlock, tip, rollbackFloor, workerState, inFlightCount,
-                   storageOffline, tainted>>
+                   storageOffline, tainted, stoppedClean>>
 
 ActorStop ==
     /\ closing
     /\ workerState \in {"Idle", "Retrying"}
     /\ (rollbackFloor = 0 \/ storageOffline \/ tainted)
     /\ workerState' = "Stopped"
+    /\ stoppedClean' = (~storageOffline /\ ~tainted)
     /\ UNCHANGED <<durableBlock, tip, rollbackFloor, inFlightCount,
                    storageOffline, closing, tainted>>
 
@@ -149,6 +152,6 @@ InFlightBoundedByFloor ==
     inFlightCount <= rollbackFloor
 
 CleanShutdownNoStrandedWork ==
-    (workerState = "Stopped" /\ ~storageOffline /\ ~tainted) => rollbackFloor = 0
+    stoppedClean => rollbackFloor = 0
 
 ================================================================================

@@ -750,17 +750,49 @@ pub fn run_vopr_seed_v2(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String
                     .begin_v2_block_session(parent_world.block, next_num, next_hash)
                     .map_err(|e| format!("{ctx}: begin_v2_block_session failed: {e}"))?;
                 let touched: Vec<AccountHash> = update.accounts.iter().map(|(a, _)| *a).collect();
-                sess.prefetch_touched(&touched);
+                sess.prefetch_touched_owned(touched);
                 for (a, slots) in &update.storage {
                     let wiped = update.wiped_storages.contains(a);
-                    if let Some((_, st)) = update.accounts.iter().find(|(k, _)| k == a) {
-                        sess.submit_contract_update(*a, *st, slots, wiped);
+                    // Exercise Milestone 8 multi-wave per-D=1 incremental storage & late-tx misses:
+                    // submit first half of slots in wave 1, optionally drop the final slot from
+                    // session submission so `finish()` must reuse partial `storage_children` hits!
+                    let split_at = if slots.len() >= 2 && rng.gen_bool(1, 2) {
+                        slots.len() - 1
                     } else {
-                        sess.submit_storage_deltas(*a, slots, wiped);
+                        slots.len()
+                    };
+                    if split_at >= 2 {
+                        let mid = split_at / 2;
+                        sess.submit_storage_deltas(*a, &slots[..mid], wiped);
+                        if let Some((_, st)) = update.accounts.iter().find(|(k, _)| k == a) {
+                            sess.submit_contract_update_owned(
+                                *a,
+                                *st,
+                                slots[mid..split_at].to_vec(),
+                                false,
+                            );
+                        } else {
+                            sess.submit_storage_deltas_owned(
+                                *a,
+                                slots[mid..split_at].to_vec(),
+                                false,
+                            );
+                        }
+                    } else if let Some((_, st)) = update.accounts.iter().find(|(k, _)| k == a) {
+                        sess.submit_contract_update(*a, *st, &slots[..split_at], wiped);
+                    } else {
+                        sess.submit_storage_deltas(*a, &slots[..split_at], wiped);
                     }
                 }
                 if !update.accounts.is_empty() {
-                    sess.submit_account_deltas(&update.accounts);
+                    // Occasionally omit the last account from `submit_account_deltas` to exercise
+                    // partial `precombined_l3` fallback and mixed parent-account handoff!
+                    let acct_cut = if update.accounts.len() >= 2 && rng.gen_bool(1, 3) {
+                        update.accounts.len() - 1
+                    } else {
+                        update.accounts.len()
+                    };
+                    sess.submit_account_deltas_owned(update.accounts[..acct_cut].to_vec());
                 }
                 stats.session_commits += 1;
                 sess.finish(update)

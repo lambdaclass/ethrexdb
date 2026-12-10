@@ -187,7 +187,9 @@ PowerCut(rootPersistsClean, rootTears) ==
     /\ UNCHANGED <<durablePages, pendingRootVal, curGen, nextId, freeSet,
                    quarantine, stagedNewPages, stagedRetired>>
 
-(* Crash recovery: select highest-generation valid RootPage slot and rebuild allocator state *)
+(* Crash recovery: select highest-generation valid RootPage slot and reload EpochAllocator
+   quarantine state so pages from the older alternate root slot remain quarantined until
+   curGen advances by +2 (matching ethrexdb's real FreeListPage quarantine reload!). *)
 Recover ==
     /\ phase = "Crashed"
     /\ LET validSlots == { s \in 0..1 : durableRoot[s].valid }
@@ -195,11 +197,12 @@ Recover ==
                         \A o \in validSlots : durableRoot[s].gen >= durableRoot[o].gen
            best == durableRoot[bestSlot]
            universe == { p \in PageIds : p < best.nextId }
+           dead == universe \ best.tree
        IN /\ validSlots # {}
           /\ curGen' = best.gen
           /\ nextId' = best.nextId
-          /\ freeSet' = universe \ best.tree
-          /\ quarantine' = [p \in PageIds |-> 0]
+          /\ freeSet' = {}
+          /\ quarantine' = [p \in PageIds |-> IF p \in dead THEN best.gen ELSE 0]
           /\ stagedNewPages' = {}
           /\ stagedRetired' = {}
           /\ phase' = "Idle"

@@ -222,3 +222,62 @@ fn loom_v2_session_atomic_superseding_never_overwrites_newer_result() {
         assert_eq!(final_res, Some((2, 222)));
     });
 }
+
+#[test]
+fn loom_m8_session_instant_cancel_and_running_drain_never_deadlocks_or_tears() {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        use loom::sync::atomic::AtomicBool;
+        use loom::sync::Condvar;
+
+        // Mirrors Milestone 8's `V2BlockCommitSession::finish()` cancellation + `running` drain:
+        // - Worker checks `cancelled` before locking `wr`, re-checks under `wr` before incrementing
+        //   `running`, performs work, publishes result, decrements `running` and notifies `cvar`.
+        // - `finish()` sets `cancelled = true` and waits on `cvar` until `running == 0`, then takes
+        //   results. Must NEVER deadlock (missed wakeup) and NEVER observe half-published state!
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let wr = Arc::new(Mutex::new((0usize /* running */, None::<u64> /* published */)));
+        let cvar = Arc::new(Condvar::new());
+
+        let c_w = cancelled.clone();
+        let wr_w = wr.clone();
+        let cv_w = cvar.clone();
+        let worker = thread::spawn(move || {
+            if c_w.load(Ordering::Acquire) {
+                return;
+            }
+            {
+                let mut g = wr_w.lock().unwrap();
+                if c_w.load(Ordering::Acquire) {
+                    return;
+                }
+                g.0 += 1;
+            }
+            // Simulate hashing work off the lock, then publish atomically while decrementing running.
+            let computed = 42u64;
+            let mut g = wr_w.lock().unwrap();
+            g.1 = Some(computed);
+            g.0 -= 1;
+            if g.0 == 0 {
+                cv_w.notify_all();
+            }
+        });
+
+        // Main thread enters `finish()`:
+        cancelled.store(true, Ordering::Release);
+        let taken = {
+            let mut g = wr.lock().unwrap();
+            while g.0 > 0 {
+                g = cvar.wait(g).unwrap();
+            }
+            g.1.take()
+        };
+
+        worker.join().unwrap();
+        // Either worker aborted cleanly before running (`None`) OR finished completely (`Some(42)`).
+        assert!(taken.is_none() || taken == Some(42));
+        // After join, running MUST be 0!
+        assert_eq!(wr.lock().unwrap().0, 0);
+    });
+}

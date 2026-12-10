@@ -80,6 +80,11 @@ pub struct VoprConfig {
     pub async_checkpoint: bool,
     pub max_ring_depth: usize,
     pub check_bitrot: bool,
+    /// TigerBeetle-style Swarm Testing: deterministically randomize runtime cache/pinning/lag
+    /// parameters per seed and across crash/reopen boundaries to expose edge-case combinations
+    /// (tiny thrashing page caches, disabled row cache, unpinned branches, aggressive checkpoint
+    /// lags, etc.) that static default configs miss.
+    pub swarm: bool,
 }
 
 impl Default for VoprConfig {
@@ -89,12 +94,13 @@ impl Default for VoprConfig {
             async_checkpoint: false,
             max_ring_depth: 12,
             check_bitrot: true,
+            swarm: true,
         }
     }
 }
 
 /// Summary statistics returned by a successful VOPR seed run.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VoprStats {
     pub seed: u64,
     pub commits: usize,
@@ -110,6 +116,49 @@ pub struct VoprStats {
     pub proofs_verified: usize,
     pub final_block: u64,
     pub final_generation: u64,
+    pub final_state_root: H256,
+}
+
+fn build_vopr_db_cfg(vcfg: VoprConfig, rng: &mut SimRng, is_v1: bool) -> Config {
+    if !vcfg.swarm {
+        return Config {
+            cache_bytes: if is_v1 { 256 * 1024 } else { 512 * 1024 },
+            row_cache_bytes: if is_v1 { 128 * 1024 } else { 256 * 1024 },
+            ring_capacity: vcfg.max_ring_depth,
+            auto_checkpoint: vcfg.async_checkpoint,
+            async_checkpoint: vcfg.async_checkpoint,
+            checkpoint_lag: if vcfg.async_checkpoint { Some(4) } else { None },
+            ..Default::default()
+        };
+    }
+
+    // TigerBeetle Swarm Testing: vary cache sizes (including tiny thrashing caches and 0-byte
+    // uncached paths), owner-gen cache, upper-branch pinning, and async checkpoint lag across
+    // seeds and across crash-recovery reboots.
+    const PAGE_CACHES: [usize; 5] = [0, 32 * 1024, 128 * 1024, 512 * 1024, 2 * 1024 * 1024];
+    const ROW_CACHES: [usize; 4] = [0, 16 * 1024, 128 * 1024, 512 * 1024];
+    const OWNER_GEN_CACHES: [usize; 3] = [0, 8 * 1024, 64 * 1024];
+    let cache_bytes = PAGE_CACHES[rng.gen_range(PAGE_CACHES.len())];
+    let row_cache_bytes = ROW_CACHES[rng.gen_range(ROW_CACHES.len())];
+    let owner_gen_cache_bytes = OWNER_GEN_CACHES[rng.gen_range(OWNER_GEN_CACHES.len())];
+    let pin_upper_branches = rng.gen_bool(2, 3);
+    let checkpoint_lag = if vcfg.async_checkpoint {
+        Some([1usize, 2, 4, 6][rng.gen_range(4)])
+    } else {
+        None
+    };
+
+    Config {
+        cache_bytes,
+        row_cache_bytes,
+        owner_gen_cache_bytes,
+        pin_upper_branches,
+        ring_capacity: vcfg.max_ring_depth,
+        auto_checkpoint: vcfg.async_checkpoint,
+        async_checkpoint: vcfg.async_checkpoint,
+        checkpoint_lag,
+        ..Default::default()
+    }
 }
 
 // ============================================================================
@@ -502,28 +551,66 @@ fn probe_silent_bitrot_v2(
     if base_gen >= 1 {
         let root_copy = Arc::new(store.crash_drop_all_unsynced());
         let bad_slot = base_gen & 1;
-        // Corrupt inside the 192-byte RootPage header (e.g. byte 24..180).
+        let alt_slot = bad_slot ^ 1;
+        let file_len = root_copy.len_bytes().unwrap_or(0);
+        let alt_valid_gen = root_copy
+            .read_pages(&[alt_slot])
+            .ok()
+            .and_then(|mut b| b.outcomes.pop())
+            .and_then(|r| r.ok())
+            .and_then(|p| RootPage::decode_with_major(&p, alt_slot).ok())
+            .and_then(|(r, _)| {
+                if file_len >= r.next_id.saturating_mul(PAGE_SIZE as u64) {
+                    Some(r.generation)
+                } else {
+                    None
+                }
+            });
+
+        // Corrupt inside the 192-byte RootPage header (e.g. byte 16..176).
         let byte_pos = 16 + rng.gen_range(160);
         let bit = (rng.next_u64() & 7) as u8;
         assert!(root_copy.flip_stable_bit(bad_slot, byte_pos, bit));
-        let recovered = Database::open(
+        let open_res = Database::open(
             root_copy,
             Config {
                 cache_bytes: 0,
                 auto_checkpoint: false,
                 ..Default::default()
             },
-        )
-        .map_err(|e| format!("{ctx}: single-root bitrot should fail over to gen-1, got {e}"))?;
-        if recovered.durable_head().generation != base_gen - 1 {
-            return Err(format!(
-                "{ctx}: root bitrot failover expected gen {}, got {}",
-                base_gen - 1,
-                recovered.durable_head().generation
-            ));
+        );
+        match alt_valid_gen {
+            Some(expected_alt_gen) => {
+                let recovered = open_res.map_err(|e| {
+                    format!("{ctx}: single-root bitrot should fail over to gen {expected_alt_gen}, got {e}")
+                })?;
+                if recovered.durable_head().generation != expected_alt_gen {
+                    return Err(format!(
+                        "{ctx}: root bitrot failover expected gen {expected_alt_gen}, got {}",
+                        recovered.durable_head().generation
+                    ));
+                }
+                verify_durable_invariants_v2(&recovered, &format!("{ctx}/root_bitrot_failover"))?;
+                let _ = recovered.shutdown();
+            }
+            None => {
+                // The alternate root slot was ALREADY torn by an in-flight power cut right before
+                // this probe -> corrupting the sole remaining valid root slot MUST fail closed!
+                match open_res {
+                    Err(DbError::NoValidRoot) => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "{ctx}: double-root bitrot expected NoValidRoot, got {e}"
+                        ));
+                    }
+                    Ok(_) => {
+                        return Err(format!(
+                            "{ctx}: double-root bitrot unexpectedly opened without error!"
+                        ));
+                    }
+                }
+            }
         }
-        verify_durable_invariants_v2(&recovered, &format!("{ctx}/root_bitrot_failover"))?;
-        let _ = recovered.shutdown();
         stats.bitrot_checks += 1;
     }
 
@@ -589,19 +676,10 @@ pub fn run_vopr_seed_v2(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String
 
     let genesis = WorldState::genesis();
     let mut store = Arc::new(FaultInjectingMemoryStore::new());
-    let make_db_cfg = |async_ckpt: bool| Config {
-        cache_bytes: 512 * 1024,
-        row_cache_bytes: 256 * 1024,
-        ring_capacity: vcfg.max_ring_depth,
-        auto_checkpoint: async_ckpt,
-        async_checkpoint: async_ckpt,
-        checkpoint_lag: if async_ckpt { Some(4) } else { None },
-        ..Default::default()
-    };
 
     let mut db = Database::create_v2(
         store.clone(),
-        make_db_cfg(vcfg.async_checkpoint),
+        build_vopr_db_cfg(vcfg, &mut rng, false),
         genesis.block,
     )
     .map_err(|e| format!("SEED=0x{seed:016x}: create_v2 failed: {e}"))?;
@@ -933,7 +1011,7 @@ pub fn run_vopr_seed_v2(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String
                     let crashed = Arc::new(store.crash_random_power_loss(rng.next_u64(), true));
                     let _ = db.shutdown();
                     store = crashed;
-                    db = Database::open(store.clone(), make_db_cfg(vcfg.async_checkpoint))
+                    db = Database::open(store.clone(), build_vopr_db_cfg(vcfg, &mut rng, false))
                         .map_err(|e| format!("{ctx}: reopen after offline outage failed: {e}"))?;
                     let rec_hash = db.durable_head().block.hash;
                     let rec_world = durable_by_hash.get(&rec_hash).cloned().ok_or_else(|| {
@@ -979,7 +1057,7 @@ pub fn run_vopr_seed_v2(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String
             let crashed = Arc::new(store.crash_random_power_loss(rng.next_u64(), true));
             let _ = db.shutdown();
             store = crashed;
-            db = Database::open(store.clone(), make_db_cfg(vcfg.async_checkpoint))
+            db = Database::open(store.clone(), build_vopr_db_cfg(vcfg, &mut rng, false))
                 .map_err(|e| format!("{ctx}: reopen after I/O fault failed: {e}"))?;
             let rec_hash = db.durable_head().block.hash;
             let rec_world = durable_by_hash.get(&rec_hash).cloned().ok_or_else(|| {
@@ -1006,7 +1084,7 @@ pub fn run_vopr_seed_v2(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String
             let crashed = Arc::new(store.crash_random_power_loss(rng.next_u64(), true));
             let _ = db.shutdown();
             store = crashed;
-            db = Database::open(store.clone(), make_db_cfg(vcfg.async_checkpoint))
+            db = Database::open(store.clone(), build_vopr_db_cfg(vcfg, &mut rng, false))
                 .map_err(|e| format!("{ctx}: reopen after sudden power cut failed: {e}"))?;
             let rec_hash = db.durable_head().block.hash;
             let rec_world = durable_by_hash.get(&rec_hash).cloned().ok_or_else(|| {
@@ -1039,6 +1117,7 @@ pub fn run_vopr_seed_v2(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String
     stats.checkpoints += 1;
     stats.final_block = final_dur.block.number;
     stats.final_generation = final_dur.generation;
+    stats.final_state_root = final_dur.block.state_root;
 
     verify_durable_invariants_v2(&db, &format!("SEED=0x{seed:016x} final"))?;
     assert_world_matches_db_v2(
@@ -1071,19 +1150,10 @@ pub fn run_vopr_seed_v1(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String
 
     let genesis = WorldState::genesis();
     let mut store = Arc::new(FaultInjectingMemoryStore::new());
-    let make_db_cfg = |async_ckpt: bool| Config {
-        cache_bytes: 256 * 1024,
-        row_cache_bytes: 128 * 1024,
-        ring_capacity: vcfg.max_ring_depth,
-        auto_checkpoint: async_ckpt,
-        async_checkpoint: async_ckpt,
-        checkpoint_lag: if async_ckpt { Some(4) } else { None },
-        ..Default::default()
-    };
 
     let mut db = Database::create(
         store.clone(),
-        make_db_cfg(vcfg.async_checkpoint),
+        build_vopr_db_cfg(vcfg, &mut rng, true),
         genesis.block,
         None,
     )
@@ -1212,7 +1282,7 @@ pub fn run_vopr_seed_v1(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String
             let crashed = Arc::new(store.crash_random_power_loss(rng.next_u64(), true));
             let _ = db.shutdown();
             store = crashed;
-            db = Database::open(store.clone(), make_db_cfg(vcfg.async_checkpoint))
+            db = Database::open(store.clone(), build_vopr_db_cfg(vcfg, &mut rng, true))
                 .map_err(|e| format!("{ctx}: reopen after offline failed: {e}"))?;
             let rec_hash = db.durable_head().block.hash;
             let rec_world = durable_by_hash
@@ -1226,7 +1296,7 @@ pub fn run_vopr_seed_v1(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String
             let crashed = Arc::new(store.crash_random_power_loss(rng.next_u64(), true));
             let _ = db.shutdown();
             store = crashed;
-            db = Database::open(store.clone(), make_db_cfg(vcfg.async_checkpoint))
+            db = Database::open(store.clone(), build_vopr_db_cfg(vcfg, &mut rng, true))
                 .map_err(|e| format!("{ctx}: reopen after crash failed: {e}"))?;
             let rec_hash = db.durable_head().block.hash;
             let rec_world = durable_by_hash
@@ -1268,6 +1338,7 @@ pub fn run_vopr_seed_v1(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String
     }
     stats.final_block = final_dur.block.number;
     stats.final_generation = final_dur.generation;
+    stats.final_state_root = final_dur.block.state_root;
     db.shutdown()
         .map_err(|e| format!("SEED=0x{seed:016x} [v1]: shutdown failed: {e}"))?;
     Ok(stats)

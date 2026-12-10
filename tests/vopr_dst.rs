@@ -27,6 +27,7 @@ fn vopr_deterministic_v2_sync_chaos_offline_power_loss_and_bitrot() {
         async_checkpoint: false,
         max_ring_depth: 12,
         check_bitrot: true,
+        swarm: true,
     };
     let mut total_crashes = 0;
     let mut total_offline = 0;
@@ -58,6 +59,7 @@ fn vopr_v2_async_checkpoint_actor_offline_outages_and_mid_io_crashes() {
         async_checkpoint: true,
         max_ring_depth: 12,
         check_bitrot: true,
+        swarm: true,
     };
     for seed in seeds {
         let st = run_vopr_seed_v2(seed, cfg).unwrap_or_else(|e| panic!("{e}"));
@@ -79,9 +81,30 @@ fn vopr_deterministic_v1_chaos_offline_and_power_loss() {
         async_checkpoint: false,
         max_ring_depth: 12,
         check_bitrot: false,
+        swarm: true,
     };
     for seed in seeds {
         let st = run_vopr_seed_v1(seed, cfg).unwrap_or_else(|e| panic!("{e}"));
         assert!(st.commits >= 10);
     }
+}
+
+#[test]
+fn vopr_strict_bit_for_bit_seed_determinism_proof() {
+    // TigerBeetle's #1 DST invariant: running the exact same SEED twice MUST produce identical
+    // commits, reorgs, crashes, proofs, and final canonical Ethereum state_root!
+    let cfg = VoprConfig {
+        steps: 60,
+        async_checkpoint: false,
+        max_ring_depth: 12,
+        check_bitrot: true,
+        swarm: true,
+    };
+    let s1 = run_vopr_seed_v2(0x716E_4BEE_71E0_0001, cfg).unwrap();
+    let s2 = run_vopr_seed_v2(0x716E_4BEE_71E0_0001, cfg).unwrap();
+    assert_eq!(s1, s2, "VOPR v2 simulation is non-deterministic!");
+
+    let v1_a = run_vopr_seed_v1(0x716E_4BEE_71E0_0002, cfg).unwrap();
+    let v1_b = run_vopr_seed_v1(0x716E_4BEE_71E0_0002, cfg).unwrap();
+    assert_eq!(v1_a, v1_b, "VOPR v1 simulation is non-deterministic!");
 }

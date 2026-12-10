@@ -109,6 +109,7 @@ fn main() -> ExitCode {
         async_checkpoint: async_ckpt,
         max_ring_depth: 12,
         check_bitrot: true,
+        swarm: true,
     };
 
     let seed_list: Vec<u64> = match single_seed {

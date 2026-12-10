@@ -750,20 +750,25 @@ impl PageStore for IoUringDirectStore {
                 let pool_slice = pool.as_mut().expect("active worker owns pool");
                 let mut sq = ring.submission();
                 for (run_idx, run) in runs.iter().enumerate() {
-                    let ptr = pool_slice[run.start_slot].0.as_mut_ptr();
-                    let len = (run.count * PAGE_SIZE) as u32;
+                    let byte_off = run.start_slot * PAGE_SIZE;
+                    let len = run.count * PAGE_SIZE;
+                    assert!(
+                        byte_off + len <= pool_slice.len() * PAGE_SIZE,
+                        "io_uring read run out of fixed pool bounds"
+                    );
+                    // SAFETY: pointer is derived from the full contiguous `pool_slice` allocation
+                    // (preserving full-pool provenance across coalesced multi-page runs!) and stays
+                    // pinned within registered buffer 0 until its CQE is reaped or leaked.
+                    let ptr = unsafe { pool_slice.as_mut_ptr().cast::<u8>().add(byte_off) };
                     let sqe = build_read_sqe(
                         use_fixed_fd,
                         use_fixed_buf,
                         raw_fd,
                         ptr,
-                        len,
+                        len as u32,
                         run.start_offset,
                         run_idx as u64,
                     );
-                    // SAFETY: `pool_slice[run.start_slot..run.start_slot + run.count]` is a
-                    // contiguous 4096-byte aligned slice within registered buffer 0 that stays
-                    // untouched and alive until its CQE is reaped below (or leaked on retirement).
                     unsafe {
                         sq.push(&sqe).expect("SQ capacity >= runs len");
                     }
@@ -922,31 +927,71 @@ impl PageStore for IoUringDirectStore {
                     }
 
                     if !resubs.is_empty() {
-                        let UringWorker { ring, pool, .. } = worker;
-                        let pool_slice = pool.as_mut().expect("active worker owns pool");
-                        let mut sq = ring.submission();
                         let added = resubs.len();
-                        for run_idx in resubs {
-                            let run = &runs[run_idx];
-                            let done = run.done_bytes;
-                            let rem = run.count * PAGE_SIZE - done;
-                            // SAFETY: `done < run.count * PAGE_SIZE`, aligned to `dio_align`,
-                            // buffer stays pinned within registered buffer 0.
-                            let ptr =
-                                unsafe { pool_slice[run.start_slot].0.as_mut_ptr().add(done) };
-                            let sqe = build_read_sqe(
-                                use_fixed_fd,
-                                use_fixed_buf,
-                                raw_fd,
-                                ptr,
-                                rem as u32,
-                                run.start_offset + done as u64,
-                                run_idx as u64,
-                            );
-                            unsafe {
-                                sq.push(&sqe).expect("SQ has room for resubmission");
+                        let mut resub_iter = resubs.into_iter().peekable();
+                        while resub_iter.peek().is_some() {
+                            let pushed_now = {
+                                let UringWorker { ring, pool, .. } = worker;
+                                let pool_slice = pool.as_mut().expect("active worker owns pool");
+                                let mut sq = ring.submission();
+                                let mut count = 0usize;
+                                while !sq.is_full() {
+                                    let Some(run_idx) = resub_iter.next() else {
+                                        break;
+                                    };
+                                    let run = &runs[run_idx];
+                                    let done = run.done_bytes;
+                                    let rem = run.count * PAGE_SIZE - done;
+                                    let byte_off = run.start_slot * PAGE_SIZE + done;
+                                    assert!(
+                                        byte_off + rem <= pool_slice.len() * PAGE_SIZE,
+                                        "io_uring read resubmission out of fixed pool bounds"
+                                    );
+                                    // SAFETY: pointer is derived from the full contiguous
+                                    // `pool_slice` allocation (`byte_off + rem <= pool bytes`),
+                                    // aligned to `dio_align`, and stays pinned in buffer 0.
+                                    let ptr =
+                                        unsafe { pool_slice.as_mut_ptr().cast::<u8>().add(byte_off) };
+                                    let sqe = build_read_sqe(
+                                        use_fixed_fd,
+                                        use_fixed_buf,
+                                        raw_fd,
+                                        ptr,
+                                        rem as u32,
+                                        run.start_offset + done as u64,
+                                        run_idx as u64,
+                                    );
+                                    unsafe {
+                                        sq.push(&sqe).expect("SQ not full");
+                                    }
+                                    count += 1;
+                                }
+                                count
+                            };
+                            queued_sqes += pushed_now;
+                            if resub_iter.peek().is_some() {
+                                // Flush full SQ cleanly before enqueueing remaining split runs.
+                                match submit_and_wait_retry(
+                                    &mut worker.ring,
+                                    0,
+                                    &self.telemetry,
+                                    true,
+                                ) {
+                                    Ok(submitted) => {
+                                        let newly_accepted = submitted.min(queued_sqes);
+                                        queued_sqes -= newly_accepted;
+                                        accepted_in_flight += newly_accepted;
+                                    }
+                                    Err(e) => {
+                                        worker.retire_and_drain(accepted_in_flight);
+                                        fatal_err = Some(e);
+                                        break;
+                                    }
+                                }
                             }
-                            queued_sqes += 1;
+                        }
+                        if fatal_err.is_some() {
+                            break;
                         }
                         self.telemetry
                             .uring_sqes_submitted
@@ -1046,19 +1091,25 @@ impl PageStore for IoUringDirectStore {
                 let pool_slice = pool.as_mut().expect("active worker owns pool");
                 let mut sq = ring.submission();
                 for (run_idx, run) in runs.iter().enumerate() {
-                    let ptr = pool_slice[run.start_slot].0.as_ptr();
-                    let len = (run.count * PAGE_SIZE) as u32;
+                    let byte_off = run.start_slot * PAGE_SIZE;
+                    let len = run.count * PAGE_SIZE;
+                    assert!(
+                        byte_off + len <= pool_slice.len() * PAGE_SIZE,
+                        "io_uring write run out of fixed pool bounds"
+                    );
+                    // SAFETY: pointer is derived from the full contiguous `pool_slice` allocation
+                    // (preserving full-pool provenance across coalesced multi-page runs!) and stays
+                    // pinned within registered buffer 0 until reaped or leaked.
+                    let ptr = unsafe { pool_slice.as_ptr().cast::<u8>().add(byte_off) };
                     let sqe = build_write_sqe(
                         use_fixed_fd,
                         use_fixed_buf,
                         raw_fd,
                         ptr,
-                        len,
+                        len as u32,
                         run.start_offset,
                         run_idx as u64,
                     );
-                    // SAFETY: `pool_slice[run.start_slot..run.start_slot + run.count]` is
-                    // 4096-aligned and pinned within registered buffer 0 until reaped or leaked.
                     unsafe {
                         sq.push(&sqe).expect("SQ capacity >= runs len");
                     }
@@ -1148,29 +1199,65 @@ impl PageStore for IoUringDirectStore {
                 }
 
                 if first_err.is_none() && !resubs.is_empty() {
-                    let UringWorker { ring, pool, .. } = worker;
-                    let pool_slice = pool.as_mut().expect("active worker owns pool");
-                    let mut sq = ring.submission();
                     let added = resubs.len();
-                    for run_idx in resubs {
-                        let run = &runs[run_idx];
-                        let done = run.done_bytes;
-                        let rem = run.count * PAGE_SIZE - done;
-                        // SAFETY: `done < run.count * PAGE_SIZE`, aligned to `dio_align`, pinned.
-                        let ptr = unsafe { pool_slice[run.start_slot].0.as_ptr().add(done) };
-                        let sqe = build_write_sqe(
-                            use_fixed_fd,
-                            use_fixed_buf,
-                            raw_fd,
-                            ptr,
-                            rem as u32,
-                            run.start_offset + done as u64,
-                            run_idx as u64,
-                        );
-                        unsafe {
-                            sq.push(&sqe).expect("SQ has room for write resubmission");
+                    let mut resub_iter = resubs.into_iter().peekable();
+                    while resub_iter.peek().is_some() {
+                        let pushed_now = {
+                            let UringWorker { ring, pool, .. } = worker;
+                            let pool_slice = pool.as_mut().expect("active worker owns pool");
+                            let mut sq = ring.submission();
+                            let mut count = 0usize;
+                            while !sq.is_full() {
+                                let Some(run_idx) = resub_iter.next() else {
+                                    break;
+                                };
+                                let run = &runs[run_idx];
+                                let done = run.done_bytes;
+                                let rem = run.count * PAGE_SIZE - done;
+                                let byte_off = run.start_slot * PAGE_SIZE + done;
+                                assert!(
+                                    byte_off + rem <= pool_slice.len() * PAGE_SIZE,
+                                    "io_uring write resubmission out of fixed pool bounds"
+                                );
+                                // SAFETY: pointer is derived from full contiguous `pool_slice`
+                                // (`byte_off + rem <= pool bytes`), aligned to `dio_align`, pinned.
+                                let ptr =
+                                    unsafe { pool_slice.as_ptr().cast::<u8>().add(byte_off) };
+                                let sqe = build_write_sqe(
+                                    use_fixed_fd,
+                                    use_fixed_buf,
+                                    raw_fd,
+                                    ptr,
+                                    rem as u32,
+                                    run.start_offset + done as u64,
+                                    run_idx as u64,
+                                );
+                                unsafe {
+                                    sq.push(&sqe).expect("SQ not full");
+                                }
+                                count += 1;
+                            }
+                            count
+                        };
+                        queued_sqes += pushed_now;
+                        if resub_iter.peek().is_some() {
+                            match submit_and_wait_retry(
+                                &mut worker.ring,
+                                0,
+                                &self.telemetry,
+                                true,
+                            ) {
+                                Ok(submitted) => {
+                                    let newly_accepted = submitted.min(queued_sqes);
+                                    queued_sqes -= newly_accepted;
+                                    accepted_in_flight += newly_accepted;
+                                }
+                                Err(e) => {
+                                    worker.retire_and_drain(accepted_in_flight);
+                                    return Err(e);
+                                }
+                            }
                         }
-                        queued_sqes += 1;
                     }
                     self.telemetry
                         .uring_sqes_submitted

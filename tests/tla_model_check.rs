@@ -603,3 +603,241 @@ fn tla_exhaustive_bfs_async_checkpoint_and_reorg() {
     assert!(clean_stops >= 10);
     assert!(retries >= 10);
 }
+
+// ============================================================================
+// Model 3: specs/CompactionAndTailTruncate.tla (exhaustive BFS)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CompactTruncateState {
+    file_pages: u32,
+    durable_root: [RootRec; 2],
+    cur_gen: u8,
+    reader_pin: [i8; 2],
+    reader_pages: [u16; 2],
+    crashed: bool,
+}
+
+fn max_page_in_mask(mask: u16) -> u32 {
+    if mask == 0 {
+        2
+    } else {
+        15 - mask.leading_zeros()
+    }
+}
+
+impl CompactTruncateState {
+    fn init() -> Self {
+        let invalid = RootRec {
+            valid: false,
+            generation: 0,
+            tree: 0,
+            next_id: 2,
+        };
+        Self {
+            file_pages: 6,
+            durable_root: [
+                RootRec {
+                    valid: true,
+                    generation: 0,
+                    tree: bit(2) | bit(5),
+                    next_id: 6,
+                },
+                invalid,
+            ],
+            cur_gen: 0,
+            reader_pin: [-1, -1],
+            reader_pages: [0, 0],
+            crashed: false,
+        }
+    }
+
+    fn active_slot(&self) -> usize {
+        (self.cur_gen as usize) & 1
+    }
+
+    fn alt_slot(&self) -> usize {
+        ((self.cur_gen as usize) + 1) & 1
+    }
+
+    fn safe_truncate_target(&self) -> u32 {
+        let r0 = if self.durable_root[0].valid {
+            self.durable_root[0].next_id
+        } else {
+            2
+        };
+        let r1 = if self.durable_root[1].valid {
+            self.durable_root[1].next_id
+        } else {
+            2
+        };
+        let mut target = r0.max(r1);
+        for r in 0..2 {
+            if self.reader_pin[r] >= 0 && self.reader_pages[r] != 0 {
+                target = target.max(max_page_in_mask(self.reader_pages[r]) + 1);
+            }
+        }
+        target
+    }
+
+    fn check_invariants(&self) {
+        // 1. TruncateNeverClipsValidRoot
+        for s in 0..2 {
+            if self.durable_root[s].valid {
+                assert!(
+                    self.durable_root[s].next_id <= self.file_pages,
+                    "TruncateNeverClipsValidRoot(next_id) violated on slot {s}: {self:?}"
+                );
+                let tree = self.durable_root[s].tree;
+                assert!(
+                    max_page_in_mask(tree) < self.file_pages,
+                    "TruncateNeverClipsValidRoot(page) violated on slot {s}: {self:?}"
+                );
+                // 3. CompactionPreservesCardinality
+                assert_eq!(tree.count_ones(), 2, "CompactionPreservesCardinality violated");
+            }
+        }
+        // 2. TruncateNeverClipsLiveReader
+        for r in 0..2 {
+            if self.reader_pin[r] >= 0 && self.reader_pages[r] != 0 {
+                assert!(
+                    max_page_in_mask(self.reader_pages[r]) < self.file_pages,
+                    "TruncateNeverClipsLiveReader violated for reader {r}: {self:?}"
+                );
+            }
+        }
+    }
+
+    fn successors(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        if self.crashed {
+            let best_slot = match (self.durable_root[0].valid, self.durable_root[1].valid) {
+                (true, false) => 0,
+                (false, true) => 1,
+                (true, true) => {
+                    if self.durable_root[0].generation >= self.durable_root[1].generation {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                (false, false) => panic!("no valid root on recovery"),
+            };
+            let mut n = *self;
+            n.cur_gen = self.durable_root[best_slot].generation;
+            n.crashed = false;
+            out.push(n);
+            return out;
+        }
+
+        // ReaderBegin / ReaderEnd
+        for r in 0..2 {
+            if self.reader_pin[r] == -1 {
+                let mut n = *self;
+                n.reader_pin[r] = self.cur_gen as i8;
+                n.reader_pages[r] = self.durable_root[self.active_slot()].tree;
+                out.push(n);
+            } else {
+                let mut n = *self;
+                n.reader_pin[r] = -1;
+                n.reader_pages[r] = 0;
+                out.push(n);
+            }
+        }
+
+        // CompactRelocate
+        if self.cur_gen < 4 {
+            let active_tree = self.durable_root[self.active_slot()].tree;
+            let alt_tree = if self.durable_root[self.alt_slot()].valid {
+                self.durable_root[self.alt_slot()].tree
+            } else {
+                0
+            };
+            let forbidden = active_tree | alt_tree | self.reader_pages[0] | self.reader_pages[1];
+            let src = max_page_in_mask(active_tree);
+            let mut dst = None;
+            for p in 2..src {
+                if (forbidden & bit(p)) == 0 {
+                    dst = Some(p);
+                    break;
+                }
+            }
+            if let Some(d) = dst {
+                let new_tree = (active_tree & !bit(src)) | bit(d);
+                let new_next_id = max_page_in_mask(new_tree) + 1;
+                let new_gen = self.cur_gen + 1;
+                let mut n = *self;
+                n.durable_root[self.alt_slot()] = RootRec {
+                    valid: true,
+                    generation: new_gen,
+                    tree: new_tree,
+                    next_id: new_next_id,
+                };
+                n.cur_gen = new_gen;
+                out.push(n);
+            }
+
+            // AdvanceCleanRoot
+            let new_next_id = max_page_in_mask(active_tree) + 1;
+            let new_gen = self.cur_gen + 1;
+            let mut n = *self;
+            n.durable_root[self.alt_slot()] = RootRec {
+                valid: true,
+                generation: new_gen,
+                tree: active_tree,
+                next_id: new_next_id,
+            };
+            n.cur_gen = new_gen;
+            out.push(n);
+        }
+
+        // TruncateTail
+        let safe_t = self.safe_truncate_target();
+        if safe_t < self.file_pages {
+            let mut n = *self;
+            n.file_pages = safe_t;
+            out.push(n);
+        }
+
+        // PowerCut
+        {
+            let mut n = *self;
+            n.crashed = true;
+            n.reader_pin = [-1, -1];
+            n.reader_pages = [0, 0];
+            out.push(n);
+        }
+
+        out
+    }
+}
+
+#[test]
+fn tla_exhaustive_bfs_compaction_and_tail_truncate() {
+    let init = CompactTruncateState::init();
+    let mut visited: HashSet<CompactTruncateState> = HashSet::new();
+    let mut queue: VecDeque<CompactTruncateState> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back(init);
+
+    let mut shrunk_states = 0usize;
+    while let Some(st) = queue.pop_front() {
+        st.check_invariants();
+        if st.file_pages < 6 {
+            shrunk_states += 1;
+        }
+        let nexts = st.successors();
+        assert!(!nexts.is_empty(), "deadlock in CompactTruncateState: {st:?}");
+        for nxt in nexts {
+            if visited.insert(nxt) {
+                queue.push_back(nxt);
+            }
+        }
+    }
+
+    assert!(visited.len() >= 200, "explored {} states", visited.len());
+    assert!(
+        shrunk_states >= 20,
+        "expected tail truncation states, got {shrunk_states}"
+    );
+}

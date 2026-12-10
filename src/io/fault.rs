@@ -284,6 +284,65 @@ impl FaultInjectingMemoryStore {
         }
     }
 
+    /// TigerBeetle storage fault #1 — **Misdirected Write**: copy the valid 4 KiB contents of
+    /// `src_page` directly over `dst_page` in durable media! Because `src_page` has a VALID CRC32C,
+    /// checksum-only databases silently corrupt; `ethrexdb` MUST catch this via `PageRef`
+    /// `(page_id, birth_generation)` validation!
+    pub fn inject_misdirected_write(&self, src_page: PageId, dst_page: PageId) -> bool {
+        let src_off = (src_page as usize).saturating_mul(PAGE_SIZE);
+        let dst_off = (dst_page as usize).saturating_mul(PAGE_SIZE);
+        let mut st = self.state.lock().unwrap();
+        if src_off + PAGE_SIZE <= st.stable_media.len()
+            && dst_off + PAGE_SIZE <= st.stable_media.len()
+        {
+            let copy = st.stable_media[src_off..src_off + PAGE_SIZE].to_vec();
+            st.stable_media[dst_off..dst_off + PAGE_SIZE].copy_from_slice(&copy);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// TigerBeetle storage fault #2 — **Phantom / Lost Write**: overwrite `page_id` in durable
+    /// media with an older valid-CRC 4 KiB page image (e.g., from an earlier generation!).
+    /// `ethrexdb` MUST catch this via `PageRef.birth_generation` validation!
+    pub fn inject_phantom_old_page(&self, page_id: PageId, old_page: &[u8; PAGE_SIZE]) -> bool {
+        let off = (page_id as usize).saturating_mul(PAGE_SIZE);
+        let mut st = self.state.lock().unwrap();
+        if off + PAGE_SIZE <= st.stable_media.len() {
+            st.stable_media[off..off + PAGE_SIZE].copy_from_slice(old_page);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// TigerBeetle storage fault #3 — **Zeroed / Firmware-Trimmed Page**: overwrite `page_id`
+    /// with 4,096 zero bytes (`0x00`), proving `ethrexdb` never treats zeroed pages as valid!
+    pub fn zero_stable_page(&self, page_id: PageId) -> bool {
+        let off = (page_id as usize).saturating_mul(PAGE_SIZE);
+        let mut st = self.state.lock().unwrap();
+        if off + PAGE_SIZE <= st.stable_media.len() {
+            st.stable_media[off..off + PAGE_SIZE].fill(0);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Read raw 4 KiB bytes of `page_id` from durable media (for phantom-write capture).
+    pub fn copy_stable_page(&self, page_id: PageId) -> Option<[u8; PAGE_SIZE]> {
+        let off = (page_id as usize).saturating_mul(PAGE_SIZE);
+        let st = self.state.lock().unwrap();
+        if off + PAGE_SIZE <= st.stable_media.len() {
+            let mut out = [0u8; PAGE_SIZE];
+            out.copy_from_slice(&st.stable_media[off..off + PAGE_SIZE]);
+            Some(out)
+        } else {
+            None
+        }
+    }
+
     /// Snapshot current durable media only (dropping ALL unsynced writes).
     pub fn crash_drop_all_unsynced(&self) -> Self {
         let st = self.state.lock().unwrap();

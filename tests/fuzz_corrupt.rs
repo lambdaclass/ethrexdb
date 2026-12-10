@@ -233,6 +233,9 @@ fn live_format_v2_db_every_page_bitrot_and_proof_tamper_rejected() {
         let raw = store.read_pages(&[pid]).unwrap().outcomes.pop().unwrap().unwrap();
         let view = KvPageView::decode(&raw, None, None, Some(active_root.next_id)).unwrap();
         if view.header.kind == ethrexdb::PageKind::Branch {
+            if view.header.aux_ref.id >= 2 {
+                stack.push(view.header.aux_ref.id);
+            }
             for (_, child_ref) in view.to_branch_entries() {
                 stack.push(child_ref.id);
             }

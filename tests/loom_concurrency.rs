@@ -281,3 +281,52 @@ fn loom_m8_session_instant_cancel_and_running_drain_never_deadlocks_or_tears() {
         assert_eq!(wr.lock().unwrap().0, 0);
     });
 }
+
+#[test]
+fn loom_m8_two_slot_anchor_cache_rotation_never_clobbers_newer_generation() {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        // Mirrors Milestone 8's 2-slot `(cur, prev)` `V2StateAnchorCache` & `PrefixJumpTable`:
+        // - Initially slot 0 holds gen=1 (`base_disk`).
+        // - CheckpointActor transitions `base_disk (1) -> new_disk (2)` by shifting `(Some(2), Some(1))`.
+        // - Concurrently, an in-flight session holding `base_disk (1)` probes BOTH slots, and a
+        //   newly opened session holding `new_disk (2)` probes BOTH slots!
+        // Proves: (a) `base_disk (1)` ALWAYS hits O(1) without reloading, (b) `new_disk (2)` ALWAYS
+        // hits O(1) after publication, and (c) slot 0 NEVER regresses from gen=2 back to gen=1!
+        let slots: Arc<Mutex<(Option<u64>, Option<u64>)>> = Arc::new(Mutex::new((Some(1), None)));
+
+        let s_ckpt = slots.clone();
+        let ckpt = thread::spawn(move || {
+            let mut g = s_ckpt.lock().unwrap();
+            let prev = g.0.take();
+            *g = (Some(2), prev);
+        });
+
+        let s_old = slots.clone();
+        let old_reader = thread::spawn(move || {
+            let g = s_old.lock().unwrap();
+            let hit = g.0 == Some(1) || g.1 == Some(1);
+            assert!(
+                hit,
+                "in-flight base_disk (gen=1) missed 2-slot cache during checkpoint flip: {g:?}"
+            );
+        });
+
+        let s_new = slots.clone();
+        let new_reader = thread::spawn(move || {
+            let g = s_new.lock().unwrap();
+            // Either checkpoint hasn't published yet (`(Some(1), None)`) or both 2 & 1 are live!
+            assert!(
+                *g == (Some(1), None) || *g == (Some(2), Some(1)),
+                "unexpected 2-slot state: {g:?}"
+            );
+        });
+
+        ckpt.join().unwrap();
+        old_reader.join().unwrap();
+        new_reader.join().unwrap();
+
+        assert_eq!(*slots.lock().unwrap(), (Some(2), Some(1)));
+    });
+}

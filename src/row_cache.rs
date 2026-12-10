@@ -19,7 +19,8 @@
 //!   current_owner_gen`, making `SELFDESTRUCT` / storage wipes instantaneously immune to stale
 //!   reads without scanning or purging wiped slots.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::BuildHasher;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -53,6 +54,8 @@ pub struct RowCacheStats {
     pub account_misses: u64,
     pub storage_hits: u64,
     pub storage_misses: u64,
+    pub storage_ghost_rejects: u64,
+    pub storage_ghost_admits: u64,
     pub evictions: u64,
     pub invalidations: u64,
 }
@@ -85,12 +88,21 @@ struct SieveShard<K, V> {
     head: u32,
     tail: u32,
     hand: u32,
+    /// Optional 2nd-miss ghost admission filter (`ghost_cap > 0` on the `storage` tier):
+    /// records a compact 64-bit fingerprint on 1st miss and only admits into SIEVE on 2nd miss,
+    /// shielding hot slots from one-shot cold `SLOAD` storms!
+    ghost_cap: usize,
+    ghost_set: HashSet<u64, FastBuildHasher>,
+    ghost_fifo: VecDeque<u64>,
 }
 
 impl<K: Copy + Eq + std::hash::Hash + Default, V: Clone + Default> SieveShard<K, V> {
     fn new(cap: usize) -> Self {
-        // Demand-grow entries/visited/index lazily up to `cap` so unused row-cache budget commits
-        // zero RSS at startup or on small working sets!
+        Self::with_ghost(cap, 0)
+    }
+
+    fn with_ghost(cap: usize, ghost_cap: usize) -> Self {
+        // Demand-grow entries/visited/index/ghost lazily so unused budget commits zero RSS!
         Self {
             cap,
             entries: Vec::new(),
@@ -100,7 +112,56 @@ impl<K: Copy + Eq + std::hash::Hash + Default, V: Clone + Default> SieveShard<K,
             head: SIEVE_NONE,
             tail: SIEVE_NONE,
             hand: SIEVE_NONE,
+            ghost_cap,
+            ghost_set: HashSet::with_hasher(FastBuildHasher),
+            ghost_fifo: VecDeque::new(),
         }
+    }
+
+    /// 2nd-miss ghost-filtered admission:
+    /// - Already resident -> update value in place + set `visited`.
+    /// - Not resident & `ghost_cap > 0`:
+    ///   - 1st miss -> insert 64-bit fingerprint into bounded ghost FIFO, reject admission (zero
+    ///     SIEVE allocation or eviction!).
+    ///   - 2nd miss (ghost hit!) -> remove from ghost and admit into SIEVE.
+    fn insert_ghost_filtered(
+        &mut self,
+        key: K,
+        val: V,
+        evictions: &AtomicU64,
+        ghost_rejects: &AtomicU64,
+        ghost_admits: &AtomicU64,
+    ) {
+        if self.cap == 0 {
+            return;
+        }
+        if let Some(&slot) = self.index.get(&key) {
+            self.entries[slot].val = val;
+            if !self.visited[slot].load(Ordering::Relaxed) {
+                self.visited[slot].store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        if self.ghost_cap > 0 {
+            let fp = FastBuildHasher.hash_one(key);
+            if self.ghost_set.remove(&fp) {
+                ghost_admits.fetch_add(1, Ordering::Relaxed);
+                self.insert(key, val, evictions);
+            } else {
+                if self.ghost_set.len() >= self.ghost_cap {
+                    while let Some(old) = self.ghost_fifo.pop_front() {
+                        if self.ghost_set.remove(&old) {
+                            break;
+                        }
+                    }
+                }
+                self.ghost_set.insert(fp);
+                self.ghost_fifo.push_back(fp);
+                ghost_rejects.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        self.insert(key, val, evictions);
     }
 
     #[inline]
@@ -254,6 +315,8 @@ impl<K: Copy + Eq + std::hash::Hash + Default, V: Clone + Default> SieveShard<K,
         self.head = SIEVE_NONE;
         self.tail = SIEVE_NONE;
         self.hand = SIEVE_NONE;
+        self.ghost_set.clear();
+        self.ghost_fifo.clear();
     }
 }
 
@@ -281,6 +344,8 @@ pub struct HotRowCache {
     account_misses: AtomicU64,
     storage_hits: AtomicU64,
     storage_misses: AtomicU64,
+    storage_ghost_rejects: AtomicU64,
+    storage_ghost_admits: AtomicU64,
     evictions: AtomicU64,
     invalidations: AtomicU64,
 }
@@ -339,7 +404,10 @@ impl HotRowCache {
         let mut storage_shards = Vec::with_capacity(stor_n);
         for i in 0..stor_n {
             let cap = (stor_total / stor_n) + usize::from(i < (stor_total % stor_n));
-            storage_shards.push(RwLock::new(SieveShard::new(cap)));
+            // Milestone 13: 2nd-miss ghost admission filter strictly on `storage` tier (keeping
+            // `accounts` & `owner_gen` immediate admission untouched!).
+            let ghost_cap = cap.clamp(64, 4_096);
+            storage_shards.push(RwLock::new(SieveShard::with_ghost(cap, ghost_cap)));
         }
 
         Self {
@@ -357,6 +425,8 @@ impl HotRowCache {
             account_misses: AtomicU64::new(0),
             storage_hits: AtomicU64::new(0),
             storage_misses: AtomicU64::new(0),
+            storage_ghost_rejects: AtomicU64::new(0),
+            storage_ghost_admits: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             invalidations: AtomicU64::new(0),
         }
@@ -554,10 +624,12 @@ impl HotRowCache {
         if self.gen_state.load(Ordering::Acquire) != expected {
             return;
         }
-        shard.insert(
+        shard.insert_ghost_filtered(
             (acct, slot),
             CachedStorageVal { owner_gen, value },
             &self.evictions,
+            &self.storage_ghost_rejects,
+            &self.storage_ghost_admits,
         );
     }
 
@@ -649,6 +721,8 @@ impl HotRowCache {
         self.account_misses.store(0, Ordering::Relaxed);
         self.storage_hits.store(0, Ordering::Relaxed);
         self.storage_misses.store(0, Ordering::Relaxed);
+        self.storage_ghost_rejects.store(0, Ordering::Relaxed);
+        self.storage_ghost_admits.store(0, Ordering::Relaxed);
         self.evictions.store(0, Ordering::Relaxed);
         self.invalidations.store(0, Ordering::Relaxed);
     }
@@ -683,6 +757,8 @@ impl HotRowCache {
             account_misses: self.account_misses.load(Ordering::Relaxed),
             storage_hits: self.storage_hits.load(Ordering::Relaxed),
             storage_misses: self.storage_misses.load(Ordering::Relaxed),
+            storage_ghost_rejects: self.storage_ghost_rejects.load(Ordering::Relaxed),
+            storage_ghost_admits: self.storage_ghost_admits.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
             invalidations: self.invalidations.load(Ordering::Relaxed),
         }

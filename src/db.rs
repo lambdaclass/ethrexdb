@@ -692,24 +692,28 @@ impl V2WorkerPool {
             return items.into_iter().map(f).collect();
         }
 
-        // Round-robin stripe items across chunks so expensive missed buckets / mega-contracts
-        // balance evenly across all worker cores with zero tail-straggler clumping!
-        let mut chunks: Vec<Vec<T>> = (0..n_chunks)
+        // Round-robin stripe `(orig_idx, item)` across chunks so expensive missed buckets /
+        // mega-contracts balance evenly across all worker cores with zero tail-straggler clumping,
+        // while strictly preserving exact `0..total` input order on return!
+        let mut chunks: Vec<Vec<(usize, T)>> = (0..n_chunks)
             .map(|_| Vec::with_capacity(total.div_ceil(n_chunks)))
             .collect();
         for (i, item) in items.into_iter().enumerate() {
-            chunks[i % n_chunks].push(item);
+            chunks[i % n_chunks].push((i, item));
         }
         chunks.retain(|c| !c.is_empty());
         let local_chunk = chunks.pop().unwrap();
         let remote_count = chunks.len();
         if remote_count == 0 {
-            return local_chunk.into_iter().map(f).collect();
+            return local_chunk.into_iter().map(|(_, item)| f(item)).collect();
         }
 
         let f_arc = Arc::new(f);
         let done_state = Arc::new((
-            Mutex::new((0usize, Vec::<Result<Vec<R>>>::with_capacity(remote_count))),
+            Mutex::new((
+                0usize,
+                Vec::<Result<Vec<(usize, R)>>>::with_capacity(remote_count),
+            )),
             Condvar::new(),
         ));
 
@@ -718,22 +722,25 @@ impl V2WorkerPool {
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             if q.closed {
                 drop(q);
-                let mut merged = Vec::with_capacity(total);
+                let mut ordered: Vec<Option<R>> = (0..total).map(|_| None).collect();
                 for chunk in chunks {
-                    for item in chunk {
-                        merged.push(f_arc(item)?);
+                    for (idx, item) in chunk {
+                        ordered[idx] = Some(f_arc(item)?);
                     }
                 }
-                for item in local_chunk {
-                    merged.push(f_arc(item)?);
+                for (idx, item) in local_chunk {
+                    ordered[idx] = Some(f_arc(item)?);
                 }
-                return Ok(merged);
+                return Ok(ordered.into_iter().map(|o| o.unwrap()).collect());
             }
             for chunk in chunks {
                 let f_c = Arc::clone(&f_arc);
                 let ds = Arc::clone(&done_state);
                 q.priority_jobs.push_back(Box::new(move || {
-                    let res: Result<Vec<R>> = chunk.into_iter().map(|x| f_c(x)).collect();
+                    let res: Result<Vec<(usize, R)>> = chunk
+                        .into_iter()
+                        .map(|(idx, x)| f_c(x).map(|r| (idx, r)))
+                        .collect();
                     let (dl, dc) = &*ds;
                     let mut g = dl.lock().unwrap_or_else(|e| e.into_inner());
                     g.1.push(res);
@@ -748,7 +755,10 @@ impl V2WorkerPool {
             }
         }
 
-        let local_res: Result<Vec<R>> = local_chunk.into_iter().map(|x| f_arc(x)).collect();
+        let local_res: Result<Vec<(usize, R)>> = local_chunk
+            .into_iter()
+            .map(|(idx, x)| f_arc(x).map(|r| (idx, r)))
+            .collect();
 
         let remote_results = {
             let (dl, dc) = &*done_state;
@@ -759,12 +769,16 @@ impl V2WorkerPool {
             std::mem::take(&mut g.1)
         };
 
-        let mut merged = Vec::with_capacity(total);
+        let mut ordered: Vec<Option<R>> = (0..total).map(|_| None).collect();
         for rr in remote_results {
-            merged.extend(rr?);
+            for (idx, val) in rr? {
+                ordered[idx] = Some(val);
+            }
         }
-        merged.extend(local_res?);
-        Ok(merged)
+        for (idx, val) in local_res? {
+            ordered[idx] = Some(val);
+        }
+        Ok(ordered.into_iter().map(|o| o.unwrap()).collect())
     }
 }
 
@@ -6708,43 +6722,49 @@ fn lookup_storage_anchor_v2_with_prefetched(
 }
 
 type FetchedStorageAnchorRow = (AccountHash, NibblePath, Option<(u64, SubtreeSummary)>);
-type StorageAnchorFetchTask = (Vec<DbKey>, Vec<(AccountHash, NibblePath)>);
 
-/// Milestone 10: Parallel `V2WorkerPool`-sharded `tree::multi_get_with_jump` for `Tag 5` storage
-/// anchors (`>= 64` keys -> up to `8` concurrent workers), populating `V2DeepAnchorCache` ONLY
-/// with existing live anchors (ZERO `None` tombstones!).
+/// Milestone 13: Two-Phase Coalesced Parallel Point Fetch for `Tag 5` storage anchors.
+///
+/// Replaces 8 competing uncoalesced `multi_get_with_jump` streams (which fought over `IoUring`'s
+/// mutex and duplicated leaf reads across shards!) with:
+/// - **Phase 0:** Sort keys ascending while preserving exact `0..n` caller order map.
+/// - **Phase 1:** Parallel `V2WorkerPool`-sharded `tree::collect_keys_leaves_frontier` (`>= 64`
+///   keys -> up to `8` workers walking pinned branches in parallel) + **ONE** coalesced ascending
+///   `tree::admit_missing_leaves` `io_uring` wave (`64 KiB` `ReadFixed`, parallel CRC32C)!
+/// - **Phase 2:** Pure-RAM `KvPageView` leaf decode + `V2DeepAnchorCache` populate (tombstone-free,
+///   exact `0..n` caller order, seamless `point_get_with_jump` fallback if evicted on tiny caches).
 fn parallel_fetch_storage_anchor_keys(
     snap: &ReadSnapshot,
     v2_pool: Option<&V2WorkerPool>,
     disk_keys: Vec<DbKey>,
     disk_meta: Vec<(AccountHash, NibblePath)>,
 ) -> Result<Vec<FetchedStorageAnchorRow>> {
-    if disk_keys.is_empty() {
+    let n = disk_keys.len();
+    if n == 0 {
         return Ok(Vec::new());
     }
-    type ChunkOut = Vec<FetchedStorageAnchorRow>;
-    let fetch_chunk = |snap_ref: &ReadSnapshot,
-                       keys: &[DbKey],
-                       meta: &[(AccountHash, NibblePath)]|
-     -> Result<ChunkOut> {
-        let deep = snap_deep_cache(snap_ref);
-        let mut results: ChunkOut = meta
+    debug_assert_eq!(n, disk_meta.len());
+    let deep = snap_deep_cache(snap);
+
+    // Uncached mode (`cache_bytes == 0`): single level-coalesced `multi_get_with_jump` in exact order.
+    if snap.cache.capacity_frames() == 0 {
+        let mut results: Vec<FetchedStorageAnchorRow> = disk_meta
             .iter()
             .map(|&(acct, prefix)| (acct, prefix, None))
             .collect();
         let mut first_err: Option<DbError> = None;
         let _ = tree::multi_get_with_jump(
-            snap_ref.published.disk.physical_root,
-            snap_ref.published.disk.next_id,
-            keys,
-            snap_ref.store.as_ref(),
-            &snap_ref.cache,
-            snap_ref.jump_table.as_deref(),
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            &disk_keys,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
             |idx, res| {
                 if first_err.is_some() {
                     return;
                 }
-                let (acct, prefix) = meta[idx];
+                let (acct, prefix) = disk_meta[idx];
                 match res {
                     Ok(Some(bytes)) => match SubtreeSummary::decode_storage(bytes) {
                         Ok((g, s)) => {
@@ -6755,10 +6775,7 @@ fn parallel_fetch_storage_anchor_keys(
                         }
                         Err(e) => first_err = Some(DbError::from(e)),
                     },
-                    Ok(None) => {
-                        // NEVER insert `None` tombstones into `V2DeepAnchorCache`!
-                        results[idx].2 = None;
-                    }
+                    Ok(None) => results[idx].2 = None,
                     Err(e) => first_err = Some(DbError::Tree(e)),
                 }
             },
@@ -6766,39 +6783,124 @@ fn parallel_fetch_storage_anchor_keys(
         if let Some(e) = first_err {
             return Err(e);
         }
-        Ok(results)
-    };
-
-    if disk_keys.len() >= 64
-        && let Some(pool) = v2_pool
-    {
-        let shards = (disk_keys.len() / 32).clamp(2, 8);
-        let chunk_size = disk_keys.len().div_ceil(shards);
-        let mut tasks: Vec<StorageAnchorFetchTask> = Vec::with_capacity(shards);
-        let mut k_iter = disk_keys.into_iter();
-        let mut m_iter = disk_meta.into_iter();
-        loop {
-            let kc: Vec<DbKey> = k_iter.by_ref().take(chunk_size).collect();
-            if kc.is_empty() {
-                break;
-            }
-            let mc: Vec<(AccountHash, NibblePath)> = m_iter.by_ref().take(kc.len()).collect();
-            tasks.push((kc, mc));
-        }
-        let snap_c = snap.clone();
-        let max_c = tasks.len().min(8);
-        let chunks = pool.map_batch(tasks, max_c, move |(kc, mc)| {
-            fetch_chunk(&snap_c, &kc, &mc)
-        })?;
-        let total: usize = chunks.iter().map(Vec::len).sum();
-        let mut merged = Vec::with_capacity(total);
-        for c in chunks {
-            merged.extend(c);
-        }
-        return Ok(merged);
+        return Ok(results);
     }
 
-    fetch_chunk(snap, &disk_keys, &disk_meta)
+    // Phase 0: Sort keys ascending so adjacent keys share upper branches & level-0 leaves.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by(|&a, &b| disk_keys[a].cmp(&disk_keys[b]));
+    let sorted_keys: Vec<DbKey> = order.iter().map(|&i| disk_keys[i]).collect();
+
+    // Phase 1a: Resolve level-0 leaf `PageRef`s (parallel branch walk when `>= 64` keys).
+    let leaf_refs: Vec<Option<PageRef>> = if sorted_keys.len() >= 64
+        && let Some(pool) = v2_pool
+    {
+        let shards = (sorted_keys.len() / 32).clamp(2, 8);
+        let chunk_size = sorted_keys.len().div_ceil(shards);
+        let tasks: Vec<Vec<DbKey>> = sorted_keys
+            .chunks(chunk_size)
+            .map(|c| c.to_vec())
+            .collect();
+        let max_c = tasks.len().min(8);
+        let snap_c = snap.clone();
+        // `V2WorkerPool::map_batch` strictly preserves exact `0..tasks.len()` shard order!
+        let chunks = pool.map_batch(tasks, max_c, move |kc| {
+            tree::collect_keys_leaves_frontier(
+                snap_c.published.disk.physical_root,
+                snap_c.published.disk.next_id,
+                &kc,
+                snap_c.store.as_ref(),
+                &snap_c.cache,
+                snap_c.jump_table.as_deref(),
+            )
+            .map_err(DbError::Tree)
+        })?;
+        let mut flat = Vec::with_capacity(n);
+        for c in chunks {
+            flat.extend(c);
+        }
+        flat
+    } else {
+        tree::collect_keys_leaves_frontier(
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            &sorted_keys,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+        )
+        .map_err(DbError::Tree)?
+    };
+
+    // Phase 1b: ONE coalesced ascending `io_uring` leaf-read wave for ALL missing leaves!
+    let to_admit: Vec<PageRef> = leaf_refs.iter().copied().flatten().collect();
+    let _ = tree::admit_missing_leaves(
+        snap.published.disk.next_id,
+        to_admit,
+        snap.store.as_ref(),
+        &snap.cache,
+    )
+    .map_err(DbError::Tree)?;
+
+    // Phase 2: Pure-RAM leaf decode in exact `0..n` caller order + tombstone-free cache populate!
+    let instance_id = snap.store.instance_id();
+    let mut results: Vec<FetchedStorageAnchorRow> = disk_meta
+        .iter()
+        .map(|&(acct, prefix)| (acct, prefix, None))
+        .collect();
+    for (sorted_pos, &orig_idx) in order.iter().enumerate() {
+        let Some(lref) = leaf_refs[sorted_pos] else {
+            continue;
+        };
+        let key = sorted_keys[sorted_pos];
+        let (acct, prefix) = disk_meta[orig_idx];
+        let ckey = crate::cache::CacheKey {
+            instance_id,
+            page_id: lref.id,
+            birth_generation: lref.birth_generation,
+        };
+        let decoded = match snap.cache.get_with(ckey, |page| {
+            let view = KvPageView::from_verified_cached_checked(page, lref)
+                .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
+            match view.get(&key) {
+                Some(bytes) => SubtreeSummary::decode_storage(bytes)
+                    .map(Some)
+                    .map_err(DbError::from),
+                None => Ok(None),
+            }
+        }) {
+            Some(res) => res?,
+            None => {
+                // Evicted on tiny thrashing cache: exact fallback read!
+                let mut dec: Result<Option<(u64, SubtreeSummary)>> = Ok(None);
+                tree::point_get_with_jump(
+                    snap.published.disk.physical_root,
+                    snap.published.disk.next_id,
+                    &key,
+                    snap.store.as_ref(),
+                    &snap.cache,
+                    snap.jump_table.as_deref(),
+                    |val_opt| {
+                        if let Some(bytes) = val_opt {
+                            dec = SubtreeSummary::decode_storage(bytes)
+                                .map(Some)
+                                .map_err(DbError::from);
+                        }
+                    },
+                )
+                .map_err(DbError::Tree)?;
+                dec?
+            }
+        };
+        if let Some((g, ref s)) = decoded
+            && let Some(d) = deep
+        {
+            d.insert_storage(acct, prefix, g, s.clone());
+        }
+        results[orig_idx].2 = decoded;
+    }
+
+    Ok(results)
 }
 
 /// Milestone 10: Depth-guided level-by-level `Tag 5` (`D = 1..5`) storage anchor batcher.
@@ -7121,37 +7223,38 @@ fn lookup_state_anchor_v2_with_prefetched(
     }
 }
 
-/// Milestone 10: Parallel `V2WorkerPool`-sharded `tree::multi_get_with_jump` for `Tag 4` (`D = 4, 5`)
-/// state anchors (`>= 64` keys -> up to `8` concurrent workers), tombstone-free!
+/// Milestone 13: Two-Phase Coalesced Parallel Point Fetch for `Tag 4` (`D = 4, 5`) state anchors
+/// (sorted parallel `collect_keys_leaves_frontier` + ONE coalesced `admit_missing_leaves`
+/// `io_uring` wave + pure-RAM exact-order decode into tombstone-free `V2DeepAnchorCache`!).
 fn parallel_fetch_state_anchor_keys(
     snap: &ReadSnapshot,
     v2_pool: Option<&V2WorkerPool>,
     disk_keys: Vec<DbKey>,
     disk_prefixes: Vec<NibblePath>,
 ) -> Result<Vec<(NibblePath, Option<SubtreeSummary>)>> {
-    if disk_keys.is_empty() {
+    let n = disk_keys.len();
+    if n == 0 {
         return Ok(Vec::new());
     }
-    let fetch_chunk = |snap_ref: &ReadSnapshot,
-                       keys: &[DbKey],
-                       prefixes: &[NibblePath]|
-     -> Result<Vec<(NibblePath, Option<SubtreeSummary>)>> {
-        let deep = snap_deep_cache(snap_ref);
+    debug_assert_eq!(n, disk_prefixes.len());
+    let deep = snap_deep_cache(snap);
+
+    if snap.cache.capacity_frames() == 0 {
         let mut results: Vec<(NibblePath, Option<SubtreeSummary>)> =
-            prefixes.iter().map(|&p| (p, None)).collect();
+            disk_prefixes.iter().map(|&p| (p, None)).collect();
         let mut first_err: Option<DbError> = None;
         let _ = tree::multi_get_with_jump(
-            snap_ref.published.disk.physical_root,
-            snap_ref.published.disk.next_id,
-            keys,
-            snap_ref.store.as_ref(),
-            &snap_ref.cache,
-            snap_ref.jump_table.as_deref(),
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            &disk_keys,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
             |idx, res| {
                 if first_err.is_some() {
                     return;
                 }
-                let prefix = prefixes[idx];
+                let prefix = disk_prefixes[idx];
                 let dlen = prefix.len();
                 match res {
                     Ok(Some(bytes)) => match SubtreeSummary::decode(bytes) {
@@ -7170,10 +7273,7 @@ fn parallel_fetch_state_anchor_keys(
                         }
                         Err(e) => first_err = Some(DbError::from(e)),
                     },
-                    Ok(None) => {
-                        // NEVER insert `None` tombstones into `V2DeepAnchorCache`!
-                        results[idx].1 = None;
-                    }
+                    Ok(None) => results[idx].1 = None,
                     Err(e) => first_err = Some(DbError::Tree(e)),
                 }
             },
@@ -7181,39 +7281,121 @@ fn parallel_fetch_state_anchor_keys(
         if let Some(e) = first_err {
             return Err(e);
         }
-        Ok(results)
-    };
-
-    if disk_keys.len() >= 64
-        && let Some(pool) = v2_pool
-    {
-        let shards = (disk_keys.len() / 32).clamp(2, 8);
-        let chunk_size = disk_keys.len().div_ceil(shards);
-        let mut tasks: Vec<(Vec<DbKey>, Vec<NibblePath>)> = Vec::with_capacity(shards);
-        let mut k_iter = disk_keys.into_iter();
-        let mut p_iter = disk_prefixes.into_iter();
-        loop {
-            let kc: Vec<DbKey> = k_iter.by_ref().take(chunk_size).collect();
-            if kc.is_empty() {
-                break;
-            }
-            let pc: Vec<NibblePath> = p_iter.by_ref().take(kc.len()).collect();
-            tasks.push((kc, pc));
-        }
-        let snap_c = snap.clone();
-        let max_c = tasks.len().min(8);
-        let chunks = pool.map_batch(tasks, max_c, move |(kc, pc)| {
-            fetch_chunk(&snap_c, &kc, &pc)
-        })?;
-        let total: usize = chunks.iter().map(Vec::len).sum();
-        let mut merged = Vec::with_capacity(total);
-        for c in chunks {
-            merged.extend(c);
-        }
-        return Ok(merged);
+        return Ok(results);
     }
 
-    fetch_chunk(snap, &disk_keys, &disk_prefixes)
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by(|&a, &b| disk_keys[a].cmp(&disk_keys[b]));
+    let sorted_keys: Vec<DbKey> = order.iter().map(|&i| disk_keys[i]).collect();
+
+    let leaf_refs: Vec<Option<PageRef>> = if sorted_keys.len() >= 64
+        && let Some(pool) = v2_pool
+    {
+        let shards = (sorted_keys.len() / 32).clamp(2, 8);
+        let chunk_size = sorted_keys.len().div_ceil(shards);
+        let tasks: Vec<Vec<DbKey>> = sorted_keys
+            .chunks(chunk_size)
+            .map(|c| c.to_vec())
+            .collect();
+        let max_c = tasks.len().min(8);
+        let snap_c = snap.clone();
+        let chunks = pool.map_batch(tasks, max_c, move |kc| {
+            tree::collect_keys_leaves_frontier(
+                snap_c.published.disk.physical_root,
+                snap_c.published.disk.next_id,
+                &kc,
+                snap_c.store.as_ref(),
+                &snap_c.cache,
+                snap_c.jump_table.as_deref(),
+            )
+            .map_err(DbError::Tree)
+        })?;
+        let mut flat = Vec::with_capacity(n);
+        for c in chunks {
+            flat.extend(c);
+        }
+        flat
+    } else {
+        tree::collect_keys_leaves_frontier(
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            &sorted_keys,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+        )
+        .map_err(DbError::Tree)?
+    };
+
+    let to_admit: Vec<PageRef> = leaf_refs.iter().copied().flatten().collect();
+    let _ = tree::admit_missing_leaves(
+        snap.published.disk.next_id,
+        to_admit,
+        snap.store.as_ref(),
+        &snap.cache,
+    )
+    .map_err(DbError::Tree)?;
+
+    let instance_id = snap.store.instance_id();
+    let mut results: Vec<(NibblePath, Option<SubtreeSummary>)> =
+        disk_prefixes.iter().map(|&p| (p, None)).collect();
+    for (sorted_pos, &orig_idx) in order.iter().enumerate() {
+        let Some(lref) = leaf_refs[sorted_pos] else {
+            continue;
+        };
+        let key = sorted_keys[sorted_pos];
+        let prefix = disk_prefixes[orig_idx];
+        let dlen = prefix.len();
+        let ckey = crate::cache::CacheKey {
+            instance_id,
+            page_id: lref.id,
+            birth_generation: lref.birth_generation,
+        };
+        let decoded = match snap.cache.get_with(ckey, |page| {
+            let view = KvPageView::from_verified_cached_checked(page, lref)
+                .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
+            match view.get(&key) {
+                Some(bytes) => SubtreeSummary::decode(bytes)
+                    .map(Some)
+                    .map_err(DbError::from),
+                None => Ok(None),
+            }
+        }) {
+            Some(res) => res?,
+            None => {
+                let mut dec: Result<Option<SubtreeSummary>> = Ok(None);
+                tree::point_get_with_jump(
+                    snap.published.disk.physical_root,
+                    snap.published.disk.next_id,
+                    &key,
+                    snap.store.as_ref(),
+                    &snap.cache,
+                    snap.jump_table.as_deref(),
+                    |val_opt| {
+                        if let Some(bytes) = val_opt {
+                            dec = SubtreeSummary::decode(bytes)
+                                .map(Some)
+                                .map_err(DbError::from);
+                        }
+                    },
+                )
+                .map_err(DbError::Tree)?;
+                dec?
+            }
+        };
+        if let Some(ref s) = decoded
+            && let Some(d) = deep
+        {
+            if dlen == 4 {
+                d.insert_d4(bucket_index_from_path(&prefix, 4), s.clone());
+            } else if dlen == 5 {
+                d.insert_d5(bucket_index_from_path(&prefix, 5) as u32, s.clone());
+            }
+        }
+        results[orig_idx].1 = decoded;
+    }
+
+    Ok(results)
 }
 
 /// Milestone 10: Depth-guided level-by-level `Tag 4` (`D = 4 -> D = 5`) state anchor batcher.
@@ -7820,6 +8002,8 @@ struct ActiveV2Session {
     anchor_cache: Arc<V2StateAnchorCache>,
     l3_overrides: Arc<HashMap<usize, SubtreeSummary, FastBuildHasher>>,
     prefetched_keys: HashSet<u64, FastBuildHasher>,
+    prefetched_storage_roots: HashSet<AccountHash, FastBuildHasher>,
+    prefetched_storage_slots: HashSet<(AccountHash, SlotHash), FastBuildHasher>,
     acct_seq: HashMap<AccountHash, Arc<AtomicU64>, FastBuildHasher>,
     prefix_seq: HashMap<NibblePath, Arc<AtomicU64>, FastBuildHasher>,
     staged_slots: StagedSlotMap,
@@ -7870,6 +8054,18 @@ struct SessionPrefetch {
     accounts: Vec<AccountHash>,
 }
 impl ActorMessage for SessionPrefetch {
+    type Result = ();
+}
+
+/// Decoupled `exec`-time background `Tag 5` storage anchor & narrow leaf prefetch (runs without
+/// triggering speculative `storage_root` Keccak recomputation, so callers throttling
+/// `submit_storage_deltas` / `MAX_SPEC_SUBMITS=1` can still warm ALL touched contract `Tag 5`
+/// anchors during `exec`!).
+struct SessionPrefetchStorage {
+    session_id: u64,
+    slots: Vec<(AccountHash, SlotHash)>,
+}
+impl ActorMessage for SessionPrefetchStorage {
     type Result = ();
 }
 
@@ -7972,6 +8168,8 @@ impl ActorHandler<SessionBegin> for V2SessionActor {
             anchor_cache: msg.anchor_cache,
             l3_overrides: msg.l3_overrides,
             prefetched_keys: HashSet::with_hasher(FastBuildHasher),
+            prefetched_storage_roots: HashSet::with_hasher(FastBuildHasher),
+            prefetched_storage_slots: HashSet::with_hasher(FastBuildHasher),
             acct_seq: HashMap::with_hasher(FastBuildHasher),
             prefix_seq: HashMap::with_hasher(FastBuildHasher),
             staged_slots: HashMap::with_hasher(FastBuildHasher),
@@ -7999,6 +8197,9 @@ impl ActorHandler<SessionPrefetch> for V2SessionActor {
         }
         let mut ranges: Vec<(DbKey, DbKey)> = Vec::new();
         let mut deep_state_paths: Vec<NibblePath> = Vec::new();
+        let mut root_stor_keys: Vec<DbKey> = Vec::new();
+        let mut root_stor_meta: Vec<(AccountHash, NibblePath)> = Vec::new();
+        let deep = snap_deep_cache(&sess.snap);
         for &acct in &msg.accounts {
             push_v2_prefetch_ranges_for_account(
                 acct,
@@ -8008,14 +8209,43 @@ impl ActorHandler<SessionPrefetch> for V2SessionActor {
                 &mut deep_state_paths,
                 &mut ranges,
             );
+            // Also warm missing `D = 0` root `Tag 5` storage anchors during `exec`!
+            if sess.prefetched_storage_roots.insert(acct)
+                && matches!(
+                    lookup_storage_anchor_in_overlays(
+                        sess.snap.overlays(),
+                        acct,
+                        &NibblePath::empty()
+                    ),
+                    OverlayHit::Fallthrough
+                )
+                && deep
+                    .and_then(|d| d.get_storage(acct, NibblePath::empty()))
+                    .is_none()
+                && let Ok(k) = DbKey::storage_merkle_anchor(acct, NibblePath::empty())
+            {
+                root_stor_keys.push(k);
+                root_stor_meta.push((acct, NibblePath::empty()));
+            }
         }
-        if ranges.is_empty() && deep_state_paths.is_empty() {
+        if ranges.is_empty() && deep_state_paths.is_empty() && root_stor_keys.is_empty() {
             return;
         }
         let snap = sess.snap.clone();
         let cancelled = Arc::clone(&sess.cancelled);
         if let Some(pool) = pool {
             pool.spawn(Box::new(move || {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                if !root_stor_keys.is_empty() {
+                    let _ = parallel_fetch_storage_anchor_keys(
+                        &snap,
+                        None,
+                        root_stor_keys,
+                        root_stor_meta,
+                    );
+                }
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
@@ -8037,6 +8267,133 @@ impl ActorHandler<SessionPrefetch> for V2SessionActor {
                     snap.published.disk.physical_root,
                     snap.published.disk.next_id,
                     &ranges,
+                    snap.store.as_ref(),
+                    &snap.cache,
+                    snap.jump_table.as_deref(),
+                );
+            }));
+        }
+    }
+}
+
+impl ActorHandler<SessionPrefetchStorage> for V2SessionActor {
+    fn handle(
+        &mut self,
+        msg: SessionPrefetchStorage,
+        _reply: PendingReply<'_, ()>,
+        _ctx: &ActorContext<Self>,
+    ) {
+        let pool = self.v2_pool.clone();
+        let Some(sess) = self.active_for(msg.session_id) else {
+            return;
+        };
+        if msg.slots.is_empty() || sess.snap.cache.capacity_frames() == 0 {
+            return;
+        }
+        let mut fresh_slots: Vec<(AccountHash, SlotHash)> = Vec::new();
+        for &(acct, slot) in &msg.slots {
+            if sess.prefetched_storage_slots.insert((acct, slot)) {
+                fresh_slots.push((acct, slot));
+            }
+        }
+        if fresh_slots.is_empty() {
+            return;
+        }
+        let snap = sess.snap.clone();
+        let cancelled = Arc::clone(&sess.cancelled);
+        if let Some(pool) = pool {
+            pool.spawn(Box::new(move || {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let deep = snap_deep_cache(&snap);
+                let mut unique_accts: Vec<AccountHash> = Vec::new();
+                let mut seen_accts: HashSet<AccountHash, FastBuildHasher> =
+                    HashSet::with_hasher(FastBuildHasher);
+                let mut root_keys: Vec<DbKey> = Vec::new();
+                let mut root_meta: Vec<(AccountHash, NibblePath)> = Vec::new();
+                let mut root_anchors: HashMap<AccountHash, (u64, SubtreeSummary), FastBuildHasher> =
+                    HashMap::with_hasher(FastBuildHasher);
+
+                for &(acct, _) in &fresh_slots {
+                    if !seen_accts.insert(acct) {
+                        continue;
+                    }
+                    unique_accts.push(acct);
+                    match lookup_storage_anchor_in_overlays(
+                        snap.overlays(),
+                        acct,
+                        &NibblePath::empty(),
+                    ) {
+                        OverlayHit::Resolved(Some(bytes)) => {
+                            if let Ok((g, s)) = SubtreeSummary::decode_storage(&bytes) {
+                                root_anchors.insert(acct, (g, s));
+                            }
+                        }
+                        OverlayHit::Resolved(None) => {}
+                        OverlayHit::Fallthrough => {
+                            if let Some(d) = deep
+                                && let Some((g, s)) = d.get_storage(acct, NibblePath::empty())
+                            {
+                                root_anchors.insert(acct, (g, s));
+                            } else if let Ok(k) =
+                                DbKey::storage_merkle_anchor(acct, NibblePath::empty())
+                            {
+                                root_keys.push(k);
+                                root_meta.push((acct, NibblePath::empty()));
+                            }
+                        }
+                    }
+                }
+                if !root_keys.is_empty()
+                    && let Ok(fetched) =
+                        parallel_fetch_storage_anchor_keys(&snap, None, root_keys, root_meta)
+                {
+                    for (acct, _, val) in fetched {
+                        if let Some((g, s)) = val {
+                            root_anchors.insert(acct, (g, s));
+                        }
+                    }
+                }
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut seeds: Vec<(AccountHash, u64, NibblePath)> = Vec::new();
+                let mut leaf_ranges: Vec<(DbKey, DbKey)> = Vec::new();
+                let mut seen_unsplit: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
+                    HashSet::with_hasher(FastBuildHasher);
+                for (acct, slot) in fresh_slots {
+                    let Some(&(g, ref root_sum)) = root_anchors.get(&acct) else {
+                        continue;
+                    };
+                    if let Some(ch) = root_sum.inline_children() {
+                        let sp = NibblePath::from_h256(&slot.0);
+                        let nib = sp.get(0) as usize;
+                        if ch[nib].is_split() {
+                            seeds.push((acct, g, sp));
+                        } else {
+                            let p1 = sp.slice(0, 1);
+                            if seen_unsplit.insert((acct, p1)) {
+                                leaf_ranges.push(storage_prefix_bounds(acct, p1));
+                            }
+                        }
+                    }
+                }
+                if !seeds.is_empty() {
+                    let _ = batch_prefetch_storage_anchors_guided(
+                        &snap,
+                        None,
+                        &seeds,
+                        Some(&mut leaf_ranges),
+                    );
+                }
+                if cancelled.load(Ordering::Acquire) || leaf_ranges.is_empty() {
+                    return;
+                }
+                let _ = tree::prefetch_ranges(
+                    snap.published.disk.physical_root,
+                    snap.published.disk.next_id,
+                    &leaf_ranges,
                     snap.store.as_ref(),
                     &snap.cache,
                     snap.jump_table.as_deref(),
@@ -8634,6 +8991,27 @@ impl<'a> V2BlockCommitSession<'a> {
         let _ = self.actor.send(SessionPrefetch {
             session_id: self.session_id,
             accounts,
+        });
+    }
+
+    /// Non-blocking during `exec`: warm deep `Tag 5` (`D = 0..5`) storage anchors and narrow
+    /// unsplit storage leaf spans into `V2DeepAnchorCache` + `S3FifoPageCache` WITHOUT triggering
+    /// speculative `storage_root` Keccak recomputation (decoupled from `MAX_SPEC_SUBMITS=1`!).
+    pub fn prefetch_storage_anchors(&mut self, slots: &[(AccountHash, SlotHash)]) {
+        if slots.is_empty() {
+            return;
+        }
+        self.prefetch_storage_anchors_owned(slots.to_vec());
+    }
+
+    /// Zero-copy owned variant of [`Self::prefetch_storage_anchors`] (~40 ns non-blocking send!).
+    pub fn prefetch_storage_anchors_owned(&mut self, slots: Vec<(AccountHash, SlotHash)>) {
+        if slots.is_empty() {
+            return;
+        }
+        let _ = self.actor.send(SessionPrefetchStorage {
+            session_id: self.session_id,
+            slots,
         });
     }
 
@@ -9489,9 +9867,14 @@ fn build_v2_inline_merkle_overlay(
                 anchor_disk_keys,
                 anchor_disk_meta,
             )?;
-            for ((item_idx, expected_gen), (_, _, val)) in
+            debug_assert_eq!(anchor_item_indices.len(), fetched_roots.len());
+            for ((item_idx, expected_gen), (fetched_acct, _, val)) in
                 anchor_item_indices.into_iter().zip(fetched_roots)
             {
+                assert_eq!(
+                    fetched_acct, storage_work[item_idx].acct,
+                    "parallel_fetch_storage_anchor_keys returned mismatched account order!"
+                );
                 if let Some((g, s)) = val
                     && g == expected_gen
                 {

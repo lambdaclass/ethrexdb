@@ -128,10 +128,20 @@ fn hot_row_cache_is_mvcc_safe_wipe_safe_and_eliminates_disk_io() {
     let target_slot = pairs[7 * 4].1;
     let initial_val = U256::from_u64(7 * 1000 + 1);
 
-    // Warm HotRowCache via initial reads.
+    // Warm HotRowCache via initial reads:
+    // - Account & OwnerGen admit immediately on 1st miss (`47%` / `100%` hit rates!).
+    // - Storage uses Milestone 13's 2nd-miss ghost admission filter so cold one-shot `SLOAD`s
+    //   never pollute or evict hot slots: 1st miss records ghost fingerprint, 2nd miss admits!
     let snap0 = db.begin_read(At::Head).unwrap();
     assert_eq!(snap0.account(target_acct).unwrap().unwrap().nonce, 8);
     assert_eq!(snap0.storage(target_acct, target_slot).unwrap(), Some(initial_val));
+    assert_eq!(db.row_cache_stats().storage_entries, 0);
+    assert!(db.row_cache_stats().storage_ghost_rejects >= 1);
+    // 2nd touch of the same storage slot admits it into SIEVE (served from S3FifoPageCache, 0 I/O!).
+    db.reset_io_stats();
+    assert_eq!(snap0.storage(target_acct, target_slot).unwrap(), Some(initial_val));
+    assert_eq!(db.io_stats().read_calls, 0);
+    assert!(db.row_cache_stats().storage_ghost_admits >= 1);
 
     // Repeat read MUST hit HotRowCache with ZERO store I/O!
     db.reset_io_stats();
@@ -141,6 +151,18 @@ fn hot_row_cache_is_mvcc_safe_wipe_safe_and_eliminates_disk_io() {
     let rstats = db.row_cache_stats();
     assert!(rstats.account_hits >= 1);
     assert!(rstats.storage_hits >= 1);
+
+    // Cold one-shot scan of 200 other storage slots MUST be rejected by ghost filter with ZERO
+    // SIEVE storage evictions!
+    let evictions_before = db.row_cache_stats().evictions;
+    for &(a, s) in pairs.iter().skip(4).take(200) {
+        let _ = snap0.storage(a, s).unwrap();
+    }
+    assert_eq!(
+        db.row_cache_stats().evictions,
+        evictions_before,
+        "one-shot cold storage scan must cause ZERO SIEVE evictions!"
+    );
 
     // Commit a wipe + recreate of `target_acct` (bumps storage_generation!) and checkpoint to gen 1,
     // while `snap0` remains open at gen 0!

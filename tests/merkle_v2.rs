@@ -3180,3 +3180,160 @@ fn milestone10_depth_guided_tag5_zero_tombstones_and_parallel_frontier_prefetch(
     );
     db.shutdown().unwrap();
 }
+
+
+#[test]
+fn milestone13_parallel_anchor_fetch_160_contracts_exact_order_root_and_exec_tag5_prefetch() {
+    // Regression test for the CRITICAL M10 shard-ordering bug (where `>= 64` contracts in a single
+    // block returned out-of-order shards from `V2WorkerPool::map_batch`, mismatching
+    // `storage_work[item_idx].root_anchor` on real mainnet block 26539879!), PLUS exercises
+    // Milestone 13's Two-Phase Coalesced `parallel_fetch_storage_anchor_keys` /
+    // `parallel_fetch_state_anchor_keys` and decoupled `V2BlockCommitSession::prefetch_storage_anchors`
+    // on BOTH Format v2 and Format v3!
+    const NUM_CONTRACTS: usize = 160;
+    const SLOTS_PER_CONTRACT: usize = 36; // > ADAPTIVE_STORAGE_SPLIT_THRESHOLD -> split Tag 5 roots!
+
+    let mut base_accts = BTreeMap::new();
+    let mut base_slots: BTreeMap<AccountHash, BTreeMap<SlotHash, U256>> = BTreeMap::new();
+    let mut bulk_accounts = Vec::with_capacity(NUM_CONTRACTS);
+    let mut contract_addrs = Vec::with_capacity(NUM_CONTRACTS);
+
+    for c in 0..NUM_CONTRACTS {
+        let acct = AccountHash(keccak256(&format!("m13-contract-{c}").into_bytes()));
+        contract_addrs.push(acct);
+        let mut cslots = Vec::with_capacity(SLOTS_PER_CONTRACT);
+        let mut oslots = BTreeMap::new();
+        for s in 0..SLOTS_PER_CONTRACT {
+            let sh = SlotHash(keccak256(&format!("m13-slot-{c}-{s}").into_bytes()));
+            let val = U256::from_u64((c as u64 + 1) * 10_000 + s as u64 + 1);
+            cslots.push((sh, val));
+            oslots.insert(sh, val);
+        }
+        let st = AccountState {
+            nonce: (c as u64) + 1,
+            balance: U256::from_u64(1_000_000 + c as u64),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        base_accts.insert(acct, st);
+        base_slots.insert(acct, oslots);
+        bulk_accounts.push((acct, st, cslots));
+    }
+    bulk_accounts.sort_by_key(|(a, _, _)| *a);
+    let expected_genesis_root = oracle_state_root(&base_accts, &base_slots);
+
+    for use_v3 in [false, true] {
+        let mut oracle_accts = base_accts.clone();
+        let mut oracle_slots = base_slots.clone();
+        let store = Arc::new(FaultInjectingMemoryStore::new());
+        let cfg = Config::default()
+            .cache_bytes(32 * 1024 * 1024)
+            .async_checkpoint(true)
+            .checkpoint_lag(2);
+
+        let bhash0 = keccak256(b"m13-genesis");
+        let (db, _, root0) = if use_v3 {
+            Database::bulk_load_v3_streaming(
+                store.clone(),
+                cfg,
+                0,
+                bhash0,
+                BulkConfig::default(),
+                bulk_accounts.iter().cloned().map(Ok::<_, ethrexdb::BulkError>),
+            )
+            .unwrap()
+        } else {
+            Database::bulk_load_v2_streaming(
+                store.clone(),
+                cfg,
+                0,
+                bhash0,
+                BulkConfig::default(),
+                bulk_accounts.iter().cloned().map(Ok::<_, ethrexdb::BulkError>),
+            )
+            .unwrap()
+        };
+        assert_eq!(root0, expected_genesis_root);
+
+        // Run 6 consecutive blocks, EACH touching ALL 160 contracts (`>> 64` parallel shard
+        // threshold!) with cold page cache on odd blocks & decoupled `prefetch_storage_anchors`
+        // during `exec` on even blocks!
+        for blk in 1..=6u64 {
+            if blk % 2 == 1 {
+                db.clear_cache();
+            }
+            let parent = db.head_block();
+            let bhash = keccak256(&format!("m13-blk-{use_v3}-{blk}").into_bytes());
+            let mut upd_accts = Vec::with_capacity(NUM_CONTRACTS);
+            let mut upd_stor = Vec::with_capacity(NUM_CONTRACTS);
+            let mut prefetch_pairs = Vec::with_capacity(NUM_CONTRACTS);
+
+            // Deliberately supply contracts in UNSORTED reverse/scrambled order to maximize
+            // shard-ordering stress!
+            for idx in 0..NUM_CONTRACTS {
+                let c = (idx * 73 + blk as usize * 19) % NUM_CONTRACTS;
+                let acct = contract_addrs[c];
+                let slot_idx = ((blk as usize * 7) + c) % SLOTS_PER_CONTRACT;
+                let sh = SlotHash(keccak256(&format!("m13-slot-{c}-{slot_idx}").into_bytes()));
+                let new_val = U256::from_u64(blk * 1_000_000 + (c as u64) * 100 + slot_idx as u64 + 1);
+                let new_st = AccountState {
+                    nonce: (c as u64) + 1 + blk,
+                    balance: U256::from_u64(2_000_000 + blk * 1000 + c as u64),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                };
+                oracle_accts.insert(acct, new_st);
+                oracle_slots.entry(acct).or_default().insert(sh, new_val);
+                upd_accts.push((acct, Some(new_st)));
+                upd_stor.push((acct, vec![(sh, Some(new_val))]));
+                prefetch_pairs.push((acct, sh));
+            }
+
+            let rec = if blk % 2 == 0 {
+                let mut sess = db.begin_v2_block_session(parent, blk, bhash).unwrap();
+                sess.prefetch_touched(&contract_addrs);
+                sess.prefetch_storage_anchors(&prefetch_pairs);
+                // Wait briefly so decoupled `SessionPrefetchStorage` warms `Tag 5` anchors!
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                sess.finish(FlatBlockUpdate {
+                    parent,
+                    block_number: blk,
+                    block_hash: bhash,
+                    accounts: upd_accts,
+                    storage: upd_stor,
+                    wiped_storages: vec![],
+                })
+                .unwrap()
+            } else {
+                db.commit_flat_v2(FlatBlockUpdate {
+                    parent,
+                    block_number: blk,
+                    block_hash: bhash,
+                    accounts: upd_accts,
+                    storage: upd_stor,
+                    wiped_storages: vec![],
+                })
+                .unwrap()
+            };
+
+            let expected = oracle_state_root(&oracle_accts, &oracle_slots);
+            assert_eq!(
+                rec.state_root, expected,
+                "M13 160-contract block #{blk} (v3={use_v3}) state_root mismatch!"
+            );
+        }
+
+        let head = db.head_block();
+        db.checkpoint_through(head.hash).unwrap();
+        assert_eq!(
+            db.verify_inline_merkle_v2().unwrap(),
+            oracle_state_root(&oracle_accts, &oracle_slots)
+        );
+        let audit = db.audit_allocator().unwrap();
+        assert_eq!(
+            audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages,
+            audit.next_id - 2
+        );
+        db.shutdown().unwrap();
+    }
+}

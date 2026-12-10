@@ -8499,9 +8499,39 @@ fn build_v2_inline_merkle_overlay(
         let mut split_accums: Vec<SplitContractAccum> = Vec::new();
         let mut flat_tasks: Vec<FlatStorageTask> = Vec::with_capacity(storage_work.len() * 2);
         let mut stor_ranges: Vec<(DbKey, DbKey)> = Vec::new();
+        let mut seen_deep_stor: HashSet<u64, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
         let cache_on = snap.cache.capacity_frames() > 0;
 
-        for item in storage_work {
+        // Helper for deep-split mega-contracts (`D >= 2`, up to `D = 6` on 50M-slot USDT/WETH):
+        // instead of prefetching `sp.slice(0, 2)` (which spans ~4,000 pages / ~16 MiB per slot on
+        // a 50M-slot mainnet contract!), prefetch ONLY the `D = 1..5` `Tag 5` anchor keys plus the
+        // narrow `D = 6` leaf span (~1-2 pages!).
+        let mut push_deep_storage_prefetch =
+            |acct: AccountHash,
+             acct_idx: u64,
+             sp: &NibblePath,
+             ranges: &mut Vec<(DbKey, DbKey)>| {
+                for d in 1..MAX_ADAPTIVE_DEPTH {
+                    let b = bucket_index_from_path(sp, d) as u64;
+                    let key_id = (acct_idx << 32) | ((d as u64) << 28) | b;
+                    if seen_deep_stor.insert(key_id)
+                        && let Ok(ak) = DbKey::storage_merkle_anchor(acct, sp.slice(0, d))
+                    {
+                        ranges.push((ak, ak));
+                    }
+                }
+                let b6 = bucket_index_from_path(sp, MAX_ADAPTIVE_DEPTH) as u64;
+                let leaf_id = (acct_idx << 32) | (7u64 << 28) | b6;
+                if seen_deep_stor.insert(leaf_id) {
+                    ranges.push(storage_prefix_bounds(
+                        acct,
+                        sp.slice(0, MAX_ADAPTIVE_DEPTH),
+                    ));
+                }
+            };
+
+        for (item_seq, item) in storage_work.into_iter().enumerate() {
+            let acct_idx = item_seq as u64;
             if !item.is_fresh_or_wiped
                 && let Some(inline) = item
                     .root_anchor
@@ -8552,14 +8582,13 @@ fn build_v2_inline_merkle_overlay(
                                 let p1 = push_nibble(NibblePath::empty(), nib as u8);
                                 stor_ranges.push(storage_prefix_bounds(item.acct, p1));
                             } else {
-                                let mut seen_n2 = 0u16;
                                 for &(sp, _) in sub {
-                                    let n2 = sp.get(1) as usize;
-                                    if (seen_n2 & (1u16 << n2)) == 0 {
-                                        seen_n2 |= 1u16 << n2;
-                                        stor_ranges
-                                            .push(storage_prefix_bounds(item.acct, sp.slice(0, 2)));
-                                    }
+                                    push_deep_storage_prefetch(
+                                        item.acct,
+                                        acct_idx,
+                                        &sp,
+                                        &mut stor_ranges,
+                                    );
                                 }
                             }
                         }
@@ -8591,17 +8620,17 @@ fn build_v2_inline_merkle_overlay(
                     .as_ref()
                     .and_then(SubtreeSummary::inline_children)
                 {
-                    let mut seen_nib = 0u16;
+                    let mut seen_unsplit = 0u16;
                     for &(sp, _) in &item.sorted_muts {
                         let nib = sp.get(0) as usize;
-                        if (seen_nib & (1u16 << nib)) == 0 {
-                            seen_nib |= 1u16 << nib;
-                            if !inline[nib].is_split() {
+                        if !inline[nib].is_split() {
+                            if (seen_unsplit & (1u16 << nib)) == 0 {
+                                seen_unsplit |= 1u16 << nib;
                                 let p1 = push_nibble(NibblePath::empty(), nib as u8);
                                 stor_ranges.push(storage_prefix_bounds(item.acct, p1));
-                            } else {
-                                stor_ranges.push(storage_prefix_bounds(item.acct, sp.slice(0, 2)));
                             }
+                        } else {
+                            push_deep_storage_prefetch(item.acct, acct_idx, &sp, &mut stor_ranges);
                         }
                     }
                 } else {
@@ -8830,8 +8859,24 @@ fn build_v2_inline_merkle_overlay(
                             *child_slot = hit.summary.clone();
                             hit_anchors.extend(hit.anchors.iter().cloned());
                         } else {
-                            if has_session && !child_slot.is_split() {
-                                missed_state_ranges.push(bucket_account_bounds(prefix4));
+                            if has_session {
+                                if !child_slot.is_split() {
+                                    missed_state_ranges.push(bucket_account_bounds(prefix4));
+                                } else {
+                                    for &(p, _) in sub {
+                                        let p4 = p.slice(0, 4);
+                                        let p5 = p.slice(0, 5);
+                                        if let Ok(k4) = DbKey::state_merkle_anchor(p4) {
+                                            missed_state_ranges.push((k4, k4));
+                                        }
+                                        if let Ok(k5) = DbKey::state_merkle_anchor(p5) {
+                                            missed_state_ranges.push((k5, k5));
+                                        }
+                                        missed_state_ranges.push(bucket_account_bounds(
+                                            p.slice(0, MAX_ADAPTIVE_DEPTH),
+                                        ));
+                                    }
+                                }
                             }
                             missed_slices.push((nib, prefix4, sub.to_vec()));
                         }
@@ -8857,12 +8902,23 @@ fn build_v2_inline_merkle_overlay(
                 let mut seen_n = 0u16;
                 for &(p, _) in &bucket_muts {
                     let nib = p.get(3) as usize;
-                    if (seen_n & (1u16 << nib)) == 0 {
-                        seen_n |= 1u16 << nib;
-                        if !inline[nib].is_split() {
+                    if !inline[nib].is_split() {
+                        if (seen_n & (1u16 << nib)) == 0 {
+                            seen_n |= 1u16 << nib;
                             let p4 = push_nibble(prefix3, nib as u8);
                             missed_state_ranges.push(bucket_account_bounds(p4));
                         }
+                    } else {
+                        let p4 = p.slice(0, 4);
+                        let p5 = p.slice(0, 5);
+                        if let Ok(k4) = DbKey::state_merkle_anchor(p4) {
+                            missed_state_ranges.push((k4, k4));
+                        }
+                        if let Ok(k5) = DbKey::state_merkle_anchor(p5) {
+                            missed_state_ranges.push((k5, k5));
+                        }
+                        missed_state_ranges
+                            .push(bucket_account_bounds(p.slice(0, MAX_ADAPTIVE_DEPTH)));
                     }
                 }
             } else {

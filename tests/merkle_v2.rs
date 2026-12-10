@@ -2520,3 +2520,91 @@ fn milestone8_incremental_d1_storage_precombined_l3_and_2slot_checkpoint_cache_m
     );
     db.shutdown().unwrap();
 }
+
+#[test]
+fn format_v2_deep_split_mega_contract_prefetch_avoids_d2_flood() {
+    // Regression test for 500 GB mainnet mega-contracts (USDT/USDC/WETH with 10M-180M slots):
+    // pack 6,000 storage slots (>140 4 KiB leaf pages) under the SAME `D = 2` prefix `0xab`
+    // (splitting down to `D = 4..5`). Mutating 1 slot under `0xab` MUST compute the exact
+    // Yellow Paper `state_root` while reading O(1) pages (< 35) instead of prefetching the
+    // entire `D = 2` subtree (> 140 pages)!
+    let acct = AccountHash(H256([0x42; 32]));
+    let mut slots: Vec<(SlotHash, U256)> = (0..8_000u32)
+        .map(|i| {
+            let mut raw = keccak256(&i.to_le_bytes()).0;
+            raw[0] = 0xab; // Force all 6,000 slots into the exact same D=2 prefix!
+            (SlotHash(H256(raw)), U256::from_u64(10_000 + i as u64))
+        })
+        .collect();
+    slots.sort_by_key(|(s, _)| *s);
+    slots.dedup_by_key(|(s, _)| *s);
+
+    let st = AccountState {
+        nonce: 7,
+        balance: U256::from_u64(999),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+
+    let mut oracle_accts = BTreeMap::new();
+    oracle_accts.insert(acct, st);
+    let mut oracle_slots = BTreeMap::new();
+    oracle_slots.insert(acct, slots.iter().copied().collect::<BTreeMap<_, _>>());
+
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let cfg = Config {
+        async_checkpoint: false,
+        auto_checkpoint: false,
+        ..Config::default()
+    };
+    let (db, stats, init_root) = Database::bulk_load_v2_streaming(
+        store,
+        cfg,
+        0,
+        H256([0x91; 32]),
+        BulkConfig::default(),
+        vec![(acct, st, slots.clone())]
+            .into_iter()
+            .map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(init_root, oracle_state_root(&oracle_accts, &oracle_slots));
+    assert!(
+        stats.leaf_pages > 120,
+        "expected >120 leaves under D=2 prefix 0xab, got {}",
+        stats.leaf_pages
+    );
+
+    db.clear_cache();
+    db.reset_io_stats();
+
+    let target_slot = slots[slots.len() / 2].0;
+    let new_val = U256::from_u64(0xdead_beef);
+    oracle_slots
+        .get_mut(&acct)
+        .unwrap()
+        .insert(target_slot, new_val);
+    let upd = FlatBlockUpdate {
+        parent: db.head_block(),
+        block_number: 1,
+        block_hash: H256([0x92; 32]),
+        accounts: vec![(acct, Some(st))],
+        storage: vec![(acct, vec![(target_slot, Some(new_val))])],
+        wiped_storages: Vec::new(),
+    };
+    let rec = db.commit_flat_v2(upd).unwrap();
+    let pages_read = db.io_stats().read_pages_completed;
+
+    assert_eq!(rec.state_root, oracle_state_root(&oracle_accts, &oracle_slots));
+    assert!(
+        pages_read < 35,
+        "deep-split storage prefetch must NOT flood the entire D=2 subtree! read {pages_read} pages out of {} leaves",
+        stats.leaf_pages
+    );
+
+    db.checkpoint_through(H256([0x92; 32])).unwrap();
+    assert_eq!(
+        db.verify_inline_merkle_v2().unwrap(),
+        oracle_state_root(&oracle_accts, &oracle_slots)
+    );
+}

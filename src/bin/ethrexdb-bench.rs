@@ -94,7 +94,7 @@ impl Default for Args {
             target_fill: 0.88,
             async_checkpoint: false,
             checkpoint_lag: 4,
-            max_pending_sealed: 16,
+            max_pending_sealed: 32,
             warm_cache: false,
             json: false,
         }
@@ -1726,9 +1726,10 @@ fn run_session_v2(db_path: &Path, args: &Args) {
     let mut steady = finish_ns[steady_start..].to_vec();
     steady.sort_unstable();
     finish_ns.sort_unstable();
+    let max_ms = steady.last().copied().unwrap_or(0) as f64 / 1_000_000.0;
     let rss_kib = peak_rss_kib();
     println!(
-        "SessionV2 ({} blks x {} ops, {} accts + {}x{}k mega, lag={}, ~95% state / ~86% stor overlap) [{:?}] | bulk={:.0}ms entries={} | finish() steady p50={:.2}ms p95={:.2}ms p99={:.2}ms (all p50={:.2}ms p95={:.2}ms) dirty_b={:.1} | RSS={} KiB",
+        "SessionV2 ({} blks x {} ops, {} accts + {}x{}k mega, lag={}, ~95% state / ~86% stor overlap) [{:?}] | bulk={:.0}ms entries={} | finish() steady p50={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms (all p50={:.2}ms p95={:.2}ms) dirty_b={:.1} | RSS={} KiB",
         args.blocks,
         args.slots_per_block,
         args.num_accounts,
@@ -1741,6 +1742,7 @@ fn run_session_v2(db_path: &Path, args: &Args) {
         percentile_us(&steady, 0.50) / 1000.0,
         percentile_us(&steady, 0.95) / 1000.0,
         percentile_us(&steady, 0.99) / 1000.0,
+        max_ms,
         percentile_us(&finish_ns, 0.50) / 1000.0,
         percentile_us(&finish_ns, 0.95) / 1000.0,
         total_dirty_buckets as f64 / args.blocks.max(1) as f64,

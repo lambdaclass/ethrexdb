@@ -1066,6 +1066,72 @@ impl V2StateAnchorCache {
         combine_children(NibblePath::empty(), &l1_final).to_root_hash()
     }
 
+    /// Zero-clone, zero-`HashMap`-allocation layered root computation combining immutable
+    /// `base_overrides` (from prior uncheckpointed overlays) with `delta_updates` (this block's
+    /// newly computed `D = 3` buckets), using a 256-bit `dirty_l2` bitmask!
+    pub fn compute_root_with_layered_overrides<S: std::hash::BuildHasher>(
+        &self,
+        base_overrides: &HashMap<usize, SubtreeSummary, S>,
+        delta_updates: &[(usize, SubtreeSummary)],
+    ) -> H256 {
+        if base_overrides.is_empty() && delta_updates.is_empty() {
+            return self.root.to_root_hash();
+        }
+        let mut l3_delta: [Option<&SubtreeSummary>; 4096] = [None; 4096];
+        let mut dirty_l2_bits = [0u64; 4];
+        for &b in base_overrides.keys() {
+            let p2 = b >> 4;
+            dirty_l2_bits[p2 >> 6] |= 1u64 << (p2 & 63);
+        }
+        for (b, s) in delta_updates {
+            l3_delta[*b] = Some(s);
+            let p2 = *b >> 4;
+            dirty_l2_bits[p2 >> 6] |= 1u64 << (p2 & 63);
+        }
+
+        let mut l2_over: [Option<SubtreeSummary>; 256] = std::array::from_fn(|_| None);
+        let mut dirty_l1_mask: u16 = 0;
+
+        for (word_idx, &word) in dirty_l2_bits.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let p2 = (word_idx << 6) | tz;
+                let prefix = prefix_from_bucket_index(p2, 2);
+                let base = p2 * 16;
+                let children: [&SubtreeSummary; 16] = std::array::from_fn(|c| {
+                    let idx = base + c;
+                    if let Some(d) = l3_delta[idx] {
+                        d
+                    } else if let Some(b) = base_overrides.get(&idx) {
+                        b
+                    } else {
+                        &self.level3[idx]
+                    }
+                });
+                l2_over[p2] = Some(combine_child_refs(prefix, &children));
+                dirty_l1_mask |= 1u16 << (p2 >> 4);
+            }
+        }
+
+        let mut l1_final = self.level1.clone();
+        let mut l1_bits = dirty_l1_mask;
+        while l1_bits != 0 {
+            let p1 = l1_bits.trailing_zeros() as usize;
+            l1_bits &= l1_bits - 1;
+            let prefix = prefix_from_bucket_index(p1, 1);
+            let base = p1 * 16;
+            let children: [&SubtreeSummary; 16] = std::array::from_fn(|c| {
+                let idx = base + c;
+                l2_over[idx].as_ref().unwrap_or(&self.level2[idx])
+            });
+            l1_final[p1] = combine_child_refs(prefix, &children);
+        }
+
+        combine_children(NibblePath::empty(), &l1_final).to_root_hash()
+    }
+
     /// Incrementally update this cache in-place after a checkpoint publishes `new_root`,
     /// rebubbling ONLY the modified `D = 3` buckets!
     pub fn apply_committed_updates(

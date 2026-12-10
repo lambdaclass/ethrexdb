@@ -68,15 +68,14 @@ echo "=== Starting dm-flakey power-loss chaos loop: ${ITERATIONS} cycles (${FS},
 for iter in $(seq 1 "${ITERATIONS}"); do
   # Launch live Format v2 workload in background against the dm-flakey mount.
   "${BENCH_BIN}" \
-    --path "${DB_PATH}" \
+    --db-path "${DB_PATH}" \
     --backend "${BACKEND}" \
     --workload merkle-v2 \
-    --accounts 5000 \
-    --slots-per-account 4 \
+    --num-accounts 5000 \
+    --num-slots 20000 \
     --blocks 15 \
-    --ops-per-block 80 \
-    --async-checkpoint \
-    --keep-db >/dev/null 2>&1 &
+    --slots-per-block 80 \
+    --async-checkpoint >/dev/null 2>&1 &
   BENCH_PID=$!
 
   # Sleep 30..220ms then pull the virtual power cord via `dm-flakey drop_writes`!

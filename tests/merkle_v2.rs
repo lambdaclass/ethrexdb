@@ -2336,3 +2336,187 @@ fn spawned_v2_session_actor_abort_back_to_back_and_clean_shutdown_stay_exact() {
     let post_shutdown = db.begin_v2_block_session(head, 7, H256([0x77; 32]));
     assert!(matches!(post_shutdown, Err(ethrexdb::DbError::Shutdown)));
 }
+
+#[test]
+fn milestone8_incremental_d1_storage_precombined_l3_and_2slot_checkpoint_cache_match_oracle() {
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let genesis = block_id(0, 880, EMPTY_TRIE_HASH);
+    let db = Database::create_v2(
+        store,
+        Config {
+            cache_bytes: 2 * 1024 * 1024,
+            row_cache_bytes: 512 * 1024,
+            ring_capacity: 16,
+            auto_checkpoint: true,
+            async_checkpoint: true,
+            checkpoint_lag: Some(2),
+            ..Config::default()
+        },
+        genesis,
+    )
+    .unwrap();
+
+    let mut oracle_accts: BTreeMap<AccountHash, AccountState> = BTreeMap::new();
+    let mut oracle_slots: BTreeMap<AccountHash, BTreeMap<SlotHash, U256>> = BTreeMap::new();
+
+    // Seed 32 dense-prefix accounts (forcing D=3 SplitBranch16) + 2 split mega-contracts (64 slots each).
+    let mut dense_accts = Vec::new();
+    for i in 0..32u8 {
+        let mut h = [0u8; 32];
+        h[0] = 0x77;
+        h[1] = 0x80 | (i & 0x0f);
+        h[2] = i;
+        dense_accts.push(AccountHash(H256(h)));
+    }
+    let mega_a = AccountHash(keccak256(b"m8-mega-a"));
+    let mega_b = AccountHash(keccak256(b"m8-mega-b"));
+    let slots: Vec<SlotHash> = (0..64u64)
+        .map(|i| {
+            let mut h = [0u8; 32];
+            h[0] = ((i % 16) as u8) << 4;
+            h[1] = (i / 16) as u8;
+            h[31] = i as u8;
+            SlotHash(H256(h))
+        })
+        .collect();
+
+    let mut init_accts = Vec::new();
+    for (idx, &a) in dense_accts.iter().enumerate() {
+        let st = AccountState {
+            nonce: 1,
+            balance: U256::from_u64(10_000 + idx as u64),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        init_accts.push((a, Some(st)));
+        oracle_accts.insert(a, st);
+    }
+    let mut init_stor = Vec::new();
+    for (m_idx, &m) in [mega_a, mega_b].iter().enumerate() {
+        let st = AccountState {
+            nonce: 1,
+            balance: U256::from_u64(999_000 + m_idx as u64),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        init_accts.push((m, Some(st)));
+        oracle_accts.insert(m, st);
+        let mut m_slots = Vec::new();
+        for (s_i, &s) in slots.iter().enumerate() {
+            let v = U256::from_u64((m_idx as u64 + 1) * 1000 + s_i as u64 + 1);
+            m_slots.push((s, Some(v)));
+            oracle_slots.entry(m).or_default().insert(s, v);
+        }
+        init_stor.push((m, m_slots));
+    }
+
+    let b1_hash = keccak256(b"m8-b1");
+    let r1 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: genesis,
+            block_number: 1,
+            block_hash: b1_hash,
+            accounts: init_accts,
+            storage: init_stor,
+            wiped_storages: vec![],
+        })
+        .unwrap();
+    assert_eq!(r1.state_root, oracle_state_root(&oracle_accts, &oracle_slots));
+    db.checkpoint_through(b1_hash).unwrap();
+
+    // Run 12 blocks across multiple concurrent async checkpoints where:
+    // - `mega_a` receives speculative deltas on nibbles 0..14 during `exec`, PLUS a late unsubmitted
+    //   tx on nibble 15 only in `finish()` (proving per-D=1 incremental storage_children reuse!).
+    // - `dense_accts` test both full precombined_l3 hits AND partial-hit D=4 fallback!
+    for blk in 2..=13u64 {
+        let parent = db.head_block();
+        let bhash = keccak256(&format!("m8-blk-{blk}").into_bytes());
+        let mut sess = db.begin_v2_block_session(parent, blk, bhash).unwrap();
+        sess.prefetch_touched_owned(vec![mega_a, mega_b, dense_accts[0], dense_accts[5]]);
+
+        let mut upd_accts = Vec::new();
+        let mut upd_stor = Vec::new();
+
+        // Submit 8 D=1 nibbles of `mega_a` speculatively during `exec` in 2 waves, then add a
+        // 9th late nibble ONLY in `finish()` so whole-contract misses while 8/9 nibbles HIT!
+        let mut mega_a_all = Vec::new();
+        let wave1: Vec<(SlotHash, Option<U256>)> = (0..4usize)
+            .map(|n| (slots[n], Some(U256::from_u64(blk * 100 + n as u64 + 1))))
+            .collect();
+        sess.submit_storage_deltas_owned(mega_a, wave1.clone(), false);
+        mega_a_all.extend(wave1);
+
+        let wave2: Vec<(SlotHash, Option<U256>)> = (4..8usize)
+            .map(|n| (slots[n], Some(U256::from_u64(blk * 200 + n as u64 + 1))))
+            .collect();
+        let mega_a_st = AccountState {
+            nonce: blk,
+            balance: U256::from_u64(1_000_000 + blk),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        sess.submit_contract_update_owned(mega_a, Some(mega_a_st), wave2.clone(), false);
+        mega_a_all.extend(wave2);
+
+        // Late unsubmitted slot in nibble 15 (only in `finish()`)!
+        let late_slot = slots[15];
+        let late_val = U256::from_u64(blk * 777 + 15);
+        mega_a_all.push((late_slot, Some(late_val)));
+        for &(s, v_opt) in &mega_a_all {
+            if let Some(v) = v_opt {
+                oracle_slots.entry(mega_a).or_default().insert(s, v);
+            }
+        }
+        oracle_accts.insert(mega_a, mega_a_st);
+        upd_accts.push((mega_a, Some(mega_a_st)));
+        upd_stor.push((mega_a, mega_a_all));
+
+        // Submit dense-prefix accounts via owned zero-copy API (precombined_l3 hit!).
+        let mut owned_deltas = Vec::new();
+        for idx in [0usize, 3, 7, 11] {
+            let a = dense_accts[(idx + blk as usize) % dense_accts.len()];
+            let st = AccountState {
+                nonce: blk + 10,
+                balance: U256::from_u64(50_000 + blk * 33 + idx as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            owned_deltas.push((a, Some(st)));
+            upd_accts.push((a, Some(st)));
+            oracle_accts.insert(a, st);
+        }
+        sess.submit_account_deltas_owned(owned_deltas);
+
+        // Let background workers finish some speculative work before `finish()`.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bhash,
+                accounts: upd_accts,
+                storage: upd_stor,
+                wiped_storages: vec![],
+            })
+            .unwrap();
+        assert_eq!(
+            rec.state_root,
+            oracle_state_root(&oracle_accts, &oracle_slots),
+            "M8 state_root mismatch at block #{blk}"
+        );
+    }
+
+    let head = db.head_block();
+    db.checkpoint_through(head.hash).unwrap();
+    assert_eq!(
+        db.verify_inline_merkle_v2().unwrap(),
+        oracle_state_root(&oracle_accts, &oracle_slots)
+    );
+    let audit = db.audit_allocator().unwrap();
+    assert_eq!(
+        audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages,
+        audit.next_id - 2
+    );
+    db.shutdown().unwrap();
+}

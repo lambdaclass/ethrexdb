@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::thread::{JoinHandle, ThreadId};
 
-use arc_swap::ArcSwapOption;
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use spawned_concurrency::error::ExitReason;
 use spawned_concurrency::message::Message as ActorMessage;
@@ -198,7 +198,7 @@ impl Default for Config {
             auto_checkpoint: true,
             async_checkpoint: true,
             checkpoint_lag: None,
-            max_pending_sealed: 16,
+            max_pending_sealed: 32,
         }
     }
 }
@@ -546,7 +546,11 @@ struct V2WorkerPool {
 type V2PoolJob = Box<dyn FnOnce() + Send + 'static>;
 
 struct V2PoolQueue {
-    jobs: VecDeque<V2PoolJob>,
+    /// High-priority `finish()` `map_batch` jobs (always dequeued ahead of speculative jobs!).
+    priority_jobs: VecDeque<V2PoolJob>,
+    /// Background speculative overlap jobs enqueued during `exec`.
+    spec_jobs: VecDeque<V2PoolJob>,
+    idle_workers: usize,
     closed: bool,
 }
 
@@ -555,7 +559,9 @@ impl V2WorkerPool {
         let num_workers = num_workers.max(1);
         let state = Arc::new((
             Mutex::new(V2PoolQueue {
-                jobs: VecDeque::new(),
+                priority_jobs: VecDeque::new(),
+                spec_jobs: VecDeque::new(),
+                idle_workers: 0,
                 closed: false,
             }),
             Condvar::new(),
@@ -571,13 +577,17 @@ impl V2WorkerPool {
                             let (lock, cvar) = &*st;
                             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
-                                if let Some(j) = q.jobs.pop_front() {
+                                if let Some(j) =
+                                    q.priority_jobs.pop_front().or_else(|| q.spec_jobs.pop_front())
+                                {
                                     break Some(j);
                                 }
                                 if q.closed {
                                     break None;
                                 }
+                                q.idle_workers += 1;
                                 q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                                q.idle_workers = q.idle_workers.saturating_sub(1);
                             }
                         };
                         match job {
@@ -602,9 +612,41 @@ impl V2WorkerPool {
         let (lock, cvar) = &*self.state;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !q.closed {
-            q.jobs.push_back(job);
-            cvar.notify_one();
+            q.spec_jobs.push_back(job);
+            if q.idle_workers > 0 {
+                cvar.notify_one();
+            }
         }
+    }
+
+    /// Push a batch of speculative jobs under ONE lock acquisition, waking only idle workers.
+    #[inline]
+    fn spawn_batch(&self, jobs: impl IntoIterator<Item = V2PoolJob>) {
+        let (lock, cvar) = &*self.state;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.closed {
+            let before = q.spec_jobs.len();
+            q.spec_jobs.extend(jobs);
+            let added = q.spec_jobs.len() - before;
+            if added > 0 && q.idle_workers > 0 {
+                let wakes = added.min(q.idle_workers);
+                if wakes >= q.idle_workers {
+                    cvar.notify_all();
+                } else {
+                    for _ in 0..wakes {
+                        cvar.notify_one();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Immediately discard all unstarted queued speculative jobs when a session enters `finish()`.
+    #[inline]
+    fn clear_speculative_queue(&self) {
+        let (lock, _) = &*self.state;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.spec_jobs.clear();
     }
 
     /// Execute `items` across the persistent worker pool (running the final chunk on the caller
@@ -664,7 +706,7 @@ impl V2WorkerPool {
             for chunk in chunks {
                 let f_c = Arc::clone(&f_arc);
                 let ds = Arc::clone(&done_state);
-                q.jobs.push_back(Box::new(move || {
+                q.priority_jobs.push_back(Box::new(move || {
                     let res: Result<Vec<R>> = chunk.into_iter().map(|x| f_c(x)).collect();
                     let (dl, dc) = &*ds;
                     let mut g = dl.lock().unwrap_or_else(|e| e.into_inner());
@@ -675,7 +717,9 @@ impl V2WorkerPool {
                     }
                 }));
             }
-            cvar.notify_all();
+            if q.idle_workers > 0 {
+                cvar.notify_all();
+            }
         }
 
         let local_res: Result<Vec<R>> = local_chunk.into_iter().map(|x| f_arc(x)).collect();
@@ -714,15 +758,19 @@ impl Drop for V2WorkerPool {
     }
 }
 
+type JumpTableSlots = (Option<Arc<PrefixJumpTable>>, Option<Arc<PrefixJumpTable>>);
+type V2AnchorCacheSlots = (Option<Arc<V2StateAnchorCache>>, Option<Arc<V2StateAnchorCache>>);
+
 struct DbInner {
     store: Arc<dyn PageStore>,
     cache: Arc<S3FifoPageCache>,
     row_cache: Arc<HotRowCache>,
-    /// Lock-free O(1) 16-bit upper-tree prefix jump index for the active `DiskVersion`.
-    jump_table: ArcSwapOption<PrefixJumpTable>,
-    /// In-RAM cached `D = 3` (4,096) Format v2 upper state-anchor tree (`SplitBranch16` inlines
-    /// all 65,536 `D = 4` children in ~2.5 MiB RAM for zero sibling anchor disk reads!).
-    v2_anchor_cache: RwLock<Option<Arc<V2StateAnchorCache>>>,
+    /// 2-slot lock-free `(cur, prev)` upper-prefix jump table cache so both `new_disk` AND
+    /// in-flight `base_disk` snapshots hit O(1) with zero miss across checkpoint transitions.
+    jump_table: ArcSwap<JumpTableSlots>,
+    /// 2-slot `(cur, prev)` Format v2 `D = 3` state anchor cache eliminating the ~8–10 ms
+    /// 4,096-anchor reload whenever `CheckpointActor` flips `base_disk -> new_disk` concurrently!
+    v2_anchor_cache: RwLock<V2AnchorCacheSlots>,
     /// Persistent parallel merkleization & background overlap worker pool (Format v2 only).
     v2_pool: Option<Arc<V2WorkerPool>>,
     /// Single-owner `spawned-concurrency` actor handling Format v2 exec/merkle session staging
@@ -895,12 +943,18 @@ impl Drop for WaiterCleanupGuard<'_> {
 impl DbInner {
     #[inline]
     fn try_load_jump_table(&self, disk: &DiskVersion) -> Option<Arc<PrefixJumpTable>> {
-        let cur = self.jump_table.load_full()?;
-        if cur.physical_root == disk.physical_root {
-            Some(cur)
-        } else {
-            None
+        let pair = self.jump_table.load();
+        if let Some(ref cur) = pair.0
+            && cur.physical_root == disk.physical_root
+        {
+            return Some(Arc::clone(cur));
         }
+        if let Some(ref prev) = pair.1
+            && prev.physical_root == disk.physical_root
+        {
+            return Some(Arc::clone(prev));
+        }
+        None
     }
 
     fn refresh_jump_table(&self, disk: &DiskVersion) {
@@ -911,7 +965,9 @@ impl DbInner {
             &self.cache,
         )
         .map(Arc::new);
-        self.jump_table.store(jt);
+        let old = self.jump_table.load();
+        let prev = old.0.clone();
+        self.jump_table.store(Arc::new((jt, prev)));
     }
 
     fn try_load_v2_anchors(&self, disk: &DiskVersion) -> Option<Arc<V2StateAnchorCache>> {
@@ -919,10 +975,17 @@ impl DbInner {
             return None;
         }
         let guard = self.v2_anchor_cache.read().ok()?;
-        guard
-            .as_ref()
-            .filter(|c| c.physical_root == disk.physical_root)
-            .cloned()
+        if let Some(ref cur) = guard.0
+            && cur.physical_root == disk.physical_root
+        {
+            return Some(Arc::clone(cur));
+        }
+        if let Some(ref prev) = guard.1
+            && prev.physical_root == disk.physical_root
+        {
+            return Some(Arc::clone(prev));
+        }
+        None
     }
 
     fn get_or_load_v2_anchors(
@@ -930,11 +993,17 @@ impl DbInner {
         disk: &DiskVersion,
         jump_table: Option<&PrefixJumpTable>,
     ) -> Result<Arc<V2StateAnchorCache>> {
-        if let Ok(guard) = self.v2_anchor_cache.read()
-            && let Some(ref cached) = *guard
-            && cached.physical_root == disk.physical_root
-        {
-            return Ok(Arc::clone(cached));
+        if let Ok(guard) = self.v2_anchor_cache.read() {
+            if let Some(ref cached) = guard.0
+                && cached.physical_root == disk.physical_root
+            {
+                return Ok(Arc::clone(cached));
+            }
+            if let Some(ref cached) = guard.1
+                && cached.physical_root == disk.physical_root
+            {
+                return Ok(Arc::clone(cached));
+            }
         }
 
         // Load all 4,096 `D = 3` Tag-4 anchors once for this `DiskVersion` in ONE batched lookup.
@@ -974,7 +1043,16 @@ impl DbInner {
 
         let built = Arc::new(V2StateAnchorCache::from_level3(disk.physical_root, level3));
         if let Ok(mut guard) = self.v2_anchor_cache.write() {
-            *guard = Some(Arc::clone(&built));
+            if guard.0.is_none() {
+                guard.0 = Some(Arc::clone(&built));
+            } else if guard
+                .0
+                .as_ref()
+                .is_some_and(|c| c.physical_root != disk.physical_root)
+            {
+                // Keep any newer generation in slot 0 and park this older snapshot in slot 1!
+                guard.1 = Some(Arc::clone(&built));
+            }
         }
         Ok(built)
     }
@@ -988,17 +1066,25 @@ impl DbInner {
         if self.format_major != FORMAT_MAJOR_V2 {
             return;
         }
-        let Ok(mut guard) = self.v2_anchor_cache.write() else {
-            return;
+        // Snapshot the matching base cache under a brief read lock, build the updated clone
+        // OUTSIDE the write lock, then shift `(Some(new_cache), Some(base_cache))` atomically
+        // so both `new_disk` AND any in-flight `base_disk` sessions hit O(1) simultaneously!
+        let base_cache = {
+            let Ok(guard) = self.v2_anchor_cache.read() else {
+                return;
+            };
+            if let Some(ref c) = guard.0
+                && c.physical_root == base_root
+            {
+                Arc::clone(c)
+            } else if let Some(ref c) = guard.1
+                && c.physical_root == base_root
+            {
+                Arc::clone(c)
+            } else {
+                return;
+            }
         };
-        let Some(ref cur) = *guard else {
-            return;
-        };
-        if cur.physical_root != base_root {
-            *guard = None;
-            return;
-        }
-        // Apply ONLY the sealed overlays' pre-decoded `D = 3` anchor deltas in-memory (~5 µs!).
         let mut updates: HashMap<usize, SubtreeSummary, FastBuildHasher> =
             HashMap::with_hasher(FastBuildHasher);
         for ov in sealed_overlays {
@@ -1013,10 +1099,7 @@ impl DbInner {
                         let summary = match val_opt {
                             Some(bytes) => match SubtreeSummary::decode(bytes) {
                                 Ok(s) => s,
-                                Err(_) => {
-                                    *guard = None;
-                                    return;
-                                }
+                                Err(_) => return,
                             },
                             None => SubtreeSummary::Empty,
                         };
@@ -1025,10 +1108,14 @@ impl DbInner {
                 }
             }
         }
-        let mut next_cache = (**cur).clone();
+        let mut next_cache = (*base_cache).clone();
         let flat_updates: Vec<(usize, SubtreeSummary)> = updates.into_iter().collect();
         next_cache.apply_committed_updates(new_root, &flat_updates);
-        *guard = Some(Arc::new(next_cache));
+        let new_arc = Arc::new(next_cache);
+        if let Ok(mut guard) = self.v2_anchor_cache.write() {
+            let prev = guard.0.take().or(Some(base_cache));
+            *guard = (Some(new_arc), prev);
+        }
     }
 
     fn lock_ckpt(&self) -> Result<MutexGuard<'_, CheckpointState>> {
@@ -1703,8 +1790,8 @@ impl Database {
             store,
             cache,
             row_cache,
-            jump_table: ArcSwapOption::new(initial_jump),
-            v2_anchor_cache: RwLock::new(None),
+            jump_table: ArcSwap::from_pointee((initial_jump, None)),
+            v2_anchor_cache: RwLock::new((None, None)),
             v2_pool,
             v2_session_actor: v2_session_actor.clone(),
             next_v2_session_id: AtomicU64::new(1),
@@ -2191,7 +2278,7 @@ impl Database {
 
         let db = Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V2)?;
         if let Ok(mut guard) = db.inner.v2_anchor_cache.write() {
-            *guard = Some(preseeded_anchors);
+            *guard = (Some(preseeded_anchors), None);
         }
         Ok((db, built.stats, state_root))
     }
@@ -2799,7 +2886,7 @@ impl Database {
     /// Paper `storage_root` and the exact block `state_root` directly from co-located 4 KiB pages
     /// + compact `Tag 4`/`Tag 5` `SplitBranch16` anchors, and publishes atomically into the ring.
     pub fn commit_flat_v2(&self, update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
-        self.commit_flat_v2_inner(update, None, None)
+        self.commit_flat_v2_inner(update, None)
     }
 
     /// Begin a streaming Format v2 block commit session overlapping background page prefetching,
@@ -2831,12 +2918,15 @@ impl Database {
             .inner
             .next_v2_session_id
             .fetch_add(1, Ordering::Relaxed);
+        let cancelled = Arc::new(AtomicBool::new(false));
         actor
             .send(SessionBegin {
                 session_id,
+                block_number,
                 snap,
                 anchor_cache,
                 l3_overrides,
+                cancelled: Arc::clone(&cancelled),
             })
             .map_err(|_| DbError::Shutdown)?;
         Ok(V2BlockCommitSession {
@@ -2845,6 +2935,7 @@ impl Database {
             block_number,
             block_hash,
             session_id,
+            cancelled,
             actor: actor.clone(),
             finished: false,
         })
@@ -2853,14 +2944,41 @@ impl Database {
     fn commit_flat_v2_inner(
         &self,
         update: FlatBlockUpdate,
-        spec_storage: Option<&SpeculativeStorageMap>,
-        spec_state: Option<&SpeculativeStateMap>,
+        spec_bundle: Option<SpeculativeBundle>,
     ) -> Result<V2CommitReceipt> {
         let async_auto = self.inner.config.auto_checkpoint && self.inner.config.async_checkpoint;
         let sync_auto = self.inner.config.auto_checkpoint && !self.inner.config.async_checkpoint;
         let budget = self.inner.config.overlay_budget_bytes;
 
+        // Fast single-`pub_lock` session finish: when `V2BlockCommitSession` already pinned the
+        // exact parent snapshot, `anchor_cache`, and `l3_overrides` AND the ring head still
+        // matches `update.parent`, build the overlay immediately WITHOUT taking `pub_lock` first,
+        // without re-calling `get_or_load_v2_anchors`, and without re-running `collect_l3_overrides`!
         let mut cached_build: Option<CachedV2Build> = None;
+        if let Some(ref bundle) = spec_bundle {
+            let cur = self.inner.ring.load();
+            if cur.head_block() == update.parent
+                && bundle.snap.block() == update.parent
+                && !(async_auto && cur.rollback_floor >= self.inner.config.max_pending_sealed)
+            {
+                let (overlay, sroots, dbuckets) = build_v2_inline_merkle_overlay(
+                    &update,
+                    &bundle.snap,
+                    &bundle.anchor_cache,
+                    Some(&bundle.l3_overrides),
+                    self.inner.v2_pool.as_deref(),
+                    Some(bundle),
+                )?;
+                if budget > 0 && overlay.approx_bytes > budget {
+                    return Err(DbError::Ring(RingError::OverlayBudgetExceeded {
+                        used: overlay.approx_bytes,
+                        budget,
+                    }));
+                }
+                cached_build = Some((update.parent, Arc::new(overlay), sroots, dbuckets));
+            }
+        }
+
         let mut sync_seal_target: Option<H256> = None;
         let mut sync_guard: Option<SyncInFlightGuard<'_>> = None;
         let final_block: BlockId;
@@ -2974,9 +3092,9 @@ impl Database {
                     &update,
                     &snap,
                     &anchor_cache,
+                    None,
                     self.inner.v2_pool.as_deref(),
-                    spec_storage,
-                    spec_state,
+                    spec_bundle.as_ref(),
                 )?;
                 if budget > 0 && overlay.approx_bytes > budget {
                     return Err(DbError::Ring(RingError::OverlayBudgetExceeded {
@@ -3466,9 +3584,9 @@ impl Database {
         self.inner.cache.reset_stats();
         self.inner.row_cache.clear();
         self.inner.row_cache.reset_stats();
-        self.inner.jump_table.store(None);
+        self.inner.jump_table.store(Arc::new((None, None)));
         if let Ok(mut guard) = self.inner.v2_anchor_cache.write() {
-            *guard = None;
+            *guard = (None, None);
         }
     }
 
@@ -3482,7 +3600,9 @@ impl Database {
     pub fn prefix_jump_table_info(&self) -> Option<(usize, u8)> {
         self.inner
             .jump_table
-            .load_full()
+            .load()
+            .0
+            .as_ref()
             .map(|jt| (jt.target_count(), jt.min_target_level()))
     }
 
@@ -6667,8 +6787,26 @@ struct SpeculativeStorageEntry {
 
 type SpeculativeStorageMap = HashMap<AccountHash, SpeculativeStorageEntry, FastBuildHasher>;
 
+/// Per-`D=1`-nibble incremental speculative storage cache entry for split mega-contracts
+/// (WETH/USDT/USDC): keyed by `(AccountHash, D=1 nibble)` and guarded by exact
+/// `(expected_gen, sorted_sub_muts)` matching so a late tx mutating 1 slot reuses the other 15
+/// already-hashed `D=1` nibbles in O(1)!
+#[derive(Clone)]
+struct SpeculativeStorageChildEntry {
+    expected_gen: u64,
+    sorted_sub_muts: Vec<(NibblePath, Option<U256>)>,
+    summary: SubtreeSummary,
+    anchors: AnchorDeltaVec,
+}
+
+type SpeculativeStorageChildMap =
+    HashMap<(AccountHash, u8), SpeculativeStorageChildEntry, FastBuildHasher>;
+type SpeculativeStorageRootAnchorMap =
+    HashMap<(AccountHash, u64), Option<SubtreeSummary>, FastBuildHasher>;
+
 /// Exact speculative state-bucket summary result keyed by prefix (`D = 4` for `SplitBranch16`
 /// buckets, or `D = 3` for unsplit buckets), guarded by exact `sorted_muts` equality!
+#[derive(Clone)]
 struct SpeculativeStateEntry {
     sorted_muts: Vec<(NibblePath, Option<AccountState>)>,
     summary: SubtreeSummary,
@@ -6677,6 +6815,30 @@ struct SpeculativeStateEntry {
 
 type SpeculativeStateMap = HashMap<NibblePath, SpeculativeStateEntry, FastBuildHasher>;
 
+/// Background pre-combined & pre-encoded `D = 3` `SplitBranch16` bucket built during `exec` so
+/// `finish()` simply swaps in pre-encoded bytes with ZERO Core-0 `combine_children` or `encode`!
+struct PrecombinedL3Entry {
+    sorted_bucket_muts: Vec<(NibblePath, Option<AccountState>)>,
+    summary: SubtreeSummary,
+    anchors: AnchorDeltaVec,
+}
+
+type PrecombinedL3Map = HashMap<usize, PrecombinedL3Entry, FastBuildHasher>;
+type SessionParentAccountMap = HashMap<AccountHash, Option<FlatAccountRow>, FastBuildHasher>;
+
+/// Complete handoff returned by `V2SessionActor` on `SessionFinish`.
+struct SpeculativeBundle {
+    snap: ReadSnapshot,
+    anchor_cache: Arc<V2StateAnchorCache>,
+    l3_overrides: Arc<HashMap<usize, SubtreeSummary, FastBuildHasher>>,
+    storage: SpeculativeStorageMap,
+    storage_children: SpeculativeStorageChildMap,
+    storage_root_anchors: SpeculativeStorageRootAnchorMap,
+    state: SpeculativeStateMap,
+    precombined_l3: PrecombinedL3Map,
+    parent_accounts: SessionParentAccountMap,
+}
+
 type StagedSlotEntry = (bool, HashMap<SlotHash, Option<U256>>);
 type StagedSlotMap = HashMap<AccountHash, StagedSlotEntry, FastBuildHasher>;
 type StagedAccountBucketMap =
@@ -6684,14 +6846,22 @@ type StagedAccountBucketMap =
 
 #[derive(Default)]
 struct SpeculativeWorkerResults {
-    in_flight: usize,
+    /// Count of background speculative jobs CURRENTLY executing on `V2WorkerPool` CPU threads
+    /// (does NOT include unstarted queued tail jobs, which self-abort instantly on `cancelled`!).
+    running: usize,
     results: SpeculativeStorageMap,
+    storage_children: SpeculativeStorageChildMap,
+    storage_root_anchors: SpeculativeStorageRootAnchorMap,
     state_results: SpeculativeStateMap,
+    l3_ready_mask: HashMap<usize, u16, FastBuildHasher>,
+    precombined_l3: PrecombinedL3Map,
+    parent_accounts: SessionParentAccountMap,
 }
 
 /// Active Format v2 exec/merkle overlap state owned **EXCLUSIVELY** by [`V2SessionActor`] —
 /// zero `Mutex` locks on Core 0 and zero shared locks on staging maps!
 struct ActiveV2Session {
+    block_number: u64,
     snap: ReadSnapshot,
     anchor_cache: Arc<V2StateAnchorCache>,
     l3_overrides: Arc<HashMap<usize, SubtreeSummary, FastBuildHasher>>,
@@ -6700,6 +6870,7 @@ struct ActiveV2Session {
     prefix_seq: HashMap<NibblePath, Arc<AtomicU64>, FastBuildHasher>,
     staged_slots: StagedSlotMap,
     staged_by_prefix: StagedAccountBucketMap,
+    cancelled: Arc<AtomicBool>,
     worker_results: Arc<Mutex<SpeculativeWorkerResults>>,
     spec_cvar: Arc<Condvar>,
 }
@@ -6730,9 +6901,11 @@ impl ActiveV2Session {
 
 struct SessionBegin {
     session_id: u64,
+    block_number: u64,
     snap: ReadSnapshot,
     anchor_cache: Arc<V2StateAnchorCache>,
     l3_overrides: Arc<HashMap<usize, SubtreeSummary, FastBuildHasher>>,
+    cancelled: Arc<AtomicBool>,
 }
 impl ActorMessage for SessionBegin {
     type Result = ();
@@ -6779,7 +6952,7 @@ struct SessionFinish {
     session_id: u64,
 }
 impl ActorMessage for SessionFinish {
-    type Result = (SpeculativeStorageMap, SpeculativeStateMap);
+    type Result = Option<SpeculativeBundle>;
 }
 
 struct SessionAbort {
@@ -6815,7 +6988,11 @@ impl V2SessionActor {
 
     fn active_for(&mut self, session_id: u64) -> Option<&mut ActiveV2Session> {
         if self.active_session_id == session_id {
-            self.active.as_mut()
+            let sess = self.active.as_mut()?;
+            if sess.cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            Some(sess)
         } else {
             None
         }
@@ -6831,8 +7008,12 @@ impl ActorHandler<SessionBegin> for V2SessionActor {
         _reply: PendingReply<'_, ()>,
         _ctx: &ActorContext<Self>,
     ) {
+        if let Some(old) = self.active.take() {
+            old.cancelled.store(true, Ordering::Release);
+        }
         self.active_session_id = msg.session_id;
         self.active = Some(ActiveV2Session {
+            block_number: msg.block_number,
             snap: msg.snap,
             anchor_cache: msg.anchor_cache,
             l3_overrides: msg.l3_overrides,
@@ -6841,6 +7022,7 @@ impl ActorHandler<SessionBegin> for V2SessionActor {
             prefix_seq: HashMap::with_hasher(FastBuildHasher),
             staged_slots: HashMap::with_hasher(FastBuildHasher),
             staged_by_prefix: HashMap::with_hasher(FastBuildHasher),
+            cancelled: msg.cancelled,
             worker_results: Arc::new(Mutex::new(SpeculativeWorkerResults::default())),
             spec_cvar: Arc::new(Condvar::new()),
         });
@@ -6875,8 +7057,12 @@ impl ActorHandler<SessionPrefetch> for V2SessionActor {
             return;
         }
         let snap = sess.snap.clone();
+        let cancelled = Arc::clone(&sess.cancelled);
         if let Some(pool) = pool {
             pool.spawn(Box::new(move || {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
                 let _ = tree::prefetch_account_ranges(
                     snap.published.disk.physical_root,
                     snap.published.disk.next_id,
@@ -6920,29 +7106,31 @@ impl ActorHandler<SessionStorageDeltas> for V2SessionActor {
             .collect();
         sorted_muts.sort_unstable_by_key(|(p, _)| *p);
         let cur_wiped = entry.0;
-
-        {
-            let mut wr = sess
-                .worker_results
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            wr.in_flight += 1;
-        }
-
+        let block_number = sess.block_number;
         let snap = sess.snap.clone();
+        let cancelled = Arc::clone(&sess.cancelled);
         let wr_arc = Arc::clone(&sess.worker_results);
         let cvar = Arc::clone(&sess.spec_cvar);
         let account = msg.account;
         let job = move || {
-            if a_ctr.load(Ordering::Relaxed) != a_seq {
-                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
-                wr.in_flight = wr.in_flight.saturating_sub(1);
-                if wr.in_flight == 0 {
-                    cvar.notify_all();
-                }
+            if cancelled.load(Ordering::Acquire) || a_ctr.load(Ordering::Relaxed) != a_seq {
                 return;
             }
-            let computed = compute_speculative_storage(&snap, account, cur_wiped, &sorted_muts);
+            {
+                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                if cancelled.load(Ordering::Acquire) || a_ctr.load(Ordering::Relaxed) != a_seq {
+                    return;
+                }
+                wr.running += 1;
+            }
+            let computed = compute_speculative_storage(
+                &snap,
+                block_number,
+                account,
+                cur_wiped,
+                &sorted_muts,
+                &wr_arc,
+            );
             let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
             if let Ok((storage_root, anchors)) = computed {
                 wr.results.insert(
@@ -6955,8 +7143,8 @@ impl ActorHandler<SessionStorageDeltas> for V2SessionActor {
                     },
                 );
             }
-            wr.in_flight = wr.in_flight.saturating_sub(1);
-            if wr.in_flight == 0 {
+            wr.running = wr.running.saturating_sub(1);
+            if wr.running == 0 {
                 cvar.notify_all();
             }
         };
@@ -7005,7 +7193,7 @@ impl ActorHandler<SessionAccountDeltas> for V2SessionActor {
         let wr_arc_outer = Arc::clone(&sess.worker_results);
         let mut jobs: Vec<SpecStateJob> = Vec::with_capacity(touched_prefixes.len());
         {
-            let mut wr = wr_arc_outer.lock().unwrap_or_else(|e| e.into_inner());
+            let wr = wr_arc_outer.lock().unwrap_or_else(|e| e.into_inner());
             for (prefix, known) in touched_prefixes {
                 if let Some(bucket_map) = sess.staged_by_prefix.get(&prefix) {
                     let raw: Vec<(AccountHash, Option<AccountState>)> = bucket_map
@@ -7024,27 +7212,39 @@ impl ActorHandler<SessionAccountDeltas> for V2SessionActor {
                     jobs.push((prefix, known, raw, p_ctr, p_seq));
                 }
             }
-            wr.in_flight += jobs.len();
         }
 
+        let mut pool_jobs: Vec<V2PoolJob> = Vec::with_capacity(jobs.len());
         for (prefix, known, raw_muts, p_ctr, p_seq) in jobs {
             let snap = sess.snap.clone();
+            let anchor_cache = Arc::clone(&sess.anchor_cache);
+            let l3_overrides = Arc::clone(&sess.l3_overrides);
+            let cancelled = Arc::clone(&sess.cancelled);
             let wr_arc = Arc::clone(&sess.worker_results);
             let cvar = Arc::clone(&sess.spec_cvar);
             let job = move || {
-                if p_ctr.load(Ordering::Relaxed) != p_seq {
-                    let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    wr.in_flight = wr.in_flight.saturating_sub(1);
-                    if wr.in_flight == 0 {
-                        cvar.notify_all();
-                    }
+                if cancelled.load(Ordering::Acquire) || p_ctr.load(Ordering::Relaxed) != p_seq {
                     return;
                 }
-                let computed =
-                    compute_speculative_state_prefix(&snap, prefix, known.as_ref(), &raw_muts);
-                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                {
+                    let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    if cancelled.load(Ordering::Acquire) || p_ctr.load(Ordering::Relaxed) != p_seq {
+                        return;
+                    }
+                    wr.running += 1;
+                }
+                let computed = compute_speculative_state_prefix(
+                    &snap,
+                    prefix,
+                    known.as_ref(),
+                    &raw_muts,
+                    &wr_arc,
+                );
                 if let Ok((sorted_muts, summary, anchors)) = computed {
-                    wr.state_results.insert(
+                    publish_spec_state_and_precombine(
+                        &wr_arc,
+                        &anchor_cache,
+                        &l3_overrides,
                         prefix,
                         SpeculativeStateEntry {
                             sorted_muts,
@@ -7053,16 +7253,22 @@ impl ActorHandler<SessionAccountDeltas> for V2SessionActor {
                         },
                     );
                 }
-                wr.in_flight = wr.in_flight.saturating_sub(1);
-                if wr.in_flight == 0 {
+                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                wr.running = wr.running.saturating_sub(1);
+                if wr.running == 0 {
                     cvar.notify_all();
                 }
             };
-            if let Some(ref pool) = pool {
-                pool.spawn(Box::new(job));
+            if pool.is_some() {
+                pool_jobs.push(Box::new(job));
             } else {
                 job();
             }
+        }
+        if let Some(ref pool) = pool
+            && !pool_jobs.is_empty()
+        {
+            pool.spawn_batch(pool_jobs);
         }
     }
 }
@@ -7110,11 +7316,10 @@ impl ActorHandler<SessionContractUpdate> for V2SessionActor {
         bmap.insert(account, msg.account_state);
 
         let other_prefix_muts: Vec<(AccountHash, Option<AccountState>)> = {
-            let mut wr = sess
+            let wr = sess
                 .worker_results
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            wr.in_flight += 1;
             bmap.iter()
                 .filter(|&(&a, _)| a != account)
                 .map(|(&a, &v)| {
@@ -7129,24 +7334,36 @@ impl ActorHandler<SessionContractUpdate> for V2SessionActor {
                 .collect()
         };
 
+        let block_number = sess.block_number;
         let snap = sess.snap.clone();
+        let anchor_cache = Arc::clone(&sess.anchor_cache);
+        let l3_overrides = Arc::clone(&sess.l3_overrides);
+        let cancelled = Arc::clone(&sess.cancelled);
         let wr_arc = Arc::clone(&sess.worker_results);
         let cvar = Arc::clone(&sess.spec_cvar);
         let account_state = msg.account_state;
         let job = move || {
-            if a_ctr.load(Ordering::Relaxed) != a_seq {
-                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
-                wr.in_flight = wr.in_flight.saturating_sub(1);
-                if wr.in_flight == 0 {
-                    cvar.notify_all();
-                }
+            if cancelled.load(Ordering::Acquire) || a_ctr.load(Ordering::Relaxed) != a_seq {
                 return;
+            }
+            {
+                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                if cancelled.load(Ordering::Acquire) || a_ctr.load(Ordering::Relaxed) != a_seq {
+                    return;
+                }
+                wr.running += 1;
             }
             let mut final_acct_state = account_state;
             if final_acct_state.is_some()
                 && (cur_wiped || !sorted_slot_muts.is_empty())
-                && let Ok((storage_root, anchors)) =
-                    compute_speculative_storage(&snap, account, cur_wiped, &sorted_slot_muts)
+                && let Ok((storage_root, anchors)) = compute_speculative_storage(
+                    &snap,
+                    block_number,
+                    account,
+                    cur_wiped,
+                    &sorted_slot_muts,
+                    &wr_arc,
+                )
             {
                 if let Some(ref mut a) = final_acct_state {
                     a.storage_root = storage_root;
@@ -7163,14 +7380,21 @@ impl ActorHandler<SessionContractUpdate> for V2SessionActor {
                 );
             }
 
-            if p_ctr.load(Ordering::Relaxed) == p_seq {
+            if !cancelled.load(Ordering::Acquire) && p_ctr.load(Ordering::Relaxed) == p_seq {
                 let mut raw_muts = other_prefix_muts;
                 raw_muts.push((account, final_acct_state));
-                let state_computed =
-                    compute_speculative_state_prefix(&snap, prefix, known.as_ref(), &raw_muts);
-                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                let state_computed = compute_speculative_state_prefix(
+                    &snap,
+                    prefix,
+                    known.as_ref(),
+                    &raw_muts,
+                    &wr_arc,
+                );
                 if let Ok((sorted_muts, summary, anchors)) = state_computed {
-                    wr.state_results.insert(
+                    publish_spec_state_and_precombine(
+                        &wr_arc,
+                        &anchor_cache,
+                        &l3_overrides,
                         prefix,
                         SpeculativeStateEntry {
                             sorted_muts,
@@ -7179,16 +7403,11 @@ impl ActorHandler<SessionContractUpdate> for V2SessionActor {
                         },
                     );
                 }
-                wr.in_flight = wr.in_flight.saturating_sub(1);
-                if wr.in_flight == 0 {
-                    cvar.notify_all();
-                }
-            } else {
-                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
-                wr.in_flight = wr.in_flight.saturating_sub(1);
-                if wr.in_flight == 0 {
-                    cvar.notify_all();
-                }
+            }
+            let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+            wr.running = wr.running.saturating_sub(1);
+            if wr.running == 0 {
+                cvar.notify_all();
             }
         };
 
@@ -7204,7 +7423,7 @@ impl ActorHandler<SessionFinish> for V2SessionActor {
     fn handle(
         &mut self,
         msg: SessionFinish,
-        reply: PendingReply<'_, (SpeculativeStorageMap, SpeculativeStateMap)>,
+        reply: PendingReply<'_, Option<SpeculativeBundle>>,
         _ctx: &ActorContext<Self>,
     ) {
         let Some(sess) = (if self.active_session_id == msg.session_id {
@@ -7212,21 +7431,24 @@ impl ActorHandler<SessionFinish> for V2SessionActor {
         } else {
             None
         }) else {
-            reply.reply((
-                HashMap::with_hasher(FastBuildHasher),
-                HashMap::with_hasher(FastBuildHasher),
-            ));
+            reply.reply(None);
             return;
         };
 
-        // Wait briefly on Condvar (wakes in microseconds when last speculative task finishes;
-        // bounded at 2 ms so finish() never stalls on a slow tail job!).
+        // Immediately cancel ALL unstarted queued speculative tail jobs and purge the speculative
+        // queue so `finish()` ONLY waits for already-running CPU workers (sub-100 µs, bounded at
+        // 400 µs) instead of waiting up to 2 ms for queued tail jobs!
+        sess.cancelled.store(true, Ordering::Release);
+        if let Some(ref pool) = self.v2_pool {
+            pool.clear_speculative_queue();
+        }
+
         let mut wr = sess
             .worker_results
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
-        while wr.in_flight > 0 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_micros(400);
+        while wr.running > 0 {
             let now = std::time::Instant::now();
             if now >= deadline {
                 break;
@@ -7240,12 +7462,19 @@ impl ActorHandler<SessionFinish> for V2SessionActor {
                 break;
             }
         }
-        let out = (
-            std::mem::take(&mut wr.results),
-            std::mem::take(&mut wr.state_results),
-        );
+        let bundle = SpeculativeBundle {
+            snap: sess.snap,
+            anchor_cache: sess.anchor_cache,
+            l3_overrides: sess.l3_overrides,
+            storage: std::mem::take(&mut wr.results),
+            storage_children: std::mem::take(&mut wr.storage_children),
+            storage_root_anchors: std::mem::take(&mut wr.storage_root_anchors),
+            state: std::mem::take(&mut wr.state_results),
+            precombined_l3: std::mem::take(&mut wr.precombined_l3),
+            parent_accounts: std::mem::take(&mut wr.parent_accounts),
+        };
         drop(wr);
-        reply.reply(out);
+        reply.reply(Some(bundle));
     }
 }
 
@@ -7256,8 +7485,13 @@ impl ActorHandler<SessionAbort> for V2SessionActor {
         _reply: PendingReply<'_, ()>,
         _ctx: &ActorContext<Self>,
     ) {
-        if self.active_session_id == msg.session_id {
-            self.active = None;
+        if self.active_session_id == msg.session_id
+            && let Some(old) = self.active.take()
+        {
+            old.cancelled.store(true, Ordering::Release);
+            if let Some(ref pool) = self.v2_pool {
+                pool.clear_speculative_queue();
+            }
         }
     }
 }
@@ -7269,7 +7503,9 @@ impl ActorHandler<StopV2Session> for V2SessionActor {
         _reply: PendingReply<'_, ()>,
         ctx: &ActorContext<Self>,
     ) {
-        self.active = None;
+        if let Some(old) = self.active.take() {
+            old.cancelled.store(true, Ordering::Release);
+        }
         ctx.stop();
     }
 }
@@ -7400,6 +7636,7 @@ pub struct V2BlockCommitSession<'a> {
     block_number: u64,
     block_hash: H256,
     session_id: u64,
+    cancelled: Arc<AtomicBool>,
     actor: ActorRef<V2SessionActor>,
     finished: bool,
 }
@@ -7407,6 +7644,10 @@ pub struct V2BlockCommitSession<'a> {
 impl Drop for V2BlockCommitSession<'_> {
     fn drop(&mut self) {
         if !self.finished {
+            self.cancelled.store(true, Ordering::Release);
+            if let Some(ref pool) = self.db.inner.v2_pool {
+                pool.clear_speculative_queue();
+            }
             let _ = self.actor.send(SessionAbort {
                 session_id: self.session_id,
             });
@@ -7421,9 +7662,17 @@ impl<'a> V2BlockCommitSession<'a> {
         if accounts.is_empty() {
             return;
         }
+        self.prefetch_touched_owned(accounts.to_vec());
+    }
+
+    /// Zero-copy owned variant of [`Self::prefetch_touched`] (zero Core-0 Vec clone!).
+    pub fn prefetch_touched_owned(&mut self, accounts: Vec<AccountHash>) {
+        if accounts.is_empty() {
+            return;
+        }
         let _ = self.actor.send(SessionPrefetch {
             session_id: self.session_id,
-            accounts: accounts.to_vec(),
+            accounts,
         });
     }
 
@@ -7435,10 +7684,20 @@ impl<'a> V2BlockCommitSession<'a> {
         slots: &[(SlotHash, Option<U256>)],
         wiped: bool,
     ) {
+        self.submit_storage_deltas_owned(account, slots.to_vec(), wiped);
+    }
+
+    /// Zero-copy owned variant of [`Self::submit_storage_deltas`] (zero Core-0 Vec clone!).
+    pub fn submit_storage_deltas_owned(
+        &mut self,
+        account: AccountHash,
+        slots: Vec<(SlotHash, Option<U256>)>,
+        wiped: bool,
+    ) {
         let _ = self.actor.send(SessionStorageDeltas {
             session_id: self.session_id,
             account,
-            slots: slots.to_vec(),
+            slots,
             wiped,
         });
     }
@@ -7449,9 +7708,17 @@ impl<'a> V2BlockCommitSession<'a> {
         if deltas.is_empty() {
             return;
         }
+        self.submit_account_deltas_owned(deltas.to_vec());
+    }
+
+    /// Zero-copy owned variant of [`Self::submit_account_deltas`] (zero Core-0 Vec clone!).
+    pub fn submit_account_deltas_owned(&mut self, deltas: Vec<(AccountHash, Option<AccountState>)>) {
+        if deltas.is_empty() {
+            return;
+        }
         let _ = self.actor.send(SessionAccountDeltas {
             session_id: self.session_id,
-            deltas: deltas.to_vec(),
+            deltas,
         });
     }
 
@@ -7465,48 +7732,170 @@ impl<'a> V2BlockCommitSession<'a> {
         slots: &[(SlotHash, Option<U256>)],
         wiped: bool,
     ) {
+        self.submit_contract_update_owned(account, account_state, slots.to_vec(), wiped);
+    }
+
+    /// Zero-copy owned variant of [`Self::submit_contract_update`] (zero Core-0 Vec clone!).
+    pub fn submit_contract_update_owned(
+        &mut self,
+        account: AccountHash,
+        account_state: Option<AccountState>,
+        slots: Vec<(SlotHash, Option<U256>)>,
+        wiped: bool,
+    ) {
         let _ = self.actor.send(SessionContractUpdate {
             session_id: self.session_id,
             account,
             account_state,
-            slots: slots.to_vec(),
+            slots,
             wiped,
         });
     }
 
-    /// Finalize the block post-exec: drains `V2SessionActor`'s FIFO mailbox, reuses every exact
-    /// matching pre-computed contract `storage_root` AND `D = 4` / `D = 3` state sub-bucket
-    /// summary in O(1), completes any remaining delta in parallel on `V2WorkerPool`, and
-    /// publishes atomically!
+    /// Finalize the block post-exec: drains `V2SessionActor`'s FIFO mailbox, cancels unstarted
+    /// tail jobs immediately, reuses every exact matching pre-computed contract `storage_root`,
+    /// per-`D=1` storage nibble, pre-combined `D=3` `SplitBranch16` anchor, and parent account row
+    /// in O(1), completes any remaining delta in parallel on `V2WorkerPool`, and publishes atomically!
     pub fn finish(mut self, mut update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
         self.finished = true;
+        // Immediately signal cancellation & purge unstarted speculative jobs BEFORE waiting on
+        // `V2SessionActor`'s mailbox so any queued `Session*` messages drop in ~5 ns!
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(ref pool) = self.db.inner.v2_pool {
+            pool.clear_speculative_queue();
+        }
         update.parent = self.parent;
         update.block_number = self.block_number;
         update.block_hash = self.block_hash;
 
-        let (spec_storage, spec_state) = self
+        let spec_bundle = self
             .actor
             .request(SessionFinish {
                 session_id: self.session_id,
             })
             .map_err(|_| DbError::Shutdown)?;
 
-        self.db
-            .commit_flat_v2_inner(update, Some(&spec_storage), Some(&spec_state))
+        self.db.commit_flat_v2_inner(update, spec_bundle)
     }
+}
+
+/// Publish a completed `SpeculativeStateEntry` and, when it belongs to a `D = 3` `SplitBranch16`
+/// bucket (`prefix.len() == 4`), eagerly pre-combine + pre-encode the full `D = 3` `SplitBranch16`
+/// anchor on the background worker thread during `exec`!
+fn publish_spec_state_and_precombine(
+    wr_arc: &Arc<Mutex<SpeculativeWorkerResults>>,
+    anchor_cache: &V2StateAnchorCache,
+    l3_overrides: &HashMap<usize, SubtreeSummary, FastBuildHasher>,
+    prefix: NibblePath,
+    entry: SpeculativeStateEntry,
+) {
+    if prefix.len() != DEFAULT_STATE_ANCHOR_DEPTH + 1 {
+        let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+        wr.state_results.insert(prefix, entry);
+        return;
+    }
+
+    let b_idx = bucket_index_from_path(&prefix, DEFAULT_STATE_ANCHOR_DEPTH);
+    let nib = prefix.get(DEFAULT_STATE_ANCHOR_DEPTH) as usize;
+    let cur_l3 = l3_overrides
+        .get(&b_idx)
+        .unwrap_or(&anchor_cache.level3[b_idx]);
+    let Some(inline) = cur_l3.inline_children() else {
+        let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+        wr.state_results.insert(prefix, entry);
+        return;
+    };
+
+    let prefix3 = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
+    // Insert the `D = 4` entry and snapshot all currently-ready `D = 4` siblings for `b_idx`
+    // under a ~50 ns lock, then run `combine_children` + `split16.encode()` OFF the lock!
+    let ready_children: Vec<(usize, SpeculativeStateEntry)> = {
+        let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+        wr.state_results.insert(prefix, entry);
+        let mask_entry = wr.l3_ready_mask.entry(b_idx).or_insert(0);
+        *mask_entry |= 1u16 << nib;
+        let mask = *mask_entry;
+        let mut snap_kids = Vec::with_capacity(mask.count_ones() as usize);
+        let mut bits = mask;
+        while bits != 0 {
+            let n = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let p4 = push_nibble(prefix3, n as u8);
+            if let Some(e) = wr.state_results.get(&p4) {
+                snap_kids.push((n, e.clone()));
+            }
+        }
+        snap_kids
+    };
+
+    let mut children = inline.clone();
+    let mut sorted_bucket_muts: Vec<(NibblePath, Option<AccountState>)> = Vec::new();
+    let mut anchors: AnchorDeltaVec = Vec::new();
+    for (n, e) in ready_children {
+        children[n] = e.summary;
+        sorted_bucket_muts.extend(e.sorted_muts);
+        anchors.extend(e.anchors);
+    }
+    let combined = combine_children(prefix3, &children);
+    let final_summary = match combined {
+        SubtreeSummary::BranchAt { .. }
+        | SubtreeSummary::SplitBranchAt { .. }
+        | SubtreeSummary::SplitBranch16 { .. } => {
+            let split16 = combined.into_split16(&children);
+            anchors.push((prefix3, Some(split16.encode())));
+            split16
+        }
+        SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. } => {
+            let enc = if matches!(combined, SubtreeSummary::Empty) {
+                None
+            } else {
+                Some(combined.encode())
+            };
+            anchors.push((prefix3, enc));
+            combined
+        }
+    };
+
+    let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+    wr.precombined_l3.insert(
+        b_idx,
+        PrecombinedL3Entry {
+            sorted_bucket_muts,
+            summary: final_summary,
+            anchors,
+        },
+    );
 }
 
 fn compute_speculative_storage(
     snap: &ReadSnapshot,
+    block_number: u64,
     account: AccountHash,
     cur_wiped: bool,
     sorted_muts: &[(NibblePath, Option<U256>)],
+    wr_arc: &Arc<Mutex<SpeculativeWorkerResults>>,
 ) -> Result<(H256, AnchorDeltaVec)> {
-    let parent_row = snap.account_row(account)?;
+    let cached_parent = {
+        let wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+        wr.parent_accounts.get(&account).copied()
+    };
+    let parent_row = match cached_parent {
+        Some(r) => r,
+        None => {
+            let r = snap.account_row(account)?;
+            let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+            wr.parent_accounts.insert(account, r);
+            r
+        }
+    };
+    let new_incarnation = block_number.wrapping_add(1);
     let new_gen = if cur_wiped {
-        parent_row.map_or(0, |r| r.storage_generation).wrapping_add(1)
+        parent_row
+            .map_or(0, |r| r.storage_generation)
+            .max(block_number)
+            .wrapping_add(1)
     } else {
-        parent_row.map_or(1, |r| r.storage_generation)
+        parent_row.map_or(new_incarnation, |r| r.storage_generation)
     };
     let mut local_anchors = Vec::new();
     let sroot = if cur_wiped || parent_row.is_none() {
@@ -7530,18 +7919,113 @@ fn compute_speculative_storage(
             compute_root_from_sorted_slots(&live)
         }
     } else {
-        let root_anchor =
-            lookup_storage_anchor_v2(snap, account, new_gen, NibblePath::empty())?;
-        let summary = update_storage_prefix_adaptive(
-            snap,
-            account,
-            new_gen,
-            NibblePath::empty(),
-            Some(root_anchor.as_ref()),
-            sorted_muts,
-            &mut local_anchors,
-        )?;
-        summary.to_root_hash()
+        // Reuse cached root `Tag 5` storage anchor for hot multi-tx contracts!
+        let cached_root_anchor = {
+            let wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+            wr.storage_root_anchors.get(&(account, new_gen)).cloned()
+        };
+        let root_anchor = match cached_root_anchor {
+            Some(a) => a,
+            None => {
+                let a = lookup_storage_anchor_v2(snap, account, new_gen, NibblePath::empty())?;
+                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                wr.storage_root_anchors
+                    .insert((account, new_gen), a.clone());
+                a
+            }
+        };
+
+        // Per-`D=1`-nibble incremental speculative storage hashing for split mega-contracts:
+        // when a hot contract (WETH/USDT/USDC) is mutated across multiple txs in the same block,
+        // reuse every unchanged `D=1` nibble from `wr.storage_children` in O(1) and publish every
+        // newly-computed `D=1` nibble so `finish()` only re-hashes the single late-mutated nibble!
+        if let Some(inline) = root_anchor
+            .as_ref()
+            .and_then(SubtreeSummary::inline_children)
+        {
+            let mut children = inline.clone();
+            let mut cursor = 0usize;
+            let n = sorted_muts.len();
+            let mut newly_computed: Vec<(u8, SpeculativeStorageChildEntry)> = Vec::new();
+            for (nib, child_slot) in children.iter_mut().enumerate() {
+                let start = cursor;
+                while cursor < n && sorted_muts[cursor].0.get(0) as usize == nib {
+                    cursor += 1;
+                }
+                if cursor == start {
+                    continue;
+                }
+                let sub = &sorted_muts[start..cursor];
+                let cached_child = {
+                    let wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    wr.storage_children
+                        .get(&(account, nib as u8))
+                        .filter(|e| e.expected_gen == new_gen && e.sorted_sub_muts == sub)
+                        .cloned()
+                };
+                if let Some(hit) = cached_child {
+                    *child_slot = hit.summary;
+                    local_anchors.extend(hit.anchors);
+                } else {
+                    let child_prefix = push_nibble(NibblePath::empty(), nib as u8);
+                    let child_known = (!child_slot.is_split()).then_some(&*child_slot);
+                    let mut child_anchors = Vec::new();
+                    let summary = update_storage_prefix_adaptive(
+                        snap,
+                        account,
+                        new_gen,
+                        child_prefix,
+                        child_known.map(Some),
+                        sub,
+                        &mut child_anchors,
+                    )?;
+                    *child_slot = summary.clone();
+                    local_anchors.extend(child_anchors.iter().cloned());
+                    newly_computed.push((
+                        nib as u8,
+                        SpeculativeStorageChildEntry {
+                            expected_gen: new_gen,
+                            sorted_sub_muts: sub.to_vec(),
+                            summary,
+                            anchors: child_anchors,
+                        },
+                    ));
+                }
+            }
+            if !newly_computed.is_empty() {
+                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                for (nib, entry) in newly_computed {
+                    wr.storage_children.insert((account, nib), entry);
+                }
+            }
+            let combined = combine_children(NibblePath::empty(), &children);
+            let final_summary = match combined {
+                SubtreeSummary::BranchAt { .. }
+                | SubtreeSummary::SplitBranchAt { .. }
+                | SubtreeSummary::SplitBranch16 { .. } => {
+                    let split16 = combined.into_split16(&children);
+                    local_anchors
+                        .push((NibblePath::empty(), Some(split16.encode_storage(new_gen))));
+                    split16
+                }
+                SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. } => {
+                    local_anchors.push((NibblePath::empty(), None));
+                    combined
+                }
+            };
+            final_summary.to_root_hash()
+        } else {
+            let summary = update_storage_prefix_adaptive(
+                snap,
+                account,
+                new_gen,
+                NibblePath::empty(),
+                Some(root_anchor.as_ref()),
+                sorted_muts,
+                &mut local_anchors,
+            )?;
+            summary.to_root_hash()
+        }
     };
     Ok((sroot, local_anchors))
 }
@@ -7557,25 +8041,47 @@ fn compute_speculative_state_prefix(
     prefix: NibblePath,
     known: Option<&SubtreeSummary>,
     raw_muts: &[(AccountHash, Option<AccountState>)],
+    wr_arc: &Arc<Mutex<SpeculativeWorkerResults>>,
 ) -> Result<SpecStateComputed> {
     let mut sorted_muts: Vec<(NibblePath, Option<AccountState>)> =
         Vec::with_capacity(raw_muts.len());
+    let mut newly_resolved_parents: Vec<(AccountHash, Option<FlatAccountRow>)> = Vec::new();
     for &(acct, st_opt) in raw_muts {
         let resolved = match st_opt {
             Some(mut s) => {
                 // Match `build_v2_inline_merkle_overlay`'s parent `storage_root` preservation when
-                // the caller passed `EMPTY_TRIE_HASH` for a storage-untouched contract.
-                if s.storage_root == EMPTY_TRIE_HASH
-                    && let Some(parent_row) = snap.account_row(acct)?
-                    && parent_row.account.storage_root != EMPTY_TRIE_HASH
-                {
-                    s.storage_root = parent_row.account.storage_root;
+                // the caller passed `EMPTY_TRIE_HASH` for a storage-untouched contract, AND cache
+                // the parent row so `finish()` skips re-fetching it!
+                if s.storage_root == EMPTY_TRIE_HASH {
+                    let cached = {
+                        let wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        wr.parent_accounts.get(&acct).copied()
+                    };
+                    let parent_row = match cached {
+                        Some(r) => r,
+                        None => {
+                            let r = snap.account_row(acct)?;
+                            newly_resolved_parents.push((acct, r));
+                            r
+                        }
+                    };
+                    if let Some(pr) = parent_row
+                        && pr.account.storage_root != EMPTY_TRIE_HASH
+                    {
+                        s.storage_root = pr.account.storage_root;
+                    }
                 }
                 Some(s)
             }
             None => None,
         };
         sorted_muts.push((NibblePath::from_account(acct), resolved));
+    }
+    if !newly_resolved_parents.is_empty() {
+        let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+        for (a, r) in newly_resolved_parents {
+            wr.parent_accounts.entry(a).or_insert(r);
+        }
     }
     sorted_muts.sort_unstable_by_key(|(p, _)| *p);
     let mut anchors = Vec::new();
@@ -7648,10 +8154,16 @@ fn build_v2_inline_merkle_overlay(
     update: &FlatBlockUpdate,
     snap: &ReadSnapshot,
     anchor_cache: &V2StateAnchorCache,
+    preloaded_l3: Option<&HashMap<usize, SubtreeSummary, FastBuildHasher>>,
     v2_pool: Option<&V2WorkerPool>,
-    speculative: Option<&SpeculativeStorageMap>,
-    spec_state: Option<&SpeculativeStateMap>,
+    spec_bundle: Option<&SpeculativeBundle>,
 ) -> Result<V2OverlayBuild> {
+    let speculative = spec_bundle.map(|b| &b.storage);
+    let spec_storage_children = spec_bundle.map(|b| &b.storage_children);
+    let spec_storage_roots = spec_bundle.map(|b| &b.storage_root_anchors);
+    let spec_state = spec_bundle.map(|b| &b.state);
+    let spec_precombined_l3 = spec_bundle.map(|b| &b.precombined_l3);
+    let spec_parents = spec_bundle.map(|b| &b.parent_accounts);
     let mut wiped_set: HashSet<AccountHash, FastBuildHasher> =
         HashSet::with_capacity_and_hasher(update.wiped_storages.len(), FastBuildHasher);
     wiped_set.extend(update.wiped_storages.iter().copied());
@@ -7695,15 +8207,22 @@ fn build_v2_inline_merkle_overlay(
     all_touched.extend(slot_updates.keys().copied());
     all_touched.extend(wiped_set.iter().copied());
 
-    // Collect pre-decoded uncheckpointed overlay `D = 3` anchor deltas newest->oldest (O(1) Arc
-    // clone per unique dirty bucket, ZERO deep copies and ZERO wire decoding!).
-    let mut l3_overrides = collect_l3_overrides(snap)?;
+    // Borrow pre-collected `l3_overrides` from `V2BlockCommitSession` with ZERO 3,500-entry
+    // `HashMap` clone on Core 0!
+    let owned_l3;
+    let base_l3_overrides: &HashMap<usize, SubtreeSummary, FastBuildHasher> = match preloaded_l3 {
+        Some(pre) => pre,
+        None => {
+            owned_l3 = collect_l3_overrides(snap)?;
+            &owned_l3
+        }
+    };
 
     // When running plain `commit_flat_v2` (no speculative session), warm ONLY `FlatAccount`-bearing
     // leaf pages (skipping interior mega-contract `FlatStorage` subtrees!). When running via
     // `V2BlockCommitSession::finish()`, skip unconditional prefetch completely and prefetch ONLY
     // the ~4–14% missed contracts & missed state buckets below!
-    let has_session = speculative.is_some() || spec_state.is_some();
+    let has_session = spec_bundle.is_some();
     if !has_session && snap.cache.capacity_frames() > 0 && !all_touched.is_empty() {
         let mut acct_ranges: Vec<(DbKey, DbKey)> = Vec::with_capacity(all_touched.len());
         let mut seen: HashSet<u64, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
@@ -7711,7 +8230,7 @@ fn build_v2_inline_merkle_overlay(
             push_v2_prefetch_ranges_for_account(
                 acct,
                 anchor_cache,
-                &l3_overrides,
+                base_l3_overrides,
                 &mut seen,
                 &mut acct_ranges,
             );
@@ -7728,12 +8247,36 @@ fn build_v2_inline_merkle_overlay(
         }
     }
 
-    // Batch-resolve ALL touched parent account rows in ONE coalesced `OverlayBloom` +
-    // `HotRowCache` + `multi_get_with_jump` pass (eliminates 500 serial `account_row` calls!).
+    // Reuse parent `FlatAccountRow`s already resolved by `V2SessionActor` during `exec`, calling
+    // `snap.parent_accounts_batch` ONLY on the tiny missed subset (~5–15% of touched accounts)!
     let all_touched_vec: Vec<AccountHash> = all_touched.into_iter().collect();
-    let parent_rows = snap
-        .parent_accounts_batch(&all_touched_vec)
-        .map_err(DbError::Diff)?;
+    let parent_rows: Vec<Option<FlatAccountRow>> = if let Some(sp) = spec_parents
+        && !sp.is_empty()
+    {
+        let mut resolved: Vec<Option<FlatAccountRow>> = vec![None; all_touched_vec.len()];
+        let mut missed_indices: Vec<usize> = Vec::new();
+        let mut missed_accts: Vec<AccountHash> = Vec::new();
+        for (idx, &acct) in all_touched_vec.iter().enumerate() {
+            if let Some(&row_opt) = sp.get(&acct) {
+                resolved[idx] = row_opt;
+            } else {
+                missed_indices.push(idx);
+                missed_accts.push(acct);
+            }
+        }
+        if !missed_accts.is_empty() {
+            let fetched = snap
+                .parent_accounts_batch(&missed_accts)
+                .map_err(DbError::Diff)?;
+            for (idx, row_opt) in missed_indices.into_iter().zip(fetched) {
+                resolved[idx] = row_opt;
+            }
+        }
+        resolved
+    } else {
+        snap.parent_accounts_batch(&all_touched_vec)
+            .map_err(DbError::Diff)?
+    };
 
     // Resolve touched accounts, reuse any exact speculative storage roots, and queue remaining work.
     let mut storage_work: Vec<StorageWorkItem> = Vec::new();
@@ -7862,6 +8405,12 @@ fn build_v2_inline_merkle_overlay(
             if item.is_fresh_or_wiped {
                 continue;
             }
+            if let Some(cached_root) =
+                spec_storage_roots.and_then(|m| m.get(&(item.acct, item.new_gen)))
+            {
+                item.root_anchor = cached_root.clone();
+                continue;
+            }
             match lookup_storage_anchor_in_overlays(snap.overlays(), item.acct, &NibblePath::empty())
             {
                 OverlayHit::Resolved(Some(bytes)) => {
@@ -7912,46 +8461,8 @@ fn build_v2_inline_merkle_overlay(
             }
         }
 
-        // Targeted miss-only prefetch for missed contracts' dirty storage subtrees.
-        if snap.cache.capacity_frames() > 0 {
-            let mut stor_ranges: Vec<(DbKey, DbKey)> = Vec::new();
-            for item in &storage_work {
-                if item.is_fresh_or_wiped {
-                    continue;
-                }
-                if let Some(inline) = item.root_anchor.as_ref().and_then(SubtreeSummary::inline_children)
-                {
-                    let mut seen_nib = 0u16;
-                    for &(sp, _) in &item.sorted_muts {
-                        let nib = sp.get(0) as usize;
-                        if (seen_nib & (1u16 << nib)) == 0 {
-                            seen_nib |= 1u16 << nib;
-                            if !inline[nib].is_split() {
-                                let p1 = push_nibble(NibblePath::empty(), nib as u8);
-                                stor_ranges.push(storage_prefix_bounds(item.acct, p1));
-                            } else {
-                                // Deep split contract: prefetch only the touched `D = 2` span!
-                                let p2 = sp.slice(0, 2);
-                                stor_ranges.push(storage_prefix_bounds(item.acct, p2));
-                            }
-                        }
-                    }
-                } else {
-                    stor_ranges.push(storage_prefix_bounds(item.acct, NibblePath::empty()));
-                }
-            }
-            if !stor_ranges.is_empty() {
-                let _ = tree::prefetch_ranges(
-                    snap.published.disk.physical_root,
-                    snap.published.disk.next_id,
-                    &stor_ranges,
-                    snap.store.as_ref(),
-                    &snap.cache,
-                    snap.jump_table.as_deref(),
-                );
-            }
-        }
-
+        // Build flat storage tasks FIRST (reusing per-`D=1`-nibble `spec_storage_children` hits in
+        // O(1)!) and prefetch STRICTLY the missed `D=1` nibbles / missed unsplit contracts!
         struct SplitContractAccum {
             acct: AccountHash,
             new_gen: u64,
@@ -7987,6 +8498,8 @@ fn build_v2_inline_merkle_overlay(
 
         let mut split_accums: Vec<SplitContractAccum> = Vec::new();
         let mut flat_tasks: Vec<FlatStorageTask> = Vec::with_capacity(storage_work.len() * 2);
+        let mut stor_ranges: Vec<(DbKey, DbKey)> = Vec::new();
+        let cache_on = snap.cache.capacity_frames() > 0;
 
         for item in storage_work {
             if !item.is_fresh_or_wiped
@@ -7995,8 +8508,6 @@ fn build_v2_inline_merkle_overlay(
                     .as_ref()
                     .and_then(SubtreeSummary::inline_children)
             {
-                // Count dirty `D = 1` nibbles; if >= 2, fan out across `V2WorkerPool` in ONE flat
-                // deadlock-free batch!
                 let mut dirty_slices: Vec<(usize, usize, usize)> = Vec::with_capacity(16);
                 let mut cursor = 0usize;
                 let n = item.sorted_muts.len();
@@ -8009,10 +8520,49 @@ fn build_v2_inline_merkle_overlay(
                         dirty_slices.push((nib, start, cursor));
                     }
                 }
-                if dirty_slices.len() >= 2 {
+                // Check per-`D=1`-nibble incremental speculative cache EVEN for 1-nibble late hits!
+                let mut any_nibble_hit = false;
+                if let Some(sc_map) = spec_storage_children {
+                    for &(nib, start, end) in &dirty_slices {
+                        if let Some(hit) = sc_map.get(&(item.acct, nib as u8))
+                            && hit.expected_gen == item.new_gen
+                            && hit.sorted_sub_muts == item.sorted_muts[start..end]
+                        {
+                            any_nibble_hit = true;
+                            break;
+                        }
+                    }
+                }
+                if dirty_slices.len() >= 2 || any_nibble_hit {
                     let c_idx = split_accums.len();
-                    let children = Box::new(inline.clone());
+                    let mut children = Box::new(inline.clone());
+                    let mut hit_anchors: AnchorDeltaVec = Vec::new();
                     for (nib, start, end) in dirty_slices {
+                        let sub = &item.sorted_muts[start..end];
+                        if let Some(hit) = spec_storage_children
+                            .and_then(|m| m.get(&(item.acct, nib as u8)))
+                            .filter(|h| h.expected_gen == item.new_gen && h.sorted_sub_muts == sub)
+                        {
+                            children[nib] = hit.summary.clone();
+                            hit_anchors.extend(hit.anchors.iter().cloned());
+                            continue;
+                        }
+                        if cache_on {
+                            if !children[nib].is_split() {
+                                let p1 = push_nibble(NibblePath::empty(), nib as u8);
+                                stor_ranges.push(storage_prefix_bounds(item.acct, p1));
+                            } else {
+                                let mut seen_n2 = 0u16;
+                                for &(sp, _) in sub {
+                                    let n2 = sp.get(1) as usize;
+                                    if (seen_n2 & (1u16 << n2)) == 0 {
+                                        seen_n2 |= 1u16 << n2;
+                                        stor_ranges
+                                            .push(storage_prefix_bounds(item.acct, sp.slice(0, 2)));
+                                    }
+                                }
+                            }
+                        }
                         let child_prefix = push_nibble(NibblePath::empty(), nib as u8);
                         let child_known = (!children[nib].is_split()).then(|| children[nib].clone());
                         flat_tasks.push(FlatStorageTask::SplitChild(Box::new(SplitChildTask {
@@ -8022,7 +8572,7 @@ fn build_v2_inline_merkle_overlay(
                             nib,
                             child_prefix,
                             child_known,
-                            sub_muts: item.sorted_muts[start..end].to_vec(),
+                            sub_muts: sub.to_vec(),
                         })));
                     }
                     split_accums.push(SplitContractAccum {
@@ -8030,12 +8580,46 @@ fn build_v2_inline_merkle_overlay(
                         new_gen: item.new_gen,
                         acct_state: item.acct_state,
                         children,
-                        anchors: Vec::new(),
+                        anchors: hit_anchors,
                     });
                     continue;
                 }
             }
+            if cache_on && !item.is_fresh_or_wiped {
+                if let Some(inline) = item
+                    .root_anchor
+                    .as_ref()
+                    .and_then(SubtreeSummary::inline_children)
+                {
+                    let mut seen_nib = 0u16;
+                    for &(sp, _) in &item.sorted_muts {
+                        let nib = sp.get(0) as usize;
+                        if (seen_nib & (1u16 << nib)) == 0 {
+                            seen_nib |= 1u16 << nib;
+                            if !inline[nib].is_split() {
+                                let p1 = push_nibble(NibblePath::empty(), nib as u8);
+                                stor_ranges.push(storage_prefix_bounds(item.acct, p1));
+                            } else {
+                                stor_ranges.push(storage_prefix_bounds(item.acct, sp.slice(0, 2)));
+                            }
+                        }
+                    }
+                } else {
+                    stor_ranges.push(storage_prefix_bounds(item.acct, NibblePath::empty()));
+                }
+            }
             flat_tasks.push(FlatStorageTask::Whole(Box::new(item)));
+        }
+
+        if cache_on && !stor_ranges.is_empty() {
+            let _ = tree::prefetch_ranges(
+                snap.published.disk.physical_root,
+                snap.published.disk.next_id,
+                &stor_ranges,
+                snap.store.as_ref(),
+                &snap.cache,
+                snap.jump_table.as_deref(),
+            );
         }
 
         let exec_flat_storage =
@@ -8169,7 +8753,7 @@ fn build_v2_inline_merkle_overlay(
         .into_iter()
         .map(|(b_idx, mut muts)| {
             muts.sort_unstable_by_key(|(p, _)| *p);
-            let cur_summary = l3_overrides
+            let cur_summary = base_l3_overrides
                 .get(&b_idx)
                 .unwrap_or(&anchor_cache.level3[b_idx])
                 .clone();
@@ -8206,6 +8790,15 @@ fn build_v2_inline_merkle_overlay(
     // so all ~442 hit buckets combine & encode IN PARALLEL on `V2WorkerPool` (zero Core-0 stall!)
     // and collecting prefetch ranges STRICTLY for missed buckets!
     for (b_idx, cur_summary, bucket_muts) in dirty_work {
+        // Fast path (Milestone 8): O(1) swap-in of background pre-combined & pre-encoded `D = 3`
+        // `SplitBranch16` buckets — ZERO `combine_children`, ZERO `split16.encode()`, ZERO worker
+        // dispatch, and ZERO `Box<[SubtreeSummary; 16]>` clone on Core 0!
+        if let Some(pre) = spec_precombined_l3.and_then(|m| m.get(&b_idx))
+            && pre.sorted_bucket_muts == bucket_muts
+        {
+            ready_results.push((b_idx, pre.summary.clone(), pre.anchors.clone()));
+            continue;
+        }
         if let Some(ss) = spec_state {
             let prefix3 = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
             if !cur_summary.is_split() {
@@ -8378,12 +8971,13 @@ fn build_v2_inline_merkle_overlay(
         for (p, enc) in anchors {
             overlay_state_anchors.insert(p, enc);
         }
-        state_anchors_l3.push((b_idx, summary.clone()));
-        l3_overrides.insert(b_idx, summary);
+        state_anchors_l3.push((b_idx, summary));
     }
 
-    // Dirty-only upper bubbling (`D=3 -> 2 -> 1 -> 0`) with ZERO 4,096 B+ tree lookups or clones!
-    let state_root = anchor_cache.compute_root_with_overrides(&l3_overrides);
+    // Dirty-only layered upper bubbling (`D=3 -> 2 -> 1 -> 0`) with ZERO 3,500-entry `HashMap`
+    // clone, ZERO `l2_overrides` HashMap allocation, and ZERO B+ tree lookups!
+    let state_root =
+        anchor_cache.compute_root_with_layered_overrides(base_l3_overrides, &state_anchors_l3);
     let block = BlockId {
         number: update.block_number,
         hash: update.block_hash,

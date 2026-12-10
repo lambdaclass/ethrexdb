@@ -30,6 +30,7 @@ enum Workload {
     MerkleV2,
     GigagasV2,
     SessionV2,
+    DeepD6V2,
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +132,7 @@ fn parse_args() -> Args {
                     "merkle-v2" => Workload::MerkleV2,
                     "gigagas-v2" => Workload::GigagasV2,
                     "session-v2" => Workload::SessionV2,
+                    "deep-d6-v2" => Workload::DeepD6V2,
                     other => panic!("unknown workload: {other}"),
                 };
             }
@@ -447,6 +449,13 @@ fn main() {
         }
         return;
     }
+    if args.workload == Workload::DeepD6V2 {
+        run_deep_d6_v2(&db_path, &args);
+        if cleanup {
+            let _ = std::fs::remove_file(&db_path);
+        }
+        return;
+    }
 
     let t_setup = Instant::now();
     let db = if args.reuse_db && db_path.exists() {
@@ -481,7 +490,9 @@ fn main() {
         Workload::PointGet => run_point_get(&db, &args, tree_stats, setup_ms),
         Workload::RandomWrite => run_random_write(&db, &args, tree_stats, setup_ms),
         Workload::BlockCommit => run_block_commit(&db, &args, tree_stats, setup_ms),
-        Workload::MerkleV2 | Workload::GigagasV2 | Workload::SessionV2 => unreachable!(),
+        Workload::MerkleV2 | Workload::GigagasV2 | Workload::SessionV2 | Workload::DeepD6V2 => {
+            unreachable!()
+        }
     }
 
     drop(db);
@@ -1747,5 +1758,253 @@ fn run_session_v2(db_path: &Path, args: &Args) {
         percentile_us(&finish_ns, 0.95) / 1000.0,
         total_dirty_buckets as f64 / args.blocks.max(1) as f64,
         rss_kib,
+    );
+}
+
+/// Milestone 9: Deep `D = 6` mainnet-density benchmark comparing uncached (`cache_bytes = 0`, deep
+/// anchor cache OFF) vs Milestone 9 (`V2DeepAnchorCache` `D = 4` direct + hot `D = 5`/`Tag 5` +
+/// coalesced wave anchor loads + `V2BlockCommitSession` overlap), measuring `drain` latency and
+/// exact 4 KiB page reads per block!
+fn run_deep_d6_v2(db_path: &Path, args: &Args) {
+    // Pack accounts into 32 dense `D = 3` prefixes (~1,500 accounts each -> guaranteed `D = 5/6`
+    // splits!) PLUS 4 deep-split mega-contracts (each with 6,000 slots packed into 1 `D = 2`
+    // prefix -> guaranteed `D = 4/5` `Tag 5` splits, matching 500 GB mainnet USDT/USDC/WETH!).
+    const DENSE_BUCKETS: usize = 32;
+    const ACCTS_PER_BUCKET: usize = 1_500;
+    const NUM_MEGA: usize = 4;
+    const MEGA_SLOTS: usize = 6_000;
+
+    type BulkAcctRecord = (AccountHash, AccountState, Vec<(SlotHash, U256)>);
+    let mut records: Vec<BulkAcctRecord> =
+        Vec::with_capacity(DENSE_BUCKETS * ACCTS_PER_BUCKET + NUM_MEGA);
+    let mut dense_accts: Vec<AccountHash> = Vec::with_capacity(DENSE_BUCKETS * ACCTS_PER_BUCKET);
+    let mut mega_accts: Vec<(AccountHash, Vec<SlotHash>)> = Vec::with_capacity(NUM_MEGA);
+
+    for b in 0..DENSE_BUCKETS {
+        let p0 = (b >> 4) as u8;
+        let p1 = (b & 0x0f) as u8;
+        for i in 0..ACCTS_PER_BUCKET {
+            let mut h = keccak256(&((b as u64) << 32 | i as u64).to_le_bytes()).0;
+            h[0] = (p0 << 4) | p1;
+            h[1] = (h[1] & 0x0f) | 0xa0; // Forces all 1,500 accounts under 1 `D = 3` bucket!
+            let a = AccountHash(ethrexdb::H256(h));
+            let st = AccountState {
+                nonce: 1,
+                balance: U256::from_u64(10_000 + i as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            dense_accts.push(a);
+            records.push((a, st, Vec::new()));
+        }
+    }
+    for m in 0..NUM_MEGA {
+        let mut ah = keccak256(&format!("deep-d6-mega-{m}").into_bytes()).0;
+        ah[0] = m as u8;
+        ah[1] = 0xa0;
+        let acct = AccountHash(ethrexdb::H256(ah));
+        let mut slots: Vec<(SlotHash, U256)> = (0..MEGA_SLOTS as u32)
+            .map(|i| {
+                let mut sh = keccak256(&((m as u64) << 32 | i as u64).to_le_bytes()).0;
+                sh[0] = 0xde; // Forces all 6,000 slots under 1 `D = 2` prefix -> D=4/5 splits!
+                (SlotHash(ethrexdb::H256(sh)), U256::from_u64(100 + i as u64))
+            })
+            .collect();
+        slots.sort_by_key(|(s, _)| *s);
+        slots.dedup_by_key(|(s, _)| *s);
+        let slot_keys: Vec<SlotHash> = slots.iter().map(|(s, _)| *s).collect();
+        mega_accts.push((acct, slot_keys));
+        records.push((
+            acct,
+            AccountState {
+                nonce: 10,
+                balance: U256::from_u64(1_000_000),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            slots,
+        ));
+    }
+    records.sort_by_key(|(a, _, _)| *a);
+    records.dedup_by_key(|(a, _, _)| *a);
+
+    let run_mode = |label: &str, path: &Path, cache_bytes: usize, use_session: bool| {
+        let _ = std::fs::remove_file(path);
+        let store = open_store(args.backend, path, true, args.queue_depth, args.workers);
+        let cfg = Config {
+            cache_bytes,
+            row_cache_bytes: if cache_bytes > 0 { 16 * 1024 * 1024 } else { 0 },
+            auto_checkpoint: args.async_checkpoint,
+            async_checkpoint: args.async_checkpoint,
+            checkpoint_lag: Some(args.checkpoint_lag),
+            max_pending_sealed: args.max_pending_sealed,
+            ring_capacity: args.checkpoint_lag.max(16) + 16,
+            ..Default::default()
+        };
+        let t_bulk = Instant::now();
+        let (db, bstats, _) = Database::bulk_load_v2_streaming(
+            store,
+            cfg,
+            0,
+            keccak256(b"deep-d6-genesis"),
+            BulkConfig::default(),
+            records.iter().cloned().map(Ok::<_, BulkError>),
+        )
+        .expect("bulk_load_v2_streaming deep-d6");
+        let bulk_ms = t_bulk.elapsed().as_secs_f64() * 1000.0;
+
+        let mut rng = Rng64::new(args.seed ^ 0xD6D6_0001);
+        let mut lat_ns: Vec<u64> = Vec::with_capacity(args.blocks);
+        let mut steady_pages_read: u64 = 0;
+        let steady_start = args.blocks / 3;
+        let ops_per_blk = args.slots_per_block.clamp(64, 400);
+
+        for b in 1..=args.blocks {
+            let parent = db.head_block();
+            let bhash = keccak256(&format!("deep-d6-blk-{b}").into_bytes());
+            let mut final_accounts = Vec::with_capacity(ops_per_blk);
+            let mut final_storage = Vec::with_capacity(NUM_MEGA);
+
+            for &(acct, ref skeys) in &mega_accts {
+                let mut sm = Vec::with_capacity(8);
+                for _ in 0..8 {
+                    let s = skeys[rng.gen_range(skeys.len())];
+                    sm.push((s, Some(U256::from_u64(rng.next_u64() | 1))));
+                }
+                final_accounts.push((
+                    acct,
+                    Some(AccountState {
+                        nonce: 10 + b as u64,
+                        balance: U256::from_u64(1_000_000 + b as u64),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                ));
+                final_storage.push((acct, sm));
+            }
+            for _ in 0..(ops_per_blk.saturating_sub(NUM_MEGA * 8)) {
+                let a = dense_accts[rng.gen_range(dense_accts.len())];
+                final_accounts.push((
+                    a,
+                    Some(AccountState {
+                        nonce: 1 + b as u64,
+                        balance: U256::from_u64(rng.next_u64() | 1),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                ));
+            }
+
+            if b == steady_start + 1 {
+                db.reset_io_stats();
+            }
+
+            if use_session {
+                let mut sess = db
+                    .begin_v2_block_session(parent, b as u64, bhash)
+                    .expect("begin_v2_block_session");
+                let touched: Vec<AccountHash> = final_accounts.iter().map(|(a, _)| *a).collect();
+                sess.prefetch_touched_owned(touched);
+                for (m, &(acct, st_opt)) in final_accounts.iter().take(NUM_MEGA).enumerate() {
+                    if m < NUM_MEGA - 1 {
+                        sess.submit_contract_update_owned(
+                            acct,
+                            st_opt,
+                            final_storage[m].1.clone(),
+                            false,
+                        );
+                    }
+                }
+                let eoa_sub: Vec<_> = final_accounts
+                    .iter()
+                    .skip(NUM_MEGA)
+                    .enumerate()
+                    .filter(|(i, _)| !i.is_multiple_of(10))
+                    .map(|(_, &x)| x)
+                    .collect();
+                sess.submit_account_deltas_owned(eoa_sub);
+                std::thread::sleep(std::time::Duration::from_millis(4));
+
+                let t0 = Instant::now();
+                db.reset_io_stats();
+                let _ = sess
+                    .finish(FlatBlockUpdate {
+                        parent,
+                        block_number: b as u64,
+                        block_hash: bhash,
+                        accounts: final_accounts,
+                        storage: final_storage,
+                        wiped_storages: Vec::new(),
+                    })
+                    .expect("session.finish");
+                lat_ns.push(t0.elapsed().as_nanos() as u64);
+                if b > steady_start {
+                    steady_pages_read += db.io_stats().read_pages_completed;
+                }
+            } else {
+                db.reset_io_stats();
+                let t0 = Instant::now();
+                let _ = db
+                    .commit_flat_v2(FlatBlockUpdate {
+                        parent,
+                        block_number: b as u64,
+                        block_hash: bhash,
+                        accounts: final_accounts,
+                        storage: final_storage,
+                        wiped_storages: Vec::new(),
+                    })
+                    .expect("commit_flat_v2");
+                lat_ns.push(t0.elapsed().as_nanos() as u64);
+                if b > steady_start {
+                    steady_pages_read += db.io_stats().read_pages_completed;
+                }
+            }
+        }
+
+        let head = db.head_block();
+        db.checkpoint_through(head.hash).expect("final checkpoint");
+        assert_eq!(
+            db.verify_inline_merkle_v2().expect("verify_inline_merkle_v2"),
+            head.state_root
+        );
+        let deep = db.v2_deep_anchor_stats();
+        let steady_cnt = args.blocks.saturating_sub(steady_start).max(1);
+        let mut steady = lat_ns[steady_start..].to_vec();
+        steady.sort_unstable();
+        println!(
+            "DeepD6V2 [{label}] ({} blks x {} ops, {} dense D=6 accts + {}x{}k D=5 mega, [{:?}]) | bulk={:.0}ms leaves={} | steady p50={:.2}ms p95={:.2}ms p99={:.2}ms | steady_page_reads/blk={:.1} | deep={:?}",
+            args.blocks,
+            ops_per_blk,
+            dense_accts.len(),
+            NUM_MEGA,
+            MEGA_SLOTS / 1000,
+            args.backend,
+            bulk_ms,
+            bstats.leaf_pages,
+            percentile_us(&steady, 0.50) / 1000.0,
+            percentile_us(&steady, 0.95) / 1000.0,
+            percentile_us(&steady, 0.99) / 1000.0,
+            steady_pages_read as f64 / steady_cnt as f64,
+            deep.map(|d| (d.d4_hits, d.d5_hits, d.storage_hits, d.d4_entries, d.d5_entries, d.storage_entries)),
+        );
+        db.shutdown().expect("shutdown");
+        let _ = std::fs::remove_file(path);
+    };
+
+    let p_uncached = db_path.with_extension("d6_uncached.dat");
+    let p_m9_plain = db_path.with_extension("d6_m9_plain.dat");
+    let p_m9_sess = db_path.with_extension("d6_m9_sess.dat");
+    run_mode("uncached_plain", &p_uncached, 0, false);
+    run_mode(
+        "M9_deep_cache_plain",
+        &p_m9_plain,
+        args.cache_bytes.max(256 * 1024 * 1024),
+        false,
+    );
+    run_mode(
+        "M9_deep_cache_session",
+        &p_m9_sess,
+        args.cache_bytes.max(256 * 1024 * 1024),
+        true,
     );
 }

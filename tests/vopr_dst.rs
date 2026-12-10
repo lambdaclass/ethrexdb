@@ -108,3 +108,34 @@ fn vopr_strict_bit_for_bit_seed_determinism_proof() {
     let v1_b = run_vopr_seed_v1(0x716E_4BEE_71E0_0002, cfg).unwrap();
     assert_eq!(v1_a, v1_b, "VOPR v1 simulation is non-deterministic!");
 }
+
+#[test]
+fn vopr_milestone9_deep_d6_anchor_cache_reorgs_async_ckpt_and_wipes() {
+    // Dedicated Milestone 9 Swarm VOPR stress exercising `V2DeepAnchorCache` (`D=4`, `D=5`,
+    // `Tag 5`) + coalesced wave anchor loads across reorgs, async checkpoints, `SELFDESTRUCT`
+    // wipes, offline outages, and power-loss crash recovery.
+    let sync_cfg = VoprConfig {
+        steps: 85,
+        async_checkpoint: false,
+        max_ring_depth: 12,
+        check_bitrot: true,
+        swarm: true,
+    };
+    let async_cfg = VoprConfig {
+        steps: 75,
+        async_checkpoint: true,
+        max_ring_depth: 12,
+        check_bitrot: true,
+        swarm: true,
+    };
+    for i in 0..4u64 {
+        let st = run_vopr_seed_v2(0x0009_D600_0000_0001 + i, sync_cfg)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(st.commits >= 15);
+    }
+    for i in 0..3u64 {
+        let st = run_vopr_seed_v2(0x0009_A51C_0000_0001 + i, async_cfg)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(st.commits >= 10);
+    }
+}

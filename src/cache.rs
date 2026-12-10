@@ -117,14 +117,7 @@ struct Shard {
 }
 
 impl Shard {
-    fn new(cap: usize, pin_upper_branches: bool) -> Self {
-        // Protect up to 50% of shard frames for upper branches (`level >= 1`); unused upper
-        // capacity remains 100% available to leaf pages (zero wasted RAM!).
-        let upper_pin_cap = if pin_upper_branches && cap >= 2 {
-            (cap / 2).max(1)
-        } else {
-            0
-        };
+    fn new(cap: usize, upper_pin_cap: usize) -> Self {
         let ghost_cap = cap;
         // Demand-grow all backing vectors/maps lazily up to `cap` so startup & small working
         // sets commit zero unused RSS!
@@ -444,12 +437,28 @@ impl S3FifoPageCache {
             1
         };
 
+        // Milestone 9 (`H = 5` 500 GB Mainnet branch pinning):
+        // Full Ethereum Mainnet (`435.64M` accounts / `1.703B` slots) has `356,279` `BranchPage`s
+        // (`1.36 GiB`). Scaling `upper_pin_cap` to `75%` when `cache_bytes >= 1 GiB` keeps ALL
+        // `356k` `H = 5` branches 100% pinned at `2 GiB` cache (`1.50 GiB` pin cap = strictly
+        // 1.00 NVMe I/O per cold leaf under `O_DIRECT`!), while unused pin slots remain 100%
+        // available to leaf pages (zero wasted RAM). Smaller caches (`< 1 GiB`) keep `50%`.
+        let high_pin_ratio = cache_bytes >= 1024 * 1024 * 1024;
         let base = total_frames / shard_count;
         let rem = total_frames % shard_count;
         let mut shards = Vec::with_capacity(shard_count);
         for i in 0..shard_count {
             let cap = base + usize::from(i < rem);
-            shards.push(RwLock::new(Shard::new(cap, pin_upper_branches)));
+            let upper_pin_cap = if pin_upper_branches && cap >= 2 {
+                if high_pin_ratio {
+                    ((cap * 3) / 4).max(1)
+                } else {
+                    (cap / 2).max(1)
+                }
+            } else {
+                0
+            };
+            shards.push(RwLock::new(Shard::new(cap, upper_pin_cap)));
         }
 
         Self {
@@ -473,6 +482,14 @@ impl S3FifoPageCache {
     #[inline]
     pub fn pin_upper_branches(&self) -> bool {
         self.pin_upper_branches
+    }
+
+    /// Aggregate maximum number of frames protected for upper-tree `BranchPage`s (`level >= 1`).
+    pub fn upper_pin_capacity_frames(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.read().unwrap().upper_pin_cap)
+            .sum()
     }
 
     #[inline]

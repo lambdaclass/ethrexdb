@@ -33,7 +33,7 @@ use crate::key::{
 use crate::merkle_v2::{
     ADAPTIVE_STATE_SPLIT_THRESHOLD, ADAPTIVE_STORAGE_SPLIT_THRESHOLD, AccountProofV2,
     DEFAULT_STATE_ANCHOR_DEPTH, MAX_ADAPTIVE_DEPTH, StorageProofV2, SubtreeSummary,
-    V2StateAnchorCache, bucket_index_from_path, build_mpt_proof_from_sorted_flat,
+    V2DeepAnchorStats, V2StateAnchorCache, bucket_index_from_path, build_mpt_proof_from_sorted_flat,
     build_mpt_proof_with_level3_and_split_chain, build_mpt_proof_with_split_chain,
     combine_bucket_summaries_to_root, combine_children, compute_root_from_sorted_slots,
     compute_summary_from_sorted_accounts, compute_summary_from_sorted_slots,
@@ -1041,7 +1041,11 @@ impl DbInner {
             return Err(e);
         }
 
-        let built = Arc::new(V2StateAnchorCache::from_level3(disk.physical_root, level3));
+        let built = Arc::new(V2StateAnchorCache::from_level3_with_budget(
+            disk.physical_root,
+            level3,
+            self.config.cache_bytes,
+        ));
         if let Ok(mut guard) = self.v2_anchor_cache.write() {
             if guard.0.is_none() {
                 guard.0 = Some(Arc::clone(&built));
@@ -1085,33 +1089,95 @@ impl DbInner {
                 return;
             }
         };
-        let mut updates: HashMap<usize, SubtreeSummary, FastBuildHasher> =
+        let mut l3_updates: HashMap<usize, SubtreeSummary, FastBuildHasher> =
             HashMap::with_hasher(FastBuildHasher);
+        let mut d4_updates: HashMap<usize, Option<SubtreeSummary>, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher);
+        let mut d5_updates: HashMap<u32, Option<SubtreeSummary>, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher);
+        let mut wiped_owners: HashSet<AccountHash, FastBuildHasher> =
+            HashSet::with_hasher(FastBuildHasher);
+        let mut storage_updates: HashMap<
+            (AccountHash, NibblePath),
+            Option<(u64, SubtreeSummary)>,
+            FastBuildHasher,
+        > = HashMap::with_hasher(FastBuildHasher);
+        let track_deep = base_cache.deep.is_some();
+
         for ov in sealed_overlays {
             if !ov.state_anchors_l3.is_empty() {
                 for (b_idx, summary) in &ov.state_anchors_l3 {
-                    updates.insert(*b_idx, summary.clone());
+                    l3_updates.insert(*b_idx, summary.clone());
                 }
-            } else {
-                for (prefix, val_opt) in &ov.state_anchors {
-                    if prefix.len() == DEFAULT_STATE_ANCHOR_DEPTH {
-                        let b_idx = bucket_index_from_path(prefix, DEFAULT_STATE_ANCHOR_DEPTH);
-                        let summary = match val_opt {
-                            Some(bytes) => match SubtreeSummary::decode(bytes) {
-                                Ok(s) => s,
+            }
+            for (prefix, val_opt) in &ov.state_anchors {
+                let d = prefix.len();
+                if d == DEFAULT_STATE_ANCHOR_DEPTH && ov.state_anchors_l3.is_empty() {
+                    let b_idx = bucket_index_from_path(prefix, DEFAULT_STATE_ANCHOR_DEPTH);
+                    let summary = match val_opt {
+                        Some(bytes) => match SubtreeSummary::decode(bytes) {
+                            Ok(s) => s,
+                            Err(_) => return,
+                        },
+                        None => SubtreeSummary::Empty,
+                    };
+                    l3_updates.insert(b_idx, summary);
+                } else if track_deep && d == 4 {
+                    let b4 = bucket_index_from_path(prefix, 4);
+                    let decoded = match val_opt {
+                        Some(bytes) => match SubtreeSummary::decode(bytes) {
+                            Ok(s) => Some(s),
+                            Err(_) => return,
+                        },
+                        None => None,
+                    };
+                    d4_updates.insert(b4, decoded);
+                } else if track_deep && d == 5 {
+                    let b5 = bucket_index_from_path(prefix, 5) as u32;
+                    let decoded = match val_opt {
+                        Some(bytes) => match SubtreeSummary::decode(bytes) {
+                            Ok(s) => Some(s),
+                            Err(_) => return,
+                        },
+                        None => None,
+                    };
+                    d5_updates.insert(b5, decoded);
+                }
+            }
+            if track_deep {
+                if !ov.wiped_owners.is_empty() {
+                    for &owner in ov.wiped_owners.keys() {
+                        wiped_owners.insert(owner);
+                    }
+                    storage_updates.retain(|(acct, _), _| !ov.wiped_owners.contains_key(acct));
+                }
+                for (&(acct, prefix), val_opt) in &ov.storage_anchors {
+                    if prefix.len() < MAX_ADAPTIVE_DEPTH {
+                        let decoded = match val_opt {
+                            Some(bytes) => match SubtreeSummary::decode_storage(bytes) {
+                                Ok((g, s)) => Some((g, s)),
                                 Err(_) => return,
                             },
-                            None => SubtreeSummary::Empty,
+                            None => None,
                         };
-                        updates.insert(b_idx, summary);
+                        storage_updates.insert((acct, prefix), decoded);
                     }
                 }
             }
         }
-        let mut next_cache = (*base_cache).clone();
-        let flat_updates: Vec<(usize, SubtreeSummary)> = updates.into_iter().collect();
-        next_cache.apply_committed_updates(new_root, &flat_updates);
-        let new_arc = Arc::new(next_cache);
+        let flat_l3: Vec<(usize, SubtreeSummary)> = l3_updates.into_iter().collect();
+        let flat_d4: Vec<(usize, Option<SubtreeSummary>)> = d4_updates.into_iter().collect();
+        let flat_d5: Vec<(u32, Option<SubtreeSummary>)> = d5_updates.into_iter().collect();
+        let flat_stor: Vec<crate::merkle_v2::StorageAnchorUpdate> =
+            storage_updates.into_iter().collect();
+        let new_arc = Arc::new(base_cache.with_checkpoint_updates(
+            new_root,
+            &flat_l3,
+            &flat_d4,
+            &flat_d5,
+            &wiped_owners,
+            &flat_stor,
+        ));
         if let Ok(mut guard) = self.v2_anchor_cache.write() {
             let prev = guard.0.take().or(Some(base_cache));
             *guard = (Some(new_arc), prev);
@@ -2202,9 +2268,10 @@ impl Database {
 
         let level3 = std::mem::take(&mut *shared_level3.borrow_mut());
         let state_root = combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &level3);
-        let preseeded_anchors = Arc::new(V2StateAnchorCache::from_level3(
+        let preseeded_anchors = Arc::new(V2StateAnchorCache::from_level3_with_budget(
             built.physical_root,
             level3,
+            config.cache_bytes,
         ));
         let genesis = BlockId {
             number: block_number,
@@ -2909,10 +2976,13 @@ impl Database {
                 "V2BlockCommitSession requires a Format v2 database".into(),
             )));
         };
-        let snap = self.begin_read(At::BlockHash(parent.hash))?;
+        let mut snap = self.begin_read(At::BlockHash(parent.hash))?;
         let anchor_cache = self
             .inner
             .get_or_load_v2_anchors(&snap.published.disk, snap.jump_table.as_deref())?;
+        if snap.v2_anchors.is_none() {
+            snap.v2_anchors = Some(Arc::clone(&anchor_cache));
+        }
         let l3_overrides = Arc::new(collect_l3_overrides(&snap)?);
         let session_id = self
             .inner
@@ -3084,10 +3154,13 @@ impl Database {
                 continue;
             }
 
-            if let Some((snap_head, snap)) = parent_snap {
+            if let Some((snap_head, mut snap)) = parent_snap {
                 let anchor_cache = self
                     .inner
                     .get_or_load_v2_anchors(&snap.published.disk, snap.jump_table.as_deref())?;
+                if snap.v2_anchors.is_none() {
+                    snap.v2_anchors = Some(Arc::clone(&anchor_cache));
+                }
                 let (overlay, sroots, dbuckets) = build_v2_inline_merkle_overlay(
                     &update,
                     &snap,
@@ -3576,6 +3649,12 @@ impl Database {
     /// Current compact decoded hot-row & `OwnerGen` cache statistics.
     pub fn row_cache_stats(&self) -> RowCacheStats {
         self.inner.row_cache.stats()
+    }
+
+    /// Current Milestone 9 Format v2 deep anchor cache (`D = 4`, `D = 5`, `Tag 5`) statistics.
+    pub fn v2_deep_anchor_stats(&self) -> Option<V2DeepAnchorStats> {
+        let guard = self.inner.v2_anchor_cache.read().ok()?;
+        guard.0.as_ref()?.deep.as_ref().map(|d| d.stats())
     }
 
     /// Clear both userspace caches (for cold-cache benchmark isolation).
@@ -6287,11 +6366,33 @@ fn scan_state_bucket_sorted_v2(
     Ok(merge_sorted_kv(base, &ov_muts))
 }
 
+type PrefetchedStateAnchors = HashMap<NibblePath, Option<SubtreeSummary>, FastBuildHasher>;
+type PrefetchedStorageAnchors =
+    HashMap<(AccountHash, NibblePath), Option<(u64, SubtreeSummary)>, FastBuildHasher>;
+
+#[inline]
+fn snap_deep_cache(snap: &ReadSnapshot) -> Option<&crate::merkle_v2::V2DeepAnchorCache> {
+    snap.v2_anchors
+        .as_deref()
+        .filter(|c| c.physical_root == snap.published.disk.physical_root)
+        .and_then(|c| c.deep.as_deref())
+}
+
 fn lookup_storage_anchor_v2(
     snap: &ReadSnapshot,
     acct: AccountHash,
     expected_gen: u64,
     prefix: NibblePath,
+) -> Result<Option<SubtreeSummary>> {
+    lookup_storage_anchor_v2_with_prefetched(snap, acct, expected_gen, prefix, None)
+}
+
+fn lookup_storage_anchor_v2_with_prefetched(
+    snap: &ReadSnapshot,
+    acct: AccountHash,
+    expected_gen: u64,
+    prefix: NibblePath,
+    prefetched: Option<&PrefetchedStorageAnchors>,
 ) -> Result<Option<SubtreeSummary>> {
     match lookup_storage_anchor_in_overlays(snap.overlays(), acct, &prefix) {
         OverlayHit::Resolved(Some(bytes)) => {
@@ -6300,26 +6401,120 @@ fn lookup_storage_anchor_v2(
         }
         OverlayHit::Resolved(None) => Ok(None),
         OverlayHit::Fallthrough => {
+            if let Some(hit) = prefetched.and_then(|m| m.get(&(acct, prefix))) {
+                return Ok(hit
+                    .as_ref()
+                    .and_then(|(g, s)| (*g == expected_gen).then(|| s.clone())));
+            }
+            let deep = (prefix.len() < MAX_ADAPTIVE_DEPTH).then(|| snap_deep_cache(snap)).flatten();
+            if let Some(d) = deep
+                && let Some(cached) = d.get_storage(acct, prefix)
+            {
+                return Ok(cached.and_then(|(g, s)| (g == expected_gen).then_some(s)));
+            }
             let key = DbKey::storage_merkle_anchor(acct, prefix)
                 .expect("valid v2 storage anchor prefix");
-            tree::point_get_with_jump(
+            let fetched: Option<(u64, SubtreeSummary)> = tree::point_get_with_jump(
                 snap.published.disk.physical_root,
                 snap.published.disk.next_id,
                 &key,
                 snap.store.as_ref(),
                 &snap.cache,
                 snap.jump_table.as_deref(),
-                |opt| match opt {
-                    Some(bytes) => {
-                        let (g, s) = SubtreeSummary::decode_storage(bytes)?;
-                        Ok((g == expected_gen).then_some(s))
+                |opt| -> Result<Option<(u64, SubtreeSummary)>> {
+                    match opt {
+                        Some(bytes) => Ok(Some(SubtreeSummary::decode_storage(bytes)?)),
+                        None => Ok(None),
                     }
-                    None => Ok(None),
                 },
             )
-            .map_err(DbError::Tree)?
+            .map_err(DbError::Tree)??;
+            if let Some(d) = deep {
+                d.insert_storage(acct, prefix, fetched.clone());
+            }
+            Ok(fetched.and_then(|(g, s)| (g == expected_gen).then_some(s)))
         }
     }
+}
+
+/// Milestone 9: Coalesced wave-level batch loader for `D = 0..5` `Tag 5` storage anchors.
+/// Skips keys already resolved in overlays or `V2DeepAnchorCache`, fetches all remaining misses in
+/// ONE batched `tree::multi_get_with_jump` (`io_uring` round), and populates `V2DeepAnchorCache`!
+fn batch_prefetch_storage_anchors_v2(
+    snap: &ReadSnapshot,
+    queries: &[(AccountHash, NibblePath)],
+) -> Result<PrefetchedStorageAnchors> {
+    let mut out: PrefetchedStorageAnchors =
+        HashMap::with_capacity_and_hasher(queries.len(), FastBuildHasher);
+    if queries.is_empty() {
+        return Ok(out);
+    }
+    let deep = snap_deep_cache(snap);
+    let mut seen: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
+        HashSet::with_capacity_and_hasher(queries.len(), FastBuildHasher);
+    let mut disk_keys: Vec<DbKey> = Vec::with_capacity(queries.len());
+    let mut disk_meta: Vec<(AccountHash, NibblePath)> = Vec::with_capacity(queries.len());
+
+    for &(acct, prefix) in queries {
+        if prefix.len() >= MAX_ADAPTIVE_DEPTH || !seen.insert((acct, prefix)) {
+            continue;
+        }
+        if !matches!(
+            lookup_storage_anchor_in_overlays(snap.overlays(), acct, &prefix),
+            OverlayHit::Fallthrough
+        ) {
+            continue;
+        }
+        if let Some(d) = deep
+            && let Some(hit) = d.get_storage(acct, prefix)
+        {
+            out.insert((acct, prefix), hit);
+            continue;
+        }
+        if let Ok(k) = DbKey::storage_merkle_anchor(acct, prefix) {
+            disk_keys.push(k);
+            disk_meta.push((acct, prefix));
+        }
+    }
+    if !disk_keys.is_empty() {
+        let mut first_err: Option<DbError> = None;
+        let _ = tree::multi_get_with_jump(
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            &disk_keys,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+            |idx, res| {
+                if first_err.is_some() {
+                    return;
+                }
+                let (acct, prefix) = disk_meta[idx];
+                match res {
+                    Ok(Some(bytes)) => match SubtreeSummary::decode_storage(bytes) {
+                        Ok((g, s)) => {
+                            if let Some(d) = deep {
+                                d.insert_storage(acct, prefix, Some((g, s.clone())));
+                            }
+                            out.insert((acct, prefix), Some((g, s)));
+                        }
+                        Err(e) => first_err = Some(DbError::from(e)),
+                    },
+                    Ok(None) => {
+                        if let Some(d) = deep {
+                            d.insert_storage(acct, prefix, None);
+                        }
+                        out.insert((acct, prefix), None);
+                    }
+                    Err(e) => first_err = Some(DbError::Tree(e)),
+                }
+            },
+        );
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+    }
+    Ok(out)
 }
 
 /// Batched sibling `Tag 5` storage anchor lookup (replaces up to 15 serial point lookups with
@@ -6384,26 +6579,163 @@ fn lookup_storage_anchors_batch_v2(
 }
 
 fn lookup_state_anchor_v2(snap: &ReadSnapshot, prefix: NibblePath) -> Result<Option<SubtreeSummary>> {
+    lookup_state_anchor_v2_with_prefetched(snap, prefix, None)
+}
+
+fn lookup_state_anchor_v2_with_prefetched(
+    snap: &ReadSnapshot,
+    prefix: NibblePath,
+    prefetched: Option<&PrefetchedStateAnchors>,
+) -> Result<Option<SubtreeSummary>> {
     match lookup_state_anchor_in_overlays(snap.overlays(), &prefix) {
         OverlayHit::Resolved(Some(bytes)) => Ok(Some(SubtreeSummary::decode(&bytes)?)),
         OverlayHit::Resolved(None) => Ok(None),
         OverlayHit::Fallthrough => {
+            if let Some(hit) = prefetched.and_then(|m| m.get(&prefix)) {
+                return Ok(hit.clone());
+            }
+            let dlen = prefix.len();
+            let deep = snap_deep_cache(snap);
+            if let Some(d) = deep {
+                if dlen == 4 {
+                    if let Some(cached) = d.get_d4(bucket_index_from_path(&prefix, 4)) {
+                        return Ok(cached);
+                    }
+                } else if dlen == 5
+                    && let Some(cached) = d.get_d5(bucket_index_from_path(&prefix, 5) as u32)
+                {
+                    return Ok(cached);
+                }
+            }
             let key = DbKey::state_merkle_anchor(prefix).expect("valid v2 state anchor prefix");
-            tree::point_get_with_jump(
+            let fetched: Option<SubtreeSummary> = tree::point_get_with_jump(
                 snap.published.disk.physical_root,
                 snap.published.disk.next_id,
                 &key,
                 snap.store.as_ref(),
                 &snap.cache,
                 snap.jump_table.as_deref(),
-                |opt| match opt {
-                    Some(bytes) => Ok(Some(SubtreeSummary::decode(bytes)?)),
-                    None => Ok(None),
+                |opt| -> Result<Option<SubtreeSummary>> {
+                    match opt {
+                        Some(bytes) => Ok(Some(SubtreeSummary::decode(bytes)?)),
+                        None => Ok(None),
+                    }
                 },
             )
-            .map_err(DbError::Tree)?
+            .map_err(DbError::Tree)??;
+            if let Some(d) = deep {
+                if dlen == 4 {
+                    d.insert_d4(bucket_index_from_path(&prefix, 4), fetched.clone());
+                } else if dlen == 5 {
+                    d.insert_d5(bucket_index_from_path(&prefix, 5) as u32, fetched.clone());
+                }
+            }
+            Ok(fetched)
         }
     }
+}
+
+/// Milestone 9: Coalesced wave-level batch loader for `D = 4, 5` `Tag 4` state anchors.
+/// Skips prefixes already resolved in overlays or `V2DeepAnchorCache`, fetches all remaining
+/// misses in ONE batched `tree::multi_get_with_jump` (`io_uring` round), and populates `deep`!
+fn batch_prefetch_state_anchors_v2(
+    snap: &ReadSnapshot,
+    prefixes: &[NibblePath],
+) -> Result<PrefetchedStateAnchors> {
+    let mut out: PrefetchedStateAnchors =
+        HashMap::with_capacity_and_hasher(prefixes.len(), FastBuildHasher);
+    if prefixes.is_empty() {
+        return Ok(out);
+    }
+    let deep = snap_deep_cache(snap);
+    let mut seen: HashSet<NibblePath, FastBuildHasher> =
+        HashSet::with_capacity_and_hasher(prefixes.len(), FastBuildHasher);
+    let mut disk_keys: Vec<DbKey> = Vec::with_capacity(prefixes.len());
+    let mut disk_prefixes: Vec<NibblePath> = Vec::with_capacity(prefixes.len());
+
+    for &prefix in prefixes {
+        let dlen = prefix.len();
+        if (dlen != 4 && dlen != 5) || !seen.insert(prefix) {
+            continue;
+        }
+        if !matches!(
+            lookup_state_anchor_in_overlays(snap.overlays(), &prefix),
+            OverlayHit::Fallthrough
+        ) {
+            continue;
+        }
+        if let Some(d) = deep {
+            if dlen == 4 {
+                if let Some(hit) = d.get_d4(bucket_index_from_path(&prefix, 4)) {
+                    out.insert(prefix, hit);
+                    continue;
+                }
+            } else if dlen == 5
+                && let Some(hit) = d.get_d5(bucket_index_from_path(&prefix, 5) as u32)
+            {
+                out.insert(prefix, hit);
+                continue;
+            }
+        }
+        if let Ok(k) = DbKey::state_merkle_anchor(prefix) {
+            disk_keys.push(k);
+            disk_prefixes.push(prefix);
+        }
+    }
+    if !disk_keys.is_empty() {
+        let mut first_err: Option<DbError> = None;
+        let _ = tree::multi_get_with_jump(
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            &disk_keys,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+            |idx, res| {
+                if first_err.is_some() {
+                    return;
+                }
+                let prefix = disk_prefixes[idx];
+                let dlen = prefix.len();
+                match res {
+                    Ok(Some(bytes)) => match SubtreeSummary::decode(bytes) {
+                        Ok(s) => {
+                            if let Some(d) = deep {
+                                if dlen == 4 {
+                                    d.insert_d4(
+                                        bucket_index_from_path(&prefix, 4),
+                                        Some(s.clone()),
+                                    );
+                                } else if dlen == 5 {
+                                    d.insert_d5(
+                                        bucket_index_from_path(&prefix, 5) as u32,
+                                        Some(s.clone()),
+                                    );
+                                }
+                            }
+                            out.insert(prefix, Some(s));
+                        }
+                        Err(e) => first_err = Some(DbError::from(e)),
+                    },
+                    Ok(None) => {
+                        if let Some(d) = deep {
+                            if dlen == 4 {
+                                d.insert_d4(bucket_index_from_path(&prefix, 4), None);
+                            } else if dlen == 5 {
+                                d.insert_d5(bucket_index_from_path(&prefix, 5) as u32, None);
+                            }
+                        }
+                        out.insert(prefix, None);
+                    }
+                    Err(e) => first_err = Some(DbError::Tree(e)),
+                }
+            },
+        );
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+    }
+    Ok(out)
 }
 
 /// Batched sibling `Tag 4` state anchor lookup (replaces up to 15 serial point lookups with
@@ -6516,6 +6848,7 @@ fn load_state_bucket_anchors_v2(snap: &ReadSnapshot, depth: usize) -> Result<Vec
 
 /// Incrementally update a contract's storage subtree under `prefix` using inline-16 `Tag 5`
 /// `SplitBranch16` anchors (ZERO sibling anchor disk reads!) + zero-`BTreeMap` sorted merges!
+#[allow(clippy::too_many_arguments)]
 fn update_storage_prefix_adaptive(
     snap: &ReadSnapshot,
     acct: AccountHash,
@@ -6523,6 +6856,7 @@ fn update_storage_prefix_adaptive(
     prefix: NibblePath,
     known_existing: Option<Option<&SubtreeSummary>>,
     sorted_muts: &[(NibblePath, Option<U256>)],
+    prefetched: Option<&PrefetchedStorageAnchors>,
     out_anchors: &mut Vec<(NibblePath, Option<Vec<u8>>)>,
 ) -> Result<SubtreeSummary> {
     let depth = prefix.len();
@@ -6530,7 +6864,13 @@ fn update_storage_prefix_adaptive(
     let existing: Option<&SubtreeSummary> = match known_existing {
         Some(opt) => opt,
         None => {
-            owned_existing = lookup_storage_anchor_v2(snap, acct, expected_gen, prefix)?;
+            owned_existing = lookup_storage_anchor_v2_with_prefetched(
+                snap,
+                acct,
+                expected_gen,
+                prefix,
+                prefetched,
+            )?;
             owned_existing.as_ref()
         }
     };
@@ -6591,6 +6931,7 @@ fn update_storage_prefix_adaptive(
                 child_prefix,
                 child_known,
                 &sorted_muts[start..end],
+                prefetched,
                 out_anchors,
             )?;
         }
@@ -6650,6 +6991,7 @@ fn update_state_prefix_adaptive(
     prefix: NibblePath,
     known_summary: Option<&SubtreeSummary>,
     sorted_muts: &[(NibblePath, Option<AccountState>)],
+    prefetched: Option<&PrefetchedStateAnchors>,
     out_anchors: &mut Vec<(NibblePath, Option<Vec<u8>>)>,
 ) -> Result<SubtreeSummary> {
     let depth = prefix.len();
@@ -6657,7 +6999,7 @@ fn update_state_prefix_adaptive(
     let existing: Option<&SubtreeSummary> = match known_summary {
         Some(s) => Some(s),
         None => {
-            owned_existing = lookup_state_anchor_v2(snap, prefix)?;
+            owned_existing = lookup_state_anchor_v2_with_prefetched(snap, prefix, prefetched)?;
             owned_existing.as_ref()
         }
     };
@@ -6710,6 +7052,7 @@ fn update_state_prefix_adaptive(
                 child_prefix,
                 child_known,
                 &sorted_muts[start..end],
+                prefetched,
                 out_anchors,
             )?;
         }
@@ -7044,16 +7387,18 @@ impl ActorHandler<SessionPrefetch> for V2SessionActor {
             return;
         }
         let mut ranges: Vec<(DbKey, DbKey)> = Vec::new();
+        let mut anchor_prefixes: Vec<NibblePath> = Vec::new();
         for &acct in &msg.accounts {
             push_v2_prefetch_ranges_for_account(
                 acct,
                 &sess.anchor_cache,
                 &sess.l3_overrides,
                 &mut sess.prefetched_keys,
+                &mut anchor_prefixes,
                 &mut ranges,
             );
         }
-        if ranges.is_empty() {
+        if ranges.is_empty() && anchor_prefixes.is_empty() {
             return;
         }
         let snap = sess.snap.clone();
@@ -7061,6 +7406,12 @@ impl ActorHandler<SessionPrefetch> for V2SessionActor {
         if let Some(pool) = pool {
             pool.spawn(Box::new(move || {
                 if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                if !anchor_prefixes.is_empty() {
+                    let _ = batch_prefetch_state_anchors_v2(&snap, &anchor_prefixes);
+                }
+                if cancelled.load(Ordering::Acquire) || ranges.is_empty() {
                     return;
                 }
                 let _ = tree::prefetch_account_ranges(
@@ -7547,6 +7898,7 @@ fn push_v2_prefetch_ranges_for_account(
     anchor_cache: &V2StateAnchorCache,
     l3_overrides: &HashMap<usize, SubtreeSummary, FastBuildHasher>,
     seen: &mut HashSet<u64, FastBuildHasher>,
+    anchor_prefixes: &mut Vec<NibblePath>,
     ranges: &mut Vec<(DbKey, DbKey)>,
 ) {
     let p = NibblePath::from_account(acct);
@@ -7556,18 +7908,20 @@ fn push_v2_prefetch_ranges_for_account(
     if let Some(children) = cur_summary.inline_children() {
         let c3 = p.get(3) as usize;
         if children[c3].is_split() {
-            // Deep mainnet split (`D >= 5`): prefetch `D = 4` and `D = 5` anchor keys + narrow
-            // `D = 6` account span (~1 single 4 KiB page!) without touching `FlatStorage`.
+            // Deep mainnet split (`D >= 5`): batch-populate uncached `D = 4` / `D = 5` `Tag 4`
+            // anchors into `V2DeepAnchorCache` + prefetch ONLY the narrow `D = 6` account span
+            // (~1 single 4 KiB page!) without touching `FlatStorage`.
             let b6 = bucket_index_from_path(&p, MAX_ADAPTIVE_DEPTH);
             let tag_key = (3u64 << 60) | (b6 as u64);
             if seen.insert(tag_key) {
                 let p4 = p.slice(0, 4);
                 let p5 = p.slice(0, 5);
-                if let Ok(k4) = DbKey::state_merkle_anchor(p4) {
-                    ranges.push((k4, k4));
+                let deep = anchor_cache.deep.as_deref();
+                if !deep.is_some_and(|d| d.contains_d4(bucket_index_from_path(&p4, 4))) {
+                    anchor_prefixes.push(p4);
                 }
-                if let Ok(k5) = DbKey::state_merkle_anchor(p5) {
-                    ranges.push((k5, k5));
+                if !deep.is_some_and(|d| d.contains_d5(bucket_index_from_path(&p5, 5) as u32)) {
+                    anchor_prefixes.push(p5);
                 }
                 let p6 = p.slice(0, MAX_ADAPTIVE_DEPTH);
                 let (lo_acct, hi_acct) = bucket_account_bounds(p6);
@@ -7937,8 +8291,9 @@ fn compute_speculative_storage(
 
         // Per-`D=1`-nibble incremental speculative storage hashing for split mega-contracts:
         // when a hot contract (WETH/USDT/USDC) is mutated across multiple txs in the same block,
-        // reuse every unchanged `D=1` nibble from `wr.storage_children` in O(1) and publish every
-        // newly-computed `D=1` nibble so `finish()` only re-hashes the single late-mutated nibble!
+        // reuse every unchanged `D=1` nibble from `wr.storage_children` in O(1), batch-load ALL
+        // uncached `D = 1..5` `Tag 5` anchors + narrow `D = 6` leaf spans in ONE coalesced round
+        // during `exec`, and publish every newly-computed `D=1` nibble for `finish()`!
         if let Some(inline) = root_anchor
             .as_ref()
             .and_then(SubtreeSummary::inline_children)
@@ -7946,51 +8301,105 @@ fn compute_speculative_storage(
             let mut children = inline.clone();
             let mut cursor = 0usize;
             let n = sorted_muts.len();
-            let mut newly_computed: Vec<(u8, SpeculativeStorageChildEntry)> = Vec::new();
-            for (nib, child_slot) in children.iter_mut().enumerate() {
+            let mut dirty_nibbles: Vec<(usize, usize, usize)> = Vec::with_capacity(16);
+            for nib in 0..16usize {
                 let start = cursor;
                 while cursor < n && sorted_muts[cursor].0.get(0) as usize == nib {
                     cursor += 1;
                 }
-                if cursor == start {
-                    continue;
+                if cursor > start {
+                    dirty_nibbles.push((nib, start, cursor));
                 }
-                let sub = &sorted_muts[start..cursor];
-                let cached_child = {
-                    let wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    wr.storage_children
+            }
+
+            // Milestone 9: Pre-resolve cached `D=1` hits, then batch-load ALL uncached `D = 1..5`
+            // `Tag 5` anchors + narrow `D = 6` leaf spans (NEVER `D = 2`!) in ONE coalesced round!
+            let mut missed_nibs: Vec<(usize, usize, usize)> = Vec::new();
+            let mut deep_anchor_queries: Vec<(AccountHash, NibblePath)> = Vec::new();
+            let mut leaf_ranges: Vec<(DbKey, DbKey)> = Vec::new();
+            let mut seen_d6: HashSet<u32, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+            let cache_on = snap.cache.capacity_frames() > 0;
+            {
+                let wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                for &(nib, start, end) in &dirty_nibbles {
+                    let sub = &sorted_muts[start..end];
+                    if let Some(hit) = wr
+                        .storage_children
                         .get(&(account, nib as u8))
                         .filter(|e| e.expected_gen == new_gen && e.sorted_sub_muts == sub)
-                        .cloned()
-                };
-                if let Some(hit) = cached_child {
-                    *child_slot = hit.summary;
-                    local_anchors.extend(hit.anchors);
-                } else {
-                    let child_prefix = push_nibble(NibblePath::empty(), nib as u8);
-                    let child_known = (!child_slot.is_split()).then_some(&*child_slot);
-                    let mut child_anchors = Vec::new();
-                    let summary = update_storage_prefix_adaptive(
-                        snap,
-                        account,
-                        new_gen,
-                        child_prefix,
-                        child_known.map(Some),
-                        sub,
-                        &mut child_anchors,
-                    )?;
-                    *child_slot = summary.clone();
-                    local_anchors.extend(child_anchors.iter().cloned());
-                    newly_computed.push((
-                        nib as u8,
-                        SpeculativeStorageChildEntry {
-                            expected_gen: new_gen,
-                            sorted_sub_muts: sub.to_vec(),
-                            summary,
-                            anchors: child_anchors,
-                        },
-                    ));
+                    {
+                        children[nib] = hit.summary.clone();
+                        local_anchors.extend(hit.anchors.iter().cloned());
+                    } else {
+                        if children[nib].is_split() {
+                            for &(sp, _) in sub {
+                                for d in 1..MAX_ADAPTIVE_DEPTH {
+                                    deep_anchor_queries.push((account, sp.slice(0, d)));
+                                }
+                                if cache_on {
+                                    let b6 = bucket_index_from_path(&sp, MAX_ADAPTIVE_DEPTH) as u32;
+                                    if seen_d6.insert(b6) {
+                                        leaf_ranges.push(storage_prefix_bounds(
+                                            account,
+                                            sp.slice(0, MAX_ADAPTIVE_DEPTH),
+                                        ));
+                                    }
+                                }
+                            }
+                        } else if cache_on {
+                            leaf_ranges.push(storage_prefix_bounds(
+                                account,
+                                push_nibble(NibblePath::empty(), nib as u8),
+                            ));
+                        }
+                        missed_nibs.push((nib, start, end));
+                    }
                 }
+            }
+
+            let prefetched_stor = if !deep_anchor_queries.is_empty() {
+                Some(batch_prefetch_storage_anchors_v2(snap, &deep_anchor_queries)?)
+            } else {
+                None
+            };
+            if cache_on && !leaf_ranges.is_empty() {
+                let _ = tree::prefetch_ranges(
+                    snap.published.disk.physical_root,
+                    snap.published.disk.next_id,
+                    &leaf_ranges,
+                    snap.store.as_ref(),
+                    &snap.cache,
+                    snap.jump_table.as_deref(),
+                );
+            }
+
+            let mut newly_computed: Vec<(u8, SpeculativeStorageChildEntry)> = Vec::new();
+            for (nib, start, end) in missed_nibs {
+                let sub = &sorted_muts[start..end];
+                let child_prefix = push_nibble(NibblePath::empty(), nib as u8);
+                let child_known = (!children[nib].is_split()).then_some(&children[nib]);
+                let mut child_anchors = Vec::new();
+                let summary = update_storage_prefix_adaptive(
+                    snap,
+                    account,
+                    new_gen,
+                    child_prefix,
+                    child_known.map(Some),
+                    sub,
+                    prefetched_stor.as_ref(),
+                    &mut child_anchors,
+                )?;
+                children[nib] = summary.clone();
+                local_anchors.extend(child_anchors.iter().cloned());
+                newly_computed.push((
+                    nib as u8,
+                    SpeculativeStorageChildEntry {
+                        expected_gen: new_gen,
+                        sorted_sub_muts: sub.to_vec(),
+                        summary,
+                        anchors: child_anchors,
+                    },
+                ));
             }
             if !newly_computed.is_empty() {
                 let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -8022,6 +8431,7 @@ fn compute_speculative_storage(
                 NibblePath::empty(),
                 Some(root_anchor.as_ref()),
                 sorted_muts,
+                None,
                 &mut local_anchors,
             )?;
             summary.to_root_hash()
@@ -8084,8 +8494,49 @@ fn compute_speculative_state_prefix(
         }
     }
     sorted_muts.sort_unstable_by_key(|(p, _)| *p);
+    // Milestone 9: When `prefix` is a deep-split `D = 4` bucket (`known.is_none()`), batch-fetch
+    // its `D = 4` and dirty `D = 5` `Tag 4` anchors in ONE coalesced round (populating
+    // `V2DeepAnchorCache`) and coalesce-prefetch narrow `D = 6` account spans during `exec`!
+    let prefetched_state = if known.is_none() && prefix.len() == 4 {
+        let mut q: Vec<NibblePath> = Vec::with_capacity(1 + sorted_muts.len());
+        q.push(prefix);
+        for &(p, _) in &sorted_muts {
+            q.push(p.slice(0, 5));
+        }
+        let map = batch_prefetch_state_anchors_v2(snap, &q)?;
+        if snap.cache.capacity_frames() > 0 {
+            let mut ranges: Vec<(DbKey, DbKey)> = Vec::with_capacity(sorted_muts.len());
+            let mut seen_d6: HashSet<u32, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+            for &(p, _) in &sorted_muts {
+                let b6 = bucket_index_from_path(&p, MAX_ADAPTIVE_DEPTH) as u32;
+                if seen_d6.insert(b6) {
+                    ranges.push(bucket_account_bounds(p.slice(0, MAX_ADAPTIVE_DEPTH)));
+                }
+            }
+            if !ranges.is_empty() {
+                let _ = tree::prefetch_account_ranges(
+                    snap.published.disk.physical_root,
+                    snap.published.disk.next_id,
+                    &ranges,
+                    snap.store.as_ref(),
+                    &snap.cache,
+                    snap.jump_table.as_deref(),
+                );
+            }
+        }
+        Some(map)
+    } else {
+        None
+    };
     let mut anchors = Vec::new();
-    let summary = update_state_prefix_adaptive(snap, prefix, known, &sorted_muts, &mut anchors)?;
+    let summary = update_state_prefix_adaptive(
+        snap,
+        prefix,
+        known,
+        &sorted_muts,
+        prefetched_state.as_ref(),
+        &mut anchors,
+    )?;
     Ok((sorted_muts, summary, anchors))
 }
 
@@ -8109,6 +8560,7 @@ type StorageWorkResult = (
 fn execute_storage_work_item(
     snap: &ReadSnapshot,
     item: &StorageWorkItem,
+    prefetched: Option<&PrefetchedStorageAnchors>,
 ) -> Result<StorageWorkResult> {
     let mut local_anchors: Vec<(NibblePath, Option<Vec<u8>>)> = Vec::new();
     let sroot = if item.is_fresh_or_wiped {
@@ -8140,6 +8592,7 @@ fn execute_storage_work_item(
             NibblePath::empty(),
             Some(item.root_anchor.as_ref()),
             &item.sorted_muts,
+            prefetched,
             &mut local_anchors,
         )?;
         summary.to_root_hash()
@@ -8225,6 +8678,7 @@ fn build_v2_inline_merkle_overlay(
     let has_session = spec_bundle.is_some();
     if !has_session && snap.cache.capacity_frames() > 0 && !all_touched.is_empty() {
         let mut acct_ranges: Vec<(DbKey, DbKey)> = Vec::with_capacity(all_touched.len());
+        let mut _anchor_prefixes: Vec<NibblePath> = Vec::new();
         let mut seen: HashSet<u64, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
         for &acct in &all_touched {
             push_v2_prefetch_ranges_for_account(
@@ -8232,6 +8686,7 @@ fn build_v2_inline_merkle_overlay(
                 anchor_cache,
                 base_l3_overrides,
                 &mut seen,
+                &mut _anchor_prefixes,
                 &mut acct_ranges,
             );
         }
@@ -8399,8 +8854,9 @@ fn build_v2_inline_merkle_overlay(
     // (zero serial `lookup_storage_anchor_v2` calls on Core 0!), then flatten any split mega-
     // contracts into parallel `D = 1` child tasks so even 1–7 hot contracts saturate `V2WorkerPool`!
     if !storage_work.is_empty() {
+        let deep_cache = snap_deep_cache(snap);
         let mut anchor_disk_keys: Vec<DbKey> = Vec::new();
-        let mut anchor_item_indices: Vec<(usize, u64)> = Vec::new();
+        let mut anchor_item_indices: Vec<(usize, AccountHash, u64)> = Vec::new();
         for (idx, item) in storage_work.iter_mut().enumerate() {
             if item.is_fresh_or_wiped {
                 continue;
@@ -8421,11 +8877,21 @@ fn build_v2_inline_merkle_overlay(
                 }
                 OverlayHit::Resolved(None) => {}
                 OverlayHit::Fallthrough => {
+                    if let Some(d) = deep_cache
+                        && let Some(cached) = d.get_storage(item.acct, NibblePath::empty())
+                    {
+                        if let Some((g, s)) = cached
+                            && g == item.new_gen
+                        {
+                            item.root_anchor = Some(s);
+                        }
+                        continue;
+                    }
                     anchor_disk_keys.push(
                         DbKey::storage_merkle_anchor(item.acct, NibblePath::empty())
                             .expect("valid v2 root storage anchor"),
                     );
-                    anchor_item_indices.push((idx, item.new_gen));
+                    anchor_item_indices.push((idx, item.acct, item.new_gen));
                 }
             }
         }
@@ -8442,16 +8908,24 @@ fn build_v2_inline_merkle_overlay(
                     if first_err.is_some() {
                         return;
                     }
-                    let (item_idx, expected_gen) = anchor_item_indices[k_idx];
+                    let (item_idx, acct, expected_gen) = anchor_item_indices[k_idx];
                     match res {
                         Ok(Some(bytes)) => match SubtreeSummary::decode_storage(bytes) {
-                            Ok((g, s)) if g == expected_gen => {
-                                storage_work[item_idx].root_anchor = Some(s);
+                            Ok((g, s)) => {
+                                if let Some(d) = deep_cache {
+                                    d.insert_storage(acct, NibblePath::empty(), Some((g, s.clone())));
+                                }
+                                if g == expected_gen {
+                                    storage_work[item_idx].root_anchor = Some(s);
+                                }
                             }
-                            Ok(_) => {}
                             Err(e) => first_err = Some(DbError::from(e)),
                         },
-                        Ok(None) => {}
+                        Ok(None) => {
+                            if let Some(d) = deep_cache {
+                                d.insert_storage(acct, NibblePath::empty(), None);
+                            }
+                        }
                         Err(e) => first_err = Some(DbError::Tree(e)),
                     }
                 },
@@ -8499,34 +8973,36 @@ fn build_v2_inline_merkle_overlay(
         let mut split_accums: Vec<SplitContractAccum> = Vec::new();
         let mut flat_tasks: Vec<FlatStorageTask> = Vec::with_capacity(storage_work.len() * 2);
         let mut stor_ranges: Vec<(DbKey, DbKey)> = Vec::new();
+        let mut stor_anchor_queries: Vec<(AccountHash, NibblePath)> = Vec::new();
         let mut seen_deep_stor: HashSet<u64, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
         let cache_on = snap.cache.capacity_frames() > 0;
 
-        // Helper for deep-split mega-contracts (`D >= 2`, up to `D = 6` on 50M-slot USDT/WETH):
-        // instead of prefetching `sp.slice(0, 2)` (which spans ~4,000 pages / ~16 MiB per slot on
-        // a 50M-slot mainnet contract!), prefetch ONLY the `D = 1..5` `Tag 5` anchor keys plus the
-        // narrow `D = 6` leaf span (~1-2 pages!).
-        let mut push_deep_storage_prefetch =
+        // Milestone 9 helper for deep-split mega-contracts (`D >= 2`, up to `D = 6` on 50M-slot
+        // USDT/WETH): collect `D = 1..5` `Tag 5` keys for ONE coalesced `multi_get_with_jump`
+        // batch (populating `V2DeepAnchorCache` + local map, ZERO serial point lookups!) and push
+        // ONLY the narrow `D = 6` leaf span (~1-2 pages, NEVER `D = 2`!) for page-cache prefetch.
+        let mut collect_deep_storage_work =
             |acct: AccountHash,
              acct_idx: u64,
              sp: &NibblePath,
+             queries: &mut Vec<(AccountHash, NibblePath)>,
              ranges: &mut Vec<(DbKey, DbKey)>| {
                 for d in 1..MAX_ADAPTIVE_DEPTH {
                     let b = bucket_index_from_path(sp, d) as u64;
                     let key_id = (acct_idx << 32) | ((d as u64) << 28) | b;
-                    if seen_deep_stor.insert(key_id)
-                        && let Ok(ak) = DbKey::storage_merkle_anchor(acct, sp.slice(0, d))
-                    {
-                        ranges.push((ak, ak));
+                    if seen_deep_stor.insert(key_id) {
+                        queries.push((acct, sp.slice(0, d)));
                     }
                 }
-                let b6 = bucket_index_from_path(sp, MAX_ADAPTIVE_DEPTH) as u64;
-                let leaf_id = (acct_idx << 32) | (7u64 << 28) | b6;
-                if seen_deep_stor.insert(leaf_id) {
-                    ranges.push(storage_prefix_bounds(
-                        acct,
-                        sp.slice(0, MAX_ADAPTIVE_DEPTH),
-                    ));
+                if cache_on {
+                    let b6 = bucket_index_from_path(sp, MAX_ADAPTIVE_DEPTH) as u64;
+                    let leaf_id = (acct_idx << 32) | (7u64 << 28) | b6;
+                    if seen_deep_stor.insert(leaf_id) {
+                        ranges.push(storage_prefix_bounds(
+                            acct,
+                            sp.slice(0, MAX_ADAPTIVE_DEPTH),
+                        ));
+                    }
                 }
             };
 
@@ -8577,19 +9053,20 @@ fn build_v2_inline_merkle_overlay(
                             hit_anchors.extend(hit.anchors.iter().cloned());
                             continue;
                         }
-                        if cache_on {
-                            if !children[nib].is_split() {
+                        if !children[nib].is_split() {
+                            if cache_on {
                                 let p1 = push_nibble(NibblePath::empty(), nib as u8);
                                 stor_ranges.push(storage_prefix_bounds(item.acct, p1));
-                            } else {
-                                for &(sp, _) in sub {
-                                    push_deep_storage_prefetch(
-                                        item.acct,
-                                        acct_idx,
-                                        &sp,
-                                        &mut stor_ranges,
-                                    );
-                                }
+                            }
+                        } else {
+                            for &(sp, _) in sub {
+                                collect_deep_storage_work(
+                                    item.acct,
+                                    acct_idx,
+                                    &sp,
+                                    &mut stor_anchor_queries,
+                                    &mut stor_ranges,
+                                );
                             }
                         }
                         let child_prefix = push_nibble(NibblePath::empty(), nib as u8);
@@ -8614,7 +9091,7 @@ fn build_v2_inline_merkle_overlay(
                     continue;
                 }
             }
-            if cache_on && !item.is_fresh_or_wiped {
+            if !item.is_fresh_or_wiped {
                 if let Some(inline) = item
                     .root_anchor
                     .as_ref()
@@ -8624,21 +9101,39 @@ fn build_v2_inline_merkle_overlay(
                     for &(sp, _) in &item.sorted_muts {
                         let nib = sp.get(0) as usize;
                         if !inline[nib].is_split() {
-                            if (seen_unsplit & (1u16 << nib)) == 0 {
+                            if cache_on && (seen_unsplit & (1u16 << nib)) == 0 {
                                 seen_unsplit |= 1u16 << nib;
                                 let p1 = push_nibble(NibblePath::empty(), nib as u8);
                                 stor_ranges.push(storage_prefix_bounds(item.acct, p1));
                             }
                         } else {
-                            push_deep_storage_prefetch(item.acct, acct_idx, &sp, &mut stor_ranges);
+                            collect_deep_storage_work(
+                                item.acct,
+                                acct_idx,
+                                &sp,
+                                &mut stor_anchor_queries,
+                                &mut stor_ranges,
+                            );
                         }
                     }
-                } else {
+                } else if cache_on {
                     stor_ranges.push(storage_prefix_bounds(item.acct, NibblePath::empty()));
                 }
             }
             flat_tasks.push(FlatStorageTask::Whole(Box::new(item)));
         }
+
+        // Milestone 9: Fetch ALL uncached `D = 1..5` `Tag 5` anchors across ALL missed split
+        // contracts in ONE coalesced `multi_get_with_jump` (`io_uring` round!) and populate
+        // `V2DeepAnchorCache` so recursion does ZERO serial point lookups!
+        let prefetched_stor_anchors = if !stor_anchor_queries.is_empty() {
+            Some(Arc::new(batch_prefetch_storage_anchors_v2(
+                snap,
+                &stor_anchor_queries,
+            )?))
+        } else {
+            None
+        };
 
         if cache_on && !stor_ranges.is_empty() {
             let _ = tree::prefetch_ranges(
@@ -8651,57 +9146,59 @@ fn build_v2_inline_merkle_overlay(
             );
         }
 
-        let exec_flat_storage =
-            |snap_ref: &ReadSnapshot, task: FlatStorageTask| -> Result<FlatStorageOutcome> {
-                match task {
-                    FlatStorageTask::Whole(item) => {
-                        Ok(FlatStorageOutcome::Whole(execute_storage_work_item(
-                            snap_ref, &item,
-                        )?))
-                    }
-                    FlatStorageTask::SplitChild(sc) => {
-                        let SplitChildTask {
-                            c_idx,
-                            acct,
-                            new_gen,
-                            nib,
-                            child_prefix,
-                            child_known,
-                            sub_muts,
-                        } = *sc;
-                        let mut anchors = Vec::new();
-                        let summary = update_storage_prefix_adaptive(
-                            snap_ref,
-                            acct,
-                            new_gen,
-                            child_prefix,
-                            child_known.as_ref().map(Some),
-                            &sub_muts,
-                            &mut anchors,
-                        )?;
-                        Ok(FlatStorageOutcome::SplitChild {
-                            c_idx,
-                            nib,
-                            summary,
-                            anchors,
-                        })
-                    }
+        let exec_flat_storage = |snap_ref: &ReadSnapshot,
+                                 pref_ref: Option<&PrefetchedStorageAnchors>,
+                                 task: FlatStorageTask|
+         -> Result<FlatStorageOutcome> {
+            match task {
+                FlatStorageTask::Whole(item) => Ok(FlatStorageOutcome::Whole(
+                    execute_storage_work_item(snap_ref, &item, pref_ref)?,
+                )),
+                FlatStorageTask::SplitChild(sc) => {
+                    let SplitChildTask {
+                        c_idx,
+                        acct,
+                        new_gen,
+                        nib,
+                        child_prefix,
+                        child_known,
+                        sub_muts,
+                    } = *sc;
+                    let mut anchors = Vec::new();
+                    let summary = update_storage_prefix_adaptive(
+                        snap_ref,
+                        acct,
+                        new_gen,
+                        child_prefix,
+                        child_known.as_ref().map(Some),
+                        &sub_muts,
+                        pref_ref,
+                        &mut anchors,
+                    )?;
+                    Ok(FlatStorageOutcome::SplitChild {
+                        c_idx,
+                        nib,
+                        summary,
+                        anchors,
+                    })
                 }
-            };
+            }
+        };
 
         // Dispatch even 2 missed tasks in parallel on persistent `V2WorkerPool` (fixes 2–7 hot
         // contracts running serially for 11 ms!).
         let outcomes: Result<Vec<FlatStorageOutcome>> =
             if flat_tasks.len() >= 2 && let Some(pool) = v2_pool {
                 let snap_c = snap.clone();
+                let pref_c = prefetched_stor_anchors.clone();
                 let max_c = flat_tasks.len().min(8);
                 pool.map_batch(flat_tasks, max_c, move |task| {
-                    exec_flat_storage(&snap_c, task)
+                    exec_flat_storage(&snap_c, pref_c.as_deref(), task)
                 })
             } else {
                 flat_tasks
                     .into_iter()
-                    .map(|task| exec_flat_storage(snap, task))
+                    .map(|task| exec_flat_storage(snap, prefetched_stor_anchors.as_deref(), task))
                     .collect()
             };
 
@@ -8813,11 +9310,15 @@ fn build_v2_inline_merkle_overlay(
     let mut ready_results: Vec<BucketResult> = Vec::new();
     let mut pending_tasks: Vec<StateBucketTask> = Vec::with_capacity(dirty_work.len());
     let mut missed_state_ranges: Vec<(DbKey, DbKey)> = Vec::new();
+    let mut state_anchor_queries: Vec<NibblePath> = Vec::new();
+    let mut seen_state_d6: HashSet<u32, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+    let state_cache_on = snap.cache.capacity_frames() > 0;
 
     // Reuse any exact matching pre-computed `D = 4` / `D = 3` state sub-bucket summaries from
     // `V2BlockCommitSession` in O(1), pushing `ReadySplit16` combine+encode into `pending_tasks`
     // so all ~442 hit buckets combine & encode IN PARALLEL on `V2WorkerPool` (zero Core-0 stall!)
-    // and collecting prefetch ranges STRICTLY for missed buckets!
+    // and collecting `D = 4, 5` anchor batch keys + narrow `D = 6` leaf spans STRICTLY for missed
+    // buckets!
     for (b_idx, cur_summary, bucket_muts) in dirty_work {
         // Fast path (Milestone 8): O(1) swap-in of background pre-combined & pre-encoded `D = 3`
         // `SplitBranch16` buckets — ZERO `combine_children`, ZERO `split16.encode()`, ZERO worker
@@ -8859,22 +9360,22 @@ fn build_v2_inline_merkle_overlay(
                             *child_slot = hit.summary.clone();
                             hit_anchors.extend(hit.anchors.iter().cloned());
                         } else {
-                            if has_session {
-                                if !child_slot.is_split() {
+                            if !child_slot.is_split() {
+                                if state_cache_on {
                                     missed_state_ranges.push(bucket_account_bounds(prefix4));
-                                } else {
-                                    for &(p, _) in sub {
-                                        let p4 = p.slice(0, 4);
-                                        let p5 = p.slice(0, 5);
-                                        if let Ok(k4) = DbKey::state_merkle_anchor(p4) {
-                                            missed_state_ranges.push((k4, k4));
+                                }
+                            } else {
+                                state_anchor_queries.push(prefix4);
+                                for &(p, _) in sub {
+                                    state_anchor_queries.push(p.slice(0, 5));
+                                    if state_cache_on {
+                                        let b6 =
+                                            bucket_index_from_path(&p, MAX_ADAPTIVE_DEPTH) as u32;
+                                        if seen_state_d6.insert(b6) {
+                                            missed_state_ranges.push(bucket_account_bounds(
+                                                p.slice(0, MAX_ADAPTIVE_DEPTH),
+                                            ));
                                         }
-                                        if let Ok(k5) = DbKey::state_merkle_anchor(p5) {
-                                            missed_state_ranges.push((k5, k5));
-                                        }
-                                        missed_state_ranges.push(bucket_account_bounds(
-                                            p.slice(0, MAX_ADAPTIVE_DEPTH),
-                                        ));
                                     }
                                 }
                             }
@@ -8896,34 +9397,31 @@ fn build_v2_inline_merkle_overlay(
                 }
             }
         }
-        if has_session {
-            let prefix3 = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
-            if let Some(inline) = cur_summary.inline_children() {
-                let mut seen_n = 0u16;
-                for &(p, _) in &bucket_muts {
-                    let nib = p.get(3) as usize;
-                    if !inline[nib].is_split() {
-                        if (seen_n & (1u16 << nib)) == 0 {
-                            seen_n |= 1u16 << nib;
-                            let p4 = push_nibble(prefix3, nib as u8);
-                            missed_state_ranges.push(bucket_account_bounds(p4));
+        let prefix3 = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
+        if let Some(inline) = cur_summary.inline_children() {
+            let mut seen_n = 0u16;
+            for &(p, _) in &bucket_muts {
+                let nib = p.get(3) as usize;
+                if !inline[nib].is_split() {
+                    if state_cache_on && (seen_n & (1u16 << nib)) == 0 {
+                        seen_n |= 1u16 << nib;
+                        let p4 = push_nibble(prefix3, nib as u8);
+                        missed_state_ranges.push(bucket_account_bounds(p4));
+                    }
+                } else {
+                    state_anchor_queries.push(p.slice(0, 4));
+                    state_anchor_queries.push(p.slice(0, 5));
+                    if state_cache_on {
+                        let b6 = bucket_index_from_path(&p, MAX_ADAPTIVE_DEPTH) as u32;
+                        if seen_state_d6.insert(b6) {
+                            missed_state_ranges
+                                .push(bucket_account_bounds(p.slice(0, MAX_ADAPTIVE_DEPTH)));
                         }
-                    } else {
-                        let p4 = p.slice(0, 4);
-                        let p5 = p.slice(0, 5);
-                        if let Ok(k4) = DbKey::state_merkle_anchor(p4) {
-                            missed_state_ranges.push((k4, k4));
-                        }
-                        if let Ok(k5) = DbKey::state_merkle_anchor(p5) {
-                            missed_state_ranges.push((k5, k5));
-                        }
-                        missed_state_ranges
-                            .push(bucket_account_bounds(p.slice(0, MAX_ADAPTIVE_DEPTH)));
                     }
                 }
-            } else {
-                missed_state_ranges.push(bucket_account_bounds(prefix3));
             }
+        } else if state_cache_on {
+            missed_state_ranges.push(bucket_account_bounds(prefix3));
         }
         pending_tasks.push(StateBucketTask::Full {
             b_idx,
@@ -8932,8 +9430,21 @@ fn build_v2_inline_merkle_overlay(
         });
     }
 
-    // Targeted miss-only `FlatAccount` prefetch (skips interior `FlatStorage` subtrees!).
-    if has_session && snap.cache.capacity_frames() > 0 && !missed_state_ranges.is_empty() {
+    // Milestone 9: Fetch ALL uncached `D = 4, 5` `Tag 4` anchors across ALL missed deep-split
+    // buckets in ONE coalesced `multi_get_with_jump` (`io_uring` round!) and populate
+    // `V2DeepAnchorCache` so `update_state_prefix_adaptive` does ZERO serial point lookups!
+    let prefetched_state_anchors = if !state_anchor_queries.is_empty() {
+        Some(Arc::new(batch_prefetch_state_anchors_v2(
+            snap,
+            &state_anchor_queries,
+        )?))
+    } else {
+        None
+    };
+
+    // Targeted miss-only `FlatAccount` leaf-span prefetch (skips interior `FlatStorage` subtrees!).
+    // (Plain `!has_session` already prefetched touched account spans above.)
+    if has_session && state_cache_on && !missed_state_ranges.is_empty() {
         let _ = tree::prefetch_account_ranges(
             snap.published.disk.physical_root,
             snap.published.disk.next_id,
@@ -8944,7 +9455,10 @@ fn build_v2_inline_merkle_overlay(
         );
     }
 
-    let exec_state_task = |snap_ref: &ReadSnapshot, task: StateBucketTask| -> Result<BucketResult> {
+    let exec_state_task = |snap_ref: &ReadSnapshot,
+                           pref_ref: Option<&PrefetchedStateAnchors>,
+                           task: StateBucketTask|
+     -> Result<BucketResult> {
         match task {
             StateBucketTask::Full {
                 b_idx,
@@ -8958,6 +9472,7 @@ fn build_v2_inline_merkle_overlay(
                     prefix,
                     Some(&cur_summary),
                     &bucket_muts,
+                    pref_ref,
                     &mut anchors,
                 )?;
                 Ok((b_idx, summary, anchors))
@@ -8976,6 +9491,7 @@ fn build_v2_inline_merkle_overlay(
                         prefix4,
                         child_known,
                         &sub_muts,
+                        pref_ref,
                         &mut hit_anchors,
                     )?;
                 }
@@ -9007,14 +9523,15 @@ fn build_v2_inline_merkle_overlay(
     let recomputed: Result<Vec<BucketResult>> =
         if pending_tasks.len() >= 2 && let Some(pool) = v2_pool {
             let snap_c = snap.clone();
+            let pref_c = prefetched_state_anchors.clone();
             let max_c = pending_tasks.len().min(8);
             pool.map_batch(pending_tasks, max_c, move |task| {
-                exec_state_task(&snap_c, task)
+                exec_state_task(&snap_c, pref_c.as_deref(), task)
             })
         } else {
             pending_tasks
                 .into_iter()
-                .map(|task| exec_state_task(snap, task))
+                .map(|task| exec_state_task(snap, prefetched_state_anchors.as_deref(), task))
                 .collect()
         };
 

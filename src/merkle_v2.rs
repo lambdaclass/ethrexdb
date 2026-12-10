@@ -12,8 +12,10 @@
 //!    Ethereum `state_root` and per-account `storage_root` values across inserts, updates,
 //!    deletions (branch collapse), and `SELFDESTRUCT` storage wipes.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use thiserror::Error;
 
@@ -977,23 +979,606 @@ pub fn encode_extension_rlp_vec(shared_path: &NibblePath, child: MptChildRef) ->
 // In-RAM Cached Upper State-Anchor Tree (`D = 3`, ~200 KiB, Dirty-Only Bubbling)
 // ============================================================================
 
-/// In-RAM cache of the `4,096` `D = 3` state-trie bucket summaries and their precomputed upper
-/// parent levels (`D = 2` [256], `D = 1` [16], `D = 0` [1]) for an immutable `DiskVersion`.
+/// Telemetry snapshot for [`V2DeepAnchorCache`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct V2DeepAnchorStats {
+    pub d4_hits: u64,
+    pub d4_misses: u64,
+    pub d4_entries: usize,
+    pub d4_capacity: usize,
+    pub d5_hits: u64,
+    pub d5_misses: u64,
+    pub d5_entries: usize,
+    pub d5_capacity: usize,
+    pub storage_hits: u64,
+    pub storage_misses: u64,
+    pub storage_entries: usize,
+    pub storage_capacity: usize,
+}
+
+#[derive(Debug)]
+struct ClockAnchorEntry<K, V> {
+    key: K,
+    val: V,
+    occupied: bool,
+}
+
+#[derive(Debug)]
+struct ClockAnchorShard<K, V> {
+    cap: usize,
+    entries: Vec<ClockAnchorEntry<K, V>>,
+    freqs: Vec<AtomicU8>,
+    index: HashMap<K, usize, FastBuildHasher>,
+    free_slots: Vec<usize>,
+    hand: usize,
+}
+
+impl<K: Copy + Eq + Hash, V: Clone> ClockAnchorShard<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            entries: Vec::new(),
+            freqs: Vec::new(),
+            index: HashMap::with_hasher(FastBuildHasher),
+            free_slots: Vec::new(),
+            hand: 0,
+        }
+    }
+
+    fn clone_fresh(&self) -> Self {
+        let mut entries = Vec::with_capacity(self.entries.len());
+        let mut freqs = Vec::with_capacity(self.freqs.len());
+        for (e, f) in self.entries.iter().zip(self.freqs.iter()) {
+            entries.push(ClockAnchorEntry {
+                key: e.key,
+                val: e.val.clone(),
+                occupied: e.occupied,
+            });
+            freqs.push(AtomicU8::new(f.load(Ordering::Relaxed)));
+        }
+        Self {
+            cap: self.cap,
+            entries,
+            freqs,
+            index: self.index.clone(),
+            free_slots: self.free_slots.clone(),
+            hand: self.hand,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &K) -> Option<V> {
+        let &slot = self.index.get(key)?;
+        let cur = self.freqs[slot].load(Ordering::Relaxed);
+        if cur < 3 {
+            self.freqs[slot].store(cur + 1, Ordering::Relaxed);
+        }
+        Some(self.entries[slot].val.clone())
+    }
+
+    #[inline]
+    fn contains(&self, key: &K) -> bool {
+        self.index.contains_key(key)
+    }
+
+    fn insert(&mut self, key: K, val: V) {
+        if self.cap == 0 {
+            return;
+        }
+        if let Some(&slot) = self.index.get(&key) {
+            self.entries[slot].val = val;
+            let cur = self.freqs[slot].load(Ordering::Relaxed);
+            if cur < 3 {
+                self.freqs[slot].store(cur + 1, Ordering::Relaxed);
+            }
+            return;
+        }
+        let slot = if let Some(s) = self.free_slots.pop() {
+            self.entries[s] = ClockAnchorEntry {
+                key,
+                val,
+                occupied: true,
+            };
+            self.freqs[s].store(1, Ordering::Relaxed);
+            s
+        } else if self.entries.len() < self.cap {
+            let s = self.entries.len();
+            self.entries.push(ClockAnchorEntry {
+                key,
+                val,
+                occupied: true,
+            });
+            self.freqs.push(AtomicU8::new(1));
+            s
+        } else {
+            let n = self.entries.len();
+            let mut victim = self.hand % n;
+            loop {
+                let f = self.freqs[victim].load(Ordering::Relaxed);
+                if f == 0 || !self.entries[victim].occupied {
+                    break;
+                }
+                self.freqs[victim].store(f - 1, Ordering::Relaxed);
+                victim = (victim + 1) % n;
+            }
+            self.hand = (victim + 1) % n;
+            if self.entries[victim].occupied {
+                let old_key = self.entries[victim].key;
+                self.index.remove(&old_key);
+            }
+            self.entries[victim] = ClockAnchorEntry {
+                key,
+                val,
+                occupied: true,
+            };
+            self.freqs[victim].store(1, Ordering::Relaxed);
+            victim
+        };
+        self.index.insert(key, slot);
+    }
+
+    fn remove_matching<F: Fn(&K) -> bool>(&mut self, pred: F) {
+        let doomed: Vec<(K, usize)> = self
+            .index
+            .iter()
+            .filter_map(|(&k, &slot)| pred(&k).then_some((k, slot)))
+            .collect();
+        for (k, slot) in doomed {
+            self.index.remove(&k);
+            self.entries[slot].occupied = false;
+            self.freqs[slot].store(0, Ordering::Relaxed);
+            self.free_slots.push(slot);
+        }
+    }
+}
+
+const D4_DIRECT_SHARDS: usize = 64;
+const D4_SLOTS_PER_SHARD: usize = 1024;
+const DEEP_CLOCK_SHARDS: usize = 16;
+
+#[derive(Debug)]
+struct D4DirectShard {
+    /// Lazily allocated 1,024-slot direct-indexed array (`None` = uncached, `Some(None)` = cached
+    /// negative hit, `Some(Some(summary))` = cached positive hit). Zero RAM until touched!
+    slots: Vec<Option<Option<SubtreeSummary>>>,
+    populated: usize,
+}
+
+impl D4DirectShard {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            populated: 0,
+        }
+    }
+
+    fn clone_fresh(&self) -> Self {
+        Self {
+            slots: self.slots.clone(),
+            populated: self.populated,
+        }
+    }
+
+    #[inline]
+    fn get(&self, local: usize) -> Option<Option<SubtreeSummary>> {
+        self.slots.get(local).and_then(Clone::clone)
+    }
+
+    #[inline]
+    fn contains(&self, local: usize) -> bool {
+        self.slots.get(local).is_some_and(Option::is_some)
+    }
+
+    fn insert(&mut self, local: usize, val: Option<SubtreeSummary>) {
+        if self.slots.is_empty() {
+            self.slots = vec![None; D4_SLOTS_PER_SHARD];
+        }
+        if self.slots[local].is_none() {
+            self.populated += 1;
+        }
+        self.slots[local] = Some(val);
+    }
+}
+
+#[derive(Debug)]
+enum D4AnchorStore {
+    /// Full 65,536-bucket direct-indexed lazy store (zero hashing, 1 array load!) for mainnet
+    /// caches (`cache_bytes >= 256 MiB`).
+    Direct(Vec<RwLock<D4DirectShard>>),
+    /// Bounded 16-shard Clock cache for smaller RAM budgets (`< 256 MiB`).
+    Bounded {
+        shards: Vec<RwLock<ClockAnchorShard<u16, Option<SubtreeSummary>>>>,
+        capacity: usize,
+    },
+}
+
+/// Milestone 9: Lazy-populated, checkpoint-coherent in-RAM cache for durable `D = 4` `Tag 4`
+/// state anchors (`65,536` buckets), hot `D = 5` `Tag 4` state anchors, and hot `D = 0..5`
+/// `Tag 5` mega-contract storage anchors.
 ///
-/// Eliminates reloading 4,096 `Tag 4` anchors from the B+ tree on every `commit_flat_v2` block
-/// and bubbles ONLY dirty parent nodes (`D=3 -> 2 -> 1 -> 0`) without cloning the 4,096 table!
-#[derive(Clone, Debug)]
+/// Each instance belongs strictly to ONE immutable CoW `DiskVersion` (`physical_root`):
+/// - Reorgs / rollbacks only touch overlays, so durable cached entries remain 100% valid.
+/// - Storage entries store `Option<(disk_gen, SubtreeSummary)>`, making them immune to
+///   `SELFDESTRUCT` / recreate stale reads, and checkpoint flips purge wiped owners.
+/// - On checkpoint flip (`old_root -> new_root`), `clone_with_checkpoint_updates` creates a
+///   fresh independent instance with all newly committed durable anchors written through in RAM.
+pub type StorageAnchorKey = (AccountHash, NibblePath);
+pub type StorageAnchorVal = Option<(u64, SubtreeSummary)>;
+pub type StorageAnchorUpdate = (StorageAnchorKey, StorageAnchorVal);
+type D5ShardVec = Vec<RwLock<ClockAnchorShard<u32, Option<SubtreeSummary>>>>;
+type StorageShardVec = Vec<RwLock<ClockAnchorShard<StorageAnchorKey, StorageAnchorVal>>>;
+
+#[derive(Debug)]
+pub struct V2DeepAnchorCache {
+    d4: D4AnchorStore,
+    d5_shards: D5ShardVec,
+    d5_capacity: usize,
+    storage_shards: StorageShardVec,
+    storage_capacity: usize,
+    d4_hits: AtomicU64,
+    d4_misses: AtomicU64,
+    d5_hits: AtomicU64,
+    d5_misses: AtomicU64,
+    storage_hits: AtomicU64,
+    storage_misses: AtomicU64,
+}
+
+impl V2DeepAnchorCache {
+    /// Construct a lazily-allocated deep anchor cache sized safely for `cache_bytes`.
+    /// Returns `None` when `cache_bytes == 0` (uncached mode).
+    pub fn new_for_cache_bytes(cache_bytes: usize) -> Option<Self> {
+        if cache_bytes == 0 {
+            return None;
+        }
+        let (d4, d5_total, stor_total) = if cache_bytes >= 256 * 1024 * 1024 {
+            // Mainnet / SIGMA / UTILITY (`>= 256 MiB`): full 65,536 direct-indexed `D = 4` table
+            // + bounded hot `D = 5` state (`16,384`) & `D = 0..5` storage (`16,384`) caches!
+            let direct: Vec<RwLock<D4DirectShard>> = (0..D4_DIRECT_SHARDS)
+                .map(|_| RwLock::new(D4DirectShard::new()))
+                .collect();
+            (D4AnchorStore::Direct(direct), 16_384usize, 16_384usize)
+        } else {
+            // Smaller budgets (`< 256 MiB`): strictly bounded proportional caps (~10-12% max if
+            // fully populated, allocated lazily so unused slots consume 0 bytes!).
+            let approx_slots = (cache_bytes / 1024).clamp(64, 16_384);
+            let d4_total = (approx_slots / 2).clamp(32, 8_192);
+            let d5_total = (approx_slots / 4).clamp(16, 4_096);
+            let stor_total = (approx_slots / 4).clamp(16, 4_096);
+            let base = d4_total / DEEP_CLOCK_SHARDS;
+            let rem = d4_total % DEEP_CLOCK_SHARDS;
+            let shards: Vec<RwLock<ClockAnchorShard<u16, Option<SubtreeSummary>>>> = (0
+                ..DEEP_CLOCK_SHARDS)
+                .map(|i| RwLock::new(ClockAnchorShard::new((base + usize::from(i < rem)).max(1))))
+                .collect();
+            let actual_d4: usize = shards.iter().map(|s| s.read().unwrap().cap).sum();
+            (
+                D4AnchorStore::Bounded {
+                    shards,
+                    capacity: actual_d4,
+                },
+                d5_total,
+                stor_total,
+            )
+        };
+
+        let make_d5 = |total: usize| -> (D5ShardVec, usize) {
+            let base = total / DEEP_CLOCK_SHARDS;
+            let rem = total % DEEP_CLOCK_SHARDS;
+            let shards: D5ShardVec = (0..DEEP_CLOCK_SHARDS)
+                .map(|i| RwLock::new(ClockAnchorShard::new((base + usize::from(i < rem)).max(1))))
+                .collect();
+            let cap = shards.iter().map(|s| s.read().unwrap().cap).sum();
+            (shards, cap)
+        };
+        let make_stor = |total: usize| -> (StorageShardVec, usize) {
+            let base = total / DEEP_CLOCK_SHARDS;
+            let rem = total % DEEP_CLOCK_SHARDS;
+            let shards: StorageShardVec = (0..DEEP_CLOCK_SHARDS)
+                .map(|i| RwLock::new(ClockAnchorShard::new((base + usize::from(i < rem)).max(1))))
+                .collect();
+            let cap = shards.iter().map(|s| s.read().unwrap().cap).sum();
+            (shards, cap)
+        };
+
+        let (d5_shards, d5_capacity) = make_d5(d5_total);
+        let (storage_shards, storage_capacity) = make_stor(stor_total);
+
+        Some(Self {
+            d4,
+            d5_shards,
+            d5_capacity,
+            storage_shards,
+            storage_capacity,
+            d4_hits: AtomicU64::new(0),
+            d4_misses: AtomicU64::new(0),
+            d5_hits: AtomicU64::new(0),
+            d5_misses: AtomicU64::new(0),
+            storage_hits: AtomicU64::new(0),
+            storage_misses: AtomicU64::new(0),
+        })
+    }
+
+    #[inline]
+    fn d5_shard_idx(b5: u32) -> usize {
+        let h = (b5 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((h ^ (h >> 32)) as usize) & (DEEP_CLOCK_SHARDS - 1)
+    }
+
+    #[inline]
+    fn storage_shard_idx(acct: AccountHash, prefix: &NibblePath) -> usize {
+        let a0 = u64::from_le_bytes(acct.0.0[0..8].try_into().unwrap());
+        let pb = prefix.packed_bytes();
+        let b0 = pb.first().copied().unwrap_or(0);
+        let b1 = pb.get(1).copied().unwrap_or(0);
+        let b2 = pb.get(2).copied().unwrap_or(0);
+        let p0 = u64::from(b0)
+            | (u64::from(b1) << 8)
+            | (u64::from(b2) << 16)
+            | ((prefix.len() as u64) << 24);
+        let h = a0
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ p0.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        ((h ^ (h >> 32)) as usize) & (DEEP_CLOCK_SHARDS - 1)
+    }
+
+    /// Lookup a durable `D = 4` `Tag 4` anchor (`b4 in 0..65536`).
+    /// Returns `None` on cache miss, `Some(val)` on cache hit (where `val` may be `None` for a
+    /// negative hit).
+    #[inline]
+    pub fn get_d4(&self, b4: usize) -> Option<Option<SubtreeSummary>> {
+        let res = match &self.d4 {
+            D4AnchorStore::Direct(shards) => {
+                let s_idx = b4 >> 10;
+                let local = b4 & (D4_SLOTS_PER_SHARD - 1);
+                shards[s_idx].read().unwrap().get(local)
+            }
+            D4AnchorStore::Bounded { shards, .. } => {
+                let s_idx = (b4.wrapping_mul(0x9e37) >> 4) & (DEEP_CLOCK_SHARDS - 1);
+                shards[s_idx].read().unwrap().get(&(b4 as u16))
+            }
+        };
+        if res.is_some() {
+            self.d4_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.d4_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+
+    #[inline]
+    pub fn contains_d4(&self, b4: usize) -> bool {
+        match &self.d4 {
+            D4AnchorStore::Direct(shards) => {
+                let s_idx = b4 >> 10;
+                let local = b4 & (D4_SLOTS_PER_SHARD - 1);
+                shards[s_idx].read().unwrap().contains(local)
+            }
+            D4AnchorStore::Bounded { shards, .. } => {
+                let s_idx = (b4.wrapping_mul(0x9e37) >> 4) & (DEEP_CLOCK_SHARDS - 1);
+                shards[s_idx].read().unwrap().contains(&(b4 as u16))
+            }
+        }
+    }
+
+    #[inline]
+    pub fn insert_d4(&self, b4: usize, val: Option<SubtreeSummary>) {
+        match &self.d4 {
+            D4AnchorStore::Direct(shards) => {
+                let s_idx = b4 >> 10;
+                let local = b4 & (D4_SLOTS_PER_SHARD - 1);
+                shards[s_idx].write().unwrap().insert(local, val);
+            }
+            D4AnchorStore::Bounded { shards, .. } => {
+                let s_idx = (b4.wrapping_mul(0x9e37) >> 4) & (DEEP_CLOCK_SHARDS - 1);
+                shards[s_idx].write().unwrap().insert(b4 as u16, val);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn get_d5(&self, b5: u32) -> Option<Option<SubtreeSummary>> {
+        let res = self.d5_shards[Self::d5_shard_idx(b5)]
+            .read()
+            .unwrap()
+            .get(&b5);
+        if res.is_some() {
+            self.d5_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.d5_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+
+    #[inline]
+    pub fn contains_d5(&self, b5: u32) -> bool {
+        self.d5_shards[Self::d5_shard_idx(b5)]
+            .read()
+            .unwrap()
+            .contains(&b5)
+    }
+
+    #[inline]
+    pub fn insert_d5(&self, b5: u32, val: Option<SubtreeSummary>) {
+        self.d5_shards[Self::d5_shard_idx(b5)]
+            .write()
+            .unwrap()
+            .insert(b5, val);
+    }
+
+    #[inline]
+    pub fn get_storage(
+        &self,
+        acct: AccountHash,
+        prefix: NibblePath,
+    ) -> Option<Option<(u64, SubtreeSummary)>> {
+        let res = self.storage_shards[Self::storage_shard_idx(acct, &prefix)]
+            .read()
+            .unwrap()
+            .get(&(acct, prefix));
+        if res.is_some() {
+            self.storage_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.storage_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+
+    #[inline]
+    pub fn contains_storage(&self, acct: AccountHash, prefix: NibblePath) -> bool {
+        self.storage_shards[Self::storage_shard_idx(acct, &prefix)]
+            .read()
+            .unwrap()
+            .contains(&(acct, prefix))
+    }
+
+    #[inline]
+    pub fn insert_storage(
+        &self,
+        acct: AccountHash,
+        prefix: NibblePath,
+        val: Option<(u64, SubtreeSummary)>,
+    ) {
+        self.storage_shards[Self::storage_shard_idx(acct, &prefix)]
+            .write()
+            .unwrap()
+            .insert((acct, prefix), val);
+    }
+
+    /// Clone into an independent instance for `new_root` and write through all newly durable
+    /// `D = 4`, `D = 5`, wiped-owner purges, and `D = 0..5` `Tag 5` anchor deltas!
+    pub fn clone_with_checkpoint_updates<S: std::hash::BuildHasher>(
+        &self,
+        d4_updates: &[(usize, Option<SubtreeSummary>)],
+        d5_updates: &[(u32, Option<SubtreeSummary>)],
+        wiped_owners: &HashSet<AccountHash, S>,
+        storage_updates: &[StorageAnchorUpdate],
+    ) -> Self {
+        let d4 = match &self.d4 {
+            D4AnchorStore::Direct(shards) => {
+                let mut next: Vec<D4DirectShard> =
+                    shards.iter().map(|s| s.read().unwrap().clone_fresh()).collect();
+                for (b4, val) in d4_updates {
+                    next[*b4 >> 10].insert(*b4 & (D4_SLOTS_PER_SHARD - 1), val.clone());
+                }
+                D4AnchorStore::Direct(next.into_iter().map(RwLock::new).collect())
+            }
+            D4AnchorStore::Bounded { shards, capacity } => {
+                let mut next: Vec<ClockAnchorShard<u16, Option<SubtreeSummary>>> =
+                    shards.iter().map(|s| s.read().unwrap().clone_fresh()).collect();
+                for (b4, val) in d4_updates {
+                    let s_idx = (b4.wrapping_mul(0x9e37) >> 4) & (DEEP_CLOCK_SHARDS - 1);
+                    next[s_idx].insert(*b4 as u16, val.clone());
+                }
+                D4AnchorStore::Bounded {
+                    shards: next.into_iter().map(RwLock::new).collect(),
+                    capacity: *capacity,
+                }
+            }
+        };
+
+        let mut next_d5: Vec<ClockAnchorShard<u32, Option<SubtreeSummary>>> = self
+            .d5_shards
+            .iter()
+            .map(|s| s.read().unwrap().clone_fresh())
+            .collect();
+        for (b5, val) in d5_updates {
+            next_d5[Self::d5_shard_idx(*b5)].insert(*b5, val.clone());
+        }
+
+        let mut next_stor: Vec<ClockAnchorShard<StorageAnchorKey, StorageAnchorVal>> = self
+            .storage_shards
+            .iter()
+            .map(|s| s.read().unwrap().clone_fresh())
+            .collect();
+        if !wiped_owners.is_empty() {
+            for shard in &mut next_stor {
+                shard.remove_matching(|(acct, _)| wiped_owners.contains(acct));
+            }
+        }
+        for ((acct, prefix), val) in storage_updates {
+            next_stor[Self::storage_shard_idx(*acct, prefix)].insert((*acct, *prefix), val.clone());
+        }
+
+        Self {
+            d4,
+            d5_shards: next_d5.into_iter().map(RwLock::new).collect(),
+            d5_capacity: self.d5_capacity,
+            storage_shards: next_stor.into_iter().map(RwLock::new).collect(),
+            storage_capacity: self.storage_capacity,
+            d4_hits: AtomicU64::new(self.d4_hits.load(Ordering::Relaxed)),
+            d4_misses: AtomicU64::new(self.d4_misses.load(Ordering::Relaxed)),
+            d5_hits: AtomicU64::new(self.d5_hits.load(Ordering::Relaxed)),
+            d5_misses: AtomicU64::new(self.d5_misses.load(Ordering::Relaxed)),
+            storage_hits: AtomicU64::new(self.storage_hits.load(Ordering::Relaxed)),
+            storage_misses: AtomicU64::new(self.storage_misses.load(Ordering::Relaxed)),
+        }
+    }
+
+    pub fn stats(&self) -> V2DeepAnchorStats {
+        let (d4_entries, d4_capacity) = match &self.d4 {
+            D4AnchorStore::Direct(shards) => (
+                shards.iter().map(|s| s.read().unwrap().populated).sum(),
+                D4_DIRECT_SHARDS * D4_SLOTS_PER_SHARD,
+            ),
+            D4AnchorStore::Bounded { shards, capacity } => (
+                shards.iter().map(|s| s.read().unwrap().index.len()).sum(),
+                *capacity,
+            ),
+        };
+        let d5_entries = self
+            .d5_shards
+            .iter()
+            .map(|s| s.read().unwrap().index.len())
+            .sum();
+        let storage_entries = self
+            .storage_shards
+            .iter()
+            .map(|s| s.read().unwrap().index.len())
+            .sum();
+        V2DeepAnchorStats {
+            d4_hits: self.d4_hits.load(Ordering::Relaxed),
+            d4_misses: self.d4_misses.load(Ordering::Relaxed),
+            d4_entries,
+            d4_capacity,
+            d5_hits: self.d5_hits.load(Ordering::Relaxed),
+            d5_misses: self.d5_misses.load(Ordering::Relaxed),
+            d5_entries,
+            d5_capacity: self.d5_capacity,
+            storage_hits: self.storage_hits.load(Ordering::Relaxed),
+            storage_misses: self.storage_misses.load(Ordering::Relaxed),
+            storage_entries,
+            storage_capacity: self.storage_capacity,
+        }
+    }
+}
+
+/// In-RAM cache of the `4,096` `D = 3` state-trie bucket summaries, their precomputed upper
+/// parent levels (`D = 2` [256], `D = 1` [16], `D = 0` [1]), AND Milestone 9's lazy
+/// checkpoint-coherent deep anchor cache (`D = 4` `Tag 4`, hot `D = 5` `Tag 4`, and hot
+/// `D = 0..5` `Tag 5` storage anchors) for an immutable `DiskVersion`.
+#[derive(Debug)]
 pub struct V2StateAnchorCache {
     pub physical_root: PageRef,
     pub level3: Vec<SubtreeSummary>, // 4,096 entries
     pub level2: Vec<SubtreeSummary>, // 256 entries
     pub level1: [SubtreeSummary; 16],
     pub root: SubtreeSummary,
+    pub deep: Option<Arc<V2DeepAnchorCache>>,
 }
 
 impl V2StateAnchorCache {
     /// Build a complete in-RAM upper anchor tree from `4,096` `D = 3` bucket summaries.
     pub fn from_level3(physical_root: PageRef, level3: Vec<SubtreeSummary>) -> Self {
+        Self::from_level3_with_budget(physical_root, level3, 0)
+    }
+
+    /// Build a complete in-RAM upper anchor tree plus Milestone 9's lazy deep anchor cache
+    /// (`D = 4` + bounded hot `D = 5` / `Tag 5`) sized for `cache_bytes`.
+    pub fn from_level3_with_budget(
+        physical_root: PageRef,
+        level3: Vec<SubtreeSummary>,
+        cache_bytes: usize,
+    ) -> Self {
         debug_assert_eq!(level3.len(), 4096);
         let mut level2 = Vec::with_capacity(256);
         for p2 in 0..256 {
@@ -1012,13 +1597,46 @@ impl V2StateAnchorCache {
             *slot = combine_children(prefix, ch);
         }
         let root = combine_children(NibblePath::empty(), &level1);
+        let deep = V2DeepAnchorCache::new_for_cache_bytes(cache_bytes).map(Arc::new);
         Self {
             physical_root,
             level3,
             level2,
             level1,
             root,
+            deep,
         }
+    }
+
+    /// Build a fresh independent `V2StateAnchorCache` for `new_root` by applying committed
+    /// `D = 3` updates plus deep (`D = 4`, `D = 5`, wiped owners, `D = 0..5` `Tag 5`) updates!
+    /// Never shares mutable deep-cache locks with the previous `DiskVersion`!
+    pub fn with_checkpoint_updates<S: std::hash::BuildHasher>(
+        &self,
+        new_root: PageRef,
+        l3_updates: &[(usize, SubtreeSummary)],
+        d4_updates: &[(usize, Option<SubtreeSummary>)],
+        d5_updates: &[(u32, Option<SubtreeSummary>)],
+        wiped_owners: &HashSet<AccountHash, S>,
+        storage_updates: &[StorageAnchorUpdate],
+    ) -> Self {
+        let mut next = Self {
+            physical_root: self.physical_root,
+            level3: self.level3.clone(),
+            level2: self.level2.clone(),
+            level1: self.level1.clone(),
+            root: self.root.clone(),
+            deep: self.deep.as_ref().map(|d| {
+                Arc::new(d.clone_with_checkpoint_updates(
+                    d4_updates,
+                    d5_updates,
+                    wiped_owners,
+                    storage_updates,
+                ))
+            }),
+        };
+        next.apply_committed_updates(new_root, l3_updates);
+        next
     }
 
     /// Compute the exact new Ethereum `state_root` given sparse `D = 3` bucket overrides

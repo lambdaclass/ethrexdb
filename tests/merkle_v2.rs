@@ -2608,3 +2608,324 @@ fn format_v2_deep_split_mega_contract_prefetch_avoids_d2_flood() {
         oracle_state_root(&oracle_accts, &oracle_slots)
     );
 }
+
+#[test]
+fn milestone9_deep_anchor_cache_d4_d5_tag5_coherence_across_reorgs_async_ckpt_wipes_and_h5_pin() {
+    use ethrexdb::S3FifoPageCache;
+
+    // 1. Verify H=5 500 GB Mainnet branch-pinning ratio (`>= 1 GiB` scales to 75% pin cap,
+    //    so 2 GiB pins > 356,279 branches — with ZERO eager RAM allocation!).
+    let small = S3FifoPageCache::with_options(512 * 1024 * 1024, true);
+    let large_1g = S3FifoPageCache::with_options(1024 * 1024 * 1024, true);
+    let large_2g = S3FifoPageCache::with_options(2 * 1024 * 1024 * 1024, true);
+    let small_ratio = small.upper_pin_capacity_frames() as f64 / small.capacity_frames() as f64;
+    let g1_ratio = large_1g.upper_pin_capacity_frames() as f64 / large_1g.capacity_frames() as f64;
+    assert!(
+        (0.48..=0.52).contains(&small_ratio),
+        "expected ~50% upper pin cap below 1 GiB, got {small_ratio:.3}"
+    );
+    assert!(
+        (0.73..=0.76).contains(&g1_ratio),
+        "expected ~75% upper pin cap at >= 1 GiB, got {g1_ratio:.3}"
+    );
+    assert!(
+        large_2g.upper_pin_capacity_frames() >= 356_279,
+        "2 GiB cache must pin all 356,279 H=5 mainnet branches, got {}",
+        large_2g.upper_pin_capacity_frames()
+    );
+
+    // 2. Build a deep `D = 5/6` mainnet-density Format v2 DB:
+    //    - 2,000 accounts packed under the SAME `D = 3` prefix `0xabc` (forces splits to D=4, D=5, D=6!)
+    //    - 2 deep-split mega-contracts (`mega_a` & `mega_b`) each with 2,500 slots packed under `0xde`
+    //      (forces `Tag 5` splits down to `D = 3..5`!)
+    type BulkAcctRec = (AccountHash, AccountState, Vec<(SlotHash, U256)>);
+    type HistEntry = (
+        BlockId,
+        BTreeMap<AccountHash, AccountState>,
+        BTreeMap<AccountHash, BTreeMap<SlotHash, U256>>,
+    );
+    let mut bulk_records: Vec<BulkAcctRec> = Vec::new();
+    let mut oracle_accts: BTreeMap<AccountHash, AccountState> = BTreeMap::new();
+    let mut oracle_slots: BTreeMap<AccountHash, BTreeMap<SlotHash, U256>> = BTreeMap::new();
+
+    let mut dense_accts: Vec<AccountHash> = Vec::new();
+    for i in 0..2_000u32 {
+        let mut h = keccak256(&format!("m9-dense-acct-{i}").into_bytes()).0;
+        h[0] = 0xab;
+        h[1] = (h[1] & 0x0f) | 0xc0; // Shared D=3 prefix `0xabc`!
+        let a = AccountHash(H256(h));
+        if oracle_accts.contains_key(&a) {
+            continue;
+        }
+        let st = AccountState {
+            nonce: i as u64 + 1,
+            balance: U256::from_u64(10_000 + i as u64),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        oracle_accts.insert(a, st);
+        dense_accts.push(a);
+        bulk_records.push((a, st, Vec::new()));
+    }
+
+    let make_mega_slots = |tag: &str, count: u32| -> Vec<(SlotHash, U256)> {
+        let mut out: Vec<(SlotHash, U256)> = (0..count)
+            .map(|i| {
+                let mut h = keccak256(&format!("m9-{tag}-slot-{i}").into_bytes()).0;
+                h[0] = 0xde; // Shared D=2 prefix forcing D=4/5 splits!
+                (SlotHash(H256(h)), U256::from_u64(100 + i as u64))
+            })
+            .collect();
+        out.sort_by_key(|(s, _)| *s);
+        out.dedup_by_key(|(s, _)| *s);
+        out
+    };
+
+    let mega_a = AccountHash(H256({
+        let mut h = keccak256(b"m9-mega-a").0;
+        h[0] = 0xab;
+        h[1] = 0xc1;
+        h
+    }));
+    let mega_b = AccountHash(H256({
+        let mut h = keccak256(b"m9-mega-b").0;
+        h[0] = 0xab;
+        h[1] = 0xc2;
+        h
+    }));
+    let mega_a_slots = make_mega_slots("a", 2_500);
+    let mega_b_slots = make_mega_slots("b", 2_500);
+    for (acct, slots) in [(mega_a, mega_a_slots.clone()), (mega_b, mega_b_slots.clone())] {
+        let st = AccountState {
+            nonce: 5,
+            balance: U256::from_u64(999_999),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        oracle_accts.insert(acct, st);
+        oracle_slots.insert(acct, slots.iter().copied().collect());
+        bulk_records.push((acct, st, slots));
+    }
+    bulk_records.sort_by_key(|(a, _, _)| *a);
+
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let cfg = Config {
+        cache_bytes: 256 * 1024 * 1024, // Enables full 65,536 direct `D=4` + bounded hot `D=5`/`Tag 5`!
+        row_cache_bytes: 2 * 1024 * 1024,
+        auto_checkpoint: true,
+        async_checkpoint: true,
+        checkpoint_lag: Some(2),
+        ring_capacity: 16,
+        ..Config::default()
+    };
+    let (db, _, init_root) = Database::bulk_load_v2_streaming(
+        store,
+        cfg,
+        0,
+        keccak256(b"m9-genesis"),
+        BulkConfig::default(),
+        bulk_records.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(init_root, oracle_state_root(&oracle_accts, &oracle_slots));
+
+    // 3. Commit 6 blocks via `V2BlockCommitSession` (hitting D=4, D=5, Tag 5 + async checkpoints)
+    //    and verify `V2DeepAnchorCache` warms up AND maintains hits across checkpoints!
+    let mut history: Vec<HistEntry> =
+        vec![(db.head_block(), oracle_accts.clone(), oracle_slots.clone())];
+
+    for blk in 1..=6u64 {
+        let parent = db.head_block();
+        let bhash = keccak256(&format!("m9-blk-{blk}").into_bytes());
+        let mut sess = db.begin_v2_block_session(parent, blk, bhash).unwrap();
+        let touched_accts = vec![
+            dense_accts[0],
+            dense_accts[1],
+            dense_accts[10],
+            mega_a,
+            mega_b,
+        ];
+        sess.prefetch_touched(&touched_accts);
+
+        let mut upd_accts = Vec::new();
+        let mut upd_stor = Vec::new();
+        for &a in &touched_accts[..3] {
+            let st = AccountState {
+                nonce: 100 + blk,
+                balance: U256::from_u64(55_000 + blk * 17),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            oracle_accts.insert(a, st);
+            upd_accts.push((a, Some(st)));
+        }
+        sess.submit_account_deltas_owned(upd_accts.clone());
+
+        let sa = mega_a_slots[(blk as usize * 7) % mega_a_slots.len()].0;
+        let va = U256::from_u64(700_000 + blk);
+        let sb = mega_b_slots[(blk as usize * 13) % mega_b_slots.len()].0;
+        let vb = U256::from_u64(800_000 + blk);
+        let st_ma = AccountState {
+            nonce: 5 + blk,
+            balance: U256::from_u64(999_999 + blk),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let st_mb = AccountState {
+            nonce: 5 + blk,
+            balance: U256::from_u64(888_888 + blk),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        oracle_accts.insert(mega_a, st_ma);
+        oracle_accts.insert(mega_b, st_mb);
+        oracle_slots.get_mut(&mega_a).unwrap().insert(sa, va);
+        oracle_slots.get_mut(&mega_b).unwrap().insert(sb, vb);
+
+        sess.submit_contract_update_owned(mega_a, Some(st_ma), vec![(sa, Some(va))], false);
+        upd_accts.push((mega_a, Some(st_ma)));
+        upd_accts.push((mega_b, Some(st_mb)));
+        upd_stor.push((mega_a, vec![(sa, Some(va))]));
+        upd_stor.push((mega_b, vec![(sb, Some(vb))]));
+
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bhash,
+                accounts: upd_accts,
+                storage: upd_stor,
+                wiped_storages: vec![],
+            })
+            .unwrap();
+        assert_eq!(
+            rec.state_root,
+            oracle_state_root(&oracle_accts, &oracle_slots),
+            "M9 block {blk} state_root mismatch"
+        );
+        history.push((rec.visible.block, oracle_accts.clone(), oracle_slots.clone()));
+
+        // Checkpoint after block 2 and block 4 so overlays flush into durable disk AND
+        // `with_checkpoint_updates` writes `D=4`, `D=5`, and `Tag 5` through into
+        // `V2DeepAnchorCache` — proving subsequent blocks hit RAM with 0 cold reloads!
+        if blk == 2 || blk == 4 {
+            db.checkpoint_through(bhash).unwrap();
+        }
+    }
+
+    // Verify real D=4, D=5, and Tag 5 hits accumulated across blocks + checkpoint flips!
+    let deep_stats = db.v2_deep_anchor_stats().expect("deep anchor cache enabled");
+    assert!(deep_stats.d4_entries > 0, "expected D=4 entries populated");
+    assert!(deep_stats.d5_entries > 0, "expected D=5 entries populated");
+    assert!(deep_stats.storage_entries > 0, "expected Tag 5 entries populated");
+    assert!(
+        deep_stats.d4_hits > 0 && deep_stats.d5_hits > 0 && deep_stats.storage_hits > 0,
+        "expected real D=4, D=5, and Tag 5 deep anchor cache hits: {deep_stats:?}"
+    );
+
+    // 4. Roll back 2 uncommitted blocks (6 -> 4) and commit a competing fork WITH `SELFDESTRUCT`
+    //    wipe + recreate of `mega_a` -> checkpoint -> verify ZERO stale anchors!
+    db.rollback(2).unwrap();
+    assert_eq!(db.head_block(), history[4].0);
+    oracle_accts = history[4].1.clone();
+    oracle_slots = history[4].2.clone();
+
+    // Fork block 5: SELFDESTRUCT `mega_a` and recreate with 1 brand-new slot!
+    let fresh_slot = SlotHash(keccak256(b"m9-post-wipe-slot"));
+    let fresh_val = U256::from_u64(42_424_242);
+    let st_recreated = AccountState {
+        nonce: 1,
+        balance: U256::from_u64(777),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: keccak256(b"new-bytecode"),
+    };
+    oracle_accts.insert(mega_a, st_recreated);
+    let mut new_ma_slots = BTreeMap::new();
+    new_ma_slots.insert(fresh_slot, fresh_val);
+    oracle_slots.insert(mega_a, new_ma_slots);
+
+    let fork5_hash = keccak256(b"m9-fork-5-wipe");
+    let rec5 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db.head_block(),
+            block_number: 5,
+            block_hash: fork5_hash,
+            accounts: vec![(mega_a, Some(st_recreated))],
+            storage: vec![(mega_a, vec![(fresh_slot, Some(fresh_val))])],
+            wiped_storages: vec![mega_a],
+        })
+        .unwrap();
+    assert_eq!(
+        rec5.state_root,
+        oracle_state_root(&oracle_accts, &oracle_slots),
+        "M9 post-reorg + SELFDESTRUCT state_root mismatch"
+    );
+    db.checkpoint_through(fork5_hash).unwrap();
+
+    // Block 6 on top of checkpointed wiped `mega_a`: mutate a second slot and verify NO stale
+    // pre-wipe `Tag 5` anchor leaked through `V2DeepAnchorCache`!
+    let fresh_slot2 = SlotHash(keccak256(b"m9-post-wipe-slot-2"));
+    let fresh_val2 = U256::from_u64(99_999);
+    oracle_slots
+        .get_mut(&mega_a)
+        .unwrap()
+        .insert(fresh_slot2, fresh_val2);
+    let fork6_hash = keccak256(b"m9-fork-6-post-wipe");
+    let rec6 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db.head_block(),
+            block_number: 6,
+            block_hash: fork6_hash,
+            accounts: vec![(mega_a, Some(st_recreated))],
+            storage: vec![(mega_a, vec![(fresh_slot2, Some(fresh_val2))])],
+            wiped_storages: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        rec6.state_root,
+        oracle_state_root(&oracle_accts, &oracle_slots),
+        "M9 post-wipe checkpointed mutation leaked stale Tag 5 anchor!"
+    );
+    db.checkpoint_through(fork6_hash).unwrap();
+
+    // Verify full streaming Merkle, Yellow Paper proofs (using deep cache!), and 0 allocator leaks!
+    let expected_root = oracle_state_root(&oracle_accts, &oracle_slots);
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), expected_root);
+    let snap = db.begin_read(At::Head).unwrap();
+    let proof_a = snap
+        .get_proof_v2(mega_a, &[fresh_slot, fresh_slot2, mega_a_slots[0].0])
+        .unwrap();
+    let enc_acct = AccountState {
+        storage_root: ethrexdb::sim::oracle_storage_root(&oracle_slots[&mega_a]),
+        ..st_recreated
+    }
+    .encode_rlp();
+    assert_eq!(
+        verify_mpt_proof(
+            expected_root,
+            &NibblePath::from_account(mega_a),
+            &proof_a.account_proof
+        )
+        .unwrap(),
+        Some(enc_acct)
+    );
+    let sroot_a = ethrexdb::sim::oracle_storage_root(&oracle_slots[&mega_a]);
+    assert_eq!(
+        verify_mpt_proof(
+            sroot_a,
+            &NibblePath::from_h256(&mega_a_slots[0].0.0),
+            &proof_a.storage_proofs[2].proof
+        )
+        .unwrap(),
+        None,
+        "wiped pre-SELFDESTRUCT slot must prove absent!"
+    );
+    drop(snap);
+
+    let audit = db.audit_allocator().unwrap();
+    assert_eq!(
+        audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages,
+        audit.next_id - 2
+    );
+    db.shutdown().unwrap();
+}

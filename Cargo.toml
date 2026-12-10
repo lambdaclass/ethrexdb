@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 arc-swap = "1"
 bytes = "1"
 crc32c = "0.6"
+pulp = { version = "0.22", features = ["x86-v4"] }
 rustix = { version = "1", features = ["fs"] }
 spawned-concurrency = { version = "0.9", default-features = false, features = ["threads"] }
 thiserror = "2"

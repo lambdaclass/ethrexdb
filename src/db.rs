@@ -53,6 +53,7 @@ use crate::ring::{
     lookup_storage_node_in_overlays, lookup_storage_slot_in_overlays,
 };
 use crate::row_cache::{HotRowCache, RowCacheStats};
+use crate::storage_filter::{StorageFilterStats, StorageSlotFilter};
 use crate::tree::{
     self, CompactionReport, MutationMetrics, PrefixJumpTable, TraversalStats, TreeError, TreeStats,
 };
@@ -805,6 +806,9 @@ struct DbInner {
     store: Arc<dyn PageStore>,
     cache: Arc<S3FifoPageCache>,
     row_cache: Arc<HotRowCache>,
+    /// Milestone 14: Optional lock-free cache-line-blocked empty-slot rejection filter guarding
+    /// durable `FlatStorage` lookups (~10 ns rejection of cold absent `SLOAD`s, 0% false negatives).
+    storage_filter: ArcSwap<Option<Arc<StorageSlotFilter>>>,
     /// 2-slot lock-free `(cur, prev)` upper-prefix jump table cache so both `new_disk` AND
     /// in-flight `base_disk` snapshots hit O(1) with zero miss across checkpoint transitions.
     jump_table: ArcSwap<JumpTableSlots>,
@@ -1429,6 +1433,15 @@ impl DbInner {
             }
         }
 
+        if let Some(ref filter) = **self.storage_filter.load() {
+            let written_slots = sealed_overlays.iter().flat_map(|ov| {
+                ov.storage_slots
+                    .iter()
+                    .filter_map(|(&(acct, slot), v)| v.is_some().then_some((acct, slot)))
+            });
+            filter.insert_batch_and_advance(new_gen, written_slots);
+        }
+
         // Publish durable version and rebase current active suffix atomically with waiter &
         // durable_blocks completion under strict lock order: checkpoint_lock -> pub_lock -> coord_lock.
         let new_disk = Arc::new(DiskVersion {
@@ -1779,6 +1792,9 @@ impl DbInner {
             self.row_cache
                 .advance_generation(new_gen, std::iter::empty(), std::iter::empty());
         }
+        if let Some(ref filter) = **self.storage_filter.load() {
+            filter.insert_batch_and_advance(new_gen, std::iter::empty());
+        }
 
         let new_disk = Arc::new(DiskVersion {
             generation: new_gen,
@@ -1896,6 +1912,7 @@ impl Database {
             store,
             cache,
             row_cache,
+            storage_filter: ArcSwap::from_pointee(None),
             jump_table: ArcSwap::from_pointee((initial_jump, None)),
             v2_anchor_cache: RwLock::new((None, None)),
             v2_pool,
@@ -2956,16 +2973,190 @@ impl Database {
 
         let jump_table = self.inner.try_load_jump_table(&published.disk);
         let v2_anchors = self.inner.try_load_v2_anchors(&published.disk);
+        let storage_filter = (**self.inner.storage_filter.load()).clone();
         Ok(ReadSnapshot {
             published,
             overlay_end,
             store: Arc::clone(&self.inner.store),
             cache: Arc::clone(&self.inner.cache),
             row_cache: Arc::clone(&self.inner.row_cache),
+            storage_filter,
             jump_table,
             v2_anchors,
             _lease: Arc::clone(&self.inner.lease),
         })
+    }
+
+    /// Milestone 14: Stream durable `FlatStorage` keys (`O(height)` RAM = ~300 KiB!) to build and
+    /// attach a lock-free cache-line-blocked empty-slot rejection filter (`StorageSlotFilter`)
+    /// directly onto any live Format v1/v2/v3 database without re-converting!
+    ///
+    /// - `min_contract_slots == 0` (`AllStorage` mode): single streaming pass covering 100% of
+    ///   durable storage slots in `max_budget_bytes`.
+    /// - `min_contract_slots > 0` (`MegaContractsOnly` mode): 2 lightweight streaming passes
+    ///   (Pass 1 counts slots per contract in O(1) RAM since keys are sorted by `AccountHash`,
+    ///   Pass 2 populates ONLY contracts with `>= min_contract_slots` slots, sized cleanly to
+    ///   `<= max_budget_bytes` — e.g. ~128–256 MiB on 32 GiB `SIGMA` covering ~80% of `SLOAD`s!).
+    pub fn build_storage_filter(
+        &self,
+        max_budget_bytes: usize,
+        min_contract_slots: u64,
+    ) -> Result<StorageFilterStats> {
+        let ckpt = self.inner.checkpoint_lock.lock().unwrap();
+        let disk = Arc::clone(&self.inner.ring.load().disk);
+        let db_uuid = ckpt.db_uuid;
+
+        let filter = if min_contract_slots == 0 {
+            let f = StorageSlotFilter::new(db_uuid, disk.generation, max_budget_bytes, None);
+            tree::visit_all_entries_streaming::<DbError, _>(
+                disk.physical_root,
+                disk.next_id,
+                self.inner.store.as_ref(),
+                |key, _val| {
+                    if key.tag == KeyTag::FlatStorage && key.path.len() == 128 {
+                        let pb = key.path.packed_bytes();
+                        let acct = AccountHash(H256(pb[0..32].try_into().unwrap()));
+                        let slot = SlotHash(H256(pb[32..64].try_into().unwrap()));
+                        f.insert_build(acct, slot);
+                    }
+                    Ok(())
+                },
+            )?;
+            f.finalize_build();
+            f
+        } else {
+            // Pass 1: O(1) RAM contiguous run-length count per contract (keys sorted by AccountHash!).
+            let mut covered_owners: HashSet<AccountHash, FastBuildHasher> =
+                HashSet::with_hasher(FastBuildHasher);
+            let mut cur_acct: Option<AccountHash> = None;
+            let mut cur_cnt: u64 = 0;
+            let mut covered_slots_est: u64 = 0;
+            tree::visit_all_entries_streaming::<DbError, _>(
+                disk.physical_root,
+                disk.next_id,
+                self.inner.store.as_ref(),
+                |key, _val| {
+                    if key.tag == KeyTag::FlatStorage && key.path.len() == 128 {
+                        let pb = key.path.packed_bytes();
+                        let acct = AccountHash(H256(pb[0..32].try_into().unwrap()));
+                        if cur_acct == Some(acct) {
+                            cur_cnt += 1;
+                        } else {
+                            if let Some(prev) = cur_acct
+                                && cur_cnt >= min_contract_slots
+                            {
+                                covered_owners.insert(prev);
+                                covered_slots_est += cur_cnt;
+                            }
+                            cur_acct = Some(acct);
+                            cur_cnt = 1;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            if let Some(prev) = cur_acct
+                && cur_cnt >= min_contract_slots
+            {
+                covered_owners.insert(prev);
+                covered_slots_est += cur_cnt;
+            }
+            let budget = StorageSlotFilter::recommended_bytes_for_slots(
+                covered_slots_est,
+                max_budget_bytes,
+            );
+            let f = StorageSlotFilter::new(
+                db_uuid,
+                disk.generation,
+                budget,
+                Some(covered_owners),
+            );
+            // Pass 2: insert ONLY covered mega-contracts' durable slots!
+            tree::visit_all_entries_streaming::<DbError, _>(
+                disk.physical_root,
+                disk.next_id,
+                self.inner.store.as_ref(),
+                |key, _val| {
+                    if key.tag == KeyTag::FlatStorage && key.path.len() == 128 {
+                        let pb = key.path.packed_bytes();
+                        let acct = AccountHash(H256(pb[0..32].try_into().unwrap()));
+                        let slot = SlotHash(H256(pb[32..64].try_into().unwrap()));
+                        f.insert_build(acct, slot);
+                    }
+                    Ok(())
+                },
+            )?;
+            f.finalize_build();
+            f
+        };
+
+        let stats = filter.stats();
+        self.inner
+            .storage_filter
+            .store(Arc::new(Some(Arc::new(filter))));
+        drop(ckpt);
+        Ok(stats)
+    }
+
+    /// Persist the active `StorageSlotFilter` atomically to a crash-safe sidecar file (`<path>.tmp`
+    /// + `sync_all` + `rename`) bound to `(db_uuid, durable_head.generation, physical_root, crc32c)`.
+    ///
+    /// Returns `Ok(true)` if saved, or `Ok(false)` if no filter is currently attached.
+    pub fn save_storage_filter(&self, path: &std::path::Path) -> Result<bool> {
+        let ckpt = self.inner.checkpoint_lock.lock().unwrap();
+        let disk = Arc::clone(&self.inner.ring.load().disk);
+        let guard = self.inner.storage_filter.load();
+        let Some(ref filter) = **guard else {
+            return Ok(false);
+        };
+        filter.save_to_file(path, disk.generation, disk.physical_root)?;
+        drop(ckpt);
+        Ok(true)
+    }
+
+    /// Load and strictly verify a sidecar `.sflt` file against the database's exact durable head
+    /// `(db_uuid, durable_head.generation, physical_root, crc32c)`.
+    ///
+    /// Fails closed (returns `Ok(None)` without attaching!) if the sidecar is missing, corrupt,
+    /// or stale after a crash — guaranteeing **0% false negatives** on reopen!
+    pub fn load_storage_filter(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Option<StorageFilterStats>> {
+        let ckpt = self.inner.checkpoint_lock.lock().unwrap();
+        let disk = Arc::clone(&self.inner.ring.load().disk);
+        let loaded = StorageSlotFilter::load_from_file(
+            path,
+            ckpt.db_uuid,
+            disk.generation,
+            disk.physical_root,
+        )?;
+        match loaded {
+            Some(filter) => {
+                let stats = filter.stats();
+                self.inner
+                    .storage_filter
+                    .store(Arc::new(Some(Arc::new(filter))));
+                drop(ckpt);
+                Ok(Some(stats))
+            }
+            None => {
+                drop(ckpt);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Detach any active `StorageSlotFilter` (freeing its RAM once active snapshots drop).
+    pub fn clear_storage_filter(&self) {
+        self.inner.storage_filter.store(Arc::new(None));
+    }
+
+    /// Telemetry snapshot for the active `StorageSlotFilter` (`None` if disabled).
+    pub fn storage_filter_stats(&self) -> Option<StorageFilterStats> {
+        (**self.inner.storage_filter.load())
+            .as_ref()
+            .map(|f| f.stats())
     }
 
     /// Wait for the background worker to drain sealed overlays when bounded backpressure
@@ -3181,12 +3372,14 @@ impl Database {
                 } else {
                     let jump_table = self.inner.try_load_jump_table(&cur.disk);
                     let v2_anchors = self.inner.try_load_v2_anchors(&cur.disk);
+                    let storage_filter = (**self.inner.storage_filter.load()).clone();
                     let snap = ReadSnapshot {
                         overlay_end: cur.tip,
                         published: cur,
                         store: Arc::clone(&self.inner.store),
                         cache: Arc::clone(&self.inner.cache),
                         row_cache: Arc::clone(&self.inner.row_cache),
+                        storage_filter,
                         jump_table,
                         v2_anchors,
                         _lease: Arc::clone(&self.inner.lease),
@@ -3414,12 +3607,14 @@ impl Database {
                 } else {
                     let jump_table = self.inner.try_load_jump_table(&cur.disk);
                     let v2_anchors = self.inner.try_load_v2_anchors(&cur.disk);
+                    let storage_filter = (**self.inner.storage_filter.load()).clone();
                     let snap = ReadSnapshot {
                         overlay_end: cur.tip,
                         published: cur,
                         store: Arc::clone(&self.inner.store),
                         cache: Arc::clone(&self.inner.cache),
                         row_cache: Arc::clone(&self.inner.row_cache),
+                        storage_filter,
                         jump_table,
                         v2_anchors,
                         _lease: Arc::clone(&self.inner.lease),
@@ -4021,6 +4216,7 @@ pub struct ReadSnapshot {
     store: Arc<dyn PageStore>,
     cache: Arc<S3FifoPageCache>,
     row_cache: Arc<HotRowCache>,
+    storage_filter: Option<Arc<StorageSlotFilter>>,
     jump_table: Option<Arc<PrefixJumpTable>>,
     v2_anchors: Option<Arc<V2StateAnchorCache>>,
     _lease: Arc<StoreLease>,
@@ -4465,6 +4661,15 @@ impl ReadSnapshot {
                 let disk_gen = self.published.disk.generation;
                 let row_cache_on = self.row_cache.is_enabled();
 
+                // Milestone 14: Lock-free ~10 ns empty-slot filter check (0% false negatives!).
+                // Rejects cold absent `SLOAD`s with ZERO `OwnerGen`, `HotRowCache`, `S3FifoPageCache`,
+                // or NVMe I/O!
+                if let Some(ref f) = self.storage_filter
+                    && !f.may_contain(a, s)
+                {
+                    return Ok(None);
+                }
+
                 // Fast path: resolve owner_gen from overlay, OwnerGen, or HotRowCache without I/O.
                 let cached_owner_gen: Option<Option<u64>> = match overlay_owner {
                     OverlayHit::Resolved(Some(o)) => Some(Some(o.storage_generation)),
@@ -4855,6 +5060,12 @@ impl ReadSnapshot {
                 OverlayHit::Resolved(None) => slot_states.push(SlotState::Immediate(None)),
                 OverlayHit::Resolved(Some(row)) => slot_states.push(SlotState::OverlayRow(row)),
                 OverlayHit::Fallthrough => {
+                    if let Some(ref f) = self.storage_filter
+                        && !f.may_contain(owner, slot)
+                    {
+                        slot_states.push(SlotState::Immediate(None));
+                        continue;
+                    }
                     if row_cache_on
                         && let Some(owner_gen) = known_owner_gen
                         && let Some(hit) =
@@ -5069,6 +5280,11 @@ impl ReadSnapshot {
                 lookup_storage_slot_in_overlays(self.overlays(), owner, slot),
                 OverlayHit::Fallthrough
             ) {
+                if let Some(ref f) = self.storage_filter
+                    && !f.may_contain(owner, slot)
+                {
+                    continue;
+                }
                 if row_cache_on
                     && let Some(Some(owner_gen)) = known_owner_gen
                     && self
@@ -5608,6 +5824,12 @@ impl ReadSnapshot {
                             });
                         }
                         OverlayHit::Fallthrough => {
+                            if let Some(ref f) = self.storage_filter
+                                && !f.may_contain(account, slot)
+                            {
+                                states.push(EntryState::Immediate(Ok(None)));
+                                continue;
+                            }
                             if row_cache_on
                                 && let Some(Some(owner_row)) = overlay_owners.get(&account)
                                 && let Some(hit) = self.row_cache.get_storage(
@@ -8210,7 +8432,22 @@ impl ActorHandler<SessionPrefetch> for V2SessionActor {
                 &mut ranges,
             );
             // Also warm missing `D = 0` root `Tag 5` storage anchors during `exec`!
-            if sess.prefetched_storage_roots.insert(acct)
+            let known_empty_storage = sess.snap.row_cache.is_enabled()
+                && matches!(
+                    sess.snap
+                        .row_cache
+                        .get_account(sess.snap.published.disk.generation, acct),
+                    Some(None)
+                        | Some(Some(FlatAccountRow {
+                            account: AccountState {
+                                storage_root: EMPTY_TRIE_HASH,
+                                ..
+                            },
+                            ..
+                        }))
+                );
+            if !known_empty_storage
+                && sess.prefetched_storage_roots.insert(acct)
                 && matches!(
                     lookup_storage_anchor_in_overlays(
                         sess.snap.overlays(),
@@ -8219,9 +8456,7 @@ impl ActorHandler<SessionPrefetch> for V2SessionActor {
                     ),
                     OverlayHit::Fallthrough
                 )
-                && deep
-                    .and_then(|d| d.get_storage(acct, NibblePath::empty()))
-                    .is_none()
+                && !deep.is_some_and(|d| d.contains_storage(acct, NibblePath::empty()))
                 && let Ok(k) = DbKey::storage_merkle_anchor(acct, NibblePath::empty())
             {
                 root_stor_keys.push(k);

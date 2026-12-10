@@ -23,6 +23,7 @@ use crate::cache::FastBuildHasher;
 use crate::codec::{
     AccountState, CodecError, rlp_decode_bytes, rlp_decode_list, rlp_encode_u256_stack,
 };
+use crate::keccak_simd::keccak256_batch;
 use crate::key::{AccountHash, EMPTY_TRIE_HASH, H256, NibblePath, SlotHash, U256, keccak256};
 use crate::page::PageRef;
 
@@ -545,38 +546,223 @@ impl SubtreeSummary {
     }
 }
 
+/// Encode `leaf` RLP `[hp(remaining_path, true), value_rlp]` into `dst[0..]` (must be at least
+/// `value_rlp.len() + 44` bytes), returning `(start, end)` slice bounds inside `dst`.
+#[inline]
+fn encode_leaf_rlp_into(remaining_path: &NibblePath, value_rlp: &[u8], dst: &mut [u8]) -> (usize, usize) {
+    let mut hp_buf = [0u8; 33];
+    let hp = encode_hp_stack(remaining_path, true, &mut hp_buf);
+    let mut pos = 3usize;
+    pos = write_rlp_bytes(hp, dst, pos);
+    pos = write_rlp_bytes(value_rlp, dst, pos);
+    let start = write_rlp_list_header_prefix(dst, 3, pos - 3);
+    (start, pos)
+}
+
+/// Encode `extension` RLP `[hp(shared_path, false), child]` into `dst[0..96]`, returning `(start, end)`.
+#[inline]
+fn encode_extension_rlp_into(
+    shared_path: &NibblePath,
+    child: MptChildRef,
+    dst: &mut [u8; 96],
+) -> (usize, usize) {
+    let mut hp_buf = [0u8; 33];
+    let hp = encode_hp_stack(shared_path, false, &mut hp_buf);
+    let mut pos = 3usize;
+    pos = write_rlp_bytes(hp, dst, pos);
+    pos = child.write_rlp_item(dst, pos);
+    let start = write_rlp_list_header_prefix(dst, 3, pos - 3);
+    (start, pos)
+}
+
+/// Encode `[c0..c15, 0x80]` into `dst[0..544]`, returning `(start, end)`.
+#[inline]
+fn encode_branch_rlp_into(children: &[MptChildRef; 16], dst: &mut [u8; 544]) -> (usize, usize) {
+    let mut pos = 3usize;
+    for &child in children {
+        pos = child.write_rlp_item(dst, pos);
+    }
+    dst[pos] = 0x80;
+    pos += 1;
+    let start = write_rlp_list_header_prefix(dst, 3, pos - 3);
+    (start, pos)
+}
+
+/// Populate `branch.children` from 16 `SubtreeSummary` child refs using SIMD-batched Keccak-256
+/// whenever `>= 3` children require leaf or extension hashing.
+#[inline]
+fn resolve_16_children_simd(
+    children: &[&SubtreeSummary; 16],
+    child_depth: usize,
+) -> InlineBranchNode {
+    let mut branch = InlineBranchNode::default();
+    let mut slabs = [[0u8; 256]; 16];
+    let mut pending_meta: [(usize, usize, usize); 16] = [(0, 0, 0); 16];
+    let mut pending_len = 0usize;
+
+    for (i, ch) in children.iter().enumerate() {
+        match ch {
+            SubtreeSummary::Empty => {
+                branch.children[i] = MptChildRef::Empty;
+            }
+            SubtreeSummary::SingleLeaf { key, value_rlp } => {
+                if value_rlp.len() <= 200 {
+                    let rem = key.slice(child_depth, 64);
+                    let (start, end) = encode_leaf_rlp_into(&rem, value_rlp, &mut slabs[pending_len]);
+                    let len = end - start;
+                    if len < 32 {
+                        let mut bytes = [0u8; 31];
+                        bytes[..len].copy_from_slice(&slabs[pending_len][start..end]);
+                        branch.children[i] = MptChildRef::Inline {
+                            len: len as u8,
+                            bytes,
+                        };
+                    } else {
+                        pending_meta[pending_len] = (i, start, end);
+                        pending_len += 1;
+                    }
+                } else {
+                    branch.children[i] = encode_leaf_mpt_ref(&key.slice(child_depth, 64), value_rlp);
+                }
+            }
+            SubtreeSummary::BranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | SubtreeSummary::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | SubtreeSummary::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                ..
+            } => {
+                debug_assert!(branch_path.len() >= child_depth);
+                if branch_path.len() == child_depth {
+                    branch.children[i] = *branch_ref;
+                } else {
+                    let ext_nibbles = branch_path.slice(child_depth, branch_path.len());
+                    let mut tmp = [0u8; 96];
+                    let (start, end) = encode_extension_rlp_into(&ext_nibbles, *branch_ref, &mut tmp);
+                    let len = end - start;
+                    if len < 32 {
+                        let mut bytes = [0u8; 31];
+                        bytes[..len].copy_from_slice(&tmp[start..end]);
+                        branch.children[i] = MptChildRef::Inline {
+                            len: len as u8,
+                            bytes,
+                        };
+                    } else {
+                        slabs[pending_len][..len].copy_from_slice(&tmp[start..end]);
+                        pending_meta[pending_len] = (i, 0, len);
+                        pending_len += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if pending_len > 0 {
+        let mut refs: [&[u8]; 16] = [&[]; 16];
+        let mut hashes = [H256::ZERO; 16];
+        for idx in 0..pending_len {
+            let (_, start, end) = pending_meta[idx];
+            refs[idx] = &slabs[idx][start..end];
+        }
+        keccak256_batch(&refs[..pending_len], &mut hashes[..pending_len]);
+        for idx in 0..pending_len {
+            let (nib, _, _) = pending_meta[idx];
+            branch.children[nib] = MptChildRef::Hash(hashes[idx]);
+        }
+    }
+
+    branch
+}
+
+/// Batch-combine multiple `(prefix, 16 child summaries)` groups simultaneously via AVX-512/AVX2
+/// multi-lane Keccak-256 (hashes 8 × 532-byte MPT branch nodes in parallel!).
+fn combine_child_refs_batch(
+    groups: &[(NibblePath, [&SubtreeSummary; 16])],
+    out: &mut Vec<SubtreeSummary>,
+) {
+    out.clear();
+    out.resize(groups.len(), SubtreeSummary::Empty);
+    if groups.is_empty() {
+        return;
+    }
+
+    // Flat arena for branch RLP encodings (each `<= 544 B`) to hash in one `keccak256_batch` call.
+    let mut rlp_arena: Vec<[u8; 544]> = Vec::with_capacity(groups.len());
+    let mut pending_meta: Vec<(usize, NibblePath, usize, usize)> = Vec::with_capacity(groups.len());
+
+    for (g_idx, (prefix, children)) in groups.iter().enumerate() {
+        let mut non_empty_count = 0usize;
+        let mut only_idx = 0usize;
+        for (i, ch) in children.iter().enumerate() {
+            if !matches!(ch, SubtreeSummary::Empty) {
+                non_empty_count += 1;
+                only_idx = i;
+            }
+        }
+        match non_empty_count {
+            0 => {}
+            1 => {
+                out[g_idx] = children[only_idx].compact_child();
+            }
+            _ => {
+                let child_depth = prefix.len() + 1;
+                let branch = resolve_16_children_simd(children, child_depth);
+                let mut buf = [0u8; 544];
+                let (start, end) = encode_branch_rlp_into(&branch.children, &mut buf);
+                let len = end - start;
+                if len < 32 {
+                    let mut bytes = [0u8; 31];
+                    bytes[..len].copy_from_slice(&buf[start..end]);
+                    out[g_idx] = SubtreeSummary::BranchAt {
+                        branch_path: *prefix,
+                        branch_ref: MptChildRef::Inline {
+                            len: len as u8,
+                            bytes,
+                        },
+                    };
+                } else {
+                    rlp_arena.push(buf);
+                    pending_meta.push((g_idx, *prefix, start, end));
+                }
+            }
+        }
+    }
+
+    if !pending_meta.is_empty() {
+        let refs: Vec<&[u8]> = rlp_arena
+            .iter()
+            .zip(pending_meta.iter())
+            .map(|(buf, &(_, _, start, end))| &buf[start..end])
+            .collect();
+        let mut hashes = vec![H256::ZERO; refs.len()];
+        keccak256_batch(&refs, &mut hashes);
+        for (&(g_idx, prefix, _, _), h) in pending_meta.iter().zip(hashes) {
+            out[g_idx] = SubtreeSummary::BranchAt {
+                branch_path: prefix,
+                branch_ref: MptChildRef::Hash(h),
+            };
+        }
+    }
+}
+
 /// Combine 16 child [`SubtreeSummary`] values located at nibbles `0..16` immediately below
 /// `prefix` into the exact [`SubtreeSummary`] for `prefix`.
 pub fn combine_children(prefix: NibblePath, children: &[SubtreeSummary; 16]) -> SubtreeSummary {
-    let mut non_empty_count = 0usize;
-    let mut only_idx = 0usize;
-    for (i, ch) in children.iter().enumerate() {
-        if !matches!(ch, SubtreeSummary::Empty) {
-            non_empty_count += 1;
-            only_idx = i;
-        }
-    }
-    match non_empty_count {
-        0 => SubtreeSummary::Empty,
-        1 => children[only_idx].compact_child(),
-        _ => {
-            let child_depth = prefix.len() + 1;
-            let mut branch = InlineBranchNode::default();
-            for (i, ch) in children.iter().enumerate() {
-                branch.children[i] = ch.to_child_ref(child_depth);
-            }
-            SubtreeSummary::BranchAt {
-                branch_path: prefix,
-                branch_ref: branch.compute_mpt_ref(),
-            }
-        }
-    }
+    let refs: [&SubtreeSummary; 16] = std::array::from_fn(|i| &children[i]);
+    combine_child_refs(prefix, &refs)
 }
 
 /// Compute the exact Ethereum MPT [`SubtreeSummary`] over a strictly sorted slice of
 /// `(full_64_nibble_key, canonical_value_rlp)` pairs sharing a common prefix of length `>= min_depth`.
 ///
-/// Uses stack-only RLP buffers for Leaf, Extension, and Branch nodes (zero heap `Node` structs).
+/// Uses stack-only RLP buffers and AVX-512/AVX2 multi-lane SIMD Keccak-256 across all leaves in
+/// the slice (zero heap `Node` structs).
 pub fn compute_summary_from_sorted_flat(entries: &[(NibblePath, Vec<u8>)]) -> SubtreeSummary {
     match entries.len() {
         0 => SubtreeSummary::Empty,
@@ -584,12 +770,27 @@ pub fn compute_summary_from_sorted_flat(entries: &[(NibblePath, Vec<u8>)]) -> Su
             key: entries[0].0,
             value_rlp: entries[0].1.clone(),
         },
-        _ => {
-            let lcp = entries[0]
-                .0
-                .common_prefix_len(&entries[entries.len() - 1].0);
+        2 => {
+            let lcp = entries[0].0.common_prefix_len(&entries[1].0);
             let branch_path = entries[0].0.slice(0, lcp);
             let branch_ref = compute_branch_ref_sorted(entries, lcp);
+            SubtreeSummary::BranchAt {
+                branch_path,
+                branch_ref,
+            }
+        }
+        n => {
+            let lcp = entries[0].0.common_prefix_len(&entries[n - 1].0);
+            let branch_path = entries[0].0.slice(0, lcp);
+            let leaf_refs = precompute_flat_leaf_refs_simd(entries);
+            let branch_ref = compute_branch_ref_prehashed(
+                entries.len(),
+                |i| &entries[i].0,
+                &leaf_refs,
+                0,
+                n,
+                lcp,
+            );
             SubtreeSummary::BranchAt {
                 branch_path,
                 branch_ref,
@@ -599,7 +800,8 @@ pub fn compute_summary_from_sorted_flat(entries: &[(NibblePath, Vec<u8>)]) -> Su
 }
 
 /// Compute the exact Ethereum MPT [`SubtreeSummary`] directly from sorted flat `(NibblePath, AccountState)`
-/// rows without allocating per-account RLP `Vec<u8>`s on multi-account buckets!
+/// rows without allocating per-account RLP `Vec<u8>`s on multi-account buckets, batch-hashing all
+/// leaves upfront via AVX-512/AVX2 multi-lane SIMD Keccak-256!
 pub fn compute_summary_from_sorted_accounts(entries: &[(NibblePath, AccountState)]) -> SubtreeSummary {
     match entries.len() {
         0 => SubtreeSummary::Empty,
@@ -607,12 +809,45 @@ pub fn compute_summary_from_sorted_accounts(entries: &[(NibblePath, AccountState
             key: entries[0].0,
             value_rlp: entries[0].1.encode_rlp(),
         },
-        _ => {
-            let lcp = entries[0]
-                .0
-                .common_prefix_len(&entries[entries.len() - 1].0);
+        2 => {
+            let lcp = entries[0].0.common_prefix_len(&entries[1].0);
             let branch_path = entries[0].0.slice(0, lcp);
             let branch_ref = compute_branch_ref_sorted_accounts(entries, lcp);
+            SubtreeSummary::BranchAt {
+                branch_path,
+                branch_ref,
+            }
+        }
+        n if n <= 64 => {
+            let lcp = entries[0].0.common_prefix_len(&entries[n - 1].0);
+            let branch_path = entries[0].0.slice(0, lcp);
+            let mut leaf_refs = [MptChildRef::Empty; 64];
+            precompute_account_leaf_refs_simd_stack(entries, &mut leaf_refs[..n]);
+            let branch_ref = compute_branch_ref_prehashed(
+                n,
+                |i| &entries[i].0,
+                &leaf_refs[..n],
+                0,
+                n,
+                lcp,
+            );
+            SubtreeSummary::BranchAt {
+                branch_path,
+                branch_ref,
+            }
+        }
+        n => {
+            let lcp = entries[0].0.common_prefix_len(&entries[n - 1].0);
+            let branch_path = entries[0].0.slice(0, lcp);
+            let leaf_refs = precompute_account_leaf_refs_simd_vec(entries);
+            let branch_ref = compute_branch_ref_prehashed(
+                n,
+                |i| &entries[i].0,
+                &leaf_refs,
+                0,
+                n,
+                lcp,
+            );
             SubtreeSummary::BranchAt {
                 branch_path,
                 branch_ref,
@@ -622,7 +857,8 @@ pub fn compute_summary_from_sorted_accounts(entries: &[(NibblePath, AccountState
 }
 
 /// Compute the exact Ethereum MPT [`SubtreeSummary`] directly from sorted flat `(NibblePath, U256)`
-/// storage slots without allocating per-slot RLP `Vec<u8>`s on multi-slot buckets!
+/// storage slots without allocating per-slot RLP `Vec<u8>`s on multi-slot buckets, batch-hashing
+/// all leaves upfront via AVX-512/AVX2 multi-lane SIMD Keccak-256!
 pub fn compute_summary_from_sorted_slots(entries: &[(NibblePath, U256)]) -> SubtreeSummary {
     match entries.len() {
         0 => SubtreeSummary::Empty,
@@ -634,10 +870,8 @@ pub fn compute_summary_from_sorted_slots(entries: &[(NibblePath, U256)]) -> Subt
                 value_rlp: rlp.to_vec(),
             }
         }
-        _ => {
-            let lcp = entries[0]
-                .0
-                .common_prefix_len(&entries[entries.len() - 1].0);
+        2 => {
+            let lcp = entries[0].0.common_prefix_len(&entries[1].0);
             let branch_path = entries[0].0.slice(0, lcp);
             let branch_ref = compute_branch_ref_sorted_slots(entries, lcp);
             SubtreeSummary::BranchAt {
@@ -645,7 +879,367 @@ pub fn compute_summary_from_sorted_slots(entries: &[(NibblePath, U256)]) -> Subt
                 branch_ref,
             }
         }
+        n if n <= 64 => {
+            let lcp = entries[0].0.common_prefix_len(&entries[n - 1].0);
+            let branch_path = entries[0].0.slice(0, lcp);
+            let mut leaf_refs = [MptChildRef::Empty; 64];
+            precompute_slot_leaf_refs_simd_stack(entries, &mut leaf_refs[..n]);
+            let branch_ref = compute_branch_ref_prehashed(
+                n,
+                |i| &entries[i].0,
+                &leaf_refs[..n],
+                0,
+                n,
+                lcp,
+            );
+            SubtreeSummary::BranchAt {
+                branch_path,
+                branch_ref,
+            }
+        }
+        n => {
+            let lcp = entries[0].0.common_prefix_len(&entries[n - 1].0);
+            let branch_path = entries[0].0.slice(0, lcp);
+            let leaf_refs = precompute_slot_leaf_refs_simd_vec(entries);
+            let branch_ref = compute_branch_ref_prehashed(
+                n,
+                |i| &entries[i].0,
+                &leaf_refs,
+                0,
+                n,
+                lcp,
+            );
+            SubtreeSummary::BranchAt {
+                branch_path,
+                branch_ref,
+            }
+        }
     }
+}
+
+/// Exact parent-branch depth of sorted key `i` in `0..n` (`n >= 2`):
+/// `max(lcp(k[i-1], k[i]), lcp(k[i], k[i+1]))`.
+#[inline]
+fn leaf_parent_branch_depth<'a, F: Fn(usize) -> &'a NibblePath>(
+    i: usize,
+    n: usize,
+    key_at: &F,
+) -> usize {
+    let k = key_at(i);
+    let left = if i > 0 {
+        k.common_prefix_len(key_at(i - 1))
+    } else {
+        0
+    };
+    let right = if i + 1 < n {
+        k.common_prefix_len(key_at(i + 1))
+    } else {
+        0
+    };
+    left.max(right)
+}
+
+/// Stack-only SIMD batch leaf hasher for `<= 64` sorted accounts (`0` heap allocations!).
+fn precompute_account_leaf_refs_simd_stack(
+    entries: &[(NibblePath, AccountState)],
+    out: &mut [MptChildRef],
+) {
+    let n = entries.len();
+    // Max account leaf RLP = 3 (list) + 34 (HP) + 3 (val hdr) + 112 (account RLP) = 152 B <= 160 B!
+    let mut slabs = [[0u8; 160]; 64];
+    let mut pending_meta: [(usize, usize, usize); 64] = [(0, 0, 0); 64];
+    let mut pending_len = 0usize;
+    let key_at = |i: usize| &entries[i].0;
+
+    for i in 0..n {
+        let d = leaf_parent_branch_depth(i, n, &key_at);
+        let rem = entries[i].0.slice(d + 1, 64);
+        let mut rlp_buf = [0u8; 112];
+        let val_rlp = entries[i].1.encode_rlp_stack(&mut rlp_buf);
+        let (start, end) = encode_leaf_rlp_into(&rem, val_rlp, &mut slabs[pending_len]);
+        let len = end - start;
+        if len < 32 {
+            let mut bytes = [0u8; 31];
+            bytes[..len].copy_from_slice(&slabs[pending_len][start..end]);
+            out[i] = MptChildRef::Inline {
+                len: len as u8,
+                bytes,
+            };
+        } else {
+            pending_meta[pending_len] = (i, start, end);
+            pending_len += 1;
+        }
+    }
+
+    if pending_len > 0 {
+        let mut refs: [&[u8]; 64] = [&[]; 64];
+        let mut hashes = [H256::ZERO; 64];
+        for idx in 0..pending_len {
+            let (_, start, end) = pending_meta[idx];
+            refs[idx] = &slabs[idx][start..end];
+        }
+        keccak256_batch(&refs[..pending_len], &mut hashes[..pending_len]);
+        for idx in 0..pending_len {
+            let (entry_idx, _, _) = pending_meta[idx];
+            out[entry_idx] = MptChildRef::Hash(hashes[idx]);
+        }
+    }
+}
+
+/// Heap-arena SIMD batch leaf hasher for `> 64` sorted accounts.
+fn precompute_account_leaf_refs_simd_vec(entries: &[(NibblePath, AccountState)]) -> Vec<MptChildRef> {
+    let n = entries.len();
+    let mut out = vec![MptChildRef::Empty; n];
+    let mut slabs: Vec<[u8; 160]> = Vec::with_capacity(n);
+    let mut pending_meta: Vec<(usize, usize, usize)> = Vec::with_capacity(n);
+    let key_at = |i: usize| &entries[i].0;
+
+    for i in 0..n {
+        let d = leaf_parent_branch_depth(i, n, &key_at);
+        let rem = entries[i].0.slice(d + 1, 64);
+        let mut rlp_buf = [0u8; 112];
+        let val_rlp = entries[i].1.encode_rlp_stack(&mut rlp_buf);
+        let mut buf = [0u8; 160];
+        let (start, end) = encode_leaf_rlp_into(&rem, val_rlp, &mut buf);
+        let len = end - start;
+        if len < 32 {
+            let mut bytes = [0u8; 31];
+            bytes[..len].copy_from_slice(&buf[start..end]);
+            out[i] = MptChildRef::Inline {
+                len: len as u8,
+                bytes,
+            };
+        } else {
+            slabs.push(buf);
+            pending_meta.push((i, start, end));
+        }
+    }
+
+    if !pending_meta.is_empty() {
+        let refs: Vec<&[u8]> = slabs
+            .iter()
+            .zip(pending_meta.iter())
+            .map(|(buf, &(_, start, end))| &buf[start..end])
+            .collect();
+        let mut hashes = vec![H256::ZERO; refs.len()];
+        keccak256_batch(&refs, &mut hashes);
+        for (&(entry_idx, _, _), h) in pending_meta.iter().zip(hashes) {
+            out[entry_idx] = MptChildRef::Hash(h);
+        }
+    }
+    out
+}
+
+/// Stack-only SIMD batch leaf hasher for `<= 64` sorted storage slots (`0` heap allocations!).
+fn precompute_slot_leaf_refs_simd_stack(entries: &[(NibblePath, U256)], out: &mut [MptChildRef]) {
+    let n = entries.len();
+    // Max storage slot leaf RLP = 3 (list) + 34 (HP) + 1 (val hdr) + 33 (U256 RLP) = 71 B <= 80 B!
+    let mut slabs = [[0u8; 80]; 64];
+    let mut pending_meta: [(usize, usize, usize); 64] = [(0, 0, 0); 64];
+    let mut pending_len = 0usize;
+    let key_at = |i: usize| &entries[i].0;
+
+    for i in 0..n {
+        let d = leaf_parent_branch_depth(i, n, &key_at);
+        let rem = entries[i].0.slice(d + 1, 64);
+        let mut rlp_buf = [0u8; 33];
+        let val_rlp = rlp_encode_u256_stack(&entries[i].1, &mut rlp_buf);
+        let (start, end) = encode_leaf_rlp_into(&rem, val_rlp, &mut slabs[pending_len]);
+        let len = end - start;
+        if len < 32 {
+            let mut bytes = [0u8; 31];
+            bytes[..len].copy_from_slice(&slabs[pending_len][start..end]);
+            out[i] = MptChildRef::Inline {
+                len: len as u8,
+                bytes,
+            };
+        } else {
+            pending_meta[pending_len] = (i, start, end);
+            pending_len += 1;
+        }
+    }
+
+    if pending_len > 0 {
+        let mut refs: [&[u8]; 64] = [&[]; 64];
+        let mut hashes = [H256::ZERO; 64];
+        for idx in 0..pending_len {
+            let (_, start, end) = pending_meta[idx];
+            refs[idx] = &slabs[idx][start..end];
+        }
+        keccak256_batch(&refs[..pending_len], &mut hashes[..pending_len]);
+        for idx in 0..pending_len {
+            let (entry_idx, _, _) = pending_meta[idx];
+            out[entry_idx] = MptChildRef::Hash(hashes[idx]);
+        }
+    }
+}
+
+/// Heap-arena SIMD batch leaf hasher for `> 64` sorted storage slots.
+fn precompute_slot_leaf_refs_simd_vec(entries: &[(NibblePath, U256)]) -> Vec<MptChildRef> {
+    let n = entries.len();
+    let mut out = vec![MptChildRef::Empty; n];
+    let mut slabs: Vec<[u8; 80]> = Vec::with_capacity(n);
+    let mut pending_meta: Vec<(usize, usize, usize)> = Vec::with_capacity(n);
+    let key_at = |i: usize| &entries[i].0;
+
+    for i in 0..n {
+        let d = leaf_parent_branch_depth(i, n, &key_at);
+        let rem = entries[i].0.slice(d + 1, 64);
+        let mut rlp_buf = [0u8; 33];
+        let val_rlp = rlp_encode_u256_stack(&entries[i].1, &mut rlp_buf);
+        let mut buf = [0u8; 80];
+        let (start, end) = encode_leaf_rlp_into(&rem, val_rlp, &mut buf);
+        let len = end - start;
+        if len < 32 {
+            let mut bytes = [0u8; 31];
+            bytes[..len].copy_from_slice(&buf[start..end]);
+            out[i] = MptChildRef::Inline {
+                len: len as u8,
+                bytes,
+            };
+        } else {
+            slabs.push(buf);
+            pending_meta.push((i, start, end));
+        }
+    }
+
+    if !pending_meta.is_empty() {
+        let refs: Vec<&[u8]> = slabs
+            .iter()
+            .zip(pending_meta.iter())
+            .map(|(buf, &(_, start, end))| &buf[start..end])
+            .collect();
+        let mut hashes = vec![H256::ZERO; refs.len()];
+        keccak256_batch(&refs, &mut hashes);
+        for (&(entry_idx, _, _), h) in pending_meta.iter().zip(hashes) {
+            out[entry_idx] = MptChildRef::Hash(h);
+        }
+    }
+    out
+}
+
+/// SIMD batch leaf hasher for generic `(NibblePath, Vec<u8>)` slices.
+fn precompute_flat_leaf_refs_simd(entries: &[(NibblePath, Vec<u8>)]) -> Vec<MptChildRef> {
+    let n = entries.len();
+    let mut out = vec![MptChildRef::Empty; n];
+    let mut slabs: Vec<[u8; 256]> = Vec::with_capacity(n);
+    let mut pending_meta: Vec<(usize, usize, usize)> = Vec::with_capacity(n);
+    let key_at = |i: usize| &entries[i].0;
+
+    for i in 0..n {
+        let d = leaf_parent_branch_depth(i, n, &key_at);
+        let rem = entries[i].0.slice(d + 1, 64);
+        if entries[i].1.len() <= 200 {
+            let mut buf = [0u8; 256];
+            let (start, end) = encode_leaf_rlp_into(&rem, &entries[i].1, &mut buf);
+            let len = end - start;
+            if len < 32 {
+                let mut bytes = [0u8; 31];
+                bytes[..len].copy_from_slice(&buf[start..end]);
+                out[i] = MptChildRef::Inline {
+                    len: len as u8,
+                    bytes,
+                };
+            } else {
+                slabs.push(buf);
+                pending_meta.push((i, start, end));
+            }
+        } else {
+            out[i] = encode_leaf_mpt_ref(&rem, &entries[i].1);
+        }
+    }
+
+    if !pending_meta.is_empty() {
+        let refs: Vec<&[u8]> = slabs
+            .iter()
+            .zip(pending_meta.iter())
+            .map(|(buf, &(_, start, end))| &buf[start..end])
+            .collect();
+        let mut hashes = vec![H256::ZERO; refs.len()];
+        keccak256_batch(&refs, &mut hashes);
+        for (&(entry_idx, _, _), h) in pending_meta.iter().zip(hashes) {
+            out[entry_idx] = MptChildRef::Hash(h);
+        }
+    }
+    out
+}
+
+/// Build an exact MPT Branch node over `entries[lo..hi]` using pre-hashed SIMD `leaf_refs`,
+/// also batching any sibling extension hashes (`sub_lcp > branch_depth + 1`) on the stack!
+fn compute_branch_ref_prehashed<'a, F: Fn(usize) -> &'a NibblePath>(
+    _total: usize,
+    key_at: F,
+    leaf_refs: &[MptChildRef],
+    lo: usize,
+    hi: usize,
+    branch_depth: usize,
+) -> MptChildRef {
+    compute_branch_ref_prehashed_inner(&key_at, leaf_refs, lo, hi, branch_depth)
+}
+
+fn compute_branch_ref_prehashed_inner<'a, F: Fn(usize) -> &'a NibblePath>(
+    key_at: &F,
+    leaf_refs: &[MptChildRef],
+    lo: usize,
+    hi: usize,
+    branch_depth: usize,
+) -> MptChildRef {
+    let mut branch = InlineBranchNode::default();
+    let mut ext_slabs = [[0u8; 96]; 16];
+    let mut ext_meta: [(usize, usize, usize); 16] = [(0, 0, 0); 16];
+    let mut ext_len = 0usize;
+
+    let mut i = lo;
+    while i < hi {
+        let nib = key_at(i).get(branch_depth) as usize;
+        let start = i;
+        i += 1;
+        while i < hi && key_at(i).get(branch_depth) as usize == nib {
+            i += 1;
+        }
+        if i - start == 1 {
+            branch.children[nib] = leaf_refs[start];
+        } else {
+            let sub_lcp = key_at(start).common_prefix_len(key_at(i - 1));
+            let sub_branch =
+                compute_branch_ref_prehashed_inner(key_at, leaf_refs, start, i, sub_lcp);
+            if sub_lcp > branch_depth + 1 {
+                let shared = key_at(start).slice(branch_depth + 1, sub_lcp);
+                let (s, e) =
+                    encode_extension_rlp_into(&shared, sub_branch, &mut ext_slabs[ext_len]);
+                let len = e - s;
+                if len < 32 {
+                    let mut bytes = [0u8; 31];
+                    bytes[..len].copy_from_slice(&ext_slabs[ext_len][s..e]);
+                    branch.children[nib] = MptChildRef::Inline {
+                        len: len as u8,
+                        bytes,
+                    };
+                } else {
+                    ext_meta[ext_len] = (nib, s, e);
+                    ext_len += 1;
+                }
+            } else {
+                branch.children[nib] = sub_branch;
+            }
+        }
+    }
+
+    if ext_len > 0 {
+        let mut refs: [&[u8]; 16] = [&[]; 16];
+        let mut hashes = [H256::ZERO; 16];
+        for idx in 0..ext_len {
+            let (_, s, e) = ext_meta[idx];
+            refs[idx] = &ext_slabs[idx][s..e];
+        }
+        keccak256_batch(&refs[..ext_len], &mut hashes[..ext_len]);
+        for idx in 0..ext_len {
+            let (nib, _, _) = ext_meta[idx];
+            branch.children[nib] = MptChildRef::Hash(hashes[idx]);
+        }
+    }
+
+    branch.compute_mpt_ref()
 }
 
 /// Compute the exact Ethereum MPT root hash directly from a sorted slice of `(key, rlp)` entries.
@@ -769,10 +1363,7 @@ fn combine_child_refs(prefix: NibblePath, children: &[&SubtreeSummary; 16]) -> S
         1 => children[only_idx].compact_child(),
         _ => {
             let child_depth = prefix.len() + 1;
-            let mut branch = InlineBranchNode::default();
-            for (i, ch) in children.iter().enumerate() {
-                branch.children[i] = ch.to_child_ref(child_depth);
-            }
+            let branch = resolve_16_children_simd(children, child_depth);
             SubtreeSummary::BranchAt {
                 branch_path: prefix,
                 branch_ref: branch.compute_mpt_ref(),
@@ -782,7 +1373,7 @@ fn combine_child_refs(prefix: NibblePath, children: &[&SubtreeSummary; 16]) -> S
 }
 
 /// Combine a full flat slice of `16^depth` bucket summaries (`depth >= 1`) bottom-up into the
-/// canonical 32-byte Ethereum MPT root hash.
+/// canonical 32-byte Ethereum MPT root hash (SIMD-batched across all sibling branches at each level!).
 pub fn combine_bucket_summaries_to_root(depth: usize, buckets: &[SubtreeSummary]) -> H256 {
     if depth == 0 {
         return buckets
@@ -793,15 +1384,16 @@ pub fn combine_bucket_summaries_to_root(depth: usize, buckets: &[SubtreeSummary]
     let mut cur: Vec<SubtreeSummary> = buckets.to_vec();
     for d in (0..depth).rev() {
         let parent_count = 1usize << (d * 4);
+        let groups: Vec<(NibblePath, [&SubtreeSummary; 16])> = (0..parent_count)
+            .map(|p_idx| {
+                let prefix = prefix_from_bucket_index(p_idx, d);
+                let base = p_idx * 16;
+                let children: [&SubtreeSummary; 16] = std::array::from_fn(|c| &cur[base + c]);
+                (prefix, children)
+            })
+            .collect();
         let mut next = Vec::with_capacity(parent_count);
-        for p_idx in 0..parent_count {
-            let prefix = prefix_from_bucket_index(p_idx, d);
-            let base = p_idx * 16;
-            let children: &[SubtreeSummary; 16] = cur[base..base + 16]
-                .try_into()
-                .expect("16 child summaries");
-            next.push(combine_children(prefix, children));
-        }
+        combine_child_refs_batch(&groups, &mut next);
         cur = next;
     }
     cur[0].to_root_hash()
@@ -1819,6 +2411,8 @@ impl V2StateAnchorCache {
         let mut l2_over: [Option<SubtreeSummary>; 256] = std::array::from_fn(|_| None);
         let mut dirty_l1_mask: u16 = 0;
 
+        let mut l2_indices: Vec<usize> = Vec::with_capacity(64);
+        let mut l2_groups: Vec<(NibblePath, [&SubtreeSummary; 16])> = Vec::with_capacity(64);
         for (word_idx, &word) in dirty_l2_bits.iter().enumerate() {
             let mut bits = word;
             while bits != 0 {
@@ -1837,12 +2431,20 @@ impl V2StateAnchorCache {
                         &self.level3[idx]
                     }
                 });
-                l2_over[p2] = Some(combine_child_refs(prefix, &children));
+                l2_indices.push(p2);
+                l2_groups.push((prefix, children));
                 dirty_l1_mask |= 1u16 << (p2 >> 4);
             }
         }
+        let mut l2_results = Vec::with_capacity(l2_groups.len());
+        combine_child_refs_batch(&l2_groups, &mut l2_results);
+        for (p2, summary) in l2_indices.into_iter().zip(l2_results) {
+            l2_over[p2] = Some(summary);
+        }
 
         let mut l1_final = self.level1.clone();
+        let mut l1_indices: Vec<usize> = Vec::with_capacity(16);
+        let mut l1_groups: Vec<(NibblePath, [&SubtreeSummary; 16])> = Vec::with_capacity(16);
         let mut l1_bits = dirty_l1_mask;
         while l1_bits != 0 {
             let p1 = l1_bits.trailing_zeros() as usize;
@@ -1853,7 +2455,13 @@ impl V2StateAnchorCache {
                 let idx = base + c;
                 l2_over[idx].as_ref().unwrap_or(&self.level2[idx])
             });
-            l1_final[p1] = combine_child_refs(prefix, &children);
+            l1_indices.push(p1);
+            l1_groups.push((prefix, children));
+        }
+        let mut l1_results = Vec::with_capacity(l1_groups.len());
+        combine_child_refs_batch(&l1_groups, &mut l1_results);
+        for (p1, summary) in l1_indices.into_iter().zip(l1_results) {
+            l1_final[p1] = summary;
         }
 
         combine_children(NibblePath::empty(), &l1_final).to_root_hash()
@@ -1879,23 +2487,41 @@ impl V2StateAnchorCache {
         dirty_l2.dedup();
 
         let mut dirty_l1 = Vec::with_capacity(16);
-        for &p2 in &dirty_l2 {
-            let prefix = prefix_from_bucket_index(p2, 2);
-            let ch: &[SubtreeSummary; 16] = self.level3[p2 * 16..(p2 + 1) * 16]
-                .try_into()
-                .expect("16 l3 children");
-            self.level2[p2] = combine_children(prefix, ch);
-            dirty_l1.push(p2 >> 4);
+        {
+            let l2_groups: Vec<(NibblePath, [&SubtreeSummary; 16])> = dirty_l2
+                .iter()
+                .map(|&p2| {
+                    let prefix = prefix_from_bucket_index(p2, 2);
+                    let base = p2 * 16;
+                    let ch: [&SubtreeSummary; 16] = std::array::from_fn(|c| &self.level3[base + c]);
+                    (prefix, ch)
+                })
+                .collect();
+            let mut l2_out = Vec::with_capacity(l2_groups.len());
+            combine_child_refs_batch(&l2_groups, &mut l2_out);
+            for (&p2, summary) in dirty_l2.iter().zip(l2_out) {
+                self.level2[p2] = summary;
+                dirty_l1.push(p2 >> 4);
+            }
         }
         dirty_l1.sort_unstable();
         dirty_l1.dedup();
 
-        for &p1 in &dirty_l1 {
-            let prefix = prefix_from_bucket_index(p1, 1);
-            let ch: &[SubtreeSummary; 16] = self.level2[p1 * 16..(p1 + 1) * 16]
-                .try_into()
-                .expect("16 l2 children");
-            self.level1[p1] = combine_children(prefix, ch);
+        {
+            let l1_groups: Vec<(NibblePath, [&SubtreeSummary; 16])> = dirty_l1
+                .iter()
+                .map(|&p1| {
+                    let prefix = prefix_from_bucket_index(p1, 1);
+                    let base = p1 * 16;
+                    let ch: [&SubtreeSummary; 16] = std::array::from_fn(|c| &self.level2[base + c]);
+                    (prefix, ch)
+                })
+                .collect();
+            let mut l1_out = Vec::with_capacity(l1_groups.len());
+            combine_child_refs_batch(&l1_groups, &mut l1_out);
+            for (&p1, summary) in dirty_l1.iter().zip(l1_out) {
+                self.level1[p1] = summary;
+            }
         }
         self.root = combine_children(NibblePath::empty(), &self.level1);
     }

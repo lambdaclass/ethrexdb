@@ -32,6 +32,7 @@ enum Workload {
     SessionV2,
     DeepD6V2,
     V3VsV2,
+    M14,
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +136,7 @@ fn parse_args() -> Args {
                     "session-v2" => Workload::SessionV2,
                     "deep-d6-v2" => Workload::DeepD6V2,
                     "v3-vs-v2" => Workload::V3VsV2,
+                    "m14" => Workload::M14,
                     other => panic!("unknown workload: {other}"),
                 };
             }
@@ -465,6 +467,13 @@ fn main() {
         }
         return;
     }
+    if args.workload == Workload::M14 {
+        run_m14(&db_path, &args);
+        if cleanup {
+            let _ = std::fs::remove_file(&db_path);
+        }
+        return;
+    }
 
     let t_setup = Instant::now();
     let db = if args.reuse_db && db_path.exists() {
@@ -503,7 +512,8 @@ fn main() {
         | Workload::GigagasV2
         | Workload::SessionV2
         | Workload::DeepD6V2
-        | Workload::V3VsV2 => {
+        | Workload::V3VsV2
+        | Workload::M14 => {
             unreachable!()
         }
     }
@@ -2027,6 +2037,7 @@ fn run_deep_d6_v2(db_path: &Path, args: &Args) {
             steady_pages_read as f64 / steady_cnt as f64,
         );
         db.shutdown().expect("shutdown");
+    drop(db);
         let _ = std::fs::remove_file(path);
     };
 
@@ -2174,6 +2185,7 @@ fn run_v3_vs_v2(db_path: &Path, args: &Args) {
         );
         drop(snap);
         db.shutdown().expect("shutdown");
+    drop(db);
         if !keep_file {
             let _ = std::fs::remove_file(path);
         }
@@ -2184,4 +2196,197 @@ fn run_v3_vs_v2(db_path: &Path, args: &Args) {
     let root_v2 = run_fmt("Format_v2", false, &p_v2, false);
     let root_v3 = run_fmt("Format_v3", true, db_path, args.db_path.is_some());
     assert_eq!(root_v2, root_v3, "Format v2 and Format v3 state roots MUST match!");
+}
+
+fn run_m14(db_path: &Path, args: &Args) {
+    use ethrexdb::{BulkFlatAccount, H256, keccak256_batch, simd_keccak_lanes};
+
+    // 1. Multi-Lane SIMD Keccak-256 microbench (80B leaves + 532B branches).
+    let lanes = simd_keccak_lanes();
+    let leaves: Vec<[u8; 80]> = (0..64)
+        .map(|i| std::array::from_fn(|j| ((i * 31 + j * 17) & 0xff) as u8))
+        .collect();
+    let leaf_refs: Vec<&[u8]> = leaves.iter().map(|b| b.as_slice()).collect();
+    let branches: Vec<[u8; 532]> = (0..64)
+        .map(|i| std::array::from_fn(|j| ((i * 13 + j * 29) & 0xff) as u8))
+        .collect();
+    let branch_refs: Vec<&[u8]> = branches.iter().map(|b| b.as_slice()).collect();
+    let mut out = vec![H256::ZERO; 64];
+    let iters = 10_000usize;
+
+    let t0 = Instant::now();
+    let mut s_acc = 0u8;
+    for _ in 0..iters {
+        for (i, inp) in leaf_refs.iter().enumerate() {
+            out[i] = keccak256(inp);
+        }
+        s_acc ^= out[0].as_bytes()[0];
+    }
+    let leaf_scalar_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
+    let mut v_acc = 0u8;
+    for _ in 0..iters {
+        keccak256_batch(&leaf_refs, &mut out);
+        v_acc ^= out[0].as_bytes()[0];
+    }
+    let leaf_simd_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(s_acc, v_acc);
+
+    let t2 = Instant::now();
+    for _ in 0..iters {
+        for (i, inp) in branch_refs.iter().enumerate() {
+            out[i] = keccak256(inp);
+        }
+        s_acc ^= out[0].as_bytes()[0];
+    }
+    let br_scalar_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+    let t3 = Instant::now();
+    for _ in 0..iters {
+        keccak256_batch(&branch_refs, &mut out);
+        v_acc ^= out[0].as_bytes()[0];
+    }
+    let br_simd_ms = t3.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(s_acc, v_acc);
+
+    println!(
+        "M14 Keccak-SIMD (lanes={lanes}, 640k hashes) | 80B leaf: scalar={leaf_scalar_ms:.2}ms simd={leaf_simd_ms:.2}ms ({:.2}x) | 532B branch: scalar={br_scalar_ms:.2}ms simd={br_simd_ms:.2}ms ({:.2}x)",
+        leaf_scalar_ms / leaf_simd_ms,
+        br_scalar_ms / br_simd_ms,
+    );
+
+    // 2. Empty-SLOAD rejection benchmark on Format v3 mega-contract DB (`O_DIRECT` or chosen backend).
+    let num_slots = args.num_slots.max(100_000);
+    let num_contracts = 4usize;
+    let slots_per_c = num_slots / num_contracts;
+    let mut contracts: Vec<AccountHash> = (0..num_contracts)
+        .map(|i| {
+            let mut b = [0u8; 32];
+            b[0..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            AccountHash(keccak256(&b))
+        })
+        .collect();
+    contracts.sort_unstable();
+
+    let mut bulk_accounts: Vec<BulkFlatAccount> = Vec::with_capacity(num_contracts);
+    for (ci, &acct) in contracts.iter().enumerate() {
+        let mut slots = Vec::with_capacity(slots_per_c);
+        for s in 0..slots_per_c {
+            let mut b = [0u8; 32];
+            b[0..8].copy_from_slice(&(ci as u64).to_be_bytes());
+            b[8..16].copy_from_slice(&(s as u64).to_be_bytes());
+            slots.push((SlotHash(keccak256(&b)), U256::from((s + 1) as u64)));
+        }
+        slots.sort_unstable_by_key(|(s, _)| *s);
+        bulk_accounts.push((
+            acct,
+            AccountState {
+                nonce: 1,
+                balance: U256::from(1000u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            slots,
+        ));
+    }
+
+    let bhash0 = keccak256(b"m14-genesis");
+    let cfg = Config {
+        cache_bytes: 8 * 1024 * 1024,
+        row_cache_bytes: 0,
+        owner_gen_cache_bytes: 0,
+        pin_upper_branches: true,
+        ring_capacity: 16,
+        overlay_budget_bytes: 64 * 1024 * 1024,
+        auto_checkpoint: false,
+        async_checkpoint: false,
+        checkpoint_lag: Some(16),
+        max_pending_sealed: 16,
+    };
+    let store = open_store(args.backend, db_path, true, args.queue_depth, args.workers);
+    let (db, _bstats, _root) = Database::bulk_load_v3_streaming(
+        store,
+        cfg,
+        0,
+        bhash0,
+        BulkConfig::default(),
+        bulk_accounts.into_iter().map(Ok::<_, ethrexdb::BulkError>),
+    )
+    .expect("bulk_load_v3_streaming");
+    let sflt_path = db_path.with_extension("sflt");
+    let t_bld = Instant::now();
+    let fstats = db
+        .build_storage_filter(4 * 1024 * 1024, 0)
+        .expect("build_storage_filter");
+    let build_ms = t_bld.elapsed().as_secs_f64() * 1000.0;
+    let t_save = Instant::now();
+    assert!(db.save_storage_filter(&sflt_path).expect("save sflt"));
+    let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
+    db.shutdown().expect("shutdown");
+    drop(db);
+
+    let probes: Vec<(AccountHash, SlotHash)> = (0..10_000usize)
+        .map(|i| {
+            let acct = contracts[i % num_contracts];
+            let mut b = [0u8; 32];
+            b[0..8].copy_from_slice(&0xdead_beef_u64.to_be_bytes());
+            b[8..16].copy_from_slice(&(i as u64).to_be_bytes());
+            (acct, SlotHash(keccak256(&b)))
+        })
+        .collect();
+
+    // Run A: Cold reopen WITHOUT StorageSlotFilter
+    let store_a = open_store(args.backend, db_path, false, args.queue_depth, args.workers);
+    let db_a = Database::open(store_a, cfg).expect("open A");
+    let snap_a = db_a.begin_read(At::Head).expect("snap A");
+    let io_a0 = db_a.io_stats();
+    let ta = Instant::now();
+    for &(acct, slot) in &probes {
+        assert_eq!(snap_a.storage(acct, slot).expect("sload A"), None);
+    }
+    let dt_a_ms = ta.elapsed().as_secs_f64() * 1000.0;
+    let reads_a = db_a.io_stats().read_calls - io_a0.read_calls;
+    drop(snap_a);
+    db_a.shutdown().expect("shutdown A");
+    drop(db_a);
+
+    // Run B: Cold reopen WITH StorageSlotFilter loaded from `.sflt` sidecar!
+    let store_b = open_store(args.backend, db_path, false, args.queue_depth, args.workers);
+    let db_b = Database::open(store_b, cfg).expect("open B");
+    let t_load = Instant::now();
+    let loaded = db_b
+        .load_storage_filter(&sflt_path)
+        .expect("load sflt")
+        .expect("sidecar valid");
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let snap_b = db_b.begin_read(At::Head).expect("snap B");
+    let io_b0 = db_b.io_stats();
+    let tb = Instant::now();
+    for &(acct, slot) in &probes {
+        assert_eq!(snap_b.storage(acct, slot).expect("sload B"), None);
+    }
+    let dt_b_ms = tb.elapsed().as_secs_f64() * 1000.0;
+    let reads_b = db_b.io_stats().read_calls - io_b0.read_calls;
+    let after_stats = db_b.storage_filter_stats().unwrap();
+    drop(snap_b);
+    db_b.shutdown().expect("shutdown B");
+    drop(db_b);
+    let _ = std::fs::remove_file(&sflt_path);
+
+    println!(
+        "M14 Empty-SLOAD ({num_slots} slots, {:?}, 10k cold absent SLOADs) | build={build_ms:.1}ms save={save_ms:.1}ms load={load_ms:.1}ms mem={:.1}KiB ({} slots)",
+        args.backend,
+        fstats.memory_bytes as f64 / 1024.0,
+        loaded.covered_slots,
+    );
+    println!(
+        "  NO-FILTER: {dt_a_ms:.2}ms ({:.2}us/op) io_reads={reads_a} | WITH-FILTER: {dt_b_ms:.2}ms ({:.2}us/op) io_reads={reads_b} | speedup={:.1}x io_reduction={:.2}% (rejects={}/{})",
+        dt_a_ms * 1000.0 / probes.len() as f64,
+        dt_b_ms * 1000.0 / probes.len() as f64,
+        dt_a_ms / dt_b_ms,
+        (1.0 - (reads_b as f64 / reads_a.max(1) as f64)) * 100.0,
+        after_stats.rejects,
+        after_stats.checks,
+    );
 }

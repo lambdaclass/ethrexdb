@@ -10,12 +10,14 @@ pub mod db;
 pub mod diff;
 pub mod ethrex_adapter;
 pub mod io;
+pub mod keccak_simd;
 pub mod key;
 pub mod merkle_v2;
 pub mod page;
 pub mod ring;
 pub mod row_cache;
 pub mod sim;
+pub mod storage_filter;
 pub mod tree;
 
 pub use alloc::{AllocError, AuditReport, PageLifetime};
@@ -44,6 +46,7 @@ pub use io::uring::{
     RECOMMENDED_ETHREX_WORKERS,
 };
 pub use io::{IoError, IoStatsSnapshot, PageStore, ReadBatch, WritePage};
+pub use keccak_simd::{keccak256_batch, simd_keccak_lanes};
 pub use key::{
     AccountHash, DbKey, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, KeyError, KeyTag, NibblePath,
     SlotHash, U256, hash_address, hash_slot, keccak256,
@@ -57,4 +60,5 @@ pub use page::{
 };
 pub use ring::{BlockId, RingError};
 pub use row_cache::{HotRowCache, RowCacheStats};
+pub use storage_filter::{StorageFilterStats, StorageSlotFilter};
 pub use tree::{CompactionReport, MutationMetrics, TraversalStats, TreeError, TreeStats};

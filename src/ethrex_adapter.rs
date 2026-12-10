@@ -448,6 +448,39 @@ impl EthrexStateStore {
     }
 
     #[inline]
+    pub fn build_storage_filter(
+        &self,
+        max_budget_bytes: usize,
+        min_contract_slots: u64,
+    ) -> Result<crate::storage_filter::StorageFilterStats> {
+        self.db
+            .build_storage_filter(max_budget_bytes, min_contract_slots)
+    }
+
+    #[inline]
+    pub fn save_storage_filter(&self, path: &std::path::Path) -> Result<bool> {
+        self.db.save_storage_filter(path)
+    }
+
+    #[inline]
+    pub fn load_storage_filter(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Option<crate::storage_filter::StorageFilterStats>> {
+        self.db.load_storage_filter(path)
+    }
+
+    #[inline]
+    pub fn clear_storage_filter(&self) {
+        self.db.clear_storage_filter();
+    }
+
+    #[inline]
+    pub fn storage_filter_stats(&self) -> Option<crate::storage_filter::StorageFilterStats> {
+        self.db.storage_filter_stats()
+    }
+
+    #[inline]
     pub fn checkpoint_through(&self, block_hash: H256) -> Result<Durable> {
         self.db.checkpoint_through(block_hash)
     }

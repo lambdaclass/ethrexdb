@@ -18,7 +18,7 @@ pub mod row_cache;
 pub mod sim;
 pub mod tree;
 
-pub use alloc::{AllocError, AuditReport};
+pub use alloc::{AllocError, AuditReport, PageLifetime};
 pub use bulk::{
     BulkConfig, BulkError, BulkLoadStats, BulkRecord, DEFAULT_BULK_BRANCH_FILL,
     DEFAULT_BULK_LEAF_FILL, DEFAULT_BULK_WRITE_BATCH_PAGES,

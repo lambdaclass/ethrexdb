@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::alloc::EpochAllocator;
+use crate::alloc::{EpochAllocator, PageLifetime};
 use crate::cache::{CacheKey, FastBuildHasher, S3FifoPageCache};
 use crate::io::{IoError, PageStore};
-use crate::key::{AccountHash, DbKey};
+use crate::key::{AccountHash, DbKey, KeyTag};
 use crate::page::{
     AlignedPage, KvPageView, PAGE_SIZE, PageError, PageId, PageKind, PageRef, ParsedBranch,
     encode_branch_page, encode_data_page, encoded_directory_page_bytes,
@@ -1959,6 +1959,12 @@ impl<'a> CowTx<'a> {
     }
 
     /// Plan bottom-up PageId allocation for every reachable dirty node without encoding yet.
+    ///
+    /// When `lifetime_partition` is `true` (normal CoW checkpoints), applies PVLDB '26 hot/cold
+    /// physical LBA grouping by deathtime: `BranchPage`s and anchor/trie-bearing `DataPage`s draw
+    /// from `PageLifetime::Hot`, while pure `FlatAccount`/`FlatStorage` leaves draw from
+    /// `PageLifetime::Cold`. Online compaction sets `lifetime_partition = false` to maximize
+    /// low-hole tail packing and physical file truncation.
     fn plan_finalize(
         &mut self,
         handle: NodeHandle,
@@ -1966,6 +1972,7 @@ impl<'a> CowTx<'a> {
         new_gen: u64,
         safe_floor: u64,
         pending: &mut Vec<PendingEncode>,
+        lifetime_partition: bool,
     ) -> PageRef {
         match handle {
             NodeHandle::Committed(r) => r,
@@ -1973,7 +1980,25 @@ impl<'a> CowTx<'a> {
                 let node = self.scratch[sid].take().expect("dirty scratch present");
                 match node {
                     MutableNode::Data { entries } => {
-                        let pid = allocator.alloc_one(safe_floor);
+                        let pid = if lifetime_partition {
+                            let is_hot = entries.iter().any(|(k, _)| {
+                                matches!(
+                                    k.tag,
+                                    KeyTag::StateMerkleAnchor
+                                        | KeyTag::StorageMerkleAnchor
+                                        | KeyTag::StateNode
+                                        | KeyTag::StorageNode
+                                )
+                            });
+                            let lt = if is_hot {
+                                PageLifetime::Hot
+                            } else {
+                                PageLifetime::Cold
+                            };
+                            allocator.alloc_one_with_lifetime(safe_floor, lt)
+                        } else {
+                            allocator.alloc_one(safe_floor)
+                        };
                         let own_ref = PageRef::new(pid, new_gen);
                         pending.push(PendingEncode::Data { own_ref, entries });
                         own_ref
@@ -1983,15 +2008,31 @@ impl<'a> CowTx<'a> {
                         leftmost,
                         entries,
                     } => {
-                        let new_leftmost =
-                            self.plan_finalize(leftmost, allocator, new_gen, safe_floor, pending);
+                        let new_leftmost = self.plan_finalize(
+                            leftmost,
+                            allocator,
+                            new_gen,
+                            safe_floor,
+                            pending,
+                            lifetime_partition,
+                        );
                         let mut new_entries = Vec::with_capacity(entries.len());
                         for (k, child) in entries {
-                            let cr =
-                                self.plan_finalize(child, allocator, new_gen, safe_floor, pending);
+                            let cr = self.plan_finalize(
+                                child,
+                                allocator,
+                                new_gen,
+                                safe_floor,
+                                pending,
+                                lifetime_partition,
+                            );
                             new_entries.push((k, cr));
                         }
-                        let pid = allocator.alloc_one(safe_floor);
+                        let pid = if lifetime_partition {
+                            allocator.alloc_one_with_lifetime(safe_floor, PageLifetime::Hot)
+                        } else {
+                            allocator.alloc_one(safe_floor)
+                        };
                         let own_ref = PageRef::new(pid, new_gen);
                         pending.push(PendingEncode::Branch {
                             level,
@@ -2015,9 +2056,17 @@ impl<'a> CowTx<'a> {
         new_gen: u64,
         safe_floor: u64,
         dirty_pages: &mut Vec<(PageId, AlignedPage)>,
+        lifetime_partition: bool,
     ) -> Result<PageRef, TreeError> {
         let mut pending = Vec::new();
-        let root_ref = self.plan_finalize(handle, allocator, new_gen, safe_floor, &mut pending);
+        let root_ref = self.plan_finalize(
+            handle,
+            allocator,
+            new_gen,
+            safe_floor,
+            &mut pending,
+            lifetime_partition,
+        );
         if pending.is_empty() {
             return Ok(root_ref);
         }
@@ -2134,7 +2183,7 @@ pub fn build_initial_tree(
     }
 
     let mut dirty_pages = Vec::new();
-    let new_root = tx.finalize(cur_root, allocator, generation, 0, &mut dirty_pages)?;
+    let new_root = tx.finalize(cur_root, allocator, generation, 0, &mut dirty_pages, true)?;
     tx.metrics.dirty_pages = dirty_pages.len() as u64;
     Ok(TreeCommitOutput {
         new_root,
@@ -2200,7 +2249,14 @@ pub fn apply_mutations(
 
     // 3. Finalize surviving dirty pages bottom-up.
     let mut dirty_pages = Vec::new();
-    let new_root = tx.finalize(cur_root, allocator, new_gen, safe_floor, &mut dirty_pages)?;
+    let new_root = tx.finalize(
+        cur_root,
+        allocator,
+        new_gen,
+        safe_floor,
+        &mut dirty_pages,
+        true,
+    )?;
     tx.metrics.dirty_pages = dirty_pages.len() as u64;
     tx.metrics.retired_pages = tx.retired_pages.len() as u64;
 
@@ -2415,7 +2471,14 @@ pub fn compact_underfilled(
 
     let collapsed = tx.collapse_root(new_handle)?;
     let mut dirty_pages = Vec::new();
-    let new_root = tx.finalize(collapsed, allocator, new_gen, safe_floor, &mut dirty_pages)?;
+    let new_root = tx.finalize(
+        collapsed,
+        allocator,
+        new_gen,
+        safe_floor,
+        &mut dirty_pages,
+        false,
+    )?;
     tx.metrics.dirty_pages = dirty_pages.len() as u64;
     tx.metrics.retired_pages = tx.retired_pages.len() as u64;
     tx.metrics.merges += pages_merged;

@@ -1304,10 +1304,25 @@ impl V2DeepAnchorCache {
         if cache_bytes == 0 {
             return None;
         }
-        let (d4, d5_total, stor_total) = if cache_bytes >= 900 * 1024 * 1024 {
-            // 500 GB Mainnet / SIGMA / UTILITY (`>= 900 MiB`, incl. `1 GiB` hybrid `1,016 MiB`
-            // and `2 GiB`!): full 65,536 direct-indexed `D = 4` table + `65,536` hot `D = 5`
-            // state & `65,536` hot `D = 0..5` storage anchors (~25-35 MiB total, lazily grown!).
+        let (d4, d5_total, stor_total) = if cache_bytes >= 4 * 1024 * 1024 * 1024 {
+            // Large Mainnet / UTILITY (`>= 4 GiB`, e.g. 4–12 GiB matching RocksDB's block cache!):
+            // full 65,536 direct-indexed `D = 4` table + `262,144` SIEVE `D = 5` state & `262,144`
+            // SIEVE `D = 0..5` storage anchors (~100–140 MiB max if completely filled, lazily grown!).
+            let direct: Vec<RwLock<D4DirectShard>> = (0..D4_DIRECT_SHARDS)
+                .map(|_| RwLock::new(D4DirectShard::new()))
+                .collect();
+            (D4AnchorStore::Direct(direct), 262_144usize, 262_144usize)
+        } else if cache_bytes >= 2 * 1024 * 1024 * 1024 {
+            // Multi-GiB Mainnet / SIGMA (`2..4 GiB`): full 65,536 direct-indexed `D = 4` table
+            // + `131,072` SIEVE `D = 5` state & `131,072` SIEVE `D = 0..5` storage anchors!
+            let direct: Vec<RwLock<D4DirectShard>> = (0..D4_DIRECT_SHARDS)
+                .map(|_| RwLock::new(D4DirectShard::new()))
+                .collect();
+            (D4AnchorStore::Direct(direct), 131_072usize, 131_072usize)
+        } else if cache_bytes >= 900 * 1024 * 1024 {
+            // 500 GB Mainnet / SIGMA (`900 MiB..2 GiB`, incl. `1 GiB` hybrid `1,016 MiB`):
+            // full 65,536 direct-indexed `D = 4` table + `65,536` hot `D = 5` state & `65,536`
+            // hot `D = 0..5` storage anchors (~25–35 MiB total, lazily grown!).
             let direct: Vec<RwLock<D4DirectShard>> = (0..D4_DIRECT_SHARDS)
                 .map(|_| RwLock::new(D4DirectShard::new()))
                 .collect();

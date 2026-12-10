@@ -271,20 +271,43 @@ impl Config {
         self.checkpoint_lag.unwrap_or(self.ring_capacity)
     }
 
+    /// Convenience preset for real 500 GB Ethereum Mainnet nodes (`SIGMA` 4–8 GiB or `UTILITY`
+    /// 8–12+ GiB, matching RocksDB's multi-GiB block cache budget with ~32× denser decoded hot rows,
+    /// `75%` `H = 5` branch pinning, and multi-GiB `V2DeepAnchorCache` auto-scaling).
+    pub fn recommended_mainnet(total_cache_bytes: usize) -> Self {
+        Self {
+            cache_bytes: total_cache_bytes,
+            row_cache_bytes: 0,
+            owner_gen_cache_bytes: 0,
+            pin_upper_branches: true,
+            async_checkpoint: true,
+            checkpoint_lag: Some(16),
+            max_pending_sealed: 32,
+            ..Default::default()
+        }
+    }
+
     /// Effective `(page_cache_bytes, row_cache_bytes, owner_gen_cache_bytes)` RAM budgets.
     ///
     /// When a caller configures only `cache_bytes` (leaving both `row_cache_bytes` and
     /// `owner_gen_cache_bytes` at `0`), we automatically carve decoded tiers strictly inside
-    /// `cache_bytes` (zero extra RAM):
-    /// - `cache_bytes >= 32 MiB`: 15% (capped at 64 MiB) for `HotRowCache` (~90 ns/op hot
-    ///   accounts & storage slots) + 5% (capped at 16 MiB) for `OwnerGen` (~56 B/contract,
-    ///   eliminating the second B+ tree walk on cold slots and non-root storage trie nodes).
+    /// `cache_bytes` (zero extra RAM; all tiers grow lazily on demand):
+    /// - `cache_bytes >= 512 MiB` (Multi-GiB Mainnet / `SIGMA` / `UTILITY`): 15% (capped at
+    ///   `512 MiB` ≈ `3.5M` decoded hot accounts/slots, equivalent to `10+ GiB` of RocksDB 8 KiB
+    ///   blocks!) for SIEVE `HotRowCache` + 5% (capped at `128 MiB` ≈ `2.3M` contract incarnations)
+    ///   for `OwnerGen`, leaving `80%+` for `S3FifoPageCache` (with `75%` `H = 5` branch pinning).
+    /// - `32 MiB <= cache_bytes < 512 MiB`: 15% (capped at `64 MiB`) for `HotRowCache` + 5%
+    ///   (capped at `16 MiB`) for `OwnerGen`.
     /// - `16 MiB <= cache_bytes < 32 MiB`: 5% for `OwnerGen` only.
     /// - `cache_bytes < 16 MiB`: exact `cache_bytes` preserved untouched.
     #[inline]
     pub fn effective_cache_budgets(&self) -> (usize, usize, usize) {
         if self.row_cache_bytes == 0 && self.owner_gen_cache_bytes == 0 {
-            if self.cache_bytes >= 32 * 1024 * 1024 {
+            if self.cache_bytes >= 512 * 1024 * 1024 {
+                let row = ((self.cache_bytes / 20) * 3).min(512 * 1024 * 1024);
+                let og = (self.cache_bytes / 20).min(128 * 1024 * 1024);
+                (self.cache_bytes - row - og, row, og)
+            } else if self.cache_bytes >= 32 * 1024 * 1024 {
                 let row = ((self.cache_bytes / 20) * 3).min(64 * 1024 * 1024);
                 let og = (self.cache_bytes / 20).min(16 * 1024 * 1024);
                 (self.cache_bytes - row - og, row, og)

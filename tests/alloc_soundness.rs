@@ -289,3 +289,89 @@ fn freelist_load_rejects_cycles_and_unordered_overlapping_extents() {
         Err(AllocError::ExtentsNotOrdered(6))
     ));
 }
+
+#[test]
+fn milestone12_hot_cold_lifetime_partitioning_and_multi_gib_cache_scaling() {
+    use ethrexdb::merkle_v2::V2DeepAnchorCache;
+    use ethrexdb::{Config, PageLifetime};
+
+    // 1. PVLDB '26 hot/cold physical LBA grouping in EpochAllocator:
+    //    Start with 2,048 allocated pages (`hot_zone_end == 128`). Retire both hot-zone pages
+    //    (`[10..40)`) and cold-zone pages (`[500..540)`), then allocate 20 Hot + 20 Cold pages:
+    //    every Hot allocation MUST land in `[2, hot_zone_end)` and every Cold allocation MUST land
+    //    in `[hot_zone_end, next_id)` with zero extra tail growth!
+    let mut alloc = EpochAllocator::new(2_048);
+    let mut retired = Vec::new();
+    for id in 10..40 {
+        retired.push(id);
+    }
+    for id in 500..540 {
+        retired.push(id);
+    }
+    let _ = alloc.finalize_checkpoint(&retired, 1, 0).unwrap();
+    let hot_end = alloc.hot_zone_end();
+    assert_eq!(hot_end, 128);
+    let next_before = alloc.next_id();
+
+    let mut hot_ids = Vec::new();
+    for _ in 0..20 {
+        hot_ids.push(alloc.alloc_one_with_lifetime(1, PageLifetime::Hot));
+    }
+    let mut cold_ids = Vec::new();
+    for _ in 0..20 {
+        cold_ids.push(alloc.alloc_one_with_lifetime(1, PageLifetime::Cold));
+    }
+    assert!(
+        hot_ids.iter().all(|&id| id >= 2 && id < hot_end),
+        "all Hot allocations should stay inside low hot zone [2, {hot_end}): {hot_ids:?}"
+    );
+    assert!(
+        cold_ids.iter().all(|&id| id >= hot_end && id < next_before),
+        "all Cold allocations should stay inside cold zone [{hot_end}, {next_before}): {cold_ids:?}"
+    );
+    assert_eq!(
+        alloc.next_id(),
+        next_before,
+        "lifetime partitioning must cause ZERO space amplification when free extents exist!"
+    );
+    assert!(alloc.hot_zone_reused_pages() >= 20);
+    assert!(alloc.cold_zone_reused_pages() >= 20);
+
+    // Exhaust hot zone -> subsequent Hot allocation MUST seamlessly fall back to remaining
+    // cold-zone free extents rather than extending `next_id`!
+    for _ in 0..20 {
+        let id = alloc.alloc_one_with_lifetime(1, PageLifetime::Hot);
+        assert!(id < next_before);
+    }
+    assert_eq!(alloc.next_id(), next_before);
+
+    // 2. Multi-GiB RocksDB-class cache auto-scaling (`Config::effective_cache_budgets` &
+    //    `Config::recommended_mainnet` & `V2DeepAnchorCache::new_for_cache_bytes`):
+    let gib = 1024 * 1024 * 1024usize;
+    let mib = 1024 * 1024usize;
+
+    // <= 512 MiB preserves existing 64 MiB / 16 MiB caps cleanly.
+    let (p256, r256, og256) = Config::default().cache_bytes(256 * mib).effective_cache_budgets();
+    assert_eq!(p256 + r256 + og256, 256 * mib);
+    assert_eq!(r256, (256 * mib / 20) * 3);
+    assert_eq!(og256, 256 * mib / 20);
+
+    // 4 GiB Mainnet SIGMA preset scales HotRowCache to 512 MiB + OwnerGen to 128 MiB +
+    // V2DeepAnchorCache to 262,144 SIEVE slots each!
+    let cfg4g = Config::recommended_mainnet(4 * gib);
+    let (p4, r4, og4) = cfg4g.effective_cache_budgets();
+    assert_eq!(p4 + r4 + og4, 4 * gib);
+    assert_eq!(r4, 512 * mib);
+    assert_eq!(og4, 128 * mib);
+    let deep4 = V2DeepAnchorCache::new_for_cache_bytes(4 * gib).unwrap();
+    let st4 = deep4.stats();
+    assert_eq!(st4.d4_capacity, 65_536);
+    assert_eq!(st4.d5_capacity, 262_144);
+    assert_eq!(st4.storage_capacity, 262_144);
+
+    // 2 GiB Mainnet preset scales V2DeepAnchorCache to 131,072 SIEVE slots each!
+    let deep2 = V2DeepAnchorCache::new_for_cache_bytes(2 * gib).unwrap();
+    let st2 = deep2.stats();
+    assert_eq!(st2.d5_capacity, 131_072);
+    assert_eq!(st2.storage_capacity, 131_072);
+}

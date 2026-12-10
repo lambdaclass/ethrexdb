@@ -428,7 +428,9 @@ impl S3FifoPageCache {
             };
         }
 
-        let shard_count = if total_frames >= 256 {
+        let shard_count = if total_frames >= 4_096 {
+            128
+        } else if total_frames >= 256 {
             64
         } else if total_frames >= 64 {
             16

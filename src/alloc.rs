@@ -48,7 +48,23 @@ impl AllocError {
     }
 }
 
-/// Epoch-based extent allocator with non-recursive metadata reservation per ARCHITECTURE.md §5.
+/// PVLDB '26 *"How to Write to SSDs"* page lifetime hint for physical LBA grouping by deathtime.
+///
+/// Grouping short-lived churn pages (upper `BranchPage`s, `FreeListPage`s, and frequently-rewritten
+/// Merkle anchor `DataPage`s) into a dedicated low physical offset zone `[2, hot_zone_end)` keeps
+/// standard NVMe FTL erase blocks homogenous on commodity `ext4`/`xfs` filesystems (zero ZNS or
+/// raw block devices required!), cutting internal SSD GC write amplification without pinning the
+/// file tail (`next_id`) or introducing space amplification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageLifetime {
+    /// Short-lived churn pages rewritten frequently (`BranchPage`, `FreeListPage`, Merkle anchors).
+    Hot,
+    /// Long-lived flat state leaf pages (`FlatAccount` / `FlatStorage`) untouched for many epochs.
+    Cold,
+}
+
+/// Epoch-based extent allocator with non-recursive metadata reservation per ARCHITECTURE.md §5
+/// and PVLDB '26 hot/cold physical LBA lifetime partitioning.
 #[derive(Clone, Debug)]
 pub struct EpochAllocator {
     /// Sorted, disjoint, coalesced extents (free and quarantined).
@@ -63,6 +79,10 @@ pub struct EpochAllocator {
     tail_allocated_pages: u64,
     /// Telemetry: total trailing pages reclaimed by shrinking `next_id`.
     tail_reclaimed_pages: u64,
+    /// Telemetry: hot-lifetime allocations satisfied inside `[2, hot_zone_end)`.
+    hot_zone_reused_pages: u64,
+    /// Telemetry: cold-lifetime allocations satisfied inside `[hot_zone_end, next_id)`.
+    cold_zone_reused_pages: u64,
 }
 
 impl EpochAllocator {
@@ -75,6 +95,8 @@ impl EpochAllocator {
             reused_pages: 0,
             tail_allocated_pages: 0,
             tail_reclaimed_pages: 0,
+            hot_zone_reused_pages: 0,
+            cold_zone_reused_pages: 0,
         }
     }
 
@@ -118,6 +140,8 @@ impl EpochAllocator {
             reused_pages: 0,
             tail_allocated_pages: 0,
             tail_reclaimed_pages: 0,
+            hot_zone_reused_pages: 0,
+            cold_zone_reused_pages: 0,
         })
     }
 
@@ -149,6 +173,79 @@ impl EpochAllocator {
     #[inline]
     pub fn tail_reclaimed_pages(&self) -> u64 {
         self.tail_reclaimed_pages
+    }
+
+    #[inline]
+    pub fn hot_zone_reused_pages(&self) -> u64 {
+        self.hot_zone_reused_pages
+    }
+
+    #[inline]
+    pub fn cold_zone_reused_pages(&self) -> u64 {
+        self.cold_zone_reused_pages
+    }
+
+    /// Dynamic boundary separating the low-offset hot churn zone `[2, hot_zone_end)` from the
+    /// long-lived cold leaf zone `[hot_zone_end, next_id)`.
+    ///
+    /// Reserves ~6.25% of file space (clamped to `[64, 1_048_576]` pages = `256 KiB .. 4 GiB`)
+    /// once `next_id >= 256`, keeping hot branches/anchors/freelist pages grouped inside dedicated
+    /// low-LBA NVMe erase blocks without ever pinning `next_id` during tail truncation.
+    #[inline]
+    pub fn hot_zone_end(&self) -> PageId {
+        if self.next_id < 256 {
+            2
+        } else {
+            (self.next_id / 16).clamp(64, 1_048_576)
+        }
+    }
+
+    /// Debit the first page from `self.extents[idx]`, removing the extent if exhausted.
+    #[inline]
+    fn debit_extent_start(&mut self, idx: usize) -> PageId {
+        let id = self.extents[idx].first_id;
+        self.extents[idx].first_id += 1;
+        self.extents[idx].page_count -= 1;
+        if self.extents[idx].page_count == 0 {
+            self.extents.remove(idx);
+        }
+        self.reused_pages += 1;
+        id
+    }
+
+    /// Allocate one page ID respecting PVLDB '26 hot/cold physical LBA grouping by deathtime.
+    ///
+    /// - `Hot` prefers eligible extents in `[2, hot_zone_end)`.
+    /// - `Cold` prefers eligible extents in `[hot_zone_end, next_id)`.
+    /// - Falls back seamlessly to `alloc_one(safe_floor)` if the preferred zone has no eligible
+    ///   free extent (guaranteeing **zero** extra space amplification and never splitting extents!).
+    pub fn alloc_one_with_lifetime(&mut self, safe_floor: u64, lifetime: PageLifetime) -> PageId {
+        let hot_end = self.hot_zone_end();
+        if hot_end > 2 {
+            match lifetime {
+                PageLifetime::Hot => {
+                    for idx in 0..self.extents.len() {
+                        if self.extents[idx].first_id >= hot_end {
+                            break;
+                        }
+                        if self.extents[idx].death_generation <= safe_floor {
+                            self.hot_zone_reused_pages += 1;
+                            return self.debit_extent_start(idx);
+                        }
+                    }
+                }
+                PageLifetime::Cold => {
+                    let start_idx = self.extents.partition_point(|e| e.first_id < hot_end);
+                    for idx in start_idx..self.extents.len() {
+                        if self.extents[idx].death_generation <= safe_floor {
+                            self.cold_zone_reused_pages += 1;
+                            return self.debit_extent_start(idx);
+                        }
+                    }
+                }
+            }
+        }
+        self.alloc_one(safe_floor)
     }
 
     /// Lowest `PageId` currently available for reuse (`death_generation <= safe_floor`), used by
@@ -240,7 +337,8 @@ impl EpochAllocator {
         let meta_pages_needed = self.extents.len().div_ceil(MAX_EXTENTS_PER_PAGE);
         let mut meta_ids = Vec::with_capacity(meta_pages_needed);
         for _ in 0..meta_pages_needed {
-            meta_ids.push(self.alloc_one(safe_floor));
+            // FreeListPages are rewritten on EVERY checkpoint -> group in hot LBA zone!
+            meta_ids.push(self.alloc_one_with_lifetime(safe_floor, PageLifetime::Hot));
         }
         // Debiting from starts can only preserve or reduce extent count.
         debug_assert!(self.extents.len() <= meta_pages_needed * MAX_EXTENTS_PER_PAGE);

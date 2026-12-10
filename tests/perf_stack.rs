@@ -823,12 +823,19 @@ fn auto_owner_gen_carve_stays_within_cache_budget() {
     assert_eq!(row, (def.cache_bytes / 20) * 3);
     assert_eq!(og, def.cache_bytes / 20);
 
-    // Large cache (1 GiB): HotRowCache capped at 64 MiB, OwnerGen capped at 16 MiB.
-    let big = Config::default().cache_bytes(1024 * 1024 * 1024);
-    let (page, row, og) = big.effective_cache_budgets();
-    assert_eq!(page + row + og, big.cache_bytes);
+    // Mid-large cache (448 MiB): HotRowCache capped at 64 MiB, OwnerGen capped at 16 MiB.
+    let mid_big = Config::default().cache_bytes(448 * 1024 * 1024);
+    let (page, row, og) = mid_big.effective_cache_budgets();
+    assert_eq!(page + row + og, mid_big.cache_bytes);
     assert_eq!(row, 64 * 1024 * 1024);
     assert_eq!(og, 16 * 1024 * 1024);
+
+    // Multi-GiB Mainnet cache (4 GiB): HotRowCache auto-scales up to 512 MiB, OwnerGen to 128 MiB.
+    let big = Config::default().cache_bytes(4 * 1024 * 1024 * 1024);
+    let (page, row, og) = big.effective_cache_budgets();
+    assert_eq!(page + row + og, big.cache_bytes);
+    assert_eq!(row, 512 * 1024 * 1024);
+    assert_eq!(og, 128 * 1024 * 1024);
 
     // Explicit row_cache_bytes or owner_gen_cache_bytes: caller's exact numbers respected.
     let explicit = Config::default()

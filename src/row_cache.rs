@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::cache::FastBuildHasher;
 use crate::codec::FlatAccountRow;
@@ -57,43 +57,96 @@ pub struct RowCacheStats {
     pub invalidations: u64,
 }
 
-struct ClockEntry<K, V> {
+const SIEVE_NONE: u32 = u32::MAX;
+
+struct SieveEntry<K, V> {
     key: K,
     val: V,
+    prev: u32,
+    next: u32,
     occupied: bool,
 }
 
-struct ClockShard<K, V> {
+/// NSDI '24 **SIEVE** cache eviction shard (Zhang et al., *"SIEVE is Simpler than LRU"*).
+///
+/// Uses an intrusive slab-indexed FIFO queue (`head -> next -> ... -> tail`), a sifting eviction
+/// `hand`, and a single `AtomicBool` `visited` bit per slot:
+/// - **Read hit (`get`):** zero lock promotion, zero list relinking, and **zero dirty cache-line
+///   writes** once `visited == true` (`if !visited.load(Relaxed) { visited.store(true) }`)!
+/// - **Eviction:** `hand` sweeps from `tail` toward `head`, clearing visited bits until finding an
+///   unvisited victim, naturally filtering one-hit-wonder scans with strictly lower miss ratio than
+///   LRU/Clock.
+struct SieveShard<K, V> {
     cap: usize,
-    entries: Vec<ClockEntry<K, V>>,
-    freqs: Vec<AtomicU8>,
+    entries: Vec<SieveEntry<K, V>>,
+    visited: Vec<AtomicBool>,
     index: HashMap<K, usize, FastBuildHasher>,
     free_slots: Vec<usize>,
-    hand: usize,
+    head: u32,
+    tail: u32,
+    hand: u32,
 }
 
-impl<K: Copy + Eq + std::hash::Hash + Default, V: Clone + Default> ClockShard<K, V> {
+impl<K: Copy + Eq + std::hash::Hash + Default, V: Clone + Default> SieveShard<K, V> {
     fn new(cap: usize) -> Self {
-        // Demand-grow entries/freqs/index lazily up to `cap` so unused row-cache budget commits
+        // Demand-grow entries/visited/index lazily up to `cap` so unused row-cache budget commits
         // zero RSS at startup or on small working sets!
         Self {
             cap,
             entries: Vec::new(),
-            freqs: Vec::new(),
+            visited: Vec::new(),
             index: HashMap::with_hasher(FastBuildHasher),
             free_slots: Vec::new(),
-            hand: 0,
+            head: SIEVE_NONE,
+            tail: SIEVE_NONE,
+            hand: SIEVE_NONE,
         }
     }
 
     #[inline]
     fn get(&self, key: &K) -> Option<V> {
         let &slot = self.index.get(key)?;
-        let cur = self.freqs[slot].load(Ordering::Relaxed);
-        if cur < 3 {
-            self.freqs[slot].store(cur + 1, Ordering::Relaxed);
+        if !self.visited[slot].load(Ordering::Relaxed) {
+            self.visited[slot].store(true, Ordering::Relaxed);
         }
         Some(self.entries[slot].val.clone())
+    }
+
+    #[inline]
+    fn push_head(&mut self, slot: usize) {
+        let s = slot as u32;
+        let old_head = self.head;
+        self.entries[slot].prev = SIEVE_NONE;
+        self.entries[slot].next = old_head;
+        if old_head != SIEVE_NONE {
+            self.entries[old_head as usize].prev = s;
+        } else {
+            self.tail = s;
+        }
+        self.head = s;
+    }
+
+    #[inline]
+    fn unlink(&mut self, slot: usize) {
+        let s = slot as u32;
+        let prev = self.entries[slot].prev;
+        let next = self.entries[slot].next;
+        if self.hand == s {
+            self.hand = prev;
+        }
+        if prev != SIEVE_NONE {
+            self.entries[prev as usize].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != SIEVE_NONE {
+            self.entries[next as usize].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.entries[slot].prev = SIEVE_NONE;
+        self.entries[slot].next = SIEVE_NONE;
+        self.entries[slot].occupied = false;
     }
 
     fn insert(&mut self, key: K, val: V, evictions: &AtomicU64) {
@@ -102,66 +155,71 @@ impl<K: Copy + Eq + std::hash::Hash + Default, V: Clone + Default> ClockShard<K,
         }
         if let Some(&slot) = self.index.get(&key) {
             self.entries[slot].val = val;
-            let cur = self.freqs[slot].load(Ordering::Relaxed);
-            if cur < 3 {
-                self.freqs[slot].store(cur + 1, Ordering::Relaxed);
+            if !self.visited[slot].load(Ordering::Relaxed) {
+                self.visited[slot].store(true, Ordering::Relaxed);
             }
             return;
         }
 
-        if let Some(slot) = self.free_slots.pop() {
-            self.entries[slot] = ClockEntry {
+        let slot = if let Some(slot) = self.free_slots.pop() {
+            self.entries[slot] = SieveEntry {
                 key,
                 val,
+                prev: SIEVE_NONE,
+                next: SIEVE_NONE,
                 occupied: true,
             };
-            self.freqs[slot].store(1, Ordering::Relaxed);
-            self.index.insert(key, slot);
-            return;
-        }
-
-        if self.entries.len() < self.cap {
+            self.visited[slot].store(false, Ordering::Relaxed);
+            slot
+        } else if self.entries.len() < self.cap {
             let slot = self.entries.len();
-            self.entries.push(ClockEntry {
+            self.entries.push(SieveEntry {
                 key,
                 val,
+                prev: SIEVE_NONE,
+                next: SIEVE_NONE,
                 occupied: true,
             });
-            self.freqs.push(AtomicU8::new(1));
-            self.index.insert(key, slot);
-            return;
-        }
-
-        let len = self.entries.len();
-        let slot = loop {
-            let s = self.hand;
-            self.hand = (self.hand + 1) % len;
-            let f = self.freqs[s].load(Ordering::Relaxed);
-            if f > 0 {
-                self.freqs[s].store(f - 1, Ordering::Relaxed);
+            self.visited.push(AtomicBool::new(false));
+            slot
+        } else {
+            // SIEVE eviction: sift from `hand` (or `tail`) toward `head` until `visited == false`.
+            let mut o = if self.hand != SIEVE_NONE {
+                self.hand
             } else {
-                if self.entries[s].occupied {
-                    let old_key = self.entries[s].key;
-                    self.index.remove(&old_key);
-                    evictions.fetch_add(1, Ordering::Relaxed);
-                }
-                break s;
+                self.tail
+            };
+            while self.visited[o as usize].load(Ordering::Relaxed) {
+                self.visited[o as usize].store(false, Ordering::Relaxed);
+                let p = self.entries[o as usize].prev;
+                o = if p != SIEVE_NONE { p } else { self.tail };
             }
+            let victim = o as usize;
+            self.hand = self.entries[victim].prev;
+            let old_key = self.entries[victim].key;
+            self.index.remove(&old_key);
+            self.unlink(victim);
+            evictions.fetch_add(1, Ordering::Relaxed);
+
+            self.entries[victim] = SieveEntry {
+                key,
+                val,
+                prev: SIEVE_NONE,
+                next: SIEVE_NONE,
+                occupied: true,
+            };
+            self.visited[victim].store(false, Ordering::Relaxed);
+            victim
         };
 
-        self.entries[slot] = ClockEntry {
-            key,
-            val,
-            occupied: true,
-        };
-        self.freqs[slot].store(1, Ordering::Relaxed);
+        self.push_head(slot);
         self.index.insert(key, slot);
     }
 
     fn invalidate(&mut self, key: &K, invalidations: &AtomicU64) {
         if let Some(slot) = self.index.remove(key) {
-            self.entries[slot].occupied = false;
-            self.freqs[slot].store(0, Ordering::Relaxed);
+            self.unlink(slot);
+            self.visited[slot].store(false, Ordering::Relaxed);
             self.free_slots.push(slot);
             invalidations.fetch_add(1, Ordering::Relaxed);
         }
@@ -171,18 +229,18 @@ impl<K: Copy + Eq + std::hash::Hash + Default, V: Clone + Default> ClockShard<K,
         if self.index.is_empty() {
             return;
         }
-        let mut removed = 0u64;
-        self.index.retain(|k, &mut slot| {
-            if pred(k) {
-                self.entries[slot].occupied = false;
-                self.freqs[slot].store(0, Ordering::Relaxed);
-                self.free_slots.push(slot);
-                removed += 1;
-                false
-            } else {
-                true
-            }
-        });
+        let doomed: Vec<(K, usize)> = self
+            .index
+            .iter()
+            .filter_map(|(&k, &slot)| pred(&k).then_some((k, slot)))
+            .collect();
+        let removed = doomed.len() as u64;
+        for (k, slot) in doomed {
+            self.index.remove(&k);
+            self.unlink(slot);
+            self.visited[slot].store(false, Ordering::Relaxed);
+            self.free_slots.push(slot);
+        }
         if removed > 0 {
             invalidations.fetch_add(removed, Ordering::Relaxed);
         }
@@ -192,8 +250,10 @@ impl<K: Copy + Eq + std::hash::Hash + Default, V: Clone + Default> ClockShard<K,
         self.index.clear();
         self.free_slots.clear();
         self.entries.clear();
-        self.freqs.clear();
-        self.hand = 0;
+        self.visited.clear();
+        self.head = SIEVE_NONE;
+        self.tail = SIEVE_NONE;
+        self.hand = SIEVE_NONE;
     }
 }
 
@@ -203,12 +263,12 @@ struct CachedStorageVal {
     value: Option<U256>,
 }
 
-/// Fixed-budget sharded decoded hot-row cache for accounts, storage slots, and compact
-/// `AccountHash -> Option<u64>` owner-generation incarnation tokens.
+/// Fixed-budget sharded decoded hot-row cache (NSDI '24 SIEVE eviction) for accounts, storage
+/// slots, and compact `AccountHash -> Option<u64>` owner-generation incarnation tokens.
 pub struct HotRowCache {
-    owner_gen_shards: Vec<RwLock<ClockShard<AccountHash, Option<u64>>>>,
-    account_shards: Vec<RwLock<ClockShard<AccountHash, Option<FlatAccountRow>>>>,
-    storage_shards: Vec<RwLock<ClockShard<(AccountHash, SlotHash), CachedStorageVal>>>,
+    owner_gen_shards: Vec<RwLock<SieveShard<AccountHash, Option<u64>>>>,
+    account_shards: Vec<RwLock<SieveShard<AccountHash, Option<FlatAccountRow>>>>,
+    storage_shards: Vec<RwLock<SieveShard<(AccountHash, SlotHash), CachedStorageVal>>>,
     /// Even `g * 2` = stable at disk generation `g`; odd = checkpoint invalidation in progress.
     gen_state: AtomicU64,
     budget_bytes: usize,
@@ -265,21 +325,21 @@ impl HotRowCache {
         let mut owner_gen_shards = Vec::with_capacity(og_n);
         for i in 0..og_n {
             let cap = (og_total / og_n) + usize::from(i < (og_total % og_n));
-            owner_gen_shards.push(RwLock::new(ClockShard::new(cap)));
+            owner_gen_shards.push(RwLock::new(SieveShard::new(cap)));
         }
 
         let acct_n = build_shards(acct_total);
         let mut account_shards = Vec::with_capacity(acct_n);
         for i in 0..acct_n {
             let cap = (acct_total / acct_n) + usize::from(i < (acct_total % acct_n));
-            account_shards.push(RwLock::new(ClockShard::new(cap)));
+            account_shards.push(RwLock::new(SieveShard::new(cap)));
         }
 
         let stor_n = build_shards(stor_total);
         let mut storage_shards = Vec::with_capacity(stor_n);
         for i in 0..stor_n {
             let cap = (stor_total / stor_n) + usize::from(i < (stor_total % stor_n));
-            storage_shards.push(RwLock::new(ClockShard::new(cap)));
+            storage_shards.push(RwLock::new(SieveShard::new(cap)));
         }
 
         Self {

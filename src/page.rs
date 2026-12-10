@@ -544,8 +544,12 @@ fn pack_first_u64_be(bytes: &[u8]) -> u64 {
     u64::from_be_bytes(buf)
 }
 
+const BRANCH_HINT_COUNT: usize = 16;
+
 /// Compact L1-cache-resident routing index materialized when a `BranchPage` enters
-/// `S3FifoPageCache`, turning upper-tree binary search into dense `u64` comparisons.
+/// `S3FifoPageCache`, combining LeanStore-style 16-entry inline L1 hints (VLDB '23 *"B-Trees Are
+/// Back"*) with dense 64-bit normalized key heads so upper-tree search narrows `~140` separators
+/// to `<= 9` keys in a single branchless SIMD scan before binary-searching 1 cache line!
 #[derive(Clone, Debug)]
 pub struct ParsedBranch {
     pub own_ref: PageRef,
@@ -553,6 +557,9 @@ pub struct ParsedBranch {
     pub leftmost: PageRef,
     pub prefix: NibblePath,
     dir_start: usize,
+    has_hints: bool,
+    hints: [u64; BRANCH_HINT_COUNT],
+    hint_idx: [u16; BRANCH_HINT_COUNT],
     fast_keys: Box<[u64]>,
     children: Box<[PageRef]>,
 }
@@ -594,9 +601,32 @@ impl ParsedBranch {
         };
         let target_u64 = pack_first_u64_be(target_suffix);
 
+        // LeanStore 16-entry inline L1 hints: branchless vectorizable scan narrows `[0, n)` to
+        // a single <= 9-key bracket (`<= 1` cache line in `fast_keys`) while strictly preserving
+        // full tie ranges when `fast_keys` has identical 64-bit heads!
+        let (mut lo, mut hi) = if self.has_hints {
+            let mut lt = 0usize;
+            let mut le = 0usize;
+            for &h in &self.hints {
+                lt += usize::from(h < target_u64);
+                le += usize::from(h <= target_u64);
+            }
+            let lo_bound = if lt == 0 {
+                0
+            } else {
+                self.hint_idx[lt - 1] as usize + 1
+            };
+            let hi_bound = if le == BRANCH_HINT_COUNT {
+                n
+            } else {
+                self.hint_idx[le] as usize
+            };
+            (lo_bound, hi_bound)
+        } else {
+            (0usize, n)
+        };
+
         let b = &page.0;
-        let mut lo = 0usize;
-        let mut hi = n;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let k_u64 = self.fast_keys[mid];
@@ -1445,12 +1475,25 @@ impl<'a> KvPageView<'a> {
                 &b[cell_offset + suffix_bytes..cell_offset + cell_bytes],
             ));
         }
+        let has_hints = n >= BRANCH_HINT_COUNT * 2;
+        let mut hints = [0u64; BRANCH_HINT_COUNT];
+        let mut hint_idx = [0u16; BRANCH_HINT_COUNT];
+        if has_hints {
+            for i in 0..BRANCH_HINT_COUNT {
+                let pos = ((i + 1) * n) / (BRANCH_HINT_COUNT + 1);
+                hint_idx[i] = pos as u16;
+                hints[i] = fast_keys[pos];
+            }
+        }
         Some(ParsedBranch {
             own_ref: self.header.own_ref,
             tree_level: self.header.tree_level,
             leftmost: self.header.aux_ref,
             prefix: self.prefix,
             dir_start: self.dir_start,
+            has_hints,
+            hints,
+            hint_idx,
             fast_keys: fast_keys.into_boxed_slice(),
             children: children.into_boxed_slice(),
         })

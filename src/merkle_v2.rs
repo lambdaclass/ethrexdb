@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use thiserror::Error;
@@ -996,52 +996,66 @@ pub struct V2DeepAnchorStats {
     pub storage_capacity: usize,
 }
 
+const SIEVE_NONE: u32 = u32::MAX;
+
 #[derive(Debug)]
-struct ClockAnchorEntry<K, V> {
+struct SieveAnchorEntry<K, V> {
     key: K,
     val: V,
+    prev: u32,
+    next: u32,
     occupied: bool,
 }
 
+/// NSDI '24 **SIEVE** anchor cache shard: single `AtomicBool` visited bit (zero dirty cache-line
+/// writes on repeated hot hits!), intrusive slab FIFO queue, and tail-to-head sifting eviction.
 #[derive(Debug)]
-struct ClockAnchorShard<K, V> {
+struct SieveAnchorShard<K, V> {
     cap: usize,
-    entries: Vec<ClockAnchorEntry<K, V>>,
-    freqs: Vec<AtomicU8>,
+    entries: Vec<SieveAnchorEntry<K, V>>,
+    visited: Vec<AtomicBool>,
     index: HashMap<K, usize, FastBuildHasher>,
     free_slots: Vec<usize>,
-    hand: usize,
+    head: u32,
+    tail: u32,
+    hand: u32,
 }
 
-impl<K: Copy + Eq + Hash, V: Clone> ClockAnchorShard<K, V> {
+impl<K: Copy + Eq + Hash, V: Clone> SieveAnchorShard<K, V> {
     fn new(cap: usize) -> Self {
         Self {
             cap,
             entries: Vec::new(),
-            freqs: Vec::new(),
+            visited: Vec::new(),
             index: HashMap::with_hasher(FastBuildHasher),
             free_slots: Vec::new(),
-            hand: 0,
+            head: SIEVE_NONE,
+            tail: SIEVE_NONE,
+            hand: SIEVE_NONE,
         }
     }
 
     fn clone_fresh(&self) -> Self {
         let mut entries = Vec::with_capacity(self.entries.len());
-        let mut freqs = Vec::with_capacity(self.freqs.len());
-        for (e, f) in self.entries.iter().zip(self.freqs.iter()) {
-            entries.push(ClockAnchorEntry {
+        let mut visited = Vec::with_capacity(self.visited.len());
+        for (e, v) in self.entries.iter().zip(self.visited.iter()) {
+            entries.push(SieveAnchorEntry {
                 key: e.key,
                 val: e.val.clone(),
+                prev: e.prev,
+                next: e.next,
                 occupied: e.occupied,
             });
-            freqs.push(AtomicU8::new(f.load(Ordering::Relaxed)));
+            visited.push(AtomicBool::new(v.load(Ordering::Relaxed)));
         }
         Self {
             cap: self.cap,
             entries,
-            freqs,
+            visited,
             index: self.index.clone(),
             free_slots: self.free_slots.clone(),
+            head: self.head,
+            tail: self.tail,
             hand: self.hand,
         }
     }
@@ -1049,9 +1063,8 @@ impl<K: Copy + Eq + Hash, V: Clone> ClockAnchorShard<K, V> {
     #[inline]
     fn get(&self, key: &K) -> Option<V> {
         let &slot = self.index.get(key)?;
-        let cur = self.freqs[slot].load(Ordering::Relaxed);
-        if cur < 3 {
-            self.freqs[slot].store(cur + 1, Ordering::Relaxed);
+        if !self.visited[slot].load(Ordering::Relaxed) {
+            self.visited[slot].store(true, Ordering::Relaxed);
         }
         Some(self.entries[slot].val.clone())
     }
@@ -1061,66 +1074,110 @@ impl<K: Copy + Eq + Hash, V: Clone> ClockAnchorShard<K, V> {
         self.index.contains_key(key)
     }
 
+    #[inline]
+    fn push_head(&mut self, slot: usize) {
+        let s = slot as u32;
+        let old_head = self.head;
+        self.entries[slot].prev = SIEVE_NONE;
+        self.entries[slot].next = old_head;
+        if old_head != SIEVE_NONE {
+            self.entries[old_head as usize].prev = s;
+        } else {
+            self.tail = s;
+        }
+        self.head = s;
+    }
+
+    #[inline]
+    fn unlink(&mut self, slot: usize) {
+        let s = slot as u32;
+        let prev = self.entries[slot].prev;
+        let next = self.entries[slot].next;
+        if self.hand == s {
+            self.hand = prev;
+        }
+        if prev != SIEVE_NONE {
+            self.entries[prev as usize].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != SIEVE_NONE {
+            self.entries[next as usize].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.entries[slot].prev = SIEVE_NONE;
+        self.entries[slot].next = SIEVE_NONE;
+        self.entries[slot].occupied = false;
+    }
+
     fn insert(&mut self, key: K, val: V) {
         if self.cap == 0 {
             return;
         }
         if let Some(&slot) = self.index.get(&key) {
             self.entries[slot].val = val;
-            let cur = self.freqs[slot].load(Ordering::Relaxed);
-            if cur < 3 {
-                self.freqs[slot].store(cur + 1, Ordering::Relaxed);
+            if !self.visited[slot].load(Ordering::Relaxed) {
+                self.visited[slot].store(true, Ordering::Relaxed);
             }
             return;
         }
         let slot = if let Some(s) = self.free_slots.pop() {
-            self.entries[s] = ClockAnchorEntry {
+            self.entries[s] = SieveAnchorEntry {
                 key,
                 val,
+                prev: SIEVE_NONE,
+                next: SIEVE_NONE,
                 occupied: true,
             };
-            self.freqs[s].store(1, Ordering::Relaxed);
+            self.visited[s].store(false, Ordering::Relaxed);
             s
         } else if self.entries.len() < self.cap {
             let s = self.entries.len();
-            self.entries.push(ClockAnchorEntry {
+            self.entries.push(SieveAnchorEntry {
                 key,
                 val,
+                prev: SIEVE_NONE,
+                next: SIEVE_NONE,
                 occupied: true,
             });
-            self.freqs.push(AtomicU8::new(1));
+            self.visited.push(AtomicBool::new(false));
             s
         } else {
-            let n = self.entries.len();
-            let mut victim = self.hand % n;
-            loop {
-                let f = self.freqs[victim].load(Ordering::Relaxed);
-                if f == 0 || !self.entries[victim].occupied {
-                    break;
-                }
-                self.freqs[victim].store(f - 1, Ordering::Relaxed);
-                victim = (victim + 1) % n;
+            let mut o = if self.hand != SIEVE_NONE {
+                self.hand
+            } else {
+                self.tail
+            };
+            while self.visited[o as usize].load(Ordering::Relaxed) {
+                self.visited[o as usize].store(false, Ordering::Relaxed);
+                let p = self.entries[o as usize].prev;
+                o = if p != SIEVE_NONE { p } else { self.tail };
             }
-            self.hand = (victim + 1) % n;
-            if self.entries[victim].occupied {
-                let old_key = self.entries[victim].key;
-                self.index.remove(&old_key);
-            }
-            self.entries[victim] = ClockAnchorEntry {
+            let victim = o as usize;
+            self.hand = self.entries[victim].prev;
+            let old_key = self.entries[victim].key;
+            self.index.remove(&old_key);
+            self.unlink(victim);
+
+            self.entries[victim] = SieveAnchorEntry {
                 key,
                 val,
+                prev: SIEVE_NONE,
+                next: SIEVE_NONE,
                 occupied: true,
             };
-            self.freqs[victim].store(1, Ordering::Relaxed);
+            self.visited[victim].store(false, Ordering::Relaxed);
             victim
         };
+        self.push_head(slot);
         self.index.insert(key, slot);
     }
 
     fn remove(&mut self, key: &K) {
         if let Some(slot) = self.index.remove(key) {
-            self.entries[slot].occupied = false;
-            self.freqs[slot].store(0, Ordering::Relaxed);
+            self.unlink(slot);
+            self.visited[slot].store(false, Ordering::Relaxed);
             self.free_slots.push(slot);
         }
     }
@@ -1133,8 +1190,8 @@ impl<K: Copy + Eq + Hash, V: Clone> ClockAnchorShard<K, V> {
             .collect();
         for (k, slot) in doomed {
             self.index.remove(&k);
-            self.entries[slot].occupied = false;
-            self.freqs[slot].store(0, Ordering::Relaxed);
+            self.unlink(slot);
+            self.visited[slot].store(false, Ordering::Relaxed);
             self.free_slots.push(slot);
         }
     }
@@ -1203,7 +1260,7 @@ enum D4AnchorStore {
     Direct(Vec<RwLock<D4DirectShard>>),
     /// Bounded 16-shard Clock cache for smaller RAM budgets (`< 256 MiB`).
     Bounded {
-        shards: Vec<RwLock<ClockAnchorShard<u16, SubtreeSummary>>>,
+        shards: Vec<RwLock<SieveAnchorShard<u16, SubtreeSummary>>>,
         capacity: usize,
     },
 }
@@ -1222,8 +1279,8 @@ enum D4AnchorStore {
 pub type StorageAnchorKey = (AccountHash, NibblePath);
 pub type StorageAnchorVal = Option<(u64, SubtreeSummary)>;
 pub type StorageAnchorUpdate = (StorageAnchorKey, StorageAnchorVal);
-type D5ShardVec = Vec<RwLock<ClockAnchorShard<u32, SubtreeSummary>>>;
-type StorageShardVec = Vec<RwLock<ClockAnchorShard<StorageAnchorKey, (u64, SubtreeSummary)>>>;
+type D5ShardVec = Vec<RwLock<SieveAnchorShard<u32, SubtreeSummary>>>;
+type StorageShardVec = Vec<RwLock<SieveAnchorShard<StorageAnchorKey, (u64, SubtreeSummary)>>>;
 
 #[derive(Debug)]
 pub struct V2DeepAnchorCache {
@@ -1271,8 +1328,8 @@ impl V2DeepAnchorCache {
             let stor_total = (approx_slots / 4).clamp(16, 4_096);
             let base = d4_total / DEEP_CLOCK_SHARDS;
             let rem = d4_total % DEEP_CLOCK_SHARDS;
-            let shards: Vec<RwLock<ClockAnchorShard<u16, SubtreeSummary>>> = (0..DEEP_CLOCK_SHARDS)
-                .map(|i| RwLock::new(ClockAnchorShard::new((base + usize::from(i < rem)).max(1))))
+            let shards: Vec<RwLock<SieveAnchorShard<u16, SubtreeSummary>>> = (0..DEEP_CLOCK_SHARDS)
+                .map(|i| RwLock::new(SieveAnchorShard::new((base + usize::from(i < rem)).max(1))))
                 .collect();
             let actual_d4: usize = shards.iter().map(|s| s.read().unwrap().cap).sum();
             (
@@ -1289,7 +1346,7 @@ impl V2DeepAnchorCache {
             let base = total / DEEP_CLOCK_SHARDS;
             let rem = total % DEEP_CLOCK_SHARDS;
             let shards: D5ShardVec = (0..DEEP_CLOCK_SHARDS)
-                .map(|i| RwLock::new(ClockAnchorShard::new((base + usize::from(i < rem)).max(1))))
+                .map(|i| RwLock::new(SieveAnchorShard::new((base + usize::from(i < rem)).max(1))))
                 .collect();
             let cap = shards.iter().map(|s| s.read().unwrap().cap).sum();
             (shards, cap)
@@ -1298,7 +1355,7 @@ impl V2DeepAnchorCache {
             let base = total / DEEP_CLOCK_SHARDS;
             let rem = total % DEEP_CLOCK_SHARDS;
             let shards: StorageShardVec = (0..DEEP_CLOCK_SHARDS)
-                .map(|i| RwLock::new(ClockAnchorShard::new((base + usize::from(i < rem)).max(1))))
+                .map(|i| RwLock::new(SieveAnchorShard::new((base + usize::from(i < rem)).max(1))))
                 .collect();
             let cap = shards.iter().map(|s| s.read().unwrap().cap).sum();
             (shards, cap)
@@ -1489,7 +1546,7 @@ impl V2DeepAnchorCache {
                 D4AnchorStore::Direct(next.into_iter().map(RwLock::new).collect())
             }
             D4AnchorStore::Bounded { shards, capacity } => {
-                let mut next: Vec<ClockAnchorShard<u16, SubtreeSummary>> =
+                let mut next: Vec<SieveAnchorShard<u16, SubtreeSummary>> =
                     shards.iter().map(|s| s.read().unwrap().clone_fresh()).collect();
                 for (b4, val) in d4_updates {
                     let s_idx = (b4.wrapping_mul(0x9e37) >> 4) & (DEEP_CLOCK_SHARDS - 1);
@@ -1505,7 +1562,7 @@ impl V2DeepAnchorCache {
             }
         };
 
-        let mut next_d5: Vec<ClockAnchorShard<u32, SubtreeSummary>> = self
+        let mut next_d5: Vec<SieveAnchorShard<u32, SubtreeSummary>> = self
             .d5_shards
             .iter()
             .map(|s| s.read().unwrap().clone_fresh())
@@ -1518,7 +1575,7 @@ impl V2DeepAnchorCache {
             }
         }
 
-        let mut next_stor: Vec<ClockAnchorShard<StorageAnchorKey, (u64, SubtreeSummary)>> = self
+        let mut next_stor: Vec<SieveAnchorShard<StorageAnchorKey, (u64, SubtreeSummary)>> = self
             .storage_shards
             .iter()
             .map(|s| s.read().unwrap().clone_fresh())

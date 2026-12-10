@@ -993,5 +993,133 @@ fn linux_buffered_io_uring_batched_reads_and_cross_backend_reopen() {
     db2.audit_allocator().expect("allocator audit after buffered io_uring reopen");
 }
 
+#[test]
+fn milestone11_leanstore_branch_hints_swizzled_jump_table_and_sieve_scan_resistance() {
+    use ethrexdb::page::{KvPageView, encode_branch_page};
+    use ethrexdb::{DbKey, NibblePath, PageRef};
+
+    // 1. Adversarial LeanStore 16-entry L1 hints exactness test (including identical 64-bit
+    //    `u64` prefix ties spanning multiple hint buckets!):
+    //    Build a dense 64-separator `BranchPage` where 36 consecutive separators share the EXACT
+    //    same first 10 bytes (`0xaa..aa`) and differ only at bytes 10..32 (plus normal keys
+    //    before and after!). Every single probe MUST match `KvPageView::child_for` bit-for-bit!
+    let mut seps: Vec<(DbKey, PageRef)> = Vec::with_capacity(64);
+    for i in 0u16..64 {
+        let mut raw = [0u8; 32];
+        if i < 14 {
+            raw[0] = (i as u8) * 3;
+            raw[1] = 0x11;
+        } else if i < 50 {
+            // Identical 10-byte prefix (80 bits > 64-bit fast_key -> forces multi-hint u64 ties!)
+            raw[..10].fill(0xAA);
+            raw[10] = (i - 14) as u8;
+            raw[11] = 0x55;
+        } else {
+            raw[0] = 0xCC + ((i - 50) as u8);
+            raw[1] = 0x99;
+        }
+        let key = DbKey {
+            path: NibblePath::from_packed_checked(&raw, 64).unwrap(),
+            tag: ethrexdb::KeyTag::FlatAccount,
+        };
+        seps.push((
+            key,
+            PageRef {
+                id: 100 + u64::from(i),
+                birth_generation: 1,
+            },
+        ));
+    }
+    let leftmost = PageRef {
+        id: 50,
+        birth_generation: 1,
+    };
+    let page = encode_branch_page(
+        1,
+        PageRef {
+            id: 10,
+            birth_generation: 1,
+        },
+        leftmost,
+        &seps,
+    )
+    .unwrap();
+    let view = KvPageView::decode(&page, None, None, None).unwrap();
+    let parsed = view.to_parsed_branch().expect("parsed branch");
+
+    // Probe EVERY separator, keys strictly before/after every separator, and keys inside the
+    // tied 80-bit prefix zone!
+    for (sep_key, _) in &seps {
+        assert_eq!(parsed.child_for(&page, sep_key), view.child_for(sep_key));
+    }
+    for probe_idx in 0u16..200 {
+        let mut raw = [0u8; 32];
+        if probe_idx < 80 {
+            raw[..10].fill(0xAA);
+            raw[10] = (probe_idx / 2) as u8;
+            raw[11] = if probe_idx % 2 == 0 { 0x00 } else { 0xFF };
+        } else {
+            raw = keccak256(&probe_idx.to_le_bytes()).0;
+        }
+        let k = DbKey {
+            path: NibblePath::from_packed_checked(&raw, 64).unwrap(),
+            tag: ethrexdb::KeyTag::FlatAccount,
+        };
+        assert_eq!(
+            parsed.child_for(&page, &k),
+            view.child_for(&k),
+            "ParsedBranch L1 hints disagreed with KvPageView on probe {probe_idx}"
+        );
+    }
+
+    // 2. LeanStore Pointer-Swizzled `PrefixJumpTable` + NSDI '24 SIEVE scan-resistance test!
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .row_cache_bytes(256 * 1024) // Tiny SIEVE row cache to test scan resistance!
+        .async_checkpoint(false);
+    let (db, accts, pairs) = build_populated_db(store, cfg, 600, 8);
+    db.rebuild_prefix_jump_table();
+    let (targets, min_lvl) = db.prefix_jump_table_info().expect("jump table built");
+    assert!(targets >= 1);
+    // With LeanStore pointer swizzling, `min_target_level` drops all the way to 0 (leaf!) on
+    // this 2-3 level DB — bypassing ALL upper branch cache locks!
+    assert_eq!(
+        min_lvl, 0,
+        "swizzled PrefixJumpTable should descend straight to level 0 on small/medium trees!"
+    );
+
+    // Warm 10 hot accounts in SIEVE `HotRowCache` (2 touches -> `visited = true`), then blast
+    // 500 cold one-hit-wonder accounts through the tiny row cache and verify hot accounts survive!
+    let snap = db.begin_read(At::Head).unwrap();
+    for _ in 0..2 {
+        for &a in &accts[..10] {
+            assert!(snap.get_account_direct(a).unwrap().is_some());
+        }
+    }
+    let before_hits = db.row_cache_stats().account_hits;
+    // Sequential one-hit-wonder scan of 400 cold accounts (exceeds shard capacity!)
+    for &a in &accts[100..500] {
+        assert!(snap.get_account_direct(a).unwrap().is_some());
+    }
+    // Re-read the 10 hot accounts: SIEVE sifting keeps hot visited items alive!
+    let hits_before_hot = db.row_cache_stats().account_hits;
+    for &a in &accts[..10] {
+        assert!(snap.get_account_direct(a).unwrap().is_some());
+    }
+    let hot_survived = db.row_cache_stats().account_hits - hits_before_hot;
+    assert!(
+        before_hits >= 10 && hot_survived >= 7,
+        "SIEVE should protect hot visited accounts across one-hit-wonder scans! survived={hot_survived}/10"
+    );
+
+    // Verify all storage pairs still read identically through the swizzled jump table + SIEVE!
+    for &(a, s) in pairs.iter().take(128) {
+        assert!(snap.get_storage_direct(a, s).unwrap().is_some());
+    }
+    drop(snap);
+    db.shutdown().unwrap();
+}
+
 
 

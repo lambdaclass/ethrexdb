@@ -96,7 +96,8 @@ struct Shard {
     /// Immutable shared pages: zero 4 KiB `memcpy` on reads AND on `Arc<AlignedPage>` admissions.
     frames: Vec<Option<Arc<AlignedPage>>>,
     /// Optional L1-cache-resident `ParsedBranch` materialized for admitted `BranchPage`s (`level >= 1`).
-    branches: Vec<Option<ParsedBranch>>,
+    /// Shared via `Arc` so `PrefixJumpTable` can swizzle hot upper branches with zero copies!
+    branches: Vec<Option<Arc<ParsedBranch>>>,
     /// Per-frame 2-bit hit counters (`0..=3`), updated atomically under a shared read lock.
     freqs: Vec<AtomicU8>,
     meta: Vec<FrameMeta>,
@@ -246,7 +247,7 @@ impl Shard {
         &mut self,
         key: CacheKey,
         page: Arc<AlignedPage>,
-        parsed_branch: Option<ParsedBranch>,
+        parsed_branch: Option<Arc<ParsedBranch>>,
         level: u8,
         evictions: &AtomicU64,
         promotions: &AtomicU64,
@@ -581,10 +582,26 @@ impl S3FifoPageCache {
                 shard.freqs[slot].store(cur + 1, Ordering::Relaxed);
             }
             shard.hits.fetch_add(1, Ordering::Relaxed);
-            return Some(f(page, shard.branches[slot].as_ref()));
+            return Some(f(page, shard.branches[slot].as_deref()));
         }
         shard.misses.fetch_add(1, Ordering::Relaxed);
         None
+    }
+
+    /// Non-stat-mutating zero-copy fetch of `(Arc<AlignedPage>, Option<Arc<ParsedBranch>>)` for
+    /// LeanStore-style lock-free upper-branch pointer swizzling inside `PrefixJumpTable`.
+    #[inline]
+    pub fn get_arc_and_branch(
+        &self,
+        key: CacheKey,
+    ) -> Option<(Arc<AlignedPage>, Option<Arc<ParsedBranch>>)> {
+        if self.shards.is_empty() {
+            return None;
+        }
+        let shard = self.shards[self.shard_idx(key)].read().unwrap();
+        let &slot = shard.index.get(&key)?;
+        let page = shard.frames[slot].as_ref()?;
+        Some((Arc::clone(page), shard.branches[slot].clone()))
     }
 
     /// Zero-copy admission of a verified committed `Arc<AlignedPage>` with its tree level.
@@ -597,6 +614,7 @@ impl S3FifoPageCache {
             KvPageView::from_verified_cached(&page)
                 .ok()
                 .and_then(|v| v.to_parsed_branch())
+                .map(Arc::new)
         } else {
             None
         };

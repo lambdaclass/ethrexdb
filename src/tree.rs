@@ -10,7 +10,7 @@ use crate::cache::{CacheKey, FastBuildHasher, S3FifoPageCache};
 use crate::io::{IoError, PageStore};
 use crate::key::{AccountHash, DbKey};
 use crate::page::{
-    AlignedPage, KvPageView, PAGE_SIZE, PageError, PageId, PageKind, PageRef,
+    AlignedPage, KvPageView, PAGE_SIZE, PageError, PageId, PageKind, PageRef, ParsedBranch,
     encode_branch_page, encode_data_page, encoded_directory_page_bytes,
 };
 
@@ -121,18 +121,35 @@ pub fn multi_get(
 /// `BranchPage` in 1 L2-cached array load (~2 ns), bypassing root & level-2 shard locks and
 /// binary searches completely with zero atomics across concurrent reader threads.
 #[derive(Debug)]
+struct SwizzledTarget {
+    page_ref: PageRef,
+    level: u8,
+    /// Milestone 11 (LeanStore pointer swizzling): direct immutable `Arc` references to the
+    /// cached `BranchPage` + L1-hinted `ParsedBranch` so readers descend 1 extra tree level with
+    /// ZERO `S3FifoPageCache` `RwLock` locks, ZERO `HashMap` probes, and ZERO atomics!
+    swizzled: Option<(Arc<AlignedPage>, Arc<ParsedBranch>)>,
+}
+
+/// Lock-free O(1) 16-bit prefix jump table with LeanStore-style pointer swizzling over pinned
+/// upper-tree `BranchPage`s.
+///
+/// Maps the leading 16 bits (4 nibbles) of any `DbKey` with `path.len() >= 4` directly to the
+/// deepest single `(PageRef, tree_level)` whose key range is mathematically guaranteed to cover
+/// 100% of `[min_key(bucket), max_key(bucket)]`, and when swizzled routes one additional branch
+/// level completely lock-free before touching `S3FifoPageCache`!
+#[derive(Debug)]
 pub struct PrefixJumpTable {
     pub physical_root: PageRef,
     pub root_level: u8,
-    /// Unique `(PageRef, tree_level)` targets (`<= 65_535` entries).
-    targets: Box<[(PageRef, u8)]>,
+    /// Unique `(PageRef, tree_level)` targets (`<= 65_535` entries) with optional swizzled `Arc`s.
+    targets: Box<[SwizzledTarget]>,
     /// 65,536-entry (`128 KiB`) flat table mapping 16-bit key prefix -> index into `targets`.
     buckets: Box<[u16; 65_536]>,
 }
 
 impl PrefixJumpTable {
-    /// O(1) lock-free lookup for `key`. Returns `None` for short keys (`< 4` nibbles) so callers
-    /// start at `physical_root`.
+    /// O(1) lock-free lookup for `key`, descending one extra level lock-free whenever the target
+    /// `BranchPage` is swizzled. Returns `None` for short keys (`< 4` nibbles).
     #[inline]
     pub fn lookup(&self, key: &DbKey) -> Option<(PageRef, u8)> {
         if key.path.len() < 4 {
@@ -140,8 +157,40 @@ impl PrefixJumpTable {
         }
         let b = key.path.packed_bytes();
         let bucket = u16::from_be_bytes([b[0], b[1]]) as usize;
-        let idx = self.buckets[bucket] as usize;
-        Some(self.targets[idx])
+        let target = &self.targets[self.buckets[bucket] as usize];
+        if let Some((ref page, ref branch)) = target.swizzled {
+            debug_assert!(target.level >= 1);
+            let child = branch.child_for(page, key);
+            return Some((child, target.level - 1));
+        }
+        Some((target.page_ref, target.level))
+    }
+
+    /// O(1) lock-free range start lookup for `[lo, hi]` (`lo <= hi`): returns the deepest single
+    /// `(PageRef, tree_level)` guaranteed to cover 100% of `[lo, hi]`, descending through swizzled
+    /// branches when both endpoints route to the same child without falling back to `physical_root`!
+    #[inline]
+    pub fn lookup_range(&self, lo: &DbKey, hi: &DbKey) -> Option<(PageRef, u8)> {
+        if lo.path.len() < 4 || hi.path.len() < 4 {
+            return None;
+        }
+        let b_lo = lo.path.packed_bytes();
+        let b_hi = hi.path.packed_bytes();
+        let idx_lo = self.buckets[u16::from_be_bytes([b_lo[0], b_lo[1]]) as usize] as usize;
+        let idx_hi = self.buckets[u16::from_be_bytes([b_hi[0], b_hi[1]]) as usize] as usize;
+        let t_lo = &self.targets[idx_lo];
+        let t_hi = &self.targets[idx_hi];
+        if t_lo.page_ref != t_hi.page_ref || t_lo.level != t_hi.level {
+            return None;
+        }
+        if let Some((ref page, ref branch)) = t_lo.swizzled {
+            let c_lo = branch.child_for(page, lo);
+            let c_hi = branch.child_for(page, hi);
+            if c_lo == c_hi {
+                return Some((c_lo, t_lo.level - 1));
+            }
+        }
+        Some((t_lo.page_ref, t_lo.level))
     }
 
     #[inline]
@@ -150,8 +199,23 @@ impl PrefixJumpTable {
     }
 
     #[inline]
+    pub fn swizzled_count(&self) -> usize {
+        self.targets.iter().filter(|t| t.swizzled.is_some()).count()
+    }
+
+    #[inline]
     pub fn min_target_level(&self) -> u8 {
-        self.targets.iter().map(|&(_, lvl)| lvl).min().unwrap_or(self.root_level)
+        self.targets
+            .iter()
+            .map(|t| {
+                if t.swizzled.is_some() {
+                    t.level.saturating_sub(1)
+                } else {
+                    t.level
+                }
+            })
+            .min()
+            .unwrap_or(self.root_level)
     }
 }
 
@@ -358,11 +422,6 @@ pub fn build_prefix_jump_table(
         if next_work.is_empty() || child_level == 0 {
             break;
         }
-        // Only descend another level if its branch count is small (<= 256) and cold misses <= 64,
-        // keeping build time < 0.5 ms and avoiding cold leaf-parent storms on huge DBs.
-        if next_work.len() > 256 {
-            break;
-        }
         let cold_count = next_work
             .iter()
             .filter(|&&(r, _, _, _)| {
@@ -373,16 +432,54 @@ pub fn build_prefix_jump_table(
                 })
             })
             .count();
-        if cold_count > 64 {
+        // Expand warm already-cached upper levels up to `4,096` branches (e.g. `level 2` on
+        // 500 GB `H = 5` Mainnet in `< 0.5 ms` with zero disk I/O!), while keeping cold builds
+        // strictly bounded to `<= 256` branches / `<= 64` cold disk reads!
+        let max_expand = if cold_count == 0 { 4_096 } else { 256 };
+        if next_work.len() > max_expand || cold_count > 64 {
             break;
         }
         cur_work = next_work;
     }
 
+    // Milestone 11 (LeanStore pointer swizzling): swizzle already-cached upper `BranchPage`
+    // targets (`level >= 1`) directly into `PrefixJumpTable`, strictly capped at
+    // `(cache.capacity_frames() / 8).min(4_096)` so tiny caches never over-retain frames.
+    let swizzle_budget = (cache.capacity_frames() / 8).min(4_096);
+    let mut swizzled_used = 0usize;
+    let swizzled_targets: Vec<SwizzledTarget> = targets
+        .into_iter()
+        .map(|(page_ref, level)| {
+            let swizzled = if level >= 1 && swizzled_used < swizzle_budget {
+                let ckey = CacheKey {
+                    instance_id,
+                    page_id: page_ref.id,
+                    birth_generation: page_ref.birth_generation,
+                };
+                if let Some((page, Some(branch))) = cache.get_arc_and_branch(ckey)
+                    && branch.own_ref == page_ref
+                    && branch.tree_level == level
+                {
+                    swizzled_used += 1;
+                    Some((page, branch))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            SwizzledTarget {
+                page_ref,
+                level,
+                swizzled,
+            }
+        })
+        .collect();
+
     Some(PrefixJumpTable {
         physical_root,
         root_level,
-        targets: targets.into_boxed_slice(),
+        targets: swizzled_targets.into_boxed_slice(),
         buckets,
     })
 }
@@ -2600,11 +2697,8 @@ where
         return Ok(());
     }
     let instance_id = store.instance_id();
-    let (start_ref, start_lvl) = match jump_table
-        .and_then(|jt| jt.lookup(&lo).zip(jt.lookup(&hi)))
-        .filter(|&(a, b)| a == b)
-    {
-        Some(((r, lvl), _)) => (r, Some(lvl)),
+    let (start_ref, start_lvl) = match jump_table.and_then(|jt| jt.lookup_range(&lo, &hi)) {
+        Some((r, lvl)) => (r, Some(lvl)),
         None => (physical_root, None),
     };
 
@@ -2726,11 +2820,8 @@ where
         return Ok(());
     }
     let instance_id = store.instance_id();
-    let (start_ref, start_lvl) = match jump_table
-        .and_then(|jt| jt.lookup(&lo).zip(jt.lookup(&hi)))
-        .filter(|&(a, b)| a == b)
-    {
-        Some(((r, lvl), _)) => (r, Some(lvl)),
+    let (start_ref, start_lvl) = match jump_table.and_then(|jt| jt.lookup_range(&lo, &hi)) {
+        Some((r, lvl)) => (r, Some(lvl)),
         None => (physical_root, None),
     };
 

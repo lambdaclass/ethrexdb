@@ -656,6 +656,80 @@ impl ParsedBranch {
         }
         out
     }
+
+    /// Decode a single separator `DbKey` at slot `sep_idx` directly from `page`.
+    #[inline]
+    fn sep_key(&self, page: &AlignedPage, sep_idx: usize) -> DbKey {
+        let b = &page.0;
+        let slot_off = self.dir_start + sep_idx * DIR_SLOT_BYTES;
+        let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
+        let suffix_nibbles = b[slot_off + 4] as usize;
+        let tag = KeyTag::try_from(b[slot_off + 5]).expect("validated cached branch tag");
+        let suffix_bytes = suffix_nibbles.div_ceil(2);
+        let suffix =
+            NibblePath::from_packed_checked(&b[cell_offset..cell_offset + suffix_bytes], suffix_nibbles)
+                .expect("validated cached branch suffix");
+        DbKey {
+            path: self.prefix.concat(&suffix).expect("validated cached branch path"),
+            tag,
+        }
+    }
+
+    /// Return ONLY child `(PageRef, child_lo, child_hi)` subtrees overlapping `[lo, hi]` that can
+    /// mathematically contain at least one `KeyTag::FlatAccount` key — skipping 100% of interior
+    /// mega-contract `FlatStorage` / `StorageMerkleAnchor` subtrees at the `BranchPage` level!
+    pub fn overlapping_account_children(
+        &self,
+        page: &AlignedPage,
+        lo: &DbKey,
+        hi: &DbKey,
+        parent_lo: Option<&DbKey>,
+        parent_hi: Option<&DbKey>,
+    ) -> Vec<(PageRef, Option<DbKey>, Option<DbKey>)> {
+        let n = self.children.len();
+        let i_lo = self.child_index(page, lo);
+        let i_hi = self.child_index(page, hi);
+        let mut out = Vec::with_capacity((i_hi - i_lo + 1).min(8));
+        let mut prev_sep = if i_lo == 0 {
+            parent_lo.copied()
+        } else {
+            Some(self.sep_key(page, i_lo - 1))
+        };
+        for idx in i_lo..=i_hi {
+            let next_sep = if idx < n {
+                Some(self.sep_key(page, idx))
+            } else {
+                parent_hi.copied()
+            };
+            if interval_can_contain_flat_account(prev_sep.as_ref(), next_sep.as_ref()) {
+                let child = if idx == 0 {
+                    self.leftmost
+                } else {
+                    self.children[idx - 1]
+                };
+                out.push((child, prev_sep, next_sep));
+            }
+            prev_sep = next_sep;
+        }
+        out
+    }
+}
+
+/// Returns `false` iff the half-open B+ tree child interval `[lo_sep, hi_sep)` is strictly
+/// confined within ONE contract's storage namespace (`FlatStorage`/`StorageMerkleAnchor`/
+/// `StorageNode` after `FlatAccount(A)`), proving mathematically that ZERO `KeyTag::FlatAccount`
+/// entries can exist anywhere inside that entire child subtree!
+#[inline]
+pub fn interval_can_contain_flat_account(lo_sep: Option<&DbKey>, hi_sep: Option<&DbKey>) -> bool {
+    if let (Some(lo), Some(hi)) = (lo_sep, hi_sep)
+        && lo.path.len() >= 64
+        && hi.path.len() >= 64
+        && lo.path.packed_bytes()[..32] == hi.path.packed_bytes()[..32]
+        && (lo.path.len() > 64 || (lo.tag as u8) > (KeyTag::FlatAccount as u8))
+    {
+        return false;
+    }
+    true
 }
 
 /// Compare the first `common_nibbles` of two packed high-nibble-first byte slices using
@@ -1248,6 +1322,13 @@ impl<'a> KvPageView<'a> {
         lo
     }
 
+    /// Fast 1-byte `KeyTag` lookup for directory slot `idx` without decoding `NibblePath`.
+    #[inline]
+    pub fn entry_tag(&self, idx: usize) -> KeyTag {
+        let slot_off = self.dir_start + idx * DIR_SLOT_BYTES;
+        KeyTag::try_from(self.page.0[slot_off + 5]).expect("validated page tag")
+    }
+
     /// Return all child `PageRef`s of a `BranchPage` whose key interval overlaps `[lo, hi]` using
     /// O(log n) packed-byte binary search.
     pub fn overlapping_children(&self, lo: &DbKey, hi: &DbKey) -> Vec<PageRef> {
@@ -1260,6 +1341,43 @@ impl<'a> KvPageView<'a> {
             } else {
                 out.push(PageRef::decode(self.value_at(idx - 1)));
             }
+        }
+        out
+    }
+
+    /// Return ONLY child `(PageRef, child_lo, child_hi)` subtrees overlapping `[lo, hi]` that can
+    /// mathematically contain at least one `KeyTag::FlatAccount` key.
+    pub fn overlapping_account_children(
+        &self,
+        lo: &DbKey,
+        hi: &DbKey,
+        parent_lo: Option<&DbKey>,
+        parent_hi: Option<&DbKey>,
+    ) -> Vec<(PageRef, Option<DbKey>, Option<DbKey>)> {
+        let n = self.len();
+        let i_lo = self.child_index(lo);
+        let i_hi = self.child_index(hi);
+        let mut out = Vec::with_capacity((i_hi - i_lo + 1).min(8));
+        let mut prev_sep = if i_lo == 0 {
+            parent_lo.copied()
+        } else {
+            Some(self.entry(i_lo - 1).0)
+        };
+        for idx in i_lo..=i_hi {
+            let next_sep = if idx < n {
+                Some(self.entry(idx).0)
+            } else {
+                parent_hi.copied()
+            };
+            if interval_can_contain_flat_account(prev_sep.as_ref(), next_sep.as_ref()) {
+                let child = if idx == 0 {
+                    self.header.aux_ref
+                } else {
+                    PageRef::decode(self.value_at(idx - 1))
+                };
+                out.push((child, prev_sep, next_sep));
+            }
+            prev_sep = next_sep;
         }
         out
     }

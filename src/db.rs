@@ -618,16 +618,15 @@ impl V2WorkerPool {
             return items.into_iter().map(f).collect();
         }
 
-        let chunk_size = total.div_ceil(n_chunks);
-        let mut iter = items.into_iter();
-        let mut chunks: Vec<Vec<T>> = Vec::with_capacity(n_chunks);
-        loop {
-            let chunk: Vec<T> = iter.by_ref().take(chunk_size).collect();
-            if chunk.is_empty() {
-                break;
-            }
-            chunks.push(chunk);
+        // Round-robin stripe items across chunks so expensive missed buckets / mega-contracts
+        // balance evenly across all worker cores with zero tail-straggler clumping!
+        let mut chunks: Vec<Vec<T>> = (0..n_chunks)
+            .map(|_| Vec::with_capacity(total.div_ceil(n_chunks)))
+            .collect();
+        for (i, item) in items.into_iter().enumerate() {
+            chunks[i % n_chunks].push(item);
         }
+        chunks.retain(|c| !c.is_empty());
         let local_chunk = chunks.pop().unwrap();
         let remote_count = chunks.len();
         if remote_count == 0 {
@@ -2707,6 +2706,8 @@ impl Database {
             speculative: Arc::new(Mutex::new(SpeculativeV2State::default())),
             spec_cvar: Arc::new(Condvar::new()),
             prefetched_keys: HashSet::with_hasher(FastBuildHasher),
+            acct_seq: HashMap::with_hasher(FastBuildHasher),
+            prefix_seq: HashMap::with_hasher(FastBuildHasher),
         })
     }
 
@@ -5982,7 +5983,7 @@ fn scan_state_bucket_sorted_v2(
     let (lo, hi) = bucket_account_bounds(prefix);
     let mut decode_err: Option<DbError> = None;
 
-    tree::scan_range_with_jump(
+    tree::scan_accounts_in_range(
         snap.published.disk.physical_root,
         snap.published.disk.next_id,
         lo,
@@ -5991,7 +5992,7 @@ fn scan_state_bucket_sorted_v2(
         &snap.cache,
         snap.jump_table.as_deref(),
         |key, val| {
-            if decode_err.is_some() || key.tag != KeyTag::FlatAccount {
+            if decode_err.is_some() {
                 return;
             }
             match FlatAccountRow::decode(val) {
@@ -6580,13 +6581,9 @@ fn collect_l3_overrides(snap: &ReadSnapshot) -> Result<HashMap<usize, SubtreeSum
     Ok(l3_overrides)
 }
 
-/// Push deep-split-aware co-located prefetch ranges for `acct`:
-/// - Unsplit `D = 3`: prefetch the `D = 3` flat span (~1 page).
-/// - Split `D = 3` (`SplitBranch16`) whose `D = 4` child is unsplit: prefetch the `D = 4` flat
-///   span (~1 page).
-/// - Deeply split `D = 4` (`children[c3].is_split()`, e.g., 300M-account mainnet!): NEVER prefetch
-///   all ~250 pages of `D = 4` — instead prefetch ONLY the `D = 4` & `D = 5` `Tag 4` anchor keys
-///   plus the narrow `D = 6` flat span (~1 page) and the account's own co-located `(acct, slots)`!
+/// Push deep-split-aware **account-only** prefetch ranges for `acct` (paired with
+/// `tree::prefetch_account_ranges` so interior mega-contract `FlatStorage` subtrees are NEVER
+/// read into `S3FifoPageCache` during state-bucket prefetching!).
 fn push_v2_prefetch_ranges_for_account(
     acct: AccountHash,
     anchor_cache: &V2StateAnchorCache,
@@ -6602,7 +6599,7 @@ fn push_v2_prefetch_ranges_for_account(
         let c3 = p.get(3) as usize;
         if children[c3].is_split() {
             // Deep mainnet split (`D >= 5`): prefetch `D = 4` and `D = 5` anchor keys + narrow
-            // `D = 6` leaf span (~1 single 4 KiB page!) without amplifying reads across all of D=4!
+            // `D = 6` account span (~1 single 4 KiB page!) without touching `FlatStorage`.
             let b6 = bucket_index_from_path(&p, MAX_ADAPTIVE_DEPTH);
             let tag_key = (3u64 << 60) | (b6 as u64);
             if seen.insert(tag_key) {
@@ -6616,9 +6613,7 @@ fn push_v2_prefetch_ranges_for_account(
                 }
                 let p6 = p.slice(0, MAX_ADAPTIVE_DEPTH);
                 let (lo_acct, hi_acct) = bucket_account_bounds(p6);
-                let hi_owner = AccountHash(hi_acct.path.prefix_h256().unwrap());
-                let hi_storage = DbKey::flat_storage(hi_owner, SlotHash(H256([0xffu8; 32])));
-                ranges.push((lo_acct, hi_storage));
+                ranges.push((lo_acct, hi_acct));
             }
             return;
         }
@@ -6627,9 +6622,7 @@ fn push_v2_prefetch_ranges_for_account(
         if seen.insert(tag_key) {
             let prefix = prefix_from_bucket_index(b4, 4);
             let (lo_acct, hi_acct) = bucket_account_bounds(prefix);
-            let hi_owner = AccountHash(hi_acct.path.prefix_h256().unwrap());
-            let hi_storage = DbKey::flat_storage(hi_owner, SlotHash(H256([0xffu8; 32])));
-            ranges.push((lo_acct, hi_storage));
+            ranges.push((lo_acct, hi_acct));
         }
     } else if cur_summary.is_split() {
         let b4 = bucket_index_from_path(&p, 4);
@@ -6637,18 +6630,14 @@ fn push_v2_prefetch_ranges_for_account(
         if seen.insert(tag_key) {
             let prefix = prefix_from_bucket_index(b4, 4);
             let (lo_acct, hi_acct) = bucket_account_bounds(prefix);
-            let hi_owner = AccountHash(hi_acct.path.prefix_h256().unwrap());
-            let hi_storage = DbKey::flat_storage(hi_owner, SlotHash(H256([0xffu8; 32])));
-            ranges.push((lo_acct, hi_storage));
+            ranges.push((lo_acct, hi_acct));
         }
     } else {
         let tag_key = (1u64 << 60) | (b3 as u64);
         if seen.insert(tag_key) {
             let prefix = prefix_from_bucket_index(b3, DEFAULT_STATE_ANCHOR_DEPTH);
             let (lo_acct, hi_acct) = bucket_account_bounds(prefix);
-            let hi_owner = AccountHash(hi_acct.path.prefix_h256().unwrap());
-            let hi_storage = DbKey::flat_storage(hi_owner, SlotHash(H256([0xffu8; 32])));
-            ranges.push((lo_acct, hi_storage));
+            ranges.push((lo_acct, hi_acct));
         }
     }
 }
@@ -6694,11 +6683,35 @@ pub struct V2BlockCommitSession<'a> {
     speculative: Arc<Mutex<SpeculativeV2State>>,
     spec_cvar: Arc<Condvar>,
     prefetched_keys: HashSet<u64, FastBuildHasher>,
+    acct_seq: HashMap<AccountHash, Arc<AtomicU64>, FastBuildHasher>,
+    prefix_seq: HashMap<NibblePath, Arc<AtomicU64>, FastBuildHasher>,
 }
 
 impl<'a> V2BlockCommitSession<'a> {
-    /// Non-blocking hint during `exec`: asynchronously warms co-located leaf pages for `accounts`
-    /// on the persistent Format v2 worker pool (deep-split aware through `D = 6`).
+    #[inline]
+    fn next_acct_seq(&mut self, account: AccountHash) -> (Arc<AtomicU64>, u64) {
+        let ctr = Arc::clone(
+            self.acct_seq
+                .entry(account)
+                .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+        );
+        let seq = ctr.fetch_add(1, Ordering::Relaxed) + 1;
+        (ctr, seq)
+    }
+
+    #[inline]
+    fn next_prefix_seq(&mut self, prefix: NibblePath) -> (Arc<AtomicU64>, u64) {
+        let ctr = Arc::clone(
+            self.prefix_seq
+                .entry(prefix)
+                .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+        );
+        let seq = ctr.fetch_add(1, Ordering::Relaxed) + 1;
+        (ctr, seq)
+    }
+
+    /// Non-blocking hint during `exec`: asynchronously warms account-bearing leaf pages for
+    /// `accounts` on the persistent Format v2 worker pool (skipping interior `FlatStorage` pages!).
     pub fn prefetch_touched(&mut self, accounts: &[AccountHash]) {
         if accounts.is_empty() || self.snap.cache.capacity_frames() == 0 {
             return;
@@ -6719,7 +6732,7 @@ impl<'a> V2BlockCommitSession<'a> {
         let snap = self.snap.clone();
         if let Some(ref pool) = self.db.inner.v2_pool {
             pool.spawn(Box::new(move || {
-                let _ = tree::prefetch_ranges(
+                let _ = tree::prefetch_account_ranges(
                     snap.published.disk.physical_root,
                     snap.published.disk.next_id,
                     &ranges,
@@ -6732,14 +6745,15 @@ impl<'a> V2BlockCommitSession<'a> {
     }
 
     /// Non-blocking during `exec`: record cumulative storage slot deltas for `account` and
-    /// dispatch speculative background `storage_root` computation onto `V2WorkerPool`.
+    /// dispatch speculative background `storage_root` computation onto `V2WorkerPool` (with
+    /// ~2 ns atomic superseding so stale queued versions abort immediately!).
     pub fn submit_storage_deltas(
         &mut self,
         account: AccountHash,
         slots: &[(SlotHash, Option<U256>)],
         wiped: bool,
     ) {
-        self.prefetch_touched(&[account]);
+        let (a_ctr, a_seq) = self.next_acct_seq(account);
 
         let (cur_wiped, sorted_muts) = {
             let mut st = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
@@ -6769,6 +6783,14 @@ impl<'a> V2BlockCommitSession<'a> {
         let spec = Arc::clone(&self.speculative);
         let cvar = Arc::clone(&self.spec_cvar);
         let job = move || {
+            if a_ctr.load(Ordering::Relaxed) != a_seq {
+                let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
+                st.in_flight = st.in_flight.saturating_sub(1);
+                if st.in_flight == 0 {
+                    cvar.notify_all();
+                }
+                return;
+            }
             let computed = compute_speculative_storage(&snap, account, cur_wiped, &sorted_muts);
 
             let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
@@ -6798,13 +6820,11 @@ impl<'a> V2BlockCommitSession<'a> {
 
     /// Non-blocking during `exec`: record cumulative flat account deltas (EOAs or storage-unchanged
     /// contracts) and dispatch speculative background `D = 4` / `D = 3` state sub-bucket hashing
-    /// onto `V2WorkerPool`.
+    /// onto `V2WorkerPool` (with atomic superseding and zero `FlatStorage` scan pollution!).
     pub fn submit_account_deltas(&mut self, deltas: &[(AccountHash, Option<AccountState>)]) {
         if deltas.is_empty() {
             return;
         }
-        let addrs: Vec<AccountHash> = deltas.iter().map(|&(a, _)| a).collect();
-        self.prefetch_touched(&addrs);
 
         let mut touched_prefixes: HashMap<NibblePath, Option<SubtreeSummary>, FastBuildHasher> =
             HashMap::with_hasher(FastBuildHasher);
@@ -6837,10 +6857,19 @@ impl<'a> V2BlockCommitSession<'a> {
         };
 
         for (prefix, known, raw_muts) in jobs {
+            let (p_ctr, p_seq) = self.next_prefix_seq(prefix);
             let snap = self.snap.clone();
             let spec = Arc::clone(&self.speculative);
             let cvar = Arc::clone(&self.spec_cvar);
             let job = move || {
+                if p_ctr.load(Ordering::Relaxed) != p_seq {
+                    let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
+                    st.in_flight = st.in_flight.saturating_sub(1);
+                    if st.in_flight == 0 {
+                        cvar.notify_all();
+                    }
+                    return;
+                }
                 let computed =
                     compute_speculative_state_prefix(&snap, prefix, known.as_ref(), &raw_muts);
                 let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
@@ -6868,7 +6897,8 @@ impl<'a> V2BlockCommitSession<'a> {
     }
 
     /// Non-blocking during `exec`: pre-compute BOTH a contract's `storage_root` AND its `D = 4` /
-    /// `D = 3` state sub-bucket summary in a single background task on `V2WorkerPool`!
+    /// `D = 3` state sub-bucket summary in a single background task on `V2WorkerPool` (with atomic
+    /// superseding so repeated hot-DeFi mutations never waste worker cores on stale versions!).
     pub fn submit_contract_update(
         &mut self,
         account: AccountHash,
@@ -6876,10 +6906,11 @@ impl<'a> V2BlockCommitSession<'a> {
         slots: &[(SlotHash, Option<U256>)],
         wiped: bool,
     ) {
-        self.prefetch_touched(&[account]);
-
         let (prefix, known) =
             target_speculative_state_prefix(account, &self.anchor_cache, &self.l3_overrides);
+        let (a_ctr, a_seq) = self.next_acct_seq(account);
+        let (p_ctr, p_seq) = self.next_prefix_seq(prefix);
+
         let (cur_wiped, sorted_slot_muts) = {
             let mut st = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
             let entry = st
@@ -6908,6 +6939,14 @@ impl<'a> V2BlockCommitSession<'a> {
         let spec = Arc::clone(&self.speculative);
         let cvar = Arc::clone(&self.spec_cvar);
         let job = move || {
+            if a_ctr.load(Ordering::Relaxed) != a_seq {
+                let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
+                st.in_flight = st.in_flight.saturating_sub(1);
+                if st.in_flight == 0 {
+                    cvar.notify_all();
+                }
+                return;
+            }
             let mut final_acct_state = account_state;
             if final_acct_state.is_some()
                 && (cur_wiped || !sorted_slot_muts.is_empty())
@@ -6939,23 +6978,30 @@ impl<'a> V2BlockCommitSession<'a> {
                 bmap.iter().map(|(&a, &v)| (a, v)).collect()
             };
 
-            let state_computed =
-                compute_speculative_state_prefix(&snap, prefix, known.as_ref(), &raw_muts);
-
-            let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok((sorted_muts, summary, anchors)) = state_computed {
-                st.state_results.insert(
-                    prefix,
-                    SpeculativeStateEntry {
-                        sorted_muts,
-                        summary,
-                        anchors,
-                    },
-                );
-            }
-            st.in_flight = st.in_flight.saturating_sub(1);
-            if st.in_flight == 0 {
-                cvar.notify_all();
+            if p_ctr.load(Ordering::Relaxed) == p_seq {
+                let state_computed =
+                    compute_speculative_state_prefix(&snap, prefix, known.as_ref(), &raw_muts);
+                let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok((sorted_muts, summary, anchors)) = state_computed {
+                    st.state_results.insert(
+                        prefix,
+                        SpeculativeStateEntry {
+                            sorted_muts,
+                            summary,
+                            anchors,
+                        },
+                    );
+                }
+                st.in_flight = st.in_flight.saturating_sub(1);
+                if st.in_flight == 0 {
+                    cvar.notify_all();
+                }
+            } else {
+                let mut st = spec.lock().unwrap_or_else(|e| e.into_inner());
+                st.in_flight = st.in_flight.saturating_sub(1);
+                if st.in_flight == 0 {
+                    cvar.notify_all();
+                }
             }
         };
 
@@ -6966,20 +7012,20 @@ impl<'a> V2BlockCommitSession<'a> {
         }
     }
 
-    /// Finalize the block post-exec: waits via `Condvar` for in-flight speculative jobs to finish,
+    /// Finalize the block post-exec: waits briefly via `Condvar` for in-flight speculative jobs,
     /// reuses every exact matching pre-computed contract `storage_root` AND `D = 4` / `D = 3`
-    /// state sub-bucket summary in O(1), completes any remaining delta on `V2WorkerPool`, and
-    /// publishes atomically!
+    /// state sub-bucket summary in O(1), completes any remaining delta in parallel on
+    /// `V2WorkerPool`, and publishes atomically!
     pub fn finish(self, mut update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
         update.parent = self.parent;
         update.block_number = self.block_number;
         update.block_hash = self.block_hash;
 
-        // Wait cleanly on Condvar (wakes in microseconds when last speculative task finishes;
-        // bounded at 10 ms so a pathological caller never stalls indefinitely).
+        // Wait briefly on Condvar (wakes in microseconds when last speculative task finishes;
+        // bounded at 2 ms so finish() never stalls on a slow tail job!).
         let (spec_storage, spec_state) = {
             let mut st = self.speculative.lock().unwrap_or_else(|e| e.into_inner());
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(10);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
             while st.in_flight > 0 {
                 let now = std::time::Instant::now();
                 if now >= deadline {
@@ -7161,15 +7207,24 @@ fn build_v2_inline_merkle_overlay(
     speculative: Option<&SpeculativeStorageMap>,
     spec_state: Option<&SpeculativeStateMap>,
 ) -> Result<V2OverlayBuild> {
-    let mut wiped_set: HashSet<AccountHash> = update.wiped_storages.iter().copied().collect();
-    let mut acct_updates: HashMap<AccountHash, Option<AccountState>> = HashMap::new();
+    let mut wiped_set: HashSet<AccountHash, FastBuildHasher> =
+        HashSet::with_capacity_and_hasher(update.wiped_storages.len(), FastBuildHasher);
+    wiped_set.extend(update.wiped_storages.iter().copied());
+    let mut acct_updates: HashMap<AccountHash, Option<AccountState>, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(update.accounts.len(), FastBuildHasher);
     for &(acct, st_opt) in &update.accounts {
         acct_updates.insert(acct, st_opt);
     }
 
-    let mut slot_updates: HashMap<AccountHash, HashMap<SlotHash, Option<U256>>> = HashMap::new();
+    let mut slot_updates: HashMap<
+        AccountHash,
+        HashMap<SlotHash, Option<U256>, FastBuildHasher>,
+        FastBuildHasher,
+    > = HashMap::with_capacity_and_hasher(update.storage.len(), FastBuildHasher);
     for (acct, slots) in &update.storage {
-        let entry = slot_updates.entry(*acct).or_default();
+        let entry = slot_updates
+            .entry(*acct)
+            .or_insert_with(|| HashMap::with_hasher(FastBuildHasher));
         for &(slot, val_opt) in slots {
             let norm = val_opt.filter(|v| !v.is_zero());
             entry.insert(slot, norm);
@@ -7177,7 +7232,8 @@ fn build_v2_inline_merkle_overlay(
     }
 
     let mut wiped_owners: HashMap<AccountHash, u64> = HashMap::new();
-    let mut overlay_accounts: HashMap<AccountHash, Option<FlatAccountRow>> = HashMap::new();
+    let mut overlay_accounts: HashMap<AccountHash, Option<FlatAccountRow>> =
+        HashMap::with_capacity(update.accounts.len() + update.storage.len());
     let mut overlay_storage_slots: HashMap<(AccountHash, SlotHash), Option<FlatStorageRow>> =
         HashMap::new();
     let mut overlay_storage_anchors: HashMap<(AccountHash, NibblePath), Option<Vec<u8>>> =
@@ -7185,7 +7241,11 @@ fn build_v2_inline_merkle_overlay(
     let mut updated_storage_roots: Vec<(AccountHash, H256)> = Vec::new();
 
     // Collect every touched account deterministically.
-    let mut all_touched: HashSet<AccountHash> = HashSet::new();
+    let mut all_touched: HashSet<AccountHash, FastBuildHasher> =
+        HashSet::with_capacity_and_hasher(
+            acct_updates.len() + slot_updates.len() + wiped_set.len(),
+            FastBuildHasher,
+        );
     all_touched.extend(acct_updates.keys().copied());
     all_touched.extend(slot_updates.keys().copied());
     all_touched.extend(wiped_set.iter().copied());
@@ -7194,10 +7254,13 @@ fn build_v2_inline_merkle_overlay(
     // clone per unique dirty bucket, ZERO deep copies and ZERO wire decoding!).
     let mut l3_overrides = collect_l3_overrides(snap)?;
 
-    // Single unified co-located prefetch (deep-split aware through `D = 6` so 300M-account mainnet
-    // never over-prefetches full `D = 4` spans!).
-    if snap.cache.capacity_frames() > 0 && !all_touched.is_empty() {
-        let mut unified_ranges: Vec<(DbKey, DbKey)> = Vec::with_capacity(all_touched.len());
+    // When running plain `commit_flat_v2` (no speculative session), warm ONLY `FlatAccount`-bearing
+    // leaf pages (skipping interior mega-contract `FlatStorage` subtrees!). When running via
+    // `V2BlockCommitSession::finish()`, skip unconditional prefetch completely and prefetch ONLY
+    // the ~4–14% missed contracts & missed state buckets below!
+    let has_session = speculative.is_some() || spec_state.is_some();
+    if !has_session && snap.cache.capacity_frames() > 0 && !all_touched.is_empty() {
+        let mut acct_ranges: Vec<(DbKey, DbKey)> = Vec::with_capacity(all_touched.len());
         let mut seen: HashSet<u64, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
         for &acct in &all_touched {
             push_v2_prefetch_ranges_for_account(
@@ -7205,14 +7268,14 @@ fn build_v2_inline_merkle_overlay(
                 anchor_cache,
                 &l3_overrides,
                 &mut seen,
-                &mut unified_ranges,
+                &mut acct_ranges,
             );
         }
-        if !unified_ranges.is_empty() {
-            let _ = tree::prefetch_ranges(
+        if !acct_ranges.is_empty() {
+            let _ = tree::prefetch_account_ranges(
                 snap.published.disk.physical_root,
                 snap.published.disk.next_id,
-                &unified_ranges,
+                &acct_ranges,
                 snap.store.as_ref(),
                 &snap.cache,
                 snap.jump_table.as_deref(),
@@ -7220,11 +7283,17 @@ fn build_v2_inline_merkle_overlay(
         }
     }
 
+    // Batch-resolve ALL touched parent account rows in ONE coalesced `OverlayBloom` +
+    // `HotRowCache` + `multi_get_with_jump` pass (eliminates 500 serial `account_row` calls!).
+    let all_touched_vec: Vec<AccountHash> = all_touched.into_iter().collect();
+    let parent_rows = snap
+        .parent_accounts_batch(&all_touched_vec)
+        .map_err(DbError::Diff)?;
+
     // Resolve touched accounts, reuse any exact speculative storage roots, and queue remaining work.
     let mut storage_work: Vec<StorageWorkItem> = Vec::new();
 
-    for acct in all_touched {
-        let parent_row = snap.account_row(acct)?;
+    for (acct, parent_row) in all_touched_vec.into_iter().zip(parent_rows) {
 
         // Account deleted in this block: wipe entire storage namespace.
         if matches!(acct_updates.get(&acct), Some(None)) {
@@ -7311,18 +7380,12 @@ fn build_v2_inline_merkle_overlay(
             }
 
             let is_fresh_or_wiped = is_wiped || parent_row.is_none();
-            let root_anchor = if is_fresh_or_wiped {
-                None
-            } else {
-                lookup_storage_anchor_v2(snap, acct, new_gen, NibblePath::empty())?
-            };
-
             storage_work.push(StorageWorkItem {
                 acct,
                 new_gen,
                 acct_state,
                 is_fresh_or_wiped,
-                root_anchor,
+                root_anchor: None,
                 sorted_muts,
             });
         } else {
@@ -7336,33 +7399,305 @@ fn build_v2_inline_merkle_overlay(
         }
     }
 
-    // Recompute remaining contracts' `storage_root`s on the persistent `V2WorkerPool`!
-    let storage_results: Result<Vec<StorageWorkResult>> =
-        if storage_work.len() >= 8 && let Some(pool) = v2_pool {
-            let snap_c = snap.clone();
-            let max_c = if storage_work.len() >= 32 { 8 } else { 4 };
-            pool.map_batch(storage_work, max_c, move |item| {
-                execute_storage_work_item(&snap_c, &item)
-            })
-        } else {
-            storage_work
-                .iter()
-                .map(|item| execute_storage_work_item(snap, item))
-                .collect()
-        };
-
-    for (acct, new_gen, final_state, sroot, local_anchors) in storage_results? {
-        updated_storage_roots.push((acct, sroot));
-        for (p, enc) in local_anchors {
-            overlay_storage_anchors.insert((acct, p), enc);
+    // Batch-fetch root `Tag 5` storage anchors for ALL missed contracts in ONE coalesced traversal
+    // (zero serial `lookup_storage_anchor_v2` calls on Core 0!), then flatten any split mega-
+    // contracts into parallel `D = 1` child tasks so even 1–7 hot contracts saturate `V2WorkerPool`!
+    if !storage_work.is_empty() {
+        let mut anchor_disk_keys: Vec<DbKey> = Vec::new();
+        let mut anchor_item_indices: Vec<(usize, u64)> = Vec::new();
+        for (idx, item) in storage_work.iter_mut().enumerate() {
+            if item.is_fresh_or_wiped {
+                continue;
+            }
+            match lookup_storage_anchor_in_overlays(snap.overlays(), item.acct, &NibblePath::empty())
+            {
+                OverlayHit::Resolved(Some(bytes)) => {
+                    let (g, s) = SubtreeSummary::decode_storage(&bytes)?;
+                    if g == item.new_gen {
+                        item.root_anchor = Some(s);
+                    }
+                }
+                OverlayHit::Resolved(None) => {}
+                OverlayHit::Fallthrough => {
+                    anchor_disk_keys.push(
+                        DbKey::storage_merkle_anchor(item.acct, NibblePath::empty())
+                            .expect("valid v2 root storage anchor"),
+                    );
+                    anchor_item_indices.push((idx, item.new_gen));
+                }
+            }
         }
-        overlay_accounts.insert(
-            acct,
-            Some(FlatAccountRow {
-                storage_generation: new_gen,
-                account: final_state,
-            }),
-        );
+        if !anchor_disk_keys.is_empty() {
+            let mut first_err: Option<DbError> = None;
+            let _ = tree::multi_get_with_jump(
+                snap.published.disk.physical_root,
+                snap.published.disk.next_id,
+                &anchor_disk_keys,
+                snap.store.as_ref(),
+                &snap.cache,
+                snap.jump_table.as_deref(),
+                |k_idx, res| {
+                    if first_err.is_some() {
+                        return;
+                    }
+                    let (item_idx, expected_gen) = anchor_item_indices[k_idx];
+                    match res {
+                        Ok(Some(bytes)) => match SubtreeSummary::decode_storage(bytes) {
+                            Ok((g, s)) if g == expected_gen => {
+                                storage_work[item_idx].root_anchor = Some(s);
+                            }
+                            Ok(_) => {}
+                            Err(e) => first_err = Some(DbError::from(e)),
+                        },
+                        Ok(None) => {}
+                        Err(e) => first_err = Some(DbError::Tree(e)),
+                    }
+                },
+            );
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+        }
+
+        // Targeted miss-only prefetch for missed contracts' dirty storage subtrees.
+        if snap.cache.capacity_frames() > 0 {
+            let mut stor_ranges: Vec<(DbKey, DbKey)> = Vec::new();
+            for item in &storage_work {
+                if item.is_fresh_or_wiped {
+                    continue;
+                }
+                if let Some(inline) = item.root_anchor.as_ref().and_then(SubtreeSummary::inline_children)
+                {
+                    let mut seen_nib = 0u16;
+                    for &(sp, _) in &item.sorted_muts {
+                        let nib = sp.get(0) as usize;
+                        if (seen_nib & (1u16 << nib)) == 0 {
+                            seen_nib |= 1u16 << nib;
+                            if !inline[nib].is_split() {
+                                let p1 = push_nibble(NibblePath::empty(), nib as u8);
+                                stor_ranges.push(storage_prefix_bounds(item.acct, p1));
+                            } else {
+                                // Deep split contract: prefetch only the touched `D = 2` span!
+                                let p2 = sp.slice(0, 2);
+                                stor_ranges.push(storage_prefix_bounds(item.acct, p2));
+                            }
+                        }
+                    }
+                } else {
+                    stor_ranges.push(storage_prefix_bounds(item.acct, NibblePath::empty()));
+                }
+            }
+            if !stor_ranges.is_empty() {
+                let _ = tree::prefetch_ranges(
+                    snap.published.disk.physical_root,
+                    snap.published.disk.next_id,
+                    &stor_ranges,
+                    snap.store.as_ref(),
+                    &snap.cache,
+                    snap.jump_table.as_deref(),
+                );
+            }
+        }
+
+        struct SplitContractAccum {
+            acct: AccountHash,
+            new_gen: u64,
+            acct_state: AccountState,
+            children: Box<[SubtreeSummary; 16]>,
+            anchors: AnchorDeltaVec,
+        }
+
+        struct SplitChildTask {
+            c_idx: usize,
+            acct: AccountHash,
+            new_gen: u64,
+            nib: usize,
+            child_prefix: NibblePath,
+            child_known: Option<SubtreeSummary>,
+            sub_muts: Vec<(NibblePath, Option<U256>)>,
+        }
+
+        enum FlatStorageTask {
+            Whole(Box<StorageWorkItem>),
+            SplitChild(Box<SplitChildTask>),
+        }
+
+        enum FlatStorageOutcome {
+            Whole(StorageWorkResult),
+            SplitChild {
+                c_idx: usize,
+                nib: usize,
+                summary: SubtreeSummary,
+                anchors: AnchorDeltaVec,
+            },
+        }
+
+        let mut split_accums: Vec<SplitContractAccum> = Vec::new();
+        let mut flat_tasks: Vec<FlatStorageTask> = Vec::with_capacity(storage_work.len() * 2);
+
+        for item in storage_work {
+            if !item.is_fresh_or_wiped
+                && let Some(inline) = item
+                    .root_anchor
+                    .as_ref()
+                    .and_then(SubtreeSummary::inline_children)
+            {
+                // Count dirty `D = 1` nibbles; if >= 2, fan out across `V2WorkerPool` in ONE flat
+                // deadlock-free batch!
+                let mut dirty_slices: Vec<(usize, usize, usize)> = Vec::with_capacity(16);
+                let mut cursor = 0usize;
+                let n = item.sorted_muts.len();
+                for nib in 0..16usize {
+                    let start = cursor;
+                    while cursor < n && item.sorted_muts[cursor].0.get(0) as usize == nib {
+                        cursor += 1;
+                    }
+                    if cursor > start {
+                        dirty_slices.push((nib, start, cursor));
+                    }
+                }
+                if dirty_slices.len() >= 2 {
+                    let c_idx = split_accums.len();
+                    let children = Box::new(inline.clone());
+                    for (nib, start, end) in dirty_slices {
+                        let child_prefix = push_nibble(NibblePath::empty(), nib as u8);
+                        let child_known = (!children[nib].is_split()).then(|| children[nib].clone());
+                        flat_tasks.push(FlatStorageTask::SplitChild(Box::new(SplitChildTask {
+                            c_idx,
+                            acct: item.acct,
+                            new_gen: item.new_gen,
+                            nib,
+                            child_prefix,
+                            child_known,
+                            sub_muts: item.sorted_muts[start..end].to_vec(),
+                        })));
+                    }
+                    split_accums.push(SplitContractAccum {
+                        acct: item.acct,
+                        new_gen: item.new_gen,
+                        acct_state: item.acct_state,
+                        children,
+                        anchors: Vec::new(),
+                    });
+                    continue;
+                }
+            }
+            flat_tasks.push(FlatStorageTask::Whole(Box::new(item)));
+        }
+
+        let exec_flat_storage =
+            |snap_ref: &ReadSnapshot, task: FlatStorageTask| -> Result<FlatStorageOutcome> {
+                match task {
+                    FlatStorageTask::Whole(item) => {
+                        Ok(FlatStorageOutcome::Whole(execute_storage_work_item(
+                            snap_ref, &item,
+                        )?))
+                    }
+                    FlatStorageTask::SplitChild(sc) => {
+                        let SplitChildTask {
+                            c_idx,
+                            acct,
+                            new_gen,
+                            nib,
+                            child_prefix,
+                            child_known,
+                            sub_muts,
+                        } = *sc;
+                        let mut anchors = Vec::new();
+                        let summary = update_storage_prefix_adaptive(
+                            snap_ref,
+                            acct,
+                            new_gen,
+                            child_prefix,
+                            child_known.as_ref().map(Some),
+                            &sub_muts,
+                            &mut anchors,
+                        )?;
+                        Ok(FlatStorageOutcome::SplitChild {
+                            c_idx,
+                            nib,
+                            summary,
+                            anchors,
+                        })
+                    }
+                }
+            };
+
+        // Dispatch even 2 missed tasks in parallel on persistent `V2WorkerPool` (fixes 2–7 hot
+        // contracts running serially for 11 ms!).
+        let outcomes: Result<Vec<FlatStorageOutcome>> =
+            if flat_tasks.len() >= 2 && let Some(pool) = v2_pool {
+                let snap_c = snap.clone();
+                let max_c = flat_tasks.len().min(8);
+                pool.map_batch(flat_tasks, max_c, move |task| {
+                    exec_flat_storage(&snap_c, task)
+                })
+            } else {
+                flat_tasks
+                    .into_iter()
+                    .map(|task| exec_flat_storage(snap, task))
+                    .collect()
+            };
+
+        for outcome in outcomes? {
+            match outcome {
+                FlatStorageOutcome::Whole((acct, new_gen, final_state, sroot, local_anchors)) => {
+                    updated_storage_roots.push((acct, sroot));
+                    for (p, enc) in local_anchors {
+                        overlay_storage_anchors.insert((acct, p), enc);
+                    }
+                    overlay_accounts.insert(
+                        acct,
+                        Some(FlatAccountRow {
+                            storage_generation: new_gen,
+                            account: final_state,
+                        }),
+                    );
+                }
+                FlatStorageOutcome::SplitChild {
+                    c_idx,
+                    nib,
+                    summary,
+                    anchors,
+                } => {
+                    let acc = &mut split_accums[c_idx];
+                    acc.children[nib] = summary;
+                    acc.anchors.extend(anchors);
+                }
+            }
+        }
+
+        // Finalize split mega-contracts: combine their 16 inline `D = 1` children (~2 µs each).
+        for mut acc in split_accums {
+            let combined = combine_children(NibblePath::empty(), &acc.children);
+            let final_summary = match combined {
+                SubtreeSummary::BranchAt { .. }
+                | SubtreeSummary::SplitBranchAt { .. }
+                | SubtreeSummary::SplitBranch16 { .. } => {
+                    let split16 = combined.into_split16(&acc.children);
+                    acc.anchors
+                        .push((NibblePath::empty(), Some(split16.encode_storage(acc.new_gen))));
+                    split16
+                }
+                SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. } => {
+                    acc.anchors.push((NibblePath::empty(), None));
+                    combined
+                }
+            };
+            let sroot = final_summary.to_root_hash();
+            acc.acct_state.storage_root = sroot;
+            updated_storage_roots.push((acc.acct, sroot));
+            for (p, enc) in acc.anchors {
+                overlay_storage_anchors.insert((acc.acct, p), enc);
+            }
+            overlay_accounts.insert(
+                acc.acct,
+                Some(FlatAccountRow {
+                    storage_generation: acc.new_gen,
+                    account: acc.acct_state,
+                }),
+            );
+        }
     }
 
     // Group this block's dirty accounts by `D = 3` bucket index (sorted per bucket).
@@ -7411,9 +7746,12 @@ fn build_v2_inline_merkle_overlay(
 
     let mut ready_results: Vec<BucketResult> = Vec::new();
     let mut pending_tasks: Vec<StateBucketTask> = Vec::with_capacity(dirty_work.len());
+    let mut missed_state_ranges: Vec<(DbKey, DbKey)> = Vec::new();
 
     // Reuse any exact matching pre-computed `D = 4` / `D = 3` state sub-bucket summaries from
-    // `V2BlockCommitSession` in O(1) (ZERO B+ tree scan, ZERO Keccak!), dispatching only misses!
+    // `V2BlockCommitSession` in O(1), pushing `ReadySplit16` combine+encode into `pending_tasks`
+    // so all ~442 hit buckets combine & encode IN PARALLEL on `V2WorkerPool` (zero Core-0 stall!)
+    // and collecting prefetch ranges STRICTLY for missed buckets!
     for (b_idx, cur_summary, bucket_muts) in dirty_work {
         if let Some(ss) = spec_state {
             let prefix3 = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
@@ -7446,33 +7784,16 @@ fn build_v2_inline_merkle_overlay(
                             *child_slot = hit.summary.clone();
                             hit_anchors.extend(hit.anchors.iter().cloned());
                         } else {
+                            if has_session && !child_slot.is_split() {
+                                missed_state_ranges.push(bucket_account_bounds(prefix4));
+                            }
                             missed_slices.push((nib, prefix4, sub.to_vec()));
                         }
                     }
                 }
-                if missed_slices.is_empty() {
-                    let combined = combine_children(prefix3, &children);
-                    let final_summary = match combined {
-                        SubtreeSummary::BranchAt { .. }
-                        | SubtreeSummary::SplitBranchAt { .. }
-                        | SubtreeSummary::SplitBranch16 { .. } => {
-                            let split16 = combined.into_split16(&children);
-                            hit_anchors.push((prefix3, Some(split16.encode())));
-                            split16
-                        }
-                        SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. } => {
-                            let enc = if matches!(combined, SubtreeSummary::Empty) {
-                                None
-                            } else {
-                                Some(combined.encode())
-                            };
-                            hit_anchors.push((prefix3, enc));
-                            combined
-                        }
-                    };
-                    ready_results.push((b_idx, final_summary, hit_anchors));
-                    continue;
-                } else if any_hit {
+                if missed_slices.is_empty() || any_hit {
+                    // Both full-hit (`missed_slices.is_empty()`) AND partial-hit buckets execute
+                    // in parallel across `V2WorkerPool`!
                     pending_tasks.push(StateBucketTask::PartialSplit16 {
                         b_idx,
                         prefix3,
@@ -7484,11 +7805,41 @@ fn build_v2_inline_merkle_overlay(
                 }
             }
         }
+        if has_session {
+            let prefix3 = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
+            if let Some(inline) = cur_summary.inline_children() {
+                let mut seen_n = 0u16;
+                for &(p, _) in &bucket_muts {
+                    let nib = p.get(3) as usize;
+                    if (seen_n & (1u16 << nib)) == 0 {
+                        seen_n |= 1u16 << nib;
+                        if !inline[nib].is_split() {
+                            let p4 = push_nibble(prefix3, nib as u8);
+                            missed_state_ranges.push(bucket_account_bounds(p4));
+                        }
+                    }
+                }
+            } else {
+                missed_state_ranges.push(bucket_account_bounds(prefix3));
+            }
+        }
         pending_tasks.push(StateBucketTask::Full {
             b_idx,
             cur_summary,
             bucket_muts,
         });
+    }
+
+    // Targeted miss-only `FlatAccount` prefetch (skips interior `FlatStorage` subtrees!).
+    if has_session && snap.cache.capacity_frames() > 0 && !missed_state_ranges.is_empty() {
+        let _ = tree::prefetch_account_ranges(
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            &missed_state_ranges,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+        );
     }
 
     let exec_state_task = |snap_ref: &ReadSnapshot, task: StateBucketTask| -> Result<BucketResult> {
@@ -7550,11 +7901,11 @@ fn build_v2_inline_merkle_overlay(
         }
     };
 
-    // Recompute ONLY missed dirty `D = 3` buckets / `D = 4` sub-buckets on `V2WorkerPool`!
+    // Recompute missed dirty buckets + parallelize `ReadySplit16` combines on `V2WorkerPool`!
     let recomputed: Result<Vec<BucketResult>> =
-        if pending_tasks.len() >= 8 && let Some(pool) = v2_pool {
+        if pending_tasks.len() >= 2 && let Some(pool) = v2_pool {
             let snap_c = snap.clone();
-            let max_c = if pending_tasks.len() >= 32 { 8 } else { 4 };
+            let max_c = pending_tasks.len().min(8);
             pool.map_batch(pending_tasks, max_c, move |task| {
                 exec_state_task(&snap_c, task)
             })

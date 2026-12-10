@@ -29,6 +29,7 @@ enum Workload {
     BlockCommit,
     MerkleV2,
     GigagasV2,
+    SessionV2,
 }
 
 #[derive(Clone, Debug)]
@@ -129,6 +130,7 @@ fn parse_args() -> Args {
                     "block-commit" => Workload::BlockCommit,
                     "merkle-v2" => Workload::MerkleV2,
                     "gigagas-v2" => Workload::GigagasV2,
+                    "session-v2" => Workload::SessionV2,
                     other => panic!("unknown workload: {other}"),
                 };
             }
@@ -438,6 +440,13 @@ fn main() {
         }
         return;
     }
+    if args.workload == Workload::SessionV2 {
+        run_session_v2(&db_path, &args);
+        if cleanup {
+            let _ = std::fs::remove_file(&db_path);
+        }
+        return;
+    }
 
     let t_setup = Instant::now();
     let db = if args.reuse_db && db_path.exists() {
@@ -472,7 +481,7 @@ fn main() {
         Workload::PointGet => run_point_get(&db, &args, tree_stats, setup_ms),
         Workload::RandomWrite => run_random_write(&db, &args, tree_stats, setup_ms),
         Workload::BlockCommit => run_block_commit(&db, &args, tree_stats, setup_ms),
-        Workload::MerkleV2 | Workload::GigagasV2 => unreachable!(),
+        Workload::MerkleV2 | Workload::GigagasV2 | Workload::SessionV2 => unreachable!(),
     }
 
     drop(db);
@@ -1507,6 +1516,234 @@ fn run_gigagas_v2(db_path: &Path, args: &Args) {
         rops as f64 / wall_s.max(1e-9),
         pops,
         verify_ms,
+        rss_kib,
+    );
+}
+
+/// Realistic `ethrex` `V2BlockCommitSession` exec/merkle overlap benchmark (`~95%` state hit +
+/// `~86%` storage hit, with 4×10,000-slot WETH/USDT/USDC-style mega-contracts sitting inside
+/// dirty `D = 4` state buckets!) measuring pure post-exec `finish()` drain latency.
+fn run_session_v2(db_path: &Path, args: &Args) {
+    use ethrexdb::{BulkConfig, BulkError, BulkFlatAccount, FlatBlockUpdate};
+
+    const NUM_MEGA: usize = 4;
+    const MEGA_SLOTS: usize = 10_000;
+
+    if db_path.exists() {
+        std::fs::remove_file(db_path).expect("remove old session-v2 db");
+    }
+    let store = open_store(
+        args.backend,
+        db_path,
+        true,
+        args.queue_depth,
+        args.workers,
+    );
+    let cfg = Config {
+        cache_bytes: args.cache_bytes,
+        row_cache_bytes: args.row_cache_bytes,
+        owner_gen_cache_bytes: args.owner_gen_cache_bytes,
+        pin_upper_branches: args.pin_upper_branches,
+        ring_capacity: 64,
+        overlay_budget_bytes: 512 * 1024 * 1024,
+        auto_checkpoint: args.async_checkpoint,
+        async_checkpoint: args.async_checkpoint,
+        checkpoint_lag: Some(args.checkpoint_lag),
+        max_pending_sealed: args.max_pending_sealed,
+    };
+
+    let t_setup = Instant::now();
+    let slots_per_acct = args
+        .num_slots
+        .checked_div(args.num_accounts)
+        .map_or(1, |v| v.max(1));
+
+    let mut mega_accts: Vec<AccountHash> = Vec::with_capacity(NUM_MEGA);
+    let mut bulk: Vec<BulkFlatAccount> = Vec::with_capacity(args.num_accounts + NUM_MEGA);
+
+    for m in 0..NUM_MEGA {
+        let a = AccountHash(keccak256(&(m as u64 + 2_000_000).to_le_bytes()));
+        mega_accts.push(a);
+        let mut slots = Vec::with_capacity(MEGA_SLOTS);
+        for s_idx in 0..MEGA_SLOTS {
+            let mut buf = [0u8; 16];
+            buf[..8].copy_from_slice(&(m as u64 + 2_000_000).to_le_bytes());
+            buf[8..16].copy_from_slice(&(s_idx as u64).to_le_bytes());
+            slots.push((SlotHash(keccak256(&buf)), U256::from_u64((s_idx as u64) + 1)));
+        }
+        slots.sort_unstable_by_key(|(s, _)| *s);
+        bulk.push((
+            a,
+            AccountState {
+                nonce: 1,
+                balance: U256::from_u64(10_000_000_000),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            slots,
+        ));
+    }
+
+    for a_idx in 0..args.num_accounts {
+        let a = acct_key(a_idx);
+        let mut slots = Vec::with_capacity(slots_per_acct);
+        for s_idx in 0..slots_per_acct {
+            slots.push((
+                slot_key(a_idx, s_idx),
+                U256::from_u64(((a_idx + s_idx + 1) as u64) * 7),
+            ));
+        }
+        slots.sort_unstable_by_key(|(s, _)| *s);
+        bulk.push((
+            a,
+            AccountState {
+                nonce: (a_idx as u64) + 1,
+                balance: U256::from_u64(((a_idx as u64) + 1) * 1000),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            slots,
+        ));
+    }
+    bulk.sort_unstable_by_key(|(a, _, _)| *a);
+    let (db, bstats, _) = Database::bulk_load_v2_streaming(
+        store,
+        cfg,
+        0,
+        keccak256(b"ethrexdb-session-v2-genesis"),
+        BulkConfig {
+            target_leaf_fill: args.target_fill,
+            ..BulkConfig::default()
+        },
+        bulk.into_iter().map(Ok::<_, BulkError>),
+    )
+    .expect("bulk_load_v2_streaming session-v2");
+    let setup_ms = t_setup.elapsed().as_secs_f64() * 1000.0;
+
+    let mut rng = Rng64::new(args.seed);
+    let mut finish_ns: Vec<u64> = Vec::with_capacity(args.blocks);
+    let mut total_dirty_buckets = 0usize;
+
+    for b in 1..=args.blocks {
+        let parent = db.head_block();
+        let bhash = keccak256(&(b as u64 + 0x9999).to_le_bytes());
+        let mut session = db
+            .begin_v2_block_session(parent, b as u64, bhash)
+            .expect("begin_v2_block_session");
+
+        let ops_in_block = args.slots_per_block.max(100);
+        let mut final_accounts: Vec<(AccountHash, Option<AccountState>)> = Vec::new();
+        let mut final_storage: Vec<ethrexdb::AccountStorageDelta> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        // 1. 4 mega-contracts mutated on 10 slots each; 2 hit session, 2 MISS session (exact
+        //    worst-case hot multi-tx DeFi contract miss!).
+        for (m, &ma) in mega_accts.iter().enumerate() {
+            let mut slot_muts = Vec::with_capacity(10);
+            for _ in 0..10 {
+                let s_idx = rng.gen_range(MEGA_SLOTS);
+                let mut buf = [0u8; 16];
+                buf[..8].copy_from_slice(&(m as u64 + 2_000_000).to_le_bytes());
+                buf[8..16].copy_from_slice(&(s_idx as u64).to_le_bytes());
+                slot_muts.push((SlotHash(keccak256(&buf)), Some(U256::from_u64(rng.next_u64() | 1))));
+            }
+            let st = AccountState {
+                nonce: (b as u64) + 10,
+                balance: U256::from_u64(10_000_000_000 + b as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            if m < 2 {
+                session.submit_contract_update(ma, Some(st), &slot_muts, false);
+            }
+            final_accounts.push((ma, Some(st)));
+            final_storage.push((ma, slot_muts));
+        }
+
+        // 2. Remaining ~500 ops: ~80% EOA / balance-only (95% submitted during exec), ~20%
+        //    small contracts (85% submitted during exec).
+        let mut eoa_batch = Vec::with_capacity(64);
+        for op in 0..ops_in_block {
+            let a_idx = rng.gen_range(args.num_accounts);
+            let a = acct_key(a_idx);
+            if !seen.insert(a) {
+                continue;
+            }
+            let st = AccountState {
+                nonce: (b as u64) + (a_idx as u64),
+                balance: U256::from_u64((b as u64) * 1000 + op as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            final_accounts.push((a, Some(st)));
+            if op.is_multiple_of(5) {
+                let s = slot_key(a_idx, rng.gen_range(slots_per_acct));
+                let sm = vec![(s, Some(U256::from_u64(rng.next_u64() | 1)))];
+                if !op.is_multiple_of(35) {
+                    session.submit_contract_update(a, Some(st), &sm, false);
+                }
+                final_storage.push((a, sm));
+            } else if !op.is_multiple_of(20) {
+                eoa_batch.push((a, Some(st)));
+                if eoa_batch.len() >= 32 {
+                    session.submit_account_deltas(&eoa_batch);
+                    eoa_batch.clear();
+                }
+            }
+        }
+        if !eoa_batch.is_empty() {
+            session.submit_account_deltas(&eoa_batch);
+        }
+
+        // Simulate real `ethrex` EVM execution overlapping background `V2WorkerPool` work!
+        std::thread::sleep(std::time::Duration::from_millis(6));
+
+        let t0 = Instant::now();
+        let receipt = session
+            .finish(FlatBlockUpdate {
+                parent,
+                block_number: b as u64,
+                block_hash: bhash,
+                accounts: final_accounts,
+                storage: final_storage,
+                wiped_storages: Vec::new(),
+            })
+            .expect("session.finish");
+        finish_ns.push(t0.elapsed().as_nanos() as u64);
+        total_dirty_buckets += receipt.dirty_state_buckets;
+    }
+
+    let head = db.head_block();
+    db.checkpoint_through(head.hash)
+        .expect("final session-v2 checkpoint");
+    let verified_root = db
+        .verify_inline_merkle_v2()
+        .expect("verify_inline_merkle_v2");
+    assert_eq!(verified_root, head.state_root);
+
+    // Report steady-state (second half of blocks, once cache warm) + overall!
+    let steady_start = finish_ns.len() / 3;
+    let mut steady = finish_ns[steady_start..].to_vec();
+    steady.sort_unstable();
+    finish_ns.sort_unstable();
+    let rss_kib = peak_rss_kib();
+    println!(
+        "SessionV2 ({} blks x {} ops, {} accts + {}x{}k mega, lag={}, ~95% state / ~86% stor overlap) [{:?}] | bulk={:.0}ms entries={} | finish() steady p50={:.2}ms p95={:.2}ms p99={:.2}ms (all p50={:.2}ms p95={:.2}ms) dirty_b={:.1} | RSS={} KiB",
+        args.blocks,
+        args.slots_per_block,
+        args.num_accounts,
+        NUM_MEGA,
+        MEGA_SLOTS / 1000,
+        args.checkpoint_lag,
+        args.backend,
+        setup_ms,
+        bstats.entries,
+        percentile_us(&steady, 0.50) / 1000.0,
+        percentile_us(&steady, 0.95) / 1000.0,
+        percentile_us(&steady, 0.99) / 1000.0,
+        percentile_us(&finish_ns, 0.50) / 1000.0,
+        percentile_us(&finish_ns, 0.95) / 1000.0,
+        total_dirty_buckets as f64 / args.blocks.max(1) as f64,
         rss_kib,
     );
 }

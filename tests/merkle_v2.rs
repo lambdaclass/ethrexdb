@@ -1953,3 +1953,275 @@ fn overlay_read_index_and_checkpoint_row_cache_write_through_stay_exact_across_w
     assert_eq!(snap_post.storage(a1, s1).unwrap(), None);
     assert_eq!(snap_post.storage(a1, s2).unwrap(), None);
 }
+
+#[test]
+fn format_v2_account_scan_skips_mega_contract_flat_storage_pages_at_branch_level() {
+    // Place a 10,000-slot mega-contract (~250+ FlatStorage 4 KiB pages!) inside D=4 bucket
+    // `0xabcd` alongside sibling accounts BEFORE and AFTER it. Mutating a sibling EOA in `0xabcd`
+    // MUST compute the exact Yellow Paper root while reading ONLY a handful of pages (skipping
+    // >95% of the mega-contract's FlatStorage pages at the BranchPage level!).
+    let mut oracle_accts: BTreeMap<AccountHash, AccountState> = BTreeMap::new();
+    let mut oracle_slots: BTreeMap<AccountHash, BTreeMap<SlotHash, U256>> = BTreeMap::new();
+    let mut bulk: Vec<BulkFlatAccount> = Vec::new();
+
+    let mk_acct = |b2: u8, b3: u8| {
+        let mut raw = [0u8; 32];
+        raw[0] = 0xab;
+        raw[1] = 0xcd;
+        raw[2] = b2;
+        raw[3] = b3;
+        AccountHash(H256(raw))
+    };
+
+    let eoa_before = mk_acct(0x10, 0x01);
+    let mega = mk_acct(0x50, 0x00);
+    let eoa_after_1 = mk_acct(0x90, 0x01);
+    let eoa_after_2 = mk_acct(0x90, 0x02);
+
+    let mut mega_slots: Vec<(SlotHash, U256)> = (0..10_000u32)
+        .map(|s| {
+            let mut buf = [0u8; 8];
+            buf[..4].copy_from_slice(&s.to_le_bytes());
+            buf[4..].copy_from_slice(b"mega");
+            (SlotHash(keccak256(&buf)), U256::from_u64(1000 + s as u64))
+        })
+        .collect();
+    mega_slots.sort_by_key(|(s, _)| *s);
+
+    for &(a, nonce) in &[
+        (eoa_before, 1u64),
+        (mega, 2u64),
+        (eoa_after_1, 3u64),
+        (eoa_after_2, 4u64),
+    ] {
+        let st = AccountState {
+            nonce,
+            balance: U256::from_u64(500 + nonce),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let slots = if a == mega {
+            mega_slots.clone()
+        } else {
+            Vec::new()
+        };
+        oracle_accts.insert(a, st);
+        if !slots.is_empty() {
+            oracle_slots.insert(a, slots.iter().copied().collect());
+        }
+        bulk.push((a, st, slots));
+    }
+    bulk.sort_by_key(|(a, _, _)| *a);
+
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let cfg = Config {
+        async_checkpoint: false,
+        auto_checkpoint: false,
+        ..Config::default()
+    };
+    let (db, stats, init_root) = Database::bulk_load_v2_streaming(
+        store,
+        cfg,
+        0,
+        H256([0x71; 32]),
+        BulkConfig::default(),
+        bulk.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(init_root, oracle_state_root(&oracle_accts, &oracle_slots));
+    assert!(
+        stats.leaf_pages > 150,
+        "expected mega-contract to span >150 FlatStorage leaf pages, got {}",
+        stats.leaf_pages
+    );
+
+    // Clear all caches so every single page read is counted!
+    db.clear_cache();
+    db.reset_io_stats();
+
+    // Mutate `eoa_after_2` in the exact same bucket as the 10,000-slot mega-contract!
+    let new_st = AccountState {
+        nonce: 99,
+        balance: U256::from_u64(123_456),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    let upd = FlatBlockUpdate {
+        parent: db.head_block(),
+        block_number: 1,
+        block_hash: H256([0x72; 32]),
+        accounts: vec![(eoa_after_2, Some(new_st))],
+        storage: Vec::new(),
+        wiped_storages: Vec::new(),
+    };
+    oracle_accts.insert(eoa_after_2, new_st);
+    let rec = db.commit_flat_v2(upd).unwrap();
+    let pages_read = db.io_stats().read_pages_completed;
+
+    assert_eq!(rec.state_root, oracle_state_root(&oracle_accts, &oracle_slots));
+    assert!(
+        pages_read < 25,
+        "BranchPage FlatStorage pruning must skip >150 mega-contract storage pages! read {pages_read} pages out of {} leaves",
+        stats.leaf_pages
+    );
+
+    db.checkpoint_through(H256([0x72; 32])).unwrap();
+    assert_eq!(
+        db.verify_inline_merkle_v2().unwrap(),
+        oracle_state_root(&oracle_accts, &oracle_slots)
+    );
+}
+
+#[test]
+fn format_v2_parallel_flat_d1_mega_contract_split_and_superseding_session_match_oracle() {
+    // Exercise flat deadlock-free D=1 mega-contract SplitChild fanout (4 contracts < 8, including
+    // a 500-slot mega-contract mutated across all 16 D=1 nibbles!), parallel ReadySplit16 combines
+    // across 35 dirty D=3 buckets, and rapid atomic job superseding in V2BlockCommitSession!
+    let mut bulk: Vec<BulkFlatAccount> = Vec::new();
+    let mut contracts: Vec<(AccountHash, Vec<SlotHash>)> = Vec::new();
+    let mut eoas: Vec<AccountHash> = Vec::new();
+
+    // 4 contracts with 40..500 slots each -> all SplitBranch16 at D=0!
+    for c in 0..4u32 {
+        let a = AccountHash(keccak256(&[0xc0, c as u8, 0x11]));
+        let n_slots = if c == 0 { 400 } else { 50 };
+        let mut slots: Vec<(SlotHash, U256)> = (0..n_slots)
+            .map(|s| {
+                let mut raw = keccak256(&[c as u8, (s & 0xff) as u8, ((s >> 8) & 0xff) as u8]).0;
+                raw[0] = ((s % 16) as u8) << 4 | ((s / 16) as u8 & 0x0f);
+                (SlotHash(H256(raw)), U256::from_u64(500 + s as u64))
+            })
+            .collect();
+        slots.sort_by_key(|(s, _)| *s);
+        slots.dedup_by_key(|(s, _)| *s);
+        let slot_keys: Vec<SlotHash> = slots.iter().map(|&(s, _)| s).collect();
+        bulk.push((
+            a,
+            AccountState {
+                nonce: 1,
+                balance: U256::from_u64(10_000 + c as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            slots,
+        ));
+        contracts.push((a, slot_keys));
+    }
+
+    // 35 split D=3 buckets (25 accounts each = 875 accounts) to exercise parallel ReadySplit16!
+    for b in 0..35u16 {
+        for j in 0..25u8 {
+            let mut raw = [0u8; 32];
+            raw[0] = ((b >> 4) & 0xff) as u8;
+            raw[1] = (((b & 0x0f) << 4) as u8) | (j % 16);
+            raw[2] = j / 16;
+            raw[31] = 0x99;
+            let a = AccountHash(H256(raw));
+            bulk.push((
+                a,
+                AccountState {
+                    nonce: 1,
+                    balance: U256::from_u64(100 + j as u64),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                },
+                Vec::new(),
+            ));
+            if j == 0 {
+                eoas.push(a);
+            }
+        }
+    }
+    bulk.sort_by_key(|(a, _, _)| *a);
+    bulk.dedup_by_key(|(a, _, _)| *a);
+
+    let cfg = Config {
+        async_checkpoint: false,
+        auto_checkpoint: false,
+        ..Config::default()
+    };
+    let (db_direct, _, _) = Database::bulk_load_v2_streaming(
+        Arc::new(FaultInjectingMemoryStore::new()),
+        cfg,
+        0,
+        H256([0x81; 32]),
+        BulkConfig::default(),
+        bulk.clone().into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    let (db_session, _, _) = Database::bulk_load_v2_streaming(
+        Arc::new(FaultInjectingMemoryStore::new()),
+        cfg,
+        0,
+        H256([0x81; 32]),
+        BulkConfig::default(),
+        bulk.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+
+    let parent = db_session.head_block();
+    let bhash = H256([0x82; 32]);
+    let mut session = db_session.begin_v2_block_session(parent, 1, bhash).unwrap();
+
+    // Rapid repeated submissions on the SAME EOAs & contracts to exercise atomic superseding!
+    let mut final_accts = Vec::new();
+    for (idx, &eoa) in eoas.iter().enumerate() {
+        for rev in 0..3u64 {
+            let st = AccountState {
+                nonce: 10 + rev,
+                balance: U256::from_u64(5000 + idx as u64 + rev),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            session.submit_account_deltas(&[(eoa, Some(st))]);
+            if rev == 2 {
+                final_accts.push((eoa, Some(st)));
+            }
+        }
+    }
+
+    // Mutate all 4 contracts across >= 12 D=1 nibbles; deliberately miss contract 0 & 1 from
+    // session so finish() executes flat parallel SplitChild fanout on V2WorkerPool!
+    let mut final_storage = Vec::new();
+    for (ci, (acct, slots)) in contracts.iter().enumerate() {
+        let st = AccountState {
+            nonce: 50 + ci as u64,
+            balance: U256::from_u64(80_000 + ci as u64),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        final_accts.push((*acct, Some(st)));
+        let mut muts = Vec::new();
+        for (si, &sl) in slots.iter().step_by(3).take(24).enumerate() {
+            let val = if si % 7 == 0 {
+                None // delete
+            } else {
+                Some(U256::from_u64(77_000 + ci as u64 * 1000 + si as u64))
+            };
+            muts.push((sl, val));
+        }
+        if ci >= 2 {
+            session.submit_contract_update(*acct, Some(st), &muts, false);
+        }
+        final_storage.push((*acct, muts));
+    }
+
+    let update = FlatBlockUpdate {
+        parent,
+        block_number: 1,
+        block_hash: bhash,
+        accounts: final_accts,
+        storage: final_storage,
+        wiped_storages: Vec::new(),
+    };
+
+    let rec_direct = db_direct.commit_flat_v2(update.clone()).unwrap();
+    let rec_session = session.finish(update).unwrap();
+    assert_eq!(rec_session.state_root, rec_direct.state_root);
+
+    db_session.checkpoint_through(bhash).unwrap();
+    assert_eq!(
+        db_session.verify_inline_merkle_v2().unwrap(),
+        rec_direct.state_root
+    );
+}

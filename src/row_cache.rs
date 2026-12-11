@@ -24,7 +24,7 @@ use std::hash::BuildHasher;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::cache::FastBuildHasher;
+use crate::cache::{FastBuildHasher, StripedCounter};
 use crate::codec::FlatAccountRow;
 use crate::key::{AccountHash, SlotHash, U256};
 
@@ -338,12 +338,12 @@ pub struct HotRowCache {
     owner_gen_capacity: usize,
     account_capacity: usize,
     storage_capacity: usize,
-    owner_gen_hits: AtomicU64,
-    owner_gen_misses: AtomicU64,
-    account_hits: AtomicU64,
-    account_misses: AtomicU64,
-    storage_hits: AtomicU64,
-    storage_misses: AtomicU64,
+    owner_gen_hits: StripedCounter,
+    owner_gen_misses: StripedCounter,
+    account_hits: StripedCounter,
+    account_misses: StripedCounter,
+    storage_hits: StripedCounter,
+    storage_misses: StripedCounter,
     storage_ghost_rejects: AtomicU64,
     storage_ghost_admits: AtomicU64,
     evictions: AtomicU64,
@@ -447,12 +447,12 @@ impl HotRowCache {
             owner_gen_capacity: og_total,
             account_capacity: acct_total,
             storage_capacity: stor_total,
-            owner_gen_hits: AtomicU64::new(0),
-            owner_gen_misses: AtomicU64::new(0),
-            account_hits: AtomicU64::new(0),
-            account_misses: AtomicU64::new(0),
-            storage_hits: AtomicU64::new(0),
-            storage_misses: AtomicU64::new(0),
+            owner_gen_hits: StripedCounter::new(),
+            owner_gen_misses: StripedCounter::new(),
+            account_hits: StripedCounter::new(),
+            account_misses: StripedCounter::new(),
+            storage_hits: StripedCounter::new(),
+            storage_misses: StripedCounter::new(),
             storage_ghost_rejects: AtomicU64::new(0),
             storage_ghost_admits: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -496,9 +496,9 @@ impl HotRowCache {
             return None;
         }
         if hit.is_some() {
-            self.owner_gen_hits.fetch_add(1, Ordering::Relaxed);
+            self.owner_gen_hits.inc();
         } else {
-            self.owner_gen_misses.fetch_add(1, Ordering::Relaxed);
+            self.owner_gen_misses.inc();
         }
         hit
     }
@@ -561,9 +561,9 @@ impl HotRowCache {
             return None;
         }
         if hit.is_some() {
-            self.account_hits.fetch_add(1, Ordering::Relaxed);
+            self.account_hits.inc();
         } else {
-            self.account_misses.fetch_add(1, Ordering::Relaxed);
+            self.account_misses.inc();
         }
         hit
     }
@@ -619,11 +619,11 @@ impl HotRowCache {
         }
         match hit {
             Some(entry) if entry.owner_gen == owner_gen => {
-                self.storage_hits.fetch_add(1, Ordering::Relaxed);
+                self.storage_hits.inc();
                 Some(entry.value)
             }
             _ => {
-                self.storage_misses.fetch_add(1, Ordering::Relaxed);
+                self.storage_misses.inc();
                 None
             }
         }
@@ -743,12 +743,12 @@ impl HotRowCache {
     }
 
     pub fn reset_stats(&self) {
-        self.owner_gen_hits.store(0, Ordering::Relaxed);
-        self.owner_gen_misses.store(0, Ordering::Relaxed);
-        self.account_hits.store(0, Ordering::Relaxed);
-        self.account_misses.store(0, Ordering::Relaxed);
-        self.storage_hits.store(0, Ordering::Relaxed);
-        self.storage_misses.store(0, Ordering::Relaxed);
+        self.owner_gen_hits.reset();
+        self.owner_gen_misses.reset();
+        self.account_hits.reset();
+        self.account_misses.reset();
+        self.storage_hits.reset();
+        self.storage_misses.reset();
         self.storage_ghost_rejects.store(0, Ordering::Relaxed);
         self.storage_ghost_admits.store(0, Ordering::Relaxed);
         self.evictions.store(0, Ordering::Relaxed);
@@ -779,12 +779,12 @@ impl HotRowCache {
             account_entries,
             storage_capacity: self.storage_capacity,
             storage_entries,
-            owner_gen_hits: self.owner_gen_hits.load(Ordering::Relaxed),
-            owner_gen_misses: self.owner_gen_misses.load(Ordering::Relaxed),
-            account_hits: self.account_hits.load(Ordering::Relaxed),
-            account_misses: self.account_misses.load(Ordering::Relaxed),
-            storage_hits: self.storage_hits.load(Ordering::Relaxed),
-            storage_misses: self.storage_misses.load(Ordering::Relaxed),
+            owner_gen_hits: self.owner_gen_hits.load(),
+            owner_gen_misses: self.owner_gen_misses.load(),
+            account_hits: self.account_hits.load(),
+            account_misses: self.account_misses.load(),
+            storage_hits: self.storage_hits.load(),
+            storage_misses: self.storage_misses.load(),
             storage_ghost_rejects: self.storage_ghost_rejects.load(Ordering::Relaxed),
             storage_ghost_admits: self.storage_ghost_admits.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),

@@ -370,9 +370,12 @@ fn milestone12_hot_cold_lifetime_partitioning_and_multi_gib_cache_scaling() {
     assert_eq!(st4.d5_capacity, 262_144);
     assert_eq!(st4.storage_capacity, 262_144);
 
-    // 2 GiB Mainnet preset scales V2DeepAnchorCache to 131,072 SIEVE slots each!
+    // Milestone 24: >= 1.5 GiB Mainnet presets scale V2DeepAnchorCache to full 262,144 SIEVE
+    // slots each + top-64 D=0..=3 deep pinned contracts capped at 65,536 pinned entries!
     let deep2 = V2DeepAnchorCache::new_for_cache_bytes(2 * gib).unwrap();
     let st2 = deep2.stats();
-    assert_eq!(st2.d5_capacity, 131_072);
-    assert_eq!(st2.storage_capacity, 131_072);
+    assert_eq!(st2.d5_capacity, 262_144);
+    assert_eq!(st2.storage_capacity, 262_144);
+    assert_eq!(st2.max_deep_pinned_contracts, 64);
+    assert_eq!(st2.max_pinned_entries, 65_536);
 }

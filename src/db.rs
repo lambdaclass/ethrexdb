@@ -6782,6 +6782,12 @@ impl Database {
             .map(|jt| (jt.target_count(), jt.min_target_level()))
     }
 
+    /// Number of `level >= 2` upper-tree pages (`FanOutPage` + L2/L3 `BranchV3`) currently served
+    /// from the lock-free `UpperTreePinSnapshot`.
+    pub fn upper_pin_snapshot_len(&self) -> usize {
+        self.inner.cache.upper_pin_snapshot_len()
+    }
+
     /// Current I/O telemetry counters from the underlying `PageStore`.
     pub fn io_stats(&self) -> IoStatsSnapshot {
         self.inner.store.stats()

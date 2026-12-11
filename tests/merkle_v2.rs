@@ -2969,13 +2969,13 @@ fn milestone9_deep_anchor_cache_d4_d5_tag5_coherence_across_reorgs_async_ckpt_wi
 fn milestone10_depth_guided_tag5_zero_tombstones_and_parallel_frontier_prefetch() {
     use ethrexdb::merkle_v2::V2DeepAnchorCache;
 
-    // 1. Verify `V2DeepAnchorCache` scales `D = 5` and `Tag 5` caps to 65,536 at >= 900 MiB
+    // 1. Verify `V2DeepAnchorCache` scales `D = 5` and `Tag 5` caps to 131,072 at >= 900 MiB
     //    (covering Ethrex's `1 GiB` hybrid `1,016 MiB` config!) with zero eager allocation.
     let dc_1g = V2DeepAnchorCache::new_for_cache_bytes(1016 * 1024 * 1024).unwrap();
     let st_1g = dc_1g.stats();
     assert_eq!(st_1g.d4_capacity, 65_536);
-    assert_eq!(st_1g.d5_capacity, 65_536);
-    assert_eq!(st_1g.storage_capacity, 65_536);
+    assert_eq!(st_1g.d5_capacity, 131_072);
+    assert_eq!(st_1g.storage_capacity, 131_072);
     assert_eq!(st_1g.d4_entries, 0);
     assert_eq!(st_1g.d5_entries, 0);
     assert_eq!(st_1g.storage_entries, 0);
@@ -3158,8 +3158,8 @@ fn milestone10_depth_guided_tag5_zero_tombstones_and_parallel_frontier_prefetch(
     //    `d2_contract` has AT MOST 1 root (`D=0`) + 16 (`D=1`) = 17 live `Tag 5` anchors!
     //    Previously (M9), querying `d=1..5` unconditionally inserted 65+ `None` tombstones!
     let deep = db.v2_deep_anchor_stats().unwrap();
-    assert_eq!(deep.d5_capacity, 65_536);
-    assert_eq!(deep.storage_capacity, 65_536);
+    assert_eq!(deep.d5_capacity, 131_072);
+    assert_eq!(deep.storage_capacity, 131_072);
     assert!(
         deep.storage_entries <= 17,
         "M10 depth-guided batching MUST NOT cache nonexistent d=2..5 tombstones! got {} entries (expected <= 17): {deep:?}",

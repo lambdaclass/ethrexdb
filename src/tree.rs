@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 use crate::alloc::{EpochAllocator, PageLifetime};
-use crate::cache::{CacheKey, FastBuildHasher, S3FifoPageCache};
+use crate::cache::{CacheKey, FastBuildHasher, S3FifoPageCache, UpperTreePinSnapshot};
 use crate::io::{IoError, PageStore};
 use crate::key::{AccountHash, DbKey, KeyTag};
 use crate::page::{
@@ -348,6 +348,9 @@ pub fn build_prefix_jump_table(
             }
         }
         // Respect cold/warm expansion budget before descending into the 256 subtrees.
+        // Milestone 24: On caches `>= 512` frames (`~2.2 MiB`), fetch all `<= 256` direct
+        // `FanOutPage` children in ONE single coalesced `read_pages` call (`<= 1 MiB`) so every
+        // subtree root is immediately pointer-swizzled and pinned in `UpperTreePinSnapshot`!
         let cold_count = init_work
             .iter()
             .filter(|&&(r, _, _, _)| {
@@ -359,7 +362,8 @@ pub fn build_prefix_jump_table(
             })
             .count();
         let max_expand = if cold_count == 0 { 4_096 } else { 256 };
-        if init_work.len() > max_expand || cold_count > 64 {
+        let cold_budget = if cache.capacity_frames() >= 512 { 256 } else { 64 };
+        if init_work.len() > max_expand || cold_count > cold_budget {
             Vec::new()
         } else {
             init_work
@@ -542,6 +546,10 @@ pub fn build_prefix_jump_table(
         })
         .collect();
 
+    // Milestone 24: Publish all resident `level >= 2` upper-tree pages (`FanOutPage` + L2/L3
+    // `BranchV3`) into the lock-free `UpperTreePinSnapshot` once per open/checkpoint flip!
+    let _ = cache.refresh_upper_pin_snapshot();
+
     Some(PrefixJumpTable {
         physical_root,
         root_level,
@@ -595,6 +603,80 @@ where
         None => (physical_root, None),
     };
     let mut on_leaf = Some(on_leaf);
+    let upper_guard = cache.load_upper_pin_snapshot();
+    let upper_snap = upper_guard.as_deref();
+
+    #[inline]
+    fn route_cached_page<R, F: FnOnce(Option<&[u8]>) -> R>(
+        page: &AlignedPage,
+        parsed_branch: Option<&ParsedBranch>,
+        cur_ref: PageRef,
+        expected_level: Option<u8>,
+        key: &DbKey,
+        on_leaf: &mut Option<F>,
+    ) -> Result<PointStep<R>, TreeError> {
+        if let Some(branch) = parsed_branch {
+            if branch.own_ref != cur_ref {
+                return Err(TreeError::Page(PageError::PageRefMismatch {
+                    expected: cur_ref,
+                    actual: branch.own_ref,
+                }));
+            }
+            if let Some(exp) = expected_level
+                && branch.tree_level != exp
+            {
+                return Err(TreeError::LevelMismatch {
+                    expected: exp,
+                    actual: branch.tree_level,
+                });
+            }
+            let next_ref = branch.child_for(page, key);
+            return Ok(PointStep::Branch(next_ref, branch.tree_level - 1));
+        }
+
+        if page_kind_fast(page) == Some(PageKind::FanOut) {
+            let fview = FanOutPageView::from_verified_cached_checked(page, cur_ref)?;
+            if let Some(exp) = expected_level
+                && fview.header.tree_level != exp
+            {
+                return Err(TreeError::LevelMismatch {
+                    expected: exp,
+                    actual: fview.header.tree_level,
+                });
+            }
+            if let Some(b) = fanout_bucket_for_key(key)
+                && let Some((child_ref, child_lvl)) = fview.child(b)
+            {
+                return Ok(PointStep::Branch(child_ref, child_lvl));
+            }
+            let f = on_leaf.take().expect("point_get_with leaf invoked once");
+            return Ok(PointStep::Leaf(f(None)));
+        }
+
+        let view = KvPageView::from_verified_cached_checked(page, cur_ref)?;
+        if let Some(exp) = expected_level
+            && view.header.tree_level != exp
+        {
+            return Err(TreeError::LevelMismatch {
+                expected: exp,
+                actual: view.header.tree_level,
+            });
+        }
+        match view.header.kind {
+            PageKind::Branch | PageKind::BranchV3 => Ok(PointStep::Branch(
+                view.child_for(key),
+                view.header.tree_level - 1,
+            )),
+            PageKind::Data | PageKind::DataV5 => {
+                let f = on_leaf.take().expect("point_get_with leaf invoked once");
+                Ok(PointStep::Leaf(view.get_with(key, f)))
+            }
+            _ => Err(TreeError::Page(PageError::UnexpectedKind {
+                expected: PageKind::Data,
+                actual: view.header.kind,
+            })),
+        }
+    }
 
     loop {
         let ckey = CacheKey {
@@ -603,69 +685,33 @@ where
             birth_generation: cur_ref.birth_generation,
         };
 
-        let cached = cache.get_with_branch(ckey, |page, parsed_branch| {
-            if let Some(branch) = parsed_branch {
-                if branch.own_ref != cur_ref {
-                    return Err(TreeError::Page(PageError::PageRefMismatch {
-                        expected: cur_ref,
-                        actual: branch.own_ref,
-                    }));
-                }
-                if let Some(exp) = expected_level
-                    && branch.tree_level != exp
-                {
-                    return Err(TreeError::LevelMismatch {
-                        expected: exp,
-                        actual: branch.tree_level,
-                    });
-                }
-                let next_ref = branch.child_for(page, key);
-                return Ok(PointStep::Branch(next_ref, branch.tree_level - 1));
-            }
-
-            if page_kind_fast(page) == Some(PageKind::FanOut) {
-                let fview = FanOutPageView::from_verified_cached_checked(page, cur_ref)?;
-                if let Some(exp) = expected_level
-                    && fview.header.tree_level != exp
-                {
-                    return Err(TreeError::LevelMismatch {
-                        expected: exp,
-                        actual: fview.header.tree_level,
-                    });
-                }
-                if let Some(b) = fanout_bucket_for_key(key)
-                    && let Some((child_ref, child_lvl)) = fview.child(b)
-                {
-                    return Ok(PointStep::Branch(child_ref, child_lvl));
-                }
-                let f = on_leaf.take().expect("point_get_with leaf invoked once");
-                return Ok(PointStep::Leaf(f(None)));
-            }
-
-            let view = KvPageView::from_verified_cached_checked(page, cur_ref)?;
-            if let Some(exp) = expected_level
-                && view.header.tree_level != exp
-            {
-                return Err(TreeError::LevelMismatch {
-                    expected: exp,
-                    actual: view.header.tree_level,
-                });
-            }
-            match view.header.kind {
-                PageKind::Branch | PageKind::BranchV3 => Ok(PointStep::Branch(
-                    view.child_for(key),
-                    view.header.tree_level - 1,
-                )),
-                PageKind::Data | PageKind::DataV5 => {
-                    let f = on_leaf.take().expect("point_get_with leaf invoked once");
-                    Ok(PointStep::Leaf(view.get_with(key, f)))
-                }
-                _ => Err(TreeError::Page(PageError::UnexpectedKind {
-                    expected: PageKind::Data,
-                    actual: view.header.kind,
-                })),
-            }
-        });
+        // Milestone 24: Lock-free `UpperTreePinSnapshot` fast-path for `level >= 2` (`0` `RwLock`s,
+        // `0` `freq` atomics, `0` shard contention!).
+        let cached = if expected_level.is_none_or(|l| l >= 2)
+            && let Some(snap) = upper_snap
+            && let Some((page, parsed_branch)) = snap.get(&ckey)
+        {
+            cache.record_hit();
+            Some(route_cached_page(
+                page,
+                parsed_branch.as_deref(),
+                cur_ref,
+                expected_level,
+                key,
+                &mut on_leaf,
+            ))
+        } else {
+            cache.get_with_branch(ckey, |page, parsed_branch| {
+                route_cached_page(
+                    page,
+                    parsed_branch,
+                    cur_ref,
+                    expected_level,
+                    key,
+                    &mut on_leaf,
+                )
+            })
+        };
 
         match cached {
             Some(Ok(PointStep::Branch(next_ref, next_lvl))) => {
@@ -782,9 +828,81 @@ where
     let mut out1: Option<Result<R1, TreeError>> = None;
     let mut on0 = Some(on_key0);
     let mut on1 = Some(on_key1);
+    let upper_guard = cache.load_upper_pin_snapshot();
+    let upper_snap = upper_guard.as_deref();
+
+    #[inline]
+    fn route_cached_pair<R, F: FnOnce(Option<&[u8]>) -> R>(
+        page: &AlignedPage,
+        parsed_branch: Option<&ParsedBranch>,
+        pref: PageRef,
+        exp_lvl: Option<u8>,
+        key: &DbKey,
+        on_leaf: &mut Option<F>,
+    ) -> Result<Step<R>, TreeError> {
+        if let Some(branch) = parsed_branch {
+            if branch.own_ref != pref {
+                return Err(TreeError::Page(PageError::PageRefMismatch {
+                    expected: pref,
+                    actual: branch.own_ref,
+                }));
+            }
+            if let Some(exp) = exp_lvl
+                && branch.tree_level != exp
+            {
+                return Err(TreeError::LevelMismatch {
+                    expected: exp,
+                    actual: branch.tree_level,
+                });
+            }
+            return Ok(Step::Branch(branch.child_for(page, key), branch.tree_level - 1));
+        }
+        if page_kind_fast(page) == Some(PageKind::FanOut) {
+            let fview = FanOutPageView::from_verified_cached_checked(page, pref)?;
+            if let Some(exp) = exp_lvl
+                && fview.header.tree_level != exp
+            {
+                return Err(TreeError::LevelMismatch {
+                    expected: exp,
+                    actual: fview.header.tree_level,
+                });
+            }
+            if let Some(b) = fanout_bucket_for_key(key)
+                && let Some((child_ref, child_lvl)) = fview.child(b)
+            {
+                return Ok(Step::Branch(child_ref, child_lvl));
+            }
+            let f = on_leaf.take().expect("leaf callback invoked once");
+            return Ok(Step::Leaf(f(None)));
+        }
+        let view = KvPageView::from_verified_cached_checked(page, pref)?;
+        if let Some(exp) = exp_lvl
+            && view.header.tree_level != exp
+        {
+            return Err(TreeError::LevelMismatch {
+                expected: exp,
+                actual: view.header.tree_level,
+            });
+        }
+        match view.header.kind {
+            PageKind::Branch | PageKind::BranchV3 => Ok(Step::Branch(
+                view.child_for(key),
+                view.header.tree_level - 1,
+            )),
+            PageKind::Data | PageKind::DataV5 => {
+                let f = on_leaf.take().expect("leaf callback invoked once");
+                Ok(Step::Leaf(view.get_with(key, f)))
+            }
+            _ => Err(TreeError::Page(PageError::UnexpectedKind {
+                expected: PageKind::Data,
+                actual: view.header.kind,
+            })),
+        }
+    }
 
     fn probe_cached<R, F: FnOnce(Option<&[u8]>) -> R>(
         cache: &S3FifoPageCache,
+        upper_snap: Option<&UpperTreePinSnapshot>,
         instance_id: u64,
         pref: PageRef,
         exp_lvl: Option<u8>,
@@ -796,65 +914,22 @@ where
             page_id: pref.id,
             birth_generation: pref.birth_generation,
         };
+        if exp_lvl.is_none_or(|l| l >= 2)
+            && let Some(snap) = upper_snap
+            && let Some((page, parsed_branch)) = snap.get(&ckey)
+        {
+            cache.record_hit();
+            return Some(route_cached_pair(
+                page,
+                parsed_branch.as_deref(),
+                pref,
+                exp_lvl,
+                key,
+                on_leaf,
+            ));
+        }
         cache.get_with_branch(ckey, |page, parsed_branch| {
-            if let Some(branch) = parsed_branch {
-                if branch.own_ref != pref {
-                    return Err(TreeError::Page(PageError::PageRefMismatch {
-                        expected: pref,
-                        actual: branch.own_ref,
-                    }));
-                }
-                if let Some(exp) = exp_lvl
-                    && branch.tree_level != exp
-                {
-                    return Err(TreeError::LevelMismatch {
-                        expected: exp,
-                        actual: branch.tree_level,
-                    });
-                }
-                return Ok(Step::Branch(branch.child_for(page, key), branch.tree_level - 1));
-            }
-            if page_kind_fast(page) == Some(PageKind::FanOut) {
-                let fview = FanOutPageView::from_verified_cached_checked(page, pref)?;
-                if let Some(exp) = exp_lvl
-                    && fview.header.tree_level != exp
-                {
-                    return Err(TreeError::LevelMismatch {
-                        expected: exp,
-                        actual: fview.header.tree_level,
-                    });
-                }
-                if let Some(b) = fanout_bucket_for_key(key)
-                    && let Some((child_ref, child_lvl)) = fview.child(b)
-                {
-                    return Ok(Step::Branch(child_ref, child_lvl));
-                }
-                let f = on_leaf.take().expect("leaf callback invoked once");
-                return Ok(Step::Leaf(f(None)));
-            }
-            let view = KvPageView::from_verified_cached_checked(page, pref)?;
-            if let Some(exp) = exp_lvl
-                && view.header.tree_level != exp
-            {
-                return Err(TreeError::LevelMismatch {
-                    expected: exp,
-                    actual: view.header.tree_level,
-                });
-            }
-            match view.header.kind {
-                PageKind::Branch | PageKind::BranchV3 => Ok(Step::Branch(
-                    view.child_for(key),
-                    view.header.tree_level - 1,
-                )),
-                PageKind::Data | PageKind::DataV5 => {
-                    let f = on_leaf.take().expect("leaf callback invoked once");
-                    Ok(Step::Leaf(view.get_with(key, f)))
-                }
-                _ => Err(TreeError::Page(PageError::UnexpectedKind {
-                    expected: PageKind::Data,
-                    actual: view.header.kind,
-                })),
-            }
+            route_cached_pair(page, parsed_branch, pref, exp_lvl, key, on_leaf)
         })
     }
 
@@ -918,7 +993,8 @@ where
         while progressed {
             progressed = false;
             if let Some((p0, e0)) = cur0
-                && let Some(res) = probe_cached(cache, instance_id, p0, e0, key0, &mut on0)
+                && let Some(res) =
+                    probe_cached(cache, upper_snap, instance_id, p0, e0, key0, &mut on0)
             {
                 progressed = true;
                 match res {
@@ -934,7 +1010,8 @@ where
                 }
             }
             if let Some((p1, e1)) = cur1
-                && let Some(res) = probe_cached(cache, instance_id, p1, e1, key1, &mut on1)
+                && let Some(res) =
+                    probe_cached(cache, upper_snap, instance_id, p1, e1, key1, &mut on1)
             {
                 progressed = true;
                 match res {
@@ -1292,6 +1369,96 @@ where
 
     let mut cold_work: Vec<(PageRef, Option<u8>, usize, usize)> = Vec::new();
     let mut page_ids: Vec<PageId> = Vec::new();
+    let upper_guard = cache.load_upper_pin_snapshot();
+    let upper_snap = upper_guard.as_deref();
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn route_cached_frontier<F: FnMut(usize, Result<Option<&[u8]>, TreeError>)>(
+        page: &AlignedPage,
+        parsed_branch: Option<&ParsedBranch>,
+        page_ref: PageRef,
+        expected_level: Option<u8>,
+        positions: &[usize],
+        keys: &[DbKey],
+        next_routes: &mut Vec<(PageRef, u8, usize)>,
+        on_leaf: &mut F,
+    ) -> Result<Option<u8>, TreeError> {
+        if let Some(branch) = parsed_branch {
+            if branch.own_ref != page_ref {
+                return Err(TreeError::Page(PageError::PageRefMismatch {
+                    expected: page_ref,
+                    actual: branch.own_ref,
+                }));
+            }
+            if let Some(exp) = expected_level
+                && branch.tree_level != exp
+            {
+                return Err(TreeError::LevelMismatch {
+                    expected: exp,
+                    actual: branch.tree_level,
+                });
+            }
+            let level = branch.tree_level;
+            let child_lvl = level - 1;
+            for &pos in positions {
+                next_routes.push((branch.child_for(page, &keys[pos]), child_lvl, pos));
+            }
+            return Ok(Some(level));
+        }
+
+        if page_kind_fast(page) == Some(PageKind::FanOut) {
+            let fview = FanOutPageView::from_verified_cached_checked(page, page_ref)?;
+            if let Some(exp) = expected_level
+                && fview.header.tree_level != exp
+            {
+                return Err(TreeError::LevelMismatch {
+                    expected: exp,
+                    actual: fview.header.tree_level,
+                });
+            }
+            for &pos in positions {
+                if let Some(b) = fanout_bucket_for_key(&keys[pos])
+                    && let Some((child_ref, child_lvl)) = fview.child(b)
+                {
+                    next_routes.push((child_ref, child_lvl, pos));
+                } else {
+                    on_leaf(pos, Ok(None));
+                }
+            }
+            return Ok(Some(fview.header.tree_level));
+        }
+
+        let view = KvPageView::from_verified_cached_checked(page, page_ref)?;
+        if let Some(exp) = expected_level
+            && view.header.tree_level != exp
+        {
+            return Err(TreeError::LevelMismatch {
+                expected: exp,
+                actual: view.header.tree_level,
+            });
+        }
+        match view.header.kind {
+            PageKind::Branch | PageKind::BranchV3 => {
+                let level = view.header.tree_level;
+                let child_lvl = level - 1;
+                for &pos in positions {
+                    next_routes.push((view.child_for(&keys[pos]), child_lvl, pos));
+                }
+                Ok(Some(level))
+            }
+            PageKind::Data | PageKind::DataV5 => {
+                for &pos in positions {
+                    view.get_with(&keys[pos], |v| on_leaf(pos, Ok(v)));
+                }
+                Ok(None)
+            }
+            _ => Err(TreeError::Page(PageError::UnexpectedKind {
+                expected: PageKind::Data,
+                actual: view.header.kind,
+            })),
+        }
+    }
 
     while !frontier_pages.is_empty() {
         next_routes.clear();
@@ -1304,7 +1471,7 @@ where
             .iter()
             .any(|&(_, lvl, _, _)| lvl.is_none_or(|l| l > 0));
 
-        // 1. Probe S3-FIFO cache for every unique PageRef at this level under shared read locks.
+        // 1. Probe lock-free `UpperTreePinSnapshot` (for `level >= 2`) then S3-FIFO cache.
         for &(page_ref, expected_level, pos_start, pos_end) in &frontier_pages {
             let positions = &frontier_positions[pos_start..pos_end];
             if has_branch_in_frontier && expected_level == Some(0) {
@@ -1319,82 +1486,35 @@ where
                 birth_generation: page_ref.birth_generation,
             };
 
-            let hit = cache.get_with_branch(ckey, |page, parsed_branch| {
-                if let Some(branch) = parsed_branch {
-                    if branch.own_ref != page_ref {
-                        return Err(TreeError::Page(PageError::PageRefMismatch {
-                            expected: page_ref,
-                            actual: branch.own_ref,
-                        }));
-                    }
-                    if let Some(exp) = expected_level
-                        && branch.tree_level != exp
-                    {
-                        return Err(TreeError::LevelMismatch {
-                            expected: exp,
-                            actual: branch.tree_level,
-                        });
-                    }
-                    let level = branch.tree_level;
-                    let child_lvl = level - 1;
-                    for &pos in positions {
-                        next_routes.push((branch.child_for(page, &keys[pos]), child_lvl, pos));
-                    }
-                    return Ok(Some(level));
-                }
-
-                if page_kind_fast(page) == Some(PageKind::FanOut) {
-                    let fview = FanOutPageView::from_verified_cached_checked(page, page_ref)?;
-                    if let Some(exp) = expected_level
-                        && fview.header.tree_level != exp
-                    {
-                        return Err(TreeError::LevelMismatch {
-                            expected: exp,
-                            actual: fview.header.tree_level,
-                        });
-                    }
-                    for &pos in positions {
-                        if let Some(b) = fanout_bucket_for_key(&keys[pos])
-                            && let Some((child_ref, child_lvl)) = fview.child(b)
-                        {
-                            next_routes.push((child_ref, child_lvl, pos));
-                        } else {
-                            on_leaf(pos, Ok(None));
-                        }
-                    }
-                    return Ok(Some(fview.header.tree_level));
-                }
-
-                let view = KvPageView::from_verified_cached_checked(page, page_ref)?;
-                if let Some(exp) = expected_level
-                    && view.header.tree_level != exp
-                {
-                    return Err(TreeError::LevelMismatch {
-                        expected: exp,
-                        actual: view.header.tree_level,
-                    });
-                }
-                match view.header.kind {
-                    PageKind::Branch | PageKind::BranchV3 => {
-                        let level = view.header.tree_level;
-                        let child_lvl = level - 1;
-                        for &pos in positions {
-                            next_routes.push((view.child_for(&keys[pos]), child_lvl, pos));
-                        }
-                        Ok(Some(level))
-                    }
-                    PageKind::Data | PageKind::DataV5 => {
-                        for &pos in positions {
-                            view.get_with(&keys[pos], |v| on_leaf(pos, Ok(v)));
-                        }
-                        Ok(None)
-                    }
-                    _ => Err(TreeError::Page(PageError::UnexpectedKind {
-                        expected: PageKind::Data,
-                        actual: view.header.kind,
-                    })),
-                }
-            });
+            let hit = if expected_level.is_none_or(|l| l >= 2)
+                && let Some(snap) = upper_snap
+                && let Some((page, parsed_branch)) = snap.get(&ckey)
+            {
+                cache.record_hit();
+                Some(route_cached_frontier(
+                    page,
+                    parsed_branch.as_deref(),
+                    page_ref,
+                    expected_level,
+                    positions,
+                    keys,
+                    &mut next_routes,
+                    &mut on_leaf,
+                ))
+            } else {
+                cache.get_with_branch(ckey, |page, parsed_branch| {
+                    route_cached_frontier(
+                        page,
+                        parsed_branch,
+                        page_ref,
+                        expected_level,
+                        positions,
+                        keys,
+                        &mut next_routes,
+                        &mut on_leaf,
+                    )
+                })
+            };
 
             match hit {
                 Some(Ok(Some(level))) => {

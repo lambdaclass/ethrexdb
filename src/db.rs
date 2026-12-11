@@ -155,6 +155,21 @@ impl V2SessionTelemetry {
     }
 }
 
+/// Full TigerBeetle-style deep-scrub integrity report returned by [`Database::scrub_all_pages`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrubReport {
+    pub generation: u64,
+    pub block_number: u64,
+    pub state_root: H256,
+    pub live_tree_pages: u64,
+    pub free_list_meta_pages: u64,
+    pub free_or_quarantined_pages: u64,
+    pub total_entries: u64,
+    pub merkle_anchors_verified: u64,
+    pub active_root_slot: u64,
+    pub alternate_root_valid: bool,
+}
+
 /// Returned by [`Database::commit_flat_v2`] with the newly computed canonical Ethereum state root,
 /// per-contract storage roots, and exec/merkle overlap telemetry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4854,6 +4869,114 @@ impl Database {
         }
         self.inner
             .compact_underfilled_locked(&mut ckpt, target_fill_pct, max_merges, None)
+    }
+
+    /// TigerBeetle-style full deep scrubber: bypasses userspace caches to verify EVERY reachable
+    /// page on disk directly from `PageStore`:
+    /// 1. Re-reads active & alternate `RootPage` slots (`0` and `1`) from disk and checks exact
+    ///    header integrity against the live durable head.
+    /// 2. Walks 100% of `physical_root`, Format v4 `merkle_root`, and `FreeListPage` chains via
+    ///    `audit_partition` (CRC32C, `page_id`, `birth_generation`, sorted keys, zero page leaks).
+    /// 3. Decodes every Format v4 `merkle_root` `Tag 4` / `Tag 5` `SubtreeSummary` anchor payload.
+    /// 4. On Format v2–v4, streams `verify_inline_merkle_v2()` to prove canonical Yellow Paper
+    ///    `state_root` and per-contract `storage_root` agreement directly from disk!
+    pub fn scrub_all_pages(&self) -> Result<ScrubReport> {
+        let ckpt = self.inner.lock_ckpt()?;
+        let disk = self.inner.ring.load().disk.clone();
+        let active_slot = disk.generation & 1;
+        let alt_slot = active_slot ^ 1;
+
+        // 1. Verify active on-disk RootPage directly from PageStore (bypassing RAM cache!).
+        let batch = self.inner.store.read_pages(&[active_slot, alt_slot])?;
+        let mut outcomes = batch.outcomes.into_iter();
+        let active_raw = outcomes
+            .next()
+            .ok_or_else(|| DbError::Io(IoError::Injected("missing active root outcome".into())))??;
+        let (on_disk_root, _) = RootPage::decode_with_major(&active_raw, active_slot)?;
+        if on_disk_root.generation != disk.generation
+            || on_disk_root.db_uuid != ckpt.db_uuid
+            || on_disk_root.state_root != disk.block.state_root
+            || on_disk_root.physical_root != disk.physical_root
+            || on_disk_root.merkle_root != disk.merkle_root
+            || on_disk_root.next_id != disk.next_id
+        {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "scrub active root slot {active_slot} mismatch with durable head (gen {})",
+                disk.generation
+            ))));
+        }
+        let alternate_root_valid = outcomes
+            .next()
+            .and_then(|r| r.ok())
+            .and_then(|raw| RootPage::decode_with_major(&raw, alt_slot).ok())
+            .is_some();
+
+        // 2. Full uncached `[2, next_id)` tree + merkle_root + freelist partition audit.
+        let audit = audit_partition(self.inner.store.as_ref(), &on_disk_root)?;
+        let accounted =
+            audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages;
+        if accounted != audit.next_id - 2 {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "scrub allocator leak: live={} + meta={} + free/q={} != next_id-2 ({})",
+                audit.live_tree_pages,
+                audit.free_list_meta_pages,
+                audit.free_or_quarantined_pages,
+                audit.next_id - 2
+            ))));
+        }
+
+        // 3. On Format v4, decode EVERY pure-anchor payload in `merkle_root` directly from disk.
+        let mut merkle_anchors_verified = 0u64;
+        if !disk.merkle_root.is_null() {
+            tree::visit_all_entries_streaming(
+                disk.merkle_root,
+                disk.next_id,
+                self.inner.store.as_ref(),
+                |key, val| -> Result<()> {
+                    match key.tag {
+                        KeyTag::StateMerkleAnchor => {
+                            let _ = SubtreeSummary::decode(val)?;
+                            merkle_anchors_verified += 1;
+                        }
+                        KeyTag::StorageMerkleAnchor => {
+                            let _ = SubtreeSummary::decode_storage(val)?;
+                            merkle_anchors_verified += 1;
+                        }
+                        other => {
+                            return Err(DbError::Io(IoError::Injected(format!(
+                                "scrub found unexpected key tag {other:?} inside Format v4 merkle_root"
+                            ))));
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        drop(ckpt);
+
+        // 4. On Format v2–v4, recompute canonical Yellow Paper state_root from flat disk pages!
+        if self.inner.format_major >= FORMAT_MAJOR_V2 {
+            let recomputed = self.verify_inline_merkle_v2()?;
+            if recomputed != disk.block.state_root {
+                return Err(DbError::Io(IoError::Injected(format!(
+                    "scrub state_root mismatch: recomputed {recomputed:?} != durable {:?}",
+                    disk.block.state_root
+                ))));
+            }
+        }
+
+        Ok(ScrubReport {
+            generation: disk.generation,
+            block_number: disk.block.number,
+            state_root: disk.block.state_root,
+            live_tree_pages: audit.live_tree_pages,
+            free_list_meta_pages: audit.free_list_meta_pages,
+            free_or_quarantined_pages: audit.free_or_quarantined_pages,
+            total_entries: audit.total_entries,
+            merkle_anchors_verified,
+            active_root_slot: active_slot,
+            alternate_root_valid,
+        })
     }
 
     /// Verify full `[2, next_id)` page ownership partition on the latest durable root.

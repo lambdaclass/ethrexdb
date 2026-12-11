@@ -419,6 +419,7 @@ impl StorageSlotFilter {
         file.sync_all().map_err(IoError::from)?;
         drop(file);
         fs::rename(&tmp_path, path).map_err(IoError::from)?;
+        crate::io::posix::sync_parent_dir(path)?;
         Ok(())
     }
 

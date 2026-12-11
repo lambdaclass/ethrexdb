@@ -4,7 +4,7 @@ use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
@@ -354,6 +354,7 @@ pub struct IoUringDirectStore {
     queue_depth: usize,
     logical_len: AtomicU64,
     prealloc_len: AtomicU64,
+    metadata_dirty: AtomicBool,
     instance_id: u64,
     telemetry: IoTelemetry,
 }
@@ -478,6 +479,7 @@ impl IoUringDirectStore {
             queue_depth: depth,
             logical_len: AtomicU64::new(cur_len),
             prealloc_len: AtomicU64::new(cur_len),
+            metadata_dirty: AtomicBool::new(true),
             instance_id: next_instance_id(),
             telemetry: IoTelemetry::default(),
         })
@@ -1279,7 +1281,14 @@ impl PageStore for IoUringDirectStore {
 
     fn sync_data(&self) -> Result<(), IoError> {
         let start = Instant::now();
-        self.file.sync_data()?;
+        if self.metadata_dirty.swap(false, Ordering::AcqRel) {
+            if let Err(err) = self.file.sync_all() {
+                self.metadata_dirty.store(true, Ordering::Release);
+                return Err(err.into());
+            }
+        } else {
+            self.file.sync_data()?;
+        }
         let elapsed = start.elapsed().as_nanos() as u64;
         self.telemetry.sync_calls.fetch_add(1, Ordering::Relaxed);
         self.telemetry
@@ -1290,7 +1299,12 @@ impl PageStore for IoUringDirectStore {
 
     fn ensure_len(&self, pages: u64) -> Result<(), IoError> {
         let target = page_offset(pages)?;
-        ensure_file_len_preallocated(&self.file, target, &self.logical_len, &self.prealloc_len)
+        let prev = self.logical_len.load(Ordering::Acquire);
+        ensure_file_len_preallocated(&self.file, target, &self.logical_len, &self.prealloc_len)?;
+        if target > prev {
+            self.metadata_dirty.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     fn truncate_len(&self, pages: u64) -> Result<(), IoError> {
@@ -1300,6 +1314,7 @@ impl PageStore for IoUringDirectStore {
             self.file.set_len(target)?;
             self.logical_len.store(target, Ordering::Release);
             self.prealloc_len.store(target, Ordering::Relaxed);
+            self.metadata_dirty.store(true, Ordering::Release);
         }
         Ok(())
     }

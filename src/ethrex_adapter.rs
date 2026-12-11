@@ -24,11 +24,11 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 
 use crate::bulk::{BulkConfig, BulkError, BulkLoadStats};
-use crate::code_slab::{CodeSlab, CodeSlabStats};
+use crate::code_slab::{CodeScrubReport, CodeSlab, CodeSlabStats};
 use crate::codec::{AccountState, rlp_decode_u256};
 use crate::db::{
     At, Batch, BulkFlatAccount, Config, Database, DbError, Durable, FlatBlockUpdate, ReadSnapshot,
-    Result, V2BlockCommitSession, V2CommitReceipt, Visible,
+    Result, ScrubReport, V2BlockCommitSession, V2CommitReceipt, Visible,
 };
 use crate::diff::{
     DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key,
@@ -557,6 +557,20 @@ impl EthrexStateStore {
             slab.sync_and_save_index()?;
         }
         Ok(())
+    }
+
+    /// Deep-scrub every reachable page in `ethrexdb.dat` directly from disk (bypassing RAM cache).
+    #[inline]
+    pub fn scrub_all_pages(&self) -> Result<ScrubReport> {
+        self.db.scrub_all_pages()
+    }
+
+    /// Deep-scrub every bytecode record in the attached `ethrexdb.code` sidecar (CRC32C + keccak256).
+    pub fn scrub_code_slab(&self) -> Result<Option<CodeScrubReport>> {
+        let Some(slab) = self.code_slab() else {
+            return Ok(None);
+        };
+        Ok(Some(slab.scrub_all()?))
     }
 
     #[inline]

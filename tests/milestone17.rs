@@ -666,3 +666,209 @@ fn milestone17_disable_storage_row_cache_reclaims_page_cache_ram_and_keeps_acct_
     assert!(st1.owner_gen_hits >= 1, "owner_gen must serve warm hits");
     db.shutdown().unwrap();
 }
+
+#[test]
+fn durability_code_slab_exclusive_flock_prevents_dual_writers() {
+    let dir = tempdir().unwrap();
+    let code_path = dir.path().join("locked.code");
+
+    let slab1 = CodeSlab::open_or_create(&code_path, 32 * 1024).unwrap();
+    let payload = b"exclusive-flock-bytecode".to_vec();
+    let h = keccak256(&payload);
+    assert!(slab1.put(h, &payload).unwrap());
+    slab1.sync_and_save_index().unwrap();
+
+    // A second concurrent process/handle opening the same `ethrexdb.code` MUST fail closed with FileLocked!
+    let err = CodeSlab::open_or_create(&code_path, 32 * 1024);
+    assert!(
+        matches!(err, Err(ethrexdb::DbError::Io(ethrexdb::IoError::FileLocked))),
+        "expected FileLocked on concurrent CodeSlab open, got {:?}",
+        err.err()
+    );
+
+    // Dropping `slab1` releases the exclusive `flock` cleanly -> reopen succeeds immediately!
+    drop(slab1);
+    let slab2 = CodeSlab::open_or_create(&code_path, 32 * 1024).unwrap();
+    assert_eq!(slab2.get(h).unwrap().unwrap().as_ref(), payload.as_slice());
+}
+
+#[test]
+fn durability_deep_scrubber_catches_latent_disk_bitrot_behind_warm_cache() {
+    let dir = tempdir().unwrap();
+    let code_path = dir.path().join("scrub.code");
+
+    // 1. Format v4 DB over FaultInjectingMemoryStore so we can flip a latent bit on disk
+    //    while `S3FifoPageCache` stays warm!
+    let mem = Arc::new(ethrexdb::FaultInjectingMemoryStore::new());
+    let genesis = ethrexdb::BlockId {
+        number: 0,
+        hash: keccak256(b"scrub-v4-gen"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let db = Arc::new(
+        Database::create_v4(
+            mem.clone(),
+            Config::default().cache_bytes(4 * 1024 * 1024),
+            genesis,
+        )
+        .unwrap(),
+    );
+    let store = EthrexStateStore::new(db.clone());
+    store.attach_code_slab(&code_path, 256 * 1024).unwrap();
+
+    let mut accts = Vec::new();
+    for i in 0..32u64 {
+        let a = make_acct(8_000 + i);
+        let code = format!("scrub-bytecode-contract-{i}-payload").into_bytes();
+        let ch = keccak256(&code);
+        store.put_code(ch, &code).unwrap();
+        accts.push((
+            a,
+            Some(AccountState {
+                nonce: 1,
+                balance: U256::from_u64(10_000 + i),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: ch,
+            }),
+        ));
+    }
+    store.flush_code_slab().unwrap();
+    let b1 = keccak256(b"scrub-v4-blk1");
+    let rec = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: genesis,
+            block_number: 1,
+            block_hash: b1,
+            accounts: accts.clone(),
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db.checkpoint_through(b1).unwrap();
+
+    // Warm BOTH page cache and CodeSlab SIEVE cache!
+    let snap = db.begin_read(ethrexdb::At::Head).unwrap();
+    for &(a, _) in &accts {
+        let st = snap.get_account_direct(a).unwrap().unwrap();
+        assert!(store.get_code(st.code_hash).unwrap().is_some());
+    }
+
+    // Clean deep scrub MUST pass and report verified pages & anchors!
+    let rep = store.scrub_all_pages().unwrap();
+    assert_eq!(rep.state_root, rec.state_root);
+    assert!(rep.live_tree_pages >= 2);
+    assert!(rep.merkle_anchors_verified > 0);
+    let crep = store.scrub_code_slab().unwrap().unwrap();
+    assert_eq!(crep.records_verified, 32);
+
+    // Inject latent bit-rot on a live `ethrexdb.code` byte while SIEVE RAM cache is warm ->
+    // `scrub_code_slab()` bypasses SIEVE and MUST catch it immediately!
+    {
+        let mut f = OpenOptions::new().read(true).write(true).open(&code_path).unwrap();
+        f.seek(SeekFrom::Start(110)).unwrap();
+        f.write_all(&[0xFF]).unwrap();
+        f.sync_all().unwrap();
+    }
+    assert!(
+        store.scrub_code_slab().is_err(),
+        "scrub_code_slab MUST catch latent on-disk bit-rot behind warm SIEVE cache!"
+    );
+
+    // Inject latent bit-rot on active Format v4 `merkle_root` page while S3FifoPageCache is warm ->
+    // `scrub_all_pages()` bypasses page cache and MUST catch it immediately!
+    let active_slot = db.durable_head().generation & 1;
+    let raw_root = mem
+        .copy_stable_page(active_slot)
+        .expect("active root page");
+    let parsed_root = ethrexdb::RootPage::decode(
+        &ethrexdb::AlignedPage(raw_root),
+        active_slot,
+    )
+    .unwrap();
+    assert!(mem.flip_stable_bit(parsed_root.merkle_root.id, 128, 3));
+    assert!(
+        store.scrub_all_pages().is_err(),
+        "scrub_all_pages MUST catch latent on-disk merkle_root bit-rot behind warm page cache!"
+    );
+    drop(snap);
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn durability_uring_metadata_dirty_sync_across_growth_and_truncate() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("uring_meta_v4.dat");
+    let genesis = ethrexdb::BlockId {
+        number: 0,
+        hash: keccak256(b"uring-meta-gen"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let store = EthrexStateStore::create_v4_buffered_path(
+        &db_path,
+        Config::default()
+            .cache_bytes(4 * 1024 * 1024)
+            .auto_checkpoint(false)
+            .async_checkpoint(false),
+        genesis,
+    )
+    .unwrap();
+
+    // Grow file via 128 accounts, checkpoint (`metadata_dirty` -> `sync_all`), then delete 120
+    // accounts + compact + truncate (`metadata_dirty` -> `sync_all`)!
+    let accts: Vec<AccountHash> = (0..128u64).map(|i| make_acct(90_000 + i)).collect();
+    let b1 = keccak256(b"uring-meta-b1");
+    let r1 = store
+        .database()
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: genesis,
+            block_number: 1,
+            block_hash: b1,
+            accounts: accts
+                .iter()
+                .map(|&a| {
+                    (
+                        a,
+                        Some(AccountState {
+                            nonce: 1,
+                            balance: U256::from_u64(5_000),
+                            storage_root: EMPTY_TRIE_HASH,
+                            code_hash: EMPTY_KECCAK_HASH,
+                        }),
+                    )
+                })
+                .collect(),
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    store.checkpoint_through(b1).unwrap();
+    assert_eq!(store.scrub_all_pages().unwrap().state_root, r1.state_root);
+
+    let b2 = keccak256(b"uring-meta-b2");
+    let r2 = store
+        .database()
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: r1.visible.block,
+            block_number: 2,
+            block_hash: b2,
+            accounts: accts[8..].iter().map(|&a| (a, None)).collect(),
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    store.checkpoint_through(b2).unwrap();
+    let _ = store.database().compact_underfilled_pages(85, 32).unwrap();
+    assert_eq!(store.scrub_all_pages().unwrap().state_root, r2.state_root);
+    store.shutdown().unwrap();
+    drop(store);
+
+    // Reopen from disk and deep-scrub again!
+    let reopened = EthrexStateStore::open_buffered_path(
+        &db_path,
+        Config::default().cache_bytes(4 * 1024 * 1024),
+    )
+    .unwrap();
+    let rep = reopened.scrub_all_pages().unwrap();
+    assert_eq!(rep.state_root, r2.state_root);
+    reopened.shutdown().unwrap();
+}

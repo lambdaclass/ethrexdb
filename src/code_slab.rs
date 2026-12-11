@@ -31,6 +31,7 @@ use bytes::Bytes;
 use crate::cache::FastBuildHasher;
 use crate::db::{DbError, Result};
 use crate::io::IoError;
+use crate::io::posix::{lock_exclusive, sync_parent_dir};
 use crate::key::{EMPTY_KECCAK_HASH, H256, keccak256};
 
 const DATA_MAGIC: &[u8; 8] = b"EDBCODE1";
@@ -63,6 +64,14 @@ pub struct CodeSlabStats {
     pub dedup_skips: u64,
     pub recovered_from_scan: bool,
     pub truncated_tail_bytes: u64,
+}
+
+/// Deep scrub verification report returned by [`CodeSlab::scrub_all`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodeScrubReport {
+    pub records_verified: u64,
+    pub bytes_verified: u64,
+    pub data_file_len: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,6 +272,10 @@ impl CodeSlab {
             .open(path)
             .map_err(|e| DbError::Io(IoError::Os(e)))?;
 
+        // Acquire non-blocking exclusive `flock` so two processes can NEVER interleave appends or
+        // stomp `.cidx` on the same `ethrexdb.code` file!
+        lock_exclusive(&file).map_err(DbError::Io)?;
+
         let mut file_len = file
             .metadata()
             .map_err(|e| DbError::Io(IoError::Os(e)))?
@@ -278,6 +291,7 @@ impl CodeSlab {
             file.write_all(&hdr)
                 .map_err(|e| DbError::Io(IoError::Os(e)))?;
             file.sync_all().map_err(|e| DbError::Io(IoError::Os(e)))?;
+            sync_parent_dir(path).map_err(DbError::Io)?;
             file_len = DATA_HEADER_LEN as u64;
             save_index_file(&index_path, file_len, &index_map)?;
         } else {
@@ -674,6 +688,98 @@ impl CodeSlab {
         Ok(())
     }
 
+    /// TigerBeetle-style deep scrubber: streams EVERY byte of `ethrexdb.code` directly from disk
+    /// (bypassing the SIEVE RAM cache!) and verifies:
+    /// 1. 64-byte file header magic, version, and CRC32C,
+    /// 2. Every record's length, CRC32C checksum, AND cryptographic `keccak256(payload) == code_hash`,
+    /// 3. Exact 1-to-1 alignment with the in-memory index (zero trailing corruption, zero missing/extra records).
+    pub fn scrub_all(&self) -> Result<CodeScrubReport> {
+        let ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let expected_len = ws.write_offset;
+        let mut scan_file = File::open(&self.path).map_err(|e| DbError::Io(IoError::Os(e)))?;
+        let actual_len = scan_file
+            .metadata()
+            .map_err(|e| DbError::Io(IoError::Os(e)))?
+            .len();
+        if actual_len != expected_len {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "code slab file length mismatch: disk {actual_len} != writer offset {expected_len}"
+            ))));
+        }
+        validate_data_header(&mut scan_file)?;
+
+        let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+        let mut br = BufReader::with_capacity(1024 * 1024, scan_file);
+        let mut offset = DATA_HEADER_LEN as u64;
+        let mut rec_hdr = [0u8; RECORD_HEADER_LEN];
+        let mut payload = Vec::new();
+        let mut records_verified = 0u64;
+        let mut bytes_verified = DATA_HEADER_LEN as u64;
+
+        while offset < expected_len {
+            let remaining = expected_len - offset;
+            if remaining < RECORD_HEADER_LEN as u64 {
+                return Err(DbError::Io(IoError::Injected(format!(
+                    "code slab scrub found truncated record header at offset {offset}"
+                ))));
+            }
+            br.read_exact(&mut rec_hdr)
+                .map_err(|e| DbError::Io(IoError::Os(e)))?;
+            let code_hash = H256(rec_hdr[0..32].try_into().unwrap());
+            let len = u32::from_le_bytes(rec_hdr[32..36].try_into().unwrap());
+            let stored_crc = u32::from_le_bytes(rec_hdr[36..40].try_into().unwrap());
+            let len_usize = len as usize;
+            if len_usize > MAX_BYTECODE_LEN
+                || (RECORD_HEADER_LEN as u64 + len as u64) > remaining
+            {
+                return Err(DbError::Io(IoError::Injected(format!(
+                    "code slab scrub found corrupt record length {len} at offset {offset}"
+                ))));
+            }
+            payload.resize(len_usize, 0);
+            br.read_exact(&mut payload)
+                .map_err(|e| DbError::Io(IoError::Os(e)))?;
+            let computed_crc = compute_record_crc(code_hash, len, &payload);
+            if computed_crc != stored_crc {
+                return Err(DbError::Io(IoError::Injected(format!(
+                    "code slab scrub CRC32C mismatch at offset {offset}: stored {stored_crc:#010x} != computed {computed_crc:#010x}"
+                ))));
+            }
+            let actual_hash = keccak256(&payload);
+            if actual_hash != code_hash {
+                return Err(DbError::Io(IoError::Injected(format!(
+                    "code slab scrub keccak256 mismatch at offset {offset}: header {code_hash:?} != actual {actual_hash:?}"
+                ))));
+            }
+            let Some(&loc) = idx.get(&code_hash) else {
+                return Err(DbError::Io(IoError::Injected(format!(
+                    "code slab scrub found unindexed record {code_hash:?} at offset {offset}"
+                ))));
+            };
+            if loc.offset != offset || loc.len != len {
+                return Err(DbError::Io(IoError::Injected(format!(
+                    "code slab scrub index mismatch for {code_hash:?}: index=({},{}) disk=({offset},{len})",
+                    loc.offset, loc.len
+                ))));
+            }
+            let rec_bytes = RECORD_HEADER_LEN as u64 + len as u64;
+            offset += rec_bytes;
+            bytes_verified += rec_bytes;
+            records_verified += 1;
+        }
+        if records_verified != idx.len() as u64 {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "code slab scrub record count mismatch: disk {records_verified} != index {}",
+                idx.len()
+            ))));
+        }
+        Ok(CodeScrubReport {
+            records_verified,
+            bytes_verified,
+            data_file_len: expected_len,
+        })
+    }
+
     /// Live counters and memory usage snapshot.
     pub fn stats(&self) -> CodeSlabStats {
         let num_codes = self
@@ -900,7 +1006,14 @@ fn save_index_file(
         .sync_all()
         .map_err(|e| DbError::Io(IoError::Os(e)))?;
     std::fs::rename(&tmp_path, index_path).map_err(|e| DbError::Io(IoError::Os(e)))?;
+    sync_parent_dir(index_path).map_err(DbError::Io)?;
     Ok(())
+}
+
+impl Drop for CodeSlab {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.read_file, rustix::fs::FlockOperation::Unlock);
+    }
 }
 
 fn try_load_index_file(

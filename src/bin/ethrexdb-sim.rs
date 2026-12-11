@@ -32,6 +32,7 @@ fn main() -> ExitCode {
     let mut format = "v2".to_string();
     let mut async_ckpt = false;
     let mut quiet = false;
+    let mut time_secs: Option<u64> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -84,11 +85,23 @@ fn main() -> ExitCode {
             "--quiet" => {
                 quiet = true;
             }
+            "--time-secs" => {
+                i += 1;
+                time_secs = Some(
+                    args.get(i)
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or_else(|| {
+                            eprintln!("--time-secs requires an integer");
+                            std::process::exit(2);
+                        }),
+                );
+            }
             "-h" | "--help" => {
                 println!(
                     "ethrexdb-sim — TigerBeetle VOPR deterministic simulation runner\n\
                      Options:\n\
                        --seeds <N>         Number of consecutive seeds to run (default: 20)\n\
+                       --time-secs <N>     Continuous time-boxed VOPR fuzzing for N seconds\n\
                        --base-seed <U64>   Starting seed (hex 0x... or decimal)\n\
                        --seed <U64>        Run one exact seed (overrides --seeds)\n\
                        --steps <N>         Chaos operations per seed (default: 60)\n\
@@ -114,18 +127,30 @@ fn main() -> ExitCode {
         swarm: true,
     };
 
-    let seed_list: Vec<u64> = match single_seed {
-        Some(s) => vec![s],
-        None => (0..seeds_count)
-            .map(|idx| base_seed.wrapping_add(idx as u64))
-            .collect(),
-    };
-
     let t0 = Instant::now();
     let mut totals = VoprStats::default();
     let mut runs = 0usize;
+    let mut seed_idx: u64 = 0;
 
-    for &seed in &seed_list {
+    loop {
+        let seed = if let Some(s) = single_seed {
+            if seed_idx > 0 {
+                break;
+            }
+            s
+        } else if let Some(max_secs) = time_secs {
+            if seed_idx > 0 && t0.elapsed().as_secs() >= max_secs {
+                break;
+            }
+            base_seed.wrapping_add(seed_idx)
+        } else {
+            if (seed_idx as usize) >= seeds_count {
+                break;
+            }
+            base_seed.wrapping_add(seed_idx)
+        };
+        seed_idx += 1;
+
         let do_v4 = format == "v4" || format == "all";
         let do_v3 = format == "v3" || format == "all";
         let do_v2 = format == "v2" || format == "both" || format == "all";
@@ -145,6 +170,8 @@ fn main() -> ExitCode {
                     totals.power_loss_crashes += st.power_loss_crashes;
                     totals.bitrot_checks += st.bitrot_checks;
                     totals.proofs_verified += st.proofs_verified;
+                    totals.storage_checker_passes += st.storage_checker_passes;
+                    totals.sflt_checks += st.sflt_checks;
                     if !quiet {
                         println!(
                             "PASS [v4] SEED=0x{seed:016x} commits={} sess={} aborts={} reorgs={} ckpts={} compact={} offline={} faults={} crashes={} bitrot={} proofs={}",
@@ -183,6 +210,8 @@ fn main() -> ExitCode {
                     totals.power_loss_crashes += st.power_loss_crashes;
                     totals.bitrot_checks += st.bitrot_checks;
                     totals.proofs_verified += st.proofs_verified;
+                    totals.storage_checker_passes += st.storage_checker_passes;
+                    totals.sflt_checks += st.sflt_checks;
                     if !quiet {
                         println!(
                             "PASS [v3] SEED=0x{seed:016x} commits={} sess={} aborts={} reorgs={} ckpts={} compact={} offline={} faults={} crashes={} bitrot={} proofs={}",
@@ -221,6 +250,8 @@ fn main() -> ExitCode {
                     totals.power_loss_crashes += st.power_loss_crashes;
                     totals.bitrot_checks += st.bitrot_checks;
                     totals.proofs_verified += st.proofs_verified;
+                    totals.storage_checker_passes += st.storage_checker_passes;
+                    totals.sflt_checks += st.sflt_checks;
                     if !quiet {
                         println!(
                             "PASS [v2] SEED=0x{seed:016x} commits={} sess={} aborts={} reorgs={} ckpts={} compact={} offline={} faults={} crashes={} bitrot={} proofs={}",
@@ -274,7 +305,7 @@ fn main() -> ExitCode {
 
     let elapsed = t0.elapsed().as_secs_f64();
     println!(
-        "VOPR PASS: {} runs ({} steps/seed, async_ckpt={}, format={}) in {:.2}s | commits={} (sess={}, aborts={}) reorgs={} ckpts={} compact={} offline={} io_faults={} crashes={} bitrot={} proofs={}",
+        "VOPR PASS: {} runs ({} steps/seed, async_ckpt={}, format={}) in {:.2}s | commits={} (sess={}, aborts={}) reorgs={} ckpts={} compact={} offline={} io_faults={} crashes={} bitrot={} proofs={} checker={} sflt={}",
         runs,
         steps,
         async_ckpt,
@@ -290,7 +321,9 @@ fn main() -> ExitCode {
         totals.io_faults,
         totals.power_loss_crashes,
         totals.bitrot_checks,
-        totals.proofs_verified
+        totals.proofs_verified,
+        totals.storage_checker_passes,
+        totals.sflt_checks
     );
     ExitCode::SUCCESS
 }

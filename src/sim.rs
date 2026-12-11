@@ -23,13 +23,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::codec::{rlp_encode_bytes, rlp_encode_list_header, rlp_encode_u256};
+use crate::codec::{
+    FlatAccountRow, FlatStorageRow, rlp_encode_bytes, rlp_encode_list_header, rlp_encode_u256,
+};
 use crate::db::{At, Config, Database, DbError, FlatBlockUpdate};
 use crate::diff::{PathUpdate, StateDiff};
 use crate::io::PageStore;
 use crate::io::fault::{FaultInjectingMemoryStore, InjectedFault};
 use crate::key::{
-    AccountHash, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, NibblePath, SlotHash, U256, keccak256,
+    AccountHash, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, KeyTag, NibblePath, SlotHash, U256,
+    keccak256,
 };
 use crate::merkle_v2::verify_mpt_proof;
 use crate::page::{PAGE_SIZE, RootPage};
@@ -114,6 +117,10 @@ pub struct VoprStats {
     pub power_loss_crashes: usize,
     pub bitrot_checks: usize,
     pub proofs_verified: usize,
+    /// TigerBeetle negative-space `StorageChecker` streaming full-tree passes verified.
+    pub storage_checker_passes: usize,
+    /// Live `StorageSlotFilter` (`.sflt`) builds + zero-false-negative verification passes.
+    pub sflt_checks: usize,
     pub final_block: u64,
     pub final_generation: u64,
     pub final_state_root: H256,
@@ -141,6 +148,7 @@ fn build_vopr_db_cfg(vcfg: VoprConfig, rng: &mut SimRng, is_v1: bool) -> Config 
     let cache_bytes = PAGE_CACHES[rng.gen_range(PAGE_CACHES.len())];
     let row_cache_bytes = ROW_CACHES[rng.gen_range(ROW_CACHES.len())];
     let owner_gen_cache_bytes = OWNER_GEN_CACHES[rng.gen_range(OWNER_GEN_CACHES.len())];
+    let storage_row_cache_bytes = if rng.gen_bool(1, 3) { Some(0) } else { None };
     let pin_upper_branches = rng.gen_bool(2, 3);
     let checkpoint_lag = if vcfg.async_checkpoint {
         Some([1usize, 2, 4, 6][rng.gen_range(4)])
@@ -152,6 +160,7 @@ fn build_vopr_db_cfg(vcfg: VoprConfig, rng: &mut SimRng, is_v1: bool) -> Config 
         cache_bytes,
         row_cache_bytes,
         owner_gen_cache_bytes,
+        storage_row_cache_bytes,
         pin_upper_branches,
         ring_capacity: vcfg.max_ring_depth,
         auto_checkpoint: vcfg.async_checkpoint,
@@ -502,9 +511,22 @@ fn assert_world_matches_db_v2(
     Ok(())
 }
 
-fn verify_durable_invariants_v2(db: &Database, ctx: &str) -> Result<(), String> {
-    db.verify_inline_merkle_v2()
+fn verify_durable_invariants_v2(
+    db: &Database,
+    durable_world: Option<&WorldState>,
+    stats: Option<&mut VoprStats>,
+    ctx: &str,
+) -> Result<(), String> {
+    let verified_root = db
+        .verify_inline_merkle_v2()
         .map_err(|e| format!("{ctx}: verify_inline_merkle_v2 failed: {e}"))?;
+    let dur_head = db.durable_head();
+    if verified_root != dur_head.block.state_root {
+        return Err(format!(
+            "{ctx}: verify_inline_merkle_v2 root {verified_root:?} != durable_head.state_root {:?}",
+            dur_head.block.state_root
+        ));
+    }
     let audit = db
         .audit_allocator()
         .map_err(|e| format!("{ctx}: audit_allocator failed: {e}"))?;
@@ -518,6 +540,96 @@ fn verify_durable_invariants_v2(db: &Database, ctx: &str) -> Result<(), String> 
             audit.free_or_quarantined_pages,
             audit.next_id - 2
         ));
+    }
+
+    // TigerBeetle-style negative-space `StorageChecker`: stream EVERY physical durable key on disk
+    // and assert 100% 1-to-1 equivalence with the independent model (ZERO zombie accounts, ZERO
+    // zombie live-incarnation storage slots, ZERO silent payload drift!).
+    if let Some(world) = durable_world {
+        let mut disk_accts: HashMap<AccountHash, FlatAccountRow> = HashMap::new();
+        let mut disk_slots: Vec<(AccountHash, SlotHash, FlatStorageRow)> = Vec::new();
+        db.visit_durable_entries_streaming(|key, val| {
+            match key.tag {
+                KeyTag::FlatAccount => {
+                    let a = AccountHash(key.path.prefix_h256().expect("FlatAccount 64 nibbles"));
+                    let row = FlatAccountRow::decode(val)
+                        .map_err(|e| DbError::Io(crate::io::IoError::Injected(format!("{e}"))))?;
+                    disk_accts.insert(a, row);
+                }
+                KeyTag::FlatStorage => {
+                    let a = AccountHash(key.path.prefix_h256().expect("FlatStorage owner"));
+                    let s = SlotHash(key.path.suffix_h256().expect("FlatStorage slot"));
+                    let row = FlatStorageRow::decode(val)
+                        .map_err(|e| DbError::Io(crate::io::IoError::Injected(format!("{e}"))))?;
+                    disk_slots.push((a, s, row));
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("{ctx}: StorageChecker streaming scan failed: {e}"))?;
+
+        if disk_accts.len() != world.accounts.len() {
+            return Err(format!(
+                "{ctx}: StorageChecker account count mismatch: disk={} model={}",
+                disk_accts.len(),
+                world.accounts.len()
+            ));
+        }
+        for (&a, row) in &disk_accts {
+            let Some(exp_st) = world.accounts.get(&a) else {
+                return Err(format!(
+                    "{ctx}: StorageChecker ZOMBIE account on disk: {a:?}"
+                ));
+            };
+            let mut want = *exp_st;
+            want.storage_root = world
+                .storages
+                .get(&a)
+                .map_or(EMPTY_TRIE_HASH, oracle_storage_root);
+            if row.account != want {
+                return Err(format!(
+                    "{ctx}: StorageChecker account {a:?} mismatch: disk={:?} model={want:?}",
+                    row.account
+                ));
+            }
+        }
+
+        let mut live_slot_count = 0usize;
+        for (a, s, srow) in disk_slots {
+            // Only slots matching a live owner's current `storage_generation` are live; obsolete
+            // pre-SELFDESTRUCT tombstones from older incarnations are logically invisible by design.
+            if let Some(arow) = disk_accts.get(&a)
+                && srow.storage_generation == arow.storage_generation
+            {
+                let exp_v = world
+                    .storages
+                    .get(&a)
+                    .and_then(|m| m.get(&s).copied())
+                    .filter(|v| !v.is_zero());
+                if exp_v != Some(srow.value) {
+                    return Err(format!(
+                        "{ctx}: StorageChecker ZOMBIE/MISMATCHED live slot ({a:?}, {s:?}): disk={:?} model={exp_v:?}",
+                        srow.value
+                    ));
+                }
+                live_slot_count += 1;
+            }
+        }
+        let model_live_slots: usize = world
+            .storages
+            .iter()
+            .filter(|(a, _)| world.accounts.contains_key(*a))
+            .map(|(_, m)| m.values().filter(|v| !v.is_zero()).count())
+            .sum();
+        if live_slot_count != model_live_slots {
+            return Err(format!(
+                "{ctx}: StorageChecker live slot count mismatch: disk={live_slot_count} model={model_live_slots}"
+            ));
+        }
+        if let Some(st) = stats {
+            st.storage_checker_passes += 1;
+        }
     }
     Ok(())
 }
@@ -590,7 +702,12 @@ fn probe_silent_bitrot_v2(
                         recovered.durable_head().generation
                     ));
                 }
-                verify_durable_invariants_v2(&recovered, &format!("{ctx}/root_bitrot_failover"))?;
+                verify_durable_invariants_v2(
+                    &recovered,
+                    None,
+                    None,
+                    &format!("{ctx}/root_bitrot_failover"),
+                )?;
                 let _ = recovered.shutdown();
             }
             None => {
@@ -625,10 +742,10 @@ fn probe_silent_bitrot_v2(
         .pop()
         .unwrap()
         .map_err(|e| format!("{ctx}: root page outcome failed: {e}"))?;
-    let root_pid = RootPage::decode(&raw_root, active_slot)
-        .map_err(|e| format!("{ctx}: decode active root failed: {e}"))?
-        .physical_root
-        .id;
+    let active_root = RootPage::decode(&raw_root, active_slot)
+        .map_err(|e| format!("{ctx}: decode active root failed: {e}"))?;
+    let root_pid = active_root.physical_root.id;
+    let merkle_pid = active_root.merkle_root.id;
     if root_pid >= 2 {
         let byte_pos = rng.gen_range(PAGE_SIZE);
         let bit = (rng.next_u64() & 7) as u8;
@@ -652,6 +769,33 @@ fn probe_silent_bitrot_v2(
                 if res.is_ok() {
                     return Err(format!(
                         "{ctx}: silent bit-rot on live root_pid={root_pid} byte={byte_pos} bit={bit} was NOT caught by CRC32C!"
+                    ));
+                }
+            }
+        }
+        stats.bitrot_checks += 1;
+    }
+
+    // 3. TigerBeetle Format v4 Misdirected-Write & `merkle_root` Bit-Rot Probe:
+    //    Copy valid-CRC `physical_root` over `merkle_root` (misdirected write!) -> MUST fail closed!
+    if merkle_pid >= 2 && root_pid >= 2 && merkle_pid != root_pid {
+        let misdir_copy = Arc::new(store.crash_drop_all_unsynced());
+        assert!(misdir_copy.inject_misdirected_write(root_pid, merkle_pid));
+        match Database::open(
+            misdir_copy,
+            Config {
+                cache_bytes: 0,
+                auto_checkpoint: false,
+                ..Default::default()
+            },
+        ) {
+            Err(_) => {}
+            Ok(tampered) => {
+                let res = tampered.verify_inline_merkle_v2();
+                let _ = tampered.shutdown();
+                if res.is_ok() {
+                    return Err(format!(
+                        "{ctx}: TigerBeetle misdirected write (physical_root {root_pid} -> merkle_root {merkle_pid}) was NOT caught!"
                     ));
                 }
             }
@@ -980,9 +1124,47 @@ fn run_vopr_seed_inline_merkle(
             let dur = db
                 .checkpoint_through(target)
                 .map_err(|e| format!("{ctx}: checkpoint_through failed: {e}"))?;
-            durable_by_hash.insert(dur.block.hash, history.last().unwrap().clone());
+            let dur_world = history.last().unwrap().clone();
+            durable_by_hash.insert(dur.block.hash, dur_world.clone());
             stats.checkpoints += 1;
-            verify_durable_invariants_v2(&db, &format!("{ctx}/post_checkpoint"))?;
+            verify_durable_invariants_v2(
+                &db,
+                Some(&dur_world),
+                Some(&mut stats),
+                &format!("{ctx}/post_checkpoint"),
+            )?;
+            // Periodically build/refresh live `StorageSlotFilter` (`.sflt`) inside VOPR and verify
+            // ZERO false negatives across every live slot!
+            if rng.gen_bool(1, 3) {
+                let _ = if rng.gen_bool(1, 2) {
+                    db.build_storage_filter(64 * 1024, 0)
+                } else {
+                    db.build_storage_filter_auto(32 * 1024, 10.0)
+                }
+                .map_err(|e| format!("{ctx}: build_storage_filter failed: {e}"))?;
+                let snap = db
+                    .begin_read(At::Head)
+                    .map_err(|e| format!("{ctx}: begin_read(sflt) failed: {e}"))?;
+                for (&a, slots) in &dur_world.storages {
+                    if !dur_world.accounts.contains_key(&a) {
+                        continue;
+                    }
+                    for (&s, &v) in slots {
+                        if v.is_zero() {
+                            continue;
+                        }
+                        let got = snap
+                            .get_storage_direct(a, s)
+                            .map_err(|e| format!("{ctx}: sflt get_storage_direct failed: {e}"))?;
+                        if got != Some(v.0) {
+                            return Err(format!(
+                                "{ctx}: StorageSlotFilter FALSE NEGATIVE on ({a:?}, {s:?}): got={got:?} want={v:?}"
+                            ));
+                        }
+                    }
+                }
+                stats.sflt_checks += 1;
+            }
         } else if action < 83 {
             // === ACTION 4: Live online compaction under a pinned MVCC snapshot ===
             let pinned_world = history.last().unwrap().clone();
@@ -1039,7 +1221,12 @@ fn run_vopr_seed_inline_merkle(
                         format!("{ctx}: recovered unknown durable block {rec_hash:?} after offline outage")
                     })?;
                     history = vec![rec_world.clone()];
-                    verify_durable_invariants_v2(&db, &format!("{ctx}/post_offline_reopen"))?;
+                    verify_durable_invariants_v2(
+                        &db,
+                        Some(&rec_world),
+                        Some(&mut stats),
+                        &format!("{ctx}/post_offline_reopen"),
+                    )?;
                     assert_world_matches_db_v2(
                         &db,
                         &rec_world,
@@ -1085,7 +1272,12 @@ fn run_vopr_seed_inline_merkle(
                 format!("{ctx}: recovered unknown durable block {rec_hash:?} after I/O fault")
             })?;
             history = vec![rec_world.clone()];
-            verify_durable_invariants_v2(&db, &format!("{ctx}/post_io_fault_reopen"))?;
+            verify_durable_invariants_v2(
+                &db,
+                Some(&rec_world),
+                Some(&mut stats),
+                &format!("{ctx}/post_io_fault_reopen"),
+            )?;
             assert_world_matches_db_v2(
                 &db,
                 &rec_world,
@@ -1112,7 +1304,12 @@ fn run_vopr_seed_inline_merkle(
                 format!("{ctx}: recovered unknown durable block {rec_hash:?} after power cut")
             })?;
             history = vec![rec_world.clone()];
-            verify_durable_invariants_v2(&db, &format!("{ctx}/post_power_cut"))?;
+            verify_durable_invariants_v2(
+                &db,
+                Some(&rec_world),
+                Some(&mut stats),
+                &format!("{ctx}/post_power_cut"),
+            )?;
             assert_world_matches_db_v2(
                 &db,
                 &rec_world,
@@ -1140,7 +1337,12 @@ fn run_vopr_seed_inline_merkle(
     stats.final_generation = final_dur.generation;
     stats.final_state_root = final_dur.block.state_root;
 
-    verify_durable_invariants_v2(&db, &format!("SEED=0x{seed:016x} final"))?;
+    verify_durable_invariants_v2(
+        &db,
+        Some(history.last().unwrap()),
+        Some(&mut stats),
+        &format!("SEED=0x{seed:016x} final"),
+    )?;
     assert_world_matches_db_v2(
         &db,
         history.last().unwrap(),

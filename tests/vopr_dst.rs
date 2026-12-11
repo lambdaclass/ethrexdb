@@ -1,4 +1,6 @@
-use ethrexdb::sim::{VoprConfig, run_vopr_seed_v1, run_vopr_seed_v2};
+use ethrexdb::sim::{
+    VoprConfig, run_vopr_seed_v1, run_vopr_seed_v2, run_vopr_seed_v3, run_vopr_seed_v4,
+};
 
 fn env_seed() -> Option<u64> {
     let s = std::env::var("SEED").ok()?;
@@ -92,7 +94,8 @@ fn vopr_deterministic_v1_chaos_offline_and_power_loss() {
 #[test]
 fn vopr_strict_bit_for_bit_seed_determinism_proof() {
     // TigerBeetle's #1 DST invariant: running the exact same SEED twice MUST produce identical
-    // commits, reorgs, crashes, proofs, and final canonical Ethereum state_root!
+    // commits, reorgs, crashes, StorageChecker passes, .sflt checks, proofs, and final canonical
+    // Ethereum state_root across ALL 4 formats (v1, v2, v3, v4)!
     let cfg = VoprConfig {
         steps: 60,
         async_checkpoint: false,
@@ -100,6 +103,14 @@ fn vopr_strict_bit_for_bit_seed_determinism_proof() {
         check_bitrot: true,
         swarm: true,
     };
+    let v4_a = run_vopr_seed_v4(0x716E_4BEE_71E0_0004, cfg).unwrap();
+    let v4_b = run_vopr_seed_v4(0x716E_4BEE_71E0_0004, cfg).unwrap();
+    assert_eq!(v4_a, v4_b, "VOPR v4 simulation is non-deterministic!");
+
+    let v3_a = run_vopr_seed_v3(0x716E_4BEE_71E0_0003, cfg).unwrap();
+    let v3_b = run_vopr_seed_v3(0x716E_4BEE_71E0_0003, cfg).unwrap();
+    assert_eq!(v3_a, v3_b, "VOPR v3 simulation is non-deterministic!");
+
     let s1 = run_vopr_seed_v2(0x716E_4BEE_71E0_0001, cfg).unwrap();
     let s2 = run_vopr_seed_v2(0x716E_4BEE_71E0_0001, cfg).unwrap();
     assert_eq!(s1, s2, "VOPR v2 simulation is non-deterministic!");

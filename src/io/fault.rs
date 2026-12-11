@@ -390,8 +390,13 @@ impl FaultInjectingMemoryStore {
             let off = (sec.page_id as usize) * PAGE_SIZE + sec.sector_idx * SECTOR_SIZE;
             if off + SECTOR_SIZE <= media.len() {
                 if allow_partial_root_tear && sec.page_id <= 1 && sec.sector_idx == 0 && (next_u64() % 3) == 0 {
-                    // Tear inside the 192-byte RootPage header (bytes 1..191).
-                    let tear_len = 1 + ((next_u64() as usize) % 191);
+                    // Tear inside the 208-byte Format v4 (192-byte v1–v3) RootPage header.
+                    let tear_len = 1 + ((next_u64() as usize) % 207);
+                    media[off..off + tear_len].copy_from_slice(&sec.data[..tear_len]);
+                } else if sec.page_id >= 2 && (next_u64() % 11) == 0 {
+                    // TigerBeetle sub-sector tear on non-root CoW pages (bytes 1..511):
+                    // safe because CoW pages are unreachable until the synced double-root flip!
+                    let tear_len = 1 + ((next_u64() as usize) % (SECTOR_SIZE - 1));
                     media[off..off + tear_len].copy_from_slice(&sec.data[..tear_len]);
                 } else {
                     media[off..off + SECTOR_SIZE].copy_from_slice(&sec.data);
@@ -434,6 +439,18 @@ impl FaultInjectingMemoryStore {
     /// Deterministically simulate power loss at a recorded history index with a seeded
     /// random subset (and permutation) of unsynced sectors persisted.
     pub fn crash_at_history(&self, index: usize, seed: u64, root_sector_mask: Option<u8>) -> Self {
+        self.crash_at_history_with_header_tear(index, seed, root_sector_mask, None)
+    }
+
+    /// Like [`Self::crash_at_history`], additionally allowing a sub-512-byte partial tear inside
+    /// any pending `RootPage` header (`root_header_tear_bytes` in `1..=207`).
+    pub fn crash_at_history_with_header_tear(
+        &self,
+        index: usize,
+        seed: u64,
+        root_sector_mask: Option<u8>,
+        root_header_tear_bytes: Option<usize>,
+    ) -> Self {
         let st = self.state.lock().unwrap();
         let snap = &st.history_snapshots[index];
         let stable_media = &snap.stable_media;
@@ -450,7 +467,8 @@ impl FaultInjectingMemoryStore {
             z ^ (z >> 31)
         };
 
-        let persist_len = (next_u64() & 1) == 1 || root_sector_mask.is_some();
+        let persist_len =
+            (next_u64() & 1) == 1 || root_sector_mask.is_some() || root_header_tear_bytes.is_some();
         let new_len = if persist_len {
             (*stable_len).max(*pending_len)
         } else {
@@ -461,14 +479,23 @@ impl FaultInjectingMemoryStore {
             media.resize(new_len as usize, 0);
         }
 
-        // Group sectors by (page_id, sector_idx) keeping chronological order per sector,
-        // or randomly dropping/persisting each unsynced sector write.
         for sec in pending_sectors {
+            if sec.page_id <= 1
+                && sec.sector_idx == 0
+                && let Some(tear_len) = root_header_tear_bytes
+            {
+                let off = (sec.page_id as usize) * PAGE_SIZE;
+                let n = tear_len.min(SECTOR_SIZE);
+                if off + n <= media.len() {
+                    media[off..off + n].copy_from_slice(&sec.data[..n]);
+                }
+                continue;
+            }
             let keep = if let Some(mask) = root_sector_mask {
                 if sec.page_id <= 1 {
                     ((mask >> sec.sector_idx) & 1) == 1
                 } else {
-                    true
+                    (next_u64() & 1) == 1
                 }
             } else {
                 (next_u64() & 1) == 1

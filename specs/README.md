@@ -1,6 +1,6 @@
 # `ethrexdb` Formal TLA+ Specifications
 
-Inspired by `lambdaclass/spawned` and FoundationDB/TigerBeetle formal verification workflows, these specifications formally model `ethrexdb`'s two highest-risk state machines:
+Inspired by `lambdaclass/spawned` and FoundationDB/TigerBeetle formal verification workflows, these **6 formal TLA+ specifications** model every critical crash-safety, concurrency, and coherence protocol in `ethrexdb`:
 
 1. **[`DoubleRootAndEpochAlloc.tla`](DoubleRootAndEpochAlloc.tla)** (`DoubleRootAndEpochAlloc.cfg`)
    - Models the 4-step double-buffered `RootPage` commit (`WriteOrdinary -> SyncBarrier1 -> WriteAlternateRoot -> SyncBarrier2`), sudden power loss at any step with arbitrary unsynced writes and torn root headers, MVCC reader snapshot pins, and `EpochAllocator` quarantine/reuse.
@@ -14,19 +14,33 @@ Inspired by `lambdaclass/spawned` and FoundationDB/TigerBeetle formal verificati
    - Models online sibling compaction, high-`PageId` tail relocation, and crash-safe physical file `truncate_len` under concurrent MVCC reader snapshot pins and sudden power cuts.
    - Verifies invariants: `TruncateNeverClipsValidRoot`, `TruncateNeverClipsLiveReader`, `CompactionPreservesCardinality`.
 
-> All 3 specifications are also mirrored 1-to-1 by an executable pure-Rust exhaustive BFS model checker in `tests/tla_model_check.rs` that verifies 100% of reachable states on every `cargo test --release`.
+4. **[`FormatV4DualTreeCommit.tla`](FormatV4DualTreeCommit.tla)** (`FormatV4DualTreeCommit.cfg`)
+   - Models Format v4's dual-tree atomic CoW `RootPage` (`physical_root` + `merkle_root`) sharing one `EpochAllocator` across 2-barrier double-root flips, MVCC reader pins, power cuts, and torn root recovery.
+   - Verifies safety invariants: `AtLeastOneValidRoot`, `DualTreeDisjointness`, `DualTreeCrashRecoverable`, `ReaderPinSafety`, `DualTreeZeroLeaks`, plus **temporal liveness** (`AlwaysEventuallyIdle` via reverse-BFS reachability).
+
+5. **[`StorageFilterAndWipeCoherence.tla`](StorageFilterAndWipeCoherence.tla)** (`StorageFilterAndWipeCoherence.cfg`)
+   - Models `.sflt` (`StorageSlotFilter`) monotonic release-before-publish updates, `HotRowCache` even/odd seqlock invalidation, and `SELFDESTRUCT` / recreate `storage_generation` monotonicity across commits, rollbacks, and async checkpoints.
+   - Verifies safety invariants: `ZeroFalseNegatives`, `WipeGenerationMonotonicity`, `RowCacheSeqlockSoundness`, plus **temporal liveness** (`AlwaysEventuallyIdle`).
+
+6. **[`CodeSlabCrashRecovery.tla`](CodeSlabCrashRecovery.tla)** (`CodeSlabCrashRecovery.cfg`)
+   - Models the optional `ethrexdb.code` (`CodeSlab`) append-only data file and atomic `.cidx.tmp -> .cidx` sidecar index under arbitrary torn-tail power cuts and `.cidx` corruption/loss.
+   - Verifies safety invariants: `SyncedCodesNeverLost`, `CidxBindingSoundness`, `RecoveryPrefixLinearizable`, plus **temporal liveness** (`AlwaysEventuallyRecovered`).
+
+> All **6 specifications** are mirrored 1-to-1 by executable pure-Rust exhaustive BFS safety + temporal-liveness model checkers in [`tests/tla_model_check.rs`](../tests/tla_model_check.rs) that verify **100% of reachable states** on every `cargo test --release` run with zero JVM dependency.
 
 ## Running TLC Model Checking
 
 Install TLA+ tools (`tla2tools.jar`) and Java 17+, then run:
 
 ```bash
-java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC \
-  -workers auto -config specs/DoubleRootAndEpochAlloc.cfg specs/DoubleRootAndEpochAlloc.tla
-
-java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC \
-  -workers auto -config specs/AsyncCheckpointAndReorg.cfg specs/AsyncCheckpointAndReorg.tla
-
-java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC \
-  -workers auto -config specs/CompactionAndTailTruncate.cfg specs/CompactionAndTailTruncate.tla
+for spec in \
+  DoubleRootAndEpochAlloc \
+  AsyncCheckpointAndReorg \
+  CompactionAndTailTruncate \
+  FormatV4DualTreeCommit \
+  StorageFilterAndWipeCoherence \
+  CodeSlabCrashRecovery; do
+  java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC \
+    -workers auto -config "specs/${spec}.cfg" "specs/${spec}.tla"
+done
 ```

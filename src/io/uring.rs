@@ -9,9 +9,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
+use arc_swap::ArcSwapOption;
 use io_uring::{IoUring, opcode, squeue, types};
 use rustix::fs::{AtFlags, OFlags, StatxFlags, statx};
 
+use crate::cache::PageFramePool;
 use crate::io::posix::{ensure_file_len_preallocated, lock_exclusive, sync_parent_dir};
 use crate::io::{
     IoError, IoStatsSnapshot, IoTelemetry, PageStore, ReadBatch, WritePage, next_instance_id,
@@ -421,6 +423,7 @@ pub struct IoUringDirectStore {
     metadata_dirty: AtomicBool,
     instance_id: u64,
     telemetry: IoTelemetry,
+    frame_pool: ArcSwapOption<PageFramePool>,
 }
 
 impl IoUringDirectStore {
@@ -560,6 +563,7 @@ impl IoUringDirectStore {
             metadata_dirty: AtomicBool::new(true),
             instance_id: next_instance_id(),
             telemetry: IoTelemetry::default(),
+            frame_pool: ArcSwapOption::empty(),
         })
     }
 
@@ -708,6 +712,23 @@ struct IoRun {
     done_bytes: usize,
 }
 
+#[inline]
+fn materialize_page_from_slab(
+    src: &AlignedPage,
+    frame_pool: Option<&PageFramePool>,
+) -> Arc<AlignedPage> {
+    if let Some(pool) = frame_pool
+        && let Some(mut page) = pool.pop()
+    {
+        Arc::get_mut(&mut page)
+            .expect("pooled frame has sole ownership")
+            .0
+            .copy_from_slice(&src.0);
+        return page;
+    }
+    clone_page_from_slab(src)
+}
+
 impl PageStore for IoUringDirectStore {
     #[allow(unsafe_code)]
     fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
@@ -722,6 +743,9 @@ impl PageStore for IoUringDirectStore {
             });
         }
 
+        let frame_pool_guard = self.frame_pool.load();
+        let frame_pool = frame_pool_guard.as_deref();
+
         // Warm 1-page buffered fast path: direct `pread` skips `io_uring_enter`, fixed-buffer
         // memcpy, and lazy per-thread ring setup while keeping batched `io_uring` `ReadFixed`
         // for all multi-page (`len >= 2`) and `O_DIRECT` reads.
@@ -730,11 +754,14 @@ impl PageStore for IoUringDirectStore {
             let outcome = match page_offset(pid) {
                 Err(e) => Err(e),
                 Ok(off) => {
-                    let mut page = AlignedPage::zeroed();
+                    let mut buf = frame_pool
+                        .and_then(|p| p.pop())
+                        .unwrap_or_else(|| Arc::new(AlignedPage::zeroed()));
+                    let slice = Arc::get_mut(&mut buf).expect("unique page buffer");
                     let mut done = 0usize;
                     let mut err_out: Option<IoError> = None;
                     while done < PAGE_SIZE {
-                        match self.file.read_at(&mut page.0[done..], off + done as u64) {
+                        match self.file.read_at(&mut slice.0[done..], off + done as u64) {
                             Ok(0) => {
                                 err_out = Some(IoError::UnexpectedEof {
                                     page_id: pid,
@@ -751,7 +778,12 @@ impl PageStore for IoUringDirectStore {
                         }
                     }
                     match err_out {
-                        Some(e) => Err(e),
+                        Some(e) => {
+                            if let Some(pool) = frame_pool {
+                                pool.push(buf);
+                            }
+                            Err(e)
+                        }
                         None => {
                             self.telemetry
                                 .read_pages_completed
@@ -759,7 +791,7 @@ impl PageStore for IoUringDirectStore {
                             self.telemetry
                                 .read_bytes
                                 .fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
-                            Ok(Arc::new(page))
+                            Ok(buf)
                         }
                     }
                 }
@@ -942,8 +974,12 @@ impl PageStore for IoUringDirectStore {
                                     for k in 0..full_pages {
                                         let s = run.start_slot + k;
                                         if chunk_outcomes[s].is_none() {
-                                            chunk_outcomes[s] =
-                                                Some(Ok(clone_page_from_slab(&pool_slice[s])));
+                                            chunk_outcomes[s] = Some(Ok(
+                                                materialize_page_from_slab(
+                                                    &pool_slice[s],
+                                                    frame_pool,
+                                                ),
+                                            ));
                                             self.telemetry
                                                 .read_pages_completed
                                                 .fetch_add(1, Ordering::Relaxed);
@@ -980,8 +1016,12 @@ impl PageStore for IoUringDirectStore {
                                     for k in 0..run.count {
                                         let s = run.start_slot + k;
                                         if chunk_outcomes[s].is_none() {
-                                            chunk_outcomes[s] =
-                                                Some(Ok(clone_page_from_slab(&pool_slice[s])));
+                                            chunk_outcomes[s] = Some(Ok(
+                                                materialize_page_from_slab(
+                                                    &pool_slice[s],
+                                                    frame_pool,
+                                                ),
+                                            ));
                                         }
                                     }
                                     self.telemetry
@@ -1436,5 +1476,13 @@ impl PageStore for IoUringDirectStore {
 
     fn reset_stats(&self) {
         self.telemetry.reset();
+    }
+
+    fn attach_frame_pool(&self, pool: Arc<PageFramePool>) {
+        self.frame_pool.store(Some(pool));
+    }
+
+    fn detach_frame_pool(&self) {
+        self.frame_pool.store(None);
     }
 }

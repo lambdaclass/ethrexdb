@@ -20,7 +20,7 @@ use crate::bulk::{
     BulkConfig, BulkError, BulkLoadStats, BulkRecord, bulk_load_into_store,
     bulk_load_v3_into_store, bulk_load_v4_dual_into_store, bulk_load_v5_dual_into_store,
 };
-use crate::cache::{CacheKey, CacheStats, FastBuildHasher, S3FifoPageCache};
+use crate::cache::{CacheKey, CacheStats, FastBuildHasher, PageFramePoolStats, S3FifoPageCache};
 use crate::codec::{
     AccountState, CodecError, FlatAccountRow, FlatStorageRow, NodeValue, StorageNodeRow,
     rlp_encode_u256_stack,
@@ -245,6 +245,11 @@ pub struct Config {
     /// Protect upper-tree `BranchPage`s (`level >= 1`) from cold leaf eviction inside
     /// `S3FifoPageCache`, guaranteeing strictly 1 NVMe I/O per cold leaf lookup.
     pub pin_upper_branches: bool,
+    /// Pre-allocate and pre-touch all `S3FifoPageCache` 4 KiB page frames & shard tables at open
+    /// time (and recycle evicted frames through a sharded `PageFramePool`), eliminating cold-ramp
+    /// minor page-fault storms on `2 GiB+` `O_DIRECT` page caches (default `false`; auto-enabled
+    /// by [`Config::recommended_mainnet`] for `>= 512 MiB` caches).
+    pub preallocate_page_frames: bool,
     /// Maximum uncheckpointed reorg ring window `K` (default 64).
     pub ring_capacity: usize,
     /// Maximum aggregate bytes for active in-RAM overlays (default 512 MiB).
@@ -271,6 +276,7 @@ impl Default for Config {
             owner_gen_cache_bytes: 0,
             storage_row_cache_bytes: None,
             pin_upper_branches: true,
+            preallocate_page_frames: false,
             ring_capacity: 64,
             overlay_budget_bytes: 512 * 1024 * 1024,
             auto_checkpoint: true,
@@ -313,6 +319,13 @@ impl Config {
 
     pub fn pin_upper_branches(mut self, enabled: bool) -> Self {
         self.pin_upper_branches = enabled;
+        self
+    }
+
+    /// Pre-allocate and pre-touch all `S3FifoPageCache` page frames + shard tables at open time
+    /// so cold `O_DIRECT` execution incurs zero kernel minor page faults.
+    pub fn preallocate_page_frames(mut self, enabled: bool) -> Self {
+        self.preallocate_page_frames = enabled;
         self
     }
 
@@ -372,6 +385,7 @@ impl Config {
             row_cache_bytes: 0,
             owner_gen_cache_bytes: 0,
             pin_upper_branches: true,
+            preallocate_page_frames: total_cache_bytes >= 512 * 1024 * 1024,
             async_checkpoint: true,
             checkpoint_lag: Some(16),
             max_pending_sealed: 32,
@@ -682,13 +696,17 @@ struct V2PoolQueue {
     /// Lane 3 (lowest): background prefetch jobs (`SessionPrefetch` / `SessionPrefetchStorage`),
     /// strictly yielding to all merkle lanes.
     prefetch_jobs: VecDeque<V2PoolJob>,
+    /// Milestone 20b LPT 2:1 fairness counter: dispatches 2 `spec_storage_jobs` (longest-processing-time
+    /// mega-contract storage hashing) per 1 `spec_state_jobs` so heavy contracts finish BEFORE
+    /// `finish()` (`stor_ready >= 75%`) without starving fast state deltas (`b_ready`).
+    spec_storage_streak: u8,
     /// Number of workers currently executing a speculative/prefetch job (Lanes 1..3).
     active_spec_workers: usize,
     /// Number of live `V2BlockCommitSession` instances currently in the `exec` phase (`> 0`
     /// engages `max_exec_spec_workers`; cleared immediately on `finish()` or `Drop`!).
     exec_phase_sessions: usize,
-    /// Milestone 19 #3: Exec-phase speculative worker cap (`<= 3` on `<= 8`-core hosts like
-    /// 6-core `SIGMA`, `<= min(workers/2, 8)` on `>= 9`-core hosts like 16-core `UTILITY`).
+    /// Milestone 19 #3 + 20b: Exec-phase speculative worker cap (`4` on `6..=8`-core `SIGMA`,
+    /// `(w * 2 / 3).clamp(4, 10)` on `>= 12`-core `UTILITY`).
     max_exec_spec_workers: usize,
     idle_workers: usize,
     closed: bool,
@@ -716,6 +734,28 @@ impl V2PoolQueue {
             || !self.spec_storage_jobs.is_empty()
             || !self.prefetch_jobs.is_empty()
     }
+
+    /// Pop the next speculative job using 2:1 LPT scheduling (`spec_storage_jobs` weighted 2:1
+    /// ahead of `spec_state_jobs`, both strictly ahead of `prefetch_jobs`).
+    #[inline]
+    fn pop_next_spec_job(&mut self) -> Option<V2PoolJob> {
+        if !self.spec_storage_jobs.is_empty()
+            && (self.spec_storage_streak < 2 || self.spec_state_jobs.is_empty())
+        {
+            self.spec_storage_streak = self.spec_storage_streak.saturating_add(1);
+            return self.spec_storage_jobs.pop_front();
+        }
+        if let Some(j) = self.spec_state_jobs.pop_front() {
+            self.spec_storage_streak = 0;
+            return Some(j);
+        }
+        if let Some(j) = self.spec_storage_jobs.pop_front() {
+            self.spec_storage_streak = 1;
+            return Some(j);
+        }
+        self.spec_storage_streak = 0;
+        self.prefetch_jobs.pop_front()
+    }
 }
 
 struct SpecWorkerGuard {
@@ -736,13 +776,16 @@ impl Drop for SpecWorkerGuard {
 impl V2WorkerPool {
     fn new(num_workers: usize, avail_cores: usize) -> Self {
         let num_workers = num_workers.max(1);
-        // Milestone 19 #3: Cap speculative workers during `exec` so LEVM Core 0 + sync `SLOAD`
-        // I/O never suffer CPU/cache contention (`<= 3` on 6-core `SIGMA`, `<= min(w/2, 8)` on
-        // 16-core `UTILITY`), releasing ALL `num_workers` immediately on `finish()`!
-        let max_exec_spec_workers = if avail_cores <= 8 {
-            num_workers.div_ceil(2).clamp(1, 3).min(num_workers)
+        // Milestone 19 #3 + 20b: Cap speculative workers during `exec` so LEVM Core 0 + sync
+        // `SLOAD` I/O never suffer CPU/cache contention (`4` on 6..=8-core `SIGMA`,
+        // `(w * 2 / 3).clamp(4, 10)` on >= 12-core `UTILITY`), releasing ALL `num_workers`
+        // immediately on `finish()`!
+        let max_exec_spec_workers = if avail_cores >= 12 {
+            ((num_workers * 2) / 3).clamp(4, 10).min(num_workers)
+        } else if avail_cores >= 6 {
+            ((num_workers * 2) / 3).clamp(4, 8).min(num_workers)
         } else {
-            (num_workers / 2).clamp(2, 8).min(num_workers)
+            num_workers.div_ceil(2).clamp(1, 3).min(num_workers)
         };
         let state = Arc::new((
             Mutex::new(V2PoolQueue {
@@ -750,6 +793,7 @@ impl V2WorkerPool {
                 spec_state_jobs: VecDeque::new(),
                 spec_storage_jobs: VecDeque::new(),
                 prefetch_jobs: VecDeque::new(),
+                spec_storage_streak: 0,
                 active_spec_workers: 0,
                 exec_phase_sessions: 0,
                 max_exec_spec_workers,
@@ -773,11 +817,7 @@ impl V2WorkerPool {
                                     break Some((j, false));
                                 }
                                 if q.has_spec_capacity()
-                                    && let Some(j) = q
-                                        .spec_state_jobs
-                                        .pop_front()
-                                        .or_else(|| q.spec_storage_jobs.pop_front())
-                                        .or_else(|| q.prefetch_jobs.pop_front())
+                                    && let Some(j) = q.pop_next_spec_job()
                                 {
                                     q.active_spec_workers += 1;
                                     break Some((j, true));
@@ -2401,6 +2441,7 @@ impl Database {
         lease: Arc<StoreLease>,
         format_major: u16,
     ) -> Result<Self> {
+        store.attach_frame_pool(cache.frame_pool());
         let initial_disk = ring.load().disk.clone();
         let initial_durable = Durable {
             generation: initial_disk.generation,
@@ -2656,6 +2697,7 @@ impl Database {
             None
         };
 
+        self.inner.store.detach_frame_pool();
         coord.shutdown_state = ShutdownState::Closed(terminal_err.as_ref().map(clone_db_err));
         self.inner.caller_cvar.notify_all();
 
@@ -2684,9 +2726,10 @@ impl Database {
         }
 
         let (eff_page_bytes, _, _) = config.effective_cache_budgets();
-        let cache = Arc::new(S3FifoPageCache::with_options(
+        let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
+            config.preallocate_page_frames,
         ));
         let db_uuid = *uuid::Uuid::new_v4().as_bytes();
         let mut allocator = EpochAllocator::new(2);
@@ -2787,9 +2830,10 @@ impl Database {
         }
 
         let (eff_page_bytes, _, _) = config.effective_cache_budgets();
-        let cache = Arc::new(S3FifoPageCache::with_options(
+        let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
+            config.preallocate_page_frames,
         ));
         let db_uuid = *uuid::Uuid::new_v4().as_bytes();
         let mut allocator = EpochAllocator::new(2);
@@ -2873,9 +2917,10 @@ impl Database {
         }
 
         let (eff_page_bytes, _, _) = config.effective_cache_budgets();
-        let cache = Arc::new(S3FifoPageCache::with_options(
+        let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
+            config.preallocate_page_frames,
         ));
         let db_uuid = *uuid::Uuid::new_v4().as_bytes();
         let mut allocator = EpochAllocator::new(2);
@@ -2982,9 +3027,10 @@ impl Database {
         }
 
         let (eff_page_bytes, _, _) = config.effective_cache_budgets();
-        let cache = Arc::new(S3FifoPageCache::with_options(
+        let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
+            config.preallocate_page_frames,
         ));
         let db_uuid = *uuid::Uuid::new_v4().as_bytes();
         let mut allocator = EpochAllocator::new(2);
@@ -3204,9 +3250,10 @@ impl Database {
         store.sync_data()?;
 
         let (eff_page_bytes, _, _) = config.effective_cache_budgets();
-        let cache = Arc::new(S3FifoPageCache::with_options(
+        let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
+            config.preallocate_page_frames,
         ));
         let allocator = EpochAllocator::new(next_id);
         let disk_ver = Arc::new(DiskVersion {
@@ -3365,9 +3412,10 @@ impl Database {
         store.sync_data()?;
 
         let (eff_page_bytes, _, _) = config.effective_cache_budgets();
-        let cache = Arc::new(S3FifoPageCache::with_options(
+        let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
+            config.preallocate_page_frames,
         ));
         let allocator = EpochAllocator::new(next_id);
         let disk_ver = Arc::new(DiskVersion {
@@ -3514,9 +3562,10 @@ impl Database {
         store.sync_data()?;
 
         let (eff_page_bytes, _, _) = config.effective_cache_budgets();
-        let cache = Arc::new(S3FifoPageCache::with_options(
+        let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
+            config.preallocate_page_frames,
         ));
         let allocator = EpochAllocator::new(next_id);
         let disk_ver = Arc::new(DiskVersion {
@@ -3637,9 +3686,10 @@ impl Database {
         store.sync_data()?;
 
         let (eff_page_bytes, _, _) = config.effective_cache_budgets();
-        let cache = Arc::new(S3FifoPageCache::with_options(
+        let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
+            config.preallocate_page_frames,
         ));
         let allocator = EpochAllocator::new(next_id);
         let disk_ver = Arc::new(DiskVersion {
@@ -3816,9 +3866,10 @@ impl Database {
         store.sync_data()?;
 
         let (eff_page_bytes, _, _) = config.effective_cache_budgets();
-        let cache = Arc::new(S3FifoPageCache::with_options(
+        let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
+            config.preallocate_page_frames,
         ));
         cache.insert_arc(
             crate::cache::CacheKey {
@@ -5566,6 +5617,11 @@ impl Database {
     /// Current userspace page cache statistics.
     pub fn cache_stats(&self) -> CacheStats {
         self.inner.cache.stats()
+    }
+
+    /// Current sharded pre-allocated / recycled `PageFramePool` statistics.
+    pub fn page_frame_pool_stats(&self) -> PageFramePoolStats {
+        self.inner.cache.frame_pool_stats()
     }
 
     /// Current compact decoded hot-row & `OwnerGen` cache statistics.

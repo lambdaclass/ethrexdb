@@ -26,7 +26,7 @@ pub use bulk::{
     BulkConfig, BulkError, BulkLoadStats, BulkRecord, DEFAULT_BULK_BRANCH_FILL,
     DEFAULT_BULK_LEAF_FILL, DEFAULT_BULK_WRITE_BATCH_PAGES,
 };
-pub use cache::{CacheStats, S3FifoPageCache};
+pub use cache::{CacheStats, PageFramePool, PageFramePoolStats, S3FifoPageCache};
 pub use code_slab::{CodeScrubReport, CodeSlab, CodeSlabStats};
 pub use codec::{AccountState, CodecError, NodeKind, NodeValue};
 pub use db::{

@@ -8,9 +8,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use arc_swap::ArcSwapOption;
 use rustix::fs::{FlockOperation, flock};
 #[cfg(target_os = "linux")]
 use rustix::fs::{FallocateFlags, fallocate};
+
+use crate::cache::PageFramePool;
 
 use crate::io::{
     IoError, IoStatsSnapshot, IoTelemetry, PageStore, ReadBatch, WritePage, next_instance_id,
@@ -25,6 +28,7 @@ pub struct PosixFileStore {
     logical_len: AtomicU64,
     prealloc_len: AtomicU64,
     telemetry: IoTelemetry,
+    frame_pool: ArcSwapOption<PageFramePool>,
 }
 
 impl PosixFileStore {
@@ -45,6 +49,7 @@ impl PosixFileStore {
             logical_len: AtomicU64::new(0),
             prealloc_len: AtomicU64::new(0),
             telemetry: IoTelemetry::default(),
+            frame_pool: ArcSwapOption::empty(),
         })
     }
 
@@ -74,6 +79,7 @@ impl PosixFileStore {
             logical_len: AtomicU64::new(0),
             prealloc_len: AtomicU64::new(0),
             telemetry: IoTelemetry::default(),
+            frame_pool: ArcSwapOption::empty(),
         };
         if let Err(err) = init(&store) {
             let _ = std::fs::remove_file(&tmp_path);
@@ -96,6 +102,7 @@ impl PosixFileStore {
             logical_len: AtomicU64::new(cur_len),
             prealloc_len: AtomicU64::new(cur_len),
             telemetry: IoTelemetry::default(),
+            frame_pool: ArcSwapOption::empty(),
         })
     }
 }
@@ -189,6 +196,9 @@ impl PageStore for PosixFileStore {
             .read_pages_requested
             .fetch_add(ids.len() as u64, Ordering::Relaxed);
 
+        let frame_pool_guard = self.frame_pool.load();
+        let frame_pool = frame_pool_guard.as_deref();
+
         let mut outcomes = Vec::with_capacity(ids.len());
         for &id in ids {
             let offset = match page_offset(id) {
@@ -198,7 +208,9 @@ impl PageStore for PosixFileStore {
                     continue;
                 }
             };
-            let mut buf = Arc::new(AlignedPage::zeroed());
+            let mut buf = frame_pool
+                .and_then(|p| p.pop())
+                .unwrap_or_else(|| Arc::new(AlignedPage::zeroed()));
             let slice = Arc::get_mut(&mut buf).expect("unique newly allocated page");
             let mut done = 0usize;
             let mut outcome = Ok(());
@@ -229,7 +241,12 @@ impl PageStore for PosixFileStore {
                         .fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
                     outcomes.push(Ok(buf));
                 }
-                Err(e) => outcomes.push(Err(e)),
+                Err(e) => {
+                    if let Some(pool) = frame_pool {
+                        pool.push(buf);
+                    }
+                    outcomes.push(Err(e));
+                }
             }
         }
         Ok(ReadBatch { outcomes })
@@ -322,5 +339,13 @@ impl PageStore for PosixFileStore {
     fn advise_dontneed(&self) -> Result<(), IoError> {
         rustix::fs::fadvise(&self.file, 0, None, rustix::fs::Advice::DontNeed)
             .map_err(|e| IoError::Os(std::io::Error::from(e)))
+    }
+
+    fn attach_frame_pool(&self, pool: Arc<PageFramePool>) {
+        self.frame_pool.store(Some(pool));
+    }
+
+    fn detach_frame_pool(&self) {
+        self.frame_pool.store(None);
     }
 }

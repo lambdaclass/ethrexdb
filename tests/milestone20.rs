@@ -8,6 +8,7 @@
 //!    `physical_root` leaves AND `merkle_root` `D = 4` `Tag 4` + `D = 0..=2` `Tag 5` anchors
 //!    into `V2DeepAnchorCache` in ONE coalesced `merkle_root` `io_uring` wave during `exec`!
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,9 +18,11 @@ use ethrexdb::codec::AccountState;
 use ethrexdb::io::posix::PosixFileStore;
 #[cfg(target_os = "linux")]
 use ethrexdb::io::uring::{IoUringDirectStore, RECOMMENDED_ETHREX_BATCH_QUEUE_DEPTH};
+use ethrexdb::merkle_v2::{MptChildRef, SubtreeSummary, V2DeepAnchorCache};
 use ethrexdb::{
     AccountHash, At, BulkConfig, BulkError, BulkFlatAccount, Config, Database, EMPTY_KECCAK_HASH,
-    EMPTY_TRIE_HASH, EthrexStateStore, FlatBlockUpdate, H256, PageStore, SlotHash, U256, keccak256,
+    EMPTY_TRIE_HASH, EthrexStateStore, FlatBlockUpdate, H256, NibblePath, PageStore, SlotHash,
+    U256, keccak256,
 };
 
 fn hash_tag(tag: &[u8], i: u64) -> H256 {
@@ -359,4 +362,462 @@ fn milestone20_slot_guided_merkle_root_anchor_warming_populates_d4_and_d0_to_d2(
     );
     db.scrub_all_pages().expect("scrub v5 after M20 session");
     db.shutdown().unwrap();
+}
+
+fn dummy_summary(tag: u64) -> SubtreeSummary {
+    SubtreeSummary::BranchAt {
+        branch_path: NibblePath::empty(),
+        branch_ref: MptChildRef::Hash(hash_tag(b"m20b_sum", tag)),
+    }
+}
+
+fn sort_bulk_accounts(accounts: &mut [BulkFlatAccount]) {
+    accounts.sort_by_key(|(a, _, _)| *a);
+    for (_, _, slots) in accounts.iter_mut() {
+        slots.sort_by_key(|(s, _)| *s);
+    }
+}
+
+#[test]
+fn milestone20b_fix1_lpt_spec_storage_priority_and_exec_worker_cap() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("m20b_fix1.db");
+
+    // Seed 24 contracts x 32 slots + 128 EOAs on Format v5.
+    let mut initial: Vec<BulkFlatAccount> = Vec::new();
+    let mut contracts = Vec::new();
+    let mut eoas = Vec::new();
+    for c in 0..24u64 {
+        let acct = AccountHash(hash_tag(b"m20b_fix1_c", c));
+        contracts.push(acct);
+        let mut slots = Vec::with_capacity(32);
+        for s in 0..32u64 {
+            slots.push((slot_h(c, s), U256::from_u64(10_000 + c * 100 + s)));
+        }
+        initial.push((acct, make_account(1, 500 + c, EMPTY_TRIE_HASH), slots));
+    }
+    for e in 0..128u64 {
+        let acct = AccountHash(hash_tag(b"m20b_fix1_eoa", e));
+        eoas.push(acct);
+        initial.push((acct, make_account(1, 100 + e, EMPTY_TRIE_HASH), Vec::new()));
+    }
+    sort_bulk_accounts(&mut initial);
+
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .async_checkpoint(true)
+        .checkpoint_lag(4);
+    let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+    let (db, _, _) = Database::bulk_load_v5_streaming(
+        store,
+        cfg,
+        1,
+        hash_tag(b"m20b_fix1_blk", 1),
+        BulkConfig::default(),
+        initial.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+
+    // Verify tuned exec worker cap (`10` on >=12-core, `4..=8` on 6..=8-core, `1..=3` on <6-core).
+    let avail = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4);
+    let cap = db.v2_max_exec_spec_workers();
+    if avail >= 12 {
+        assert!((4..=10).contains(&cap), "expected 4..=10 on {avail} cores, got {cap}");
+    } else if avail >= 6 {
+        assert!((4..=8).contains(&cap), "expected 4..=8 on {avail} cores, got {cap}");
+    } else {
+        assert!((1..=3).contains(&cap), "expected 1..=3 on {avail} cores, got {cap}");
+    }
+
+    // Flood BOTH state account updates AND storage contract updates during exec; LPT 2:1 priority
+    // must keep `stor_ready` high instead of starving contracts behind state jobs!
+    let parent = db.begin_read(At::Head).unwrap().block();
+    let mut sess = db
+        .begin_v2_block_session(parent, 2, hash_tag(b"m20b_fix1_blk", 2))
+        .unwrap();
+
+    let mut accounts = Vec::new();
+    let mut storage = Vec::new();
+    for (i, &eoa) in eoas.iter().take(64).enumerate() {
+        let acc = make_account(2, 999 + i as u64, EMPTY_TRIE_HASH);
+        accounts.push((eoa, Some(acc)));
+    }
+    sess.submit_account_deltas(&accounts);
+    for (c, &acct) in contracts.iter().enumerate() {
+        let delta = vec![
+            (slot_h(c as u64, 0), Some(U256::from_u64(77_000 + c as u64))),
+            (slot_h(c as u64, 15), None),
+            (slot_h(c as u64, 999), Some(U256::from_u64(88_000 + c as u64))),
+        ];
+        sess.submit_storage_deltas(acct, &delta, false);
+        storage.push((acct, delta));
+    }
+    // Give background speculative workers a brief window simulating EVM exec time.
+    std::thread::sleep(Duration::from_millis(60));
+
+    let receipt = sess
+        .finish(FlatBlockUpdate {
+            parent,
+            block_number: 2,
+            block_hash: hash_tag(b"m20b_fix1_blk", 2),
+            accounts,
+            storage,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    let tel = receipt.session_telemetry;
+    eprintln!(
+        "[M20b Fix #1 LPT] cap={cap} stor_ready={}/{} ({:.1}%) b_ready={}/{} ({:.1}%)",
+        tel.stor_ready,
+        tel.stor_total,
+        tel.storage_overlap_pct(),
+        tel.b_ready,
+        tel.b_total,
+        tel.state_overlap_pct()
+    );
+    assert!(
+        tel.stor_total == 24 && tel.stor_ready >= 16,
+        "expected LPT priority to complete most contracts during exec, got {}/{}",
+        tel.stor_ready,
+        tel.stor_total
+    );
+    db.checkpoint_through(receipt.visible.block.hash).unwrap();
+    assert_eq!(
+        db.verify_inline_merkle_v2().unwrap(),
+        receipt.visible.block.state_root
+    );
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn milestone20b_fix2_deep_anchor_cache_mid_block_checkpoint_high_hit_rate_and_mvcc() {
+    // Part A: Direct 2-epoch MVCC unit proof on `V2DeepAnchorCache`:
+    // A handle at `epoch == current_epoch - 1` MUST sustain >95% hits on untouched D=4 / D=5 /
+    // Tag 5 (SIEVE + pinned) entries while returning `None` on every mutated or wiped key (ZERO
+    // epoch-2 leakage!), and MUST drop all entries once 2 epochs behind (`epoch <= current - 2`).
+    let cache_e1 = V2DeepAnchorCache::new_for_cache_bytes(64 * 1024 * 1024).unwrap();
+    let n = 200u64;
+    let p_d0 = NibblePath::empty();
+    let p_d2 = NibblePath::from_nibbles(&[3, 7]).unwrap();
+
+    let mut d4_keys: Vec<usize> = Vec::with_capacity(n as usize);
+    let mut d5_keys: Vec<u32> = Vec::with_capacity(n as usize);
+    let mut accts = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let k4 = ((i * 257) as usize) & 0xFFFF;
+        let k5 = ((i * 4099) as u32) & 0xF_FFFF;
+        let acct = AccountHash(hash_tag(b"m20b_fix2_acct", i));
+        d4_keys.push(k4);
+        d5_keys.push(k5);
+        accts.push(acct);
+
+        cache_e1.insert_d4(k4, dummy_summary(10_000 + i));
+        cache_e1.insert_d5(k5, dummy_summary(20_000 + i));
+        // Promote first 16 contracts into the HotContractPinTable too!
+        let touches = if i < 16 { 6 } else { 1 };
+        for _ in 0..touches {
+            cache_e1.insert_storage(acct, p_d0, 1, dummy_summary(30_000 + i));
+            cache_e1.insert_storage(acct, p_d2, 1, dummy_summary(40_000 + i));
+        }
+    }
+
+    // Mutate ONLY 4 keys of each kind + wipe 1 contract (including pinned contract 0!).
+    let mutated_indices = [0usize, 1, 50, 150];
+    let wiped_idx = 2usize; // pinned contract 2 wiped!
+    let mut d4_updates = Vec::new();
+    let mut d5_updates = Vec::new();
+    let mut stor_updates = Vec::new();
+    for &idx in &mutated_indices {
+        d4_updates.push((d4_keys[idx], Some(dummy_summary(90_000 + idx as u64))));
+        d5_updates.push((d5_keys[idx], Some(dummy_summary(91_000 + idx as u64))));
+        stor_updates.push((
+            (accts[idx], p_d0),
+            Some((2, dummy_summary(92_000 + idx as u64))),
+        ));
+        stor_updates.push(((accts[idx], p_d2), None));
+    }
+    let mut wiped = HashSet::new();
+    wiped.insert(accts[wiped_idx]);
+
+    let cache_e2 = cache_e1.clone_with_checkpoint_updates(
+        &d4_updates,
+        &d5_updates,
+        &wiped,
+        &stor_updates,
+    );
+
+    // 1. Epoch-1 handle MUST return `None` for ALL mutated keys and wiped owner!
+    for &idx in &mutated_indices {
+        assert_eq!(cache_e1.get_d4(d4_keys[idx]), None, "e1 leaked d4[{idx}]");
+        assert!(!cache_e1.contains_d4(d4_keys[idx]));
+        assert_eq!(cache_e1.get_d5(d5_keys[idx]), None, "e1 leaked d5[{idx}]");
+        assert!(!cache_e1.contains_d5(d5_keys[idx]));
+        assert_eq!(
+            cache_e1.get_storage(accts[idx], p_d0),
+            None,
+            "e1 leaked stor d0[{idx}]"
+        );
+        assert_eq!(
+            cache_e1.get_storage(accts[idx], p_d2),
+            None,
+            "e1 leaked stor d2[{idx}]"
+        );
+    }
+    assert_eq!(cache_e1.get_storage(accts[wiped_idx], p_d0), None);
+    assert_eq!(cache_e1.get_storage(accts[wiped_idx], p_d2), None);
+
+    // 2. Epoch-1 handle MUST STILL HIT >95% on ALL untouched D=4, D=5, and Tag 5 entries with
+    //    their exact epoch-1 summaries!
+    let mut d4_hits = 0usize;
+    let mut d5_hits = 0usize;
+    let mut stor_hits = 0usize;
+    let mut total_untouched = 0usize;
+    for i in 0..n as usize {
+        if mutated_indices.contains(&i) || i == wiped_idx {
+            continue;
+        }
+        total_untouched += 1;
+        if let Some(s) = cache_e1.get_d4(d4_keys[i]) {
+            assert_eq!(s, dummy_summary(10_000 + i as u64));
+            d4_hits += 1;
+        }
+        if let Some(s) = cache_e1.get_d5(d5_keys[i]) {
+            assert_eq!(s, dummy_summary(20_000 + i as u64));
+            d5_hits += 1;
+        }
+        if let Some((owner_gen, s)) = cache_e1.get_storage(accts[i], p_d0) {
+            assert_eq!(owner_gen, 1);
+            assert_eq!(s, dummy_summary(30_000 + i as u64));
+            stor_hits += 1;
+        }
+    }
+    let d4_pct = (d4_hits as f64) * 100.0 / (total_untouched as f64);
+    let d5_pct = (d5_hits as f64) * 100.0 / (total_untouched as f64);
+    let stor_pct = (stor_hits as f64) * 100.0 / (total_untouched as f64);
+    eprintln!(
+        "[M20b Fix #2 2-Epoch MVCC] e1 hit rates after mid-block e1->e2 ckpt: d4={d4_pct:.1}%, d5={d5_pct:.1}%, stor={stor_pct:.1}%"
+    );
+    assert!(d4_pct > 95.0, "expected >95% d4 hits at e-1, got {d4_pct:.1}%");
+    assert!(d5_pct > 95.0, "expected >95% d5 hits at e-1, got {d5_pct:.1}%");
+    assert!(
+        stor_pct > 95.0,
+        "expected >95% storage hits at e-1, got {stor_pct:.1}%"
+    );
+
+    // 3. Epoch-2 handle sees exact new values + wipe.
+    for &idx in &mutated_indices {
+        assert_eq!(
+            cache_e2.get_d4(d4_keys[idx]),
+            Some(dummy_summary(90_000 + idx as u64))
+        );
+        assert_eq!(
+            cache_e2.get_storage(accts[idx], p_d0),
+            Some((2, dummy_summary(92_000 + idx as u64)))
+        );
+        assert_eq!(cache_e2.get_storage(accts[idx], p_d2), None);
+    }
+    assert_eq!(cache_e2.get_storage(accts[wiped_idx], p_d0), None);
+
+    // 4. Second checkpoint advance (e2 -> e3): e1 (now 2 epochs behind!) MUST return `None`
+    //    for everything, while e2 (1 epoch behind!) sustains >95% hits and zero e3 leakage!
+    let e3_d4 = vec![(d4_keys[10], Some(dummy_summary(777_777)))];
+    let empty_wipes = HashSet::new();
+    let cache_e3 = cache_e2.clone_with_checkpoint_updates(&e3_d4, &[], &empty_wipes, &[]);
+    assert_eq!(cache_e1.get_d4(d4_keys[20]), None);
+    assert_eq!(cache_e1.get_storage(accts[20], p_d0), None);
+    assert_eq!(cache_e2.get_d4(d4_keys[10]), None, "e2 leaked e3 d4[10]");
+    assert_eq!(
+        cache_e2.get_d4(d4_keys[20]),
+        Some(dummy_summary(10_020)),
+        "e2 missed untouched d4[20]"
+    );
+    assert_eq!(
+        cache_e3.get_d4(d4_keys[10]),
+        Some(dummy_summary(777_777))
+    );
+
+    // Part B: E2E Format v5 DB test where a mid-block async checkpoint advances the disk epoch
+    // while a `V2BlockCommitSession` is in-flight — must compute the exact canonical state root!
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("m20b_fix2_e2e.db");
+    let mut initial: Vec<BulkFlatAccount> = Vec::new();
+    let mut db_accts = Vec::new();
+    for i in 0..64u64 {
+        let a = AccountHash(hash_tag(b"m20b_fix2_db", i));
+        db_accts.push(a);
+        let slots = (0..16u64)
+            .map(|s| (slot_h(i, s), U256::from_u64(100 + i * 16 + s)))
+            .collect();
+        initial.push((a, make_account(1, 1000 + i, EMPTY_TRIE_HASH), slots));
+    }
+    sort_bulk_accounts(&mut initial);
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .async_checkpoint(true)
+        .checkpoint_lag(1);
+    let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+    let (db, _, _) = Database::bulk_load_v5_streaming(
+        store,
+        cfg,
+        1,
+        hash_tag(b"m20b_fix2_blk", 1),
+        BulkConfig::default(),
+        initial.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+
+    // Commit block 2 (stays in ring), then open session for block 3 while checkpointing block 2
+    // mid-session!
+    let p1 = db.begin_read(At::Head).unwrap().block();
+    let r2 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: p1,
+            block_number: 2,
+            block_hash: hash_tag(b"m20b_fix2_blk", 2),
+            accounts: vec![(db_accts[0], Some(make_account(2, 2000, EMPTY_TRIE_HASH)))],
+            storage: vec![(db_accts[0], vec![(slot_h(0, 0), Some(U256::from_u64(999)))])],
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+
+    let mut sess3 = db
+        .begin_v2_block_session(r2.visible.block, 3, hash_tag(b"m20b_fix2_blk", 3))
+        .unwrap();
+    sess3.prefetch_touched_with_slots(&db_accts[1..16], &[(db_accts[1], slot_h(1, 0))]);
+    // Force checkpoint of block 2 RIGHT IN THE MIDDLE of block 3's session!
+    db.checkpoint_through(r2.visible.block.hash).unwrap();
+
+    let r3 = sess3
+        .finish(FlatBlockUpdate {
+            parent: r2.visible.block,
+            block_number: 3,
+            block_hash: hash_tag(b"m20b_fix2_blk", 3),
+            accounts: vec![(db_accts[1], Some(make_account(3, 3000, EMPTY_TRIE_HASH)))],
+            storage: vec![(db_accts[1], vec![(slot_h(1, 0), Some(U256::from_u64(888)))])],
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db.checkpoint_through(r3.visible.block.hash).unwrap();
+    assert_eq!(
+        db.verify_inline_merkle_v2().unwrap(),
+        r3.visible.block.state_root
+    );
+    db.scrub_all_pages().expect("scrub after mid-block ckpt");
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn milestone20b_fix3_preallocate_page_frames_zero_fault_recycle_and_clean_drop() {
+    // 1. Config defaults & recommended_mainnet auto-enablement:
+    assert!(!Config::default().preallocate_page_frames);
+    assert!(Config::recommended_mainnet(512 * 1024 * 1024).preallocate_page_frames);
+    assert!(Config::recommended_mainnet(2 * 1024 * 1024 * 1024).preallocate_page_frames);
+    assert!(!Config::recommended_mainnet(256 * 1024 * 1024).preallocate_page_frames);
+
+    // 2. Build a Format v5 DB with enough pages to exercise BOTH initial pre-faulted pool pops
+    //    AND eviction recycling!
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("m20b_fix3.db");
+    let mut initial: Vec<BulkFlatAccount> = Vec::new();
+    let mut probe_keys: Vec<(AccountHash, SlotHash, U256)> = Vec::new();
+    for c in 0..48u64 {
+        let acct = AccountHash(hash_tag(b"m20b_fix3_c", c));
+        let mut slots = Vec::with_capacity(64);
+        for s in 0..64u64 {
+            let val = U256::from_u64(50_000 + c * 1_000 + s);
+            slots.push((slot_h(c, s), val));
+            if s % 4 == 0 {
+                probe_keys.push((acct, slot_h(c, s), val));
+            }
+        }
+        initial.push((acct, make_account(1, 1_000 + c, EMPTY_TRIE_HASH), slots));
+    }
+    sort_bulk_accounts(&mut initial);
+
+    {
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+        let (db, _, _) = Database::bulk_load_v5_streaming(
+            store,
+            Config::default().cache_bytes(4 * 1024 * 1024),
+            1,
+            hash_tag(b"m20b_fix3_blk", 1),
+            BulkConfig::default(),
+            initial.into_iter().map(Ok::<_, BulkError>),
+        )
+        .unwrap();
+        db.shutdown().unwrap();
+    }
+
+    // Reopen with tiny preallocated cache (`256 KiB` -> ~58 frames, smaller than the DB so reads
+    // force BOTH pre-faulted pops AND S3-FIFO evictions -> pool recycles!) over `IoUringDirectStore`
+    // on Linux (fallback Posix).
+    #[cfg(target_os = "linux")]
+    let store: Arc<dyn PageStore> = match IoUringDirectStore::open(
+        &db_path,
+        RECOMMENDED_ETHREX_BATCH_QUEUE_DEPTH,
+        4,
+    ) {
+        Ok(u) => Arc::new(u),
+        Err(_) => Arc::new(PosixFileStore::open(&db_path).unwrap()),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::open(&db_path).unwrap());
+
+    let cfg = Config::default()
+        .cache_bytes(128 * 1024)
+        .preallocate_page_frames(true);
+    let db = Database::open(Arc::clone(&store), cfg).unwrap();
+
+    let cap = db.cache_stats().capacity_frames;
+    let init_pool = db.page_frame_pool_stats();
+    assert!(cap > 0);
+    assert_eq!(
+        init_pool.preallocated_frames as usize, cap,
+        "expected all {cap} cache frames pre-allocated at open"
+    );
+    assert_eq!(init_pool.max_frames, cap);
+
+    // Run two full cold/evicting mixed read waves and verify 100% exact values + frame recycling!
+    let snap = db.begin_read(At::Head).unwrap();
+    let stor_queries: Vec<(AccountHash, SlotHash)> =
+        probe_keys.iter().map(|&(a, s, _)| (a, s)).collect();
+    for pass in 0..2 {
+        let (_, vals) = snap.multi_get_mixed_direct(&[], &stor_queries);
+        for (idx, res) in vals.into_iter().enumerate() {
+            assert_eq!(
+                res.unwrap(),
+                Some(probe_keys[idx].2.0),
+                "pass {pass} mismatch at key {idx}"
+            );
+        }
+    }
+
+    let after_pool = db.page_frame_pool_stats();
+    let cstats = db.cache_stats();
+    eprintln!(
+        "[M20b Fix #3 PageFramePool] cap={cap} prealloc={} pops={} recycles={} avail={} evictions={}",
+        after_pool.preallocated_frames,
+        after_pool.pops,
+        after_pool.recycles,
+        after_pool.available_frames,
+        cstats.evictions
+    );
+    assert!(
+        after_pool.pops > 0,
+        "expected read_pages to pop pre-faulted frames from PageFramePool"
+    );
+    assert!(
+        after_pool.recycles > 0 && cstats.evictions > 0,
+        "expected S3-FIFO evictions to recycle sole-owner frames back into PageFramePool"
+    );
+
+    // Explicit shutdown + drop MUST detach the pool from `store` cleanly even while `store` lives!
+    drop(snap);
+    db.shutdown().unwrap();
+    drop(db);
+    // Verify `store` still works cleanly after pool detachment (falls back to normal alloc).
+    let rb = store.read_pages(&[0]).unwrap();
+    assert!(rb.outcomes[0].is_ok());
 }

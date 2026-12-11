@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
+use crate::cache::PageFramePool;
 use crate::page::{AlignedPage, PAGE_SIZE, PageError, PageId};
 
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -198,4 +199,12 @@ pub trait PageStore: Send + Sync {
     fn advise_dontneed(&self) -> Result<(), IoError> {
         Ok(())
     }
+
+    /// Attach a shared pre-faulted / recycled `PageFramePool` so `read_pages` can reuse
+    /// pre-faulted `Arc<AlignedPage>` buffers without hitting `malloc` / minor page faults.
+    fn attach_frame_pool(&self, _pool: Arc<PageFramePool>) {}
+
+    /// Detach any attached `PageFramePool` (called on `Database::shutdown` / drop so pooled
+    /// frames are freed immediately even if the caller retains the `PageStore`).
+    fn detach_frame_pool(&self) {}
 }

@@ -439,8 +439,8 @@ fn milestone19_two_lane_spec_queue_and_exec_phase_worker_cap() {
 
     let cap = db.v2_max_exec_spec_workers();
     assert!(
-        (1..=8).contains(&cap),
-        "expected exec-phase spec worker cap in 1..=8, got {cap}"
+        (1..=10).contains(&cap),
+        "expected exec-phase spec worker cap in 1..=10, got {cap}"
     );
 
     let mut oracle_accts: BTreeMap<AccountHash, (u64, u64)> = BTreeMap::new();
@@ -760,7 +760,10 @@ fn milestone19_deep_anchor_cache_epoch_mismatch_never_inherits_sibling_summaries
         );
         assert_eq!(h3b.get_d4(10), Some(dummy_summary(10_555)));
         assert_eq!(h3b.get_d4(20), Some(dummy_summary(20_888)));
-        assert_eq!(h2b.get_d4(10), None); // h2b superseded by h3b
+        // Milestone 20b 2-epoch MVCC: h2b (epoch - 1) MUST NOT see h3b's mutated key (20),
+        // while untouched key (10) still serves its exact h2b value (preventing 0% mid-block drops)!
+        assert_eq!(h2b.get_d4(20), None);
+        assert_eq!(h2b.get_d4(10), Some(dummy_summary(10_555)));
 
         // 3. Sibling A is completely unaffected by sibling B's independent lineage!
         assert_eq!(h2a.get_d4(10), Some(dummy_summary(10_999)));

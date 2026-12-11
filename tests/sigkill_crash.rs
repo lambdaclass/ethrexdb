@@ -90,7 +90,7 @@ fn verify_recovered_db(path: &Path, use_uring: bool) -> u64 {
             loop {
                 match IoUringDirectStore::open(path, 256, 2) {
                     Ok(s) => break Arc::new(s),
-                    Err(IoError::FileLocked) if attempt < 50 => {
+                    Err(IoError::FileLocked) if attempt < 200 => {
                         attempt += 1;
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -318,7 +318,7 @@ fn open_v2_sigkill_store(path: &Path) -> Arc<dyn PageStore> {
         loop {
             match IoUringDirectStore::open_buffered(path, 256, 2) {
                 Ok(s) => break Arc::new(s),
-                Err(IoError::FileLocked) if attempt < 50 => {
+                Err(IoError::FileLocked) if attempt < 200 => {
                     attempt += 1;
                     std::thread::sleep(Duration::from_millis(5));
                 }

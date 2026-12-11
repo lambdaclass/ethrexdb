@@ -297,6 +297,7 @@ fn populate_database(path: &Path, args: &Args) -> Database {
         cache_bytes: args.cache_bytes,
         row_cache_bytes: args.row_cache_bytes,
         owner_gen_cache_bytes: args.owner_gen_cache_bytes,
+        storage_row_cache_bytes: None,
         pin_upper_branches: args.pin_upper_branches,
         ring_capacity: 64,
         overlay_budget_bytes: 512 * 1024 * 1024,
@@ -497,6 +498,7 @@ fn main() {
             cache_bytes: args.cache_bytes,
             row_cache_bytes: args.row_cache_bytes,
             owner_gen_cache_bytes: args.owner_gen_cache_bytes,
+            storage_row_cache_bytes: None,
             pin_upper_branches: args.pin_upper_branches,
             ring_capacity: 64,
             overlay_budget_bytes: 512 * 1024 * 1024,
@@ -1207,6 +1209,7 @@ fn run_merkle_v2(db_path: &Path, args: &Args) {
         cache_bytes: args.cache_bytes,
         row_cache_bytes: args.row_cache_bytes,
         owner_gen_cache_bytes: args.owner_gen_cache_bytes,
+        storage_row_cache_bytes: None,
         pin_upper_branches: args.pin_upper_branches,
         ring_capacity: 64,
         overlay_budget_bytes: 512 * 1024 * 1024,
@@ -1386,6 +1389,7 @@ fn run_gigagas_v2(db_path: &Path, args: &Args) {
         cache_bytes: args.cache_bytes,
         row_cache_bytes: args.row_cache_bytes,
         owner_gen_cache_bytes: args.owner_gen_cache_bytes,
+        storage_row_cache_bytes: None,
         pin_upper_branches: args.pin_upper_branches,
         ring_capacity: 64,
         overlay_budget_bytes: 512 * 1024 * 1024,
@@ -1587,6 +1591,7 @@ fn run_session_v2(db_path: &Path, args: &Args) {
         cache_bytes: args.cache_bytes,
         row_cache_bytes: args.row_cache_bytes,
         owner_gen_cache_bytes: args.owner_gen_cache_bytes,
+        storage_row_cache_bytes: None,
         pin_upper_branches: args.pin_upper_branches,
         ring_capacity: 64,
         overlay_budget_bytes: 512 * 1024 * 1024,
@@ -1667,6 +1672,15 @@ fn run_session_v2(db_path: &Path, args: &Args) {
     let mut rng = Rng64::new(args.seed);
     let mut finish_ns: Vec<u64> = Vec::with_capacity(args.blocks);
     let mut total_dirty_buckets = 0usize;
+    let mut steady_b_ready = 0usize;
+    let mut steady_b_total = 0usize;
+    let mut steady_stor_ready = 0usize;
+    let mut steady_stor_total = 0usize;
+    let mut steady_nib_hits = 0usize;
+    let mut steady_cvar_us = 0u64;
+    let mut steady_dropped = 0u64;
+    let mut steady_sup = 0u64;
+    let steady_start_idx = args.blocks / 3;
 
     for b in 1..=args.blocks {
         let parent = db.head_block();
@@ -1755,6 +1769,17 @@ fn run_session_v2(db_path: &Path, args: &Args) {
             .expect("session.finish");
         finish_ns.push(t0.elapsed().as_nanos() as u64);
         total_dirty_buckets += receipt.dirty_state_buckets;
+        if b > steady_start_idx {
+            let tel = receipt.session_telemetry;
+            steady_b_ready += tel.b_ready;
+            steady_b_total += tel.b_total;
+            steady_stor_ready += tel.stor_ready;
+            steady_stor_total += tel.stor_total;
+            steady_nib_hits += tel.stor_nibble_hits;
+            steady_cvar_us += tel.cvar_us;
+            steady_dropped += tel.spec_dropped;
+            steady_sup += tel.spec_superseded;
+        }
     }
 
     let head = db.head_block();
@@ -1767,13 +1792,24 @@ fn run_session_v2(db_path: &Path, args: &Args) {
 
     // Report steady-state (second half of blocks, once cache warm) + overall!
     let steady_start = finish_ns.len() / 3;
+    let steady_cnt = (finish_ns.len() - steady_start).max(1);
     let mut steady = finish_ns[steady_start..].to_vec();
     steady.sort_unstable();
     finish_ns.sort_unstable();
     let max_ms = steady.last().copied().unwrap_or(0) as f64 / 1_000_000.0;
     let rss_kib = peak_rss_kib();
+    let b_pct = if steady_b_total == 0 {
+        100.0
+    } else {
+        100.0 * steady_b_ready as f64 / steady_b_total as f64
+    };
+    let s_pct = if steady_stor_total == 0 {
+        100.0
+    } else {
+        100.0 * steady_stor_ready as f64 / steady_stor_total as f64
+    };
     println!(
-        "SessionV2 ({} blks x {} ops, {} accts + {}x{}k mega, lag={}, ~95% state / ~86% stor overlap) [{:?}] | bulk={:.0}ms entries={} | finish() steady p50={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms (all p50={:.2}ms p95={:.2}ms) dirty_b={:.1} | RSS={} KiB",
+        "SessionV2 ({} blks x {} ops, {} accts + {}x{}k mega, lag={}) [{:?}] | bulk={:.0}ms entries={} | finish() steady p50={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms (all p50={:.2}ms p95={:.2}ms) dirty_b={:.1} | overlap b={}/{}({:.1}%) stor={}/{}({:.1}%) nib_hits={} cvar={:.0}us drop={} sup={} | RSS={} KiB",
         args.blocks,
         args.slots_per_block,
         args.num_accounts,
@@ -1790,6 +1826,16 @@ fn run_session_v2(db_path: &Path, args: &Args) {
         percentile_us(&finish_ns, 0.50) / 1000.0,
         percentile_us(&finish_ns, 0.95) / 1000.0,
         total_dirty_buckets as f64 / args.blocks.max(1) as f64,
+        steady_b_ready,
+        steady_b_total,
+        b_pct,
+        steady_stor_ready,
+        steady_stor_total,
+        s_pct,
+        steady_nib_hits,
+        steady_cvar_us as f64 / steady_cnt as f64,
+        steady_dropped,
+        steady_sup,
         rss_kib,
     );
 }
@@ -1889,6 +1935,11 @@ fn run_deep_d6_v2(db_path: &Path, args: &Args) {
         let mut rng = Rng64::new(args.seed ^ 0xD6D6_0001);
         let mut lat_ns: Vec<u64> = Vec::with_capacity(args.blocks);
         let mut steady_pages_read: u64 = 0;
+        let mut steady_b_ready: usize = 0;
+        let mut steady_b_total: usize = 0;
+        let mut steady_stor_ready: usize = 0;
+        let mut steady_stor_total: usize = 0;
+        let mut steady_cvar_us: u64 = 0;
         let steady_start = args.blocks / 3;
         let ops_per_blk = args.slots_per_block.clamp(64, 400);
 
@@ -1960,7 +2011,7 @@ fn run_deep_d6_v2(db_path: &Path, args: &Args) {
 
                 let t0 = Instant::now();
                 db.reset_io_stats();
-                let _ = sess
+                let rec = sess
                     .finish(FlatBlockUpdate {
                         parent,
                         block_number: b as u64,
@@ -1973,6 +2024,11 @@ fn run_deep_d6_v2(db_path: &Path, args: &Args) {
                 lat_ns.push(t0.elapsed().as_nanos() as u64);
                 if b > steady_start {
                     steady_pages_read += db.io_stats().read_pages_completed;
+                    steady_b_ready += rec.session_telemetry.b_ready;
+                    steady_b_total += rec.session_telemetry.b_total;
+                    steady_stor_ready += rec.session_telemetry.stor_ready;
+                    steady_stor_total += rec.session_telemetry.stor_total;
+                    steady_cvar_us += rec.session_telemetry.cvar_us;
                 }
             } else {
                 db.reset_io_stats();
@@ -2031,8 +2087,26 @@ fn run_deep_d6_v2(db_path: &Path, args: &Args) {
                 )
             }
         };
+        let ovl_str = if use_session {
+            let bp = if steady_b_total == 0 {
+                100.0
+            } else {
+                100.0 * steady_b_ready as f64 / steady_b_total as f64
+            };
+            let sp = if steady_stor_total == 0 {
+                100.0
+            } else {
+                100.0 * steady_stor_ready as f64 / steady_stor_total as f64
+            };
+            format!(
+                " | ovl b={steady_b_ready}/{steady_b_total}({bp:.1}%) stor={steady_stor_ready}/{steady_stor_total}({sp:.1}%) cvar={:.0}us",
+                steady_cvar_us as f64 / steady_cnt as f64
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "DeepD6V2 [{label}] ({} blks x {} ops, {} dense D=6 accts + {}x{}k D=5 mega, [{:?}]) | bulk={:.0}ms leaves={} | steady p50={:.2}ms p95={:.2}ms p99={:.2}ms | steady_page_reads/blk={:.1} | {deep_str}",
+            "DeepD6V2 [{label}] ({} blks x {} ops, {} dense D=6 accts + {}x{}k D=5 mega, [{:?}]) | bulk={:.0}ms leaves={} | steady p50={:.2}ms p95={:.2}ms p99={:.2}ms | steady_page_reads/blk={:.1}{ovl_str} | {deep_str}",
             args.blocks,
             ops_per_blk,
             dense_accts.len(),
@@ -2491,6 +2565,7 @@ fn run_m14(db_path: &Path, args: &Args) {
         cache_bytes: 8 * 1024 * 1024,
         row_cache_bytes: 0,
         owner_gen_cache_bytes: 0,
+        storage_row_cache_bytes: None,
         pin_upper_branches: true,
         ring_capacity: 16,
         overlay_budget_bytes: 64 * 1024 * 1024,

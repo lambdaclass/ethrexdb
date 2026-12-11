@@ -5,6 +5,7 @@
 pub mod alloc;
 pub mod bulk;
 pub mod cache;
+pub mod code_slab;
 pub mod codec;
 pub mod db;
 pub mod diff;
@@ -26,10 +27,12 @@ pub use bulk::{
     DEFAULT_BULK_LEAF_FILL, DEFAULT_BULK_WRITE_BATCH_PAGES,
 };
 pub use cache::{CacheStats, S3FifoPageCache};
+pub use code_slab::{CodeSlab, CodeSlabStats};
 pub use codec::{AccountState, CodecError, NodeKind, NodeValue};
 pub use db::{
     AccountStorageDelta, At, Batch, BulkFlatAccount, Config, Database, DbError, Durable,
-    FlatBlockUpdate, ReadSnapshot, Result, V2BlockCommitSession, V2CommitReceipt, Visible,
+    FlatBlockUpdate, ReadSnapshot, Result, V2BlockCommitSession, V2CommitReceipt,
+    V2SessionTelemetry, Visible,
 };
 pub use diff::{DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key};
 pub use ethrex_adapter::{

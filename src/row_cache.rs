@@ -362,11 +362,39 @@ impl HotRowCache {
         extra_owner_gen_bytes: usize,
         initial_disk_gen: u64,
     ) -> Self {
-        let og_from_row = budget_bytes * 15 / 100;
-        let rem_row = budget_bytes.saturating_sub(og_from_row);
-        let acct_bytes = rem_row / 4;
-        let stor_bytes = rem_row.saturating_sub(acct_bytes);
-        let og_bytes = og_from_row.saturating_add(extra_owner_gen_bytes);
+        Self::with_tier_budgets(budget_bytes, extra_owner_gen_bytes, None, initial_disk_gen)
+    }
+
+    /// Allocate a fixed-budget hot-row cache with optional explicit override for the storage tier
+    /// (`storage_bytes_override == Some(0)` completely disables `row_stor` — zero RAM, zero lock,
+    /// zero ghost-filter overhead when an outer `FlatStateCache` already absorbs hot `SLOAD`s —
+    /// while keeping `row_acct` and `owner_gen` at full speed!).
+    pub fn with_tier_budgets(
+        budget_bytes: usize,
+        extra_owner_gen_bytes: usize,
+        storage_bytes_override: Option<usize>,
+        initial_disk_gen: u64,
+    ) -> Self {
+        let (acct_bytes, stor_bytes, og_bytes) = match storage_bytes_override {
+            None => {
+                let og_from_row = budget_bytes * 15 / 100;
+                let rem_row = budget_bytes.saturating_sub(og_from_row);
+                let acct = rem_row / 4;
+                let stor = rem_row.saturating_sub(acct);
+                (acct, stor, og_from_row.saturating_add(extra_owner_gen_bytes))
+            }
+            Some(stor_override) => {
+                let stor = stor_override.min(budget_bytes);
+                let rem = budget_bytes.saturating_sub(stor);
+                let og_from_row = if extra_owner_gen_bytes == 0 {
+                    rem * 15 / 100
+                } else {
+                    0
+                };
+                let acct = rem.saturating_sub(og_from_row);
+                (acct, stor, og_from_row.saturating_add(extra_owner_gen_bytes))
+            }
+        };
 
         let og_total = og_bytes / BYTES_PER_OWNER_GEN_ENTRY;
         let acct_total = acct_bytes / BYTES_PER_ACCOUNT_ENTRY;

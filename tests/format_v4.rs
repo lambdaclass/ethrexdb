@@ -687,3 +687,158 @@ fn milestone16_v4_bloom_gated_overlays_conditional_d3_5_and_level2_branch_pin() 
     db.audit_allocator().unwrap();
     db.shutdown().unwrap();
 }
+
+#[test]
+fn milestone17_4shard_session_actors_parallel_d1_mega_overlap_and_v4_wire_tag5() {
+    use ethrexdb::sim::oracle_state_root;
+    use ethrexdb::FaultInjectingMemoryStore;
+
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let mut bulk: Vec<BulkFlatAccount> = Vec::new();
+    let mut oracle_a: BTreeMap<AccountHash, AccountState> = BTreeMap::new();
+    let mut oracle_s: BTreeMap<AccountHash, BTreeMap<SlotHash, U256>> = BTreeMap::new();
+
+    // Seed 256 accounts evenly across ALL 4 `V2SessionActor` shards (`b0 >> 6` in 0..4) plus 2
+    // deep split mega-contracts (1,024 slots each across all 16 `D = 1` nibbles!).
+    let mut accts = Vec::new();
+    for i in 0..256u64 {
+        let a = AccountHash(keccak256(&(200_000 + i).to_le_bytes()));
+        accts.push(a);
+        let st = AccountState {
+            nonce: i + 1,
+            balance: U256::from_u64(10_000 + i),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        oracle_a.insert(a, st);
+        bulk.push((a, st, Vec::new()));
+    }
+    let mega0 = AccountHash(keccak256(b"m17-mega-0"));
+    let mega1 = AccountHash(keccak256(b"m17-mega-1"));
+    for (m_idx, &mega) in [mega0, mega1].iter().enumerate() {
+        let st = AccountState {
+            nonce: 10 + m_idx as u64,
+            balance: U256::from_u64(1_000_000),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let mut slots = Vec::with_capacity(1_024);
+        let mut smap = BTreeMap::new();
+        for j in 0..1_024u64 {
+            let s = SlotHash(keccak256(&((m_idx as u64) * 100_000 + j).to_le_bytes()));
+            let v = U256::from_u64(j + 1);
+            slots.push((s, v));
+            smap.insert(s, v);
+        }
+        oracle_a.insert(mega, st);
+        oracle_s.insert(mega, smap);
+        bulk.push((mega, st, slots));
+    }
+    bulk.sort_unstable_by_key(|x| x.0);
+
+    let (db, _, root1) = Database::bulk_load_v4_streaming(
+        store,
+        Config {
+            cache_bytes: 8 * 1024 * 1024,
+            row_cache_bytes: 0,
+            ring_capacity: 16,
+            auto_checkpoint: false,
+            async_checkpoint: false,
+            ..Default::default()
+        },
+        1,
+        keccak256(b"m17-b1"),
+        BulkConfig::default(),
+        bulk.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(root1, oracle_state_root(&oracle_a, &oracle_s));
+
+    // Simulate 5 heavy multi-tx blocks firing all 4 `V2SessionActor` shards + `V2PrefetchActor`
+    // concurrently: multi-tx superseding on `mega0`/`mega1` across all 16 `D = 1` nibbles,
+    // coalesced `submit_account_deltas` batches (`>= 4` buckets/shard), and `submit_contract_update`!
+    let mut parent = db.head_block();
+    for blk in 2..=6u64 {
+        let bhash = keccak256(&format!("m17-b{blk}").into_bytes());
+        let mut sess = db.begin_v2_block_session(parent, blk, bhash).unwrap();
+
+        // Heavy prefetch wave onto dedicated `V2PrefetchActor` (must NOT block merkle shards!)
+        sess.prefetch_touched(&accts[..64]);
+
+        let mut final_acct_map: BTreeMap<AccountHash, Option<AccountState>> = BTreeMap::new();
+        let mut final_stor_map: BTreeMap<AccountHash, BTreeMap<SlotHash, Option<U256>>> =
+            BTreeMap::new();
+
+        // 4 waves of txs per block touching ALL 16 D=1 nibbles of `mega0` & `mega1` + 64 accounts!
+        for wave in 0..4u64 {
+            let mut batch_accts = Vec::new();
+            let mut pf_slots = Vec::new();
+            for k in 0..16u64 {
+                let a = accts[((blk * 17 + wave * 16 + k) as usize) % accts.len()];
+                let mut st = oracle_a[&a];
+                st.nonce += 1;
+                st.balance = U256::from_u64(blk * 100_000 + wave * 1_000 + k + 1);
+                oracle_a.insert(a, st);
+                final_acct_map.insert(a, Some(st));
+                batch_accts.push((a, Some(st)));
+            }
+            sess.submit_account_deltas_owned(batch_accts);
+
+            for (m_idx, &mega) in [mega0, mega1].iter().enumerate() {
+                let mut wave_slots = Vec::new();
+                for k in 0..16u64 {
+                    let s_idx = (blk * 37 + wave * 16 + k) % 1_024;
+                    let s = SlotHash(keccak256(&((m_idx as u64) * 100_000 + s_idx).to_le_bytes()));
+                    let v = U256::from_u64(blk * 1_000_000 + wave * 10_000 + k + 1);
+                    oracle_s.entry(mega).or_default().insert(s, v);
+                    final_stor_map.entry(mega).or_default().insert(s, Some(v));
+                    wave_slots.push((s, Some(v)));
+                    pf_slots.push((mega, s));
+                }
+                let mut mst = oracle_a[&mega];
+                mst.nonce += 1;
+                oracle_a.insert(mega, mst);
+                final_acct_map.insert(mega, Some(mst));
+                if wave % 2 == 0 {
+                    sess.submit_contract_update_owned(mega, Some(mst), wave_slots, false);
+                } else {
+                    sess.submit_storage_deltas_owned(mega, wave_slots, false);
+                }
+            }
+            sess.prefetch_storage_anchors_owned(pf_slots);
+            // Brief simulated EVM tx interval so background 4-shard + parallel D=1 workers overlap!
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        let accounts: Vec<_> = final_acct_map.into_iter().collect();
+        let storage: Vec<_> = final_stor_map
+            .into_iter()
+            .map(|(a, m)| (a, m.into_iter().collect()))
+            .collect();
+
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bhash,
+                accounts,
+                storage,
+                wiped_storages: vec![],
+            })
+            .unwrap();
+        assert_eq!(
+            rec.state_root,
+            oracle_state_root(&oracle_a, &oracle_s),
+            "M17 4-shard parallel D=1 state_root mismatch at blk #{blk}"
+        );
+        parent = rec.visible.block;
+    }
+
+    db.checkpoint_through(parent.hash).unwrap();
+    assert_eq!(
+        db.verify_inline_merkle_v2().unwrap(),
+        oracle_state_root(&oracle_a, &oracle_s)
+    );
+    db.audit_allocator().unwrap();
+    db.shutdown().unwrap();
+}

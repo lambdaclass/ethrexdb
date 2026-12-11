@@ -330,3 +330,89 @@ fn loom_m8_two_slot_anchor_cache_rotation_never_clobbers_newer_generation() {
         assert_eq!(*slots.lock().unwrap(), (Some(2), Some(1)));
     });
 }
+
+/// Milestone 17 Loom proof: lock-free `AtomicUsize running` + `ParallelSplitContractState`
+/// (`remaining` countdown + immediate per-nibble publishing) + `finish_spec_running` +
+/// `SessionFinish` cancel/drain can NEVER deadlock, lose a wakeup, or publish a partial
+/// combined root!
+#[test]
+fn loom_m17_lockfree_running_and_parallel_d1_countdown_never_deadlocks_or_loses_wakeup() {
+    use loom::sync::Condvar;
+    use loom::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(2);
+    builder.check(|| {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicUsize::new(2)); // 2 parallel D=1 nibble workers
+        let remaining = Arc::new(AtomicUsize::new(2));
+        let failed = Arc::new(AtomicBool::new(false));
+        // `(nibble0_published, nibble1_published, combined_root_published)`
+        let results = Arc::new(Mutex::new((false, false, false)));
+        let cvar = Arc::new(Condvar::new());
+
+        let finish_one = |run: &AtomicUsize,
+                          res: &Mutex<(bool, bool, bool)>,
+                          cv: &Condvar| {
+            if run.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _g = res.lock().unwrap();
+                cv.notify_all();
+            }
+        };
+
+        let spawn_nibble = |nib: usize| {
+            let c = cancelled.clone();
+            let run = running.clone();
+            let rem = remaining.clone();
+            let fail = failed.clone();
+            let res = results.clone();
+            let cv = cvar.clone();
+            thread::spawn(move || {
+                if !c.load(Ordering::Acquire) {
+                    {
+                        let mut g = res.lock().unwrap();
+                        if nib == 0 {
+                            g.0 = true;
+                        } else {
+                            g.1 = true;
+                        }
+                    }
+                    if rem.fetch_sub(1, Ordering::AcqRel) == 1 && !fail.load(Ordering::Acquire) {
+                        let mut g = res.lock().unwrap();
+                        assert!(g.0 && g.1, "combined root must observe both nibbles!");
+                        g.2 = true;
+                    }
+                } else {
+                    fail.store(true, Ordering::Release);
+                    let _ = rem.fetch_sub(1, Ordering::AcqRel);
+                }
+                finish_one(&run, &res, &cv);
+            })
+        };
+
+        let w0 = spawn_nibble(0);
+        let w1 = spawn_nibble(1);
+
+        let c_fin = cancelled.clone();
+        let run_fin = running.clone();
+        let res_fin = results.clone();
+        let cv_fin = cvar.clone();
+        let finisher = thread::spawn(move || {
+            c_fin.store(true, Ordering::Release);
+            let mut g = res_fin.lock().unwrap();
+            while run_fin.load(Ordering::Acquire) > 0 {
+                g = cv_fin.wait(g).unwrap();
+            }
+            // Invariant: if combined root was published, BOTH individual nibbles MUST be present!
+            if g.2 {
+                assert!(g.0 && g.1);
+            }
+        });
+
+        w0.join().unwrap();
+        w1.join().unwrap();
+        finisher.join().unwrap();
+        assert_eq!(running.load(Ordering::Acquire), 0);
+        assert_eq!(remaining.load(Ordering::Acquire), 0);
+    });
+}

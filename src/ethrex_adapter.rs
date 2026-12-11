@@ -20,9 +20,11 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 
 use crate::bulk::{BulkConfig, BulkError, BulkLoadStats};
+use crate::code_slab::{CodeSlab, CodeSlabStats};
 use crate::codec::{AccountState, rlp_decode_u256};
 use crate::db::{
     At, Batch, BulkFlatAccount, Config, Database, DbError, Durable, FlatBlockUpdate, ReadSnapshot,
@@ -420,21 +422,141 @@ impl<'a> EthrexTrieDb<'a> {
     }
 }
 
-/// Live-state store facade wrapping `Arc<Database>` with `ethrex`-shaped read/write entry points.
+/// Live-state store facade wrapping `Arc<Database>` with `ethrex`-shaped read/write entry points
+/// and an optional content-addressed `ethrexdb.code` immutable bytecode sidecar.
 #[derive(Clone)]
 pub struct EthrexStateStore {
     db: Arc<Database>,
+    code_slab: Arc<ArcSwap<Option<Arc<CodeSlab>>>>,
 }
 
 impl EthrexStateStore {
     #[inline]
     pub fn new(db: Arc<Database>) -> Self {
-        Self { db }
+        Self {
+            db,
+            code_slab: Arc::new(ArcSwap::from_pointee(None)),
+        }
     }
 
     #[inline]
     pub fn database(&self) -> &Database {
         &self.db
+    }
+
+    /// Attach (or create) an optional content-addressed `ethrexdb.code` bytecode sidecar so
+    /// `ethrex` can drop its cold RocksDB `CODE` CF without touching `ethrexdb.dat`.
+    pub fn attach_code_slab(&self, path: &Path, cache_bytes: usize) -> Result<CodeSlabStats> {
+        let slab = Arc::new(CodeSlab::open_or_create(path, cache_bytes)?);
+        let stats = slab.stats();
+        self.code_slab.store(Arc::new(Some(slab)));
+        Ok(stats)
+    }
+
+    /// Detach the currently attached bytecode sidecar (if any), flushing its `.cidx` index first.
+    pub fn detach_code_slab(&self) -> Result<()> {
+        let prev = self.code_slab.swap(Arc::new(None));
+        if let Some(ref slab) = *prev {
+            slab.sync_and_save_index()?;
+        }
+        Ok(())
+    }
+
+    /// Return a cloned handle to the currently attached [`CodeSlab`], if any.
+    #[inline]
+    pub fn code_slab(&self) -> Option<Arc<CodeSlab>> {
+        (**self.code_slab.load()).clone()
+    }
+
+    /// Append one immutable contract bytecode to the attached `ethrexdb.code` sidecar (verifies
+    /// `keccak256(bytecode) == code_hash` and deduplicates in O(1)).
+    pub fn put_code(&self, code_hash: H256, bytecode: &[u8]) -> Result<bool> {
+        let Some(slab) = self.code_slab() else {
+            return Err(DbError::Io(crate::io::IoError::Injected(
+                "code slab is not attached; call attach_code_slab() first".into(),
+            )));
+        };
+        slab.put(code_hash, bytecode)
+    }
+
+    /// Append a batch of immutable contract bytecodes to the attached `ethrexdb.code` sidecar.
+    pub fn put_codes_batch(&self, items: &[(H256, &[u8])]) -> Result<usize> {
+        let Some(slab) = self.code_slab() else {
+            return Err(DbError::Io(crate::io::IoError::Injected(
+                "code slab is not attached; call attach_code_slab() first".into(),
+            )));
+        };
+        slab.put_batch(items)
+    }
+
+    /// Stream an iterator of `(code_hash, bytecode)` pairs directly into the attached
+    /// `ethrexdb.code` sidecar with buffered I/O, `sync_all`, and atomic `.cidx` persistence.
+    pub fn bulk_load_codes<I, B, E>(&self, iter: I) -> Result<CodeSlabStats>
+    where
+        I: IntoIterator<Item = std::result::Result<(H256, B), E>>,
+        B: AsRef<[u8]>,
+        DbError: From<E>,
+    {
+        let Some(slab) = self.code_slab() else {
+            return Err(DbError::Io(crate::io::IoError::Injected(
+                "code slab is not attached; call attach_code_slab() first".into(),
+            )));
+        };
+        slab.bulk_load(iter)
+    }
+
+    /// Read contract bytecode by `code_hash` from the attached `ethrexdb.code` sidecar (returns
+    /// `Ok(Some(Bytes::new()))` for `EMPTY_KECCAK_HASH`, `Ok(None)` if not attached or missing).
+    #[inline]
+    pub fn get_code(&self, code_hash: H256) -> Result<Option<Bytes>> {
+        if code_hash == crate::key::EMPTY_KECCAK_HASH {
+            return Ok(Some(Bytes::new()));
+        }
+        let Some(slab) = self.code_slab() else {
+            return Ok(None);
+        };
+        slab.get(code_hash)
+    }
+
+    /// Batched bytecode read from the attached `ethrexdb.code` sidecar (sorted by file offset for
+    /// sequential NVMe misses).
+    pub fn get_codes_batch(&self, hashes: &[H256]) -> Vec<Result<Option<Bytes>>> {
+        let Some(slab) = self.code_slab() else {
+            return hashes
+                .iter()
+                .map(|&h| {
+                    if h == crate::key::EMPTY_KECCAK_HASH {
+                        Ok(Some(Bytes::new()))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .collect();
+        };
+        slab.get_batch(hashes)
+    }
+
+    /// O(1) existence check against the attached `ethrexdb.code` sidecar.
+    #[inline]
+    pub fn contains_code(&self, code_hash: H256) -> bool {
+        if code_hash == crate::key::EMPTY_KECCAK_HASH {
+            return true;
+        }
+        self.code_slab().is_some_and(|s| s.contains(code_hash))
+    }
+
+    /// Live telemetry snapshot for the attached `ethrexdb.code` sidecar, if any.
+    #[inline]
+    pub fn code_slab_stats(&self) -> Option<CodeSlabStats> {
+        self.code_slab().map(|s| s.stats())
+    }
+
+    /// Fsync `ethrexdb.code` and atomically persist its `.cidx` index file.
+    pub fn flush_code_slab(&self) -> Result<()> {
+        if let Some(slab) = self.code_slab() {
+            slab.sync_and_save_index()?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -507,6 +629,7 @@ impl EthrexStateStore {
 
     #[inline]
     pub fn shutdown(&self) -> Result<()> {
+        let _ = self.flush_code_slab();
         self.db.shutdown()
     }
 

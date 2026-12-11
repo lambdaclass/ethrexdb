@@ -12,6 +12,7 @@
 //!    Ethereum `state_root` and per-account `storage_root` values across inserts, updates,
 //!    deletions (branch collapse), and `SELFDESTRUCT` storage wipes.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -967,9 +968,176 @@ pub fn compute_summary_from_sorted_flat(entries: &[(NibblePath, Vec<u8>)]) -> Su
     }
 }
 
+/// Milestone 18 #2: Thread-local reusable scratch arena for `merkle_v2` multi-lane SIMD leaf
+/// hashing (`> 64` accounts or slots), eliminating per-bucket heap allocation & allocator lock
+/// contention across all 16 `V2WorkerPool` threads!
+#[derive(Default)]
+struct MerkleSimdScratch {
+    acct_slabs: Vec<[u8; 160]>,
+    slot_slabs: Vec<[u8; 80]>,
+    pending_meta: Vec<(usize, usize, usize)>,
+    hashes: Vec<H256>,
+    leaf_refs: Vec<MptChildRef>,
+}
+
+const MAX_RETAINED_MERKLE_SCRATCH: usize = 8_192;
+
+impl MerkleSimdScratch {
+    #[inline]
+    fn maybe_shrink(&mut self) {
+        if self.acct_slabs.capacity() > MAX_RETAINED_MERKLE_SCRATCH {
+            self.acct_slabs.shrink_to(MAX_RETAINED_MERKLE_SCRATCH);
+        }
+        if self.slot_slabs.capacity() > MAX_RETAINED_MERKLE_SCRATCH {
+            self.slot_slabs.shrink_to(MAX_RETAINED_MERKLE_SCRATCH);
+        }
+        if self.pending_meta.capacity() > MAX_RETAINED_MERKLE_SCRATCH {
+            self.pending_meta.shrink_to(MAX_RETAINED_MERKLE_SCRATCH);
+        }
+        if self.hashes.capacity() > MAX_RETAINED_MERKLE_SCRATCH {
+            self.hashes.shrink_to(MAX_RETAINED_MERKLE_SCRATCH);
+        }
+        if self.leaf_refs.capacity() > MAX_RETAINED_MERKLE_SCRATCH {
+            self.leaf_refs.shrink_to(MAX_RETAINED_MERKLE_SCRATCH);
+        }
+    }
+}
+
+thread_local! {
+    static MERKLE_SIMD_SCRATCH: RefCell<MerkleSimdScratch> =
+        RefCell::new(MerkleSimdScratch::default());
+}
+
+fn compute_summary_from_sorted_accounts_large(
+    entries: &[(NibblePath, AccountState)],
+    lcp: usize,
+) -> SubtreeSummary {
+    let branch_path = entries[0].0.slice(0, lcp);
+    let n = entries.len();
+    let run_with_scratch = |sc: &mut MerkleSimdScratch| -> SubtreeSummary {
+        sc.leaf_refs.clear();
+        sc.leaf_refs.resize(n, MptChildRef::Empty);
+        sc.acct_slabs.clear();
+        sc.pending_meta.clear();
+        let key_at = |i: usize| &entries[i].0;
+        for (i, (path, acct)) in entries.iter().enumerate() {
+            let d = leaf_parent_branch_depth(i, n, &key_at);
+            let rem = path.slice(d + 1, 64);
+            let mut rlp_buf = [0u8; 112];
+            let val_rlp = acct.encode_rlp_stack(&mut rlp_buf);
+            let mut buf = [0u8; 160];
+            let (start, end) = encode_leaf_rlp_into(&rem, val_rlp, &mut buf);
+            let len = end - start;
+            if len < 32 {
+                let mut bytes = [0u8; 31];
+                bytes[..len].copy_from_slice(&buf[start..end]);
+                sc.leaf_refs[i] = MptChildRef::Inline {
+                    len: len as u8,
+                    bytes,
+                };
+            } else {
+                sc.acct_slabs.push(buf);
+                sc.pending_meta.push((i, start, end));
+            }
+        }
+        if !sc.pending_meta.is_empty() {
+            let refs: Vec<&[u8]> = sc
+                .acct_slabs
+                .iter()
+                .zip(sc.pending_meta.iter())
+                .map(|(buf, &(_, start, end))| &buf[start..end])
+                .collect();
+            sc.hashes.clear();
+            sc.hashes.resize(refs.len(), H256::ZERO);
+            keccak256_batch(&refs, &mut sc.hashes);
+            for (&(entry_idx, _, _), &h) in sc.pending_meta.iter().zip(sc.hashes.iter()) {
+                sc.leaf_refs[entry_idx] = MptChildRef::Hash(h);
+            }
+        }
+        let branch_ref = compute_branch_ref_prehashed(n, |i| &entries[i].0, &sc.leaf_refs, 0, n, lcp);
+        sc.maybe_shrink();
+        SubtreeSummary::BranchAt {
+            branch_path,
+            branch_ref,
+        }
+    };
+    MERKLE_SIMD_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            run_with_scratch(&mut guard)
+        } else {
+            let mut local = MerkleSimdScratch::default();
+            run_with_scratch(&mut local)
+        }
+    })
+}
+
+fn compute_summary_from_sorted_slots_large(
+    entries: &[(NibblePath, U256)],
+    lcp: usize,
+) -> SubtreeSummary {
+    let branch_path = entries[0].0.slice(0, lcp);
+    let n = entries.len();
+    let run_with_scratch = |sc: &mut MerkleSimdScratch| -> SubtreeSummary {
+        sc.leaf_refs.clear();
+        sc.leaf_refs.resize(n, MptChildRef::Empty);
+        sc.slot_slabs.clear();
+        sc.pending_meta.clear();
+        let key_at = |i: usize| &entries[i].0;
+        for (i, (path, val)) in entries.iter().enumerate() {
+            let d = leaf_parent_branch_depth(i, n, &key_at);
+            let rem = path.slice(d + 1, 64);
+            let mut rlp_buf = [0u8; 33];
+            let val_rlp = rlp_encode_u256_stack(val, &mut rlp_buf);
+            let mut buf = [0u8; 80];
+            let (start, end) = encode_leaf_rlp_into(&rem, val_rlp, &mut buf);
+            let len = end - start;
+            if len < 32 {
+                let mut bytes = [0u8; 31];
+                bytes[..len].copy_from_slice(&buf[start..end]);
+                sc.leaf_refs[i] = MptChildRef::Inline {
+                    len: len as u8,
+                    bytes,
+                };
+            } else {
+                sc.slot_slabs.push(buf);
+                sc.pending_meta.push((i, start, end));
+            }
+        }
+        if !sc.pending_meta.is_empty() {
+            let refs: Vec<&[u8]> = sc
+                .slot_slabs
+                .iter()
+                .zip(sc.pending_meta.iter())
+                .map(|(buf, &(_, start, end))| &buf[start..end])
+                .collect();
+            sc.hashes.clear();
+            sc.hashes.resize(refs.len(), H256::ZERO);
+            keccak256_batch(&refs, &mut sc.hashes);
+            for (&(entry_idx, _, _), &h) in sc.pending_meta.iter().zip(sc.hashes.iter()) {
+                sc.leaf_refs[entry_idx] = MptChildRef::Hash(h);
+            }
+        }
+        let branch_ref = compute_branch_ref_prehashed(n, |i| &entries[i].0, &sc.leaf_refs, 0, n, lcp);
+        sc.maybe_shrink();
+        SubtreeSummary::BranchAt {
+            branch_path,
+            branch_ref,
+        }
+    };
+    MERKLE_SIMD_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            run_with_scratch(&mut guard)
+        } else {
+            let mut local = MerkleSimdScratch::default();
+            run_with_scratch(&mut local)
+        }
+    })
+}
+
 /// Compute the exact Ethereum MPT [`SubtreeSummary`] directly from sorted flat `(NibblePath, AccountState)`
 /// rows without allocating per-account RLP `Vec<u8>`s on multi-account buckets, batch-hashing all
-/// leaves upfront via AVX-512/AVX2 multi-lane SIMD Keccak-256!
+/// leaves upfront via AVX-512/AVX2 multi-lane SIMD Keccak-256 (with thread-local reusable scratch
+/// arena for `> 64` buckets)!
 pub fn compute_summary_from_sorted_accounts(entries: &[(NibblePath, AccountState)]) -> SubtreeSummary {
     match entries.len() {
         0 => SubtreeSummary::Empty,
@@ -1006,27 +1174,15 @@ pub fn compute_summary_from_sorted_accounts(entries: &[(NibblePath, AccountState
         }
         n => {
             let lcp = entries[0].0.common_prefix_len(&entries[n - 1].0);
-            let branch_path = entries[0].0.slice(0, lcp);
-            let leaf_refs = precompute_account_leaf_refs_simd_vec(entries);
-            let branch_ref = compute_branch_ref_prehashed(
-                n,
-                |i| &entries[i].0,
-                &leaf_refs,
-                0,
-                n,
-                lcp,
-            );
-            SubtreeSummary::BranchAt {
-                branch_path,
-                branch_ref,
-            }
+            compute_summary_from_sorted_accounts_large(entries, lcp)
         }
     }
 }
 
 /// Compute the exact Ethereum MPT [`SubtreeSummary`] directly from sorted flat `(NibblePath, U256)`
 /// storage slots without allocating per-slot RLP `Vec<u8>`s on multi-slot buckets, batch-hashing
-/// all leaves upfront via AVX-512/AVX2 multi-lane SIMD Keccak-256!
+/// all leaves upfront via AVX-512/AVX2 multi-lane SIMD Keccak-256 (with thread-local reusable
+/// scratch arena for `> 64` buckets)!
 pub fn compute_summary_from_sorted_slots(entries: &[(NibblePath, U256)]) -> SubtreeSummary {
     match entries.len() {
         0 => SubtreeSummary::Empty,
@@ -1067,20 +1223,7 @@ pub fn compute_summary_from_sorted_slots(entries: &[(NibblePath, U256)]) -> Subt
         }
         n => {
             let lcp = entries[0].0.common_prefix_len(&entries[n - 1].0);
-            let branch_path = entries[0].0.slice(0, lcp);
-            let leaf_refs = precompute_slot_leaf_refs_simd_vec(entries);
-            let branch_ref = compute_branch_ref_prehashed(
-                n,
-                |i| &entries[i].0,
-                &leaf_refs,
-                0,
-                n,
-                lcp,
-            );
-            SubtreeSummary::BranchAt {
-                branch_path,
-                branch_ref,
-            }
+            compute_summary_from_sorted_slots_large(entries, lcp)
         }
     }
 }
@@ -1154,50 +1297,6 @@ fn precompute_account_leaf_refs_simd_stack(
     }
 }
 
-/// Heap-arena SIMD batch leaf hasher for `> 64` sorted accounts.
-fn precompute_account_leaf_refs_simd_vec(entries: &[(NibblePath, AccountState)]) -> Vec<MptChildRef> {
-    let n = entries.len();
-    let mut out = vec![MptChildRef::Empty; n];
-    let mut slabs: Vec<[u8; 160]> = Vec::with_capacity(n);
-    let mut pending_meta: Vec<(usize, usize, usize)> = Vec::with_capacity(n);
-    let key_at = |i: usize| &entries[i].0;
-
-    for i in 0..n {
-        let d = leaf_parent_branch_depth(i, n, &key_at);
-        let rem = entries[i].0.slice(d + 1, 64);
-        let mut rlp_buf = [0u8; 112];
-        let val_rlp = entries[i].1.encode_rlp_stack(&mut rlp_buf);
-        let mut buf = [0u8; 160];
-        let (start, end) = encode_leaf_rlp_into(&rem, val_rlp, &mut buf);
-        let len = end - start;
-        if len < 32 {
-            let mut bytes = [0u8; 31];
-            bytes[..len].copy_from_slice(&buf[start..end]);
-            out[i] = MptChildRef::Inline {
-                len: len as u8,
-                bytes,
-            };
-        } else {
-            slabs.push(buf);
-            pending_meta.push((i, start, end));
-        }
-    }
-
-    if !pending_meta.is_empty() {
-        let refs: Vec<&[u8]> = slabs
-            .iter()
-            .zip(pending_meta.iter())
-            .map(|(buf, &(_, start, end))| &buf[start..end])
-            .collect();
-        let mut hashes = vec![H256::ZERO; refs.len()];
-        keccak256_batch(&refs, &mut hashes);
-        for (&(entry_idx, _, _), h) in pending_meta.iter().zip(hashes) {
-            out[entry_idx] = MptChildRef::Hash(h);
-        }
-    }
-    out
-}
-
 /// Stack-only SIMD batch leaf hasher for `<= 64` sorted storage slots (`0` heap allocations!).
 fn precompute_slot_leaf_refs_simd_stack(entries: &[(NibblePath, U256)], out: &mut [MptChildRef]) {
     let n = entries.len();
@@ -1240,50 +1339,6 @@ fn precompute_slot_leaf_refs_simd_stack(entries: &[(NibblePath, U256)], out: &mu
             out[entry_idx] = MptChildRef::Hash(hashes[idx]);
         }
     }
-}
-
-/// Heap-arena SIMD batch leaf hasher for `> 64` sorted storage slots.
-fn precompute_slot_leaf_refs_simd_vec(entries: &[(NibblePath, U256)]) -> Vec<MptChildRef> {
-    let n = entries.len();
-    let mut out = vec![MptChildRef::Empty; n];
-    let mut slabs: Vec<[u8; 80]> = Vec::with_capacity(n);
-    let mut pending_meta: Vec<(usize, usize, usize)> = Vec::with_capacity(n);
-    let key_at = |i: usize| &entries[i].0;
-
-    for i in 0..n {
-        let d = leaf_parent_branch_depth(i, n, &key_at);
-        let rem = entries[i].0.slice(d + 1, 64);
-        let mut rlp_buf = [0u8; 33];
-        let val_rlp = rlp_encode_u256_stack(&entries[i].1, &mut rlp_buf);
-        let mut buf = [0u8; 80];
-        let (start, end) = encode_leaf_rlp_into(&rem, val_rlp, &mut buf);
-        let len = end - start;
-        if len < 32 {
-            let mut bytes = [0u8; 31];
-            bytes[..len].copy_from_slice(&buf[start..end]);
-            out[i] = MptChildRef::Inline {
-                len: len as u8,
-                bytes,
-            };
-        } else {
-            slabs.push(buf);
-            pending_meta.push((i, start, end));
-        }
-    }
-
-    if !pending_meta.is_empty() {
-        let refs: Vec<&[u8]> = slabs
-            .iter()
-            .zip(pending_meta.iter())
-            .map(|(buf, &(_, start, end))| &buf[start..end])
-            .collect();
-        let mut hashes = vec![H256::ZERO; refs.len()];
-        keccak256_batch(&refs, &mut hashes);
-        for (&(entry_idx, _, _), h) in pending_meta.iter().zip(hashes) {
-            out[entry_idx] = MptChildRef::Hash(h);
-        }
-    }
-    out
 }
 
 /// SIMD batch leaf hasher for generic `(NibblePath, Vec<u8>)` slices.
@@ -1754,6 +1809,12 @@ pub struct V2DeepAnchorStats {
     pub storage_misses: u64,
     pub storage_entries: usize,
     pub storage_capacity: usize,
+    /// Milestone 18 #3: Hits served from the scan-immune pinned Top-256 hot mega-contract tier!
+    pub pinned_contract_hits: u64,
+    /// Number of currently pinned hot mega-contracts (`<= 256`).
+    pub pinned_contracts: usize,
+    /// Number of `D = 0..2` `Tag 5` anchors resident in the scan-immune pinned tier.
+    pub pinned_entries: usize,
 }
 
 const SIEVE_NONE: u32 = u32::MAX;
@@ -2041,6 +2102,84 @@ pub type StorageAnchorVal = Option<(u64, SubtreeSummary)>;
 pub type StorageAnchorUpdate = (StorageAnchorKey, StorageAnchorVal);
 type D5ShardVec = Vec<RwLock<SieveAnchorShard<u32, SubtreeSummary>>>;
 type StorageShardVec = Vec<RwLock<SieveAnchorShard<StorageAnchorKey, (u64, SubtreeSummary)>>>;
+type PinnedAnchorMap = HashMap<StorageAnchorKey, (u64, SubtreeSummary), FastBuildHasher>;
+
+const HOT_PINNED_SHARDS: usize = 16;
+const HOT_PINNED_MAX_DEPTH: usize = 2;
+const HOT_PINNED_PROMOTE_TOUCHES: u32 = 4;
+const HOT_TOUCH_TRACKER_CAP: usize = 4_096;
+
+/// Milestone 18 #3: Dynamic scan-immune heavy-hitter table tracking up to `max_pinned` (`256` on
+/// mainnet `>= 256 MiB` caches) hottest mega-contracts (USDT/USDC/WETH/Uniswap) so their `D = 0..2`
+/// `Tag 5` anchors can NEVER be evicted by cold tail scans!
+#[derive(Clone, Debug)]
+struct HotContractPinTable {
+    max_pinned: usize,
+    pinned: HashSet<AccountHash, FastBuildHasher>,
+    touches: HashMap<AccountHash, u32, FastBuildHasher>,
+}
+
+impl HotContractPinTable {
+    fn new(max_pinned: usize) -> Self {
+        Self {
+            max_pinned,
+            pinned: HashSet::with_hasher(FastBuildHasher),
+            touches: HashMap::with_hasher(FastBuildHasher),
+        }
+    }
+
+    #[inline]
+    fn is_pinned(&self, acct: &AccountHash) -> bool {
+        self.pinned.contains(acct)
+    }
+
+    /// Record a `Tag 5` (`D = 0..2`) touch for `acct`. Returns `(now_pinned, evicted_contract)`.
+    fn record_touch(&mut self, acct: AccountHash) -> (bool, Option<AccountHash>) {
+        if self.max_pinned == 0 {
+            return (false, None);
+        }
+        let count = {
+            if !self.touches.contains_key(&acct) && self.touches.len() >= HOT_TOUCH_TRACKER_CAP {
+                // Decay counts by half and prune cold 0-count entries so shifting DeFi hotspots
+                // adapt smoothly with O(1) amortized cost!
+                self.touches.retain(|k, v| {
+                    *v >>= 1;
+                    *v > 0 || self.pinned.contains(k)
+                });
+            }
+            let e = self.touches.entry(acct).or_insert(0);
+            *e = e.saturating_add(1);
+            *e
+        };
+        if self.pinned.contains(&acct) {
+            return (true, None);
+        }
+        if count < HOT_PINNED_PROMOTE_TOUCHES {
+            return (false, None);
+        }
+        if self.pinned.len() < self.max_pinned {
+            self.pinned.insert(acct);
+            return (true, None);
+        }
+        // Only replace the coldest pinned contract if `acct` clearly beats it (`>= 2x` touches)
+        // to avoid thrashing on the boundary.
+        let mut coldest: Option<(AccountHash, u32)> = None;
+        for &p in &self.pinned {
+            let pt = self.touches.get(&p).copied().unwrap_or(0);
+            if coldest.is_none_or(|(_, ct)| pt < ct) {
+                coldest = Some((p, pt));
+            }
+        }
+        if let Some((victim, victim_touches)) = coldest
+            && count >= victim_touches.saturating_mul(2).max(HOT_PINNED_PROMOTE_TOUCHES)
+        {
+            self.pinned.remove(&victim);
+            self.pinned.insert(acct);
+            return (true, Some(victim));
+        }
+        (false, None)
+    }
+}
 
 #[derive(Debug)]
 pub struct V2DeepAnchorCache {
@@ -2049,12 +2188,15 @@ pub struct V2DeepAnchorCache {
     d5_capacity: usize,
     storage_shards: StorageShardVec,
     storage_capacity: usize,
+    pinned_table: RwLock<HotContractPinTable>,
+    pinned_shards: [RwLock<PinnedAnchorMap>; HOT_PINNED_SHARDS],
     d4_hits: AtomicU64,
     d4_misses: AtomicU64,
     d5_hits: AtomicU64,
     d5_misses: AtomicU64,
     storage_hits: AtomicU64,
     storage_misses: AtomicU64,
+    pinned_contract_hits: AtomicU64,
 }
 
 impl V2DeepAnchorCache {
@@ -2138,6 +2280,15 @@ impl V2DeepAnchorCache {
 
         let (d5_shards, d5_capacity) = make_d5(d5_total);
         let (storage_shards, storage_capacity) = make_stor(stor_total);
+        let max_pinned_contracts = if cache_bytes >= 256 * 1024 * 1024 {
+            256
+        } else if cache_bytes >= 32 * 1024 * 1024 {
+            64
+        } else {
+            16
+        };
+        let pinned_shards =
+            std::array::from_fn(|_| RwLock::new(HashMap::with_hasher(FastBuildHasher)));
 
         Some(Self {
             d4,
@@ -2145,13 +2296,21 @@ impl V2DeepAnchorCache {
             d5_capacity,
             storage_shards,
             storage_capacity,
+            pinned_table: RwLock::new(HotContractPinTable::new(max_pinned_contracts)),
+            pinned_shards,
             d4_hits: AtomicU64::new(0),
             d4_misses: AtomicU64::new(0),
             d5_hits: AtomicU64::new(0),
             d5_misses: AtomicU64::new(0),
             storage_hits: AtomicU64::new(0),
             storage_misses: AtomicU64::new(0),
+            pinned_contract_hits: AtomicU64::new(0),
         })
+    }
+
+    #[inline]
+    fn pinned_shard_idx(acct: AccountHash) -> usize {
+        (acct.0.0[0] & 0x0F) as usize
     }
 
     #[inline]
@@ -2262,12 +2421,25 @@ impl V2DeepAnchorCache {
 
     #[inline]
     pub fn get_storage(&self, acct: AccountHash, prefix: NibblePath) -> Option<(u64, SubtreeSummary)> {
+        if prefix.len() <= HOT_PINNED_MAX_DEPTH {
+            let pshard = self.pinned_shards[Self::pinned_shard_idx(acct)]
+                .read()
+                .unwrap();
+            if let Some(val) = pshard.get(&(acct, prefix)) {
+                self.pinned_contract_hits.fetch_add(1, Ordering::Relaxed);
+                self.storage_hits.fetch_add(1, Ordering::Relaxed);
+                return Some(val.clone());
+            }
+        }
         let res = self.storage_shards[Self::storage_shard_idx(acct, &prefix)]
             .read()
             .unwrap()
             .get(&(acct, prefix));
-        if res.is_some() {
+        if let Some(ref hit) = res {
             self.storage_hits.fetch_add(1, Ordering::Relaxed);
+            if prefix.len() <= HOT_PINNED_MAX_DEPTH {
+                self.maybe_promote_hot_contract(acct, prefix, hit.0, &hit.1);
+            }
         } else {
             self.storage_misses.fetch_add(1, Ordering::Relaxed);
         }
@@ -2276,6 +2448,14 @@ impl V2DeepAnchorCache {
 
     #[inline]
     pub fn contains_storage(&self, acct: AccountHash, prefix: NibblePath) -> bool {
+        if prefix.len() <= HOT_PINNED_MAX_DEPTH
+            && self.pinned_shards[Self::pinned_shard_idx(acct)]
+                .read()
+                .unwrap()
+                .contains_key(&(acct, prefix))
+        {
+            return true;
+        }
         self.storage_shards[Self::storage_shard_idx(acct, &prefix)]
             .read()
             .unwrap()
@@ -2290,10 +2470,56 @@ impl V2DeepAnchorCache {
         owner_gen: u64,
         summary: SubtreeSummary,
     ) {
+        if prefix.len() <= HOT_PINNED_MAX_DEPTH {
+            let already_pinned = self.pinned_table.read().unwrap().is_pinned(&acct);
+            if already_pinned {
+                self.pinned_shards[Self::pinned_shard_idx(acct)]
+                    .write()
+                    .unwrap()
+                    .insert((acct, prefix), (owner_gen, summary));
+                return;
+            }
+            let (promoted, evicted) = self.pinned_table.write().unwrap().record_touch(acct);
+            if let Some(victim) = evicted {
+                self.pinned_shards[Self::pinned_shard_idx(victim)]
+                    .write()
+                    .unwrap()
+                    .retain(|(a, _), _| *a != victim);
+            }
+            if promoted {
+                self.pinned_shards[Self::pinned_shard_idx(acct)]
+                    .write()
+                    .unwrap()
+                    .insert((acct, prefix), (owner_gen, summary));
+                return;
+            }
+        }
         self.storage_shards[Self::storage_shard_idx(acct, &prefix)]
             .write()
             .unwrap()
             .insert((acct, prefix), (owner_gen, summary));
+    }
+
+    fn maybe_promote_hot_contract(
+        &self,
+        acct: AccountHash,
+        prefix: NibblePath,
+        owner_gen: u64,
+        summary: &SubtreeSummary,
+    ) {
+        let (promoted, evicted) = self.pinned_table.write().unwrap().record_touch(acct);
+        if let Some(victim) = evicted {
+            self.pinned_shards[Self::pinned_shard_idx(victim)]
+                .write()
+                .unwrap()
+                .retain(|(a, _), _| *a != victim);
+        }
+        if promoted {
+            self.pinned_shards[Self::pinned_shard_idx(acct)]
+                .write()
+                .unwrap()
+                .insert((acct, prefix), (owner_gen, summary.clone()));
+        }
     }
 
     /// Clone into an independent instance for `new_root` and write through all newly durable
@@ -2355,16 +2581,37 @@ impl V2DeepAnchorCache {
             .iter()
             .map(|s| s.read().unwrap().clone_fresh())
             .collect();
+        let mut next_pinned_table = self.pinned_table.read().unwrap().clone();
+        let mut next_pinned_shards: [PinnedAnchorMap; HOT_PINNED_SHARDS] =
+            std::array::from_fn(|i| self.pinned_shards[i].read().unwrap().clone());
         if !wiped_owners.is_empty() {
             for shard in &mut next_stor {
                 shard.remove_matching(|(acct, _)| wiped_owners.contains(acct));
             }
+            for shard in &mut next_pinned_shards {
+                shard.retain(|(acct, _), _| !wiped_owners.contains(acct));
+            }
+            for wiped in wiped_owners {
+                next_pinned_table.pinned.remove(wiped);
+            }
         }
         for ((acct, prefix), val) in storage_updates {
-            let shard = &mut next_stor[Self::storage_shard_idx(*acct, prefix)];
-            match val {
-                Some((g, s)) => shard.insert((*acct, *prefix), (*g, s.clone())),
-                None => shard.remove(&(*acct, *prefix)),
+            if prefix.len() <= HOT_PINNED_MAX_DEPTH && next_pinned_table.is_pinned(acct) {
+                let pshard = &mut next_pinned_shards[Self::pinned_shard_idx(*acct)];
+                match val {
+                    Some((g, s)) => {
+                        pshard.insert((*acct, *prefix), (*g, s.clone()));
+                    }
+                    None => {
+                        pshard.remove(&(*acct, *prefix));
+                    }
+                }
+            } else {
+                let shard = &mut next_stor[Self::storage_shard_idx(*acct, prefix)];
+                match val {
+                    Some((g, s)) => shard.insert((*acct, *prefix), (*g, s.clone())),
+                    None => shard.remove(&(*acct, *prefix)),
+                }
             }
         }
 
@@ -2374,12 +2621,15 @@ impl V2DeepAnchorCache {
             d5_capacity: self.d5_capacity,
             storage_shards: next_stor.into_iter().map(RwLock::new).collect(),
             storage_capacity: self.storage_capacity,
+            pinned_table: RwLock::new(next_pinned_table),
+            pinned_shards: next_pinned_shards.map(RwLock::new),
             d4_hits: AtomicU64::new(self.d4_hits.load(Ordering::Relaxed)),
             d4_misses: AtomicU64::new(self.d4_misses.load(Ordering::Relaxed)),
             d5_hits: AtomicU64::new(self.d5_hits.load(Ordering::Relaxed)),
             d5_misses: AtomicU64::new(self.d5_misses.load(Ordering::Relaxed)),
             storage_hits: AtomicU64::new(self.storage_hits.load(Ordering::Relaxed)),
             storage_misses: AtomicU64::new(self.storage_misses.load(Ordering::Relaxed)),
+            pinned_contract_hits: AtomicU64::new(self.pinned_contract_hits.load(Ordering::Relaxed)),
         }
     }
 
@@ -2404,6 +2654,12 @@ impl V2DeepAnchorCache {
             .iter()
             .map(|s| s.read().unwrap().index.len())
             .sum();
+        let pinned_contracts = self.pinned_table.read().unwrap().pinned.len();
+        let pinned_entries: usize = self
+            .pinned_shards
+            .iter()
+            .map(|s| s.read().unwrap().len())
+            .sum();
         V2DeepAnchorStats {
             d4_hits: self.d4_hits.load(Ordering::Relaxed),
             d4_misses: self.d4_misses.load(Ordering::Relaxed),
@@ -2417,6 +2673,9 @@ impl V2DeepAnchorCache {
             storage_misses: self.storage_misses.load(Ordering::Relaxed),
             storage_entries,
             storage_capacity: self.storage_capacity,
+            pinned_contract_hits: self.pinned_contract_hits.load(Ordering::Relaxed),
+            pinned_contracts,
+            pinned_entries,
         }
     }
 }

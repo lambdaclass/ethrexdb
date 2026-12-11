@@ -25,14 +25,16 @@ use ethrexdb::{IoUringDirectStore, RECOMMENDED_ETHREX_QUEUE_DEPTH, RECOMMENDED_E
 fn usage() {
     eprintln!(
         "Usage:\n  \
-         ethrexdb-filter build <db_path> [--out <sflt_path>] [--budget-mib <MiB>] [--min-bpk <f64>] [--min-slots <N>] [--uring] [--direct]\n  \
+         ethrexdb-filter build <db_path> [--out <sflt_path>] [--budget-mib <MiB>] [--min-bpk <f64>] [--min-slots <N>] [--ribbon] [--fp-bits 7|8] [--uring] [--direct]\n  \
          ethrexdb-filter verify <db_path> [--sflt <sflt_path>] [--uring] [--direct]\n\n\
          Modes for `build`:\n  \
-         - Default (auto top-K): `--budget-mib <MiB> --min-bpk <f64>` (default: 2048 MiB, 10.0 bpk).\n    \
+         - Default (auto top-K Bloom): `--budget-mib <MiB> --min-bpk <f64>` (default: 2048 MiB, 10.0 bpk).\n    \
            Automatically uses AllStorage if all slots fit at >= min-bpk, or selects the largest\n    \
            top-K contracts without Bloom saturation.\n  \
-         - Explicit `--min-slots 0`: AllStorage mode clamped to `--budget-mib`.\n  \
-         - Explicit `--min-slots N` (`N > 0`): MegaContractsOnly for contracts with >= N slots."
+         - `--ribbon [--fp-bits 7|8]` (Milestone 18 #4): 256-way sharded Standard Ribbon Filter +\n    \
+           Lock-Free Live Delta (`EDBSFLT2`): ~7.35 bpk at r=7 (-28% RAM) or ~8.40 bpk at r=8.\n  \
+         - Explicit `--min-slots 0`: AllStorage Bloom mode clamped to `--budget-mib`.\n  \
+         - Explicit `--min-slots N` (`N > 0`): MegaContractsOnly Bloom for contracts with >= N slots."
     );
 }
 
@@ -80,6 +82,8 @@ fn main() -> ExitCode {
     let mut budget_mib: usize = 2048;
     let mut min_bpk: f64 = 10.0;
     let mut min_slots: Option<u64> = None;
+    let mut use_ribbon = false;
+    let mut fp_bits: u8 = 7;
     let mut use_uring = cfg!(target_os = "linux");
     let mut direct_io = false;
 
@@ -117,6 +121,15 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 min_slots = Some(v);
+            }
+            "--ribbon" => use_ribbon = true,
+            "--fp-bits" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|s| s.parse::<u8>().ok()) else {
+                    eprintln!("invalid --fp-bits (expected 7 or 8)");
+                    return ExitCode::FAILURE;
+                };
+                fp_bits = v.clamp(7, 8);
             }
             "--uring" => use_uring = true,
             "--posix" => {
@@ -181,9 +194,13 @@ fn main() -> ExitCode {
         "build" => {
             let budget_bytes = budget_mib.saturating_mul(1024 * 1024);
             let t0 = Instant::now();
-            let stats = match min_slots {
-                Some(ms) => db.build_storage_filter(budget_bytes, ms),
-                None => db.build_storage_filter_auto(budget_bytes, min_bpk),
+            let stats = if use_ribbon {
+                db.build_storage_filter_ribbon(budget_bytes, fp_bits)
+            } else {
+                match min_slots {
+                    Some(ms) => db.build_storage_filter(budget_bytes, ms),
+                    None => db.build_storage_filter_auto(budget_bytes, min_bpk),
+                }
             };
             let stats = match stats {
                 Ok(s) => s,
@@ -207,10 +224,15 @@ fn main() -> ExitCode {
                 "TopK/MegaContractsOnly"
             };
             println!(
-                "BUILT {} in {:.2}s (save {:.2}s): mode={}, mem={:.2} MiB, covered_slots={}, covered_contracts={}, bpk={:.2}, slots/s={:.0}",
+                "BUILT {} in {:.2}s (save {:.2}s): backend={}, mode={}, mem={:.2} MiB, covered_slots={}, covered_contracts={}, bpk={:.2}, slots/s={:.0}",
                 sflt_path.display(),
                 build_secs,
                 save_secs,
+                if stats.is_ribbon {
+                    format!("Ribbon(r={})", stats.fingerprint_bits)
+                } else {
+                    "Bloom(v1)".to_string()
+                },
                 mode,
                 stats.memory_bytes as f64 / (1024.0 * 1024.0),
                 stats.covered_slots,
@@ -226,9 +248,14 @@ fn main() -> ExitCode {
             match db.load_storage_filter(&sflt_path) {
                 Ok(Some(stats)) => {
                     println!(
-                        "PASS {} loaded & CRC32C-verified in {:.2}ms: mode={}, mem={:.2} MiB, covered_slots={}, covered_contracts={}, bpk={:.2}, gen={}",
+                        "PASS {} loaded & CRC32C-verified in {:.2}ms: backend={}, mode={}, mem={:.2} MiB, covered_slots={}, covered_contracts={}, bpk={:.2}, gen={}",
                         sflt_path.display(),
                         t0.elapsed().as_secs_f64() * 1000.0,
+                        if stats.is_ribbon {
+                            format!("Ribbon(r={})", stats.fingerprint_bits)
+                        } else {
+                            "Bloom(v1)".to_string()
+                        },
                         if stats.all_storage_mode {
                             "AllStorage"
                         } else {

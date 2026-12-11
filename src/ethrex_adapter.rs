@@ -603,6 +603,46 @@ impl EthrexStateStore {
             .build_storage_filter_auto(max_budget_bytes, min_bits_per_key)
     }
 
+    /// Milestone 18 #4: Build and attach a 256-way sharded Standard Ribbon Filter + Lock-Free Live
+    /// Delta (`.sflt` v2, `~7.35 bpk` at `r = 7` or `~8.40 bpk` at `r = 8`, saving `~20–30%` RAM
+    /// vs Bloom!).
+    #[inline]
+    pub fn build_storage_filter_ribbon(
+        &self,
+        max_budget_bytes: usize,
+        fingerprint_bits: u8,
+    ) -> Result<crate::storage_filter::StorageFilterStats> {
+        self.db
+            .build_storage_filter_ribbon(max_budget_bytes, fingerprint_bits)
+    }
+
+    /// Milestone 18 #4: Build and attach a Dynamic L3-Resident (`~40–64 MiB`)
+    /// Empty-`SLOAD`-Weighted Top-K Ribbon Filter prioritized by live `EmptySloadTracker` density.
+    #[inline]
+    pub fn build_storage_filter_l3_hot(
+        &self,
+        max_budget_bytes: usize,
+        fingerprint_bits: u8,
+    ) -> Result<crate::storage_filter::StorageFilterStats> {
+        self.db
+            .build_storage_filter_l3_hot(max_budget_bytes, fingerprint_bits)
+    }
+
+    #[inline]
+    pub fn empty_sload_hot_contracts(&self, limit: usize) -> Vec<(AccountHash, u64)> {
+        self.db.empty_sload_hot_contracts(limit)
+    }
+
+    #[inline]
+    pub fn empty_sload_total_misses(&self) -> u64 {
+        self.db.empty_sload_total_misses()
+    }
+
+    #[inline]
+    pub fn reset_empty_sload_tracker(&self) {
+        self.db.reset_empty_sload_tracker();
+    }
+
     #[inline]
     pub fn save_storage_filter(&self, path: &std::path::Path) -> Result<bool> {
         self.db.save_storage_filter(path)

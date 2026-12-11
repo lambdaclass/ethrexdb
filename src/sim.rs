@@ -1136,10 +1136,11 @@ fn run_vopr_seed_inline_merkle(
             // Periodically build/refresh live `StorageSlotFilter` (`.sflt`) inside VOPR and verify
             // ZERO false negatives across every live slot!
             if rng.gen_bool(1, 3) {
-                let _ = if rng.gen_bool(1, 2) {
-                    db.build_storage_filter(64 * 1024, 0)
-                } else {
-                    db.build_storage_filter_auto(32 * 1024, 10.0)
+                let _ = match rng.gen_range(4) {
+                    0 => db.build_storage_filter(64 * 1024, 0),
+                    1 => db.build_storage_filter_auto(32 * 1024, 10.0),
+                    2 => db.build_storage_filter_ribbon(32 * 1024, if rng.gen_bool(1, 2) { 7 } else { 8 }),
+                    _ => db.build_storage_filter_l3_hot(16 * 1024, 7),
                 }
                 .map_err(|e| format!("{ctx}: build_storage_filter failed: {e}"))?;
                 let snap = db

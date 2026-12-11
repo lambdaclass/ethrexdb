@@ -64,5 +64,5 @@ pub use page::{
 };
 pub use ring::{BlockId, RingError};
 pub use row_cache::{HotRowCache, RowCacheStats};
-pub use storage_filter::{StorageFilterStats, StorageSlotFilter};
+pub use storage_filter::{EmptySloadTracker, StorageFilterStats, StorageSlotFilter};
 pub use tree::{CompactionReport, MutationMetrics, TraversalStats, TreeError, TreeStats};

@@ -2630,12 +2630,17 @@ fn milestone9_deep_anchor_cache_d4_d5_tag5_coherence_across_reorgs_async_ckpt_wi
         "expected ~50% upper pin cap below 512 MiB, got {small_ratio:.3}"
     );
     assert!(
-        (0.73..=0.76).contains(&m512_ratio),
-        "expected ~75% upper pin cap at 512 MiB, got {m512_ratio:.3}"
+        (0.86..=0.89).contains(&m512_ratio),
+        "expected ~87.5% upper pin cap at 512 MiB, got {m512_ratio:.3}"
     );
     assert!(
-        (0.73..=0.76).contains(&g1_ratio),
-        "expected ~75% upper pin cap at 1,016 MiB hybrid 1 GiB, got {g1_ratio:.3}"
+        (0.86..=0.89).contains(&g1_ratio),
+        "expected ~87.5% upper pin cap at 1,016 MiB hybrid 1 GiB, got {g1_ratio:.3}"
+    );
+    assert!(
+        hybrid_1g.upper_pin_capacity_frames() >= 210_000,
+        "1 GiB hybrid cache must pin >= 210k Format v4 branches, got {}",
+        hybrid_1g.upper_pin_capacity_frames()
     );
     assert!(
         large_2g.upper_pin_capacity_frames() >= 356_279,

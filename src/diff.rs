@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use bytes::Bytes;
 use thiserror::Error;
 
+use crate::cache::FastBuildHasher;
 use crate::codec::{
     AccountState, CodecError, FlatAccountRow, FlatStorageRow, NodeKind, NodeValue, StorageNodeRow,
     decode_hp_compact, rlp_decode_bytes, rlp_decode_list,
@@ -242,9 +243,12 @@ fn normalize_diff_inner(
         .zip(prefetched_rows)
         .collect();
 
-    let mut accounts: HashMap<AccountHash, Option<FlatAccountRow>> = HashMap::new();
-    let mut raw_state_nodes: HashMap<NibblePath, Option<NodeValue>> = HashMap::new();
-    let mut wiped_owners: HashMap<AccountHash, u64> = HashMap::new();
+    let mut accounts: HashMap<AccountHash, Option<FlatAccountRow>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+    let mut raw_state_nodes: HashMap<NibblePath, Option<NodeValue>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+    let mut wiped_owners: HashMap<AccountHash, u64, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
 
     // 1. Apply state updates in producer order (preserving last update for repeated addresses).
     for upd in &diff.state_updates {
@@ -340,10 +344,10 @@ fn normalize_diff_inner(
     }
 
     // 3. Apply per-owner storage updates in order (resolving owner's final storage_generation).
-    let mut storage_slots: HashMap<(AccountHash, SlotHash), Option<FlatStorageRow>> =
-        HashMap::new();
-    let mut storage_nodes: HashMap<(AccountHash, NibblePath), Option<StorageNodeRow>> =
-        HashMap::new();
+    let mut storage_slots: HashMap<(AccountHash, SlotHash), Option<FlatStorageRow>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+    let mut storage_nodes: HashMap<(AccountHash, NibblePath), Option<StorageNodeRow>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
 
     for (owner, updates) in &diff.storage_updates {
         let final_owner_row = match accounts.get(owner) {
@@ -356,7 +360,8 @@ fn normalize_diff_inner(
             continue;
         };
         let gen_token = owner_row.storage_generation;
-        let mut raw_owner_nodes: HashMap<NibblePath, Option<NodeValue>> = HashMap::new();
+        let mut raw_owner_nodes: HashMap<NibblePath, Option<NodeValue>, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher);
 
         for upd in updates {
             match upd {
@@ -447,10 +452,10 @@ fn normalize_diff_inner(
         wiped_owners,
         storage_nodes,
         storage_slots,
-        state_anchors: HashMap::new(),
-        storage_anchors: HashMap::new(),
+        state_anchors: HashMap::with_hasher(FastBuildHasher),
+        storage_anchors: HashMap::with_hasher(FastBuildHasher),
         accounts_sorted: Vec::new(),
-        storage_by_account: HashMap::new(),
+        storage_by_account: HashMap::with_hasher(FastBuildHasher),
         state_anchors_l3: Vec::new(),
         bloom: Box::default(),
         approx_bytes: 0,
@@ -464,10 +469,10 @@ fn normalize_diff_inner(
 /// Skips subtrees where `(path, hash)` matches parent, validates changed child references,
 /// and emits `None` deletes for old-only paths that became unreachable after branch collapse.
 fn reconcile_mpt_scope<F>(
-    supplied: &HashMap<NibblePath, Option<NodeValue>>,
+    supplied: &HashMap<NibblePath, Option<NodeValue>, FastBuildHasher>,
     parent_get: &F,
     old_is_empty: bool,
-    out: &mut HashMap<NibblePath, Option<NodeValue>>,
+    out: &mut HashMap<NibblePath, Option<NodeValue>, FastBuildHasher>,
 ) -> Result<(), DiffError>
 where
     F: Fn(&NibblePath) -> Result<Option<NodeValue>, DiffError>,
@@ -506,7 +511,7 @@ fn walk_pair<F>(
     path: NibblePath,
     old_node: Option<&NodeValue>,
     new_node: Option<&NodeValue>,
-    supplied: &HashMap<NibblePath, Option<NodeValue>>,
+    supplied: &HashMap<NibblePath, Option<NodeValue>, FastBuildHasher>,
     parent_get: &F,
     old_visited: &mut HashSet<NibblePath>,
     new_reachable: &mut HashSet<NibblePath>,

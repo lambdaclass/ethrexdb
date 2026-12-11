@@ -9,10 +9,10 @@ use crate::page::{AlignedPage, KvPageView, PAGE_SIZE, PageId, ParsedBranch};
 
 /// Fast non-cryptographic hasher for internal fixed-size integer cache keys
 /// (`(instance_id, page_id, birth_generation)`), avoiding SipHash overhead on hot hits.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct FastBuildHasher;
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FastBuildHasher;
 
-pub(crate) struct FastHasher(u64);
+pub struct FastHasher(u64);
 
 impl Hasher for FastHasher {
     #[inline]
@@ -187,7 +187,17 @@ impl Shard {
     }
 
     fn evict_pinned_upper(&mut self, evictions: &AtomicU64) -> Option<usize> {
+        // Protect top-level branches (`level >= 2`: `FanOutPage` + L2/L3 — tiny ~1–2k pages even
+        // on 500 GB Mainnet!) from EVER being evicted by `level == 1` branch churn on tight `1 GiB`
+        // configs: whenever any `level == 1` frame exists in this shard (`level_counts[1] > 0`),
+        // strictly skip `level >= 2` frames (guaranteed to terminate in `<= 4 * len` steps because
+        // every `level == 1` frame strictly decrements `freq` from `<= 3` to `0` and is evicted!).
+        let has_level1 = self.level_counts[1] > 0;
         while let Some(slot) = self.pinned_upper.pop_front() {
+            if has_level1 && self.meta[slot].level >= 2 {
+                self.pinned_upper.push_back(slot);
+                continue;
+            }
             let f = self.freqs[slot].load(Ordering::Relaxed);
             if f > 0 {
                 self.freqs[slot].store(f - 1, Ordering::Relaxed);
@@ -440,13 +450,13 @@ impl S3FifoPageCache {
             1
         };
 
-        // Milestone 9/10 (`H = 5` 500 GB Mainnet branch pinning):
-        // Full Ethereum Mainnet (`435.64M` accounts / `1.703B` slots) has `356,279` `BranchPage`s
-        // (`1.36 GiB`). Scaling `upper_pin_cap` to `75%` when `cache_bytes >= 512 MiB` ensures
-        // BOTH `1 GiB` hybrid configs (which carve `8 MiB` for `owner_gen` -> `1,016 MiB`) AND
-        // `2 GiB` configs pin all touched `H = 5` branches (`1.50 GiB` pin cap at `2 GiB` =
-        // strictly 1.00 NVMe I/O per cold leaf under `O_DIRECT`!), while unused pin slots remain
-        // 100% available to leaf pages (zero wasted RAM). Smaller caches (`< 512 MiB`) keep `50%`.
+        // Milestone 9 / 10 / 16 (`H = 5` 500 GB Mainnet + Format v4 dual-tree branch pinning):
+        // Full 496 GiB Ethereum Mainnet Format v4 (`159.01 GiB`) holds ~230k–295k branch pages
+        // across `physical_root` + `merkle_root`. Scaling `upper_pin_cap` to `87.5%` (`7/8`) when
+        // `cache_bytes >= 512 MiB` gives `1 GiB` hybrid (`1,016 MiB`) configs `~214k` pinned
+        // branch frames (`~877 MiB`, pinning virtually all touched Format v4 branches!) while
+        // still protecting `12.5%` (`~125 MiB` = `30.6k` frames) for hot leaves — and unused pin
+        // slots remain 100% available to leaf pages (zero wasted RAM). Caches `< 512 MiB` keep `50%`.
         let high_pin_ratio = cache_bytes >= 512 * 1024 * 1024;
         let base = total_frames / shard_count;
         let rem = total_frames % shard_count;
@@ -455,7 +465,7 @@ impl S3FifoPageCache {
             let cap = base + usize::from(i < rem);
             let upper_pin_cap = if pin_upper_branches && cap >= 2 {
                 if high_pin_ratio {
-                    ((cap * 3) / 4).max(1)
+                    ((cap * 7) / 8).max(1)
                 } else {
                     (cap / 2).max(1)
                 }

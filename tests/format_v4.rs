@@ -481,3 +481,209 @@ fn ethrex_adapter_v4_buffered_and_streaming_paths() {
     drop(view);
     bulk_store.shutdown().unwrap();
 }
+
+#[test]
+fn milestone16_v4_bloom_gated_overlays_conditional_d3_5_and_level2_branch_pin() {
+    use ethrexdb::cache::CacheKey;
+    use ethrexdb::sim::oracle_state_root;
+    use ethrexdb::{AlignedPage, FaultInjectingMemoryStore, S3FifoPageCache};
+
+    // 1. Verify `evict_pinned_upper` protects `level >= 2` upper branches under `level == 1` churn!
+    let tiny_cache = S3FifoPageCache::with_options(16 * (4096 + 256), true);
+    assert!(tiny_cache.upper_pin_capacity_frames() >= 4);
+    let root_key = CacheKey {
+        instance_id: 1,
+        page_id: 2,
+        birth_generation: 1,
+    };
+    tiny_cache.insert_arc(root_key, Arc::new(AlignedPage::zeroed()), 3);
+    // Flood with 64 distinct `level == 1` branches: `root_key` (level 3) MUST survive!
+    for pid in 10..74u64 {
+        tiny_cache.insert_arc(
+            CacheKey {
+                instance_id: 1,
+                page_id: pid,
+                birth_generation: 1,
+            },
+            Arc::new(AlignedPage::zeroed()),
+            1,
+        );
+    }
+    assert!(
+        tiny_cache.contains(root_key),
+        "level >= 2 upper branch must survive level == 1 branch churn!"
+    );
+
+    // 2. Build a mixed-depth Format v4 DB:
+    //    - 40 small D=0 contracts (5 slots each)
+    //    - 2 D=2 contracts (300 slots each)
+    //    - 1 deep D=5 mega-contract (1,200 slots packed under shared 2-nibble prefix `0xab`)
+    //    Then commit 16 consecutive uncheckpointed blocks (`lag = 16` overlays!) exercising
+    //    Bloom-gated `FastBuildHasher` anchor lookups, conditional `d = 3..5`, wipes, and rollbacks!
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let mut bulk: Vec<BulkFlatAccount> = Vec::new();
+    let mut oracle_a: BTreeMap<AccountHash, AccountState> = BTreeMap::new();
+    let mut oracle_s: BTreeMap<AccountHash, BTreeMap<SlotHash, U256>> = BTreeMap::new();
+
+    let mut small_accts = Vec::new();
+    for i in 0..40u64 {
+        let a = AccountHash(keccak256(&(1_000 + i).to_le_bytes()));
+        small_accts.push(a);
+        let st = AccountState {
+            nonce: i + 1,
+            balance: U256::from_u64(5_000 + i),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let mut slots = Vec::new();
+        let mut smap = BTreeMap::new();
+        for j in 0..5u64 {
+            let s = SlotHash(keccak256(&(i * 100 + j).to_le_bytes()));
+            let v = U256::from_u64(i * 100 + j + 1);
+            slots.push((s, v));
+            smap.insert(s, v);
+        }
+        oracle_a.insert(a, st);
+        oracle_s.insert(a, smap);
+        bulk.push((a, st, slots));
+    }
+
+    let mega_deep = AccountHash(keccak256(b"m16-v4-deep-mega"));
+    {
+        let st = AccountState {
+            nonce: 77,
+            balance: U256::from_u64(777_777),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let mut slots = Vec::new();
+        let mut smap = BTreeMap::new();
+        for j in 0..1_200u64 {
+            let mut h = keccak256(&(0x9999_0000 + j).to_le_bytes()).0;
+            h[0] = 0xab; // Force deep D=3..5 splits inside mega_deep!
+            let s = SlotHash(H256(h));
+            let v = U256::from_u64(j + 1);
+            slots.push((s, v));
+            smap.insert(s, v);
+        }
+        oracle_a.insert(mega_deep, st);
+        oracle_s.insert(mega_deep, smap);
+        bulk.push((mega_deep, st, slots));
+    }
+    bulk.sort_unstable_by_key(|x| x.0);
+
+    let (db, _, root1) = Database::bulk_load_v4_streaming(
+        store,
+        Config {
+            cache_bytes: 8 * 1024 * 1024,
+            row_cache_bytes: 0,
+            ring_capacity: 32,
+            auto_checkpoint: false,
+            async_checkpoint: false,
+            ..Default::default()
+        },
+        1,
+        keccak256(b"m16-v4-b1"),
+        BulkConfig::default(),
+        bulk.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(root1, oracle_state_root(&oracle_a, &oracle_s));
+
+    // Commit 16 consecutive uncheckpointed blocks (`lag = 16` overlays!) touching small + deep mega
+    // contracts (including same-block wipe+recreate on blk 8), verifying exact Yellow Paper roots!
+    let mut parent = db.head_block();
+    let mut saved_b12 = None;
+    for blk in 2..=17u64 {
+        let bhash = keccak256(&format!("m16-v4-b{blk}").into_bytes());
+        let mut acct_upds = Vec::new();
+        let mut stor_upds = Vec::new();
+        let mut wiped = Vec::new();
+
+        // Mutate 60 slots inside `mega_deep` sharing the deep `0xab` prefix (triggers conditional d=3..5!)
+        let mut m_slots = Vec::new();
+        for k in 0..60u64 {
+            let mut h = keccak256(&(0x9999_0000 + ((blk * 31 + k) % 1_200)).to_le_bytes()).0;
+            h[0] = 0xab;
+            let s = SlotHash(H256(h));
+            let v = U256::from_u64(blk * 100_000 + k + 1);
+            oracle_s.entry(mega_deep).or_default().insert(s, v);
+            m_slots.push((s, Some(v)));
+        }
+        let mut mst = oracle_a[&mega_deep];
+        mst.nonce += 1;
+        oracle_a.insert(mega_deep, mst);
+        acct_upds.push((mega_deep, Some(mst)));
+        stor_upds.push((mega_deep, m_slots));
+
+        // Mutate 4 small D=0 contracts (and wipe+recreate one on blk 8)
+        for idx in 0..4usize {
+            let a = small_accts[((blk as usize) * 3 + idx) % small_accts.len()];
+            let s = SlotHash(keccak256(&(blk * 500 + idx as u64).to_le_bytes()));
+            let v = U256::from_u64(blk * 777 + idx as u64 + 1);
+            let st = AccountState {
+                nonce: blk + idx as u64,
+                balance: U256::from_u64(blk * 9999 + idx as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            if blk == 8 && idx == 0 {
+                wiped.push(a);
+                let mut fresh = BTreeMap::new();
+                fresh.insert(s, v);
+                oracle_s.insert(a, fresh);
+            } else {
+                oracle_s.entry(a).or_default().insert(s, v);
+            }
+            oracle_a.insert(a, st);
+            acct_upds.push((a, Some(st)));
+            stor_upds.push((a, vec![(s, Some(v))]));
+        }
+
+        let mut sess = db.begin_v2_block_session(parent, blk, bhash).unwrap();
+        for (a, sl) in &stor_upds {
+            sess.submit_storage_deltas(*a, sl, wiped.contains(a));
+        }
+        sess.submit_account_deltas(&acct_upds);
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bhash,
+                accounts: acct_upds,
+                storage: stor_upds,
+                wiped_storages: wiped,
+            })
+            .unwrap();
+        let exp = oracle_state_root(&oracle_a, &oracle_s);
+        assert_eq!(rec.state_root, exp, "blk #{blk} state_root mismatch!");
+        parent = rec.visible.block;
+        if blk == 12 {
+            saved_b12 = Some((parent, oracle_a.clone(), oracle_s.clone()));
+        }
+    }
+
+    // Roll back 5 blocks (from #17 -> #12) and verify Bloom + overlays + get_proof_v4 stay 100% exact!
+    let (b12_id, a12, s12) = saved_b12.unwrap();
+    let rb = db.rollback(5).unwrap();
+    assert_eq!(rb, b12_id);
+    db.checkpoint_through(b12_id.hash).unwrap();
+    assert_eq!(
+        db.verify_inline_merkle_v2().unwrap(),
+        oracle_state_root(&a12, &s12)
+    );
+    let snap = db.begin_read(At::Head).unwrap();
+    let probe_slot = *s12[&mega_deep].keys().next().unwrap();
+    let proof = snap.get_proof_v4(mega_deep, &[probe_slot]).unwrap();
+    assert!(
+        verify_mpt_proof(
+            b12_id.state_root,
+            &NibblePath::from_account(mega_deep),
+            &proof.account_proof
+        )
+        .is_ok()
+    );
+    drop(snap);
+    db.audit_allocator().unwrap();
+    db.shutdown().unwrap();
+}

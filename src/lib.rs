@@ -31,8 +31,8 @@ pub use code_slab::{CodeScrubReport, CodeSlab, CodeSlabStats};
 pub use codec::{AccountState, CodecError, NodeKind, NodeValue};
 pub use db::{
     AccountStorageDelta, At, Batch, BulkFlatAccount, Config, Database, DbError, Durable,
-    FlatBlockUpdate, ReadSnapshot, Result, ScrubReport, V2BlockCommitSession, V2CommitReceipt,
-    V2SessionTelemetry, Visible,
+    FlatBlockUpdate, ReadSnapshot, Result, ScrubReport, SnapshotReport, V2BlockCommitSession,
+    V2CommitReceipt, V2SessionTelemetry, Visible,
 };
 pub use diff::{DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key};
 pub use ethrex_adapter::{

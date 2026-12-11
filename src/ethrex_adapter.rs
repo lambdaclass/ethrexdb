@@ -28,7 +28,7 @@ use crate::code_slab::{CodeScrubReport, CodeSlab, CodeSlabStats};
 use crate::codec::{AccountState, rlp_decode_u256};
 use crate::db::{
     At, Batch, BulkFlatAccount, Config, Database, DbError, Durable, FlatBlockUpdate, ReadSnapshot,
-    Result, ScrubReport, V2BlockCommitSession, V2CommitReceipt, Visible,
+    Result, ScrubReport, SnapshotReport, V2BlockCommitSession, V2CommitReceipt, Visible,
 };
 use crate::diff::{
     DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key,
@@ -651,6 +651,13 @@ impl EthrexStateStore {
     #[inline]
     pub fn scrub_all_pages(&self) -> Result<ScrubReport> {
         self.db.scrub_all_pages()
+    }
+
+    /// Zero-downtime online MVCC hot backup at the latest durable checkpoint (blocking neither
+    /// concurrent commits nor readers).
+    #[inline]
+    pub fn snapshot_to_file(&self, dst_path: impl AsRef<Path>) -> Result<SnapshotReport> {
+        self.db.snapshot_to_file(dst_path)
     }
 
     /// Deep-scrub every bytecode record in the attached `ethrexdb.code` sidecar (CRC32C + keccak256).

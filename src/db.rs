@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::thread::{JoinHandle, ThreadId};
@@ -49,7 +52,7 @@ use crate::page::{
     FanOutPageView, KvPageView, PAGE_SIZE, PageError, PageKind, PageRef, RootPage,
 };
 use crate::ring::{
-    BlockId, CommitOverlay, DiskVersion, OverlayHit, Published, ReorgRing, RingError,
+    BlockId, CommitOverlay, DiskVersion, OverlayBloom, OverlayHit, Published, ReorgRing, RingError,
     fold_overlays_for_checkpoint, lookup_account_in_overlays,
     lookup_state_anchor_in_overlays_with_bloom, lookup_state_node_in_overlays,
     lookup_storage_anchor_in_overlays_with_bloom, lookup_storage_node_in_overlays,
@@ -159,6 +162,20 @@ impl V2SessionTelemetry {
             (self.stor_ready as f64) * 100.0 / (self.stor_total as f64)
         }
     }
+}
+
+/// Summary returned by [`Database::snapshot_to_file`] after writing a crash-consistent,
+/// zero-downtime online MVCC hot backup at the pinned durable checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotReport {
+    pub path: PathBuf,
+    pub generation: u64,
+    pub block_number: u64,
+    pub block_hash: H256,
+    pub state_root: H256,
+    pub format_major: u16,
+    pub total_pages: u64,
+    pub total_bytes: u64,
 }
 
 /// Full TigerBeetle-style deep-scrub integrity report returned by [`Database::scrub_all_pages`].
@@ -1157,6 +1174,10 @@ struct DbInner {
     auto_compact_max_merges: AtomicUsize,
     /// On-disk format major version (`FORMAT_MAJOR` = 1, `FORMAT_MAJOR_V2` = 2 inline-Merkle).
     format_major: u16,
+    /// Immutable database UUID & genesis block hash (allows lock-free `snapshot_to_file` without
+    /// taking `checkpoint_lock`).
+    db_uuid: [u8; 16],
+    genesis_hash: H256,
     ring: ReorgRing,
     config: Config,
     /// Exclusive ownership lease for `store.instance_id()`, shared with every `ReadSnapshot`.
@@ -2508,6 +2529,8 @@ impl Database {
         } else {
             (None, None)
         };
+        let db_uuid = ckpt.db_uuid;
+        let genesis_hash = ckpt.genesis_hash;
         let inner = Arc::new(DbInner {
             store,
             cache,
@@ -2524,6 +2547,8 @@ impl Database {
             auto_compact_min_fill_pct: AtomicU8::new(0),
             auto_compact_max_merges: AtomicUsize::new(256),
             format_major,
+            db_uuid,
+            genesis_hash,
             ring,
             config,
             lease,
@@ -4926,8 +4951,7 @@ impl Database {
 
                 if async_auto && cur.rollback_floor >= self.inner.config.max_pending_sealed {
                     (None, Some(None))
-                } else if let Some((norm_parent, ref overlay, ref sroots, dbuckets, telemetry)) =
-                    cached_build
+                } else if let Some((norm_parent, ref overlay, _, _, _)) = cached_build
                     && norm_parent == head
                 {
                     if budget > 0 && overlay.approx_bytes > budget {
@@ -4944,12 +4968,13 @@ impl Database {
                     {
                         (None, Some(Some(overlay.approx_bytes)))
                     } else {
+                        let (_, overlay, sroots, dbuckets, telemetry) =
+                            cached_build.take().expect("matched cached_build");
                         let block = overlay.block;
-                        let overlay = Arc::clone(overlay);
                         let (_, seal_hash) = self.inner.ring.append_overlay(overlay)?;
                         coord.last_committed = Some((update.parent, block));
                         final_block = block;
-                        final_storage_roots = sroots.clone();
+                        final_storage_roots = sroots;
                         final_dirty_buckets = dbuckets;
                         final_telemetry = telemetry;
 
@@ -5873,6 +5898,147 @@ impl Database {
             merkle_root: disk.merkle_root,
         };
         Ok(audit_partition_with_stats(self.inner.store.as_ref(), &root)?)
+    }
+
+    /// Milestone 22: Zero-downtime online MVCC hot backup at the latest durable checkpoint!
+    ///
+    /// - Pins `Arc<DiskVersion>` lock-free (`ring.load().disk`) so `EpochAllocator` can NEVER reuse
+    ///   any live tree page (`physical_root`/`merkle_root`) or `FreeListPage` metadata page of
+    ///   `disk.generation`, and `truncate_len` can NEVER shrink below `disk.next_id`, while
+    ///   concurrent block commits, readers, and background checkpoints proceed unblocked!
+    /// - Streams `[2, disk.next_id)` in coalesced `256`-page (`1 MiB`) ascending batches into a
+    ///   same-directory temporary file with exact dual-root superblock (`active_slot` = pinned
+    ///   `RootPage`, `alt_slot` = zeroed), calls `sync_all()`, atomically renames to `dst_path`,
+    ///   and fsyncs the parent directory!
+    pub fn snapshot_to_file(&self, dst_path: impl AsRef<Path>) -> Result<SnapshotReport> {
+        const CHUNK_PAGES: u64 = 256; // 1 MiB coalesced ascending read/write batches
+
+        let dst_path = dst_path.as_ref();
+        // Hold both the exclusive store lease and the pinned `Arc<DiskVersion>` for the entire
+        // stream so neither page reclamation nor tail truncation can invalidate `[2, next_id)`.
+        let _lease = Arc::clone(&self.inner.lease);
+        let pinned_disk = Arc::clone(&self.inner.ring.load().disk);
+
+        let root = RootPage {
+            generation: pinned_disk.generation,
+            db_uuid: self.inner.db_uuid,
+            genesis_hash: self.inner.genesis_hash,
+            block_number: pinned_disk.block.number,
+            block_hash: pinned_disk.block.hash,
+            state_root: pinned_disk.block.state_root,
+            physical_root: pinned_disk.physical_root,
+            free_list_head: pinned_disk.free_list_head,
+            next_id: pinned_disk.next_id,
+            merkle_root: pinned_disk.merkle_root,
+        };
+        let active_slot = pinned_disk.generation & 1;
+        let active_root_page = root
+            .encode_with_major(self.inner.format_major)
+            .map_err(|e| DbError::Io(IoError::CorruptPage(e)))?;
+        let zero_page = AlignedPage::zeroed();
+
+        let parent = dst_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = dst_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ethrexdb.dat");
+        let tmp_path = parent.join(format!(
+            ".{file_name}.snapshot.tmp.{}",
+            uuid::Uuid::new_v4()
+        ));
+
+        let total_pages = pinned_disk.next_id;
+        let total_bytes = total_pages
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(DbError::Io(IoError::OffsetOverflow(total_pages)))?;
+
+        let write_result: Result<()> = (|| {
+            let mut dst_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| DbError::Io(IoError::Os(e)))?;
+
+            #[cfg(target_os = "linux")]
+            {
+                let _ = rustix::fs::fallocate(
+                    &dst_file,
+                    rustix::fs::FallocateFlags::empty(),
+                    0,
+                    total_bytes,
+                );
+            }
+
+            // Write Page 0 and Page 1 from our exact pinned `RootPage` (NEVER reading live
+            // source slots 0/1 mid-stream, which concurrent checkpoints may overwrite!).
+            if active_slot == 0 {
+                dst_file
+                    .write_all(&active_root_page.0)
+                    .map_err(|e| DbError::Io(IoError::Os(e)))?;
+                dst_file
+                    .write_all(&zero_page.0)
+                    .map_err(|e| DbError::Io(IoError::Os(e)))?;
+            } else {
+                dst_file
+                    .write_all(&zero_page.0)
+                    .map_err(|e| DbError::Io(IoError::Os(e)))?;
+                dst_file
+                    .write_all(&active_root_page.0)
+                    .map_err(|e| DbError::Io(IoError::Os(e)))?;
+            }
+
+            // Stream `[2, total_pages)` in coalesced 1 MiB ascending batches!
+            let mut pids: Vec<u64> = Vec::with_capacity(CHUNK_PAGES as usize);
+            let mut write_buf: Vec<u8> = Vec::with_capacity((CHUNK_PAGES as usize) * PAGE_SIZE);
+            let mut next_pid = 2u64;
+            while next_pid < total_pages {
+                let end_pid = (next_pid + CHUNK_PAGES).min(total_pages);
+                pids.clear();
+                pids.extend(next_pid..end_pid);
+                let batch = self.inner.store.read_pages(&pids)?;
+                write_buf.clear();
+                for outcome in batch.outcomes {
+                    let page = outcome?;
+                    write_buf.extend_from_slice(&page.0);
+                }
+                dst_file
+                    .write_all(&write_buf)
+                    .map_err(|e| DbError::Io(IoError::Os(e)))?;
+                next_pid = end_pid;
+            }
+
+            dst_file
+                .sync_all()
+                .map_err(|e| DbError::Io(IoError::Os(e)))?;
+            drop(dst_file);
+
+            std::fs::rename(&tmp_path, dst_path).map_err(|e| DbError::Io(IoError::Os(e)))?;
+            crate::io::posix::sync_parent_dir(dst_path)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        // Explicitly drop `pinned_disk` after durable publish so quarantined pages reclaim ASAP.
+        let report = SnapshotReport {
+            path: dst_path.to_path_buf(),
+            generation: pinned_disk.generation,
+            block_number: pinned_disk.block.number,
+            block_hash: pinned_disk.block.hash,
+            state_root: pinned_disk.block.state_root,
+            format_major: self.inner.format_major,
+            total_pages,
+            total_bytes,
+        };
+        drop(pinned_disk);
+        Ok(report)
     }
 
     /// Inspect current durable tree shape and fill factor (flat tree in Format v4).
@@ -13868,6 +14034,206 @@ fn execute_storage_work_item(
     Ok((item.acct, item.new_gen, final_state, sroot, local_anchors))
 }
 
+/// Milestone 22: Parallel Two-Phase Coalesced parent account resolution on `V2WorkerPool` when
+/// `accounts.len() >= 32` misses overlays/`HotRowCache` — parallelizes `collect_keys_leaves_frontier`
+/// + ONE `admit_missing_leaves` `io_uring` wave + parallel `FlatAccountRow::decode`!
+fn parent_accounts_batch_with_pool(
+    snap: &ReadSnapshot,
+    accounts: &[AccountHash],
+    v2_pool: Option<&V2WorkerPool>,
+) -> Result<Vec<Option<FlatAccountRow>>> {
+    let mut out: Vec<Option<FlatAccountRow>> = vec![None; accounts.len()];
+    if accounts.is_empty() {
+        return Ok(out);
+    }
+    let disk_gen = snap.published.disk.generation;
+    let row_cache_on = snap.row_cache.is_enabled();
+    let mut disk_keys: Vec<DbKey> = Vec::new();
+    let mut disk_positions: Vec<(usize, AccountHash)> = Vec::new();
+    for (i, &acct) in accounts.iter().enumerate() {
+        match snap.lookup_account_fast(acct) {
+            OverlayHit::Resolved(opt) => out[i] = opt,
+            OverlayHit::Fallthrough => {
+                if row_cache_on
+                    && let Some(hit) = snap.row_cache.get_account(disk_gen, acct)
+                {
+                    out[i] = hit;
+                } else {
+                    disk_keys.push(DbKey::flat_account(acct));
+                    disk_positions.push((i, acct));
+                }
+            }
+        }
+    }
+    if disk_keys.is_empty() {
+        return Ok(out);
+    }
+    if disk_keys.len() >= 32
+        && let Some(pool) = v2_pool
+    {
+        let n = disk_keys.len();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_unstable_by(|&a, &b| disk_keys[a].cmp(&disk_keys[b]));
+        let sorted_keys: Vec<DbKey> = order.iter().map(|&i| disk_keys[i]).collect();
+
+        let shards = (n / 24).clamp(2, pool.num_workers);
+        let chunk_size = n.div_ceil(shards);
+        let tasks: Vec<Vec<DbKey>> = sorted_keys
+            .chunks(chunk_size)
+            .map(|c| c.to_vec())
+            .collect();
+        let max_c = tasks.len().min(pool.num_workers);
+        let snap_c = snap.clone();
+        let leaf_chunks = pool.map_batch(tasks, max_c, move |kc| {
+            tree::collect_keys_leaves_frontier(
+                snap_c.published.disk.physical_root,
+                snap_c.published.disk.next_id,
+                &kc,
+                snap_c.store.as_ref(),
+                &snap_c.cache,
+                snap_c.jump_table.as_deref(),
+            )
+            .map_err(DbError::Tree)
+        })?;
+        let mut leaf_refs: Vec<Option<PageRef>> = Vec::with_capacity(n);
+        for c in leaf_chunks {
+            leaf_refs.extend(c);
+        }
+
+        let to_admit: Vec<PageRef> = leaf_refs.iter().copied().flatten().collect();
+        let _ = tree::admit_missing_leaves(
+            snap.published.disk.next_id,
+            to_admit,
+            snap.store.as_ref(),
+            &snap.cache,
+        )
+        .map_err(DbError::Tree)?;
+
+        // Parallel cache decode + HotRowCache admission across shards!
+        type ParentDecodeItem = (usize, AccountHash, DbKey, Option<PageRef>);
+        let decode_tasks: Vec<Vec<ParentDecodeItem>> = order
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(c_idx, ord_chunk)| {
+                let base = c_idx * chunk_size;
+                ord_chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(off, &orig_idx)| {
+                        let (pos, acct) = disk_positions[orig_idx];
+                        (pos, acct, sorted_keys[base + off], leaf_refs[base + off])
+                    })
+                    .collect()
+            })
+            .collect();
+        let max_d = decode_tasks.len().min(pool.num_workers);
+        let snap_d = snap.clone();
+        let decoded_chunks = pool.map_batch(decode_tasks, max_d, move |chunk| {
+            let instance_id = snap_d.store.instance_id();
+            let mut local_out: Vec<(usize, Option<FlatAccountRow>)> =
+                Vec::with_capacity(chunk.len());
+            for (pos, acct, key, lref_opt) in chunk {
+                let row_opt = if let Some(lref) = lref_opt {
+                    let ckey = crate::cache::CacheKey {
+                        instance_id,
+                        page_id: lref.id,
+                        birth_generation: lref.birth_generation,
+                    };
+                    match snap_d.cache.get_with(ckey, |page| {
+                        let view = KvPageView::from_verified_cached_checked(page, lref)
+                            .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
+                        view.get_with(&key, |opt| match opt {
+                            Some(bytes) => FlatAccountRow::decode(bytes)
+                                .map(Some)
+                                .map_err(DbError::from),
+                            None => Ok(None),
+                        })
+                    }) {
+                        Some(res) => res?,
+                        None => tree::point_get_with_jump(
+                            snap_d.published.disk.physical_root,
+                            snap_d.published.disk.next_id,
+                            &key,
+                            snap_d.store.as_ref(),
+                            &snap_d.cache,
+                            snap_d.jump_table.as_deref(),
+                            |opt| match opt {
+                                Some(bytes) => FlatAccountRow::decode(bytes)
+                                    .map(Some)
+                                    .map_err(DbError::from),
+                                None => Ok(None),
+                            },
+                        )
+                        .map_err(DbError::Tree)??,
+                    }
+                } else {
+                    None
+                };
+                if row_cache_on {
+                    snap_d.row_cache.insert_owner_gen(
+                        disk_gen,
+                        acct,
+                        row_opt.map(|r| r.storage_generation),
+                    );
+                    snap_d.row_cache.insert_account(disk_gen, acct, row_opt);
+                }
+                local_out.push((pos, row_opt));
+            }
+            Ok(local_out)
+        })?;
+        for chunk in decoded_chunks {
+            for (pos, row_opt) in chunk {
+                out[pos] = row_opt;
+            }
+        }
+        return Ok(out);
+    }
+
+    let mut first_err: Option<DbError> = None;
+    let _ = tree::multi_get_with_jump(
+        snap.published.disk.physical_root,
+        snap.published.disk.next_id,
+        &disk_keys,
+        snap.store.as_ref(),
+        &snap.cache,
+        snap.jump_table.as_deref(),
+        |disk_idx, res| {
+            if first_err.is_some() {
+                return;
+            }
+            let (pos, acct) = disk_positions[disk_idx];
+            match res {
+                Ok(Some(b)) => match FlatAccountRow::decode(b) {
+                    Ok(row) => {
+                        if row_cache_on {
+                            snap.row_cache.insert_owner_gen(
+                                disk_gen,
+                                acct,
+                                Some(row.storage_generation),
+                            );
+                            snap.row_cache.insert_account(disk_gen, acct, Some(row));
+                        }
+                        out[pos] = Some(row);
+                    }
+                    Err(e) => first_err = Some(DbError::from(e)),
+                },
+                Ok(None) => {
+                    if row_cache_on {
+                        snap.row_cache.insert_owner_gen(disk_gen, acct, None);
+                        snap.row_cache.insert_account(disk_gen, acct, None);
+                    }
+                    out[pos] = None;
+                }
+                Err(e) => first_err = Some(DbError::Tree(e)),
+            }
+        },
+    );
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(out)
+}
+
 fn build_v2_inline_merkle_overlay(
     update: &FlatBlockUpdate,
     snap: &ReadSnapshot,
@@ -13888,6 +14254,7 @@ fn build_v2_inline_merkle_overlay(
     let spec_state = spec_bundle.map(|b| &b.state);
     let spec_precombined_l3 = spec_bundle.map(|b| &b.precombined_l3);
     let spec_parents = spec_bundle.map(|b| &b.parent_accounts);
+
     let mut wiped_set: HashSet<AccountHash, FastBuildHasher> =
         HashSet::with_capacity_and_hasher(update.wiped_storages.len(), FastBuildHasher);
     wiped_set.extend(update.wiped_storages.iter().copied());
@@ -13897,48 +14264,65 @@ fn build_v2_inline_merkle_overlay(
         acct_updates.insert(acct, st_opt);
     }
 
-    let mut slot_updates: HashMap<
-        AccountHash,
-        HashMap<SlotHash, Option<U256>, FastBuildHasher>,
-        FastBuildHasher,
-    > = HashMap::with_capacity_and_hasher(update.storage.len(), FastBuildHasher);
-    for (acct, slots) in &update.storage {
-        let entry = slot_updates
-            .entry(*acct)
-            .or_insert_with(|| HashMap::with_hasher(FastBuildHasher));
-        for &(slot, val_opt) in slots {
-            let norm = val_opt.filter(|v| !v.is_zero());
-            entry.insert(slot, norm);
+    // Milestone 22: Zero nested per-contract `HashMap` allocations! Index directly into
+    // `&update.storage` slices (99.9% of contracts appear once -> zero extra heap alloc).
+    enum SlotSliceRef {
+        Single(usize),
+        Multi(Vec<usize>),
+    }
+    let mut total_slot_hint = 0usize;
+    let mut slot_slice_refs: HashMap<AccountHash, SlotSliceRef, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(update.storage.len(), FastBuildHasher);
+    for (idx, (acct, slots)) in update.storage.iter().enumerate() {
+        total_slot_hint += slots.len();
+        match slot_slice_refs.get_mut(acct) {
+            None => {
+                slot_slice_refs.insert(*acct, SlotSliceRef::Single(idx));
+            }
+            Some(SlotSliceRef::Single(prev)) => {
+                let first = *prev;
+                *slot_slice_refs.get_mut(acct).unwrap() = SlotSliceRef::Multi(vec![first, idx]);
+            }
+            Some(SlotSliceRef::Multi(v)) => {
+                v.push(idx);
+            }
         }
     }
 
+    let mut bloom = Box::<OverlayBloom>::default();
     let mut wiped_owners: HashMap<AccountHash, u64, FastBuildHasher> =
-        HashMap::with_hasher(FastBuildHasher);
+        HashMap::with_capacity_and_hasher(update.wiped_storages.len(), FastBuildHasher);
     let mut overlay_accounts: HashMap<AccountHash, Option<FlatAccountRow>, FastBuildHasher> =
         HashMap::with_capacity_and_hasher(
-            update.accounts.len() + update.storage.len(),
+            acct_updates.len() + slot_slice_refs.len() + wiped_set.len(),
             FastBuildHasher,
         );
     let mut overlay_storage_slots: HashMap<
         (AccountHash, SlotHash),
         Option<FlatStorageRow>,
         FastBuildHasher,
-    > = HashMap::with_hasher(FastBuildHasher);
+    > = HashMap::with_capacity_and_hasher(total_slot_hint, FastBuildHasher);
+    let mut storage_by_account: HashMap<
+        AccountHash,
+        Vec<(NibblePath, Option<FlatStorageRow>)>,
+        FastBuildHasher,
+    > = HashMap::with_capacity_and_hasher(slot_slice_refs.len(), FastBuildHasher);
     let mut overlay_storage_anchors: HashMap<
         (AccountHash, NibblePath),
         Option<Vec<u8>>,
         FastBuildHasher,
-    > = HashMap::with_hasher(FastBuildHasher);
-    let mut updated_storage_roots: Vec<(AccountHash, H256)> = Vec::new();
+    > = HashMap::with_capacity_and_hasher((slot_slice_refs.len() * 4).max(32), FastBuildHasher);
+    let mut updated_storage_roots: Vec<(AccountHash, H256)> =
+        Vec::with_capacity(slot_slice_refs.len() + wiped_set.len());
 
     // Collect every touched account deterministically.
     let mut all_touched: HashSet<AccountHash, FastBuildHasher> =
         HashSet::with_capacity_and_hasher(
-            acct_updates.len() + slot_updates.len() + wiped_set.len(),
+            acct_updates.len() + slot_slice_refs.len() + wiped_set.len(),
             FastBuildHasher,
         );
     all_touched.extend(acct_updates.keys().copied());
-    all_touched.extend(slot_updates.keys().copied());
+    all_touched.extend(slot_slice_refs.keys().copied());
     all_touched.extend(wiped_set.iter().copied());
 
     // Borrow pre-collected `l3_overrides` from `V2BlockCommitSession` with ZERO 3,500-entry
@@ -13977,7 +14361,7 @@ fn build_v2_inline_merkle_overlay(
     }
 
     // Reuse parent `FlatAccountRow`s already resolved by `V2SessionActor` during `exec`, calling
-    // `snap.parent_accounts_batch` ONLY on the tiny missed subset (~5–15% of touched accounts)!
+    // parallel `parent_accounts_batch_with_pool` ONLY on the missed subset!
     let all_touched_vec: Vec<AccountHash> = all_touched.into_iter().collect();
     let parent_rows: Vec<Option<FlatAccountRow>> = if let Some(sp) = spec_parents
         && !sp.is_empty()
@@ -13994,34 +14378,34 @@ fn build_v2_inline_merkle_overlay(
             }
         }
         if !missed_accts.is_empty() {
-            let fetched = snap
-                .parent_accounts_batch(&missed_accts)
-                .map_err(DbError::Diff)?;
+            let fetched = parent_accounts_batch_with_pool(snap, &missed_accts, v2_pool)?;
             for (idx, row_opt) in missed_indices.into_iter().zip(fetched) {
                 resolved[idx] = row_opt;
             }
         }
         resolved
     } else {
-        snap.parent_accounts_batch(&all_touched_vec)
-            .map_err(DbError::Diff)?
+        parent_accounts_batch_with_pool(snap, &all_touched_vec, v2_pool)?
     };
 
     // Resolve touched accounts, reuse any exact speculative storage roots, and queue remaining work.
     let mut storage_work: Vec<StorageWorkItem> = Vec::new();
+    let mut raw_slot_scratch: Vec<(NibblePath, usize, SlotHash, Option<U256>)> = Vec::new();
 
     for (acct, parent_row) in all_touched_vec.into_iter().zip(parent_rows) {
-
         // Account deleted in this block: wipe entire storage namespace.
         if matches!(acct_updates.get(&acct), Some(None)) {
             overlay_accounts.insert(acct, None);
+            bloom.insert_account(acct);
+            bloom.insert_wiped(acct);
             wiped_owners.insert(acct, 0);
             wiped_set.insert(acct);
             continue;
         }
 
         let is_wiped = wiped_set.contains(&acct);
-        let has_slot_writes = slot_updates.contains_key(&acct);
+        let slot_ref_opt = slot_slice_refs.get(&acct);
+        let has_slot_writes = slot_ref_opt.is_some();
 
         // Determine surviving / new storage_generation.
         // Freshly created or wiped accounts MUST receive a strictly fresh incarnation token
@@ -14038,6 +14422,7 @@ fn build_v2_inline_merkle_overlay(
                 .checked_add(1)
                 .ok_or(DbError::Diff(DiffError::GenerationOverflow(prev)))?;
             wiped_owners.insert(acct, next);
+            bloom.insert_wiped(acct);
             next
         } else {
             parent_row.map_or(new_incarnation, |r| r.storage_generation)
@@ -14061,27 +14446,63 @@ fn build_v2_inline_merkle_overlay(
         if is_wiped || has_slot_writes {
             telemetry.stor_total += 1;
             let mut sorted_muts: Vec<(NibblePath, Option<U256>)> = Vec::new();
-            if let Some(muts) = slot_updates.get(&acct) {
-                sorted_muts.reserve(muts.len());
-                for (&slot, &val_opt) in muts {
-                    let sp = NibblePath::from_h256(&slot.0);
-                    sorted_muts.push((sp, val_opt));
-                    match val_opt {
-                        Some(v) => {
-                            overlay_storage_slots.insert(
-                                (acct, slot),
-                                Some(FlatStorageRow {
-                                    storage_generation: new_gen,
-                                    value: v,
-                                }),
-                            );
+            if let Some(sref) = slot_ref_opt {
+                raw_slot_scratch.clear();
+                let mut seq = 0usize;
+                match sref {
+                    SlotSliceRef::Single(idx) => {
+                        let slice = &update.storage[*idx].1;
+                        raw_slot_scratch.reserve(slice.len());
+                        for &(slot, val_opt) in slice {
+                            let norm = val_opt.filter(|v| !v.is_zero());
+                            raw_slot_scratch.push((NibblePath::from_h256(&slot.0), seq, slot, norm));
+                            seq += 1;
                         }
-                        None => {
-                            overlay_storage_slots.insert((acct, slot), None);
+                    }
+                    SlotSliceRef::Multi(indices) => {
+                        for &idx in indices {
+                            for &(slot, val_opt) in &update.storage[idx].1 {
+                                let norm = val_opt.filter(|v| !v.is_zero());
+                                raw_slot_scratch.push((
+                                    NibblePath::from_h256(&slot.0),
+                                    seq,
+                                    slot,
+                                    norm,
+                                ));
+                                seq += 1;
+                            }
                         }
                     }
                 }
-                sorted_muts.sort_unstable_by_key(|(p, _)| *p);
+                // Sort by `(NibblePath, producer_seq)` and keep the LAST write per duplicate slot,
+                // simultaneously building `sorted_muts`, `overlay_storage_slots`, `bloom`, and
+                // pre-sorted `storage_by_account` in ONE pass (zero 2nd sort in CommitOverlay!).
+                raw_slot_scratch.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let raw_len = raw_slot_scratch.len();
+                sorted_muts.reserve(raw_len);
+                let mut acct_sorted_rows: Vec<(NibblePath, Option<FlatStorageRow>)> =
+                    Vec::with_capacity(raw_len);
+                let mut i = 0usize;
+                while i < raw_len {
+                    let sp = raw_slot_scratch[i].0;
+                    let mut last = i;
+                    while last + 1 < raw_len && raw_slot_scratch[last + 1].0 == sp {
+                        last += 1;
+                    }
+                    let (_, _, slot, val_opt) = raw_slot_scratch[last];
+                    sorted_muts.push((sp, val_opt));
+                    let row_opt = val_opt.map(|v| FlatStorageRow {
+                        storage_generation: new_gen,
+                        value: v,
+                    });
+                    overlay_storage_slots.insert((acct, slot), row_opt);
+                    bloom.insert_slot(acct, slot);
+                    acct_sorted_rows.push((sp, row_opt));
+                    i = last + 1;
+                }
+                if !acct_sorted_rows.is_empty() {
+                    storage_by_account.insert(acct, acct_sorted_rows);
+                }
             }
 
             // O(1) speculative reuse if background `V2BlockCommitSession` already hashed the exact
@@ -14094,6 +14515,7 @@ fn build_v2_inline_merkle_overlay(
                 acct_state.storage_root = spec_entry.storage_root;
                 updated_storage_roots.push((acct, spec_entry.storage_root));
                 for (p, enc) in &spec_entry.anchors {
+                    bloom.insert_storage_anchor(acct, p);
                     overlay_storage_anchors.insert((acct, *p), enc.clone());
                 }
                 overlay_accounts.insert(
@@ -14103,6 +14525,7 @@ fn build_v2_inline_merkle_overlay(
                         account: acct_state,
                     }),
                 );
+                bloom.insert_account(acct);
                 continue;
             }
 
@@ -14123,6 +14546,7 @@ fn build_v2_inline_merkle_overlay(
                     account: acct_state,
                 }),
             );
+            bloom.insert_account(acct);
         }
     }
 
@@ -14141,9 +14565,14 @@ fn build_v2_inline_merkle_overlay(
     if snap.is_format_v4() && snap.cache.capacity_frames() > 0 {
         let deep_cache = snap_deep_cache(snap);
         let cum_bloom = snap.published.bloom.as_deref();
+        #[derive(Clone, Copy)]
         enum UnifiedKeyKind {
             Storage(AccountHash, NibblePath),
             State(NibblePath),
+        }
+        enum DecodedUnified {
+            Storage(AccountHash, NibblePath, Option<(u64, SubtreeSummary)>),
+            State(NibblePath, Option<SubtreeSummary>),
         }
         let mut unified_keys: Vec<DbKey> = Vec::new();
         let mut unified_kinds: Vec<UnifiedKeyKind> = Vec::new();
@@ -14448,11 +14877,14 @@ fn build_v2_inline_merkle_overlay(
             )
             .map_err(DbError::Tree)?;
 
-            let instance_id = snap.store.instance_id();
-            for (sorted_pos, &orig_idx) in order.iter().enumerate() {
-                let key = sorted_keys[sorted_pos];
-                let lref_opt = leaf_refs[sorted_pos];
-                match kinds[orig_idx] {
+            let decode_one = |snap_ref: &ReadSnapshot,
+                              instance_id: u64,
+                              key: DbKey,
+                              lref_opt: Option<PageRef>,
+                              kind: UnifiedKeyKind|
+             -> Result<DecodedUnified> {
+                let dc_ref = snap_deep_cache(snap_ref);
+                match kind {
                     UnifiedKeyKind::Storage(acct, prefix) => {
                         let decoded = if let Some(lref) = lref_opt {
                             let ckey = crate::cache::CacheKey {
@@ -14460,7 +14892,7 @@ fn build_v2_inline_merkle_overlay(
                                 page_id: lref.id,
                                 birth_generation: lref.birth_generation,
                             };
-                            match snap.cache.get_with(ckey, |page| {
+                            match snap_ref.cache.get_with(ckey, |page| {
                                 let view = KvPageView::from_verified_cached_checked(page, lref)
                                     .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
                                 view.get_with(&key, |opt| match opt {
@@ -14474,12 +14906,12 @@ fn build_v2_inline_merkle_overlay(
                                 None => {
                                     let mut dec: Result<Option<(u64, SubtreeSummary)>> = Ok(None);
                                     tree::point_get_with_jump(
-                                        snap.merkle_root(),
-                                        snap.published.disk.next_id,
+                                        snap_ref.merkle_root(),
+                                        snap_ref.published.disk.next_id,
                                         &key,
-                                        snap.store.as_ref(),
-                                        &snap.cache,
-                                        snap.merkle_jump_table(),
+                                        snap_ref.store.as_ref(),
+                                        &snap_ref.cache,
+                                        snap_ref.merkle_jump_table(),
                                         |val_opt| {
                                             if let Some(bytes) = val_opt {
                                                 dec = SubtreeSummary::decode_storage(bytes)
@@ -14496,12 +14928,11 @@ fn build_v2_inline_merkle_overlay(
                             None
                         };
                         if let Some((g, ref s)) = decoded
-                            && let Some(d) = deep_cache
+                            && let Some(d) = dc_ref
                         {
                             d.insert_storage(acct, prefix, g, s.clone());
                         }
-                        stor_ram.insert((acct, prefix), decoded.clone());
-                        stor_map.insert((acct, prefix), decoded);
+                        Ok(DecodedUnified::Storage(acct, prefix, decoded))
                     }
                     UnifiedKeyKind::State(prefix) => {
                         let decoded = if let Some(lref) = lref_opt {
@@ -14510,7 +14941,7 @@ fn build_v2_inline_merkle_overlay(
                                 page_id: lref.id,
                                 birth_generation: lref.birth_generation,
                             };
-                            match snap.cache.get_with(ckey, |page| {
+                            match snap_ref.cache.get_with(ckey, |page| {
                                 let view = KvPageView::from_verified_cached_checked(page, lref)
                                     .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
                                 view.get_with(&key, |opt| match opt {
@@ -14524,12 +14955,12 @@ fn build_v2_inline_merkle_overlay(
                                 None => {
                                     let mut dec: Result<Option<SubtreeSummary>> = Ok(None);
                                     tree::point_get_with_jump(
-                                        snap.merkle_root(),
-                                        snap.published.disk.next_id,
+                                        snap_ref.merkle_root(),
+                                        snap_ref.published.disk.next_id,
                                         &key,
-                                        snap.store.as_ref(),
-                                        &snap.cache,
-                                        snap.merkle_jump_table(),
+                                        snap_ref.store.as_ref(),
+                                        &snap_ref.cache,
+                                        snap_ref.merkle_jump_table(),
                                         |val_opt| {
                                             if let Some(bytes) = val_opt {
                                                 dec = SubtreeSummary::decode(bytes)
@@ -14546,7 +14977,7 @@ fn build_v2_inline_merkle_overlay(
                             None
                         };
                         if let Some(ref s) = decoded
-                            && let Some(d) = deep_cache
+                            && let Some(d) = dc_ref
                         {
                             if prefix.len() == 4 {
                                 d.insert_d4(bucket_index_from_path(&prefix, 4), s.clone());
@@ -14554,8 +14985,76 @@ fn build_v2_inline_merkle_overlay(
                                 d.insert_d5(bucket_index_from_path(&prefix, 5) as u32, s.clone());
                             }
                         }
-                        state_ram.insert(prefix, decoded.clone());
-                        state_map.insert(prefix, decoded);
+                        Ok(DecodedUnified::State(prefix, decoded))
+                    }
+                }
+            };
+
+            if n >= 64
+                && let Some(pool) = v2_pool
+            {
+                let shards = (n / 32).clamp(2, pool.num_workers);
+                let chunk_size = n.div_ceil(shards);
+                let decode_tasks: Vec<Vec<(DbKey, Option<PageRef>, UnifiedKeyKind)>> = order
+                    .chunks(chunk_size)
+                    .enumerate()
+                    .map(|(c_idx, ord_chunk)| {
+                        let base = c_idx * chunk_size;
+                        ord_chunk
+                            .iter()
+                            .enumerate()
+                            .map(|(off, &orig_idx)| {
+                                (
+                                    sorted_keys[base + off],
+                                    leaf_refs[base + off],
+                                    kinds[orig_idx],
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let max_d = decode_tasks.len().min(pool.num_workers);
+                let snap_d = snap.clone();
+                let decoded_chunks = pool.map_batch(decode_tasks, max_d, move |chunk| {
+                    let iid = snap_d.store.instance_id();
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for (key, lref_opt, kind) in chunk {
+                        out.push(decode_one(&snap_d, iid, key, lref_opt, kind)?);
+                    }
+                    Ok(out)
+                })?;
+                for chunk in decoded_chunks {
+                    for item in chunk {
+                        match item {
+                            DecodedUnified::Storage(acct, prefix, decoded) => {
+                                stor_ram.insert((acct, prefix), decoded.clone());
+                                stor_map.insert((acct, prefix), decoded);
+                            }
+                            DecodedUnified::State(prefix, decoded) => {
+                                state_ram.insert(prefix, decoded.clone());
+                                state_map.insert(prefix, decoded);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let instance_id = snap.store.instance_id();
+                for (sorted_pos, &orig_idx) in order.iter().enumerate() {
+                    match decode_one(
+                        snap,
+                        instance_id,
+                        sorted_keys[sorted_pos],
+                        leaf_refs[sorted_pos],
+                        kinds[orig_idx],
+                    )? {
+                        DecodedUnified::Storage(acct, prefix, decoded) => {
+                            stor_ram.insert((acct, prefix), decoded.clone());
+                            stor_map.insert((acct, prefix), decoded);
+                        }
+                        DecodedUnified::State(prefix, decoded) => {
+                            state_ram.insert(prefix, decoded.clone());
+                            state_map.insert(prefix, decoded);
+                        }
                     }
                 }
             }
@@ -15025,6 +15524,7 @@ fn build_v2_inline_merkle_overlay(
                 FlatStorageOutcome::Whole((acct, new_gen, final_state, sroot, local_anchors)) => {
                     updated_storage_roots.push((acct, sroot));
                     for (p, enc) in local_anchors {
+                        bloom.insert_storage_anchor(acct, &p);
                         overlay_storage_anchors.insert((acct, p), enc);
                     }
                     overlay_accounts.insert(
@@ -15034,6 +15534,7 @@ fn build_v2_inline_merkle_overlay(
                             account: final_state,
                         }),
                     );
+                    bloom.insert_account(acct);
                 }
                 FlatStorageOutcome::SplitChild {
                     c_idx,
@@ -15071,6 +15572,7 @@ fn build_v2_inline_merkle_overlay(
             acc.acct_state.storage_root = sroot;
             updated_storage_roots.push((acc.acct, sroot));
             for (p, enc) in acc.anchors {
+                bloom.insert_storage_anchor(acc.acct, &p);
                 overlay_storage_anchors.insert((acc.acct, p), enc);
             }
             overlay_accounts.insert(
@@ -15080,34 +15582,44 @@ fn build_v2_inline_merkle_overlay(
                     account: acc.acct_state,
                 }),
             );
+            bloom.insert_account(acc.acct);
         }
     }
 
-    // Group this block's dirty accounts by `D = 3` bucket index (sorted per bucket).
+    // Milestone 22: Build `accounts_sorted` ONCE directly from `overlay_accounts` and slice
+    // contiguous `D = 3` bucket runs straight into `dirty_work` — eliminating `dirty_by_bucket`
+    // HashMap, per-bucket sorts, `dirty_work` sort, AND duplicate `build_range_indexes` sort!
     type BucketAccountMuts = Vec<(NibblePath, Option<AccountState>)>;
-    let mut dirty_by_bucket: HashMap<usize, BucketAccountMuts, FastBuildHasher> =
-        HashMap::with_hasher(FastBuildHasher);
+    let mut accounts_sorted: Vec<(NibblePath, Option<AccountState>)> =
+        Vec::with_capacity(overlay_accounts.len());
     for (&acct, row_opt) in &overlay_accounts {
-        let p = NibblePath::from_account(acct);
-        let b_idx = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
-        dirty_by_bucket
-            .entry(b_idx)
-            .or_default()
-            .push((p, row_opt.map(|r| r.account)));
+        accounts_sorted.push((NibblePath::from_account(acct), row_opt.map(|r| r.account)));
     }
-    let mut dirty_work: Vec<(usize, SubtreeSummary, BucketAccountMuts)> = dirty_by_bucket
-        .into_iter()
-        .map(|(b_idx, mut muts)| {
-            muts.sort_unstable_by_key(|(p, _)| *p);
+    accounts_sorted.sort_unstable_by_key(|(p, _)| *p);
+
+    let mut dirty_work: Vec<(usize, SubtreeSummary, BucketAccountMuts)> =
+        Vec::with_capacity(accounts_sorted.len().min(4096));
+    {
+        let mut cursor = 0usize;
+        let total = accounts_sorted.len();
+        while cursor < total {
+            let b_idx =
+                bucket_index_from_path(&accounts_sorted[cursor].0, DEFAULT_STATE_ANCHOR_DEPTH);
+            let start = cursor;
+            cursor += 1;
+            while cursor < total
+                && bucket_index_from_path(&accounts_sorted[cursor].0, DEFAULT_STATE_ANCHOR_DEPTH)
+                    == b_idx
+            {
+                cursor += 1;
+            }
             let cur_summary = base_l3_overrides
                 .get(&b_idx)
                 .unwrap_or(&anchor_cache.level3[b_idx])
                 .clone();
-            (b_idx, cur_summary, muts)
-        })
-        .collect();
-    // Sort buckets ascending so workers touch sequential leaf pages with better L2/L3 locality.
-    dirty_work.sort_unstable_by_key(|(b_idx, _, _)| *b_idx);
+            dirty_work.push((b_idx, cur_summary, accounts_sorted[start..cursor].to_vec()));
+        }
+    }
 
     type BucketResult = (usize, SubtreeSummary, Vec<(NibblePath, Option<Vec<u8>>)>);
     let dirty_bucket_count = dirty_work.len();
@@ -15388,12 +15900,13 @@ fn build_v2_inline_merkle_overlay(
         };
 
     let mut overlay_state_anchors: HashMap<NibblePath, Option<Vec<u8>>, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(dirty_bucket_count, FastBuildHasher);
+        HashMap::with_capacity_and_hasher(dirty_bucket_count * 2, FastBuildHasher);
     let mut state_anchors_l3: Vec<(usize, SubtreeSummary)> =
         Vec::with_capacity(dirty_bucket_count);
 
     for (b_idx, summary, anchors) in ready_results.into_iter().chain(recomputed?) {
         for (p, enc) in anchors {
+            bloom.insert_state_anchor(&p);
             overlay_state_anchors.insert(p, enc);
         }
         state_anchors_l3.push((b_idx, summary));
@@ -15409,6 +15922,8 @@ fn build_v2_inline_merkle_overlay(
         state_root,
     };
 
+    // Milestone 22: `accounts_sorted`, `storage_by_account`, and `bloom` were ALL built inline
+    // during overlay assembly — ZERO redundant re-sorting or 5-HashMap bloom scan on Core 0!
     let mut overlay = CommitOverlay {
         block,
         parent: update.parent,
@@ -15419,13 +15934,12 @@ fn build_v2_inline_merkle_overlay(
         storage_slots: overlay_storage_slots,
         state_anchors: overlay_state_anchors,
         storage_anchors: overlay_storage_anchors,
-        accounts_sorted: Vec::new(),
-        storage_by_account: HashMap::with_hasher(FastBuildHasher),
+        accounts_sorted,
+        storage_by_account,
         state_anchors_l3,
-        bloom: Box::default(),
+        bloom,
         approx_bytes: 0,
     };
-    overlay.build_range_indexes();
     overlay.approx_bytes = overlay.estimate_bytes();
     Ok((overlay, updated_storage_roots, dirty_bucket_count, telemetry))
 }

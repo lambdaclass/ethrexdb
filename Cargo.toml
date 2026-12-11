@@ -41,3 +41,7 @@ path = "src/bin/ethrexdb-sim.rs"
 [[bin]]
 name = "ethrexdb-filter"
 path = "src/bin/ethrexdb-filter.rs"
+
+[[bin]]
+name = "ethrexdb-snapshot"
+path = "src/bin/ethrexdb-snapshot.rs"

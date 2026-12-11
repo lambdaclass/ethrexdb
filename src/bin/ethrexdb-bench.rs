@@ -306,6 +306,7 @@ fn populate_database(path: &Path, args: &Args) -> Database {
         async_checkpoint: args.async_checkpoint,
         checkpoint_lag: Some(args.checkpoint_lag),
         max_pending_sealed: args.max_pending_sealed,
+        exec_spec_worker_cap: None,
     };
 
     if args.bulk_load {
@@ -508,6 +509,7 @@ fn main() {
             async_checkpoint: args.async_checkpoint,
             checkpoint_lag: Some(args.checkpoint_lag),
             max_pending_sealed: args.max_pending_sealed,
+            exec_spec_worker_cap: None,
         };
         Database::open(store, cfg).expect("open existing db")
     } else {
@@ -1220,6 +1222,7 @@ fn run_merkle_v2(db_path: &Path, args: &Args) {
         async_checkpoint: args.async_checkpoint,
         checkpoint_lag: Some(args.checkpoint_lag),
         max_pending_sealed: args.max_pending_sealed,
+        exec_spec_worker_cap: None,
     };
     let bulk_cfg = BulkConfig {
         target_leaf_fill: args.target_fill,
@@ -1401,6 +1404,7 @@ fn run_gigagas_v2(db_path: &Path, args: &Args) {
         async_checkpoint: args.async_checkpoint,
         checkpoint_lag: Some(args.checkpoint_lag),
         max_pending_sealed: args.max_pending_sealed,
+        exec_spec_worker_cap: None,
     };
     let bulk_cfg = BulkConfig {
         target_leaf_fill: args.target_fill,
@@ -1604,6 +1608,7 @@ fn run_session_v2(db_path: &Path, args: &Args) {
         async_checkpoint: args.async_checkpoint,
         checkpoint_lag: Some(args.checkpoint_lag),
         max_pending_sealed: args.max_pending_sealed,
+        exec_spec_worker_cap: None,
     };
 
     let t_setup = Instant::now();
@@ -2592,6 +2597,7 @@ fn run_m14(db_path: &Path, args: &Args) {
         async_checkpoint: false,
         checkpoint_lag: Some(16),
         max_pending_sealed: 16,
+        exec_spec_worker_cap: None,
     };
     let store = open_store(args.backend, db_path, true, args.queue_depth, args.workers);
     let (db, _bstats, _root) = Database::bulk_load_v3_streaming(

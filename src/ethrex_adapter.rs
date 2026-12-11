@@ -103,15 +103,34 @@ pub struct EthrexTrieBatch {
     pub storage_nodes: Vec<(AccountHash, Vec<TrieNodeUpdate>)>,
 }
 
-/// Snapshot-bound `ethrex` `StateView` adapter wrapping an immutable [`ReadSnapshot`].
+/// Zero-RLP typed account state paired with optional bytecode from `ethrexdb.code`.
+pub type AccountWithCode = (AccountState, Option<Bytes>);
+
+/// Snapshot-bound `ethrex` `StateView` adapter wrapping an immutable [`ReadSnapshot`] and an
+/// optional lock-free handle to the attached [`CodeSlab`] bytecode sidecar.
 pub struct EthrexStateView {
     snapshot: ReadSnapshot,
+    code_slab: Option<Arc<ArcSwapOption<CodeSlab>>>,
 }
 
 impl EthrexStateView {
     #[inline]
     pub fn new(snapshot: ReadSnapshot) -> Self {
-        Self { snapshot }
+        Self {
+            snapshot,
+            code_slab: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_code_slab(
+        snapshot: ReadSnapshot,
+        code_slab: Arc<ArcSwapOption<CodeSlab>>,
+    ) -> Self {
+        Self {
+            snapshot,
+            code_slab: Some(code_slab),
+        }
     }
 
     #[inline]
@@ -150,6 +169,97 @@ impl EthrexStateView {
     #[inline]
     pub fn get_account_direct(&self, hashed_addr: AccountHash) -> Result<Option<AccountState>> {
         self.snapshot.get_account_direct(hashed_addr)
+    }
+
+    /// Read contract bytecode by `code_hash` from the attached `ethrexdb.code` sidecar (returns
+    /// `Ok(Some(Bytes::new()))` for `EMPTY_KECCAK_HASH`, `Ok(None)` if not attached or missing).
+    #[inline]
+    pub fn get_code(&self, code_hash: H256) -> Result<Option<Bytes>> {
+        if code_hash == crate::key::EMPTY_KECCAK_HASH {
+            return Ok(Some(Bytes::new()));
+        }
+        let Some(ref slab_slot) = self.code_slab else {
+            return Ok(None);
+        };
+        let guard = slab_slot.load();
+        let Some(slab) = guard.as_deref() else {
+            return Ok(None);
+        };
+        slab.get(code_hash)
+    }
+
+    /// Milestone 25: Zero-RLP direct typed account + bytecode lookup by pre-hashed `AccountHash`
+    /// for direct LEVM execution (returns `Ok(Some((state, Some(Bytes::new()))))` for EOAs without
+    /// touching `CodeSlab`, or fetches contract bytecode zero-copy from the attached `CodeSlab`!).
+    #[inline]
+    pub fn get_account_and_code_hashed(
+        &self,
+        acct: AccountHash,
+    ) -> Result<Option<AccountWithCode>> {
+        let Some(state) = self.snapshot.get_account_direct(acct)? else {
+            return Ok(None);
+        };
+        let code = if state.code_hash == crate::key::EMPTY_KECCAK_HASH {
+            Some(Bytes::new())
+        } else {
+            self.get_code(state.code_hash)?
+        };
+        Ok(Some((state, code)))
+    }
+
+    /// Milestone 25: Zero-RLP direct typed account + bytecode lookup by raw 20-byte Ethereum
+    /// address (hashes address once and fetches `AccountState` + optional `CodeSlab` bytecode!).
+    #[inline]
+    pub fn get_account_and_code_direct(
+        &self,
+        addr: [u8; 20],
+    ) -> Result<Option<AccountWithCode>> {
+        self.get_account_and_code_hashed(hash_address(&addr))
+    }
+
+    /// Milestone 25: Coalesced batched zero-RLP `AccountState` + `CodeSlab` lookup resolving ALL
+    /// accounts in ONE `multi_get_accounts_direct` wave and ALL cold non-empty contract bytecodes
+    /// in ONE parallel sorted-offset `CodeSlab::get_batch` wave!
+    pub fn multi_get_accounts_and_codes_hashed(
+        &self,
+        accounts: &[AccountHash],
+    ) -> Result<Vec<Option<AccountWithCode>>> {
+        let acct_batch = self.snapshot.multi_get_accounts_direct(accounts);
+        let mut states: Vec<Option<AccountState>> = Vec::with_capacity(accounts.len());
+        let mut code_hashes: Vec<H256> = Vec::new();
+        let mut code_positions: Vec<usize> = Vec::new();
+        for (i, res) in acct_batch.into_iter().enumerate() {
+            let st_opt = res?;
+            if let Some(st) = st_opt
+                && st.code_hash != crate::key::EMPTY_KECCAK_HASH
+            {
+                code_hashes.push(st.code_hash);
+                code_positions.push(i);
+            }
+            states.push(st_opt);
+        }
+        let mut out: Vec<Option<AccountWithCode>> = states
+            .into_iter()
+            .map(|st_opt| {
+                st_opt.map(|st| {
+                    let init_code = (st.code_hash == crate::key::EMPTY_KECCAK_HASH).then(Bytes::new);
+                    (st, init_code)
+                })
+            })
+            .collect();
+        if !code_hashes.is_empty()
+            && let Some(ref slab_slot) = self.code_slab
+            && let Some(slab) = slab_slot.load().as_deref()
+        {
+            let fetched = slab.get_batch(&code_hashes);
+            for (pos, code_res) in code_positions.into_iter().zip(fetched) {
+                let code_opt = code_res?;
+                if let Some((_, ref mut slot)) = out[pos] {
+                    *slot = code_opt;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Native zero-RLP typed account lookup by raw 32-byte `keccak256(address)`.
@@ -721,7 +831,10 @@ impl EthrexStateStore {
 
     #[inline]
     pub fn state_view(&self, at: At) -> Result<EthrexStateView> {
-        Ok(EthrexStateView::new(self.db.begin_read(at)?))
+        Ok(EthrexStateView::with_code_slab(
+            self.db.begin_read(at)?,
+            Arc::clone(&self.code_slab),
+        ))
     }
 
     #[inline]

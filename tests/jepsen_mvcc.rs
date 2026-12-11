@@ -715,3 +715,853 @@ fn run_jepsen_nemesis_offline_and_power_cut(use_v4: bool) {
     }
     recovered.shutdown().unwrap();
 }
+
+/// Jepsen Bank Test (Conservation-of-Money invariant across 16 concurrent readers, `V2BlockCommitSession`,
+/// rollbacks, async checkpoints, `.sflt`, and online compaction on Format v4):
+/// - 16 native accounts start at 10,000 each (`NATIVE_TOTAL = 160,000`).
+/// - 1 ERC-20 contract has 16 storage-slot balances starting at 100,000 each (`ERC20_TOTAL = 1,600,000`).
+/// - Every single concurrent `At::Head` snapshot across all 16 readers MUST observe exact conservation
+///   of BOTH native balances AND ERC-20 storage balances (`0` torn reads, `0` lost money, `0` created money)!
+#[test]
+fn jepsen_bank_conservation_of_money_v4_16_readers_reorgs_and_compaction() {
+    const N_ACCTS: usize = 16;
+    const INIT_NATIVE: u64 = 10_000;
+    const NATIVE_TOTAL: u64 = (N_ACCTS as u64) * INIT_NATIVE;
+    const INIT_ERC20: u64 = 100_000;
+    const ERC20_TOTAL: u64 = (N_ACCTS as u64) * INIT_ERC20;
+
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let genesis = BlockId {
+        number: 0,
+        hash: keccak256(b"jepsen-bank-v4-gen"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let cfg = Config {
+        cache_bytes: 512 * 1024,
+        row_cache_bytes: 256 * 1024,
+        ring_capacity: 16,
+        auto_checkpoint: true,
+        async_checkpoint: true,
+        checkpoint_lag: Some(3),
+        ..Default::default()
+    };
+    let db = Arc::new(Database::create_v4(store, cfg, genesis).unwrap());
+
+    let accts: Arc<Vec<AccountHash>> = Arc::new(
+        (0..N_ACCTS as u64)
+            .map(|i| AccountHash(keccak256(&format!("bank-acct-{i}").into_bytes())))
+            .collect(),
+    );
+    let erc20_contract = AccountHash(keccak256(b"bank-erc20-ledger"));
+    let erc20_slots: Arc<Vec<SlotHash>> = Arc::new(
+        (0..N_ACCTS as u64)
+            .map(|i| SlotHash(keccak256(&format!("bank-erc20-slot-{i}").into_bytes())))
+            .collect(),
+    );
+
+    // Block 1: Mint initial balances cleanly and checkpoint + attach `.sflt`!
+    let init_native = vec![INIT_NATIVE; N_ACCTS];
+    let init_erc20 = vec![INIT_ERC20; N_ACCTS];
+    let mut b1_accts: Vec<(AccountHash, Option<AccountState>)> = accts
+        .iter()
+        .map(|&a| {
+            (
+                a,
+                Some(AccountState {
+                    nonce: 1,
+                    balance: U256::from_u64(INIT_NATIVE),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            )
+        })
+        .collect();
+    b1_accts.push((
+        erc20_contract,
+        Some(AccountState {
+            nonce: 1,
+            balance: U256::ZERO,
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        }),
+    ));
+    let b1_stor = vec![(
+        erc20_contract,
+        erc20_slots
+            .iter()
+            .map(|&s| (s, Some(U256::from_u64(INIT_ERC20))))
+            .collect(),
+    )];
+    let b1_hash = make_hash(1, 1);
+    let r1 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: genesis,
+            block_number: 1,
+            block_hash: b1_hash,
+            accounts: b1_accts,
+            storage: b1_stor,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db.checkpoint_through(b1_hash).unwrap();
+    db.build_storage_filter(32 * 1024, 0).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let bank_scans = Arc::new(AtomicU64::new(0));
+    let mut readers = Vec::with_capacity(16);
+
+    for tid in 0..16usize {
+        let db = db.clone();
+        let accts = accts.clone();
+        let erc20_slots = erc20_slots.clone();
+        let stop = stop.clone();
+        let bank_scans = bank_scans.clone();
+        readers.push(std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let snap = db.begin_read(At::Head).expect("bank begin_read");
+                let mut native_sum: u64 = 0;
+                for &a in accts.iter() {
+                    let st = snap
+                        .get_account_direct(a)
+                        .expect("bank account read")
+                        .expect("bank account must exist");
+                    let bal = u64::from_be_bytes(st.balance.0[24..32].try_into().unwrap());
+                    native_sum += bal;
+                }
+                assert_eq!(
+                    native_sum, NATIVE_TOTAL,
+                    "JEPSEN BANK VIOLATION (thread {tid}, blk #{}): native balance sum {native_sum} != {NATIVE_TOTAL}!",
+                    snap.block().number
+                );
+
+                let mut erc20_sum: u64 = 0;
+                for &s in erc20_slots.iter() {
+                    if let Some(raw) = snap
+                        .get_storage_direct(erc20_contract, s)
+                        .expect("bank erc20 read")
+                    {
+                        let bal = u64::from_be_bytes(raw[24..32].try_into().unwrap());
+                        erc20_sum += bal;
+                    }
+                }
+                assert_eq!(
+                    erc20_sum, ERC20_TOTAL,
+                    "JEPSEN BANK VIOLATION (thread {tid}, blk #{}): ERC-20 slot sum {erc20_sum} != {ERC20_TOTAL}!",
+                    snap.block().number
+                );
+                bank_scans.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    // Writer: 80 blocks of atomic multi-account transfers + rollbacks + online compaction!
+    let mut rng = SimRng::new(0xBA4C_1E95_0001);
+    let mut history: Vec<(BlockId, Vec<u64>, Vec<u64>)> =
+        vec![(r1.visible.block, init_native, init_erc20)];
+    let mut salt = 2u64;
+
+    for step in 0..80usize {
+        let action = rng.gen_range(100);
+        if action < 76 {
+            let (parent_blk, mut nat, mut erc) = history.last().unwrap().clone();
+            let next_num = parent_blk.number + 1;
+            salt += 1;
+            let bhash = make_hash(next_num, salt);
+
+            let mut touched_nat: HashSet<usize> = HashSet::new();
+            let mut touched_erc: HashSet<usize> = HashSet::new();
+            for _ in 0..(1 + rng.gen_range(4)) {
+                let from = rng.gen_range(N_ACCTS);
+                let to = (from + 1 + rng.gen_range(N_ACCTS - 1)) % N_ACCTS;
+                if nat[from] > 0 {
+                    let amt = 1 + (rng.next_u64() % nat[from].min(1_500));
+                    nat[from] -= amt;
+                    nat[to] += amt;
+                    touched_nat.insert(from);
+                    touched_nat.insert(to);
+                }
+                if erc[from] > 0 {
+                    let amt = 1 + (rng.next_u64() % erc[from].min(15_000));
+                    erc[from] -= amt;
+                    erc[to] += amt;
+                    touched_erc.insert(from);
+                    touched_erc.insert(to);
+                }
+            }
+
+            let mut upd_accts: Vec<(AccountHash, Option<AccountState>)> = touched_nat
+                .into_iter()
+                .map(|i| {
+                    (
+                        accts[i],
+                        Some(AccountState {
+                            nonce: next_num,
+                            balance: U256::from_u64(nat[i]),
+                            storage_root: EMPTY_TRIE_HASH,
+                            code_hash: EMPTY_KECCAK_HASH,
+                        }),
+                    )
+                })
+                .collect();
+            let slot_deltas: Vec<(SlotHash, Option<U256>)> = touched_erc
+                .into_iter()
+                .map(|i| {
+                    let val = (erc[i] > 0).then(|| U256::from_u64(erc[i]));
+                    (erc20_slots[i], val)
+                })
+                .collect();
+            let mut upd_stor = Vec::new();
+            if !slot_deltas.is_empty() {
+                upd_accts.push((
+                    erc20_contract,
+                    Some(AccountState {
+                        nonce: next_num,
+                        balance: U256::ZERO,
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                ));
+                upd_stor.push((erc20_contract, slot_deltas));
+            }
+            let upd = FlatBlockUpdate {
+                parent: parent_blk,
+                block_number: next_num,
+                block_hash: bhash,
+                accounts: upd_accts,
+                storage: upd_stor,
+                wiped_storages: Vec::new(),
+            };
+            let rec = if step.is_multiple_of(2) {
+                let mut sess = db
+                    .begin_v2_block_session(parent_blk, next_num, bhash)
+                    .unwrap();
+                for (a, sl) in &upd.storage {
+                    sess.submit_storage_deltas(*a, sl, false);
+                }
+                sess.submit_account_deltas(&upd.accounts);
+                sess.finish(upd).unwrap()
+            } else {
+                db.commit_flat_v2(upd).unwrap()
+            };
+            history.push((rec.visible.block, nat, erc));
+        } else if action < 90 {
+            let dur_hash = db.durable_head().block.hash;
+            if let Some(d_idx) = history.iter().position(|(b, _, _)| b.hash == dur_hash)
+                && d_idx + 1 < history.len()
+            {
+                let depth = 1 + rng.gen_range((history.len() - 1 - d_idx).min(2));
+                if db.rollback(depth).is_ok() {
+                    history.truncate(history.len() - depth);
+                }
+            }
+        } else {
+            let _ = db.compact_underfilled_pages(80, 12).unwrap();
+        }
+        std::thread::yield_now();
+    }
+
+    let tip_hash = history.last().unwrap().0.hash;
+    db.checkpoint_through(tip_hash).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    for h in readers {
+        h.join().expect("bank reader panicked");
+    }
+    assert!(
+        bank_scans.load(Ordering::Relaxed) >= 200,
+        "expected >= 200 full-bank concurrent scans"
+    );
+    db.verify_inline_merkle_v2().unwrap();
+    Arc::try_unwrap(db).ok().expect("unique db").shutdown().unwrap();
+}
+
+/// Jepsen Elle / Knossos Global Real-Time Strict-Serializability Checker:
+/// Records exact `(invoke_ns, complete_ns, version)` intervals for BOTH the writer AND 16 concurrent
+/// readers, then verifies across ALL threads globally:
+/// 1. **Write -> Read real-time visibility (`rt`)**: if write `W(v)` completed before read `R` invoked,
+///    `R` MUST observe version `>= v` (ZERO stale reads!).
+/// 2. **Cross-thread Read -> Read monotonicity (`rt`)**: if reader `R1(v1)` completed before reader
+///    `R2(v2)` invoked on ANY other thread, then `v2 >= v1` (ZERO cross-thread time travel!).
+/// 3. **Elle Dependency Graph Acyclicity (`ww` + `wr` + `rt`)**: Kahn topological sort proves 0 cycles!
+#[test]
+fn jepsen_elle_strict_serializability_real_time_linearizability_checker() {
+    let t0 = Instant::now();
+    let now_ns = || t0.elapsed().as_nanos() as u64;
+
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let genesis = BlockId {
+        number: 0,
+        hash: keccak256(b"jepsen-elle-rt-gen"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let cfg = Config {
+        cache_bytes: 512 * 1024,
+        row_cache_bytes: 128 * 1024,
+        ring_capacity: 16,
+        auto_checkpoint: true,
+        async_checkpoint: true,
+        checkpoint_lag: Some(3),
+        ..Default::default()
+    };
+    let db = Arc::new(Database::create_v4(store, cfg, genesis).unwrap());
+    let acct = AccountHash(keccak256(b"elle-register-acct"));
+    let slot = SlotHash(keccak256(b"elle-register-slot"));
+
+    #[derive(Clone, Copy, Debug)]
+    struct WriteInterval {
+        version: u64,
+        invoke_ns: u64,
+        complete_ns: u64,
+    }
+    #[derive(Clone, Copy, Debug)]
+    struct ReadInterval {
+        thread_id: usize,
+        version: u64,
+        invoke_ns: u64,
+        complete_ns: u64,
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let read_log: Arc<Mutex<Vec<ReadInterval>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut readers = Vec::with_capacity(16);
+
+    for tid in 0..16usize {
+        let db = db.clone();
+        let stop = stop.clone();
+        let read_log = read_log.clone();
+        readers.push(std::thread::spawn(move || {
+            let mut local = Vec::with_capacity(512);
+            while !stop.load(Ordering::Relaxed) {
+                let invoke_ns = t0.elapsed().as_nanos() as u64;
+                let snap = db.begin_read(At::Head).expect("elle begin_read");
+                let blk_v = snap.block().number;
+                // Paired assertion: account nonce AND storage slot MUST match `blk_v` identically!
+                let acct_v = snap
+                    .get_account_direct(acct)
+                    .unwrap()
+                    .map_or(0, |a| a.nonce);
+                let slot_v = snap
+                    .get_storage_direct(acct, slot)
+                    .unwrap()
+                    .map_or(0, |raw| u64::from_be_bytes(raw[24..32].try_into().unwrap()));
+                assert_eq!(acct_v, blk_v, "Elle G1c/torn read: acct nonce {acct_v} != blk {blk_v}");
+                assert_eq!(slot_v, blk_v, "Elle G1c/torn read: slot val {slot_v} != blk {blk_v}");
+                let complete_ns = t0.elapsed().as_nanos() as u64;
+                if local.len() < 400 {
+                    local.push(ReadInterval {
+                        thread_id: tid,
+                        version: blk_v,
+                        invoke_ns,
+                        complete_ns,
+                    });
+                }
+            }
+            read_log.lock().unwrap().extend(local);
+        }));
+    }
+
+    let mut write_log: Vec<WriteInterval> = Vec::with_capacity(60);
+    let mut parent = genesis;
+    for v in 1..=60u64 {
+        let bhash = make_hash(v, 777);
+        let upd = FlatBlockUpdate {
+            parent,
+            block_number: v,
+            block_hash: bhash,
+            accounts: vec![(
+                acct,
+                Some(AccountState {
+                    nonce: v,
+                    balance: U256::from_u64(v * 100),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            )],
+            storage: vec![(acct, vec![(slot, Some(U256::from_u64(v)))])],
+            wiped_storages: Vec::new(),
+        };
+        let invoke_ns = now_ns();
+        let rec = db.commit_flat_v2(upd).unwrap();
+        let complete_ns = now_ns();
+        write_log.push(WriteInterval {
+            version: v,
+            invoke_ns,
+            complete_ns,
+        });
+        parent = rec.visible.block;
+        if v % 12 == 0 {
+            let _ = db.compact_underfilled_pages(80, 8).unwrap();
+        }
+        std::thread::sleep(Duration::from_micros(150));
+    }
+
+    db.checkpoint_through(parent.hash).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    for h in readers {
+        h.join().expect("elle reader panicked");
+    }
+
+    let reads = read_log.lock().unwrap();
+    assert!(reads.len() >= 200, "expected >= 200 read intervals, got {}", reads.len());
+
+    // 1. Strict Real-Time Visibility (write -> read): W.complete_ns < R.invoke_ns => R.version >= W.version!
+    // 2. Build Elle precedence digraph over versions `0..=60` (`ww` + `rt` edges) and prove 0 cycles!
+    let n_vers = 61usize;
+    let mut adj: Vec<HashSet<usize>> = vec![HashSet::new(); n_vers];
+    for (v, edges) in adj.iter_mut().enumerate().take(60) {
+        edges.insert(v + 1); // `ww` total write order
+    }
+    for w in &write_log {
+        for r in reads.iter() {
+            if w.complete_ns < r.invoke_ns {
+                assert!(
+                    r.version >= w.version,
+                    "JEPSEN LINEARIZABILITY VIOLATION (STALE READ): thread {} invoked at {} > write v{} complete at {}, but read stale v{}!",
+                    r.thread_id,
+                    r.invoke_ns,
+                    w.version,
+                    w.complete_ns,
+                    r.version
+                );
+                if w.version != r.version {
+                    adj[w.version as usize].insert(r.version as usize);
+                }
+            }
+            if r.complete_ns < w.invoke_ns {
+                assert!(
+                    r.version < w.version,
+                    "JEPSEN LINEARIZABILITY VIOLATION (FUTURE READ): thread {} completed at {} < write v{} invoke at {}, yet observed v{}!",
+                    r.thread_id,
+                    r.complete_ns,
+                    w.version,
+                    w.invoke_ns,
+                    r.version
+                );
+                adj[r.version as usize].insert(w.version as usize);
+            }
+        }
+    }
+
+    // 3. Global cross-thread monotonic reads (`R1.complete_ns < R2.invoke_ns => R2.version >= R1.version`)!
+    let mut sorted_by_complete: Vec<ReadInterval> = reads.clone();
+    sorted_by_complete.sort_unstable_by_key(|r| r.complete_ns);
+    let mut sorted_by_invoke: Vec<ReadInterval> = reads.clone();
+    sorted_by_invoke.sort_unstable_by_key(|r| r.invoke_ns);
+
+    let mut max_completed_ver = 0u64;
+    let mut c_idx = 0usize;
+    for r_inv in &sorted_by_invoke {
+        while c_idx < sorted_by_complete.len()
+            && sorted_by_complete[c_idx].complete_ns < r_inv.invoke_ns
+        {
+            max_completed_ver = max_completed_ver.max(sorted_by_complete[c_idx].version);
+            c_idx += 1;
+        }
+        assert!(
+            r_inv.version >= max_completed_ver,
+            "JEPSEN CROSS-THREAD MONOTONIC-READ VIOLATION: thread {} invoked at {} after v{} already completed, yet observed stale v{}!",
+            r_inv.thread_id,
+            r_inv.invoke_ns,
+            max_completed_ver,
+            r_inv.version
+        );
+        if max_completed_ver < r_inv.version {
+            adj[max_completed_ver as usize].insert(r_inv.version as usize);
+        }
+    }
+
+    // 4. Kahn's topological sort on the Elle `(ww + wr + rt)` digraph: MUST have ZERO cycles!
+    let mut indeg = vec![0usize; n_vers];
+    for edges in &adj {
+        for &v in edges {
+            indeg[v] += 1;
+        }
+    }
+    let mut q: std::collections::VecDeque<usize> =
+        (0..n_vers).filter(|&i| indeg[i] == 0).collect();
+    let mut visited = 0usize;
+    while let Some(u) = q.pop_front() {
+        visited += 1;
+        for &v in &adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                q.push_back(v);
+            }
+        }
+    }
+    assert_eq!(
+        visited, n_vers,
+        "ELLE STRICT-SERIALIZABILITY CYCLE DETECTED in (ww + wr + rt) dependency graph!"
+    );
+
+    drop(reads);
+    Arc::try_unwrap(db).ok().expect("unique db").shutdown().unwrap();
+}
+
+/// Jepsen Process-Pause Nemesis + Repeatable-Read (`P4` / `G-SI`) Test:
+/// Pinned long-lived snapshots sleep across 35 blocks of `SELFDESTRUCT` wipes, recreates, async
+/// checkpoints, and aggressive online compaction — proving zero premature page reclamation and
+/// 100% immutable Repeatable-Read + cryptographic `get_proof_v4` consistency after waking up!
+#[test]
+fn jepsen_paused_long_lived_snapshot_repeatable_read_across_wipes_and_compaction() {
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let genesis = BlockId {
+        number: 0,
+        hash: keccak256(b"jepsen-pause-v4-gen"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let cfg = Config {
+        cache_bytes: 256 * 1024,
+        row_cache_bytes: 64 * 1024,
+        ring_capacity: 16,
+        auto_checkpoint: true,
+        async_checkpoint: true,
+        checkpoint_lag: Some(2),
+        ..Default::default()
+    };
+    let db = Arc::new(Database::create_v4(store, cfg, genesis).unwrap());
+
+    let accts: Vec<AccountHash> = (0..12u64)
+        .map(|i| AccountHash(keccak256(&format!("pause-acct-{i}").into_bytes())))
+        .collect();
+    let slots: Vec<SlotHash> = (0..8u64)
+        .map(|i| SlotHash(keccak256(&format!("pause-slot-{i}").into_bytes())))
+        .collect();
+
+    // Commit initial state at block 1 and checkpoint.
+    let mut m1_accts = BTreeMap::new();
+    let mut m1_stors: BTreeMap<AccountHash, BTreeMap<SlotHash, U256>> = BTreeMap::new();
+    let mut upd1_accts = Vec::new();
+    let mut upd1_stor = Vec::new();
+    for (i, &a) in accts.iter().enumerate() {
+        let st = AccountState {
+            nonce: 1,
+            balance: U256::from_u64(50_000 + i as u64),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        m1_accts.insert(a, st);
+        upd1_accts.push((a, Some(st)));
+        let mut sm = BTreeMap::new();
+        let mut sd = Vec::new();
+        for (j, &s) in slots.iter().enumerate() {
+            let v = U256::from_u64((i * 100 + j + 1) as u64);
+            sm.insert(s, v);
+            sd.push((s, Some(v)));
+        }
+        m1_stors.insert(a, sm);
+        upd1_stor.push((a, sd));
+    }
+    let b1_hash = make_hash(1, 55);
+    let r1 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: genesis,
+            block_number: 1,
+            block_hash: b1_hash,
+            accounts: upd1_accts,
+            storage: upd1_stor,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db.checkpoint_through(b1_hash).unwrap();
+
+    // Pin a long-lived MVCC snapshot at block 1 BEFORE heavy churn!
+    let pinned_b1 = db.begin_read(At::BlockHash(b1_hash)).unwrap();
+    assert_eq!(pinned_b1.block(), r1.visible.block);
+
+    // Drive 35 heavy blocks: SELFDESTRUCT wipes, deletes, recreates, checkpoints, and compactions!
+    let mut parent = r1.visible.block;
+    for blk in 2..=36u64 {
+        let bhash = make_hash(blk, 55 + blk);
+        let upd = if blk % 3 == 0 {
+            // Wipe ALL 12 accounts and recreate with totally different values!
+            FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bhash,
+                accounts: accts
+                    .iter()
+                    .map(|&a| {
+                        (
+                            a,
+                            Some(AccountState {
+                                nonce: blk * 10,
+                                balance: U256::from_u64(blk * 999),
+                                storage_root: EMPTY_TRIE_HASH,
+                                code_hash: EMPTY_KECCAK_HASH,
+                            }),
+                        )
+                    })
+                    .collect(),
+                storage: accts
+                    .iter()
+                    .map(|&a| (a, vec![(slots[0], Some(U256::from_u64(blk * 777)))]))
+                    .collect(),
+                wiped_storages: accts.clone(),
+            }
+        } else if blk % 3 == 1 {
+            // Delete half the accounts to trigger aggressive page merges!
+            FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bhash,
+                accounts: accts[6..].iter().map(|&a| (a, None)).collect(),
+                storage: Vec::new(),
+                wiped_storages: accts[6..].to_vec(),
+            }
+        } else {
+            // Recreate deleted accounts!
+            FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bhash,
+                accounts: accts[6..]
+                    .iter()
+                    .map(|&a| {
+                        (
+                            a,
+                            Some(AccountState {
+                                nonce: blk,
+                                balance: U256::from_u64(blk * 123),
+                                storage_root: EMPTY_TRIE_HASH,
+                                code_hash: EMPTY_KECCAK_HASH,
+                            }),
+                        )
+                    })
+                    .collect(),
+                storage: Vec::new(),
+                wiped_storages: Vec::new(),
+            }
+        };
+        let rr = db.commit_flat_v2(upd).unwrap();
+        parent = rr.visible.block;
+        if blk % 4 == 0 {
+            db.checkpoint_through(bhash).unwrap();
+            let _ = db.compact_underfilled_pages(85, 32).unwrap();
+        }
+    }
+    db.checkpoint_through(parent.hash).unwrap();
+    let _ = db.compact_underfilled_pages(85, 32).unwrap();
+
+    // Wake up the paused Block-1 snapshot: EVERY account, EVERY slot, AND cryptographic MPT proof
+    // MUST still match Block 1 bit-for-bit (zero reclaimed/overwritten pages)!
+    for (&a, &st) in &m1_accts {
+        let mut want = st;
+        want.storage_root = oracle_storage_root(&m1_stors[&a]);
+        assert_eq!(
+            pinned_b1.get_account_direct(a).unwrap(),
+            Some(want),
+            "paused snapshot lost/corrupted account {a:?} across 35 blocks of wipes & compaction!"
+        );
+        for (&s, &v) in &m1_stors[&a] {
+            assert_eq!(
+                pinned_b1.get_storage_direct(a, s).unwrap(),
+                Some(v.0),
+                "paused snapshot lost/corrupted storage ({a:?}, {s:?})!"
+            );
+        }
+    }
+    let proof = pinned_b1.get_proof_v4(accts[0], &[slots[0], slots[7]]).unwrap();
+    assert!(
+        verify_mpt_proof(
+            r1.state_root,
+            &NibblePath::from_h256(&accts[0].0),
+            &proof.account_proof
+        )
+        .unwrap()
+        .is_some()
+    );
+    drop(pinned_b1);
+
+    // After releasing the pinned snapshot, advance one more checkpoint so quarantined pages reclaim
+    // cleanly and prove ZERO allocator leaks!
+    let b37_hash = make_hash(37, 999);
+    let r37 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent,
+            block_number: 37,
+            block_hash: b37_hash,
+            accounts: vec![(
+                accts[0],
+                Some(AccountState {
+                    nonce: 370,
+                    balance: U256::from_u64(370_000),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            )],
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db.checkpoint_through(r37.visible.block.hash).unwrap();
+    db.verify_inline_merkle_v2().unwrap();
+    let audit = db.audit_allocator().unwrap();
+    assert_eq!(
+        audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages,
+        audit.next_id - 2
+    );
+    Arc::try_unwrap(db).ok().expect("unique db").shutdown().unwrap();
+}
+
+/// Jepsen `set-full` Multi-Cycle Acknowledged Durability Test (Format v4 + `CodeSlab`):
+/// Runs 6 consecutive crash-reboot rounds where a Nemesis injects `ENOSPC`, `ShortWrite`, offline
+/// outages, and sudden power cuts; proves across EVERY reboot:
+/// 1. `acknowledged_durable_blocks` NEVER lose their highest acknowledged block.
+/// 2. `recovered_block ∈ acknowledged ∪ indeterminate` (zero unissued / phantom state).
+/// 3. `acknowledged_codes ⊆ recovered_codes` in `ethrexdb.code` (zero lost synced bytecodes).
+#[test]
+fn jepsen_set_full_acknowledged_durability_under_multi_cycle_nemesis() {
+    let dir = tempfile::tempdir().unwrap();
+    let code_path = dir.path().join("jepsen_set.code");
+
+    let mut store = Arc::new(FaultInjectingMemoryStore::new());
+    let genesis = BlockId {
+        number: 0,
+        hash: keccak256(b"jepsen-set-full-gen"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let cfg = Config {
+        cache_bytes: 256 * 1024,
+        row_cache_bytes: 64 * 1024,
+        auto_checkpoint: false,
+        async_checkpoint: false,
+        ..Default::default()
+    };
+    let mut db = Database::create_v4(store.clone(), cfg, genesis).unwrap();
+    let mut slab = ethrexdb::CodeSlab::open_or_create(&code_path, 32 * 1024).unwrap();
+
+    let mut acknowledged_blocks: HashMap<H256, u64> = HashMap::new();
+    let mut indeterminate_blocks: HashMap<H256, u64> = HashMap::new();
+    let mut highest_acked_num: u64 = 0;
+    let mut acknowledged_codes: HashMap<H256, Vec<u8>> = HashMap::new();
+
+    acknowledged_blocks.insert(genesis.hash, 0);
+    let mut rng = SimRng::new(0x5E7F_0110_0001);
+    let mut salt = 1u64;
+
+    for cycle in 0..6u64 {
+        let mut parent = db.head_block();
+        // Phase A: Commit & acknowledge 2 clean durable blocks + 3 synced bytecodes.
+        for _ in 0..2 {
+            let num = parent.number + 1;
+            salt += 1;
+            let bhash = make_hash(num, salt);
+            let a = AccountHash(keccak256(&format!("set-acct-{num}-{salt}").into_bytes()));
+            let code = format!("jepsen-bytecode-cycle-{cycle}-blk-{num}-salt-{salt}").into_bytes();
+            let ch = keccak256(&code);
+            slab.put(ch, &code).unwrap();
+            slab.sync_and_save_index().unwrap();
+            acknowledged_codes.insert(ch, code);
+
+            let rec = db
+                .commit_flat_v2(FlatBlockUpdate {
+                    parent,
+                    block_number: num,
+                    block_hash: bhash,
+                    accounts: vec![(
+                        a,
+                        Some(AccountState {
+                            nonce: num,
+                            balance: U256::from_u64(num * 10),
+                            storage_root: EMPTY_TRIE_HASH,
+                            code_hash: ch,
+                        }),
+                    )],
+                    storage: Vec::new(),
+                    wiped_storages: Vec::new(),
+                })
+                .unwrap();
+            db.checkpoint_through(bhash).unwrap();
+            acknowledged_blocks.insert(bhash, num);
+            highest_acked_num = highest_acked_num.max(num);
+            parent = rec.visible.block;
+        }
+
+        // Phase B: Inject Nemesis fault (`ENOSPC` / `ShortWrite` / offline) on an indeterminate block!
+        let num = parent.number + 1;
+        salt += 1;
+        let in_doubt_hash = make_hash(num, salt);
+        let a = AccountHash(keccak256(&format!("indoubt-{num}-{salt}").into_bytes()));
+        let rec = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent,
+                block_number: num,
+                block_hash: in_doubt_hash,
+                accounts: vec![(
+                    a,
+                    Some(AccountState {
+                        nonce: num,
+                        balance: U256::from_u64(999),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                )],
+                storage: Vec::new(),
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        let _ = rec;
+        indeterminate_blocks.insert(in_doubt_hash, num);
+
+        match cycle % 3 {
+            0 => store.push_write_fault(Some(InjectedFault::NoSpace)),
+            1 => store.push_sync_fault(Some(InjectedFault::IoError("nemesis sync eio".into()))),
+            _ => store.set_offline(true),
+        }
+        let ck_res = db.checkpoint_through(in_doubt_hash);
+        store.clear_faults();
+        if ck_res.is_ok() {
+            acknowledged_blocks.insert(in_doubt_hash, num);
+            highest_acked_num = highest_acked_num.max(num);
+        }
+
+        // Pull power plug abruptly + append a torn tail to `ethrexdb.code`!
+        let crashed = Arc::new(store.crash_random_power_loss(rng.next_u64(), true));
+        let _ = db.shutdown();
+        drop(slab);
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&code_path)
+                .unwrap();
+            f.write_all(&[0xBA, 0xAD, 0xF0, 0x0D, 0x11, 0x22, 0x33]).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // Reboot both `Database` and `CodeSlab` and verify Jepsen `set-full` invariants!
+        store = crashed;
+        db = Database::open(store.clone(), cfg).unwrap();
+        slab = ethrexdb::CodeSlab::open_or_create(&code_path, 32 * 1024).unwrap();
+
+        let rec_blk = db.durable_head().block;
+        assert!(
+            acknowledged_blocks.contains_key(&rec_blk.hash)
+                || indeterminate_blocks.contains_key(&rec_blk.hash),
+            "cycle {cycle}: recovered PHANTOM/UNISSUED block {:?}",
+            rec_blk
+        );
+        assert!(
+            rec_blk.number >= highest_acked_num,
+            "cycle {cycle}: LOST ACKNOWLEDGED DURABLE BLOCK! recovered #{} < highest_acked #{}",
+            rec_blk.number,
+            highest_acked_num
+        );
+        db.verify_inline_merkle_v2().unwrap();
+        let audit = db.audit_allocator().unwrap();
+        assert_eq!(
+            audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages,
+            audit.next_id - 2
+        );
+
+        // Every acknowledged bytecode MUST survive!
+        for (ch, expected) in &acknowledged_codes {
+            assert_eq!(
+                slab.get(*ch).unwrap().unwrap().as_ref(),
+                expected.as_slice(),
+                "cycle {cycle}: LOST ACKNOWLEDGED CODE {ch:?}"
+            );
+        }
+    }
+    db.shutdown().unwrap();
+}

@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use ethrexdb::{
     AccountHash, AccountState, At, BlockId, Config, Database, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH,
-    FORMAT_MAJOR_V2, FlatBlockUpdate, H256, NibblePath, PageStore, PathUpdate, PosixFileStore,
-    SlotHash, StateDiff, U256, keccak256, verify_mpt_proof,
+    FORMAT_MAJOR_V2, FORMAT_MAJOR_V4, FlatBlockUpdate, H256, NibblePath, PageStore, PathUpdate,
+    PosixFileStore, SlotHash, StateDiff, U256, keccak256, verify_mpt_proof,
 };
 
 #[cfg(target_os = "linux")]
@@ -465,6 +465,146 @@ fn real_os_sigkill_crash_recovery_v2_inline_merkle() {
         assert!(
             new_tip > prev_block,
             "recovered v2 tip {new_tip} must advance past prior durable block {prev_block}"
+        );
+        prev_block = new_tip;
+    }
+}
+
+fn run_child_writer_v4(path: &Path) {
+    let store = open_v2_sigkill_store(path);
+    let cfg = Config::with_two_tier_cache(2 * 1024 * 1024, 1024 * 1024)
+        .async_checkpoint(true)
+        .checkpoint_lag(0)
+        .max_pending_sealed(4);
+    let db = Database::open(store, cfg).expect("child open v4 db");
+    assert_eq!(db.format_major(), FORMAT_MAJOR_V4);
+    let start_num = db.durable_head().block.number + 1;
+
+    for next_num in start_num..start_num + 5_000 {
+        let update = build_v2_block_update(db.head_block(), next_num);
+        let receipt = db.commit_flat_v2(update).unwrap();
+        if next_num.is_multiple_of(3) {
+            let _ = db.checkpoint_through(receipt.visible.block.hash);
+        }
+    }
+}
+
+fn verify_recovered_v4_db(path: &Path) -> u64 {
+    let store = open_v2_sigkill_store(path);
+    let cfg = Config::with_two_tier_cache(2 * 1024 * 1024, 1024 * 1024).async_checkpoint(false);
+    let db = Database::open(store, cfg).expect("Database::open v4 after SIGKILL must succeed");
+    assert_eq!(db.format_major(), FORMAT_MAJOR_V4);
+    assert!(db.is_format_v4());
+
+    // 1. Full [2, next_id) allocator partition audit across BOTH `physical_root` AND `merkle_root`!
+    db.audit_allocator()
+        .expect("v4 dual-tree allocator audit after SIGKILL must pass");
+
+    // 2. Full Yellow Paper inline-Merkle recomputation must match durable state_root bit-for-bit!
+    let verified_root = db
+        .verify_inline_merkle_v2()
+        .expect("v4 inline-Merkle verify after SIGKILL must pass");
+    assert_eq!(verified_root, db.durable_head().block.state_root);
+
+    let recovered_num = db.durable_head().block.number;
+    let snap = db.begin_read(At::Head).unwrap();
+    if recovered_num > 0 {
+        for i in 0..NUM_ACCOUNTS {
+            let a = acct(i);
+            let st = snap
+                .get_account_direct(a)
+                .unwrap()
+                .expect("recovered v4 account must exist");
+            assert_eq!(st.nonce, recovered_num * 100 + i + 1);
+            assert_eq!(st.balance, U256::from_u64(recovered_num * 10_000 + i + 7));
+            for j in 0..SLOTS_PER_ACCT {
+                let v = snap
+                    .storage(a, slot(i, j))
+                    .unwrap()
+                    .expect("recovered v4 slot must exist");
+                assert_eq!(
+                    v,
+                    U256::from_u64(recovered_num * 1_000_000 + i * 100 + j + 1)
+                );
+            }
+        }
+        // Verify on-demand Yellow Paper proof via `get_proof_v4` after SIGKILL recovery!
+        let a0 = acct(0);
+        let p0 = snap.get_proof_v4(a0, &[slot(0, 0)]).unwrap();
+        let st0 = p0.state.unwrap();
+        assert_eq!(
+            verify_mpt_proof(verified_root, &NibblePath::from_account(a0), &p0.account_proof)
+                .unwrap(),
+            Some(st0.encode_rlp())
+        );
+    }
+    drop(snap);
+
+    // 3. Continued Format v4 commits & checkpoints must succeed cleanly after crash recovery!
+    let next_num = recovered_num + 1;
+    let receipt = db
+        .commit_flat_v2(build_v2_block_update(db.head_block(), next_num))
+        .unwrap();
+    db.checkpoint_through(receipt.visible.block.hash).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), receipt.state_root);
+    db.audit_allocator()
+        .expect("v4 dual-tree allocator audit after post-recovery commit must pass");
+
+    next_num
+}
+
+#[test]
+fn real_os_sigkill_crash_recovery_v4_dual_tree() {
+    if let Ok(path) = std::env::var("ETHREXDB_SIGKILL_V4_CHILD_DB") {
+        run_child_writer_v4(Path::new(&path));
+        return;
+    }
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let db_path = dir.path().join("sigkill_v4_dual_tree.db");
+
+    {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> =
+            Arc::new(IoUringDirectStore::create_new_buffered(&db_path, 64, 2).unwrap());
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+
+        let db = Database::create_v4(
+            store,
+            Config::default().async_checkpoint(false),
+            BlockId {
+                number: 0,
+                hash: keccak256(b"sigkill-v4-block-0"),
+                state_root: EMPTY_TRIE_HASH,
+            },
+        )
+        .unwrap();
+        let r1 = db
+            .commit_flat_v2(build_v2_block_update(db.head_block(), 1))
+            .unwrap();
+        db.checkpoint_through(r1.visible.block.hash).unwrap();
+    }
+
+    let exe = std::env::current_exe().expect("current test binary path");
+    let mut prev_block = 1u64;
+    for cycle in 0..4usize {
+        let mut child = Command::new(&exe)
+            .arg("--exact")
+            .arg("real_os_sigkill_crash_recovery_v4_dual_tree")
+            .arg("--nocapture")
+            .env("ETHREXDB_SIGKILL_V4_CHILD_DB", &db_path)
+            .spawn()
+            .expect("spawn v4 child writer");
+
+        std::thread::sleep(Duration::from_millis(45 + (cycle as u64) * 25));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let new_tip = verify_recovered_v4_db(&db_path);
+        assert!(
+            new_tip > prev_block,
+            "recovered v4 tip {new_tip} must advance past prior durable block {prev_block}"
         );
         prev_block = new_tip;
     }

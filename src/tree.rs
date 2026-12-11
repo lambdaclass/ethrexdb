@@ -4792,6 +4792,153 @@ where
     Ok(())
 }
 
+/// Extract top-level disjoint subtrees `(PageRef, expected_level)` of `physical_root` for
+/// parallel streaming scans (e.g. 256-subtree parallel `.sflt` `StorageSlotFilter` builds!).
+///
+/// Returns `(subtrees, is_fanout_root)`:
+/// - When `is_fanout_root == true` (Format v3/v4 `FanOutPage`), each returned subtree corresponds
+///   to a unique leading account-hash byte `0x00..=0xFF`, so NO contract ever spans two subtrees!
+/// - When `is_fanout_root == false` (`Branch`/`BranchV3` or single `Data` root), subtrees are in
+///   strict sorted key order, though a mega-contract may span adjacent subtrees.
+pub fn collect_root_subtrees(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    store: &dyn PageStore,
+) -> Result<(Vec<(PageRef, u8)>, bool), TreeError> {
+    let root_page = store
+        .read_pages(&[physical_root.id])?
+        .outcomes
+        .pop()
+        .unwrap()?;
+    if page_kind_fast(&root_page) == Some(PageKind::FanOut) {
+        let fview = FanOutPageView::decode(&root_page, Some(physical_root), Some(max_next_id))?;
+        let children: Vec<(PageRef, u8)> = fview
+            .iter_non_null()
+            .map(|(_, cref, clvl)| (cref, clvl))
+            .collect();
+        return Ok((children, true));
+    }
+    let root_view = KvPageView::decode(&root_page, Some(physical_root), None, Some(max_next_id))?;
+    match root_view.header.kind {
+        PageKind::Data => Ok((vec![(physical_root, 0)], false)),
+        PageKind::Branch | PageKind::BranchV3 => {
+            let child_lvl = root_view.header.tree_level - 1;
+            let mut children = Vec::with_capacity(root_view.len() + 1);
+            children.push((root_view.header.aux_ref, child_lvl));
+            for i in 0..root_view.len() {
+                children.push((root_view.child_ref_at(i), child_lvl));
+            }
+            Ok((children, false))
+        }
+        other => Err(TreeError::Page(PageError::UnexpectedKind {
+            expected: PageKind::Data,
+            actual: other,
+        })),
+    }
+}
+
+/// Stream every `(DbKey, &[u8])` inside ONE subtree `(subtree_root, subtree_level)` in strict
+/// sorted key order with O(height) RAM and 256-page (`1 MiB`) batched `io_uring` leaf readahead.
+///
+/// 100% thread-safe when invoked concurrently across disjoint subtrees returned by
+/// [`collect_root_subtrees`] (each worker thread gets its own zero-contention `SINGLE_ISSUER`
+/// `io_uring` ring on `IoUringDirectStore`!).
+pub fn visit_subtree_streaming<E, F>(
+    subtree_root: PageRef,
+    subtree_level: u8,
+    max_next_id: PageId,
+    store: &dyn PageStore,
+    mut on_entry: F,
+) -> Result<(), E>
+where
+    E: From<TreeError>,
+    F: FnMut(DbKey, &[u8]) -> Result<(), E>,
+{
+    const LEAF_READAHEAD_BATCH: usize = 256;
+
+    let flush_leaves = |leaf_batch: &mut Vec<PageRef>, on_entry: &mut F| -> Result<(), E> {
+        if leaf_batch.is_empty() {
+            return Ok(());
+        }
+        let pids: Vec<PageId> = leaf_batch.iter().map(|r| r.id).collect();
+        let batch = store
+            .read_pages(&pids)
+            .map_err(TreeError::Io)
+            .map_err(E::from)?;
+        for (lref, outcome) in leaf_batch.drain(..).zip(batch.outcomes) {
+            let page = outcome.map_err(TreeError::Io).map_err(E::from)?;
+            let view = KvPageView::decode(&page, Some(lref), Some(PageKind::Data), Some(max_next_id))
+                .map_err(TreeError::Page)
+                .map_err(E::from)?;
+            for i in 0..view.len() {
+                let (k, v) = view.entry(i);
+                on_entry(k, v)?;
+            }
+        }
+        Ok(())
+    };
+
+    if subtree_level == 0 {
+        let mut one = vec![subtree_root];
+        return flush_leaves(&mut one, &mut on_entry);
+    }
+
+    let mut leaf_batch: Vec<PageRef> = Vec::with_capacity(LEAF_READAHEAD_BATCH);
+    let mut stack: Vec<(Vec<(PageRef, u8)>, usize)> = Vec::with_capacity(8);
+    stack.push((vec![(subtree_root, subtree_level)], 0));
+
+    while let Some((children, cursor)) = stack.last_mut() {
+        if *cursor >= children.len() {
+            stack.pop();
+            continue;
+        }
+        let (next_ref, exp_lvl) = children[*cursor];
+        *cursor += 1;
+
+        if exp_lvl == 0 {
+            leaf_batch.push(next_ref);
+            if leaf_batch.len() >= LEAF_READAHEAD_BATCH {
+                flush_leaves(&mut leaf_batch, &mut on_entry)?;
+            }
+        } else {
+            let page = store
+                .read_pages(&[next_ref.id])
+                .map_err(TreeError::Io)
+                .map_err(E::from)?
+                .outcomes
+                .pop()
+                .unwrap()
+                .map_err(TreeError::Io)
+                .map_err(E::from)?;
+            let view = KvPageView::decode(&page, Some(next_ref), None, Some(max_next_id))
+                .map_err(TreeError::Page)
+                .map_err(E::from)?;
+            if !view.is_branch() {
+                return Err(E::from(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Branch,
+                    actual: view.header.kind,
+                })));
+            }
+            if view.header.tree_level != exp_lvl {
+                return Err(E::from(TreeError::LevelMismatch {
+                    expected: exp_lvl,
+                    actual: view.header.tree_level,
+                }));
+            }
+            let sub_lvl = exp_lvl - 1;
+            let mut sub_children = Vec::with_capacity(view.len() + 1);
+            sub_children.push((view.header.aux_ref, sub_lvl));
+            for i in 0..view.len() {
+                sub_children.push((view.child_ref_at(i), sub_lvl));
+            }
+            stack.push((sub_children, 0));
+        }
+    }
+
+    flush_leaves(&mut leaf_batch, &mut on_entry)?;
+    Ok(())
+}
+
 /// Dump every `(DbKey, Vec<u8>)` in the tree in sorted order (for differential & crash tests).
 pub fn dump_all_entries(
     physical_root: PageRef,

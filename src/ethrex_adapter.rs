@@ -458,6 +458,16 @@ impl EthrexStateStore {
     }
 
     #[inline]
+    pub fn build_storage_filter_auto(
+        &self,
+        max_budget_bytes: usize,
+        min_bits_per_key: f64,
+    ) -> Result<crate::storage_filter::StorageFilterStats> {
+        self.db
+            .build_storage_filter_auto(max_budget_bytes, min_bits_per_key)
+    }
+
+    #[inline]
     pub fn save_storage_filter(&self, path: &std::path::Path) -> Result<bool> {
         self.db.save_storage_filter(path)
     }

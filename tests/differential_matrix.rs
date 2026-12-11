@@ -299,7 +299,50 @@ fn differential_5_engine_plus_yellow_paper_oracle_bit_for_bit_equivalence() {
     )
     .unwrap();
 
-    // Execute every single action identically across all 5 engines and verify bit-identical roots!
+    // Engine 6: Format v4 dual-tree (`physical_root` + `merkle_root` + `wire tag 5`) +
+    // UringBuffered + V2BlockCommitSession + async CheckpointActor + `.sflt`!
+    let p6 = dir.path().join("eng6_v4_uring_sflt.dat");
+    let st6: Arc<dyn PageStore> = {
+        #[cfg(target_os = "linux")]
+        {
+            Arc::new(IoUringDirectStore::create_new_buffered(&p6, 64, 4).unwrap())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Arc::new(PosixFileStore::create_new(&p6).unwrap())
+        }
+    };
+    let db6 = Database::create_v4(
+        st6,
+        Config {
+            cache_bytes: 4 * 1024 * 1024,
+            row_cache_bytes: 1024 * 1024,
+            auto_checkpoint: false,
+            async_checkpoint: true,
+            ..Default::default()
+        },
+        genesis,
+    )
+    .unwrap();
+    db6.build_storage_filter_auto(32 * 1024, 10.0).unwrap();
+
+    // Engine 7: Format v4 `EthrexStateStore` + `auto_compact_policy` + `V2BlockCommitSession`!
+    let p7 = dir.path().join("eng7_v4_adapter.dat");
+    let eng7 = EthrexStateStore::create_v4_buffered_path(
+        &p7,
+        Config {
+            cache_bytes: 512 * 1024,
+            row_cache_bytes: 128 * 1024,
+            auto_checkpoint: false,
+            async_checkpoint: true,
+            ..Default::default()
+        },
+        genesis,
+    )
+    .unwrap();
+    eng7.set_auto_compact_policy(Some(75), 16);
+
+    // Execute every single action identically across all 7 engines and verify bit-identical roots!
     for act in &actions {
         match act {
             StepAction::Commit {
@@ -345,10 +388,34 @@ fn differential_5_engine_plus_yellow_paper_oracle_bit_for_bit_equivalence() {
 
                 let r5 = db5.commit_flat_v2(make_upd(db5.head_block())).unwrap();
 
+                let mut s6 = db6
+                    .begin_v2_block_session(db6.head_block(), *block_number, *block_hash)
+                    .unwrap();
+                let mut mutated_pairs = Vec::new();
+                for (a, sl) in s_upd {
+                    for &(slot, _) in sl {
+                        mutated_pairs.push((*a, slot));
+                    }
+                    s6.submit_storage_deltas(*a, sl, wiped.contains(a));
+                }
+                s6.prefetch_mutated_storage_leaves(&mutated_pairs);
+                s6.submit_account_deltas(a_upd);
+                let r6 = s6.finish(make_upd(db6.head_block())).unwrap();
+
+                let mut s7 = eng7
+                    .begin_v2_block_session(eng7.database().head_block(), *block_number, *block_hash)
+                    .unwrap();
+                for (a, sl) in s_upd {
+                    s7.submit_storage_deltas_owned(*a, sl.clone(), wiped.contains(a));
+                }
+                let r7 = s7.finish(make_upd(eng7.database().head_block())).unwrap();
+
                 assert_eq!(r1.state_root, r2.state_root, "eng1 != eng2 at blk #{block_number}");
                 assert_eq!(r1.state_root, r3.state_root, "eng1 != eng3 at blk #{block_number}");
                 assert_eq!(r1.state_root, r4.state_root, "eng1 != eng4 at blk #{block_number}");
                 assert_eq!(r1.state_root, r5.state_root, "eng1 != eng5 at blk #{block_number}");
+                assert_eq!(r1.state_root, r6.state_root, "eng1 != eng6 (v4+sflt) at blk #{block_number}");
+                assert_eq!(r1.state_root, r7.state_root, "eng1 != eng7 (v4-adapter) at blk #{block_number}");
             }
             StepAction::Rollback(d) => {
                 let h1 = db1.rollback(*d).unwrap();
@@ -356,6 +423,8 @@ fn differential_5_engine_plus_yellow_paper_oracle_bit_for_bit_equivalence() {
                 assert_eq!(h1, db3.rollback(*d).unwrap());
                 assert_eq!(h1, eng4.rollback(*d).unwrap());
                 assert_eq!(h1, db5.rollback(*d).unwrap());
+                assert_eq!(h1, db6.rollback(*d).unwrap());
+                assert_eq!(h1, eng7.rollback(*d).unwrap());
             }
             StepAction::Checkpoint => {
                 let target = db1.head_block().hash;
@@ -364,6 +433,8 @@ fn differential_5_engine_plus_yellow_paper_oracle_bit_for_bit_equivalence() {
                 db3.checkpoint_through(target).unwrap();
                 eng4.checkpoint_through(target).unwrap();
                 db5.checkpoint_through(target).unwrap();
+                db6.checkpoint_through(target).unwrap();
+                eng7.checkpoint_through(target).unwrap();
 
                 // Crash & reopen Engine 5 after every checkpoint!
                 let crashed = Arc::new(mem5.crash_drop_all_unsynced());
@@ -375,14 +446,16 @@ fn differential_5_engine_plus_yellow_paper_oracle_bit_for_bit_equivalence() {
         }
     }
 
-    // Final checkpoint, streaming verification, full account/slot/proof comparison across ALL 6!
+    // Final checkpoint, streaming verification, full account/slot/proof comparison across ALL 8!
     let final_world = oracle_chain.last().unwrap();
-    let dbs: [(&str, &Database); 5] = [
+    let dbs: [(&str, &Database); 7] = [
         ("posix-uncached", &db1),
         ("uring-buf-sess", &db2),
         ("uring-direct-tiny", &db3),
         ("adapter-autocompact", eng4.database()),
         ("mem-crash-reopen", &db5),
+        ("v4-uring-sflt", &db6),
+        ("v4-adapter-autocompact", eng7.database()),
     ];
 
     for (name, db) in dbs {
@@ -425,7 +498,11 @@ fn differential_5_engine_plus_yellow_paper_oracle_bit_for_bit_equivalence() {
         }
         // Verify Yellow Paper proof on mega-contract & a dense-prefix account!
         for probe_a in [mega, accounts[20]] {
-            let proof = snap.get_proof_v2(probe_a, &slots[..3]).unwrap();
+            let proof = if db.is_format_v4() {
+                snap.get_proof_v4(probe_a, &slots[..3]).unwrap()
+            } else {
+                snap.get_proof_v2(probe_a, &slots[..3]).unwrap()
+            };
             verify_mpt_proof(
                 final_world.block.state_root,
                 &NibblePath::from_h256(&probe_a.0),
@@ -440,4 +517,6 @@ fn differential_5_engine_plus_yellow_paper_oracle_bit_for_bit_equivalence() {
     db3.shutdown().unwrap();
     eng4.shutdown().unwrap();
     db5.shutdown().unwrap();
+    db6.shutdown().unwrap();
+    eng7.shutdown().unwrap();
 }

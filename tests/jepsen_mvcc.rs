@@ -64,31 +64,45 @@ fn make_hash(num: u64, salt: u64) -> H256 {
 
 #[test]
 fn jepsen_concurrent_16_reader_mvcc_linearizability_with_async_ckpt_reorgs_wipes_and_compaction() {
+    run_jepsen_concurrent_16_reader_mvcc(false);
+}
+
+#[test]
+fn jepsen_v4_concurrent_16_reader_mvcc_linearizability_with_async_ckpt_reorgs_wipes_and_compaction()
+{
+    run_jepsen_concurrent_16_reader_mvcc(true);
+}
+
+fn run_jepsen_concurrent_16_reader_mvcc(use_v4: bool) {
     let t0 = Instant::now();
     let now_ns = || t0.elapsed().as_nanos() as u64;
 
     let store = Arc::new(FaultInjectingMemoryStore::new());
     let genesis = BlockId {
         number: 0,
-        hash: keccak256(b"jepsen-genesis"),
+        hash: keccak256(if use_v4 {
+            b"jepsen-v4-genesis"
+        } else {
+            b"jepsen-genesis"
+        }),
         state_root: EMPTY_TRIE_HASH,
     };
-    let db = Arc::new(
-        Database::create_v2(
-            store,
-            Config {
-                cache_bytes: 512 * 1024,
-                row_cache_bytes: 256 * 1024,
-                ring_capacity: 16,
-                auto_checkpoint: true,
-                async_checkpoint: true,
-                checkpoint_lag: Some(3),
-                ..Default::default()
-            },
-            genesis,
-        )
-        .unwrap(),
-    );
+    let cfg = Config {
+        cache_bytes: 512 * 1024,
+        row_cache_bytes: 256 * 1024,
+        ring_capacity: 16,
+        auto_checkpoint: true,
+        async_checkpoint: true,
+        checkpoint_lag: Some(3),
+        ..Default::default()
+    };
+    let db = Arc::new(if use_v4 {
+        let d = Database::create_v4(store, cfg, genesis).unwrap();
+        d.build_storage_filter_auto(32 * 1024, 10.0).unwrap();
+        d
+    } else {
+        Database::create_v2(store, cfg, genesis).unwrap()
+    });
 
     let accounts = Arc::new(jepsen_accounts());
     let slots = Arc::new(jepsen_slots());
@@ -197,7 +211,11 @@ fn jepsen_concurrent_16_reader_mvcc_linearizability_with_async_ckpt_reorgs_wipes
                 if tid % 4 == 0 {
                     let a = accounts[rng.gen_range(accounts.len())];
                     let probe = [slots[rng.gen_range(slots.len())]];
-                    let proof = snap.get_proof_v2(a, &probe).expect("get_proof_v2");
+                    let proof = if use_v4 {
+                        snap.get_proof_v4(a, &probe).expect("get_proof_v4")
+                    } else {
+                        snap.get_proof_v2(a, &probe).expect("get_proof_v2")
+                    };
                     let verified = verify_mpt_proof(
                         blk.state_root,
                         &NibblePath::from_h256(&a.0),
@@ -456,28 +474,39 @@ fn jepsen_concurrent_16_reader_mvcc_linearizability_with_async_ckpt_reorgs_wipes
 
 #[test]
 fn jepsen_nemesis_offline_outage_and_power_cut_crash_linearizability() {
+    run_jepsen_nemesis_offline_and_power_cut(false);
+}
+
+#[test]
+fn jepsen_v4_nemesis_offline_outage_and_power_cut_crash_linearizability() {
+    run_jepsen_nemesis_offline_and_power_cut(true);
+}
+
+fn run_jepsen_nemesis_offline_and_power_cut(use_v4: bool) {
     let store = Arc::new(FaultInjectingMemoryStore::new());
     let genesis = BlockId {
         number: 0,
-        hash: keccak256(b"jepsen-nemesis-genesis"),
+        hash: keccak256(if use_v4 {
+            b"jepsen-v4-nemesis-genesis"
+        } else {
+            b"jepsen-nemesis-genesis"
+        }),
         state_root: EMPTY_TRIE_HASH,
     };
-    let db = Arc::new(
-        Database::create_v2(
-            store.clone(),
-            Config {
-                cache_bytes: 256 * 1024,
-                row_cache_bytes: 128 * 1024,
-                ring_capacity: 16,
-                auto_checkpoint: true,
-                async_checkpoint: true,
-                checkpoint_lag: Some(2),
-                ..Default::default()
-            },
-            genesis,
-        )
-        .unwrap(),
-    );
+    let cfg = Config {
+        cache_bytes: 256 * 1024,
+        row_cache_bytes: 128 * 1024,
+        ring_capacity: 16,
+        auto_checkpoint: true,
+        async_checkpoint: true,
+        checkpoint_lag: Some(2),
+        ..Default::default()
+    };
+    let db = Arc::new(if use_v4 {
+        Database::create_v4(store.clone(), cfg, genesis).unwrap()
+    } else {
+        Database::create_v2(store.clone(), cfg, genesis).unwrap()
+    });
 
     let accounts = Arc::new(jepsen_accounts());
     let slots = Arc::new(jepsen_slots());

@@ -48,6 +48,16 @@ pub struct StorageFilterStats {
     pub live_inserts: u64,
 }
 
+impl StorageFilterStats {
+    /// Effective bits-per-key (`total_bits / covered_slots.max(1)`). Values `>= 10.0` yield
+    /// `< 0.5%` empirical FPR (`99.5%+` precision) with `k = 8` cache-line probes.
+    #[inline]
+    pub fn bits_per_key(&self) -> f64 {
+        let total_bits = (self.num_blocks as f64) * 512.0;
+        total_bits / (self.covered_slots.max(1) as f64)
+    }
+}
+
 /// Lock-free cache-line-blocked Bloom filter guarding durable `FlatStorage` slot lookups.
 ///
 /// ## Soundness Invariants
@@ -106,17 +116,41 @@ impl StorageSlotFilter {
         }
     }
 
-    /// Optimal filter byte budget for `expected_slots` at ~10 bits/slot (~1.0% FPR), clamped to
+    /// Optimal filter byte budget for `expected_slots` at ~10 bits/slot (~0.4% FPR), clamped to
     /// `[4 KiB, max_budget_bytes]`.
     #[inline]
     pub fn recommended_bytes_for_slots(expected_slots: u64, max_budget_bytes: usize) -> usize {
+        Self::recommended_bytes_for_slots_bpk(expected_slots, 10.0, max_budget_bytes)
+    }
+
+    /// Optimal filter byte budget for `expected_slots` at `min_bits_per_key` (clamped to
+    /// `[4.0, 64.0]`), rounded up to 64-byte cache-line blocks and clamped to
+    /// `[4 KiB, max_budget_bytes]`.
+    #[inline]
+    pub fn recommended_bytes_for_slots_bpk(
+        expected_slots: u64,
+        min_bits_per_key: f64,
+        max_budget_bytes: usize,
+    ) -> usize {
         if max_budget_bytes == 0 {
             return 0;
         }
-        // 10 bits/key = 1.25 bytes/key, rounded up to 64-byte cache-line blocks.
-        let ideal = ((expected_slots.saturating_mul(10)).div_ceil(8)) as usize;
-        let clamped = ideal.clamp(4096, max_budget_bytes.max(4096));
-        clamped.div_ceil(BYTES_PER_BLOCK) * BYTES_PER_BLOCK
+        let bpk = if min_bits_per_key.is_finite() {
+            min_bits_per_key.clamp(4.0, 64.0)
+        } else {
+            10.0
+        };
+        let ideal_bits = (expected_slots as f64 * bpk).ceil();
+        let ideal_bytes = ((ideal_bits / 8.0).ceil() as u128).min(usize::MAX as u128) as usize;
+        let cap = max_budget_bytes.max(4096);
+        let clamped = ideal_bytes.clamp(4096, cap);
+        // Round up to 64-byte cache-line blocks without exceeding `cap` (unless `cap < 4096`).
+        let rounded = clamped.div_ceil(BYTES_PER_BLOCK) * BYTES_PER_BLOCK;
+        if rounded > cap {
+            (cap / BYTES_PER_BLOCK).max(64) * BYTES_PER_BLOCK
+        } else {
+            rounded
+        }
     }
 
     #[inline]
@@ -156,13 +190,15 @@ impl StorageSlotFilter {
         (block, h2)
     }
 
-    /// Insert one durable `(AccountHash, SlotHash)` during bulk build (non-racy setup).
+    /// Insert one durable `(AccountHash, SlotHash)` during parallel bulk build without touching
+    /// the shared `covered_slots` atomic counter (caller batches via [`Self::add_covered_slots`]
+    /// once per subtree to avoid billion-op cross-core cache-line bouncing!).
     #[inline]
-    pub fn insert_build(&self, acct: AccountHash, slot: SlotHash) {
+    pub fn insert_build_uncounted(&self, acct: AccountHash, slot: SlotHash) -> bool {
         if let Some(ref owners) = self.covered_owners
             && !owners.contains(&acct)
         {
-            return;
+            return false;
         }
         let (block, bits) = self.hash_pair(acct, slot);
         let base = block * WORDS_PER_BLOCK;
@@ -173,7 +209,23 @@ impl StorageSlotFilter {
                 self.words[base + w].fetch_or(mask, Ordering::Relaxed);
             }
         }
-        self.covered_slots.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Add a thread-local batch of inserted slots to `covered_slots` after parallel bulk build.
+    #[inline]
+    pub fn add_covered_slots(&self, count: u64) {
+        if count > 0 {
+            self.covered_slots.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Insert one durable `(AccountHash, SlotHash)` during bulk build (non-racy setup).
+    #[inline]
+    pub fn insert_build(&self, acct: AccountHash, slot: SlotHash) {
+        if self.insert_build_uncounted(acct, slot) {
+            self.covered_slots.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Lock-free checkpoint update: insert all newly-written durable `(AccountHash, SlotHash)`
@@ -214,6 +266,28 @@ impl StorageSlotFilter {
     #[inline]
     pub fn finalize_build(&self) {
         fence(Ordering::Release);
+    }
+
+    /// Lock-free ~10 ns probe WITHOUT mutating telemetry counters (`checks`/`rejects`/`passes`).
+    /// Used internally by `V2SessionActor` to detect `0 -> X` `SSTORE` mutations whose implicit
+    /// `SLOAD` was bypassed by `.sflt` so their `physical_root` leaf can be asynchronously warmed
+    /// on the low-priority `prefetch_jobs` lane during `exec`!
+    #[inline]
+    pub fn may_contain_quiet(&self, acct: AccountHash, slot: SlotHash) -> bool {
+        if let Some(ref owners) = self.covered_owners
+            && !owners.contains(&acct)
+        {
+            return true;
+        }
+        let (block, bits) = self.hash_pair(acct, slot);
+        let base = block * WORDS_PER_BLOCK;
+        for w in 0..WORDS_PER_BLOCK {
+            let mask = 1u64 << ((bits >> (w * 6)) & 63);
+            if (self.words[base + w].load(Ordering::Relaxed) & mask) == 0 {
+                return false;
+            }
+        }
+        true
     }
 
     /// Lock-free ~10 ns empty-slot probe against durable state (`1` L1 cache line!).

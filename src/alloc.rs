@@ -460,7 +460,7 @@ pub fn audit_partition(store: &dyn PageStore, root: &RootPage) -> Result<AuditRe
         }
         live_tree_pages += 1;
         match view.header.kind {
-            PageKind::Data => {
+            PageKind::Data | PageKind::DataV5 => {
                 total_entries += view.len() as u64;
             }
             PageKind::Branch | PageKind::BranchV3 => {

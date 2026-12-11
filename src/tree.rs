@@ -11,8 +11,8 @@ use crate::io::{IoError, PageStore};
 use crate::key::{AccountHash, DbKey, KeyTag};
 use crate::page::{
     AlignedPage, FanOutPage, FanOutPageView, KvPageView, PAGE_SIZE, PageError, PageId, PageKind,
-    PageRef, ParsedBranch, encode_branch_page_for_format, encode_data_page,
-    encoded_branch_page_bytes_for_format, encoded_directory_page_bytes, fanout_bucket_bounds,
+    PageRef, ParsedBranch, encode_branch_page_for_format, encode_data_page_for_format,
+    encoded_branch_page_bytes_for_format, encoded_data_page_bytes_for_format, fanout_bucket_bounds,
     fanout_bucket_for_key, page_kind_fast,
 };
 
@@ -655,9 +655,9 @@ where
                     view.child_for(key),
                     view.header.tree_level - 1,
                 )),
-                PageKind::Data => {
+                PageKind::Data | PageKind::DataV5 => {
                     let f = on_leaf.take().expect("point_get_with leaf invoked once");
-                    Ok(PointStep::Leaf(f(view.get(key))))
+                    Ok(PointStep::Leaf(view.get_with(key, f)))
                 }
                 _ => Err(TreeError::Page(PageError::UnexpectedKind {
                     expected: PageKind::Data,
@@ -724,9 +724,9 @@ where
                 cur_ref = next_ref;
                 expected_level = Some(level - 1);
             }
-            PageKind::Data => {
+            PageKind::Data | PageKind::DataV5 => {
                 let f = on_leaf.take().expect("point_get_with leaf invoked once");
-                let out = f(view.get(key));
+                let out = view.get_with(key, f);
                 cache.insert_arc(ckey, page, 0);
                 return Ok(out);
             }
@@ -898,9 +898,9 @@ where
                         }
                         Ok(Some(level))
                     }
-                    PageKind::Data => {
+                    PageKind::Data | PageKind::DataV5 => {
                         for &pos in positions {
-                            on_leaf(pos, Ok(view.get(&keys[pos])));
+                            view.get_with(&keys[pos], |v| on_leaf(pos, Ok(v)));
                         }
                         Ok(None)
                     }
@@ -1069,13 +1069,13 @@ where
                                                     level,
                                                 );
                                             }
-                                            PageKind::Data => {
+                                            PageKind::Data | PageKind::DataV5 => {
                                                 stats.level_misses[0] += 1;
                                                 if stats.tree_height_observed == 0 {
                                                     stats.tree_height_observed = 1;
                                                 }
                                                 for &pos in positions {
-                                                    on_leaf(pos, Ok(view.get(&keys[pos])));
+                                                    view.get_with(&keys[pos], |v| on_leaf(pos, Ok(v)));
                                                 }
                                                 cache.insert_arc(
                                                     CacheKey {
@@ -1425,7 +1425,7 @@ fn route_cached_branch_only(
             }
             Ok(Some((view.header.tree_level, children)))
         }
-        PageKind::Data => Ok(None),
+        PageKind::Data | PageKind::DataV5 => Ok(None),
         _ => Err(TreeError::Page(PageError::UnexpectedKind {
             expected: PageKind::Data,
             actual: view.header.kind,
@@ -1472,19 +1472,21 @@ enum MutableNode {
 }
 
 impl MutableNode {
-    fn encoded_bytes(&self, compact_v3: bool) -> usize {
+    fn encoded_bytes(&self, compact_v3: bool, compact_v5: bool) -> usize {
         match self {
-            MutableNode::Data { entries } => {
-                encoded_directory_page_bytes(entries.len(), |i| (entries[i].0, entries[i].1.len()))
-            }
+            MutableNode::Data { entries } => encoded_data_page_bytes_for_format(
+                compact_v5,
+                entries.len(),
+                |i| (entries[i].0, entries[i].1.as_slice()),
+            ),
             MutableNode::Branch { entries, .. } => {
                 encoded_branch_page_bytes_for_format(compact_v3, entries.len(), |i| entries[i].0)
             }
         }
     }
 
-    fn is_underfull(&self, compact_v3: bool) -> bool {
-        self.encoded_bytes(compact_v3) < UNDERFLOW_THRESHOLD
+    fn is_underfull(&self, compact_v3: bool, compact_v5: bool) -> bool {
+        self.encoded_bytes(compact_v3, compact_v5) < UNDERFLOW_THRESHOLD
     }
 }
 
@@ -1493,6 +1495,7 @@ struct CowTx<'a> {
     cache: &'a S3FifoPageCache,
     max_next_id: PageId,
     compact_v3: bool,
+    compact_v5: bool,
     scratch: Vec<Option<MutableNode>>,
     retired_pages: Vec<PageId>,
     metrics: MutationMetrics,
@@ -1504,12 +1507,14 @@ impl<'a> CowTx<'a> {
         cache: &'a S3FifoPageCache,
         max_next_id: PageId,
         compact_v3: bool,
+        compact_v5: bool,
     ) -> Self {
         Self {
             store,
             cache,
             max_next_id,
             compact_v3,
+            compact_v5,
             scratch: Vec::new(),
             retired_pages: Vec::new(),
             metrics: MutationMetrics::default(),
@@ -1552,7 +1557,7 @@ impl<'a> CowTx<'a> {
                 let page = self.read_committed(page_ref)?;
                 let view = KvPageView::from_verified_cached_checked(&page, page_ref)?;
                 let node = match view.header.kind {
-                    PageKind::Data => MutableNode::Data {
+                    PageKind::Data | PageKind::DataV5 => MutableNode::Data {
                         entries: view.to_data_entries(),
                     },
                     PageKind::Branch | PageKind::BranchV3 => MutableNode::Branch {
@@ -1634,8 +1639,14 @@ impl<'a> CowTx<'a> {
                     if let NodeHandle::Committed(r) = handle {
                         let page = self.read_committed(r)?;
                         let view =
-                            KvPageView::decode(&page, Some(r), Some(PageKind::Data), Some(self.max_next_id))?;
-                        if view.get(key).is_none() {
+                            KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
+                        if !view.is_data() {
+                            return Err(TreeError::Page(PageError::UnexpectedKind {
+                                expected: PageKind::Data,
+                                actual: view.header.kind,
+                            }));
+                        }
+                        if view.get_with(key, |v| v.is_none()) {
                             return Ok((handle, Vec::new()));
                         }
                     }
@@ -1648,11 +1659,16 @@ impl<'a> CowTx<'a> {
                     Ok((NodeHandle::Dirty(sid), Vec::new()))
                 }
                 TreeOp::Put(val) => {
-                    let single_size = encoded_directory_page_bytes(1, |_| (*key, val.len()));
+                    let single_size = encoded_data_page_bytes_for_format(
+                        self.compact_v5,
+                        1,
+                        |_| (*key, val.as_slice()),
+                    );
                     if single_size > PAGE_SIZE {
                         return Err(TreeError::ValueTooLarge(val.len()));
                     }
                     let sid = self.ensure_dirty(handle)?;
+                    let compact_v5 = self.compact_v5;
                     let needs_split = {
                         let Some(MutableNode::Data { entries }) = self.scratch[sid].as_mut() else {
                             unreachable!();
@@ -1661,8 +1677,8 @@ impl<'a> CowTx<'a> {
                             Ok(idx) => entries[idx].1 = val.clone(),
                             Err(idx) => entries.insert(idx, (*key, val.clone())),
                         }
-                        encoded_directory_page_bytes(entries.len(), |i| {
-                            (entries[i].0, entries[i].1.len())
+                        encoded_data_page_bytes_for_format(compact_v5, entries.len(), |i| {
+                            (entries[i].0, entries[i].1.as_slice())
                         }) > PAGE_SIZE
                     };
                     if !needs_split {
@@ -1671,7 +1687,7 @@ impl<'a> CowTx<'a> {
                     let Some(MutableNode::Data { entries }) = self.scratch[sid].take() else {
                         unreachable!();
                     };
-                    let chunks = split_data_entries_to_fit(entries);
+                    let chunks = split_data_entries_to_fit(entries, compact_v5);
                     let split_count = chunks.len() - 1;
                     self.metrics.data_splits += split_count as u64;
 
@@ -1734,7 +1750,7 @@ impl<'a> CowTx<'a> {
             let overflows = self.scratch[sid]
                 .as_ref()
                 .unwrap()
-                .encoded_bytes(self.compact_v3)
+                .encoded_bytes(self.compact_v3, self.compact_v5)
                 > PAGE_SIZE;
             if !overflows {
                 return Ok((NodeHandle::Dirty(sid), Vec::new()));
@@ -1793,7 +1809,13 @@ impl<'a> CowTx<'a> {
                 NodeHandle::Committed(r) => {
                     let page = self.read_committed(r)?;
                     let view =
-                        KvPageView::decode(&page, Some(r), Some(PageKind::Data), Some(self.max_next_id))?;
+                        KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
+                    if !view.is_data() {
+                        return Err(TreeError::Page(PageError::UnexpectedKind {
+                            expected: PageKind::Data,
+                            actual: view.header.kind,
+                        }));
+                    }
                     if view.is_empty() {
                         false
                     } else {
@@ -2022,14 +2044,17 @@ impl<'a> CowTx<'a> {
             NodeHandle::Committed(r) => {
                 let page = self.read_committed(r)?;
                 let view = KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
-                Ok(view.header.kind == PageKind::Data && view.is_empty())
+                Ok(view.is_data() && view.is_empty())
             }
         }
     }
 
     fn node_is_underfull(&self, handle: NodeHandle) -> Result<bool, TreeError> {
         match handle {
-            NodeHandle::Dirty(sid) => Ok(self.scratch[sid].as_ref().unwrap().is_underfull(self.compact_v3)),
+            NodeHandle::Dirty(sid) => Ok(self.scratch[sid]
+                .as_ref()
+                .unwrap()
+                .is_underfull(self.compact_v3, self.compact_v5)),
             NodeHandle::Committed(r) => {
                 let page = self.read_committed(r)?;
                 let view = KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
@@ -2084,15 +2109,18 @@ impl<'a> CowTx<'a> {
             };
             l_ent.extend(r_ent);
 
-            let combined_size =
-                encoded_directory_page_bytes(l_ent.len(), |i| (l_ent[i].0, l_ent[i].1.len()));
+            let combined_size = encoded_data_page_bytes_for_format(
+                self.compact_v5,
+                l_ent.len(),
+                |i| (l_ent[i].0, l_ent[i].1.as_slice()),
+            );
             if combined_size <= PAGE_SIZE {
                 // Merge into left, discard right, drop separator in parent.
                 self.scratch[left_sid] = Some(MutableNode::Data { entries: l_ent });
                 self.free_scratch(right_sid);
                 self.remove_branch_child(parent_sid, right_idx);
                 self.metrics.merges += 1;
-            } else if let Some(split_at) = find_best_data_split(&l_ent) {
+            } else if let Some(split_at) = find_best_data_split(&l_ent, self.compact_v5) {
                 let right_entries = l_ent.split_off(split_at);
                 let new_fence =
                     DbKey::shortest_fence(&l_ent.last().unwrap().0, &right_entries[0].0);
@@ -2335,13 +2363,14 @@ impl<'a> CowTx<'a> {
         }
 
         let compact_v3 = self.compact_v3;
+        let compact_v5 = self.compact_v5;
         const PARALLEL_ENCODE_THRESHOLD: usize = 64;
         let encode_one = |item: &PendingEncode| -> Result<(PageId, AlignedPage), TreeError> {
             match item {
                 PendingEncode::Data { own_ref, entries } => {
                     let slice_entries: Vec<(DbKey, &[u8])> =
                         entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
-                    let page = encode_data_page(*own_ref, &slice_entries)?;
+                    let page = encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?;
                     Ok((own_ref.id, page))
                 }
                 PendingEncode::Branch {
@@ -2420,7 +2449,7 @@ pub fn build_initial_tree(
     allocator: &mut EpochAllocator,
     generation: u64,
 ) -> Result<TreeCommitOutput, TreeError> {
-    let mut tx = CowTx::new(store, cache, allocator.next_id(), false);
+    let mut tx = CowTx::new(store, cache, allocator.next_id(), false, false);
     let root_sid = tx.alloc_scratch(MutableNode::Data {
         entries: Vec::new(),
     });
@@ -2483,7 +2512,7 @@ pub fn build_initial_fanout_tree(
 
 /// Apply storage wipes followed by sorted `(DbKey, TreeOp)` mutations to `root` in a single
 /// CoW checkpoint transaction (transparently supporting Format v1/v2 `Branch`/`Data` roots AND
-/// Format v3 Paprika 256-way `FanOutPage` + compact `BranchV3` roots!).
+/// Format v3/v4 Paprika 256-way `FanOutPage` + compact `BranchV3` roots!).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_mutations(
     root: PageRef,
@@ -2496,7 +2525,37 @@ pub fn apply_mutations(
     new_gen: u64,
     safe_floor: u64,
 ) -> Result<TreeCommitOutput, TreeError> {
-    // Peek root page kind to detect Format v3 `FanOutPage`.
+    apply_mutations_for_format(
+        root,
+        max_next_id,
+        wiped_owners,
+        ops,
+        store,
+        cache,
+        allocator,
+        new_gen,
+        safe_floor,
+        false,
+    )
+}
+
+/// Format-aware CoW mutation transaction: identical to [`apply_mutations`] except `compact_v5`
+/// selects Format v5 (`PageKind::DataV5`) per-page key prefix & row compression for newly
+/// written leaf pages (used by `FORMAT_MAJOR_V5 = 5`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_mutations_for_format(
+    root: PageRef,
+    max_next_id: PageId,
+    wiped_owners: &[AccountHash],
+    ops: &[(DbKey, TreeOp)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    allocator: &mut EpochAllocator,
+    new_gen: u64,
+    safe_floor: u64,
+    compact_v5: bool,
+) -> Result<TreeCommitOutput, TreeError> {
+    // Peek root page kind to detect Format v3/v4/v5 `FanOutPage`.
     let root_ckey = CacheKey {
         instance_id: store.instance_id(),
         page_id: root.id,
@@ -2521,10 +2580,11 @@ pub fn apply_mutations(
             allocator,
             new_gen,
             safe_floor,
+            compact_v5,
         );
     }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, false);
+    let mut tx = CowTx::new(store, cache, max_next_id, false, compact_v5);
     let mut cur_root = NodeHandle::Committed(root);
 
     // 1. Erase old storage ranges for wiped owners first.
@@ -2600,6 +2660,7 @@ fn apply_mutations_fanout(
     allocator: &mut EpochAllocator,
     new_gen: u64,
     safe_floor: u64,
+    compact_v5: bool,
 ) -> Result<TreeCommitOutput, TreeError> {
     if wiped_owners.is_empty() && ops.is_empty() {
         // Still produce a clean no-op CommitOutput (identical to v1/v2 empty mutation tx).
@@ -2630,7 +2691,7 @@ fn apply_mutations_fanout(
         touched[b as usize] = true;
     }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, true);
+    let mut tx = CowTx::new(store, cache, max_next_id, true, compact_v5);
     let mut dirty_roots: Vec<(usize, NodeHandle)> = Vec::new();
     let mut any_changed = false;
 
@@ -2753,7 +2814,7 @@ fn apply_mutations_fanout(
             PendingEncode::Data { own_ref, entries } => {
                 let slice_entries: Vec<(DbKey, &[u8])> =
                     entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
-                let page = encode_data_page(*own_ref, &slice_entries)?;
+                let page = encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?;
                 Ok((own_ref.id, page))
             }
             PendingEncode::Branch {
@@ -2815,19 +2876,20 @@ fn apply_mutations_fanout(
 
 /// Evaluate all feasible nonempty data-page split points, minimizing `max(left_bytes, right_bytes)`
 /// and breaking ties at the smaller index (ARCHITECTURE.md §3).
-fn find_best_data_split(entries: &[(DbKey, Vec<u8>)]) -> Option<usize> {
+fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Option<usize> {
     if entries.len() < 2 {
         return None;
     }
     let mut best: Option<(usize, usize)> = None; // (max_size, split_idx)
     for split in 1..entries.len() {
-        let l_sz =
-            encoded_directory_page_bytes(split, |i| (entries[i].0, entries[i].1.len()));
+        let l_sz = encoded_data_page_bytes_for_format(compact_v5, split, |i| {
+            (entries[i].0, entries[i].1.as_slice())
+        });
         if l_sz > PAGE_SIZE {
             break;
         }
-        let r_sz = encoded_directory_page_bytes(entries.len() - split, |i| {
-            (entries[split + i].0, entries[split + i].1.len())
+        let r_sz = encoded_data_page_bytes_for_format(compact_v5, entries.len() - split, |i| {
+            (entries[split + i].0, entries[split + i].1.as_slice())
         });
         if r_sz <= PAGE_SIZE {
             let max_sz = l_sz.max(r_sz);
@@ -2840,12 +2902,17 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)]) -> Option<usize> {
 }
 
 /// Recursively partition an overflowing data entry slice until every piece fits in 4 KiB.
-fn split_data_entries_to_fit(entries: Vec<(DbKey, Vec<u8>)>) -> Vec<Vec<(DbKey, Vec<u8>)>> {
-    let sz = encoded_directory_page_bytes(entries.len(), |i| (entries[i].0, entries[i].1.len()));
+fn split_data_entries_to_fit(
+    entries: Vec<(DbKey, Vec<u8>)>,
+    compact_v5: bool,
+) -> Vec<Vec<(DbKey, Vec<u8>)>> {
+    let sz = encoded_data_page_bytes_for_format(compact_v5, entries.len(), |i| {
+        (entries[i].0, entries[i].1.as_slice())
+    });
     if sz <= PAGE_SIZE {
         return vec![entries];
     }
-    if let Some(split) = find_best_data_split(&entries) {
+    if let Some(split) = find_best_data_split(&entries, compact_v5) {
         let mut left = entries;
         let right = left.split_off(split);
         return vec![left, right];
@@ -2854,8 +2921,8 @@ fn split_data_entries_to_fit(entries: Vec<(DbKey, Vec<u8>)>) -> Vec<Vec<(DbKey, 
     let mid = entries.len() / 2;
     let mut left = entries;
     let right = left.split_off(mid);
-    let mut out = split_data_entries_to_fit(left);
-    out.extend(split_data_entries_to_fit(right));
+    let mut out = split_data_entries_to_fit(left, compact_v5);
+    out.extend(split_data_entries_to_fit(right, compact_v5));
     out
 }
 
@@ -2947,12 +3014,14 @@ pub fn collect_tree_stats(
         stats.physical_bytes += PAGE_SIZE as u64;
 
         match view.header.kind {
-            PageKind::Data => {
+            PageKind::Data | PageKind::DataV5 => {
                 stats.leaf_pages += 1;
                 stats.total_entries += view.len() as u64;
                 for i in 0..view.len() {
-                    let (k, v) = view.entry(i);
-                    stats.logical_bytes += (k.path.packed_len() + 1 + v.len()) as u64;
+                    let k = view.key_at(i);
+                    view.with_value_at(i, |v| {
+                        stats.logical_bytes += (k.path.packed_len() + 1 + v.len()) as u64;
+                    });
                 }
             }
             PageKind::Branch | PageKind::BranchV3 => {
@@ -3001,13 +3070,42 @@ pub fn compact_underfilled(
     new_gen: u64,
     safe_floor: u64,
 ) -> Result<(Option<TreeCommitOutput>, u64, u64), TreeError> {
+    compact_underfilled_for_format(
+        root,
+        max_next_id,
+        target_fill_pct,
+        max_merges,
+        store,
+        cache,
+        allocator,
+        new_gen,
+        safe_floor,
+        false,
+    )
+}
+
+/// Format-aware online sibling compaction: identical to [`compact_underfilled`] except `compact_v5`
+/// encodes compacted leaves as `PageKind::DataV5` for Format v5 databases.
+#[allow(clippy::too_many_arguments)]
+pub fn compact_underfilled_for_format(
+    root: PageRef,
+    max_next_id: PageId,
+    target_fill_pct: u8,
+    max_merges: usize,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    allocator: &mut EpochAllocator,
+    new_gen: u64,
+    safe_floor: u64,
+    compact_v5: bool,
+) -> Result<(Option<TreeCommitOutput>, u64, u64), TreeError> {
     if max_merges == 0 {
         return Ok((None, 0, 0));
     }
     let target_max_bytes = (PAGE_SIZE * target_fill_pct.clamp(50, 95) as usize) / 100;
     let underfill_bytes = (PAGE_SIZE * 60) / 100;
 
-    // Detect Format v3 `FanOutPage` root and compact non-null subtrees seamlessly!
+    // Detect Format v3/v4/v5 `FanOutPage` root and compact non-null subtrees seamlessly!
     let root_ckey = CacheKey {
         instance_id: store.instance_id(),
         page_id: root.id,
@@ -3022,7 +3120,7 @@ pub fn compact_underfilled(
     if page_kind_fast(&root_page) == Some(PageKind::FanOut) {
         let fview = FanOutPageView::decode(&root_page, Some(root), Some(max_next_id))?;
         let mut fanout = fview.to_owned_fanout();
-        let mut tx = CowTx::new(store, cache, max_next_id, true);
+        let mut tx = CowTx::new(store, cache, max_next_id, true, compact_v5);
         let mut pages_scanned = 1u64;
         let mut pages_merged = 0u64;
         let relocate_above = allocator.lowest_eligible_free_id(safe_floor);
@@ -3083,7 +3181,10 @@ pub fn compact_underfilled(
                 PendingEncode::Data { own_ref, entries } => {
                     let slice_entries: Vec<(DbKey, &[u8])> =
                         entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
-                    dirty_pages.push((own_ref.id, encode_data_page(*own_ref, &slice_entries)?));
+                    dirty_pages.push((
+                        own_ref.id,
+                        encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?,
+                    ));
                 }
                 PendingEncode::Branch {
                     level,
@@ -3116,7 +3217,7 @@ pub fn compact_underfilled(
         ));
     }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, false);
+    let mut tx = CowTx::new(store, cache, max_next_id, false, compact_v5);
     let mut pages_scanned = 0u64;
     let mut pages_merged = 0u64;
     let relocate_above = allocator.lowest_eligible_free_id(safe_floor);
@@ -3252,14 +3353,15 @@ fn compact_recursive(
                         KvPageView::from_verified_cached_checked(&leaf_pages[j], child_refs[j])?;
                     let next_entries = lv_next.to_data_entries();
                     let cand_len = combined.len() + next_entries.len();
-                    let est_bytes = encoded_directory_page_bytes(cand_len, |idx| {
-                        if idx < combined.len() {
-                            (combined[idx].0, combined[idx].1.len())
-                        } else {
-                            let e = &next_entries[idx - combined.len()];
-                            (e.0, e.1.len())
-                        }
-                    });
+                    let est_bytes =
+                        encoded_data_page_bytes_for_format(tx.compact_v5, cand_len, |idx| {
+                            if idx < combined.len() {
+                                (combined[idx].0, combined[idx].1.as_slice())
+                            } else {
+                                let e = &next_entries[idx - combined.len()];
+                                (e.0, e.1.as_slice())
+                            }
+                        });
                     if est_bytes <= target_max_bytes {
                         combined.extend(next_entries);
                         merged_here += 1;
@@ -3468,8 +3570,14 @@ where
         let batch = store.read_pages(&pids).map_err(TreeError::Io)?;
         for (lref, outcome) in sorted.into_iter().zip(batch.outcomes) {
             let page = outcome.map_err(TreeError::Io)?;
-            let _ = KvPageView::decode(&page, Some(lref), Some(PageKind::Data), Some(max_next_id))
+            let view = KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
                 .map_err(TreeError::Page)?;
+            if !view.is_data() {
+                return Err(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Data,
+                    actual: view.header.kind,
+                }));
+            }
             cache.insert_arc(
                 CacheKey {
                     instance_id,
@@ -3490,7 +3598,7 @@ where
         };
         let hit = cache.get_with(ckey, |page| {
             let view = KvPageView::from_verified_cached_checked(page, lref)?;
-            if view.header.kind != PageKind::Data {
+            if !view.is_data() {
                 return Err(TreeError::Page(PageError::UnexpectedKind {
                     expected: PageKind::Data,
                     actual: view.header.kind,
@@ -3498,11 +3606,11 @@ where
             }
             let start_i = view.lower_bound(&lo);
             for i in start_i..view.len() {
-                let (k, v) = view.entry(i);
+                let k = view.key_at(i);
                 if k > hi {
                     break;
                 }
-                on_entry(k, v);
+                view.with_value_at(i, |v| on_entry(k, v));
             }
             Ok(())
         });
@@ -3513,15 +3621,21 @@ where
                 let mut batch = store.read_pages(&[lref.id]).map_err(TreeError::Io)?;
                 let page = batch.outcomes.pop().unwrap().map_err(TreeError::Io)?;
                 let view =
-                    KvPageView::decode(&page, Some(lref), Some(PageKind::Data), Some(max_next_id))
+                    KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
                         .map_err(TreeError::Page)?;
+                if !view.is_data() {
+                    return Err(TreeError::Page(PageError::UnexpectedKind {
+                        expected: PageKind::Data,
+                        actual: view.header.kind,
+                    }));
+                }
                 let start_i = view.lower_bound(&lo);
                 for i in start_i..view.len() {
-                    let (k, v) = view.entry(i);
+                    let k = view.key_at(i);
                     if k > hi {
                         break;
                     }
-                    on_entry(k, v);
+                    view.with_value_at(i, |v| on_entry(k, v));
                 }
             }
         }
@@ -3591,8 +3705,14 @@ where
         let batch = store.read_pages(&pids).map_err(TreeError::Io)?;
         for (lref, outcome) in sorted.into_iter().zip(batch.outcomes) {
             let page = outcome.map_err(TreeError::Io)?;
-            let _ = KvPageView::decode(&page, Some(lref), Some(PageKind::Data), Some(max_next_id))
+            let view = KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
                 .map_err(TreeError::Page)?;
+            if !view.is_data() {
+                return Err(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Data,
+                    actual: view.header.kind,
+                }));
+            }
             cache.insert_arc(
                 CacheKey {
                     instance_id,
@@ -3613,7 +3733,7 @@ where
         };
         let hit = cache.get_with(ckey, |page| {
             let view = KvPageView::from_verified_cached_checked(page, lref)?;
-            if view.header.kind != PageKind::Data {
+            if !view.is_data() {
                 return Err(TreeError::Page(PageError::UnexpectedKind {
                     expected: PageKind::Data,
                     actual: view.header.kind,
@@ -3624,11 +3744,11 @@ where
                 if view.entry_tag(i) != crate::key::KeyTag::FlatAccount {
                     continue;
                 }
-                let (k, v) = view.entry(i);
+                let k = view.key_at(i);
                 if k > hi {
                     break;
                 }
-                on_account(k, v);
+                view.with_value_at(i, |v| on_account(k, v));
             }
             Ok(())
         });
@@ -3638,18 +3758,24 @@ where
                 let mut batch = store.read_pages(&[lref.id]).map_err(TreeError::Io)?;
                 let page = batch.outcomes.pop().unwrap().map_err(TreeError::Io)?;
                 let view =
-                    KvPageView::decode(&page, Some(lref), Some(PageKind::Data), Some(max_next_id))
+                    KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
                         .map_err(TreeError::Page)?;
+                if !view.is_data() {
+                    return Err(TreeError::Page(PageError::UnexpectedKind {
+                        expected: PageKind::Data,
+                        actual: view.header.kind,
+                    }));
+                }
                 let start_i = view.lower_bound(&lo);
                 for i in start_i..view.len() {
                     if view.entry_tag(i) != crate::key::KeyTag::FlatAccount {
                         continue;
                     }
-                    let (k, v) = view.entry(i);
+                    let k = view.key_at(i);
                     if k > hi {
                         break;
                     }
-                    on_account(k, v);
+                    view.with_value_at(i, |v| on_account(k, v));
                 }
             }
         }
@@ -3762,7 +3888,7 @@ fn collect_single_range_leaves_ordered(
                     });
                 }
                 match view.header.kind {
-                    PageKind::Data => Ok(ResolvedNode::Leaf(page_ref)),
+                    PageKind::Data | PageKind::DataV5 => Ok(ResolvedNode::Leaf(page_ref)),
                     PageKind::Branch | PageKind::BranchV3 => {
                         let child_lvl = view.header.tree_level - 1;
                         let children = if account_only {
@@ -3842,7 +3968,7 @@ fn collect_single_range_leaves_ordered(
                 }
                 let lvl = view.header.tree_level;
                 let node = match view.header.kind {
-                    PageKind::Data => ResolvedNode::Leaf(page_ref),
+                    PageKind::Data | PageKind::DataV5 => ResolvedNode::Leaf(page_ref),
                     PageKind::Branch | PageKind::BranchV3 => {
                         let child_lvl = lvl - 1;
                         let children = if account_only {
@@ -4057,7 +4183,7 @@ pub fn collect_range_leaves_frontier(
                     });
                 }
                 match view.header.kind {
-                    PageKind::Data => {
+                    PageKind::Data | PageKind::DataV5 => {
                         out_leaves.push(page_ref);
                         Ok(())
                     }
@@ -4173,7 +4299,7 @@ pub fn collect_range_leaves_frontier(
                 }
                 let lvl = view.header.tree_level;
                 match view.header.kind {
-                    PageKind::Data => {
+                    PageKind::Data | PageKind::DataV5 => {
                         out_leaves.push(page_ref);
                     }
                     PageKind::Branch | PageKind::BranchV3 => {
@@ -4360,7 +4486,7 @@ pub fn collect_keys_leaves_frontier(
                     });
                 }
                 match view.header.kind {
-                    PageKind::Data => {
+                    PageKind::Data | PageKind::DataV5 => {
                         for &(_, _, pos) in &frontier[run_start..run_end] {
                             out_leaves[pos] = Some(page_ref);
                         }
@@ -4445,7 +4571,7 @@ pub fn collect_keys_leaves_frontier(
                 }
                 let lvl = view.header.tree_level;
                 match view.header.kind {
-                    PageKind::Data => {
+                    PageKind::Data | PageKind::DataV5 => {
                         for &(_, _, pos) in &frontier[run_start..run_end] {
                             out_leaves[pos] = Some(page_ref);
                         }
@@ -4542,13 +4668,19 @@ pub fn admit_missing_leaves(
                                     Ok(p) => Arc::clone(p),
                                     Err(e) => return Err(TreeError::Io(e.clone_kind())),
                                 };
-                                let _ = KvPageView::decode(
+                                let view = KvPageView::decode(
                                     &page,
                                     Some(*lref),
-                                    Some(PageKind::Data),
+                                    None,
                                     Some(max_next_id),
                                 )
                                 .map_err(TreeError::Page)?;
+                                if !view.is_data() {
+                                    return Err(TreeError::Page(PageError::UnexpectedKind {
+                                        expected: PageKind::Data,
+                                        actual: view.header.kind,
+                                    }));
+                                }
                                 ok_pages.push((*lref, page));
                             }
                             Ok(ok_pages)
@@ -4579,8 +4711,14 @@ pub fn admit_missing_leaves(
 
     for (lref, outcome) in pairs {
         let page = outcome.map_err(TreeError::Io)?;
-        let _ = KvPageView::decode(&page, Some(lref), Some(PageKind::Data), Some(max_next_id))
+        let view = KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
             .map_err(TreeError::Page)?;
+        if !view.is_data() {
+            return Err(TreeError::Page(PageError::UnexpectedKind {
+                expected: PageKind::Data,
+                actual: view.header.kind,
+            }));
+        }
         cache.insert_arc(
             CacheKey {
                 instance_id,
@@ -4673,12 +4811,18 @@ where
             .map_err(E::from)?;
         for (lref, outcome) in leaf_batch.drain(..).zip(batch.outcomes) {
             let page = outcome.map_err(TreeError::Io).map_err(E::from)?;
-            let view = KvPageView::decode(&page, Some(lref), Some(PageKind::Data), Some(max_next_id))
+            let view = KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
                 .map_err(TreeError::Page)
                 .map_err(E::from)?;
+            if !view.is_data() {
+                return Err(E::from(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Data,
+                    actual: view.header.kind,
+                })));
+            }
             for i in 0..view.len() {
-                let (k, v) = view.entry(i);
-                on_entry(k, v)?;
+                let k = view.key_at(i);
+                view.with_value_at(i, |v| on_entry(k, v))?;
             }
         }
         Ok(())
@@ -4715,10 +4859,10 @@ where
             .map_err(TreeError::Page)
             .map_err(E::from)?;
         match root_view.header.kind {
-            PageKind::Data => {
+            PageKind::Data | PageKind::DataV5 => {
                 for i in 0..root_view.len() {
-                    let (k, v) = root_view.entry(i);
-                    on_entry(k, v)?;
+                    let k = root_view.key_at(i);
+                    root_view.with_value_at(i, |v| on_entry(k, v))?;
                 }
                 return Ok(());
             }
@@ -4820,7 +4964,7 @@ pub fn collect_root_subtrees(
     }
     let root_view = KvPageView::decode(&root_page, Some(physical_root), None, Some(max_next_id))?;
     match root_view.header.kind {
-        PageKind::Data => Ok((vec![(physical_root, 0)], false)),
+        PageKind::Data | PageKind::DataV5 => Ok((vec![(physical_root, 0)], false)),
         PageKind::Branch | PageKind::BranchV3 => {
             let child_lvl = root_view.header.tree_level - 1;
             let mut children = Vec::with_capacity(root_view.len() + 1);
@@ -4867,12 +5011,18 @@ where
             .map_err(E::from)?;
         for (lref, outcome) in leaf_batch.drain(..).zip(batch.outcomes) {
             let page = outcome.map_err(TreeError::Io).map_err(E::from)?;
-            let view = KvPageView::decode(&page, Some(lref), Some(PageKind::Data), Some(max_next_id))
+            let view = KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
                 .map_err(TreeError::Page)
                 .map_err(E::from)?;
+            if !view.is_data() {
+                return Err(E::from(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Data,
+                    actual: view.header.kind,
+                })));
+            }
             for i in 0..view.len() {
-                let (k, v) = view.entry(i);
-                on_entry(k, v)?;
+                let k = view.key_at(i);
+                view.with_value_at(i, |v| on_entry(k, v))?;
             }
         }
         Ok(())
@@ -4967,10 +5117,10 @@ fn dump_recursive(
     }
     let view = KvPageView::decode(&page, Some(page_ref), None, Some(max_next_id))?;
     match view.header.kind {
-        PageKind::Data => {
+        PageKind::Data | PageKind::DataV5 => {
             for i in 0..view.len() {
-                let (k, v) = view.entry(i);
-                out.push((k, v.to_vec()));
+                let k = view.key_at(i);
+                view.with_value_at(i, |v| out.push((k, v.to_vec())));
             }
         }
         PageKind::Branch | PageKind::BranchV3 => {

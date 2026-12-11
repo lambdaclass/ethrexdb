@@ -851,6 +851,73 @@ impl EthrexStateStore {
         Ok((Self::new(Arc::new(db)), stats, root))
     }
 
+    /// Create a brand-new Format v5 (`FORMAT_MAJOR_V5 = 5`, dual-tree pure flat `physical_root` +
+    /// pure compact Merkle `merkle_root` + `PageKind::DataV5` per-page key prefix & row
+    /// compression) database at `path` using buffered Linux `io_uring` (`64 / 4`).
+    pub fn create_v5_buffered_path(path: &Path, config: Config, genesis: BlockId) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new_buffered(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
+        Ok(Self::new(Arc::new(Database::create_v5(
+            store, config, genesis,
+        )?)))
+    }
+
+    /// Create a brand-new Format v5 (`FORMAT_MAJOR_V5 = 5`) database at `path` using strict
+    /// `O_DIRECT` Linux `io_uring` (`64 / 4`).
+    pub fn create_v5_direct_path(path: &Path, config: Config, genesis: BlockId) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
+        Ok(Self::new(Arc::new(Database::create_v5(
+            store, config, genesis,
+        )?)))
+    }
+
+    /// Stream a sorted mainnet/testnet flat-state iterator directly into a new Format v5 dual-tree
+    /// `DataV5`-compressed database at `path` in constant `O(1/4096)` RAM using buffered Linux
+    /// `io_uring` (`64 / 4`).
+    pub fn bulk_load_v5_streaming_path<I, E>(
+        path: &Path,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        bulk_config: BulkConfig,
+        sorted_accounts: I,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        I: IntoIterator<Item = std::result::Result<BulkFlatAccount, E>>,
+        BulkError: From<E>,
+    {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new_buffered(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
+        let (db, stats, root) = Database::bulk_load_v5_streaming(
+            store,
+            config,
+            block_number,
+            block_hash,
+            bulk_config,
+            sorted_accounts,
+        )?;
+        Ok((Self::new(Arc::new(db)), stats, root))
+    }
+
     /// Stream a sorted mainnet/testnet flat-state iterator directly into a new Format v2 database
     /// at `path` in constant `O(1/4096)` RAM using buffered Linux `io_uring` (`64 / 4`).
     pub fn bulk_load_v2_streaming_path<I, E>(

@@ -18,10 +18,11 @@ use crate::codec::{AccountState, CodecError, FlatAccountRow, FlatStorageRow, Nod
 use crate::io::{IoError, PageStore, WritePage};
 use crate::key::{AccountHash, DbKey, EMPTY_TRIE_HASH, H256, KeyError, KeyTag, NibblePath, SlotHash, U256};
 use crate::page::{
-    AlignedPage, BRANCH_V3_SLOT_BYTES, DIR_SLOT_BYTES, FANOUT_USED_BYTES, FanOutPage,
-    ORDINARY_HEADER_LEN, PAGE_REF_48_BYTES, PAGE_SIZE, PageError, PageId, PageRef,
-    encode_branch_page_for_format, encode_data_page, encoded_branch_page_bytes_for_format,
-    encoded_directory_page_bytes, fanout_bucket_for_key,
+    AlignedPage, BRANCH_V3_SLOT_BYTES, DATA_V5_SLOT_BYTES, DIR_SLOT_BYTES, FANOUT_USED_BYTES,
+    FanOutPage, ORDINARY_HEADER_LEN, PAGE_REF_48_BYTES, PAGE_SIZE, PageError, PageId, PageRef,
+    encode_branch_page_for_format, encode_data_page_for_format,
+    encoded_branch_page_bytes_for_format, encoded_data_page_bytes_for_format,
+    fanout_bucket_for_key, v5_encoded_value_len,
 };
 
 /// Default target fill factor for bulk-loaded leaf `DataPage`s (leaving ~12% headroom for
@@ -281,14 +282,16 @@ struct LeafBuffer {
     entries: Vec<(DbKey, Vec<u8>)>,
     prefix_len: usize,
     encoded_bytes: usize,
+    compact_v5: bool,
 }
 
 impl LeafBuffer {
-    fn new() -> Self {
+    fn new(compact_v5: bool) -> Self {
         Self {
-            entries: Vec::with_capacity(64),
+            entries: Vec::with_capacity(if compact_v5 { 96 } else { 64 }),
             prefix_len: 0,
             encoded_bytes: ORDINARY_HEADER_LEN,
+            compact_v5,
         }
     }
 
@@ -297,8 +300,32 @@ impl LeafBuffer {
         self.entries.is_empty()
     }
 
-    /// Exact encoded byte size of this leaf if `(key, val_len)` were appended.
-    fn projected_bytes_with(&self, key: DbKey, val_len: usize) -> usize {
+    /// Exact encoded byte size of this leaf if `(key, val)` were appended.
+    fn projected_bytes_with(&self, key: DbKey, val: &[u8]) -> usize {
+        if self.compact_v5 {
+            if self.entries.is_empty() {
+                return encoded_data_page_bytes_for_format(true, 1, |_| (key, val));
+            }
+            let first_path = self.entries[0].0.path;
+            let new_prefix_len = first_path.common_prefix_len(&key.path);
+            if new_prefix_len == self.prefix_len && new_prefix_len > 60 {
+                // Fast O(1) path: single-contract / deep-prefix page (owner dict never active).
+                let suffix_nibbles = key.path.len() - new_prefix_len;
+                return self.encoded_bytes
+                    + DATA_V5_SLOT_BYTES
+                    + suffix_nibbles.div_ceil(2)
+                    + v5_encoded_value_len(key.tag, val);
+            }
+            let n = self.entries.len();
+            return encoded_data_page_bytes_for_format(true, n + 1, |i| {
+                if i < n {
+                    (self.entries[i].0, self.entries[i].1.as_slice())
+                } else {
+                    (key, val)
+                }
+            });
+        }
+        let val_len = val.len();
         if self.entries.is_empty() {
             return ORDINARY_HEADER_LEN + key.path.packed_len() + DIR_SLOT_BYTES + val_len;
         }
@@ -430,6 +457,7 @@ struct StreamingTreeBuilder<'a> {
     branch_target_bytes: usize,
     write_batch_pages: usize,
     compact_v3: bool,
+    compact_v5: bool,
     skip_storage_owner_check: bool,
 
     next_id: Rc<Cell<PageId>>,
@@ -471,17 +499,20 @@ impl<'a> StreamingTreeBuilder<'a> {
             expected_state_root,
             config,
             compact_v3,
+            false,
             Rc::new(Cell::new(2)),
             false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_shared_id(
         store: &'a dyn PageStore,
         generation: u64,
         expected_state_root: H256,
         config: BulkConfig,
         compact_v3: bool,
+        compact_v5: bool,
         next_id: Rc<Cell<PageId>>,
         skip_storage_owner_check: bool,
     ) -> Result<Self, BulkError> {
@@ -494,13 +525,14 @@ impl<'a> StreamingTreeBuilder<'a> {
             branch_target_bytes,
             write_batch_pages,
             compact_v3,
+            compact_v5,
             skip_storage_owner_check,
             next_id,
             write_buf: Vec::with_capacity(write_batch_pages),
             last_key: None,
             current_owner: None,
             leaf_pending_prev: None,
-            leaf_current: LeafBuffer::new(),
+            leaf_current: LeafBuffer::new(compact_v5),
             leaf_emitted_any: false,
             branches: Vec::new(),
             entries: 0,
@@ -552,7 +584,7 @@ impl<'a> StreamingTreeBuilder<'a> {
             });
         }
         let single_needed =
-            ORDINARY_HEADER_LEN + key.path.packed_len() + DIR_SLOT_BYTES + value.len();
+            encoded_data_page_bytes_for_format(self.compact_v5, 1, |_| (key, value.as_slice()));
         if single_needed > PAGE_SIZE {
             return Err(BulkError::EntryTooLarge {
                 key: Box::new(key),
@@ -564,7 +596,7 @@ impl<'a> StreamingTreeBuilder<'a> {
         self.entries += 1;
         self.logical_bytes += (key.path.packed_len() + 1 + value.len()) as u64;
 
-        let projected = self.leaf_current.projected_bytes_with(key, value.len());
+        let projected = self.leaf_current.projected_bytes_with(key, &value);
         if !self.leaf_current.is_empty() && projected > self.leaf_target_bytes {
             // Seal `leaf_current`. If we already had a `leaf_pending_prev`, emit it now!
             let sealed = self.leaf_current.take();
@@ -573,7 +605,7 @@ impl<'a> StreamingTreeBuilder<'a> {
                 self.leaf_emitted_any = true;
                 self.push_to_branch(0, summary)?;
             }
-            let fresh_projected = self.leaf_current.projected_bytes_with(key, value.len());
+            let fresh_projected = self.leaf_current.projected_bytes_with(key, &value);
             self.leaf_current.push(key, value, fresh_projected);
         } else {
             self.leaf_current.push(key, value, projected);
@@ -668,7 +700,7 @@ impl<'a> StreamingTreeBuilder<'a> {
     fn emit_leaf_page(&mut self, entries: &[(DbKey, Vec<u8>)]) -> Result<ChildSummary, BulkError> {
         let own_ref = self.alloc_ref();
         let slices: Vec<(DbKey, &[u8])> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
-        let page = encode_data_page(own_ref, &slices)?;
+        let page = encode_data_page_for_format(self.compact_v5, own_ref, &slices)?;
         let used = used_bytes_of_page(&page);
         self.leaf_pages += 1;
         self.leaf_used_bytes += used as u64;
@@ -758,7 +790,7 @@ impl<'a> StreamingTreeBuilder<'a> {
             (emitted_any, Some(prev_leaf)) => {
                 let mut combined = prev_leaf;
                 combined.extend(cur_leaf);
-                let combined_bytes = data_entries_encoded_bytes(&combined);
+                let combined_bytes = data_entries_encoded_bytes(&combined, self.compact_v5);
                 if combined_bytes <= PAGE_SIZE {
                     let summary = self.emit_leaf_page(&combined)?;
                     if !emitted_any {
@@ -768,7 +800,7 @@ impl<'a> StreamingTreeBuilder<'a> {
                         None
                     }
                 } else {
-                    let split = choose_balanced_leaf_split(&combined)?;
+                    let split = choose_balanced_leaf_split(&combined, self.compact_v5)?;
                     let left_summary = self.emit_leaf_page(&combined[..split])?;
                     let right_summary = self.emit_leaf_page(&combined[split..])?;
                     self.push_to_branch(0, left_summary)?;
@@ -838,7 +870,7 @@ impl<'a> StreamingTreeBuilder<'a> {
                 ));
             }
             let own_ref = self.alloc_ref();
-            let page = encode_data_page(own_ref, &[])?;
+            let page = encode_data_page_for_format(self.compact_v5, own_ref, &[])?;
             self.leaf_pages = 1;
             self.leaf_used_bytes = ORDINARY_HEADER_LEN as u64;
             self.enqueue_page(own_ref.id, page)?;
@@ -1006,16 +1038,50 @@ where
     builder.finish_stats(root_ref, tree_height, start)
 }
 
-/// Format v4 (`FORMAT_MAJOR_V4 = 4`) single-pass dual-tree streaming bulk loader:
-/// routes pure flat state (`Tag 1 FlatAccount`, `Tag 3 FlatStorage`) into `physical_root`
-/// (`256`-way `FanOutPage` + compact `BranchV3`) AND pure compact Merkle anchors (`Tag 4`, `Tag 5`)
-/// into dedicated `merkle_root` (`256`-way `FanOutPage` + compact `BranchV3`, `H ~ 3`) sharing one
-/// contiguous `PageId` counter in `O(height)` RAM!
+/// Format v4 (`FORMAT_MAJOR_V4 = 4`) and Format v5 (`FORMAT_MAJOR_V5 = 5`) single-pass dual-tree
+/// streaming bulk loader: routes pure flat state (`Tag 1 FlatAccount`, `Tag 3 FlatStorage`) into
+/// `physical_root` (`256`-way `FanOutPage` + compact `BranchV3`) AND pure compact Merkle anchors
+/// (`Tag 4`, `Tag 5`) into dedicated `merkle_root` (`256`-way `FanOutPage` + compact `BranchV3`,
+/// `H ~ 3`) sharing one contiguous `PageId` counter in `O(height)` RAM!
+///
+/// When `compact_v5 == true` (Format v5), leaf pages are encoded as `PageKind::DataV5` with
+/// in-page Owner Dictionary, 4-byte slots, 0-byte `gen == 1` elision, and trailing-zero `U256`
+/// trimming.
 pub(crate) fn bulk_load_v4_dual_into_store<I, E>(
     store: &dyn PageStore,
     generation: u64,
     expected_state_root: H256,
     config: BulkConfig,
+    iter: I,
+) -> Result<BulkBuildOutputV4, BulkError>
+where
+    I: IntoIterator<Item = Result<(DbKey, Vec<u8>), E>>,
+    BulkError: From<E>,
+{
+    bulk_load_dual_into_store(store, generation, expected_state_root, config, false, iter)
+}
+
+/// Format v5 (`FORMAT_MAJOR_V5 = 5`) dual-tree streaming bulk loader (`PageKind::DataV5` leaves).
+pub(crate) fn bulk_load_v5_dual_into_store<I, E>(
+    store: &dyn PageStore,
+    generation: u64,
+    expected_state_root: H256,
+    config: BulkConfig,
+    iter: I,
+) -> Result<BulkBuildOutputV4, BulkError>
+where
+    I: IntoIterator<Item = Result<(DbKey, Vec<u8>), E>>,
+    BulkError: From<E>,
+{
+    bulk_load_dual_into_store(store, generation, expected_state_root, config, true, iter)
+}
+
+fn bulk_load_dual_into_store<I, E>(
+    store: &dyn PageStore,
+    generation: u64,
+    expected_state_root: H256,
+    config: BulkConfig,
+    compact_v5: bool,
     iter: I,
 ) -> Result<BulkBuildOutputV4, BulkError>
 where
@@ -1030,6 +1096,7 @@ where
         expected_state_root,
         config,
         true,
+        compact_v5,
         Rc::clone(&shared_next_id),
         false,
     )?;
@@ -1039,6 +1106,7 @@ where
         EMPTY_TRIE_HASH,
         config,
         true,
+        compact_v5,
         Rc::clone(&shared_next_id),
         true,
     )?;
@@ -1194,8 +1262,10 @@ fn used_bytes_of_page(page: &AlignedPage) -> usize {
     PAGE_SIZE - (hi - lo)
 }
 
-fn data_entries_encoded_bytes(entries: &[(DbKey, Vec<u8>)]) -> usize {
-    encoded_directory_page_bytes(entries.len(), |i| (entries[i].0, entries[i].1.len()))
+fn data_entries_encoded_bytes(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> usize {
+    encoded_data_page_bytes_for_format(compact_v5, entries.len(), |i| {
+        (entries[i].0, entries[i].1.as_slice())
+    })
 }
 
 fn branch_children_encoded_bytes(children: &[ChildSummary], compact_v3: bool) -> usize {
@@ -1208,14 +1278,17 @@ fn branch_children_encoded_bytes(children: &[ChildSummary], compact_v3: bool) ->
     encoded_branch_page_bytes_for_format(compact_v3, fences.len(), |i| fences[i])
 }
 
-fn choose_balanced_leaf_split(entries: &[(DbKey, Vec<u8>)]) -> Result<usize, BulkError> {
+fn choose_balanced_leaf_split(
+    entries: &[(DbKey, Vec<u8>)],
+    compact_v5: bool,
+) -> Result<usize, BulkError> {
     let mut best: Option<(usize, usize)> = None;
     for split in 1..entries.len() {
-        let left_bytes = data_entries_encoded_bytes(&entries[..split]);
+        let left_bytes = data_entries_encoded_bytes(&entries[..split], compact_v5);
         if left_bytes > PAGE_SIZE {
             break;
         }
-        let right_bytes = data_entries_encoded_bytes(&entries[split..]);
+        let right_bytes = data_entries_encoded_bytes(&entries[split..], compact_v5);
         if right_bytes <= PAGE_SIZE {
             let max_side = left_bytes.max(right_bytes);
             match best {
@@ -1226,7 +1299,7 @@ fn choose_balanced_leaf_split(entries: &[(DbKey, Vec<u8>)]) -> Result<usize, Bul
         }
     }
     best.map(|(_, s)| s).ok_or(BulkError::Page(PageError::PageOverflow {
-        needed: data_entries_encoded_bytes(entries),
+        needed: data_entries_encoded_bytes(entries, compact_v5),
     }))
 }
 

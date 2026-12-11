@@ -18,7 +18,7 @@ use thiserror::Error;
 use crate::alloc::{AllocError, AuditReport, EpochAllocator, audit_partition};
 use crate::bulk::{
     BulkConfig, BulkError, BulkLoadStats, BulkRecord, bulk_load_into_store,
-    bulk_load_v3_into_store, bulk_load_v4_dual_into_store,
+    bulk_load_v3_into_store, bulk_load_v4_dual_into_store, bulk_load_v5_dual_into_store,
 };
 use crate::cache::{CacheStats, FastBuildHasher, S3FifoPageCache};
 use crate::codec::{
@@ -43,8 +43,8 @@ use crate::merkle_v2::{
     prefix_from_bucket_index,
 };
 use crate::page::{
-    AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FORMAT_MAJOR_V4, FanOutPageView,
-    KvPageView, PAGE_SIZE, PageError, PageKind, PageRef, RootPage,
+    AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FORMAT_MAJOR_V4, FORMAT_MAJOR_V5,
+    FanOutPageView, KvPageView, PAGE_SIZE, PageError, PageKind, PageRef, RootPage,
 };
 use crate::ring::{
     BlockId, CommitOverlay, DiskVersion, OverlayHit, Published, ReorgRing, RingError,
@@ -1595,10 +1595,12 @@ impl DbInner {
         let mut next_alloc = ckpt.allocator.clone();
 
         // Step 1: CoW tree update + non-recursive free-list chain build + ensure_len.
-        // In Format v4 (`FORMAT_MAJOR_V4 = 4`), partition `sorted_ops` into pure flat state
-        // (`physical_root`) and pure compact Merkle anchors (`merkle_root`) sharing `next_alloc`.
+        // In Format v4/v5 (`format_major >= FORMAT_MAJOR_V4`), partition `sorted_ops` into pure
+        // flat state (`physical_root`) and pure compact Merkle anchors (`merkle_root`) sharing
+        // `next_alloc`. Format v5 additionally encodes leaf pages as `PageKind::DataV5`.
+        let compact_v5 = self.format_major >= FORMAT_MAJOR_V5;
         let (new_physical_root, new_merkle_root, mut all_dirty_pages, all_retired_pages, metrics, merkle_dirty_start) =
-            if self.format_major == FORMAT_MAJOR_V4 {
+            if self.format_major >= FORMAT_MAJOR_V4 {
                 let mut flat_ops = Vec::with_capacity(sorted_ops.len());
                 let mut merkle_ops = Vec::with_capacity(sorted_ops.len() / 2);
                 for (k, op) in sorted_ops {
@@ -1631,7 +1633,7 @@ impl DbInner {
                     }
                 }
                 let flat_out = if !flat_ops.is_empty() || !wiped_owners.is_empty() {
-                    tree::apply_mutations(
+                    tree::apply_mutations_for_format(
                         base_disk.physical_root,
                         base_disk.next_id,
                         &wiped_owners,
@@ -1641,6 +1643,7 @@ impl DbInner {
                         &mut next_alloc,
                         new_gen,
                         safe_floor,
+                        compact_v5,
                     )?
                 } else {
                     tree::TreeCommitOutput {
@@ -1651,7 +1654,7 @@ impl DbInner {
                     }
                 };
                 let merkle_out = if !merkle_ops.is_empty() || !wiped_owners.is_empty() {
-                    tree::apply_mutations(
+                    tree::apply_mutations_for_format(
                         base_disk.merkle_root,
                         base_disk.next_id,
                         &wiped_owners,
@@ -1661,6 +1664,7 @@ impl DbInner {
                         &mut next_alloc,
                         new_gen,
                         safe_floor,
+                        compact_v5,
                     )?
                 } else {
                     tree::TreeCommitOutput {
@@ -1800,7 +1804,7 @@ impl DbInner {
                         Arc::new(page),
                         level,
                     );
-                } else if kind == PageKind::Data as u8 {
+                } else if kind == PageKind::Data as u8 || kind == PageKind::DataV5 as u8 {
                     let is_merkle_leaf = idx >= merkle_dirty_start;
                     let admit = if is_merkle_leaf {
                         if merkle_leaves_admitted < 512 {
@@ -2163,7 +2167,8 @@ impl DbInner {
         let tail_before = ckpt.allocator.tail_reclaimed_pages();
         let mut next_alloc = ckpt.allocator.clone();
 
-        let (flat_out_opt, flat_scanned, flat_merged) = tree::compact_underfilled(
+        let compact_v5 = self.format_major >= FORMAT_MAJOR_V5;
+        let (flat_out_opt, flat_scanned, flat_merged) = tree::compact_underfilled_for_format(
             base_disk.physical_root,
             base_disk.next_id,
             target_fill_pct,
@@ -2173,10 +2178,11 @@ impl DbInner {
             &mut next_alloc,
             new_gen,
             safe_floor,
+            compact_v5,
         )?;
-        let (merkle_out_opt, merkle_scanned, merkle_merged) = if self.format_major == FORMAT_MAJOR_V4
+        let (merkle_out_opt, merkle_scanned, merkle_merged) = if self.format_major >= FORMAT_MAJOR_V4
         {
-            tree::compact_underfilled(
+            tree::compact_underfilled_for_format(
                 base_disk.merkle_root,
                 base_disk.next_id,
                 target_fill_pct,
@@ -2186,6 +2192,7 @@ impl DbInner {
                 &mut next_alloc,
                 new_gen,
                 safe_floor,
+                compact_v5,
             )?
         } else {
             (None, 0, 0)
@@ -2207,7 +2214,7 @@ impl DbInner {
         let new_physical_root = flat_out_opt
             .as_ref()
             .map_or(base_disk.physical_root, |o| o.new_root);
-        let new_merkle_root = if self.format_major == FORMAT_MAJOR_V4 {
+        let new_merkle_root = if self.format_major >= FORMAT_MAJOR_V4 {
             merkle_out_opt
                 .as_ref()
                 .map_or(base_disk.merkle_root, |o| o.new_root)
@@ -2944,7 +2951,28 @@ impl Database {
     pub fn create_v4(
         store: Arc<dyn PageStore>,
         config: Config,
+        genesis: BlockId,
+    ) -> Result<Self> {
+        Self::create_dual_tree_with_major(store, config, genesis, FORMAT_MAJOR_V4)
+    }
+
+    /// Create an empty Format v5 (`FORMAT_MAJOR_V5 = 5`) database: combines Format v4's dual-tree
+    /// pure flat + pure compact Merkle architecture with `PageKind::DataV5` per-page key prefix &
+    /// row compression (in-page Owner Dictionary, 4-byte directory slots, 0-byte `gen == 1`
+    /// elision / LEB128 varint gen, and trailing-zero `U256` trimming).
+    pub fn create_v5(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        genesis: BlockId,
+    ) -> Result<Self> {
+        Self::create_dual_tree_with_major(store, config, genesis, FORMAT_MAJOR_V5)
+    }
+
+    fn create_dual_tree_with_major(
+        store: Arc<dyn PageStore>,
+        config: Config,
         mut genesis: BlockId,
+        format_major: u16,
     ) -> Result<Self> {
         genesis.state_root = EMPTY_TRIE_HASH;
         let lease = StoreLease::try_acquire(store.instance_id())?;
@@ -2992,7 +3020,7 @@ impl Database {
             next_id,
             merkle_root: built_merkle.new_root,
         };
-        let encoded_root = root_page.encode_with_major(FORMAT_MAJOR_V4)?;
+        let encoded_root = root_page.encode_with_major(format_major)?;
         store.write_pages(&[WritePage {
             id: 0,
             data: &encoded_root,
@@ -3028,7 +3056,7 @@ impl Database {
             total_checkpoints: 0,
         };
 
-        Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V4)
+        Self::from_parts(store, cache, ring, config, ckpt, lease, format_major)
     }
 
     /// True single-pass `O(1/4096)` streaming bulk loader for Format v4 (`FORMAT_MAJOR_V4 = 4`):
@@ -3041,6 +3069,57 @@ impl Database {
         block_hash: H256,
         bulk_config: BulkConfig,
         sorted_accounts: I,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        I: IntoIterator<Item = std::result::Result<BulkFlatAccount, E>>,
+        BulkError: From<E>,
+    {
+        Self::bulk_load_dual_streaming_with_major(
+            store,
+            config,
+            block_number,
+            block_hash,
+            bulk_config,
+            sorted_accounts,
+            FORMAT_MAJOR_V4,
+        )
+    }
+
+    /// True single-pass `O(1/4096)` streaming bulk loader for Format v5 (`FORMAT_MAJOR_V5 = 5`):
+    /// dual-tree `physical_root` + `merkle_root` with `PageKind::DataV5` per-page key prefix &
+    /// row compression (in-page Owner Dictionary, 4-byte slots, 0-byte `gen == 1` elision, and
+    /// trailing-zero `U256` trimming).
+    pub fn bulk_load_v5_streaming<I, E>(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        bulk_config: BulkConfig,
+        sorted_accounts: I,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        I: IntoIterator<Item = std::result::Result<BulkFlatAccount, E>>,
+        BulkError: From<E>,
+    {
+        Self::bulk_load_dual_streaming_with_major(
+            store,
+            config,
+            block_number,
+            block_hash,
+            bulk_config,
+            sorted_accounts,
+            FORMAT_MAJOR_V5,
+        )
+    }
+
+    fn bulk_load_dual_streaming_with_major<I, E>(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        bulk_config: BulkConfig,
+        sorted_accounts: I,
+        format_major: u16,
     ) -> Result<(Self, BulkLoadStats, H256)>
     where
         I: IntoIterator<Item = std::result::Result<BulkFlatAccount, E>>,
@@ -3062,13 +3141,23 @@ impl Database {
             true,
         );
 
-        let built = bulk_load_v4_dual_into_store::<_, BulkError>(
-            store.as_ref(),
-            0,
-            EMPTY_TRIE_HASH,
-            bulk_config,
-            stream,
-        )?;
+        let built = if format_major >= FORMAT_MAJOR_V5 {
+            bulk_load_v5_dual_into_store::<_, BulkError>(
+                store.as_ref(),
+                0,
+                EMPTY_TRIE_HASH,
+                bulk_config,
+                stream,
+            )?
+        } else {
+            bulk_load_v4_dual_into_store::<_, BulkError>(
+                store.as_ref(),
+                0,
+                EMPTY_TRIE_HASH,
+                bulk_config,
+                stream,
+            )?
+        };
 
         let level3 = std::mem::take(&mut *shared_level3.borrow_mut());
         let state_root = combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &level3);
@@ -3106,7 +3195,7 @@ impl Database {
             next_id,
             merkle_root: built.merkle_root,
         };
-        let encoded_root = root_page.encode_with_major(FORMAT_MAJOR_V4)?;
+        let encoded_root = root_page.encode_with_major(format_major)?;
         store.write_pages(&[WritePage {
             id: 0,
             data: &encoded_root,
@@ -3148,11 +3237,31 @@ impl Database {
             total_checkpoints: 0,
         };
 
-        let db = Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V4)?;
+        let db = Self::from_parts(store, cache, ring, config, ckpt, lease, format_major)?;
         if let Ok(mut guard) = db.inner.v2_anchor_cache.write() {
             *guard = (Some(preseeded_anchors), None);
         }
         Ok((db, built.stats, state_root))
+    }
+
+    /// Convenience bulk loader for Format v5 accepting an unsorted `Vec<BulkFlatAccount>`.
+    pub fn bulk_load_v5(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        bulk_config: BulkConfig,
+        mut flat_accounts: Vec<BulkFlatAccount>,
+    ) -> Result<(Self, BulkLoadStats, H256)> {
+        flat_accounts.sort_unstable_by_key(|(a, _, _)| *a);
+        Self::bulk_load_v5_streaming(
+            store,
+            config,
+            block_number,
+            block_hash,
+            bulk_config,
+            flat_accounts.into_iter().map(Ok::<_, BulkError>),
+        )
     }
 
     /// Convenience bulk loader for Format v4 accepting an unsorted `Vec<BulkFlatAccount>`.
@@ -3674,7 +3783,7 @@ impl Database {
             )?;
             root_view.header.tree_level
         };
-        let merkle_root_loaded = if format_major == FORMAT_MAJOR_V4 {
+        let merkle_root_loaded = if format_major >= FORMAT_MAJOR_V4 {
             let mbatch = store.read_pages(&[winner.merkle_root.id])?;
             let mpage = mbatch.outcomes.into_iter().next().unwrap()?;
             let mlevel = FanOutPageView::decode(
@@ -3788,6 +3897,13 @@ impl Database {
     #[inline]
     pub fn is_format_v4(&self) -> bool {
         self.inner.format_major == FORMAT_MAJOR_V4
+    }
+
+    /// Returns `true` if this database uses Format v5 (`FORMAT_MAJOR_V5 = 5`: dual-tree v4
+    /// architecture + `PageKind::DataV5` per-page key prefix & row compression).
+    #[inline]
+    pub fn is_format_v5(&self) -> bool {
+        self.inner.format_major == FORMAT_MAJOR_V5
     }
 
     /// Lock-free read snapshot acquisition.
@@ -8706,12 +8822,12 @@ fn parallel_fetch_storage_anchor_keys(
         let decoded = match snap.cache.get_with(ckey, |page| {
             let view = KvPageView::from_verified_cached_checked(page, lref)
                 .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
-            match view.get(&key) {
+            view.get_with(&key, |opt| match opt {
                 Some(bytes) => SubtreeSummary::decode_storage(bytes)
                     .map(Some)
                     .map_err(DbError::from),
                 None => Ok(None),
-            }
+            })
         }) {
             Some(res) => res?,
             None => {
@@ -9368,12 +9484,12 @@ fn parallel_fetch_state_anchor_keys(
         let decoded = match snap.cache.get_with(ckey, |page| {
             let view = KvPageView::from_verified_cached_checked(page, lref)
                 .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
-            match view.get(&key) {
+            view.get_with(&key, |opt| match opt {
                 Some(bytes) => SubtreeSummary::decode(bytes)
                     .map(Some)
                     .map_err(DbError::from),
                 None => Ok(None),
-            }
+            })
         }) {
             Some(res) => res?,
             None => {
@@ -13101,12 +13217,12 @@ fn build_v2_inline_merkle_overlay(
                             match snap.cache.get_with(ckey, |page| {
                                 let view = KvPageView::from_verified_cached_checked(page, lref)
                                     .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
-                                match view.get(&key) {
+                                view.get_with(&key, |opt| match opt {
                                     Some(bytes) => SubtreeSummary::decode_storage(bytes)
                                         .map(Some)
                                         .map_err(DbError::from),
                                     None => Ok(None),
-                                }
+                                })
                             }) {
                                 Some(res) => res?,
                                 None => {
@@ -13151,12 +13267,12 @@ fn build_v2_inline_merkle_overlay(
                             match snap.cache.get_with(ckey, |page| {
                                 let view = KvPageView::from_verified_cached_checked(page, lref)
                                     .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
-                                match view.get(&key) {
+                                view.get_with(&key, |opt| match opt {
                                     Some(bytes) => SubtreeSummary::decode(bytes)
                                         .map(Some)
                                         .map_err(DbError::from),
                                     None => Ok(None),
-                                }
+                                })
                             }) {
                                 Some(res) => res?,
                                 None => {

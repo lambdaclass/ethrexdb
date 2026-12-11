@@ -825,6 +825,12 @@ pub fn run_vopr_seed_v4(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String
     run_vopr_seed_inline_merkle(seed, vcfg, 4)
 }
 
+/// Run one deterministic VOPR simulation seed against **Format v5** (dual-tree v4 architecture +
+/// `PageKind::DataV5` per-page key prefix & row compression + `CheckpointActor`).
+pub fn run_vopr_seed_v5(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String> {
+    run_vopr_seed_inline_merkle(seed, vcfg, 5)
+}
+
 fn run_vopr_seed_inline_merkle(
     seed: u64,
     vcfg: VoprConfig,
@@ -843,6 +849,7 @@ fn run_vopr_seed_inline_merkle(
 
     let init_cfg = build_vopr_db_cfg(vcfg, &mut rng, false);
     let mut db = match format_major {
+        5 => Database::create_v5(store.clone(), init_cfg, genesis.block),
         4 => Database::create_v4(store.clone(), init_cfg, genesis.block),
         3 => Database::create_v3(store.clone(), init_cfg, genesis.block),
         _ => Database::create_v2(store.clone(), init_cfg, genesis.block),

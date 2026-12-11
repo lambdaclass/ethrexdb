@@ -137,7 +137,7 @@ fn parse_args() -> Args {
                     "session-v2" => Workload::SessionV2,
                     "deep-d6-v2" => Workload::DeepD6V2,
                     "v3-vs-v2" => Workload::V3VsV2,
-                    "v4-vs-v3" => Workload::V4VsV3,
+                    "v4-vs-v3" | "v5-vs-v4" => Workload::V4VsV3,
                     "m14" => Workload::M14,
                     other => panic!("unknown workload: {other}"),
                 };
@@ -2331,7 +2331,7 @@ fn run_v4_vs_v3(db_path: &Path, args: &Args) {
     bulk.sort_unstable_by_key(|(a, _, _)| *a);
     let bhash0 = keccak256(b"v4-vs-v3-genesis");
 
-    let run_one = |label: &str, v4: bool, path: &Path| -> H256 {
+    let run_one = |label: &str, major: u16, path: &Path| -> H256 {
         let _ = std::fs::remove_file(path);
         let store = open_store(args.backend, path, true, args.queue_depth, args.workers);
         let cfg = Config::default()
@@ -2342,8 +2342,8 @@ fn run_v4_vs_v3(db_path: &Path, args: &Args) {
             .async_checkpoint(true)
             .checkpoint_lag(16);
         let t0 = Instant::now();
-        let (db, bstats, init_root) = if v4 {
-            Database::bulk_load_v4_streaming(
+        let (db, bstats, init_root) = match major {
+            5 => Database::bulk_load_v5_streaming(
                 store,
                 cfg,
                 0,
@@ -2351,9 +2351,8 @@ fn run_v4_vs_v3(db_path: &Path, args: &Args) {
                 BulkConfig::default(),
                 bulk.iter().cloned().map(Ok::<_, ethrexdb::BulkError>),
             )
-            .expect("bulk_load_v4")
-        } else {
-            Database::bulk_load_v3_streaming(
+            .expect("bulk_load_v5"),
+            4 => Database::bulk_load_v4_streaming(
                 store,
                 cfg,
                 0,
@@ -2361,7 +2360,16 @@ fn run_v4_vs_v3(db_path: &Path, args: &Args) {
                 BulkConfig::default(),
                 bulk.iter().cloned().map(Ok::<_, ethrexdb::BulkError>),
             )
-            .expect("bulk_load_v3")
+            .expect("bulk_load_v4"),
+            _ => Database::bulk_load_v3_streaming(
+                store,
+                cfg,
+                0,
+                bhash0,
+                BulkConfig::default(),
+                bulk.iter().cloned().map(Ok::<_, ethrexdb::BulkError>),
+            )
+            .expect("bulk_load_v3"),
         };
         let bulk_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let mstats = db.merkle_tree_stats().expect("merkle stats");
@@ -2449,10 +2457,12 @@ fn run_v4_vs_v3(db_path: &Path, args: &Args) {
             None => "unified".to_string(),
         };
         println!(
-            "V4VsV3 [{label}] ({:?}, cache={}MiB) | bulk={bulk_ms:.0}ms size={:.2}MiB {m_desc} | cold_blk1={cold_ms:.2}ms (io_calls={cold_io_calls}, io_pages={cold_io_pages}) | steady p50={p50:.2}ms p95={p95:.2}ms (io_calls/blk={avg_calls:.1}, io_pages/blk={avg_pages:.1})",
+            "V5VsV4VsV3 [{label}] ({:?}, cache={}MiB) | bulk={bulk_ms:.0}ms size={:.2}MiB (leaves={}, branches={}) {m_desc} | cold_blk1={cold_ms:.2}ms (io_calls={cold_io_calls}, io_pages={cold_io_pages}) | steady p50={p50:.2}ms p95={p95:.2}ms (io_calls/blk={avg_calls:.1}, io_pages/blk={avg_pages:.1})",
             args.backend,
             args.cache_bytes / (1024 * 1024),
             bstats.physical_bytes as f64 / (1024.0 * 1024.0),
+            bstats.leaf_pages,
+            bstats.branch_pages,
         );
         db.shutdown().expect("shutdown");
         drop(db);
@@ -2462,9 +2472,12 @@ fn run_v4_vs_v3(db_path: &Path, args: &Args) {
 
     let p_v3 = db_path.with_extension("cmp_v3.dat");
     let p_v4 = db_path.with_extension("cmp_v4.dat");
-    let r3 = run_one("Format_v3", false, &p_v3);
-    let r4 = run_one("Format_v4", true, &p_v4);
+    let p_v5 = db_path.with_extension("cmp_v5.dat");
+    let r3 = run_one("Format_v3", 3, &p_v3);
+    let r4 = run_one("Format_v4", 4, &p_v4);
+    let r5 = run_one("Format_v5", 5, &p_v5);
     assert_eq!(r3, r4, "Format v3 and Format v4 final state roots MUST match!");
+    assert_eq!(r4, r5, "Format v4 and Format v5 final state roots MUST match!");
 }
 
 fn run_m14(db_path: &Path, args: &Args) {

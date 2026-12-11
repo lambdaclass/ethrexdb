@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ops::{Deref, DerefMut};
 
@@ -15,15 +16,29 @@ pub const FORMAT_MAJOR: u16 = 1;
 pub const FORMAT_MAJOR_V2: u16 = 2;
 pub const FORMAT_MAJOR_V3: u16 = 3;
 pub const FORMAT_MAJOR_V4: u16 = 4;
+/// Format v5 (`FORMAT_MAJOR_V5 = 5`): dual-tree pure flat `physical_root` + pure anchor
+/// `merkle_root` + 256-way `FanOutPage` + compact `BranchV3` + LeanStore-inspired prefix-compressed
+/// `DataV5` 4 KiB leaf pages (in-page Owner Dictionary deduplicating `AccountHash` across mixed
+/// contracts, `4 B` compact directory slots, 0-byte `storage_generation == 1` elision / LEB128
+/// varint gen, and trailing-zero `U256` trimming).
+pub const FORMAT_MAJOR_V5: u16 = 5;
 pub const FORMAT_MINOR: u16 = 0;
 pub const ROOT_HEADER_LEN: u16 = 192;
-/// Format v4 (`FORMAT_MAJOR_V4 = 4`) superblock header length: adds `merkle_root: PageRef` (`16 B`)
-/// at bytes `192..208` for the dedicated pure-anchor CoW Merkle subtree.
+/// Format v4/v5 superblock header length: adds `merkle_root: PageRef` (`16 B`) at bytes `192..208`
+/// for the dedicated pure-anchor CoW Merkle subtree.
 pub const ROOT_HEADER_LEN_V4: u16 = 208;
 pub const ORDINARY_HEADER_LEN: usize = 64;
 pub const DIR_SLOT_BYTES: usize = 6;
 /// Format v3 compact `BranchV3` directory slot: `[cell_off: u16, suffix_nibbles: u8, tag: u8]`.
 pub const BRANCH_V3_SLOT_BYTES: usize = 4;
+/// Format v5 compact `DataV5` directory slot: `[cell_off: u16, aux_byte: u8, meta: u8]`.
+/// Cell length is derived in O(1) from tight downward packing (`prev_cell_off - cell_off`).
+pub const DATA_V5_SLOT_BYTES: usize = 4;
+const DATA_V5_FLAG_OWNER_DICT: u8 = 0x08;
+const DATA_V5_FLAG_GEN_DEFAULT_1: u8 = 0x10;
+const DATA_V5_FLAG_GEN_VARINT: u8 = 0x20;
+const DATA_V5_FLAG_VAL_TZ: u8 = 0x40;
+const DATA_V5_RESERVED_MASK: u8 = 0x80;
 /// Format v3 compact 48-bit `(id, birth_generation)` `PageRef` (`1.0 Exabyte` address space,
 /// `2.8e14` checkpoints — full TigerBeetle misdirected & phantom write protection in 12 bytes!).
 pub const PAGE_REF_48_BYTES: usize = 12;
@@ -170,6 +185,21 @@ pub enum PageKind {
     FanOut = 4,
     /// Format v3 compact B+ branch page (`4 B` slot directory + `12 B` `PageRef48`, `+30–45%` fanout).
     BranchV3 = 5,
+    /// Format v5 prefix-compressed 4 KiB leaf page (in-page Owner Dictionary + `4 B` directory
+    /// slots + `gen == 1` 0-byte elision / LEB128 varint + trailing-zero `U256` trimming).
+    DataV5 = 6,
+}
+
+impl PageKind {
+    #[inline]
+    pub const fn is_data(self) -> bool {
+        matches!(self, Self::Data | Self::DataV5)
+    }
+
+    #[inline]
+    pub const fn is_branch(self) -> bool {
+        matches!(self, Self::Branch | Self::BranchV3)
+    }
 }
 
 impl TryFrom<u8> for PageKind {
@@ -184,6 +214,7 @@ impl TryFrom<u8> for PageKind {
             3 => Ok(Self::FreeList),
             4 => Ok(Self::FanOut),
             5 => Ok(Self::BranchV3),
+            6 => Ok(Self::DataV5),
             other => Err(PageError::InvalidKind(other)),
         }
     }
@@ -281,6 +312,7 @@ impl RootPage {
             && format_major != FORMAT_MAJOR_V2
             && format_major != FORMAT_MAJOR_V3
             && format_major != FORMAT_MAJOR_V4
+            && format_major != FORMAT_MAJOR_V5
         {
             return Err(PageError::UnsupportedVersion {
                 major: format_major,
@@ -294,7 +326,7 @@ impl RootPage {
         if !self.free_list_head.is_null() {
             validate_ordinary_ref(self.free_list_head, self.next_id, self.generation)?;
         }
-        let header_len = if format_major == FORMAT_MAJOR_V4 {
+        let header_len = if format_major >= FORMAT_MAJOR_V4 {
             validate_ordinary_ref(self.merkle_root, self.next_id, self.generation)?;
             ROOT_HEADER_LEN_V4
         } else {
@@ -323,7 +355,7 @@ impl RootPage {
         self.physical_root.encode(&mut b[152..168]);
         self.free_list_head.encode(&mut b[168..184]);
         b[184..192].copy_from_slice(&self.next_id.to_le_bytes());
-        if format_major == FORMAT_MAJOR_V4 {
+        if format_major >= FORMAT_MAJOR_V4 {
             self.merkle_root.encode(&mut b[192..208]);
         }
 
@@ -362,7 +394,8 @@ impl RootPage {
         if (major != FORMAT_MAJOR
             && major != FORMAT_MAJOR_V2
             && major != FORMAT_MAJOR_V3
-            && major != FORMAT_MAJOR_V4)
+            && major != FORMAT_MAJOR_V4
+            && major != FORMAT_MAJOR_V5)
             || minor != FORMAT_MINOR
         {
             return Err(PageError::UnsupportedVersion { major, minor });
@@ -384,7 +417,7 @@ impl RootPage {
         if b[13] != PAGE_SHIFT {
             return Err(PageError::InvalidPageShift(b[13]));
         }
-        let expected_header_len = if major == FORMAT_MAJOR_V4 {
+        let expected_header_len = if major >= FORMAT_MAJOR_V4 {
             ROOT_HEADER_LEN_V4
         } else {
             ROOT_HEADER_LEN
@@ -413,7 +446,7 @@ impl RootPage {
         let physical_root = PageRef::decode(&b[152..168]);
         let free_list_head = PageRef::decode(&b[168..184]);
         let next_id = u64::from_le_bytes(b[184..192].try_into().unwrap());
-        let merkle_root = if major == FORMAT_MAJOR_V4 {
+        let merkle_root = if major >= FORMAT_MAJOR_V4 {
             PageRef::decode(&b[192..208])
         } else {
             PageRef::NULL
@@ -426,7 +459,7 @@ impl RootPage {
         if !free_list_head.is_null() {
             validate_ordinary_ref(free_list_head, next_id, generation)?;
         }
-        if major == FORMAT_MAJOR_V4 {
+        if major >= FORMAT_MAJOR_V4 {
             validate_ordinary_ref(merkle_root, next_id, generation)?;
         }
 
@@ -1062,6 +1095,440 @@ pub fn encode_branch_v3_page(
     Ok(page)
 }
 
+/// Encode a sorted `DataPage` (level 0) using either Format v1–v4 (`Data`) or Format v5
+/// prefix-compressed (`DataV5`: in-page Owner Dictionary + `4 B` slots + `gen == 1` 0-byte elision
+/// / LEB128 varint + trailing-zero `U256` trimming).
+pub fn encode_data_page_for_format(
+    compact_v5: bool,
+    own_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+) -> Result<AlignedPage, PageError> {
+    if compact_v5 {
+        encode_data_v5_page(own_ref, entries)
+    } else {
+        encode_data_page(own_ref, entries)
+    }
+}
+
+/// Exact encoded byte size for a `DataPage` (`compact_v5 = false`) or Format v5 prefix-compressed
+/// `DataV5` page (`compact_v5 = true`). Guaranteed 100% byte-identical to `encode_data_page_for_format`!
+pub fn encoded_data_page_bytes_for_format<'a, F>(
+    compact_v5: bool,
+    count: usize,
+    get_entry: F,
+) -> usize
+where
+    F: Fn(usize) -> (DbKey, &'a [u8]),
+{
+    if !compact_v5 {
+        return encoded_directory_page_bytes(count, |i| {
+            let (k, v) = get_entry(i);
+            (k, v.len())
+        });
+    }
+    if count == 0 {
+        // Header + 1-byte `owner_count = 0`.
+        return ORDINARY_HEADER_LEN + 1;
+    }
+    let first = get_entry(0).0;
+    let last = get_entry(count - 1).0;
+    let prefix_len = if count == 1 {
+        first.path.len()
+    } else {
+        first.path.common_prefix_len(&last.path)
+    };
+    let prefix_bytes = prefix_len.div_ceil(2);
+
+    // O(n) single-pass owner-dictionary accounting over contiguous runs of `FlatAccount`/`FlatStorage`.
+    let can_use_dict = prefix_len <= 60;
+    let owner_suffix_bytes = if can_use_dict {
+        (64 - prefix_len).div_ceil(2)
+    } else {
+        0
+    };
+    let mut owner_count = 0usize;
+    let mut cell_total = 0usize;
+
+    let mut i = 0usize;
+    while i < count {
+        let (k, v) = get_entry(i);
+        if can_use_dict && matches!(k.tag, KeyTag::FlatAccount | KeyTag::FlatStorage) {
+            let acct_bytes = &k.path.packed_bytes()[0..32];
+            let mut j = i + 1;
+            while j < count {
+                let (kj, _) = get_entry(j);
+                if matches!(kj.tag, KeyTag::FlatAccount | KeyTag::FlatStorage)
+                    && &kj.path.packed_bytes()[0..32] == acct_bytes
+                {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let run_len = j - i;
+            let use_dict = run_len >= 2 && owner_count < 255;
+            if use_dict {
+                owner_count += 1;
+            }
+            for idx in i..j {
+                let (ke, ve) = get_entry(idx);
+                let key_cell_bytes = if use_dict {
+                    if ke.tag == KeyTag::FlatAccount { 0 } else { 32 }
+                } else {
+                    (ke.path.len() - prefix_len).div_ceil(2)
+                };
+                let (_, val_cell_bytes) = v5_encoded_value_meta(ke.tag, ve);
+                cell_total += key_cell_bytes + val_cell_bytes;
+            }
+            i = j;
+        } else {
+            let key_cell_bytes = (k.path.len() - prefix_len).div_ceil(2);
+            let (_, val_cell_bytes) = v5_encoded_value_meta(k.tag, v);
+            cell_total += key_cell_bytes + val_cell_bytes;
+            i += 1;
+        }
+    }
+
+    ORDINARY_HEADER_LEN
+        + prefix_bytes
+        + 1
+        + owner_count * owner_suffix_bytes
+        + count * DATA_V5_SLOT_BYTES
+        + cell_total
+}
+
+#[inline]
+fn varint_u64_len(mut v: u64) -> usize {
+    let mut len = 1usize;
+    while v >= 0x80 {
+        v >>= 7;
+        len += 1;
+    }
+    len
+}
+
+#[inline]
+fn encode_varint_u64(mut v: u64, dst: &mut [u8]) -> usize {
+    let mut i = 0usize;
+    while v >= 0x80 {
+        dst[i] = ((v as u8) & 0x7F) | 0x80;
+        v >>= 7;
+        i += 1;
+    }
+    dst[i] = v as u8;
+    i + 1
+}
+
+#[inline]
+fn decode_varint_u64(src: &[u8]) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    for (i, &b) in src.iter().enumerate().take(10) {
+        if i == 9 && b > 1 {
+            return None;
+        }
+        val |= u64::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            // Reject non-canonical trailing 0x00 continuation byte.
+            if i > 0 && b == 0 {
+                return None;
+            }
+            return Some((val, i + 1));
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// Compute `(meta_flags, encoded_val_len)` for a Format v5 `DataV5` entry value.
+#[inline]
+fn v5_encoded_value_meta(tag: KeyTag, val: &[u8]) -> (u8, usize) {
+    match tag {
+        KeyTag::FlatAccount if (11..=83).contains(&val.len()) => {
+            let sgen = u64::from_le_bytes(val[0..8].try_into().unwrap());
+            if sgen == 1 {
+                (DATA_V5_FLAG_GEN_DEFAULT_1, val.len() - 8)
+            } else {
+                (DATA_V5_FLAG_GEN_VARINT, varint_u64_len(sgen) + (val.len() - 8))
+            }
+        }
+        KeyTag::FlatStorage if (9..=40).contains(&val.len()) => {
+            let sgen = u64::from_le_bytes(val[0..8].try_into().unwrap());
+            let (gen_flag, gen_bytes) = if sgen == 1 {
+                (DATA_V5_FLAG_GEN_DEFAULT_1, 0usize)
+            } else {
+                (DATA_V5_FLAG_GEN_VARINT, varint_u64_len(sgen))
+            };
+            let payload = &val[8..];
+            let mut tz = 0usize;
+            while tz + 1 < payload.len() && payload[payload.len() - 1 - tz] == 0 {
+                tz += 1;
+            }
+            if tz >= 2 {
+                (
+                    gen_flag | DATA_V5_FLAG_VAL_TZ,
+                    gen_bytes + 1 + (payload.len() - tz),
+                )
+            } else {
+                (gen_flag, gen_bytes + payload.len())
+            }
+        }
+        _ => (0u8, val.len()),
+    }
+}
+
+/// Return the exact compressed payload byte length for a `(tag, val)` entry inside a `DataV5` page.
+#[inline]
+pub fn v5_encoded_value_len(tag: KeyTag, val: &[u8]) -> usize {
+    v5_encoded_value_meta(tag, val).1
+}
+
+/// Write a `DataV5` value into `dst` (must have exact length `v5_encoded_value_meta(tag, val).1`).
+#[inline]
+fn encode_v5_value_into(tag: KeyTag, val: &[u8], flags: u8, dst: &mut [u8]) {
+    if (flags & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) == 0 {
+        dst.copy_from_slice(val);
+        return;
+    }
+    let mut pos = 0usize;
+    if (flags & DATA_V5_FLAG_GEN_VARINT) != 0 {
+        let sgen = u64::from_le_bytes(val[0..8].try_into().unwrap());
+        pos += encode_varint_u64(sgen, &mut dst[pos..]);
+    }
+    let payload = &val[8..];
+    if (flags & DATA_V5_FLAG_VAL_TZ) != 0 {
+        debug_assert_eq!(tag, KeyTag::FlatStorage);
+        let mut tz = 0usize;
+        while tz + 1 < payload.len() && payload[payload.len() - 1 - tz] == 0 {
+            tz += 1;
+        }
+        dst[pos] = tz as u8;
+        pos += 1;
+        let body = &payload[..payload.len() - tz];
+        dst[pos..pos + body.len()].copy_from_slice(body);
+    } else {
+        dst[pos..pos + payload.len()].copy_from_slice(payload);
+    }
+}
+
+/// Reconstruct a compressed `DataV5` value into `buf[..len]` with ZERO heap allocations!
+#[inline]
+fn decode_v5_value_into(tag: KeyTag, meta: u8, raw: &[u8], buf: &mut [u8; 96]) -> Option<usize> {
+    let gen_default = (meta & DATA_V5_FLAG_GEN_DEFAULT_1) != 0;
+    let gen_varint = (meta & DATA_V5_FLAG_GEN_VARINT) != 0;
+    let has_tz = (meta & DATA_V5_FLAG_VAL_TZ) != 0;
+    if gen_default && gen_varint {
+        return None;
+    }
+    if !gen_default && !gen_varint {
+        return None;
+    }
+    let (sgen, rest) = if gen_default {
+        (1u64, raw)
+    } else {
+        let (g, consumed) = decode_varint_u64(raw)?;
+        if g == 1 {
+            return None; // non-canonical: gen == 1 must use FLAG_GEN_DEFAULT_1
+        }
+        (g, &raw[consumed..])
+    };
+    buf[0..8].copy_from_slice(&sgen.to_le_bytes());
+    if has_tz {
+        if tag != KeyTag::FlatStorage || rest.len() < 2 {
+            return None;
+        }
+        let tz = rest[0] as usize;
+        let body = &rest[1..];
+        if tz < 2 || body.is_empty() || body.len() + tz > 32 {
+            return None;
+        }
+        // Canonical check: trailing zero trimming must stop at the last non-zero byte.
+        if body[body.len() - 1] == 0 {
+            return None;
+        }
+        buf[8..8 + body.len()].copy_from_slice(body);
+        buf[8 + body.len()..8 + body.len() + tz].fill(0);
+        Some(8 + body.len() + tz)
+    } else {
+        let max_payload = match tag {
+            KeyTag::FlatAccount => {
+                if rest.len() < 3 || rest.len() > 75 {
+                    return None;
+                }
+                75
+            }
+            KeyTag::FlatStorage => {
+                if rest.is_empty() || rest.len() > 32 {
+                    return None;
+                }
+                32
+            }
+            _ => return None,
+        };
+        if rest.len() > max_payload {
+            return None;
+        }
+        buf[8..8 + rest.len()].copy_from_slice(rest);
+        Some(8 + rest.len())
+    }
+}
+
+/// Encode a sorted Format v5 prefix-compressed `DataV5` leaf page (`level 0`).
+///
+/// Layout:
+/// - `[0..64)`: standard `OrdinaryHeader` (`kind = PageKind::DataV5`)
+/// - `[64..prefix_end)`: page-global common nibble prefix (`prefix_nibbles.div_ceil(2)` B)
+/// - `[prefix_end]`: `owner_count: u8` (`0` when `prefix_nibbles > 60` or no repeated owners)
+/// - `[prefix_end + 1 .. dir_start)`: `owner_count` sorted `AccountHash` suffixes (`(64 - p).div_ceil(2)` B each)
+/// - `[dir_start .. lo)`: `entry_count` compact `4 B` directory slots `[cell_off: u16, aux: u8, meta: u8]`
+/// - `[lo .. hi)`: zero-padded free space
+/// - `[hi .. 4096)`: tightly packed downward cells (`cell_end(i) = if i == 0 { 4096 } else { slot[i-1].cell_off }`)
+pub fn encode_data_v5_page(
+    own_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+) -> Result<AlignedPage, PageError> {
+    if own_ref.id < 2 {
+        return Err(PageError::InvalidPageRef(own_ref));
+    }
+    for i in 1..entries.len() {
+        if entries[i - 1].0 >= entries[i].0 {
+            return Err(PageError::KeysOutOfOrder(i));
+        }
+    }
+    for (k, _) in entries {
+        k.validate_data_key()?;
+    }
+
+    let n = entries.len();
+    let prefix = common_prefix_of_sorted_keys(n, |i| entries[i].0);
+    let prefix_len = prefix.len();
+    let prefix_bytes = prefix.packed_bytes();
+    let prefix_end = ORDINARY_HEADER_LEN + prefix_bytes.len();
+
+    // Build sorted Owner Dictionary for contiguous multi-entry account runs when `prefix_len <= 60`.
+    let can_use_dict = prefix_len <= 60;
+    let owner_suffix_bytes = if can_use_dict {
+        (64 - prefix_len).div_ceil(2)
+    } else {
+        0
+    };
+    let mut owners: Vec<NibblePath> = Vec::new();
+    let mut entry_owner_idx: Vec<Option<u8>> = vec![None; n];
+    if can_use_dict {
+        let mut i = 0usize;
+        while i < n {
+            let k = entries[i].0;
+            if matches!(k.tag, KeyTag::FlatAccount | KeyTag::FlatStorage) {
+                let acct_bytes = &k.path.packed_bytes()[0..32];
+                let mut j = i + 1;
+                while j < n {
+                    let kj = entries[j].0;
+                    if matches!(kj.tag, KeyTag::FlatAccount | KeyTag::FlatStorage)
+                        && &kj.path.packed_bytes()[0..32] == acct_bytes
+                    {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if j - i >= 2 && owners.len() < 255 {
+                    let oidx = owners.len() as u8;
+                    owners.push(k.path.slice(prefix_len, 64));
+                    for slot in &mut entry_owner_idx[i..j] {
+                        *slot = Some(oidx);
+                    }
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    let owner_dict_start = prefix_end + 1;
+    let dir_start = owner_dict_start + owners.len() * owner_suffix_bytes;
+    let lo = dir_start + n * DATA_V5_SLOT_BYTES;
+
+    let mut total_cells = 0usize;
+    let mut val_plans: Vec<(u8, usize)> = Vec::with_capacity(n);
+    for (idx, (k, v)) in entries.iter().enumerate() {
+        let key_cell_bytes = if entry_owner_idx[idx].is_some() {
+            if k.tag == KeyTag::FlatAccount { 0 } else { 32 }
+        } else {
+            (k.path.len() - prefix_len).div_ceil(2)
+        };
+        let plan = v5_encoded_value_meta(k.tag, v);
+        val_plans.push(plan);
+        total_cells += key_cell_bytes + plan.1;
+    }
+    if lo + total_cells > PAGE_SIZE {
+        return Err(PageError::PageOverflow {
+            needed: lo + total_cells,
+        });
+    }
+
+    let mut page = AlignedPage::zeroed();
+    let b = &mut page.0;
+    b[ORDINARY_HEADER_LEN..prefix_end].copy_from_slice(prefix_bytes);
+    b[prefix_end] = owners.len() as u8;
+    for (oidx, ow) in owners.iter().enumerate() {
+        let dst_off = owner_dict_start + oidx * owner_suffix_bytes;
+        b[dst_off..dst_off + owner_suffix_bytes].copy_from_slice(ow.packed_bytes());
+    }
+
+    let mut cursor = PAGE_SIZE;
+    for (i, ((k, v), (vflags, vlen))) in entries.iter().zip(val_plans).enumerate() {
+        let (aux_byte, owner_flag, key_cell_bytes) = if let Some(oidx) = entry_owner_idx[i] {
+            let kbytes = if k.tag == KeyTag::FlatAccount { 0 } else { 32 };
+            (oidx, DATA_V5_FLAG_OWNER_DICT, kbytes)
+        } else {
+            let sn = k.path.len() - prefix_len;
+            let aux = if matches!(k.tag, KeyTag::FlatAccount | KeyTag::FlatStorage) {
+                0u8
+            } else {
+                sn as u8
+            };
+            (aux, 0u8, sn.div_ceil(2))
+        };
+
+        let cell_len = key_cell_bytes + vlen;
+        cursor -= cell_len;
+
+        if owner_flag != 0 {
+            if k.tag == KeyTag::FlatStorage {
+                b[cursor..cursor + 32].copy_from_slice(&k.path.packed_bytes()[32..64]);
+            }
+        } else if key_cell_bytes > 0 {
+            let suffix = k.path.slice(prefix_len, k.path.len());
+            b[cursor..cursor + key_cell_bytes].copy_from_slice(suffix.packed_bytes());
+        }
+        encode_v5_value_into(
+            k.tag,
+            v,
+            vflags,
+            &mut b[cursor + key_cell_bytes..cursor + cell_len],
+        );
+
+        let slot_off = dir_start + i * DATA_V5_SLOT_BYTES;
+        b[slot_off..slot_off + 2].copy_from_slice(&(cursor as u16).to_le_bytes());
+        b[slot_off + 2] = aux_byte;
+        b[slot_off + 3] = (k.tag as u8) | owner_flag | vflags;
+    }
+
+    let header = OrdinaryHeader {
+        kind: PageKind::DataV5,
+        tree_level: 0,
+        prefix_nibbles: prefix_len as u8,
+        entry_count: n as u16,
+        lo: lo as u16,
+        hi: cursor as u16,
+        own_ref,
+        aux_ref: PageRef::NULL,
+    };
+    header.write_to(&mut page);
+    Ok(page)
+}
+
 /// Encode a sorted `DataPage` (level 0) into a 4 KiB `AlignedPage`.
 pub fn encode_data_page(
     own_ref: PageRef,
@@ -1172,34 +1639,62 @@ fn encode_kv_page(
     Ok(page)
 }
 
-/// Verified borrowed view over a `DataPage` or `BranchPage`.
+/// Verified borrowed view over a `DataPage`, `DataV5`, `BranchPage`, or `BranchV3`.
 #[derive(Clone, Debug)]
 pub struct KvPageView<'a> {
     pub header: OrdinaryHeader,
     pub prefix: NibblePath,
     page: &'a AlignedPage,
     dir_start: usize,
+    owner_count: u8,
+    owner_dict_start: usize,
+    owner_suffix_bytes: usize,
 }
 
 impl<'a> KvPageView<'a> {
+    #[inline]
+    fn compute_v5_layout(
+        page: &'a AlignedPage,
+        header: &OrdinaryHeader,
+    ) -> Result<(NibblePath, usize, u8, usize, usize), PageError> {
+        let prefix_len = header.prefix_nibbles as usize;
+        let prefix_bytes_len = prefix_len.div_ceil(2);
+        let prefix_end = ORDINARY_HEADER_LEN + prefix_bytes_len;
+        let prefix = NibblePath::from_packed_checked(&page.0[ORDINARY_HEADER_LEN..prefix_end], prefix_len)?;
+        if header.kind == PageKind::DataV5 {
+            let owner_count = page.0[prefix_end];
+            let owner_dict_start = prefix_end + 1;
+            let owner_suffix_bytes = if owner_count > 0 {
+                (64 - prefix_len).div_ceil(2)
+            } else {
+                0
+            };
+            let dir_start = owner_dict_start + (owner_count as usize) * owner_suffix_bytes;
+            Ok((prefix, dir_start, owner_count, owner_dict_start, owner_suffix_bytes))
+        } else {
+            Ok((prefix, prefix_end, 0, 0, 0))
+        }
+    }
+
     /// Construct a `KvPageView` over an immutable page already admitted to `S3FifoPageCache`
     /// after passing full [`KvPageView::decode`] CRC32C + structural verification.
     /// Avoids recomputing CRC32C and rescanning all `n` directory cells on every cache hit!
     pub fn from_verified_cached(page: &'a AlignedPage) -> Result<Self, PageError> {
         let header = OrdinaryHeader::decode_cached(page)?;
-        let prefix_len = header.prefix_nibbles as usize;
-        let prefix_bytes_len = prefix_len.div_ceil(2);
-        let dir_start = ORDINARY_HEADER_LEN + prefix_bytes_len;
-        let prefix = NibblePath::from_packed_checked(&page.0[ORDINARY_HEADER_LEN..dir_start], prefix_len)?;
+        let (prefix, dir_start, owner_count, owner_dict_start, owner_suffix_bytes) =
+            Self::compute_v5_layout(page, &header)?;
         Ok(Self {
             header,
             prefix,
             page,
             dir_start,
+            owner_count,
+            owner_dict_start,
+            owner_suffix_bytes,
         })
     }
 
-    /// Decode and fully validate a `DataPage` or `BranchPage` before any value access.
+    /// Decode and fully validate a `DataPage`, `DataV5`, `BranchPage`, or `BranchV3` before any access.
     pub fn decode(
         page: &'a AlignedPage,
         expected_ref: Option<PageRef>,
@@ -1216,7 +1711,7 @@ impl<'a> KvPageView<'a> {
             });
         }
         match header.kind {
-            PageKind::Data => {
+            PageKind::Data | PageKind::DataV5 => {
                 if header.tree_level != 0 {
                     return Err(PageError::InvalidTreeLevel(header.tree_level));
                 }
@@ -1251,8 +1746,11 @@ impl<'a> KvPageView<'a> {
         }
 
         let compact_branch = header.kind == PageKind::BranchV3;
+        let is_data_v5 = header.kind == PageKind::DataV5;
         let slot_bytes = if compact_branch {
             BRANCH_V3_SLOT_BYTES
+        } else if is_data_v5 {
+            DATA_V5_SLOT_BYTES
         } else {
             DIR_SLOT_BYTES
         };
@@ -1264,8 +1762,53 @@ impl<'a> KvPageView<'a> {
         if header.prefix_nibbles as usize > MAX_NIBBLES {
             return Err(PageError::InvalidPrefixLen(header.prefix_nibbles));
         }
-        let prefix_bytes_len = (header.prefix_nibbles as usize).div_ceil(2);
-        let dir_start = ORDINARY_HEADER_LEN + prefix_bytes_len;
+        let prefix_len = header.prefix_nibbles as usize;
+        let prefix_bytes_len = prefix_len.div_ceil(2);
+        let prefix_end = ORDINARY_HEADER_LEN + prefix_bytes_len;
+
+        let b = &page.0;
+        let prefix = NibblePath::from_packed_checked(&b[ORDINARY_HEADER_LEN..prefix_end], prefix_len)?;
+
+        let (dir_start, owner_count, owner_dict_start, owner_suffix_bytes) = if is_data_v5 {
+            if prefix_end >= PAGE_SIZE {
+                return Err(PageError::InvalidDirectoryBounds {
+                    lo: header.lo,
+                    hi: header.hi,
+                    expected_lo: prefix_end + 1,
+                });
+            }
+            let oc = b[prefix_end];
+            if oc > 0 && (n == 0 || prefix_len > 60) {
+                return Err(PageError::InvalidPrefixLen(header.prefix_nibbles));
+            }
+            let od_start = prefix_end + 1;
+            let os_nibbles = if oc > 0 { 64 - prefix_len } else { 0 };
+            let os_bytes = if oc > 0 { os_nibbles.div_ceil(2) } else { 0 };
+            let ds = od_start + (oc as usize) * os_bytes;
+            if ds > PAGE_SIZE {
+                return Err(PageError::InvalidDirectoryBounds {
+                    lo: header.lo,
+                    hi: header.hi,
+                    expected_lo: ds,
+                });
+            }
+            // Validate strictly increasing canonical owner dictionary entries.
+            let mut prev_owner: Option<NibblePath> = None;
+            for oi in 0..oc as usize {
+                let off = od_start + oi * os_bytes;
+                let ow = NibblePath::from_packed_checked(&b[off..off + os_bytes], os_nibbles)?;
+                if let Some(prev) = prev_owner
+                    && prev >= ow
+                {
+                    return Err(PageError::KeysOutOfOrder(oi));
+                }
+                prev_owner = Some(ow);
+            }
+            (ds, oc, od_start, os_bytes)
+        } else {
+            (prefix_end, 0, 0, 0)
+        };
+
         let expected_lo = dir_start + n * slot_bytes;
         if expected_lo > PAGE_SIZE
             || header.lo as usize != expected_lo
@@ -1279,12 +1822,6 @@ impl<'a> KvPageView<'a> {
             });
         }
 
-        let b = &page.0;
-        let prefix = NibblePath::from_packed_checked(
-            &b[ORDINARY_HEADER_LEN..dir_start],
-            header.prefix_nibbles as usize,
-        )?;
-
         if b[header.lo as usize..header.hi as usize]
             .iter()
             .any(|&x| x != 0)
@@ -1295,7 +1832,132 @@ impl<'a> KvPageView<'a> {
         // Verify tight downward cell packing, suffix validity, strict ordering, and child refs.
         let mut expected_end = PAGE_SIZE;
         let mut prev_key: Option<DbKey> = None;
+        let mut v5_val_scratch = [0u8; 96];
         for i in 0..n {
+            if is_data_v5 {
+                let slot_off = dir_start + i * DATA_V5_SLOT_BYTES;
+                let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]);
+                let aux_byte = b[slot_off + 2];
+                let meta = b[slot_off + 3];
+                if (meta & DATA_V5_RESERVED_MASK) != 0 {
+                    return Err(PageError::NonZeroPadding);
+                }
+                let tag = KeyTag::try_from(meta & 0x07)?;
+                let start = cell_offset as usize;
+                if start > expected_end || start < header.hi as usize {
+                    return Err(PageError::InvalidCellLayout {
+                        index: i,
+                        offset: cell_offset,
+                        len: 0,
+                    });
+                }
+                let len = expected_end - start;
+                expected_end = start;
+
+                let uses_owner_dict = (meta & DATA_V5_FLAG_OWNER_DICT) != 0;
+                let (key, key_cell_bytes) = if uses_owner_dict {
+                    if !matches!(tag, KeyTag::FlatAccount | KeyTag::FlatStorage)
+                        || aux_byte >= owner_count
+                    {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: cell_offset,
+                            len: len as u16,
+                        });
+                    }
+                    let ow_off = owner_dict_start + (aux_byte as usize) * owner_suffix_bytes;
+                    let ow_nibbles = 64 - prefix_len;
+                    let ow_suffix = NibblePath::from_packed_checked(
+                        &b[ow_off..ow_off + owner_suffix_bytes],
+                        ow_nibbles,
+                    )?;
+                    let acct_path = prefix.concat(&ow_suffix)?;
+                    if tag == KeyTag::FlatAccount {
+                        (DbKey { path: acct_path, tag }, 0usize)
+                    } else {
+                        if len < 32 {
+                            return Err(PageError::InvalidCellLayout {
+                                index: i,
+                                offset: cell_offset,
+                                len: len as u16,
+                            });
+                        }
+                        let mut full_bytes = [0u8; 64];
+                        full_bytes[..32].copy_from_slice(&acct_path.packed_bytes()[..32]);
+                        full_bytes[32..64].copy_from_slice(&b[start..start + 32]);
+                        let full_path = NibblePath::from_packed_checked(&full_bytes, 128)?;
+                        (DbKey { path: full_path, tag }, 32usize)
+                    }
+                } else {
+                    let suffix_nibbles = match tag {
+                        KeyTag::FlatAccount => {
+                            if aux_byte != 0 || prefix_len > 64 {
+                                return Err(PageError::InvalidCellLayout {
+                                    index: i,
+                                    offset: cell_offset,
+                                    len: len as u16,
+                                });
+                            }
+                            64 - prefix_len
+                        }
+                        KeyTag::FlatStorage => {
+                            if aux_byte != 0 || prefix_len > 128 {
+                                return Err(PageError::InvalidCellLayout {
+                                    index: i,
+                                    offset: cell_offset,
+                                    len: len as u16,
+                                });
+                            }
+                            128 - prefix_len
+                        }
+                        _ => aux_byte as usize,
+                    };
+                    let suffix_bytes = suffix_nibbles.div_ceil(2);
+                    if suffix_bytes > len {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: cell_offset,
+                            len: len as u16,
+                        });
+                    }
+                    let suffix = NibblePath::from_packed_checked(
+                        &b[start..start + suffix_bytes],
+                        suffix_nibbles,
+                    )?;
+                    let full_path = prefix.concat(&suffix)?;
+                    (DbKey { path: full_path, tag }, suffix_bytes)
+                };
+
+                key.validate_data_key()?;
+                if let Some(prev) = prev_key
+                    && prev >= key
+                {
+                    return Err(PageError::KeysOutOfOrder(i));
+                }
+                prev_key = Some(key);
+
+                // Validate value compression metadata & payload bounds.
+                let raw_val = &b[start + key_cell_bytes..start + len];
+                let has_gen_flag =
+                    (meta & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) != 0;
+                if has_gen_flag {
+                    if decode_v5_value_into(tag, meta, raw_val, &mut v5_val_scratch).is_none() {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: cell_offset,
+                            len: len as u16,
+                        });
+                    }
+                } else if (meta & DATA_V5_FLAG_VAL_TZ) != 0 {
+                    return Err(PageError::InvalidCellLayout {
+                        index: i,
+                        offset: cell_offset,
+                        len: len as u16,
+                    });
+                }
+                continue;
+            }
+
             let (cell_offset, cell_bytes, suffix_nibbles, tag) = if compact_branch {
                 let slot_off = dir_start + i * BRANCH_V3_SLOT_BYTES;
                 let off = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]);
@@ -1388,6 +2050,9 @@ impl<'a> KvPageView<'a> {
             prefix,
             page,
             dir_start,
+            owner_count,
+            owner_dict_start,
+            owner_suffix_bytes,
         })
     }
 
@@ -1399,17 +2064,16 @@ impl<'a> KvPageView<'a> {
         expected_ref: PageRef,
     ) -> Result<Self, PageError> {
         let header = OrdinaryHeader::decode_verified_fast(page, Some(expected_ref))?;
-        let prefix_bytes_len = (header.prefix_nibbles as usize).div_ceil(2);
-        let dir_start = ORDINARY_HEADER_LEN + prefix_bytes_len;
-        let prefix = NibblePath::from_packed_checked(
-            &page.0[ORDINARY_HEADER_LEN..dir_start],
-            header.prefix_nibbles as usize,
-        )?;
+        let (prefix, dir_start, owner_count, owner_dict_start, owner_suffix_bytes) =
+            Self::compute_v5_layout(page, &header)?;
         Ok(Self {
             header,
             prefix,
             page,
             dir_start,
+            owner_count,
+            owner_dict_start,
+            owner_suffix_bytes,
         })
     }
 
@@ -1424,8 +2088,35 @@ impl<'a> KvPageView<'a> {
     }
 
     #[inline]
+    pub fn is_data(&self) -> bool {
+        self.header.kind.is_data()
+    }
+
+    /// Number of entries in this page's `DataV5` in-page Owner Dictionary (`0` on v1–v4 or when unused).
+    #[inline]
+    pub fn owner_dict_len(&self) -> usize {
+        self.owner_count as usize
+    }
+
+    #[inline]
     pub fn is_branch(&self) -> bool {
-        matches!(self.header.kind, PageKind::Branch | PageKind::BranchV3)
+        self.header.kind.is_branch()
+    }
+
+    #[inline]
+    fn slot_v5_raw(&self, idx: usize) -> (usize, usize, u8, u8) {
+        let b = &self.page.0;
+        let slot_off = self.dir_start + idx * DATA_V5_SLOT_BYTES;
+        let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
+        let cell_end = if idx == 0 {
+            PAGE_SIZE
+        } else {
+            let prev_off = slot_off - DATA_V5_SLOT_BYTES;
+            u16::from_le_bytes([b[prev_off], b[prev_off + 1]]) as usize
+        };
+        let aux_byte = b[slot_off + 2];
+        let meta = b[slot_off + 3];
+        (cell_offset, cell_end - cell_offset, aux_byte, meta)
     }
 
     #[inline]
@@ -1459,9 +2150,10 @@ impl<'a> KvPageView<'a> {
         }
     }
 
-    /// Reconstruct key and value slice at directory index `idx`.
+    /// Reconstruct key and value slice at directory index `idx` (v1–v4 `Data`/`Branch`/`BranchV3`).
     pub fn entry(&self, idx: usize) -> (DbKey, &'a [u8]) {
         debug_assert!(idx < self.len());
+        debug_assert_ne!(self.header.kind, PageKind::DataV5);
         let b = &self.page.0;
         let (cell_offset, cell_bytes, suffix_nibbles, tag_byte) = self.slot_raw(idx);
         let tag = KeyTag::try_from(tag_byte).unwrap();
@@ -1474,27 +2166,179 @@ impl<'a> KvPageView<'a> {
         (DbKey { path, tag }, value)
     }
 
-    /// Reconstruct key at directory index `idx`.
+    /// Reconstruct key at directory index `idx` (supports `Data`, `DataV5`, `Branch`, `BranchV3`).
     #[inline]
     pub fn key_at(&self, idx: usize) -> DbKey {
-        self.entry(idx).0
+        if self.header.kind != PageKind::DataV5 {
+            return self.entry(idx).0;
+        }
+        debug_assert!(idx < self.len());
+        let b = &self.page.0;
+        let (cell_offset, _, aux_byte, meta) = self.slot_v5_raw(idx);
+        let tag = KeyTag::try_from(meta & 0x07).unwrap();
+        let prefix_len = self.prefix.len();
+        if (meta & DATA_V5_FLAG_OWNER_DICT) != 0 {
+            let ow_off = self.owner_dict_start + (aux_byte as usize) * self.owner_suffix_bytes;
+            let ow_suffix = NibblePath::from_packed_checked(
+                &b[ow_off..ow_off + self.owner_suffix_bytes],
+                64 - prefix_len,
+            )
+            .unwrap();
+            let acct_path = self.prefix.concat(&ow_suffix).unwrap();
+            if tag == KeyTag::FlatAccount {
+                DbKey {
+                    path: acct_path,
+                    tag,
+                }
+            } else {
+                let mut full_bytes = [0u8; 64];
+                full_bytes[..32].copy_from_slice(&acct_path.packed_bytes()[..32]);
+                full_bytes[32..64].copy_from_slice(&b[cell_offset..cell_offset + 32]);
+                let path = NibblePath::from_packed_checked(&full_bytes, 128).unwrap();
+                DbKey { path, tag }
+            }
+        } else {
+            let suffix_nibbles = match tag {
+                KeyTag::FlatAccount => 64 - prefix_len,
+                KeyTag::FlatStorage => 128 - prefix_len,
+                _ => aux_byte as usize,
+            };
+            let suffix_bytes = suffix_nibbles.div_ceil(2);
+            let suffix = NibblePath::from_packed_checked(
+                &b[cell_offset..cell_offset + suffix_bytes],
+                suffix_nibbles,
+            )
+            .unwrap();
+            let path = self.prefix.concat(&suffix).unwrap();
+            DbKey { path, tag }
+        }
     }
 
-    /// Read raw value slice at directory index `idx` in O(1) without decoding its key.
+    /// Read raw value slice at directory index `idx` in O(1) without decoding its key (v1–v4 pages).
     #[inline]
     pub fn value_at(&self, idx: usize) -> &'a [u8] {
         debug_assert!(idx < self.len());
+        debug_assert_ne!(self.header.kind, PageKind::DataV5);
         let b = &self.page.0;
         let (cell_offset, cell_bytes, suffix_nibbles, _) = self.slot_raw(idx);
         let suffix_bytes = suffix_nibbles.div_ceil(2);
         &b[cell_offset + suffix_bytes..cell_offset + cell_bytes]
     }
 
+    /// Zero-allocation value accessor at directory index `idx` for BOTH `Data` and `DataV5`:
+    /// reconstructs compressed `DataV5` `FlatAccount`/`FlatStorage` values in a `[u8; 96]` stack
+    /// buffer (~3 ns, 0 heap allocs!) and passes `&[u8]` straight to `f`.
+    #[inline]
+    pub fn with_value_at<R>(&self, idx: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+        if self.header.kind != PageKind::DataV5 {
+            return f(self.value_at(idx));
+        }
+        debug_assert!(idx < self.len());
+        let b = &self.page.0;
+        let (cell_offset, cell_bytes, aux_byte, meta) = self.slot_v5_raw(idx);
+        let tag = KeyTag::try_from(meta & 0x07).unwrap();
+        let key_cell_bytes = if (meta & DATA_V5_FLAG_OWNER_DICT) != 0 {
+            if tag == KeyTag::FlatAccount { 0 } else { 32 }
+        } else {
+            let sn = match tag {
+                KeyTag::FlatAccount => 64 - self.prefix.len(),
+                KeyTag::FlatStorage => 128 - self.prefix.len(),
+                _ => aux_byte as usize,
+            };
+            sn.div_ceil(2)
+        };
+        let raw_val = &b[cell_offset + key_cell_bytes..cell_offset + cell_bytes];
+        if (meta & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) != 0 {
+            let mut stack_buf = [0u8; 96];
+            let len = decode_v5_value_into(tag, meta, raw_val, &mut stack_buf)
+                .expect("validated DataV5 value");
+            f(&stack_buf[..len])
+        } else {
+            f(raw_val)
+        }
+    }
+
+    /// Read canonical value bytes at directory index `idx` as `Cow<'a, [u8]>` (supports `Data` & `DataV5`).
+    #[inline]
+    pub fn value_cow(&self, idx: usize) -> Cow<'a, [u8]> {
+        if self.header.kind != PageKind::DataV5 {
+            return Cow::Borrowed(self.value_at(idx));
+        }
+        let b = &self.page.0;
+        let (cell_offset, cell_bytes, aux_byte, meta) = self.slot_v5_raw(idx);
+        let tag = KeyTag::try_from(meta & 0x07).unwrap();
+        let key_cell_bytes = if (meta & DATA_V5_FLAG_OWNER_DICT) != 0 {
+            if tag == KeyTag::FlatAccount { 0 } else { 32 }
+        } else {
+            let sn = match tag {
+                KeyTag::FlatAccount => 64 - self.prefix.len(),
+                KeyTag::FlatStorage => 128 - self.prefix.len(),
+                _ => aux_byte as usize,
+            };
+            sn.div_ceil(2)
+        };
+        let raw_val = &b[cell_offset + key_cell_bytes..cell_offset + cell_bytes];
+        if (meta & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) != 0 {
+            let mut stack_buf = [0u8; 96];
+            let len = decode_v5_value_into(tag, meta, raw_val, &mut stack_buf)
+                .expect("validated DataV5 value");
+            Cow::Owned(stack_buf[..len].to_vec())
+        } else {
+            Cow::Borrowed(raw_val)
+        }
+    }
+
     /// Compare a page entry's stored suffix + tag directly against a pre-sliced target suffix + tag
     /// using raw packed-byte comparison (zero nibble unpacking, zero `prefix.concat`).
     #[inline]
-    fn cmp_entry_suffix(&self, idx: usize, target_suffix: &[u8], target_nibbles: usize, target_tag: u8) -> Ordering {
+    fn cmp_entry_suffix(
+        &self,
+        idx: usize,
+        target: &DbKey,
+        target_suffix: &[u8],
+        target_nibbles: usize,
+        target_tag: u8,
+    ) -> Ordering {
         let b = &self.page.0;
+        if self.header.kind == PageKind::DataV5 {
+            let (cell_offset, _, aux_byte, meta) = self.slot_v5_raw(idx);
+            let entry_tag = meta & 0x07;
+            if (meta & DATA_V5_FLAG_OWNER_DICT) != 0 {
+                let ow_nibbles = 64 - self.prefix.len();
+                let ow_off = self.owner_dict_start + (aux_byte as usize) * self.owner_suffix_bytes;
+                let ow_slice = &b[ow_off..ow_off + self.owner_suffix_bytes];
+                let common = ow_nibbles.min(target_nibbles);
+                let ord = cmp_packed_nibbles_common(ow_slice, target_suffix, common);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                if target_nibbles < ow_nibbles {
+                    return Ordering::Greater;
+                }
+                if entry_tag == KeyTag::FlatAccount as u8 {
+                    return ow_nibbles
+                        .cmp(&target_nibbles)
+                        .then_with(|| entry_tag.cmp(&target_tag));
+                }
+                if target_nibbles == ow_nibbles {
+                    return Ordering::Greater;
+                }
+                let entry_slot = &b[cell_offset..cell_offset + 32];
+                let target_tail_nibbles = target.path.len() - 64;
+                let target_tail_bytes = &target.path.packed_bytes()[32..];
+                return cmp_packed_nibbles(entry_slot, 64, target_tail_bytes, target_tail_nibbles)
+                    .then_with(|| entry_tag.cmp(&target_tag));
+            }
+            let entry_nibbles = match entry_tag {
+                x if x == KeyTag::FlatAccount as u8 => 64 - self.prefix.len(),
+                x if x == KeyTag::FlatStorage as u8 => 128 - self.prefix.len(),
+                _ => aux_byte as usize,
+            };
+            let entry_bytes_len = entry_nibbles.div_ceil(2);
+            let entry_suffix = &b[cell_offset..cell_offset + entry_bytes_len];
+            return cmp_packed_nibbles(entry_suffix, entry_nibbles, target_suffix, target_nibbles)
+                .then_with(|| entry_tag.cmp(&target_tag));
+        }
         let (cell_offset, _, entry_nibbles, entry_tag) = self.slot_raw(idx);
         let entry_bytes_len = entry_nibbles.div_ceil(2);
         let entry_suffix = &b[cell_offset..cell_offset + entry_bytes_len];
@@ -1522,14 +2366,46 @@ impl<'a> KvPageView<'a> {
             return ord;
         }
         if t_len < p {
-            // `self.prefix` is strictly longer than `target.path`, so every entry > target.
             Ordering::Greater
         } else {
             Ordering::Equal
         }
     }
 
-    /// Binary search for exact key in a `DataPage` using raw packed-byte suffix comparisons.
+    /// Zero-allocation binary search for exact key in BOTH `Data` and `DataV5` leaf pages!
+    #[inline]
+    pub fn get_with<R>(&self, target: &DbKey, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
+        debug_assert!(self.is_data());
+        let n = self.len();
+        if n == 0 || self.cmp_prefix_against_target(target) != Ordering::Equal {
+            return f(None);
+        }
+
+        let p = self.prefix.len();
+        let target_nibbles = target.path.len() - p;
+        let target_tag = target.tag as u8;
+        let sliced_buf: NibblePath;
+        let target_suffix: &[u8] = if (p & 1) == 0 {
+            &target.path.packed_bytes()[p / 2..]
+        } else {
+            sliced_buf = target.path.slice(p, target.path.len());
+            sliced_buf.packed_bytes()
+        };
+
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.cmp_entry_suffix(mid, target, target_suffix, target_nibbles, target_tag) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return self.with_value_at(mid, |v| f(Some(v))),
+            }
+        }
+        f(None)
+    }
+
+    /// Binary search for exact key in a v1–v4 `DataPage` using raw packed-byte suffix comparisons.
     pub fn get(&self, target: &DbKey) -> Option<&'a [u8]> {
         debug_assert_eq!(self.header.kind, PageKind::Data);
         let n = self.len();
@@ -1555,7 +2431,7 @@ impl<'a> KvPageView<'a> {
         let mut hi = n;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match self.cmp_entry_suffix(mid, target_suffix, target_nibbles, target_tag) {
+            match self.cmp_entry_suffix(mid, target, target_suffix, target_nibbles, target_tag) {
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,
                 Ordering::Equal => return Some(self.value_at(mid)),
@@ -1565,7 +2441,7 @@ impl<'a> KvPageView<'a> {
     }
 
     /// Raw packed-byte binary search returning the smallest directory index `0..=len()` whose
-    /// key is `>= target` (zero `NibblePath` allocations during range scans!).
+    /// key is `>= target` (zero `NibblePath` allocations during range scans; supports `Data` & `DataV5`!).
     pub fn lower_bound(&self, target: &DbKey) -> usize {
         let n = self.len();
         if n == 0 {
@@ -1592,7 +2468,8 @@ impl<'a> KvPageView<'a> {
         let mut hi = n;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.cmp_entry_suffix(mid, target_suffix, target_nibbles, target_tag) == Ordering::Less
+            if self.cmp_entry_suffix(mid, target, target_suffix, target_nibbles, target_tag)
+                == Ordering::Less
             {
                 lo = mid + 1;
             } else {
@@ -1629,7 +2506,7 @@ impl<'a> KvPageView<'a> {
         let mut hi = n;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.cmp_entry_suffix(mid, target_suffix, target_nibbles, target_tag)
+            if self.cmp_entry_suffix(mid, target, target_suffix, target_nibbles, target_tag)
                 != Ordering::Greater
             {
                 lo = mid + 1;
@@ -1643,6 +2520,10 @@ impl<'a> KvPageView<'a> {
     /// Fast 1-byte `KeyTag` lookup for directory slot `idx` without decoding `NibblePath`.
     #[inline]
     pub fn entry_tag(&self, idx: usize) -> KeyTag {
+        if self.header.kind == PageKind::DataV5 {
+            let (_, _, _, meta) = self.slot_v5_raw(idx);
+            return KeyTag::try_from(meta & 0x07).expect("validated DataV5 tag");
+        }
         let (_, _, _, tag_byte) = self.slot_raw(idx);
         KeyTag::try_from(tag_byte).expect("validated page tag")
     }
@@ -1728,7 +2609,7 @@ impl<'a> KvPageView<'a> {
         let mut hi = n;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.cmp_entry_suffix(mid, target_suffix, target_nibbles, target_tag)
+            if self.cmp_entry_suffix(mid, target, target_suffix, target_nibbles, target_tag)
                 != Ordering::Greater
             {
                 lo = mid + 1;
@@ -1790,14 +2671,11 @@ impl<'a> KvPageView<'a> {
         })
     }
 
-    /// Return all `(DbKey, Vec<u8>)` entries (for CoW scratch loading).
+    /// Return all `(DbKey, Vec<u8>)` entries (for CoW scratch loading; supports `Data` & `DataV5`).
     pub fn to_data_entries(&self) -> Vec<(DbKey, Vec<u8>)> {
-        debug_assert_eq!(self.header.kind, PageKind::Data);
+        debug_assert!(self.is_data());
         (0..self.len())
-            .map(|i| {
-                let (k, v) = self.entry(i);
-                (k, v.to_vec())
-            })
+            .map(|i| (self.key_at(i), self.value_cow(i).into_owned()))
             .collect()
     }
 

@@ -2106,42 +2106,70 @@ type PinnedAnchorMap = HashMap<StorageAnchorKey, (u64, SubtreeSummary), FastBuil
 
 const HOT_PINNED_SHARDS: usize = 16;
 const HOT_PINNED_MAX_DEPTH: usize = 2;
+/// Milestone 19 #2: Top-32 hottest mega-contracts pin `Tag 5` anchors through `D = 3` (covering
+/// `v4_st_k` `D = 2..3` hot anchors directly in RAM with zero NVMe I/O!).
+const HOT_PINNED_DEEP_DEPTH: usize = 3;
 const HOT_PINNED_PROMOTE_TOUCHES: u32 = 4;
+const HOT_PINNED_DEEP_PROMOTE_TOUCHES: u32 = 8;
 const HOT_TOUCH_TRACKER_CAP: usize = 4_096;
 
-/// Milestone 18 #3: Dynamic scan-immune heavy-hitter table tracking up to `max_pinned` (`256` on
-/// mainnet `>= 256 MiB` caches) hottest mega-contracts (USDT/USDC/WETH/Uniswap) so their `D = 0..2`
-/// `Tag 5` anchors can NEVER be evicted by cold tail scans!
+/// Result of recording a `Tag 5` touch on [`HotContractPinTable`].
+struct PinTouchOutcome {
+    /// Allowed pinned depth for `acct` after this touch (`None` => not pinned).
+    allowed_depth: Option<usize>,
+    /// Contract evicted completely from `pinned` (drop all its `pinned_shards` entries).
+    evicted_pinned: Option<AccountHash>,
+    /// Contract demoted from `deep_pinned` (`D = 3`) back to `D = 0..=2` (drop `depth > 2`).
+    demoted_deep: Option<AccountHash>,
+}
+
+/// Milestone 18 #3 + Milestone 19 #1/#2: Dynamic scan-immune heavy-hitter table tracking up to
+/// `max_pinned` (`256` on mainnet `>= 256 MiB` caches) hottest mega-contracts (`D = 0..=2`), plus
+/// the top `max_deep_pinned` (`32` on mainnet) mega-contracts extended to `D = 0..=3`!
 #[derive(Clone, Debug)]
 struct HotContractPinTable {
     max_pinned: usize,
+    max_deep_pinned: usize,
     pinned: HashSet<AccountHash, FastBuildHasher>,
+    deep_pinned: HashSet<AccountHash, FastBuildHasher>,
     touches: HashMap<AccountHash, u32, FastBuildHasher>,
 }
 
 impl HotContractPinTable {
-    fn new(max_pinned: usize) -> Self {
+    fn new(max_pinned: usize, max_deep_pinned: usize) -> Self {
         Self {
             max_pinned,
+            max_deep_pinned: max_deep_pinned.min(max_pinned),
             pinned: HashSet::with_hasher(FastBuildHasher),
+            deep_pinned: HashSet::with_hasher(FastBuildHasher),
             touches: HashMap::with_hasher(FastBuildHasher),
         }
     }
 
+    /// Maximum `Tag 5` prefix depth currently pinned for `acct` (`None`, `Some(2)`, or `Some(3)`).
     #[inline]
-    fn is_pinned(&self, acct: &AccountHash) -> bool {
-        self.pinned.contains(acct)
+    fn max_pinned_depth(&self, acct: &AccountHash) -> Option<usize> {
+        if self.deep_pinned.contains(acct) {
+            Some(HOT_PINNED_DEEP_DEPTH)
+        } else if self.pinned.contains(acct) {
+            Some(HOT_PINNED_MAX_DEPTH)
+        } else {
+            None
+        }
     }
 
-    /// Record a `Tag 5` (`D = 0..2`) touch for `acct`. Returns `(now_pinned, evicted_contract)`.
-    fn record_touch(&mut self, acct: AccountHash) -> (bool, Option<AccountHash>) {
+    /// Record a `Tag 5` (`D = 0..=3`) touch for `acct`, updating both `pinned` (`D = 0..=2`) and
+    /// `deep_pinned` (`D = 0..=3`) tiers with hysteresis against boundary thrashing.
+    fn record_touch(&mut self, acct: AccountHash) -> PinTouchOutcome {
         if self.max_pinned == 0 {
-            return (false, None);
+            return PinTouchOutcome {
+                allowed_depth: None,
+                evicted_pinned: None,
+                demoted_deep: None,
+            };
         }
         let count = {
             if !self.touches.contains_key(&acct) && self.touches.len() >= HOT_TOUCH_TRACKER_CAP {
-                // Decay counts by half and prune cold 0-count entries so shifting DeFi hotspots
-                // adapt smoothly with O(1) amortized cost!
                 self.touches.retain(|k, v| {
                     *v >>= 1;
                     *v > 0 || self.pinned.contains(k)
@@ -2151,38 +2179,89 @@ impl HotContractPinTable {
             *e = e.saturating_add(1);
             *e
         };
-        if self.pinned.contains(&acct) {
-            return (true, None);
-        }
-        if count < HOT_PINNED_PROMOTE_TOUCHES {
-            return (false, None);
-        }
-        if self.pinned.len() < self.max_pinned {
-            self.pinned.insert(acct);
-            return (true, None);
-        }
-        // Only replace the coldest pinned contract if `acct` clearly beats it (`>= 2x` touches)
-        // to avoid thrashing on the boundary.
-        let mut coldest: Option<(AccountHash, u32)> = None;
-        for &p in &self.pinned {
-            let pt = self.touches.get(&p).copied().unwrap_or(0);
-            if coldest.is_none_or(|(_, ct)| pt < ct) {
-                coldest = Some((p, pt));
+
+        let mut evicted_pinned = None;
+        let mut demoted_deep = None;
+
+        // Tier 1: Promote into `pinned` (`D = 0..=2`, up to `max_pinned = 256`).
+        if !self.pinned.contains(&acct) && count >= HOT_PINNED_PROMOTE_TOUCHES {
+            if self.pinned.len() < self.max_pinned {
+                self.pinned.insert(acct);
+            } else {
+                let mut coldest: Option<(AccountHash, u32)> = None;
+                for &p in &self.pinned {
+                    let pt = self.touches.get(&p).copied().unwrap_or(0);
+                    if coldest.is_none_or(|(_, ct)| pt < ct) {
+                        coldest = Some((p, pt));
+                    }
+                }
+                if let Some((victim, victim_touches)) = coldest
+                    && count >= victim_touches.saturating_mul(2).max(HOT_PINNED_PROMOTE_TOUCHES)
+                {
+                    self.pinned.remove(&victim);
+                    self.deep_pinned.remove(&victim);
+                    self.pinned.insert(acct);
+                    evicted_pinned = Some(victim);
+                }
             }
         }
-        if let Some((victim, victim_touches)) = coldest
-            && count >= victim_touches.saturating_mul(2).max(HOT_PINNED_PROMOTE_TOUCHES)
+
+        // Tier 2 (Milestone 19 #2): Promote top-32 hottest contracts into `deep_pinned` (`D = 0..=3`).
+        if self.max_deep_pinned > 0
+            && self.pinned.contains(&acct)
+            && !self.deep_pinned.contains(&acct)
+            && count >= HOT_PINNED_DEEP_PROMOTE_TOUCHES
         {
-            self.pinned.remove(&victim);
-            self.pinned.insert(acct);
-            return (true, Some(victim));
+            if self.deep_pinned.len() < self.max_deep_pinned {
+                self.deep_pinned.insert(acct);
+            } else {
+                let mut coldest: Option<(AccountHash, u32)> = None;
+                for &p in &self.deep_pinned {
+                    let pt = self.touches.get(&p).copied().unwrap_or(0);
+                    if coldest.is_none_or(|(_, ct)| pt < ct) {
+                        coldest = Some((p, pt));
+                    }
+                }
+                if let Some((victim, victim_touches)) = coldest
+                    && count
+                        >= victim_touches
+                            .saturating_mul(2)
+                            .max(HOT_PINNED_DEEP_PROMOTE_TOUCHES)
+                {
+                    self.deep_pinned.remove(&victim);
+                    self.deep_pinned.insert(acct);
+                    demoted_deep = Some(victim);
+                }
+            }
         }
-        (false, None)
+
+        PinTouchOutcome {
+            allowed_depth: self.max_pinned_depth(&acct),
+            evicted_pinned,
+            demoted_deep,
+        }
     }
 }
 
+/// Milestone 19 #4: Shared epoch-versioned seqlock storage for [`V2DeepAnchorCache`], eliminating
+/// the `O(131k)` deep clone on every checkpoint flip while preserving 100% MVCC snapshot isolation!
+///
+/// ## Concurrency & MVCC Invariant
+/// - `epoch_seq` is **even** (`2 * epoch`) while quiescent and **odd** (`2 * epoch + 1`) while
+///   `advance_with_checkpoint_updates` applies `O(dirty_updates)` deltas in place.
+/// - Readers (`get_*` / `contains_*`) are 100% lock-free against `epoch_gate`: they check
+///   `epoch_seq == 2 * self.epoch` with `Acquire` BOTH before and after reading a shard. Any
+///   reader pinned to an older `DiskVersion` (`self.epoch < active_epoch`) or racing with a
+///   checkpoint flip observes a sequence mismatch and safely returns `None` (falling back to its
+///   immutable CoW `DiskVersion` pages in `S3FifoPageCache`).
+/// - Lazy inserters (`insert_*` / promotion) hold `epoch_gate.read()` and verify
+///   `epoch_seq == 2 * self.epoch` inside the gate. Checkpoints set `epoch_seq = 2 * E + 1`
+///   (`Release`), acquire `epoch_gate.write()` to drain all in-flight `E` inserters, apply ONLY
+///   the dirty checkpoint deltas in place, and store `epoch_seq = 2 * (E + 1)` (`Release`).
 #[derive(Debug)]
-pub struct V2DeepAnchorCache {
+struct V2DeepAnchorCore {
+    epoch_seq: AtomicU64,
+    epoch_gate: RwLock<()>,
     d4: D4AnchorStore,
     d5_shards: D5ShardVec,
     d5_capacity: usize,
@@ -2199,6 +2278,13 @@ pub struct V2DeepAnchorCache {
     pinned_contract_hits: AtomicU64,
 }
 
+#[derive(Debug)]
+pub struct V2DeepAnchorCache {
+    core: Arc<V2DeepAnchorCore>,
+    /// Monotonic durable epoch of the `DiskVersion` this handle represents (`>= 1`).
+    epoch: u64,
+}
+
 impl V2DeepAnchorCache {
     /// Construct a lazily-allocated deep anchor cache sized safely for `cache_bytes`.
     /// Returns `None` when `cache_bytes == 0` (uncached mode).
@@ -2207,38 +2293,26 @@ impl V2DeepAnchorCache {
             return None;
         }
         let (d4, d5_total, stor_total) = if cache_bytes >= 4 * 1024 * 1024 * 1024 {
-            // Large Mainnet / UTILITY (`>= 4 GiB`, e.g. 4–12 GiB matching RocksDB's block cache!):
-            // full 65,536 direct-indexed `D = 4` table + `262,144` SIEVE `D = 5` state & `262,144`
-            // SIEVE `D = 0..5` storage anchors (~100–140 MiB max if completely filled, lazily grown!).
             let direct: Vec<RwLock<D4DirectShard>> = (0..D4_DIRECT_SHARDS)
                 .map(|_| RwLock::new(D4DirectShard::new()))
                 .collect();
             (D4AnchorStore::Direct(direct), 262_144usize, 262_144usize)
         } else if cache_bytes >= 2 * 1024 * 1024 * 1024 {
-            // Multi-GiB Mainnet / SIGMA (`2..4 GiB`): full 65,536 direct-indexed `D = 4` table
-            // + `131,072` SIEVE `D = 5` state & `131,072` SIEVE `D = 0..5` storage anchors!
             let direct: Vec<RwLock<D4DirectShard>> = (0..D4_DIRECT_SHARDS)
                 .map(|_| RwLock::new(D4DirectShard::new()))
                 .collect();
             (D4AnchorStore::Direct(direct), 131_072usize, 131_072usize)
         } else if cache_bytes >= 900 * 1024 * 1024 {
-            // 500 GB Mainnet / SIGMA (`900 MiB..2 GiB`, incl. `1 GiB` hybrid `1,016 MiB`):
-            // full 65,536 direct-indexed `D = 4` table + `65,536` hot `D = 5` state & `65,536`
-            // hot `D = 0..5` storage anchors (~25–35 MiB total, lazily grown!).
             let direct: Vec<RwLock<D4DirectShard>> = (0..D4_DIRECT_SHARDS)
                 .map(|_| RwLock::new(D4DirectShard::new()))
                 .collect();
             (D4AnchorStore::Direct(direct), 65_536usize, 65_536usize)
         } else if cache_bytes >= 256 * 1024 * 1024 {
-            // Mid-size caches (`256..900 MiB`): full 65,536 direct-indexed `D = 4` table
-            // + bounded hot `D = 5` state (`16,384`) & `D = 0..5` storage (`16,384`) caches!
             let direct: Vec<RwLock<D4DirectShard>> = (0..D4_DIRECT_SHARDS)
                 .map(|_| RwLock::new(D4DirectShard::new()))
                 .collect();
             (D4AnchorStore::Direct(direct), 16_384usize, 16_384usize)
         } else {
-            // Smaller budgets (`< 256 MiB`): strictly bounded proportional caps (~10-12% max if
-            // fully populated, allocated lazily so unused slots consume 0 bytes!).
             let approx_slots = (cache_bytes / 1024).clamp(64, 16_384);
             let d4_total = (approx_slots / 2).clamp(32, 8_192);
             let d5_total = (approx_slots / 4).clamp(16, 4_096);
@@ -2280,32 +2354,46 @@ impl V2DeepAnchorCache {
 
         let (d5_shards, d5_capacity) = make_d5(d5_total);
         let (storage_shards, storage_capacity) = make_stor(stor_total);
-        let max_pinned_contracts = if cache_bytes >= 256 * 1024 * 1024 {
-            256
-        } else if cache_bytes >= 32 * 1024 * 1024 {
-            64
-        } else {
-            16
-        };
+        let (max_pinned_contracts, max_deep_pinned_contracts) =
+            if cache_bytes >= 256 * 1024 * 1024 {
+                (256, 32)
+            } else if cache_bytes >= 32 * 1024 * 1024 {
+                (64, 8)
+            } else {
+                (16, 4)
+            };
         let pinned_shards =
             std::array::from_fn(|_| RwLock::new(HashMap::with_hasher(FastBuildHasher)));
 
         Some(Self {
-            d4,
-            d5_shards,
-            d5_capacity,
-            storage_shards,
-            storage_capacity,
-            pinned_table: RwLock::new(HotContractPinTable::new(max_pinned_contracts)),
-            pinned_shards,
-            d4_hits: AtomicU64::new(0),
-            d4_misses: AtomicU64::new(0),
-            d5_hits: AtomicU64::new(0),
-            d5_misses: AtomicU64::new(0),
-            storage_hits: AtomicU64::new(0),
-            storage_misses: AtomicU64::new(0),
-            pinned_contract_hits: AtomicU64::new(0),
+            core: Arc::new(V2DeepAnchorCore {
+                epoch_seq: AtomicU64::new(2), // epoch 1 -> even seq 2
+                epoch_gate: RwLock::new(()),
+                d4,
+                d5_shards,
+                d5_capacity,
+                storage_shards,
+                storage_capacity,
+                pinned_table: RwLock::new(HotContractPinTable::new(
+                    max_pinned_contracts,
+                    max_deep_pinned_contracts,
+                )),
+                pinned_shards,
+                d4_hits: AtomicU64::new(0),
+                d4_misses: AtomicU64::new(0),
+                d5_hits: AtomicU64::new(0),
+                d5_misses: AtomicU64::new(0),
+                storage_hits: AtomicU64::new(0),
+                storage_misses: AtomicU64::new(0),
+                pinned_contract_hits: AtomicU64::new(0),
+            }),
+            epoch: 1,
         })
+    }
+
+    #[inline]
+    fn expected_seq(&self) -> u64 {
+        self.epoch * 2
     }
 
     #[inline]
@@ -2337,10 +2425,15 @@ impl V2DeepAnchorCache {
     }
 
     /// Lookup a durable `D = 4` `Tag 4` anchor (`b4 in 0..65536`).
-    /// Returns `None` on cache miss, `Some(summary)` on cache hit (tombstone-free!).
+    /// Returns `None` on cache miss or epoch mismatch (tombstone-free, MVCC-safe!).
     #[inline]
     pub fn get_d4(&self, b4: usize) -> Option<SubtreeSummary> {
-        let res = match &self.d4 {
+        let want = self.expected_seq();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            self.core.d4_misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let res = match &self.core.d4 {
             D4AnchorStore::Direct(shards) => {
                 let s_idx = b4 >> 10;
                 let local = b4 & (D4_SLOTS_PER_SHARD - 1);
@@ -2351,17 +2444,25 @@ impl V2DeepAnchorCache {
                 shards[s_idx].read().unwrap().get(&(b4 as u16))
             }
         };
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            self.core.d4_misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         if res.is_some() {
-            self.d4_hits.fetch_add(1, Ordering::Relaxed);
+            self.core.d4_hits.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.d4_misses.fetch_add(1, Ordering::Relaxed);
+            self.core.d4_misses.fetch_add(1, Ordering::Relaxed);
         }
         res
     }
 
     #[inline]
     pub fn contains_d4(&self, b4: usize) -> bool {
-        match &self.d4 {
+        let want = self.expected_seq();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            return false;
+        }
+        let present = match &self.core.d4 {
             D4AnchorStore::Direct(shards) => {
                 let s_idx = b4 >> 10;
                 let local = b4 & (D4_SLOTS_PER_SHARD - 1);
@@ -2371,12 +2472,21 @@ impl V2DeepAnchorCache {
                 let s_idx = (b4.wrapping_mul(0x9e37) >> 4) & (DEEP_CLOCK_SHARDS - 1);
                 shards[s_idx].read().unwrap().contains(&(b4 as u16))
             }
-        }
+        };
+        present && self.core.epoch_seq.load(Ordering::Acquire) == want
     }
 
     #[inline]
     pub fn insert_d4(&self, b4: usize, val: SubtreeSummary) {
-        match &self.d4 {
+        let want = self.expected_seq();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            return;
+        }
+        let _gate = self.core.epoch_gate.read().unwrap();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            return;
+        }
+        match &self.core.d4 {
             D4AnchorStore::Direct(shards) => {
                 let s_idx = b4 >> 10;
                 let local = b4 & (D4_SLOTS_PER_SHARD - 1);
@@ -2391,29 +2501,51 @@ impl V2DeepAnchorCache {
 
     #[inline]
     pub fn get_d5(&self, b5: u32) -> Option<SubtreeSummary> {
-        let res = self.d5_shards[Self::d5_shard_idx(b5)]
+        let want = self.expected_seq();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            self.core.d5_misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let res = self.core.d5_shards[Self::d5_shard_idx(b5)]
             .read()
             .unwrap()
             .get(&b5);
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            self.core.d5_misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         if res.is_some() {
-            self.d5_hits.fetch_add(1, Ordering::Relaxed);
+            self.core.d5_hits.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.d5_misses.fetch_add(1, Ordering::Relaxed);
+            self.core.d5_misses.fetch_add(1, Ordering::Relaxed);
         }
         res
     }
 
     #[inline]
     pub fn contains_d5(&self, b5: u32) -> bool {
-        self.d5_shards[Self::d5_shard_idx(b5)]
+        let want = self.expected_seq();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            return false;
+        }
+        let present = self.core.d5_shards[Self::d5_shard_idx(b5)]
             .read()
             .unwrap()
-            .contains(&b5)
+            .contains(&b5);
+        present && self.core.epoch_seq.load(Ordering::Acquire) == want
     }
 
     #[inline]
     pub fn insert_d5(&self, b5: u32, val: SubtreeSummary) {
-        self.d5_shards[Self::d5_shard_idx(b5)]
+        let want = self.expected_seq();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            return;
+        }
+        let _gate = self.core.epoch_gate.read().unwrap();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            return;
+        }
+        self.core.d5_shards[Self::d5_shard_idx(b5)]
             .write()
             .unwrap()
             .insert(b5, val);
@@ -2421,45 +2553,83 @@ impl V2DeepAnchorCache {
 
     #[inline]
     pub fn get_storage(&self, acct: AccountHash, prefix: NibblePath) -> Option<(u64, SubtreeSummary)> {
-        if prefix.len() <= HOT_PINNED_MAX_DEPTH {
-            let pshard = self.pinned_shards[Self::pinned_shard_idx(acct)]
+        let want = self.expected_seq();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            self.core.storage_misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if prefix.len() <= HOT_PINNED_DEEP_DEPTH {
+            let pshard = self.core.pinned_shards[Self::pinned_shard_idx(acct)]
                 .read()
                 .unwrap();
             if let Some(val) = pshard.get(&(acct, prefix)) {
-                self.pinned_contract_hits.fetch_add(1, Ordering::Relaxed);
-                self.storage_hits.fetch_add(1, Ordering::Relaxed);
-                return Some(val.clone());
+                let cloned = val.clone();
+                drop(pshard);
+                if self.core.epoch_seq.load(Ordering::Acquire) != want {
+                    self.core.storage_misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                self.core
+                    .pinned_contract_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                self.core.storage_hits.fetch_add(1, Ordering::Relaxed);
+                return Some(cloned);
             }
         }
-        let res = self.storage_shards[Self::storage_shard_idx(acct, &prefix)]
+        let res = self.core.storage_shards[Self::storage_shard_idx(acct, &prefix)]
             .read()
             .unwrap()
             .get(&(acct, prefix));
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            self.core.storage_misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         if let Some(ref hit) = res {
-            self.storage_hits.fetch_add(1, Ordering::Relaxed);
-            if prefix.len() <= HOT_PINNED_MAX_DEPTH {
+            self.core.storage_hits.fetch_add(1, Ordering::Relaxed);
+            if prefix.len() <= HOT_PINNED_DEEP_DEPTH {
                 self.maybe_promote_hot_contract(acct, prefix, hit.0, &hit.1);
             }
         } else {
-            self.storage_misses.fetch_add(1, Ordering::Relaxed);
+            self.core.storage_misses.fetch_add(1, Ordering::Relaxed);
         }
         res
     }
 
     #[inline]
     pub fn contains_storage(&self, acct: AccountHash, prefix: NibblePath) -> bool {
-        if prefix.len() <= HOT_PINNED_MAX_DEPTH
-            && self.pinned_shards[Self::pinned_shard_idx(acct)]
+        let want = self.expected_seq();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            return false;
+        }
+        let present = if prefix.len() <= HOT_PINNED_DEEP_DEPTH
+            && self.core.pinned_shards[Self::pinned_shard_idx(acct)]
                 .read()
                 .unwrap()
                 .contains_key(&(acct, prefix))
         {
-            return true;
+            true
+        } else {
+            self.core.storage_shards[Self::storage_shard_idx(acct, &prefix)]
+                .read()
+                .unwrap()
+                .contains(&(acct, prefix))
+        };
+        present && self.core.epoch_seq.load(Ordering::Acquire) == want
+    }
+
+    fn apply_pin_evictions(&self, outcome: &PinTouchOutcome) {
+        if let Some(victim) = outcome.evicted_pinned {
+            self.core.pinned_shards[Self::pinned_shard_idx(victim)]
+                .write()
+                .unwrap()
+                .retain(|(a, _), _| *a != victim);
         }
-        self.storage_shards[Self::storage_shard_idx(acct, &prefix)]
-            .read()
-            .unwrap()
-            .contains(&(acct, prefix))
+        if let Some(demoted) = outcome.demoted_deep {
+            self.core.pinned_shards[Self::pinned_shard_idx(demoted)]
+                .write()
+                .unwrap()
+                .retain(|(a, p), _| *a != demoted || p.len() <= HOT_PINNED_MAX_DEPTH);
+        }
     }
 
     #[inline]
@@ -2470,31 +2640,48 @@ impl V2DeepAnchorCache {
         owner_gen: u64,
         summary: SubtreeSummary,
     ) {
-        if prefix.len() <= HOT_PINNED_MAX_DEPTH {
-            let already_pinned = self.pinned_table.read().unwrap().is_pinned(&acct);
-            if already_pinned {
-                self.pinned_shards[Self::pinned_shard_idx(acct)]
-                    .write()
-                    .unwrap()
-                    .insert((acct, prefix), (owner_gen, summary));
-                return;
-            }
-            let (promoted, evicted) = self.pinned_table.write().unwrap().record_touch(acct);
-            if let Some(victim) = evicted {
-                self.pinned_shards[Self::pinned_shard_idx(victim)]
-                    .write()
-                    .unwrap()
-                    .retain(|(a, _), _| *a != victim);
-            }
-            if promoted {
-                self.pinned_shards[Self::pinned_shard_idx(acct)]
-                    .write()
-                    .unwrap()
-                    .insert((acct, prefix), (owner_gen, summary));
-                return;
-            }
+        let want = self.expected_seq();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            return;
         }
-        self.storage_shards[Self::storage_shard_idx(acct, &prefix)]
+        let _gate = self.core.epoch_gate.read().unwrap();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            return;
+        }
+        let depth = prefix.len();
+        if depth <= HOT_PINNED_DEEP_DEPTH {
+            let allowed = self.core.pinned_table.read().unwrap().max_pinned_depth(&acct);
+            if allowed.is_some_and(|d| depth <= d) {
+                self.core.pinned_shards[Self::pinned_shard_idx(acct)]
+                    .write()
+                    .unwrap()
+                    .insert((acct, prefix), (owner_gen, summary));
+                self.core.storage_shards[Self::storage_shard_idx(acct, &prefix)]
+                    .write()
+                    .unwrap()
+                    .remove(&(acct, prefix));
+                return;
+            }
+            let outcome = self.core.pinned_table.write().unwrap().record_touch(acct);
+            self.apply_pin_evictions(&outcome);
+            if outcome.allowed_depth.is_some_and(|d| depth <= d) {
+                self.core.pinned_shards[Self::pinned_shard_idx(acct)]
+                    .write()
+                    .unwrap()
+                    .insert((acct, prefix), (owner_gen, summary));
+                self.core.storage_shards[Self::storage_shard_idx(acct, &prefix)]
+                    .write()
+                    .unwrap()
+                    .remove(&(acct, prefix));
+                return;
+            }
+            // P0 coherence: ensure no stale pinned entry shadows the SIEVE tier!
+            self.core.pinned_shards[Self::pinned_shard_idx(acct)]
+                .write()
+                .unwrap()
+                .remove(&(acct, prefix));
+        }
+        self.core.storage_shards[Self::storage_shard_idx(acct, &prefix)]
             .write()
             .unwrap()
             .insert((acct, prefix), (owner_gen, summary));
@@ -2507,24 +2694,37 @@ impl V2DeepAnchorCache {
         owner_gen: u64,
         summary: &SubtreeSummary,
     ) {
-        let (promoted, evicted) = self.pinned_table.write().unwrap().record_touch(acct);
-        if let Some(victim) = evicted {
-            self.pinned_shards[Self::pinned_shard_idx(victim)]
-                .write()
-                .unwrap()
-                .retain(|(a, _), _| *a != victim);
+        let want = self.expected_seq();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            return;
         }
-        if promoted {
-            self.pinned_shards[Self::pinned_shard_idx(acct)]
+        let _gate = self.core.epoch_gate.read().unwrap();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            return;
+        }
+        let outcome = self.core.pinned_table.write().unwrap().record_touch(acct);
+        self.apply_pin_evictions(&outcome);
+        if outcome.allowed_depth.is_some_and(|d| prefix.len() <= d) {
+            self.core.pinned_shards[Self::pinned_shard_idx(acct)]
                 .write()
                 .unwrap()
                 .insert((acct, prefix), (owner_gen, summary.clone()));
+            self.core.storage_shards[Self::storage_shard_idx(acct, &prefix)]
+                .write()
+                .unwrap()
+                .remove(&(acct, prefix));
         }
     }
 
-    /// Clone into an independent instance for `new_root` and write through all newly durable
-    /// `D = 4`, `D = 5`, wiped-owner purges, and `D = 0..5` `Tag 5` anchor deltas (REMOVING
-    /// deleted/collapsed keys so ZERO `None` tombstones ever enter the cache!).
+    /// Milestone 19 #1 + #4: Advance the deep anchor cache for `new_root` in **O(dirty_updates)**
+    /// with ZERO `131k`-entry deep cloning in the steady-state checkpoint path!
+    ///
+    /// - Uses the Acquire/Release even/odd seqlock (`epoch_seq`) + `epoch_gate.write()` to fence
+    ///   off all old-epoch readers/inserters, mutate ONLY the dirty entries in place, enforce P0
+    ///   coherence between `pinned_shards` and `storage_shards` (retain + cross-remove), and
+    ///   publish `epoch + 1`.
+    /// - If called a second time on an already-superseded handle (e.g. a synthetic fork in a unit
+    ///   test), cleanly falls back to cloning into an independent `V2DeepAnchorCore`.
     pub fn clone_with_checkpoint_updates<S: std::hash::BuildHasher>(
         &self,
         d4_updates: &[(usize, Option<SubtreeSummary>)],
@@ -2532,7 +2732,142 @@ impl V2DeepAnchorCache {
         wiped_owners: &HashSet<AccountHash, S>,
         storage_updates: &[StorageAnchorUpdate],
     ) -> Self {
-        let d4 = match &self.d4 {
+        let expected_seq = self.expected_seq();
+        let next_epoch = self.epoch + 1;
+
+        // Fast path (100% of production checkpoints): O(dirty_updates) in-place seqlock advance!
+        if self
+            .core
+            .epoch_seq
+            .compare_exchange(
+                expected_seq,
+                expected_seq + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            let _gate = self.core.epoch_gate.write().unwrap();
+
+            // 1. Apply dirty D=4 updates in place.
+            match &self.core.d4 {
+                D4AnchorStore::Direct(shards) => {
+                    for (b4, val) in d4_updates {
+                        let s_idx = *b4 >> 10;
+                        let local = *b4 & (D4_SLOTS_PER_SHARD - 1);
+                        let mut sh = shards[s_idx].write().unwrap();
+                        match val {
+                            Some(s) => sh.insert(local, s.clone()),
+                            None => sh.remove(local),
+                        }
+                    }
+                }
+                D4AnchorStore::Bounded { shards, .. } => {
+                    for (b4, val) in d4_updates {
+                        let s_idx = (b4.wrapping_mul(0x9e37) >> 4) & (DEEP_CLOCK_SHARDS - 1);
+                        let mut sh = shards[s_idx].write().unwrap();
+                        match val {
+                            Some(s) => sh.insert(*b4 as u16, s.clone()),
+                            None => sh.remove(&(*b4 as u16)),
+                        }
+                    }
+                }
+            }
+
+            // 2. Apply dirty D=5 updates in place.
+            for (b5, val) in d5_updates {
+                let mut sh = self.core.d5_shards[Self::d5_shard_idx(*b5)].write().unwrap();
+                match val {
+                    Some(s) => sh.insert(*b5, s.clone()),
+                    None => sh.remove(b5),
+                }
+            }
+
+            // 3. Purge SELFDESTRUCT / wiped owners + enforce P0 pin-table coherence!
+            let mut ptable = self.core.pinned_table.write().unwrap();
+            if !wiped_owners.is_empty() {
+                for sh in &self.core.storage_shards {
+                    sh.write()
+                        .unwrap()
+                        .remove_matching(|(acct, _)| wiped_owners.contains(acct));
+                }
+                for sh in &self.core.pinned_shards {
+                    sh.write()
+                        .unwrap()
+                        .retain(|(acct, _), _| !wiped_owners.contains(acct));
+                }
+                for wiped in wiped_owners {
+                    ptable.pinned.remove(wiped);
+                    ptable.deep_pinned.remove(wiped);
+                    ptable.touches.remove(wiped);
+                }
+            }
+
+            // P0 coherence invariant: every entry in `pinned_shards` MUST belong to a contract
+            // currently in `ptable` within its allowed pinned depth (`D <= 2` or `D <= 3`)!
+            for sh in &self.core.pinned_shards {
+                sh.write().unwrap().retain(|(acct, prefix), _| {
+                    ptable
+                        .max_pinned_depth(acct)
+                        .is_some_and(|max_d| prefix.len() <= max_d)
+                });
+            }
+
+            // 4. Apply dirty Tag 5 storage updates with strict cross-tier removal so stale entries
+            //    can NEVER shadow fresh updates across `pinned_shards` and `storage_shards`!
+            for ((acct, prefix), val) in storage_updates {
+                let in_pinned = ptable
+                    .max_pinned_depth(acct)
+                    .is_some_and(|max_d| prefix.len() <= max_d);
+                if in_pinned {
+                    let mut psh = self.core.pinned_shards[Self::pinned_shard_idx(*acct)]
+                        .write()
+                        .unwrap();
+                    match val {
+                        Some((g, s)) => {
+                            psh.insert((*acct, *prefix), (*g, s.clone()));
+                        }
+                        None => {
+                            psh.remove(&(*acct, *prefix));
+                        }
+                    }
+                    drop(psh);
+                    self.core.storage_shards[Self::storage_shard_idx(*acct, prefix)]
+                        .write()
+                        .unwrap()
+                        .remove(&(*acct, *prefix));
+                } else {
+                    let mut ssh = self.core.storage_shards[Self::storage_shard_idx(*acct, prefix)]
+                        .write()
+                        .unwrap();
+                    match val {
+                        Some((g, s)) => ssh.insert((*acct, *prefix), (*g, s.clone())),
+                        None => ssh.remove(&(*acct, *prefix)),
+                    }
+                    drop(ssh);
+                    if prefix.len() <= HOT_PINNED_DEEP_DEPTH {
+                        self.core.pinned_shards[Self::pinned_shard_idx(*acct)]
+                            .write()
+                            .unwrap()
+                            .remove(&(*acct, *prefix));
+                    }
+                }
+            }
+            drop(ptable);
+
+            self.core
+                .epoch_seq
+                .store(next_epoch * 2, Ordering::Release);
+            drop(_gate);
+            return Self {
+                core: Arc::clone(&self.core),
+                epoch: next_epoch,
+            };
+        }
+
+        // Fallback path (only if a caller explicitly forks two clones from the same older handle):
+        let _gate = self.core.epoch_gate.read().unwrap();
+        let d4 = match &self.core.d4 {
             D4AnchorStore::Direct(shards) => {
                 let mut next: Vec<D4DirectShard> =
                     shards.iter().map(|s| s.read().unwrap().clone_fresh()).collect();
@@ -2564,6 +2899,7 @@ impl V2DeepAnchorCache {
         };
 
         let mut next_d5: Vec<SieveAnchorShard<u32, SubtreeSummary>> = self
+            .core
             .d5_shards
             .iter()
             .map(|s| s.read().unwrap().clone_fresh())
@@ -2577,13 +2913,14 @@ impl V2DeepAnchorCache {
         }
 
         let mut next_stor: Vec<SieveAnchorShard<StorageAnchorKey, (u64, SubtreeSummary)>> = self
+            .core
             .storage_shards
             .iter()
             .map(|s| s.read().unwrap().clone_fresh())
             .collect();
-        let mut next_pinned_table = self.pinned_table.read().unwrap().clone();
+        let mut next_pinned_table = self.core.pinned_table.read().unwrap().clone();
         let mut next_pinned_shards: [PinnedAnchorMap; HOT_PINNED_SHARDS] =
-            std::array::from_fn(|i| self.pinned_shards[i].read().unwrap().clone());
+            std::array::from_fn(|i| self.core.pinned_shards[i].read().unwrap().clone());
         if !wiped_owners.is_empty() {
             for shard in &mut next_stor {
                 shard.remove_matching(|(acct, _)| wiped_owners.contains(acct));
@@ -2593,10 +2930,22 @@ impl V2DeepAnchorCache {
             }
             for wiped in wiped_owners {
                 next_pinned_table.pinned.remove(wiped);
+                next_pinned_table.deep_pinned.remove(wiped);
+                next_pinned_table.touches.remove(wiped);
             }
         }
+        for shard in &mut next_pinned_shards {
+            shard.retain(|(acct, prefix), _| {
+                next_pinned_table
+                    .max_pinned_depth(acct)
+                    .is_some_and(|max_d| prefix.len() <= max_d)
+            });
+        }
         for ((acct, prefix), val) in storage_updates {
-            if prefix.len() <= HOT_PINNED_MAX_DEPTH && next_pinned_table.is_pinned(acct) {
+            if next_pinned_table
+                .max_pinned_depth(acct)
+                .is_some_and(|max_d| prefix.len() <= max_d)
+            {
                 let pshard = &mut next_pinned_shards[Self::pinned_shard_idx(*acct)];
                 match val {
                     Some((g, s)) => {
@@ -2606,35 +2955,46 @@ impl V2DeepAnchorCache {
                         pshard.remove(&(*acct, *prefix));
                     }
                 }
+                next_stor[Self::storage_shard_idx(*acct, prefix)].remove(&(*acct, *prefix));
             } else {
                 let shard = &mut next_stor[Self::storage_shard_idx(*acct, prefix)];
                 match val {
                     Some((g, s)) => shard.insert((*acct, *prefix), (*g, s.clone())),
                     None => shard.remove(&(*acct, *prefix)),
                 }
+                if prefix.len() <= HOT_PINNED_DEEP_DEPTH {
+                    next_pinned_shards[Self::pinned_shard_idx(*acct)].remove(&(*acct, *prefix));
+                }
             }
         }
 
         Self {
-            d4,
-            d5_shards: next_d5.into_iter().map(RwLock::new).collect(),
-            d5_capacity: self.d5_capacity,
-            storage_shards: next_stor.into_iter().map(RwLock::new).collect(),
-            storage_capacity: self.storage_capacity,
-            pinned_table: RwLock::new(next_pinned_table),
-            pinned_shards: next_pinned_shards.map(RwLock::new),
-            d4_hits: AtomicU64::new(self.d4_hits.load(Ordering::Relaxed)),
-            d4_misses: AtomicU64::new(self.d4_misses.load(Ordering::Relaxed)),
-            d5_hits: AtomicU64::new(self.d5_hits.load(Ordering::Relaxed)),
-            d5_misses: AtomicU64::new(self.d5_misses.load(Ordering::Relaxed)),
-            storage_hits: AtomicU64::new(self.storage_hits.load(Ordering::Relaxed)),
-            storage_misses: AtomicU64::new(self.storage_misses.load(Ordering::Relaxed)),
-            pinned_contract_hits: AtomicU64::new(self.pinned_contract_hits.load(Ordering::Relaxed)),
+            core: Arc::new(V2DeepAnchorCore {
+                epoch_seq: AtomicU64::new(next_epoch * 2),
+                epoch_gate: RwLock::new(()),
+                d4,
+                d5_shards: next_d5.into_iter().map(RwLock::new).collect(),
+                d5_capacity: self.core.d5_capacity,
+                storage_shards: next_stor.into_iter().map(RwLock::new).collect(),
+                storage_capacity: self.core.storage_capacity,
+                pinned_table: RwLock::new(next_pinned_table),
+                pinned_shards: next_pinned_shards.map(RwLock::new),
+                d4_hits: AtomicU64::new(self.core.d4_hits.load(Ordering::Relaxed)),
+                d4_misses: AtomicU64::new(self.core.d4_misses.load(Ordering::Relaxed)),
+                d5_hits: AtomicU64::new(self.core.d5_hits.load(Ordering::Relaxed)),
+                d5_misses: AtomicU64::new(self.core.d5_misses.load(Ordering::Relaxed)),
+                storage_hits: AtomicU64::new(self.core.storage_hits.load(Ordering::Relaxed)),
+                storage_misses: AtomicU64::new(self.core.storage_misses.load(Ordering::Relaxed)),
+                pinned_contract_hits: AtomicU64::new(
+                    self.core.pinned_contract_hits.load(Ordering::Relaxed),
+                ),
+            }),
+            epoch: next_epoch,
         }
     }
 
     pub fn stats(&self) -> V2DeepAnchorStats {
-        let (d4_entries, d4_capacity) = match &self.d4 {
+        let (d4_entries, d4_capacity) = match &self.core.d4 {
             D4AnchorStore::Direct(shards) => (
                 shards.iter().map(|s| s.read().unwrap().populated).sum(),
                 D4_DIRECT_SHARDS * D4_SLOTS_PER_SHARD,
@@ -2645,35 +3005,38 @@ impl V2DeepAnchorCache {
             ),
         };
         let d5_entries = self
+            .core
             .d5_shards
             .iter()
             .map(|s| s.read().unwrap().index.len())
             .sum();
         let storage_entries = self
+            .core
             .storage_shards
             .iter()
             .map(|s| s.read().unwrap().index.len())
             .sum();
-        let pinned_contracts = self.pinned_table.read().unwrap().pinned.len();
+        let pinned_contracts = self.core.pinned_table.read().unwrap().pinned.len();
         let pinned_entries: usize = self
+            .core
             .pinned_shards
             .iter()
             .map(|s| s.read().unwrap().len())
             .sum();
         V2DeepAnchorStats {
-            d4_hits: self.d4_hits.load(Ordering::Relaxed),
-            d4_misses: self.d4_misses.load(Ordering::Relaxed),
+            d4_hits: self.core.d4_hits.load(Ordering::Relaxed),
+            d4_misses: self.core.d4_misses.load(Ordering::Relaxed),
             d4_entries,
             d4_capacity,
-            d5_hits: self.d5_hits.load(Ordering::Relaxed),
-            d5_misses: self.d5_misses.load(Ordering::Relaxed),
+            d5_hits: self.core.d5_hits.load(Ordering::Relaxed),
+            d5_misses: self.core.d5_misses.load(Ordering::Relaxed),
             d5_entries,
-            d5_capacity: self.d5_capacity,
-            storage_hits: self.storage_hits.load(Ordering::Relaxed),
-            storage_misses: self.storage_misses.load(Ordering::Relaxed),
+            d5_capacity: self.core.d5_capacity,
+            storage_hits: self.core.storage_hits.load(Ordering::Relaxed),
+            storage_misses: self.core.storage_misses.load(Ordering::Relaxed),
             storage_entries,
-            storage_capacity: self.storage_capacity,
-            pinned_contract_hits: self.pinned_contract_hits.load(Ordering::Relaxed),
+            storage_capacity: self.core.storage_capacity,
+            pinned_contract_hits: self.core.pinned_contract_hits.load(Ordering::Relaxed),
             pinned_contracts,
             pinned_entries,
         }

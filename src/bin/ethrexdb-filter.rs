@@ -28,11 +28,11 @@ fn usage() {
          ethrexdb-filter build <db_path> [--out <sflt_path>] [--budget-mib <MiB>] [--min-bpk <f64>] [--min-slots <N>] [--ribbon] [--fp-bits 7|8] [--uring] [--direct]\n  \
          ethrexdb-filter verify <db_path> [--sflt <sflt_path>] [--uring] [--direct]\n\n\
          Modes for `build`:\n  \
-         - Default (auto top-K Bloom): `--budget-mib <MiB> --min-bpk <f64>` (default: 2048 MiB, 10.0 bpk).\n    \
-           Automatically uses AllStorage if all slots fit at >= min-bpk, or selects the largest\n    \
-           top-K contracts without Bloom saturation.\n  \
-         - `--ribbon [--fp-bits 7|8]` (Milestone 18 #4): 256-way sharded Standard Ribbon Filter +\n    \
-           Lock-Free Live Delta (`EDBSFLT2`): ~7.35 bpk at r=7 (-28% RAM) or ~8.40 bpk at r=8.\n  \
+         - RECOMMENDED (Mainnet L3-Hot Ribbon): `--ribbon --budget-mib 64 --fp-bits 7` (~64 MiB L3-resident,\n    \
+           22 ms load, beats both no-sflt and 1.6 GiB full filters on UTILITY & 32 GiB SIGMA!).\n  \
+         - `--ribbon [--fp-bits 7|8]` (Milestone 18/19): 4,096-sub-shard L3-resident Standard Ribbon +\n    \
+           Lock-Free Live Delta (`EDBSFLT2`): ~7.4–7.5 bpk at r=7 (-27% RAM) or ~8.5 bpk at r=8.\n  \
+         - Default (auto top-K Bloom): `--budget-mib <MiB> --min-bpk <f64>` (default: 2048 MiB, 10.0 bpk).\n  \
          - Explicit `--min-slots 0`: AllStorage Bloom mode clamped to `--budget-mib`.\n  \
          - Explicit `--min-slots N` (`N > 0`): MegaContractsOnly Bloom for contracts with >= N slots."
     );

@@ -94,6 +94,7 @@ fn exhaustive_root_page_single_bit_flip_crc_detection() {
         physical_root: ethrexdb::PageRef { id: 5, birth_generation: 7 },
         free_list_head: ethrexdb::PageRef { id: 0, birth_generation: 0 },
         next_id: 99,
+        merkle_root: ethrexdb::PageRef::NULL,
     };
     let encoded = root.encode().unwrap();
     assert_eq!(RootPage::decode(&encoded, 1).unwrap(), root);

@@ -14,8 +14,12 @@ pub const PAGE_MAGIC: &[u8; 4] = b"EDP1";
 pub const FORMAT_MAJOR: u16 = 1;
 pub const FORMAT_MAJOR_V2: u16 = 2;
 pub const FORMAT_MAJOR_V3: u16 = 3;
+pub const FORMAT_MAJOR_V4: u16 = 4;
 pub const FORMAT_MINOR: u16 = 0;
 pub const ROOT_HEADER_LEN: u16 = 192;
+/// Format v4 (`FORMAT_MAJOR_V4 = 4`) superblock header length: adds `merkle_root: PageRef` (`16 B`)
+/// at bytes `192..208` for the dedicated pure-anchor CoW Merkle subtree.
+pub const ROOT_HEADER_LEN_V4: u16 = 208;
 pub const ORDINARY_HEADER_LEN: usize = 64;
 pub const DIR_SLOT_BYTES: usize = 6;
 /// Format v3 compact `BranchV3` directory slot: `[cell_off: u16, suffix_nibbles: u8, tag: u8]`.
@@ -258,6 +262,9 @@ pub struct RootPage {
     pub physical_root: PageRef,
     pub free_list_head: PageRef,
     pub next_id: PageId,
+    /// Format v4 (`FORMAT_MAJOR_V4 = 4`) dedicated pure-anchor CoW Merkle subtree root (`Tag 4` &
+    /// `Tag 5` only, 256-way `FanOutPage` + compact `BranchV3`). Must be `PageRef::NULL` for v1–v3.
+    pub merkle_root: PageRef,
 }
 
 impl RootPage {
@@ -268,11 +275,12 @@ impl RootPage {
 
     /// Encode with an explicit supported format major version (`FORMAT_MAJOR` = v1,
     /// `FORMAT_MAJOR_V2` = v2 unified inline-Merkle, `FORMAT_MAJOR_V3` = v3 Paprika `FanOut` +
-    /// compact `BranchV3`).
+    /// compact `BranchV3`, `FORMAT_MAJOR_V4` = v4 dual-tree pure flat + pure compact Merkle).
     pub fn encode_with_major(&self, format_major: u16) -> Result<AlignedPage, PageError> {
         if format_major != FORMAT_MAJOR
             && format_major != FORMAT_MAJOR_V2
             && format_major != FORMAT_MAJOR_V3
+            && format_major != FORMAT_MAJOR_V4
         {
             return Err(PageError::UnsupportedVersion {
                 major: format_major,
@@ -286,6 +294,15 @@ impl RootPage {
         if !self.free_list_head.is_null() {
             validate_ordinary_ref(self.free_list_head, self.next_id, self.generation)?;
         }
+        let header_len = if format_major == FORMAT_MAJOR_V4 {
+            validate_ordinary_ref(self.merkle_root, self.next_id, self.generation)?;
+            ROOT_HEADER_LEN_V4
+        } else {
+            if !self.merkle_root.is_null() {
+                return Err(PageError::InvalidPageRef(self.merkle_root));
+            }
+            ROOT_HEADER_LEN
+        };
 
         let mut page = AlignedPage::zeroed();
         let b = &mut page.0;
@@ -294,7 +311,7 @@ impl RootPage {
         b[10..12].copy_from_slice(&FORMAT_MINOR.to_le_bytes());
         b[12] = PageKind::Root as u8;
         b[13] = PAGE_SHIFT;
-        b[14..16].copy_from_slice(&ROOT_HEADER_LEN.to_le_bytes());
+        b[14..16].copy_from_slice(&header_len.to_le_bytes());
         // 16..20 CRC filled below
         // 20..24 required_features = 0
         b[24..32].copy_from_slice(&self.generation.to_le_bytes());
@@ -306,6 +323,9 @@ impl RootPage {
         self.physical_root.encode(&mut b[152..168]);
         self.free_list_head.encode(&mut b[168..184]);
         b[184..192].copy_from_slice(&self.next_id.to_le_bytes());
+        if format_major == FORMAT_MAJOR_V4 {
+            self.merkle_root.encode(&mut b[192..208]);
+        }
 
         let crc = page_crc32c(b, 16);
         b[16..20].copy_from_slice(&crc.to_le_bytes());
@@ -316,8 +336,8 @@ impl RootPage {
         Self::decode_with_major(page, expected_slot).map(|(root, _)| root)
     }
 
-    /// Decode and return `(RootPage, format_major)` supporting both Format v1 (`1.0`) and
-    /// Format v2 (`2.0`) while rejecting unknown versions and unknown required feature bits.
+    /// Decode and return `(RootPage, format_major)` supporting Format v1 (`1.0`), v2 (`2.0`),
+    /// v3 (`3.0`), and v4 (`4.0`) while rejecting unknown versions and unknown required feature bits.
     pub fn decode_with_major(
         page: &AlignedPage,
         expected_slot: u64,
@@ -339,7 +359,10 @@ impl RootPage {
         }
         let major = u16::from_le_bytes([b[8], b[9]]);
         let minor = u16::from_le_bytes([b[10], b[11]]);
-        if (major != FORMAT_MAJOR && major != FORMAT_MAJOR_V2 && major != FORMAT_MAJOR_V3)
+        if (major != FORMAT_MAJOR
+            && major != FORMAT_MAJOR_V2
+            && major != FORMAT_MAJOR_V3
+            && major != FORMAT_MAJOR_V4)
             || minor != FORMAT_MINOR
         {
             return Err(PageError::UnsupportedVersion { major, minor });
@@ -361,11 +384,16 @@ impl RootPage {
         if b[13] != PAGE_SHIFT {
             return Err(PageError::InvalidPageShift(b[13]));
         }
+        let expected_header_len = if major == FORMAT_MAJOR_V4 {
+            ROOT_HEADER_LEN_V4
+        } else {
+            ROOT_HEADER_LEN
+        };
         let header_len = u16::from_le_bytes([b[14], b[15]]);
-        if header_len != ROOT_HEADER_LEN {
+        if header_len != expected_header_len {
             return Err(PageError::InvalidHeaderLen(header_len));
         }
-        if b[192..PAGE_SIZE].iter().any(|&x| x != 0) {
+        if b[header_len as usize..PAGE_SIZE].iter().any(|&x| x != 0) {
             return Err(PageError::NonZeroPadding);
         }
 
@@ -385,6 +413,11 @@ impl RootPage {
         let physical_root = PageRef::decode(&b[152..168]);
         let free_list_head = PageRef::decode(&b[168..184]);
         let next_id = u64::from_le_bytes(b[184..192].try_into().unwrap());
+        let merkle_root = if major == FORMAT_MAJOR_V4 {
+            PageRef::decode(&b[192..208])
+        } else {
+            PageRef::NULL
+        };
 
         if next_id < 3 {
             return Err(PageError::InvalidNextId(next_id));
@@ -392,6 +425,9 @@ impl RootPage {
         validate_ordinary_ref(physical_root, next_id, generation)?;
         if !free_list_head.is_null() {
             validate_ordinary_ref(free_list_head, next_id, generation)?;
+        }
+        if major == FORMAT_MAJOR_V4 {
+            validate_ordinary_ref(merkle_root, next_id, generation)?;
         }
 
         Ok((
@@ -405,6 +441,7 @@ impl RootPage {
                 physical_root,
                 free_list_head,
                 next_id,
+                merkle_root,
             },
             major,
         ))

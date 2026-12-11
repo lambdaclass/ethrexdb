@@ -413,8 +413,11 @@ pub fn audit_partition(store: &dyn PageStore, root: &RootPage) -> Result<AuditRe
     let mut total_entries = 0u64;
     let mut tree_height = 0u8;
 
-    // 1. Walk entire live tree from physical_root.
+    // 1. Walk entire live tree from physical_root (and dedicated merkle_root in Format v4).
     let mut stack: Vec<(PageRef, Option<u8>)> = vec![(root.physical_root, None)];
+    if !root.merkle_root.is_null() {
+        stack.push((root.merkle_root, None));
+    }
     while let Some((page_ref, expected_level)) = stack.pop() {
         if page_ref.id < 2 || page_ref.id >= root.next_id {
             return Err(AllocError::PageOutOfRange(page_ref.id, root.next_id));
@@ -435,7 +438,7 @@ pub fn audit_partition(store: &dyn PageStore, root: &RootPage) -> Result<AuditRe
                     });
                 }
             } else {
-                tree_height = lvl + 1;
+                tree_height = tree_height.max(lvl + 1);
             }
             live_tree_pages += 1;
             for (_, child_ref, child_lvl) in fview.iter_non_null() {
@@ -453,7 +456,7 @@ pub fn audit_partition(store: &dyn PageStore, root: &RootPage) -> Result<AuditRe
                 });
             }
         } else {
-            tree_height = lvl + 1;
+            tree_height = tree_height.max(lvl + 1);
         }
         live_tree_pages += 1;
         match view.header.kind {

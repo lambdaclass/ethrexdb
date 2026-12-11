@@ -219,6 +219,7 @@ fn golden_pages_and_malformed_rejections() {
         physical_root: PageRef::new(2, 4),
         free_list_head: PageRef::new(3, 4),
         next_id: 10,
+        merkle_root: PageRef::NULL,
     };
     let page = root.encode().unwrap();
     assert_eq!(&page.0[0..8], b"ETHRXDB\0");

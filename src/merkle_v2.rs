@@ -348,7 +348,98 @@ impl SubtreeSummary {
         }
     }
 
-    /// Decode a Format v2 `Tag 4` anchor record.
+    /// Format v4 zero-child-alloc compact wire encoding (`wire tag 5` for `SplitBranch16`):
+    /// omits redundant child prefix bytes (`branch_path || nibble`) and uses 1-byte child tags
+    /// (`0` = Empty, `1` = BranchAt@exact `32B`, `2` = SplitBranchAt@exact `32B`, `3` = general),
+    /// shrinking typical 16-child anchors by ~15–20% with zero per-child heap allocations.
+    pub fn encode_v4(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(match self {
+            Self::Empty => 1,
+            Self::SingleLeaf { value_rlp, .. } => 35 + value_rlp.len(),
+            Self::BranchAt { .. } | Self::SplitBranchAt { .. } => 42,
+            Self::SplitBranch16 { .. } => 580,
+        });
+        self.encode_v4_into(&mut out);
+        out
+    }
+
+    pub fn encode_v4_into(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                children,
+            } if branch_path.len() < 64 => {
+                let p_bytes = branch_path.packed_bytes();
+                let child_depth = branch_path.len() + 1;
+                out.push(5u8);
+                out.push(branch_path.len() as u8);
+                out.extend_from_slice(p_bytes);
+                match *branch_ref {
+                    MptChildRef::Hash(h) => {
+                        out.push(0u8);
+                        out.extend_from_slice(h.as_bytes());
+                    }
+                    MptChildRef::Inline { len, bytes } => {
+                        out.push(len);
+                        out.extend_from_slice(&bytes[..len as usize]);
+                    }
+                    MptChildRef::Empty => {
+                        out.push(0xffu8);
+                    }
+                }
+                for (i, ch) in children.iter().enumerate() {
+                    let mut expected_path = *branch_path;
+                    expected_path.push(i as u8).expect("depth < 64");
+                    match ch {
+                        Self::Empty => out.push(0u8),
+                        Self::BranchAt {
+                            branch_path: cp,
+                            branch_ref: MptChildRef::Hash(h),
+                        } if cp.len() == child_depth && *cp == expected_path => {
+                            out.push(1u8);
+                            out.extend_from_slice(h.as_bytes());
+                        }
+                        Self::SplitBranchAt {
+                            branch_path: cp,
+                            branch_ref: MptChildRef::Hash(h),
+                        }
+                        | Self::SplitBranch16 {
+                            branch_path: cp,
+                            branch_ref: MptChildRef::Hash(h),
+                            ..
+                        } if cp.len() == child_depth && *cp == expected_path => {
+                            out.push(2u8);
+                            out.extend_from_slice(h.as_bytes());
+                        }
+                        other => {
+                            out.push(3u8);
+                            let enc = other.compact_child().encode();
+                            out.extend_from_slice(&(enc.len() as u16).to_le_bytes());
+                            out.extend_from_slice(&enc);
+                        }
+                    }
+                }
+            }
+            _ => {
+                out.extend_from_slice(&self.encode());
+            }
+        }
+    }
+
+    /// Encode with a leading `storage_generation: u64` using Format v4 zero-child-alloc compact
+    /// `SplitBranch16` wire tag `5`.
+    pub fn encode_storage_v4(&self, storage_generation: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(match self {
+            Self::SplitBranch16 { .. } => 8 + 580,
+            _ => 8 + 64,
+        });
+        out.extend_from_slice(&storage_generation.to_le_bytes());
+        self.encode_v4_into(&mut out);
+        out
+    }
+
+    /// Decode a Format v2/v3/v4 `Tag 4` anchor record (wire tags `0..=5`).
     pub fn decode(input: &[u8]) -> Result<Self, CodecError> {
         if input.is_empty() {
             return Err(CodecError::Truncated {
@@ -388,7 +479,7 @@ impl SubtreeSummary {
                     value_rlp: input[35..expected].to_vec(),
                 })
             }
-            2..=4 => {
+            2..=5 => {
                 let kind_tag = input[0];
                 if input.len() < 3 {
                     return Err(CodecError::Truncated {
@@ -434,7 +525,84 @@ impl SubtreeSummary {
                 } else {
                     return Err(CodecError::MalformedRlp("invalid BranchAt MptChildRef tag"));
                 };
-                if kind_tag == 4 {
+                if kind_tag == 5 {
+                    if branch_path.len() >= 64 {
+                        return Err(CodecError::MalformedRlp("SplitBranch16 v4 depth >= 64"));
+                    }
+                    let mut children_vec: Vec<SubtreeSummary> = Vec::with_capacity(16);
+                    for i in 0..16u8 {
+                        if pos >= input.len() {
+                            return Err(CodecError::Truncated {
+                                expected: pos + 1,
+                                actual: input.len(),
+                            });
+                        }
+                        let ctag = input[pos];
+                        pos += 1;
+                        match ctag {
+                            0 => children_vec.push(Self::Empty),
+                            1 | 2 => {
+                                if pos + 32 > input.len() {
+                                    return Err(CodecError::Truncated {
+                                        expected: pos + 32,
+                                        actual: input.len(),
+                                    });
+                                }
+                                let mut h = [0u8; 32];
+                                h.copy_from_slice(&input[pos..pos + 32]);
+                                pos += 32;
+                                let mut cpath = branch_path;
+                                cpath
+                                    .push(i)
+                                    .map_err(|_| CodecError::MalformedRlp("v4 child path overflow"))?;
+                                if ctag == 1 {
+                                    children_vec.push(Self::BranchAt {
+                                        branch_path: cpath,
+                                        branch_ref: MptChildRef::Hash(H256(h)),
+                                    });
+                                } else {
+                                    children_vec.push(Self::SplitBranchAt {
+                                        branch_path: cpath,
+                                        branch_ref: MptChildRef::Hash(H256(h)),
+                                    });
+                                }
+                            }
+                            3 => {
+                                if pos + 2 > input.len() {
+                                    return Err(CodecError::Truncated {
+                                        expected: pos + 2,
+                                        actual: input.len(),
+                                    });
+                                }
+                                let clen =
+                                    u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
+                                pos += 2;
+                                if pos + clen > input.len() {
+                                    return Err(CodecError::Truncated {
+                                        expected: pos + clen,
+                                        actual: input.len(),
+                                    });
+                                }
+                                children_vec.push(Self::decode(&input[pos..pos + clen])?);
+                                pos += clen;
+                            }
+                            _ => {
+                                return Err(CodecError::MalformedRlp(
+                                    "unknown SplitBranch16 v4 child tag",
+                                ));
+                            }
+                        }
+                    }
+                    if input.len() > pos {
+                        return Err(CodecError::TrailingBytes(input.len() - pos));
+                    }
+                    let arr: [SubtreeSummary; 16] = children_vec.try_into().expect("16 children");
+                    Ok(Self::SplitBranch16 {
+                        branch_path,
+                        branch_ref,
+                        children: Arc::new(arr),
+                    })
+                } else if kind_tag == 4 {
                     let mut children_vec: Vec<SubtreeSummary> = Vec::with_capacity(16);
                     for _ in 0..16 {
                         if pos + 2 > input.len() {

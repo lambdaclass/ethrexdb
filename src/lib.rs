@@ -55,8 +55,9 @@ pub use merkle_v2::{
     AccountProofV2, ProofError, StorageProofV2, V2DeepAnchorStats, verify_mpt_proof,
 };
 pub use page::{
-    AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FanOutPage, FanOutPageView,
-    FreeExtent, PAGE_SIZE, PageError, PageId, PageKind, PageRef, ParsedBranch, RootPage,
+    AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FORMAT_MAJOR_V4, FanOutPage,
+    FanOutPageView, FreeExtent, PAGE_SIZE, PageError, PageId, PageKind, PageRef, ParsedBranch,
+    ROOT_HEADER_LEN, ROOT_HEADER_LEN_V4, RootPage,
 };
 pub use ring::{BlockId, RingError};
 pub use row_cache::{HotRowCache, RowCacheStats};

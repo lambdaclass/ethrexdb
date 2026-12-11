@@ -666,19 +666,25 @@ fn probe_silent_bitrot_v2(
 /// `V2SessionActor`, and `CheckpointActor`), returning detailed statistics or a reproducible error
 /// string containing `SEED=0x...` and the failing step.
 pub fn run_vopr_seed_v2(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String> {
-    run_vopr_seed_inline_merkle(seed, vcfg, false)
+    run_vopr_seed_inline_merkle(seed, vcfg, 2)
 }
 
 /// Run one deterministic VOPR simulation seed against **Format v3** (Paprika 256-way `FanOutPage`
 /// root + compact `BranchV3` + Inline-Merkle + `V2SessionActor` + `CheckpointActor`).
 pub fn run_vopr_seed_v3(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String> {
-    run_vopr_seed_inline_merkle(seed, vcfg, true)
+    run_vopr_seed_inline_merkle(seed, vcfg, 3)
+}
+
+/// Run one deterministic VOPR simulation seed against **Format v4** (dual-tree pure flat
+/// `physical_root` + pure compact Merkle `merkle_root` + single-wave anchor fetch + `CheckpointActor`).
+pub fn run_vopr_seed_v4(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String> {
+    run_vopr_seed_inline_merkle(seed, vcfg, 4)
 }
 
 fn run_vopr_seed_inline_merkle(
     seed: u64,
     vcfg: VoprConfig,
-    format_v3: bool,
+    format_major: u16,
 ) -> Result<VoprStats, String> {
     let mut rng = SimRng::new(seed);
     let mut stats = VoprStats {
@@ -692,12 +698,12 @@ fn run_vopr_seed_inline_merkle(
     let mut store = Arc::new(FaultInjectingMemoryStore::new());
 
     let init_cfg = build_vopr_db_cfg(vcfg, &mut rng, false);
-    let mut db = if format_v3 {
-        Database::create_v3(store.clone(), init_cfg, genesis.block)
-    } else {
-        Database::create_v2(store.clone(), init_cfg, genesis.block)
+    let mut db = match format_major {
+        4 => Database::create_v4(store.clone(), init_cfg, genesis.block),
+        3 => Database::create_v3(store.clone(), init_cfg, genesis.block),
+        _ => Database::create_v2(store.clone(), init_cfg, genesis.block),
     }
-    .map_err(|e| format!("SEED=0x{seed:016x}: create_v2/v3 failed: {e}"))?;
+    .map_err(|e| format!("SEED=0x{seed:016x}: create_v{format_major} failed: {e}"))?;
 
     let mut history: Vec<WorldState> = vec![genesis.clone()];
     let mut durable_by_hash: HashMap<H256, WorldState> = HashMap::new();

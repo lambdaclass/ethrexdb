@@ -204,6 +204,7 @@ fn api_cross_format_and_malformed_file_open_rejections() {
         physical_root: ethrexdb::PageRef::new(2, 0),
         free_list_head: ethrexdb::PageRef::NULL,
         next_id: 3,
+        merkle_root: ethrexdb::PageRef::NULL,
     }
     .encode()
     .unwrap();

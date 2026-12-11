@@ -27,8 +27,24 @@ pub struct DiskVersion {
     pub generation: u64,
     pub block: BlockId,
     pub physical_root: PageRef,
+    /// Format v4 (`FORMAT_MAJOR_V4 = 4`) dedicated pure-anchor CoW Merkle subtree root (`Tag 4` /
+    /// `Tag 5`). `PageRef::NULL` for Formats v1–v3 (where anchors live inside `physical_root`).
+    pub merkle_root: PageRef,
     pub free_list_head: PageRef,
     pub next_id: PageId,
+}
+
+impl DiskVersion {
+    /// Root `PageRef` holding `Tag 4` / `Tag 5` Merkle anchors (`merkle_root` in Format v4,
+    /// `physical_root` in Formats v2–v3).
+    #[inline]
+    pub const fn effective_merkle_root(&self) -> PageRef {
+        if self.merkle_root.is_null() {
+            self.physical_root
+        } else {
+            self.merkle_root
+        }
+    }
 }
 
 /// Immutable per-block overlay delta stored inside the reorg ring.

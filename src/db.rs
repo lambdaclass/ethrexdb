@@ -18,7 +18,7 @@ use thiserror::Error;
 use crate::alloc::{AllocError, AuditReport, EpochAllocator, audit_partition};
 use crate::bulk::{
     BulkConfig, BulkError, BulkLoadStats, BulkRecord, bulk_load_into_store,
-    bulk_load_v3_into_store,
+    bulk_load_v3_into_store, bulk_load_v4_dual_into_store,
 };
 use crate::cache::{CacheStats, FastBuildHasher, S3FifoPageCache};
 use crate::codec::{
@@ -43,8 +43,8 @@ use crate::merkle_v2::{
     prefix_from_bucket_index,
 };
 use crate::page::{
-    AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FanOutPageView, KvPageView,
-    PAGE_SIZE, PageError, PageKind, PageRef, RootPage,
+    AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FORMAT_MAJOR_V4, FanOutPageView,
+    KvPageView, PAGE_SIZE, PageError, PageKind, PageRef, RootPage,
 };
 use crate::ring::{
     BlockId, CommitOverlay, DiskVersion, OverlayHit, Published, ReorgRing, RingError,
@@ -575,8 +575,11 @@ type V2PoolJob = Box<dyn FnOnce() + Send + 'static>;
 struct V2PoolQueue {
     /// High-priority `finish()` `map_batch` jobs (always dequeued ahead of speculative jobs!).
     priority_jobs: VecDeque<V2PoolJob>,
-    /// Background speculative overlap jobs enqueued during `exec`.
+    /// Medium-priority background speculative merkle jobs (`SessionAccountDeltas` / `SessionContractUpdate`).
     spec_jobs: VecDeque<V2PoolJob>,
+    /// Lowest-priority background prefetch jobs (`SessionPrefetch` / `SessionPrefetchStorage`),
+    /// strictly yielding to `spec_jobs` so `b_ready` account-delta overlap is NEVER starved!
+    prefetch_jobs: VecDeque<V2PoolJob>,
     idle_workers: usize,
     closed: bool,
 }
@@ -588,6 +591,7 @@ impl V2WorkerPool {
             Mutex::new(V2PoolQueue {
                 priority_jobs: VecDeque::new(),
                 spec_jobs: VecDeque::new(),
+                prefetch_jobs: VecDeque::new(),
                 idle_workers: 0,
                 closed: false,
             }),
@@ -604,8 +608,11 @@ impl V2WorkerPool {
                             let (lock, cvar) = &*st;
                             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
-                                if let Some(j) =
-                                    q.priority_jobs.pop_front().or_else(|| q.spec_jobs.pop_front())
+                                if let Some(j) = q
+                                    .priority_jobs
+                                    .pop_front()
+                                    .or_else(|| q.spec_jobs.pop_front())
+                                    .or_else(|| q.prefetch_jobs.pop_front())
                                 {
                                     break Some(j);
                                 }
@@ -640,6 +647,20 @@ impl V2WorkerPool {
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !q.closed {
             q.spec_jobs.push_back(job);
+            if q.idle_workers > 0 {
+                cvar.notify_one();
+            }
+        }
+    }
+
+    /// Enqueue a lowest-priority background prefetch job that yields to BOTH `priority_jobs`
+    /// (`finish()`) AND `spec_jobs` (`SessionAccountDeltas` / `SessionContractUpdate`).
+    #[inline]
+    fn spawn_prefetch(&self, job: V2PoolJob) {
+        let (lock, cvar) = &*self.state;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.closed {
+            q.prefetch_jobs.push_back(job);
             if q.idle_workers > 0 {
                 cvar.notify_one();
             }
@@ -812,6 +833,9 @@ struct DbInner {
     /// 2-slot lock-free `(cur, prev)` upper-prefix jump table cache so both `new_disk` AND
     /// in-flight `base_disk` snapshots hit O(1) with zero miss across checkpoint transitions.
     jump_table: ArcSwap<JumpTableSlots>,
+    /// Format v4 (`FORMAT_MAJOR_V4 = 4`) 2-slot lock-free jump table for the dedicated pure-anchor
+    /// `merkle_root` subtree (`H ~ 3`, ~18 MiB branches on 500 GB Mainnet).
+    merkle_jump_table: ArcSwap<JumpTableSlots>,
     /// 2-slot `(cur, prev)` Format v2 `D = 3` state anchor cache eliminating the ~8–10 ms
     /// 4,096-anchor reload whenever `CheckpointActor` flips `base_disk -> new_disk` concurrently!
     v2_anchor_cache: RwLock<V2AnchorCacheSlots>,
@@ -1001,6 +1025,25 @@ impl DbInner {
         None
     }
 
+    #[inline]
+    fn try_load_merkle_jump_table(&self, disk: &DiskVersion) -> Option<Arc<PrefixJumpTable>> {
+        if disk.merkle_root.is_null() {
+            return None;
+        }
+        let pair = self.merkle_jump_table.load();
+        if let Some(ref cur) = pair.0
+            && cur.physical_root == disk.merkle_root
+        {
+            return Some(Arc::clone(cur));
+        }
+        if let Some(ref prev) = pair.1
+            && prev.physical_root == disk.merkle_root
+        {
+            return Some(Arc::clone(prev));
+        }
+        None
+    }
+
     fn refresh_jump_table(&self, disk: &DiskVersion) {
         let jt = tree::build_prefix_jump_table(
             disk.physical_root,
@@ -1012,6 +1055,19 @@ impl DbInner {
         let old = self.jump_table.load();
         let prev = old.0.clone();
         self.jump_table.store(Arc::new((jt, prev)));
+
+        if !disk.merkle_root.is_null() {
+            let mjt = tree::build_prefix_jump_table(
+                disk.merkle_root,
+                disk.next_id,
+                self.store.as_ref(),
+                &self.cache,
+            )
+            .map(Arc::new);
+            let old_m = self.merkle_jump_table.load();
+            let prev_m = old_m.0.clone();
+            self.merkle_jump_table.store(Arc::new((mjt, prev_m)));
+        }
     }
 
     fn try_load_v2_anchors(&self, disk: &DiskVersion) -> Option<Arc<V2StateAnchorCache>> {
@@ -1060,13 +1116,23 @@ impl DbInner {
             })
             .collect();
         let mut first_err: Option<DbError> = None;
+        let merkle_jt_owned = if !disk.merkle_root.is_null() {
+            self.try_load_merkle_jump_table(disk)
+        } else {
+            None
+        };
+        let eff_jt = if !disk.merkle_root.is_null() {
+            merkle_jt_owned.as_deref()
+        } else {
+            jump_table
+        };
         let _ = tree::multi_get_with_jump(
-            disk.physical_root,
+            disk.effective_merkle_root(),
             disk.next_id,
             &keys,
             self.store.as_ref(),
             &self.cache,
-            jump_table,
+            eff_jt,
             |idx, res| {
                 if first_err.is_some() {
                     return;
@@ -1265,40 +1331,151 @@ impl DbInner {
         let (wiped_owners, sorted_ops) = fold_overlays_for_checkpoint(&sealed_overlays);
         let mut next_alloc = ckpt.allocator.clone();
 
-        // Prefetch all mutation target pages into S3FifoPageCache in a single batched traversal
-        // so CoW mutations avoid serial 1-page O_DIRECT reads!
-        if self.cache.capacity_frames() > 0 && !sorted_ops.is_empty() {
-            let op_keys: Vec<DbKey> = sorted_ops.iter().map(|(k, _)| *k).collect();
-            let _ = tree::multi_get(
-                base_disk.physical_root,
-                base_disk.next_id,
-                &op_keys,
-                self.store.as_ref(),
-                &self.cache,
-            );
-        }
-
         // Step 1: CoW tree update + non-recursive free-list chain build + ensure_len.
-        let tree_out = tree::apply_mutations(
-            base_disk.physical_root,
-            base_disk.next_id,
-            &wiped_owners,
-            &sorted_ops,
-            self.store.as_ref(),
-            &self.cache,
-            &mut next_alloc,
-            new_gen,
-            safe_floor,
-        )?;
+        // In Format v4 (`FORMAT_MAJOR_V4 = 4`), partition `sorted_ops` into pure flat state
+        // (`physical_root`) and pure compact Merkle anchors (`merkle_root`) sharing `next_alloc`.
+        let (new_physical_root, new_merkle_root, mut all_dirty_pages, all_retired_pages, metrics, merkle_dirty_start) =
+            if self.format_major == FORMAT_MAJOR_V4 {
+                let mut flat_ops = Vec::with_capacity(sorted_ops.len());
+                let mut merkle_ops = Vec::with_capacity(sorted_ops.len() / 2);
+                for (k, op) in sorted_ops {
+                    if matches!(k.tag, KeyTag::StateMerkleAnchor | KeyTag::StorageMerkleAnchor) {
+                        merkle_ops.push((k, op));
+                    } else {
+                        flat_ops.push((k, op));
+                    }
+                }
+                if self.cache.capacity_frames() > 0 {
+                    if !flat_ops.is_empty() {
+                        let op_keys: Vec<DbKey> = flat_ops.iter().map(|(k, _)| *k).collect();
+                        let _ = tree::multi_get(
+                            base_disk.physical_root,
+                            base_disk.next_id,
+                            &op_keys,
+                            self.store.as_ref(),
+                            &self.cache,
+                        );
+                    }
+                    if !merkle_ops.is_empty() {
+                        let op_keys: Vec<DbKey> = merkle_ops.iter().map(|(k, _)| *k).collect();
+                        let _ = tree::multi_get(
+                            base_disk.merkle_root,
+                            base_disk.next_id,
+                            &op_keys,
+                            self.store.as_ref(),
+                            &self.cache,
+                        );
+                    }
+                }
+                let flat_out = if !flat_ops.is_empty() || !wiped_owners.is_empty() {
+                    tree::apply_mutations(
+                        base_disk.physical_root,
+                        base_disk.next_id,
+                        &wiped_owners,
+                        &flat_ops,
+                        self.store.as_ref(),
+                        &self.cache,
+                        &mut next_alloc,
+                        new_gen,
+                        safe_floor,
+                    )?
+                } else {
+                    tree::TreeCommitOutput {
+                        new_root: base_disk.physical_root,
+                        dirty_pages: Vec::new(),
+                        retired_pages: Vec::new(),
+                        metrics: MutationMetrics::default(),
+                    }
+                };
+                let merkle_out = if !merkle_ops.is_empty() || !wiped_owners.is_empty() {
+                    tree::apply_mutations(
+                        base_disk.merkle_root,
+                        base_disk.next_id,
+                        &wiped_owners,
+                        &merkle_ops,
+                        self.store.as_ref(),
+                        &self.cache,
+                        &mut next_alloc,
+                        new_gen,
+                        safe_floor,
+                    )?
+                } else {
+                    tree::TreeCommitOutput {
+                        new_root: base_disk.merkle_root,
+                        dirty_pages: Vec::new(),
+                        retired_pages: Vec::new(),
+                        metrics: MutationMetrics::default(),
+                    }
+                };
+                let mut dirty = flat_out.dirty_pages;
+                let merkle_start = dirty.len();
+                dirty.extend(merkle_out.dirty_pages);
+                let mut retired = flat_out.retired_pages;
+                retired.extend(merkle_out.retired_pages);
+                let combined_metrics = MutationMetrics {
+                    dirty_pages: flat_out.metrics.dirty_pages + merkle_out.metrics.dirty_pages,
+                    retired_pages: flat_out.metrics.retired_pages
+                        + merkle_out.metrics.retired_pages,
+                    data_splits: flat_out.metrics.data_splits + merkle_out.metrics.data_splits,
+                    branch_splits: flat_out.metrics.branch_splits
+                        + merkle_out.metrics.branch_splits,
+                    merges: flat_out.metrics.merges + merkle_out.metrics.merges,
+                    redistributions: flat_out.metrics.redistributions
+                        + merkle_out.metrics.redistributions,
+                    root_collapses: flat_out.metrics.root_collapses
+                        + merkle_out.metrics.root_collapses,
+                };
+                (
+                    flat_out.new_root,
+                    merkle_out.new_root,
+                    dirty,
+                    retired,
+                    combined_metrics,
+                    merkle_start,
+                )
+            } else {
+                // Prefetch all mutation target pages into S3FifoPageCache in a single batched traversal
+                // so CoW mutations avoid serial 1-page O_DIRECT reads!
+                if self.cache.capacity_frames() > 0 && !sorted_ops.is_empty() {
+                    let op_keys: Vec<DbKey> = sorted_ops.iter().map(|(k, _)| *k).collect();
+                    let _ = tree::multi_get(
+                        base_disk.physical_root,
+                        base_disk.next_id,
+                        &op_keys,
+                        self.store.as_ref(),
+                        &self.cache,
+                    );
+                }
+                let tree_out = tree::apply_mutations(
+                    base_disk.physical_root,
+                    base_disk.next_id,
+                    &wiped_owners,
+                    &sorted_ops,
+                    self.store.as_ref(),
+                    &self.cache,
+                    &mut next_alloc,
+                    new_gen,
+                    safe_floor,
+                )?;
+                let n_dirty = tree_out.dirty_pages.len();
+                (
+                    tree_out.new_root,
+                    PageRef::NULL,
+                    tree_out.dirty_pages,
+                    tree_out.retired_pages,
+                    tree_out.metrics,
+                    n_dirty,
+                )
+            };
         let (fl_pages, fl_head) =
-            next_alloc.finalize_checkpoint(&tree_out.retired_pages, new_gen, safe_floor)?;
+            next_alloc.finalize_checkpoint(&all_retired_pages, new_gen, safe_floor)?;
         let new_next_id = next_alloc.next_id();
         self.store.ensure_len(new_next_id)?;
 
         // Step 2: Write all dirty ordinary pages + new free-list pages, then sync_data (Barrier 1).
         let mut writes: Vec<WritePage<'_>> =
-            Vec::with_capacity(tree_out.dirty_pages.len() + fl_pages.len());
-        for (pid, page) in &tree_out.dirty_pages {
+            Vec::with_capacity(all_dirty_pages.len() + fl_pages.len());
+        for (pid, page) in &all_dirty_pages {
             writes.push(WritePage { id: *pid, data: page });
         }
         for (pid, page) in &fl_pages {
@@ -1316,9 +1493,10 @@ impl DbInner {
             block_number: target_block.number,
             block_hash: target_block.hash,
             state_root: target_block.state_root,
-            physical_root: tree_out.new_root,
+            physical_root: new_physical_root,
             free_list_head: fl_head,
             next_id: new_next_id,
+            merkle_root: new_merkle_root,
         };
         let encoded_root = root_page.encode_with_major(self.format_major)?;
         if let Err(err) = self.store.write_pages(&[WritePage {
@@ -1335,15 +1513,20 @@ impl DbInner {
             return Err(err.into());
         }
 
-        // Pre-admit newly committed CoW BranchPages (always) and up to 256 hot dirty DataPages
-        // into S3FifoPageCache so reads and Format v2 commits immediately after a checkpoint flip
-        // suffer zero cold re-reads or redundant CRC32C checks on freshly mutated leaves!
+        // Pre-admit newly committed CoW Branch/BranchV3/FanOut pages (always), ALL Format v4
+        // merkle anchor DataPages (up to 512), and up to 256 hot dirty flat DataPages into
+        // S3FifoPageCache so reads and commits immediately after a checkpoint flip suffer zero
+        // cold re-reads or redundant CRC32C checks!
         if self.cache.capacity_frames() > 0 {
             let instance_id = self.store.instance_id();
-            let mut leaves_admitted = 0usize;
-            for (pid, page) in tree_out.dirty_pages {
+            let mut flat_leaves_admitted = 0usize;
+            let mut merkle_leaves_admitted = 0usize;
+            for (idx, (pid, page)) in all_dirty_pages.drain(..).enumerate() {
                 let kind = page.0[4];
-                if kind == PageKind::Branch as u8 {
+                if kind == PageKind::Branch as u8
+                    || kind == PageKind::BranchV3 as u8
+                    || kind == PageKind::FanOut as u8
+                {
                     let level = page.0[6];
                     self.cache.insert_arc(
                         crate::cache::CacheKey {
@@ -1354,17 +1537,32 @@ impl DbInner {
                         Arc::new(page),
                         level,
                     );
-                } else if kind == PageKind::Data as u8 && leaves_admitted < 256 {
-                    leaves_admitted += 1;
-                    self.cache.insert_arc(
-                        crate::cache::CacheKey {
-                            instance_id,
-                            page_id: pid,
-                            birth_generation: new_gen,
-                        },
-                        Arc::new(page),
-                        0,
-                    );
+                } else if kind == PageKind::Data as u8 {
+                    let is_merkle_leaf = idx >= merkle_dirty_start;
+                    let admit = if is_merkle_leaf {
+                        if merkle_leaves_admitted < 512 {
+                            merkle_leaves_admitted += 1;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if flat_leaves_admitted < 256 {
+                        flat_leaves_admitted += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    if admit {
+                        self.cache.insert_arc(
+                            crate::cache::CacheKey {
+                                instance_id,
+                                page_id: pid,
+                                birth_generation: new_gen,
+                            },
+                            Arc::new(page),
+                            0,
+                        );
+                    }
                 }
             }
         }
@@ -1447,7 +1645,8 @@ impl DbInner {
         let new_disk = Arc::new(DiskVersion {
             generation: new_gen,
             block: target_block,
-            physical_root: tree_out.new_root,
+            physical_root: new_physical_root,
+            merkle_root: new_merkle_root,
             free_list_head: fl_head,
             next_id: new_next_id,
         });
@@ -1467,14 +1666,14 @@ impl DbInner {
         let safe_truncate = ckpt.compute_safe_truncate_pages();
         let reused = next_alloc.reused_pages();
         ckpt.allocator = next_alloc;
-        ckpt.last_metrics = tree_out.metrics;
+        ckpt.last_metrics = metrics;
         ckpt.total_checkpoints += 1;
 
         self.total_checkpoints
             .store(ckpt.total_checkpoints, Ordering::Relaxed);
         self.allocator_reused_pages.store(reused, Ordering::Relaxed);
         if let Ok(mut lm) = self.last_metrics.lock() {
-            *lm = tree_out.metrics;
+            *lm = metrics;
         }
 
         // Best-effort crash- & MVCC-safe physical file tail truncation when both root slots
@@ -1701,7 +1900,7 @@ impl DbInner {
         let tail_before = ckpt.allocator.tail_reclaimed_pages();
         let mut next_alloc = ckpt.allocator.clone();
 
-        let (tree_out_opt, pages_scanned, pages_merged) = tree::compact_underfilled(
+        let (flat_out_opt, flat_scanned, flat_merged) = tree::compact_underfilled(
             base_disk.physical_root,
             base_disk.next_id,
             target_fill_pct,
@@ -1712,8 +1911,26 @@ impl DbInner {
             new_gen,
             safe_floor,
         )?;
+        let (merkle_out_opt, merkle_scanned, merkle_merged) = if self.format_major == FORMAT_MAJOR_V4
+        {
+            tree::compact_underfilled(
+                base_disk.merkle_root,
+                base_disk.next_id,
+                target_fill_pct,
+                max_merges,
+                self.store.as_ref(),
+                &self.cache,
+                &mut next_alloc,
+                new_gen,
+                safe_floor,
+            )?
+        } else {
+            (None, 0, 0)
+        };
+        let pages_scanned = flat_scanned + merkle_scanned;
+        let pages_merged = flat_merged + merkle_merged;
 
-        let Some(tree_out) = tree_out_opt else {
+        if flat_out_opt.is_none() && merkle_out_opt.is_none() {
             return Ok(CompactionReport {
                 pages_scanned,
                 pages_merged: 0,
@@ -1722,18 +1939,54 @@ impl DbInner {
                 fill_before: stats_before.avg_fill_factor,
                 fill_after: stats_before.avg_fill_factor,
             });
-        };
+        }
 
-        let pages_freed = tree_out.retired_pages.len() as u64;
+        let new_physical_root = flat_out_opt
+            .as_ref()
+            .map_or(base_disk.physical_root, |o| o.new_root);
+        let new_merkle_root = if self.format_major == FORMAT_MAJOR_V4 {
+            merkle_out_opt
+                .as_ref()
+                .map_or(base_disk.merkle_root, |o| o.new_root)
+        } else {
+            PageRef::NULL
+        };
+        let mut all_dirty_pages = Vec::new();
+        let mut all_retired_pages = Vec::new();
+        let mut compact_metrics = MutationMetrics::default();
+        if let Some(o) = flat_out_opt {
+            all_dirty_pages.extend(o.dirty_pages);
+            all_retired_pages.extend(o.retired_pages);
+            compact_metrics.dirty_pages += o.metrics.dirty_pages;
+            compact_metrics.retired_pages += o.metrics.retired_pages;
+            compact_metrics.data_splits += o.metrics.data_splits;
+            compact_metrics.branch_splits += o.metrics.branch_splits;
+            compact_metrics.merges += o.metrics.merges;
+            compact_metrics.redistributions += o.metrics.redistributions;
+            compact_metrics.root_collapses += o.metrics.root_collapses;
+        }
+        if let Some(o) = merkle_out_opt {
+            all_dirty_pages.extend(o.dirty_pages);
+            all_retired_pages.extend(o.retired_pages);
+            compact_metrics.dirty_pages += o.metrics.dirty_pages;
+            compact_metrics.retired_pages += o.metrics.retired_pages;
+            compact_metrics.data_splits += o.metrics.data_splits;
+            compact_metrics.branch_splits += o.metrics.branch_splits;
+            compact_metrics.merges += o.metrics.merges;
+            compact_metrics.redistributions += o.metrics.redistributions;
+            compact_metrics.root_collapses += o.metrics.root_collapses;
+        }
+
+        let pages_freed = all_retired_pages.len() as u64;
         let (fl_pages, fl_head) =
-            next_alloc.finalize_checkpoint(&tree_out.retired_pages, new_gen, safe_floor)?;
+            next_alloc.finalize_checkpoint(&all_retired_pages, new_gen, safe_floor)?;
         let new_next_id = next_alloc.next_id();
         self.store.ensure_len(new_next_id)?;
 
         // Barrier 1: write compacted CoW pages + free-list chain and sync_data.
         let mut writes: Vec<WritePage<'_>> =
-            Vec::with_capacity(tree_out.dirty_pages.len() + fl_pages.len());
-        for (pid, page) in &tree_out.dirty_pages {
+            Vec::with_capacity(all_dirty_pages.len() + fl_pages.len());
+        for (pid, page) in &all_dirty_pages {
             writes.push(WritePage { id: *pid, data: page });
         }
         for (pid, page) in &fl_pages {
@@ -1751,9 +2004,10 @@ impl DbInner {
             block_number: base_disk.block.number,
             block_hash: base_disk.block.hash,
             state_root: base_disk.block.state_root,
-            physical_root: tree_out.new_root,
+            physical_root: new_physical_root,
             free_list_head: fl_head,
             next_id: new_next_id,
+            merkle_root: new_merkle_root,
         };
         let encoded_root = root_page.encode_with_major(self.format_major)?;
         if let Err(err) = self.store.write_pages(&[WritePage {
@@ -1768,11 +2022,15 @@ impl DbInner {
             return Err(err.into());
         }
 
-        // Pre-admit newly written compacted BranchPages into the pinned upper tier.
+        // Pre-admit newly written compacted Branch/BranchV3/FanOut pages into the pinned upper tier.
         if self.cache.capacity_frames() > 0 {
             let instance_id = self.store.instance_id();
-            for (pid, page) in tree_out.dirty_pages {
-                if page.0[4] == PageKind::Branch as u8 {
+            for (pid, page) in all_dirty_pages {
+                let kind = page.0[4];
+                if kind == PageKind::Branch as u8
+                    || kind == PageKind::BranchV3 as u8
+                    || kind == PageKind::FanOut as u8
+                {
                     let level = page.0[6];
                     self.cache.insert_arc(
                         crate::cache::CacheKey {
@@ -1799,7 +2057,8 @@ impl DbInner {
         let new_disk = Arc::new(DiskVersion {
             generation: new_gen,
             block: base_disk.block,
-            physical_root: tree_out.new_root,
+            physical_root: new_physical_root,
+            merkle_root: new_merkle_root,
             free_list_head: fl_head,
             next_id: new_next_id,
         });
@@ -1812,14 +2071,14 @@ impl DbInner {
         let safe_truncate = ckpt.compute_safe_truncate_pages();
         let reused = next_alloc.reused_pages();
         ckpt.allocator = next_alloc;
-        ckpt.last_metrics = tree_out.metrics;
+        ckpt.last_metrics = compact_metrics;
         ckpt.total_checkpoints += 1;
 
         self.total_checkpoints
             .store(ckpt.total_checkpoints, Ordering::Relaxed);
         self.allocator_reused_pages.store(reused, Ordering::Relaxed);
         if let Ok(mut lm) = self.last_metrics.lock() {
-            *lm = tree_out.metrics;
+            *lm = compact_metrics;
         }
 
         {
@@ -1890,6 +2149,17 @@ impl Database {
             &cache,
         )
         .map(Arc::new);
+        let initial_merkle_jump = if !initial_disk.merkle_root.is_null() {
+            tree::build_prefix_jump_table(
+                initial_disk.merkle_root,
+                initial_disk.next_id,
+                store.as_ref(),
+                &cache,
+            )
+            .map(Arc::new)
+        } else {
+            None
+        };
         let v2_pool = if format_major >= FORMAT_MAJOR_V2 {
             let n = std::thread::available_parallelism()
                 .map(usize::from)
@@ -1914,6 +2184,7 @@ impl Database {
             row_cache,
             storage_filter: ArcSwap::from_pointee(None),
             jump_table: ArcSwap::from_pointee((initial_jump, None)),
+            merkle_jump_table: ArcSwap::from_pointee((initial_merkle_jump, None)),
             v2_anchor_cache: RwLock::new((None, None)),
             v2_pool,
             v2_session_actor: v2_session_actor.clone(),
@@ -2160,6 +2431,7 @@ impl Database {
             physical_root: built.new_root,
             free_list_head: PageRef::NULL,
             next_id,
+            merkle_root: PageRef::NULL,
         };
         let encoded_root = root_page.encode()?;
         store.write_pages(&[WritePage {
@@ -2172,6 +2444,7 @@ impl Database {
             generation: 0,
             block: genesis,
             physical_root: built.new_root,
+            merkle_root: PageRef::NULL,
             free_list_head: PageRef::NULL,
             next_id,
         });
@@ -2243,6 +2516,7 @@ impl Database {
             physical_root: built.new_root,
             free_list_head: PageRef::NULL,
             next_id,
+            merkle_root: PageRef::NULL,
         };
         let encoded_root = root_page.encode_with_major(FORMAT_MAJOR_V2)?;
         store.write_pages(&[WritePage {
@@ -2255,6 +2529,7 @@ impl Database {
             generation: 0,
             block: genesis,
             physical_root: built.new_root,
+            merkle_root: PageRef::NULL,
             free_list_head: PageRef::NULL,
             next_id,
         });
@@ -2327,6 +2602,7 @@ impl Database {
             physical_root: built.new_root,
             free_list_head: PageRef::NULL,
             next_id,
+            merkle_root: PageRef::NULL,
         };
         let encoded_root = root_page.encode_with_major(FORMAT_MAJOR_V3)?;
         store.write_pages(&[WritePage {
@@ -2339,6 +2615,7 @@ impl Database {
             generation: 0,
             block: genesis,
             physical_root: built.new_root,
+            merkle_root: PageRef::NULL,
             free_list_head: PageRef::NULL,
             next_id,
         });
@@ -2362,6 +2639,245 @@ impl Database {
         };
 
         Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V3)
+    }
+
+    /// Create an empty Format v4 (`FORMAT_MAJOR_V4 = 4`) database: dual-tree atomic CoW
+    /// architecture separating pure flat state (`physical_root`: 256-way `FanOutPage` + compact
+    /// `BranchV3`, zero anchor pollution) from pure compact Merkle anchors (`merkle_root`: 256-way
+    /// `FanOutPage` + compact `BranchV3`, `H ~ 3`, zero-child-alloc wire tag `5`, single-wave
+    /// coalesced `Tag 4` + `Tag 5` anchor fetch!).
+    pub fn create_v4(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        mut genesis: BlockId,
+    ) -> Result<Self> {
+        genesis.state_root = EMPTY_TRIE_HASH;
+        let lease = StoreLease::try_acquire(store.instance_id())?;
+        if store.len_bytes()? > 0 {
+            return Err(DbError::AlreadyInitialized);
+        }
+
+        let (eff_page_bytes, _, _) = config.effective_cache_budgets();
+        let cache = Arc::new(S3FifoPageCache::with_options(
+            eff_page_bytes,
+            config.pin_upper_branches,
+        ));
+        let db_uuid = *uuid::Uuid::new_v4().as_bytes();
+        let mut allocator = EpochAllocator::new(2);
+        let built_flat = tree::build_initial_fanout_tree(&mut allocator, 0)?;
+        let built_merkle = tree::build_initial_fanout_tree(&mut allocator, 0)?;
+        let next_id = allocator.next_id();
+        store.ensure_len(next_id)?;
+
+        let zero_slot1 = AlignedPage::zeroed();
+        let mut write_batch: Vec<WritePage<'_>> =
+            Vec::with_capacity(built_flat.dirty_pages.len() + built_merkle.dirty_pages.len() + 1);
+        write_batch.push(WritePage {
+            id: 1,
+            data: &zero_slot1,
+        });
+        for (pid, page) in &built_flat.dirty_pages {
+            write_batch.push(WritePage { id: *pid, data: page });
+        }
+        for (pid, page) in &built_merkle.dirty_pages {
+            write_batch.push(WritePage { id: *pid, data: page });
+        }
+        store.write_pages(&write_batch)?;
+        store.sync_data()?;
+
+        let root_page = RootPage {
+            generation: 0,
+            db_uuid,
+            genesis_hash: genesis.hash,
+            block_number: genesis.number,
+            block_hash: genesis.hash,
+            state_root: genesis.state_root,
+            physical_root: built_flat.new_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+            merkle_root: built_merkle.new_root,
+        };
+        let encoded_root = root_page.encode_with_major(FORMAT_MAJOR_V4)?;
+        store.write_pages(&[WritePage {
+            id: 0,
+            data: &encoded_root,
+        }])?;
+        store.sync_data()?;
+
+        let disk_ver = Arc::new(DiskVersion {
+            generation: 0,
+            block: genesis,
+            physical_root: built_flat.new_root,
+            merkle_root: built_merkle.new_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        });
+        let live_versions = vec![Arc::downgrade(&disk_ver)];
+        let ring = ReorgRing::new(
+            disk_ver,
+            config.effective_checkpoint_lag(),
+            config.overlay_budget_bytes,
+        );
+        let ckpt = CheckpointState {
+            db_uuid,
+            genesis_hash: genesis.hash,
+            allocator,
+            valid_slot_gens: [Some(0), None],
+            valid_slot_next_ids: [Some(next_id), None],
+            live_versions,
+            tainted: false,
+            last_metrics: MutationMetrics {
+                dirty_pages: built_flat.metrics.dirty_pages + built_merkle.metrics.dirty_pages,
+                ..MutationMetrics::default()
+            },
+            total_checkpoints: 0,
+        };
+
+        Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V4)
+    }
+
+    /// True single-pass `O(1/4096)` streaming bulk loader for Format v4 (`FORMAT_MAJOR_V4 = 4`):
+    /// streams pure flat state (`Tag 1`/`Tag 3`) into `physical_root` and pure compact Merkle
+    /// anchors (`Tag 4`/`Tag 5`, wire tag `5`) into dedicated `merkle_root` (`H ~ 3`) in one pass!
+    pub fn bulk_load_v4_streaming<I, E>(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        bulk_config: BulkConfig,
+        sorted_accounts: I,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        I: IntoIterator<Item = std::result::Result<BulkFlatAccount, E>>,
+        BulkError: From<E>,
+    {
+        let lease = StoreLease::try_acquire(store.instance_id())?;
+        if store.len_bytes()? > 0 {
+            return Err(DbError::AlreadyInitialized);
+        }
+
+        let num_buckets = 1usize << (DEFAULT_STATE_ANCHOR_DEPTH * 4);
+        let shared_level3 = std::rc::Rc::new(std::cell::RefCell::new(vec![
+            SubtreeSummary::Empty;
+            num_buckets
+        ]));
+        let stream = V2BulkRecordStream::new_with_compact(
+            sorted_accounts.into_iter(),
+            std::rc::Rc::clone(&shared_level3),
+            true,
+        );
+
+        let built = bulk_load_v4_dual_into_store::<_, BulkError>(
+            store.as_ref(),
+            0,
+            EMPTY_TRIE_HASH,
+            bulk_config,
+            stream,
+        )?;
+
+        let level3 = std::mem::take(&mut *shared_level3.borrow_mut());
+        let state_root = combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &level3);
+        let preseeded_anchors = Arc::new(V2StateAnchorCache::from_level3_with_budget(
+            built.physical_root,
+            level3,
+            config.cache_bytes,
+        ));
+        let genesis = BlockId {
+            number: block_number,
+            hash: block_hash,
+            state_root,
+        };
+
+        let db_uuid = *uuid::Uuid::new_v4().as_bytes();
+        let next_id = built.next_id;
+        store.ensure_len(next_id)?;
+
+        let zero_slot1 = AlignedPage::zeroed();
+        store.write_pages(&[WritePage {
+            id: 1,
+            data: &zero_slot1,
+        }])?;
+        store.sync_data()?;
+
+        let root_page = RootPage {
+            generation: 0,
+            db_uuid,
+            genesis_hash: genesis.hash,
+            block_number: genesis.number,
+            block_hash: genesis.hash,
+            state_root: genesis.state_root,
+            physical_root: built.physical_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+            merkle_root: built.merkle_root,
+        };
+        let encoded_root = root_page.encode_with_major(FORMAT_MAJOR_V4)?;
+        store.write_pages(&[WritePage {
+            id: 0,
+            data: &encoded_root,
+        }])?;
+        store.sync_data()?;
+
+        let (eff_page_bytes, _, _) = config.effective_cache_budgets();
+        let cache = Arc::new(S3FifoPageCache::with_options(
+            eff_page_bytes,
+            config.pin_upper_branches,
+        ));
+        let allocator = EpochAllocator::new(next_id);
+        let disk_ver = Arc::new(DiskVersion {
+            generation: 0,
+            block: genesis,
+            physical_root: built.physical_root,
+            merkle_root: built.merkle_root,
+            free_list_head: PageRef::NULL,
+            next_id,
+        });
+        let live_versions = vec![Arc::downgrade(&disk_ver)];
+        let ring = ReorgRing::new(
+            disk_ver,
+            config.effective_checkpoint_lag(),
+            config.overlay_budget_bytes,
+        );
+        let ckpt = CheckpointState {
+            db_uuid,
+            genesis_hash: genesis.hash,
+            allocator,
+            valid_slot_gens: [Some(0), None],
+            valid_slot_next_ids: [Some(next_id), None],
+            live_versions,
+            tainted: false,
+            last_metrics: MutationMetrics {
+                dirty_pages: built.stats.leaf_pages + built.stats.branch_pages,
+                ..MutationMetrics::default()
+            },
+            total_checkpoints: 0,
+        };
+
+        let db = Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V4)?;
+        if let Ok(mut guard) = db.inner.v2_anchor_cache.write() {
+            *guard = (Some(preseeded_anchors), None);
+        }
+        Ok((db, built.stats, state_root))
+    }
+
+    /// Convenience bulk loader for Format v4 accepting an unsorted `Vec<BulkFlatAccount>`.
+    pub fn bulk_load_v4(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        bulk_config: BulkConfig,
+        mut flat_accounts: Vec<BulkFlatAccount>,
+    ) -> Result<(Self, BulkLoadStats, H256)> {
+        flat_accounts.sort_unstable_by_key(|(a, _, _)| *a);
+        Self::bulk_load_v4_streaming(
+            store,
+            config,
+            block_number,
+            block_hash,
+            bulk_config,
+            flat_accounts.into_iter().map(Ok::<_, BulkError>),
+        )
     }
 
     /// True single-pass `O(1/4096)` streaming bulk loader for Format v3 (`FORMAT_MAJOR_V3 = 3`):
@@ -2434,6 +2950,7 @@ impl Database {
             physical_root: built.physical_root,
             free_list_head: PageRef::NULL,
             next_id,
+            merkle_root: PageRef::NULL,
         };
         let encoded_root = root_page.encode_with_major(FORMAT_MAJOR_V3)?;
         store.write_pages(&[WritePage {
@@ -2452,6 +2969,7 @@ impl Database {
             generation: 0,
             block: genesis,
             physical_root: built.physical_root,
+            merkle_root: PageRef::NULL,
             free_list_head: PageRef::NULL,
             next_id,
         });
@@ -2581,6 +3099,7 @@ impl Database {
             physical_root: built.physical_root,
             free_list_head: PageRef::NULL,
             next_id,
+            merkle_root: PageRef::NULL,
         };
         let encoded_root = root_page.encode_with_major(FORMAT_MAJOR_V2)?;
         store.write_pages(&[WritePage {
@@ -2599,6 +3118,7 @@ impl Database {
             generation: 0,
             block: genesis,
             physical_root: built.physical_root,
+            merkle_root: PageRef::NULL,
             free_list_head: PageRef::NULL,
             next_id,
         });
@@ -2702,6 +3222,7 @@ impl Database {
             physical_root: built.physical_root,
             free_list_head: PageRef::NULL,
             next_id,
+            merkle_root: PageRef::NULL,
         };
         let encoded_root = root_page.encode()?;
         store.write_pages(&[WritePage {
@@ -2720,6 +3241,7 @@ impl Database {
             generation: 0,
             block: genesis,
             physical_root: built.physical_root,
+            merkle_root: PageRef::NULL,
             free_list_head: PageRef::NULL,
             next_id,
         });
@@ -2838,10 +3360,10 @@ impl Database {
                 }
             };
 
-        // Verify physical root page is readable and valid before enabling reads/writes.
+        // Verify physical root page (and Format v4 dedicated merkle_root) is readable and valid.
         let root_tree_batch = store.read_pages(&[winner.physical_root.id])?;
         let root_tree_page = root_tree_batch.outcomes.into_iter().next().unwrap()?;
-        let root_level = if format_major == FORMAT_MAJOR_V3 {
+        let root_level = if format_major >= FORMAT_MAJOR_V3 {
             let fview = FanOutPageView::decode(
                 &root_tree_page,
                 Some(winner.physical_root),
@@ -2856,6 +3378,20 @@ impl Database {
                 Some(winner.next_id),
             )?;
             root_view.header.tree_level
+        };
+        let merkle_root_loaded = if format_major == FORMAT_MAJOR_V4 {
+            let mbatch = store.read_pages(&[winner.merkle_root.id])?;
+            let mpage = mbatch.outcomes.into_iter().next().unwrap()?;
+            let mlevel = FanOutPageView::decode(
+                &mpage,
+                Some(winner.merkle_root),
+                Some(winner.next_id),
+            )?
+            .header
+            .tree_level;
+            Some((mpage, mlevel))
+        } else {
+            None
         };
 
         // Verify and load free-list chain.
@@ -2888,6 +3424,17 @@ impl Database {
             root_tree_page,
             root_level,
         );
+        if let Some((mpage, mlevel)) = merkle_root_loaded {
+            cache.insert_arc(
+                crate::cache::CacheKey {
+                    instance_id: store.instance_id(),
+                    page_id: winner.merkle_root.id,
+                    birth_generation: winner.merkle_root.birth_generation,
+                },
+                mpage,
+                mlevel,
+            );
+        }
         let disk_ver = Arc::new(DiskVersion {
             generation: winner.generation,
             block: BlockId {
@@ -2896,6 +3443,7 @@ impl Database {
                 state_root: winner.state_root,
             },
             physical_root: winner.physical_root,
+            merkle_root: winner.merkle_root,
             free_list_head: winner.free_list_head,
             next_id: winner.next_id,
         });
@@ -2940,6 +3488,13 @@ impl Database {
         self.inner.format_major == FORMAT_MAJOR_V3
     }
 
+    /// Returns `true` if this database uses Format v4 (`FORMAT_MAJOR_V4 = 4`: dual-tree pure flat
+    /// `physical_root` + pure compact Merkle `merkle_root` + single-wave coalesced anchor fetch).
+    #[inline]
+    pub fn is_format_v4(&self) -> bool {
+        self.inner.format_major == FORMAT_MAJOR_V4
+    }
+
     /// Lock-free read snapshot acquisition.
     pub fn begin_read(&self, at: At) -> Result<ReadSnapshot> {
         let published = self.inner.ring.load();
@@ -2972,6 +3527,7 @@ impl Database {
         };
 
         let jump_table = self.inner.try_load_jump_table(&published.disk);
+        let merkle_jump_table = self.inner.try_load_merkle_jump_table(&published.disk);
         let v2_anchors = self.inner.try_load_v2_anchors(&published.disk);
         let storage_filter = (**self.inner.storage_filter.load()).clone();
         Ok(ReadSnapshot {
@@ -2982,6 +3538,7 @@ impl Database {
             row_cache: Arc::clone(&self.inner.row_cache),
             storage_filter,
             jump_table,
+            merkle_jump_table,
             v2_anchors,
             _lease: Arc::clone(&self.inner.lease),
         })
@@ -3371,6 +3928,7 @@ impl Database {
                     }
                 } else {
                     let jump_table = self.inner.try_load_jump_table(&cur.disk);
+                    let merkle_jump_table = self.inner.try_load_merkle_jump_table(&cur.disk);
                     let v2_anchors = self.inner.try_load_v2_anchors(&cur.disk);
                     let storage_filter = (**self.inner.storage_filter.load()).clone();
                     let snap = ReadSnapshot {
@@ -3381,6 +3939,7 @@ impl Database {
                         row_cache: Arc::clone(&self.inner.row_cache),
                         storage_filter,
                         jump_table,
+                        merkle_jump_table,
                         v2_anchors,
                         _lease: Arc::clone(&self.inner.lease),
                     };
@@ -3606,6 +4165,7 @@ impl Database {
                     }
                 } else {
                     let jump_table = self.inner.try_load_jump_table(&cur.disk);
+                    let merkle_jump_table = self.inner.try_load_merkle_jump_table(&cur.disk);
                     let v2_anchors = self.inner.try_load_v2_anchors(&cur.disk);
                     let storage_filter = (**self.inner.storage_filter.load()).clone();
                     let snap = ReadSnapshot {
@@ -3616,6 +4176,7 @@ impl Database {
                         row_cache: Arc::clone(&self.inner.row_cache),
                         storage_filter,
                         jump_table,
+                        merkle_jump_table,
                         v2_anchors,
                         _lease: Arc::clone(&self.inner.lease),
                     };
@@ -4101,11 +4662,12 @@ impl Database {
             physical_root: disk.physical_root,
             free_list_head: disk.free_list_head,
             next_id: disk.next_id,
+            merkle_root: disk.merkle_root,
         };
         Ok(audit_partition(self.inner.store.as_ref(), &root)?)
     }
 
-    /// Inspect current durable tree shape and fill factor.
+    /// Inspect current durable tree shape and fill factor (flat tree in Format v4).
     pub fn tree_stats(&self) -> Result<TreeStats> {
         let disk = self.inner.ring.load().disk.clone();
         Ok(tree::collect_tree_stats(
@@ -4113,6 +4675,19 @@ impl Database {
             disk.next_id,
             self.inner.store.as_ref(),
         )?)
+    }
+
+    /// Inspect Format v4's dedicated pure-anchor `merkle_root` tree stats (`None` on v1–v3).
+    pub fn merkle_tree_stats(&self) -> Result<Option<TreeStats>> {
+        let disk = self.inner.ring.load().disk.clone();
+        if disk.merkle_root.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(tree::collect_tree_stats(
+            disk.merkle_root,
+            disk.next_id,
+            self.inner.store.as_ref(),
+        )?))
     }
 
     /// Current userspace page cache statistics.
@@ -4138,6 +4713,7 @@ impl Database {
         self.inner.row_cache.clear();
         self.inner.row_cache.reset_stats();
         self.inner.jump_table.store(Arc::new((None, None)));
+        self.inner.merkle_jump_table.store(Arc::new((None, None)));
         if let Ok(mut guard) = self.inner.v2_anchor_cache.write() {
             *guard = (None, None);
         }
@@ -4218,11 +4794,41 @@ pub struct ReadSnapshot {
     row_cache: Arc<HotRowCache>,
     storage_filter: Option<Arc<StorageSlotFilter>>,
     jump_table: Option<Arc<PrefixJumpTable>>,
+    merkle_jump_table: Option<Arc<PrefixJumpTable>>,
     v2_anchors: Option<Arc<V2StateAnchorCache>>,
     _lease: Arc<StoreLease>,
 }
 
 impl ReadSnapshot {
+    #[inline]
+    fn merkle_root(&self) -> PageRef {
+        self.published.disk.effective_merkle_root()
+    }
+
+    #[inline]
+    fn is_format_v4(&self) -> bool {
+        !self.published.disk.merkle_root.is_null()
+    }
+
+    #[inline]
+    fn merkle_jump_table(&self) -> Option<&PrefixJumpTable> {
+        if self.is_format_v4() {
+            self.merkle_jump_table.as_deref()
+        } else {
+            self.jump_table.as_deref()
+        }
+    }
+
+    /// Format v4 alias for [`Self::get_proof_v2`] (reads `Tag 4`/`Tag 5` anchors from the
+    /// dedicated `merkle_root` and flat leaves from `physical_root`).
+    #[inline]
+    pub fn get_proof_v4(
+        &self,
+        account: AccountHash,
+        slots: &[SlotHash],
+    ) -> Result<AccountProofV2> {
+        self.get_proof_v2(account, slots)
+    }
     #[inline]
     fn overlays(&self) -> &[Arc<CommitOverlay>] {
         &self.published.overlays[..self.overlay_end]
@@ -6413,6 +7019,7 @@ where
     shared_level3: std::rc::Rc<std::cell::RefCell<Vec<SubtreeSummary>>>,
     pending_records: std::vec::IntoIter<(DbKey, Vec<u8>)>,
     prev_acct: Option<AccountHash>,
+    compact_v4: bool,
     done: bool,
 }
 
@@ -6425,11 +7032,20 @@ where
         source: I,
         shared_level3: std::rc::Rc<std::cell::RefCell<Vec<SubtreeSummary>>>,
     ) -> Self {
+        Self::new_with_compact(source, shared_level3, false)
+    }
+
+    fn new_with_compact(
+        source: I,
+        shared_level3: std::rc::Rc<std::cell::RefCell<Vec<SubtreeSummary>>>,
+        compact_v4: bool,
+    ) -> Self {
         Self {
             source: source.peekable(),
             shared_level3,
             pending_records: Vec::new().into_iter(),
             prev_acct: None,
+            compact_v4,
             done: false,
         }
     }
@@ -6500,6 +7116,7 @@ where
                     1,
                     NibblePath::empty(),
                     &sorted_slots,
+                    self.compact_v4,
                     &mut storage_anchors,
                 );
                 state.storage_root = root_summary.to_root_hash();
@@ -6535,8 +7152,12 @@ where
 
         let b3_prefix = prefix_from_bucket_index(cur_bucket, DEFAULT_STATE_ANCHOR_DEPTH);
         let mut state_anchors: Vec<(NibblePath, Vec<u8>)> = Vec::new();
-        let b3_summary =
-            emit_adaptive_state_anchors_bulk(b3_prefix, &sorted_acct_states, &mut state_anchors);
+        let b3_summary = emit_adaptive_state_anchors_bulk(
+            b3_prefix,
+            &sorted_acct_states,
+            self.compact_v4,
+            &mut state_anchors,
+        );
         self.shared_level3.borrow_mut()[cur_bucket] = b3_summary;
         for (prefix, encoded) in state_anchors {
             records.push((
@@ -6579,6 +7200,7 @@ fn emit_adaptive_storage_anchors_bulk(
     storage_gen: u64,
     prefix: NibblePath,
     sorted_slots: &[(NibblePath, U256)],
+    compact_v4: bool,
     out: &mut Vec<(NibblePath, Vec<u8>)>,
 ) -> SubtreeSummary {
     let depth = prefix.len();
@@ -6598,12 +7220,18 @@ fn emit_adaptive_storage_anchors_bulk(
                     storage_gen,
                     child_prefix,
                     &sorted_slots[start..cursor],
+                    compact_v4,
                     out,
                 );
             }
         }
         let split16 = combine_children(prefix, &child_summaries).into_split16(&child_summaries);
-        out.push((prefix, split16.encode_storage(storage_gen)));
+        let encoded = if compact_v4 {
+            split16.encode_storage_v4(storage_gen)
+        } else {
+            split16.encode_storage(storage_gen)
+        };
+        out.push((prefix, encoded));
         split16
     } else {
         // Unsplit leaf sub-bucket (`<= 20` slots): stored inline inside parent's `SplitBranch16`
@@ -6615,6 +7243,7 @@ fn emit_adaptive_storage_anchors_bulk(
 fn emit_adaptive_state_anchors_bulk(
     prefix: NibblePath,
     sorted_accts: &[(NibblePath, AccountState)],
+    compact_v4: bool,
     out: &mut Vec<(NibblePath, Vec<u8>)>,
 ) -> SubtreeSummary {
     let depth = prefix.len();
@@ -6633,21 +7262,50 @@ fn emit_adaptive_state_anchors_bulk(
                 *child_slot = emit_adaptive_state_anchors_bulk(
                     child_prefix,
                     &sorted_accts[start..cursor],
+                    compact_v4,
                     out,
                 );
             }
         }
         let split16 = combine_children(prefix, &child_summaries).into_split16(&child_summaries);
-        out.push((prefix, split16.encode()));
+        let encoded = if compact_v4 {
+            split16.encode_v4()
+        } else {
+            split16.encode()
+        };
+        out.push((prefix, encoded));
         split16
     } else {
         let summary = compute_summary_from_sorted_accounts(sorted_accts);
         // Only emit `D = 3` root anchors for unsplit buckets; unsplit `D = 4..=6` children live
         // inline inside their parent's `SplitBranch16` with zero extra keys on disk!
         if depth == DEFAULT_STATE_ANCHOR_DEPTH && !matches!(summary, SubtreeSummary::Empty) {
-            out.push((prefix, summary.encode()));
+            let encoded = if compact_v4 {
+                summary.encode_v4()
+            } else {
+                summary.encode()
+            };
+            out.push((prefix, encoded));
         }
         summary
+    }
+}
+
+#[inline]
+fn encode_summary_for_snap(snap: &ReadSnapshot, s: &SubtreeSummary) -> Vec<u8> {
+    if snap.is_format_v4() {
+        s.encode_v4()
+    } else {
+        s.encode()
+    }
+}
+
+#[inline]
+fn encode_storage_summary_for_snap(snap: &ReadSnapshot, s: &SubtreeSummary, g: u64) -> Vec<u8> {
+    if snap.is_format_v4() {
+        s.encode_storage_v4(g)
+    } else {
+        s.encode_storage(g)
     }
 }
 
@@ -6918,12 +7576,12 @@ fn lookup_storage_anchor_v2_with_prefetched(
             let key = DbKey::storage_merkle_anchor(acct, prefix)
                 .expect("valid v2 storage anchor prefix");
             let fetched: Option<(u64, SubtreeSummary)> = tree::point_get_with_jump(
-                snap.published.disk.physical_root,
+                snap.merkle_root(),
                 snap.published.disk.next_id,
                 &key,
                 snap.store.as_ref(),
                 &snap.cache,
-                snap.jump_table.as_deref(),
+                snap.merkle_jump_table(),
                 |opt| -> Result<Option<(u64, SubtreeSummary)>> {
                     match opt {
                         Some(bytes) => Ok(Some(SubtreeSummary::decode_storage(bytes)?)),
@@ -6976,12 +7634,12 @@ fn parallel_fetch_storage_anchor_keys(
             .collect();
         let mut first_err: Option<DbError> = None;
         let _ = tree::multi_get_with_jump(
-            snap.published.disk.physical_root,
+            snap.merkle_root(),
             snap.published.disk.next_id,
             &disk_keys,
             snap.store.as_ref(),
             &snap.cache,
-            snap.jump_table.as_deref(),
+            snap.merkle_jump_table(),
             |idx, res| {
                 if first_err.is_some() {
                     return;
@@ -7028,12 +7686,12 @@ fn parallel_fetch_storage_anchor_keys(
         // `V2WorkerPool::map_batch` strictly preserves exact `0..tasks.len()` shard order!
         let chunks = pool.map_batch(tasks, max_c, move |kc| {
             tree::collect_keys_leaves_frontier(
-                snap_c.published.disk.physical_root,
+                snap_c.merkle_root(),
                 snap_c.published.disk.next_id,
                 &kc,
                 snap_c.store.as_ref(),
                 &snap_c.cache,
-                snap_c.jump_table.as_deref(),
+                snap_c.merkle_jump_table(),
             )
             .map_err(DbError::Tree)
         })?;
@@ -7044,12 +7702,12 @@ fn parallel_fetch_storage_anchor_keys(
         flat
     } else {
         tree::collect_keys_leaves_frontier(
-            snap.published.disk.physical_root,
+            snap.merkle_root(),
             snap.published.disk.next_id,
             &sorted_keys,
             snap.store.as_ref(),
             &snap.cache,
-            snap.jump_table.as_deref(),
+            snap.merkle_jump_table(),
         )
         .map_err(DbError::Tree)?
     };
@@ -7096,12 +7754,12 @@ fn parallel_fetch_storage_anchor_keys(
                 // Evicted on tiny thrashing cache: exact fallback read!
                 let mut dec: Result<Option<(u64, SubtreeSummary)>> = Ok(None);
                 tree::point_get_with_jump(
-                    snap.published.disk.physical_root,
+                    snap.merkle_root(),
                     snap.published.disk.next_id,
                     &key,
                     snap.store.as_ref(),
                     &snap.cache,
-                    snap.jump_table.as_deref(),
+                    snap.merkle_jump_table(),
                     |val_opt| {
                         if let Some(bytes) = val_opt {
                             dec = SubtreeSummary::decode_storage(bytes)
@@ -7146,6 +7804,94 @@ fn batch_prefetch_storage_anchors_guided(
         return Ok(out);
     }
     let deep = snap_deep_cache(snap);
+
+    // Format v4 (`FORMAT_MAJOR_V4 = 4`): dedicated pure-anchor `merkle_root` (`H ~ 3`, 8× denser!)
+    // collapses ALL 5 sequential waves (`d = 1 -> 2 -> 3 -> 4 -> 5`) into **ONE SINGLE** coalesced
+    // `io_uring` wave! Nonexistent deep keys on `D = 1..3` contracts route to the EXACT same
+    // `PageId` in pinned RAM `BranchV3` (deduplicated to 0 extra disk reads), and `V2DeepAnchorCache`
+    // stays 100% tombstone-free!
+    if snap.is_format_v4() {
+        let mut seen_all: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
+            HashSet::with_capacity_and_hasher(seeds.len() * 4, FastBuildHasher);
+        let mut resolved: HashMap<(AccountHash, NibblePath), SubtreeSummary, FastBuildHasher> =
+            HashMap::with_capacity_and_hasher(seeds.len() * 4, FastBuildHasher);
+        let mut expected_gens: HashMap<(AccountHash, NibblePath), u64, FastBuildHasher> =
+            HashMap::with_capacity_and_hasher(seeds.len() * 4, FastBuildHasher);
+        let mut disk_keys: Vec<DbKey> = Vec::new();
+        let mut disk_meta: Vec<(AccountHash, NibblePath)> = Vec::new();
+
+        for &(acct, expected_gen, sp) in seeds {
+            for d in 1..MAX_ADAPTIVE_DEPTH {
+                let prefix = sp.slice(0, d);
+                if !seen_all.insert((acct, prefix)) {
+                    continue;
+                }
+                expected_gens.insert((acct, prefix), expected_gen);
+                match lookup_storage_anchor_in_overlays(snap.overlays(), acct, &prefix) {
+                    OverlayHit::Resolved(Some(bytes)) => {
+                        let (g, s) = SubtreeSummary::decode_storage(&bytes)?;
+                        if g == expected_gen {
+                            resolved.insert((acct, prefix), s);
+                        }
+                    }
+                    OverlayHit::Resolved(None) => {}
+                    OverlayHit::Fallthrough => {
+                        if let Some(dc) = deep
+                            && let Some((g, s)) = dc.get_storage(acct, prefix)
+                        {
+                            out.insert((acct, prefix), Some((g, s.clone())));
+                            if g == expected_gen {
+                                resolved.insert((acct, prefix), s);
+                            }
+                            continue;
+                        }
+                        if let Ok(k) = DbKey::storage_merkle_anchor(acct, prefix) {
+                            disk_keys.push(k);
+                            disk_meta.push((acct, prefix));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !disk_keys.is_empty() {
+            let fetched = parallel_fetch_storage_anchor_keys(snap, v2_pool, disk_keys, disk_meta)?;
+            for (acct, prefix, val) in fetched {
+                if let Some((g, ref s)) = val
+                    && expected_gens.get(&(acct, prefix)).copied() == Some(g)
+                {
+                    resolved.insert((acct, prefix), s.clone());
+                }
+                out.insert((acct, prefix), val);
+            }
+        }
+
+        // Pure-RAM descent `d = 1..5` to emit exact unsplit leaf scan ranges (ZERO extra waves!).
+        if let Some(ref mut ranges) = out_leaf_ranges {
+            let mut seen_leaf: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
+                HashSet::with_hasher(FastBuildHasher);
+            for &(acct, _, sp) in seeds {
+                let mut leaf_prefix = sp.slice(0, MAX_ADAPTIVE_DEPTH);
+                for d in 1..MAX_ADAPTIVE_DEPTH {
+                    let prefix = sp.slice(0, d);
+                    let next_nib = sp.get(d) as usize;
+                    if let Some(ch) = resolved.get(&(acct, prefix)).and_then(SubtreeSummary::inline_children) {
+                        if !ch[next_nib].is_split() {
+                            leaf_prefix = sp.slice(0, d + 1);
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if seen_leaf.insert((acct, leaf_prefix)) {
+                    ranges.push(storage_prefix_bounds(acct, leaf_prefix));
+                }
+            }
+        }
+        return Ok(out);
+    }
+
     let mut active: Vec<(AccountHash, u64, NibblePath)> = seeds.to_vec();
     let mut seen_leaf: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
         HashSet::with_hasher(FastBuildHasher);
@@ -7357,12 +8103,12 @@ fn lookup_storage_anchors_batch_v2(
     if !disk_keys.is_empty() {
         let mut first_err: Option<DbError> = None;
         let _ = tree::multi_get_with_jump(
-            snap.published.disk.physical_root,
+            snap.merkle_root(),
             snap.published.disk.next_id,
             &disk_keys,
             snap.store.as_ref(),
             &snap.cache,
-            snap.jump_table.as_deref(),
+            snap.merkle_jump_table(),
             |idx, res| {
                 if first_err.is_some() {
                     return;
@@ -7416,12 +8162,12 @@ fn lookup_state_anchor_v2_with_prefetched(
             }
             let key = DbKey::state_merkle_anchor(prefix).expect("valid v2 state anchor prefix");
             let fetched: Option<SubtreeSummary> = tree::point_get_with_jump(
-                snap.published.disk.physical_root,
+                snap.merkle_root(),
                 snap.published.disk.next_id,
                 &key,
                 snap.store.as_ref(),
                 &snap.cache,
-                snap.jump_table.as_deref(),
+                snap.merkle_jump_table(),
                 |opt| -> Result<Option<SubtreeSummary>> {
                     match opt {
                         Some(bytes) => Ok(Some(SubtreeSummary::decode(bytes)?)),
@@ -7466,12 +8212,12 @@ fn parallel_fetch_state_anchor_keys(
             disk_prefixes.iter().map(|&p| (p, None)).collect();
         let mut first_err: Option<DbError> = None;
         let _ = tree::multi_get_with_jump(
-            snap.published.disk.physical_root,
+            snap.merkle_root(),
             snap.published.disk.next_id,
             &disk_keys,
             snap.store.as_ref(),
             &snap.cache,
-            snap.jump_table.as_deref(),
+            snap.merkle_jump_table(),
             |idx, res| {
                 if first_err.is_some() {
                     return;
@@ -7523,12 +8269,12 @@ fn parallel_fetch_state_anchor_keys(
         let snap_c = snap.clone();
         let chunks = pool.map_batch(tasks, max_c, move |kc| {
             tree::collect_keys_leaves_frontier(
-                snap_c.published.disk.physical_root,
+                snap_c.merkle_root(),
                 snap_c.published.disk.next_id,
                 &kc,
                 snap_c.store.as_ref(),
                 &snap_c.cache,
-                snap_c.jump_table.as_deref(),
+                snap_c.merkle_jump_table(),
             )
             .map_err(DbError::Tree)
         })?;
@@ -7539,12 +8285,12 @@ fn parallel_fetch_state_anchor_keys(
         flat
     } else {
         tree::collect_keys_leaves_frontier(
-            snap.published.disk.physical_root,
+            snap.merkle_root(),
             snap.published.disk.next_id,
             &sorted_keys,
             snap.store.as_ref(),
             &snap.cache,
-            snap.jump_table.as_deref(),
+            snap.merkle_jump_table(),
         )
         .map_err(DbError::Tree)?
     };
@@ -7587,12 +8333,12 @@ fn parallel_fetch_state_anchor_keys(
             None => {
                 let mut dec: Result<Option<SubtreeSummary>> = Ok(None);
                 tree::point_get_with_jump(
-                    snap.published.disk.physical_root,
+                    snap.merkle_root(),
                     snap.published.disk.next_id,
                     &key,
                     snap.store.as_ref(),
                     &snap.cache,
-                    snap.jump_table.as_deref(),
+                    snap.merkle_jump_table(),
                     |val_opt| {
                         if let Some(bytes) = val_opt {
                             dec = SubtreeSummary::decode(bytes)
@@ -7640,6 +8386,84 @@ fn batch_prefetch_state_anchors_guided(
         return Ok(out);
     }
     let deep = snap_deep_cache(snap);
+
+    // Format v4 (`FORMAT_MAJOR_V4 = 4`): fetch BOTH `D = 4` and `D = 5` `Tag 4` anchors in ONE
+    // single coalesced `merkle_root` wave (`H ~ 3`, 8× denser pure-anchor pages)!
+    if snap.is_format_v4() {
+        let mut seen_all: HashSet<NibblePath, FastBuildHasher> =
+            HashSet::with_capacity_and_hasher(seeds.len() * 2, FastBuildHasher);
+        let mut resolved: HashMap<NibblePath, SubtreeSummary, FastBuildHasher> =
+            HashMap::with_capacity_and_hasher(seeds.len() * 2, FastBuildHasher);
+        let mut disk_keys: Vec<DbKey> = Vec::new();
+        let mut disk_prefs: Vec<NibblePath> = Vec::new();
+
+        for &p in seeds {
+            for d in [4usize, 5usize] {
+                let pd = p.slice(0, d);
+                if !seen_all.insert(pd) {
+                    continue;
+                }
+                match lookup_state_anchor_in_overlays(snap.overlays(), &pd) {
+                    OverlayHit::Resolved(Some(bytes)) => {
+                        resolved.insert(pd, SubtreeSummary::decode(&bytes)?);
+                    }
+                    OverlayHit::Resolved(None) => {}
+                    OverlayHit::Fallthrough => {
+                        if let Some(dc) = deep {
+                            let hit = if d == 4 {
+                                dc.get_d4(bucket_index_from_path(&pd, 4))
+                            } else {
+                                dc.get_d5(bucket_index_from_path(&pd, 5) as u32)
+                            };
+                            if let Some(s) = hit {
+                                out.insert(pd, Some(s.clone()));
+                                resolved.insert(pd, s);
+                                continue;
+                            }
+                        }
+                        if let Ok(k) = DbKey::state_merkle_anchor(pd) {
+                            disk_keys.push(k);
+                            disk_prefs.push(pd);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !disk_keys.is_empty() {
+            let fetched = parallel_fetch_state_anchor_keys(snap, v2_pool, disk_keys, disk_prefs)?;
+            for (pd, val) in fetched {
+                if let Some(ref s) = val {
+                    resolved.insert(pd, s.clone());
+                }
+                out.insert(pd, val);
+            }
+        }
+
+        if let Some(ref mut ranges) = out_leaf_ranges {
+            let mut seen_leaf: HashSet<NibblePath, FastBuildHasher> =
+                HashSet::with_hasher(FastBuildHasher);
+            for &p in seeds {
+                let p4 = p.slice(0, 4);
+                let nib4 = p.get(4) as usize;
+                let leaf_prefix = if let Some(ch4) =
+                    resolved.get(&p4).and_then(SubtreeSummary::inline_children)
+                {
+                    if !ch4[nib4].is_split() {
+                        p.slice(0, 5)
+                    } else {
+                        p.slice(0, MAX_ADAPTIVE_DEPTH)
+                    }
+                } else {
+                    p.slice(0, MAX_ADAPTIVE_DEPTH)
+                };
+                if seen_leaf.insert(leaf_prefix) {
+                    ranges.push(bucket_account_bounds(leaf_prefix));
+                }
+            }
+        }
+        return Ok(out);
+    }
 
     // --- Level D = 4 ---
     let mut seen4: HashSet<NibblePath, FastBuildHasher> =
@@ -7780,12 +8604,12 @@ fn lookup_state_anchors_batch_v2(
     if !disk_keys.is_empty() {
         let mut first_err: Option<DbError> = None;
         let _ = tree::multi_get_with_jump(
-            snap.published.disk.physical_root,
+            snap.merkle_root(),
             snap.published.disk.next_id,
             &disk_keys,
             snap.store.as_ref(),
             &snap.cache,
-            snap.jump_table.as_deref(),
+            snap.merkle_jump_table(),
             |idx, res| {
                 if first_err.is_some() {
                     return;
@@ -7834,12 +8658,12 @@ fn load_state_bucket_anchors_v2(snap: &ReadSnapshot, depth: usize) -> Result<Vec
     if !disk_keys.is_empty() {
         let mut first_err: Option<DbError> = None;
         let _ = tree::multi_get_with_jump(
-            snap.published.disk.physical_root,
+            snap.merkle_root(),
             snap.published.disk.next_id,
             &disk_keys,
             snap.store.as_ref(),
             &snap.cache,
-            snap.jump_table.as_deref(),
+            snap.merkle_jump_table(),
             |idx, res| {
                 if first_err.is_some() {
                     return;
@@ -7965,7 +8789,10 @@ fn update_storage_prefix_adaptive(
             | SubtreeSummary::SplitBranchAt { .. }
             | SubtreeSummary::SplitBranch16 { .. } => {
                 let split16 = combined.into_split16(&children);
-                out_anchors.push((prefix, Some(split16.encode_storage(expected_gen))));
+                out_anchors.push((
+                    prefix,
+                    Some(encode_storage_summary_for_snap(snap, &split16, expected_gen)),
+                ));
                 Ok(split16)
             }
             SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. } => {
@@ -7983,6 +8810,7 @@ fn update_storage_prefix_adaptive(
                 expected_gen,
                 prefix,
                 &sorted_slots,
+                snap.is_format_v4(),
                 &mut emitted,
             );
             for (p, enc) in emitted {
@@ -8086,7 +8914,7 @@ fn update_state_prefix_adaptive(
             | SubtreeSummary::SplitBranchAt { .. }
             | SubtreeSummary::SplitBranch16 { .. } => {
                 let split16 = combined.into_split16(&children);
-                out_anchors.push((prefix, Some(split16.encode())));
+                out_anchors.push((prefix, Some(encode_summary_for_snap(snap, &split16))));
                 Ok(split16)
             }
             SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. } => {
@@ -8094,7 +8922,7 @@ fn update_state_prefix_adaptive(
                     let enc = if matches!(combined, SubtreeSummary::Empty) {
                         None
                     } else {
-                        Some(combined.encode())
+                        Some(encode_summary_for_snap(snap, &combined))
                     };
                     out_anchors.push((prefix, enc));
                 } else {
@@ -8109,7 +8937,12 @@ fn update_state_prefix_adaptive(
         let sorted_accts = merge_sorted_kv(base_accts, sorted_muts);
         if sorted_accts.len() > ADAPTIVE_STATE_SPLIT_THRESHOLD && depth < MAX_ADAPTIVE_DEPTH {
             let mut emitted: Vec<(NibblePath, Vec<u8>)> = Vec::new();
-            let split16 = emit_adaptive_state_anchors_bulk(prefix, &sorted_accts, &mut emitted);
+            let split16 = emit_adaptive_state_anchors_bulk(
+                prefix,
+                &sorted_accts,
+                snap.is_format_v4(),
+                &mut emitted,
+            );
             for (p, enc) in emitted {
                 out_anchors.push((p, Some(enc)));
             }
@@ -8120,7 +8953,7 @@ fn update_state_prefix_adaptive(
                 let encoded = if matches!(summary, SubtreeSummary::Empty) {
                     None
                 } else {
-                    Some(summary.encode())
+                    Some(encode_summary_for_snap(snap, &summary))
                 };
                 out_anchors.push((prefix, encoded));
             }
@@ -8469,7 +9302,7 @@ impl ActorHandler<SessionPrefetch> for V2SessionActor {
         let snap = sess.snap.clone();
         let cancelled = Arc::clone(&sess.cancelled);
         if let Some(pool) = pool {
-            pool.spawn(Box::new(move || {
+            pool.spawn_prefetch(Box::new(move || {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
@@ -8537,7 +9370,7 @@ impl ActorHandler<SessionPrefetchStorage> for V2SessionActor {
         let snap = sess.snap.clone();
         let cancelled = Arc::clone(&sess.cancelled);
         if let Some(pool) = pool {
-            pool.spawn(Box::new(move || {
+            pool.spawn_prefetch(Box::new(move || {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
@@ -9483,6 +10316,7 @@ fn compute_speculative_storage(
                 new_gen,
                 NibblePath::empty(),
                 &live,
+                snap.is_format_v4(),
                 &mut emitted,
             );
             for (p, enc) in emitted {
@@ -9627,8 +10461,10 @@ fn compute_speculative_storage(
                 | SubtreeSummary::SplitBranchAt { .. }
                 | SubtreeSummary::SplitBranch16 { .. } => {
                     let split16 = combined.into_split16(&children);
-                    local_anchors
-                        .push((NibblePath::empty(), Some(split16.encode_storage(new_gen))));
+                    local_anchors.push((
+                        NibblePath::empty(),
+                        Some(encode_storage_summary_for_snap(snap, &split16, new_gen)),
+                    ));
                     split16
                 }
                 SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. } => {
@@ -9782,6 +10618,7 @@ fn execute_storage_work_item(
                 item.new_gen,
                 NibblePath::empty(),
                 &live_slots,
+                snap.is_format_v4(),
                 &mut emitted,
             );
             for (p, enc) in emitted {
@@ -10050,6 +10887,279 @@ fn build_v2_inline_merkle_overlay(
         }
     }
 
+    // Format v4 (`FORMAT_MAJOR_V4 = 4`): ONE unified coalesced `merkle_root` `io_uring` wave
+    // warming BOTH `Tag 5` (`D = 0..5` for all missed contracts) AND `Tag 4` (`D = 4, 5` for all
+    // missed split state buckets) together! Replaces 6 sequential `stor_anch` waves + 2 `state_anch`
+    // waves with 1 single parallel `H = 3` pure-anchor wave (8× higher cache density, zero flat
+    // pollution, tombstone-free `V2DeepAnchorCache`!).
+    let mut v4_stor_preloaded: Option<PrefetchedStorageAnchors> = None;
+    let mut v4_state_preloaded: Option<PrefetchedStateAnchors> = None;
+    if snap.is_format_v4() && snap.cache.capacity_frames() > 0 {
+        let deep_cache = snap_deep_cache(snap);
+        enum UnifiedKeyKind {
+            Storage(AccountHash, NibblePath),
+            State(NibblePath),
+        }
+        let mut unified_keys: Vec<DbKey> = Vec::new();
+        let mut unified_kinds: Vec<UnifiedKeyKind> = Vec::new();
+        let mut seen_stor: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
+            HashSet::with_hasher(FastBuildHasher);
+        let mut seen_state: HashSet<NibblePath, FastBuildHasher> =
+            HashSet::with_hasher(FastBuildHasher);
+
+        for item in &storage_work {
+            if item.is_fresh_or_wiped {
+                continue;
+            }
+            // D = 0 root anchor
+            let p0 = NibblePath::empty();
+            if seen_stor.insert((item.acct, p0))
+                && spec_storage_roots
+                    .and_then(|m| m.get(&(item.acct, item.new_gen)))
+                    .is_none()
+                && matches!(
+                    lookup_storage_anchor_in_overlays(snap.overlays(), item.acct, &p0),
+                    OverlayHit::Fallthrough
+                )
+                && !deep_cache.is_some_and(|d| d.contains_storage(item.acct, p0))
+                && let Ok(k) = DbKey::storage_merkle_anchor(item.acct, p0)
+            {
+                unified_keys.push(k);
+                unified_kinds.push(UnifiedKeyKind::Storage(item.acct, p0));
+            }
+            // D = 1..5 anchors for all dirty slots (nonexistent deep keys on D=1..3 contracts map
+            // to the EXACT same `PageId` in pinned `H=3` `BranchV3` -> 0 extra disk reads!).
+            for &(sp, _) in &item.sorted_muts {
+                for d in 1..MAX_ADAPTIVE_DEPTH {
+                    let pd = sp.slice(0, d);
+                    if !seen_stor.insert((item.acct, pd)) {
+                        continue;
+                    }
+                    if matches!(
+                        lookup_storage_anchor_in_overlays(snap.overlays(), item.acct, &pd),
+                        OverlayHit::Fallthrough
+                    ) && !deep_cache.is_some_and(|d| d.contains_storage(item.acct, pd))
+                        && let Ok(k) = DbKey::storage_merkle_anchor(item.acct, pd)
+                    {
+                        unified_keys.push(k);
+                        unified_kinds.push(UnifiedKeyKind::Storage(item.acct, pd));
+                    }
+                }
+            }
+        }
+
+        // Collect missed `D = 4, 5` `Tag 4` state anchors for accounts in split `D = 3` buckets.
+        for &(acct, _) in &update.accounts {
+            let p = NibblePath::from_account(acct);
+            let b_idx = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
+            if spec_precombined_l3.is_some_and(|m| m.contains_key(&b_idx)) {
+                continue;
+            }
+            let cur_l3 = base_l3_overrides
+                .get(&b_idx)
+                .unwrap_or(&anchor_cache.level3[b_idx]);
+            if let Some(ch3) = cur_l3.inline_children()
+                && ch3[p.get(3) as usize].is_split()
+            {
+                for d in [4usize, 5usize] {
+                    let pd = p.slice(0, d);
+                    if !seen_state.insert(pd) {
+                        continue;
+                    }
+                    if matches!(
+                        lookup_state_anchor_in_overlays(snap.overlays(), &pd),
+                        OverlayHit::Fallthrough
+                    ) {
+                        let cached = deep_cache.is_some_and(|dc| {
+                            if d == 4 {
+                                dc.get_d4(bucket_index_from_path(&pd, 4)).is_some()
+                            } else {
+                                dc.get_d5(bucket_index_from_path(&pd, 5) as u32).is_some()
+                            }
+                        });
+                        if !cached && let Ok(k) = DbKey::state_merkle_anchor(pd) {
+                            unified_keys.push(k);
+                            unified_kinds.push(UnifiedKeyKind::State(pd));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !unified_keys.is_empty() {
+            let n = unified_keys.len();
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_unstable_by(|&a, &b| unified_keys[a].cmp(&unified_keys[b]));
+            let sorted_keys: Vec<DbKey> = order.iter().map(|&i| unified_keys[i]).collect();
+
+            let leaf_refs: Vec<Option<PageRef>> = if sorted_keys.len() >= 64
+                && let Some(pool) = v2_pool
+            {
+                let shards = (sorted_keys.len() / 32).clamp(2, 8);
+                let chunk_size = sorted_keys.len().div_ceil(shards);
+                let tasks: Vec<Vec<DbKey>> = sorted_keys
+                    .chunks(chunk_size)
+                    .map(|c| c.to_vec())
+                    .collect();
+                let max_c = tasks.len().min(8);
+                let snap_c = snap.clone();
+                let chunks = pool.map_batch(tasks, max_c, move |kc| {
+                    tree::collect_keys_leaves_frontier(
+                        snap_c.merkle_root(),
+                        snap_c.published.disk.next_id,
+                        &kc,
+                        snap_c.store.as_ref(),
+                        &snap_c.cache,
+                        snap_c.merkle_jump_table(),
+                    )
+                    .map_err(DbError::Tree)
+                })?;
+                let mut flat = Vec::with_capacity(n);
+                for c in chunks {
+                    flat.extend(c);
+                }
+                flat
+            } else {
+                tree::collect_keys_leaves_frontier(
+                    snap.merkle_root(),
+                    snap.published.disk.next_id,
+                    &sorted_keys,
+                    snap.store.as_ref(),
+                    &snap.cache,
+                    snap.merkle_jump_table(),
+                )
+                .map_err(DbError::Tree)?
+            };
+
+            // ONE SINGLE coalesced ascending `io_uring` wave for ALL `Tag 4` + `Tag 5` leaves!
+            let to_admit: Vec<PageRef> = leaf_refs.iter().copied().flatten().collect();
+            let _ = tree::admit_missing_leaves(
+                snap.published.disk.next_id,
+                to_admit,
+                snap.store.as_ref(),
+                &snap.cache,
+            )
+            .map_err(DbError::Tree)?;
+
+            let instance_id = snap.store.instance_id();
+            let mut stor_map: PrefetchedStorageAnchors =
+                HashMap::with_capacity_and_hasher(seen_stor.len(), FastBuildHasher);
+            let mut state_map: PrefetchedStateAnchors =
+                HashMap::with_capacity_and_hasher(seen_state.len(), FastBuildHasher);
+
+            for (sorted_pos, &orig_idx) in order.iter().enumerate() {
+                let key = sorted_keys[sorted_pos];
+                let lref_opt = leaf_refs[sorted_pos];
+                match unified_kinds[orig_idx] {
+                    UnifiedKeyKind::Storage(acct, prefix) => {
+                        let decoded = if let Some(lref) = lref_opt {
+                            let ckey = crate::cache::CacheKey {
+                                instance_id,
+                                page_id: lref.id,
+                                birth_generation: lref.birth_generation,
+                            };
+                            match snap.cache.get_with(ckey, |page| {
+                                let view = KvPageView::from_verified_cached_checked(page, lref)
+                                    .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
+                                match view.get(&key) {
+                                    Some(bytes) => SubtreeSummary::decode_storage(bytes)
+                                        .map(Some)
+                                        .map_err(DbError::from),
+                                    None => Ok(None),
+                                }
+                            }) {
+                                Some(res) => res?,
+                                None => {
+                                    let mut dec: Result<Option<(u64, SubtreeSummary)>> = Ok(None);
+                                    tree::point_get_with_jump(
+                                        snap.merkle_root(),
+                                        snap.published.disk.next_id,
+                                        &key,
+                                        snap.store.as_ref(),
+                                        &snap.cache,
+                                        snap.merkle_jump_table(),
+                                        |val_opt| {
+                                            if let Some(bytes) = val_opt {
+                                                dec = SubtreeSummary::decode_storage(bytes)
+                                                    .map(Some)
+                                                    .map_err(DbError::from);
+                                            }
+                                        },
+                                    )
+                                    .map_err(DbError::Tree)?;
+                                    dec?
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((g, ref s)) = decoded
+                            && let Some(d) = deep_cache
+                        {
+                            d.insert_storage(acct, prefix, g, s.clone());
+                        }
+                        stor_map.insert((acct, prefix), decoded);
+                    }
+                    UnifiedKeyKind::State(prefix) => {
+                        let decoded = if let Some(lref) = lref_opt {
+                            let ckey = crate::cache::CacheKey {
+                                instance_id,
+                                page_id: lref.id,
+                                birth_generation: lref.birth_generation,
+                            };
+                            match snap.cache.get_with(ckey, |page| {
+                                let view = KvPageView::from_verified_cached_checked(page, lref)
+                                    .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
+                                match view.get(&key) {
+                                    Some(bytes) => SubtreeSummary::decode(bytes)
+                                        .map(Some)
+                                        .map_err(DbError::from),
+                                    None => Ok(None),
+                                }
+                            }) {
+                                Some(res) => res?,
+                                None => {
+                                    let mut dec: Result<Option<SubtreeSummary>> = Ok(None);
+                                    tree::point_get_with_jump(
+                                        snap.merkle_root(),
+                                        snap.published.disk.next_id,
+                                        &key,
+                                        snap.store.as_ref(),
+                                        &snap.cache,
+                                        snap.merkle_jump_table(),
+                                        |val_opt| {
+                                            if let Some(bytes) = val_opt {
+                                                dec = SubtreeSummary::decode(bytes)
+                                                    .map(Some)
+                                                    .map_err(DbError::from);
+                                            }
+                                        },
+                                    )
+                                    .map_err(DbError::Tree)?;
+                                    dec?
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(ref s) = decoded
+                            && let Some(d) = deep_cache
+                        {
+                            if prefix.len() == 4 {
+                                d.insert_d4(bucket_index_from_path(&prefix, 4), s.clone());
+                            } else if prefix.len() == 5 {
+                                d.insert_d5(bucket_index_from_path(&prefix, 5) as u32, s.clone());
+                            }
+                        }
+                        state_map.insert(prefix, decoded);
+                    }
+                }
+            }
+            v4_stor_preloaded = Some(stor_map);
+            v4_state_preloaded = Some(state_map);
+        }
+    }
+
     // Batch-fetch root `Tag 5` storage anchors for ALL missed contracts in ONE coalesced traversal
     // (zero serial `lookup_storage_anchor_v2` calls on Core 0!), then flatten any split mega-
     // contracts into parallel `D = 1` child tasks so even 1–7 hot contracts saturate `V2WorkerPool`!
@@ -10066,6 +11176,17 @@ fn build_v2_inline_merkle_overlay(
                 spec_storage_roots.and_then(|m| m.get(&(item.acct, item.new_gen)))
             {
                 item.root_anchor = cached_root.clone();
+                continue;
+            }
+            if let Some(pre_val) = v4_stor_preloaded
+                .as_ref()
+                .and_then(|m| m.get(&(item.acct, NibblePath::empty())))
+            {
+                if let Some((g, s)) = pre_val
+                    && *g == item.new_gen
+                {
+                    item.root_anchor = Some(s.clone());
+                }
                 continue;
             }
             match lookup_storage_anchor_in_overlays(snap.overlays(), item.acct, &NibblePath::empty())
@@ -10263,10 +11384,58 @@ fn build_v2_inline_merkle_overlay(
             flat_tasks.push(FlatStorageTask::Whole(Box::new(item)));
         }
 
-        // Milestone 10: Depth-guided level-by-level `Tag 5` batching (`d = 1 -> 2 -> ...` ONLY
-        // where `is_split()`, parallelized across `V2WorkerPool`, ZERO nonexistent `d = 3..5`
-        // queries, ZERO `None` tombstones, exact unsplit leaf spans!) + parallel frontier prefetch!
-        let prefetched_stor_anchors = if !stor_deep_seeds.is_empty() {
+        // Format v4: ALL `D = 0..5` `Tag 5` anchors were ALREADY fetched in the single unified
+        // `merkle_root` wave above — compute exact unsplit leaf scan spans purely in RAM (`0`
+        // extra anchor I/O waves!). Format v2/v3 uses Milestone 10 depth-guided batching.
+        let prefetched_stor_anchors = if let Some(mut v4_map) = v4_stor_preloaded.take() {
+            if !stor_deep_seeds.is_empty() && cache_on {
+                let deep = snap_deep_cache(snap);
+                let mut seen_leaf: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
+                    HashSet::with_hasher(FastBuildHasher);
+                for &(acct, expected_gen, sp) in &stor_deep_seeds {
+                    let mut leaf_prefix = sp.slice(0, MAX_ADAPTIVE_DEPTH);
+                    for d in 1..MAX_ADAPTIVE_DEPTH {
+                        let prefix = sp.slice(0, d);
+                        let next_nib = sp.get(d) as usize;
+                        let sum_opt: Option<SubtreeSummary> =
+                            match lookup_storage_anchor_in_overlays(snap.overlays(), acct, &prefix)
+                            {
+                                OverlayHit::Resolved(Some(bytes)) => {
+                                    let (g, s) = SubtreeSummary::decode_storage(&bytes)?;
+                                    (g == expected_gen).then_some(s)
+                                }
+                                OverlayHit::Resolved(None) => None,
+                                OverlayHit::Fallthrough => {
+                                    if let Some(pre) = v4_map.get(&(acct, prefix)) {
+                                        pre.as_ref()
+                                            .and_then(|(g, s)| (*g == expected_gen).then(|| s.clone()))
+                                    } else if let Some(dc) = deep
+                                        && let Some((g, s)) = dc.get_storage(acct, prefix)
+                                    {
+                                        v4_map.insert((acct, prefix), Some((g, s.clone())));
+                                        (g == expected_gen).then_some(s)
+                                    } else {
+                                        None
+                                    }
+                                }
+                            };
+                        if let Some(ch) = sum_opt.as_ref().and_then(SubtreeSummary::inline_children)
+                        {
+                            if !ch[next_nib].is_split() {
+                                leaf_prefix = sp.slice(0, d + 1);
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if seen_leaf.insert((acct, leaf_prefix)) {
+                        stor_ranges.push(storage_prefix_bounds(acct, leaf_prefix));
+                    }
+                }
+            }
+            Some(Arc::new(v4_map))
+        } else if !stor_deep_seeds.is_empty() {
             Some(Arc::new(batch_prefetch_storage_anchors_guided(
                 snap,
                 v2_pool,
@@ -10373,8 +11542,10 @@ fn build_v2_inline_merkle_overlay(
                 | SubtreeSummary::SplitBranchAt { .. }
                 | SubtreeSummary::SplitBranch16 { .. } => {
                     let split16 = combined.into_split16(&acc.children);
-                    acc.anchors
-                        .push((NibblePath::empty(), Some(split16.encode_storage(acc.new_gen))));
+                    acc.anchors.push((
+                        NibblePath::empty(),
+                        Some(encode_storage_summary_for_snap(snap, &split16, acc.new_gen)),
+                    ));
                     split16
                 }
                 SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. } => {
@@ -10545,11 +11716,51 @@ fn build_v2_inline_merkle_overlay(
         });
     }
 
-    // Milestone 10: Depth-guided `D = 4 -> D = 5` `Tag 4` batching (parallelized across
-    // `V2WorkerPool`, ZERO nonexistent `D = 5` lookups, ZERO `None` tombstones, exact unsplit leaf
-    // spans!) + parallel frontier `FlatAccount` leaf-span prefetch!
+    // Format v4: ALL `D = 4, 5` `Tag 4` anchors were ALREADY fetched in the single unified
+    // `merkle_root` wave above — emit exact unsplit `FlatAccount` leaf spans purely in RAM!
     let emit_state_leaves = has_session && state_cache_on;
-    let prefetched_state_anchors = if !state_deep_seeds.is_empty() {
+    let prefetched_state_anchors = if let Some(mut v4_map) = v4_state_preloaded.take() {
+        if !state_deep_seeds.is_empty() && emit_state_leaves {
+            let deep = snap_deep_cache(snap);
+            let mut seen_leaf: HashSet<NibblePath, FastBuildHasher> =
+                HashSet::with_hasher(FastBuildHasher);
+            for &p in &state_deep_seeds {
+                let p4 = p.slice(0, 4);
+                let nib4 = p.get(4) as usize;
+                let s4_opt: Option<SubtreeSummary> =
+                    match lookup_state_anchor_in_overlays(snap.overlays(), &p4) {
+                        OverlayHit::Resolved(Some(bytes)) => Some(SubtreeSummary::decode(&bytes)?),
+                        OverlayHit::Resolved(None) => None,
+                        OverlayHit::Fallthrough => {
+                            if let Some(pre) = v4_map.get(&p4) {
+                                pre.clone()
+                            } else if let Some(dc) = deep
+                                && let Some(s) = dc.get_d4(bucket_index_from_path(&p4, 4))
+                            {
+                                v4_map.insert(p4, Some(s.clone()));
+                                Some(s)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                let leaf_prefix =
+                    if let Some(ch4) = s4_opt.as_ref().and_then(SubtreeSummary::inline_children) {
+                        if !ch4[nib4].is_split() {
+                            p.slice(0, 5)
+                        } else {
+                            p.slice(0, MAX_ADAPTIVE_DEPTH)
+                        }
+                    } else {
+                        p.slice(0, MAX_ADAPTIVE_DEPTH)
+                    };
+                if seen_leaf.insert(leaf_prefix) {
+                    missed_state_ranges.push(bucket_account_bounds(leaf_prefix));
+                }
+            }
+        }
+        Some(Arc::new(v4_map))
+    } else if !state_deep_seeds.is_empty() {
         Some(Arc::new(batch_prefetch_state_anchors_guided(
             snap,
             v2_pool,

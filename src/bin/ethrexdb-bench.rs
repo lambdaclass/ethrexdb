@@ -32,6 +32,7 @@ enum Workload {
     SessionV2,
     DeepD6V2,
     V3VsV2,
+    V4VsV3,
     M14,
 }
 
@@ -136,6 +137,7 @@ fn parse_args() -> Args {
                     "session-v2" => Workload::SessionV2,
                     "deep-d6-v2" => Workload::DeepD6V2,
                     "v3-vs-v2" => Workload::V3VsV2,
+                    "v4-vs-v3" => Workload::V4VsV3,
                     "m14" => Workload::M14,
                     other => panic!("unknown workload: {other}"),
                 };
@@ -467,6 +469,13 @@ fn main() {
         }
         return;
     }
+    if args.workload == Workload::V4VsV3 {
+        run_v4_vs_v3(&db_path, &args);
+        if cleanup {
+            let _ = std::fs::remove_file(&db_path);
+        }
+        return;
+    }
     if args.workload == Workload::M14 {
         run_m14(&db_path, &args);
         if cleanup {
@@ -513,6 +522,7 @@ fn main() {
         | Workload::SessionV2
         | Workload::DeepD6V2
         | Workload::V3VsV2
+        | Workload::V4VsV3
         | Workload::M14 => {
             unreachable!()
         }
@@ -2196,6 +2206,191 @@ fn run_v3_vs_v2(db_path: &Path, args: &Args) {
     let root_v2 = run_fmt("Format_v2", false, &p_v2, false);
     let root_v3 = run_fmt("Format_v3", true, db_path, args.db_path.is_some());
     assert_eq!(root_v2, root_v3, "Format v2 and Format v3 state roots MUST match!");
+}
+
+fn run_v4_vs_v3(db_path: &Path, args: &Args) {
+    use ethrexdb::{BulkFlatAccount, FlatBlockUpdate, H256};
+
+    // Build a dense deep-split workload mimicking 500 GB Mainnet's D=5/6 state + D=3..5 mega-contracts:
+    // 48,000 dense accounts concentrated into 32 D=3 buckets (~1,500 accts/bucket -> D=5/6!) +
+    // 8 mega-contracts × 8,000 slots each (64,000 slots -> deep D=4 storage anchor trees!).
+    let num_accts = 48_000usize;
+    let num_megas = 8usize;
+    let slots_per_mega = 8_000usize;
+    let blocks = args.blocks.clamp(8, 32);
+
+    let mut bulk: Vec<BulkFlatAccount> = Vec::with_capacity(num_accts);
+    let mut mega_accts: Vec<AccountHash> = Vec::with_capacity(num_megas);
+    let mut mega_slots: Vec<Vec<SlotHash>> = Vec::with_capacity(num_megas);
+    let mut dense_accts: Vec<AccountHash> = Vec::with_capacity(num_accts);
+
+    for i in 0..num_accts {
+        let mut h = keccak256(&format!("v4cmp-acct-{i}").into_bytes()).0;
+        // Pack into 32 D=3 buckets (`0x000..0x01f`) to force deep D=5/6 state splits!
+        h[0] = (i & 1) as u8;
+        h[1] = (h[1] & 0x0f) | (((i >> 1) & 0x0f) as u8) << 4;
+        let acct = AccountHash(H256(h));
+        dense_accts.push(acct);
+        let mut slots = Vec::new();
+        if i < num_megas {
+            mega_accts.push(acct);
+            let mut slist = Vec::with_capacity(slots_per_mega);
+            for s in 0..slots_per_mega {
+                let sh = SlotHash(keccak256(&format!("v4cmp-s-{i}-{s}").into_bytes()));
+                slist.push(sh);
+                slots.push((sh, U256::from_u64((s + 1) as u64)));
+            }
+            slots.sort_unstable_by_key(|(s, _)| *s);
+            mega_slots.push(slist);
+        }
+        bulk.push((
+            acct,
+            AccountState {
+                nonce: 1,
+                balance: U256::from_u64(1_000_000 + i as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            slots,
+        ));
+    }
+    bulk.sort_unstable_by_key(|(a, _, _)| *a);
+    let bhash0 = keccak256(b"v4-vs-v3-genesis");
+
+    let run_one = |label: &str, v4: bool, path: &Path| -> H256 {
+        let _ = std::fs::remove_file(path);
+        let store = open_store(args.backend, path, true, args.queue_depth, args.workers);
+        let cfg = Config::default()
+            .cache_bytes(args.cache_bytes)
+            .row_cache_bytes(4 * 1024 * 1024)
+            .pin_upper_branches(true)
+            .auto_checkpoint(true)
+            .async_checkpoint(true)
+            .checkpoint_lag(16);
+        let t0 = Instant::now();
+        let (db, bstats, init_root) = if v4 {
+            Database::bulk_load_v4_streaming(
+                store,
+                cfg,
+                0,
+                bhash0,
+                BulkConfig::default(),
+                bulk.iter().cloned().map(Ok::<_, ethrexdb::BulkError>),
+            )
+            .expect("bulk_load_v4")
+        } else {
+            Database::bulk_load_v3_streaming(
+                store,
+                cfg,
+                0,
+                bhash0,
+                BulkConfig::default(),
+                bulk.iter().cloned().map(Ok::<_, ethrexdb::BulkError>),
+            )
+            .expect("bulk_load_v3")
+        };
+        let bulk_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mstats = db.merkle_tree_stats().expect("merkle stats");
+        db.shutdown().expect("shutdown init");
+        drop(db);
+
+        // Cold reopen so anchors & leaves start genuinely cold on block 1!
+        let store2 = open_store(args.backend, path, false, args.queue_depth, args.workers);
+        let db = Database::open(store2, cfg).expect("reopen");
+        assert_eq!(db.state_root(), init_root);
+
+        let mut cold_ms = 0.0f64;
+        let mut cold_io_calls = 0u64;
+        let mut cold_io_pages = 0u64;
+        let mut steady_lat_ms: Vec<f64> = Vec::with_capacity(blocks);
+        let mut steady_io_calls = 0u64;
+        let mut steady_io_pages = 0u64;
+
+        for blk in 1..=blocks {
+            let parent = db.head_block();
+            let bhash = keccak256(&format!("v4cmp-blk-{blk}").into_bytes());
+            let mut upd_accts = Vec::with_capacity(64);
+            let mut upd_stor = Vec::with_capacity(num_megas);
+            let mut stor_hints = Vec::new();
+            for j in 0..48usize {
+                let a = dense_accts[(blk * 131 + j * 997) % dense_accts.len()];
+                upd_accts.push((
+                    a,
+                    Some(AccountState {
+                        nonce: (blk + 1) as u64,
+                        balance: U256::from_u64(2_000_000 + (blk * 100 + j) as u64),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                ));
+            }
+            for m in 0..num_megas {
+                let mut smuts = Vec::with_capacity(16);
+                for k in 0..16usize {
+                    let s = mega_slots[m][(blk * 47 + k * 499) % slots_per_mega];
+                    smuts.push((s, Some(U256::from_u64((blk * 10_000 + m * 100 + k + 1) as u64))));
+                    stor_hints.push((mega_accts[m], s));
+                }
+                upd_stor.push((mega_accts[m], smuts));
+            }
+
+            let io0 = db.io_stats();
+            let tb = Instant::now();
+            let rec = db
+                .commit_flat_v2(FlatBlockUpdate {
+                    parent,
+                    block_number: blk as u64,
+                    block_hash: bhash,
+                    accounts: upd_accts,
+                    storage: upd_stor,
+                    wiped_storages: Vec::new(),
+                })
+                .expect("commit");
+            let dt = tb.elapsed().as_secs_f64() * 1000.0;
+            let io1 = db.io_stats();
+            let calls = io1.read_calls - io0.read_calls;
+            let pages = io1.read_pages_completed - io0.read_pages_completed;
+            if blk == 1 {
+                cold_ms = dt;
+                cold_io_calls = calls;
+                cold_io_pages = pages;
+            } else {
+                steady_lat_ms.push(dt);
+                steady_io_calls += calls;
+                steady_io_pages += pages;
+            }
+            let _ = rec.state_root;
+        }
+        let final_root = db.state_root();
+        steady_lat_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p50 = steady_lat_ms[steady_lat_ms.len() / 2];
+        let p95 = steady_lat_ms[(steady_lat_ms.len() * 95) / 100];
+        let avg_calls = steady_io_calls as f64 / steady_lat_ms.len().max(1) as f64;
+        let avg_pages = steady_io_pages as f64 / steady_lat_ms.len().max(1) as f64;
+        let m_desc = match mstats {
+            Some(ms) => format!(
+                "merkle_root(H={}, leaves={}, branches={})",
+                ms.height, ms.leaf_pages, ms.branch_pages
+            ),
+            None => "unified".to_string(),
+        };
+        println!(
+            "V4VsV3 [{label}] ({:?}, cache={}MiB) | bulk={bulk_ms:.0}ms size={:.2}MiB {m_desc} | cold_blk1={cold_ms:.2}ms (io_calls={cold_io_calls}, io_pages={cold_io_pages}) | steady p50={p50:.2}ms p95={p95:.2}ms (io_calls/blk={avg_calls:.1}, io_pages/blk={avg_pages:.1})",
+            args.backend,
+            args.cache_bytes / (1024 * 1024),
+            bstats.physical_bytes as f64 / (1024.0 * 1024.0),
+        );
+        db.shutdown().expect("shutdown");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+        final_root
+    };
+
+    let p_v3 = db_path.with_extension("cmp_v3.dat");
+    let p_v4 = db_path.with_extension("cmp_v4.dat");
+    let r3 = run_one("Format_v3", false, &p_v3);
+    let r4 = run_one("Format_v4", true, &p_v4);
+    assert_eq!(r3, r4, "Format v3 and Format v4 final state roots MUST match!");
 }
 
 fn run_m14(db_path: &Path, args: &Args) {

@@ -292,6 +292,7 @@ fn cow_btree_pathological_keys_huge_values_wipes_collapse_and_compaction_invaria
             physical_root: *cur_root,
             free_list_head: fl_head,
             next_id: alloc.next_id(),
+            merkle_root: PageRef::NULL,
         };
         let audit = audit_partition(store.as_ref(), &root_pg).unwrap();
         assert_eq!(
@@ -441,6 +442,7 @@ fn cow_btree_pathological_keys_huge_values_wipes_collapse_and_compaction_invaria
                     physical_root: cur_root,
                     free_list_head: fl_head,
                     next_id: alloc.next_id(),
+                    merkle_root: PageRef::NULL,
                 };
                 let audit = audit_partition(store.as_ref(), &root_pg).unwrap();
                 assert_eq!(

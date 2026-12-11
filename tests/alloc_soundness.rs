@@ -26,6 +26,7 @@ fn dummy_root(gen_num: u64, free_list_head: PageRef, next_id: PageId) -> RootPag
         physical_root: PageRef::NULL,
         free_list_head,
         next_id,
+        merkle_root: PageRef::NULL,
     }
 }
 

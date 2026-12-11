@@ -195,3 +195,53 @@ fn uring_audit_buffered_multi_wave_coalesced_eof_truncate_and_32t_stress() {
 fn uring_audit_o_direct_multi_wave_coalesced_eof_truncate_and_32t_stress() {
     run_adversarial_uring_suite(true);
 }
+
+#[test]
+fn aligned_page_abi_alignment_no_stack_realign_and_root_encode_all_formats() {
+    use ethrexdb::{
+        FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FORMAT_MAJOR_V4, FORMAT_MAJOR_V5, H256,
+        PageRef, RootPage,
+    };
+
+    // Guard against LLVM 21 / rustc 1.93 x86-64 over-aligned stack-probe `movaps` SIGSEGV AND
+    // 2x `ArcInner<AlignedPage>` heap padding bloat: `AlignedPage` stays 16-byte ABI-aligned while
+    // `IoUringDirectStore` enforces 4,096-byte `O_DIRECT` alignment on its heap-only `DmaPage` slab.
+    assert_eq!(std::mem::size_of::<AlignedPage>(), PAGE_SIZE);
+    assert_eq!(std::mem::align_of::<AlignedPage>(), 16);
+
+    for major in [
+        FORMAT_MAJOR,
+        FORMAT_MAJOR_V2,
+        FORMAT_MAJOR_V3,
+        FORMAT_MAJOR_V4,
+        FORMAT_MAJOR_V5,
+    ] {
+        let merkle_root = if major >= FORMAT_MAJOR_V4 {
+            PageRef {
+                id: 3,
+                birth_generation: 1,
+            }
+        } else {
+            PageRef::NULL
+        };
+        let root = RootPage {
+            generation: 1,
+            db_uuid: [0x5Au8; 16],
+            genesis_hash: H256([0x11u8; 32]),
+            block_number: 42,
+            block_hash: H256([0x22u8; 32]),
+            state_root: H256([0x33u8; 32]),
+            physical_root: PageRef {
+                id: 2,
+                birth_generation: 1,
+            },
+            free_list_head: PageRef::NULL,
+            next_id: 4,
+            merkle_root,
+        };
+        let encoded = root.encode_with_major(major).expect("encode root");
+        let (decoded, got_major) = RootPage::decode_with_major(&encoded, 1).expect("decode root");
+        assert_eq!(got_major, major);
+        assert_eq!(decoded, root);
+    }
+}

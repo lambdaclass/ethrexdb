@@ -53,8 +53,18 @@ pub const MAX_EXTENTS_PER_PAGE: usize = (PAGE_SIZE - ORDINARY_HEADER_LEN) / EXTE
 
 pub type PageId = u64;
 
-/// 4,096-byte aligned page buffer suitable for `O_DIRECT` I/O without `unsafe`.
-#[repr(C, align(4096))]
+/// 16-byte-aligned 4 KiB page buffer (zero `unsafe`).
+///
+/// Kept at `align(16)` (matching x86-64 / AArch64 System V ABI natural stack alignment) so:
+/// 1. Returning `Result<AlignedPage, PageError>` by value never emits dynamic `>= 4096`-byte stack
+///    realignment + inline stack-probe prologues (avoiding the LLVM 21 / `rustc 1.93` x86-64
+///    `movaps` SIGSEGV miscompilation on over-aligned stack frames).
+/// 2. `Arc<AlignedPage>` allocates `4,112 B` (`16 B` `ArcInner` header + `4,096 B` payload) instead
+///    of `8,192 B` (`4,080 B` wasted alignment padding), cutting `S3FifoPageCache` heap RSS in half!
+///
+/// Strict 4,096-byte `O_DIRECT` DMA alignment is enforced directly on `IoUringDirectStore`'s
+/// heap-allocated `DmaPage` fixed buffer slab inside audited `src/io/uring.rs`.
+#[repr(C, align(16))]
 #[derive(Clone, PartialEq, Eq)]
 pub struct AlignedPage(pub [u8; PAGE_SIZE]);
 

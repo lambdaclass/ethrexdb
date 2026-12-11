@@ -116,19 +116,24 @@ pub struct UringCapabilities {
     pub use_hugepage_advise: bool,
 }
 
+/// Strictly 4,096-byte-aligned page slot reserved exclusively for heap-allocated `O_DIRECT` DMA
+/// slabs (`Box::new_zeroed_slice`, never placed on the stack).
+#[repr(C, align(4096))]
+struct DmaPage([u8; PAGE_SIZE]);
+
 /// Copy one 4 KiB page directly from the registered `io_uring` fixed read slab into a freshly
 /// allocated `Arc<AlignedPage>` WITHOUT an extra 4 KiB zero-fill memset beforehand.
 #[inline]
 #[allow(unsafe_code)]
-fn clone_page_from_slab(src: &AlignedPage) -> Arc<AlignedPage> {
+fn clone_page_from_slab(src: &DmaPage) -> Arc<AlignedPage> {
     let mut uninit = Arc::<AlignedPage>::new_uninit();
-    // SAFETY: `uninit` is uniquely owned (`Arc::get_mut` succeeds), properly 4,096-byte aligned
-    // for `AlignedPage`, and disjoint from `src` (in the worker's fixed slab). `AlignedPage` is
-    // plain `[u8; 4096]` POD; `copy_nonoverlapping` fully initializes all 4,096 bytes prior to
-    // `assume_init()`.
+    // SAFETY: `uninit` is uniquely owned (`Arc::get_mut` succeeds), properly aligned for
+    // `AlignedPage`, and disjoint from `src` (in the worker's 4,096-byte-aligned fixed DMA slab).
+    // `AlignedPage` is plain `[u8; 4096]` POD; `copy_nonoverlapping` fully initializes all 4,096
+    // bytes prior to `assume_init()`.
     let dst = Arc::get_mut(&mut uninit).expect("fresh Arc is unique");
     unsafe {
-        std::ptr::copy_nonoverlapping(src as *const AlignedPage, dst.as_mut_ptr(), 1);
+        std::ptr::copy_nonoverlapping(src.0.as_ptr(), dst.as_mut_ptr().cast::<u8>(), PAGE_SIZE);
         uninit.assume_init()
     }
 }
@@ -136,11 +141,11 @@ fn clone_page_from_slab(src: &AlignedPage) -> Arc<AlignedPage> {
 struct UringWorker {
     /// Declared FIRST so `ring` drops and unregisters kernel DMA refs BEFORE `pool` frees!
     ring: IoUring,
-    /// Fixed heap-allocated pool of 4,096-byte aligned page buffers whose addresses remain
+    /// Fixed heap-allocated pool of 4,096-byte aligned `DmaPage` buffers whose addresses remain
     /// stable for the lifetime of the worker. Wrapped in `Option` so if the kernel fails to
     /// quiesce accepted in-flight ops on fatal error, we can leak the pool rather than freeing
     /// memory still referenced by kernel DMA.
-    pool: Option<Box<[AlignedPage]>>,
+    pool: Option<Box<[DmaPage]>>,
     capacity: usize,
     /// Thread that owns this `SINGLE_ISSUER` ring (`None` for shared overflow workers).
     owner: Option<ThreadId>,
@@ -220,7 +225,16 @@ impl UringWorker {
         }
         .map_err(|e| IoError::DirectIoUnsupported(format!("io_uring setup failed: {e}")))?;
 
-        let mut pool = vec![AlignedPage::zeroed(); depth as usize].into_boxed_slice();
+        // Allocate the 4,096-byte-aligned DMA slab directly on the heap (zero over-aligned stack
+        // locals!). SAFETY: `DmaPage([u8; PAGE_SIZE])` is plain POD bytes; all-zeros is valid.
+        let mut pool: Box<[DmaPage]> = unsafe {
+            Box::<[DmaPage]>::new_zeroed_slice(depth as usize).assume_init()
+        };
+        assert_eq!(
+            pool.as_ptr() as usize % PAGE_SIZE,
+            0,
+            "O_DIRECT DMA pool must be 4,096-byte aligned"
+        );
         let pool_bytes = (depth as usize) * PAGE_SIZE;
         // Milestone 21: Best-effort `MADV_HUGEPAGE` on the contiguous 4 KiB-aligned `ReadFixed`
         // DMA slab (`>= 256 KiB`) to reduce dTLB misses during coalesced `O_DIRECT` I/O. Ignores
@@ -269,7 +283,7 @@ impl UringWorker {
     }
 
     #[inline]
-    fn pool_mut(&mut self) -> &mut [AlignedPage] {
+    fn pool_mut(&mut self) -> &mut [DmaPage] {
         self.pool.as_mut().expect("active worker owns pool")
     }
 
@@ -654,9 +668,9 @@ fn verify_buffered_alignment(file: &File) -> Result<usize, IoError> {
 }
 
 fn verify_direct_alignment(file: &File) -> Result<usize, IoError> {
-    if std::mem::align_of::<AlignedPage>() < PAGE_SIZE {
+    if std::mem::align_of::<DmaPage>() < PAGE_SIZE {
         return Err(IoError::DirectIoUnsupported(
-            "AlignedPage alignment < 4096".into(),
+            "DmaPage alignment < 4096".into(),
         ));
     }
     let meta = file.metadata()?;
@@ -731,7 +745,7 @@ struct IoRun {
 
 #[inline]
 fn materialize_page_from_slab(
-    src: &AlignedPage,
+    src: &DmaPage,
     frame_pool: Option<&PageFramePool>,
 ) -> Arc<AlignedPage> {
     if let Some(pool) = frame_pool

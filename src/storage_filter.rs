@@ -42,18 +42,86 @@ const SIDECAR_HEADER_LEN_V1: usize = 80;
 const SIDECAR_HEADER_LEN_V2: usize = 96;
 const WORDS_PER_BLOCK: usize = 8; // 8 * 8 B = 64 B = 1 L1 cache line (512 bits)
 const BYTES_PER_BLOCK: usize = WORDS_PER_BLOCK * 8;
-/// Milestone 19 #5: `4,096` L3-resident Ribbon sub-shards (`16` per `FanOutPage` subtree, keyed by
-/// `((acct[0] << 4) | (acct[1] >> 4))`). On 496 GiB Mainnet (`1.703B` slots), each sub-shard holds
-/// `~415k` keys so GF(2) Gaussian elimination fits in `~3.9 MiB` CPU L3 cache and solves on salt 0
-/// (`~10×` faster build, `16×` lower transient RAM, zero query slowdown!).
-pub const RIBBON_SHARDS: usize = 4096;
-const LEGACY_RIBBON_SHARDS_256: usize = 256;
+/// Ribbon shard counts aligned with Format v3–v5's `256`-way `FanOutPage` (`256 * 2^k` shards):
+/// - `256`: `1` shard per `FanOutPage` subtree (compact small/medium & L3-hot filters).
+/// - `4,096`: `16` sub-shards per `FanOutPage` subtree.
+/// - `16,384`: `64` sub-shards per `FanOutPage` subtree (`((acct[0] << 6) | (slot[0] >> 2))`),
+///   splitting even a 180M-slot Ethereum Mainnet mega-contract uniformly 64 ways (`~2.8M` slots
+///   per sub-shard) so GF(2) solving stays L3-resident with zero owner-prefix skew!
+pub const RIBBON_SHARDS_256: usize = 256;
+pub const RIBBON_SHARDS_4096: usize = 4096;
+pub const RIBBON_SHARDS_16384: usize = 16384;
 
-/// Compute the `0..4096` Ribbon sub-shard index (`D = 3` prefix) for `acct`.
+/// Partitioning scheme mapping `(AccountHash, SlotHash)` to a `RibbonBase` shard index.
+/// Stored in `EDBSFLT2` header byte `77` (`0` = legacy owner-prefix scheme for 100% backward
+/// compatibility with pre-existing `EDBSFLT2` sidecars).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RibbonShardScheme {
+    /// Legacy `EDBSFLT2` (`header[77] == 0`):
+    /// - `256` shards: `acct[0]`
+    /// - `4096` shards: `(acct[0] << 4) | (acct[1] >> 4)`
+    LegacyOwnerPrefix = 0,
+    /// Uniform `(acct, slot)` partitioning (`header[77] == 1`):
+    /// - `256` shards: `acct[0]`
+    /// - `4096` shards: `(acct[0] << 4) | (slot[0] >> 4)`
+    /// - `16384` shards: `(acct[0] << 6) | (slot[0] >> 2)`
+    AccountAndSlot = 1,
+}
+
+impl RibbonShardScheme {
+    #[inline]
+    fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Self::LegacyOwnerPrefix),
+            1 => Some(Self::AccountAndSlot),
+            _ => None,
+        }
+    }
+}
+
+/// Select the optimal `FanOutPage`-aligned Ribbon shard count (`256`, `4096`, or `16384`) for a
+/// filter covering `expected_slots` total slots with largest single contract `max_contract_slots`:
+/// - Uses `16,384` (`64` uniform slot sub-shards per `FanOutPage` subtree) for mainnet-scale
+///   datasets (`>= 2M` slots) or any single mega-contract (`>= 100k` slots), capping even a
+///   180M-slot mainnet mega-contract to `~2.8M` slots per sub-shard!
+/// - Uses `4,096` (`16` uniform slot sub-shards per subtree) for medium datasets (`>= 500k` slots
+///   or `>= 25k`-slot contract).
+/// - Uses `256` (`1` shard per subtree) on small filters so 64-row shard alignment never inflates
+///   bits-per-key.
 #[inline]
-pub(crate) fn ribbon_shard_idx_4096(acct: AccountHash) -> usize {
-    let b = acct.as_bytes();
-    ((b[0] as usize) << 4) | ((b[1] >> 4) as usize)
+pub(crate) fn choose_ribbon_shard_count(expected_slots: u64, max_contract_slots: u64) -> usize {
+    if expected_slots >= 2_000_000 || max_contract_slots >= 100_000 {
+        RIBBON_SHARDS_16384
+    } else if expected_slots >= 500_000 || max_contract_slots >= 25_000 {
+        RIBBON_SHARDS_4096
+    } else {
+        RIBBON_SHARDS_256
+    }
+}
+
+/// Compute the Ribbon shard index for `(acct, slot)` under `(scheme, shard_count)`.
+#[inline]
+pub(crate) fn ribbon_shard_idx(
+    scheme: RibbonShardScheme,
+    shard_count: usize,
+    acct: AccountHash,
+    slot: SlotHash,
+) -> usize {
+    let ab = acct.as_bytes();
+    match (scheme, shard_count) {
+        (RibbonShardScheme::AccountAndSlot, RIBBON_SHARDS_16384) => {
+            ((ab[0] as usize) << 6) | ((slot.as_bytes()[0] >> 2) as usize)
+        }
+        (RibbonShardScheme::AccountAndSlot, RIBBON_SHARDS_4096) => {
+            ((ab[0] as usize) << 4) | ((slot.as_bytes()[0] >> 4) as usize)
+        }
+        (RibbonShardScheme::LegacyOwnerPrefix, RIBBON_SHARDS_4096) => {
+            ((ab[0] as usize) << 4) | ((ab[1] >> 4) as usize)
+        }
+        (_, RIBBON_SHARDS_256) => ab[0] as usize,
+        _ => unreachable!("invalid Ribbon shard_count {shard_count} for scheme {scheme:?}"),
+    }
 }
 
 /// Reusable worker-local GF(2) solving workspace eliminating `mmap`/`munmap` churn across `4,096`
@@ -81,8 +149,10 @@ pub struct StorageFilterStats {
     pub is_ribbon: bool,
     /// Ribbon fingerprint bit width (`7` or `8`), or `0` for Bloom (`v1`).
     pub fingerprint_bits: u8,
-    /// Total Ribbon solution rows across all 256 shards (`0` for Bloom).
+    /// Total Ribbon solution rows across all shards (`0` for Bloom).
     pub ribbon_rows: usize,
+    /// Number of Ribbon shards (`256`, `4096`, or `16384`; `0` for Bloom).
+    pub ribbon_shards: usize,
 }
 
 impl StorageFilterStats {
@@ -405,24 +475,51 @@ pub(crate) fn hash_storage_pair(acct: AccountHash, slot: SlotHash) -> (u64, u64)
     (h1, h2)
 }
 
-/// Sharded immutable Standard Ribbon Filter base (`4,096` L3-resident sub-shards, or legacy
-/// `256` shards loaded from older `EDBSFLT2` sidecars).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RibbonRouting {
+    Prefix256,
+    LegacyOwner4096,
+    AcctSlot4096,
+    AcctSlot16384,
+}
+
+/// Sharded immutable Standard Ribbon Filter base (`256`, `4,096`, or `16,384` `FanOutPage`-aligned
+/// shards; supports BOTH new uniform `(acct, slot)` routing and legacy owner-prefix `EDBSFLT2`
+/// sidecars!).
 pub(crate) struct RibbonBase {
     fingerprint_bits: u8,
+    scheme: RibbonShardScheme,
+    routing: RibbonRouting,
     total_rows: usize,
     shards: Box<[RibbonShard]>,
 }
 
 impl RibbonBase {
-    pub(crate) fn from_shards(fingerprint_bits: u8, shards: Vec<RibbonShard>) -> Self {
-        assert!(
-            shards.len() == RIBBON_SHARDS || shards.len() == LEGACY_RIBBON_SHARDS_256,
-            "unexpected Ribbon shard count: {}",
-            shards.len()
-        );
+    pub(crate) fn from_shards_with_scheme(
+        fingerprint_bits: u8,
+        scheme: RibbonShardScheme,
+        shards: Vec<RibbonShard>,
+    ) -> Self {
+        let routing = match (scheme, shards.len()) {
+            (_, RIBBON_SHARDS_256) => RibbonRouting::Prefix256,
+            (RibbonShardScheme::LegacyOwnerPrefix, RIBBON_SHARDS_4096) => {
+                RibbonRouting::LegacyOwner4096
+            }
+            (RibbonShardScheme::AccountAndSlot, RIBBON_SHARDS_4096) => RibbonRouting::AcctSlot4096,
+            (RibbonShardScheme::AccountAndSlot, RIBBON_SHARDS_16384) => {
+                RibbonRouting::AcctSlot16384
+            }
+            _ => panic!(
+                "unexpected Ribbon shard count {} for scheme {:?}",
+                shards.len(),
+                scheme
+            ),
+        };
         let total_rows = shards.iter().map(|s| s.num_rows).sum();
         Self {
             fingerprint_bits,
+            scheme,
+            routing,
             total_rows,
             shards: shards.into_boxed_slice(),
         }
@@ -435,10 +532,16 @@ impl RibbonBase {
 
     #[inline]
     fn may_contain(&self, acct: AccountHash, slot: SlotHash) -> bool {
-        let shard_idx = if self.shards.len() == RIBBON_SHARDS {
-            ribbon_shard_idx_4096(acct)
-        } else {
-            acct.as_bytes()[0] as usize
+        let ab = acct.as_bytes();
+        let shard_idx = match self.routing {
+            RibbonRouting::AcctSlot16384 => {
+                ((ab[0] as usize) << 6) | ((slot.as_bytes()[0] >> 2) as usize)
+            }
+            RibbonRouting::AcctSlot4096 => {
+                ((ab[0] as usize) << 4) | ((slot.as_bytes()[0] >> 4) as usize)
+            }
+            RibbonRouting::LegacyOwner4096 => ((ab[0] as usize) << 4) | ((ab[1] >> 4) as usize),
+            RibbonRouting::Prefix256 => ab[0] as usize,
         };
         let shard = &self.shards[shard_idx];
         if shard.num_rows == 0 {
@@ -446,6 +549,10 @@ impl RibbonBase {
         }
         let (h1, h2) = hash_storage_pair(acct, slot);
         shard.may_contain(h1, h2, self.fingerprint_bits)
+    }
+
+    pub(crate) fn shard_row_counts(&self) -> Vec<usize> {
+        self.shards.iter().map(|s| s.num_rows).collect()
     }
 }
 
@@ -808,20 +915,30 @@ impl StorageSlotFilter {
         }
     }
 
+    /// Return the per-shard Ribbon row counts (`Some(vec)` for Ribbon filters, `None` for Bloom).
+    pub fn ribbon_shard_row_counts(&self) -> Option<Vec<usize>> {
+        match &self.backend {
+            FilterBackend::Bloom { .. } => None,
+            FilterBackend::Ribbon { base, .. } => Some(base.shard_row_counts()),
+        }
+    }
+
     pub fn stats(&self) -> StorageFilterStats {
-        let (num_blocks, is_ribbon, fingerprint_bits, ribbon_rows) = match &self.backend {
-            FilterBackend::Bloom { num_blocks, .. } => (*num_blocks, false, 0, 0),
-            FilterBackend::Ribbon {
-                base,
-                delta_num_blocks,
-                ..
-            } => (
-                *delta_num_blocks,
-                true,
-                base.fingerprint_bits,
-                base.total_rows,
-            ),
-        };
+        let (num_blocks, is_ribbon, fingerprint_bits, ribbon_rows, ribbon_shards) =
+            match &self.backend {
+                FilterBackend::Bloom { num_blocks, .. } => (*num_blocks, false, 0, 0, 0),
+                FilterBackend::Ribbon {
+                    base,
+                    delta_num_blocks,
+                    ..
+                } => (
+                    *delta_num_blocks,
+                    true,
+                    base.fingerprint_bits,
+                    base.total_rows,
+                    base.shards.len(),
+                ),
+            };
         StorageFilterStats {
             memory_bytes: self.memory_bytes(),
             num_blocks,
@@ -836,6 +953,7 @@ impl StorageSlotFilter {
             is_ribbon,
             fingerprint_bits,
             ribbon_rows,
+            ribbon_shards,
         }
     }
 
@@ -918,7 +1036,7 @@ impl StorageSlotFilter {
                     .copy_from_slice(&self.covered_slots.load(Ordering::Relaxed).to_le_bytes());
                 header[72..76].copy_from_slice(&mode_flag.to_le_bytes());
                 header[76] = base.fingerprint_bits;
-                header[77] = 0;
+                header[77] = base.scheme as u8;
                 header[78..80].copy_from_slice(&(base.shards.len() as u16).to_le_bytes());
                 header[80..88].copy_from_slice(&live_inserts.to_le_bytes());
                 header[88..92].copy_from_slice(&0u32.to_le_bytes());
@@ -1085,9 +1203,23 @@ impl StorageSlotFilter {
         let covered_slots = u64::from_le_bytes(header[64..72].try_into().unwrap());
         let mode_flag = u32::from_le_bytes(header[72..76].try_into().unwrap());
         let fingerprint_bits = header[76];
+        let Some(shard_scheme) = RibbonShardScheme::from_byte(header[77]) else {
+            return Ok(None);
+        };
         let shard_count = u16::from_le_bytes(header[78..80].try_into().unwrap()) as usize;
         let live_inserts = u64::from_le_bytes(header[80..88].try_into().unwrap());
         let stored_crc = u32::from_le_bytes(header[92..96].try_into().unwrap());
+
+        let valid_shard_layout = match shard_scheme {
+            RibbonShardScheme::LegacyOwnerPrefix => {
+                shard_count == RIBBON_SHARDS_256 || shard_count == RIBBON_SHARDS_4096
+            }
+            RibbonShardScheme::AccountAndSlot => {
+                shard_count == RIBBON_SHARDS_256
+                    || shard_count == RIBBON_SHARDS_4096
+                    || shard_count == RIBBON_SHARDS_16384
+            }
+        };
 
         if db_uuid != expected_uuid
             || disk_gen != expected_gen
@@ -1097,7 +1229,7 @@ impl StorageSlotFilter {
             || mode_flag > 1
             || (mode_flag == 0 && owner_count != 0)
             || (fingerprint_bits != 7 && fingerprint_bits != 8)
-            || (shard_count != RIBBON_SHARDS && shard_count != LEGACY_RIBBON_SHARDS_256)
+            || !valid_shard_layout
         {
             return Ok(None);
         }
@@ -1149,7 +1281,7 @@ impl StorageSlotFilter {
             return Ok(None);
         }
 
-        let base = RibbonBase::from_shards(fingerprint_bits, shards);
+        let base = RibbonBase::from_shards_with_scheme(fingerprint_bits, shard_scheme, shards);
         Ok(Some(Self {
             db_uuid,
             disk_generation: AtomicU64::new(disk_gen),

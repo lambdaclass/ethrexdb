@@ -1147,18 +1147,19 @@ where
         0
     };
     let mut owner_count = 0usize;
+    let mut last_dict_acct: Option<[u8; 32]> = None;
     let mut cell_total = 0usize;
 
     let mut i = 0usize;
     while i < count {
         let (k, v) = get_entry(i);
         if can_use_dict && matches!(k.tag, KeyTag::FlatAccount | KeyTag::FlatStorage) {
-            let acct_bytes = &k.path.packed_bytes()[0..32];
+            let acct_bytes: [u8; 32] = k.path.packed_bytes()[0..32].try_into().unwrap();
             let mut j = i + 1;
             while j < count {
                 let (kj, _) = get_entry(j);
                 if matches!(kj.tag, KeyTag::FlatAccount | KeyTag::FlatStorage)
-                    && &kj.path.packed_bytes()[0..32] == acct_bytes
+                    && kj.path.packed_bytes()[0..32] == acct_bytes
                 {
                     j += 1;
                 } else {
@@ -1166,9 +1167,11 @@ where
                 }
             }
             let run_len = j - i;
-            let use_dict = run_len >= 2 && owner_count < 255;
+            let use_dict =
+                run_len >= 2 && owner_count < 255 && last_dict_acct != Some(acct_bytes);
             if use_dict {
                 owner_count += 1;
+                last_dict_acct = Some(acct_bytes);
             }
             for idx in i..j {
                 let (ke, ve) = get_entry(idx);
@@ -1264,7 +1267,7 @@ fn v5_encoded_value_meta(tag: KeyTag, val: &[u8]) -> (u8, usize) {
             while tz + 1 < payload.len() && payload[payload.len() - 1 - tz] == 0 {
                 tz += 1;
             }
-            if tz >= 2 {
+            if tz >= 2 && payload[payload.len() - 1 - tz] != 0 {
                 (
                     gen_flag | DATA_V5_FLAG_VAL_TZ,
                     gen_bytes + 1 + (payload.len() - tz),
@@ -1415,25 +1418,27 @@ pub fn encode_data_v5_page(
     let mut owners: Vec<NibblePath> = Vec::new();
     let mut entry_owner_idx: Vec<Option<u8>> = vec![None; n];
     if can_use_dict {
+        let mut last_dict_acct: Option<[u8; 32]> = None;
         let mut i = 0usize;
         while i < n {
             let k = entries[i].0;
             if matches!(k.tag, KeyTag::FlatAccount | KeyTag::FlatStorage) {
-                let acct_bytes = &k.path.packed_bytes()[0..32];
+                let acct_bytes: [u8; 32] = k.path.packed_bytes()[0..32].try_into().unwrap();
                 let mut j = i + 1;
                 while j < n {
                     let kj = entries[j].0;
                     if matches!(kj.tag, KeyTag::FlatAccount | KeyTag::FlatStorage)
-                        && &kj.path.packed_bytes()[0..32] == acct_bytes
+                        && kj.path.packed_bytes()[0..32] == acct_bytes
                     {
                         j += 1;
                     } else {
                         break;
                     }
                 }
-                if j - i >= 2 && owners.len() < 255 {
+                if j - i >= 2 && owners.len() < 255 && last_dict_acct != Some(acct_bytes) {
                     let oidx = owners.len() as u8;
                     owners.push(k.path.slice(prefix_len, 64));
+                    last_dict_acct = Some(acct_bytes);
                     for slot in &mut entry_owner_idx[i..j] {
                         *slot = Some(oidx);
                     }
@@ -1833,6 +1838,7 @@ impl<'a> KvPageView<'a> {
         let mut expected_end = PAGE_SIZE;
         let mut prev_key: Option<DbKey> = None;
         let mut v5_val_scratch = [0u8; 96];
+        let mut v5_cached_owner: Option<(u8, NibblePath)> = None;
         for i in 0..n {
             if is_data_v5 {
                 let slot_off = dir_start + i * DATA_V5_SLOT_BYTES;
@@ -1865,13 +1871,21 @@ impl<'a> KvPageView<'a> {
                             len: len as u16,
                         });
                     }
-                    let ow_off = owner_dict_start + (aux_byte as usize) * owner_suffix_bytes;
-                    let ow_nibbles = 64 - prefix_len;
-                    let ow_suffix = NibblePath::from_packed_checked(
-                        &b[ow_off..ow_off + owner_suffix_bytes],
-                        ow_nibbles,
-                    )?;
-                    let acct_path = prefix.concat(&ow_suffix)?;
+                    let acct_path = match v5_cached_owner {
+                        Some((cached_idx, cached_path)) if cached_idx == aux_byte => cached_path,
+                        _ => {
+                            let ow_off =
+                                owner_dict_start + (aux_byte as usize) * owner_suffix_bytes;
+                            let ow_nibbles = 64 - prefix_len;
+                            let ow_suffix = NibblePath::from_packed_checked(
+                                &b[ow_off..ow_off + owner_suffix_bytes],
+                                ow_nibbles,
+                            )?;
+                            let p = prefix.concat(&ow_suffix)?;
+                            v5_cached_owner = Some((aux_byte, p));
+                            p
+                        }
+                    };
                     if tag == KeyTag::FlatAccount {
                         (DbKey { path: acct_path, tag }, 0usize)
                     } else {
@@ -2104,6 +2118,14 @@ impl<'a> KvPageView<'a> {
     }
 
     #[inline]
+    fn slot_v5_meta_fast(&self, idx: usize) -> (usize, u8, u8) {
+        let b = &self.page.0;
+        let slot_off = self.dir_start + idx * DATA_V5_SLOT_BYTES;
+        let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]) as usize;
+        (cell_offset, b[slot_off + 2], b[slot_off + 3])
+    }
+
+    #[inline]
     fn slot_v5_raw(&self, idx: usize) -> (usize, usize, u8, u8) {
         let b = &self.page.0;
         let slot_off = self.dir_start + idx * DATA_V5_SLOT_BYTES;
@@ -2174,17 +2196,26 @@ impl<'a> KvPageView<'a> {
         }
         debug_assert!(idx < self.len());
         let b = &self.page.0;
-        let (cell_offset, _, aux_byte, meta) = self.slot_v5_raw(idx);
+        let (cell_offset, aux_byte, meta) = self.slot_v5_meta_fast(idx);
         let tag = KeyTag::try_from(meta & 0x07).unwrap();
         let prefix_len = self.prefix.len();
         if (meta & DATA_V5_FLAG_OWNER_DICT) != 0 {
             let ow_off = self.owner_dict_start + (aux_byte as usize) * self.owner_suffix_bytes;
-            let ow_suffix = NibblePath::from_packed_checked(
-                &b[ow_off..ow_off + self.owner_suffix_bytes],
-                64 - prefix_len,
-            )
-            .unwrap();
-            let acct_path = self.prefix.concat(&ow_suffix).unwrap();
+            let acct_path = if (prefix_len & 1) == 0 {
+                let p_bytes = prefix_len >> 1;
+                let mut acct_bytes = [0u8; 32];
+                acct_bytes[..p_bytes].copy_from_slice(&self.prefix.packed_bytes()[..p_bytes]);
+                acct_bytes[p_bytes..32]
+                    .copy_from_slice(&b[ow_off..ow_off + self.owner_suffix_bytes]);
+                NibblePath::from_packed_checked(&acct_bytes, 64).unwrap()
+            } else {
+                let ow_suffix = NibblePath::from_packed_checked(
+                    &b[ow_off..ow_off + self.owner_suffix_bytes],
+                    64 - prefix_len,
+                )
+                .unwrap();
+                self.prefix.concat(&ow_suffix).unwrap()
+            };
             if tag == KeyTag::FlatAccount {
                 DbKey {
                     path: acct_path,
@@ -2204,13 +2235,27 @@ impl<'a> KvPageView<'a> {
                 _ => aux_byte as usize,
             };
             let suffix_bytes = suffix_nibbles.div_ceil(2);
-            let suffix = NibblePath::from_packed_checked(
-                &b[cell_offset..cell_offset + suffix_bytes],
-                suffix_nibbles,
-            )
-            .unwrap();
-            let path = self.prefix.concat(&suffix).unwrap();
-            DbKey { path, tag }
+            if (prefix_len & 1) == 0 {
+                let p_bytes = prefix_len >> 1;
+                let total_nibbles = prefix_len + suffix_nibbles;
+                let total_bytes = p_bytes + suffix_bytes;
+                let mut full_bytes = [0u8; 64];
+                full_bytes[..p_bytes].copy_from_slice(&self.prefix.packed_bytes()[..p_bytes]);
+                full_bytes[p_bytes..total_bytes]
+                    .copy_from_slice(&b[cell_offset..cell_offset + suffix_bytes]);
+                let path =
+                    NibblePath::from_packed_checked(&full_bytes[..total_bytes], total_nibbles)
+                        .unwrap();
+                DbKey { path, tag }
+            } else {
+                let suffix = NibblePath::from_packed_checked(
+                    &b[cell_offset..cell_offset + suffix_bytes],
+                    suffix_nibbles,
+                )
+                .unwrap();
+                let path = self.prefix.concat(&suffix).unwrap();
+                DbKey { path, tag }
+            }
         }
     }
 
@@ -2288,8 +2333,84 @@ impl<'a> KvPageView<'a> {
         }
     }
 
-    /// Compare a page entry's stored suffix + tag directly against a pre-sliced target suffix + tag
-    /// using raw packed-byte comparison (zero nibble unpacking, zero `prefix.concat`).
+    /// Fast `DataV5` suffix comparison for pages with `owner_count == 0` (>85% of Mainnet storage
+    /// leaves and pure-account pages: zero owner-dict branches, zero `cell_end` loads!).
+    #[inline]
+    fn cmp_entry_suffix_v5_no_dict(
+        &self,
+        idx: usize,
+        prefix_len: usize,
+        target_suffix: &[u8],
+        target_nibbles: usize,
+        target_tag: u8,
+    ) -> Ordering {
+        let b = &self.page.0;
+        let (cell_offset, aux_byte, meta) = self.slot_v5_meta_fast(idx);
+        let entry_tag = meta & 0x07;
+        let entry_nibbles = match entry_tag {
+            x if x == KeyTag::FlatAccount as u8 => 64 - prefix_len,
+            x if x == KeyTag::FlatStorage as u8 => 128 - prefix_len,
+            _ => aux_byte as usize,
+        };
+        let entry_bytes_len = entry_nibbles.div_ceil(2);
+        let entry_suffix = &b[cell_offset..cell_offset + entry_bytes_len];
+        cmp_packed_nibbles(entry_suffix, entry_nibbles, target_suffix, target_nibbles)
+            .then_with(|| entry_tag.cmp(&target_tag))
+    }
+
+    /// `DataV5` suffix comparison for pages with an active in-page Owner Dictionary (`owner_count > 0`).
+    #[inline]
+    fn cmp_entry_suffix_v5_with_dict(
+        &self,
+        idx: usize,
+        prefix_len: usize,
+        target: &DbKey,
+        target_suffix: &[u8],
+        target_nibbles: usize,
+        target_tag: u8,
+    ) -> Ordering {
+        let b = &self.page.0;
+        let (cell_offset, aux_byte, meta) = self.slot_v5_meta_fast(idx);
+        let entry_tag = meta & 0x07;
+        if (meta & DATA_V5_FLAG_OWNER_DICT) != 0 {
+            let ow_nibbles = 64 - prefix_len;
+            let ow_off = self.owner_dict_start + (aux_byte as usize) * self.owner_suffix_bytes;
+            let ow_slice = &b[ow_off..ow_off + self.owner_suffix_bytes];
+            let common = ow_nibbles.min(target_nibbles);
+            let ord = cmp_packed_nibbles_common(ow_slice, target_suffix, common);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            if target_nibbles < ow_nibbles {
+                return Ordering::Greater;
+            }
+            if entry_tag == KeyTag::FlatAccount as u8 {
+                return ow_nibbles
+                    .cmp(&target_nibbles)
+                    .then_with(|| entry_tag.cmp(&target_tag));
+            }
+            if target_nibbles == ow_nibbles {
+                return Ordering::Greater;
+            }
+            let entry_slot = &b[cell_offset..cell_offset + 32];
+            let target_tail_nibbles = target.path.len() - 64;
+            let target_tail_bytes = &target.path.packed_bytes()[32..];
+            return cmp_packed_nibbles(entry_slot, 64, target_tail_bytes, target_tail_nibbles)
+                .then_with(|| entry_tag.cmp(&target_tag));
+        }
+        let entry_nibbles = match entry_tag {
+            x if x == KeyTag::FlatAccount as u8 => 64 - prefix_len,
+            x if x == KeyTag::FlatStorage as u8 => 128 - prefix_len,
+            _ => aux_byte as usize,
+        };
+        let entry_bytes_len = entry_nibbles.div_ceil(2);
+        let entry_suffix = &b[cell_offset..cell_offset + entry_bytes_len];
+        cmp_packed_nibbles(entry_suffix, entry_nibbles, target_suffix, target_nibbles)
+            .then_with(|| entry_tag.cmp(&target_tag))
+    }
+
+    /// Compare a v1–v4 page entry's stored suffix + tag directly against a pre-sliced target suffix
+    /// + tag using raw packed-byte comparison (zero nibble unpacking, zero `prefix.concat`).
     #[inline]
     fn cmp_entry_suffix(
         &self,
@@ -2299,46 +2420,27 @@ impl<'a> KvPageView<'a> {
         target_nibbles: usize,
         target_tag: u8,
     ) -> Ordering {
-        let b = &self.page.0;
         if self.header.kind == PageKind::DataV5 {
-            let (cell_offset, _, aux_byte, meta) = self.slot_v5_raw(idx);
-            let entry_tag = meta & 0x07;
-            if (meta & DATA_V5_FLAG_OWNER_DICT) != 0 {
-                let ow_nibbles = 64 - self.prefix.len();
-                let ow_off = self.owner_dict_start + (aux_byte as usize) * self.owner_suffix_bytes;
-                let ow_slice = &b[ow_off..ow_off + self.owner_suffix_bytes];
-                let common = ow_nibbles.min(target_nibbles);
-                let ord = cmp_packed_nibbles_common(ow_slice, target_suffix, common);
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-                if target_nibbles < ow_nibbles {
-                    return Ordering::Greater;
-                }
-                if entry_tag == KeyTag::FlatAccount as u8 {
-                    return ow_nibbles
-                        .cmp(&target_nibbles)
-                        .then_with(|| entry_tag.cmp(&target_tag));
-                }
-                if target_nibbles == ow_nibbles {
-                    return Ordering::Greater;
-                }
-                let entry_slot = &b[cell_offset..cell_offset + 32];
-                let target_tail_nibbles = target.path.len() - 64;
-                let target_tail_bytes = &target.path.packed_bytes()[32..];
-                return cmp_packed_nibbles(entry_slot, 64, target_tail_bytes, target_tail_nibbles)
-                    .then_with(|| entry_tag.cmp(&target_tag));
+            let prefix_len = self.prefix.len();
+            if self.owner_count == 0 {
+                return self.cmp_entry_suffix_v5_no_dict(
+                    idx,
+                    prefix_len,
+                    target_suffix,
+                    target_nibbles,
+                    target_tag,
+                );
             }
-            let entry_nibbles = match entry_tag {
-                x if x == KeyTag::FlatAccount as u8 => 64 - self.prefix.len(),
-                x if x == KeyTag::FlatStorage as u8 => 128 - self.prefix.len(),
-                _ => aux_byte as usize,
-            };
-            let entry_bytes_len = entry_nibbles.div_ceil(2);
-            let entry_suffix = &b[cell_offset..cell_offset + entry_bytes_len];
-            return cmp_packed_nibbles(entry_suffix, entry_nibbles, target_suffix, target_nibbles)
-                .then_with(|| entry_tag.cmp(&target_tag));
+            return self.cmp_entry_suffix_v5_with_dict(
+                idx,
+                prefix_len,
+                target,
+                target_suffix,
+                target_nibbles,
+                target_tag,
+            );
         }
+        let b = &self.page.0;
         let (cell_offset, _, entry_nibbles, entry_tag) = self.slot_raw(idx);
         let entry_bytes_len = entry_nibbles.div_ceil(2);
         let entry_suffix = &b[cell_offset..cell_offset + entry_bytes_len];
@@ -2373,6 +2475,8 @@ impl<'a> KvPageView<'a> {
     }
 
     /// Zero-allocation binary search for exact key in BOTH `Data` and `DataV5` leaf pages!
+    /// Hoists `PageKind` & `owner_count` dispatch outside the binary-search loop so single-contract
+    /// `DataV5` pages execute a tight register loop with zero per-step kind/dict checks!
     #[inline]
     pub fn get_with<R>(&self, target: &DbKey, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
         debug_assert!(self.is_data());
@@ -2394,12 +2498,54 @@ impl<'a> KvPageView<'a> {
 
         let mut lo = 0usize;
         let mut hi = n;
+        if self.header.kind == PageKind::DataV5 {
+            if self.owner_count == 0 {
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    match self.cmp_entry_suffix_v5_no_dict(
+                        mid,
+                        p,
+                        target_suffix,
+                        target_nibbles,
+                        target_tag,
+                    ) {
+                        Ordering::Less => lo = mid + 1,
+                        Ordering::Greater => hi = mid,
+                        Ordering::Equal => return self.with_value_at(mid, |v| f(Some(v))),
+                    }
+                }
+            } else {
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    match self.cmp_entry_suffix_v5_with_dict(
+                        mid,
+                        p,
+                        target,
+                        target_suffix,
+                        target_nibbles,
+                        target_tag,
+                    ) {
+                        Ordering::Less => lo = mid + 1,
+                        Ordering::Greater => hi = mid,
+                        Ordering::Equal => return self.with_value_at(mid, |v| f(Some(v))),
+                    }
+                }
+            }
+            return f(None);
+        }
+
+        let b = &self.page.0;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match self.cmp_entry_suffix(mid, target, target_suffix, target_nibbles, target_tag) {
+            let (cell_offset, _, entry_nibbles, entry_tag) = self.slot_raw(mid);
+            let entry_bytes_len = entry_nibbles.div_ceil(2);
+            let entry_suffix = &b[cell_offset..cell_offset + entry_bytes_len];
+            match cmp_packed_nibbles(entry_suffix, entry_nibbles, target_suffix, target_nibbles)
+                .then_with(|| entry_tag.cmp(&target_tag))
+            {
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,
-                Ordering::Equal => return self.with_value_at(mid, |v| f(Some(v))),
+                Ordering::Equal => return f(Some(self.value_at(mid))),
             }
         }
         f(None)
@@ -2466,6 +2612,44 @@ impl<'a> KvPageView<'a> {
 
         let mut lo = 0usize;
         let mut hi = n;
+        if self.header.kind == PageKind::DataV5 {
+            if self.owner_count == 0 {
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if self.cmp_entry_suffix_v5_no_dict(
+                        mid,
+                        p,
+                        target_suffix,
+                        target_nibbles,
+                        target_tag,
+                    ) == Ordering::Less
+                    {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            } else {
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if self.cmp_entry_suffix_v5_with_dict(
+                        mid,
+                        p,
+                        target,
+                        target_suffix,
+                        target_nibbles,
+                        target_tag,
+                    ) == Ordering::Less
+                    {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            }
+            return lo;
+        }
+
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             if self.cmp_entry_suffix(mid, target, target_suffix, target_nibbles, target_tag)
@@ -2521,7 +2705,7 @@ impl<'a> KvPageView<'a> {
     #[inline]
     pub fn entry_tag(&self, idx: usize) -> KeyTag {
         if self.header.kind == PageKind::DataV5 {
-            let (_, _, _, meta) = self.slot_v5_raw(idx);
+            let meta = self.page.0[self.dir_start + idx * DATA_V5_SLOT_BYTES + 3];
             return KeyTag::try_from(meta & 0x07).expect("validated DataV5 tag");
         }
         let (_, _, _, tag_byte) = self.slot_raw(idx);

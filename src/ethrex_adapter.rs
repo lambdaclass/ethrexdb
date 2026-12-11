@@ -176,7 +176,17 @@ impl EthrexStateView {
         self.snapshot.get_storage_by_bytes(hashed_addr, hashed_slot)
     }
 
-    /// On-demand canonical Yellow Paper `eth_getProof` for Format v2 databases accepting raw
+    /// Native zero-RLP batched storage lookup returning big-endian `[u8; 32]` words, parallel-sharding
+    /// across worker threads when `keys.len() > 16` to overlap decode with `io_uring` page fetches.
+    #[inline]
+    pub fn multi_get_storage_direct(&self, keys: &[(AccountHash, SlotHash)]) -> Batch<[u8; 32]> {
+        self.storage_slots_batch(keys)
+            .into_iter()
+            .map(|res| res.map(|opt| opt.map(|v| v.0)))
+            .collect()
+    }
+
+    /// On-demand canonical Yellow Paper `eth_getProof` for Format v2–v5 databases accepting raw
     /// 20-byte Ethereum address and raw 32-byte storage slot keys.
     pub fn get_proof_v2(
         &self,
@@ -191,7 +201,7 @@ impl EthrexStateView {
         self.snapshot.get_proof_v2(acct, &hashed_slots)
     }
 
-    /// On-demand canonical Yellow Paper `eth_getProof` for Format v2 databases accepting pre-hashed
+    /// On-demand canonical Yellow Paper `eth_getProof` for Format v2–v5 databases accepting pre-hashed
     /// `AccountHash` and `SlotHash` keys.
     #[inline]
     pub fn get_proof_v2_hashed(
@@ -200,6 +210,28 @@ impl EthrexStateView {
         slots: &[SlotHash],
     ) -> Result<AccountProofV2> {
         self.snapshot.get_proof_v2(account, slots)
+    }
+
+    /// Format v4 alias for [`Self::get_proof_v2`].
+    #[inline]
+    pub fn get_proof_v4(&self, address: &Address, raw_slots: &[H256]) -> Result<AccountProofV2> {
+        self.get_proof_v2(address, raw_slots)
+    }
+
+    /// Format v5 alias for [`Self::get_proof_v2`] (`DataV5` + dual-tree `merkle_root`).
+    #[inline]
+    pub fn get_proof_v5(&self, address: &Address, raw_slots: &[H256]) -> Result<AccountProofV2> {
+        self.get_proof_v2(address, raw_slots)
+    }
+
+    /// Format v5 alias for [`Self::get_proof_v2_hashed`].
+    #[inline]
+    pub fn get_proof_v5_hashed(
+        &self,
+        account: AccountHash,
+        slots: &[SlotHash],
+    ) -> Result<AccountProofV2> {
+        self.snapshot.get_proof_v5(account, slots)
     }
 
     /// Mirrors `ethrex_storage::StateView::account_states_batch`: hashes each 20-byte address
@@ -359,6 +391,17 @@ impl EthrexStateView {
         self.snapshot.prefetch_storage(keys)
     }
 
+    /// Whole-block access-hint prefetcher using pre-hashed `AccountHash` keys (zero re-hashing!).
+    #[inline]
+    pub fn prefetch_mixed(
+        &self,
+        accounts: &[AccountHash],
+        storage: &[(AccountHash, SlotHash)],
+        trie_nodes: &[NodeKey],
+    ) -> TraversalStats {
+        self.snapshot.prefetch_mixed(accounts, storage, trie_nodes)
+    }
+
     /// Whole-block access-hint prefetcher (usable today for pre-BAL speculative tx warming +
     /// EIP-2930 access lists, and directly for EIP-7928 BAL post-fork).
     pub fn prefetch_block_access_hints(
@@ -487,6 +530,17 @@ impl EthrexStateStore {
             )));
         };
         slab.put_batch(items)
+    }
+
+    /// Alias for [`Self::bulk_load_codes`].
+    #[inline]
+    pub fn bulk_load_code<I, B, E>(&self, iter: I) -> Result<CodeSlabStats>
+    where
+        I: IntoIterator<Item = std::result::Result<(H256, B), E>>,
+        B: AsRef<[u8]>,
+        DbError: From<E>,
+    {
+        self.bulk_load_codes(iter)
     }
 
     /// Stream an iterator of `(code_hash, bytecode)` pairs directly into the attached
@@ -687,10 +741,28 @@ impl EthrexStateStore {
         self.db.shutdown()
     }
 
-    /// Return `true` if the backing database uses Format v2 Unified Inline-Merkle pages.
+    /// Return the on-disk format major version (`1..=5`).
+    #[inline]
+    pub fn format_major(&self) -> u16 {
+        self.db.format_major()
+    }
+
+    /// Return `true` if the backing database uses Format v2–v5 Unified Inline-Merkle pages.
     #[inline]
     pub fn is_format_v2(&self) -> bool {
         self.db.is_format_v2()
+    }
+
+    /// Return `true` if the backing database uses Format v4 (`FORMAT_MAJOR_V4 = 4`).
+    #[inline]
+    pub fn is_format_v4(&self) -> bool {
+        self.db.is_format_v4()
+    }
+
+    /// Return `true` if the backing database uses Format v5 (`FORMAT_MAJOR_V5 = 5`, `DataV5`).
+    #[inline]
+    pub fn is_format_v5(&self) -> bool {
+        self.db.is_format_v5()
     }
 
     /// Configure automatic idle background sibling compaction on the backing database.

@@ -55,8 +55,9 @@ use crate::ring::{
 };
 use crate::row_cache::{HotRowCache, RowCacheStats};
 use crate::storage_filter::{
-    EmptySloadTracker, RIBBON_SHARDS, RibbonBase, RibbonShard, RibbonSolverScratch,
-    StorageFilterStats, StorageSlotFilter, hash_storage_pair, ribbon_shard_idx_4096,
+    EmptySloadTracker, RIBBON_SHARDS_256, RIBBON_SHARDS_4096, RIBBON_SHARDS_16384, RibbonBase,
+    RibbonShard, RibbonShardScheme, RibbonSolverScratch, StorageFilterStats, StorageSlotFilter,
+    choose_ribbon_shard_count, hash_storage_pair, ribbon_shard_idx,
 };
 use crate::tree::{
     self, CompactionReport, MutationMetrics, PrefixJumpTable, TraversalStats, TreeError, TreeStats,
@@ -4179,6 +4180,14 @@ impl Database {
             .map(|f| f.stats())
     }
 
+    /// Return the per-shard Ribbon row counts for the active `StorageSlotFilter` (`None` if
+    /// disabled or backed by Bloom).
+    pub fn storage_filter_shard_row_counts(&self) -> Option<Vec<usize>> {
+        (**self.inner.storage_filter.load())
+            .as_ref()
+            .and_then(|f| f.ribbon_shard_row_counts())
+    }
+
     /// Milestone 18 #4: Return top contracts suffering the most empty (`0`) durable `SLOAD` misses
     /// observed by the bounded `~48 KiB` [`EmptySloadTracker`].
     pub fn empty_sload_hot_contracts(&self, limit: usize) -> Vec<(AccountHash, u64)> {
@@ -4233,6 +4242,8 @@ impl Database {
             max_slots,
         )?;
 
+        let mut expected_slots = total_slots;
+        let mut max_contract_slots = candidates.first().map_or(0, |&(cnt, _)| cnt);
         let covered_owners: Option<HashSet<AccountHash, FastBuildHasher>> =
             if total_slots <= max_slots {
                 None
@@ -4241,6 +4252,7 @@ impl Database {
                 let mut set: HashSet<AccountHash, FastBuildHasher> =
                     HashSet::with_hasher(FastBuildHasher);
                 let mut selected_slots: u64 = 0;
+                let mut selected_max: u64 = 0;
                 for (cnt, acct) in candidates {
                     if cnt == 0 {
                         continue;
@@ -4259,17 +4271,22 @@ impl Database {
                     {
                         set.insert(acct);
                         selected_slots = next_slots;
+                        selected_max = selected_max.max(cnt);
                     }
                 }
+                expected_slots = selected_slots;
+                max_contract_slots = selected_max;
                 Some(set)
             };
 
+        let shard_count = choose_ribbon_shard_count(expected_slots, max_contract_slots);
         let (base, covered_slots) = build_ribbon_filter_parallel(
             &subtrees,
             is_fanout,
             disk.next_id,
             store,
             r,
+            shard_count,
             covered_owners.as_ref(),
         )?;
         let delta_bytes = StorageSlotFilter::recommended_ribbon_delta_bytes(covered_slots);
@@ -4328,6 +4345,13 @@ impl Database {
                 &hot_misses_map,
             )?;
 
+        let mut expected_slots = total_slots;
+        let mut max_contract_slots = hot_slot_counts
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(fallback_candidates.first().map_or(0, |&(cnt, _)| cnt));
         let covered_owners: Option<HashSet<AccountHash, FastBuildHasher>> =
             if total_slots <= max_slots {
                 None
@@ -4336,6 +4360,7 @@ impl Database {
                 let mut set: HashSet<AccountHash, FastBuildHasher> =
                     HashSet::with_hasher(FastBuildHasher);
                 let mut selected_slots: u64 = 0;
+                let mut selected_max: u64 = 0;
 
                 // Phase A: Rank observed empty-SLOAD heavy hitters by misses-per-slot density
                 // (`misses / slots.max(1)` descending, breaking ties by total `misses` desc).
@@ -4358,6 +4383,7 @@ impl Database {
 
                 let try_pack = |set: &mut HashSet<AccountHash, FastBuildHasher>,
                                 selected_slots: &mut u64,
+                                selected_max: &mut u64,
                                 acct: AccountHash,
                                 cnt: u64| {
                     if set.contains(&acct) {
@@ -4377,28 +4403,33 @@ impl Database {
                     {
                         set.insert(acct);
                         *selected_slots = next_slots;
+                        *selected_max = (*selected_max).max(cnt);
                     }
                 };
 
                 for (acct, _misses, slots) in hot_ranked {
-                    try_pack(&mut set, &mut selected_slots, acct, slots);
+                    try_pack(&mut set, &mut selected_slots, &mut selected_max, acct, slots);
                 }
                 // Phase B: Fill any remaining L3 budget with largest remaining contracts.
                 for (cnt, acct) in fallback_candidates {
                     if cnt == 0 {
                         continue;
                     }
-                    try_pack(&mut set, &mut selected_slots, acct, cnt);
+                    try_pack(&mut set, &mut selected_slots, &mut selected_max, acct, cnt);
                 }
+                expected_slots = selected_slots;
+                max_contract_slots = selected_max;
                 Some(set)
             };
 
+        let shard_count = choose_ribbon_shard_count(expected_slots, max_contract_slots);
         let (base, covered_slots) = build_ribbon_filter_parallel(
             &subtrees,
             is_fanout,
             disk.next_id,
             store,
             r,
+            shard_count,
             covered_owners.as_ref(),
         )?;
         let delta_bytes = StorageSlotFilter::recommended_ribbon_delta_bytes(covered_slots);
@@ -5680,6 +5711,17 @@ impl ReadSnapshot {
     ) -> Result<AccountProofV2> {
         self.get_proof_v2(account, slots)
     }
+
+    /// Format v5 alias for [`Self::get_proof_v2`] (supports `DataV5` prefix-compressed leaves +
+    /// dual-tree `merkle_root` anchors).
+    #[inline]
+    pub fn get_proof_v5(
+        &self,
+        account: AccountHash,
+        slots: &[SlotHash],
+    ) -> Result<AccountProofV2> {
+        self.get_proof_v2(account, slots)
+    }
     #[inline]
     fn overlays(&self) -> &[Arc<CommitOverlay>] {
         &self.published.overlays[..self.overlay_end]
@@ -6461,6 +6503,15 @@ impl ReadSnapshot {
     /// `storage_generation` afterward (ARCHITECTURE.md §4).
     pub fn multi_get_storage(&self, keys: &[(AccountHash, SlotHash)]) -> Batch<U256> {
         self.multi_get_storage_with_stats(keys).0
+    }
+
+    /// Native zero-RLP batched storage lookup returning big-endian `[u8; 32]` words in input order.
+    #[inline]
+    pub fn multi_get_storage_direct(&self, keys: &[(AccountHash, SlotHash)]) -> Batch<[u8; 32]> {
+        self.multi_get_storage(keys)
+            .into_iter()
+            .map(|res| res.map(|opt| opt.map(|v| v.0)))
+            .collect()
     }
 
     pub fn multi_get_storage_with_stats(
@@ -14701,35 +14752,51 @@ fn collect_storage_owners_top_k_parallel(
     Ok((total_slots, sorted))
 }
 
-/// Milestone 18 #4 + Milestone 19 #5: Fast parallel `4,096`-sub-shard Standard Ribbon Filter
-/// builder (`16` L3-resident sub-shards per `FanOutPage` subtree)!
+/// Milestone 18 #4 + Milestone 19 #5: Skew-free parallel Standard Ribbon Filter builder using
+/// uniform `(acct[0], slot[0])` sub-sharding (`256`, `4,096`, or `16,384` shards)!
 ///
-/// On Format v3/v4 (`is_fanout == true`, `subtrees.len() == 256`), each subtree `idx` streams keys
-/// in strictly monotonic `sub = (acct[1] >> 4)` order (`0..16`). Whenever `sub` advances, the
-/// worker immediately solves the completed `~415k`-key sub-shard inside CPU L3 cache (`~3.9 MiB`
-/// reused `RibbonSolverScratch`), cutting transient build RAM `16×` and slashing 496 GiB Mainnet
-/// `AllStorage` Ribbon build time `~10×` (`913 s -> ~90 s`) with zero query overhead!
+/// On Format v3–v5 (`is_fanout == true`, `subtrees.len() == 256`), each worker owns one `acct[0]`
+/// `FanOutPage` subtree at a time and partitions every `(acct, slot)` pair uniformly across
+/// `subs_per_fanout = shard_count / 256` (`1`, `16`, or `64`) sub-shards via top bits of `slot[0]`.
+/// Even a 180M-slot Ethereum Mainnet single mega-contract splits uniformly 64 ways (`~2.8M` slots
+/// per sub-shard) instead of piling into one shard, keeping GF(2) elimination L3-resident and
+/// immediately releasing any oversized mega-subtree bucket memory after solving!
 fn build_ribbon_filter_parallel(
     subtrees: &[(PageRef, u8)],
     is_fanout: bool,
     max_next_id: crate::page::PageId,
     store: &dyn PageStore,
     fingerprint_bits: u8,
+    shard_count: usize,
     covered_owners: Option<&HashSet<AccountHash, FastBuildHasher>>,
 ) -> Result<(RibbonBase, u64)> {
-    const SUBS_PER_FANOUT: usize = RIBBON_SHARDS / 256; // 16
+    debug_assert!(
+        shard_count == RIBBON_SHARDS_256
+            || shard_count == RIBBON_SHARDS_4096
+            || shard_count == RIBBON_SHARDS_16384
+    );
+    let scheme = RibbonShardScheme::AccountAndSlot;
+    let subs_per_fanout = shard_count / 256; // 1, 16, or 64
+    let slot_shift: u32 = match subs_per_fanout {
+        64 => 2,
+        16 => 4,
+        1 => 8,
+        _ => unreachable!("invalid subs_per_fanout"),
+    };
+
     if is_fanout && subtrees.len() == 256 {
         let workers = sflt_parallel_workers(256);
         let next_idx = AtomicUsize::new(0);
         let abort = AtomicBool::new(false);
         let first_err: Mutex<Option<DbError>> = Mutex::new(None);
         let total_slots = AtomicU64::new(0);
-        let solved: Mutex<Vec<(usize, RibbonShard)>> = Mutex::new(Vec::with_capacity(RIBBON_SHARDS));
+        let solved: Mutex<Vec<(usize, RibbonShard)>> = Mutex::new(Vec::with_capacity(shard_count));
 
         std::thread::scope(|s| {
             for _ in 0..workers {
                 s.spawn(|| {
-                    let mut local_hashes: Vec<(u64, u64)> = Vec::new();
+                    let mut local_buckets: Vec<Vec<(u64, u64)>> =
+                        (0..subs_per_fanout).map(|_| Vec::new()).collect();
                     let mut scratch = RibbonSolverScratch::default();
                     let mut local_slots = 0u64;
                     let mut local_solved: Vec<(usize, RibbonShard)> = Vec::new();
@@ -14741,8 +14808,9 @@ fn build_ribbon_filter_parallel(
                         if idx >= 256 {
                             break;
                         }
-                        local_hashes.clear();
-                        let mut cur_sub: Option<usize> = None;
+                        for b in &mut local_buckets {
+                            b.clear();
+                        }
                         let (sref, slvl) = subtrees[idx];
                         let res = tree::visit_subtree_streaming::<DbError, _>(
                             sref,
@@ -14758,23 +14826,13 @@ fn build_ribbon_filter_parallel(
                                     {
                                         return Ok(());
                                     }
-                                    let sub = (pb[1] >> 4) as usize;
-                                    if let Some(prev_sub) = cur_sub
-                                        && prev_sub != sub
-                                    {
-                                        local_slots =
-                                            local_slots.saturating_add(local_hashes.len() as u64);
-                                        let sh = RibbonShard::build_from_hashes_with_scratch(
-                                            &local_hashes,
-                                            fingerprint_bits,
-                                            &mut scratch,
-                                        );
-                                        local_solved.push((idx * SUBS_PER_FANOUT + prev_sub, sh));
-                                        local_hashes.clear();
-                                    }
-                                    cur_sub = Some(sub);
                                     let slot = SlotHash(H256(pb[32..64].try_into().unwrap()));
-                                    local_hashes.push(hash_storage_pair(acct, slot));
+                                    let sub = if subs_per_fanout == 1 {
+                                        0
+                                    } else {
+                                        (pb[32] >> slot_shift) as usize
+                                    };
+                                    local_buckets[sub].push(hash_storage_pair(acct, slot));
                                 }
                                 Ok(())
                             },
@@ -14787,17 +14845,22 @@ fn build_ribbon_filter_parallel(
                             }
                             break;
                         }
-                        if let Some(last_sub) = cur_sub
-                            && !local_hashes.is_empty()
-                        {
-                            local_slots = local_slots.saturating_add(local_hashes.len() as u64);
-                            let sh = RibbonShard::build_from_hashes_with_scratch(
-                                &local_hashes,
-                                fingerprint_bits,
-                                &mut scratch,
-                            );
-                            local_solved.push((idx * SUBS_PER_FANOUT + last_sub, sh));
-                            local_hashes.clear();
+                        for (sub, bucket) in local_buckets.iter_mut().enumerate() {
+                            if !bucket.is_empty() {
+                                local_slots = local_slots.saturating_add(bucket.len() as u64);
+                                let sh = RibbonShard::build_from_hashes_with_scratch(
+                                    bucket,
+                                    fingerprint_bits,
+                                    &mut scratch,
+                                );
+                                local_solved.push((idx * subs_per_fanout + sub, sh));
+                                // Release oversized mega-contract sub-bucket memory immediately!
+                                if bucket.capacity() > 262_144 {
+                                    *bucket = Vec::new();
+                                } else {
+                                    bucket.clear();
+                                }
+                            }
                         }
                     }
                     total_slots.fetch_add(local_slots, Ordering::Relaxed);
@@ -14814,7 +14877,7 @@ fn build_ribbon_filter_parallel(
         if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
             return Err(err);
         }
-        let mut shards: Vec<Option<RibbonShard>> = (0..RIBBON_SHARDS).map(|_| None).collect();
+        let mut shards: Vec<Option<RibbonShard>> = (0..shard_count).map(|_| None).collect();
         for (shard_id, sh) in solved.into_inner().unwrap_or_else(|p| p.into_inner()) {
             shards[shard_id] = Some(sh);
         }
@@ -14823,14 +14886,14 @@ fn build_ribbon_filter_parallel(
             .map(|opt| opt.unwrap_or_else(RibbonShard::empty))
             .collect();
         return Ok((
-            RibbonBase::from_shards(fingerprint_bits, shards_vec),
+            RibbonBase::from_shards_with_scheme(fingerprint_bits, scheme, shards_vec),
             total_slots.load(Ordering::Relaxed),
         ));
     }
 
-    // Non-fanout fallback (Format v1/v2 or tiny root): collect into 4,096 L3-resident sub-shards
-    // and solve all non-empty sub-shards in parallel!
-    let mut buckets: Vec<Vec<(u64, u64)>> = (0..RIBBON_SHARDS).map(|_| Vec::new()).collect();
+    // Non-fanout fallback (Format v1/v2 or tiny root): collect into `shard_count` uniform
+    // `(acct, slot)` shards and solve all non-empty shards in parallel!
+    let mut buckets: Vec<Vec<(u64, u64)>> = (0..shard_count).map(|_| Vec::new()).collect();
     let mut total_slots = 0u64;
     for &(sref, slvl) in subtrees {
         tree::visit_subtree_streaming::<DbError, _>(sref, slvl, max_next_id, store, |key, _val| {
@@ -14843,7 +14906,8 @@ fn build_ribbon_filter_parallel(
                     return Ok(());
                 }
                 let slot = SlotHash(H256(pb[32..64].try_into().unwrap()));
-                buckets[ribbon_shard_idx_4096(acct)].push(hash_storage_pair(acct, slot));
+                buckets[ribbon_shard_idx(scheme, shard_count, acct, slot)]
+                    .push(hash_storage_pair(acct, slot));
                 total_slots += 1;
             }
             Ok(())
@@ -14885,7 +14949,7 @@ fn build_ribbon_filter_parallel(
             });
         }
     });
-    let mut shards: Vec<Option<RibbonShard>> = (0..RIBBON_SHARDS).map(|_| None).collect();
+    let mut shards: Vec<Option<RibbonShard>> = (0..shard_count).map(|_| None).collect();
     for (shard_id, sh) in solved.into_inner().unwrap_or_else(|p| p.into_inner()) {
         shards[shard_id] = Some(sh);
     }
@@ -14894,7 +14958,7 @@ fn build_ribbon_filter_parallel(
         .map(|opt| opt.unwrap_or_else(RibbonShard::empty))
         .collect();
     Ok((
-        RibbonBase::from_shards(fingerprint_bits, shards_vec),
+        RibbonBase::from_shards_with_scheme(fingerprint_bits, scheme, shards_vec),
         total_slots,
     ))
 }

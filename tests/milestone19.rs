@@ -663,3 +663,281 @@ fn milestone19_fast_4096_subshard_ribbon_build_speed_and_zero_fn() {
     drop(snap2);
     db2.shutdown().unwrap();
 }
+
+/// Regression test for Bug 1A (epoch-mismatch sibling lineage isolation):
+/// If a superseded `V2DeepAnchorCache` handle (`h1`) is forked a second time after sibling `h2a`
+/// already advanced `h1`'s shared core, the epoch-mismatch child (`h2b`) MUST start completely
+/// empty (preserving capacities and independent epoch lineage) and NEVER inherit ANY untouched
+/// `D=4`, `D=5`, `Tag 5` SIEVE, or `Tag 5` pinned summary from sibling `h2a`!
+#[test]
+fn milestone19_deep_anchor_cache_epoch_mismatch_never_inherits_sibling_summaries() {
+    let empty_wipes: HashSet<AccountHash> = HashSet::new();
+    let p_d0 = NibblePath::empty();
+    let p_d2 = NibblePath::from_nibbles(&[0xa, 0xb]).unwrap();
+    let acct_pinned = AccountHash(hash_tag(b"m19_sib_pinned", 1));
+    let acct_sieve = AccountHash(hash_tag(b"m19_sib_sieve", 2));
+
+    // Exercise BOTH Bounded D=4 (16 MiB) AND Direct D=4 (256 MiB) configurations!
+    for cache_bytes in [16 * 1024 * 1024usize, 256 * 1024 * 1024usize] {
+        let h1 = V2DeepAnchorCache::new_for_cache_bytes(cache_bytes).unwrap();
+        let cap_before = h1.stats();
+
+        // Populate parent epoch-1 cache across all 4 tiers (including promoting `acct_pinned`).
+        h1.insert_d4(10, dummy_summary(10));
+        h1.insert_d4(20, dummy_summary(20));
+        h1.insert_d5(100, dummy_summary(100));
+        h1.insert_d5(200, dummy_summary(200));
+        h1.insert_storage(acct_sieve, p_d0, 1, dummy_summary(300));
+        for t in 0..10u64 {
+            h1.insert_storage(acct_pinned, p_d0, 1, dummy_summary(400 + t));
+            h1.insert_storage(acct_pinned, p_d2, 1, dummy_summary(500 + t));
+        }
+        assert_eq!(h1.stats().pinned_contracts, 1);
+
+        // Sibling A advances `h1` along lineage A, overwriting bucket 10 / 100 / pinned / sieve!
+        let h2a = h1.clone_with_checkpoint_updates(
+            &[(10, Some(dummy_summary(10_999)))],
+            &[(100, Some(dummy_summary(100_999)))],
+            &empty_wipes,
+            &[
+                ((acct_sieve, p_d0), Some((2, dummy_summary(300_999)))),
+                ((acct_pinned, p_d0), Some((2, dummy_summary(400_999)))),
+                ((acct_pinned, p_d2), Some((2, dummy_summary(500_999)))),
+            ],
+        );
+        assert_eq!(h2a.get_d4(10), Some(dummy_summary(10_999)));
+        assert_eq!(h2a.get_d4(20), Some(dummy_summary(20)));
+        assert_eq!(h2a.get_d5(100), Some(dummy_summary(100_999)));
+        assert_eq!(
+            h2a.get_storage(acct_pinned, p_d0),
+            Some((2, dummy_summary(400_999)))
+        );
+
+        // Sibling B forks from the already-superseded `h1` handle -> triggers epoch mismatch!
+        // Sibling B only touches bucket 20 / 200; under the old bug it would inherit sibling A's
+        // mutations for bucket 10, bucket 100, `acct_sieve`, and `acct_pinned`!
+        let h2b = h1.clone_with_checkpoint_updates(
+            &[(20, Some(dummy_summary(20_777)))],
+            &[(200, Some(dummy_summary(200_777)))],
+            &empty_wipes,
+            &[],
+        );
+
+        // 1. Sibling B MUST start completely empty with ZERO sibling summaries across every tier!
+        let st_b = h2b.stats();
+        assert_eq!(st_b.d4_entries, 0, "epoch-mismatch child leaked D=4 entries");
+        assert_eq!(st_b.d5_entries, 0, "epoch-mismatch child leaked D=5 entries");
+        assert_eq!(
+            st_b.storage_entries, 0,
+            "epoch-mismatch child leaked Tag 5 SIEVE entries"
+        );
+        assert_eq!(
+            st_b.pinned_entries, 0,
+            "epoch-mismatch child leaked Tag 5 pinned entries"
+        );
+        assert_eq!(st_b.pinned_contracts, 0);
+        assert_eq!(st_b.d4_capacity, cap_before.d4_capacity);
+        assert_eq!(st_b.d5_capacity, cap_before.d5_capacity);
+        assert_eq!(st_b.storage_capacity, cap_before.storage_capacity);
+
+        assert_eq!(h2b.get_d4(10), None);
+        assert_eq!(h2b.get_d4(20), None);
+        assert_eq!(h2b.get_d5(100), None);
+        assert_eq!(h2b.get_d5(200), None);
+        assert_eq!(h2b.get_storage(acct_sieve, p_d0), None);
+        assert_eq!(h2b.get_storage(acct_pinned, p_d0), None);
+        assert_eq!(h2b.get_storage(acct_pinned, p_d2), None);
+
+        // 2. Sibling B has its own independent core: lazy inserts & future advances work cleanly
+        //    WITHOUT disturbing sibling A!
+        h2b.insert_d4(10, dummy_summary(10_555));
+        assert_eq!(h2b.get_d4(10), Some(dummy_summary(10_555)));
+        let h3b = h2b.clone_with_checkpoint_updates(
+            &[(20, Some(dummy_summary(20_888)))],
+            &[],
+            &empty_wipes,
+            &[],
+        );
+        assert_eq!(h3b.get_d4(10), Some(dummy_summary(10_555)));
+        assert_eq!(h3b.get_d4(20), Some(dummy_summary(20_888)));
+        assert_eq!(h2b.get_d4(10), None); // h2b superseded by h3b
+
+        // 3. Sibling A is completely unaffected by sibling B's independent lineage!
+        assert_eq!(h2a.get_d4(10), Some(dummy_summary(10_999)));
+        assert_eq!(h2a.get_d4(20), Some(dummy_summary(20)));
+        assert_eq!(
+            h2a.get_storage(acct_pinned, p_d2),
+            Some((2, dummy_summary(500_999)))
+        );
+    }
+}
+
+/// Regression test for Bug 1B (mega-contract owner-prefix skew in Ribbon builder):
+/// A single 200,000-slot mega-contract MUST partition uniformly across ALL 64 sub-shards of its
+/// `FanOutPage` subtree (`16,384` total shards, `AccountAndSlot` scheme in `EDBSFLT2` byte 77),
+/// with zero skew, compact `bpk < 8.2`, 0% false negatives, low FPR, and clean cold reload!
+#[test]
+fn milestone19_ribbon_mega_contract_200k_slots_uniform_subshard_distribution() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("m19_ribbon_mega200k.dat");
+    let sflt_path = dir.path().join("m19_ribbon_mega200k.sflt");
+    let store = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+    let cfg = Config {
+        cache_bytes: 32 * 1024 * 1024,
+        row_cache_bytes: 2 * 1024 * 1024,
+        auto_checkpoint: false,
+        async_checkpoint: false,
+        ..Default::default()
+    };
+
+    let mega_acct = AccountHash(hash_tag(b"m19_mainnet_mega_contract", 42));
+    let mega_subtree = mega_acct.as_bytes()[0] as usize;
+    let mut mega_slots: Vec<(SlotHash, U256)> = Vec::with_capacity(200_000);
+    for si in 0..200_000u64 {
+        let s = slot_h(42, si);
+        let v = U256::from_u64(si + 1);
+        mega_slots.push((s, v));
+    }
+
+    let mut bulk_accts: Vec<BulkFlatAccount> = Vec::with_capacity(9);
+    bulk_accts.push((
+        mega_acct,
+        make_account(1, 1_000_000, EMPTY_TRIE_HASH),
+        mega_slots.clone(),
+    ));
+    // Add 8 small neighbor accounts to exercise mixed-tree scanning alongside the mega-contract.
+    for ci in 0..8u64 {
+        let a = AccountHash(hash_tag(b"m19_mega_neighbor", ci));
+        let mut slots = Vec::with_capacity(50);
+        for si in 0..50u64 {
+            slots.push((slot_h(1_000 + ci, si), U256::from_u64(10_000 + si)));
+        }
+        bulk_accts.push((a, make_account(1, 100, EMPTY_TRIE_HASH), slots));
+    }
+    bulk_accts.sort_unstable_by_key(|a| a.0);
+
+    let (db, _, _) = Database::bulk_load_v5_streaming(
+        store,
+        cfg,
+        1,
+        hash_tag(b"m19_mega200k_blk", 1),
+        BulkConfig::default(),
+        bulk_accts
+            .into_iter()
+            .map(Ok::<BulkFlatAccount, BulkError>),
+    )
+    .unwrap();
+
+    let t0 = Instant::now();
+    let rib7 = db.build_storage_filter_ribbon(32 * 1024 * 1024, 7).unwrap();
+    let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(rib7.is_ribbon);
+    assert!(rib7.all_storage_mode);
+    assert_eq!(rib7.fingerprint_bits, 7);
+    assert_eq!(rib7.covered_slots, 200_400);
+    assert_eq!(
+        rib7.ribbon_shards, 16_384,
+        "200k-slot mega-contract must select 16,384 (64/subtree) uniform (acct, slot) shards!"
+    );
+    assert!(
+        rib7.bits_per_key() < 8.2,
+        "200k-slot mega-contract r=7 Ribbon bpk too high: {:.2}",
+        rib7.bits_per_key()
+    );
+
+    // Inspect exact row counts across ALL 64 sub-shards of `mega_acct`'s `FanOutPage` subtree!
+    let shard_rows = db
+        .storage_filter_shard_row_counts()
+        .expect("Ribbon filter must report per-shard row counts");
+    assert_eq!(shard_rows.len(), 16_384);
+    let base = mega_subtree * 64;
+    let sub_slice = &shard_rows[base..base + 64];
+    let min_rows = *sub_slice.iter().min().unwrap();
+    let max_rows = *sub_slice.iter().max().unwrap();
+    let non_empty_subs = sub_slice.iter().filter(|&&r| r > 0).count();
+    let skew_ratio = max_rows as f64 / min_rows.max(1) as f64;
+    eprintln!(
+        "[M19 Mega-Contract 200k Ribbon r=7] built in {:.1} ms, bpk={:.2}, subtree {} sub-shards: {}/64 non-empty, min_rows={}, max_rows={}, max/min={:.3}x",
+        build_ms,
+        rib7.bits_per_key(),
+        mega_subtree,
+        non_empty_subs,
+        min_rows,
+        max_rows,
+        skew_ratio
+    );
+    assert_eq!(
+        non_empty_subs, 64,
+        "ALL 64 sub-shards of the mega-contract's subtree MUST be populated!"
+    );
+    assert!(
+        min_rows >= 2_500 && max_rows <= 4_200 && skew_ratio < 1.35,
+        "expected uniform ~3,125-slot/sub-shard distribution, got min={min_rows}, max={max_rows} (ratio={skew_ratio:.3})"
+    );
+
+    // 0% false negatives across ALL 200,000 mega-contract slots + empirical FPR on 10,000 absent slots!
+    {
+        let snap = db.begin_read(At::Head).unwrap();
+        for &(s, v) in &mega_slots {
+            assert_eq!(
+                snap.get_storage_direct(mega_acct, s).unwrap(),
+                Some(v.0),
+                "16,384-shard mega-contract Ribbon FALSE NEGATIVE!"
+            );
+        }
+        let before = db.storage_filter_stats().unwrap();
+        for i in 0..10_000u64 {
+            assert_eq!(
+                snap.get_storage_direct(mega_acct, slot_h(9_999_999, i))
+                    .unwrap(),
+                None
+            );
+        }
+        let after = db.storage_filter_stats().unwrap();
+        let rejected = after.rejects - before.rejects;
+        let fpr = (10_000 - rejected) as f64 / 10_000.0;
+        assert!(fpr < 0.015, "unexpectedly high r=7 FPR: {:.3}%", fpr * 100.0);
+    }
+
+    // Persist `EDBSFLT2` (verify byte 77 == 1 `AccountAndSlot` + shard_count == 16384) and cold reload!
+    assert!(db.save_storage_filter(&sflt_path).unwrap());
+    let raw_hdr = std::fs::read(&sflt_path).unwrap();
+    assert_eq!(&raw_hdr[0..8], b"EDBSFLT2");
+    assert_eq!(raw_hdr[77], 1, "expected AccountAndSlot scheme flag == 1");
+    assert_eq!(
+        u16::from_le_bytes([raw_hdr[78], raw_hdr[79]]),
+        16_384,
+        "expected shard_count == 16384 in EDBSFLT2 header"
+    );
+
+    db.shutdown().unwrap();
+    drop(db);
+
+    let store2 = Arc::new(PosixFileStore::open(&db_path).unwrap());
+    let db2 = Database::open(store2, cfg).unwrap();
+    let loaded = db2
+        .load_storage_filter(&sflt_path)
+        .unwrap()
+        .expect("16,384-shard AccountAndSlot EDBSFLT2 must cold-reload cleanly");
+    assert!(loaded.is_ribbon);
+    assert_eq!(loaded.ribbon_shards, 16_384);
+    assert_eq!(loaded.covered_slots, 200_400);
+    {
+        let snap2 = db2.begin_read(At::Head).unwrap();
+        for &(s, v) in mega_slots.iter().step_by(29) {
+            assert_eq!(snap2.get_storage_direct(mega_acct, s).unwrap(), Some(v.0));
+        }
+    }
+
+    // Unknown shard_scheme byte in EDBSFLT2 MUST fail closed (`Ok(None)`), never panic or misroute!
+    let bad_sflt_path = dir.path().join("m19_ribbon_bad_scheme.sflt");
+    let mut bad = raw_hdr;
+    bad[77] = 2; // unknown scheme
+    std::fs::write(&bad_sflt_path, &bad).unwrap();
+    assert!(
+        db2.load_storage_filter(&bad_sflt_path).unwrap().is_none(),
+        "unknown EDBSFLT2 shard_scheme byte MUST fail closed!"
+    );
+
+    db2.shutdown().unwrap();
+}

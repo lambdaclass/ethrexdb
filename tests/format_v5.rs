@@ -682,3 +682,172 @@ fn format_v5_vopr_async_30_seeds_and_determinism() {
     let s2 = run_vopr_seed_v5(0x55DE_7E11, det_cfg).expect("v5 det run 2");
     assert_eq!(s1, s2, "Format v5 VOPR MUST be bit-for-bit deterministic!");
 }
+
+#[test]
+fn format_v5_edge_cases_and_ethrex_adapter_direct_reads_and_code_slab() {
+    // 1. Edge-case codec soundness: synthetic all-zero FlatStorage payload AND interleaved tags
+    //    sharing the same account prefix MUST encode & decode canonically with exact byte sizing!
+    let acct_a = test_acct("edge_acct_a");
+    let acct_b = test_acct("edge_acct_b");
+    let mut s_lo = [0u8; 32];
+    s_lo[0] = 0x01;
+    let mut s_hi = [0u8; 32];
+    s_hi[0] = 0x20;
+    let mut s_hi2 = [0u8; 32];
+    s_hi2[0] = 0x21;
+
+    let mut entries: Vec<(DbKey, Vec<u8>)> = vec![
+        (DbKey::flat_account(acct_a), FlatAccountRow {
+            storage_generation: 1,
+            account: AccountState {
+                nonce: 1,
+                balance: U256::from_u64(42),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+        }.encode()),
+        // Synthetic all-zero 4-byte payload after gen=1 (len 12) must NOT emit invalid FLAG_VAL_TZ!
+        (
+            DbKey::flat_storage(acct_a, SlotHash(H256(s_lo))),
+            vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        // Interleaved StorageNode interrupts acct_a's flat run -> second flat run for acct_a
+        // must NOT duplicate acct_a inside the sorted Owner Dictionary!
+        (
+            DbKey::storage_node(acct_a, NibblePath::from_nibbles(&[0x1, 0x0]).unwrap()).unwrap(),
+            vec![0xaa, 0xbb, 0xcc],
+        ),
+        (
+            DbKey::flat_storage(acct_a, SlotHash(H256(s_hi))),
+            FlatStorageRow {
+                storage_generation: 1,
+                value: u256_wei(7),
+            }
+            .encode()
+            .unwrap(),
+        ),
+        (
+            DbKey::flat_storage(acct_a, SlotHash(H256(s_hi2))),
+            FlatStorageRow {
+                storage_generation: 3,
+                value: U256::from_u64(999),
+            }
+            .encode()
+            .unwrap(),
+        ),
+        (
+            DbKey::flat_account(acct_b),
+            FlatAccountRow {
+                storage_generation: 2,
+                account: AccountState {
+                    nonce: 5,
+                    balance: U256::from_u64(100),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                },
+            }
+            .encode(),
+        ),
+    ];
+    entries.sort_by_key(|(k, _)| *k);
+
+    let slice_entries: Vec<(DbKey, &[u8])> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+    let own_ref = PageRef::new(9, 1);
+    let est = encoded_data_page_bytes_for_format(true, slice_entries.len(), |i| slice_entries[i]);
+    let page = encode_data_v5_page(own_ref, &slice_entries).expect("encode edge-case DataV5");
+    let view = KvPageView::decode(&page, Some(own_ref), Some(PageKind::DataV5), None)
+        .expect("decode edge-case DataV5");
+    assert_eq!(est, view.header.lo as usize + (PAGE_SIZE - view.header.hi as usize));
+    for (i, (k, expected_val)) in entries.iter().enumerate() {
+        assert_eq!(view.key_at(i), *k);
+        assert_eq!(view.entry_tag(i), k.tag);
+        assert_eq!(view.lower_bound(k), i);
+        let got = view.get_with(k, |opt| opt.map(|b| b.to_vec()));
+        assert_eq!(got.as_deref(), Some(expected_val.as_slice()));
+    }
+
+    // 2. EthrexStateStore Format v5 + zero-copy direct reads + prefetch_mixed + CodeSlab!
+    let dir = std::env::temp_dir().join(format!(
+        "ethrexdb_v5_adapter_codeslab_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("state_v5.dat");
+    let code_path = dir.join("state_v5.code");
+
+    let bytecode = vec![0x60u8, 0x80, 0x60, 0x40, 0x52, 0x00, 0xf3];
+    let code_hash = keccak256(&bytecode);
+    let acct1 = test_acct("v5_adapter_acct1");
+    let slot1 = test_slot("v5_adapter_slot1");
+    let slot2 = test_slot("v5_adapter_slot2");
+    let val1 = u256_wei(123);
+    let val2 = U256::from_u64(456_789);
+    let bulk_accts: Vec<BulkFlatAccount> = vec![(
+        acct1,
+        AccountState {
+            nonce: 7,
+            balance: u256_wei(10),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash,
+        },
+        vec![(slot1, val1), (slot2, val2)],
+    )];
+
+    let cfg = Config {
+        cache_bytes: 8 * 1024 * 1024,
+        row_cache_bytes: 1024 * 1024,
+        auto_checkpoint: false,
+        async_checkpoint: false,
+        ..Default::default()
+    };
+    let (adapter, _stats, root) = EthrexStateStore::bulk_load_v5_streaming_path(
+        &db_path,
+        cfg,
+        1,
+        H256([0x55; 32]),
+        BulkConfig::default(),
+        bulk_accts.into_iter().map(Ok::<_, BulkError>),
+    )
+    .expect("bulk_load_v5_streaming_path");
+    assert_eq!(adapter.format_major(), FORMAT_MAJOR_V5);
+    assert!(adapter.is_format_v5());
+    assert!(!adapter.is_format_v4());
+
+    adapter
+        .attach_code_slab(&code_path, 4 * 1024 * 1024)
+        .expect("attach code slab");
+    let code_stats = adapter
+        .bulk_load_code(std::iter::once(Ok::<_, ethrexdb::DbError>((
+            code_hash,
+            bytecode.clone(),
+        ))))
+        .expect("bulk_load_code");
+    assert_eq!(code_stats.num_codes, 1);
+    assert_eq!(
+        adapter.get_code(code_hash).unwrap().as_deref(),
+        Some(bytecode.as_slice())
+    );
+
+    let view = adapter.state_view(At::Head).unwrap();
+    let _pstats = view.prefetch_mixed(&[acct1], &[(acct1, slot1), (acct1, slot2)], &[]);
+    let got_acct = view.get_account_direct(acct1).unwrap().unwrap();
+    assert_eq!(got_acct.nonce, 7);
+    assert_eq!(got_acct.code_hash, code_hash);
+    assert_eq!(view.get_storage_direct(acct1, slot1).unwrap(), Some(val1.0));
+    let multi = view.multi_get_storage_direct(&[(acct1, slot1), (acct1, slot2)]);
+    assert_eq!(multi[0].as_ref().unwrap(), &Some(val1.0));
+    assert_eq!(multi[1].as_ref().unwrap(), &Some(val2.0));
+
+    let proof = view.get_proof_v5_hashed(acct1, &[slot1, slot2]).unwrap();
+    assert_eq!(proof.storage_proofs.len(), 2);
+    assert!(
+        verify_mpt_proof(root, &NibblePath::from_account(acct1), &proof.account_proof)
+            .unwrap()
+            .is_some()
+    );
+
+    drop(view);
+    adapter.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

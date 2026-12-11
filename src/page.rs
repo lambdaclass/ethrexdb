@@ -68,6 +68,15 @@ pub type PageId = u64;
 #[derive(Clone, PartialEq, Eq)]
 pub struct AlignedPage(pub [u8; PAGE_SIZE]);
 
+// Compile-time guard against 2x Arc<AlignedPage> RSS bloat (8,192 B vs 4,112 B) and LLVM 21 /
+// rustc 1.93 over-aligned stack-probe `movaps` SIGSEGV: never raise AlignedPage alignment above 16.
+const _: () = {
+    assert!(std::mem::size_of::<AlignedPage>() == PAGE_SIZE);
+    assert!(std::mem::align_of::<AlignedPage>() <= 16);
+    // ArcInner<AlignedPage> has two AtomicUsize refcounts (16 B on 64-bit) followed by AlignedPage.
+    assert!(std::mem::size_of::<([usize; 2], AlignedPage)>() <= PAGE_SIZE + 32);
+};
+
 impl AlignedPage {
     #[inline]
     pub const fn zeroed() -> Self {

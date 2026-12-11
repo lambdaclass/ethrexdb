@@ -208,6 +208,10 @@ fn aligned_page_abi_alignment_no_stack_realign_and_root_encode_all_formats() {
     // `IoUringDirectStore` enforces 4,096-byte `O_DIRECT` alignment on its heap-only `DmaPage` slab.
     assert_eq!(std::mem::size_of::<AlignedPage>(), PAGE_SIZE);
     assert_eq!(std::mem::align_of::<AlignedPage>(), 16);
+    assert!(
+        std::mem::size_of::<([usize; 2], AlignedPage)>() <= PAGE_SIZE + 32,
+        "ArcInner<AlignedPage> layout must not pad to 2x PAGE_SIZE"
+    );
 
     for major in [
         FORMAT_MAJOR,

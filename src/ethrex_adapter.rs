@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
@@ -27,8 +28,9 @@ use crate::bulk::{BulkConfig, BulkError, BulkLoadStats};
 use crate::code_slab::{CodeScrubReport, CodeSlab, CodeSlabStats};
 use crate::codec::{AccountState, rlp_decode_u256};
 use crate::db::{
-    At, Batch, BulkFlatAccount, Config, Database, DbError, Durable, FlatBlockUpdate, ReadSnapshot,
-    Result, ScrubReport, SnapshotReport, V2BlockCommitSession, V2CommitReceipt, Visible,
+    At, Batch, BulkFlatAccount, Config, Database, DbError, Durable, FlatBlockUpdate, MigrateReport,
+    ReadSnapshot, Result, ScrubRangeReport, ScrubReport, SnapshotReport, V2BlockCommitSession,
+    V2CommitReceipt, Visible, WarmBatchReport,
 };
 use crate::diff::{
     DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key,
@@ -658,6 +660,55 @@ impl EthrexStateStore {
     #[inline]
     pub fn snapshot_to_file(&self, dst_path: impl AsRef<Path>) -> Result<SnapshotReport> {
         self.db.snapshot_to_file(dst_path)
+    }
+
+    /// Milestone 23: Inter-slot mempool & EIP-7928 BAL single-wave cancellable pre-warmer across
+    /// `physical_root` leaves (`S3FifoPageCache` + `OwnerGen` + `HotRowCache`), `merkle_root`
+    /// `D = 4` `Tag 4` + `D = 0..=2` `Tag 5` anchors (`V2DeepAnchorCache`), AND attached
+    /// `CodeSlab` bytecodes (`ethrexdb.code`, parallel deduplicated `get_batch`)!
+    pub fn warm_batch_cancellable(
+        &self,
+        accounts: &[AccountHash],
+        slots: &[(AccountHash, SlotHash)],
+        code_hashes: &[[u8; 32]],
+        cancel: &AtomicBool,
+    ) -> Result<WarmBatchReport> {
+        let mut report = self.db.warm_batch_cancellable(accounts, slots, cancel)?;
+        if report.cancelled || cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            return Ok(report);
+        }
+        if !code_hashes.is_empty()
+            && let Some(slab) = self.code_slab.load().as_deref()
+        {
+            let hashes: Vec<H256> = code_hashes.iter().copied().map(H256).collect();
+            let batch = slab.get_batch(&hashes);
+            report.codes_warmed = batch.iter().filter(|r| matches!(r, Ok(Some(_)))).count();
+        }
+        report.cancelled = cancel.load(Ordering::Relaxed);
+        Ok(report)
+    }
+
+    /// Milestone 23: Stream-migrate this Format v2/v3/v4/v5 DB into a fresh compressed Format v5
+    /// file at `dst_path` in O(height) RAM with bit-identical canonical `state_root` verification.
+    #[inline]
+    pub fn migrate_to_v5(
+        &self,
+        dst_path: impl AsRef<Path>,
+        bulk_config: BulkConfig,
+    ) -> Result<MigrateReport> {
+        self.db.migrate_to_v5(dst_path, bulk_config)
+    }
+
+    /// Milestone 23: Incremental low-priority idle-slot CRC32C scrubber over `[start_page,
+    /// start_page + count)` with zero `S3FifoPageCache` pollution.
+    #[inline]
+    pub fn scrub_page_range(
+        &self,
+        start_page: crate::page::PageId,
+        count: u64,
+    ) -> Result<ScrubRangeReport> {
+        self.db.scrub_page_range(start_page, count)
     }
 
     /// Deep-scrub every bytecode record in the attached `ethrexdb.code` sidecar (CRC32C + keccak256).

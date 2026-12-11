@@ -45,3 +45,7 @@ path = "src/bin/ethrexdb-filter.rs"
 [[bin]]
 name = "ethrexdb-snapshot"
 path = "src/bin/ethrexdb-snapshot.rs"
+
+[[bin]]
+name = "ethrexdb-migrate"
+path = "src/bin/ethrexdb-migrate.rs"

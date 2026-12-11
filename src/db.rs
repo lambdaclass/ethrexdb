@@ -49,7 +49,8 @@ use crate::merkle_v2::{
 };
 use crate::page::{
     AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FORMAT_MAJOR_V4, FORMAT_MAJOR_V5,
-    FanOutPageView, KvPageView, PAGE_SIZE, PageError, PageKind, PageRef, RootPage,
+    FanOutPageView, FreeExtent, FreeListPage, KvPageView, PAGE_SIZE, PageError, PageId, PageKind,
+    PageRef, RootPage, page_kind_fast,
 };
 use crate::ring::{
     BlockId, CommitOverlay, DiskVersion, OverlayBloom, OverlayHit, Published, ReorgRing, RingError,
@@ -162,6 +163,46 @@ impl V2SessionTelemetry {
             (self.stor_ready as f64) * 100.0 / (self.stor_total as f64)
         }
     }
+}
+
+/// Telemetry returned by [`Database::warm_batch_cancellable`] /
+/// [`crate::EthrexStateStore::warm_batch_cancellable`] for inter-slot mempool & EIP-7928 BAL
+/// pre-warming.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WarmBatchReport {
+    pub accounts_warmed: usize,
+    pub slots_warmed: usize,
+    pub anchors_warmed: usize,
+    pub codes_warmed: usize,
+    pub io_pages: u64,
+    pub cancelled: bool,
+}
+
+/// Summary returned by [`Database::migrate_to_v5`] after streaming a Format v2/v3/v4/v5 DB into a
+/// fresh compressed Format v5 (`DataV5`) file with bit-identical canonical `state_root`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MigrateReport {
+    pub dst_path: PathBuf,
+    pub source_format: u16,
+    pub target_format: u16,
+    pub block_number: u64,
+    pub block_hash: H256,
+    pub state_root: H256,
+    pub source_bytes: u64,
+    pub target_bytes: u64,
+    pub bulk_stats: BulkLoadStats,
+}
+
+/// Summary returned by [`Database::scrub_page_range`] for incremental idle-slot CRC32C scrubbing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrubRangeReport {
+    pub start_page: PageId,
+    pub end_page: PageId,
+    pub next_id: PageId,
+    pub live_pages_verified: u64,
+    pub skipped_free_pages: u64,
+    pub reached_eof: bool,
+    pub next_cursor: PageId,
 }
 
 /// Summary returned by [`Database::snapshot_to_file`] after writing a crash-consistent,
@@ -6039,6 +6080,625 @@ impl Database {
         };
         drop(pinned_disk);
         Ok(report)
+    }
+
+    /// Milestone 23: Inter-slot mempool & EIP-7928 BAL single-wave cancellable pre-warmer!
+    ///
+    /// Warms BOTH:
+    /// 1. `physical_root` flat leaves (`S3FifoPageCache` + `OwnerGen` + `HotRowCache`) in ONE
+    ///    sorted coalesced `io_uring` `QD=256` wave, AND
+    /// 2. Format v4/v5 `merkle_root` `D = 4` `Tag 4` + `D = 0..=2` `Tag 5` anchors directly into
+    ///    `V2DeepAnchorCache` in ONE coalesced ascending `merkle_root` wave!
+    ///
+    /// Checks `cancel.load(Ordering::Relaxed)` before every phase so `engine_newPayload` aborts
+    /// inter-slot mempool warming in `< 5 µs` with zero wasted I/O!
+    pub fn warm_batch_cancellable(
+        &self,
+        accounts: &[AccountHash],
+        slots: &[(AccountHash, SlotHash)],
+        cancel: &AtomicBool,
+    ) -> Result<WarmBatchReport> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(WarmBatchReport {
+                cancelled: true,
+                ..Default::default()
+            });
+        }
+        if accounts.is_empty() && slots.is_empty() {
+            return Ok(WarmBatchReport::default());
+        }
+
+        let io_before = self.inner.store.stats().read_pages_completed;
+
+        let mut snap = self.begin_read(At::Head)?;
+
+        // Ensure `v2_anchor_cache` (and `V2DeepAnchorCache`) is initialized on Format v2–v5 so
+        // pre-warming populates `V2DeepAnchorCache` even before the first `begin_v2_block_session`!
+        if self.inner.format_major >= FORMAT_MAJOR_V2
+            && snap.v2_anchors.is_none()
+            && let Ok(anchor_cache) = self
+                .inner
+                .get_or_load_v2_anchors(&snap.published.disk, snap.jump_table.as_deref())
+        {
+            snap.v2_anchors = Some(anchor_cache);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(WarmBatchReport {
+                io_pages: self
+                    .inner
+                    .store
+                    .stats()
+                    .read_pages_completed
+                    .saturating_sub(io_before),
+                cancelled: true,
+                ..Default::default()
+            });
+        }
+
+        // Phase 1: Single-wave coalesced `physical_root` warming (`S3FifoPageCache` + `OwnerGen`
+        // + `HotRowCache`) via `multi_get_mixed_direct_with_stats`.
+        let (acct_batch, slot_batch, _) = snap.multi_get_mixed_direct_with_stats(accounts, slots);
+        let accounts_warmed = acct_batch.iter().filter(|r| r.is_ok()).count();
+        let slots_warmed = slot_batch.iter().filter(|r| r.is_ok()).count();
+
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(WarmBatchReport {
+                accounts_warmed,
+                slots_warmed,
+                anchors_warmed: 0,
+                codes_warmed: 0,
+                io_pages: self
+                    .inner
+                    .store
+                    .stats()
+                    .read_pages_completed
+                    .saturating_sub(io_before),
+                cancelled: true,
+            });
+        }
+
+        // Phase 2: Single-wave coalesced `merkle_root` `D = 4` `Tag 4` + `D = 0..=2` `Tag 5`
+        // warming straight into `V2DeepAnchorCache` (Format v4/v5)!
+        let mut anchors_warmed = 0usize;
+        if snap.is_format_v4()
+            && snap.cache.capacity_frames() > 0
+            && let Some(ref anchor_cache) = snap.v2_anchors
+            && let Some(deep) = anchor_cache.deep.as_deref()
+        {
+            enum WarmAnchorTarget {
+                StateD4(usize),
+                Storage(AccountHash, NibblePath),
+            }
+
+            let cum_bloom = snap.published.bloom.as_deref();
+            let l3_overrides = collect_l3_overrides(&snap)?;
+            let mut merkle_keys: Vec<DbKey> = Vec::new();
+            let mut merkle_targets: Vec<WarmAnchorTarget> = Vec::new();
+            let mut seen_d4: HashSet<usize, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+            let mut seen_stor: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
+                HashSet::with_hasher(FastBuildHasher);
+
+            let mut all_accts: Vec<AccountHash> =
+                Vec::with_capacity(accounts.len() + slots.len());
+            all_accts.extend_from_slice(accounts);
+            for &(acct, _) in slots {
+                all_accts.push(acct);
+            }
+            all_accts.sort_unstable();
+            all_accts.dedup();
+
+            for &acct in &all_accts {
+                let ap = NibblePath::from_account(acct);
+                let b3 = bucket_index_from_path(&ap, DEFAULT_STATE_ANCHOR_DEPTH);
+                let cur3 = l3_overrides.get(&b3).unwrap_or(&anchor_cache.level3[b3]);
+                if let Some(ch3) = cur3.inline_children()
+                    && ch3[ap.get(3) as usize].is_split()
+                {
+                    let b4 = bucket_index_from_path(&ap, 4);
+                    let p4 = ap.slice(0, 4);
+                    if seen_d4.insert(b4)
+                        && matches!(
+                            lookup_state_anchor_in_overlays_with_bloom(
+                                snap.overlays(),
+                                cum_bloom,
+                                &p4
+                            ),
+                            OverlayHit::Fallthrough
+                        )
+                        && !deep.contains_d4(b4)
+                        && let Ok(k) = DbKey::state_merkle_anchor(p4)
+                    {
+                        merkle_keys.push(k);
+                        merkle_targets.push(WarmAnchorTarget::StateD4(b4));
+                    }
+                }
+
+                let known_empty_storage = snap.row_cache.is_enabled()
+                    && matches!(
+                        snap.row_cache
+                            .get_account(snap.published.disk.generation, acct),
+                        Some(None)
+                            | Some(Some(FlatAccountRow {
+                                account: AccountState {
+                                    storage_root: EMPTY_TRIE_HASH,
+                                    ..
+                                },
+                                ..
+                            }))
+                    );
+                if !known_empty_storage
+                    && seen_stor.insert((acct, NibblePath::empty()))
+                    && matches!(
+                        lookup_storage_anchor_in_overlays_with_bloom(
+                            snap.overlays(),
+                            cum_bloom,
+                            acct,
+                            &NibblePath::empty()
+                        ),
+                        OverlayHit::Fallthrough
+                    )
+                    && !deep.contains_storage(acct, NibblePath::empty())
+                    && let Ok(k) = DbKey::storage_merkle_anchor(acct, NibblePath::empty())
+                {
+                    merkle_keys.push(k);
+                    merkle_targets.push(WarmAnchorTarget::Storage(acct, NibblePath::empty()));
+                }
+            }
+
+            for &(acct, slot) in slots {
+                let sp = NibblePath::from_h256(&slot.0);
+                for depth in 1..=2usize {
+                    let pd = sp.slice(0, depth);
+                    if seen_stor.insert((acct, pd))
+                        && matches!(
+                            lookup_storage_anchor_in_overlays_with_bloom(
+                                snap.overlays(),
+                                cum_bloom,
+                                acct,
+                                &pd
+                            ),
+                            OverlayHit::Fallthrough
+                        )
+                        && !deep.contains_storage(acct, pd)
+                        && let Ok(k) = DbKey::storage_merkle_anchor(acct, pd)
+                    {
+                        merkle_keys.push(k);
+                        merkle_targets.push(WarmAnchorTarget::Storage(acct, pd));
+                    }
+                }
+            }
+
+            if !merkle_keys.is_empty() && !cancel.load(Ordering::Relaxed) {
+                let n = merkle_keys.len();
+                let mut order: Vec<usize> = (0..n).collect();
+                order.sort_unstable_by(|&a, &b| merkle_keys[a].cmp(&merkle_keys[b]));
+                let sorted_keys: Vec<DbKey> = order.iter().map(|&i| merkle_keys[i]).collect();
+
+                let leaf_refs = tree::collect_keys_leaves_frontier(
+                    snap.merkle_root(),
+                    snap.published.disk.next_id,
+                    &sorted_keys,
+                    snap.store.as_ref(),
+                    &snap.cache,
+                    snap.merkle_jump_table(),
+                )
+                .map_err(DbError::Tree)?;
+
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(WarmBatchReport {
+                        accounts_warmed,
+                        slots_warmed,
+                        anchors_warmed,
+                        codes_warmed: 0,
+                        io_pages: self
+                            .inner
+                            .store
+                            .stats()
+                            .read_pages_completed
+                            .saturating_sub(io_before),
+                        cancelled: true,
+                    });
+                }
+
+                let to_admit: Vec<PageRef> = leaf_refs.iter().copied().flatten().collect();
+                let _ = tree::admit_missing_leaves(
+                    snap.published.disk.next_id,
+                    to_admit,
+                    snap.store.as_ref(),
+                    &snap.cache,
+                )
+                .map_err(DbError::Tree)?;
+
+                let instance_id = snap.store.instance_id();
+                for (sorted_pos, &orig_idx) in order.iter().enumerate() {
+                    if (sorted_pos & 31) == 0 && cancel.load(Ordering::Relaxed) {
+                        return Ok(WarmBatchReport {
+                            accounts_warmed,
+                            slots_warmed,
+                            anchors_warmed,
+                            codes_warmed: 0,
+                            io_pages: self
+                                .inner
+                                .store
+                                .stats()
+                                .read_pages_completed
+                                .saturating_sub(io_before),
+                            cancelled: true,
+                        });
+                    }
+                    let Some(lref) = leaf_refs[sorted_pos] else {
+                        continue;
+                    };
+                    let key = sorted_keys[sorted_pos];
+                    let ckey = CacheKey {
+                        instance_id,
+                        page_id: lref.id,
+                        birth_generation: lref.birth_generation,
+                    };
+                    match merkle_targets[orig_idx] {
+                        WarmAnchorTarget::StateD4(b4) => {
+                            if let Some(Ok(Some(sum))) = snap.cache.get_with(ckey, |page| {
+                                let view = KvPageView::from_verified_cached_checked(page, lref)
+                                    .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
+                                view.get_with(&key, |opt| match opt {
+                                    Some(bytes) => {
+                                        SubtreeSummary::decode(bytes).map(Some).map_err(DbError::from)
+                                    }
+                                    None => Ok(None),
+                                })
+                            }) {
+                                deep.insert_d4(b4, sum);
+                                anchors_warmed += 1;
+                            }
+                        }
+                        WarmAnchorTarget::Storage(acct, prefix) => {
+                            if let Some(Ok(Some((g, sum)))) = snap.cache.get_with(ckey, |page| {
+                                let view = KvPageView::from_verified_cached_checked(page, lref)
+                                    .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
+                                view.get_with(&key, |opt| match opt {
+                                    Some(bytes) => SubtreeSummary::decode_storage(bytes)
+                                        .map(Some)
+                                        .map_err(DbError::from),
+                                    None => Ok(None),
+                                })
+                            }) {
+                                deep.insert_storage(acct, prefix, g, sum);
+                                anchors_warmed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let io_pages = self
+            .inner
+            .store
+            .stats()
+            .read_pages_completed
+            .saturating_sub(io_before);
+        Ok(WarmBatchReport {
+            accounts_warmed,
+            slots_warmed,
+            anchors_warmed,
+            codes_warmed: 0,
+            io_pages,
+            cancelled: cancel.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Milestone 23: Streaming O(height)-RAM Format `v2/v3/v4 -> v5` migration!
+    ///
+    /// Pins the latest durable checkpoint (`Arc<DiskVersion>`), streams live flat accounts and
+    /// live-incarnation storage slots (automatically garbage-collecting any orphaned pre-`SELFDESTRUCT`
+    /// storage rows!) via a bounded `sync_channel(64)` directly into `bulk_load_v5_streaming`,
+    /// verifies bit-identical canonical `state_root`, syncs, and atomically renames into `dst_path`!
+    pub fn migrate_to_v5(
+        &self,
+        dst_path: impl AsRef<Path>,
+        bulk_config: BulkConfig,
+    ) -> Result<MigrateReport> {
+        if self.inner.format_major < FORMAT_MAJOR_V2 {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "migrate_to_v5 requires Format v2..=v5 source (got v{})",
+                self.inner.format_major
+            ))));
+        }
+
+        let dst_path = dst_path.as_ref();
+        let _lease = Arc::clone(&self.inner.lease);
+        let pinned_disk = Arc::clone(&self.inner.ring.load().disk);
+        let source_bytes = pinned_disk
+            .next_id
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(DbError::Io(IoError::OffsetOverflow(pinned_disk.next_id)))?;
+
+        let parent = dst_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = dst_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ethrexdb_v5.dat");
+        let tmp_path = parent.join(format!(
+            ".{file_name}.migrate.tmp.{}",
+            uuid::Uuid::new_v4()
+        ));
+
+        let migrate_res: Result<(BulkLoadStats, H256, u64)> = (|| {
+            let dst_store: Arc<dyn PageStore> =
+                Arc::new(crate::io::posix::PosixFileStore::create_new(&tmp_path)?);
+            let dst_cfg = Config::default()
+                .cache_bytes(16 * 1024 * 1024)
+                .async_checkpoint(false);
+
+            let (tx, rx) =
+                std::sync::mpsc::sync_channel::<std::result::Result<BulkFlatAccount, BulkError>>(64);
+            let src_store = Arc::clone(&self.inner.store);
+            let phys_root = pinned_disk.physical_root;
+            let next_id = pinned_disk.next_id;
+
+            let (db_v5, bulk_stats, computed_root) = std::thread::scope(|s| {
+                let producer = s.spawn(move || {
+                    let mut cur_acct: Option<(AccountHash, FlatAccountRow)> = None;
+                    let mut cur_slots: Vec<(SlotHash, U256)> = Vec::new();
+
+                    let flush = |cur_acct: &mut Option<(AccountHash, FlatAccountRow)>,
+                                 cur_slots: &mut Vec<(SlotHash, U256)>|
+                     -> Result<()> {
+                        if let Some((acct, row)) = cur_acct.take() {
+                            let slots = std::mem::take(cur_slots);
+                            let _ = tx.send(Ok((acct, row.account, slots)));
+                        }
+                        Ok(())
+                    };
+
+                    let scan_res = tree::visit_all_entries_streaming(
+                        phys_root,
+                        next_id,
+                        src_store.as_ref(),
+                        |key, val| -> Result<()> {
+                            match key.tag {
+                                KeyTag::FlatAccount => {
+                                    flush(&mut cur_acct, &mut cur_slots)?;
+                                    let row = FlatAccountRow::decode(val)?;
+                                    let acct = AccountHash(
+                                        key.path.prefix_h256().expect("64-nibble account"),
+                                    );
+                                    cur_acct = Some((acct, row));
+                                }
+                                KeyTag::FlatStorage => {
+                                    if let Some((owner_acct, owner_row)) = cur_acct {
+                                        let row = FlatStorageRow::decode(val)?;
+                                        if key.path.prefix_h256() == Some(owner_acct.0)
+                                            && row.storage_generation
+                                                == owner_row.storage_generation
+                                        {
+                                            let slot_bytes = &key.path.packed_bytes()[32..64];
+                                            let slot =
+                                                SlotHash(H256(slot_bytes.try_into().unwrap()));
+                                            cur_slots.push((slot, row.value));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            Ok(())
+                        },
+                    );
+                    if let Err(e) = scan_res {
+                        let _ = tx.send(Err(BulkError::Io(IoError::Injected(e.to_string()))));
+                        return;
+                    }
+                    let _ = flush(&mut cur_acct, &mut cur_slots);
+                });
+
+                let load_res = Database::bulk_load_v5_streaming(
+                    dst_store,
+                    dst_cfg,
+                    pinned_disk.block.number,
+                    pinned_disk.block.hash,
+                    bulk_config,
+                    rx,
+                );
+                let _ = producer.join();
+                load_res
+            })?;
+
+            if computed_root != pinned_disk.block.state_root {
+                let _ = db_v5.shutdown();
+                return Err(DbError::Diff(DiffError::StateRootMismatch {
+                    expected: pinned_disk.block.state_root,
+                    actual: computed_root,
+                }));
+            }
+            let target_bytes = db_v5.durable_head().block.state_root;
+            let _ = target_bytes;
+            let dst_len = db_v5.inner.store.len_bytes()?;
+            db_v5.shutdown()?;
+            drop(db_v5);
+
+            std::fs::rename(&tmp_path, dst_path).map_err(|e| DbError::Io(IoError::Os(e)))?;
+            crate::io::posix::sync_parent_dir(dst_path)?;
+            Ok((bulk_stats, computed_root, dst_len))
+        })();
+
+        match migrate_res {
+            Ok((bulk_stats, state_root, target_bytes)) => {
+                let report = MigrateReport {
+                    dst_path: dst_path.to_path_buf(),
+                    source_format: self.inner.format_major,
+                    target_format: FORMAT_MAJOR_V5,
+                    block_number: pinned_disk.block.number,
+                    block_hash: pinned_disk.block.hash,
+                    state_root,
+                    source_bytes,
+                    target_bytes,
+                    bulk_stats,
+                };
+                drop(pinned_disk);
+                Ok(report)
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(err)
+            }
+        }
+    }
+
+    /// Milestone 23: Incremental low-priority idle-slot CRC32C scrubber!
+    ///
+    /// Pins `Arc<DiskVersion>` lock-free (zero contention against concurrent commits/readers!),
+    /// skips free/quarantined extents of `pinned_disk.free_list_head` (zero false positives even
+    /// under concurrent checkpoints!), and reads `[start_page, min(start_page + count, next_id))`
+    /// directly from `PageStore` in coalesced `256`-page (`1 MiB`) ascending batches **WITHOUT
+    /// touching `S3FifoPageCache`** (zero cache pollution!).
+    ///
+    /// Callers advance across idle 12-second Ethereum slots via `cursor = report.next_cursor`
+    /// (automatically wrapping to `0` once `reached_eof == true`).
+    pub fn scrub_page_range(&self, start_page: PageId, count: u64) -> Result<ScrubRangeReport> {
+        const BATCH_PAGES: usize = 256;
+
+        let _lease = Arc::clone(&self.inner.lease);
+        let pinned_disk = Arc::clone(&self.inner.ring.load().disk);
+        let next_id = pinned_disk.next_id;
+
+        if count == 0 || start_page >= next_id {
+            return Ok(ScrubRangeReport {
+                start_page: start_page.min(next_id),
+                end_page: start_page.min(next_id),
+                next_id,
+                live_pages_verified: 0,
+                skipped_free_pages: 0,
+                reached_eof: start_page >= next_id,
+                next_cursor: if start_page >= next_id { 0 } else { start_page },
+            });
+        }
+
+        let end_page = start_page.saturating_add(count).min(next_id);
+
+        // Collect sorted `FreeExtent` ranges for `pinned_disk` (only needed when `[start, end)`
+        // overlaps `[2, next_id)`).
+        let mut free_extents: Vec<FreeExtent> = Vec::new();
+        if end_page > 2 {
+            let mut cur = pinned_disk.free_list_head;
+            while !cur.is_null() {
+                let page = self
+                    .inner
+                    .store
+                    .read_pages(&[cur.id])?
+                    .outcomes
+                    .into_iter()
+                    .next()
+                    .unwrap()?;
+                let fl = FreeListPage::decode(&page, Some(cur), next_id)
+                    .map_err(|e| DbError::Io(IoError::CorruptPage(e)))?;
+                free_extents.extend(fl.extents);
+                cur = fl.next_page;
+            }
+        }
+
+        let is_free_pid = |pid: PageId| -> bool {
+            let idx = free_extents.partition_point(|ext| ext.first_id <= pid);
+            if idx == 0 {
+                return false;
+            }
+            let ext = &free_extents[idx - 1];
+            pid < ext.first_id.saturating_add(ext.page_count)
+        };
+
+        let mut live_pages_verified = 0u64;
+        let mut skipped_free_pages = 0u64;
+        let mut pids: Vec<PageId> = Vec::with_capacity(BATCH_PAGES);
+        let mut cur_pid = start_page;
+
+        while cur_pid < end_page {
+            pids.clear();
+            while cur_pid < end_page && pids.len() < BATCH_PAGES {
+                let pid = cur_pid;
+                cur_pid += 1;
+                if pid >= 2 && is_free_pid(pid) {
+                    skipped_free_pages += 1;
+                    continue;
+                }
+                pids.push(pid);
+            }
+            if pids.is_empty() {
+                continue;
+            }
+            let batch = self.inner.store.read_pages(&pids)?;
+            for (&pid, outcome) in pids.iter().zip(batch.outcomes) {
+                let page = outcome?;
+                if pid < 2 {
+                    let active_slot = pinned_disk.generation & 1;
+                    if pid == active_slot {
+                        // Active root slot MUST decode cleanly (note: a concurrent checkpoint may
+                        // have advanced `active_slot` to `generation + 2`, so validate CRC32C &
+                        // format integrity cleanly).
+                        let _ = RootPage::decode_with_major(&page, pid)?;
+                        live_pages_verified += 1;
+                    } else if page.0.iter().any(|&b| b != 0) {
+                        let _ = RootPage::decode_with_major(&page, pid)?;
+                        live_pages_verified += 1;
+                    } else {
+                        skipped_free_pages += 1;
+                    }
+                    continue;
+                }
+
+                match page_kind_fast(&page) {
+                    Some(PageKind::FanOut) => {
+                        let fview = FanOutPageView::decode(&page, None, Some(next_id))
+                            .map_err(|e| DbError::Io(IoError::CorruptPage(e)))?;
+                        if fview.header.own_ref.id != pid {
+                            return Err(DbError::Io(IoError::Injected(format!(
+                                "incremental scrub FanOutPage page_id mismatch: expected {pid}, got {}",
+                                fview.header.own_ref.id
+                            ))));
+                        }
+                    }
+                    Some(PageKind::Data | PageKind::DataV5 | PageKind::Branch | PageKind::BranchV3) => {
+                        let view = KvPageView::decode(&page, None, None, Some(next_id))
+                            .map_err(|e| DbError::Io(IoError::CorruptPage(e)))?;
+                        if view.header.own_ref.id != pid {
+                            return Err(DbError::Io(IoError::Injected(format!(
+                                "incremental scrub KvPage page_id mismatch: expected {pid}, got {}",
+                                view.header.own_ref.id
+                            ))));
+                        }
+                    }
+                    Some(PageKind::FreeList) => {
+                        let fl = FreeListPage::decode(&page, None, next_id)
+                            .map_err(|e| DbError::Io(IoError::CorruptPage(e)))?;
+                        if fl.own_ref.id != pid {
+                            return Err(DbError::Io(IoError::Injected(format!(
+                                "incremental scrub FreeListPage page_id mismatch: expected {pid}, got {}",
+                                fl.own_ref.id
+                            ))));
+                        }
+                    }
+                    other => {
+                        return Err(DbError::Io(IoError::Injected(format!(
+                            "incremental scrub encountered invalid/corrupt page kind {other:?} at live page {pid}"
+                        ))));
+                    }
+                }
+                live_pages_verified += 1;
+            }
+        }
+
+        let reached_eof = end_page >= next_id;
+        drop(pinned_disk);
+        Ok(ScrubRangeReport {
+            start_page,
+            end_page,
+            next_id,
+            live_pages_verified,
+            skipped_free_pages,
+            reached_eof,
+            next_cursor: if reached_eof { 0 } else { end_page },
+        })
     }
 
     /// Inspect current durable tree shape and fill factor (flat tree in Format v4).

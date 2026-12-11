@@ -23,7 +23,7 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use bytes::Bytes;
@@ -403,14 +403,19 @@ impl CodeSlab {
         Ok(Some(bytes))
     }
 
-    /// Batched bytecode lookup preserving input order, hitting SIEVE cache first and sorting disk
-    /// misses by ascending file offset for sequential NVMe readahead.
+    /// Batched bytecode lookup preserving input order, hitting SIEVE cache first, deduplicating
+    /// repeated cold `code_hash`es, sorting unique disk misses by ascending file offset, and
+    /// reading cold batches in parallel across scoped workers to saturate NVMe queue depth!
     pub fn get_batch(&self, hashes: &[H256]) -> Vec<Result<Option<Bytes>>> {
         let mut out: Vec<Result<Option<Bytes>>> = (0..hashes.len()).map(|_| Ok(None)).collect();
         if hashes.is_empty() {
             return out;
         }
-        let mut misses: Vec<(u64, usize, H256, CodeLoc)> = Vec::new();
+        // Deduplicate cold misses so repeated calls to the same contract in one block issue ONE
+        // disk read and scatter zero-copy `Bytes::clone` to every output slot.
+        let mut unique_misses: Vec<(u64, H256, CodeLoc, Vec<usize>)> = Vec::new();
+        let mut miss_index: HashMap<H256, usize, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher);
         {
             let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
             for (pos, &h) in hashes.iter().enumerate() {
@@ -428,15 +433,72 @@ impl CodeSlab {
                         continue;
                     }
                 }
-                if let Some(&loc) = idx.get(&h) {
-                    misses.push((loc.offset, pos, h, loc));
+                if let Some(&u_idx) = miss_index.get(&h) {
+                    unique_misses[u_idx].3.push(pos);
+                } else if let Some(&loc) = idx.get(&h) {
+                    let u_idx = unique_misses.len();
+                    miss_index.insert(h, u_idx);
+                    unique_misses.push((loc.offset, h, loc, vec![pos]));
                 }
             }
         }
-        misses.sort_unstable_by_key(|(off, _, _, _)| *off);
-        for (_, pos, h, loc) in misses {
-            self.cache_misses.fetch_add(1, Ordering::Relaxed);
-            match self.read_record_verified(h, loc) {
+        if unique_misses.is_empty() {
+            return out;
+        }
+        unique_misses.sort_unstable_by_key(|(off, _, _, _)| *off);
+        self.cache_misses
+            .fetch_add(unique_misses.len() as u64, Ordering::Relaxed);
+
+        let fetched: Vec<Result<Bytes>> = if unique_misses.len() >= 4 {
+            // Parallel sorted-offset `pread` across scoped workers (`2..=8` threads, each reading
+            // a contiguous ascending-offset stripe) to saturate NVMe queue depth on cold SIGMA runs!
+            let num_workers = std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(4)
+                .clamp(2, 8)
+                .min(unique_misses.len().div_ceil(2));
+            let chunk_size = unique_misses.len().div_ceil(num_workers);
+            let mut results: Vec<Option<Result<Bytes>>> =
+                (0..unique_misses.len()).map(|_| None).collect();
+            let results_cell = Mutex::new(&mut results);
+            let next_chunk = AtomicUsize::new(0);
+
+            std::thread::scope(|s| {
+                for _ in 0..num_workers {
+                    s.spawn(|| {
+                        loop {
+                            let c_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                            let start = c_idx * chunk_size;
+                            if start >= unique_misses.len() {
+                                break;
+                            }
+                            let end = (start + chunk_size).min(unique_misses.len());
+                            let mut local_res = Vec::with_capacity(end - start);
+                            for &(_, h, loc, _) in &unique_misses[start..end] {
+                                local_res.push(self.read_record_verified(h, loc));
+                            }
+                            let mut guard = results_cell.lock().unwrap();
+                            for (off, res) in local_res.into_iter().enumerate() {
+                                guard[start + off] = Some(res);
+                            }
+                        }
+                    });
+                }
+            });
+
+            results
+                .into_iter()
+                .map(|opt| opt.expect("every unique miss fetched"))
+                .collect()
+        } else {
+            unique_misses
+                .iter()
+                .map(|&(_, h, loc, _)| self.read_record_verified(h, loc))
+                .collect()
+        };
+
+        for ((_, h, _, positions), res) in unique_misses.into_iter().zip(fetched) {
+            match res {
                 Ok(bytes) => {
                     if self.cache_budget_bytes > 0 {
                         let mut shard = self.cache[self.cache_shard(h)]
@@ -444,10 +506,17 @@ impl CodeSlab {
                             .unwrap_or_else(|e| e.into_inner());
                         shard.insert(h, bytes.clone());
                     }
-                    out[pos] = Ok(Some(bytes));
+                    for &pos in &positions[..positions.len() - 1] {
+                        out[pos] = Ok(Some(bytes.clone()));
+                    }
+                    out[*positions.last().unwrap()] = Ok(Some(bytes));
                 }
                 Err(e) => {
-                    out[pos] = Err(e);
+                    let msg = e.to_string();
+                    for &pos in &positions[..positions.len() - 1] {
+                        out[pos] = Err(DbError::Io(IoError::Injected(msg.clone())));
+                    }
+                    out[*positions.last().unwrap()] = Err(e);
                 }
             }
         }
@@ -851,7 +920,8 @@ impl CodeSlab {
                 loc.offset
             ))));
         }
-        Ok(Bytes::copy_from_slice(payload))
+        // Zero-copy slice directly out of `buf` (eliminates 2nd allocation & full 24 KiB memcpy!).
+        Ok(Bytes::from(buf).slice(RECORD_HEADER_LEN..))
     }
 }
 

@@ -65,7 +65,7 @@ fn main() -> ExitCode {
     let store: Arc<dyn PageStore> = if use_uring {
         #[cfg(target_os = "linux")]
         {
-            match IoUringDirectStore::open(&db_path, 256, 1) {
+            match IoUringDirectStore::open(&db_path, 256, 4) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
                     eprintln!("VERIFY FAILED (open uring): {e}");
@@ -109,17 +109,10 @@ fn main() -> ExitCode {
 
     let head = db.durable_head();
     let format_major = db.format_major();
-    let audit = match db.audit_allocator() {
+    let (audit, stats) = match db.audit_allocator_and_stats() {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("VERIFY FAILED (audit_allocator): {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let stats = match db.tree_stats() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("VERIFY FAILED (tree_stats): {e}");
+            eprintln!("VERIFY FAILED (audit_allocator_and_stats): {e}");
             return ExitCode::FAILURE;
         }
     };

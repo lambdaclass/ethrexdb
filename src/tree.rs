@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 
@@ -738,6 +739,490 @@ where
             }
         }
     }
+}
+
+/// Milestone 21: Stack-only, zero-heap-allocation 2-key coalesced lookup (used by cold `OwnerGen`
+/// misses in `ReadSnapshot::storage` for `[FlatAccount(a), FlatStorage(a, s)]`, eliminating the 6
+/// `Vec` heap allocations of `multi_get_with_jump` while still coalescing distinct cold pages into
+/// ONE ascending `store.read_pages(&[lo_id, hi_id])` call — or ONE 1-page read when co-located!).
+#[allow(clippy::too_many_arguments)]
+pub fn point_get_pair_with_jump<R0, R1, F0, F1>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    key0: &DbKey,
+    key1: &DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    on_key0: F0,
+    on_key1: F1,
+) -> (Result<R0, TreeError>, Result<R1, TreeError>)
+where
+    F0: FnOnce(Option<&[u8]>) -> R0,
+    F1: FnOnce(Option<&[u8]>) -> R1,
+{
+    enum Step<R> {
+        Branch(PageRef, u8),
+        Leaf(R),
+    }
+
+    let instance_id = store.instance_id();
+    let (r0, l0) = match jump_table.and_then(|jt| jt.lookup(key0)) {
+        Some((r, lvl)) => (r, Some(lvl)),
+        None => (physical_root, None),
+    };
+    let (r1, l1) = match jump_table.and_then(|jt| jt.lookup(key1)) {
+        Some((r, lvl)) => (r, Some(lvl)),
+        None => (physical_root, None),
+    };
+
+    let mut cur0: Option<(PageRef, Option<u8>)> = Some((r0, l0));
+    let mut cur1: Option<(PageRef, Option<u8>)> = Some((r1, l1));
+    let mut out0: Option<Result<R0, TreeError>> = None;
+    let mut out1: Option<Result<R1, TreeError>> = None;
+    let mut on0 = Some(on_key0);
+    let mut on1 = Some(on_key1);
+
+    fn probe_cached<R, F: FnOnce(Option<&[u8]>) -> R>(
+        cache: &S3FifoPageCache,
+        instance_id: u64,
+        pref: PageRef,
+        exp_lvl: Option<u8>,
+        key: &DbKey,
+        on_leaf: &mut Option<F>,
+    ) -> Option<Result<Step<R>, TreeError>> {
+        let ckey = CacheKey {
+            instance_id,
+            page_id: pref.id,
+            birth_generation: pref.birth_generation,
+        };
+        cache.get_with_branch(ckey, |page, parsed_branch| {
+            if let Some(branch) = parsed_branch {
+                if branch.own_ref != pref {
+                    return Err(TreeError::Page(PageError::PageRefMismatch {
+                        expected: pref,
+                        actual: branch.own_ref,
+                    }));
+                }
+                if let Some(exp) = exp_lvl
+                    && branch.tree_level != exp
+                {
+                    return Err(TreeError::LevelMismatch {
+                        expected: exp,
+                        actual: branch.tree_level,
+                    });
+                }
+                return Ok(Step::Branch(branch.child_for(page, key), branch.tree_level - 1));
+            }
+            if page_kind_fast(page) == Some(PageKind::FanOut) {
+                let fview = FanOutPageView::from_verified_cached_checked(page, pref)?;
+                if let Some(exp) = exp_lvl
+                    && fview.header.tree_level != exp
+                {
+                    return Err(TreeError::LevelMismatch {
+                        expected: exp,
+                        actual: fview.header.tree_level,
+                    });
+                }
+                if let Some(b) = fanout_bucket_for_key(key)
+                    && let Some((child_ref, child_lvl)) = fview.child(b)
+                {
+                    return Ok(Step::Branch(child_ref, child_lvl));
+                }
+                let f = on_leaf.take().expect("leaf callback invoked once");
+                return Ok(Step::Leaf(f(None)));
+            }
+            let view = KvPageView::from_verified_cached_checked(page, pref)?;
+            if let Some(exp) = exp_lvl
+                && view.header.tree_level != exp
+            {
+                return Err(TreeError::LevelMismatch {
+                    expected: exp,
+                    actual: view.header.tree_level,
+                });
+            }
+            match view.header.kind {
+                PageKind::Branch | PageKind::BranchV3 => Ok(Step::Branch(
+                    view.child_for(key),
+                    view.header.tree_level - 1,
+                )),
+                PageKind::Data | PageKind::DataV5 => {
+                    let f = on_leaf.take().expect("leaf callback invoked once");
+                    Ok(Step::Leaf(view.get_with(key, f)))
+                }
+                _ => Err(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Data,
+                    actual: view.header.kind,
+                })),
+            }
+        })
+    }
+
+    fn apply_cold_page<R, F: FnOnce(Option<&[u8]>) -> R>(
+        page: &AlignedPage,
+        pref: PageRef,
+        exp_lvl: Option<u8>,
+        max_next_id: PageId,
+        key: &DbKey,
+        on_leaf: &mut Option<F>,
+    ) -> Result<(Step<R>, u8), TreeError> {
+        if page_kind_fast(page) == Some(PageKind::FanOut) {
+            let fview = FanOutPageView::decode(page, Some(pref), Some(max_next_id))
+                .map_err(TreeError::Page)?;
+            if let Some(exp) = exp_lvl
+                && fview.header.tree_level != exp
+            {
+                return Err(TreeError::LevelMismatch {
+                    expected: exp,
+                    actual: fview.header.tree_level,
+                });
+            }
+            let lvl = fview.header.tree_level;
+            if let Some(b) = fanout_bucket_for_key(key)
+                && let Some((child_ref, child_lvl)) = fview.child(b)
+            {
+                return Ok((Step::Branch(child_ref, child_lvl), lvl));
+            }
+            let f = on_leaf.take().expect("leaf callback invoked once");
+            return Ok((Step::Leaf(f(None)), lvl));
+        }
+        let view = KvPageView::decode(page, Some(pref), None, Some(max_next_id))
+            .map_err(TreeError::Page)?;
+        if let Some(exp) = exp_lvl
+            && view.header.tree_level != exp
+        {
+            return Err(TreeError::LevelMismatch {
+                expected: exp,
+                actual: view.header.tree_level,
+            });
+        }
+        let lvl = view.header.tree_level;
+        match view.header.kind {
+            PageKind::Branch | PageKind::BranchV3 => {
+                Ok((Step::Branch(view.child_for(key), lvl - 1), lvl))
+            }
+            PageKind::Data | PageKind::DataV5 => {
+                let f = on_leaf.take().expect("leaf callback invoked once");
+                Ok((Step::Leaf(view.get_with(key, f)), 0))
+            }
+            _ => Err(TreeError::Page(PageError::UnexpectedKind {
+                expected: PageKind::Data,
+                actual: view.header.kind,
+            })),
+        }
+    }
+
+    while cur0.is_some() || cur1.is_some() {
+        // 1. Drain all cache hits on key0 and key1 without touching disk.
+        let mut progressed = true;
+        while progressed {
+            progressed = false;
+            if let Some((p0, e0)) = cur0
+                && let Some(res) = probe_cached(cache, instance_id, p0, e0, key0, &mut on0)
+            {
+                progressed = true;
+                match res {
+                    Ok(Step::Branch(nr, nl)) => cur0 = Some((nr, Some(nl))),
+                    Ok(Step::Leaf(v)) => {
+                        out0 = Some(Ok(v));
+                        cur0 = None;
+                    }
+                    Err(e) => {
+                        out0 = Some(Err(e));
+                        cur0 = None;
+                    }
+                }
+            }
+            if let Some((p1, e1)) = cur1
+                && let Some(res) = probe_cached(cache, instance_id, p1, e1, key1, &mut on1)
+            {
+                progressed = true;
+                match res {
+                    Ok(Step::Branch(nr, nl)) => cur1 = Some((nr, Some(nl))),
+                    Ok(Step::Leaf(v)) => {
+                        out1 = Some(Ok(v));
+                        cur1 = None;
+                    }
+                    Err(e) => {
+                        out1 = Some(Err(e));
+                        cur1 = None;
+                    }
+                }
+            }
+        }
+
+        if cur0.is_none() && cur1.is_none() {
+            break;
+        }
+
+        // 2. Cold miss(es): if one key is at a branch (`lvl != Some(0)`) and the other is at a
+        //    leaf (`lvl == Some(0)`), fetch the branch first so both cold leaves can coalesce!
+        let fetch0 = match (cur0, cur1) {
+            (Some((_, Some(0))), Some((_, l1))) if l1 != Some(0) => false,
+            (Some(_), _) => true,
+            (None, _) => false,
+        };
+        let fetch1 = match (cur0, cur1) {
+            (Some((_, l0)), Some((_, Some(0)))) if l0 != Some(0) => false,
+            (_, Some(_)) => true,
+            (_, None) => false,
+        };
+
+        let same_page = fetch0
+            && fetch1
+            && cur0.unwrap().0 == cur1.unwrap().0;
+
+        if same_page {
+            let (pref, e0) = cur0.unwrap();
+            let (_, e1) = cur1.unwrap();
+            let page_res = store
+                .read_pages(&[pref.id])
+                .map_err(TreeError::Io)
+                .and_then(|mut b| b.outcomes.pop().unwrap().map_err(TreeError::Io));
+            match page_res {
+                Err(e) => {
+                    out0 = Some(Err(TreeError::Io(match e {
+                        TreeError::Io(ref ie) => ie.clone_kind(),
+                        _ => unreachable!(),
+                    })));
+                    out1 = Some(Err(e));
+                    cur0 = None;
+                    cur1 = None;
+                }
+                Ok(page) => {
+                    let mut admit_lvl: Option<u8> = None;
+                    match apply_cold_page(&page, pref, e0, max_next_id, key0, &mut on0) {
+                        Ok((Step::Branch(nr, nl), lvl)) => {
+                            admit_lvl = Some(lvl);
+                            cur0 = Some((nr, Some(nl)));
+                        }
+                        Ok((Step::Leaf(v), lvl)) => {
+                            admit_lvl = Some(lvl);
+                            out0 = Some(Ok(v));
+                            cur0 = None;
+                        }
+                        Err(e) => {
+                            out0 = Some(Err(e));
+                            cur0 = None;
+                        }
+                    }
+                    match apply_cold_page(&page, pref, e1, max_next_id, key1, &mut on1) {
+                        Ok((Step::Branch(nr, nl), lvl)) => {
+                            admit_lvl.get_or_insert(lvl);
+                            cur1 = Some((nr, Some(nl)));
+                        }
+                        Ok((Step::Leaf(v), lvl)) => {
+                            admit_lvl.get_or_insert(lvl);
+                            out1 = Some(Ok(v));
+                            cur1 = None;
+                        }
+                        Err(e) => {
+                            out1 = Some(Err(e));
+                            cur1 = None;
+                        }
+                    }
+                    if let Some(lvl) = admit_lvl {
+                        cache.insert_arc(
+                            CacheKey {
+                                instance_id,
+                                page_id: pref.id,
+                                birth_generation: pref.birth_generation,
+                            },
+                            page,
+                            lvl,
+                        );
+                    }
+                }
+            }
+        } else if fetch0 && fetch1 {
+            let (p0, e0) = cur0.unwrap();
+            let (p1, e1) = cur1.unwrap();
+            let swapped = p1.id < p0.id;
+            let ids = if swapped { [p1.id, p0.id] } else { [p0.id, p1.id] };
+            match store.read_pages(&ids) {
+                Err(e) => {
+                    out0 = Some(Err(TreeError::Io(e.clone_kind())));
+                    out1 = Some(Err(TreeError::Io(e)));
+                    cur0 = None;
+                    cur1 = None;
+                }
+                Ok(mut batch) => {
+                    let second = batch.outcomes.pop().unwrap();
+                    let first = batch.outcomes.pop().unwrap();
+                    let (res0, res1) = if swapped { (second, first) } else { (first, second) };
+                    match res0 {
+                        Err(e) => {
+                            out0 = Some(Err(TreeError::Io(e)));
+                            cur0 = None;
+                        }
+                        Ok(page) => {
+                            match apply_cold_page(&page, p0, e0, max_next_id, key0, &mut on0) {
+                                Ok((Step::Branch(nr, nl), lvl)) => {
+                                    cache.insert_arc(
+                                        CacheKey {
+                                            instance_id,
+                                            page_id: p0.id,
+                                            birth_generation: p0.birth_generation,
+                                        },
+                                        page,
+                                        lvl,
+                                    );
+                                    cur0 = Some((nr, Some(nl)));
+                                }
+                                Ok((Step::Leaf(v), lvl)) => {
+                                    cache.insert_arc(
+                                        CacheKey {
+                                            instance_id,
+                                            page_id: p0.id,
+                                            birth_generation: p0.birth_generation,
+                                        },
+                                        page,
+                                        lvl,
+                                    );
+                                    out0 = Some(Ok(v));
+                                    cur0 = None;
+                                }
+                                Err(e) => {
+                                    out0 = Some(Err(e));
+                                    cur0 = None;
+                                }
+                            }
+                        }
+                    }
+                    match res1 {
+                        Err(e) => {
+                            out1 = Some(Err(TreeError::Io(e)));
+                            cur1 = None;
+                        }
+                        Ok(page) => {
+                            match apply_cold_page(&page, p1, e1, max_next_id, key1, &mut on1) {
+                                Ok((Step::Branch(nr, nl), lvl)) => {
+                                    cache.insert_arc(
+                                        CacheKey {
+                                            instance_id,
+                                            page_id: p1.id,
+                                            birth_generation: p1.birth_generation,
+                                        },
+                                        page,
+                                        lvl,
+                                    );
+                                    cur1 = Some((nr, Some(nl)));
+                                }
+                                Ok((Step::Leaf(v), lvl)) => {
+                                    cache.insert_arc(
+                                        CacheKey {
+                                            instance_id,
+                                            page_id: p1.id,
+                                            birth_generation: p1.birth_generation,
+                                        },
+                                        page,
+                                        lvl,
+                                    );
+                                    out1 = Some(Ok(v));
+                                    cur1 = None;
+                                }
+                                Err(e) => {
+                                    out1 = Some(Err(e));
+                                    cur1 = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if fetch0 {
+            let (p0, e0) = cur0.unwrap();
+            let page_res = store
+                .read_pages(&[p0.id])
+                .map_err(TreeError::Io)
+                .and_then(|mut b| b.outcomes.pop().unwrap().map_err(TreeError::Io));
+            match page_res {
+                Err(e) => {
+                    out0 = Some(Err(e));
+                    cur0 = None;
+                }
+                Ok(page) => match apply_cold_page(&page, p0, e0, max_next_id, key0, &mut on0) {
+                    Ok((Step::Branch(nr, nl), lvl)) => {
+                        cache.insert_arc(
+                            CacheKey {
+                                instance_id,
+                                page_id: p0.id,
+                                birth_generation: p0.birth_generation,
+                            },
+                            page,
+                            lvl,
+                        );
+                        cur0 = Some((nr, Some(nl)));
+                    }
+                    Ok((Step::Leaf(v), lvl)) => {
+                        cache.insert_arc(
+                            CacheKey {
+                                instance_id,
+                                page_id: p0.id,
+                                birth_generation: p0.birth_generation,
+                            },
+                            page,
+                            lvl,
+                        );
+                        out0 = Some(Ok(v));
+                        cur0 = None;
+                    }
+                    Err(e) => {
+                        out0 = Some(Err(e));
+                        cur0 = None;
+                    }
+                },
+            }
+        } else if fetch1 {
+            let (p1, e1) = cur1.unwrap();
+            let page_res = store
+                .read_pages(&[p1.id])
+                .map_err(TreeError::Io)
+                .and_then(|mut b| b.outcomes.pop().unwrap().map_err(TreeError::Io));
+            match page_res {
+                Err(e) => {
+                    out1 = Some(Err(e));
+                    cur1 = None;
+                }
+                Ok(page) => match apply_cold_page(&page, p1, e1, max_next_id, key1, &mut on1) {
+                    Ok((Step::Branch(nr, nl), lvl)) => {
+                        cache.insert_arc(
+                            CacheKey {
+                                instance_id,
+                                page_id: p1.id,
+                                birth_generation: p1.birth_generation,
+                            },
+                            page,
+                            lvl,
+                        );
+                        cur1 = Some((nr, Some(nl)));
+                    }
+                    Ok((Step::Leaf(v), lvl)) => {
+                        cache.insert_arc(
+                            CacheKey {
+                                instance_id,
+                                page_id: p1.id,
+                                birth_generation: p1.birth_generation,
+                            },
+                            page,
+                            lvl,
+                        );
+                        out1 = Some(Ok(v));
+                        cur1 = None;
+                    }
+                    Err(e) => {
+                        out1 = Some(Err(e));
+                        cur1 = None;
+                    }
+                },
+            }
+        }
+    }
+
+    (
+        out0.expect("key0 resolved"),
+        out1.expect("key1 resolved"),
+    )
 }
 
 /// Zero-allocation level-by-level frontier traversal calling `on_leaf(pos, Result<Option<&[u8]>, TreeError>)`
@@ -3025,6 +3510,10 @@ fn split_branch_to_fit(
 }
 
 /// Walk the full tree and compute structural statistics (height, page counts, fill factor).
+///
+/// Milestone 21: Parallelized across all root subtrees (`256` `FanOutPage` subtrees on Format
+/// v3/v4/v5) using scoped work-stealing workers and 256-page (`1 MiB`) ascending-sorted
+/// `read_pages` batches!
 pub fn collect_tree_stats(
     physical_root: PageRef,
     max_next_id: PageId,
@@ -3032,31 +3521,29 @@ pub fn collect_tree_stats(
 ) -> Result<TreeStats, TreeError> {
     let mut stats = TreeStats::default();
     let mut total_occupied = 0u64;
-    let mut stack = vec![physical_root];
 
-    while let Some(page_ref) = stack.pop() {
-        let batch = store.read_pages(&[page_ref.id])?;
-        let page = batch.outcomes.into_iter().next().unwrap()?;
-        if page_kind_fast(&page) == Some(PageKind::FanOut) {
-            let fview = FanOutPageView::decode(&page, Some(page_ref), Some(max_next_id))?;
-            if stats.height == 0 {
-                stats.height = fview.header.tree_level + 1;
-            }
-            total_occupied += fview.header.hi as u64;
-            stats.physical_bytes += PAGE_SIZE as u64;
-            stats.branch_pages += 1;
-            for (_, child_ref, _) in fview.iter_non_null() {
-                stack.push(child_ref);
-            }
-            continue;
+    let root_page = store
+        .read_pages(&[physical_root.id])?
+        .outcomes
+        .into_iter()
+        .next()
+        .unwrap()?;
+
+    let mut work_items: Vec<(PageRef, u8)> = Vec::new();
+    if page_kind_fast(&root_page) == Some(PageKind::FanOut) {
+        let fview = FanOutPageView::decode(&root_page, Some(physical_root), Some(max_next_id))?;
+        stats.height = fview.header.tree_level + 1;
+        total_occupied += fview.header.hi as u64;
+        stats.physical_bytes += PAGE_SIZE as u64;
+        stats.branch_pages += 1;
+        for (_, child_ref, child_lvl) in fview.iter_non_null() {
+            work_items.push((child_ref, child_lvl));
         }
-        let view = KvPageView::decode(&page, Some(page_ref), None, Some(max_next_id))?;
-        if stats.height == 0 {
-            stats.height = view.header.tree_level + 1;
-        }
+    } else {
+        let view = KvPageView::decode(&root_page, Some(physical_root), None, Some(max_next_id))?;
+        stats.height = view.header.tree_level + 1;
         total_occupied += view.occupied_bytes() as u64;
         stats.physical_bytes += PAGE_SIZE as u64;
-
         match view.header.kind {
             PageKind::Data | PageKind::DataV5 => {
                 stats.leaf_pages += 1;
@@ -3070,12 +3557,209 @@ pub fn collect_tree_stats(
             }
             PageKind::Branch | PageKind::BranchV3 => {
                 stats.branch_pages += 1;
-                stack.push(view.header.aux_ref);
+                let child_lvl = view.header.tree_level - 1;
+                work_items.push((view.header.aux_ref, child_lvl));
                 for i in 0..view.len() {
-                    stack.push(view.child_ref_at(i));
+                    work_items.push((view.child_ref_at(i), child_lvl));
                 }
             }
             _ => {}
+        }
+    }
+
+    if !work_items.is_empty() {
+        const LEAF_BATCH: usize = 256;
+        const BRANCH_BATCH: usize = 64;
+
+        let num_workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(1, 12)
+            .min(work_items.len());
+        let cursor = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let first_err: Mutex<Option<TreeError>> = Mutex::new(None);
+        let partials: Mutex<Vec<(TreeStats, u64)>> = Mutex::new(Vec::with_capacity(num_workers));
+
+        std::thread::scope(|s| {
+            for _ in 0..num_workers {
+                s.spawn(|| {
+                    let mut local = TreeStats::default();
+                    let mut local_occ = 0u64;
+                    let mut leaf_batch: Vec<PageRef> = Vec::with_capacity(LEAF_BATCH);
+                    let mut branch_stack: Vec<(PageRef, u8)> = Vec::with_capacity(256);
+                    let mut branch_batch: Vec<(PageRef, u8)> = Vec::with_capacity(BRANCH_BATCH);
+                    let mut pids: Vec<PageId> = Vec::with_capacity(LEAF_BATCH);
+
+                    let flush_leaves = |leaf_batch: &mut Vec<PageRef>,
+                                        pids: &mut Vec<PageId>,
+                                        local: &mut TreeStats,
+                                        local_occ: &mut u64|
+                     -> Result<(), TreeError> {
+                        if leaf_batch.is_empty() {
+                            return Ok(());
+                        }
+                        leaf_batch.sort_unstable_by_key(|r| r.id);
+                        pids.clear();
+                        pids.extend(leaf_batch.iter().map(|r| r.id));
+                        let batch = store.read_pages(pids)?;
+                        for (lref, outcome) in leaf_batch.drain(..).zip(batch.outcomes) {
+                            let page = outcome?;
+                            let view =
+                                KvPageView::decode(&page, Some(lref), None, Some(max_next_id))?;
+                            *local_occ += view.occupied_bytes() as u64;
+                            local.physical_bytes += PAGE_SIZE as u64;
+                            local.leaf_pages += 1;
+                            local.total_entries += view.len() as u64;
+                            for i in 0..view.len() {
+                                let k = view.key_at(i);
+                                view.with_value_at(i, |v| {
+                                    local.logical_bytes +=
+                                        (k.path.packed_len() + 1 + v.len()) as u64;
+                                });
+                            }
+                        }
+                        Ok(())
+                    };
+
+                    let mut run = || -> Result<(), TreeError> {
+                        while !abort.load(Ordering::Relaxed) {
+                            let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                            if idx >= work_items.len() {
+                                break;
+                            }
+                            let (sub_ref, sub_lvl) = work_items[idx];
+                            if sub_lvl == 0 {
+                                leaf_batch.push(sub_ref);
+                                if leaf_batch.len() >= LEAF_BATCH {
+                                    flush_leaves(
+                                        &mut leaf_batch,
+                                        &mut pids,
+                                        &mut local,
+                                        &mut local_occ,
+                                    )?;
+                                }
+                                continue;
+                            }
+                            branch_stack.push((sub_ref, sub_lvl));
+                            while !branch_stack.is_empty() && !abort.load(Ordering::Relaxed) {
+                                branch_batch.clear();
+                                while branch_batch.len() < BRANCH_BATCH {
+                                    let Some(item) = branch_stack.pop() else {
+                                        break;
+                                    };
+                                    branch_batch.push(item);
+                                }
+                                branch_batch.sort_unstable_by_key(|(r, _)| r.id);
+                                pids.clear();
+                                pids.extend(branch_batch.iter().map(|(r, _)| r.id));
+                                let batch = store.read_pages(&pids)?;
+                                for ((bref, _), outcome) in
+                                    branch_batch.drain(..).zip(batch.outcomes)
+                                {
+                                    let page = outcome?;
+                                    if page_kind_fast(&page) == Some(PageKind::FanOut) {
+                                        let fview = FanOutPageView::decode(
+                                            &page,
+                                            Some(bref),
+                                            Some(max_next_id),
+                                        )?;
+                                        local_occ += fview.header.hi as u64;
+                                        local.physical_bytes += PAGE_SIZE as u64;
+                                        local.branch_pages += 1;
+                                        for (_, cref, clvl) in fview.iter_non_null() {
+                                            if clvl == 0 {
+                                                leaf_batch.push(cref);
+                                                if leaf_batch.len() >= LEAF_BATCH {
+                                                    flush_leaves(
+                                                        &mut leaf_batch,
+                                                        &mut pids,
+                                                        &mut local,
+                                                        &mut local_occ,
+                                                    )?;
+                                                }
+                                            } else {
+                                                branch_stack.push((cref, clvl));
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    let view = KvPageView::decode(
+                                        &page,
+                                        Some(bref),
+                                        None,
+                                        Some(max_next_id),
+                                    )?;
+                                    local_occ += view.occupied_bytes() as u64;
+                                    local.physical_bytes += PAGE_SIZE as u64;
+                                    match view.header.kind {
+                                        PageKind::Branch | PageKind::BranchV3 => {
+                                            local.branch_pages += 1;
+                                            let clvl = view.header.tree_level - 1;
+                                            if clvl == 0 {
+                                                leaf_batch.push(view.header.aux_ref);
+                                                for i in 0..view.len() {
+                                                    leaf_batch.push(view.child_ref_at(i));
+                                                    if leaf_batch.len() >= LEAF_BATCH {
+                                                        flush_leaves(
+                                                            &mut leaf_batch,
+                                                            &mut pids,
+                                                            &mut local,
+                                                            &mut local_occ,
+                                                        )?;
+                                                    }
+                                                }
+                                            } else {
+                                                branch_stack.push((view.header.aux_ref, clvl));
+                                                for i in 0..view.len() {
+                                                    branch_stack.push((view.child_ref_at(i), clvl));
+                                                }
+                                            }
+                                        }
+                                        PageKind::Data | PageKind::DataV5 => {
+                                            local.leaf_pages += 1;
+                                            local.total_entries += view.len() as u64;
+                                            for i in 0..view.len() {
+                                                let k = view.key_at(i);
+                                                view.with_value_at(i, |v| {
+                                                    local.logical_bytes +=
+                                                        (k.path.packed_len() + 1 + v.len()) as u64;
+                                                });
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        flush_leaves(&mut leaf_batch, &mut pids, &mut local, &mut local_occ)?;
+                        Ok(())
+                    };
+
+                    match run() {
+                        Ok(()) => partials.lock().unwrap().push((local, local_occ)),
+                        Err(e) => {
+                            abort.store(true, Ordering::Relaxed);
+                            let mut g = first_err.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+        for (p, occ) in partials.into_inner().unwrap() {
+            stats.leaf_pages += p.leaf_pages;
+            stats.branch_pages += p.branch_pages;
+            stats.total_entries += p.total_entries;
+            stats.physical_bytes += p.physical_bytes;
+            stats.logical_bytes += p.logical_bytes;
+            total_occupied += occ;
         }
     }
 

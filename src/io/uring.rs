@@ -113,6 +113,7 @@ pub struct UringCapabilities {
     pub use_fixed_fd: bool,
     pub use_fixed_buf: bool,
     pub use_coop_taskrun: bool,
+    pub use_hugepage_advise: bool,
 }
 
 /// Copy one 4 KiB page directly from the registered `io_uring` fixed read slab into a freshly
@@ -149,6 +150,8 @@ struct UringWorker {
     use_fixed_buf: bool,
     /// True if `IORING_SETUP_COOP_TASKRUN` was accepted by the kernel (Linux >= 5.19).
     use_coop_taskrun: bool,
+    /// True if `madvise(MADV_HUGEPAGE)` succeeded on the pre-registered `ReadFixed` page slab.
+    use_hugepage_advise: bool,
     /// Reusable per-call scratch vectors avoiding heap alloc/free churn on every `read_pages` /
     /// `write_pages` batch.
     runs: Vec<IoRun>,
@@ -218,13 +221,25 @@ impl UringWorker {
         .map_err(|e| IoError::DirectIoUnsupported(format!("io_uring setup failed: {e}")))?;
 
         let mut pool = vec![AlignedPage::zeroed(); depth as usize].into_boxed_slice();
+        let pool_bytes = (depth as usize) * PAGE_SIZE;
+        // Milestone 21: Best-effort `MADV_HUGEPAGE` on the contiguous 4 KiB-aligned `ReadFixed`
+        // DMA slab (`>= 256 KiB`) to reduce dTLB misses during coalesced `O_DIRECT` I/O. Ignores
+        // `EINVAL`/unsupported cleanly on kernels with THP disabled.
+        let use_hugepage_advise = if pool_bytes >= 256 * 1024 {
+            // SAFETY: `pool` is a valid, 4,096-byte-aligned heap allocation of exact byte length
+            // `pool_bytes`; `MADV_HUGEPAGE` is an advisory hint that never invalidates contents
+            // or pointers.
+            unsafe { libc::madvise(pool.as_mut_ptr().cast(), pool_bytes, libc::MADV_HUGEPAGE) == 0 }
+        } else {
+            false
+        };
         let use_fixed_fd = ring.submitter().register_files(&[raw_fd]).is_ok();
 
         // Register the entire contiguous aligned page pool as fixed buffer index 0.
         // Gracefully fall back if unprivileged RLIMIT_MEMLOCK is tight.
         let iov = libc::iovec {
             iov_base: pool.as_mut_ptr().cast(),
-            iov_len: (depth as usize) * PAGE_SIZE,
+            iov_len: pool_bytes,
         };
         // SAFETY: `pool` is heap-allocated, stable for the worker's lifetime, and declared
         // after `ring` so `ring` is dropped (unregistering kernel pins) before `pool` frees;
@@ -239,6 +254,7 @@ impl UringWorker {
             use_fixed_fd,
             use_fixed_buf,
             use_coop_taskrun,
+            use_hugepage_advise,
             runs: Vec::with_capacity(depth as usize),
             resubs: Vec::new(),
             split_runs: Vec::new(),
@@ -523,6 +539,7 @@ impl IoUringDirectStore {
             use_fixed_fd: w.use_fixed_fd,
             use_fixed_buf: w.use_fixed_buf,
             use_coop_taskrun: w.use_coop_taskrun,
+            use_hugepage_advise: w.use_hugepage_advise,
         })
     }
 

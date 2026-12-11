@@ -15,7 +15,9 @@ use spawned_concurrency::threads::{
 };
 use thiserror::Error;
 
-use crate::alloc::{AllocError, AuditReport, EpochAllocator, audit_partition};
+use crate::alloc::{
+    AllocError, AuditReport, EpochAllocator, audit_partition, audit_partition_with_stats,
+};
 use crate::bulk::{
     BulkConfig, BulkError, BulkLoadStats, BulkRecord, bulk_load_into_store,
     bulk_load_v3_into_store, bulk_load_v4_dual_into_store, bulk_load_v5_dual_into_store,
@@ -5063,75 +5065,252 @@ impl Database {
     /// `state_root` from scratch off the durable Format v2 flat CoW pages in **constant `O(1/4096)`
     /// streaming RAM** (~1–8 MiB even on a 500 GB mainnet DB!), verifying 100% bit-for-bit agreement
     /// with `durable_head().state_root` and every stored `AccountState.storage_root`.
+    /// Recompute canonical Ethereum `state_root` and verify every contract's `storage_root`
+    /// directly from flat disk pages (`physical_root`), bypassing RAM caches.
+    ///
+    /// Milestone 21: On Format v3/v4/v5 `FanOutPage` roots (where each of the 256 subtrees owns
+    /// 16 disjoint `D = 3` buckets and no contract ever spans two subtrees), parallelizes across
+    /// all non-empty subtrees using scoped work-stealing workers + 256-page (`1 MiB`) batched
+    /// `io_uring` leaf reads!
     pub fn verify_inline_merkle_v2(&self) -> Result<H256> {
         let disk = self.inner.ring.load().disk.clone();
         let num_buckets = 1usize << (DEFAULT_STATE_ANCHOR_DEPTH * 4);
         let mut level3: Vec<SubtreeSummary> = vec![SubtreeSummary::Empty; num_buckets];
-        let mut cur_bucket: Option<usize> = None;
-        let mut cur_bucket_accts: Vec<(NibblePath, AccountState)> = Vec::new();
-        let mut cur_acct: Option<(NibblePath, AccountHash, FlatAccountRow)> = None;
-        let mut cur_acct_slots: Vec<(NibblePath, U256)> = Vec::new();
 
-        let flush_acct = |cur_acct: &mut Option<(NibblePath, AccountHash, FlatAccountRow)>,
-                          cur_acct_slots: &mut Vec<(NibblePath, U256)>,
-                          cur_bucket_accts: &mut Vec<(NibblePath, AccountState)>|
-         -> Result<()> {
-            if let Some((path, acct, row)) = cur_acct.take() {
-                let actual_sroot = compute_root_from_sorted_slots(cur_acct_slots);
-                cur_acct_slots.clear();
-                if actual_sroot != row.account.storage_root {
-                    return Err(DbError::Diff(DiffError::StorageRootMismatch {
-                        account: acct,
-                        expected: row.account.storage_root,
-                        actual: actual_sroot,
-                    }));
-                }
-                cur_bucket_accts.push((path, row.account));
-            }
-            Ok(())
-        };
-
-        tree::visit_all_entries_streaming(
+        let (subtrees, is_fanout_root) = tree::collect_root_subtrees(
             disk.physical_root,
             disk.next_id,
             self.inner.store.as_ref(),
-            |key, val| -> Result<()> {
-                match key.tag {
-                    KeyTag::FlatAccount => {
-                        flush_acct(&mut cur_acct, &mut cur_acct_slots, &mut cur_bucket_accts)?;
-                        let row = FlatAccountRow::decode(val)?;
-                        let acct = AccountHash(key.path.prefix_h256().expect("64-nibble account"));
-                        let b_idx =
-                            bucket_index_from_path(&key.path, DEFAULT_STATE_ANCHOR_DEPTH);
-                        if let Some(prev_b) = cur_bucket
-                            && prev_b != b_idx
-                        {
-                            level3[prev_b] =
-                                compute_summary_from_sorted_accounts(&cur_bucket_accts);
-                            cur_bucket_accts.clear();
-                        }
-                        cur_bucket = Some(b_idx);
-                        cur_acct = Some((key.path, acct, row));
-                    }
-                    KeyTag::FlatStorage => {
-                        if let Some((_, owner_acct, owner_row)) = cur_acct {
-                            let row = FlatStorageRow::decode(val)?;
-                            if key.path.prefix_h256() == Some(owner_acct.0)
-                                && row.storage_generation == owner_row.storage_generation
-                            {
-                                cur_acct_slots.push((key.path.slice(64, 128), row.value));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                Ok(())
-            },
         )?;
 
-        flush_acct(&mut cur_acct, &mut cur_acct_slots, &mut cur_bucket_accts)?;
-        if let Some(prev_b) = cur_bucket {
-            level3[prev_b] = compute_summary_from_sorted_accounts(&cur_bucket_accts);
+        if is_fanout_root && subtrees.len() > 1 {
+            let num_workers = std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(4)
+                .clamp(1, 12)
+                .min(subtrees.len());
+            let cursor = AtomicUsize::new(0);
+            let abort = AtomicBool::new(false);
+            let first_err: Mutex<Option<DbError>> = Mutex::new(None);
+            let partial_buckets: Mutex<Vec<Vec<(usize, SubtreeSummary)>>> =
+                Mutex::new(Vec::with_capacity(num_workers));
+            let store = self.inner.store.as_ref();
+
+            std::thread::scope(|s| {
+                for _ in 0..num_workers {
+                    s.spawn(|| {
+                        let mut local_l3: Vec<(usize, SubtreeSummary)> = Vec::new();
+                        let mut cur_bucket_accts: Vec<(NibblePath, AccountState)> = Vec::new();
+                        let mut cur_acct_slots: Vec<(NibblePath, U256)> = Vec::new();
+
+                        let flush_acct =
+                            |cur_acct: &mut Option<(NibblePath, AccountHash, FlatAccountRow)>,
+                             cur_acct_slots: &mut Vec<(NibblePath, U256)>,
+                             cur_bucket_accts: &mut Vec<(NibblePath, AccountState)>|
+                             -> Result<()> {
+                                if let Some((path, acct, row)) = cur_acct.take() {
+                                    let actual_sroot =
+                                        compute_root_from_sorted_slots(cur_acct_slots);
+                                    cur_acct_slots.clear();
+                                    if actual_sroot != row.account.storage_root {
+                                        return Err(DbError::Diff(
+                                            DiffError::StorageRootMismatch {
+                                                account: acct,
+                                                expected: row.account.storage_root,
+                                                actual: actual_sroot,
+                                            },
+                                        ));
+                                    }
+                                    cur_bucket_accts.push((path, row.account));
+                                }
+                                Ok(())
+                            };
+
+                        let mut run = || -> Result<()> {
+                            while !abort.load(Ordering::Relaxed) {
+                                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                                if idx >= subtrees.len() {
+                                    break;
+                                }
+                                let (sub_ref, sub_lvl) = subtrees[idx];
+                                let mut cur_bucket: Option<usize> = None;
+                                let mut cur_acct: Option<(
+                                    NibblePath,
+                                    AccountHash,
+                                    FlatAccountRow,
+                                )> = None;
+                                cur_bucket_accts.clear();
+                                cur_acct_slots.clear();
+
+                                tree::visit_subtree_streaming(
+                                    sub_ref,
+                                    sub_lvl,
+                                    disk.next_id,
+                                    store,
+                                    |key, val| -> Result<()> {
+                                        if abort.load(Ordering::Relaxed) {
+                                            return Ok(());
+                                        }
+                                        match key.tag {
+                                            KeyTag::FlatAccount => {
+                                                flush_acct(
+                                                    &mut cur_acct,
+                                                    &mut cur_acct_slots,
+                                                    &mut cur_bucket_accts,
+                                                )?;
+                                                let row = FlatAccountRow::decode(val)?;
+                                                let acct = AccountHash(
+                                                    key.path
+                                                        .prefix_h256()
+                                                        .expect("64-nibble account"),
+                                                );
+                                                let b_idx = bucket_index_from_path(
+                                                    &key.path,
+                                                    DEFAULT_STATE_ANCHOR_DEPTH,
+                                                );
+                                                if let Some(prev_b) = cur_bucket
+                                                    && prev_b != b_idx
+                                                {
+                                                    local_l3.push((
+                                                        prev_b,
+                                                        compute_summary_from_sorted_accounts(
+                                                            &cur_bucket_accts,
+                                                        ),
+                                                    ));
+                                                    cur_bucket_accts.clear();
+                                                }
+                                                cur_bucket = Some(b_idx);
+                                                cur_acct = Some((key.path, acct, row));
+                                            }
+                                            KeyTag::FlatStorage => {
+                                                if let Some((_, owner_acct, owner_row)) = cur_acct {
+                                                    let row = FlatStorageRow::decode(val)?;
+                                                    if key.path.prefix_h256() == Some(owner_acct.0)
+                                                        && row.storage_generation
+                                                            == owner_row.storage_generation
+                                                    {
+                                                        cur_acct_slots.push((
+                                                            key.path.slice(64, 128),
+                                                            row.value,
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                        Ok(())
+                                    },
+                                )?;
+
+                                if abort.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                flush_acct(
+                                    &mut cur_acct,
+                                    &mut cur_acct_slots,
+                                    &mut cur_bucket_accts,
+                                )?;
+                                if let Some(prev_b) = cur_bucket {
+                                    local_l3.push((
+                                        prev_b,
+                                        compute_summary_from_sorted_accounts(&cur_bucket_accts),
+                                    ));
+                                    cur_bucket_accts.clear();
+                                }
+                            }
+                            Ok(())
+                        };
+
+                        match run() {
+                            Ok(()) => partial_buckets.lock().unwrap().push(local_l3),
+                            Err(e) => {
+                                abort.store(true, Ordering::Relaxed);
+                                let mut g = first_err.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            if let Some(err) = first_err.into_inner().unwrap() {
+                return Err(err);
+            }
+            for batch in partial_buckets.into_inner().unwrap() {
+                for (b_idx, summary) in batch {
+                    level3[b_idx] = summary;
+                }
+            }
+        } else {
+            let mut cur_bucket: Option<usize> = None;
+            let mut cur_bucket_accts: Vec<(NibblePath, AccountState)> = Vec::new();
+            let mut cur_acct: Option<(NibblePath, AccountHash, FlatAccountRow)> = None;
+            let mut cur_acct_slots: Vec<(NibblePath, U256)> = Vec::new();
+
+            let flush_acct = |cur_acct: &mut Option<(NibblePath, AccountHash, FlatAccountRow)>,
+                              cur_acct_slots: &mut Vec<(NibblePath, U256)>,
+                              cur_bucket_accts: &mut Vec<(NibblePath, AccountState)>|
+             -> Result<()> {
+                if let Some((path, acct, row)) = cur_acct.take() {
+                    let actual_sroot = compute_root_from_sorted_slots(cur_acct_slots);
+                    cur_acct_slots.clear();
+                    if actual_sroot != row.account.storage_root {
+                        return Err(DbError::Diff(DiffError::StorageRootMismatch {
+                            account: acct,
+                            expected: row.account.storage_root,
+                            actual: actual_sroot,
+                        }));
+                    }
+                    cur_bucket_accts.push((path, row.account));
+                }
+                Ok(())
+            };
+
+            tree::visit_all_entries_streaming(
+                disk.physical_root,
+                disk.next_id,
+                self.inner.store.as_ref(),
+                |key, val| -> Result<()> {
+                    match key.tag {
+                        KeyTag::FlatAccount => {
+                            flush_acct(&mut cur_acct, &mut cur_acct_slots, &mut cur_bucket_accts)?;
+                            let row = FlatAccountRow::decode(val)?;
+                            let acct =
+                                AccountHash(key.path.prefix_h256().expect("64-nibble account"));
+                            let b_idx =
+                                bucket_index_from_path(&key.path, DEFAULT_STATE_ANCHOR_DEPTH);
+                            if let Some(prev_b) = cur_bucket
+                                && prev_b != b_idx
+                            {
+                                level3[prev_b] =
+                                    compute_summary_from_sorted_accounts(&cur_bucket_accts);
+                                cur_bucket_accts.clear();
+                            }
+                            cur_bucket = Some(b_idx);
+                            cur_acct = Some((key.path, acct, row));
+                        }
+                        KeyTag::FlatStorage => {
+                            if let Some((_, owner_acct, owner_row)) = cur_acct {
+                                let row = FlatStorageRow::decode(val)?;
+                                if key.path.prefix_h256() == Some(owner_acct.0)
+                                    && row.storage_generation == owner_row.storage_generation
+                                {
+                                    cur_acct_slots.push((key.path.slice(64, 128), row.value));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                },
+            )?;
+
+            flush_acct(&mut cur_acct, &mut cur_acct_slots, &mut cur_bucket_accts)?;
+            if let Some(prev_b) = cur_bucket {
+                level3[prev_b] = compute_summary_from_sorted_accounts(&cur_bucket_accts);
+            }
         }
 
         let actual_state_root =
@@ -5518,33 +5697,118 @@ impl Database {
             ))));
         }
 
-        // 3. On Format v4, decode EVERY pure-anchor payload in `merkle_root` directly from disk.
-        let mut merkle_anchors_verified = 0u64;
-        if !disk.merkle_root.is_null() {
-            tree::visit_all_entries_streaming(
+        // 3. On Format v4/v5, decode EVERY pure-anchor payload in `merkle_root` directly from disk
+        //    in parallel across all root subtrees (256 `FanOutPage` subtrees + 256-page batches!).
+        let merkle_anchors_verified = if !disk.merkle_root.is_null() {
+            let (m_subtrees, _) = tree::collect_root_subtrees(
                 disk.merkle_root,
                 disk.next_id,
                 self.inner.store.as_ref(),
-                |key, val| -> Result<()> {
-                    match key.tag {
-                        KeyTag::StateMerkleAnchor => {
-                            let _ = SubtreeSummary::decode(val)?;
-                            merkle_anchors_verified += 1;
-                        }
-                        KeyTag::StorageMerkleAnchor => {
-                            let _ = SubtreeSummary::decode_storage(val)?;
-                            merkle_anchors_verified += 1;
-                        }
-                        other => {
-                            return Err(DbError::Io(IoError::Injected(format!(
-                                "scrub found unexpected key tag {other:?} inside Format v4 merkle_root"
-                            ))));
-                        }
-                    }
-                    Ok(())
-                },
             )?;
-        }
+            let total_verified = AtomicU64::new(0);
+            if m_subtrees.len() > 1 {
+                let num_workers = std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(4)
+                    .clamp(1, 12)
+                    .min(m_subtrees.len());
+                let cursor = AtomicUsize::new(0);
+                let abort = AtomicBool::new(false);
+                let first_err: Mutex<Option<DbError>> = Mutex::new(None);
+                let store = self.inner.store.as_ref();
+
+                std::thread::scope(|s| {
+                    for _ in 0..num_workers {
+                        s.spawn(|| {
+                            let mut local_count = 0u64;
+                            let mut run = || -> Result<()> {
+                                while !abort.load(Ordering::Relaxed) {
+                                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= m_subtrees.len() {
+                                        break;
+                                    }
+                                    let (sub_ref, sub_lvl) = m_subtrees[idx];
+                                    tree::visit_subtree_streaming(
+                                        sub_ref,
+                                        sub_lvl,
+                                        disk.next_id,
+                                        store,
+                                        |key, val| -> Result<()> {
+                                            if abort.load(Ordering::Relaxed) {
+                                                return Ok(());
+                                            }
+                                            match key.tag {
+                                                KeyTag::StateMerkleAnchor => {
+                                                    let _ = SubtreeSummary::decode(val)?;
+                                                    local_count += 1;
+                                                }
+                                                KeyTag::StorageMerkleAnchor => {
+                                                    let _ = SubtreeSummary::decode_storage(val)?;
+                                                    local_count += 1;
+                                                }
+                                                other => {
+                                                    return Err(DbError::Io(IoError::Injected(
+                                                        format!(
+                                                            "scrub found unexpected key tag {other:?} inside Format v4/v5 merkle_root"
+                                                        ),
+                                                    )));
+                                                }
+                                            }
+                                            Ok(())
+                                        },
+                                    )?;
+                                }
+                                Ok(())
+                            };
+                            match run() {
+                                Ok(()) => {
+                                    total_verified.fetch_add(local_count, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    abort.store(true, Ordering::Relaxed);
+                                    let mut g = first_err.lock().unwrap();
+                                    if g.is_none() {
+                                        *g = Some(e);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Some(err) = first_err.into_inner().unwrap() {
+                    return Err(err);
+                }
+            } else {
+                let mut count = 0u64;
+                tree::visit_all_entries_streaming(
+                    disk.merkle_root,
+                    disk.next_id,
+                    self.inner.store.as_ref(),
+                    |key, val| -> Result<()> {
+                        match key.tag {
+                            KeyTag::StateMerkleAnchor => {
+                                let _ = SubtreeSummary::decode(val)?;
+                                count += 1;
+                            }
+                            KeyTag::StorageMerkleAnchor => {
+                                let _ = SubtreeSummary::decode_storage(val)?;
+                                count += 1;
+                            }
+                            other => {
+                                return Err(DbError::Io(IoError::Injected(format!(
+                                    "scrub found unexpected key tag {other:?} inside Format v4/v5 merkle_root"
+                                ))));
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+                total_verified.store(count, Ordering::Relaxed);
+            }
+            total_verified.load(Ordering::Relaxed)
+        } else {
+            0u64
+        };
         drop(ckpt);
 
         // 4. On Format v2–v4, recompute canonical Yellow Paper state_root from flat disk pages!
@@ -5589,6 +5853,26 @@ impl Database {
             merkle_root: disk.merkle_root,
         };
         Ok(audit_partition(self.inner.store.as_ref(), &root)?)
+    }
+
+    /// Milestone 21: Single-pass parallel `[2, next_id)` allocator partition audit + `TreeStats`
+    /// collection (used by `ethrexdb-verify` to avoid scanning `physical_root` twice!).
+    pub fn audit_allocator_and_stats(&self) -> Result<(AuditReport, TreeStats)> {
+        let ckpt = self.inner.lock_ckpt()?;
+        let disk = self.inner.ring.load().disk.clone();
+        let root = RootPage {
+            generation: disk.generation,
+            db_uuid: ckpt.db_uuid,
+            genesis_hash: ckpt.genesis_hash,
+            block_number: disk.block.number,
+            block_hash: disk.block.hash,
+            state_root: disk.block.state_root,
+            physical_root: disk.physical_root,
+            free_list_head: disk.free_list_head,
+            next_id: disk.next_id,
+            merkle_root: disk.merkle_root,
+        };
+        Ok(audit_partition_with_stats(self.inner.store.as_ref(), &root)?)
     }
 
     /// Inspect current durable tree shape and fill factor (flat tree in Format v4).
@@ -6287,40 +6571,34 @@ impl ReadSnapshot {
                     return Ok(val);
                 }
 
-                // Cold OwnerGen miss: coalesce `[FlatAccount(a), FlatStorage(a, s)]` into ONE
-                // `multi_get_with_jump` traversal (1 co-located page read on Format v2 small
-                // contracts, or 1 single batched `io_uring_enter` round across 2 pages!).
-                let pair_keys = [DbKey::flat_account(a), DbKey::flat_storage(a, s)];
-                let mut acct_res: Result<Option<FlatAccountRow>> = Ok(None);
-                let mut slot_res: Result<Option<FlatStorageRow>> = Ok(None);
-                let _ = tree::multi_get_with_jump(
+                // Cold OwnerGen miss: coalesce `[FlatAccount(a), FlatStorage(a, s)]` via stack-only
+                // zero-heap-alloc `point_get_pair_with_jump` (1 co-located page read on small
+                // contracts, or 1 single ascending `io_uring_enter` round across 2 pages!).
+                let acct_key = DbKey::flat_account(a);
+                let slot_key = DbKey::flat_storage(a, s);
+                let (acct_tree_res, slot_tree_res) = tree::point_get_pair_with_jump(
                     self.published.disk.physical_root,
                     self.published.disk.next_id,
-                    &pair_keys,
+                    &acct_key,
+                    &slot_key,
                     self.store.as_ref(),
                     &self.cache,
                     self.jump_table.as_deref(),
-                    |idx, res| {
-                        if idx == 0 {
-                            acct_res = match res {
-                                Ok(Some(bytes)) => {
-                                    FlatAccountRow::decode(bytes).map(Some).map_err(DbError::from)
-                                }
-                                Ok(None) => Ok(None),
-                                Err(e) => Err(DbError::Tree(e)),
-                            };
-                        } else {
-                            slot_res = match res {
-                                Ok(Some(bytes)) => {
-                                    FlatStorageRow::decode(bytes).map(Some).map_err(DbError::from)
-                                }
-                                Ok(None) => Ok(None),
-                                Err(e) => Err(DbError::Tree(e)),
-                            };
-                        }
+                    |opt| match opt {
+                        Some(bytes) => FlatAccountRow::decode(bytes)
+                            .map(Some)
+                            .map_err(DbError::from),
+                        None => Ok(None),
+                    },
+                    |opt| match opt {
+                        Some(bytes) => FlatStorageRow::decode(bytes)
+                            .map(Some)
+                            .map_err(DbError::from),
+                        None => Ok(None),
                     },
                 );
-                let owner_row = acct_res?;
+                let owner_row = acct_tree_res.map_err(DbError::Tree)??;
+                let slot_res = slot_tree_res.map_err(DbError::Tree)?;
                 let og = owner_row.map(|r| r.storage_generation);
                 if row_cache_on {
                     self.row_cache.insert_owner_gen(disk_gen, a, og);

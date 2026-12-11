@@ -1,14 +1,17 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use thiserror::Error;
 
 use crate::io::{IoError, PageStore};
 use crate::page::{
     AlignedPage, FanOutPageView, FreeExtent, FreeListPage, KvPageView, MAX_EXTENTS_PER_PAGE,
-    PageError, PageId, PageKind, PageRef, RootPage, page_kind_fast,
+    PAGE_SIZE, PageError, PageId, PageKind, PageRef, RootPage, page_kind_fast,
 };
+use crate::tree::TreeStats;
 
 #[derive(Debug, Error)]
 pub enum AllocError {
@@ -407,74 +410,407 @@ pub struct AuditReport {
 
 /// Offline/post-recovery full partition audit verifying that `[2, next_id)` is partitioned
 /// disjointly into `live_tree_pages ∪ free_list_meta_pages ∪ recorded_free_extents`.
+///
+/// Milestone 21: Uses a compact lock-free `AtomicU64` page-ID bitmap (`~4 MiB` for 130 GiB / 34M
+/// pages vs `~1.5 GiB` `HashSet<PageId>`) and parallel work-stealing across all root subtrees
+/// (up to `512` subtrees across `FanOutPage` `physical_root` + `merkle_root`) with 256-page
+/// (`1 MiB`) ascending-sorted `read_pages` batches!
 pub fn audit_partition(store: &dyn PageStore, root: &RootPage) -> Result<AuditReport, AllocError> {
-    let mut seen: HashSet<PageId> = HashSet::new();
-    let mut live_tree_pages = 0u64;
-    let mut total_entries = 0u64;
-    let mut tree_height = 0u8;
+    let (report, _) = audit_partition_inner(store, root, false)?;
+    Ok(report)
+}
 
-    // 1. Walk entire live tree from physical_root (and dedicated merkle_root in Format v4).
-    let mut stack: Vec<(PageRef, Option<u8>)> = vec![(root.physical_root, None)];
-    if !root.merkle_root.is_null() {
-        stack.push((root.merkle_root, None));
+/// Single-pass parallel partition audit + `physical_root` `TreeStats` collection (eliminates the
+/// redundant second full-DB scan in `ethrexdb-verify`).
+pub fn audit_partition_with_stats(
+    store: &dyn PageStore,
+    root: &RootPage,
+) -> Result<(AuditReport, TreeStats), AllocError> {
+    audit_partition_inner(store, root, true)
+}
+
+#[inline]
+fn bitmap_mark_seen(seen: &[AtomicU64], pid: PageId) -> bool {
+    let word_idx = (pid >> 6) as usize;
+    let bit = 1u64 << (pid & 63);
+    (seen[word_idx].fetch_or(bit, Ordering::Relaxed) & bit) == 0
+}
+
+#[derive(Default)]
+struct SubtreeAuditAccum {
+    live_tree_pages: u64,
+    total_entries: u64,
+    phys_leaf_pages: u64,
+    phys_branch_pages: u64,
+    phys_total_entries: u64,
+    phys_physical_bytes: u64,
+    phys_logical_bytes: u64,
+    phys_occupied_bytes: u64,
+}
+
+fn audit_partition_inner(
+    store: &dyn PageStore,
+    root: &RootPage,
+    compute_stats: bool,
+) -> Result<(AuditReport, TreeStats), AllocError> {
+    if root.next_id < 2 || root.next_id > (1u64 << 34) {
+        return Err(AllocError::PageOutOfRange(root.next_id, root.next_id));
     }
-    while let Some((page_ref, expected_level)) = stack.pop() {
-        if page_ref.id < 2 || page_ref.id >= root.next_id {
-            return Err(AllocError::PageOutOfRange(page_ref.id, root.next_id));
+
+    let num_words = (root.next_id as usize).div_ceil(64);
+    let seen: Vec<AtomicU64> = (0..num_words).map(|_| AtomicU64::new(0)).collect();
+
+    let mut total_accum = SubtreeAuditAccum::default();
+    let mut tree_height = 0u8;
+    let mut phys_height = 0u8;
+
+    // 1. Decode root page(s) (`physical_root` and optional Format v4/v5 `merkle_root`) upfront
+    //    and collect all top-level child subtrees `(child_ref, expected_level, is_physical)`.
+    let mut root_refs: Vec<(PageRef, bool)> = vec![(root.physical_root, true)];
+    if !root.merkle_root.is_null() {
+        root_refs.push((root.merkle_root, false));
+    }
+    let mut work_items: Vec<(PageRef, u8, bool)> = Vec::new();
+
+    for (root_ref, is_physical) in root_refs {
+        if root_ref.id < 2 || root_ref.id >= root.next_id {
+            return Err(AllocError::PageOutOfRange(root_ref.id, root.next_id));
         }
-        if !seen.insert(page_ref.id) {
-            return Err(AllocError::DuplicateOwnership(page_ref.id));
+        if !bitmap_mark_seen(&seen, root_ref.id) {
+            return Err(AllocError::DuplicateOwnership(root_ref.id));
         }
-        let batch = store.read_pages(&[page_ref.id])?;
-        let page = batch.outcomes.into_iter().next().unwrap()?;
+        let page = store
+            .read_pages(&[root_ref.id])?
+            .outcomes
+            .into_iter()
+            .next()
+            .unwrap()?;
         if page_kind_fast(&page) == Some(PageKind::FanOut) {
-            let fview = FanOutPageView::decode(&page, Some(page_ref), Some(root.next_id))?;
+            let fview = FanOutPageView::decode(&page, Some(root_ref), Some(root.next_id))?;
             let lvl = fview.header.tree_level;
-            if let Some(exp) = expected_level {
-                if lvl != exp {
-                    return Err(AllocError::InvalidChildLevel {
-                        parent: exp + 1,
-                        child: lvl,
-                    });
+            tree_height = tree_height.max(lvl + 1);
+            total_accum.live_tree_pages += 1;
+            if is_physical {
+                phys_height = lvl + 1;
+                if compute_stats {
+                    total_accum.phys_branch_pages += 1;
+                    total_accum.phys_physical_bytes += PAGE_SIZE as u64;
+                    total_accum.phys_occupied_bytes += fview.header.hi as u64;
                 }
-            } else {
-                tree_height = tree_height.max(lvl + 1);
             }
-            live_tree_pages += 1;
             for (_, child_ref, child_lvl) in fview.iter_non_null() {
-                stack.push((child_ref, Some(child_lvl)));
-            }
-            continue;
-        }
-        let view = KvPageView::decode(&page, Some(page_ref), None, Some(root.next_id))?;
-        let lvl = view.header.tree_level;
-        if let Some(exp) = expected_level {
-            if lvl != exp {
-                return Err(AllocError::InvalidChildLevel {
-                    parent: exp + 1,
-                    child: lvl,
-                });
+                work_items.push((child_ref, child_lvl, is_physical));
             }
         } else {
+            let view = KvPageView::decode(&page, Some(root_ref), None, Some(root.next_id))?;
+            let lvl = view.header.tree_level;
             tree_height = tree_height.max(lvl + 1);
-        }
-        live_tree_pages += 1;
-        match view.header.kind {
-            PageKind::Data | PageKind::DataV5 => {
-                total_entries += view.len() as u64;
-            }
-            PageKind::Branch | PageKind::BranchV3 => {
-                let child_lvl = lvl - 1;
-                stack.push((view.header.aux_ref, Some(child_lvl)));
-                for i in 0..view.len() {
-                    stack.push((view.child_ref_at(i), Some(child_lvl)));
+            total_accum.live_tree_pages += 1;
+            if is_physical {
+                phys_height = lvl + 1;
+                if compute_stats {
+                    total_accum.phys_physical_bytes += PAGE_SIZE as u64;
+                    total_accum.phys_occupied_bytes += view.occupied_bytes() as u64;
                 }
             }
-            _ => unreachable!(),
+            match view.header.kind {
+                PageKind::Data | PageKind::DataV5 => {
+                    total_accum.total_entries += view.len() as u64;
+                    if is_physical && compute_stats {
+                        total_accum.phys_leaf_pages += 1;
+                        total_accum.phys_total_entries += view.len() as u64;
+                        for i in 0..view.len() {
+                            let k = view.key_at(i);
+                            view.with_value_at(i, |v| {
+                                total_accum.phys_logical_bytes +=
+                                    (k.path.packed_len() + 1 + v.len()) as u64;
+                            });
+                        }
+                    }
+                }
+                PageKind::Branch | PageKind::BranchV3 => {
+                    if is_physical && compute_stats {
+                        total_accum.phys_branch_pages += 1;
+                    }
+                    let child_lvl = lvl - 1;
+                    work_items.push((view.header.aux_ref, child_lvl, is_physical));
+                    for i in 0..view.len() {
+                        work_items.push((view.child_ref_at(i), child_lvl, is_physical));
+                    }
+                }
+                _ => unreachable!(),
+            }
         }
     }
 
-    // 2. Walk entire free-list chain and record metadata pages + extents.
+    // 2. Walk all subtrees in parallel with dynamic work stealing and 256-page (`1 MiB`)
+    //    ascending-sorted coalesced `read_pages` batches per worker!
+    if !work_items.is_empty() {
+        const LEAF_BATCH: usize = 256;
+        const BRANCH_BATCH: usize = 64;
+
+        let num_workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(1, 12)
+            .min(work_items.len());
+        let cursor = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let first_err: Mutex<Option<AllocError>> = Mutex::new(None);
+        let worker_accums: Mutex<Vec<SubtreeAuditAccum>> =
+            Mutex::new(Vec::with_capacity(num_workers));
+
+        let record_err = |err: AllocError| {
+            abort.store(true, Ordering::Relaxed);
+            let mut g = first_err.lock().unwrap();
+            if g.is_none() {
+                *g = Some(err);
+            }
+        };
+
+        std::thread::scope(|s| {
+            for _ in 0..num_workers {
+                s.spawn(|| {
+                    let mut local = SubtreeAuditAccum::default();
+                    let mut leaf_batch: Vec<(PageRef, bool)> = Vec::with_capacity(LEAF_BATCH);
+                    let mut branch_stack: Vec<(PageRef, u8, bool)> = Vec::with_capacity(256);
+                    let mut branch_batch: Vec<(PageRef, u8, bool)> =
+                        Vec::with_capacity(BRANCH_BATCH);
+                    let mut pids: Vec<PageId> = Vec::with_capacity(LEAF_BATCH);
+
+                    let flush_leaves =
+                        |leaf_batch: &mut Vec<(PageRef, bool)>,
+                         pids: &mut Vec<PageId>,
+                         local: &mut SubtreeAuditAccum|
+                         -> Result<(), AllocError> {
+                            if leaf_batch.is_empty() {
+                                return Ok(());
+                            }
+                            leaf_batch.sort_unstable_by_key(|(r, _)| r.id);
+                            pids.clear();
+                            pids.extend(leaf_batch.iter().map(|(r, _)| r.id));
+                            let batch = store.read_pages(pids)?;
+                            for ((lref, is_phys), outcome) in
+                                leaf_batch.drain(..).zip(batch.outcomes)
+                            {
+                                let page = outcome?;
+                                let view = KvPageView::decode(
+                                    &page,
+                                    Some(lref),
+                                    None,
+                                    Some(root.next_id),
+                                )?;
+                                let lvl = view.header.tree_level;
+                                if lvl != 0 {
+                                    return Err(AllocError::InvalidChildLevel {
+                                        parent: 1,
+                                        child: lvl,
+                                    });
+                                }
+                                if !view.is_data() {
+                                    return Err(AllocError::Page(PageError::UnexpectedKind {
+                                        expected: PageKind::Data,
+                                        actual: view.header.kind,
+                                    }));
+                                }
+                                local.live_tree_pages += 1;
+                                local.total_entries += view.len() as u64;
+                                if is_phys && compute_stats {
+                                    local.phys_leaf_pages += 1;
+                                    local.phys_total_entries += view.len() as u64;
+                                    local.phys_physical_bytes += PAGE_SIZE as u64;
+                                    local.phys_occupied_bytes += view.occupied_bytes() as u64;
+                                    for i in 0..view.len() {
+                                        let k = view.key_at(i);
+                                        view.with_value_at(i, |v| {
+                                            local.phys_logical_bytes +=
+                                                (k.path.packed_len() + 1 + v.len()) as u64;
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(())
+                        };
+
+                    let enqueue_child = |cref: PageRef,
+                                         clvl: u8,
+                                         is_phys: bool,
+                                         leaf_batch: &mut Vec<(PageRef, bool)>,
+                                         branch_stack: &mut Vec<(PageRef, u8, bool)>|
+                     -> Result<(), AllocError> {
+                        if cref.id < 2 || cref.id >= root.next_id {
+                            return Err(AllocError::PageOutOfRange(cref.id, root.next_id));
+                        }
+                        if !bitmap_mark_seen(&seen, cref.id) {
+                            return Err(AllocError::DuplicateOwnership(cref.id));
+                        }
+                        if clvl == 0 {
+                            leaf_batch.push((cref, is_phys));
+                        } else {
+                            branch_stack.push((cref, clvl, is_phys));
+                        }
+                        Ok(())
+                    };
+
+                    let mut run = || -> Result<(), AllocError> {
+                        while !abort.load(Ordering::Relaxed) {
+                            let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                            if idx >= work_items.len() {
+                                break;
+                            }
+                            let (sub_ref, sub_lvl, is_phys) = work_items[idx];
+                            enqueue_child(
+                                sub_ref,
+                                sub_lvl,
+                                is_phys,
+                                &mut leaf_batch,
+                                &mut branch_stack,
+                            )?;
+                            if leaf_batch.len() >= LEAF_BATCH {
+                                flush_leaves(&mut leaf_batch, &mut pids, &mut local)?;
+                            }
+
+                            while !branch_stack.is_empty() && !abort.load(Ordering::Relaxed) {
+                                branch_batch.clear();
+                                while branch_batch.len() < BRANCH_BATCH {
+                                    let Some(item) = branch_stack.pop() else {
+                                        break;
+                                    };
+                                    branch_batch.push(item);
+                                }
+                                branch_batch.sort_unstable_by_key(|(r, _, _)| r.id);
+                                pids.clear();
+                                pids.extend(branch_batch.iter().map(|(r, _, _)| r.id));
+                                let batch = store.read_pages(&pids)?;
+                                for ((bref, exp_lvl, b_phys), outcome) in
+                                    branch_batch.drain(..).zip(batch.outcomes)
+                                {
+                                    let page = outcome?;
+                                    if page_kind_fast(&page) == Some(PageKind::FanOut) {
+                                        let fview = FanOutPageView::decode(
+                                            &page,
+                                            Some(bref),
+                                            Some(root.next_id),
+                                        )?;
+                                        let lvl = fview.header.tree_level;
+                                        if lvl != exp_lvl {
+                                            return Err(AllocError::InvalidChildLevel {
+                                                parent: exp_lvl + 1,
+                                                child: lvl,
+                                            });
+                                        }
+                                        local.live_tree_pages += 1;
+                                        if b_phys && compute_stats {
+                                            local.phys_branch_pages += 1;
+                                            local.phys_physical_bytes += PAGE_SIZE as u64;
+                                            local.phys_occupied_bytes += fview.header.hi as u64;
+                                        }
+                                        for (_, cref, clvl) in fview.iter_non_null() {
+                                            enqueue_child(
+                                                cref,
+                                                clvl,
+                                                b_phys,
+                                                &mut leaf_batch,
+                                                &mut branch_stack,
+                                            )?;
+                                            if leaf_batch.len() >= LEAF_BATCH {
+                                                flush_leaves(
+                                                    &mut leaf_batch,
+                                                    &mut pids,
+                                                    &mut local,
+                                                )?;
+                                            }
+                                        }
+                                        continue;
+                                    }
+
+                                    let view = KvPageView::decode(
+                                        &page,
+                                        Some(bref),
+                                        None,
+                                        Some(root.next_id),
+                                    )?;
+                                    let lvl = view.header.tree_level;
+                                    if lvl != exp_lvl {
+                                        return Err(AllocError::InvalidChildLevel {
+                                            parent: exp_lvl + 1,
+                                            child: lvl,
+                                        });
+                                    }
+                                    local.live_tree_pages += 1;
+                                    match view.header.kind {
+                                        PageKind::Branch | PageKind::BranchV3 => {
+                                            if b_phys && compute_stats {
+                                                local.phys_branch_pages += 1;
+                                                local.phys_physical_bytes += PAGE_SIZE as u64;
+                                                local.phys_occupied_bytes +=
+                                                    view.occupied_bytes() as u64;
+                                            }
+                                            let child_lvl = lvl - 1;
+                                            enqueue_child(
+                                                view.header.aux_ref,
+                                                child_lvl,
+                                                b_phys,
+                                                &mut leaf_batch,
+                                                &mut branch_stack,
+                                            )?;
+                                            for i in 0..view.len() {
+                                                enqueue_child(
+                                                    view.child_ref_at(i),
+                                                    child_lvl,
+                                                    b_phys,
+                                                    &mut leaf_batch,
+                                                    &mut branch_stack,
+                                                )?;
+                                                if leaf_batch.len() >= LEAF_BATCH {
+                                                    flush_leaves(
+                                                        &mut leaf_batch,
+                                                        &mut pids,
+                                                        &mut local,
+                                                    )?;
+                                                }
+                                            }
+                                        }
+                                        PageKind::Data | PageKind::DataV5 => {
+                                            return Err(AllocError::InvalidChildLevel {
+                                                parent: exp_lvl + 1,
+                                                child: lvl,
+                                            });
+                                        }
+                                        _ => unreachable!(),
+                                    }
+                                }
+                            }
+                        }
+                        flush_leaves(&mut leaf_batch, &mut pids, &mut local)?;
+                        Ok(())
+                    };
+
+                    if let Err(e) = run() {
+                        record_err(e);
+                    } else {
+                        worker_accums.lock().unwrap().push(local);
+                    }
+                });
+            }
+        });
+
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+        for acc in worker_accums.into_inner().unwrap() {
+            total_accum.live_tree_pages += acc.live_tree_pages;
+            total_accum.total_entries += acc.total_entries;
+            total_accum.phys_leaf_pages += acc.phys_leaf_pages;
+            total_accum.phys_branch_pages += acc.phys_branch_pages;
+            total_accum.phys_total_entries += acc.phys_total_entries;
+            total_accum.phys_physical_bytes += acc.phys_physical_bytes;
+            total_accum.phys_logical_bytes += acc.phys_logical_bytes;
+            total_accum.phys_occupied_bytes += acc.phys_occupied_bytes;
+        }
+    }
+
+    // 3. Walk entire free-list chain and record metadata pages + extents into the same bitmap.
     let mut free_list_meta_pages = 0u64;
     let mut free_or_quarantined_pages = 0u64;
     let mut cur = root.free_list_head;
@@ -483,7 +819,7 @@ pub fn audit_partition(store: &dyn PageStore, root: &RootPage) -> Result<AuditRe
         if cur.id < 2 || cur.id >= root.next_id {
             return Err(AllocError::PageOutOfRange(cur.id, root.next_id));
         }
-        if !seen.insert(cur.id) {
+        if !bitmap_mark_seen(&seen, cur.id) {
             return Err(AllocError::DuplicateOwnership(cur.id));
         }
         let batch = store.read_pages(&[cur.id])?;
@@ -497,7 +833,7 @@ pub fn audit_partition(store: &dyn PageStore, root: &RootPage) -> Result<AuditRe
             let end = ext.end_id().expect("validated");
             prev_end = end;
             for pid in ext.first_id..end {
-                if !seen.insert(pid) {
+                if !bitmap_mark_seen(&seen, pid) {
                     return Err(AllocError::DuplicateOwnership(pid));
                 }
             }
@@ -506,22 +842,51 @@ pub fn audit_partition(store: &dyn PageStore, root: &RootPage) -> Result<AuditRe
         cur = fl.next_page;
     }
 
-    // 3. Verify complete coverage of [2, next_id).
+    // 4. Verify complete 100% coverage of `[2, root.next_id)` via fast 64-bit word scan.
     let expected_total = root.next_id - 2;
-    if seen.len() as u64 != expected_total {
-        for pid in 2..root.next_id {
-            if !seen.contains(&pid) {
-                return Err(AllocError::LeakedPage(pid, root.next_id));
-            }
+    let mut seen_count = 0u64;
+    for (w_idx, w_atomic) in seen.iter().enumerate() {
+        let mut word = w_atomic.load(Ordering::Relaxed);
+        let base_pid = (w_idx as u64) << 6;
+        let mut expected_mask = u64::MAX;
+        if w_idx == 0 {
+            expected_mask &= !0b11u64; // exclude pages 0 & 1 (RootPage slots)
+        }
+        let rem = root.next_id.saturating_sub(base_pid);
+        if rem < 64 {
+            expected_mask &= (1u64 << rem) - 1;
+        }
+        word &= expected_mask;
+        seen_count += word.count_ones() as u64;
+        if word != expected_mask {
+            let missing_bit = (expected_mask & !word).trailing_zeros() as u64;
+            return Err(AllocError::LeakedPage(base_pid + missing_bit, root.next_id));
         }
     }
+    debug_assert_eq!(seen_count, expected_total);
 
-    Ok(AuditReport {
+    let report = AuditReport {
         next_id: root.next_id,
-        live_tree_pages,
+        live_tree_pages: total_accum.live_tree_pages,
         free_list_meta_pages,
         free_or_quarantined_pages,
         tree_height,
-        total_entries,
-    })
+        total_entries: total_accum.total_entries,
+    };
+
+    let mut stats = TreeStats {
+        height: phys_height,
+        leaf_pages: total_accum.phys_leaf_pages,
+        branch_pages: total_accum.phys_branch_pages,
+        total_entries: total_accum.phys_total_entries,
+        physical_bytes: total_accum.phys_physical_bytes,
+        logical_bytes: total_accum.phys_logical_bytes,
+        avg_fill_factor: 0.0,
+    };
+    if stats.physical_bytes > 0 {
+        stats.avg_fill_factor =
+            total_accum.phys_occupied_bytes as f64 / stats.physical_bytes as f64;
+    }
+
+    Ok((report, stats))
 }

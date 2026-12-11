@@ -58,6 +58,15 @@ fn run_adversarial_uring_suite(direct_io: bool) {
         caps.use_coop_taskrun,
         "expected IORING_SETUP_COOP_TASKRUN active on Linux >= 5.19"
     );
+    eprintln!(
+        "[uring_audit] direct={} qd={} fixed_fd={} fixed_buf={} coop_taskrun={} hugepage_advise={}",
+        caps.direct_io,
+        caps.queue_depth,
+        caps.use_fixed_fd,
+        caps.use_fixed_buf,
+        caps.use_coop_taskrun,
+        caps.use_hugepage_advise
+    );
 
     let total_pages: u64 = 320;
     store.ensure_len(total_pages).unwrap();

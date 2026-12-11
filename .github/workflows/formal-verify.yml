@@ -1,0 +1,61 @@
+name: Formal Verification, VOPR & CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-ci-and-vopr:
+    name: Clippy, Unsafe Audit, Full Release Suite & VOPR Soak
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unsafe Audit (0 unsafe outside src/io/uring.rs)
+        run: |
+          if grep -rn "unsafe " src/ | grep -v "src/io/uring.rs"; then
+            echo "ERROR: unsafe code found outside src/io/uring.rs!"
+            exit 1
+          fi
+          echo "PASS: 0 unsafe outside src/io/uring.rs"
+
+      - name: Full Release Test Suite (TLA+ BFS, Refinement Traces, Drift Guard, Loom, Jepsen, TigerBeetle VOPR, SIGKILL)
+        run: cargo test --release
+
+      - name: All-Format Async Swarm VOPR Soak (v4/v3/v2/v1)
+        run: |
+          cargo build --release --bin ethrexdb-sim
+          ./target/release/ethrexdb-sim --seeds 40 --steps 80 --async-ckpt --format all --quiet
+
+  tla-tlc-model-check:
+    name: TLA+ TLC Formal Model Checking (All 6 Specs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Download tla2tools.jar
+        run: |
+          curl -fsSL -o /tmp/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
+      - name: Run TLC on every specs/*.tla + specs/*.cfg
+        run: |
+          for cfg in specs/*.cfg; do
+            spec="${cfg%.cfg}.tla"
+            echo "=== TLC: $spec ==="
+            java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
+              -workers auto -config "$cfg" "$spec"
+          done

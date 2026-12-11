@@ -26,7 +26,10 @@ Inspired by `lambdaclass/spawned` and FoundationDB/TigerBeetle formal verificati
    - Models the optional `ethrexdb.code` (`CodeSlab`) append-only data file and atomic `.cidx.tmp -> .cidx` sidecar index under arbitrary torn-tail power cuts and `.cidx` corruption/loss.
    - Verifies safety invariants: `SyncedCodesNeverLost`, `CidxBindingSoundness`, `RecoveryPrefixLinearizable`, plus **temporal liveness** (`AlwaysEventuallyRecovered`).
 
-> All **6 specifications** are mirrored 1-to-1 by executable pure-Rust exhaustive BFS safety + temporal-liveness model checkers in [`tests/tla_model_check.rs`](../tests/tla_model_check.rs) that verify **100% of reachable states** on every `cargo test --release` run with zero JVM dependency.
+> All **6 specifications** are synchronized with production Rust via three automated gates on every push/PR (`.github/workflows/formal-verify.yml` & `./scripts/verify_tla.sh`):
+> 1. **Exhaustive Rust BFS Safety + Temporal-Liveness Model Checkers** ([`tests/tla_model_check.rs`](../tests/tla_model_check.rs)) verifying **100% of reachable states** on every `cargo test --release`.
+> 2. **Structural Spec-to-Code Drift Guard + 4 Live Production Refinement-Trace Validators** ([`tests/tla_refinement_trace.rs`](../tests/tla_refinement_trace.rs)) projecting real running `Database` / `CheckpointActor` / `StorageSlotFilter` / `CodeSlab` disk & memory state onto all 6 TLA+ specs after every operation and crash.
+> 3. **Real Java TLA+ TLC (`tla2tools.jar`)** running in CI across every `specs/*.tla` + `specs/*.cfg`.
 
 ## Running TLC Model Checking
 

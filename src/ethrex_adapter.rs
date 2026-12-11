@@ -176,6 +176,35 @@ impl EthrexStateView {
         self.snapshot.get_storage_by_bytes(hashed_addr, hashed_slot)
     }
 
+    /// Native zero-RLP batched account lookup by pre-hashed `AccountHash` (zero re-hashing!).
+    #[inline]
+    pub fn multi_get_accounts_direct(&self, accounts: &[AccountHash]) -> Batch<AccountState> {
+        self.snapshot.multi_get_accounts_direct(accounts)
+    }
+
+    /// Milestone 20: Single-wave coalesced zero-RLP mixed batch lookup resolving BOTH `accounts`
+    /// and `(AccountHash, SlotHash)` storage slots in ONE sorted `FanOutPage`/branch walk + ONE
+    /// coalesced ascending `io_uring` read wave + stack-only `DataV5` decode!
+    #[inline]
+    pub fn multi_get_mixed_direct(
+        &self,
+        accounts: &[AccountHash],
+        slots: &[(AccountHash, SlotHash)],
+    ) -> (Batch<AccountState>, Batch<[u8; 32]>) {
+        self.snapshot.multi_get_mixed_direct(accounts, slots)
+    }
+
+    /// Single-wave coalesced zero-RLP mixed batch lookup returning `(accounts, storage, stats)`.
+    #[inline]
+    pub fn multi_get_mixed_direct_with_stats(
+        &self,
+        accounts: &[AccountHash],
+        slots: &[(AccountHash, SlotHash)],
+    ) -> (Batch<AccountState>, Batch<[u8; 32]>, TraversalStats) {
+        self.snapshot
+            .multi_get_mixed_direct_with_stats(accounts, slots)
+    }
+
     /// Native zero-RLP batched storage lookup returning big-endian `[u8; 32]` words, parallel-sharding
     /// across worker threads when `keys.len() > 16` to overlap decode with `io_uring` page fetches.
     #[inline]
@@ -775,6 +804,49 @@ impl EthrexStateStore {
     #[inline]
     pub fn verify_inline_merkle_v2(&self) -> Result<H256> {
         self.db.verify_inline_merkle_v2()
+    }
+
+    /// Open an existing v1–v5 `ethrexdb` file using buffered Linux `io_uring` sized with explicit
+    /// `(queue_depth, workers)` (e.g. `queue_depth = 256` for single-wave coalesced `QD=256`
+    /// batches, falling back cleanly to `PosixFileStore` on non-Linux platforms).
+    pub fn open_buffered_path_with_qd(
+        path: &Path,
+        config: Config,
+        queue_depth: usize,
+        workers: usize,
+    ) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::open_buffered(
+            path,
+            queue_depth,
+            workers,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = {
+            let _ = (queue_depth, workers);
+            Arc::new(PosixFileStore::open(path)?)
+        };
+        Ok(Self::new(Arc::new(Database::open(store, config)?)))
+    }
+
+    /// Open an existing v1–v5 `ethrexdb` file using strict `O_DIRECT` Linux `io_uring` sized with
+    /// explicit `(queue_depth, workers)` (e.g. `queue_depth = 256` for single-wave `QD=256` reads
+    /// with `COOP_TASKRUN` + registered `ReadFixed` slab).
+    pub fn open_direct_path_with_qd(
+        path: &Path,
+        config: Config,
+        queue_depth: usize,
+        workers: usize,
+    ) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> =
+            Arc::new(IoUringDirectStore::open(path, queue_depth, workers)?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = {
+            let _ = (queue_depth, workers);
+            Arc::new(PosixFileStore::open(path)?)
+        };
+        Ok(Self::new(Arc::new(Database::open(store, config)?)))
     }
 
     /// Open an existing v1 or v2 `ethrexdb` file using buffered Linux `io_uring` sized with

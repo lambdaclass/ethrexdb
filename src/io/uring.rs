@@ -26,14 +26,19 @@ pub const DEFAULT_URING_QUEUE_DEPTH: usize = 512;
 /// RSS in per-thread fixed-buffer pools with zero throughput loss on `stabileo-ci1`.
 pub const RECOMMENDED_ETHREX_QUEUE_DEPTH: usize = 64;
 
+/// Recommended high-concurrency `io_uring` queue depth (`QD = 256`, `1 MiB` registered `ReadFixed`
+/// slab per active I/O thread) so 256-page coalesced `multi_get_mixed_direct` / `v4_wave` batches
+/// complete in ONE single `io_uring_enter` round trip!
+pub const RECOMMENDED_ETHREX_BATCH_QUEUE_DEPTH: usize = 256;
+
 /// Recommended fallback `io_uring` worker count for `ethrex`.
 pub const RECOMMENDED_ETHREX_WORKERS: usize = 4;
 
 /// Maximum number of threads that get dedicated zero-contention `SINGLE_ISSUER` rings per store.
 const MAX_FAST_THREAD_SLOTS: usize = 64;
 
-/// Maximum contiguous ascending pages merged into a single `ReadFixed`/`WriteFixed` SQE (64 KiB).
-const MAX_COALESCE_PAGES: usize = 16;
+/// Maximum contiguous ascending pages merged into a single `ReadFixed`/`WriteFixed` SQE (128 KiB).
+const MAX_COALESCE_PAGES: usize = 32;
 
 /// Maximum bounded attempts when cancelling/reaping kernel-accepted SQEs after a fatal enter error.
 const MAX_DRAIN_ATTEMPTS: usize = 16;
@@ -98,6 +103,33 @@ fn current_thread_slot() -> Option<usize> {
 // Per-thread UringWorker with registered fixed file + registered fixed buffer
 // ============================================================================
 
+/// Active kernel `io_uring` optimization features negotiated on the current store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UringCapabilities {
+    pub direct_io: bool,
+    pub queue_depth: usize,
+    pub use_fixed_fd: bool,
+    pub use_fixed_buf: bool,
+    pub use_coop_taskrun: bool,
+}
+
+/// Copy one 4 KiB page directly from the registered `io_uring` fixed read slab into a freshly
+/// allocated `Arc<AlignedPage>` WITHOUT an extra 4 KiB zero-fill memset beforehand.
+#[inline]
+#[allow(unsafe_code)]
+fn clone_page_from_slab(src: &AlignedPage) -> Arc<AlignedPage> {
+    let mut uninit = Arc::<AlignedPage>::new_uninit();
+    // SAFETY: `uninit` is uniquely owned (`Arc::get_mut` succeeds), properly 4,096-byte aligned
+    // for `AlignedPage`, and disjoint from `src` (in the worker's fixed slab). `AlignedPage` is
+    // plain `[u8; 4096]` POD; `copy_nonoverlapping` fully initializes all 4,096 bytes prior to
+    // `assume_init()`.
+    let dst = Arc::get_mut(&mut uninit).expect("fresh Arc is unique");
+    unsafe {
+        std::ptr::copy_nonoverlapping(src as *const AlignedPage, dst.as_mut_ptr(), 1);
+        uninit.assume_init()
+    }
+}
+
 struct UringWorker {
     /// Declared FIRST so `ring` drops and unregisters kernel DMA refs BEFORE `pool` frees!
     ring: IoUring,
@@ -113,6 +145,13 @@ struct UringWorker {
     use_fixed_fd: bool,
     /// True if `register_buffers(&[pool_iov])` succeeded (SQEs use `ReadFixed`/`WriteFixed`).
     use_fixed_buf: bool,
+    /// True if `IORING_SETUP_COOP_TASKRUN` was accepted by the kernel (Linux >= 5.19).
+    use_coop_taskrun: bool,
+    /// Reusable per-call scratch vectors avoiding heap alloc/free churn on every `read_pages` /
+    /// `write_pages` batch.
+    runs: Vec<IoRun>,
+    resubs: Vec<usize>,
+    split_runs: Vec<IoRun>,
     /// Set if the worker hit an unrecoverable submission error and must be replaced before reuse.
     retired: bool,
     /// Number of kernel-accepted ops that could not be reaped before retirement.
@@ -129,29 +168,50 @@ impl UringWorker {
         let depth = queue_depth.max(64).next_power_of_two().min(4096) as u32;
         let single_issuer = owner.is_some();
 
-        // Try modern unprivileged low-overhead flags first (Linux 6.1+), falling back gracefully
-        // on older kernels so common users never fail on setup.
-        let ring = if single_issuer {
+        // Try modern unprivileged low-overhead flags first (Linux 6.1+ -> 6.0+ -> 5.19+ -> legacy),
+        // keeping `IORING_SETUP_COOP_TASKRUN` active on Linux 5.19+ even if `SINGLE_ISSUER` is
+        // unavailable.
+        let (ring, use_coop_taskrun) = if single_issuer {
             IoUring::builder()
                 .setup_single_issuer()
                 .setup_coop_taskrun()
                 .setup_defer_taskrun()
                 .setup_cqsize(depth * 2)
                 .build(depth)
+                .map(|r| (r, true))
                 .or_else(|_| {
                     IoUring::builder()
                         .setup_single_issuer()
                         .setup_coop_taskrun()
                         .setup_cqsize(depth * 2)
                         .build(depth)
+                        .map(|r| (r, true))
                 })
-                .or_else(|_| IoUring::builder().setup_cqsize(depth * 2).build(depth))
+                .or_else(|_| {
+                    IoUring::builder()
+                        .setup_coop_taskrun()
+                        .setup_cqsize(depth * 2)
+                        .build(depth)
+                        .map(|r| (r, true))
+                })
+                .or_else(|_| {
+                    IoUring::builder()
+                        .setup_cqsize(depth * 2)
+                        .build(depth)
+                        .map(|r| (r, false))
+                })
         } else {
             IoUring::builder()
                 .setup_coop_taskrun()
                 .setup_cqsize(depth * 2)
                 .build(depth)
-                .or_else(|_| IoUring::builder().setup_cqsize(depth * 2).build(depth))
+                .map(|r| (r, true))
+                .or_else(|_| {
+                    IoUring::builder()
+                        .setup_cqsize(depth * 2)
+                        .build(depth)
+                        .map(|r| (r, false))
+                })
         }
         .map_err(|e| IoError::DirectIoUnsupported(format!("io_uring setup failed: {e}")))?;
 
@@ -176,6 +236,10 @@ impl UringWorker {
             owner,
             use_fixed_fd,
             use_fixed_buf,
+            use_coop_taskrun,
+            runs: Vec::with_capacity(depth as usize),
+            resubs: Vec::new(),
+            split_runs: Vec::new(),
             retired: false,
             unreaped_inflight: 0,
         })
@@ -445,6 +509,20 @@ impl IoUringDirectStore {
         self.direct_io
     }
 
+    /// Inspect negotiated `io_uring` features (`COOP_TASKRUN`, fixed file, registered `ReadFixed`
+    /// slab, queue depth) on the current thread's worker ring.
+    pub fn capabilities(&self) -> Result<UringCapabilities, IoError> {
+        let mut lease = self.acquire_worker()?;
+        let w = lease.get_mut();
+        Ok(UringCapabilities {
+            direct_io: self.direct_io,
+            queue_depth: w.capacity,
+            use_fixed_fd: w.use_fixed_fd,
+            use_fixed_buf: w.use_fixed_buf,
+            use_coop_taskrun: w.use_coop_taskrun,
+        })
+    }
+
     fn from_file(
         file: File,
         direct_io: bool,
@@ -706,9 +784,9 @@ impl PageStore for IoUringDirectStore {
             let mut chunk_outcomes: Vec<Option<Result<Arc<AlignedPage>, IoError>>> =
                 (0..n).map(|_| None).collect();
 
-            // Coalesce strictly ascending contiguous page runs (up to 64 KiB) into single SQEs.
+            // Coalesce strictly ascending contiguous page runs (up to 128 KiB) into single SQEs.
             // Reverse or scattered runs remain 1 page per SQE, preserving exact per-page order.
-            let mut runs: Vec<IoRun> = Vec::with_capacity(n);
+            worker.runs.clear();
             let mut slot = 0usize;
             while slot < n {
                 match page_offset(chunk[slot]) {
@@ -732,7 +810,7 @@ impl PageStore for IoUringDirectStore {
                                 .uring_coalesced_pages
                                 .fetch_add((count - 1) as u64, Ordering::Relaxed);
                         }
-                        runs.push(IoRun {
+                        worker.runs.push(IoRun {
                             start_slot: slot,
                             count,
                             start_offset,
@@ -747,8 +825,10 @@ impl PageStore for IoUringDirectStore {
             let mut accepted_in_flight = 0usize;
 
             // 1. Enqueue all READ / ReadFixed SQEs for this chunk.
-            if !runs.is_empty() {
-                let UringWorker { ring, pool, .. } = worker;
+            if !worker.runs.is_empty() {
+                let UringWorker {
+                    ring, pool, runs, ..
+                } = worker;
                 let pool_slice = pool.as_mut().expect("active worker owns pool");
                 let mut sq = ring.submission();
                 for (run_idx, run) in runs.iter().enumerate() {
@@ -812,10 +892,17 @@ impl PageStore for IoUringDirectStore {
                     }
                     first_submit = false;
 
-                    let mut resubs: Vec<usize> = Vec::new();
-                    let mut split_runs: Vec<IoRun> = Vec::new();
+                    worker.resubs.clear();
+                    worker.split_runs.clear();
                     {
-                        let UringWorker { ring, pool, .. } = worker;
+                        let UringWorker {
+                            ring,
+                            pool,
+                            runs,
+                            resubs,
+                            split_runs,
+                            ..
+                        } = worker;
                         let pool_slice = pool.as_mut().expect("active worker owns pool");
                         let mut cq = ring.completion();
                         for cqe in &mut cq {
@@ -855,12 +942,8 @@ impl PageStore for IoUringDirectStore {
                                     for k in 0..full_pages {
                                         let s = run.start_slot + k;
                                         if chunk_outcomes[s].is_none() {
-                                            let mut page = Arc::new(AlignedPage::zeroed());
-                                            Arc::get_mut(&mut page)
-                                                .unwrap()
-                                                .0
-                                                .copy_from_slice(&pool_slice[s].0);
-                                            chunk_outcomes[s] = Some(Ok(page));
+                                            chunk_outcomes[s] =
+                                                Some(Ok(clone_page_from_slab(&pool_slice[s])));
                                             self.telemetry
                                                 .read_pages_completed
                                                 .fetch_add(1, Ordering::Relaxed);
@@ -897,12 +980,8 @@ impl PageStore for IoUringDirectStore {
                                     for k in 0..run.count {
                                         let s = run.start_slot + k;
                                         if chunk_outcomes[s].is_none() {
-                                            let mut page = Arc::new(AlignedPage::zeroed());
-                                            Arc::get_mut(&mut page)
-                                                .unwrap()
-                                                .0
-                                                .copy_from_slice(&pool_slice[s].0);
-                                            chunk_outcomes[s] = Some(Ok(page));
+                                            chunk_outcomes[s] =
+                                                Some(Ok(clone_page_from_slab(&pool_slice[s])));
                                         }
                                     }
                                     self.telemetry
@@ -921,26 +1000,39 @@ impl PageStore for IoUringDirectStore {
                         }
                     }
 
-                    // Append any split runs to `runs` and enqueue them alongside `resubs`.
-                    for sr in split_runs {
-                        let idx = runs.len();
-                        runs.push(sr);
-                        resubs.push(idx);
+                    // Append any split runs to `worker.runs` and enqueue them alongside `resubs`.
+                    if !worker.split_runs.is_empty() {
+                        let UringWorker {
+                            runs,
+                            resubs,
+                            split_runs,
+                            ..
+                        } = worker;
+                        for sr in split_runs.drain(..) {
+                            let idx = runs.len();
+                            runs.push(sr);
+                            resubs.push(idx);
+                        }
                     }
 
-                    if !resubs.is_empty() {
-                        let added = resubs.len();
-                        let mut resub_iter = resubs.into_iter().peekable();
-                        while resub_iter.peek().is_some() {
+                    if !worker.resubs.is_empty() {
+                        let added = worker.resubs.len();
+                        let mut resub_pos = 0usize;
+                        while resub_pos < added {
                             let pushed_now = {
-                                let UringWorker { ring, pool, .. } = worker;
+                                let UringWorker {
+                                    ring,
+                                    pool,
+                                    runs,
+                                    resubs,
+                                    ..
+                                } = worker;
                                 let pool_slice = pool.as_mut().expect("active worker owns pool");
                                 let mut sq = ring.submission();
                                 let mut count = 0usize;
-                                while !sq.is_full() {
-                                    let Some(run_idx) = resub_iter.next() else {
-                                        break;
-                                    };
+                                while resub_pos < added && !sq.is_full() {
+                                    let run_idx = resubs[resub_pos];
+                                    resub_pos += 1;
                                     let run = &runs[run_idx];
                                     let done = run.done_bytes;
                                     let rem = run.count * PAGE_SIZE - done;
@@ -971,7 +1063,7 @@ impl PageStore for IoUringDirectStore {
                                 count
                             };
                             queued_sqes += pushed_now;
-                            if resub_iter.peek().is_some() {
+                            if resub_pos < added {
                                 // Flush full SQ cleanly before enqueueing remaining split runs.
                                 match submit_and_wait_retry(
                                     &mut worker.ring,
@@ -1046,7 +1138,7 @@ impl PageStore for IoUringDirectStore {
 
         for chunk in pages.chunks(cap) {
             let n = chunk.len();
-            let mut runs: Vec<IoRun> = Vec::with_capacity(n);
+            worker.runs.clear();
             let mut queued_sqes = 0usize;
             let mut accepted_in_flight = 0usize;
             let mut first_err: Option<IoError> = None;
@@ -1059,8 +1151,8 @@ impl PageStore for IoUringDirectStore {
                 }
             }
 
-            // Coalesce ascending contiguous runs (up to 64 KiB) — turns bulk/checkpoint writes
-            // of 512 sequential pages into just 32 `WriteFixed` SQEs in 1 enter!
+            // Coalesce ascending contiguous runs (up to 128 KiB) — turns bulk/checkpoint writes
+            // of 512 sequential pages into just 16 `WriteFixed` SQEs in 1 enter!
             let mut slot = 0usize;
             while slot < n {
                 let start_offset = page_offset(chunk[slot].id)?;
@@ -1079,7 +1171,7 @@ impl PageStore for IoUringDirectStore {
                         .uring_coalesced_pages
                         .fetch_add((count - 1) as u64, Ordering::Relaxed);
                 }
-                runs.push(IoRun {
+                worker.runs.push(IoRun {
                     start_slot: slot,
                     count,
                     start_offset,
@@ -1089,7 +1181,9 @@ impl PageStore for IoUringDirectStore {
             }
 
             {
-                let UringWorker { ring, pool, .. } = worker;
+                let UringWorker {
+                    ring, pool, runs, ..
+                } = worker;
                 let pool_slice = pool.as_mut().expect("active worker owns pool");
                 let mut sq = ring.submission();
                 for (run_idx, run) in runs.iter().enumerate() {
@@ -1149,9 +1243,12 @@ impl PageStore for IoUringDirectStore {
                 }
                 first_submit = false;
 
-                let mut resubs: Vec<usize> = Vec::new();
+                worker.resubs.clear();
                 {
-                    let mut cq = worker.ring.completion();
+                    let UringWorker {
+                        ring, runs, resubs, ..
+                    } = worker;
+                    let mut cq = ring.completion();
                     for cqe in &mut cq {
                         let run_idx = cqe.user_data() as usize;
                         let res = cqe.result();
@@ -1200,19 +1297,24 @@ impl PageStore for IoUringDirectStore {
                     }
                 }
 
-                if first_err.is_none() && !resubs.is_empty() {
-                    let added = resubs.len();
-                    let mut resub_iter = resubs.into_iter().peekable();
-                    while resub_iter.peek().is_some() {
+                if first_err.is_none() && !worker.resubs.is_empty() {
+                    let added = worker.resubs.len();
+                    let mut resub_pos = 0usize;
+                    while resub_pos < added {
                         let pushed_now = {
-                            let UringWorker { ring, pool, .. } = worker;
+                            let UringWorker {
+                                ring,
+                                pool,
+                                runs,
+                                resubs,
+                                ..
+                            } = worker;
                             let pool_slice = pool.as_mut().expect("active worker owns pool");
                             let mut sq = ring.submission();
                             let mut count = 0usize;
-                            while !sq.is_full() {
-                                let Some(run_idx) = resub_iter.next() else {
-                                    break;
-                                };
+                            while resub_pos < added && !sq.is_full() {
+                                let run_idx = resubs[resub_pos];
+                                resub_pos += 1;
                                 let run = &runs[run_idx];
                                 let done = run.done_bytes;
                                 let rem = run.count * PAGE_SIZE - done;
@@ -1242,7 +1344,7 @@ impl PageStore for IoUringDirectStore {
                             count
                         };
                         queued_sqes += pushed_now;
-                        if resub_iter.peek().is_some() {
+                        if resub_pos < added {
                             match submit_and_wait_retry(
                                 &mut worker.ring,
                                 0,

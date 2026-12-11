@@ -50,6 +50,15 @@ fn run_adversarial_uring_suite(direct_io: bool) {
         Err(e) => panic!("failed to open IoUringDirectStore(direct={direct_io}): {e}"),
     };
 
+    let caps = store.capabilities().unwrap();
+    assert_eq!(caps.direct_io, direct_io);
+    assert_eq!(caps.queue_depth, 64);
+    assert!(caps.use_fixed_fd, "expected io_uring register_files active");
+    assert!(
+        caps.use_coop_taskrun,
+        "expected IORING_SETUP_COOP_TASKRUN active on Linux >= 5.19"
+    );
+
     let total_pages: u64 = 320;
     store.ensure_len(total_pages).unwrap();
 
@@ -65,6 +74,12 @@ fn run_adversarial_uring_suite(direct_io: bool) {
     store.write_pages(&wps).unwrap();
     store.sync_data().unwrap();
     assert!(store.stats().uring_coalesced_pages >= 200);
+    if caps.use_fixed_buf {
+        assert!(
+            store.stats().uring_fixed_sqes > 0,
+            "expected ReadFixed/WriteFixed SQEs when registered fixed slab is active"
+        );
+    }
 
     // 2. Oversized 320-page coalesced read + duplicate/out-of-order/mixed-EOF batch!
     let all_ids: Vec<PageId> = (0..total_pages).collect();

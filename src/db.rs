@@ -20,7 +20,7 @@ use crate::bulk::{
     BulkConfig, BulkError, BulkLoadStats, BulkRecord, bulk_load_into_store,
     bulk_load_v3_into_store, bulk_load_v4_dual_into_store, bulk_load_v5_dual_into_store,
 };
-use crate::cache::{CacheStats, FastBuildHasher, S3FifoPageCache};
+use crate::cache::{CacheKey, CacheStats, FastBuildHasher, S3FifoPageCache};
 use crate::codec::{
     AccountState, CodecError, FlatAccountRow, FlatStorageRow, NodeValue, StorageNodeRow,
     rlp_encode_u256_stack,
@@ -6497,6 +6497,415 @@ impl ReadSnapshot {
         (out, stats)
     }
 
+    /// Native zero-RLP batched account lookup returning `AccountState`s in input order.
+    #[inline]
+    pub fn multi_get_accounts_direct(&self, accounts: &[AccountHash]) -> Batch<AccountState> {
+        self.multi_get_accounts(accounts)
+    }
+
+    /// Milestone 20: Single-wave coalesced zero-RLP mixed batch lookup resolving BOTH `accounts`
+    /// and `(AccountHash, SlotHash)` storage slots in ONE sorted `FanOutPage`/branch walk + ONE
+    /// coalesced ascending `io_uring` read wave + stack-only `DataV5` decode (zero per-key
+    /// `Vec<u8>` allocations!).
+    #[inline]
+    pub fn multi_get_mixed_direct(
+        &self,
+        accounts: &[AccountHash],
+        slots: &[(AccountHash, SlotHash)],
+    ) -> (Batch<AccountState>, Batch<[u8; 32]>) {
+        let (accts, slts, _) = self.multi_get_mixed_direct_with_stats(accounts, slots);
+        (accts, slts)
+    }
+
+    /// Single-wave coalesced zero-RLP mixed batch lookup returning `(accounts, storage, stats)`.
+    pub fn multi_get_mixed_direct_with_stats(
+        &self,
+        accounts: &[AccountHash],
+        slots: &[(AccountHash, SlotHash)],
+    ) -> (Batch<AccountState>, Batch<[u8; 32]>, TraversalStats) {
+        let mut acct_out: Batch<AccountState> = (0..accounts.len()).map(|_| Ok(None)).collect();
+        let mut slot_out: Batch<[u8; 32]> = (0..slots.len()).map(|_| Ok(None)).collect();
+        if accounts.is_empty() && slots.is_empty() {
+            return (acct_out, slot_out, TraversalStats::default());
+        }
+
+        let disk_gen = self.published.disk.generation;
+        let row_cache_on = self.row_cache.is_enabled();
+
+        let mut resolved_accts: HashMap<AccountHash, Option<FlatAccountRow>, FastBuildHasher> =
+            HashMap::with_capacity_and_hasher(accounts.len().min(64), FastBuildHasher);
+        let mut resolved_owner_gens: HashMap<AccountHash, Option<u64>, FastBuildHasher> =
+            HashMap::with_capacity_and_hasher((accounts.len() + slots.len()).min(128), FastBuildHasher);
+        let mut disk_acct_index: HashMap<AccountHash, usize, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher);
+        let mut disk_keys: Vec<DbKey> = Vec::with_capacity(accounts.len() + slots.len());
+
+        // 1. Resolve requested accounts from overlays / HotRowCache or enqueue once into `disk_keys`.
+        enum AcctState {
+            Immediate(Option<AccountState>),
+            DiskIndex(usize),
+        }
+        let mut acct_states: Vec<AcctState> = Vec::with_capacity(accounts.len());
+        for &acct in accounts {
+            if let Some(cached_row) = resolved_accts.get(&acct) {
+                acct_states.push(AcctState::Immediate(cached_row.map(|r| r.account)));
+                continue;
+            }
+            if let Some(&didx) = disk_acct_index.get(&acct) {
+                acct_states.push(AcctState::DiskIndex(didx));
+                continue;
+            }
+            match self.lookup_account_fast(acct) {
+                OverlayHit::Resolved(opt) => {
+                    resolved_owner_gens.insert(acct, opt.map(|r| r.storage_generation));
+                    resolved_accts.insert(acct, opt);
+                    acct_states.push(AcctState::Immediate(opt.map(|r| r.account)));
+                }
+                OverlayHit::Fallthrough => {
+                    if row_cache_on
+                        && let Some(hit) = self.row_cache.get_account(disk_gen, acct)
+                    {
+                        resolved_owner_gens.insert(acct, hit.map(|r| r.storage_generation));
+                        resolved_accts.insert(acct, hit);
+                        acct_states.push(AcctState::Immediate(hit.map(|r| r.account)));
+                    } else {
+                        let idx = disk_keys.len();
+                        disk_keys.push(DbKey::flat_account(acct));
+                        disk_acct_index.insert(acct, idx);
+                        acct_states.push(AcctState::DiskIndex(idx));
+                    }
+                }
+            }
+        }
+
+        // 2. Resolve requested storage slots & deduplicate owner-account lookups into the SAME `disk_keys`.
+        enum SlotState {
+            Immediate(Option<[u8; 32]>),
+            OverlayRow(FlatStorageRow),
+            DiskIndex(usize),
+        }
+        let mut slot_states: Vec<SlotState> = Vec::with_capacity(slots.len());
+        for &(owner, slot) in slots {
+            if !resolved_owner_gens.contains_key(&owner) && !disk_acct_index.contains_key(&owner) {
+                match self.lookup_account_fast(owner) {
+                    OverlayHit::Resolved(opt) => {
+                        resolved_owner_gens.insert(owner, opt.map(|r| r.storage_generation));
+                    }
+                    OverlayHit::Fallthrough => {
+                        if row_cache_on
+                            && let Some(og) = self.row_cache.get_owner_gen(disk_gen, owner)
+                        {
+                            resolved_owner_gens.insert(owner, og);
+                        } else if row_cache_on
+                            && let Some(hit) = self.row_cache.get_account(disk_gen, owner)
+                        {
+                            let og = hit.map(|r| r.storage_generation);
+                            self.row_cache.insert_owner_gen(disk_gen, owner, og);
+                            resolved_owner_gens.insert(owner, og);
+                        } else {
+                            let idx = disk_keys.len();
+                            disk_keys.push(DbKey::flat_account(owner));
+                            disk_acct_index.insert(owner, idx);
+                        }
+                    }
+                }
+            }
+
+            let known_owner_gen = match resolved_owner_gens.get(&owner) {
+                Some(None) => {
+                    slot_states.push(SlotState::Immediate(None));
+                    continue;
+                }
+                Some(Some(g)) => Some(*g),
+                None => None,
+            };
+
+            match self.lookup_storage_slot_fast(owner, slot) {
+                OverlayHit::Resolved(None) => slot_states.push(SlotState::Immediate(None)),
+                OverlayHit::Resolved(Some(row)) => slot_states.push(SlotState::OverlayRow(row)),
+                OverlayHit::Fallthrough => {
+                    if let Some(ref f) = self.storage_filter
+                        && !f.may_contain(owner, slot)
+                    {
+                        self.empty_sload_tracker.record_empty_miss(owner);
+                        slot_states.push(SlotState::Immediate(None));
+                        continue;
+                    }
+                    if row_cache_on
+                        && let Some(owner_gen) = known_owner_gen
+                        && let Some(hit) =
+                            self.row_cache.get_storage(disk_gen, owner, owner_gen, slot)
+                    {
+                        if hit.is_none() {
+                            self.empty_sload_tracker.record_empty_miss(owner);
+                        }
+                        slot_states.push(SlotState::Immediate(hit.map(|v| v.0)));
+                        continue;
+                    }
+                    let idx = disk_keys.len();
+                    disk_keys.push(DbKey::flat_storage(owner, slot));
+                    slot_states.push(SlotState::DiskIndex(idx));
+                }
+            }
+        }
+
+        enum DecodedDiskItem {
+            Empty,
+            Account(Result<Option<FlatAccountRow>>),
+            Slot(Result<Option<FlatStorageRow>>),
+        }
+        let mut decoded_disk: Vec<DecodedDiskItem> =
+            (0..disk_keys.len()).map(|_| DecodedDiskItem::Empty).collect();
+        let mut is_acct_idx = vec![false; disk_keys.len()];
+        let mut acct_at_idx: Vec<AccountHash> = vec![AccountHash::default(); disk_keys.len()];
+        for (&acct, &idx) in &disk_acct_index {
+            is_acct_idx[idx] = true;
+            acct_at_idx[idx] = acct;
+        }
+
+        // 3. Single coalesced ascending wave across ALL cold accounts & slots (parallel leaf
+        //    CRC32C/DataV5 verify via `collect_keys_leaves_frontier` + `admit_missing_leaves`
+        //    when `disk_keys.len() >= 32` and cache is enabled, with zero-alloc `DataV5` stack
+        //    decode!).
+        let mut stats = TraversalStats::default();
+        if !disk_keys.is_empty() {
+            let mut fast_wave_ok = false;
+            if disk_keys.len() >= 32 && self.cache.capacity_frames() > 0 {
+                let phys_root = self.published.disk.physical_root;
+                let next_id = self.published.disk.next_id;
+                let store = self.store.as_ref();
+                if let Ok(leaf_opts) = tree::collect_keys_leaves_frontier(
+                    phys_root,
+                    next_id,
+                    &disk_keys,
+                    store,
+                    &self.cache,
+                    self.jump_table.as_deref(),
+                ) {
+                    let unique_leaves: Vec<PageRef> = leaf_opts.iter().flatten().copied().collect();
+                    if let Ok(fetched) =
+                        tree::admit_missing_leaves(next_id, unique_leaves, store, &self.cache)
+                    {
+                        stats.pages_fetched += fetched as u64;
+                        if fetched > 0 {
+                            stats.dependent_rounds += 1;
+                            stats.cache_misses += fetched as u64;
+                            stats.level_misses[0] += fetched as u32;
+                        }
+                        let instance_id = store.instance_id();
+                        let mut fallback_needed = false;
+                        for (disk_idx, &lref_opt) in leaf_opts.iter().enumerate() {
+                            let Some(lref) = lref_opt else {
+                                if is_acct_idx[disk_idx] {
+                                    let acct = acct_at_idx[disk_idx];
+                                    if row_cache_on {
+                                        self.row_cache.insert_owner_gen(disk_gen, acct, None);
+                                        self.row_cache.insert_account(disk_gen, acct, None);
+                                    }
+                                    decoded_disk[disk_idx] = DecodedDiskItem::Account(Ok(None));
+                                } else {
+                                    decoded_disk[disk_idx] = DecodedDiskItem::Slot(Ok(None));
+                                }
+                                continue;
+                            };
+                            let ckey = CacheKey {
+                                instance_id,
+                                page_id: lref.id,
+                                birth_generation: lref.birth_generation,
+                            };
+                            let key = &disk_keys[disk_idx];
+                            if is_acct_idx[disk_idx] {
+                                let acct = acct_at_idx[disk_idx];
+                                let hit = self.cache.get_with(ckey, |page| {
+                                    let view = KvPageView::from_verified_cached_checked(page, lref)
+                                        .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
+                                    view.get_with(key, |opt| match opt {
+                                        Some(bytes) => {
+                                            FlatAccountRow::decode(bytes).map(Some).map_err(DbError::from)
+                                        }
+                                        None => Ok(None),
+                                    })
+                                });
+                                let dec = match hit {
+                                    Some(res) => {
+                                        stats.cache_hits += 1;
+                                        stats.level_hits[0] += 1;
+                                        res
+                                    }
+                                    None => {
+                                        fallback_needed = true;
+                                        break;
+                                    }
+                                };
+                                if let Ok(row_opt) = dec
+                                    && row_cache_on
+                                {
+                                    self.row_cache.insert_owner_gen(
+                                        disk_gen,
+                                        acct,
+                                        row_opt.map(|r| r.storage_generation),
+                                    );
+                                    self.row_cache.insert_account(disk_gen, acct, row_opt);
+                                }
+                                decoded_disk[disk_idx] = DecodedDiskItem::Account(dec);
+                            } else {
+                                let hit = self.cache.get_with(ckey, |page| {
+                                    let view = KvPageView::from_verified_cached_checked(page, lref)
+                                        .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
+                                    view.get_with(key, |opt| match opt {
+                                        Some(bytes) => {
+                                            FlatStorageRow::decode(bytes).map(Some).map_err(DbError::from)
+                                        }
+                                        None => Ok(None),
+                                    })
+                                });
+                                let dec = match hit {
+                                    Some(res) => {
+                                        stats.cache_hits += 1;
+                                        stats.level_hits[0] += 1;
+                                        res
+                                    }
+                                    None => {
+                                        fallback_needed = true;
+                                        break;
+                                    }
+                                };
+                                decoded_disk[disk_idx] = DecodedDiskItem::Slot(dec);
+                            }
+                        }
+                        fast_wave_ok = !fallback_needed;
+                    }
+                }
+            }
+
+            if !fast_wave_ok {
+                stats = tree::multi_get_with_jump(
+                    self.published.disk.physical_root,
+                    self.published.disk.next_id,
+                    &disk_keys,
+                    self.store.as_ref(),
+                    &self.cache,
+                    self.jump_table.as_deref(),
+                    |disk_idx, res| {
+                        if is_acct_idx[disk_idx] {
+                            let acct = acct_at_idx[disk_idx];
+                            let dec = match res {
+                                Ok(Some(bytes)) => match FlatAccountRow::decode(bytes) {
+                                    Ok(row) => {
+                                        if row_cache_on {
+                                            self.row_cache.insert_owner_gen(
+                                                disk_gen,
+                                                acct,
+                                                Some(row.storage_generation),
+                                            );
+                                            self.row_cache.insert_account(disk_gen, acct, Some(row));
+                                        }
+                                        Ok(Some(row))
+                                    }
+                                    Err(e) => Err(DbError::from(e)),
+                                },
+                                Ok(None) => {
+                                    if row_cache_on {
+                                        self.row_cache.insert_owner_gen(disk_gen, acct, None);
+                                        self.row_cache.insert_account(disk_gen, acct, None);
+                                    }
+                                    Ok(None)
+                                }
+                                Err(e) => Err(DbError::Tree(e)),
+                            };
+                            decoded_disk[disk_idx] = DecodedDiskItem::Account(dec);
+                        } else {
+                            let dec = match res {
+                                Ok(Some(bytes)) => FlatStorageRow::decode(bytes)
+                                    .map(Some)
+                                    .map_err(DbError::from),
+                                Ok(None) => Ok(None),
+                                Err(e) => Err(DbError::Tree(e)),
+                            };
+                            decoded_disk[disk_idx] = DecodedDiskItem::Slot(dec);
+                        }
+                    },
+                );
+            }
+        }
+
+        // 4. Assemble exact input-order typed account results.
+        for (i, st) in acct_states.into_iter().enumerate() {
+            acct_out[i] = match st {
+                AcctState::Immediate(opt) => Ok(opt),
+                AcctState::DiskIndex(idx) => match &decoded_disk[idx] {
+                    DecodedDiskItem::Account(Ok(row_opt)) => Ok(row_opt.map(|r| r.account)),
+                    DecodedDiskItem::Account(Err(e)) => Err(clone_db_err(e)),
+                    _ => Ok(None),
+                },
+            };
+        }
+
+        // 5. Assemble exact input-order typed `[u8; 32]` storage results joined against `owner_gen`.
+        for (i, (&(owner, slot), st)) in slots.iter().zip(slot_states).enumerate() {
+            let owner_gen = if let Some(&opt) = resolved_owner_gens.get(&owner) {
+                Ok(opt)
+            } else {
+                let oidx = disk_acct_index[&owner];
+                match &decoded_disk[oidx] {
+                    DecodedDiskItem::Account(Ok(row_opt)) => {
+                        Ok(row_opt.map(|r| r.storage_generation))
+                    }
+                    DecodedDiskItem::Account(Err(e)) => Err(clone_db_err(e)),
+                    _ => Ok(None),
+                }
+            };
+
+            let owner_gen = match owner_gen {
+                Ok(Some(g)) => g,
+                Ok(None) => {
+                    slot_out[i] = Ok(None);
+                    continue;
+                }
+                Err(e) => {
+                    slot_out[i] = Err(e);
+                    continue;
+                }
+            };
+
+            slot_out[i] = match st {
+                SlotState::Immediate(v) => Ok(v),
+                SlotState::OverlayRow(row) => {
+                    if row.storage_generation == owner_gen {
+                        Ok(Some(row.value.0))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                SlotState::DiskIndex(idx) => match &decoded_disk[idx] {
+                    DecodedDiskItem::Slot(Ok(Some(row))) => {
+                        let val = (row.storage_generation == owner_gen).then_some(row.value);
+                        if row_cache_on {
+                            self.row_cache
+                                .insert_storage(disk_gen, owner, owner_gen, slot, val);
+                        }
+                        if val.is_none() {
+                            self.empty_sload_tracker.record_empty_miss(owner);
+                        }
+                        Ok(val.map(|v| v.0))
+                    }
+                    DecodedDiskItem::Slot(Ok(None)) | DecodedDiskItem::Empty => {
+                        if row_cache_on {
+                            self.row_cache
+                                .insert_storage(disk_gen, owner, owner_gen, slot, None);
+                        }
+                        self.empty_sload_tracker.record_empty_miss(owner);
+                        Ok(None)
+                    }
+                    DecodedDiskItem::Slot(Err(e)) => Err(clone_db_err(e)),
+                    DecodedDiskItem::Account(_) => Ok(None),
+                },
+            };
+        }
+
+        (acct_out, slot_out, stats)
+    }
+
     /// Batched storage slot lookup: resolves overlays, `OwnerGen`, and `HotRowCache` first, then
     /// schedules unresolved owner account lookups AND storage slot lookups in the **SAME**
     /// zero-allocation level-by-level physical traversal, joining by owner and
@@ -10277,6 +10686,7 @@ struct ActiveV2Prefetch {
     l3_overrides: Arc<HashMap<usize, SubtreeSummary, FastBuildHasher>>,
     prefetched_keys: HashSet<u64, FastBuildHasher>,
     prefetched_storage_roots: HashSet<AccountHash, FastBuildHasher>,
+    prefetched_storage_anchors: HashSet<(AccountHash, NibblePath), FastBuildHasher>,
     prefetched_storage_slots: HashSet<(AccountHash, SlotHash), FastBuildHasher>,
     prefetched_mutated_leaves: HashSet<(AccountHash, SlotHash), FastBuildHasher>,
     cancelled: Arc<AtomicBool>,
@@ -10324,6 +10734,19 @@ struct SessionPrefetch {
     accounts: Vec<AccountHash>,
 }
 impl ActorMessage for SessionPrefetch {
+    type Result = ();
+}
+
+/// Milestone 20: Combined slot-guided `exec`-time prefetch warming BOTH `physical_root` leaves
+/// AND `merkle_root` `D = 4` `Tag 4` + `D = 0..=2` `Tag 5` anchors into `V2DeepAnchorCache` in
+/// **ONE coalesced ascending `merkle_root` `io_uring` wave** on `prefetch_jobs`, slashing cold
+/// post-exec `v4_wave` drain latency!
+struct SessionPrefetchTouchedWithSlots {
+    session_id: u64,
+    accounts: Vec<AccountHash>,
+    slots: Vec<(AccountHash, SlotHash)>,
+}
+impl ActorMessage for SessionPrefetchTouchedWithSlots {
     type Result = ();
 }
 
@@ -10450,6 +10873,7 @@ impl ActorHandler<SessionBegin> for V2PrefetchActor {
             l3_overrides: msg.l3_overrides,
             prefetched_keys: HashSet::with_hasher(FastBuildHasher),
             prefetched_storage_roots: HashSet::with_hasher(FastBuildHasher),
+            prefetched_storage_anchors: HashSet::with_hasher(FastBuildHasher),
             prefetched_storage_slots: HashSet::with_hasher(FastBuildHasher),
             prefetched_mutated_leaves: HashSet::with_hasher(FastBuildHasher),
             cancelled: msg.cancelled,
@@ -10652,6 +11076,413 @@ impl ActorHandler<SessionPrefetch> for V2PrefetchActor {
                     &snap.cache,
                     snap.jump_table.as_deref(),
                 );
+            }));
+        }
+    }
+}
+
+impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
+    fn handle(
+        &mut self,
+        msg: SessionPrefetchTouchedWithSlots,
+        _reply: PendingReply<'_, ()>,
+        _ctx: &ActorContext<Self>,
+    ) {
+        let pool = self.v2_pool.clone();
+        let Some(sess) = self.active_for(msg.session_id) else {
+            return;
+        };
+        if (msg.accounts.is_empty() && msg.slots.is_empty())
+            || sess.snap.cache.capacity_frames() == 0
+        {
+            return;
+        }
+
+        enum MerkleAnchorTarget {
+            StateD4(usize),
+            Storage(AccountHash, NibblePath),
+        }
+
+        let deep = snap_deep_cache(&sess.snap);
+        let cum_bloom = sess.snap.published.bloom.as_deref();
+        let mut account_ranges: Vec<(DbKey, DbKey)> = Vec::new();
+        let mut deep_state_paths: Vec<NibblePath> = Vec::new();
+        let mut merkle_keys: Vec<DbKey> = Vec::new();
+        let mut merkle_targets: Vec<MerkleAnchorTarget> = Vec::new();
+        let mut seen_d4: HashSet<usize, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+        let mut direct_slot_keys: Vec<DbKey> = Vec::new();
+        let mut fresh_slots: Vec<(AccountHash, SlotHash)> = Vec::new();
+
+        // 1. Collect account physical ranges + `D = 4` `Tag 4` + `D = 0` `Tag 5` anchors.
+        let mut all_accts: Vec<AccountHash> = Vec::with_capacity(msg.accounts.len() + msg.slots.len());
+        all_accts.extend_from_slice(&msg.accounts);
+        for &(acct, _) in &msg.slots {
+            all_accts.push(acct);
+        }
+        all_accts.sort_unstable();
+        all_accts.dedup();
+
+        for &acct in &all_accts {
+            push_v2_prefetch_ranges_for_account(
+                acct,
+                &sess.anchor_cache,
+                &sess.l3_overrides,
+                &mut sess.prefetched_keys,
+                &mut deep_state_paths,
+                &mut account_ranges,
+            );
+            // Queue missing `D = 4` `Tag 4` anchor directly into the unified Wave-1 `merkle_root`
+            // fetch whenever `D = 3` is split at this account's nibble!
+            let ap = NibblePath::from_account(acct);
+            let b3 = bucket_index_from_path(&ap, DEFAULT_STATE_ANCHOR_DEPTH);
+            let cur3 = sess
+                .l3_overrides
+                .get(&b3)
+                .unwrap_or(&sess.anchor_cache.level3[b3]);
+            if let Some(ch3) = cur3.inline_children()
+                && ch3[ap.get(3) as usize].is_split()
+            {
+                let b4 = bucket_index_from_path(&ap, 4);
+                let p4 = ap.slice(0, 4);
+                if seen_d4.insert(b4)
+                    && matches!(
+                        lookup_state_anchor_in_overlays_with_bloom(
+                            sess.snap.overlays(),
+                            cum_bloom,
+                            &p4
+                        ),
+                        OverlayHit::Fallthrough
+                    )
+                    && !deep.is_some_and(|d| d.contains_d4(b4))
+                    && let Ok(k) = DbKey::state_merkle_anchor(p4)
+                {
+                    merkle_keys.push(k);
+                    merkle_targets.push(MerkleAnchorTarget::StateD4(b4));
+                }
+            }
+
+            let known_empty_storage = sess.snap.row_cache.is_enabled()
+                && matches!(
+                    sess.snap
+                        .row_cache
+                        .get_account(sess.snap.published.disk.generation, acct),
+                    Some(None)
+                        | Some(Some(FlatAccountRow {
+                            account: AccountState {
+                                storage_root: EMPTY_TRIE_HASH,
+                                ..
+                            },
+                            ..
+                        }))
+                );
+            if !known_empty_storage
+                && sess.prefetched_storage_roots.insert(acct)
+                && sess
+                    .prefetched_storage_anchors
+                    .insert((acct, NibblePath::empty()))
+                && matches!(
+                    lookup_storage_anchor_in_overlays_with_bloom(
+                        sess.snap.overlays(),
+                        cum_bloom,
+                        acct,
+                        &NibblePath::empty()
+                    ),
+                    OverlayHit::Fallthrough
+                )
+                && !deep.is_some_and(|d| d.contains_storage(acct, NibblePath::empty()))
+                && let Ok(k) = DbKey::storage_merkle_anchor(acct, NibblePath::empty())
+            {
+                merkle_keys.push(k);
+                merkle_targets.push(MerkleAnchorTarget::Storage(acct, NibblePath::empty()));
+            }
+        }
+
+        // 2. Collect slot-guided `D = 1..=2` `Tag 5` anchors into the EXACT SAME Wave-1
+        //    `merkle_root` fetch AND record `physical_root` slot keys for Wave-2 warming!
+        for &(acct, slot) in &msg.slots {
+            if sess.prefetched_storage_slots.insert((acct, slot)) {
+                fresh_slots.push((acct, slot));
+                direct_slot_keys.push(DbKey::flat_storage(acct, slot));
+            }
+            let sp = NibblePath::from_h256(&slot.0);
+            let p0 = NibblePath::empty();
+            let p1 = sp.slice(0, 1);
+            let p2 = sp.slice(0, 2);
+
+            // Check RAM (`overlay` / `V2DeepAnchorCache`) to avoid speculative reads for contracts
+            // already known to be unsplit at `D = 0` or `D = 1`.
+            let root_ram: Option<Option<SubtreeSummary>> = match lookup_storage_anchor_in_overlays_with_bloom(
+                sess.snap.overlays(),
+                cum_bloom,
+                acct,
+                &p0,
+            ) {
+                OverlayHit::Resolved(Some(bytes)) => SubtreeSummary::decode_storage(&bytes)
+                    .ok()
+                    .map(|(_, s)| Some(s)),
+                OverlayHit::Resolved(None) => Some(None),
+                OverlayHit::Fallthrough => deep
+                    .and_then(|d| d.get_storage(acct, p0))
+                    .map(|(_, s)| Some(s)),
+            };
+
+            let (want_p1, want_p2) = match root_ram {
+                Some(None) => (false, false),
+                Some(Some(ref rsum)) => match rsum.inline_children() {
+                    Some(ch0) if ch0[sp.get(0) as usize].is_split() => {
+                        let d1_ram: Option<Option<SubtreeSummary>> =
+                            match lookup_storage_anchor_in_overlays_with_bloom(
+                                sess.snap.overlays(),
+                                cum_bloom,
+                                acct,
+                                &p1,
+                            ) {
+                                OverlayHit::Resolved(Some(bytes)) => {
+                                    SubtreeSummary::decode_storage(&bytes)
+                                        .ok()
+                                        .map(|(_, s)| Some(s))
+                                }
+                                OverlayHit::Resolved(None) => Some(None),
+                                OverlayHit::Fallthrough => deep
+                                    .and_then(|d| d.get_storage(acct, p1))
+                                    .map(|(_, s)| Some(s)),
+                            };
+                        match d1_ram {
+                            Some(None) => (false, false),
+                            Some(Some(ref d1sum)) => {
+                                let d1_split = d1sum
+                                    .inline_children()
+                                    .is_some_and(|ch1| ch1[sp.get(1) as usize].is_split());
+                                (false, d1_split)
+                            }
+                            None => (true, true),
+                        }
+                    }
+                    _ => (false, false),
+                },
+                None => {
+                    // Cold contract: warm `D = 0`, `D = 1`, and `D = 2` together in ONE wave
+                    // (co-located on the same 1–2 `merkle_root` leaf pages!).
+                    if sess.prefetched_storage_anchors.insert((acct, p0))
+                        && let Ok(k0) = DbKey::storage_merkle_anchor(acct, p0)
+                    {
+                        merkle_keys.push(k0);
+                        merkle_targets.push(MerkleAnchorTarget::Storage(acct, p0));
+                    }
+                    (true, true)
+                }
+            };
+
+            if want_p1
+                && sess.prefetched_storage_anchors.insert((acct, p1))
+                && matches!(
+                    lookup_storage_anchor_in_overlays_with_bloom(
+                        sess.snap.overlays(),
+                        cum_bloom,
+                        acct,
+                        &p1
+                    ),
+                    OverlayHit::Fallthrough
+                )
+                && !deep.is_some_and(|d| d.contains_storage(acct, p1))
+                && let Ok(k1) = DbKey::storage_merkle_anchor(acct, p1)
+            {
+                merkle_keys.push(k1);
+                merkle_targets.push(MerkleAnchorTarget::Storage(acct, p1));
+            }
+            if want_p2
+                && sess.prefetched_storage_anchors.insert((acct, p2))
+                && matches!(
+                    lookup_storage_anchor_in_overlays_with_bloom(
+                        sess.snap.overlays(),
+                        cum_bloom,
+                        acct,
+                        &p2
+                    ),
+                    OverlayHit::Fallthrough
+                )
+                && !deep.is_some_and(|d| d.contains_storage(acct, p2))
+                && let Ok(k2) = DbKey::storage_merkle_anchor(acct, p2)
+            {
+                merkle_keys.push(k2);
+                merkle_targets.push(MerkleAnchorTarget::Storage(acct, p2));
+            }
+        }
+
+        if merkle_keys.is_empty()
+            && account_ranges.is_empty()
+            && deep_state_paths.is_empty()
+            && direct_slot_keys.is_empty()
+        {
+            return;
+        }
+
+        let snap = sess.snap.clone();
+        let cancelled = Arc::clone(&sess.cancelled);
+        if let Some(pool) = pool {
+            pool.spawn_prefetch(Box::new(move || {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+
+                // Wave 1: ONE coalesced ascending `merkle_root` `io_uring` wave warming BOTH
+                // `D = 4` `Tag 4` AND `D = 0..=2` `Tag 5` anchors straight into `V2DeepAnchorCache`!
+                if !merkle_keys.is_empty() {
+                    let m_root = snap.merkle_root();
+                    let next_id = snap.published.disk.next_id;
+                    let store = snap.store.as_ref();
+                    let instance_id = store.instance_id();
+                    if let Ok(leaf_opts) = tree::collect_keys_leaves_frontier(
+                        m_root,
+                        next_id,
+                        &merkle_keys,
+                        store,
+                        &snap.cache,
+                        snap.merkle_jump_table(),
+                    ) {
+                        let unique_leaves: Vec<PageRef> =
+                            leaf_opts.iter().flatten().copied().collect();
+                        if !cancelled.load(Ordering::Acquire)
+                            && tree::admit_missing_leaves(next_id, unique_leaves, store, &snap.cache)
+                                .is_ok()
+                            && let Some(dc) = snap_deep_cache(&snap)
+                        {
+                            for (idx, &lref_opt) in leaf_opts.iter().enumerate() {
+                                let Some(lref) = lref_opt else {
+                                    continue;
+                                };
+                                let ckey = CacheKey {
+                                    instance_id,
+                                    page_id: lref.id,
+                                    birth_generation: lref.birth_generation,
+                                };
+                                let key = &merkle_keys[idx];
+                                match &merkle_targets[idx] {
+                                    MerkleAnchorTarget::StateD4(b4) => {
+                                        let _ = snap.cache.get_with(ckey, |page| {
+                                            if let Ok(view) =
+                                                KvPageView::from_verified_cached_checked(page, lref)
+                                            {
+                                                view.get_with(key, |opt| {
+                                                    if let Some(bytes) = opt
+                                                        && let Ok(sum) =
+                                                            SubtreeSummary::decode(bytes)
+                                                    {
+                                                        dc.insert_d4(*b4, sum);
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    }
+                                    MerkleAnchorTarget::Storage(acct, prefix) => {
+                                        let _ = snap.cache.get_with(ckey, |page| {
+                                            if let Ok(view) =
+                                                KvPageView::from_verified_cached_checked(page, lref)
+                                            {
+                                                view.get_with(key, |opt| {
+                                                    if let Some(bytes) = opt
+                                                        && let Ok((g, sum)) =
+                                                            SubtreeSummary::decode_storage(bytes)
+                                                    {
+                                                        dc.insert_storage(*acct, *prefix, g, sum);
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+
+                // Conditional deep follow-up (`D = 5` state & `D = 3..5` storage) using the now-warm
+                // `V2DeepAnchorCache` so unsplit leaf spans are also warmed!
+                if !deep_state_paths.is_empty() {
+                    let _ = batch_prefetch_state_anchors_guided(
+                        &snap,
+                        None,
+                        &deep_state_paths,
+                        Some(&mut account_ranges),
+                    );
+                }
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+
+                if !account_ranges.is_empty() {
+                    let _ = tree::prefetch_account_ranges(
+                        snap.published.disk.physical_root,
+                        snap.published.disk.next_id,
+                        &account_ranges,
+                        snap.store.as_ref(),
+                        &snap.cache,
+                        snap.jump_table.as_deref(),
+                    );
+                }
+
+                // Conditional deep follow-up (`D = 3..5` storage for split mega-contracts) using
+                // the now-warm `V2DeepAnchorCache`!
+                if !cancelled.load(Ordering::Acquire)
+                    && !fresh_slots.is_empty()
+                    && let Some(dc) = snap_deep_cache(&snap)
+                {
+                    let mut deep_stor_seeds: Vec<(AccountHash, u64, NibblePath)> = Vec::new();
+                    let mut stor_leaf_ranges: Vec<(DbKey, DbKey)> = Vec::new();
+                    let mut seen_unsplit: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
+                        HashSet::with_hasher(FastBuildHasher);
+                    for (acct, slot) in fresh_slots {
+                        let Some((g, root_sum)) = dc.get_storage(acct, NibblePath::empty()) else {
+                            continue;
+                        };
+                        if let Some(ch0) = root_sum.inline_children() {
+                            let sp = NibblePath::from_h256(&slot.0);
+                            if ch0[sp.get(0) as usize].is_split() {
+                                deep_stor_seeds.push((acct, g, sp));
+                            } else {
+                                let p1 = sp.slice(0, 1);
+                                if seen_unsplit.insert((acct, p1)) {
+                                    stor_leaf_ranges.push(storage_prefix_bounds(acct, p1));
+                                }
+                            }
+                        }
+                    }
+                    if !deep_stor_seeds.is_empty() {
+                        let _ = batch_prefetch_storage_anchors_guided(
+                            &snap,
+                            None,
+                            &deep_stor_seeds,
+                            Some(&mut stor_leaf_ranges),
+                        );
+                    }
+                    if !cancelled.load(Ordering::Acquire) && !stor_leaf_ranges.is_empty() {
+                        let _ = tree::prefetch_ranges(
+                            snap.published.disk.physical_root,
+                            snap.published.disk.next_id,
+                            &stor_leaf_ranges,
+                            snap.store.as_ref(),
+                            &snap.cache,
+                            snap.jump_table.as_deref(),
+                        );
+                    }
+                }
+
+                if !cancelled.load(Ordering::Acquire) && !direct_slot_keys.is_empty() {
+                    direct_slot_keys.sort_unstable();
+                    direct_slot_keys.dedup();
+                    let _ = tree::prefetch_keys_with_jump(
+                        snap.published.disk.physical_root,
+                        snap.published.disk.next_id,
+                        &direct_slot_keys,
+                        snap.store.as_ref(),
+                        &snap.cache,
+                        snap.jump_table.as_deref(),
+                    );
+                }
             }));
         }
     }
@@ -11642,6 +12473,36 @@ impl<'a> V2BlockCommitSession<'a> {
         let _ = self.prefetch_actor.send(SessionPrefetch {
             session_id: self.session_id,
             accounts,
+        });
+    }
+
+    /// Milestone 20: Slot-guided non-blocking `exec`-time prefetch warming BOTH `physical_root`
+    /// leaves AND `merkle_root` `D = 4` `Tag 4` + `D = 0..=2` `Tag 5` anchors into
+    /// `V2DeepAnchorCache` in ONE coalesced `merkle_root` `io_uring` wave on `prefetch_jobs`!
+    pub fn prefetch_touched_with_slots(
+        &mut self,
+        accounts: &[AccountHash],
+        slots: &[(AccountHash, SlotHash)],
+    ) {
+        if accounts.is_empty() && slots.is_empty() {
+            return;
+        }
+        self.prefetch_touched_with_slots_owned(accounts.to_vec(), slots.to_vec());
+    }
+
+    /// Zero-copy owned variant of [`Self::prefetch_touched_with_slots`] (~40 ns Core-0 send!).
+    pub fn prefetch_touched_with_slots_owned(
+        &mut self,
+        accounts: Vec<AccountHash>,
+        slots: Vec<(AccountHash, SlotHash)>,
+    ) {
+        if accounts.is_empty() && slots.is_empty() {
+            return;
+        }
+        let _ = self.prefetch_actor.send(SessionPrefetchTouchedWithSlots {
+            session_id: self.session_id,
+            accounts,
+            slots,
         });
     }
 

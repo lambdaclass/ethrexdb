@@ -45,8 +45,8 @@ pub use io::fault::{FaultInjectingMemoryStore, InjectedFault};
 pub use io::posix::PosixFileStore;
 #[cfg(target_os = "linux")]
 pub use io::uring::{
-    DEFAULT_URING_QUEUE_DEPTH, IoUringDirectStore, RECOMMENDED_ETHREX_QUEUE_DEPTH,
-    RECOMMENDED_ETHREX_WORKERS,
+    DEFAULT_URING_QUEUE_DEPTH, IoUringDirectStore, RECOMMENDED_ETHREX_BATCH_QUEUE_DEPTH,
+    RECOMMENDED_ETHREX_QUEUE_DEPTH, RECOMMENDED_ETHREX_WORKERS, UringCapabilities,
 };
 pub use io::{IoError, IoStatsSnapshot, PageStore, ReadBatch, WritePage};
 pub use keccak_simd::{keccak256_batch, simd_keccak_lanes};

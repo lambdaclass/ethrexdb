@@ -490,3 +490,252 @@ fn cow_btree_pathological_keys_huge_values_wipes_collapse_and_compaction_invaria
         regrow_sorted.into_iter().collect(),
     );
 }
+
+#[test]
+fn milestone30_batch_cow_duplicates_multilevel_root_split_and_fanout_null_bucket() {
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let cache = S3FifoPageCache::new(2 * 1024 * 1024);
+    let mut alloc = EpochAllocator::new(2);
+
+    // 1. Huge single-batch 2,500-key insert (160B values => >100 leaves => multi-level root split
+    //    in ONE `apply_ops_batch_root` call!) + duplicate-key last-write-wins + unsorted input!
+    let init_out = build_initial_tree(&[], store.as_ref(), &cache, &mut alloc, 0).unwrap();
+    store.ensure_len(alloc.next_id()).unwrap();
+    let wps: Vec<WritePage<'_>> = init_out
+        .dirty_pages
+        .iter()
+        .map(|(id, p)| WritePage { id: *id, data: p })
+        .collect();
+    store.write_pages(&wps).unwrap();
+    store.sync_data().unwrap();
+    let mut cur_root = init_out.new_root;
+    let mut model: BTreeMap<DbKey, Vec<u8>> = BTreeMap::new();
+
+    let mut huge_ops: Vec<(DbKey, TreeOp)> = Vec::with_capacity(2600);
+    for i in 0..2500u64 {
+        let a = AccountHash(keccak256(&(50_000 + i).to_le_bytes()));
+        let k = DbKey::flat_account(a);
+        let v = vec![(i & 0xff) as u8; 160];
+        huge_ops.push((k, TreeOp::Put(v.clone())));
+        model.insert(k, v);
+    }
+    // Inject duplicate keys (Put->Put, Put->Delete, Delete->Put) out of order!
+    let dup0 = huge_ops[10].0;
+    let dup1 = huge_ops[20].0;
+    let dup2 = huge_ops[30].0;
+    huge_ops.push((dup0, TreeOp::Put(vec![0xEE; 160])));
+    model.insert(dup0, vec![0xEE; 160]);
+    huge_ops.push((dup1, TreeOp::Delete));
+    model.remove(&dup1);
+    huge_ops.push((dup2, TreeOp::Delete));
+    huge_ops.push((dup2, TreeOp::Put(vec![0x99; 80])));
+    model.insert(dup2, vec![0x99; 80]);
+
+    let out = apply_mutations(
+        cur_root,
+        alloc.next_id(),
+        &[],
+        &huge_ops,
+        store.as_ref(),
+        &cache,
+        &mut alloc,
+        1,
+        0,
+    )
+    .unwrap();
+    let (fl_pages, fl_head) = alloc.finalize_checkpoint(&out.retired_pages, 1, 0).unwrap();
+    store.ensure_len(alloc.next_id()).unwrap();
+    let mut all_wps: Vec<WritePage<'_>> = out
+        .dirty_pages
+        .iter()
+        .map(|(id, p)| WritePage { id: *id, data: p })
+        .collect();
+    for (id, p) in &fl_pages {
+        all_wps.push(WritePage { id: *id, data: p });
+    }
+    store.write_pages(&all_wps).unwrap();
+    store.sync_data().unwrap();
+    cur_root = out.new_root;
+
+    verify_structural_tree_invariants(store.as_ref(), cur_root, 1, alloc.next_id(), &model);
+    let root_pg = RootPage {
+        generation: 1,
+        db_uuid: [0x30; 16],
+        genesis_hash: H256([0x11; 32]),
+        block_number: 1,
+        block_hash: H256([0x22; 32]),
+        state_root: H256([0x33; 32]),
+        physical_root: cur_root,
+        free_list_head: fl_head,
+        next_id: alloc.next_id(),
+        merkle_root: PageRef::NULL,
+    };
+    let audit = audit_partition(store.as_ref(), &root_pg).unwrap();
+    assert_eq!(
+        audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages,
+        audit.next_id - 2
+    );
+
+    // 2. Simultaneous mixed Put + Delete across every leaf + full collapse on Format v6 FanOut DB!
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m30-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("v6_m30.dat");
+    let db = ethrexdb::Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&path).unwrap()),
+        ethrexdb::Config::default()
+            .cache_bytes(8 * 1024 * 1024)
+            .auto_checkpoint(false)
+            .async_checkpoint(false),
+        ethrexdb::BlockId {
+            number: 0,
+            hash: keccak256(b"m30-gen"),
+            state_root: ethrexdb::EMPTY_TRIE_HASH,
+        },
+    )
+    .unwrap();
+
+    // Concentrate 400 accounts into bucket 0x42 to force multi-level splits inside ONE FanOut slot!
+    // First test Codex Astra P0: insert 2 leaves' worth in bucket 0x43, checkpoint, then delete
+    // strictly the FIRST half (collapsing the 2-leaf root branch directly to the untouched
+    // committed right leaf!) and verify zero leaks + exact surviving accounts!
+    let mut b43_accts: Vec<(AccountHash, Option<ethrexdb::AccountState>)> = (0..120u64)
+        .map(|i| {
+            let mut raw = keccak256(&format!("m30-b43-{i}").into_bytes()).0;
+            raw[0] = 0x43;
+            (
+                AccountHash(H256(raw)),
+                Some(ethrexdb::AccountState {
+                    nonce: i + 1,
+                    balance: ethrexdb::U256::from_u64(i * 10 + 1),
+                    storage_root: ethrexdb::EMPTY_TRIE_HASH,
+                    code_hash: ethrexdb::EMPTY_KECCAK_HASH,
+                }),
+            )
+        })
+        .collect();
+    b43_accts.sort_by_key(|(a, _)| *a);
+    let p_init = db.head_block();
+    let h_p0_a = keccak256(b"m30-p0-seed");
+    let r_p0_a = db
+        .commit_flat_v2(ethrexdb::FlatBlockUpdate {
+            parent: p_init,
+            block_number: 1,
+            block_hash: h_p0_a,
+            accounts: b43_accts.clone(),
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db.checkpoint_through(h_p0_a).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), r_p0_a.state_root);
+
+    // Delete strictly the lower 75 accounts so the left leaf empties completely while the right
+    // committed leaf remains untouched (forcing root branch collapse -> Committed(right_leaf)!).
+    let b43_del_left: Vec<(AccountHash, Option<ethrexdb::AccountState>)> = b43_accts[..75]
+        .iter()
+        .map(|(a, _)| (*a, None))
+        .collect();
+    let h_p0_b = keccak256(b"m30-p0-collapse");
+    let r_p0_b = db
+        .commit_flat_v2(ethrexdb::FlatBlockUpdate {
+            parent: db.head_block(),
+            block_number: 2,
+            block_hash: h_p0_b,
+            accounts: b43_del_left,
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db.checkpoint_through(h_p0_b).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), r_p0_b.state_root);
+    let snap_p0 = db.begin_read(ethrexdb::At::Head).unwrap();
+    for (a, _) in &b43_accts[..75] {
+        assert_eq!(snap_p0.account(*a).unwrap(), None);
+    }
+    for (a, st) in &b43_accts[75..] {
+        assert_eq!(snap_p0.account(*a).unwrap(), *st);
+    }
+    drop(snap_p0);
+    // Clean out the remaining 45 accounts in bucket 0x43 before P1 test.
+    let b43_del_rest: Vec<(AccountHash, Option<ethrexdb::AccountState>)> = b43_accts[75..]
+        .iter()
+        .map(|(a, _)| (*a, None))
+        .collect();
+    let h_p0_c = keccak256(b"m30-p0-empty");
+    db.commit_flat_v2(ethrexdb::FlatBlockUpdate {
+        parent: db.head_block(),
+        block_number: 3,
+        block_hash: h_p0_c,
+        accounts: b43_del_rest,
+        storage: Vec::new(),
+        wiped_storages: Vec::new(),
+    })
+    .unwrap();
+    db.checkpoint_through(h_p0_c).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), ethrexdb::EMPTY_TRIE_HASH);
+
+    // Codex Astra P1: Concentrate 2,500 accounts into bucket 0x42 to force a 3-level subtree
+    // (root branch -> 2+ child branches -> leaves) inside ONE FanOut slot, then delete ALL 2,500
+    // accounts in ONE checkpoint and verify height collapses cleanly to 0 / FanOut NULL + 0 leaks!
+    let mut bucket_accts = Vec::new();
+    for i in 0..2500u64 {
+        let mut raw = keccak256(&format!("m30-b42-{i}").into_bytes()).0;
+        raw[0] = 0x42;
+        let a = AccountHash(H256(raw));
+        bucket_accts.push((
+            a,
+            Some(ethrexdb::AccountState {
+                nonce: i + 1,
+                balance: ethrexdb::U256::from_u64(i * 100 + 7),
+                storage_root: ethrexdb::EMPTY_TRIE_HASH,
+                code_hash: ethrexdb::EMPTY_KECCAK_HASH,
+            }),
+        ));
+    }
+    let p0 = db.head_block();
+    let h1 = keccak256(b"m30-b1");
+    let r1 = db
+        .commit_flat_v2(ethrexdb::FlatBlockUpdate {
+            parent: p0,
+            block_number: 4,
+            block_hash: h1,
+            accounts: bucket_accts.clone(),
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db.checkpoint_through(h1).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), r1.state_root);
+
+    // Delete all 2,500 accounts in one checkpoint (emptying 3-level FanOut bucket 0x42 -> NULL!).
+    let deletes: Vec<(AccountHash, Option<ethrexdb::AccountState>)> =
+        bucket_accts.iter().map(|(a, _)| (*a, None)).collect();
+    let p1 = db.head_block();
+    let h2 = keccak256(b"m30-b2");
+    let r2 = db
+        .commit_flat_v2(ethrexdb::FlatBlockUpdate {
+            parent: p1,
+            block_number: 5,
+            block_hash: h2,
+            accounts: deletes,
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(r2.state_root, ethrexdb::EMPTY_TRIE_HASH);
+    db.checkpoint_through(h2).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), ethrexdb::EMPTY_TRIE_HASH);
+    let (audit6, stats6) = db.audit_allocator_and_stats().unwrap();
+    assert_eq!(stats6.total_entries, 0);
+    assert_eq!(stats6.leaf_pages, 0, "empty FanOut must have 0 leaf pages");
+    assert_eq!(
+        stats6.branch_pages, 1,
+        "empty FanOut must have only the single root FanOutPage"
+    );
+    assert_eq!(
+        audit6.live_tree_pages + audit6.free_list_meta_pages + audit6.free_or_quarantined_pages,
+        audit6.next_id - 2
+    );
+    db.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

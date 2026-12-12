@@ -2106,6 +2106,15 @@ struct CowTx<'a> {
     metrics: MutationMetrics,
 }
 
+type BatchApplyOutput = (NodeHandle, Vec<(DbKey, NodeHandle)>, bool);
+
+struct ChildBatchResult {
+    child_idx: usize,
+    new_child: NodeHandle,
+    extra: Vec<(DbKey, NodeHandle)>,
+    any_deleted: bool,
+}
+
 impl<'a> CowTx<'a> {
     fn new(
         store: &'a dyn PageStore,
@@ -2402,6 +2411,393 @@ impl<'a> CowTx<'a> {
             }
             Ok((NodeHandle::Dirty(sid), promoted))
         }
+    }
+
+    /// Milestone 30: Range-partitioned sorted-batch CoW mutation descent.
+    ///
+    /// Visits every touched branch and leaf AT MOST ONCE per checkpoint, merges sorted `ops` into
+    /// each touched leaf in ONE linear `O(N + M)` pass (eliminating `O(N * M)` `Vec::insert`
+    /// memmoves and per-key `encoded_bytes` scans), and checks splits/rebalances ONCE per page!
+    ///
+    /// Precondition: `ops` is sorted in non-decreasing `DbKey` order (consecutive duplicate keys
+    /// apply last-write-wins). Returns `(updated_handle, promoted_right_siblings, any_deleted)`.
+    fn apply_ops_batch(
+        &mut self,
+        handle: NodeHandle,
+        ops: &[(DbKey, &TreeOp)],
+    ) -> Result<BatchApplyOutput, TreeError> {
+        if ops.is_empty() {
+            return Ok((handle, Vec::new(), false));
+        }
+
+        let is_branch = match handle {
+            NodeHandle::Dirty(sid) => matches!(self.scratch[sid], Some(MutableNode::Branch { .. })),
+            NodeHandle::Committed(r) => {
+                let page = self.read_committed(r)?;
+                let view = KvPageView::from_verified_cached_checked(&page, r)?;
+                view.is_branch()
+            }
+        };
+
+        if !is_branch {
+            let compact_v5 = self.compact_v5;
+            let mut all_deletes = true;
+            for &(k, op) in ops {
+                if let TreeOp::Put(val) = op {
+                    all_deletes = false;
+                    let single_size =
+                        encoded_data_page_bytes_for_format(compact_v5, 1, |_| (k, val.as_slice()));
+                    if single_size > PAGE_SIZE {
+                        return Err(TreeError::ValueTooLarge(val.len()));
+                    }
+                }
+            }
+
+            // Fast no-dirty check when every op in the batch is a Delete on a Committed leaf.
+            if all_deletes && let NodeHandle::Committed(r) = handle {
+                let page = self.read_committed(r)?;
+                let view = KvPageView::from_verified_cached_checked(&page, r)?;
+                if !view.is_data() {
+                    return Err(TreeError::Page(PageError::UnexpectedKind {
+                        expected: PageKind::Data,
+                        actual: view.header.kind,
+                    }));
+                }
+                let mut any_exists = false;
+                for &(k, _) in ops {
+                    if view.get_with(&k, |v| v.is_some()) {
+                        any_exists = true;
+                        break;
+                    }
+                }
+                if !any_exists {
+                    return Ok((handle, Vec::new(), false));
+                }
+            }
+
+            let sid = self.ensure_dirty(handle)?;
+            let Some(MutableNode::Data { entries: old_entries }) = self.scratch[sid].take() else {
+                unreachable!();
+            };
+
+            // Linear O(N + M) sorted merge of `old_entries` and `ops` (last-op-wins on duplicates).
+            let mut merged: Vec<(DbKey, Vec<u8>)> =
+                Vec::with_capacity(old_entries.len().saturating_add(ops.len()));
+            let mut old_iter = old_entries.into_iter().peekable();
+            let mut op_idx = 0usize;
+            let mut any_deleted = false;
+
+            while op_idx < ops.len() {
+                let k = ops[op_idx].0;
+                // Advance to the last consecutive op for identical key `k`.
+                let mut last_op = ops[op_idx].1;
+                op_idx += 1;
+                while op_idx < ops.len() && ops[op_idx].0 == k {
+                    last_op = ops[op_idx].1;
+                    op_idx += 1;
+                }
+                while let Some((ok, _)) = old_iter.peek() {
+                    if *ok < k {
+                        merged.push(old_iter.next().unwrap());
+                    } else {
+                        break;
+                    }
+                }
+                let existed = if let Some((ok, _)) = old_iter.peek()
+                    && *ok == k
+                {
+                    let _ = old_iter.next();
+                    true
+                } else {
+                    false
+                };
+                match last_op {
+                    TreeOp::Put(val) => merged.push((k, val.clone())),
+                    TreeOp::Delete => {
+                        if existed {
+                            any_deleted = true;
+                        }
+                    }
+                }
+            }
+            merged.extend(old_iter);
+
+            let needs_split = encoded_data_page_bytes_for_format(compact_v5, merged.len(), |i| {
+                (merged[i].0, merged[i].1.as_slice())
+            }) > PAGE_SIZE;
+
+            if !needs_split {
+                self.scratch[sid] = Some(MutableNode::Data { entries: merged });
+                return Ok((NodeHandle::Dirty(sid), Vec::new(), any_deleted));
+            }
+
+            let chunks = split_data_entries_to_fit(merged, compact_v5);
+            let split_count = chunks.len() - 1;
+            self.metrics.data_splits += split_count as u64;
+
+            let mut iter = chunks.into_iter();
+            let first = iter.next().unwrap();
+            let mut prev_last = first.last().unwrap().0;
+            self.scratch[sid] = Some(MutableNode::Data { entries: first });
+            let mut promoted = Vec::with_capacity(split_count);
+            for chunk in iter {
+                let fence = DbKey::shortest_fence(&prev_last, &chunk[0].0);
+                prev_last = chunk.last().unwrap().0;
+                let right_sid = self.alloc_scratch(MutableNode::Data { entries: chunk });
+                promoted.push((fence, NodeHandle::Dirty(right_sid)));
+            }
+            return Ok((NodeHandle::Dirty(sid), promoted, any_deleted));
+        }
+
+        // Branch case: partition sorted `ops` across touched children in ONE pass WITHOUT dirtying
+        // the branch yet (zero `to_branch_entries` allocation on committed clean reads!).
+        let mut child_slices: Vec<(usize, NodeHandle, usize, usize)> = Vec::new();
+        match handle {
+            NodeHandle::Dirty(sid) => {
+                let Some(MutableNode::Branch {
+                    leftmost, entries, ..
+                }) = self.scratch[sid].as_ref()
+                else {
+                    unreachable!();
+                };
+                let n = entries.len();
+                let mut pos = 0usize;
+                while pos < ops.len() {
+                    let c_idx = entries.partition_point(|(k, _)| k <= &ops[pos].0);
+                    let child = if c_idx == 0 {
+                        *leftmost
+                    } else {
+                        entries[c_idx - 1].1
+                    };
+                    let end = if c_idx < n {
+                        let fence = entries[c_idx].0;
+                        pos + ops[pos..].partition_point(|(k, _)| *k < fence)
+                    } else {
+                        ops.len()
+                    };
+                    child_slices.push((c_idx, child, pos, end));
+                    pos = end;
+                }
+            }
+            NodeHandle::Committed(r) => {
+                let page = self.read_committed(r)?;
+                let view = KvPageView::from_verified_cached_checked(&page, r)?;
+                if !view.is_branch() {
+                    return Err(TreeError::Page(PageError::UnexpectedKind {
+                        expected: PageKind::Branch,
+                        actual: view.header.kind,
+                    }));
+                }
+                let n = view.len();
+                let mut pos = 0usize;
+                while pos < ops.len() {
+                    let (c_idx, child_ref) = view.child_index_and_ref_for(&ops[pos].0);
+                    if child_ref.id >= self.max_next_id {
+                        return Err(TreeError::Page(PageError::PageRefOutOfBounds {
+                            page_ref: child_ref,
+                            next_id: self.max_next_id,
+                        }));
+                    }
+                    let end = if c_idx < n {
+                        let fence = view.key_at(c_idx);
+                        pos + ops[pos..].partition_point(|(k, _)| *k < fence)
+                    } else {
+                        ops.len()
+                    };
+                    child_slices.push((c_idx, NodeHandle::Committed(child_ref), pos, end));
+                    pos = end;
+                }
+            }
+        }
+
+        // Recurse into each touched child ONCE in strictly ascending `c_idx` order.
+        let mut results: Vec<ChildBatchResult> = Vec::with_capacity(child_slices.len());
+        let mut any_changed = false;
+        let mut branch_any_deleted = false;
+        let mut total_promoted = 0usize;
+        for (c_idx, orig_child, start, end) in child_slices {
+            let (new_child, extra, child_del) = self.apply_ops_batch(orig_child, &ops[start..end])?;
+            if child_del {
+                branch_any_deleted = true;
+            }
+            if new_child != orig_child
+                || !extra.is_empty()
+                || !matches!(orig_child, NodeHandle::Committed(_))
+            {
+                any_changed = true;
+            }
+            total_promoted += extra.len();
+            results.push(ChildBatchResult {
+                child_idx: c_idx,
+                new_child,
+                extra,
+                any_deleted: child_del,
+            });
+        }
+
+        if !any_changed {
+            return Ok((handle, Vec::new(), false));
+        }
+
+        let sid = self.ensure_dirty(handle)?;
+        // Single-pass branch rebuild applying ALL child updates & split promotions cleanly.
+        let mut rebalance_indices: Vec<usize> = Vec::new();
+        {
+            let Some(MutableNode::Branch {
+                leftmost, entries, ..
+            }) = self.scratch[sid].as_mut()
+            else {
+                unreachable!();
+            };
+            let old_entries = std::mem::take(entries);
+            let mut new_entries = Vec::with_capacity(old_entries.len() + total_promoted);
+            let mut res_iter = results.into_iter().peekable();
+
+            // Child 0 (`leftmost`).
+            if res_iter.peek().is_some_and(|r| r.child_idx == 0) {
+                let r = res_iter.next().unwrap();
+                *leftmost = r.new_child;
+                let extra_len = r.extra.len();
+                new_entries.extend(r.extra);
+                if r.any_deleted {
+                    for idx in 0..=extra_len {
+                        rebalance_indices.push(idx);
+                    }
+                }
+            }
+            // Children 1..=old_entries.len().
+            for (i, (fence, orig_child)) in old_entries.into_iter().enumerate() {
+                let c_idx = i + 1;
+                if res_iter.peek().is_some_and(|r| r.child_idx == c_idx) {
+                    let r = res_iter.next().unwrap();
+                    let new_child_idx = new_entries.len() + 1;
+                    new_entries.push((fence, r.new_child));
+                    let extra_len = r.extra.len();
+                    new_entries.extend(r.extra);
+                    if r.any_deleted {
+                        for off in 0..=extra_len {
+                            rebalance_indices.push(new_child_idx + off);
+                        }
+                    }
+                } else {
+                    new_entries.push((fence, orig_child));
+                }
+            }
+            *entries = new_entries;
+        }
+
+        // Rebalance any children that experienced deletes, strictly right-to-left so merges/borrows
+        // never invalidate earlier child indices.
+        for r_idx in rebalance_indices.into_iter().rev() {
+            if self.branch_entry_count(sid) == 0 {
+                break;
+            }
+            let cur = r_idx.min(self.branch_entry_count(sid));
+            self.rebalance_child(sid, cur)?;
+        }
+
+        // Check branch overflow ONCE after all child updates & rebalances.
+        let overflows = self.scratch[sid]
+            .as_ref()
+            .unwrap()
+            .encoded_bytes(self.compact_v3, self.compact_v5)
+            > PAGE_SIZE;
+        if !overflows {
+            return Ok((NodeHandle::Dirty(sid), Vec::new(), branch_any_deleted));
+        }
+
+        let Some(MutableNode::Branch {
+            level,
+            leftmost,
+            entries,
+        }) = self.scratch[sid].take()
+        else {
+            unreachable!();
+        };
+        let parts = split_branch_to_fit(leftmost, entries, self.compact_v3);
+        self.metrics.branch_splits += (parts.len() - 1) as u64;
+
+        let mut iter = parts.into_iter();
+        let (_, first_left, first_entries) = iter.next().unwrap();
+        self.scratch[sid] = Some(MutableNode::Branch {
+            level,
+            leftmost: first_left,
+            entries: first_entries,
+        });
+        let mut promoted = Vec::new();
+        for (prom_fence, r_left, r_entries) in iter {
+            let r_sid = self.alloc_scratch(MutableNode::Branch {
+                level,
+                leftmost: r_left,
+                entries: r_entries,
+            });
+            promoted.push((prom_fence.unwrap(), NodeHandle::Dirty(r_sid)));
+        }
+        Ok((NodeHandle::Dirty(sid), promoted, branch_any_deleted))
+    }
+
+    /// Apply a sorted batch of operations to a subtree root, growing as many parent branch levels
+    /// as needed (handling arbitrarily large batches!) and collapsing any degenerate root.
+    fn apply_ops_batch_root(
+        &mut self,
+        root: NodeHandle,
+        ops: &[(DbKey, &TreeOp)],
+    ) -> Result<NodeHandle, TreeError> {
+        let (mut cur, mut promoted, _) = self.apply_ops_batch(root, ops)?;
+        while !promoted.is_empty() {
+            let child_level = match cur {
+                NodeHandle::Dirty(sid) => match self.scratch[sid].as_ref().unwrap() {
+                    MutableNode::Data { .. } => 0,
+                    MutableNode::Branch { level, .. } => *level,
+                },
+                NodeHandle::Committed(r) => {
+                    let page = self.read_committed(r)?;
+                    KvPageView::from_verified_cached_checked(&page, r)?
+                        .header
+                        .tree_level
+                }
+            };
+            let new_branch = MutableNode::Branch {
+                level: child_level + 1,
+                leftmost: cur,
+                entries: promoted,
+            };
+            if new_branch.encoded_bytes(self.compact_v3, self.compact_v5) <= PAGE_SIZE {
+                let new_sid = self.alloc_scratch(new_branch);
+                cur = NodeHandle::Dirty(new_sid);
+                promoted = Vec::new();
+            } else {
+                let MutableNode::Branch {
+                    level,
+                    leftmost,
+                    entries,
+                } = new_branch
+                else {
+                    unreachable!();
+                };
+                let parts = split_branch_to_fit(leftmost, entries, self.compact_v3);
+                self.metrics.branch_splits += (parts.len() - 1) as u64;
+                let mut iter = parts.into_iter();
+                let (_, first_left, first_entries) = iter.next().unwrap();
+                let left_sid = self.alloc_scratch(MutableNode::Branch {
+                    level,
+                    leftmost: first_left,
+                    entries: first_entries,
+                });
+                cur = NodeHandle::Dirty(left_sid);
+                let mut next_promoted = Vec::new();
+                for (prom_fence, r_left, r_entries) in iter {
+                    let r_sid = self.alloc_scratch(MutableNode::Branch {
+                        level,
+                        leftmost: r_left,
+                        entries: r_entries,
+                    });
+                    next_promoted.push((prom_fence.unwrap(), NodeHandle::Dirty(r_sid)));
+                }
+                promoted = next_promoted;
+            }
+        }
+        self.collapse_root(cur)
     }
 
     /// Delete all keys in inclusive range `[lo, hi]`.
@@ -2777,6 +3173,7 @@ impl<'a> CowTx<'a> {
                 unreachable!();
             };
 
+            let merge_seam_idx = l_ent.len() + 1;
             l_ent.push((sep_fence, r_left));
             l_ent.extend(r_ent);
             let combined_size =
@@ -2790,6 +3187,13 @@ impl<'a> CowTx<'a> {
                 self.free_scratch(right_sid);
                 self.remove_branch_child(parent_sid, right_idx);
                 self.metrics.merges += 1;
+                // Codex Astra P1 fix: when two branches that each retained an empty/underfull
+                // leaf merge into `left_sid`, rebalance at the seam so multi-level delete-all
+                // collapses all empty leaves down to a single empty leaf (and FanOut NULL)!
+                if self.branch_entry_count(left_sid) > 0 {
+                    let seam = merge_seam_idx.min(self.branch_entry_count(left_sid));
+                    self.rebalance_child(left_sid, seam)?;
+                }
             } else if let Some(pivot) = find_best_branch_split(&l_ent, self.compact_v3) {
                 let mut right_entries = l_ent.split_off(pivot);
                 let (prom_fence, new_r_left) = right_entries.remove(0);
@@ -3197,34 +3601,13 @@ pub fn apply_mutations_for_format(
         cur_root = tx.collapse_root(cur_root)?;
     }
 
-    // 2. Apply sorted mutations (puts and deletes).
-    for (key, op) in ops {
-        let (updated, promoted) = tx.apply_op(cur_root, key, op)?;
-        if promoted.is_empty() {
-            cur_root = updated;
-        } else {
-            // Root split: create a new parent level!
-            let child_level = match updated {
-                NodeHandle::Dirty(sid) => match tx.scratch[sid].as_ref().unwrap() {
-                    MutableNode::Data { .. } => 0,
-                    MutableNode::Branch { level, .. } => *level,
-                },
-                NodeHandle::Committed(r) => {
-                    let page = tx.read_committed(r)?;
-                    KvPageView::decode(&page, Some(r), None, Some(max_next_id))?
-                        .header
-                        .tree_level
-                }
-            };
-            let new_branch = MutableNode::Branch {
-                level: child_level + 1,
-                leftmost: updated,
-                entries: promoted,
-            };
-            let new_sid = tx.alloc_scratch(new_branch);
-            cur_root = NodeHandle::Dirty(new_sid);
+    // 2. Apply sorted mutations (puts and deletes) via Milestone 30 range-partitioned batch descent.
+    if !ops.is_empty() {
+        let mut ops_refs: Vec<(DbKey, &TreeOp)> = ops.iter().map(|(k, op)| (*k, op)).collect();
+        if !ops_refs.is_sorted_by_key(|(k, _)| *k) {
+            ops_refs.sort_by_key(|(k, _)| *k);
         }
-        cur_root = tx.collapse_root(cur_root)?;
+        cur_root = tx.apply_ops_batch_root(cur_root, &ops_refs)?;
     }
 
     // 3. Finalize surviving dirty pages bottom-up.
@@ -3319,45 +3702,25 @@ fn apply_mutations_fanout(
             cur_handle = Some(h);
         }
 
-        // 2. Sorted ops in bucket `b`.
-        for &(key, op) in &bucket_ops[b] {
+        // 2. Sorted ops in bucket `b` via Milestone 30 range-partitioned batch descent.
+        if !bucket_ops[b].is_empty() {
+            if !bucket_ops[b].is_sorted_by_key(|(k, _)| *k) {
+                bucket_ops[b].sort_by_key(|(k, _)| *k);
+            }
             match cur_handle {
                 None => {
-                    if matches!(op, TreeOp::Delete) {
-                        continue;
+                    if bucket_ops[b].iter().any(|(_, op)| matches!(op, TreeOp::Put(_))) {
+                        let sid = tx.alloc_scratch(MutableNode::Data {
+                            entries: Vec::new(),
+                        });
+                        let updated =
+                            tx.apply_ops_batch_root(NodeHandle::Dirty(sid), &bucket_ops[b])?;
+                        cur_handle = Some(updated);
                     }
-                    let sid = tx.alloc_scratch(MutableNode::Data {
-                        entries: Vec::new(),
-                    });
-                    let (updated, promoted) = tx.apply_op(NodeHandle::Dirty(sid), &key, op)?;
-                    debug_assert!(promoted.is_empty());
-                    cur_handle = Some(updated);
                 }
                 Some(h) => {
-                    let (updated, promoted) = tx.apply_op(h, &key, op)?;
-                    let next_h = if promoted.is_empty() {
-                        updated
-                    } else {
-                        let child_level = match updated {
-                            NodeHandle::Dirty(sid) => match tx.scratch[sid].as_ref().unwrap() {
-                                MutableNode::Data { .. } => 0,
-                                MutableNode::Branch { level, .. } => *level,
-                            },
-                            NodeHandle::Committed(r) => {
-                                let page = tx.read_committed(r)?;
-                                KvPageView::decode(&page, Some(r), None, Some(max_next_id))?
-                                    .header
-                                    .tree_level
-                            }
-                        };
-                        let new_sid = tx.alloc_scratch(MutableNode::Branch {
-                            level: child_level + 1,
-                            leftmost: updated,
-                            entries: promoted,
-                        });
-                        NodeHandle::Dirty(new_sid)
-                    };
-                    cur_handle = Some(tx.collapse_root(next_h)?);
+                    let updated = tx.apply_ops_batch_root(h, &bucket_ops[b])?;
+                    cur_handle = Some(updated);
                 }
             }
         }
@@ -3365,7 +3728,17 @@ fn apply_mutations_fanout(
         match cur_handle {
             None => {}
             Some(NodeHandle::Committed(r)) => {
-                debug_assert_eq!(r, orig_ref);
+                if r != orig_ref {
+                    // Codex Astra P0 fix: root branch collapsed directly to an untouched committed
+                    // sibling (e.g. deleting one full leaf of a 2-leaf FanOut bucket)! Update the
+                    // FanOut slot & level and mark `any_changed = true` so the retired branch is
+                    // NEVER retained in the published FanOutPage!
+                    any_changed = true;
+                    let page = tx.read_committed(r)?;
+                    let view = KvPageView::from_verified_cached_checked(&page, r)?;
+                    fanout.children[b] = r;
+                    fanout.child_levels[b] = view.header.tree_level;
+                }
             }
             Some(NodeHandle::Dirty(sid)) => {
                 any_changed = true;
@@ -3612,10 +3985,26 @@ fn split_data_entries_to_fit(
         let right = left.split_off(split);
         return vec![left, right];
     }
-    // Bulk overflow (>2x): split in half and recurse.
-    let mid = entries.len() / 2;
+    // Bulk overflow (>2x): split cleanly at midpoint while preserving Format v6 indivisible
+    // `(FlatAccount, D=0 StorageMerkleAnchor)` co-location and shrinking excess left capacity!
+    let mut mid = entries.len() / 2;
+    if compact_v5
+        && mid > 0
+        && mid < entries.len()
+        && entries[mid - 1].0.tag == KeyTag::FlatAccount
+        && entries[mid].0.tag == KeyTag::StorageMerkleAnchor
+        && entries[mid].0.path.len() == 64
+        && entries[mid].0.path == entries[mid - 1].0.path
+    {
+        if mid + 1 < entries.len() {
+            mid += 1;
+        } else if mid > 1 {
+            mid -= 1;
+        }
+    }
     let mut left = entries;
     let right = left.split_off(mid);
+    left.shrink_to_fit();
     let mut out = split_data_entries_to_fit(left, compact_v5);
     out.extend(split_data_entries_to_fit(right, compact_v5));
     out

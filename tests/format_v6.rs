@@ -1411,3 +1411,228 @@ fn milestone27_zero_copy_decode_sharded_session_and_simd_branches() {
     db.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone28_promoted_finish_drain_prefetch_cancel_isolation_and_telemetry() {
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m28-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let v6_path = dir.join("v6_m28.dat");
+    let ref_path = dir.join("v6_m28_ref.dat");
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .auto_checkpoint(true)
+        .async_checkpoint(true)
+        .checkpoint_lag(2);
+    let genesis = ethrexdb::BlockId {
+        number: 0,
+        hash: keccak256(b"m28-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let db = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&v6_path).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+    let db_ref = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&ref_path).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+
+    // Seed 24 co-located contracts (36 slots each) + 6 mega contracts (280 slots each) + 64 EOAs.
+    let mut seed_accts = Vec::new();
+    let mut seed_storage = Vec::new();
+    let mut coloc = Vec::new();
+    let mut mega = Vec::new();
+    for i in 0..24usize {
+        let a = test_acct(&format!("m28-coloc-{i}"));
+        coloc.push(a);
+        seed_accts.push((
+            a,
+            Some(AccountState {
+                nonce: 1,
+                balance: U256::from_u64(i as u64 + 10),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+        let slots: Vec<(SlotHash, Option<U256>)> = (0..36usize)
+            .map(|s| (test_slot(&format!("m28-c-{i}-{s}")), Some(U256::from_u64(s as u64 + 1))))
+            .collect();
+        seed_storage.push((a, slots));
+    }
+    for i in 0..6usize {
+        let a = test_acct(&format!("m28-mega-{i}"));
+        mega.push(a);
+        seed_accts.push((
+            a,
+            Some(AccountState {
+                nonce: 2,
+                balance: U256::from_u64(i as u64 + 100),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+        let slots: Vec<(SlotHash, Option<U256>)> = (0..280usize)
+            .map(|s| (test_slot(&format!("m28-m-{i}-{s}")), Some(U256::from_u64(s as u64 + 1))))
+            .collect();
+        seed_storage.push((a, slots));
+    }
+    for i in 0..64usize {
+        let a = test_acct(&format!("m28-eoa-{i}"));
+        seed_accts.push((
+            a,
+            Some(AccountState {
+                nonce: i as u64,
+                balance: U256::from_u64(i as u64 * 11 + 1),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+    }
+    let h1 = keccak256(b"m28-blk1");
+    let u1 = FlatBlockUpdate {
+        parent: genesis,
+        block_number: 1,
+        block_hash: h1,
+        accounts: seed_accts,
+        storage: seed_storage,
+        wiped_storages: Vec::new(),
+    };
+    let r1 = db.commit_flat_v2(u1.clone()).unwrap();
+    let r1_ref = db_ref.commit_flat_v2(u1).unwrap();
+    assert_eq!(r1.state_root, r1_ref.state_root);
+    db.checkpoint_through(h1).unwrap();
+    db_ref.checkpoint_through(h1).unwrap();
+
+    // Run 6 blocks exercising:
+    //  - Prefetch + burst speculative submits immediately before `finish()` (exercises promotion
+    //    into `priority_jobs` + `prefetch_cancelled` isolation so prefetch abort never cancels
+    //    in-flight merkle shards),
+    //  - Repeated superseding writes to `mega[0]` within the same block (latest-generation safety),
+    //  - Dropped abandoned session right before a live session (RAII guard cleanup safety).
+    let mut saw_promoted_or_ready = false;
+    for blk in 2..=7u64 {
+        let parent = db.head_block();
+        let parent_ref = db_ref.head_block();
+        let bh = keccak256(&format!("m28-blk-{blk}").into_bytes());
+
+        // Drop an abandoned session before creating the live session to ensure zero counter leaks.
+        if blk == 4 {
+            let mut abandoned = db
+                .begin_v2_block_session(parent, blk, keccak256(b"m28-abandoned"))
+                .unwrap();
+            abandoned.prefetch_touched(&coloc[..4]);
+            abandoned.submit_storage_deltas(
+                mega[0],
+                &[(test_slot("m28-m-0-0"), Some(U256::from_u64(999)))],
+                false,
+            );
+            drop(abandoned);
+        }
+
+        let mut sess = db.begin_v2_block_session(parent, blk, bh).unwrap();
+        sess.prefetch_touched(&coloc);
+        let pf_slots: Vec<(AccountHash, SlotHash)> = coloc
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, test_slot(&format!("m28-c-{i}-0"))))
+            .collect();
+        sess.prefetch_storage_anchors(&pf_slots);
+
+        let mut final_accts = Vec::new();
+        let mut final_storage = Vec::new();
+
+        // Repeatedly overwrite mega[0] 10 times during exec (testing latest-gen superseding!).
+        let mut mega0_final: BTreeMap<SlotHash, Option<U256>> = BTreeMap::new();
+        for wave in 0..10u64 {
+            let s0 = test_slot(&format!("m28-m-0-{}", (blk * 7 + wave) % 280));
+            let s1 = test_slot("m28-m-0-0");
+            let v0 = Some(U256::from_u64(blk * 10_000 + wave + 1));
+            let v1 = Some(U256::from_u64(blk * 20_000 + wave + 1));
+            let delta = vec![(s0, v0), (s1, v1)];
+            sess.submit_storage_deltas(mega[0], &delta, false);
+            mega0_final.insert(s0, v0);
+            mega0_final.insert(s1, v1);
+        }
+        final_storage.push((mega[0], mega0_final.into_iter().collect()));
+
+        for (i, &m) in mega.iter().enumerate().skip(1) {
+            let slots: Vec<(SlotHash, Option<U256>)> = (0..4usize)
+                .map(|k| {
+                    (
+                        test_slot(&format!("m28-m-{i}-{}", (blk as usize * 11 + k * 41) % 280)),
+                        Some(U256::from_u64(blk * 1000 + k as u64 + 1)),
+                    )
+                })
+                .collect();
+            sess.submit_storage_deltas(m, &slots, false);
+            final_storage.push((m, slots));
+        }
+
+        for (i, &c) in coloc.iter().enumerate() {
+            let slot = test_slot(&format!("m28-c-{i}-{}", (blk as usize + i) % 36));
+            let val = Some(U256::from_u64(blk * 500 + i as u64 + 1));
+            sess.submit_storage_deltas(c, &[(slot, val)], false);
+            final_storage.push((c, vec![(slot, val)]));
+        }
+
+        for i in 0..32usize {
+            let a = test_acct(&format!("m28-eoa-{}", (blk as usize * 5 + i) % 64));
+            let st = AccountState {
+                nonce: blk * 10 + i as u64,
+                balance: U256::from_u64(blk * 777 + i as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            final_accts.push((a, Some(st)));
+        }
+        sess.submit_account_deltas(&final_accts);
+
+        let upd = FlatBlockUpdate {
+            parent,
+            block_number: blk,
+            block_hash: bh,
+            accounts: final_accts.clone(),
+            storage: final_storage.clone(),
+            wiped_storages: Vec::new(),
+        };
+        let rec = sess.finish(upd).unwrap();
+        let rec_ref = db_ref
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: parent_ref,
+                block_number: blk,
+                block_hash: bh,
+                accounts: final_accts,
+                storage: final_storage,
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            rec.state_root, rec_ref.state_root,
+            "blk {blk}: M28 promoted finish root MUST match reference commit_flat_v2"
+        );
+        let t = rec.session_telemetry;
+        assert!(t.b_total > 0 && t.stor_total > 0);
+        if t.spec_promoted > 0 || t.b_ready > 0 || t.stor_ready > 0 {
+            saw_promoted_or_ready = true;
+        }
+    }
+    assert!(
+        saw_promoted_or_ready,
+        "expected M28 sessions to promote or reuse speculative work"
+    );
+
+    let head = db.head_block();
+    db.checkpoint_through(head.hash).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), head.state_root);
+    let scrub = db.scrub_all_pages().expect("m28 scrub_all_pages");
+    assert_eq!(scrub.state_root, head.state_root);
+    assert_v6_anchor_invariants(&db, "m28 final");
+
+    db.shutdown().unwrap();
+    db_ref.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

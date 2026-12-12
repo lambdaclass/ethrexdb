@@ -1,0 +1,72 @@
+# Experiment & Benchmark Log (`ethrex` + `ethrexdb`)
+
+> Comprehensive chronological log of every optimization, architectural change, benchmark result, flamegraph discovery, and dead-end / revert tested across **496 GiB Real Ethereum Mainnet (`26539878..=26540005`, `435.64M` accounts, `1.703B` slots)** and live **Eth Labs (`UTILITY` 64 GiB 16c / `SIGMA` 32 GiB 6c)**.
+
+---
+
+## Track 1 — `lambdaclass/ethrexdb` (Custom 4 KiB CoW + `io_uring` `O_DIRECT` State Engine)
+
+### Current Standing vs `12 GiB` RocksDB (`496 GiB` Real Mainnet, `26539878..=26540005`, `128/128` Bit-Identical)
+
+| Metric | `12 GiB` RocksDB (`#7875` `io_uring`) | `ethrexdb` Format v6 + M26b (`ddb64cf`) | Delta |
+|---|---:|---:|---|
+| **Live DB Size (Disk)** | `470.11 GiB` (`496.08 GiB` total) | **`148.29 GiB`** (`merkle_root` only `2.37 GiB`) | **`3.17×` smaller (`-68.5%`)** |
+| **Cold `6c` `O_DIRECT` `all128` mean** | `70.26 ms` | **`69.76 ms`** (`1 GiB` cache) | **WIN (`-0.50 ms`)** |
+| **Cold `6c` `O_DIRECT` `all128 p95`** | `117.64 ms` | **`111.11 ms`** (`1 GiB` cache) | **WIN (`-6.53 ms`)** |
+| **Cold `6c` `O_DIRECT` `all128 p99`** | `1,004.47 ms` | **`133.22 ms`** (`1 GiB` cache) | **`7.54×` lower tail** |
+| **Cold `6c` `O_DIRECT` `15–30M` mean** | `85.09 ms` | **`74.45 ms`** (`1 GiB` cache) | **`-12.5%` WIN** |
+| **Cold `6c` Peak RSS** | `13.35 GiB` | **`5.32 GiB`** | **`-60.2%` RAM** |
+| **Cold `6c` `steady` mean** | `36.24 ms` (`e=25.85 / d=8.74`) | `50.69 ms` (`e=32.27 / d=17.31`) | Gap being closed by M27+ |
+| **Warm `16c` `all128 p99`** | `369.11 ms` | **`96.05 ms`** (`4 GiB` cache) | **`3.84×` lower tail** |
+| **Warm `16c` Peak RSS** | `13.55 GiB` | **`9.26 GiB`** | **`-31.6%` RAM** |
+| **Warm `16c` `steady` mean** | `13.10 ms` (`e=9.64 / d=1.83`) | `26.17 ms` (`r1` record: **`23.65 ms`**, `p50=20.93 ms`) | Gap being closed by M27+ |
+
+### Chronological Wins & Format Progression
+
+| Milestone / Format | Commit | Key Change | Measured Outcome / Verdict |
+|---|---|---|---|
+| **Format v2 + M8–M13** | `6f64668`..`f5a5f1a` | Inline Merkle anchors (`Tag 4`/`5`), 2nd-miss ghost filter on `HotRowCache`, two-phase coalesced `io_uring`, exact-order `V2WorkerPool::map_batch` consensus fix | First 496 GiB Mainnet conversion (`161.59 GiB`, `2.91×` smaller than RocksDB), `3.63×` lower cold `all128 p99`, `-49%` RAM |
+| **Milestone 14** | `d58172b` | Lock-free cache-line-blocked `.sflt` empty-slot filter + `#![forbid(unsafe_code)]` AVX-512 8-lane / AVX2 4-lane SIMD Keccak-256 (`pulp`) | `7.38×–7.50×` faster Keccak-256; `1,723×` faster cold absent SLOAD (`23.35 µs → 14 ns`, `100%` I/O eliminated) |
+| **Format v4** | `273432c` | Dual-tree atomic CoW `RootPage` (`physical_root` pure flat + dedicated `merkle_root`), compact `wire tag 5`, single-wave unified `merkle_root` fetch | `-3.0%` smaller than v3; cold blk1 `-42.9%` buffered / `-20.5%` `O_DIRECT`; `159.01 GiB` Mainnet DB |
+| **Milestone 15–16** | `42e8a7d`, `563269b` | 256-subtree parallel `.sflt` builder, `.sflt` `0→X` leaf pre-warming, `FastBuildHasher` overlays + `OverlayBloom`, RAM-guided conditional `d=3..5`, `87.5%` `up_pin` + `level>=2` branch protection | Eliminated SipHash overlay storm & blind `d=3..5` probes; full TigerBeetle/Jepsen/SIGKILL v4 parity |
+| **Milestone 17–19** | `6f71df6`, `b2e3025`, `5ffaeae` | 4-shard `V2SessionActor`, parallel `D=1` mega overlap, `L3-Hot 64 MiB Ribbon` `.sflt`, `CodeSlab`, O(1) epoch-versioned seqlock `V2DeepAnchorCache`, 4-lane `V2WorkerPool` + exec cap, `HotContractPinTable` D=0..3 | Drain `-33.7%` (`15.75 → 10.45 ms` on 496 GiB `ccd16`), `66.8 MiB` L3-Hot Ribbon beat `1.61 GiB` AllStorage Ribbon (`25.88 ms` steady, `63.95 ms` `all128 p99`), `5,760/5,760` bit-identical blocks |
+| **Format v5 + M20–M25** | `...`..`d96c734` | `PageKind::DataV5` (Owner Dict + 4B slots + gen==1 elision + TZ U256 trim), `50×` parallel `ethrexdb-verify` (`2.71 GB/s`), `PageFramePool`, `PrevEpochDirtySet` 2-epoch MVCC, `StripedCounter` + lock-free `UpperTreePinSnapshot`, **`AlignedPage` `align(4096)→align(16)`** | `-49.8%` page-cache RSS (`Arc<AlignedPage>` `8,192 B → 4,112 B` + fixed LLVM 21 `movaps` SIGSEGV!), `-16–18.6%` 16t `MultiGet-64` p50 |
+| **Format v6** | `...` | True co-located leaf-Merkle (`is_leaf_split()` anchors co-located on `physical_root` `DataV5` leaf pages), `D=7` adaptive splitting, `0 B` 2-bit `StorageAnchorLoc` hints | **`148.29 GiB`** 496 GiB Mainnet DB (`merkle_root` shrank **`~6×` to `2.37 GiB`**!), `VERIFY PASS` in `150.67 s` (`0` leaks) |
+| **Milestone 26 / 26b / 26c** | `7c691af`, `ddb64cf`, `c3d5cd0` | All 16 Codex `gpt-6.2-astra xhigh` findings fixed + **`O(1)` `EpochAllocator` (`43.0%` CPU flamegraph bomb → `0%`!)** + off-Core-0 `SpeculativeBundle` drop + in-RAM `Empty`/`SingleLeaf` direct deltas | **-40.6% to -41.5% total CPU** (`13,913 → 8,263` ccd16, `18,841 → 11,031` cold); **first-ever `all128` mean win over `12 GiB` RocksDB (`69.76 vs 70.26 ms`)**; new warm `ccd16` record **`23.65 ms`** (`p50 = 20.93 ms`) |
+| **Milestone 27** | `cd0ac6d` | Zero-copy in-place `KvPageView::decode`, eliminated `506 ms` redundant `CowTx` `KvPageView::decode`, zero-merge sharded `SpeculativeBundle` + bounded off-Core-0 `FlatBlockUpdate` drop, parallel `v6_coloc_phys_keys`, `4×` L1 anchor `OverlayBloom` + zero-clone RAM probes, AVX-512 pure-leaf child branch batching + batched `split_accums` | `199/199` tests, `300/300` VOPR, `0` P0/P1 Astra findings; **496 GiB Mainnet benchmark + fresh flamegraph in progress** |
+
+### `ethrexdb` Dead-Ends / Lessons Learned
+1. **1.61 GiB AllStorage Ribbon `.sflt` vs 64 MiB L3-Hot Ribbon:** On 496 GiB Mainnet, training a `64–67 MiB` Ribbon filter strictly on top empty-SLOAD DeFi contracts (`~816–880` contracts, `~71.7M` slots) beat the `1.61 GiB` AllStorage Ribbon on BOTH `ccd16` and `cold_mask6t` while saving `~1.55 GiB` RAM (stays L3-hot + leaves RAM for `S3FifoPageCache`).
+2. **`ethrexdb-filter --budget-mib 64` naive slot-count Top-K:** Greedily picking the largest contracts by total slot count picked only 3 giant contracts (`68.5M` slots) instead of the `816` contracts actually causing empty SLOAD misses — `empty_sload_tracker`-guided `build_storage_filter_l3_hot` is strictly superior.
+3. **`AlignedPage` `#[repr(C, align(4096))]`:** Silently doubled `Arc<AlignedPage>` heap footprint (`8,192 B` per 4 KiB page) AND triggered LLVM 21 / `rustc 1.93` dynamic stack-realignment `movaps` SIGSEGV. Keep `AlignedPage` `align(16)` and isolate 4 KiB DMA alignment strictly to heap-only `DmaPage` inside `src/io/uring.rs`.
+4. **Strict `spec_state > spec_storage` priority under exec worker cap (M19):** Starved heavy mega-contract `SessionContractUpdate` (`stor_ready` fell `75.1% → 31.8%`); fixed with alternating 1:1 / adaptive backlog scheduling in M20b/M25.
+5. **Unbounded `O(N^2)` linear extent scans in `EpochAllocator` under pinned snapshots:** Invisible in small unit tests, burned `43.0%` of ALL 16-core CPU on real 496 GiB Mainnet checkpoints until caught by `pprof` flamegraph and replaced by `O(1)` amortized `min_death_generation` + monotonic cursors in M26b.
+
+---
+
+## Track 2 — `lambdaclass/ethrex` (Live Eth Labs `UTILITY` 64 GiB 16c & `SIGMA` 32 GiB 6c vs Nethermind / Reth)
+
+### Current Live Eth Labs Standing (`aff30915` / `#7907`)
+
+| Tier | `ethrex` | Nethermind | Reth | Status |
+|---|---:|---:|---:|---|
+| **`UTILITY` (64 GiB, 16c)** | **`14.22 ms`** (`2,143 Mgas/s`) | `15.79 ms` | `~33.5 ms` | **#1 (`-9.93%` vs NM, `2.36×` vs Reth)** |
+| **`SIGMA` (32 GiB, 6c)** | `22.54 ms` (`1,349 Mgas/s`, **`p99 70 ms`**) | `21.13 ms` (`p99 85 ms`) | `~29.8 ms` | **Win `p99` (`-17.6%`), closing `+1.41 ms` (`+6.67%`) mean gap** |
+
+### Chronological `ethrex` PRs & Outcomes
+
+| PR / Commit | Summary | Verdict |
+|---|---|---|
+| `#7881` (`1405eaa6`) | Head-sync mempool seeding, `SpeculativeSlotIndex` publish, priority-tiered trie prewarming | **MERGED (WIN)** |
+| `#7885` (`78012c5d`) | Unified per-account storage slot metadata in 48 B `SlotEntry` | **MERGED (WIN)** |
+| `#7886` (`158f334c`) | Removed unbounded RocksDB trie fallback after handoff budget exhaustion | **MERGED (WIN)** |
+| `#7887` → reverted `#7888` (`867988d5`) | Same-block cold trie batching + cold burst slot coalescing + high-gas receipts streaming | **REVERTED** — regressed live mainnet Eth Labs `15–30M` warm blocks due to false-positive cold-streak triggering |
+| `#7890` (`10de4df4`) | Fused top-15 Solidity/Yul superinstructions inline in LEVM TCO dispatch | **MERGED (WIN)** |
+| `#7891` (`40adf1a7`) | Single-pass streaming `engine_newPayloadV3/V4` ingress + overlapped withdrawals root | **MERGED (WIN)** |
+| `#7893` (`e3824c80`) | Cached `disk_state_root` for zero-snapshot checks + persistent merkle/warmer coordinator threads | **MERGED (WIN)** |
+| `#7894` (`65fc5eeb`) | Unified per-tx `VmScratch` & `execute_fresh`, deferred `Code::clone` in `CALL`, `SpeculativeSlotIndex` bloom | **MERGED (WIN)** |
+| `#7895` (`a7e057cf`) | Compact inline `Nibbles` (`48 → 32 B`) + allocation-free `prefetch_sorted` / `multi_get_decoded` | **MERGED (WIN)** |
+| `#7901` (`2da476c3`) | Fixed state CF L0 compaction trigger, 2 GiB base level, flush cache warming, I/O starvation | **MERGED (WIN)** |
+| `#7903` (`463279a2`) | 6-core SIGMA merkle worker budgets `(2, 4, 6)` + `PrewarmedTrieHandoff` tuning | **MERGED (WIN)** |
+| `#7907` (`aff30915`) | Zero-store-probe `WarmedTx` apply, single-probe holds, flat `AccountSlotReads` | **MERGED (WIN — pushed UTILITY to `14.22 ms`, `#1` by `-9.93%`!)** |
+| **In Progress (`perf/sigma-direct-reads-and-local-trie-bfs`)** | **SIGMA PR A:** Constrained `<= 32 GiB` `use_direct_reads = true` + `14 GiB` `HyperClockCache` (`ETHREX_ROCKSDB_DIRECT_READS` A/B flag) + **SIGMA PR B:** Cross-contract level-batched `STORAGE_TRIE_NODES` BFS for local 1–7 slot storage tries | **Building & testing now** (est. `-1.2 to -2.7 ms` on SIGMA, `0` regression on UTILITY) |

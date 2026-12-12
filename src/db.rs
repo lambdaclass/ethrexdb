@@ -36,8 +36,8 @@ use crate::diff::{
     normalize_diff_prevalidated, translate_ethrex_key,
 };
 use crate::hot_subtree_cache::{
-    HotBucketSlots, HotStorageBucketCache, HotStorageBucketStats, MAX_AUTH_BUCKET_SLOTS,
-    MIN_AUTH_BUCKET_SLOTS,
+    HotBucketEntry, HotBucketSlots, HotStorageBucketCache, HotStorageBucketStats,
+    MAX_AUTH_BUCKET_SLOTS, MIN_AUTH_BUCKET_SLOTS,
 };
 use crate::io::{IoError, IoStatsSnapshot, PageStore, WritePage};
 use crate::key::{
@@ -219,6 +219,21 @@ pub struct WarmBatchReport {
     pub slots_warmed: usize,
     pub anchors_warmed: usize,
     pub codes_warmed: usize,
+    pub io_pages: u64,
+    pub cancelled: bool,
+}
+
+/// Milestone 54: Telemetry returned by [`Database::prewarm_merkle_working_set`] /
+/// [`crate::EthrexStateStore::prewarm_merkle_working_set`] for idle-slot mempool & Wave-1
+/// pre-warming of `S3FifoPageCache`, `V2DeepAnchorCache`, and `HotStorageBucketCache`
+/// (`StorageBucketAuth`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrewarmStats {
+    pub accounts_warmed: usize,
+    pub slots_warmed: usize,
+    pub state_anchors_warmed: usize,
+    pub storage_anchors_warmed: usize,
+    pub auth_buckets_warmed: usize,
     pub io_pages: u64,
     pub cancelled: bool,
 }
@@ -5742,6 +5757,7 @@ impl Database {
             snap,
             anchor_cache,
             l3_overrides,
+            wave1_budget_used: Arc::new(AtomicUsize::new(0)),
             finished: false,
         })
     }
@@ -7521,6 +7537,89 @@ impl Database {
             io_pages,
             cancelled: cancel.load(Ordering::Relaxed),
         })
+    }
+
+    /// Milestone 54: Read-only idle-slot mempool & BAL working-set pre-warmer warming:
+    /// 1. `S3FifoPageCache` + `HotRowCache` + `OwnerGen` (`FlatAccount` + narrow unsplit
+    ///    `FlatStorage` & co-located leaf pages),
+    /// 2. `V2DeepAnchorCache` (`D = 4..=5` `Tag 4` state + `D = 0..=5` `Tag 5` storage anchors),
+    /// 3. `HotStorageBucketCache` with pre-computed [`StorageBucketAuth`] for unsplit durable
+    ///    storage buckets (`4..=64` slots, `depth < 64`).
+    ///
+    /// Strictly read-only on a pinned `ReadSnapshot` (100% MVCC-sound across concurrent commits,
+    /// checkpoints, and rollbacks) and cooperatively aborts immediately whenever
+    /// `cancel.is_some_and(|c| c.load(Ordering::Acquire))`.
+    pub fn prewarm_merkle_working_set(
+        &self,
+        accounts: &[AccountHash],
+        slots: &[(AccountHash, SlotHash)],
+        cancel: Option<&AtomicBool>,
+    ) -> PrewarmStats {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return PrewarmStats {
+                cancelled: true,
+                ..Default::default()
+            };
+        }
+        if (accounts.is_empty() && slots.is_empty()) || self.inner.format_major < FORMAT_MAJOR_V2 {
+            return PrewarmStats::default();
+        }
+        if self.inner.cache.capacity_frames() == 0 && !self.inner.hot_subtree_cache.is_enabled() {
+            return PrewarmStats::default();
+        }
+
+        let io_before = self.inner.store.stats().read_pages_completed;
+        let Ok(mut snap) = self.begin_read(At::Head) else {
+            return PrewarmStats::default();
+        };
+        let anchor_cache = match snap.v2_anchors.clone() {
+            Some(ac) => ac,
+            None => match self
+                .inner
+                .get_or_load_v2_anchors(&snap.published.disk, snap.jump_table.as_deref())
+            {
+                Ok(ac) => {
+                    snap.v2_anchors = Some(Arc::clone(&ac));
+                    ac
+                }
+                Err(_) => return PrewarmStats::default(),
+            },
+        };
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return PrewarmStats {
+                io_pages: self
+                    .inner
+                    .store
+                    .stats()
+                    .read_pages_completed
+                    .saturating_sub(io_before),
+                cancelled: true,
+                ..Default::default()
+            };
+        }
+        let Ok(l3_overrides) = collect_l3_overrides(&snap) else {
+            return PrewarmStats::default();
+        };
+
+        let mut stats = prewarm_merkle_working_set_on_snap(
+            &snap,
+            &anchor_cache,
+            &l3_overrides,
+            accounts,
+            slots,
+            cancel,
+            None,
+        );
+        stats.io_pages = self
+            .inner
+            .store
+            .stats()
+            .read_pages_completed
+            .saturating_sub(io_before);
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            stats.cancelled = true;
+        }
+        stats
     }
 
     /// Milestone 23: Streaming Format `v2/v3/v4 -> v5` migration!
@@ -15486,6 +15585,9 @@ struct ActiveV2Prefetch {
     prefetched_storage_anchors: HashSet<(AccountHash, CompactAnchorPrefix), FastBuildHasher>,
     prefetched_storage_slots: HashSet<(AccountHash, SlotHash), FastBuildHasher>,
     prefetched_mutated_leaves: HashSet<(AccountHash, SlotHash), FastBuildHasher>,
+    prefetched_wave1_accounts: HashSet<AccountHash, FastBuildHasher>,
+    prefetched_wave1_slots: HashSet<(AccountHash, SlotHash), FastBuildHasher>,
+    wave1_in_flight: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -15568,6 +15670,17 @@ struct SessionPrefetchMutatedLeaves {
     slots: Vec<(AccountHash, SlotHash)>,
 }
 impl ActorMessage for SessionPrefetchMutatedLeaves {
+    type Result = ();
+}
+
+/// Milestone 54: Wave-1 `t = 2 ms` pre-anchor + pre-`StorageBucketAuth` hint batch submitted
+/// directly from parallel `LEVM::warm_block` threads via clonable [`V2SessionPrefetchHandle`].
+struct SessionPrefetchWave1 {
+    session_id: u64,
+    accounts: Vec<AccountHash>,
+    slots: Vec<(AccountHash, SlotHash)>,
+}
+impl ActorMessage for SessionPrefetchWave1 {
     type Result = ();
 }
 
@@ -15703,6 +15816,9 @@ impl ActorHandler<SessionBegin> for V2PrefetchActor {
             prefetched_storage_anchors: HashSet::with_hasher(FastBuildHasher),
             prefetched_storage_slots: HashSet::with_hasher(FastBuildHasher),
             prefetched_mutated_leaves: HashSet::with_hasher(FastBuildHasher),
+            prefetched_wave1_accounts: HashSet::with_hasher(FastBuildHasher),
+            prefetched_wave1_slots: HashSet::with_hasher(FastBuildHasher),
+            wave1_in_flight: Arc::new(AtomicUsize::new(0)),
             cancelled: msg.cancelled,
         });
     }
@@ -16692,6 +16808,1016 @@ impl ActorHandler<SessionPrefetchMutatedLeaves> for V2PrefetchActor {
             &sess.snap.cache,
             sess.snap.jump_table.as_deref(),
         );
+    }
+}
+
+/// Milestone 54: Per-session cap on Wave-1 speculative hints accepted into `V2PrefetchActor`
+/// (enforced before mailbox submission so bursts cannot cause unbounded buffering or `finish()`
+/// teardown latency).
+const MAX_WAVE1_HINTS_PER_SESSION: usize = 8192;
+/// Milestone 54: Per-session cap on concurrently queued/running Wave-1 worker batches.
+const MAX_WAVE1_IN_FLIGHT_JOBS: usize = 16;
+/// Milestone 54: Cap on auxiliary auth-bucket fan-out jobs spawned by a single Wave-1 wave.
+const MAX_WAVE1_AUTH_SPAWNS: usize = 4;
+/// Milestone 54: Maximum physical data-leaf pages scanned for a single speculative auth bucket
+/// (a `<= 64`-slot bucket fits in 1–2 `DataV5` leaves; aborting before leaf I/O when `> 4` leaves
+/// prevents any hint from accidentally scanning a mega-contract!).
+const MAX_PREWARM_AUTH_LEAVES: usize = 4;
+
+#[inline]
+fn reserve_wave1_budget(budget: &AtomicUsize, want: usize) -> usize {
+    if want == 0 {
+        return 0;
+    }
+    let mut cur = budget.load(Ordering::Relaxed);
+    loop {
+        if cur >= MAX_WAVE1_HINTS_PER_SESSION {
+            return 0;
+        }
+        let avail = MAX_WAVE1_HINTS_PER_SESSION - cur;
+        let take = want.min(avail);
+        match budget.compare_exchange_weak(
+            cur,
+            cur + take,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return take,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+struct Wave1InFlightGuard(Arc<AtomicUsize>);
+
+impl Wave1InFlightGuard {
+    #[inline]
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_WAVE1_IN_FLIGHT_JOBS {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for Wave1InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Milestone 54: Pre-compute and admit [`StorageBucketAuth`] entries into `HotStorageBucketCache`
+/// strictly from committed durable `physical_root` base slots (zero overlay or speculative
+/// mutation dependency — 100% immune to Wave-1 conflicts, wrong hints, or reorgs!).
+fn prewarm_auth_bucket_chunk(
+    snap: &ReadSnapshot,
+    targets: &[(AccountHash, CompactAnchorPrefix, u64)],
+    cancel: Option<&AtomicBool>,
+) -> usize {
+    if !snap.hot_subtree_cache.is_enabled() || targets.is_empty() {
+        return 0;
+    }
+    let disk_gen = snap.published.disk.generation;
+    let thresh = snap.storage_split_threshold();
+    let max_d = snap
+        .storage_max_adaptive_depth()
+        .min(CompactAnchorPrefix::MAX_LEN);
+    let mut base_slots: Vec<(NibblePath, U256)> = Vec::with_capacity(MAX_AUTH_BUCKET_SLOTS + 1);
+    let mut warmed = 0usize;
+
+    for &(acct, leaf_cp, expected_gen) in targets {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            break;
+        }
+        let depth = leaf_cp.len();
+        if depth >= 64
+            || owner_wiped_in_overlays(snap, acct)
+            || snap
+                .hot_subtree_cache
+                .contains_auth(disk_gen, acct, leaf_cp, expected_gen)
+        {
+            continue;
+        }
+        let bucket_slot_limit = if depth >= max_d {
+            MAX_AUTH_BUCKET_SLOTS
+        } else {
+            thresh
+        };
+
+        // Fast path: if slots were already admitted without `StorageBucketAuth` (e.g. 1st-touch
+        // miss), promote directly from RAM without re-scanning `physical_root`!
+        if let Some(existing_slots) = snap
+            .hot_subtree_cache
+            .peek_slots_if_unauth(disk_gen, acct, leaf_cp, expected_gen)
+        {
+            if existing_slots.len() >= MIN_AUTH_BUCKET_SLOTS
+                && existing_slots.len() <= MAX_AUTH_BUCKET_SLOTS
+                && existing_slots.len() <= bucket_slot_limit
+            {
+                base_slots.clear();
+                base_slots.reserve(existing_slots.len());
+                for &(cpath, val) in existing_slots.iter() {
+                    base_slots.push((cpath.to_nibble_path(), val));
+                }
+                let auth = Arc::new(compute_storage_bucket_auth(depth, &base_slots));
+                if snap.hot_subtree_cache.promote_auth(
+                    disk_gen,
+                    acct,
+                    leaf_cp,
+                    expected_gen,
+                    existing_slots,
+                    auth,
+                ) {
+                    warmed += 1;
+                }
+            }
+            continue;
+        }
+
+        let prefix = leaf_cp.to_nibble_path();
+        let (lo, hi) = storage_prefix_bounds(acct, prefix);
+        base_slots.clear();
+        let mut oversized = false;
+        let mut decode_err = false;
+        let scan_res = tree::scan_range_leaf_views_bounded_with_jump(
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            lo,
+            hi,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+            MAX_PREWARM_AUTH_LEAVES,
+            cancel,
+            |view| {
+                if oversized || decode_err {
+                    return;
+                }
+                let start_i = view.lower_bound(&lo);
+                let end_i = view.upper_bound_from(start_i, &hi);
+                for i in start_i..end_i {
+                    match view.decode_flat_storage_at(i, expected_gen) {
+                        Ok(Some(pair)) => {
+                            base_slots.push(pair);
+                            if base_slots.len() > bucket_slot_limit {
+                                oversized = true;
+                                return;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            decode_err = true;
+                            return;
+                        }
+                    }
+                }
+            },
+        );
+        let Ok(completed) = scan_res else {
+            continue;
+        };
+        if !completed || oversized || decode_err {
+            continue;
+        }
+        if base_slots.len() >= 2 && base_slots.len() <= bucket_slot_limit {
+            let compact: HotBucketSlots = base_slots
+                .iter()
+                .map(|&(p, v)| (CompactPath::from_mpt_path(p), v))
+                .collect();
+            if base_slots.len() >= MIN_AUTH_BUCKET_SLOTS
+                && base_slots.len() <= MAX_AUTH_BUCKET_SLOTS
+            {
+                let auth = Arc::new(compute_storage_bucket_auth(depth, &base_slots));
+                if snap.hot_subtree_cache.insert_entry(
+                    disk_gen,
+                    acct,
+                    leaf_cp,
+                    expected_gen,
+                    HotBucketEntry {
+                        slots: compact,
+                        auth: Some(auth),
+                    },
+                ) {
+                    warmed += 1;
+                }
+            } else {
+                snap.hot_subtree_cache
+                    .insert(disk_gen, acct, leaf_cp, expected_gen, compact);
+            }
+        }
+    }
+    warmed
+}
+
+/// Milestone 54: Shared read-only Wave-1 (`V2PrefetchActor`) & idle-slot mempool
+/// (`Database::prewarm_merkle_working_set`) pre-warming pipeline warming:
+/// 1. `FlatAccount` rows (`S3FifoPageCache` + `HotRowCache` + `OwnerGen`),
+/// 2. `D = 4..=5` `Tag 4` state + `D = 0..=5` `Tag 5` storage anchors (`V2DeepAnchorCache`),
+/// 3. Format v6 co-located leaf-split anchors + narrow account & storage leaf spans
+///    (`S3FifoPageCache`), AND
+/// 4. Pre-computed [`StorageBucketAuth`] mini-buckets in `HotStorageBucketCache` (when enabled).
+fn prewarm_merkle_working_set_on_snap(
+    snap: &ReadSnapshot,
+    anchor_cache: &V2StateAnchorCache,
+    l3_overrides: &HashMap<usize, SubtreeSummary, FastBuildHasher>,
+    accounts: &[AccountHash],
+    slots: &[(AccountHash, SlotHash)],
+    cancel: Option<&AtomicBool>,
+    spawn_auth_pool: Option<(&Weak<V2WorkerPool>, &Arc<AtomicBool>, &Arc<AtomicUsize>)>,
+) -> PrewarmStats {
+    let mut stats = PrewarmStats::default();
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    if is_cancelled() {
+        stats.cancelled = true;
+        return stats;
+    }
+
+    let mut all_accts: Vec<AccountHash> = Vec::with_capacity(accounts.len() + slots.len());
+    all_accts.extend_from_slice(accounts);
+    for &(acct, _) in slots {
+        all_accts.push(acct);
+    }
+    all_accts.sort_unstable();
+    all_accts.dedup();
+    if all_accts.is_empty() {
+        return stats;
+    }
+    if is_cancelled() {
+        stats.cancelled = true;
+        return stats;
+    }
+
+    // Phase A: Resolve parent `FlatAccountRow`s (+ Format v6 `StorageAnchorLoc`) in ONE batch,
+    // warming `S3FifoPageCache`, `HotRowCache`, and `OwnerGen`!
+    let Ok(parent_rows) = parent_accounts_batch_with_pool(snap, &all_accts, None) else {
+        return stats;
+    };
+    stats.accounts_warmed = all_accts.len();
+    if is_cancelled() {
+        stats.cancelled = true;
+        return stats;
+    }
+
+    let mut acct_info: HashMap<AccountHash, (u64, StorageAnchorLoc), FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(all_accts.len(), FastBuildHasher);
+    for (&acct, row_opt) in all_accts.iter().zip(parent_rows) {
+        if let Some((row, loc)) = row_opt
+            && row.account.storage_root != EMPTY_TRIE_HASH
+        {
+            acct_info.insert(acct, (row.storage_generation, loc));
+        }
+    }
+
+    enum WarmMerkleTarget {
+        StateD4(usize),
+        StorageD0(AccountHash),
+    }
+
+    let is_v6 = snap.is_format_v6();
+    let cache_on = snap.cache.capacity_frames() > 0;
+    let hot_on = snap.hot_subtree_cache.is_enabled();
+    let disk_gen = snap.published.disk.generation;
+    let deep = snap_deep_cache(snap);
+    let cum_bloom = snap.published.bloom.as_deref();
+
+    let mut account_ranges: Vec<(DbKey, DbKey)> = Vec::new();
+    let mut deep_state_paths: Vec<NibblePath> = Vec::new();
+    let mut seen_state_keys: HashSet<u64, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+    let mut seen_d4: HashSet<usize, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+    let mut merkle_keys: Vec<DbKey> = Vec::new();
+    let mut merkle_targets: Vec<WarmMerkleTarget> = Vec::new();
+    let mut coloc_phys_keys: Vec<DbKey> = Vec::new();
+    let mut stor_leaf_ranges: Vec<(DbKey, DbKey)> = Vec::new();
+    let mut direct_slot_keys: Vec<DbKey> = Vec::new();
+
+    // Phase B1: State `D = 4` `Tag 4` + account leaf ranges.
+    for &acct in &all_accts {
+        let ap = NibblePath::from_account(acct);
+        let b3 = bucket_index_from_path(&ap, DEFAULT_STATE_ANCHOR_DEPTH);
+        let cur3 = l3_overrides.get(&b3).unwrap_or(&anchor_cache.level3[b3]);
+        if let Some(ch3) = cur3.inline_children()
+            && ch3[ap.get(3) as usize].is_colocated_split()
+        {
+            if let Ok(k) = DbKey::state_merkle_anchor(ap.slice(0, 4)) {
+                coloc_phys_keys.push(k);
+            }
+            let b5 = bucket_index_from_path(&ap, 5);
+            let tag_key = (4u64 << 60) | (b5 as u64);
+            if seen_state_keys.insert(tag_key) {
+                account_ranges.push(bucket_account_bounds(ap.slice(0, 5)));
+            }
+            continue;
+        }
+        push_v2_prefetch_ranges_for_account(
+            acct,
+            anchor_cache,
+            l3_overrides,
+            &mut seen_state_keys,
+            &mut deep_state_paths,
+            &mut account_ranges,
+        );
+        if let Some(ch3) = cur3.inline_children() {
+            let c3 = &ch3[ap.get(3) as usize];
+            if c3.is_split() {
+                let b4 = bucket_index_from_path(&ap, 4);
+                let cp4 = CompactAnchorPrefix::from_path_prefix(&ap, 4);
+                if seen_d4.insert(b4)
+                    && matches!(
+                        lookup_state_anchor_in_overlays_with_bloom(snap.overlays(), cum_bloom, cp4),
+                        OverlayHit::Fallthrough
+                    )
+                    && !deep.is_some_and(|d| d.contains_d4(b4))
+                    && let Ok(k) = DbKey::state_merkle_anchor(ap.slice(0, 4))
+                {
+                    merkle_keys.push(k);
+                    merkle_targets.push(WarmMerkleTarget::StateD4(b4));
+                }
+            }
+        }
+    }
+
+    // Phase B2: Deduplicate hinted slots & group by live non-empty storage contracts.
+    let mut slots_by_acct: HashMap<AccountHash, Vec<NibblePath>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+    let mut seen_slots: HashSet<(AccountHash, SlotHash), FastBuildHasher> =
+        HashSet::with_capacity_and_hasher(slots.len(), FastBuildHasher);
+    for &(acct, slot) in slots {
+        if !seen_slots.insert((acct, slot)) {
+            continue;
+        }
+        if acct_info.contains_key(&acct) {
+            slots_by_acct
+                .entry(acct)
+                .or_default()
+                .push(NibblePath::from_h256(&slot.0));
+            direct_slot_keys.push(DbKey::flat_storage(acct, slot));
+            stats.slots_warmed += 1;
+        }
+    }
+
+    for paths in slots_by_acct.values_mut() {
+        paths.sort_unstable();
+    }
+
+    let mut auth_targets: Vec<(AccountHash, CompactAnchorPrefix, u64)> = Vec::new();
+    let mut seen_auth: HashSet<(AccountHash, CompactAnchorPrefix), FastBuildHasher> =
+        HashSet::with_hasher(FastBuildHasher);
+    let mut seen_stor_leaf: HashSet<(AccountHash, CompactAnchorPrefix), FastBuildHasher> =
+        HashSet::with_hasher(FastBuildHasher);
+    let mut coloc_anchors_to_inspect: Vec<(AccountHash, CompactAnchorPrefix, u64, bool)> =
+        Vec::new();
+    let mut seen_coloc_inspect: HashSet<(AccountHash, CompactAnchorPrefix), FastBuildHasher> =
+        HashSet::with_hasher(FastBuildHasher);
+    let mut d0_merkle_accts: Vec<(AccountHash, u64, StorageAnchorLoc)> = Vec::new();
+    let mut d0_stor_resolved: HashMap<AccountHash, Option<(u64, SubtreeSummary)>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+
+    for &acct in slots_by_acct.keys() {
+        if owner_wiped_in_overlays(snap, acct) {
+            // Prior durable storage for `acct` is dead under a live wipe barrier: NEVER schedule
+            // durable anchor lookups, leaf ranges, or `StorageBucketAuth` scans for it!
+            continue;
+        }
+        let Some(&(expected_gen, loc)) = acct_info.get(&acct) else {
+            continue;
+        };
+        if is_v6 && loc == StorageAnchorLoc::Inline {
+            let p0 = CompactAnchorPrefix::EMPTY;
+            if seen_auth.insert((acct, p0)) {
+                auth_targets.push((acct, p0, expected_gen));
+            }
+            if seen_stor_leaf.insert((acct, p0))
+                && (!hot_on || !snap.hot_subtree_cache.contains_auth(disk_gen, acct, p0, expected_gen))
+            {
+                stor_leaf_ranges.push(storage_prefix_bounds(acct, NibblePath::empty()));
+            }
+            continue;
+        }
+        if is_v6 && loc == StorageAnchorLoc::CoLocated {
+            let p0 = CompactAnchorPrefix::EMPTY;
+            if seen_coloc_inspect.insert((acct, p0)) {
+                coloc_anchors_to_inspect.push((acct, p0, expected_gen, false));
+                if matches!(
+                    lookup_storage_anchor_colocated_in_overlays_with_bloom(
+                        snap.overlays(),
+                        cum_bloom,
+                        acct,
+                        p0
+                    ),
+                    OverlayHit::Fallthrough
+                ) && let Ok(k) = DbKey::storage_merkle_anchor(acct, NibblePath::empty())
+                {
+                    coloc_phys_keys.push(k);
+                }
+            }
+            continue;
+        }
+        // `MerkleTree` / `Unknown` / non-v6: check overlay -> `V2DeepAnchorCache` -> `merkle_root`.
+        let p0 = CompactAnchorPrefix::EMPTY;
+        match lookup_storage_anchor_in_overlays_with_bloom(snap.overlays(), cum_bloom, acct, p0) {
+            OverlayHit::Resolved(opt) => {
+                d0_stor_resolved.insert(acct, opt);
+            }
+            OverlayHit::Fallthrough => {
+                if let Some(dc) = deep
+                    && let Some(val) = dc.get_storage_compact(acct, p0)
+                {
+                    d0_stor_resolved.insert(acct, Some(val));
+                } else if cache_on
+                    && let Ok(k) = DbKey::storage_merkle_anchor(acct, NibblePath::empty())
+                {
+                    merkle_keys.push(k);
+                    merkle_targets.push(WarmMerkleTarget::StorageD0(acct));
+                }
+            }
+        }
+        d0_merkle_accts.push((acct, expected_gen, loc));
+    }
+
+    if is_cancelled() {
+        stats.cancelled = true;
+        return stats;
+    }
+
+    // Phase C1: Single coalesced `merkle_root` wave for `StateD4` + `StorageD0` into `V2DeepAnchorCache`.
+    if cache_on && !merkle_keys.is_empty() {
+        let n = merkle_keys.len();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_unstable_by(|&a, &b| merkle_keys[a].cmp(&merkle_keys[b]));
+        let sorted_keys: Vec<DbKey> = order.iter().map(|&i| merkle_keys[i]).collect();
+
+        let m_root = snap.merkle_root();
+        let next_id = snap.published.disk.next_id;
+        let store = snap.store.as_ref();
+        let instance_id = store.instance_id();
+        if let Ok(leaf_opts) = tree::collect_keys_leaves_frontier(
+            m_root,
+            next_id,
+            &sorted_keys,
+            store,
+            &snap.cache,
+            snap.merkle_jump_table(),
+        ) {
+            let unique_leaves: Vec<PageRef> = leaf_opts.iter().flatten().copied().collect();
+            if !is_cancelled()
+                && tree::admit_missing_leaves_cancellable_serial(
+                    next_id,
+                    unique_leaves,
+                    store,
+                    &snap.cache,
+                    is_v6,
+                    cancel,
+                )
+                .is_ok()
+            {
+                for (sorted_pos, &orig_idx) in order.iter().enumerate() {
+                    if (sorted_pos & 31) == 0 && is_cancelled() {
+                        stats.cancelled = true;
+                        return stats;
+                    }
+                    let Some(lref) = leaf_opts[sorted_pos] else {
+                        if let WarmMerkleTarget::StorageD0(acct) = merkle_targets[orig_idx] {
+                            d0_stor_resolved.insert(acct, None);
+                        }
+                        continue;
+                    };
+                    let ckey = CacheKey {
+                        instance_id,
+                        page_id: lref.id,
+                        birth_generation: lref.birth_generation,
+                    };
+                    let key = &sorted_keys[sorted_pos];
+                    match merkle_targets[orig_idx] {
+                        WarmMerkleTarget::StateD4(b4) => {
+                            if let Some(dc) = deep {
+                                let _ = snap.cache.get_with(ckey, |page| {
+                                    if let Ok(view) =
+                                        KvPageView::from_verified_cached_checked(page, lref)
+                                    {
+                                        view.get_with(key, |opt| {
+                                            if let Some(bytes) = opt
+                                                && let Ok(sum) =
+                                                    SubtreeSummary::decode_for_format(bytes, is_v6)
+                                            {
+                                                dc.insert_d4(b4, sum);
+                                                stats.state_anchors_warmed += 1;
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                        }
+                        WarmMerkleTarget::StorageD0(acct) => {
+                            let mut inspected = false;
+                            let mut decoded: Option<(u64, SubtreeSummary)> = None;
+                            let _ = snap.cache.get_with(ckey, |page| {
+                                if let Ok(view) =
+                                    KvPageView::from_verified_cached_checked(page, lref)
+                                {
+                                    inspected = true;
+                                    view.get_with(key, |opt| {
+                                        if let Some(bytes) = opt
+                                            && let Ok(pair) = SubtreeSummary::decode_storage_for_format(
+                                                bytes, is_v6,
+                                            )
+                                        {
+                                            decoded = Some(pair);
+                                        }
+                                    });
+                                }
+                            });
+                            if let Some((g, sum)) = decoded {
+                                if let Some(dc) = deep {
+                                    dc.insert_storage_compact(
+                                        acct,
+                                        CompactAnchorPrefix::EMPTY,
+                                        g,
+                                        sum.clone(),
+                                    );
+                                }
+                                stats.storage_anchors_warmed += 1;
+                                d0_stor_resolved.insert(acct, Some((g, sum)));
+                            } else if inspected {
+                                d0_stor_resolved.insert(acct, None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if is_cancelled() {
+        stats.cancelled = true;
+        return stats;
+    }
+
+    // Phase C2: Guided `D = 5` state anchor warming into `V2DeepAnchorCache`.
+    if cache_on
+        && !deep_state_paths.is_empty()
+        && let Ok(pref_state) = batch_prefetch_state_anchors_guided(
+            snap,
+            None,
+            &deep_state_paths,
+            Some(&mut account_ranges),
+        )
+    {
+        stats.state_anchors_warmed += pref_state.len();
+    }
+
+    if is_cancelled() {
+        stats.cancelled = true;
+        return stats;
+    }
+
+    // Phase C3: Classify `D = 0` storage roots and run depth-guided `D = 1..5` storage anchor
+    // warming into `V2DeepAnchorCache`, collecting all unsplit leaf buckets for `StorageBucketAuth`!
+    let mut deep_stor_seeds: Vec<(AccountHash, u64, NibblePath)> = Vec::new();
+    for (acct, expected_gen, loc) in d0_merkle_accts {
+        let Some(slot_paths) = slots_by_acct.get(&acct) else {
+            continue;
+        };
+        let Some(d0_resolved_opt) = d0_stor_resolved.get(&acct) else {
+            // `D = 0` anchor was not resolved (e.g. `cache_bytes == 0` or leaf evicted before
+            // inspection): NEVER assume unsplit `D = 0` and scan the entire contract!
+            continue;
+        };
+        let d0_match = d0_resolved_opt
+            .as_ref()
+            .filter(|(g, _)| *g == expected_gen)
+            .map(|(_, s)| s);
+        if let Some(ch0) = d0_match.and_then(SubtreeSummary::inline_children) {
+            for &sp in slot_paths {
+                let c0 = &ch0[sp.get(0) as usize];
+                if !c0.is_split() {
+                    if !matches!(c0, SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }) {
+                        let cp1 = CompactAnchorPrefix::from_path_prefix(&sp, 1);
+                        if seen_auth.insert((acct, cp1)) {
+                            auth_targets.push((acct, cp1, expected_gen));
+                        }
+                        if seen_stor_leaf.insert((acct, cp1))
+                            && (!hot_on
+                                || !snap
+                                    .hot_subtree_cache
+                                    .contains_auth(disk_gen, acct, cp1, expected_gen))
+                        {
+                            stor_leaf_ranges.push(storage_prefix_bounds(acct, sp.slice(0, 1)));
+                        }
+                    }
+                } else if c0.is_colocated_split() {
+                    let cp1 = CompactAnchorPrefix::from_path_prefix(&sp, 1);
+                    if seen_coloc_inspect.insert((acct, cp1)) {
+                        coloc_anchors_to_inspect.push((acct, cp1, expected_gen, false));
+                        if matches!(
+                            lookup_storage_anchor_colocated_in_overlays_with_bloom(
+                                snap.overlays(),
+                                cum_bloom,
+                                acct,
+                                cp1
+                            ),
+                            OverlayHit::Fallthrough
+                        ) && let Ok(k) = DbKey::storage_merkle_anchor(acct, sp.slice(0, 1))
+                        {
+                            coloc_phys_keys.push(k);
+                        }
+                    }
+                } else {
+                    deep_stor_seeds.push((acct, expected_gen, sp));
+                }
+            }
+        } else if is_v6 && loc == StorageAnchorLoc::Unknown {
+            // Unknown v6 contract not in `merkle_root`: probe co-located `D = 0` (falls back to
+            // inline `D = 0` if absent there too).
+            let p0 = CompactAnchorPrefix::EMPTY;
+            if seen_coloc_inspect.insert((acct, p0)) {
+                coloc_anchors_to_inspect.push((acct, p0, expected_gen, true));
+                if matches!(
+                    lookup_storage_anchor_colocated_in_overlays_with_bloom(
+                        snap.overlays(),
+                        cum_bloom,
+                        acct,
+                        p0
+                    ),
+                    OverlayHit::Fallthrough
+                ) && let Ok(k) = DbKey::storage_merkle_anchor(acct, NibblePath::empty())
+                {
+                    coloc_phys_keys.push(k);
+                }
+            }
+        } else {
+            // Unsplit `D = 0` contract (v4/v5 or non-split v6).
+            let p0 = CompactAnchorPrefix::EMPTY;
+            if seen_auth.insert((acct, p0)) {
+                auth_targets.push((acct, p0, expected_gen));
+            }
+            if seen_stor_leaf.insert((acct, p0))
+                && (!hot_on
+                    || !snap
+                        .hot_subtree_cache
+                        .contains_auth(disk_gen, acct, p0, expected_gen))
+            {
+                stor_leaf_ranges.push(storage_prefix_bounds(acct, NibblePath::empty()));
+            }
+        }
+    }
+
+    if !deep_stor_seeds.is_empty() && !is_cancelled() {
+        let pref_deep = batch_prefetch_storage_anchors_guided_with_coloc(
+            snap,
+            None,
+            &deep_stor_seeds,
+            Some(&mut stor_leaf_ranges),
+            Some(&mut coloc_phys_keys),
+            cancel,
+        )
+        .unwrap_or_default();
+        stats.storage_anchors_warmed += pref_deep.len();
+
+        let max_d = snap
+            .storage_max_adaptive_depth()
+            .min(CompactAnchorPrefix::MAX_LEN);
+        for &(acct, expected_gen, sp) in &deep_stor_seeds {
+            if is_cancelled() {
+                stats.cancelled = true;
+                return stats;
+            }
+            for d in 1..max_d {
+                let cp = CompactAnchorPrefix::from_path_prefix(&sp, d);
+                let anchor_opt: Option<SubtreeSummary> =
+                    match lookup_storage_anchor_in_overlays_with_bloom(
+                        snap.overlays(),
+                        cum_bloom,
+                        acct,
+                        cp,
+                    ) {
+                        OverlayHit::Resolved(Some((g, s))) if g == expected_gen => Some(s),
+                        OverlayHit::Resolved(_) => None,
+                        OverlayHit::Fallthrough => pref_deep
+                            .get(&(acct, cp))
+                            .and_then(|o| o.as_ref())
+                            .filter(|(g, _)| *g == expected_gen)
+                            .map(|(_, s)| s.clone())
+                            .or_else(|| {
+                                deep.and_then(|dc| dc.get_storage_compact(acct, cp))
+                                    .filter(|(g, _)| *g == expected_gen)
+                                    .map(|(_, s)| s)
+                            }),
+                    };
+                let Some(ch) = anchor_opt.as_ref().and_then(SubtreeSummary::inline_children) else {
+                    break;
+                };
+                let next_nib = sp.get(d) as usize;
+                let child = &ch[next_nib];
+                if !child.is_split() {
+                    if !matches!(child, SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }) {
+                        let leaf_cp = CompactAnchorPrefix::from_path_prefix(&sp, d + 1);
+                        if seen_auth.insert((acct, leaf_cp)) {
+                            auth_targets.push((acct, leaf_cp, expected_gen));
+                        }
+                    }
+                    break;
+                } else if child.is_colocated_split() {
+                    let coloc_cp = CompactAnchorPrefix::from_path_prefix(&sp, d + 1);
+                    if seen_coloc_inspect.insert((acct, coloc_cp)) {
+                        coloc_anchors_to_inspect.push((acct, coloc_cp, expected_gen, false));
+                    }
+                    break;
+                } else if d + 1 == max_d {
+                    let leaf_cp = CompactAnchorPrefix::from_path_prefix(&sp, max_d);
+                    if seen_auth.insert((acct, leaf_cp)) {
+                        auth_targets.push((acct, leaf_cp, expected_gen));
+                    }
+                }
+            }
+        }
+    }
+
+    if is_cancelled() {
+        stats.cancelled = true;
+        return stats;
+    }
+
+    // Phase D: Warm Format v6 co-located anchors into `S3FifoPageCache`, inspect their inline
+    // children to discover unsplit leaf buckets for `StorageBucketAuth`, and prefetch narrow
+    // account & storage leaf ranges!
+    if cache_on && !coloc_phys_keys.is_empty() {
+        coloc_phys_keys.sort_unstable();
+        coloc_phys_keys.dedup();
+        let _ = tree::prefetch_keys_cancellable_serial(
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            &coloc_phys_keys,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+            cancel,
+        );
+    }
+
+    for (acct, coloc_cp, expected_gen, fallback_inline_if_missing) in coloc_anchors_to_inspect {
+        if is_cancelled() {
+            stats.cancelled = true;
+            return stats;
+        }
+        let anchor_opt: Option<(u64, SubtreeSummary)> =
+            match lookup_storage_anchor_colocated_in_overlays_with_bloom(
+                snap.overlays(),
+                cum_bloom,
+                acct,
+                coloc_cp,
+            ) {
+                OverlayHit::Resolved(opt) => opt,
+                OverlayHit::Fallthrough => {
+                    if let Ok(k) = DbKey::storage_merkle_anchor(acct, coloc_cp.to_nibble_path()) {
+                        tree::point_get_with_jump(
+                            snap.published.disk.physical_root,
+                            snap.published.disk.next_id,
+                            &k,
+                            snap.store.as_ref(),
+                            &snap.cache,
+                            snap.jump_table.as_deref(),
+                            |opt| match opt {
+                                Some(b) => SubtreeSummary::decode_storage_for_format(b, true).ok(),
+                                None => None,
+                            },
+                        )
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    }
+                }
+            };
+        if let Some((g, sum)) = anchor_opt {
+            stats.storage_anchors_warmed += 1;
+            if g == expected_gen
+                && let Some(ch) = sum.inline_children()
+                && let Some(slot_paths) = slots_by_acct.get(&acct)
+            {
+                let d = coloc_cp.len();
+                let coloc_pfx = coloc_cp.to_nibble_path();
+                let start = if d == 0 {
+                    0
+                } else {
+                    slot_paths.partition_point(|sp| sp.slice(0, d) < coloc_pfx)
+                };
+                for &sp in &slot_paths[start..] {
+                    if d > 0 && sp.slice(0, d) != coloc_pfx {
+                        break;
+                    }
+                    let nib = sp.get(d) as usize;
+                    let c = &ch[nib];
+                    if !c.is_split()
+                        && !matches!(c, SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. })
+                        && let Some(child_cp) = coloc_cp.push(nib as u8)
+                    {
+                        if seen_auth.insert((acct, child_cp)) {
+                            auth_targets.push((acct, child_cp, expected_gen));
+                        }
+                        if seen_stor_leaf.insert((acct, child_cp))
+                            && (!hot_on
+                                || !snap.hot_subtree_cache.contains_auth(
+                                    disk_gen,
+                                    acct,
+                                    child_cp,
+                                    expected_gen,
+                                ))
+                        {
+                            stor_leaf_ranges
+                                .push(storage_prefix_bounds(acct, child_cp.to_nibble_path()));
+                        }
+                    }
+                }
+            }
+        } else if fallback_inline_if_missing && coloc_cp.is_empty() {
+            let p0 = CompactAnchorPrefix::EMPTY;
+            if seen_auth.insert((acct, p0)) {
+                auth_targets.push((acct, p0, expected_gen));
+            }
+            if seen_stor_leaf.insert((acct, p0))
+                && (!hot_on
+                    || !snap
+                        .hot_subtree_cache
+                        .contains_auth(disk_gen, acct, p0, expected_gen))
+            {
+                stor_leaf_ranges.push(storage_prefix_bounds(acct, NibblePath::empty()));
+            }
+        }
+    }
+
+    if cache_on && !is_cancelled() && !account_ranges.is_empty() {
+        let _ = tree::prefetch_account_ranges_cancellable_serial(
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            &account_ranges,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+            cancel,
+        );
+    }
+    if cache_on && !is_cancelled() && !stor_leaf_ranges.is_empty() {
+        let _ = tree::prefetch_ranges_cancellable_serial(
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            &stor_leaf_ranges,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+            cancel,
+        );
+    }
+    if cache_on && !is_cancelled() && !direct_slot_keys.is_empty() {
+        direct_slot_keys.sort_unstable();
+        direct_slot_keys.dedup();
+        let _ = tree::prefetch_keys_cancellable_serial(
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            &direct_slot_keys,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+            cancel,
+        );
+    }
+
+    // Phase E: Pre-compute & admit `StorageBucketAuth` into `HotStorageBucketCache`!
+    if hot_on && !is_cancelled() && !auth_targets.is_empty() {
+        let filtered: Vec<(AccountHash, CompactAnchorPrefix, u64)> = auth_targets
+            .into_iter()
+            .filter(|&(acct, cp, expected_gen)| {
+                cp.len() < 64
+                    && !owner_wiped_in_overlays(snap, acct)
+                    && !snap
+                        .hot_subtree_cache
+                        .contains_auth(disk_gen, acct, cp, expected_gen)
+            })
+            .collect();
+        if !filtered.is_empty() {
+            const WAVE1_AUTH_CHUNK_SIZE: usize = 24;
+            if let Some((weak_pool, cancel_arc, in_flight)) = spawn_auth_pool
+                && filtered.len() > WAVE1_AUTH_CHUNK_SIZE
+                && let Some(pool) = weak_pool.upgrade()
+            {
+                let mut spawned = 0usize;
+                let mut inline_tail: Vec<(AccountHash, CompactAnchorPrefix, u64)> = Vec::new();
+                for chunk in filtered.chunks(WAVE1_AUTH_CHUNK_SIZE) {
+                    if is_cancelled() {
+                        stats.cancelled = true;
+                        break;
+                    }
+                    if spawned < MAX_WAVE1_AUTH_SPAWNS
+                        && let Some(guard) = Wave1InFlightGuard::try_acquire(in_flight)
+                    {
+                        spawned += 1;
+                        let snap_c = snap.clone();
+                        let chunk_vec = chunk.to_vec();
+                        let cancel_c = Arc::clone(cancel_arc);
+                        pool.spawn_prefetch(
+                            Arc::clone(cancel_arc),
+                            Box::new(move || {
+                                let _guard = guard;
+                                let _ =
+                                    prewarm_auth_bucket_chunk(&snap_c, &chunk_vec, Some(&cancel_c));
+                            }),
+                        );
+                    } else {
+                        inline_tail.extend_from_slice(chunk);
+                    }
+                }
+                if !inline_tail.is_empty() && !is_cancelled() {
+                    stats.auth_buckets_warmed =
+                        prewarm_auth_bucket_chunk(snap, &inline_tail, cancel);
+                }
+            } else {
+                stats.auth_buckets_warmed = prewarm_auth_bucket_chunk(snap, &filtered, cancel);
+            }
+        }
+    }
+
+    if is_cancelled() {
+        stats.cancelled = true;
+    }
+    stats
+}
+
+impl ActorHandler<SessionPrefetchWave1> for V2PrefetchActor {
+    fn handle(
+        &mut self,
+        msg: SessionPrefetchWave1,
+        _reply: PendingReply<'_, ()>,
+        _ctx: &ActorContext<Self>,
+    ) {
+        let pool = self.v2_pool.clone();
+        let Some(sess) = self.active_for(msg.session_id) else {
+            return;
+        };
+        if (msg.accounts.is_empty() && msg.slots.is_empty())
+            || (sess.snap.cache.capacity_frames() == 0 && !sess.snap.hot_subtree_cache.is_enabled())
+        {
+            return;
+        }
+        let mut fresh_accts: Vec<AccountHash> = Vec::with_capacity(msg.accounts.len());
+        for acct in msg.accounts {
+            if sess.prefetched_wave1_accounts.len() >= MAX_WAVE1_HINTS_PER_SESSION {
+                break;
+            }
+            if sess.prefetched_wave1_accounts.insert(acct) {
+                fresh_accts.push(acct);
+            }
+        }
+        let mut fresh_slots: Vec<(AccountHash, SlotHash)> = Vec::with_capacity(msg.slots.len());
+        for (acct, slot) in msg.slots {
+            if sess.prefetched_wave1_slots.len() >= MAX_WAVE1_HINTS_PER_SESSION {
+                break;
+            }
+            if sess.prefetched_wave1_slots.insert((acct, slot)) {
+                fresh_slots.push((acct, slot));
+            }
+        }
+        if fresh_accts.is_empty() && fresh_slots.is_empty() {
+            return;
+        }
+        let Some(in_flight_guard) = Wave1InFlightGuard::try_acquire(&sess.wave1_in_flight) else {
+            return;
+        };
+        let snap = sess.snap.clone();
+        let anchor_cache = Arc::clone(&sess.anchor_cache);
+        let l3_overrides = Arc::clone(&sess.l3_overrides);
+        let cancelled = Arc::clone(&sess.cancelled);
+        let in_flight = Arc::clone(&sess.wave1_in_flight);
+        if let Some(pool) = pool {
+            // Pass a `Weak<V2WorkerPool>` so a worker job can NEVER become the last strong owner
+            // of its own `V2WorkerPool` (preventing self-join on database teardown!).
+            let weak_pool = Arc::downgrade(&pool);
+            let cancel_tag = Arc::clone(&cancelled);
+            pool.spawn_prefetch(
+                cancel_tag,
+                Box::new(move || {
+                    let _guard = in_flight_guard;
+                    let _ = prewarm_merkle_working_set_on_snap(
+                        &snap,
+                        &anchor_cache,
+                        &l3_overrides,
+                        &fresh_accts,
+                        &fresh_slots,
+                        Some(&cancelled),
+                        Some((&weak_pool, &cancelled, &in_flight)),
+                    );
+                }),
+            );
+        }
     }
 }
 
@@ -18186,6 +19312,7 @@ pub struct V2BlockCommitSession<'a> {
     snap: ReadSnapshot,
     anchor_cache: Arc<V2StateAnchorCache>,
     l3_overrides: Arc<HashMap<usize, SubtreeSummary, FastBuildHasher>>,
+    wave1_budget_used: Arc<AtomicUsize>,
     finished: bool,
 }
 
@@ -18211,7 +19338,124 @@ impl Drop for V2BlockCommitSession<'_> {
     }
 }
 
+/// Milestone 54: Clonable, `Send + Sync` non-blocking handle to a live [`V2BlockCommitSession`]'s
+/// dedicated [`V2PrefetchActor`], allowing parallel `LEVM::warm_block` Wave-1 threads to push
+/// discovered dirty `(AccountHash, SlotHash)` hints off Core 0 in ~40 ns without holding `&mut` on
+/// the session!
+#[derive(Clone)]
+pub struct V2SessionPrefetchHandle {
+    session_id: u64,
+    prefetch_actor: ActorRef<V2PrefetchActor>,
+    cancelled: Arc<AtomicBool>,
+    wave1_budget_used: Arc<AtomicUsize>,
+}
+
+const _: () = {
+    fn assert_send_sync<T: Clone + Send + Sync>() {}
+    let _ = assert_send_sync::<V2SessionPrefetchHandle>;
+};
+
+impl V2SessionPrefetchHandle {
+    /// Submit Wave-1 discovered `(accounts, slots)` hints to asynchronously pre-warm
+    /// `V2DeepAnchorCache`, `S3FifoPageCache`, AND `HotStorageBucketCache` (`StorageBucketAuth`)
+    /// on `prefetch_jobs` during `exec`.
+    ///
+    /// Returns immediately (~40 ns) if the session is already cancelled/finished, empty, or the
+    /// per-session Wave-1 hint budget (`MAX_WAVE1_HINTS_PER_SESSION`) is exhausted; otherwise
+    /// dispatches one bounded `SessionPrefetchWave1` message to `V2PrefetchActor`.
+    #[inline]
+    pub fn submit_wave1_hints(
+        &self,
+        mut accounts: Vec<AccountHash>,
+        mut slots: Vec<(AccountHash, SlotHash)>,
+    ) {
+        if (accounts.is_empty() && slots.is_empty()) || self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let total = accounts.len().saturating_add(slots.len());
+        let allowed = reserve_wave1_budget(&self.wave1_budget_used, total);
+        if allowed == 0 {
+            return;
+        }
+        if allowed < total {
+            let take_accts = accounts.len().min(allowed);
+            accounts.truncate(take_accts);
+            slots.truncate(allowed - take_accts);
+        }
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.prefetch_actor.send(SessionPrefetchWave1 {
+            session_id: self.session_id,
+            accounts,
+            slots,
+        });
+    }
+
+    /// Raw-address convenience variant hashing `Address` (`[u8; 20]`) and storage slot (`U256`)
+    /// into `(AccountHash, SlotHash)` before submitting to `V2PrefetchActor` (aborts immediately
+    /// before hashing if already cancelled, empty, or over per-session budget, and polls
+    /// `cancelled` every 64 items while hashing).
+    #[inline]
+    pub fn submit_wave1_addresses(&self, accounts: &[[u8; 20]], slots: &[([u8; 20], U256)]) {
+        if (accounts.is_empty() && slots.is_empty()) || self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let total = accounts.len().saturating_add(slots.len());
+        let allowed = reserve_wave1_budget(&self.wave1_budget_used, total);
+        if allowed == 0 {
+            return;
+        }
+        let take_accts = accounts.len().min(allowed);
+        let take_slots = slots.len().min(allowed - take_accts);
+        let mut hashed_accts: Vec<AccountHash> = Vec::with_capacity(take_accts);
+        for (i, a) in accounts[..take_accts].iter().enumerate() {
+            if (i & 63) == 0 && self.cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            hashed_accts.push(AccountHash(crate::key::keccak256(a)));
+        }
+        let mut hashed_slots: Vec<(AccountHash, SlotHash)> = Vec::with_capacity(take_slots);
+        for (i, (a, s)) in slots[..take_slots].iter().enumerate() {
+            if (i & 63) == 0 && self.cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            hashed_slots.push((
+                AccountHash(crate::key::keccak256(a)),
+                SlotHash(crate::key::keccak256(&s.0)),
+            ));
+        }
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.prefetch_actor.send(SessionPrefetchWave1 {
+            session_id: self.session_id,
+            accounts: hashed_accts,
+            slots: hashed_slots,
+        });
+    }
+
+    /// Returns `true` once the owning [`V2BlockCommitSession`] has entered `finish()` or been
+    /// dropped/aborted.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
 impl<'a> V2BlockCommitSession<'a> {
+    /// Milestone 54: Obtain a clonable `Send + Sync` prefetch handle for parallel `LEVM::warm_block`
+    /// Wave-1 threads to submit discovered dirty `(AccountHash, SlotHash)` hints off Core 0.
+    #[inline]
+    pub fn prefetch_handle(&self) -> V2SessionPrefetchHandle {
+        V2SessionPrefetchHandle {
+            session_id: self.session_id,
+            prefetch_actor: self.prefetch_actor.clone(),
+            cancelled: Arc::clone(&self.prefetch_cancelled),
+            wave1_budget_used: Arc::clone(&self.wave1_budget_used),
+        }
+    }
+
     /// Non-blocking hint during `exec`: asynchronously warms account-bearing leaf pages for
     /// `accounts` off Core 0 on dedicated `V2PrefetchActor` (never blocking merkle shards!).
     pub fn prefetch_touched(&mut self, accounts: &[AccountHash]) {

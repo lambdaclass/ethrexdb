@@ -5505,6 +5505,196 @@ where
     Ok(())
 }
 
+/// Milestone 54: Bounded, cooperatively cancellable leaf-range scanner for speculative prewarming.
+///
+/// Returns `Ok(true)` if all overlapping leaves (`<= max_leaves`) were visited, or `Ok(false)` if
+/// cancelled OR if the range spans more than `max_leaves` data pages (aborting BEFORE issuing any
+/// data-leaf I/O!). When `cache.capacity_frames() == 0`, keeps the `<= max_leaves` fetched pages
+/// locally during visitation so leaves are never reread individually.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_range_leaf_views_bounded_with_jump<F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    lo: DbKey,
+    hi: DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    max_leaves: usize,
+    cancel: Option<&AtomicBool>,
+    mut on_leaf: F,
+) -> Result<bool, TreeError>
+where
+    F: FnMut(&KvPageView<'_>),
+{
+    if lo > hi {
+        return Ok(true);
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Ok(false);
+    }
+    let instance_id = store.instance_id();
+    let upper_guard = cache.load_upper_pin_snapshot();
+    let upper_snap = upper_guard.as_deref();
+    let (start_ref, start_lvl) = match jump_table.and_then(|jt| jt.lookup_range(&lo, &hi)) {
+        Some((r, lvl)) => (r, Some(lvl)),
+        None => (physical_root, None),
+    };
+
+    let leaf_refs = match fast_descend_single_range(
+        start_ref,
+        start_lvl,
+        &lo,
+        &hi,
+        false,
+        upper_snap,
+        instance_id,
+        cache,
+        &mut on_leaf,
+    )? {
+        FastRangeResult::Visited | FastRangeResult::Empty => return Ok(true),
+        FastRangeResult::Leaf(lref) => {
+            if max_leaves == 0 || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Ok(false);
+            }
+            visit_single_leaf_range(lref, max_next_id, instance_id, store, cache, &mut on_leaf)?;
+            return Ok(true);
+        }
+        FastRangeResult::Children(initial_level) => collect_single_range_leaves_ordered_from_level(
+            initial_level,
+            max_next_id,
+            &lo,
+            &hi,
+            store,
+            cache,
+            upper_snap,
+            false,
+        )?,
+        FastRangeResult::Cold(item) => collect_single_range_leaves_ordered_from_level(
+            vec![item],
+            max_next_id,
+            &lo,
+            &hi,
+            store,
+            cache,
+            upper_snap,
+            false,
+        )?,
+    };
+
+    if leaf_refs.is_empty() {
+        return Ok(true);
+    }
+    if leaf_refs.len() > max_leaves || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Ok(false);
+    }
+    if leaf_refs.len() == 1 {
+        visit_single_leaf_range(
+            leaf_refs[0],
+            max_next_id,
+            instance_id,
+            store,
+            cache,
+            &mut on_leaf,
+        )?;
+        return Ok(true);
+    }
+
+    let cache_enabled = cache.capacity_frames() > 0;
+    let mut missing: Vec<PageRef> = Vec::new();
+    for &lref in &leaf_refs {
+        let ckey = CacheKey {
+            instance_id,
+            page_id: lref.id,
+            birth_generation: lref.birth_generation,
+        };
+        if !cache_enabled || !cache.contains(ckey) {
+            missing.push(lref);
+        }
+    }
+    let mut local_pages: Vec<(PageRef, Arc<AlignedPage>)> = Vec::new();
+    if !missing.is_empty() {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(false);
+        }
+        let mut sorted = missing;
+        sorted.sort_unstable_by_key(|r| r.id);
+        sorted.dedup();
+        let pids: Vec<PageId> = sorted.iter().map(|r| r.id).collect();
+        let batch = store.read_pages(&pids).map_err(TreeError::Io)?;
+        for (lref, outcome) in sorted.into_iter().zip(batch.outcomes) {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Ok(false);
+            }
+            let page = outcome.map_err(TreeError::Io)?;
+            let view = KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
+                .map_err(TreeError::Page)?;
+            if !view.is_data() {
+                return Err(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Data,
+                    actual: view.header.kind,
+                }));
+            }
+            if cache_enabled {
+                cache.insert_arc(
+                    CacheKey {
+                        instance_id,
+                        page_id: lref.id,
+                        birth_generation: lref.birth_generation,
+                    },
+                    Arc::clone(&page),
+                    0,
+                );
+            }
+            local_pages.push((lref, page));
+        }
+    }
+
+    for lref in leaf_refs {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(false);
+        }
+        if let Some((_, page)) = local_pages.iter().find(|(r, _)| *r == lref) {
+            let view = KvPageView::from_verified_cached_checked(page, lref)?;
+            on_leaf(&view);
+            continue;
+        }
+        let ckey = CacheKey {
+            instance_id,
+            page_id: lref.id,
+            birth_generation: lref.birth_generation,
+        };
+        let hit = cache.get_with(ckey, |page| {
+            let view = KvPageView::from_verified_cached_checked(page, lref)?;
+            if !view.is_data() {
+                return Err(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Data,
+                    actual: view.header.kind,
+                }));
+            }
+            on_leaf(&view);
+            Ok(())
+        });
+        match hit {
+            Some(res) => res?,
+            None => {
+                let mut batch = store.read_pages(&[lref.id]).map_err(TreeError::Io)?;
+                let page = batch.outcomes.pop().unwrap().map_err(TreeError::Io)?;
+                let view = KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
+                    .map_err(TreeError::Page)?;
+                if !view.is_data() {
+                    return Err(TreeError::Page(PageError::UnexpectedKind {
+                        expected: PageKind::Data,
+                        actual: view.header.kind,
+                    }));
+                }
+                on_leaf(&view);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Level-by-level ordered leaf collector for a SINGLE `(lo, hi)` range scan starting from an
 /// already-initialized `cur_level` frontier: preserves strict left-to-right key order while
 /// probing lock-free [`UpperTreePinSnapshot`] for `level >= 2` and batch-reading ALL cold branches
@@ -6661,6 +6851,160 @@ pub fn prefetch_ranges(
         false,
     )?;
     admit_missing_leaves(max_next_id, leaves, store, cache)
+}
+
+/// Milestone 54: Serial, chunked, cooperatively cancellable leaf admission for Wave-1 / idle
+/// prewarming. Never spawns extra OS verifier threads (strictly honors `V2WorkerPool`'s
+/// `exec_spec_worker_cap` during block execution) and checks `cancel` between 64-page chunks and
+/// before verifying each page!
+pub fn admit_missing_leaves_cancellable_serial(
+    max_next_id: PageId,
+    leaf_refs: Vec<PageRef>,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    pin_leaf: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<usize, TreeError> {
+    if leaf_refs.is_empty() || cache.capacity_frames() == 0 {
+        return Ok(0);
+    }
+    let instance_id = store.instance_id();
+    let mut missing: Vec<PageRef> = Vec::with_capacity(leaf_refs.len());
+    for lref in leaf_refs {
+        let ckey = CacheKey {
+            instance_id,
+            page_id: lref.id,
+            birth_generation: lref.birth_generation,
+        };
+        if !cache.contains(ckey) {
+            missing.push(lref);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    missing.sort_unstable_by_key(|r| r.id);
+    missing.dedup();
+
+    const SERIAL_ADMIT_CHUNK: usize = 64;
+    let mut admitted = 0usize;
+    for chunk in missing.chunks(SERIAL_ADMIT_CHUNK) {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            break;
+        }
+        let pids: Vec<PageId> = chunk.iter().map(|r| r.id).collect();
+        let batch = store.read_pages(&pids).map_err(TreeError::Io)?;
+        for (&lref, outcome) in chunk.iter().zip(batch.outcomes) {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Ok(admitted);
+            }
+            let page = outcome.map_err(TreeError::Io)?;
+            let view = KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
+                .map_err(TreeError::Page)?;
+            if !view.is_data() {
+                return Err(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Data,
+                    actual: view.header.kind,
+                }));
+            }
+            let ckey = CacheKey {
+                instance_id,
+                page_id: lref.id,
+                birth_generation: lref.birth_generation,
+            };
+            if pin_leaf {
+                cache.insert_arc_pinned_leaf(ckey, page);
+            } else {
+                cache.insert_arc(ckey, page, 0);
+            }
+            admitted += 1;
+        }
+    }
+    Ok(admitted)
+}
+
+/// Milestone 54: Cancellable single-thread-verified `prefetch_keys_with_jump` (honors exec cap).
+pub fn prefetch_keys_cancellable_serial(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    sorted_keys: &[DbKey],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    cancel: Option<&AtomicBool>,
+) -> Result<usize, TreeError> {
+    if sorted_keys.is_empty()
+        || cache.capacity_frames() == 0
+        || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        return Ok(0);
+    }
+    let leaf_opts = collect_keys_leaves_frontier(
+        physical_root,
+        max_next_id,
+        sorted_keys,
+        store,
+        cache,
+        jump_table,
+    )?;
+    let leaves: Vec<PageRef> = leaf_opts.into_iter().flatten().collect();
+    admit_missing_leaves_cancellable_serial(max_next_id, leaves, store, cache, false, cancel)
+}
+
+/// Milestone 54: Cancellable single-thread-verified `prefetch_account_ranges` (honors exec cap).
+pub fn prefetch_account_ranges_cancellable_serial(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    ranges: &[(DbKey, DbKey)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    cancel: Option<&AtomicBool>,
+) -> Result<usize, TreeError> {
+    if ranges.is_empty()
+        || cache.capacity_frames() == 0
+        || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        return Ok(0);
+    }
+    let leaves = collect_range_leaves_frontier(
+        physical_root,
+        max_next_id,
+        ranges,
+        store,
+        cache,
+        jump_table,
+        true,
+    )?;
+    admit_missing_leaves_cancellable_serial(max_next_id, leaves, store, cache, false, cancel)
+}
+
+/// Milestone 54: Cancellable single-thread-verified `prefetch_ranges` (honors exec cap).
+pub fn prefetch_ranges_cancellable_serial(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    ranges: &[(DbKey, DbKey)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    cancel: Option<&AtomicBool>,
+) -> Result<usize, TreeError> {
+    if ranges.is_empty()
+        || cache.capacity_frames() == 0
+        || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        return Ok(0);
+    }
+    let leaves = collect_range_leaves_frontier(
+        physical_root,
+        max_next_id,
+        ranges,
+        store,
+        cache,
+        jump_table,
+        false,
+    )?;
+    admit_missing_leaves_cancellable_serial(max_next_id, leaves, store, cache, false, cancel)
 }
 
 /// Constant-RAM (`O(height)`) streaming in-order B+ tree leaf visitor with 64-page batched

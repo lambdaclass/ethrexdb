@@ -27,6 +27,7 @@ use bytes::Bytes;
 use crate::bulk::{BulkConfig, BulkError, BulkLoadStats};
 use crate::code_slab::{CodeScrubReport, CodeSlab, CodeSlabStats};
 use crate::codec::{AccountState, rlp_decode_u256};
+pub use crate::db::{PrewarmStats, V2SessionPrefetchHandle};
 use crate::db::{
     At, Batch, BulkFlatAccount, Config, Database, DbError, Durable, FlatBlockUpdate, MigrateReport,
     ReadSnapshot, Result, ScrubRangeReport, ScrubReport, SnapshotReport, V2BlockCommitSession,
@@ -619,6 +620,62 @@ impl<'a> EthrexTrieDb<'a> {
     }
 }
 
+/// Milestone 54: Clonable, `Send + Sync` adapter handle wrapping [`V2SessionPrefetchHandle`] so
+/// `ethrex` `LEVM::warm_block` Wave-1 threads can submit raw `Address` / `U256` (or pre-hashed
+/// `AccountHash` / `SlotHash`) dirty hints off Core 0 in ~40 ns without holding `&mut` on the
+/// active block session.
+#[derive(Clone)]
+pub struct EthrexSessionPrefetchHandle {
+    inner: V2SessionPrefetchHandle,
+}
+
+const _: () = {
+    fn assert_send_sync<T: Clone + Send + Sync>() {}
+    let _ = assert_send_sync::<EthrexSessionPrefetchHandle>;
+};
+
+impl From<V2SessionPrefetchHandle> for EthrexSessionPrefetchHandle {
+    #[inline]
+    fn from(inner: V2SessionPrefetchHandle) -> Self {
+        Self { inner }
+    }
+}
+
+impl EthrexSessionPrefetchHandle {
+    #[inline]
+    pub fn new(inner: V2SessionPrefetchHandle) -> Self {
+        Self { inner }
+    }
+
+    #[inline]
+    pub fn inner(&self) -> &V2SessionPrefetchHandle {
+        &self.inner
+    }
+
+    /// Submit raw `Address` and `(Address, U256)` Wave-1 hints (hashes once per entry; aborts
+    /// immediately before hashing if the owning session is already cancelled or inputs are empty).
+    #[inline]
+    pub fn submit_wave1_hints(&self, accounts: Vec<Address>, slots: Vec<(Address, U256)>) {
+        self.inner.submit_wave1_addresses(&accounts, &slots);
+    }
+
+    /// Submit pre-hashed `(AccountHash, SlotHash)` Wave-1 hints with zero re-hashing.
+    #[inline]
+    pub fn submit_wave1_hashed_hints(
+        &self,
+        accounts: Vec<AccountHash>,
+        slots: Vec<(AccountHash, SlotHash)>,
+    ) {
+        self.inner.submit_wave1_hints(accounts, slots);
+    }
+
+    /// Returns `true` once the owning block session has entered `finish()` or been dropped.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+}
+
 /// Live-state store facade wrapping `Arc<Database>` with `ethrex`-shaped read/write entry points
 /// and an optional content-addressed `ethrexdb.code` immutable bytecode sidecar.
 #[derive(Clone)]
@@ -813,6 +870,58 @@ impl EthrexStateStore {
         }
         report.cancelled = cancel.load(Ordering::Relaxed);
         Ok(report)
+    }
+
+    /// Milestone 54: Inter-slot mempool warmer (`11.9s` idle window) that cooperatively warms
+    /// `S3FifoPageCache`, `V2DeepAnchorCache`, AND `HotStorageBucketCache` (`StorageBucketAuth`)
+    /// from the latest read-only snapshot using pre-hashed `(AccountHash, SlotHash)` keys.
+    #[inline]
+    pub fn prewarm_merkle_working_set(
+        &self,
+        accounts: &[AccountHash],
+        slots: &[(AccountHash, SlotHash)],
+        cancel: Option<&AtomicBool>,
+    ) -> PrewarmStats {
+        self.db.prewarm_merkle_working_set(accounts, slots, cancel)
+    }
+
+    /// Milestone 54: Raw-address convenience wrapper over [`Self::prewarm_merkle_working_set`]
+    /// accepting `Address` and `(Address, U256)` slot keys (aborts immediately before hashing if
+    /// `cancel` is already set).
+    pub fn prewarm_merkle_working_set_addresses(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, U256)],
+        cancel: Option<&AtomicBool>,
+    ) -> PrewarmStats {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return PrewarmStats {
+                cancelled: true,
+                ..PrewarmStats::default()
+            };
+        }
+        let mut hashed_accts: Vec<AccountHash> = Vec::with_capacity(accounts.len());
+        for (i, a) in accounts.iter().enumerate() {
+            if (i & 63) == 0 && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return PrewarmStats {
+                    cancelled: true,
+                    ..PrewarmStats::default()
+                };
+            }
+            hashed_accts.push(hash_address(a));
+        }
+        let mut hashed_slots: Vec<(AccountHash, SlotHash)> = Vec::with_capacity(slots.len());
+        for (i, (a, s)) in slots.iter().enumerate() {
+            if (i & 63) == 0 && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return PrewarmStats {
+                    cancelled: true,
+                    ..PrewarmStats::default()
+                };
+            }
+            hashed_slots.push((hash_address(a), hash_slot(s.as_be_bytes())));
+        }
+        self.db
+            .prewarm_merkle_working_set(&hashed_accts, &hashed_slots, cancel)
     }
 
     /// Milestone 23: Stream-migrate this Format v2/v3/v4/v5 DB into a fresh compressed Format v5

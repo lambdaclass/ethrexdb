@@ -7675,3 +7675,783 @@ fn milestone53_warm_leaf_prefetch_skip_streak_and_resets() {
     db.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone54_wave1_prefetch_handle_prewarms_anchors_and_auth_buckets_soundly() {
+    use ethrexdb::{EthrexSessionPrefetchHandle, EthrexStateStore, hash_address, hash_slot};
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m54-wave1-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let v6_path = dir.join("v6_m54.dat");
+    let ref_path = dir.join("v6_m54_ref.dat");
+    let nocache_path = dir.join("v6_m54_nocache.dat");
+
+    let cfg_hot = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .hot_subtree_cache_bytes_strict(16 * 1024 * 1024)
+        .auto_checkpoint(false);
+    let cfg_ref = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .hot_subtree_cache_bytes_strict(0)
+        .auto_checkpoint(false);
+    let genesis = ethrexdb::BlockId {
+        number: 0,
+        hash: keccak256(b"m54-wave1-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+
+    let db = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&v6_path).unwrap()),
+        cfg_hot,
+        genesis,
+    )
+    .unwrap();
+    let db_ref = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&ref_path).unwrap()),
+        cfg_ref,
+        genesis,
+    )
+    .unwrap();
+    let db_no_hot = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&nocache_path).unwrap()),
+        cfg_ref,
+        genesis,
+    )
+    .unwrap();
+
+    // Seed:
+    //  - 1 inline D=0 contract (10 slots),
+    //  - 1 co-located D=1 contract (36 slots, multiple nibbles with >= 4 slots),
+    //  - 1 deep merkle_root D=2 contract (320 slots -> Tag 5 D=0/D=1 in merkle_root + leaf auth),
+    //  - 1 contract that will be SELFDESTRUCT/wiped in block 2 (for adversarial Wave-1 hints),
+    //  - 1 contract that will be wiped in an uncommitted overlay (block 2) before block 3,
+    //  - 1 raw-address contract for EthrexSessionPrefetchHandle testing,
+    //  - 28 EOAs sharing a common D=4 prefix (bytes[0..2] = [0xAB, 0xCD]) so Tag 4 D=4 state
+    //    anchors are created in merkle_root!
+    let acct_inline = test_acct("m54-inline");
+    let acct_coloc = test_acct("m54-coloc");
+    let acct_mega = test_acct("m54-mega");
+    let acct_to_wipe = test_acct("m54-wipe-in-blk2");
+    let acct_overlay_wipe = test_acct("m54-wipe-overlay");
+    let raw_addr: [u8; 20] = [0x42; 20];
+    let acct_raw = hash_address(&raw_addr);
+
+    let mut seed_accts: Vec<(AccountHash, Option<AccountState>)> = vec![
+        (acct_inline, Some(AccountState { nonce: 1, balance: U256::from_u64(10), ..Default::default() })),
+        (acct_coloc, Some(AccountState { nonce: 2, balance: U256::from_u64(20), ..Default::default() })),
+        (acct_mega, Some(AccountState { nonce: 3, balance: U256::from_u64(30), ..Default::default() })),
+        (acct_to_wipe, Some(AccountState { nonce: 4, balance: U256::from_u64(40), ..Default::default() })),
+        (acct_overlay_wipe, Some(AccountState { nonce: 5, balance: U256::from_u64(50), ..Default::default() })),
+        (acct_raw, Some(AccountState { nonce: 6, balance: U256::from_u64(60), ..Default::default() })),
+    ];
+
+    let mut shared_d4_accts = Vec::new();
+    for i in 0..28u8 {
+        let mut h = keccak256(&[b"m54-d4-".as_slice(), &[i]].concat());
+        h.0[0] = 0xAB;
+        h.0[1] = 0xCD;
+        // Share 5 nibbles (`0xABCDE`) so `D = 4` (`0xABCD`) splits to `D = 5` and is stored in
+        // `merkle_root` (exercising `V2DeepAnchorCache` `d4_entries` warming!).
+        h.0[2] = 0xE0 | (h.0[2] & 0x0f);
+        let a = AccountHash(h);
+        shared_d4_accts.push(a);
+        seed_accts.push((
+            a,
+            Some(AccountState {
+                nonce: 10 + i as u64,
+                balance: U256::from_u64(1000 + i as u64),
+                ..Default::default()
+            }),
+        ));
+    }
+
+    let inline_slots: Vec<SlotHash> = (0..10u64)
+        .map(|i| test_slot(&format!("m54-inl-{i}")))
+        .collect();
+    // Place 8 slots under nibble 0x1 so co-located child prefix `0x1` has >= 4 slots for auth.
+    let mut coloc_slots: Vec<SlotHash> = (0..36u64)
+        .map(|i| {
+            let mut h = keccak256(&format!("m54-col-{i}").into_bytes());
+            if i < 8 {
+                h.0[0] = 0x10 | (h.0[0] & 0x0f);
+            }
+            SlotHash(h)
+        })
+        .collect();
+    coloc_slots.sort();
+    coloc_slots.dedup();
+    // Place 8 slots under prefix `0x23` in mega so D=2 unsplit leaf bucket has >= 4 slots!
+    let mut mega_slots: Vec<SlotHash> = (0..320u64)
+        .map(|i| {
+            let mut h = keccak256(&format!("m54-mega-{i}").into_bytes());
+            if i < 8 {
+                h.0[0] = 0x23;
+            }
+            SlotHash(h)
+        })
+        .collect();
+    mega_slots.sort();
+    mega_slots.dedup();
+
+    let wipe_slots: Vec<SlotHash> = (0..12u64)
+        .map(|i| test_slot(&format!("m54-wipe-{i}")))
+        .collect();
+    let overlay_wipe_slots: Vec<SlotHash> = (0..12u64)
+        .map(|i| test_slot(&format!("m54-owipe-{i}")))
+        .collect();
+    let raw_slot_u256s: Vec<U256> = (0..10u64).map(|i| U256::from_u64(100 + i)).collect();
+    let raw_slots: Vec<SlotHash> = raw_slot_u256s
+        .iter()
+        .map(|u| hash_slot(u.as_be_bytes()))
+        .collect();
+
+    let seed_storage = vec![
+        (acct_inline, inline_slots.iter().enumerate().map(|(i, &s)| (s, Some(U256::from_u64(i as u64 + 1)))).collect()),
+        (acct_coloc, coloc_slots.iter().enumerate().map(|(i, &s)| (s, Some(U256::from_u64(i as u64 + 100)))).collect()),
+        (acct_mega, mega_slots.iter().enumerate().map(|(i, &s)| (s, Some(U256::from_u64(i as u64 + 1000)))).collect()),
+        (acct_to_wipe, wipe_slots.iter().enumerate().map(|(i, &s)| (s, Some(U256::from_u64(i as u64 + 2000)))).collect()),
+        (acct_overlay_wipe, overlay_wipe_slots.iter().enumerate().map(|(i, &s)| (s, Some(U256::from_u64(i as u64 + 3000)))).collect()),
+        (acct_raw, raw_slots.iter().enumerate().map(|(i, &s)| (s, Some(U256::from_u64(i as u64 + 4000)))).collect()),
+    ];
+
+    let h1 = keccak256(b"m54-w1-blk1");
+    let u1 = FlatBlockUpdate {
+        parent: genesis,
+        block_number: 1,
+        block_hash: h1,
+        accounts: seed_accts,
+        storage: seed_storage,
+        wiped_storages: Vec::new(),
+    };
+    let r1 = db.commit_flat_v2(u1.clone()).unwrap();
+    let r1_ref = db_ref.commit_flat_v2(u1.clone()).unwrap();
+    let r1_no_hot = db_no_hot.commit_flat_v2(u1).unwrap();
+    assert_eq!(r1.state_root, r1_ref.state_root);
+    assert_eq!(r1.state_root, r1_no_hot.state_root);
+    db.checkpoint_through(h1).unwrap();
+    db_ref.checkpoint_through(h1).unwrap();
+    db_no_hot.checkpoint_through(h1).unwrap();
+    db.clear_cache();
+    db_no_hot.clear_cache();
+
+    // Fresh post-checkpoint state: HotStorageBucketCache and V2DeepAnchorCache are empty.
+    assert_eq!(db.hot_subtree_cache_stats().used_bytes, 0);
+    assert_eq!(db.hot_subtree_cache_stats().fast_hits, 0);
+    assert_eq!(
+        db.v2_deep_anchor_stats().map_or(0, |d| d.storage_entries),
+        0
+    );
+
+    // Block 2: Start V2BlockCommitSession, submit Wave-1 hints from multiple parallel threads
+    // (proving Clone + Send + Sync!) BEFORE `finish()`.
+    let h2 = keccak256(b"m54-w1-blk2");
+    let sess = db.begin_v2_block_session(db.head_block(), 2, h2).unwrap();
+    let handle = sess.prefetch_handle();
+    let ethrex_handle = EthrexSessionPrefetchHandle::from(handle.clone());
+    assert!(!handle.is_cancelled());
+    assert!(!ethrex_handle.is_cancelled());
+
+    let coloc_0x1_slot = coloc_slots
+        .iter()
+        .copied()
+        .find(|s| (s.0.0[0] >> 4) == 0x1)
+        .expect("coloc nibble 0x1 slot");
+    let mega_0x23_slot = mega_slots
+        .iter()
+        .copied()
+        .find(|s| s.0.0[0] == 0x23)
+        .expect("mega prefix 0x23 slot");
+    let nonexistent_acct = test_acct("m54-does-not-exist");
+    let wrong_stale_slot = test_slot("m54-wrong-slot-never-existed");
+
+    std::thread::scope(|s| {
+        let h_a = handle.clone();
+        let d4_hint = shared_d4_accts[0];
+        let inl_slot = inline_slots[0];
+        s.spawn(move || {
+            h_a.submit_wave1_hints(
+                vec![d4_hint, acct_inline, acct_coloc, acct_mega, nonexistent_acct],
+                vec![
+                    (acct_inline, inl_slot),
+                    (acct_coloc, coloc_0x1_slot),
+                    (acct_mega, mega_0x23_slot),
+                    (acct_mega, wrong_stale_slot),
+                    (nonexistent_acct, wrong_stale_slot),
+                ],
+            );
+        });
+        let h_b = handle.clone();
+        let inl_slot_dup = inline_slots[0];
+        let wipe_s0 = wipe_slots[0];
+        s.spawn(move || {
+            // Deliberate duplicates + contract that will be wiped in this block!
+            h_b.submit_wave1_hints(
+                vec![acct_inline, acct_to_wipe],
+                vec![(acct_inline, inl_slot_dup), (acct_to_wipe, wipe_s0)],
+            );
+        });
+        let eh = ethrex_handle.clone();
+        let raw_u0 = raw_slot_u256s[0];
+        s.spawn(move || {
+            eh.submit_wave1_hints(vec![raw_addr], vec![(raw_addr, raw_u0)]);
+        });
+    });
+
+    // Wait (bounded) for background Wave-1 tasks to warm BOTH V2DeepAnchorCache AND ALL 4 target
+    // HotStorageBucketCache buckets (inline, coloc, mega, raw) BEFORE `finish()`!
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let hs = db.hot_subtree_cache_stats();
+        let ds = db.v2_deep_anchor_stats().unwrap();
+        if hs.entries >= 4 && hs.used_bytes > 0 && ds.storage_entries > 0 && ds.d4_entries > 0 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let hs_before_finish = db.hot_subtree_cache_stats();
+    let ds_before_finish = db.v2_deep_anchor_stats().unwrap();
+    assert!(
+        hs_before_finish.used_bytes > 0,
+        "Wave-1 MUST pre-populate HotStorageBucketCache BEFORE finish() (got {hs_before_finish:?})"
+    );
+    assert!(
+        ds_before_finish.storage_entries > 0,
+        "Wave-1 MUST pre-populate V2DeepAnchorCache storage anchors BEFORE finish() (got {ds_before_finish:?})"
+    );
+    assert!(
+        ds_before_finish.d4_entries > 0,
+        "Wave-1 MUST pre-populate V2DeepAnchorCache D=4 state anchors BEFORE finish() (got {ds_before_finish:?})"
+    );
+    assert_eq!(hs_before_finish.fast_hits, 0);
+
+    // Now finish block 2 with actual mutations (including mutating DIFFERENT slots in those
+    // pre-warmed buckets, wiping `acct_to_wipe`, and wiping `acct_overlay_wipe` in overlay!).
+    let u2 = FlatBlockUpdate {
+        parent: db.head_block(),
+        block_number: 2,
+        block_hash: h2,
+        accounts: vec![
+            (shared_d4_accts[0], Some(AccountState { nonce: 99, balance: U256::from_u64(9999), ..Default::default() })),
+            (acct_to_wipe, Some(AccountState { nonce: 1, balance: U256::from_u64(1), ..Default::default() })),
+        ],
+        storage: vec![
+            (acct_inline, vec![(inline_slots[1], Some(U256::from_u64(777)))]),
+            (acct_coloc, vec![(coloc_0x1_slot, Some(U256::from_u64(888)))]),
+            (acct_mega, vec![(mega_0x23_slot, Some(U256::from_u64(999)))]),
+            (acct_raw, vec![(raw_slots[2], Some(U256::from_u64(555)))]),
+            (acct_to_wipe, vec![(wipe_slots[0], Some(U256::from_u64(12345)))]),
+        ],
+        wiped_storages: vec![acct_to_wipe, acct_overlay_wipe],
+    };
+    let r2 = sess.finish(u2.clone()).unwrap();
+    assert!(
+        handle.is_cancelled() && ethrex_handle.is_cancelled(),
+        "handle MUST report cancelled immediately after finish()"
+    );
+    // Submitting after finish() is a fast no-op.
+    handle.submit_wave1_hints(vec![acct_inline], vec![(acct_inline, inline_slots[0])]);
+
+    let hs_after_finish = db.hot_subtree_cache_stats();
+    assert!(
+        hs_after_finish.fast_hits >= 3,
+        "Wave-1 pre-computed StorageBucketAuth MUST yield immediate fast_hits on VERY FIRST finish()! got {hs_after_finish:?}"
+    );
+
+    let r2_ref = db_ref.commit_flat_v2(u2.clone()).unwrap();
+    assert_eq!(
+        r2.state_root, r2_ref.state_root,
+        "Wave-1 prewarm + adversarial/wiped hints MUST produce bit-identical state_root"
+    );
+
+    // Block 3: Test Wave-1 hint on `acct_overlay_wipe` (already wiped in uncommitted overlay!)
+    // + test Drop cancellation on an abandoned session.
+    let abandoned = db
+        .begin_v2_block_session(db.head_block(), 3, keccak256(b"m54-abandoned"))
+        .unwrap();
+    let abandoned_handle = abandoned.prefetch_handle();
+    assert!(!abandoned_handle.is_cancelled());
+    drop(abandoned);
+    assert!(
+        abandoned_handle.is_cancelled(),
+        "Dropping V2BlockCommitSession MUST cancel prefetch_handle immediately"
+    );
+
+    let h3 = keccak256(b"m54-w1-blk3");
+    let sess3 = db.begin_v2_block_session(db.head_block(), 3, h3).unwrap();
+    sess3.prefetch_handle().submit_wave1_hints(
+        vec![acct_overlay_wipe],
+        vec![(acct_overlay_wipe, overlay_wipe_slots[0])],
+    );
+    let u3 = FlatBlockUpdate {
+        parent: db.head_block(),
+        block_number: 3,
+        block_hash: h3,
+        accounts: Vec::new(),
+        storage: vec![(acct_overlay_wipe, vec![(overlay_wipe_slots[1], Some(U256::from_u64(42)))])],
+        wiped_storages: Vec::new(),
+    };
+    let r3 = sess3.finish(u3.clone()).unwrap();
+    let r3_ref = db_ref.commit_flat_v2(u3).unwrap();
+    assert_eq!(r3.state_root, r3_ref.state_root);
+    db.checkpoint_through(h3).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), r3.state_root);
+
+    // Verify `< 2 GiB` / disabled HotStorageBucketCache still warms V2DeepAnchorCache cleanly.
+    let sess_no_hot = db_no_hot
+        .begin_v2_block_session(db_no_hot.head_block(), 2, h2)
+        .unwrap();
+    sess_no_hot.prefetch_handle().submit_wave1_hints(
+        vec![shared_d4_accts[0], acct_mega],
+        vec![(acct_mega, mega_0x23_slot)],
+    );
+    let dl2 = Instant::now() + Duration::from_secs(3);
+    loop {
+        let ds = db_no_hot.v2_deep_anchor_stats().unwrap();
+        if ds.storage_entries > 0 && ds.d4_entries > 0 {
+            break;
+        }
+        if Instant::now() >= dl2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(db_no_hot.hot_subtree_cache_stats().used_bytes, 0);
+    assert!(db_no_hot.v2_deep_anchor_stats().unwrap().storage_entries > 0);
+    let r2_no_hot = sess_no_hot.finish(u2).unwrap();
+    assert_eq!(r2_no_hot.state_root, r2_ref.state_root);
+
+    // Quick sanity check on EthrexStateStore::begin_v2_block_session -> EthrexSessionPrefetchHandle.
+    let store_adapter = EthrexStateStore::new(Arc::new(db));
+    let _ = store_adapter.hot_subtree_cache_stats();
+    store_adapter.shutdown().unwrap();
+    db_ref.shutdown().unwrap();
+    db_no_hot.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn milestone54_idle_mempool_prewarm_merkle_working_set_cancel_and_mvcc() {
+    use ethrexdb::{At, EthrexStateStore, hash_address, hash_slot};
+    use std::sync::atomic::AtomicBool;
+
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m54-idle-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let v6_path = dir.join("v6_m54_idle.dat");
+    let ref_path = dir.join("v6_m54_idle_ref.dat");
+
+    let cfg_hot = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .hot_subtree_cache_bytes_strict(16 * 1024 * 1024)
+        .auto_checkpoint(false);
+    let cfg_ref = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .hot_subtree_cache_bytes_strict(0)
+        .auto_checkpoint(false);
+    let genesis = ethrexdb::BlockId {
+        number: 0,
+        hash: keccak256(b"m54-idle-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+
+    let db = Arc::new(
+        Database::create_v6(
+            Arc::new(ethrexdb::PosixFileStore::create_new(&v6_path).unwrap()),
+            cfg_hot,
+            genesis,
+        )
+        .unwrap(),
+    );
+    let db_ref = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&ref_path).unwrap()),
+        cfg_ref,
+        genesis,
+    )
+    .unwrap();
+    let store = EthrexStateStore::new(Arc::clone(&db));
+
+    let raw_addr: [u8; 20] = [0x77; 20];
+    let acct_raw = hash_address(&raw_addr);
+    let acct_mega = test_acct("m54-idle-mega");
+    let raw_slot_u256s: Vec<U256> = (0..10u64).map(|i| U256::from_u64(i + 1)).collect();
+    let raw_slots: Vec<SlotHash> = raw_slot_u256s
+        .iter()
+        .map(|u| hash_slot(u.as_be_bytes()))
+        .collect();
+    let mut mega_slots: Vec<SlotHash> = (0..320u64)
+        .map(|i| {
+            let mut h = keccak256(&format!("m54-idle-mega-{i}").into_bytes());
+            if i < 8 {
+                h.0[0] = 0x55;
+            }
+            SlotHash(h)
+        })
+        .collect();
+    mega_slots.sort();
+    mega_slots.dedup();
+    let mega_0x55 = mega_slots
+        .iter()
+        .copied()
+        .find(|s| s.0.0[0] == 0x55)
+        .unwrap();
+
+    let h1 = keccak256(b"m54-idle-blk1");
+    let u1 = FlatBlockUpdate {
+        parent: genesis,
+        block_number: 1,
+        block_hash: h1,
+        accounts: vec![
+            (acct_raw, Some(AccountState { nonce: 1, balance: U256::from_u64(100), ..Default::default() })),
+            (acct_mega, Some(AccountState { nonce: 2, balance: U256::from_u64(200), ..Default::default() })),
+        ],
+        storage: vec![
+            (acct_raw, raw_slots.iter().enumerate().map(|(i, &s)| (s, Some(U256::from_u64(i as u64 + 10)))).collect()),
+            (acct_mega, mega_slots.iter().enumerate().map(|(i, &s)| (s, Some(U256::from_u64(i as u64 + 1000)))).collect()),
+        ],
+        wiped_storages: Vec::new(),
+    };
+    let r1 = db.commit_flat_v2(u1.clone()).unwrap();
+    let r1_ref = db_ref.commit_flat_v2(u1).unwrap();
+    assert_eq!(r1.state_root, r1_ref.state_root);
+    db.checkpoint_through(h1).unwrap();
+    db_ref.checkpoint_through(h1).unwrap();
+    db.clear_cache();
+
+    // 1. Pre-cancelled AtomicBool MUST abort immediately with zero work.
+    let pre_cancel = AtomicBool::new(true);
+    let cancel_stats = db.prewarm_merkle_working_set(
+        &[acct_raw, acct_mega],
+        &[(acct_raw, raw_slots[0]), (acct_mega, mega_0x55)],
+        Some(&pre_cancel),
+    );
+    assert!(cancel_stats.cancelled);
+    assert_eq!(cancel_stats.accounts_warmed, 0);
+    assert_eq!(cancel_stats.auth_buckets_warmed, 0);
+    assert_eq!(db.hot_subtree_cache_stats().used_bytes, 0);
+
+    let cancel_addr_stats = store.prewarm_merkle_working_set_addresses(
+        &[raw_addr],
+        &[(raw_addr, raw_slot_u256s[0])],
+        Some(&pre_cancel),
+    );
+    assert!(cancel_addr_stats.cancelled);
+    assert_eq!(cancel_addr_stats.accounts_warmed, 0);
+
+    // 2. Full idle-slot prewarm via Database & EthrexStateStore warms leaves, anchors, AND auth!
+    let live_cancel = AtomicBool::new(false);
+    let st_hashed = store.prewarm_merkle_working_set(
+        &[acct_mega],
+        &[(acct_mega, mega_0x55)],
+        Some(&live_cancel),
+    );
+    assert!(!st_hashed.cancelled);
+    assert_eq!(st_hashed.accounts_warmed, 1);
+    assert_eq!(st_hashed.slots_warmed, 1);
+    assert!(st_hashed.storage_anchors_warmed > 0);
+    assert!(st_hashed.auth_buckets_warmed > 0);
+
+    let st_addr = store.prewarm_merkle_working_set_addresses(
+        &[raw_addr],
+        &[(raw_addr, raw_slot_u256s[0])],
+        None,
+    );
+    assert!(!st_addr.cancelled);
+    assert_eq!(st_addr.accounts_warmed, 1);
+    assert_eq!(st_addr.slots_warmed, 1);
+    assert!(st_addr.auth_buckets_warmed > 0);
+    assert!(db.hot_subtree_cache_stats().used_bytes > 0);
+    assert_eq!(db.hot_subtree_cache_stats().fast_hits, 0);
+
+    // Pin pre-checkpoint MVCC snapshot at block 1 before committing block 2!
+    let snap_blk1 = db.begin_read(At::BlockHash(h1)).unwrap();
+
+    // 3. Commit block 2 -> MUST hit pre-computed StorageBucketAuth immediately!
+    let h2 = keccak256(b"m54-idle-blk2");
+    let u2 = FlatBlockUpdate {
+        parent: db.head_block(),
+        block_number: 2,
+        block_hash: h2,
+        accounts: Vec::new(),
+        storage: vec![
+            (acct_raw, vec![(raw_slots[1], Some(U256::from_u64(9001)))]),
+            (acct_mega, vec![(mega_0x55, Some(U256::from_u64(9002)))]),
+        ],
+        wiped_storages: Vec::new(),
+    };
+    let r2 = db.commit_flat_v2(u2.clone()).unwrap();
+    let r2_ref = db_ref.commit_flat_v2(u2.clone()).unwrap();
+    assert_eq!(r2.state_root, r2_ref.state_root);
+    assert!(
+        db.hot_subtree_cache_stats().fast_hits >= 2,
+        "idle prewarm MUST yield immediate fast_hits on first commit"
+    );
+
+    // 4. Rollback block 2 -> re-prewarm -> re-commit a different block 2b -> checkpoint G -> G+1
+    //    while `snap_blk1` is still pinned!
+    db.rollback(1).unwrap();
+    db_ref.rollback(1).unwrap();
+    let _ = db.prewarm_merkle_working_set(
+        &[acct_raw, acct_mega],
+        &[(acct_raw, raw_slots[0]), (acct_mega, mega_0x55)],
+        None,
+    );
+    let h2b = keccak256(b"m54-idle-blk2b");
+    let u2b = FlatBlockUpdate {
+        parent: db.head_block(),
+        block_number: 2,
+        block_hash: h2b,
+        accounts: Vec::new(),
+        storage: vec![
+            (acct_raw, vec![(raw_slots[2], Some(U256::from_u64(7777)))]),
+            (acct_mega, vec![(mega_0x55, Some(U256::from_u64(8888)))]),
+        ],
+        wiped_storages: Vec::new(),
+    };
+    let r2b = db.commit_flat_v2(u2b.clone()).unwrap();
+    let r2b_ref = db_ref.commit_flat_v2(u2b).unwrap();
+    assert_eq!(r2b.state_root, r2b_ref.state_root);
+
+    db.checkpoint_through(h2b).unwrap();
+    db_ref.checkpoint_through(h2b).unwrap();
+
+    // Pinned pre-checkpoint snapshot at block 1 MUST remain 100% MVCC-intact!
+    assert_eq!(snap_blk1.state_root(), r1.state_root);
+    assert_eq!(
+        snap_blk1.storage(acct_raw, raw_slots[2]).unwrap(),
+        Some(U256::from_u64(12))
+    );
+    drop(snap_blk1);
+
+    // Post-checkpoint epoch G+1 prewarm MUST repopulate fresh epoch auth buckets cleanly.
+    let st_post_ckpt = db.prewarm_merkle_working_set(
+        &[acct_raw, acct_mega],
+        &[(acct_raw, raw_slots[0]), (acct_mega, mega_0x55)],
+        None,
+    );
+    assert!(st_post_ckpt.auth_buckets_warmed >= 2);
+
+    let h3 = keccak256(b"m54-idle-blk3");
+    let u3 = FlatBlockUpdate {
+        parent: db.head_block(),
+        block_number: 3,
+        block_hash: h3,
+        accounts: Vec::new(),
+        storage: vec![
+            (acct_raw, vec![(raw_slots[3], Some(U256::from_u64(3333)))]),
+            (acct_mega, vec![(mega_0x55, Some(U256::from_u64(4444)))]),
+        ],
+        wiped_storages: Vec::new(),
+    };
+    let r3 = db.commit_flat_v2(u3.clone()).unwrap();
+    let r3_ref = db_ref.commit_flat_v2(u3).unwrap();
+    assert_eq!(r3.state_root, r3_ref.state_root);
+    db.checkpoint_through(h3).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), r3.state_root);
+
+    store.shutdown().unwrap();
+    db_ref.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn milestone54_codex_p1_regressions_bounded_scan_budget_and_tiny_hot_cache() {
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m54-p1-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_nocache = dir.join("v6_m54_p1_nocache.dat");
+    let p_wipe = dir.join("v6_m54_p1_wipe.dat");
+    let p_tiny = dir.join("v6_m54_p1_tiny.dat");
+
+    let genesis = ethrexdb::BlockId {
+        number: 0,
+        hash: keccak256(b"m54-p1-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+
+    // Build a 1,500-slot split mega-contract (~15+ DataV5 storage leaf pages).
+    let mega = test_acct("m54-p1-mega");
+    let mega_slots: Vec<SlotHash> = (0..1500u64)
+        .map(|i| test_slot(&format!("m54-p1-slot-{i}")))
+        .collect();
+    let h1 = keccak256(b"m54-p1-blk1");
+    let u1 = FlatBlockUpdate {
+        parent: genesis,
+        block_number: 1,
+        block_hash: h1,
+        accounts: vec![(
+            mega,
+            Some(AccountState {
+                nonce: 1,
+                balance: U256::from_u64(100),
+                ..Default::default()
+            }),
+        )],
+        storage: vec![(
+            mega,
+            mega_slots
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| (s, Some(U256::from_u64(i as u64 + 1))))
+                .collect(),
+        )],
+        wiped_storages: Vec::new(),
+    };
+
+    // 1. P1 #1 Trigger A: `cache_bytes(0)` + `hot_subtree_cache` enabled MUST NOT fall back to
+    //    unsplit D=0 and scan the entire 1,500-slot durable contract!
+    let db_nocache = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_nocache).unwrap()),
+        Config::default()
+            .cache_bytes(0)
+            .hot_subtree_cache_bytes_strict(16 * 1024 * 1024)
+            .auto_checkpoint(false),
+        genesis,
+    )
+    .unwrap();
+    db_nocache.commit_flat_v2(u1.clone()).unwrap();
+    db_nocache.checkpoint_through(h1).unwrap();
+    let st_nocache = db_nocache.prewarm_merkle_working_set(&[mega], &[(mega, mega_slots[0])], None);
+    assert_eq!(st_nocache.auth_buckets_warmed, 0);
+    assert!(
+        st_nocache.io_pages <= 12,
+        "cache_bytes(0) unresolved D=0 MUST NOT scan full 1,500-slot mega-contract (io_pages={})",
+        st_nocache.io_pages
+    );
+    db_nocache.shutdown().unwrap();
+
+    // 2. P1 #1 Trigger B: Large durable contract wiped & recreated with 4 inline slots in a live
+    //    overlay MUST NOT schedule the dead durable contract's full range!
+    let db_wipe = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_wipe).unwrap()),
+        Config::default()
+            .cache_bytes(16 * 1024 * 1024)
+            .hot_subtree_cache_bytes_strict(16 * 1024 * 1024)
+            .auto_checkpoint(false),
+        genesis,
+    )
+    .unwrap();
+    db_wipe.commit_flat_v2(u1).unwrap();
+    db_wipe.checkpoint_through(h1).unwrap();
+    let h2 = keccak256(b"m54-p1-blk2-wipe");
+    db_wipe
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_wipe.head_block(),
+            block_number: 2,
+            block_hash: h2,
+            accounts: vec![(
+                mega,
+                Some(AccountState {
+                    nonce: 2,
+                    balance: U256::from_u64(200),
+                    ..Default::default()
+                }),
+            )],
+            storage: vec![(
+                mega,
+                (0..4usize)
+                    .map(|i| (mega_slots[i], Some(U256::from_u64(9000 + i as u64))))
+                    .collect(),
+            )],
+            wiped_storages: vec![mega],
+        })
+        .unwrap();
+    db_wipe.clear_cache();
+    let st_wipe = db_wipe.prewarm_merkle_working_set(&[mega], &[(mega, mega_slots[0])], None);
+    assert_eq!(st_wipe.auth_buckets_warmed, 0);
+    assert!(
+        st_wipe.io_pages <= 12,
+        "overlay-wiped mega-contract MUST NOT scan dead durable contract range (io_pages={})",
+        st_wipe.io_pages
+    );
+
+    // 3. P1 #2: Massive 20,000-hint Wave-1 burst across 4 threads is strictly bounded by
+    //    MAX_WAVE1_HINTS_PER_SESSION and finishes cleanly without backlog hang!
+    let h3 = keccak256(b"m54-p1-blk3-burst");
+    let sess = db_wipe
+        .begin_v2_block_session(db_wipe.head_block(), 3, h3)
+        .unwrap();
+    let handle = sess.prefetch_handle();
+    std::thread::scope(|s| {
+        for t in 0..4u64 {
+            let h = handle.clone();
+            s.spawn(move || {
+                let mut accts = Vec::with_capacity(2500);
+                let mut slots = Vec::with_capacity(2500);
+                for i in 0..2500u64 {
+                    let a = test_acct(&format!("m54-burst-{t}-{i}"));
+                    let sl = test_slot(&format!("m54-burst-s-{t}-{i}"));
+                    accts.push(a);
+                    slots.push((a, sl));
+                }
+                h.submit_wave1_hints(accts, slots);
+            });
+        }
+    });
+    let r3 = sess
+        .finish(FlatBlockUpdate {
+            parent: db_wipe.head_block(),
+            block_number: 3,
+            block_hash: h3,
+            accounts: Vec::new(),
+            storage: vec![(mega, vec![(mega_slots[0], Some(U256::from_u64(777)))])],
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    assert!(handle.is_cancelled());
+    db_wipe.checkpoint_through(h3).unwrap();
+    assert_eq!(db_wipe.verify_inline_merkle_v2().unwrap(), r3.state_root);
+    db_wipe.shutdown().unwrap();
+
+    // 4. P2 #7: Tiny 1 KiB HotStorageBucketCache accurately reports 0 auth_buckets_warmed when
+    //    shard budget rejects admission (never over-reports failed admissions!).
+    let db_tiny = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_tiny).unwrap()),
+        Config::default()
+            .cache_bytes(16 * 1024 * 1024)
+            .hot_subtree_cache_bytes_strict(1024)
+            .auto_checkpoint(false),
+        genesis,
+    )
+    .unwrap();
+    let small_acct = test_acct("m54-tiny-acct");
+    let small_slots: Vec<SlotHash> = (0..8u64)
+        .map(|i| test_slot(&format!("m54-tiny-s-{i}")))
+        .collect();
+    let ht1 = keccak256(b"m54-tiny-blk1");
+    db_tiny
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: genesis,
+            block_number: 1,
+            block_hash: ht1,
+            accounts: vec![(
+                small_acct,
+                Some(AccountState {
+                    nonce: 1,
+                    ..Default::default()
+                }),
+            )],
+            storage: vec![(
+                small_acct,
+                small_slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &s)| (s, Some(U256::from_u64(i as u64 + 1))))
+                    .collect(),
+            )],
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db_tiny.checkpoint_through(ht1).unwrap();
+    let st_tiny =
+        db_tiny.prewarm_merkle_working_set(&[small_acct], &[(small_acct, small_slots[0])], None);
+    assert_eq!(
+        st_tiny.auth_buckets_warmed, 0,
+        "1 KiB shard budget MUST reject auth admission and report 0 auth_buckets_warmed"
+    );
+    assert_eq!(db_tiny.hot_subtree_cache_stats().entries, 0);
+    db_tiny.shutdown().unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

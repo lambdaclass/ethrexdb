@@ -34,14 +34,14 @@ pub use code_slab::{CodeScrubReport, CodeSlab, CodeSlabStats};
 pub use codec::{AccountState, CodecError, NodeKind, NodeValue, StorageAnchorLoc};
 pub use db::{
     AccountStorageDelta, At, Batch, BulkFlatAccount, Config, Database, DbError, Durable,
-    FlatBlockUpdate, MigrateReport, ReadSnapshot, Result, ScrubRangeReport, ScrubReport,
-    SnapshotReport, V2BlockCommitSession, V2CommitReceipt, V2SessionTelemetry, Visible,
-    WarmBatchReport,
+    FlatBlockUpdate, MigrateReport, PrewarmStats, ReadSnapshot, Result, ScrubRangeReport,
+    ScrubReport, SnapshotReport, V2BlockCommitSession, V2CommitReceipt, V2SessionPrefetchHandle,
+    V2SessionTelemetry, Visible, WarmBatchReport,
 };
 pub use diff::{DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key};
 pub use ethrex_adapter::{
-    AccountWithCode, Address, EthrexAccountUpdate, EthrexStateStore, EthrexStateView,
-    EthrexTrieBatch, EthrexTrieDb, build_flat_block_update_from_account_updates,
+    AccountWithCode, Address, EthrexAccountUpdate, EthrexSessionPrefetchHandle, EthrexStateStore,
+    EthrexStateView, EthrexTrieBatch, EthrexTrieDb, build_flat_block_update_from_account_updates,
     build_state_diff_from_account_updates, encode_ethrex_flat_account_key,
     encode_ethrex_flat_storage_key, encode_ethrex_storage_node_key,
 };

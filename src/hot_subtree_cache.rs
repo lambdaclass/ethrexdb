@@ -194,6 +194,16 @@ impl SieveBucketShard {
     }
 
     #[inline]
+    fn peek_slots_if_unauth(&self, key: &HotBucketKey, expected_gen: u64) -> Option<HotBucketSlots> {
+        let &slot = self.index.get(key)?;
+        let val = self.entries[slot].val.as_ref()?;
+        if val.storage_generation != expected_gen || val.entry.auth.is_some() {
+            return None;
+        }
+        Some(Arc::clone(&val.entry.slots))
+    }
+
+    #[inline]
     fn push_head(&mut self, slot: usize) {
         let s = slot as u32;
         let old_head = self.head;
@@ -703,6 +713,36 @@ impl HotStorageBucketCache {
         present && self.gen_seq.load(Ordering::Acquire) == active_seq
     }
 
+    /// Read-locked peek returning cached durable slots for `(acct, prefix)` at the active
+    /// `disk_gen` iff it is currently resident with `auth: None` (without perturbing `hits`/`misses`
+    /// stats). Used by Wave-1 / idle-slot prewarmers to promote `StorageBucketAuth` without
+    /// re-scanning `physical_root`.
+    #[inline]
+    pub fn peek_slots_if_unauth(
+        &self,
+        disk_gen: u64,
+        acct: AccountHash,
+        prefix: CompactAnchorPrefix,
+        expected_gen: u64,
+    ) -> Option<HotBucketSlots> {
+        if !self.is_enabled() || disk_gen >= MAX_VALID_DISK_GEN {
+            return None;
+        }
+        let want = disk_gen * 2;
+        if self.gen_seq.load(Ordering::Acquire) != want {
+            return None;
+        }
+        let idx = self.shard_idx(acct, prefix);
+        let res = self.shards[idx]
+            .read()
+            .unwrap()
+            .peek_slots_if_unauth(&(acct, prefix), expected_gen);
+        if self.gen_seq.load(Ordering::Acquire) != want {
+            return None;
+        }
+        res
+    }
+
     #[inline]
     pub fn record_fast_hit(&self) {
         self.fast_hits.inc();
@@ -748,7 +788,7 @@ impl HotStorageBucketCache {
         storage_generation: u64,
         slots: HotBucketSlots,
     ) {
-        self.insert_entry(
+        let _ = self.insert_entry(
             disk_gen,
             acct,
             prefix,
@@ -758,7 +798,7 @@ impl HotStorageBucketCache {
     }
 
     /// Admit strictly pre-overlay committed durable base storage slots with optional precomputed
-    /// [`StorageBucketAuth`] into the active `disk_gen`.
+    /// [`StorageBucketAuth`] into the active `disk_gen`. Returns `true` iff admitted.
     #[inline]
     pub fn insert_entry(
         &self,
@@ -767,17 +807,17 @@ impl HotStorageBucketCache {
         prefix: CompactAnchorPrefix,
         storage_generation: u64,
         entry: HotBucketEntry,
-    ) {
+    ) -> bool {
         if !self.is_enabled() || disk_gen >= MAX_VALID_DISK_GEN {
-            return;
+            return false;
         }
         let want = disk_gen * 2;
         if self.gen_seq.load(Ordering::Acquire) != want {
-            return;
+            return false;
         }
         let _gate = self.epoch_gate.read().unwrap();
         if self.gen_seq.load(Ordering::Acquire) != want {
-            return;
+            return false;
         }
         let idx = self.shard_idx(acct, prefix);
         let mut sh = self.shards[idx].write().unwrap();
@@ -804,11 +844,13 @@ impl HotStorageBucketCache {
         if admitted {
             self.inserts.inc();
         }
+        admitted
     }
 
     /// Milestone 53: 2nd-touch lazy promotion attaching precomputed [`StorageBucketAuth`] to a
     /// proven-hot cached mini-bucket (strictly honoring `budget_bytes`, MVCC epoch gate, and
-    /// shard-locked byte accounting without double-counting `inserts`).
+    /// shard-locked byte accounting without double-counting `inserts`). Returns `true` iff
+    /// promoted; preserves any existing slots-only entry if the auth entry exceeds shard budget.
     #[inline]
     pub fn promote_auth(
         &self,
@@ -818,23 +860,28 @@ impl HotStorageBucketCache {
         storage_generation: u64,
         slots: HotBucketSlots,
         auth: Arc<StorageBucketAuth>,
-    ) {
+    ) -> bool {
         if !self.is_enabled() || disk_gen >= MAX_VALID_DISK_GEN {
-            return;
+            return false;
         }
         let want = disk_gen * 2;
         if self.gen_seq.load(Ordering::Acquire) != want {
-            return;
+            return false;
         }
         let _gate = self.epoch_gate.read().unwrap();
         if self.gen_seq.load(Ordering::Acquire) != want {
-            return;
+            return false;
         }
+        let weight = Self::entry_bytes_with_auth(slots.len(), true);
         let idx = self.shard_idx(acct, prefix);
         let mut sh = self.shards[idx].write().unwrap();
+        if weight > sh.budget_bytes || sh.budget_bytes == 0 || weight > u32::MAX as usize {
+            // Preserve any existing smaller slots-only entry rather than evicting it!
+            return false;
+        }
         let before = sh.index.len();
         let before_bytes = sh.used_bytes;
-        let _ = sh.insert(
+        let admitted = sh.insert(
             (acct, prefix),
             storage_generation,
             HotBucketEntry {
@@ -858,6 +905,7 @@ impl HotStorageBucketCache {
                 .fetch_sub(before_bytes - after_bytes, Ordering::Relaxed);
         }
         drop(sh);
+        admitted
     }
 
     /// Advance the durable epoch on checkpoint or compaction (`old_disk_gen -> new_disk_gen`),

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
-use crate::cache::PageFramePool;
+use crate::cache::{PageFramePool, StripedCounter};
 use crate::page::{AlignedPage, PAGE_SIZE, PageError, PageId};
 
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -103,10 +103,10 @@ pub struct ReadBatch {
 /// Atomic I/O counters shared by all backends.
 #[derive(Debug, Default)]
 pub struct IoTelemetry {
-    pub read_calls: AtomicU64,
-    pub read_pages_requested: AtomicU64,
-    pub read_pages_completed: AtomicU64,
-    pub read_bytes: AtomicU64,
+    pub(crate) read_calls: StripedCounter,
+    pub(crate) read_pages_requested: StripedCounter,
+    pub(crate) read_pages_completed: StripedCounter,
+    pub(crate) read_bytes: StripedCounter,
     pub write_calls: AtomicU64,
     pub write_pages: AtomicU64,
     pub write_bytes: AtomicU64,
@@ -138,12 +138,24 @@ pub struct IoStatsSnapshot {
 }
 
 impl IoTelemetry {
+    #[inline]
+    pub fn record_read_call(&self, pages_requested: u64) {
+        self.read_calls.inc();
+        self.read_pages_requested.add(pages_requested);
+    }
+
+    #[inline]
+    pub fn record_read_completed(&self, pages: u64, bytes: u64) {
+        self.read_pages_completed.add(pages);
+        self.read_bytes.add(bytes);
+    }
+
     pub fn snapshot(&self) -> IoStatsSnapshot {
         IoStatsSnapshot {
-            read_calls: self.read_calls.load(Ordering::Relaxed),
-            read_pages_requested: self.read_pages_requested.load(Ordering::Relaxed),
-            read_pages_completed: self.read_pages_completed.load(Ordering::Relaxed),
-            read_bytes: self.read_bytes.load(Ordering::Relaxed),
+            read_calls: self.read_calls.load(),
+            read_pages_requested: self.read_pages_requested.load(),
+            read_pages_completed: self.read_pages_completed.load(),
+            read_bytes: self.read_bytes.load(),
             write_calls: self.write_calls.load(Ordering::Relaxed),
             write_pages: self.write_pages.load(Ordering::Relaxed),
             write_bytes: self.write_bytes.load(Ordering::Relaxed),
@@ -158,10 +170,10 @@ impl IoTelemetry {
     }
 
     pub fn reset(&self) {
-        self.read_calls.store(0, Ordering::Relaxed);
-        self.read_pages_requested.store(0, Ordering::Relaxed);
-        self.read_pages_completed.store(0, Ordering::Relaxed);
-        self.read_bytes.store(0, Ordering::Relaxed);
+        self.read_calls.reset();
+        self.read_pages_requested.reset();
+        self.read_pages_completed.reset();
+        self.read_bytes.reset();
         self.write_calls.store(0, Ordering::Relaxed);
         self.write_pages.store(0, Ordering::Relaxed);
         self.write_bytes.store(0, Ordering::Relaxed);

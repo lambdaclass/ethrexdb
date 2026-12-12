@@ -373,8 +373,16 @@ pub fn build_prefix_jump_table(
         vec![(physical_root, root_level, 0, 65_535)]
     };
 
+    let mut cur_cold_budget: usize = if cache.capacity_frames() >= 65_536 {
+        4_096
+    } else if cache.capacity_frames() >= 512 {
+        256
+    } else {
+        64
+    };
     while !cur_work.is_empty() {
-        // Batch-fetch any uncached branches in `cur_work` in ONE `read_pages` call.
+        // Batch-fetch any uncached branches in `cur_work` in bounded 256-page chunks, strictly
+        // respecting `cur_cold_budget` at I/O time even if cached pages were concurrently evicted!
         let mut missing_refs: Vec<(PageRef, u8)> = Vec::new();
         for &(pref, item_lvl, _, _) in &cur_work {
             if item_lvl == 0 {
@@ -392,24 +400,29 @@ pub fn build_prefix_jump_table(
         if !missing_refs.is_empty() {
             missing_refs.sort_unstable_by_key(|(r, _)| r.id);
             missing_refs.dedup_by_key(|(r, _)| *r);
-            let pids: Vec<PageId> = missing_refs.iter().map(|(r, _)| r.id).collect();
-            if let Ok(batch) = store.read_pages(&pids) {
-                for ((pref, item_lvl), outcome) in missing_refs.into_iter().zip(batch.outcomes) {
-                    if let Ok(page) = outcome
-                        && let Ok(view) =
-                            KvPageView::decode(&page, Some(pref), None, Some(max_next_id))
-                        && view.is_branch()
-                        && view.header.tree_level == item_lvl
-                    {
-                        cache.insert_arc(
-                            CacheKey {
-                                instance_id,
-                                page_id: pref.id,
-                                birth_generation: pref.birth_generation,
-                            },
-                            page,
-                            item_lvl,
-                        );
+            if missing_refs.len() > cur_cold_budget {
+                break;
+            }
+            for chunk in missing_refs.chunks(256) {
+                let pids: Vec<PageId> = chunk.iter().map(|(r, _)| r.id).collect();
+                if let Ok(batch) = store.read_pages(&pids) {
+                    for (&(pref, item_lvl), outcome) in chunk.iter().zip(batch.outcomes) {
+                        if let Ok(page) = outcome
+                            && let Ok(view) =
+                                KvPageView::decode(&page, Some(pref), None, Some(max_next_id))
+                            && view.is_branch()
+                            && view.header.tree_level == item_lvl
+                        {
+                            cache.insert_arc(
+                                CacheKey {
+                                    instance_id,
+                                    page_id: pref.id,
+                                    birth_generation: pref.birth_generation,
+                                },
+                                page,
+                                item_lvl,
+                            );
+                        }
                     }
                 }
             }
@@ -503,25 +516,48 @@ pub fn build_prefix_jump_table(
                 })
             })
             .count();
-        // Expand warm already-cached upper levels up to `4,096` branches (e.g. `level 2` on
-        // 500 GB `H = 5` Mainnet in `< 0.5 ms` with zero disk I/O!), while keeping cold builds
-        // strictly bounded to `<= 256` branches / `<= 64` cold disk reads!
-        let max_expand = if cold_count == 0 { 4_096 } else { 256 };
-        if next_work.len() > max_expand || cold_count > 64 {
+        // Milestone 56: On large caches (`>= 65_536` frames = `>= 256 MiB`, e.g., 1 GiB / 4 GiB
+        // Mainnet nodes), expand & batch-fetch `L2+` branches (`next_min_level >= 2`) up to
+        // `4,096` branches even when cold/CoW-rewritten at checkpoint so ALL `L2` branches are
+        // pinned & pointer-swizzled lock-free in `PrefixJumpTable`! Keep conservative `<= 256` /
+        // `<= 64` caps on smaller caches, and only expand `L1` when 100% warm (`cold_count == 0`).
+        let next_min_level = next_work
+            .iter()
+            .map(|&(_, lvl, _, _)| lvl)
+            .min()
+            .unwrap_or(0);
+        let large_cache = cache.capacity_frames() >= 65_536;
+        let (max_expand, cold_budget) = if next_min_level >= 2 && large_cache {
+            (4_096, 4_096)
+        } else if cold_count == 0 {
+            (4_096, 64)
+        } else {
+            (256, 64)
+        };
+        if next_work.len() > max_expand || cold_count > cold_budget {
             break;
         }
+        cur_cold_budget = cold_budget;
         cur_work = next_work;
     }
 
-    // Milestone 11 (LeanStore pointer swizzling): swizzle already-cached upper `BranchPage`
-    // targets (`level >= 1`) directly into `PrefixJumpTable`, strictly capped at
-    // `(cache.capacity_frames() / 8).min(4_096)` so tiny caches never over-retain frames.
-    let swizzle_budget = (cache.capacity_frames() / 8).min(4_096);
+    // Milestone 11 + 56 (LeanStore pointer swizzling): swizzle ONLY live `buckets`-referenced
+    // cached upper `BranchPage` targets (`level >= 1`) directly into `PrefixJumpTable`, strictly
+    // capped at `(cache.capacity_frames() / 8).min(8_192)` so both `L3` (256) and `L2`
+    // (`~2,000–4,096`) fit inside `swizzled_targets` without wasting budget on dead upper targets.
+    let mut referenced = vec![false; targets.len()];
+    for &idx in buckets.iter() {
+        if let Some(slot) = referenced.get_mut(idx as usize) {
+            *slot = true;
+        }
+    }
+    let swizzle_budget = (cache.capacity_frames() / 8).min(8_192);
     let mut swizzled_used = 0usize;
     let swizzled_targets: Vec<SwizzledTarget> = targets
         .into_iter()
-        .map(|(page_ref, level)| {
-            let swizzled = if level >= 1 && swizzled_used < swizzle_budget {
+        .enumerate()
+        .map(|(idx, (page_ref, level))| {
+            let swizzled = if referenced[idx] && level >= 1 && swizzled_used < swizzle_budget {
                 let ckey = CacheKey {
                     instance_id,
                     page_id: page_ref.id,
@@ -7356,4 +7392,189 @@ fn dump_recursive(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod jump_table_tests {
+    use super::*;
+    use crate::io::fault::FaultInjectingMemoryStore;
+    use crate::key::{AccountHash, H256, keccak256};
+    use crate::page::{encode_branch_page_for_format, encode_data_page};
+
+    /// Build a synthetic 4-level (`H = 4`: `L3` -> `L2` -> `L1` -> `L0`) tree with `num_l2`
+    /// distinct `L2` branch pages (`> 64`, e.g., `80`) so we can test `PrefixJumpTable` cold-L2
+    /// expansion on large (`>= 65_536` frames) vs small (`< 65_536` frames) caches in <5 ms!
+    fn build_synthetic_h4_tree(
+        num_l2: usize,
+    ) -> (FaultInjectingMemoryStore, PageRef, PageId, Vec<DbKey>) {
+        let store = FaultInjectingMemoryStore::new();
+        let mut next_id: PageId = 2;
+        let birth_gen = 1u64;
+        let mut writes: Vec<(PageId, AlignedPage)> = Vec::new();
+        let mut sample_keys: Vec<DbKey> = Vec::new();
+        let mut l2_entries: Vec<(DbKey, PageRef)> = Vec::with_capacity(num_l2);
+
+        for i in 0..num_l2 {
+            // Partition the 16-bit prefix space uniformly across `num_l2` L2 subtrees.
+            let b_lo = (i * 65_536) / num_l2;
+            let b_mid = b_lo + (65_536 / (2 * num_l2)).max(1);
+            let mk_key = |bucket: usize, salt: u8| -> DbKey {
+                let mut h = keccak256(&[&(bucket as u32).to_be_bytes()[..], &[salt]].concat()).0;
+                h[0] = (bucket >> 8) as u8;
+                h[1] = (bucket & 0xff) as u8;
+                DbKey::flat_account(AccountHash(H256(h)))
+            };
+            let k0 = mk_key(b_lo, 1);
+            let k1 = mk_key(b_mid, 2);
+            sample_keys.push(k0);
+            sample_keys.push(k1);
+
+            let d0_id = next_id;
+            next_id += 1;
+            let d0_ref = PageRef {
+                id: d0_id,
+                birth_generation: birth_gen,
+            };
+            writes.push((d0_id, encode_data_page(d0_ref, &[(k0, &[0xaa; 16])]).unwrap()));
+
+            let d1_id = next_id;
+            next_id += 1;
+            let d1_ref = PageRef {
+                id: d1_id,
+                birth_generation: birth_gen,
+            };
+            writes.push((d1_id, encode_data_page(d1_ref, &[(k1, &[0xbb; 16])]).unwrap()));
+
+            let l1_id = next_id;
+            next_id += 1;
+            let l1_ref = PageRef {
+                id: l1_id,
+                birth_generation: birth_gen,
+            };
+            writes.push((
+                l1_id,
+                encode_branch_page_for_format(true, 1, l1_ref, d0_ref, &[(k1, d1_ref)]).unwrap(),
+            ));
+
+            let l2_id = next_id;
+            next_id += 1;
+            let l2_ref = PageRef {
+                id: l2_id,
+                birth_generation: birth_gen,
+            };
+            writes.push((
+                l2_id,
+                encode_branch_page_for_format(true, 2, l2_ref, l1_ref, &[(k1, l1_ref)]).unwrap(),
+            ));
+
+            l2_entries.push((k0, l2_ref));
+        }
+
+        let l3_id = next_id;
+        next_id += 1;
+        let l3_ref = PageRef {
+            id: l3_id,
+            birth_generation: birth_gen,
+        };
+        let aux_l2 = l2_entries[0].1;
+        writes.push((
+            l3_id,
+            encode_branch_page_for_format(true, 3, l3_ref, aux_l2, &l2_entries[1..]).unwrap(),
+        ));
+
+        store.ensure_len(next_id).unwrap();
+        let w_refs: Vec<crate::io::WritePage<'_>> = writes
+            .iter()
+            .map(|(id, data)| crate::io::WritePage { id: *id, data })
+            .collect();
+        store.write_pages(&w_refs).unwrap();
+        (store, l3_ref, next_id, sample_keys)
+    }
+
+    #[test]
+    fn prefix_jump_table_swizzles_cold_l2_on_large_cache_and_caps_small_cache() {
+        let (store, root, next_id, sample_keys) = build_synthetic_h4_tree(80);
+
+        // 1. Small cache (< 65_536 frames): 80 cold L2 branches exceed cold_budget = 64 ->
+        //    MUST NOT batch-fetch all 80 L2 pages, leaving min_target_level == 2 (unexpanded L2).
+        let small_cache = S3FifoPageCache::new(4 * 1024 * 1024); // 4 MiB (< 65_536 frames)
+        assert!(small_cache.capacity_frames() > 0 && small_cache.capacity_frames() < 65_536);
+        store.reset_stats();
+        let jt_small = build_prefix_jump_table(root, next_id, &store, &small_cache).unwrap();
+        assert_eq!(
+            store.stats().read_pages_completed,
+            1,
+            "small cache must stop before fetching 80 cold L2 pages (only root L3 read)"
+        );
+        assert_eq!(jt_small.min_target_level(), 2);
+
+        // 2. Large cache (>= 65_536 frames): MUST expand & batch-fetch all 80 cold L2
+        //    pages in chunks, pinning L2 in cache and resolving jump targets below L2!
+        let large_cache = S3FifoPageCache::new(300 * 1024 * 1024);
+        assert!(large_cache.capacity_frames() >= 65_536);
+        store.reset_stats();
+        let jt_large = build_prefix_jump_table(root, next_id, &store, &large_cache).unwrap();
+        assert!(
+            store.stats().read_pages_completed >= 81,
+            "large cache must fetch root L3 + all 80 cold L2 pages, got {}",
+            store.stats().read_pages_completed
+        );
+        assert!(
+            jt_large.min_target_level() <= 1,
+            "large cache jump table must descend past L2 (got min_target_level={})",
+            jt_large.min_target_level()
+        );
+        assert!(
+            large_cache.upper_pin_snapshot_len() >= 81,
+            "L3 + all 80 L2 branches must be pinned in UpperTreePinSnapshot, got {}",
+            large_cache.upper_pin_snapshot_len()
+        );
+        assert!(
+            jt_large.swizzled_count() > 0,
+            "expected at least one pointer-swizzled upper target in large jump table"
+        );
+        // Verify exact point lookup equivalence through `jt_large`.
+        for k in &sample_keys {
+            let got = point_get_with_jump(root, next_id, k, &store, &large_cache, Some(&jt_large), |v| {
+                v.map(|b| b.to_vec())
+            })
+            .unwrap();
+            let exp = point_get_with(root, next_id, k, &store, &small_cache, |v| {
+                v.map(|b| b.to_vec())
+            })
+            .unwrap();
+            assert_eq!(got, exp, "jump table lookup mismatch for {k:?}");
+        }
+        // Verify exact range scan equivalence (`lookup_range` + `scan_range_with_jump`) across
+        // swizzled boundaries!
+        for pair in sample_keys.chunks(4) {
+            let lo = pair[0];
+            let hi = *pair.last().unwrap();
+            let mut got_range = Vec::new();
+            scan_range_with_jump(
+                root,
+                next_id,
+                lo,
+                hi,
+                &store,
+                &large_cache,
+                Some(&jt_large),
+                |k, v| got_range.push((k, v.to_vec())),
+            )
+            .unwrap();
+            let mut exp_range = Vec::new();
+            scan_range_with_jump(
+                root,
+                next_id,
+                lo,
+                hi,
+                &store,
+                &small_cache,
+                None,
+                |k, v| exp_range.push((k, v.to_vec())),
+            )
+            .unwrap();
+            assert_eq!(got_range, exp_range, "range scan mismatch for [{lo:?}, {hi:?}]");
+        }
+    }
 }

@@ -191,10 +191,8 @@ pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), IoError> {
 
 impl PageStore for PosixFileStore {
     fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
-        self.telemetry.read_calls.fetch_add(1, Ordering::Relaxed);
-        self.telemetry
-            .read_pages_requested
-            .fetch_add(ids.len() as u64, Ordering::Relaxed);
+        self.telemetry.read_calls.inc();
+        self.telemetry.read_pages_requested.add(ids.len() as u64);
 
         let frame_pool_guard = self.frame_pool.load();
         let frame_pool = frame_pool_guard.as_deref();
@@ -233,12 +231,8 @@ impl PageStore for PosixFileStore {
             }
             match outcome {
                 Ok(()) => {
-                    self.telemetry
-                        .read_pages_completed
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.telemetry
-                        .read_bytes
-                        .fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
+                    self.telemetry.read_pages_completed.inc();
+                    self.telemetry.read_bytes.add(PAGE_SIZE as u64);
                     outcomes.push(Ok(buf));
                 }
                 Err(e) => {

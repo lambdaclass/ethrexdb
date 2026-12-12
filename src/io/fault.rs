@@ -520,10 +520,8 @@ impl FaultInjectingMemoryStore {
 
 impl PageStore for FaultInjectingMemoryStore {
     fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
-        self.telemetry.read_calls.fetch_add(1, Ordering::Relaxed);
-        self.telemetry
-            .read_pages_requested
-            .fetch_add(ids.len() as u64, Ordering::Relaxed);
+        self.telemetry.read_calls.inc();
+        self.telemetry.read_pages_requested.add(ids.len() as u64);
 
         let st = self.state.lock().unwrap();
         let mut outcomes = Vec::with_capacity(ids.len());
@@ -540,12 +538,8 @@ impl PageStore for FaultInjectingMemoryStore {
             }
             match st.read_live_page(id) {
                 Ok(page) => {
-                    self.telemetry
-                        .read_pages_completed
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.telemetry
-                        .read_bytes
-                        .fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
+                    self.telemetry.read_pages_completed.inc();
+                    self.telemetry.read_bytes.add(PAGE_SIZE as u64);
                     outcomes.push(Ok(Arc::from(page)));
                 }
                 Err(e) => outcomes.push(Err(e)),

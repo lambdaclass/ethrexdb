@@ -38,10 +38,29 @@ impl StripedCounter {
         Self { stripes }
     }
 
+    /// Zero-allocation counter for disabled caches (`0 B` heap footprint).
+    pub(crate) fn empty() -> Self {
+        Self {
+            stripes: Box::new([]),
+        }
+    }
+
     #[inline]
     pub(crate) fn inc(&self) {
+        if self.stripes.is_empty() {
+            return;
+        }
         let idx = POOL_SHARD_HINT.with(|h| *h) & (COUNTER_STRIPES - 1);
         self.stripes[idx].0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn add(&self, n: u64) {
+        if n == 0 || self.stripes.is_empty() {
+            return;
+        }
+        let idx = POOL_SHARD_HINT.with(|h| *h) & (COUNTER_STRIPES - 1);
+        self.stripes[idx].0.fetch_add(n, Ordering::Relaxed);
     }
 
     pub(crate) fn load(&self) -> u64 {

@@ -8455,3 +8455,350 @@ fn milestone54_codex_p1_regressions_bounded_scan_budget_and_tiny_hot_cache() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone56_coloc_storage_auth_promotion_and_hot_state_bucket_cache_end_to_end() {
+    let dir = std::env::temp_dir().join(format!(
+        "ethrexdb-m56-state-coloc-auth-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let genesis = ethrexdb::BlockId {
+        number: 0,
+        hash: keccak256(b"m56-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+
+    // 1. Equal-RAM budget invariant: < 2 GiB MUST keep hot caches at 0 B!
+    let (_, _, _, hot_1g) = Config::default()
+        .cache_bytes(1024 * 1024 * 1024)
+        .hot_subtree_cache_bytes_strict(0)
+        .effective_all_cache_budgets();
+    assert_eq!(hot_1g, 0);
+    assert_eq!(
+        ethrexdb::HotStorageBucketCache::auto_budget_for_total_cache(1024 * 1024 * 1024),
+        0
+    );
+    assert_eq!(
+        ethrexdb::HotStorageBucketCache::auto_budget_for_total_cache(2 * 1024 * 1024 * 1024),
+        128 * 1024 * 1024
+    );
+    assert_eq!(
+        ethrexdb::HotStorageBucketCache::auto_budget_for_total_cache(4 * 1024 * 1024 * 1024),
+        256 * 1024 * 1024
+    );
+
+    let base_cfg = Config {
+        cache_bytes: 16 * 1024 * 1024,
+        row_cache_bytes: 2 * 1024 * 1024,
+        hot_subtree_cache_bytes: 0,
+        hot_subtree_cache_env_override: false,
+        auto_checkpoint: false,
+        ..Config::default()
+    };
+
+    let db_ref = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(dir.join("ref.db")).unwrap()),
+        base_cfg,
+        genesis,
+    )
+    .unwrap();
+    let db_hot = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(dir.join("hot.db")).unwrap()),
+        base_cfg.hot_subtree_cache_bytes_strict(1024 * 1024), // 768 KiB storage + 256 KiB state
+        genesis,
+    )
+    .unwrap();
+    assert_eq!(db_hot.hot_subtree_cache_stats().budget_bytes, 768 * 1024);
+    assert_eq!(db_hot.hot_state_cache_stats().budget_bytes, 256 * 1024);
+    assert_eq!(db_ref.hot_state_cache_stats().budget_bytes, 0);
+
+    // Build accounts sharing exact 3-nibble prefixes to exercise:
+    // - Bucket 0x123: 10 accounts (unsplit D=3 bucket -> HotStateBucketCache + StateBucketAuth!)
+    // - Bucket 0x456: 6 accounts (deletion -> 1-account clean collapse -> 0-account Empty collapse!)
+    // - Bucket 0x789: 28 accounts with 8 in nibble 0x0 (split D=3 -> D=4 co-located child!)
+    let mk_acct_in_pfx = |tag: &str, pfx_nibbles: &[u8], idx: u64| -> AccountHash {
+        let mut h = keccak256(&[tag.as_bytes(), &idx.to_le_bytes()].concat()).0;
+        for (i, &n) in pfx_nibbles.iter().enumerate() {
+            if i.is_multiple_of(2) {
+                h[i / 2] = (n << 4) | (h[i / 2] & 0x0f);
+            } else {
+                h[i / 2] = (h[i / 2] & 0xf0) | (n & 0x0f);
+            }
+        }
+        AccountHash(H256(h))
+    };
+    let mk_slot_in_nib = |tag: &str, nib0: u8, idx: u64| -> SlotHash {
+        let mut h = keccak256(&[tag.as_bytes(), &idx.to_le_bytes()].concat()).0;
+        h[0] = (nib0 << 4) | (h[0] & 0x0f);
+        SlotHash(H256(h))
+    };
+
+    let b123_accts: Vec<AccountHash> = (0..10u64)
+        .map(|i| mk_acct_in_pfx("m56-b123", &[0x1, 0x2, 0x3, (i % 10) as u8], i))
+        .collect();
+    let b456_accts: Vec<AccountHash> = (0..6u64)
+        .map(|i| mk_acct_in_pfx("m56-b456", &[0x4, 0x5, 0x6, i as u8], i))
+        .collect();
+    let mut b789_accts: Vec<AccountHash> = (0..8u64)
+        .map(|i| mk_acct_in_pfx("m56-b789-n0", &[0x7, 0x8, 0x9, 0x0, i as u8], i))
+        .collect();
+    for i in 0..20u64 {
+        b789_accts.push(mk_acct_in_pfx(
+            "m56-b789-rest",
+            &[0x7, 0x8, 0x9, ((i % 15) + 1) as u8],
+            i,
+        ));
+    }
+
+    // Co-located Format v6 split contract (`D = 0` co-located SplitBranch16, child nibble 0x0 has
+    // 6 unsplit slots -> exercises the M56 co-located `StorageBucketAuth` promotion fix!).
+    let coloc_contract = b123_accts[0];
+    let mut coloc_slots: Vec<SlotHash> = (0..6u64)
+        .map(|i| mk_slot_in_nib("m56-coloc-n0", 0x0, i))
+        .collect();
+    for i in 0..19u64 {
+        coloc_slots.push(mk_slot_in_nib("m56-coloc-rest", ((i % 15) + 1) as u8, i));
+    }
+
+    type StorUpdates = Vec<(AccountHash, Vec<(SlotHash, Option<U256>)>)>;
+    let commit_both = |blk_num: u64,
+                       bh_tag: u64,
+                       accounts: Vec<(AccountHash, Option<AccountState>)>,
+                       storage: StorUpdates|
+     -> (H256, ethrexdb::V2CommitReceipt) {
+        let bh = keccak256(&[b"m56-blk".as_slice(), &bh_tag.to_le_bytes()].concat());
+        let r_ref = db_ref
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: db_ref.head_block(),
+                block_number: blk_num,
+                block_hash: bh,
+                accounts: accounts.clone(),
+                storage: storage.clone(),
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        let r_hot = db_hot
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: db_hot.head_block(),
+                block_number: blk_num,
+                block_hash: bh,
+                accounts,
+                storage,
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            r_hot.state_root, r_ref.state_root,
+            "block {blk_num}: M56 state_root diverged from uncached reference"
+        );
+        assert_eq!(
+            r_hot.updated_storage_roots, r_ref.updated_storage_roots,
+            "block {blk_num}: M56 storage_roots diverged"
+        );
+        (bh, r_hot)
+    };
+
+    // Block 1: seed all accounts + coloc_contract storage, then checkpoint so overlays are EMPTY!
+    let mut init_accts: Vec<(AccountHash, Option<AccountState>)> = Vec::new();
+    for &a in b123_accts
+        .iter()
+        .chain(b456_accts.iter())
+        .chain(b789_accts.iter())
+    {
+        init_accts.push((
+            a,
+            Some(AccountState {
+                nonce: 1,
+                balance: U256::from_u64(1_000),
+                ..Default::default()
+            }),
+        ));
+    }
+    let init_stor = vec![(
+        coloc_contract,
+        coloc_slots
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, Some(U256::from_u64(i as u64 + 1))))
+            .collect(),
+    )];
+    let (bh1, _) = commit_both(1, 1, init_accts, init_stor);
+    db_ref.checkpoint_through(bh1).unwrap();
+    db_hot.checkpoint_through(bh1).unwrap();
+
+    // Pin a pre-checkpoint snapshot at gen 1 for MVCC isolation verification later.
+    let snap_gen1 = db_hot.begin_read(At::Head).unwrap();
+
+    // Block 2 (post-checkpoint empty overlays): touch 1 slot in coloc_contract's D=1 nibble 0x0
+    // AND 1 account each in b123, b456, b789[0] (co-located D=4 state child!).
+    // Under low-fill (< 50%), BOTH StorageBucketAuth (co-located fix!) AND StateBucketAuth
+    // MUST promote immediately and record fast_hits!
+    let (bh2, _) = commit_both(
+        2,
+        2,
+        vec![
+            (
+                coloc_contract,
+                Some(AccountState {
+                    nonce: 2,
+                    balance: U256::from_u64(2_000),
+                    ..Default::default()
+                }),
+            ),
+            (
+                b456_accts[0],
+                Some(AccountState {
+                    nonce: 2,
+                    balance: U256::from_u64(2_000),
+                    ..Default::default()
+                }),
+            ),
+            (
+                b789_accts[0],
+                Some(AccountState {
+                    nonce: 2,
+                    balance: U256::from_u64(2_000),
+                    ..Default::default()
+                }),
+            ),
+        ],
+        vec![(coloc_contract, vec![(coloc_slots[0], Some(U256::from_u64(999)))])],
+    );
+    let stor_st2 = db_hot.hot_subtree_cache_stats();
+    let state_st2 = db_hot.hot_state_cache_stats();
+    assert!(
+        stor_st2.entries >= 1 && stor_st2.fast_hits >= 1,
+        "M56 coloc storage promotion MUST retain entry and immediately produce fast_hit on low-fill, got {stor_st2:?}"
+    );
+    assert!(
+        state_st2.entries >= 3 && state_st2.fast_hits >= 3,
+        "M56 HotStateBucketCache MUST retain entries and immediately produce >=3 fast_hits across D=3/D=4/coloc buckets, got {state_st2:?}"
+    );
+
+    // Block 3 (with live overlays!): touch sibling slots/accounts -> MUST hit cached StateBucketAuth
+    // and StorageBucketAuth cleanly while merging live overlays + sorted_muts!
+    let (bh3, _) = commit_both(
+        3,
+        3,
+        vec![
+            (
+                b123_accts[1],
+                Some(AccountState {
+                    nonce: 3,
+                    balance: U256::from_u64(3_000),
+                    ..Default::default()
+                }),
+            ),
+            (
+                b789_accts[1],
+                Some(AccountState {
+                    nonce: 3,
+                    balance: U256::from_u64(3_000),
+                    ..Default::default()
+                }),
+            ),
+        ],
+        vec![(coloc_contract, vec![(coloc_slots[1], Some(U256::from_u64(1_001)))])],
+    );
+    assert!(db_hot.hot_subtree_cache_stats().fast_hits > stor_st2.fast_hits);
+    assert!(db_hot.hot_state_cache_stats().fast_hits > state_st2.fast_hits);
+
+    // Block 4: Exercise 1-account clean collapse + 0-account Empty collapse on b456, AND
+    // split-threshold crossing (>16 accounts) on b123!
+    let mut b4_accts: Vec<(AccountHash, Option<AccountState>)> = b456_accts[..5]
+        .iter()
+        .map(|&a| (a, None))
+        .collect();
+    for extra in 0..12u64 {
+        b4_accts.push((
+            mk_acct_in_pfx("m56-b123-extra", &[0x1, 0x2, 0x3, ((extra % 6) + 10) as u8], extra),
+            Some(AccountState {
+                nonce: 1,
+                balance: U256::from_u64(500 + extra),
+                ..Default::default()
+            }),
+        ));
+    }
+    let _ = commit_both(4, 4, b4_accts, Vec::new());
+
+    // Block 5: Delete the last surviving clean account in b456 -> 0-account Empty collapse!
+    let _ = commit_both(5, 5, vec![(b456_accts[5], None)], Vec::new());
+
+    // Reorg / rollback back to Block 3 and commit an alternate Block 4'!
+    db_ref.rollback(2).unwrap();
+    db_hot.rollback(2).unwrap();
+    assert_eq!(db_ref.head_block().hash, bh3);
+    assert_eq!(db_hot.head_block().hash, bh3);
+    let (bh4_alt, _) = commit_both(
+        4,
+        404,
+        vec![
+            (
+                b456_accts[2],
+                Some(AccountState {
+                    nonce: 99,
+                    balance: U256::from_u64(99_999),
+                    ..Default::default()
+                }),
+            ),
+            (
+                b123_accts[2],
+                Some(AccountState {
+                    nonce: 42,
+                    balance: U256::from_u64(42_000),
+                    ..Default::default()
+                }),
+            ),
+        ],
+        vec![(coloc_contract, vec![(coloc_slots[2], Some(U256::from_u64(2_002)))])],
+    );
+
+    // Checkpoint through bh2 (gen 1 -> gen 2) and verify pinned snap_gen1 STILL reads gen 1 data!
+    db_ref.checkpoint_through(bh2).unwrap();
+    db_hot.checkpoint_through(bh2).unwrap();
+    assert_eq!(
+        snap_gen1.account(b456_accts[0]).unwrap().unwrap().nonce,
+        1,
+        "pinned gen 1 snapshot must remain isolated after checkpoint"
+    );
+    drop(snap_gen1);
+
+    // Checkpoint through bh4_alt (gen 2 -> gen 3), run compaction, then commit Block 5'!
+    db_ref.checkpoint_through(bh4_alt).unwrap();
+    db_hot.checkpoint_through(bh4_alt).unwrap();
+    let _ = db_hot.compact_underfilled_pages(90, 64).unwrap();
+    let (bh5_post_compact, rec5) = commit_both(
+        5,
+        505,
+        vec![
+            (
+                b123_accts[3],
+                Some(AccountState {
+                    nonce: 7,
+                    balance: U256::from_u64(7_777),
+                    ..Default::default()
+                }),
+            ),
+            (
+                b789_accts[2],
+                Some(AccountState {
+                    nonce: 7,
+                    balance: U256::from_u64(7_777),
+                    ..Default::default()
+                }),
+            ),
+        ],
+        vec![(coloc_contract, vec![(coloc_slots[3], Some(U256::from_u64(3_003)))])],
+    );
+    db_ref.checkpoint_through(bh5_post_compact).unwrap();
+    db_hot.checkpoint_through(bh5_post_compact).unwrap();
+    assert_eq!(db_hot.verify_inline_merkle_v2().unwrap(), rec5.state_root);
+    assert_eq!(db_hot.scrub_all_pages().unwrap().state_root, rec5.state_root);
+    assert_v6_anchor_invariants(&db_hot, "m56 final");
+
+    db_hot.shutdown().unwrap();
+    db_ref.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -525,9 +525,9 @@ impl CommitOverlay {
     }
 }
 
-const ACCT_BLOOM_WORDS: usize = 128; // 8,192 bits = 1 KiB
+const ACCT_BLOOM_WORDS: usize = 512; // 32,768 bits = 4 KiB
 const ACCT_BLOOM_MASK: usize = (ACCT_BLOOM_WORDS * 64) - 1;
-const SLOT_BLOOM_WORDS: usize = 512; // 32,768 bits = 4 KiB
+const SLOT_BLOOM_WORDS: usize = 2048; // 131,072 bits = 16 KiB
 const SLOT_BLOOM_MASK: usize = (SLOT_BLOOM_WORDS * 64) - 1;
 const WIPED_BLOOM_WORDS: usize = 16; // 1,024 bits = 128 B
 const WIPED_BLOOM_MASK: usize = (WIPED_BLOOM_WORDS * 64) - 1;
@@ -579,24 +579,27 @@ impl Default for OverlayBloom {
 
 impl OverlayBloom {
     #[inline]
-    fn acct_positions(a: AccountHash) -> (usize, usize) {
+    fn acct_positions(a: AccountHash) -> (usize, usize, usize) {
         let b = a.0.as_bytes();
-        let h1 = (u16::from_le_bytes([b[0], b[1]]) as usize) & ACCT_BLOOM_MASK;
-        let h2 = (u16::from_le_bytes([b[2], b[3]]) as usize) & ACCT_BLOOM_MASK;
-        (h1, h2)
+        let x0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
+        let h1 = (x0 as usize) & ACCT_BLOOM_MASK;
+        let h2 = ((x0 >> 16) as usize) & ACCT_BLOOM_MASK;
+        let h3 = ((x0 >> 32) as usize) & ACCT_BLOOM_MASK;
+        (h1, h2, h3)
     }
 
     #[inline]
-    fn slot_positions(a: AccountHash, s: SlotHash) -> (usize, usize) {
+    fn slot_positions(a: AccountHash, s: SlotHash) -> (usize, usize, usize) {
         let ab = a.0.as_bytes();
         let sb = s.0.as_bytes();
-        let h1 = ((u16::from_le_bytes([ab[0], ab[1]]) ^ u16::from_le_bytes([sb[0], sb[1]]))
-            as usize)
-            & SLOT_BLOOM_MASK;
-        let h2 = ((u16::from_le_bytes([ab[2], ab[3]]) ^ u16::from_le_bytes([sb[2], sb[3]]))
-            as usize)
-            & SLOT_BLOOM_MASK;
-        (h1, h2)
+        let x0 = u64::from_le_bytes(ab[0..8].try_into().unwrap())
+            ^ u64::from_le_bytes(sb[0..8].try_into().unwrap());
+        let x1 = u64::from_le_bytes(ab[8..16].try_into().unwrap())
+            ^ u64::from_le_bytes(sb[8..16].try_into().unwrap());
+        let h1 = (x0 as usize) & SLOT_BLOOM_MASK;
+        let h2 = ((x0 >> 21) as usize) & SLOT_BLOOM_MASK;
+        let h3 = (x1 as usize) & SLOT_BLOOM_MASK;
+        (h1, h2, h3)
     }
 
     #[inline]
@@ -671,9 +674,10 @@ impl OverlayBloom {
 
     #[inline]
     pub fn insert_account(&mut self, a: AccountHash) {
-        let (h1, h2) = Self::acct_positions(a);
+        let (h1, h2, h3) = Self::acct_positions(a);
         self.acct_bits[h1 >> 6] |= 1u64 << (h1 & 63);
         self.acct_bits[h2 >> 6] |= 1u64 << (h2 & 63);
+        self.acct_bits[h3 >> 6] |= 1u64 << (h3 & 63);
         let b = a.0.as_bytes();
         let b3 = ((b[0] as usize) << 4) | ((b[1] >> 4) as usize);
         self.dirty_b3_mask[b3 >> 6] |= 1u64 << (b3 & 63);
@@ -689,9 +693,10 @@ impl OverlayBloom {
 
     #[inline]
     pub fn insert_slot(&mut self, a: AccountHash, s: SlotHash) {
-        let (h1, h2) = Self::slot_positions(a, s);
+        let (h1, h2, h3) = Self::slot_positions(a, s);
         self.slot_bits[h1 >> 6] |= 1u64 << (h1 & 63);
         self.slot_bits[h2 >> 6] |= 1u64 << (h2 & 63);
+        self.slot_bits[h3 >> 6] |= 1u64 << (h3 & 63);
         self.insert_storage_owner(a);
     }
 
@@ -726,16 +731,18 @@ impl OverlayBloom {
 
     #[inline]
     pub fn might_contain_account(&self, a: AccountHash) -> bool {
-        let (h1, h2) = Self::acct_positions(a);
+        let (h1, h2, h3) = Self::acct_positions(a);
         ((self.acct_bits[h1 >> 6] >> (h1 & 63)) & 1) != 0
             && ((self.acct_bits[h2 >> 6] >> (h2 & 63)) & 1) != 0
+            && ((self.acct_bits[h3 >> 6] >> (h3 & 63)) & 1) != 0
     }
 
     #[inline]
     pub fn might_contain_slot(&self, a: AccountHash, s: SlotHash) -> bool {
-        let (h1, h2) = Self::slot_positions(a, s);
+        let (h1, h2, h3) = Self::slot_positions(a, s);
         ((self.slot_bits[h1 >> 6] >> (h1 & 63)) & 1) != 0
             && ((self.slot_bits[h2 >> 6] >> (h2 & 63)) & 1) != 0
+            && ((self.slot_bits[h3 >> 6] >> (h3 & 63)) & 1) != 0
     }
 
     #[inline]

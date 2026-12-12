@@ -763,10 +763,8 @@ fn materialize_page_from_slab(
 impl PageStore for IoUringDirectStore {
     #[allow(unsafe_code)]
     fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
-        self.telemetry.read_calls.fetch_add(1, Ordering::Relaxed);
-        self.telemetry
-            .read_pages_requested
-            .fetch_add(ids.len() as u64, Ordering::Relaxed);
+        self.telemetry.read_calls.inc();
+        self.telemetry.read_pages_requested.add(ids.len() as u64);
 
         if ids.is_empty() {
             return Ok(ReadBatch {
@@ -816,12 +814,8 @@ impl PageStore for IoUringDirectStore {
                             Err(e)
                         }
                         None => {
-                            self.telemetry
-                                .read_pages_completed
-                                .fetch_add(1, Ordering::Relaxed);
-                            self.telemetry
-                                .read_bytes
-                                .fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
+                            self.telemetry.read_pages_completed.inc();
+                            self.telemetry.read_bytes.add(PAGE_SIZE as u64);
                             Ok(buf)
                         }
                     }
@@ -1011,12 +1005,8 @@ impl PageStore for IoUringDirectStore {
                                                     frame_pool,
                                                 ),
                                             ));
-                                            self.telemetry
-                                                .read_pages_completed
-                                                .fetch_add(1, Ordering::Relaxed);
-                                            self.telemetry
-                                                .read_bytes
-                                                .fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
+                                            self.telemetry.read_pages_completed.inc();
+                                            self.telemetry.read_bytes.add(PAGE_SIZE as u64);
                                         }
                                     }
                                     for k in full_pages..run.count {
@@ -1057,10 +1047,8 @@ impl PageStore for IoUringDirectStore {
                                     }
                                     self.telemetry
                                         .read_pages_completed
-                                        .fetch_add(run.count as u64, Ordering::Relaxed);
-                                    self.telemetry
-                                        .read_bytes
-                                        .fetch_add(target_bytes as u64, Ordering::Relaxed);
+                                        .add(run.count as u64);
+                                    self.telemetry.read_bytes.add(target_bytes as u64);
                                 } else {
                                     if !run.done_bytes.is_multiple_of(dio_align) {
                                         run.done_bytes = 0;

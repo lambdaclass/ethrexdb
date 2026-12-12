@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
-use crate::cache::FastBuildHasher;
+use crate::cache::{FastBuildHasher, StripedCounter};
 use crate::io::IoError;
 use crate::key::{AccountHash, H256, SlotHash};
 use crate::page::PageRef;
@@ -610,9 +610,9 @@ pub struct StorageSlotFilter {
     covered_owners: Option<HashSet<AccountHash, FastBuildHasher>>,
     backend: FilterBackend,
     covered_slots: AtomicU64,
-    checks: AtomicU64,
-    rejects: AtomicU64,
-    passes: AtomicU64,
+    checks: StripedCounter,
+    rejects: StripedCounter,
+    passes: StripedCounter,
     live_inserts: AtomicU64,
 }
 
@@ -638,9 +638,9 @@ impl StorageSlotFilter {
                 words: words.into_boxed_slice(),
             },
             covered_slots: AtomicU64::new(0),
-            checks: AtomicU64::new(0),
-            rejects: AtomicU64::new(0),
-            passes: AtomicU64::new(0),
+            checks: StripedCounter::new(),
+            rejects: StripedCounter::new(),
+            passes: StripedCounter::new(),
             live_inserts: AtomicU64::new(0),
         }
     }
@@ -671,9 +671,9 @@ impl StorageSlotFilter {
                 delta_words: delta_words.into_boxed_slice(),
             },
             covered_slots: AtomicU64::new(covered_slots),
-            checks: AtomicU64::new(0),
-            rejects: AtomicU64::new(0),
-            passes: AtomicU64::new(0),
+            checks: StripedCounter::new(),
+            rejects: StripedCounter::new(),
+            passes: StripedCounter::new(),
             live_inserts: AtomicU64::new(0),
         }
     }
@@ -923,12 +923,12 @@ impl StorageSlotFilter {
         {
             return true;
         }
-        self.checks.fetch_add(1, Ordering::Relaxed);
+        self.checks.inc();
         if self.backend_may_contain(acct, slot) {
-            self.passes.fetch_add(1, Ordering::Relaxed);
+            self.passes.inc();
             true
         } else {
-            self.rejects.fetch_add(1, Ordering::Relaxed);
+            self.rejects.inc();
             false
         }
     }
@@ -964,9 +964,9 @@ impl StorageSlotFilter {
             covered_slots: self.covered_slots.load(Ordering::Relaxed),
             all_storage_mode: self.covered_owners.is_none(),
             disk_generation: self.disk_generation.load(Ordering::Acquire),
-            checks: self.checks.load(Ordering::Relaxed),
-            rejects: self.rejects.load(Ordering::Relaxed),
-            passes: self.passes.load(Ordering::Relaxed),
+            checks: self.checks.load(),
+            rejects: self.rejects.load(),
+            passes: self.passes.load(),
             live_inserts: self.live_inserts.load(Ordering::Relaxed),
             is_ribbon,
             fingerprint_bits,
@@ -976,9 +976,9 @@ impl StorageSlotFilter {
     }
 
     pub fn reset_stats(&self) {
-        self.checks.store(0, Ordering::Relaxed);
-        self.rejects.store(0, Ordering::Relaxed);
-        self.passes.store(0, Ordering::Relaxed);
+        self.checks.reset();
+        self.rejects.reset();
+        self.passes.reset();
         // Note: do NOT zero `live_inserts` for Ribbon filters because it guards the live delta
         // bypass check! Resetting `live_inserts` is only safe for Bloom.
         if matches!(self.backend, FilterBackend::Bloom { .. }) {
@@ -1201,9 +1201,9 @@ impl StorageSlotFilter {
                 words: words.into_boxed_slice(),
             },
             covered_slots: AtomicU64::new(covered_slots),
-            checks: AtomicU64::new(0),
-            rejects: AtomicU64::new(0),
-            passes: AtomicU64::new(0),
+            checks: StripedCounter::new(),
+            rejects: StripedCounter::new(),
+            passes: StripedCounter::new(),
             live_inserts: AtomicU64::new(0),
         }))
     }
@@ -1320,9 +1320,9 @@ impl StorageSlotFilter {
                 delta_words: delta_words.into_boxed_slice(),
             },
             covered_slots: AtomicU64::new(covered_slots),
-            checks: AtomicU64::new(0),
-            rejects: AtomicU64::new(0),
-            passes: AtomicU64::new(0),
+            checks: StripedCounter::new(),
+            rejects: StripedCounter::new(),
+            passes: StripedCounter::new(),
             live_inserts: AtomicU64::new(live_inserts),
         }))
     }

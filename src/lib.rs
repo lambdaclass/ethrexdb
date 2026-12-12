@@ -45,7 +45,10 @@ pub use ethrex_adapter::{
     build_state_diff_from_account_updates, encode_ethrex_flat_account_key,
     encode_ethrex_flat_storage_key, encode_ethrex_storage_node_key,
 };
-pub use hot_subtree_cache::{HotBucketEntry, HotStorageBucketCache, HotStorageBucketStats};
+pub use hot_subtree_cache::{
+    HotBucketEntry, HotStateBucketCache, HotStateBucketEntry, HotStateBucketStats,
+    HotStorageBucketCache, HotStorageBucketStats,
+};
 pub use io::fault::{FaultInjectingMemoryStore, InjectedFault};
 pub use io::posix::PosixFileStore;
 #[cfg(target_os = "linux")]

@@ -28,7 +28,7 @@ use std::sync::{Mutex, RwLock};
 
 use bytes::Bytes;
 
-use crate::cache::FastBuildHasher;
+use crate::cache::{FastBuildHasher, StripedCounter};
 use crate::db::{DbError, Result};
 use crate::io::IoError;
 use crate::io::posix::{lock_exclusive, sync_parent_dir};
@@ -48,6 +48,9 @@ const IDX_ENTRY_LEN: usize = 44;
 /// guarding against OOM on corrupted length headers).
 const MAX_BYTECODE_LEN: usize = 16 * 1024 * 1024;
 const CACHE_SHARDS: usize = 16;
+
+type IndexShardMap = HashMap<H256, CodeLoc, FastBuildHasher>;
+type ShardedIndex = [IndexShardMap; CACHE_SHARDS];
 
 /// Live telemetry snapshot for [`CodeSlab`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -238,14 +241,14 @@ pub struct CodeSlab {
     index_path: PathBuf,
     read_file: File,
     writer: Mutex<WriteState>,
-    index: RwLock<HashMap<H256, CodeLoc, FastBuildHasher>>,
+    index: [RwLock<HashMap<H256, CodeLoc, FastBuildHasher>>; CACHE_SHARDS],
     cache: [RwLock<SieveCodeShard>; CACHE_SHARDS],
     cache_budget_bytes: usize,
     recovered_from_scan: AtomicBool,
     truncated_tail_bytes: AtomicU64,
-    cache_hits: AtomicU64,
-    cache_misses: AtomicU64,
-    disk_reads: AtomicU64,
+    cache_hits: StripedCounter,
+    cache_misses: StripedCounter,
+    disk_reads: StripedCounter,
     puts: AtomicU64,
     dedup_skips: AtomicU64,
 }
@@ -283,8 +286,8 @@ impl CodeSlab {
 
         let mut recovered_from_scan = false;
         let mut truncated_tail_bytes = 0u64;
-        let mut index_map: HashMap<H256, CodeLoc, FastBuildHasher> =
-            HashMap::with_hasher(FastBuildHasher);
+        let mut index_shards: [HashMap<H256, CodeLoc, FastBuildHasher>; CACHE_SHARDS] =
+            std::array::from_fn(|_| HashMap::with_hasher(FastBuildHasher));
 
         if file_len == 0 {
             let hdr = encode_data_header();
@@ -293,14 +296,16 @@ impl CodeSlab {
             file.sync_all().map_err(|e| DbError::Io(IoError::Os(e)))?;
             sync_parent_dir(path).map_err(DbError::Io)?;
             file_len = DATA_HEADER_LEN as u64;
-            save_index_file(&index_path, file_len, &index_map)?;
+            let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
+                index_shards.iter().collect();
+            save_index_file_sharded(&index_path, file_len, &shard_refs)?;
         } else {
             validate_data_header(&mut file)?;
-            if let Some(loaded) = try_load_index_file(&index_path, file_len) {
-                index_map = loaded;
+            if let Some(loaded) = try_load_index_file_sharded(&index_path, file_len) {
+                index_shards = loaded;
             } else {
                 recovered_from_scan = true;
-                let (scanned, valid_end) = scan_and_recover_data_file(&mut file, file_len)?;
+                let (scanned, valid_end) = scan_and_recover_data_file_sharded(&mut file, file_len)?;
                 if valid_end < file_len {
                     truncated_tail_bytes = file_len - valid_end;
                     file.set_len(valid_end)
@@ -308,8 +313,10 @@ impl CodeSlab {
                     file.sync_all().map_err(|e| DbError::Io(IoError::Os(e)))?;
                     file_len = valid_end;
                 }
-                index_map = scanned;
-                save_index_file(&index_path, file_len, &index_map)?;
+                index_shards = scanned;
+                let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
+                    index_shards.iter().collect();
+                save_index_file_sharded(&index_path, file_len, &shard_refs)?;
             }
         }
 
@@ -318,6 +325,7 @@ impl CodeSlab {
             .map_err(|e| DbError::Io(IoError::Os(e)))?;
         let per_shard = cache_bytes / CACHE_SHARDS;
         let cache = std::array::from_fn(|_| RwLock::new(SieveCodeShard::new(per_shard)));
+        let index = index_shards.map(RwLock::new);
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -328,14 +336,14 @@ impl CodeSlab {
                 write_offset: file_len,
                 dirty_since_index_save: false,
             }),
-            index: RwLock::new(index_map),
+            index,
             cache,
             cache_budget_bytes: per_shard * CACHE_SHARDS,
             recovered_from_scan: AtomicBool::new(recovered_from_scan),
             truncated_tail_bytes: AtomicU64::new(truncated_tail_bytes),
-            cache_hits: AtomicU64::new(0),
-            cache_misses: AtomicU64::new(0),
-            disk_reads: AtomicU64::new(0),
+            cache_hits: StripedCounter::new(),
+            cache_misses: StripedCounter::new(),
+            disk_reads: StripedCounter::new(),
             puts: AtomicU64::new(0),
             dedup_skips: AtomicU64::new(0),
         })
@@ -352,8 +360,13 @@ impl CodeSlab {
     }
 
     #[inline]
-    fn cache_shard(&self, code_hash: H256) -> usize {
+    fn shard_idx(code_hash: H256) -> usize {
         (code_hash.as_bytes()[0] & 0x0F) as usize
+    }
+
+    #[inline]
+    fn cache_shard(&self, code_hash: H256) -> usize {
+        Self::shard_idx(code_hash)
     }
 
     /// O(1) existence check (short-circuits `EMPTY_KECCAK_HASH` as always present).
@@ -362,7 +375,9 @@ impl CodeSlab {
         if code_hash == EMPTY_KECCAK_HASH {
             return true;
         }
-        let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+        let idx = self.index[Self::shard_idx(code_hash)]
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         idx.contains_key(&code_hash)
     }
 
@@ -381,18 +396,20 @@ impl CodeSlab {
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = shard.get(&code_hash) {
-                self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                self.cache_hits.inc();
                 return Ok(Some(hit));
             }
         }
         let loc = {
-            let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+            let idx = self.index[shard_idx]
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             idx.get(&code_hash).copied()
         };
         let Some(loc) = loc else {
             return Ok(None);
         };
-        self.cache_misses.fetch_add(1, Ordering::Relaxed);
+        self.cache_misses.inc();
         let bytes = self.read_record_verified(code_hash, loc)?;
         if self.cache_budget_bytes > 0 {
             let mut shard = self.cache[shard_idx]
@@ -414,40 +431,52 @@ impl CodeSlab {
         // Deduplicate cold misses so repeated calls to the same contract in one block issue ONE
         // disk read and scatter zero-copy `Bytes::clone` to every output slot.
         let mut unique_misses: Vec<(u64, H256, CodeLoc, Vec<usize>)> = Vec::new();
-        let mut miss_index: HashMap<H256, usize, FastBuildHasher> =
+        let mut miss_index: HashMap<H256, Option<usize>, FastBuildHasher> =
             HashMap::with_hasher(FastBuildHasher);
-        {
-            let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
-            for (pos, &h) in hashes.iter().enumerate() {
-                if h == EMPTY_KECCAK_HASH {
-                    out[pos] = Ok(Some(Bytes::new()));
+        let mut hit_count = 0u64;
+        for (pos, &h) in hashes.iter().enumerate() {
+            if h == EMPTY_KECCAK_HASH {
+                out[pos] = Ok(Some(Bytes::new()));
+                continue;
+            }
+            let s_idx = self.cache_shard(h);
+            if self.cache_budget_bytes > 0 {
+                let shard = self.cache[s_idx]
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(hit) = shard.get(&h) {
+                    hit_count += 1;
+                    out[pos] = Ok(Some(hit));
                     continue;
                 }
-                if self.cache_budget_bytes > 0 {
-                    let shard = self.cache[self.cache_shard(h)]
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if let Some(hit) = shard.get(&h) {
-                        self.cache_hits.fetch_add(1, Ordering::Relaxed);
-                        out[pos] = Ok(Some(hit));
-                        continue;
-                    }
-                }
-                if let Some(&u_idx) = miss_index.get(&h) {
+            }
+            if let Some(&opt_idx) = miss_index.get(&h) {
+                if let Some(u_idx) = opt_idx {
                     unique_misses[u_idx].3.push(pos);
-                } else if let Some(&loc) = idx.get(&h) {
+                }
+            } else {
+                let loc = {
+                    let idx = self.index[s_idx].read().unwrap_or_else(|e| e.into_inner());
+                    idx.get(&h).copied()
+                };
+                if let Some(loc) = loc {
                     let u_idx = unique_misses.len();
-                    miss_index.insert(h, u_idx);
+                    miss_index.insert(h, Some(u_idx));
                     unique_misses.push((loc.offset, h, loc, vec![pos]));
+                } else {
+                    // Memoize negative lookup within this batch so repeated hashes stay coherent.
+                    miss_index.insert(h, None);
                 }
             }
+        }
+        if hit_count > 0 {
+            self.cache_hits.add(hit_count);
         }
         if unique_misses.is_empty() {
             return out;
         }
         unique_misses.sort_unstable_by_key(|(off, _, _, _)| *off);
-        self.cache_misses
-            .fetch_add(unique_misses.len() as u64, Ordering::Relaxed);
+        self.cache_misses.add(unique_misses.len() as u64);
 
         let fetched: Vec<Result<Bytes>> = if unique_misses.len() >= 4 {
             // Parallel sorted-offset `pread` across scoped workers (`2..=8` threads, each reading
@@ -544,8 +573,9 @@ impl CodeSlab {
             self.dedup_skips.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }
+        let s_idx = Self::shard_idx(code_hash);
         {
-            let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+            let idx = self.index[s_idx].read().unwrap_or_else(|e| e.into_inner());
             if idx.contains_key(&code_hash) {
                 self.dedup_skips.fetch_add(1, Ordering::Relaxed);
                 return Ok(false);
@@ -559,7 +589,7 @@ impl CodeSlab {
             let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             // Re-check under writer lock to prevent duplicate appends under concurrent writers.
             {
-                let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+                let idx = self.index[s_idx].read().unwrap_or_else(|e| e.into_inner());
                 if idx.contains_key(&code_hash) {
                     self.dedup_skips.fetch_add(1, Ordering::Relaxed);
                     return Ok(false);
@@ -578,7 +608,7 @@ impl CodeSlab {
                 offset,
                 len: len_u32,
             };
-            let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+            let mut idx = self.index[s_idx].write().unwrap_or_else(|e| e.into_inner());
             idx.insert(code_hash, loc);
             loc
         };
@@ -632,11 +662,14 @@ impl CodeSlab {
             let mut staging: Vec<u8> = Vec::new();
             let mut cur_off = ws.write_offset;
             {
-                let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
                 let mut seen_in_batch: HashMap<H256, (), FastBuildHasher> =
                     HashMap::with_hasher(FastBuildHasher);
                 for (h, code) in validated {
-                    if idx.contains_key(&h) || seen_in_batch.insert(h, ()).is_some() {
+                    let already_indexed = self.index[Self::shard_idx(h)]
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&h);
+                    if already_indexed || seen_in_batch.insert(h, ()).is_some() {
                         self.dedup_skips.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -664,10 +697,23 @@ impl CodeSlab {
                 .map_err(|e| DbError::Io(IoError::Os(e)))?;
             ws.write_offset = cur_off;
             ws.dirty_since_index_save = true;
-            let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
-            for (h, loc) in &new_entries {
-                idx.insert(*h, *loc);
+            // Acquire touched shard write locks in strict ascending `0..CACHE_SHARDS` order so
+            // all entries in `put_batch` become visible coherently with zero lock-order cycle!
+            let mut touched_mask = 0u16;
+            for &(h, _) in &new_entries {
+                touched_mask |= 1u16 << Self::shard_idx(h);
             }
+            let mut guards: [Option<std::sync::RwLockWriteGuard<'_, IndexShardMap>>; CACHE_SHARDS] =
+                std::array::from_fn(|_| None);
+            for (s, guard_slot) in guards.iter_mut().enumerate() {
+                if (touched_mask & (1u16 << s)) != 0 {
+                    *guard_slot = Some(self.index[s].write().unwrap_or_else(|e| e.into_inner()));
+                }
+            }
+            for &(h, loc) in &new_entries {
+                guards[Self::shard_idx(h)].as_mut().unwrap().insert(h, loc);
+            }
+            drop(guards);
             self.puts
                 .fetch_add(new_entries.len() as u64, Ordering::Relaxed);
             if self.cache_budget_bytes == 0 {
@@ -694,7 +740,11 @@ impl CodeSlab {
         DbError: From<E>,
     {
         let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+        let mut idx_guards: Vec<_> = self
+            .index
+            .iter()
+            .map(|sh| sh.write().unwrap_or_else(|e| e.into_inner()))
+            .collect();
         let start_off = ws.write_offset;
         ws.file
             .seek(SeekFrom::Start(start_off))
@@ -719,7 +769,8 @@ impl CodeSlab {
                         "bytecode hash mismatch during bulk_load: expected {h:?}, got {actual:?}"
                     ))));
                 }
-                if h == EMPTY_KECCAK_HASH || idx.contains_key(&h) {
+                let s_idx = Self::shard_idx(h);
+                if h == EMPTY_KECCAK_HASH || idx_guards[s_idx].contains_key(&h) {
                     self.dedup_skips.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -732,17 +783,19 @@ impl CodeSlab {
                     len: code.len() as u32,
                 };
                 cur_off += rec_buf.len() as u64;
-                idx.insert(h, loc);
+                idx_guards[s_idx].insert(h, loc);
                 added += 1;
             }
             bw.flush().map_err(|e| DbError::Io(IoError::Os(e)))?;
         }
         ws.write_offset = cur_off;
         ws.file.sync_all().map_err(|e| DbError::Io(IoError::Os(e)))?;
-        save_index_file(&self.index_path, ws.write_offset, &idx)?;
+        let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
+            idx_guards.iter().map(|g| &**g).collect();
+        save_index_file_sharded(&self.index_path, ws.write_offset, &shard_refs)?;
         ws.dirty_since_index_save = false;
         self.puts.fetch_add(added, Ordering::Relaxed);
-        drop(idx);
+        drop(idx_guards);
         drop(ws);
         Ok(self.stats())
     }
@@ -751,8 +804,14 @@ impl CodeSlab {
     pub fn sync_and_save_index(&self) -> Result<()> {
         let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         ws.file.sync_all().map_err(|e| DbError::Io(IoError::Os(e)))?;
-        let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
-        save_index_file(&self.index_path, ws.write_offset, &idx)?;
+        let idx_guards: Vec<_> = self
+            .index
+            .iter()
+            .map(|sh| sh.read().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
+            idx_guards.iter().map(|g| &**g).collect();
+        save_index_file_sharded(&self.index_path, ws.write_offset, &shard_refs)?;
         ws.dirty_since_index_save = false;
         Ok(())
     }
@@ -777,7 +836,12 @@ impl CodeSlab {
         }
         validate_data_header(&mut scan_file)?;
 
-        let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+        let idx_guards: Vec<_> = self
+            .index
+            .iter()
+            .map(|sh| sh.read().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let total_indexed: u64 = idx_guards.iter().map(|g| g.len() as u64).sum();
         let mut br = BufReader::with_capacity(1024 * 1024, scan_file);
         let mut offset = DATA_HEADER_LEN as u64;
         let mut rec_hdr = [0u8; RECORD_HEADER_LEN];
@@ -820,7 +884,7 @@ impl CodeSlab {
                     "code slab scrub keccak256 mismatch at offset {offset}: header {code_hash:?} != actual {actual_hash:?}"
                 ))));
             }
-            let Some(&loc) = idx.get(&code_hash) else {
+            let Some(&loc) = idx_guards[Self::shard_idx(code_hash)].get(&code_hash) else {
                 return Err(DbError::Io(IoError::Injected(format!(
                     "code slab scrub found unindexed record {code_hash:?} at offset {offset}"
                 ))));
@@ -836,10 +900,9 @@ impl CodeSlab {
             bytes_verified += rec_bytes;
             records_verified += 1;
         }
-        if records_verified != idx.len() as u64 {
+        if records_verified != total_indexed {
             return Err(DbError::Io(IoError::Injected(format!(
-                "code slab scrub record count mismatch: disk {records_verified} != index {}",
-                idx.len()
+                "code slab scrub record count mismatch: disk {records_verified} != index {total_indexed}"
             ))));
         }
         Ok(CodeScrubReport {
@@ -851,16 +914,16 @@ impl CodeSlab {
 
     /// Live counters and memory usage snapshot.
     pub fn stats(&self) -> CodeSlabStats {
-        let num_codes = self
-            .index
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .len() as u64;
         let data_bytes = self
             .writer
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .write_offset;
+        let num_codes: u64 = self
+            .index
+            .iter()
+            .map(|sh| sh.read().unwrap_or_else(|e| e.into_inner()).len() as u64)
+            .sum();
         let mut cache_bytes_used = 0usize;
         let mut cache_entries = 0usize;
         for shard in &self.cache {
@@ -874,9 +937,9 @@ impl CodeSlab {
             cache_bytes_used,
             cache_budget_bytes: self.cache_budget_bytes,
             cache_entries,
-            cache_hits: self.cache_hits.load(Ordering::Relaxed),
-            cache_misses: self.cache_misses.load(Ordering::Relaxed),
-            disk_reads: self.disk_reads.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(),
+            cache_misses: self.cache_misses.load(),
+            disk_reads: self.disk_reads.load(),
             puts: self.puts.load(Ordering::Relaxed),
             dedup_skips: self.dedup_skips.load(Ordering::Relaxed),
             recovered_from_scan: self.recovered_from_scan.load(Ordering::Relaxed),
@@ -901,7 +964,7 @@ impl CodeSlab {
                 .read_exact(&mut buf)
                 .map_err(|e| DbError::Io(IoError::Os(e)))?;
         }
-        self.disk_reads.fetch_add(1, Ordering::Relaxed);
+        self.disk_reads.inc();
 
         let rec_hash = H256(buf[0..32].try_into().unwrap());
         let rec_len = u32::from_le_bytes(buf[32..36].try_into().unwrap());
@@ -986,14 +1049,15 @@ fn append_encoded_record(buf: &mut Vec<u8>, code_hash: H256, payload: &[u8]) {
     buf.extend_from_slice(payload);
 }
 
-fn scan_and_recover_data_file(
+fn scan_and_recover_data_file_sharded(
     file: &mut File,
     file_len: u64,
-) -> Result<(HashMap<H256, CodeLoc, FastBuildHasher>, u64)> {
+) -> Result<(ShardedIndex, u64)> {
     file.seek(SeekFrom::Start(DATA_HEADER_LEN as u64))
         .map_err(|e| DbError::Io(IoError::Os(e)))?;
     let mut br = BufReader::with_capacity(1024 * 1024, file);
-    let mut map: HashMap<H256, CodeLoc, FastBuildHasher> = HashMap::with_hasher(FastBuildHasher);
+    let mut shards: [HashMap<H256, CodeLoc, FastBuildHasher>; CACHE_SHARDS] =
+        std::array::from_fn(|_| HashMap::with_hasher(FastBuildHasher));
     let mut offset = DATA_HEADER_LEN as u64;
     let mut rec_hdr = [0u8; RECORD_HEADER_LEN];
     let mut payload = Vec::new();
@@ -1026,16 +1090,18 @@ fn scan_and_recover_data_file(
             // Torn/corrupt tail record: truncate cleanly at `offset`.
             break;
         }
-        map.entry(code_hash).or_insert(CodeLoc { offset, len });
+        shards[CodeSlab::shard_idx(code_hash)]
+            .entry(code_hash)
+            .or_insert(CodeLoc { offset, len });
         offset += RECORD_HEADER_LEN as u64 + len as u64;
     }
-    Ok((map, offset))
+    Ok((shards, offset))
 }
 
-fn save_index_file(
+fn save_index_file_sharded(
     index_path: &Path,
     data_file_len: u64,
-    index: &HashMap<H256, CodeLoc, FastBuildHasher>,
+    shards: &[&HashMap<H256, CodeLoc, FastBuildHasher>],
 ) -> Result<()> {
     let mut tmp_os = index_path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
@@ -1048,11 +1114,12 @@ fn save_index_file(
         .open(&tmp_path)
         .map_err(|e| DbError::Io(IoError::Os(e)))?;
 
+    let total_entries: u64 = shards.iter().map(|s| s.len() as u64).sum();
     let mut hdr = [0u8; IDX_HEADER_LEN];
     hdr[0..8].copy_from_slice(IDX_MAGIC);
     hdr[8..12].copy_from_slice(&IDX_VERSION.to_le_bytes());
     hdr[16..24].copy_from_slice(&data_file_len.to_le_bytes());
-    hdr[24..32].copy_from_slice(&(index.len() as u64).to_le_bytes());
+    hdr[24..32].copy_from_slice(&total_entries.to_le_bytes());
 
     let mut crc = crc32c::crc32c(&hdr);
     {
@@ -1060,13 +1127,15 @@ fn save_index_file(
         bw.write_all(&hdr)
             .map_err(|e| DbError::Io(IoError::Os(e)))?;
         let mut entry = [0u8; IDX_ENTRY_LEN];
-        for (h, loc) in index {
-            entry[0..32].copy_from_slice(h.as_bytes());
-            entry[32..40].copy_from_slice(&loc.offset.to_le_bytes());
-            entry[40..44].copy_from_slice(&loc.len.to_le_bytes());
-            crc = crc32c::crc32c_append(crc, &entry);
-            bw.write_all(&entry)
-                .map_err(|e| DbError::Io(IoError::Os(e)))?;
+        for shard in shards {
+            for (h, loc) in *shard {
+                entry[0..32].copy_from_slice(h.as_bytes());
+                entry[32..40].copy_from_slice(&loc.offset.to_le_bytes());
+                entry[40..44].copy_from_slice(&loc.len.to_le_bytes());
+                crc = crc32c::crc32c_append(crc, &entry);
+                bw.write_all(&entry)
+                    .map_err(|e| DbError::Io(IoError::Os(e)))?;
+            }
         }
         bw.write_all(&crc.to_le_bytes())
             .map_err(|e| DbError::Io(IoError::Os(e)))?;
@@ -1086,10 +1155,10 @@ impl Drop for CodeSlab {
     }
 }
 
-fn try_load_index_file(
+fn try_load_index_file_sharded(
     index_path: &Path,
     expected_data_len: u64,
-) -> Option<HashMap<H256, CodeLoc, FastBuildHasher>> {
+) -> Option<ShardedIndex> {
     let file = File::open(index_path).ok()?;
     let idx_file_len = file.metadata().ok()?.len();
     if idx_file_len < (IDX_HEADER_LEN + 4) as u64 {
@@ -1108,15 +1177,19 @@ fn try_load_index_file(
     if data_len != expected_data_len {
         return None;
     }
-    let count = u64::from_le_bytes(hdr[24..32].try_into().ok()?) as usize;
-    let expected_idx_len = IDX_HEADER_LEN as u64 + (count as u64) * (IDX_ENTRY_LEN as u64) + 4;
+    let count_u64 = u64::from_le_bytes(hdr[24..32].try_into().ok()?);
+    let expected_idx_len = count_u64
+        .checked_mul(IDX_ENTRY_LEN as u64)?
+        .checked_add((IDX_HEADER_LEN + 4) as u64)?;
     if idx_file_len != expected_idx_len {
         return None;
     }
+    let count = usize::try_from(count_u64).ok()?;
 
     let mut crc = crc32c::crc32c(&hdr);
-    let mut map: HashMap<H256, CodeLoc, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(count, FastBuildHasher);
+    let per_shard_cap = count.div_ceil(CACHE_SHARDS);
+    let mut shards: [HashMap<H256, CodeLoc, FastBuildHasher>; CACHE_SHARDS] =
+        std::array::from_fn(|_| HashMap::with_capacity_and_hasher(per_shard_cap, FastBuildHasher));
     let mut entry = [0u8; IDX_ENTRY_LEN];
     for _ in 0..count {
         br.read_exact(&mut entry).ok()?;
@@ -1124,12 +1197,16 @@ fn try_load_index_file(
         let h = H256(entry[0..32].try_into().unwrap());
         let offset = u64::from_le_bytes(entry[32..40].try_into().ok()?);
         let len = u32::from_le_bytes(entry[40..44].try_into().ok()?);
-        if offset < DATA_HEADER_LEN as u64
-            || offset + RECORD_HEADER_LEN as u64 + len as u64 > expected_data_len
-        {
+        if (len as usize) > MAX_BYTECODE_LEN || offset < DATA_HEADER_LEN as u64 {
             return None;
         }
-        map.insert(h, CodeLoc { offset, len });
+        let rec_end = offset
+            .checked_add(RECORD_HEADER_LEN as u64)?
+            .checked_add(len as u64)?;
+        if rec_end > expected_data_len {
+            return None;
+        }
+        shards[CodeSlab::shard_idx(h)].insert(h, CodeLoc { offset, len });
     }
     let mut footer = [0u8; 4];
     br.read_exact(&mut footer).ok()?;
@@ -1137,5 +1214,5 @@ fn try_load_index_file(
     if stored_crc != crc {
         return None;
     }
-    Some(map)
+    Some(shards)
 }

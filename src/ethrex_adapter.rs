@@ -390,28 +390,10 @@ impl EthrexStateView {
     }
 
     /// Mirrors `ethrex_storage::StateView::account_states_batch`: hashes each 20-byte address
-    /// once and resolves all accounts, parallel-sharding across worker threads when `len > 16`
-    /// to overlap decode + cache lookups with `io_uring` page fetches.
+    /// once and resolves all accounts in ONE coalesced traversal (zero OS thread spawn overhead!).
     pub fn account_states_batch(&self, addresses: &[Address]) -> Batch<AccountState> {
-        if addresses.len() > 16 {
-            let shards = (addresses.len() / 16).clamp(2, 4);
-            let chunk_size = addresses.len().div_ceil(shards);
-            return std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(shards);
-                for chunk in addresses.chunks(chunk_size) {
-                    handles.push(scope.spawn(move || {
-                        let hashed: Vec<AccountHash> = chunk.iter().map(hash_address).collect();
-                        self.snapshot.multi_get_accounts(&hashed)
-                    }));
-                }
-                let mut out = Vec::with_capacity(addresses.len());
-                for h in handles {
-                    out.extend(h.join().expect("account_states_batch shard panic"));
-                }
-                out
-            });
-        }
-        self.account_states_batch_with_stats(addresses).0
+        let hashed: Vec<AccountHash> = addresses.iter().map(hash_address).collect();
+        self.snapshot.multi_get_accounts(&hashed)
     }
 
     pub fn account_states_batch_with_stats(
@@ -436,25 +418,10 @@ impl EthrexStateView {
     }
 
     /// Batched storage slot lookup by pre-hashed `(AccountHash, SlotHash)` pairs, scheduling
-    /// owner-account incarnation checks and storage-slot reads in the SAME physical traversal
-    /// and parallel-sharding across worker threads when `keys.len() > 16`.
+    /// owner-account incarnation checks and storage-slot reads in the SAME coalesced physical
+    /// traversal (zero OS thread spawn overhead!).
     #[inline]
     pub fn storage_slots_batch(&self, keys: &[(AccountHash, SlotHash)]) -> Batch<U256> {
-        if keys.len() > 16 {
-            let shards = (keys.len() / 16).clamp(2, 4);
-            let chunk_size = keys.len().div_ceil(shards);
-            return std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(shards);
-                for chunk in keys.chunks(chunk_size) {
-                    handles.push(scope.spawn(move || self.snapshot.multi_get_storage(chunk)));
-                }
-                let mut out = Vec::with_capacity(keys.len());
-                for h in handles {
-                    out.extend(h.join().expect("storage_slots_batch shard panic"));
-                }
-                out
-            });
-        }
         self.snapshot.multi_get_storage(keys)
     }
 
@@ -981,6 +948,10 @@ impl EthrexStateStore {
     #[inline]
     pub fn hot_subtree_cache_stats(&self) -> crate::hot_subtree_cache::HotStorageBucketStats {
         self.db.hot_subtree_cache_stats()
+    }
+
+    pub fn hot_state_cache_stats(&self) -> crate::hot_subtree_cache::HotStateBucketStats {
+        self.db.hot_state_cache_stats()
     }
 
     #[inline]

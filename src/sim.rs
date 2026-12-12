@@ -570,6 +570,12 @@ fn verify_durable_invariants_v2(
                     disk_slots.push((a, s, row));
                 }
                 KeyTag::StateMerkleAnchor if is_v6 => {
+                    if key.path.len() <= crate::merkle_v2::DEFAULT_STATE_ANCHOR_DEPTH {
+                        return Err(DbError::Io(crate::io::IoError::Injected(format!(
+                            "Format v6 physical_root StateMerkleAnchor {:?} has depth <= 3 (must live in merkle_root)",
+                            key.path
+                        ))));
+                    }
                     let sum = crate::merkle_v2::SubtreeSummary::decode_for_format(val, true)
                         .map_err(|e| DbError::Io(crate::io::IoError::Injected(format!("{e}"))))?;
                     if !sum.is_leaf_split() {

@@ -594,6 +594,7 @@ struct StreamingTreeBuilder<'a> {
     compact_v3: bool,
     compact_v5: bool,
     colocate_v6: bool,
+    allow_v6_markers: bool,
     skip_storage_owner_check: bool,
 
     next_id: Rc<Cell<PageId>>,
@@ -663,6 +664,7 @@ impl<'a> StreamingTreeBuilder<'a> {
             compact_v3,
             compact_v5,
             colocate_v6: false,
+            allow_v6_markers: false,
             skip_storage_owner_check,
             next_id,
             write_buf: Vec::with_capacity(write_batch_pages),
@@ -742,7 +744,12 @@ impl<'a> StreamingTreeBuilder<'a> {
             && self.leaf_current.encoded_bytes >= 3450
             && (key.tag == KeyTag::StateMerkleAnchor
                 || (key.tag == KeyTag::StorageMerkleAnchor && key.path.len() > 64));
-        if (!self.leaf_current.is_empty() && projected > self.leaf_target_bytes) || v6_anchor_flush
+        let keep_sole_owner_pair = self.colocate_v6
+            && self.leaf_current.entries.len() == 1
+            && is_colocated_owner_anchor_pair(&self.leaf_current.entries[0].0, &key)
+            && projected <= PAGE_SIZE;
+        if (!keep_sole_owner_pair && !self.leaf_current.is_empty() && projected > self.leaf_target_bytes)
+            || v6_anchor_flush
         {
             // Codex Astra P2 #1: Keep `(FlatAccount(acct), D=0 StorageMerkleAnchor(acct))` as an
             // indivisible packing unit so co-located root anchors always share the owner's 4 KiB page!
@@ -842,10 +849,16 @@ impl<'a> StreamingTreeBuilder<'a> {
                 }
             }
             KeyTag::StateMerkleAnchor => {
-                let _ = crate::merkle_v2::SubtreeSummary::decode(value)?;
+                let _ = crate::merkle_v2::SubtreeSummary::decode_for_format(
+                    value,
+                    self.allow_v6_markers,
+                )?;
             }
             KeyTag::StorageMerkleAnchor => {
-                let (row_gen, _) = crate::merkle_v2::SubtreeSummary::decode_storage(value)?;
+                let (row_gen, _) = crate::merkle_v2::SubtreeSummary::decode_storage_for_format(
+                    value,
+                    self.allow_v6_markers,
+                )?;
                 if !self.skip_storage_owner_check {
                     let acct = AccountHash(
                         key.path
@@ -1278,6 +1291,7 @@ where
         false,
     )?;
     flat_builder.colocate_v6 = true;
+    flat_builder.allow_v6_markers = true;
     let mut merkle_builder = StreamingTreeBuilder::new_with_shared_id(
         store,
         generation,
@@ -1288,6 +1302,7 @@ where
         Rc::clone(&shared_next_id),
         true,
     )?;
+    merkle_builder.allow_v6_markers = true;
     let mut flat_fanout = FanOutPage::empty(PageRef::NULL);
     let mut merkle_fanout = FanOutPage::empty(PageRef::NULL);
     let mut flat_bucket: Option<u8> = None;

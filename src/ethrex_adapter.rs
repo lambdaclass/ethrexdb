@@ -1451,6 +1451,7 @@ pub fn build_flat_block_update_from_account_updates(
         account: Option<Option<AccountState>>,
         wiped: bool,
         deleted_earlier: bool,
+        created_via_storage: bool,
         slots: HashMap<SlotHash, Option<U256>>,
     }
 
@@ -1465,6 +1466,7 @@ pub fn build_flat_block_update_from_account_updates(
                 account: None,
                 wiped: false,
                 deleted_earlier: false,
+                created_via_storage: false,
                 slots: HashMap::new(),
             }
         });
@@ -1473,6 +1475,7 @@ pub fn build_flat_block_update_from_account_updates(
             entry.account = Some(None);
             entry.wiped = true;
             entry.deleted_earlier = true;
+            entry.created_via_storage = false;
             entry.slots.clear();
             continue;
         }
@@ -1484,11 +1487,12 @@ pub fn build_flat_block_update_from_account_updates(
 
         if let Some(info) = upd.info {
             entry.account = Some(Some(info));
-        } else if entry.deleted_earlier
-            && matches!(entry.account, Some(None))
-            && !upd.added_storage.is_empty()
-        {
-            entry.account = Some(Some(AccountState::default()));
+        } else if !upd.added_storage.is_empty() {
+            if entry.deleted_earlier && matches!(entry.account, Some(None)) {
+                entry.account = Some(Some(AccountState::default()));
+            } else if entry.account.is_none() {
+                entry.created_via_storage = true;
+            }
         }
 
         for &(raw_slot, value) in &upd.added_storage {
@@ -1510,8 +1514,15 @@ pub fn build_flat_block_update_from_account_updates(
         if st.wiped && !matches!(st.account, Some(None)) {
             wiped_storages.push(acct);
         }
-        if !st.slots.is_empty() && !matches!(st.account, Some(None)) {
-            storage.push((acct, st.slots.into_iter().collect()));
+        if !matches!(st.account, Some(None)) {
+            if !st.slots.is_empty() {
+                storage.push((acct, st.slots.into_iter().collect()));
+            } else if st.created_via_storage && st.account.is_none() {
+                // Storage-only write followed by same-block `removed_storage = true`: preserve
+                // owner creation for an absent parent (while inheriting an existing parent's
+                // AccountState) via a no-op zero slot marker so ordered semantics match `StateDiff`.
+                storage.push((acct, vec![(SlotHash(H256::ZERO), None)]));
+            }
         }
     }
 

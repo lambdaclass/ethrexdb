@@ -6321,6 +6321,12 @@ impl Database {
                             v6_accts.push((a, row.storage_generation, row.account.storage_root, loc));
                         }
                         KeyTag::StateMerkleAnchor => {
+                            if key.path.len() <= DEFAULT_STATE_ANCHOR_DEPTH {
+                                return Err(DbError::Io(IoError::Injected(format!(
+                                    "scrub: Format v6 physical_root StateMerkleAnchor {:?} has depth <= 3 (must live in merkle_root)",
+                                    key.path
+                                ))));
+                            }
                             if merkle_keys.contains(&key) {
                                 return Err(DbError::Io(IoError::Injected(format!(
                                     "scrub: Format v6 cross-tree duplicate StateMerkleAnchor {:?}",
@@ -6914,7 +6920,7 @@ impl Database {
     /// live-incarnation storage slots (automatically garbage-collecting any orphaned pre-`SELFDESTRUCT`
     /// storage rows!) via a bounded `sync_channel(8)` directly into `bulk_load_v5_streaming`,
     /// verifies bit-identical canonical `state_root`, syncs, and publishes via atomic no-replace
-    /// `hard_link` into `dst_path`! Peak RAM is `O(max_single_contract_slots + max_d3_bucket_accounts)`.
+    /// `hard_link` into `dst_path`! Peak RAM is `O(max_d3_bucket_accounts_and_slots)`.
     pub fn migrate_to_v5(
         &self,
         dst_path: impl AsRef<Path>,
@@ -6926,7 +6932,7 @@ impl Database {
     /// Stream any live Format v2/v3/v4/v5/v6 database into a freshly compacted Format v6
     /// (`FORMAT_MAJOR_V6 = 6`, True Co-Located Leaf-Merkle) file with atomic no-replace publish
     /// and bit-identical Yellow Paper `state_root` verification! Peak RAM is
-    /// `O(max_single_contract_slots + max_d3_bucket_accounts)`.
+    /// `O(max_d3_bucket_accounts_and_slots)`.
     pub fn migrate_to_v6(
         &self,
         dst_path: impl AsRef<Path>,
@@ -12596,8 +12602,11 @@ fn update_storage_prefix_adaptive(
         let max_d = snap.storage_max_adaptive_depth();
 
         // Milestone 26: Direct in-RAM delta application for known `Empty` / `SingleLeaf` children
-        // (eliminating flat B+ tree range scans & disk reads completely!).
-        if let Some(SubtreeSummary::Empty) = existing {
+        // (gated on Format v6 where legacy `commit_block` is strictly rejected fail-closed, so
+        // inline Merkle anchors are 100% authoritative!).
+        if snap.is_format_v6()
+            && let Some(SubtreeSummary::Empty) = existing
+        {
             let live: Vec<(NibblePath, U256)> = sorted_muts
                 .iter()
                 .filter_map(|&(p, v)| v.map(|val| (p, val)))
@@ -12648,10 +12657,11 @@ fn update_storage_prefix_adaptive(
             }
             return Ok(summary);
         }
-        if let Some(SubtreeSummary::SingleLeaf {
-            key: base_key,
-            value_rlp: base_rlp,
-        }) = existing
+        if snap.is_format_v6()
+            && let Some(SubtreeSummary::SingleLeaf {
+                key: base_key,
+                value_rlp: base_rlp,
+            }) = existing
             && (sorted_muts.len() < thresh || depth >= max_d)
         {
             let mut merged: Vec<(NibblePath, Vec<u8>)> =
@@ -12850,8 +12860,10 @@ fn update_state_prefix_adaptive(
         let max_d = snap.state_max_adaptive_depth();
 
         // Milestone 26: Direct in-RAM delta application for known `Empty` / `SingleLeaf` children
-        // (eliminating flat B+ tree range scans & disk reads on ~50-65% of D=6/D=7 state buckets!).
-        if let Some(SubtreeSummary::Empty) = existing {
+        // (gated on Format v6 where legacy `commit_block` is strictly rejected fail-closed!).
+        if snap.is_format_v6()
+            && let Some(SubtreeSummary::Empty) = existing
+        {
             let live: Vec<(NibblePath, AccountState)> = sorted_muts
                 .iter()
                 .filter_map(|&(p, v)| v.map(|val| (p, val)))
@@ -12902,10 +12914,11 @@ fn update_state_prefix_adaptive(
             }
             return Ok(summary);
         }
-        if let Some(SubtreeSummary::SingleLeaf {
-            key: base_key,
-            value_rlp: base_rlp,
-        }) = existing
+        if snap.is_format_v6()
+            && let Some(SubtreeSummary::SingleLeaf {
+                key: base_key,
+                value_rlp: base_rlp,
+            }) = existing
             && (sorted_muts.len() < thresh || depth >= max_d)
         {
             let mut merged: Vec<(NibblePath, Vec<u8>)> =
@@ -16800,6 +16813,7 @@ struct StorageWorkItem {
     acct_state: AccountState,
     is_fresh_or_wiped: bool,
     parent_loc: StorageAnchorLoc,
+    root_was_colocated: bool,
     root_anchor: Option<SubtreeSummary>,
     sorted_muts: Vec<(NibblePath, Option<U256>)>,
 }
@@ -16872,7 +16886,7 @@ fn execute_storage_work_item(
             (sr, loc)
         }
     } else {
-        let was_colocated = snap.is_format_v6() && item.parent_loc == StorageAnchorLoc::CoLocated;
+        let was_colocated = item.root_was_colocated;
         let summary = update_storage_prefix_adaptive(
             snap,
             item.acct,
@@ -17163,6 +17177,9 @@ fn build_v2_inline_merkle_overlay(
     let mut slot_slice_refs: HashMap<AccountHash, SlotSliceRef, FastBuildHasher> =
         HashMap::with_capacity_and_hasher(update.storage.len(), FastBuildHasher);
     for (idx, (acct, slots)) in update.storage.iter().enumerate() {
+        if slots.is_empty() {
+            continue;
+        }
         total_slot_hint += slots.len();
         match slot_slice_refs.get_mut(acct) {
             None => {
@@ -17459,6 +17476,7 @@ fn build_v2_inline_merkle_overlay(
                 acct_state,
                 is_fresh_or_wiped,
                 parent_loc,
+                root_was_colocated: is_v6 && parent_loc == StorageAnchorLoc::CoLocated,
                 root_anchor: None,
                 sorted_muts,
             });
@@ -18259,6 +18277,7 @@ fn build_v2_inline_merkle_overlay(
                                 let (g, s) = SubtreeSummary::decode_storage_for_format(&bytes, true)?;
                                 if g == item.new_gen {
                                     item.root_anchor = Some(s);
+                                    item.root_was_colocated = true;
                                     continue;
                                 }
                             }
@@ -18364,10 +18383,11 @@ fn build_v2_inline_merkle_overlay(
                     }
                     let (item_idx, expected_gen) = coloc_item_indices[i];
                     match res {
-                        Ok(Some(bytes)) => match SubtreeSummary::decode_storage(bytes) {
+                        Ok(Some(bytes)) => match SubtreeSummary::decode_storage_for_format(bytes, true) {
                             Ok((g, s)) => {
                                 if g == expected_gen {
                                     storage_work[item_idx].root_anchor = Some(s);
+                                    storage_work[item_idx].root_was_colocated = true;
                                 }
                             }
                             Err(e) => first_err = Some(DbError::from(e)),
@@ -18527,8 +18547,7 @@ fn build_v2_inline_merkle_overlay(
                         acct: item.acct,
                         new_gen: item.new_gen,
                         acct_state: item.acct_state,
-                        root_was_colocated: is_v6
-                            && item.parent_loc == StorageAnchorLoc::CoLocated,
+                        root_was_colocated: item.root_was_colocated,
                         children,
                         anchors: hit_anchors,
                     });

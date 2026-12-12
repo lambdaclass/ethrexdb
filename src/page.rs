@@ -2570,32 +2570,40 @@ impl<'a> KvPageView<'a> {
         let prefix_len = self.prefix.len();
         if (meta & DATA_V5_FLAG_OWNER_DICT) != 0 {
             let ow_off = self.owner_dict_start + (aux_byte as usize) * self.owner_suffix_bytes;
-            let acct_path = if (prefix_len & 1) == 0 {
+            if (prefix_len & 1) == 0 {
                 let p_bytes = prefix_len >> 1;
-                let mut acct_bytes = [0u8; 32];
-                acct_bytes[..p_bytes].copy_from_slice(&self.prefix.packed_bytes()[..p_bytes]);
-                acct_bytes[p_bytes..32]
+                let mut full_bytes = [0u8; 64];
+                full_bytes[..p_bytes].copy_from_slice(&self.prefix.packed_bytes()[..p_bytes]);
+                full_bytes[p_bytes..32]
                     .copy_from_slice(&b[ow_off..ow_off + self.owner_suffix_bytes]);
-                NibblePath::from_packed_checked(&acct_bytes, 64).unwrap()
+                let path = if tag == KeyTag::FlatAccount {
+                    NibblePath::from_packed_in_buf(full_bytes, 64).unwrap()
+                } else {
+                    full_bytes[32..64].copy_from_slice(&b[cell_offset..cell_offset + 32]);
+                    NibblePath::from_bytes_64(full_bytes)
+                };
+                DbKey { path, tag }
             } else {
                 let ow_suffix = NibblePath::from_packed_checked(
                     &b[ow_off..ow_off + self.owner_suffix_bytes],
                     64 - prefix_len,
                 )
                 .unwrap();
-                self.prefix.concat(&ow_suffix).unwrap()
-            };
-            if tag == KeyTag::FlatAccount {
-                DbKey {
-                    path: acct_path,
-                    tag,
+                let acct_path = self.prefix.concat(&ow_suffix).unwrap();
+                if tag == KeyTag::FlatAccount {
+                    DbKey {
+                        path: acct_path,
+                        tag,
+                    }
+                } else {
+                    let mut full_bytes = [0u8; 64];
+                    full_bytes[..32].copy_from_slice(&acct_path.packed_bytes()[..32]);
+                    full_bytes[32..64].copy_from_slice(&b[cell_offset..cell_offset + 32]);
+                    DbKey {
+                        path: NibblePath::from_bytes_64(full_bytes),
+                        tag,
+                    }
                 }
-            } else {
-                let mut full_bytes = [0u8; 64];
-                full_bytes[..32].copy_from_slice(&acct_path.packed_bytes()[..32]);
-                full_bytes[32..64].copy_from_slice(&b[cell_offset..cell_offset + 32]);
-                let path = NibblePath::from_packed_checked(&full_bytes, 128).unwrap();
-                DbKey { path, tag }
             }
         } else {
             let suffix_nibbles = match tag {
@@ -2612,9 +2620,11 @@ impl<'a> KvPageView<'a> {
                 full_bytes[..p_bytes].copy_from_slice(&self.prefix.packed_bytes()[..p_bytes]);
                 full_bytes[p_bytes..total_bytes]
                     .copy_from_slice(&b[cell_offset..cell_offset + suffix_bytes]);
-                let path =
-                    NibblePath::from_packed_checked(&full_bytes[..total_bytes], total_nibbles)
-                        .unwrap();
+                let path = if total_nibbles == 128 {
+                    NibblePath::from_bytes_64(full_bytes)
+                } else {
+                    NibblePath::from_packed_in_buf(full_bytes, total_nibbles).unwrap()
+                };
                 DbKey { path, tag }
             } else {
                 let suffix = NibblePath::from_packed_checked(

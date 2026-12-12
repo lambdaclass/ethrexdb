@@ -242,8 +242,8 @@ impl CommitOverlay {
             .iter()
             .filter(|(_, s)| s.inline_children().is_some())
             .count();
-        total += (l3_splits + self.state_anchors_decoded.len()) * 1152;
-        total += self.storage_anchors_decoded.len() * 1184;
+        total += (l3_splits + self.state_anchors_decoded.len()) * 1856;
+        total += self.storage_anchors_decoded.len() * 1888;
         total += self.account_anchor_locs.len() * 40;
         total
     }

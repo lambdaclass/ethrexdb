@@ -336,7 +336,7 @@ fn exhaustive_root_page_v4_single_bit_flip_crc_detection_and_wire_tag5() {
     let mut children = [const { SubtreeSummary::Empty }; 16];
     children[0] = SubtreeSummary::SingleLeaf {
         key: NibblePath::from_h256(&keccak256(b"leaf-0")),
-        value_rlp: vec![0x81, 0x42],
+        value_rlp: ethrexdb::merkle_v2::SmallRlp::from_slice(&[0x81, 0x42]),
     };
     children[7] = SubtreeSummary::SplitBranchAt {
         branch_path: NibblePath::from_nibbles(&[0x7]).unwrap(),

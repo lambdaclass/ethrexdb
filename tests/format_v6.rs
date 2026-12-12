@@ -2628,7 +2628,7 @@ fn milestone35_o1_pin_table_coloc_skip_d0_fusion_and_state_first_drain() {
     let p0 = NibblePath::empty();
     let dummy_sum = SubtreeSummary::SingleLeaf {
         key: NibblePath::from_account(test_acct("m35-leaf")),
-        value_rlp: vec![0x81, 0x42],
+        value_rlp: ethrexdb::merkle_v2::SmallRlp::from_slice(&[0x81, 0x42]),
     };
     let initial_pinned: Vec<AccountHash> = (0..16)
         .map(|i| test_acct(&format!("m35-pin-{i}")))
@@ -2907,7 +2907,7 @@ fn milestone37_steal_lpt_d2_threshold8_and_tier_full_pin_cache() {
     let p3 = NibblePath::from_nibbles(&[1, 2, 3]).unwrap();
     let dummy_sum = SubtreeSummary::SingleLeaf {
         key: NibblePath::from_account(test_acct("m37-leaf")),
-        value_rlp: vec![0x81, 0x77],
+        value_rlp: ethrexdb::merkle_v2::SmallRlp::from_slice(&[0x81, 0x77]),
     };
     let accts: Vec<AccountHash> = (0..20)
         .map(|i| test_acct(&format!("m37-acct-{i}")))
@@ -3165,7 +3165,7 @@ fn milestone39_early_wave_eoa_parallel_stor_deep_seeds_and_layered_root() {
     let (p_del, s_del) = make_acct("m39-del", 0xA, 0xB, 0xC, 5);
     let single = |p: NibblePath, st: AccountState| SubtreeSummary::SingleLeaf {
         key: p,
-        value_rlp: st.encode_rlp(),
+        value_rlp: ethrexdb::merkle_v2::SmallRlp::from_vec(st.encode_rlp()),
     };
     base_l3[0x123] = single(p_keep, s_keep);
     base_l3[0xABC] = single(p_del, s_del);
@@ -4489,4 +4489,116 @@ fn milestone44_lockfree_upper_pin_and_zero_alloc_single_child_range_scan() {
         matches!(dec, Err(ethrexdb::page::PageError::InvalidTreeLevel(u8::MAX))),
         "FanOutPageView::decode must reject u8::MAX child level, got {dec:?}"
     );
+}
+
+#[test]
+fn milestone45_small_rlp_stack_decode_owned_unwrap_and_v5_key_at() {
+    use ethrexdb::merkle_v2::{SmallRlp, SubtreeSummary, compute_summary_from_sorted_slots};
+    use ethrexdb::page::{KvPageView, PageRef, encode_data_page_for_format};
+    use ethrexdb::key::{DbKey, NibblePath};
+
+    // 1. SmallRlp inline/heap boundary (0, 33, 38 -> inline; 39, 96 -> heap) & SubtreeSummary size!
+    assert!(std::mem::size_of::<SubtreeSummary>() <= 112);
+    for len in [0usize, 1, 33, 38] {
+        let bytes: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(7)).collect();
+        let s = SmallRlp::from_slice(&bytes);
+        assert!(s.is_inline(), "len={len} must be inline");
+        assert_eq!(s.heap_bytes(), 0);
+        assert_eq!(s.as_slice(), bytes.as_slice());
+        assert_eq!(s, SmallRlp::from_vec(bytes.clone()));
+    }
+    for len in [39usize, 70, 110] {
+        let bytes: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(13)).collect();
+        let s = SmallRlp::from_slice(&bytes);
+        assert!(!s.is_inline(), "len={len} must spill to Heap");
+        assert_eq!(s.heap_bytes(), len);
+        assert_eq!(s.as_slice(), bytes.as_slice());
+        assert_eq!(s, SmallRlp::from_vec(bytes.clone()));
+    }
+
+    // 2. Storage SingleLeaf is 100% inline for max U256 (U256::MAX = 33-byte RLP!) & roundtrips
+    //    through wire tag 4 and wire tag 5 stack-decoded SplitBranch16 + into_inline_children_owned!
+    let slot_p = NibblePath::from_h256(&keccak256(b"m45-max-u256-slot"));
+    let max_u256 = U256([0xFF; 32]);
+    let s_leaf = compute_summary_from_sorted_slots(&[(slot_p, max_u256)]);
+    match &s_leaf {
+        SubtreeSummary::SingleLeaf { value_rlp, .. } => {
+            assert!(value_rlp.is_inline(), "max U256 storage RLP must stay inline");
+            assert_eq!(value_rlp.len(), 33);
+        }
+        other => panic!("expected SingleLeaf, got {other:?}"),
+    }
+    let mut children = [const { SubtreeSummary::Empty }; 16];
+    children[0] = s_leaf.clone();
+    children[1] = SubtreeSummary::SingleLeaf {
+        key: NibblePath::from_h256(&keccak256(b"m45-acct-leaf")),
+        value_rlp: SmallRlp::from_vec(vec![0xF8; 88]),
+    };
+    let s16 = SubtreeSummary::SplitBranch16 {
+        branch_path: NibblePath::empty(),
+        branch_ref: ethrexdb::merkle_v2::MptChildRef::Hash(keccak256(b"m45-s16")),
+        children: Arc::new(children),
+    };
+    for enc in [s16.encode(), s16.encode_v4()] {
+        let dec = SubtreeSummary::decode_for_format(&enc, true).unwrap();
+        assert_eq!(dec, s16);
+        let unwrapped = dec.into_inline_children_owned().expect("SplitBranch16 children");
+        assert_eq!(unwrapped[0], s_leaf);
+        assert_eq!(unwrapped[1].encode(), s16.inline_children().unwrap()[1].encode());
+    }
+
+    // 3. DataV5 `key_at` exact parity across BOTH even-prefix (owner_dict + non-dict) AND
+    //    odd-prefix (owner_dict + non-dict) pages!
+    for odd_prefix in [false, true] {
+        let mut a1 = [0x42u8; 32];
+        let mut a2 = [0x42u8; 32];
+        if odd_prefix {
+            // Differ at nibble 5 (low nibble of byte 2) -> prefix_len = 5 (odd)!
+            a1[2] = 0x31;
+            a2[2] = 0x39;
+        } else {
+            // Differ at nibble 4 (high nibble of byte 2) -> prefix_len = 4 (even)!
+            a1[2] = 0x10;
+            a2[2] = 0x90;
+        }
+        let h1 = AccountHash(ethrexdb::H256(a1));
+        let h2 = AccountHash(ethrexdb::H256(a2));
+        let mut rows: Vec<(DbKey, Vec<u8>)> = vec![
+            (DbKey::flat_account(h1), vec![1u8; 40]),
+            (DbKey::flat_storage(h1, test_slot("m45-s1")), vec![2u8; 40]),
+            (DbKey::flat_storage(h1, test_slot("m45-s2")), vec![3u8; 40]),
+            (DbKey::flat_account(h2), vec![4u8; 40]),
+        ];
+        rows.sort_by_key(|(k, _)| *k);
+        let refs: Vec<(DbKey, &[u8])> = rows.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        let pref = PageRef::new(7, 1);
+        let page = encode_data_page_for_format(true, pref, &refs).unwrap();
+        let view = KvPageView::decode(&page, Some(pref), None, Some(10)).unwrap();
+        assert_eq!(view.len(), rows.len());
+        for (i, (exp_k, _)) in rows.iter().enumerate() {
+            assert_eq!(view.key_at(i), *exp_k, "odd_prefix={odd_prefix} idx={i}");
+        }
+    }
+
+    // 4. Nested SplitBranch16 children (wire tag 4 or 5 inside a SplitBranch16 child) must fail
+    //    closed with `CodecError::MalformedRlp` without stack recursion!
+    let inner_tag5 = s16.encode_v4();
+    let mut nested_tag5 = vec![5u8, 0u8, 0u8];
+    nested_tag5.extend_from_slice(&[0xAB; 32]); // branch_ref Hash
+    nested_tag5.push(3u8); // ctag 3 = general child
+    nested_tag5.extend_from_slice(&(inner_tag5.len() as u16).to_le_bytes());
+    nested_tag5.extend_from_slice(&inner_tag5);
+    nested_tag5.extend(std::iter::repeat_n(0u8, 15));
+    assert!(SubtreeSummary::decode_for_format(&nested_tag5, true).is_err());
+
+    let inner_tag4 = s16.encode();
+    let mut nested_tag4 = vec![4u8, 0u8, 0u8];
+    nested_tag4.extend_from_slice(&[0xCD; 32]);
+    nested_tag4.extend_from_slice(&(inner_tag4.len() as u16).to_le_bytes());
+    nested_tag4.extend_from_slice(&inner_tag4);
+    for _ in 0..15 {
+        nested_tag4.extend_from_slice(&1u16.to_le_bytes());
+        nested_tag4.push(0u8);
+    }
+    assert!(SubtreeSummary::decode_for_format(&nested_tag4, true).is_err());
 }

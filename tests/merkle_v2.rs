@@ -194,7 +194,7 @@ fn inline_merkle_edge_cases_match_yellow_paper_oracle_bit_for_bit() {
     // 3. SubtreeSummary encode/decode roundtrip (Empty, SingleLeaf, BranchAt Hash & Inline)
     let leaf = SubtreeSummary::SingleLeaf {
         key: NibblePath::from_h256(&keccak256(b"leaf-key")),
-        value_rlp: vec![1, 2, 3, 4, 5],
+        value_rlp: ethrexdb::merkle_v2::SmallRlp::from_slice(&[1, 2, 3, 4, 5]),
     };
     assert_eq!(SubtreeSummary::decode(&leaf.encode()).unwrap(), leaf);
     let (sg, dec_leaf) = SubtreeSummary::decode_storage(&leaf.encode_storage(7)).unwrap();

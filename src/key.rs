@@ -410,6 +410,29 @@ impl NibblePath {
         Self { len: 64, bytes }
     }
 
+    /// Infallible zero-copy constructor for a full 128-nibble (`64`-byte) storage key path.
+    #[inline]
+    pub const fn from_bytes_64(bytes: [u8; 64]) -> Self {
+        Self { len: 128, bytes }
+    }
+
+    /// Zero-copy constructor moving a pre-zeroed `[u8; 64]` buffer directly into `NibblePath`.
+    #[inline]
+    pub fn from_packed_in_buf(bytes: [u8; 64], nibble_len: usize) -> Result<Self, KeyError> {
+        if nibble_len > 128 {
+            return Err(KeyError::PathTooLong(nibble_len));
+        }
+        let expected = nibble_len.div_ceil(2);
+        if (nibble_len & 1) == 1 && (bytes[expected - 1] & 0x0f) != 0 {
+            return Err(KeyError::NonZeroOddPadding);
+        }
+        debug_assert!(bytes[expected..].iter().all(|&x| x == 0));
+        Ok(Self {
+            len: nibble_len as u8,
+            bytes,
+        })
+    }
+
     #[inline]
     pub fn from_account(a: AccountHash) -> Self {
         Self::from_h256(&a.0)

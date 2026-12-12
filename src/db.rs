@@ -13461,9 +13461,9 @@ fn update_storage_prefix_adaptive(
     let depth = prefix.len();
     let mut preloaded_contained_mask = 0u16;
     let mut preloaded_base_slots: Vec<(NibblePath, U256)> = Vec::new();
-    let owned_existing;
-    let existing: Option<&SubtreeSummary> = match known_existing {
-        Some(opt) => opt,
+    let mut owned_existing: Option<SubtreeSummary> = None;
+    let is_split = match known_existing {
+        Some(opt) => opt.is_some_and(SubtreeSummary::is_split),
         None => {
             if was_colocated && snap.is_format_v6() {
                 match lookup_storage_anchor_colocated_in_overlays_with_bloom(
@@ -13476,9 +13476,7 @@ fn update_storage_prefix_adaptive(
                         let (g, s) = SubtreeSummary::decode_storage_for_format(&bytes, true)?;
                         owned_existing = (g == expected_gen).then_some(s);
                     }
-                    OverlayHit::Resolved(None) => {
-                        owned_existing = None;
-                    }
+                    OverlayHit::Resolved(None) => {}
                     OverlayHit::Fallthrough => {
                         let mut slices = [(0usize, NibblePath::empty(), 0usize, 0usize); 16];
                         let mut slen = 0usize;
@@ -13516,11 +13514,11 @@ fn update_storage_prefix_adaptive(
                     prefetched,
                 )?;
             }
-            owned_existing.as_ref()
+            owned_existing.as_ref().is_some_and(SubtreeSummary::is_split)
         }
     };
 
-    if existing.is_some_and(SubtreeSummary::is_split) {
+    if is_split {
         let mut dirty_slices = [(0usize, NibblePath::empty(), 0usize, 0usize); 16];
         let mut dirty_len = 0usize;
         let mut cursor = 0usize;
@@ -13536,11 +13534,19 @@ fn update_storage_prefix_adaptive(
             }
         }
 
-        let (mut children, upgraded_from_legacy) =
-            if let Some(inline) = existing.and_then(SubtreeSummary::inline_children) {
-                // Fast path: ALL 16 child summaries are already inline in `SplitBranch16`!
-                (inline.clone(), false)
-            } else {
+        let (mut children, upgraded_from_legacy) = if let Some(ch) = owned_existing
+            .take()
+            .and_then(SubtreeSummary::into_inline_children_owned)
+        {
+            // Milestone 45: Zero-clone move out of uniquely owned freshly decoded `Arc`!
+            (ch, false)
+        } else if let Some(inline) = known_existing
+            .flatten()
+            .and_then(SubtreeSummary::inline_children)
+        {
+            // Fast path: ALL 16 child summaries are already inline in `SplitBranch16`!
+            (inline.clone(), false)
+        } else {
                 // Legacy `SplitBranchAt` (wire tag 3): batch-load clean siblings & upgrade.
                 let mut ch: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
                 let mut clean_siblings: Vec<(usize, NibblePath)> = Vec::with_capacity(16);
@@ -13658,6 +13664,10 @@ fn update_storage_prefix_adaptive(
             out_anchors,
         ))
     } else {
+        let existing: Option<&SubtreeSummary> = match known_existing {
+            Some(opt) => opt,
+            None => owned_existing.as_ref(),
+        };
         let thresh = snap.storage_split_threshold();
         let max_d = snap.storage_max_adaptive_depth();
 
@@ -13733,7 +13743,7 @@ fn update_storage_prefix_adaptive(
             let mut buf = [0u8; 33];
             for &(mp, mv) in sorted_muts {
                 if !base_emitted && *base_key < mp {
-                    merged.push((*base_key, base_rlp.clone()));
+                    merged.push((*base_key, base_rlp.to_vec()));
                     base_emitted = true;
                 }
                 if !base_emitted && *base_key == mp {
@@ -13745,7 +13755,7 @@ fn update_storage_prefix_adaptive(
                 }
             }
             if !base_emitted {
-                merged.push((*base_key, base_rlp.clone()));
+                merged.push((*base_key, base_rlp.to_vec()));
             }
             let summary = crate::merkle_v2::compute_summary_from_sorted_flat(&merged);
             if depth == 0 {
@@ -13835,9 +13845,9 @@ fn update_state_prefix_adaptive(
     let depth = prefix.len();
     let mut preloaded_contained_mask = 0u16;
     let mut preloaded_base_accts: Vec<(NibblePath, AccountState)> = Vec::new();
-    let owned_existing;
-    let existing: Option<&SubtreeSummary> = match known_summary {
-        Some(s) => Some(s),
+    let mut owned_existing: Option<SubtreeSummary> = None;
+    let is_split = match known_summary {
+        Some(s) => s.is_split(),
         None => {
             if was_colocated && snap.is_format_v6() {
                 match lookup_state_anchor_colocated_in_overlays_with_bloom(
@@ -13848,9 +13858,7 @@ fn update_state_prefix_adaptive(
                     OverlayHit::Resolved(Some(bytes)) => {
                         owned_existing = Some(SubtreeSummary::decode_for_format(&bytes, true)?);
                     }
-                    OverlayHit::Resolved(None) => {
-                        owned_existing = None;
-                    }
+                    OverlayHit::Resolved(None) => {}
                     OverlayHit::Fallthrough => {
                         let mut slices = [(0usize, NibblePath::empty(), 0usize, 0usize); 16];
                         let mut slen = 0usize;
@@ -13877,11 +13885,11 @@ fn update_state_prefix_adaptive(
                 owned_existing =
                     lookup_state_anchor_v2_routed(snap, prefix, was_colocated, prefetched)?;
             }
-            owned_existing.as_ref()
+            owned_existing.as_ref().is_some_and(SubtreeSummary::is_split)
         }
     };
 
-    if existing.is_some_and(SubtreeSummary::is_split) {
+    if is_split {
         let mut dirty_slices = [(0usize, NibblePath::empty(), 0usize, 0usize); 16];
         let mut dirty_len = 0usize;
         let mut cursor = 0usize;
@@ -13897,11 +13905,16 @@ fn update_state_prefix_adaptive(
             }
         }
 
-        let (mut children, upgraded_from_legacy) =
-            if let Some(inline) = existing.and_then(SubtreeSummary::inline_children) {
-                // Fast path: ALL 16 child summaries are already inline in `SplitBranch16`!
-                (inline.clone(), false)
-            } else {
+        let (mut children, upgraded_from_legacy) = if let Some(ch) = owned_existing
+            .take()
+            .and_then(SubtreeSummary::into_inline_children_owned)
+        {
+            // Milestone 45: Zero-clone move out of uniquely owned freshly decoded `Arc`!
+            (ch, false)
+        } else if let Some(inline) = known_summary.and_then(SubtreeSummary::inline_children) {
+            // Fast path: ALL 16 child summaries are already inline in `SplitBranch16`!
+            (inline.clone(), false)
+        } else {
                 // Legacy `SplitBranchAt` (wire tag 3): batch-load clean siblings & upgrade.
                 let mut ch: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
                 let mut clean_siblings: Vec<(usize, NibblePath)> = Vec::with_capacity(16);
@@ -14008,6 +14021,7 @@ fn update_state_prefix_adaptive(
             out_anchors,
         ))
     } else {
+        let existing: Option<&SubtreeSummary> = known_summary.or(owned_existing.as_ref());
         let thresh = snap.state_split_threshold();
         let max_d = snap.state_max_adaptive_depth();
 
@@ -14081,7 +14095,7 @@ fn update_state_prefix_adaptive(
             let mut base_emitted = false;
             for &(mp, mv) in sorted_muts {
                 if !base_emitted && *base_key < mp {
-                    merged.push((*base_key, base_rlp.clone()));
+                    merged.push((*base_key, base_rlp.to_vec()));
                     base_emitted = true;
                 }
                 if !base_emitted && *base_key == mp {
@@ -14092,7 +14106,7 @@ fn update_state_prefix_adaptive(
                 }
             }
             if !base_emitted {
-                merged.push((*base_key, base_rlp.clone()));
+                merged.push((*base_key, base_rlp.to_vec()));
             }
             let summary = crate::merkle_v2::compute_summary_from_sorted_flat(&merged);
             if depth == DEFAULT_STATE_ANCHOR_DEPTH {

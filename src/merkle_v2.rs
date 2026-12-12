@@ -164,6 +164,109 @@ impl InlineBranchNode {
     }
 }
 
+/// Inline-first immutable RLP byte buffer for [`SubtreeSummary::SingleLeaf`].
+///
+/// Stores up to `38` bytes inline with ZERO heap allocation (covering **100%** of all Ethereum
+/// storage slot RLP payloads, which are `<= 33` bytes!) and falls back to compact `Box<[u8]>` for
+/// longer account RLPs (`70..=110` bytes). Fits completely inside [`SubtreeSummary`]'s existing
+/// `112`-byte enum footprint (`sizeof(SubtreeSummary)` stays `<= 112` bytes!).
+#[derive(Clone, Debug)]
+pub struct SmallRlp(SmallRlpRepr);
+
+#[derive(Clone, Debug)]
+enum SmallRlpRepr {
+    Inline { len: u8, bytes: [u8; 38] },
+    Heap(Box<[u8]>),
+}
+
+impl SmallRlp {
+    /// Maximum byte length stored inline without heap allocation (`38 >= 33` max U256 RLP).
+    pub const INLINE_CAP: usize = 38;
+
+    #[inline]
+    pub fn from_slice(src: &[u8]) -> Self {
+        if src.len() <= Self::INLINE_CAP {
+            let mut bytes = [0u8; Self::INLINE_CAP];
+            bytes[..src.len()].copy_from_slice(src);
+            Self(SmallRlpRepr::Inline {
+                len: src.len() as u8,
+                bytes,
+            })
+        } else {
+            Self(SmallRlpRepr::Heap(src.into()))
+        }
+    }
+
+    #[inline]
+    pub fn from_vec(v: Vec<u8>) -> Self {
+        if v.len() <= Self::INLINE_CAP {
+            Self::from_slice(&v)
+        } else {
+            Self(SmallRlpRepr::Heap(v.into_boxed_slice()))
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.0 {
+            SmallRlpRepr::Inline { len, bytes } => &bytes[..*len as usize],
+            SmallRlpRepr::Heap(b) => b,
+        }
+    }
+
+    #[inline]
+    pub fn is_inline(&self) -> bool {
+        matches!(self.0, SmallRlpRepr::Inline { .. })
+    }
+
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        match &self.0 {
+            SmallRlpRepr::Inline { .. } => 0,
+            SmallRlpRepr::Heap(b) => b.len(),
+        }
+    }
+}
+
+impl std::ops::Deref for SmallRlp {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for SmallRlp {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for SmallRlp {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SmallRlp {}
+
+impl From<Vec<u8>> for SmallRlp {
+    #[inline]
+    fn from(v: Vec<u8>) -> Self {
+        Self::from_vec(v)
+    }
+}
+
+impl From<&[u8]> for SmallRlp {
+    #[inline]
+    fn from(s: &[u8]) -> Self {
+        Self::from_slice(s)
+    }
+}
+
 /// Exact, closed-form monoidal Merkle summary for ALL flat keys sharing a prefix `p`.
 ///
 /// Combining 16 child `SubtreeSummary` values at prefix `p` produces the exact parent
@@ -177,7 +280,7 @@ pub enum SubtreeSummary {
     /// Exactly 1 live key `(full_64_nibble_key, canonical_value_rlp)` under this prefix.
     SingleLeaf {
         key: NibblePath,
-        value_rlp: Vec<u8>,
+        value_rlp: SmallRlp,
     },
     /// At least 2 live keys under this prefix whose topmost Ethereum MPT Branch sits at
     /// `branch_path` (`branch_path.len() >= prefix.len()`) with exact Branch reference `branch_ref`.
@@ -213,6 +316,8 @@ pub enum SubtreeSummary {
         children: Arc<[SubtreeSummary; 16]>,
     },
 }
+
+const _: () = assert!(std::mem::size_of::<SubtreeSummary>() <= 112);
 
 impl SubtreeSummary {
     #[inline]
@@ -255,6 +360,19 @@ impl SubtreeSummary {
     pub fn inline_children_arc(&self) -> Option<Arc<[SubtreeSummary; 16]>> {
         match self {
             Self::SplitBranch16 { children, .. } => Some(Arc::clone(children)),
+            _ => None,
+        }
+    }
+
+    /// Milestone 45: Move all 16 inline children out of `Arc<[SubtreeSummary; 16]>` in-place when
+    /// uniquely owned (`strong_count == 1`, e.g., freshly decoded co-located or disk anchors!),
+    /// falling back to cloning only when shared with a live cache entry.
+    #[inline]
+    pub fn into_inline_children_owned(self) -> Option<[SubtreeSummary; 16]> {
+        match self {
+            Self::SplitBranch16 { children, .. } => {
+                Some(Arc::try_unwrap(children).unwrap_or_else(|a| (*a).clone()))
+            }
             _ => None,
         }
     }
@@ -643,7 +761,7 @@ impl SubtreeSummary {
                 }
                 Ok(Self::SingleLeaf {
                     key,
-                    value_rlp: input[35..expected].to_vec(),
+                    value_rlp: SmallRlp::from_slice(&input[35..expected]),
                 })
             }
             2..=6 => {
@@ -701,8 +819,9 @@ impl SubtreeSummary {
                     if branch_path.len() >= 64 {
                         return Err(CodecError::MalformedRlp("SplitBranch16 v4 depth >= 64"));
                     }
-                    let mut children_vec: Vec<SubtreeSummary> = Vec::with_capacity(16);
-                    for i in 0..16u8 {
+                    let mut arr: [SubtreeSummary; 16] = std::array::from_fn(|_| Self::Empty);
+                    for (idx, slot) in arr.iter_mut().enumerate() {
+                        let i = idx as u8;
                         if pos >= input.len() {
                             return Err(CodecError::Truncated {
                                 expected: pos + 1,
@@ -712,7 +831,7 @@ impl SubtreeSummary {
                         let ctag = input[pos];
                         pos += 1;
                         match ctag {
-                            0 => children_vec.push(Self::Empty),
+                            0 => {}
                             1 | 2 | 4 => {
                                 if ctag == 4 && !allow_v6 {
                                     return Err(CodecError::MalformedRlp(
@@ -732,22 +851,22 @@ impl SubtreeSummary {
                                 cpath
                                     .push(i)
                                     .map_err(|_| CodecError::MalformedRlp("v4 child path overflow"))?;
-                                if ctag == 1 {
-                                    children_vec.push(Self::BranchAt {
+                                *slot = if ctag == 1 {
+                                    Self::BranchAt {
                                         branch_path: cpath,
                                         branch_ref: MptChildRef::Hash(H256(h)),
-                                    });
+                                    }
                                 } else if ctag == 2 {
-                                    children_vec.push(Self::SplitBranchAt {
+                                    Self::SplitBranchAt {
                                         branch_path: cpath,
                                         branch_ref: MptChildRef::Hash(H256(h)),
-                                    });
+                                    }
                                 } else {
-                                    children_vec.push(Self::CoLocatedSplitBranchAt {
+                                    Self::CoLocatedSplitBranchAt {
                                         branch_path: cpath,
                                         branch_ref: MptChildRef::Hash(H256(h)),
-                                    });
-                                }
+                                    }
+                                };
                             }
                             3 => {
                                 if pos + 2 > input.len() {
@@ -765,7 +884,13 @@ impl SubtreeSummary {
                                         actual: input.len(),
                                     });
                                 }
-                                children_vec.push(Self::decode_for_format(&input[pos..pos + clen], allow_v6)?);
+                                let child_slice = &input[pos..pos + clen];
+                                if matches!(child_slice.first(), Some(4 | 5)) {
+                                    return Err(CodecError::MalformedRlp(
+                                        "nested SplitBranch16 child forbidden",
+                                    ));
+                                }
+                                *slot = Self::decode_for_format(child_slice, allow_v6)?;
                                 pos += clen;
                             }
                             _ => {
@@ -778,15 +903,14 @@ impl SubtreeSummary {
                     if input.len() > pos {
                         return Err(CodecError::TrailingBytes(input.len() - pos));
                     }
-                    let arr: [SubtreeSummary; 16] = children_vec.try_into().expect("16 children");
                     Ok(Self::SplitBranch16 {
                         branch_path,
                         branch_ref,
                         children: Arc::new(arr),
                     })
                 } else if kind_tag == 4 {
-                    let mut children_vec: Vec<SubtreeSummary> = Vec::with_capacity(16);
-                    for _ in 0..16 {
+                    let mut arr: [SubtreeSummary; 16] = std::array::from_fn(|_| Self::Empty);
+                    for slot in &mut arr {
                         if pos + 2 > input.len() {
                             return Err(CodecError::Truncated {
                                 expected: pos + 2,
@@ -801,13 +925,18 @@ impl SubtreeSummary {
                                 actual: input.len(),
                             });
                         }
-                        children_vec.push(Self::decode_for_format(&input[pos..pos + clen], allow_v6)?);
+                        let child_slice = &input[pos..pos + clen];
+                        if matches!(child_slice.first(), Some(4 | 5)) {
+                            return Err(CodecError::MalformedRlp(
+                                "nested SplitBranch16 child forbidden",
+                            ));
+                        }
+                        *slot = Self::decode_for_format(child_slice, allow_v6)?;
                         pos += clen;
                     }
                     if input.len() > pos {
                         return Err(CodecError::TrailingBytes(input.len() - pos));
                     }
-                    let arr: [SubtreeSummary; 16] = children_vec.try_into().expect("16 children");
                     Ok(Self::SplitBranch16 {
                         branch_path,
                         branch_ref,
@@ -1140,7 +1269,7 @@ pub fn compute_summary_from_sorted_flat(entries: &[(NibblePath, Vec<u8>)]) -> Su
         0 => SubtreeSummary::Empty,
         1 => SubtreeSummary::SingleLeaf {
             key: entries[0].0,
-            value_rlp: entries[0].1.clone(),
+            value_rlp: SmallRlp::from_slice(&entries[0].1),
         },
         2 => {
             let lcp = entries[0].0.common_prefix_len(&entries[1].0);
@@ -1346,7 +1475,7 @@ pub fn compute_summary_from_sorted_accounts(entries: &[(NibblePath, AccountState
         0 => SubtreeSummary::Empty,
         1 => SubtreeSummary::SingleLeaf {
             key: entries[0].0,
-            value_rlp: entries[0].1.encode_rlp(),
+            value_rlp: SmallRlp::from_vec(entries[0].1.encode_rlp()),
         },
         2 => {
             let lcp = entries[0].0.common_prefix_len(&entries[1].0);
@@ -1394,7 +1523,7 @@ pub fn compute_summary_from_sorted_slots(entries: &[(NibblePath, U256)]) -> Subt
             let rlp = rlp_encode_u256_stack(&entries[0].1, &mut buf);
             SubtreeSummary::SingleLeaf {
                 key: entries[0].0,
-                value_rlp: rlp.to_vec(),
+                value_rlp: SmallRlp::from_slice(rlp),
             }
         }
         2 => {
@@ -4635,7 +4764,7 @@ mod tests {
         };
         let single = |p: NibblePath, st: AccountState| SubtreeSummary::SingleLeaf {
             key: p,
-            value_rlp: st.encode_rlp(),
+            value_rlp: SmallRlp::from_vec(st.encode_rlp()),
         };
         let (p0, s0) = make_acct("m39-0", 0x1, 0x2, 0x0, 1);
         let (p1, s1) = make_acct("m39-1", 0x1, 0x2, 0x1, 2);

@@ -150,6 +150,13 @@ fn format_v6_codec_storage_anchor_loc_and_colocated_summary_roundtrip() {
         let (row_dec, row_loc) = FlatAccountRow::decode_v6(&row_enc).expect("decode_v6");
         assert_eq!(row_dec, row);
         assert_eq!(row_loc, loc);
+        if loc != StorageAnchorLoc::Unknown {
+            // Strict legacy FlatAccountRow::decode must reject bits 0x0c for v1-v5 parity!
+            assert!(
+                FlatAccountRow::decode(&row_enc).is_err(),
+                "legacy FlatAccountRow::decode must reject v6 loc bits for {loc:?}"
+            );
+        }
     }
 
     // Empty storage_root forces StorageAnchorLoc::Unknown regardless of passed hint.
@@ -629,6 +636,27 @@ fn format_v6_exhaustive_contract_lifecycle_transitions_and_zero_zombie_anchors()
         state_root: EMPTY_TRIE_HASH,
     };
     let db = Database::create_v6(store.clone(), cfg, genesis).expect("create_v6");
+
+    // Legacy StateDiff commits MUST be rejected on Format v6 (use commit_flat_v2 / V2BlockCommitSession).
+    let legacy_diff = ethrexdb::StateDiff {
+        parent: genesis,
+        block: ethrexdb::BlockId {
+            number: 1,
+            hash: keccak256(b"legacy-diff-rejected"),
+            state_root: EMPTY_TRIE_HASH,
+        },
+        state_updates: Vec::new(),
+        storage_updates: Vec::new(),
+        wiped_storages: Vec::new(),
+    };
+    assert!(
+        db.commit_block(legacy_diff.clone()).is_err(),
+        "commit_block(StateDiff) must fail closed on Format v6"
+    );
+    assert!(
+        db.commit_block_prevalidated(legacy_diff).is_err(),
+        "commit_block_prevalidated(StateDiff) must fail closed on Format v6"
+    );
 
     let contract = test_acct("lifecycle-contract");
     let all_slots: Vec<SlotHash> = (0..500u64)

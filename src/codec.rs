@@ -352,8 +352,23 @@ impl FlatAccountRow {
         out
     }
 
+    /// Strict Format v1–v5 decode (rejects reserved bits `0x0c` in `SlimAccount.flags`).
     pub fn decode(input: &[u8]) -> Result<Self, CodecError> {
-        Self::decode_v6(input).map(|(row, _)| row)
+        Self::decode_strict_legacy(input)
+    }
+
+    /// Format-aware decode: strictly rejects reserved bits `0x0c` on Formats v1–v5 and parses
+    /// 2-bit `StorageAnchorLoc` hints on Format v6 (`is_v6 == true`).
+    #[inline]
+    pub fn decode_for_format(
+        input: &[u8],
+        is_v6: bool,
+    ) -> Result<(Self, StorageAnchorLoc), CodecError> {
+        if is_v6 {
+            Self::decode_v6(input)
+        } else {
+            Self::decode_strict_legacy(input).map(|r| (r, StorageAnchorLoc::Unknown))
+        }
     }
 
     /// Strict Format v1–v5 decode (rejects bits `0x0c` in `SlimAccount.flags`).

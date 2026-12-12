@@ -4860,6 +4860,12 @@ impl Database {
     }
 
     fn commit_block_inner(&self, diff: StateDiff, reconcile_mpt: bool) -> Result<Visible> {
+        if self.inner.format_major >= FORMAT_MAJOR_V6 {
+            return Err(DbError::Page(PageError::UnsupportedVersion {
+                major: self.inner.format_major,
+                minor: crate::page::FORMAT_MINOR,
+            }));
+        }
         let async_auto = self.inner.config.async_checkpoint && self.inner.config.auto_checkpoint;
         let sync_auto = !self.inner.config.async_checkpoint && self.inner.config.auto_checkpoint;
         let max_sealed = self.inner.config.max_pending_sealed.max(1);
@@ -5370,6 +5376,7 @@ impl Database {
         let num_buckets = 1usize << (DEFAULT_STATE_ANCHOR_DEPTH * 4);
         let mut level3: Vec<SubtreeSummary> = vec![SubtreeSummary::Empty; num_buckets];
 
+        let is_v6 = self.is_format_v6();
         let (subtrees, is_fanout_root) = tree::collect_root_subtrees(
             disk.physical_root,
             disk.next_id,
@@ -5451,7 +5458,8 @@ impl Database {
                                                     &mut cur_acct_slots,
                                                     &mut cur_bucket_accts,
                                                 )?;
-                                                let row = FlatAccountRow::decode(val)?;
+                                                let (row, _) =
+                                                    FlatAccountRow::decode_for_format(val, is_v6)?;
                                                 let acct = AccountHash(
                                                     key.path
                                                         .prefix_h256()
@@ -5569,7 +5577,7 @@ impl Database {
                     match key.tag {
                         KeyTag::FlatAccount => {
                             flush_acct(&mut cur_acct, &mut cur_acct_slots, &mut cur_bucket_accts)?;
-                            let row = FlatAccountRow::decode(val)?;
+                            let (row, _) = FlatAccountRow::decode_for_format(val, is_v6)?;
                             let acct =
                                 AccountHash(key.path.prefix_h256().expect("64-nibble account"));
                             let b_idx =
@@ -6685,6 +6693,7 @@ impl Database {
             let src_store = Arc::clone(&self.inner.store);
             let phys_root = pinned_disk.physical_root;
             let next_id = pinned_disk.next_id;
+            let source_is_v6 = self.is_format_v6();
 
             let (db_v5, bulk_stats, computed_root) = std::thread::scope(|s| {
                 let producer = s.spawn(move || {
@@ -6709,7 +6718,8 @@ impl Database {
                             match key.tag {
                                 KeyTag::FlatAccount => {
                                     flush(&mut cur_acct, &mut cur_slots)?;
-                                    let row = FlatAccountRow::decode(val)?;
+                                    let (row, _) =
+                                        FlatAccountRow::decode_for_format(val, source_is_v6)?;
                                     let acct = AccountHash(
                                         key.path.prefix_h256().expect("64-nibble account"),
                                     );
@@ -7635,7 +7645,7 @@ impl ReadSnapshot {
                     &self.cache,
                     self.jump_table.as_deref(),
                     |opt| match opt {
-                        Some(bytes) => FlatAccountRow::decode_v6(bytes)
+                        Some(bytes) => FlatAccountRow::decode_for_format(bytes, self.is_format_v6())
                             .map(Some)
                             .map_err(DbError::from),
                         None => Ok(None),
@@ -7687,7 +7697,7 @@ impl ReadSnapshot {
             &self.cache,
             self.jump_table.as_deref(),
             |opt| match opt {
-                Some(bytes) => FlatAccountRow::decode_v6(bytes)
+                Some(bytes) => FlatAccountRow::decode_for_format(bytes, self.is_format_v6())
                     .map(Some)
                     .map_err(DbError::from),
                 None => Ok(None),
@@ -7811,7 +7821,7 @@ impl ReadSnapshot {
                     &self.cache,
                     self.jump_table.as_deref(),
                     |opt| match opt {
-                        Some(bytes) => FlatAccountRow::decode_v6(bytes)
+                        Some(bytes) => FlatAccountRow::decode_for_format(bytes, self.is_format_v6())
                             .map(Some)
                             .map_err(DbError::from),
                         None => Ok(None),
@@ -8033,7 +8043,7 @@ impl ReadSnapshot {
             |disk_idx, res| {
                 let (pos, acct) = disk_positions[disk_idx];
                 out[pos] = match res {
-                    Ok(Some(bytes)) => match FlatAccountRow::decode_v6(bytes) {
+                    Ok(Some(bytes)) => match FlatAccountRow::decode_for_format(bytes, self.is_format_v6()) {
                         Ok((row, loc)) => {
                             if row_cache_on {
                                 self.row_cache
@@ -8285,9 +8295,12 @@ impl ReadSnapshot {
                                     let view = KvPageView::from_verified_cached_checked(page, lref)
                                         .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
                                     view.get_with(key, |opt| match opt {
-                                        Some(bytes) => FlatAccountRow::decode_v6(bytes)
-                                            .map(Some)
-                                            .map_err(DbError::from),
+                                        Some(bytes) => FlatAccountRow::decode_for_format(
+                                            bytes,
+                                            self.is_format_v6(),
+                                        )
+                                        .map(Some)
+                                        .map_err(DbError::from),
                                         None => Ok(None),
                                     })
                                 });
@@ -8357,7 +8370,10 @@ impl ReadSnapshot {
                         if is_acct_idx[disk_idx] {
                             let acct = acct_at_idx[disk_idx];
                             let dec = match res {
-                                Ok(Some(bytes)) => match FlatAccountRow::decode_v6(bytes) {
+                                Ok(Some(bytes)) => match FlatAccountRow::decode_for_format(
+                                    bytes,
+                                    self.is_format_v6(),
+                                ) {
                                     Ok((row, loc)) => {
                                         if row_cache_on {
                                             self.row_cache.insert_owner_gen(
@@ -8607,7 +8623,10 @@ impl ReadSnapshot {
                     if is_owner_idx[disk_idx] {
                         let owner = owner_at_idx[disk_idx];
                         let dec = match res {
-                            Ok(Some(bytes)) => match FlatAccountRow::decode_v6(bytes) {
+                            Ok(Some(bytes)) => match FlatAccountRow::decode_for_format(
+                                bytes,
+                                self.is_format_v6(),
+                            ) {
                                 Ok((row, loc)) => {
                                     if row_cache_on {
                                         self.row_cache.insert_owner_gen(
@@ -8993,7 +9012,10 @@ impl ReadSnapshot {
                 |disk_idx, res| match disk_kinds[disk_idx] {
                     DiskKind::Owner(owner) => {
                         let dec = match res {
-                            Ok(Some(bytes)) => match FlatAccountRow::decode_v6(bytes) {
+                            Ok(Some(bytes)) => match FlatAccountRow::decode_for_format(
+                                bytes,
+                                self.is_format_v6(),
+                            ) {
                                 Ok((row, loc)) => {
                                     if row_cache_on {
                                         self.row_cache.insert_owner_gen(
@@ -9460,7 +9482,10 @@ impl ReadSnapshot {
                 |disk_idx, res| match disk_kinds[disk_idx] {
                     TrieDiskKind::Owner(owner) => {
                         let dec = match res {
-                            Ok(Some(bytes)) => match FlatAccountRow::decode_v6(bytes) {
+                            Ok(Some(bytes)) => match FlatAccountRow::decode_for_format(
+                                bytes,
+                                self.is_format_v6(),
+                            ) {
                                 Ok((row, loc)) => {
                                     if row_cache_on {
                                         self.row_cache.insert_owner_gen(
@@ -9491,7 +9516,10 @@ impl ReadSnapshot {
                     }
                     TrieDiskKind::FlatAccount(acct) => {
                         let dec = match res {
-                            Ok(Some(bytes)) => match FlatAccountRow::decode_v6(bytes) {
+                            Ok(Some(bytes)) => match FlatAccountRow::decode_for_format(
+                                bytes,
+                                self.is_format_v6(),
+                            ) {
                                 Ok((row, loc)) => {
                                     if row_cache_on {
                                         self.row_cache.insert_owner_gen(
@@ -9738,7 +9766,7 @@ impl ParentStateView for ReadSnapshot {
                     }
                     let (pos, acct) = disk_positions[disk_idx];
                     match res {
-                        Ok(Some(b)) => match FlatAccountRow::decode_v6(b) {
+                        Ok(Some(b)) => match FlatAccountRow::decode_for_format(b, self.is_format_v6()) {
                             Ok((row, loc)) => {
                                 if row_cache_on {
                                     self.row_cache.insert_owner_gen(
@@ -10742,8 +10770,8 @@ fn scan_and_merge_state_prefix_with_scratch<R>(
                 if decode_err.is_some() {
                     return;
                 }
-                match FlatAccountRow::decode(val) {
-                    Ok(row) => {
+                match FlatAccountRow::decode_for_format(val, snap.is_format_v6()) {
+                    Ok((row, _)) => {
                         sc.base_accts.push((key.path, row.account));
                     }
                     Err(e) => decode_err = Some(DbError::from(e)),
@@ -10881,8 +10909,8 @@ fn scan_state_bucket_sorted_v2(
             if decode_err.is_some() {
                 return;
             }
-            match FlatAccountRow::decode(val) {
-                Ok(row) => {
+            match FlatAccountRow::decode_for_format(val, snap.is_format_v6()) {
+                Ok((row, _)) => {
                     base.push((key.path, row.account));
                 }
                 Err(e) => decode_err = Some(DbError::from(e)),
@@ -12926,6 +12954,10 @@ impl ActorHandler<SessionBegin> for V2PrefetchActor {
         _reply: PendingReply<'_, ()>,
         _ctx: &ActorContext<Self>,
     ) {
+        if msg.session_id < self.active_session_id {
+            msg.cancelled.store(true, Ordering::Release);
+            return;
+        }
         if let Some(old) = self.active.take() {
             old.cancelled.store(true, Ordering::Release);
         }
@@ -13024,6 +13056,11 @@ impl ActorHandler<SessionBegin> for V2SessionActor {
         _reply: PendingReply<'_, ()>,
         _ctx: &ActorContext<Self>,
     ) {
+        if msg.session_id < self.active_session_id {
+            msg.cancelled.store(true, Ordering::Release);
+            self.clear_ingress_for(msg.session_id, false);
+            return;
+        }
         if let Some(old) = self.active.take() {
             old.cancelled.store(true, Ordering::Release);
         }
@@ -14466,6 +14503,11 @@ impl V2SessionActor {
                         }
                         if spec.known.is_some() {
                             acct_ranges.push(bucket_account_bounds(spec.prefix));
+                        } else if spec.was_colocated && spec.prefix.len() == 4 {
+                            if let Ok(k) = DbKey::state_merkle_anchor(spec.prefix) {
+                                direct_slot_keys.push(k);
+                            }
+                            deep_state_seeds.push(NibblePath::from_account(spec.account));
                         } else if !spec.was_colocated && spec.prefix.len() == 4 {
                             let b4 = bucket_index_from_path(&spec.prefix, 4);
                             if seen_d4.insert(b4)
@@ -14502,6 +14544,10 @@ impl V2SessionActor {
                         }
                         if spec.known.is_some() {
                             acct_ranges.push(bucket_account_bounds(spec.prefix));
+                        } else if spec.was_colocated && spec.prefix.len() == 4 {
+                            if let Ok(k) = DbKey::state_merkle_anchor(spec.prefix) {
+                                direct_slot_keys.push(k);
+                            }
                         } else if !spec.was_colocated && spec.prefix.len() == 4 {
                             let b4 = bucket_index_from_path(&spec.prefix, 4);
                             if seen_d4.insert(b4)
@@ -15125,7 +15171,7 @@ impl<'a> V2BlockCommitSession<'a> {
         let mut q = self.shard_ingress[shard]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let need_notify = q.back().is_none_or(|e| e.session_id() != self.session_id);
+        let need_notify = !q.iter().any(|e| e.session_id() == self.session_id);
         q.push_back(event);
         drop(q);
         if need_notify {
@@ -16363,7 +16409,7 @@ fn parent_accounts_batch_with_pool(
                         let view = KvPageView::from_verified_cached_checked(page, lref)
                             .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
                         view.get_with(&key, |opt| match opt {
-                            Some(bytes) => FlatAccountRow::decode_v6(bytes)
+                            Some(bytes) => FlatAccountRow::decode_for_format(bytes, is_v6)
                                 .map(Some)
                                 .map_err(DbError::from),
                             None => Ok(None),
@@ -16378,7 +16424,7 @@ fn parent_accounts_batch_with_pool(
                             &snap_d.cache,
                             snap_d.jump_table.as_deref(),
                             |opt| match opt {
-                                Some(bytes) => FlatAccountRow::decode_v6(bytes)
+                                Some(bytes) => FlatAccountRow::decode_for_format(bytes, is_v6)
                                     .map(Some)
                                     .map_err(DbError::from),
                                 None => Ok(None),
@@ -16425,7 +16471,7 @@ fn parent_accounts_batch_with_pool(
             }
             let (pos, acct) = disk_positions[disk_idx];
             match res {
-                Ok(Some(b)) => match FlatAccountRow::decode_v6(b) {
+                Ok(Some(b)) => match FlatAccountRow::decode_for_format(b, is_v6) {
                     Ok((row, loc)) => {
                         if row_cache_on {
                             snap.row_cache.insert_owner_gen(
@@ -17436,7 +17482,7 @@ fn build_v2_inline_merkle_overlay(
                     next_keys.push(k);
                     next_kinds.push(UnifiedKeyKind::Storage(acct, p_next));
                 }
-                if next_d + 1 < MAX_ADAPTIVE_DEPTH {
+                if next_d + 1 < MAX_ADAPTIVE_DEPTH || (is_v6 && next_d < MAX_ADAPTIVE_DEPTH) {
                     next_stor.push((acct, expected_gen, sp, next_d));
                 }
             }

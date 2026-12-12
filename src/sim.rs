@@ -555,7 +555,7 @@ fn verify_durable_invariants_v2(
             match key.tag {
                 KeyTag::FlatAccount => {
                     let a = AccountHash(key.path.prefix_h256().expect("FlatAccount 64 nibbles"));
-                    let row = FlatAccountRow::decode(val)
+                    let (row, _) = FlatAccountRow::decode_for_format(val, is_v6)
                         .map_err(|e| DbError::Io(crate::io::IoError::Injected(format!("{e}"))))?;
                     disk_accts.insert(a, row);
                 }

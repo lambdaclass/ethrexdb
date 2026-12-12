@@ -771,7 +771,7 @@ impl<'a> StreamingTreeBuilder<'a> {
                 }
             }
             KeyTag::FlatAccount => {
-                let row = FlatAccountRow::decode(value)?;
+                let (row, _) = FlatAccountRow::decode_for_format(value, self.colocate_v6)?;
                 let acct = AccountHash(key.path.prefix_h256().expect("validated 64-nibble account"));
                 self.current_owner = Some((acct, row.storage_generation, row.account.storage_root));
             }

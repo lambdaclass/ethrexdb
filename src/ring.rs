@@ -83,6 +83,15 @@ pub struct CommitOverlay {
     /// Pre-decoded `D = 3` state anchor deltas (`(bucket_idx, SubtreeSummary)`) so multi-overlay
     /// Format v2–v4 commits apply `l3_overrides` in O(dirty) with zero wire decoding.
     pub state_anchors_l3: Vec<(usize, SubtreeSummary)>,
+    /// Milestone 36: Pre-decoded non-colocated `SplitBranch16` `Tag 4` state anchors (`Arc` clone
+    /// in ~5 ns instead of re-decoding wire bytes across 15 uncheckpointed overlays!).
+    /// Authoritative presence/deletion always comes from `state_anchors`.
+    pub state_anchors_decoded: HashMap<NibblePath, SubtreeSummary, FastBuildHasher>,
+    /// Milestone 36: Pre-decoded non-colocated `SplitBranch16` `Tag 5` storage anchors (`Arc` clone
+    /// in ~5 ns instead of re-decoding wire bytes across 15 uncheckpointed overlays!).
+    /// Authoritative presence/deletion/wipe barriers always come from `storage_anchors`.
+    pub storage_anchors_decoded:
+        HashMap<(AccountHash, NibblePath), (u64, SubtreeSummary), FastBuildHasher>,
     /// L1-resident zero-hash Bloom filter covering this overlay's modified accounts, storage
     /// slots, wiped/deleted owners, and `Tag 4`/`Tag 5` Merkle anchors (built once outside
     /// `pub_lock`).
@@ -224,6 +233,10 @@ impl CommitOverlay {
         for ((_, p), v) in &self.storage_anchors_colocated {
             total += 32 + p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
         }
+        // Milestone 36: Account for decoded `Arc<[SubtreeSummary; 16]>` side caches so
+        // `overlay_budget_bytes` backpressure accurately bounds retained heap memory.
+        total += self.state_anchors_decoded.len() * 1152;
+        total += self.storage_anchors_decoded.len() * 1184;
         total += self.account_anchor_locs.len() * 40;
         total
     }
@@ -861,6 +874,90 @@ pub fn lookup_state_anchor_in_overlays(
     prefix: &NibblePath,
 ) -> OverlayHit<Vec<u8>> {
     lookup_state_anchor_in_overlays_with_bloom(overlays, None, prefix)
+}
+
+/// Milestone 36: Zero-decode cumulative-Bloom + per-layer-Bloom gated state anchor lookup!
+/// Returns a ~5 ns `Arc`-backed `SubtreeSummary` directly from `layer.state_anchors_decoded` on
+/// hit (falling back to wire decode only if an overlay lacked the decoded cache), while strictly
+/// preserving deletion barriers from `layer.state_anchors`.
+#[inline]
+pub fn lookup_state_anchor_decoded_in_overlays_with_bloom(
+    overlays: &[Arc<CommitOverlay>],
+    cumulative_bloom: Option<&OverlayBloom>,
+    prefix: &NibblePath,
+) -> Result<OverlayHit<SubtreeSummary>, crate::codec::CodecError> {
+    if overlays.is_empty() {
+        return Ok(OverlayHit::Fallthrough);
+    }
+    if let Some(b) = cumulative_bloom
+        && !b.might_contain_state_anchor(prefix)
+    {
+        return Ok(OverlayHit::Fallthrough);
+    }
+    for layer in overlays.iter().rev() {
+        if layer.bloom.might_contain_state_anchor(prefix)
+            && let Some(val) = layer.state_anchors.get(prefix)
+        {
+            return match val {
+                Some(bytes) => {
+                    if let Some(dec) = layer.state_anchors_decoded.get(prefix) {
+                        Ok(OverlayHit::Resolved(Some(dec.clone())))
+                    } else {
+                        Ok(OverlayHit::Resolved(Some(SubtreeSummary::decode(bytes)?)))
+                    }
+                }
+                None => Ok(OverlayHit::Resolved(None)),
+            };
+        }
+    }
+    Ok(OverlayHit::Fallthrough)
+}
+
+/// Milestone 36: Zero-decode cumulative-Bloom + per-layer-Bloom gated storage anchor lookup!
+/// Returns a ~5 ns `Arc`-backed `(u64, SubtreeSummary)` directly from
+/// `layer.storage_anchors_decoded` on hit while strictly preserving wipe/delete barriers from
+/// `layer.storage_anchors` / `wiped_owners` / `accounts`.
+#[inline]
+pub fn lookup_storage_anchor_decoded_in_overlays_with_bloom(
+    overlays: &[Arc<CommitOverlay>],
+    cumulative_bloom: Option<&OverlayBloom>,
+    account: AccountHash,
+    prefix: &NibblePath,
+) -> Result<OverlayHit<(u64, SubtreeSummary)>, crate::codec::CodecError> {
+    if overlays.is_empty() {
+        return Ok(OverlayHit::Fallthrough);
+    }
+    if let Some(b) = cumulative_bloom
+        && !b.might_contain_storage_anchor(account, prefix)
+        && !b.might_contain_wiped(account)
+    {
+        return Ok(OverlayHit::Fallthrough);
+    }
+    for layer in overlays.iter().rev() {
+        if layer.bloom.might_contain_storage_anchor(account, prefix)
+            && let Some(val) = layer.storage_anchors.get(&(account, *prefix))
+        {
+            return match val {
+                Some(bytes) => {
+                    if let Some(dec) = layer.storage_anchors_decoded.get(&(account, *prefix)) {
+                        Ok(OverlayHit::Resolved(Some(dec.clone())))
+                    } else {
+                        Ok(OverlayHit::Resolved(Some(SubtreeSummary::decode_storage(
+                            bytes,
+                        )?)))
+                    }
+                }
+                None => Ok(OverlayHit::Resolved(None)),
+            };
+        }
+        if layer.bloom.might_contain_wiped(account)
+            && (layer.wiped_owners.contains_key(&account)
+                || matches!(layer.accounts.get(&account), Some(None)))
+        {
+            return Ok(OverlayHit::Resolved(None));
+        }
+    }
+    Ok(OverlayHit::Fallthrough)
 }
 
 /// Cumulative-Bloom + per-layer-Bloom gated zero-copy state anchor lookup (`OverlayHit<&[u8]>`),

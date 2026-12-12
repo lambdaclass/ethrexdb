@@ -270,12 +270,22 @@ impl Hasher for FastHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let v = u64::from_le_bytes(chunk);
+            self.0 = (self.0 ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        if !rem.is_empty() {
             let mut buf = [0u8; 8];
-            buf[..chunk.len()].copy_from_slice(chunk);
+            buf[..rem.len()].copy_from_slice(rem);
             let v = u64::from_le_bytes(buf);
             self.0 = (self.0 ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(i as u64);
     }
 
     #[inline]
@@ -285,6 +295,11 @@ impl Hasher for FastHasher {
 
     #[inline]
     fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
         self.write_u64(i as u64);
     }
 }

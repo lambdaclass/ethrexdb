@@ -277,10 +277,31 @@ pub const MAX_NIBBLES: usize = 128;
 ///
 /// The first nibble occupies the high 4 bits of byte 0; for odd lengths the unused
 /// low 4 bits of the final byte are always zero.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy)]
 pub struct NibblePath {
     len: u8,
     bytes: [u8; 64],
+}
+
+impl PartialEq for NibblePath {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        let n = self.packed_len();
+        self.bytes[..n] == other.bytes[..n]
+    }
+}
+
+impl Eq for NibblePath {}
+
+impl std::hash::Hash for NibblePath {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u8(self.len);
+        state.write(&self.bytes[..self.packed_len()]);
+    }
 }
 
 impl Default for NibblePath {

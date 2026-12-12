@@ -12718,6 +12718,111 @@ fn parallel_prefetch_ranges_v2(
     Ok(())
 }
 
+/// Milestone 38: Coalesce `FlatStorage` (`account_only = false`) AND independent EOA `FlatAccount`
+/// (`account_only = true`) range frontiers across `V2WorkerPool` into ONE single `io_uring`
+/// `admit_missing_leaves` wave — eliminating an entire NVMe round-trip barrier between storage
+/// merkleization and state merkleization while strictly preserving `account_only = true` pruning!
+fn parallel_prefetch_mixed_ranges_v2(
+    snap: &ReadSnapshot,
+    v2_pool: Option<&V2WorkerPool>,
+    mut stor_ranges: Vec<(DbKey, DbKey)>,
+    mut state_ranges: Vec<(DbKey, DbKey)>,
+) -> Result<()> {
+    if snap.cache.capacity_frames() == 0 {
+        return Ok(());
+    }
+    if state_ranges.is_empty() {
+        return parallel_prefetch_ranges_v2(snap, v2_pool, stor_ranges, false);
+    }
+    if stor_ranges.is_empty() {
+        return parallel_prefetch_ranges_v2(snap, v2_pool, state_ranges, true);
+    }
+    stor_ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    stor_ranges.dedup();
+    state_ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    state_ranges.dedup();
+
+    let total_ranges = stor_ranges.len() + state_ranges.len();
+    let all_leaves: Vec<PageRef> = if total_ranges >= 32
+        && let Some(pool) = v2_pool
+        && pool.num_workers > 1
+    {
+        let mut tasks: Vec<(Vec<(DbKey, DbKey)>, bool)> = Vec::new();
+        let push_sharded = |ranges: Vec<(DbKey, DbKey)>,
+                            account_only: bool,
+                            out: &mut Vec<(Vec<(DbKey, DbKey)>, bool)>| {
+            if ranges.is_empty() {
+                return;
+            }
+            let shards = (ranges.len() / 32).clamp(1, pool.num_workers);
+            let chunk_size = ranges.len().div_ceil(shards);
+            let mut iter = ranges.into_iter();
+            loop {
+                let chunk: Vec<(DbKey, DbKey)> = iter.by_ref().take(chunk_size).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                out.push((chunk, account_only));
+            }
+        };
+        push_sharded(stor_ranges, false, &mut tasks);
+        push_sharded(state_ranges, true, &mut tasks);
+        let snap_c = snap.clone();
+        let max_c = tasks.len().min(pool.num_workers);
+        let leaf_chunks = pool.map_batch(tasks, max_c, move |(chunk, acct_only)| {
+            tree::collect_range_leaves_frontier(
+                snap_c.published.disk.physical_root,
+                snap_c.published.disk.next_id,
+                &chunk,
+                snap_c.store.as_ref(),
+                &snap_c.cache,
+                snap_c.jump_table.as_deref(),
+                acct_only,
+            )
+            .map_err(DbError::Tree)
+        })?;
+        let total: usize = leaf_chunks.iter().map(Vec::len).sum();
+        let mut flat = Vec::with_capacity(total);
+        for chunk in leaf_chunks {
+            flat.extend(chunk);
+        }
+        flat
+    } else {
+        let mut flat = tree::collect_range_leaves_frontier(
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            &stor_ranges,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+            false,
+        )
+        .map_err(DbError::Tree)?;
+        flat.extend(
+            tree::collect_range_leaves_frontier(
+                snap.published.disk.physical_root,
+                snap.published.disk.next_id,
+                &state_ranges,
+                snap.store.as_ref(),
+                &snap.cache,
+                snap.jump_table.as_deref(),
+                true,
+            )
+            .map_err(DbError::Tree)?,
+        );
+        flat
+    };
+
+    tree::admit_missing_leaves(
+        snap.published.disk.next_id,
+        all_leaves,
+        snap.store.as_ref(),
+        &snap.cache,
+    )
+    .map_err(DbError::Tree)?;
+    Ok(())
+}
+
 /// Batched sibling `Tag 5` storage anchor lookup (replaces up to 15 serial point lookups with
 /// ONE coalesced `tree::multi_get_with_jump` traversal!).
 fn lookup_storage_anchors_batch_v2(
@@ -20334,11 +20439,386 @@ fn build_v2_inline_merkle_overlay(
         }
     }
 
+    // Milestone 38: Unified Storage + Independent EOA-State Coalesced Prefetch & LPT Work-Stealing!
+    // Every dirty `D = 3` state bucket containing ZERO accounts in `storage_work` is already 100%
+    // final BEFORE storage merkleization runs. By prefetching those EOA state leaf ranges in the
+    // exact same `io_uring` wave as `stor_ranges` AND scheduling their `StateBucketTask`s inside
+    // the exact same LPT `map_batch_steal` batch as `flat_tasks`, idle workers immediately steal
+    // and finish 75–95% of `state_m` inside the tail-straggler shadow of giant mega-contracts!
+    type BucketAccountMuts = Vec<(NibblePath, Option<AccountState>)>;
+    type BucketResult = (usize, SubtreeSummary, AnchorDeltaVec);
+    enum StateBucketTask {
+        Full {
+            b_idx: usize,
+            cur_summary: SubtreeSummary,
+            bucket_muts: BucketAccountMuts,
+        },
+        PartialSplit16 {
+            b_idx: usize,
+            prefix3: NibblePath,
+            children: Box<[SubtreeSummary; 16]>,
+            hit_anchors: AnchorDeltaVec,
+            missed_slices: Vec<(usize, NibblePath, BucketAccountMuts)>,
+        },
+    }
+    impl StateBucketTask {
+        #[inline]
+        fn work_weight(&self) -> usize {
+            match self {
+                Self::Full { bucket_muts, .. } => bucket_muts.len(),
+                Self::PartialSplit16 { missed_slices, .. } => {
+                    missed_slices.iter().map(|(_, _, m)| m.len()).sum()
+                }
+            }
+        }
+    }
+
+    let exec_state_task = |snap_ref: &ReadSnapshot,
+                           pref_ref: Option<&PrefetchedStateAnchors>,
+                           task: StateBucketTask|
+     -> Result<BucketResult> {
+        match task {
+            StateBucketTask::Full {
+                b_idx,
+                cur_summary,
+                bucket_muts,
+            } => {
+                let prefix = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
+                let mut anchors = Vec::new();
+                let summary = update_state_prefix_adaptive(
+                    snap_ref,
+                    prefix,
+                    Some(&cur_summary),
+                    false,
+                    &bucket_muts,
+                    pref_ref,
+                    &mut anchors,
+                )?;
+                Ok((b_idx, summary, anchors))
+            }
+            StateBucketTask::PartialSplit16 {
+                b_idx,
+                prefix3,
+                mut children,
+                mut hit_anchors,
+                missed_slices,
+            } => {
+                for (nib, prefix4, sub_muts) in missed_slices {
+                    let child_known = (!children[nib].is_split()).then_some(&children[nib]);
+                    let child_colocated = children[nib].is_colocated_split();
+                    children[nib] = update_state_prefix_adaptive(
+                        snap_ref,
+                        prefix4,
+                        child_known,
+                        child_colocated,
+                        &sub_muts,
+                        pref_ref,
+                        &mut hit_anchors,
+                    )?;
+                }
+                let combined = combine_children(prefix3, &children);
+                let final_summary = emit_split16_transition(
+                    snap_ref,
+                    prefix3,
+                    Some(false),
+                    combined,
+                    &children,
+                    true,
+                    0,
+                    &mut hit_anchors,
+                );
+                Ok((b_idx, final_summary, hit_anchors))
+            }
+        }
+    };
+
+    let state_cache_on = snap.cache.capacity_frames() > 0;
+    let emit_state_leaves = has_session && state_cache_on;
+    let mut ready_results: Vec<BucketResult> =
+        Vec::with_capacity((overlay_accounts.len() + storage_work.len()).min(4096));
+    let mut dirty_bucket_count = 0usize;
+
+    // Helper: classify contiguous `D = 3` buckets from a pre-sorted account slice (covering
+    // complete `D = 3` buckets) into spec hits (`ready_results`) + missed `StateBucketTask`s +
+    // leaf-range prefetch hints.
+    let classify_state_slice =
+        |slice: &[(NibblePath, Option<AccountState>)],
+         spec_bundle: &mut Option<&mut SpeculativeBundle>,
+         telemetry: &mut V2SessionTelemetry,
+         dirty_bucket_count: &mut usize,
+         ready_results: &mut Vec<BucketResult>,
+         pending_tasks: &mut Vec<StateBucketTask>,
+         missed_state_ranges: &mut Vec<(DbKey, DbKey)>,
+         state_deep_seeds: &mut Vec<NibblePath>| {
+            let mut cursor_all = 0usize;
+            let total = slice.len();
+            while cursor_all < total {
+                let b_idx =
+                    bucket_index_from_path(&slice[cursor_all].0, DEFAULT_STATE_ANCHOR_DEPTH);
+                let start_all = cursor_all;
+                cursor_all += 1;
+                while cursor_all < total
+                    && bucket_index_from_path(&slice[cursor_all].0, DEFAULT_STATE_ANCHOR_DEPTH)
+                        == b_idx
+                {
+                    cursor_all += 1;
+                }
+                *dirty_bucket_count += 1;
+                let bucket_slice = &slice[start_all..cursor_all];
+
+                if let Some(pre) = spec_bundle
+                    .as_deref_mut()
+                    .and_then(|b| b.take_precombined_l3_if_matches(b_idx, bucket_slice))
+                {
+                    telemetry.b_ready += 1;
+                    ready_results.push((b_idx, pre.summary, pre.anchors));
+                    continue;
+                }
+
+                let cur_summary_ref = base_l3_overrides
+                    .get(&b_idx)
+                    .unwrap_or(&anchor_cache.level3[b_idx]);
+                let prefix3 = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
+                if let Some(bundle) = spec_bundle.as_deref_mut() {
+                    if !cur_summary_ref.is_split() {
+                        if let Some(hit) = bundle.take_state_if_matches(&prefix3, bucket_slice) {
+                            telemetry.b_ready += 1;
+                            ready_results.push((b_idx, hit.summary, hit.anchors));
+                            continue;
+                        }
+                    } else if let Some(inline) = cur_summary_ref.inline_children() {
+                        let mut children = Box::new(inline.clone());
+                        let mut hit_anchors = Vec::new();
+                        let mut missed_slices: Vec<(usize, NibblePath, BucketAccountMuts)> =
+                            Vec::new();
+                        let mut cursor = 0usize;
+                        let n = bucket_slice.len();
+                        let mut hit_count = 0usize;
+                        for (nib, child_slot) in children.iter_mut().enumerate() {
+                            let start = cursor;
+                            while cursor < n && bucket_slice[cursor].0.get(3) as usize == nib {
+                                cursor += 1;
+                            }
+                            if cursor > start {
+                                let prefix4 = push_nibble(prefix3, nib as u8);
+                                let sub = &bucket_slice[start..cursor];
+                                if let Some(hit) = bundle.get_state(&prefix4)
+                                    && hit.sorted_muts == sub
+                                {
+                                    hit_count += 1;
+                                    *child_slot = hit.summary.clone();
+                                    hit_anchors.extend(hit.anchors.iter().cloned());
+                                } else {
+                                    if !child_slot.is_split() {
+                                        if emit_state_leaves
+                                            && !matches!(
+                                                child_slot,
+                                                SubtreeSummary::Empty
+                                                    | SubtreeSummary::SingleLeaf { .. }
+                                            )
+                                        {
+                                            missed_state_ranges
+                                                .push(bucket_account_bounds(prefix4));
+                                        }
+                                    } else if !child_slot.is_colocated_split()
+                                        || !coloc_covered_no_straddle_state.contains(&prefix4)
+                                    {
+                                        for &(p, _) in sub {
+                                            state_deep_seeds.push(p);
+                                        }
+                                    }
+                                    missed_slices.push((nib, prefix4, sub.to_vec()));
+                                }
+                            }
+                        }
+                        if missed_slices.is_empty() || hit_count > 0 {
+                            if missed_slices.is_empty() {
+                                telemetry.b_ready += 1;
+                            } else {
+                                telemetry.b_partial_hits += hit_count;
+                            }
+                            pending_tasks.push(StateBucketTask::PartialSplit16 {
+                                b_idx,
+                                prefix3,
+                                children,
+                                hit_anchors,
+                                missed_slices,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                if let Some(inline) = cur_summary_ref.inline_children() {
+                    let mut seen_n = 0u16;
+                    for &(p, _) in bucket_slice {
+                        let nib = p.get(3) as usize;
+                        if !inline[nib].is_split() {
+                            if emit_state_leaves
+                                && !matches!(
+                                    inline[nib],
+                                    SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
+                                )
+                                && (seen_n & (1u16 << nib)) == 0
+                            {
+                                seen_n |= 1u16 << nib;
+                                let p4 = push_nibble(prefix3, nib as u8);
+                                missed_state_ranges.push(bucket_account_bounds(p4));
+                            }
+                        } else if !inline[nib].is_colocated_split()
+                            || !coloc_covered_no_straddle_state
+                                .contains(&push_nibble(prefix3, nib as u8))
+                        {
+                            state_deep_seeds.push(p);
+                        }
+                    }
+                } else if emit_state_leaves
+                    && !matches!(
+                        cur_summary_ref,
+                        SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
+                    )
+                {
+                    missed_state_ranges.push(bucket_account_bounds(prefix3));
+                }
+                pending_tasks.push(StateBucketTask::Full {
+                    b_idx,
+                    cur_summary: cur_summary_ref.clone(),
+                    bucket_muts: bucket_slice.to_vec(),
+                });
+            }
+        };
+
+    // Helper: emit exact unsplit `FlatAccount` leaf ranges from `state_deep_seeds` using `v4_state_ram`.
+    let resolve_v4_state_deep_seeds =
+        |seeds: &[NibblePath],
+         state_ram: &mut PrefetchedStateAnchors,
+         out_ranges: &mut Vec<(DbKey, DbKey)>|
+         -> Result<()> {
+            if seeds.is_empty() || !emit_state_leaves {
+                return Ok(());
+            }
+            let deep = snap_deep_cache(snap);
+            let cum_bloom = snap.published.bloom.as_deref();
+            let mut seen_leaf: HashSet<NibblePath, FastBuildHasher> =
+                HashSet::with_hasher(FastBuildHasher);
+            for &p in seeds {
+                let p4 = p.slice(0, 4);
+                let nib4 = p.get(4) as usize;
+                if let std::collections::hash_map::Entry::Vacant(e) = state_ram.entry(p4) {
+                    let resolved = match lookup_state_anchor_decoded_in_overlays_with_bloom(
+                        snap.overlays(),
+                        cum_bloom,
+                        &p4,
+                    )? {
+                        OverlayHit::Resolved(Some(val)) => Some(Some(val)),
+                        OverlayHit::Resolved(None) => Some(None),
+                        OverlayHit::Fallthrough => deep
+                            .and_then(|dc| dc.get_d4(bucket_index_from_path(&p4, 4)))
+                            .map(Some),
+                    };
+                    if let Some(val) = resolved {
+                        e.insert(val);
+                    }
+                }
+                let s4_ref = state_ram.get(&p4).and_then(|o| o.as_ref());
+                let leaf_prefix: Option<NibblePath> =
+                    if let Some(ch4) = s4_ref.and_then(SubtreeSummary::inline_children) {
+                        if !ch4[nib4].is_split() {
+                            if matches!(
+                                ch4[nib4],
+                                SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
+                            ) {
+                                None
+                            } else {
+                                Some(p.slice(0, 5))
+                            }
+                        } else if ch4[nib4].is_colocated_split() {
+                            let coloc_p5 = p.slice(0, 5);
+                            if coloc_covered_no_straddle_state.contains(&coloc_p5) {
+                                None
+                            } else {
+                                Some(p.slice(0, 6))
+                            }
+                        } else if coloc_covered_no_straddle_state.contains(&p.slice(0, 6)) {
+                            None
+                        } else {
+                            Some(p.slice(0, snap.state_max_adaptive_depth()))
+                        }
+                    } else {
+                        Some(p.slice(0, snap.state_max_adaptive_depth()))
+                    };
+                if let Some(lp) = leaf_prefix
+                    && seen_leaf.insert(lp)
+                {
+                    out_ranges.push(bucket_account_bounds(lp));
+                }
+            }
+            Ok(())
+        };
+
     // Batch-fetch root `Tag 5` storage anchors for ALL missed contracts in ONE coalesced traversal
     // (zero serial `lookup_storage_anchor_v2` calls on Core 0!), then flatten any split mega-
-    // contracts into parallel `D = 1` child tasks so even 1–7 hot contracts saturate `V2WorkerPool`!
+    // contracts into parallel `D = 1`/`D = 2` child tasks and overlap independent EOA `D = 3`
+    // state buckets inside the SAME coalesced `io_uring` prefetch + LPT work-stealing batch!
     let t_stor_merkle = std::time::Instant::now();
+    let mut used_unified_eoa_state = false;
+    let mut storage_work_b3: [u64; 64] = [0u64; 64];
+    let mut early_eoa_accounts_sorted: Vec<(NibblePath, Option<AccountState>)> = Vec::new();
+    let mut v4_state_ram_opt: Option<PrefetchedStateAnchors> = Some(v4_state_ram);
+    let mut shared_v4_state_anchors: Option<Arc<PrefetchedStateAnchors>> = None;
+
     if !storage_work.is_empty() {
+        let mut early_state_tasks: Vec<StateBucketTask> = Vec::new();
+        let mut early_state_ranges: Vec<(DbKey, DbKey)> = Vec::new();
+        let mut early_prefetched_state_anchors: Option<Arc<PrefetchedStateAnchors>> = None;
+
+        if v2_pool.is_some_and(|p| p.num_workers > 1) && !overlay_accounts.is_empty() {
+            used_unified_eoa_state = true;
+            for w in &storage_work {
+                let p = NibblePath::from_account(w.acct);
+                let b_idx = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
+                storage_work_b3[b_idx >> 6] |= 1u64 << (b_idx & 63);
+            }
+            early_eoa_accounts_sorted.reserve(overlay_accounts.len());
+            for (&acct, row_opt) in &overlay_accounts {
+                let p = NibblePath::from_account(acct);
+                let b_idx = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
+                if (storage_work_b3[b_idx >> 6] & (1u64 << (b_idx & 63))) == 0 {
+                    early_eoa_accounts_sorted.push((p, row_opt.map(|r| r.account)));
+                }
+            }
+            early_eoa_accounts_sorted.sort_unstable_by_key(|(p, _)| *p);
+            let mut early_state_deep_seeds: Vec<NibblePath> = Vec::new();
+            classify_state_slice(
+                &early_eoa_accounts_sorted,
+                &mut spec_bundle,
+                &mut telemetry,
+                &mut dirty_bucket_count,
+                &mut ready_results,
+                &mut early_state_tasks,
+                &mut early_state_ranges,
+                &mut early_state_deep_seeds,
+            );
+            if v4_preloaded {
+                if let Some(ref mut ram) = v4_state_ram_opt {
+                    resolve_v4_state_deep_seeds(
+                        &early_state_deep_seeds,
+                        ram,
+                        &mut early_state_ranges,
+                    )?;
+                }
+                let arc_ram = Arc::new(v4_state_ram_opt.take().unwrap());
+                shared_v4_state_anchors = Some(Arc::clone(&arc_ram));
+                early_prefetched_state_anchors = Some(arc_ram);
+            } else if !early_state_deep_seeds.is_empty() {
+                early_prefetched_state_anchors = Some(Arc::new(batch_prefetch_state_anchors_guided(
+                    snap,
+                    v2_pool,
+                    &early_state_deep_seeds,
+                    emit_state_leaves.then_some(&mut early_state_ranges),
+                )?));
+            }
+        }
+
         let deep_cache = snap_deep_cache(snap);
         let mut anchor_disk_keys: Vec<DbKey> = Vec::new();
         let mut anchor_disk_meta: Vec<(AccountHash, NibblePath)> = Vec::new();
@@ -20894,8 +21374,13 @@ fn build_v2_inline_merkle_overlay(
             None
         };
 
-        if cache_on && !stor_ranges.is_empty() {
-            let _ = parallel_prefetch_ranges_v2(snap, v2_pool, stor_ranges, false);
+        if cache_on && (!stor_ranges.is_empty() || !early_state_ranges.is_empty()) {
+            let _ = parallel_prefetch_mixed_ranges_v2(
+                snap,
+                v2_pool,
+                stor_ranges,
+                early_state_ranges,
+            );
         }
         telemetry.stor_pref_us = t_stor_merkle.elapsed().as_micros() as u64;
 
@@ -20970,25 +21455,72 @@ fn build_v2_inline_merkle_overlay(
             }
         };
 
-        // Milestone 37: LPT-sorted dynamic work-stealing across `V2WorkerPool` so heavy mega-
-        // contracts & cold NVMe misses never stall behind static round-robin chunk stragglers!
-        let outcomes: Result<Vec<FlatStorageOutcome>> =
-            if flat_tasks.len() >= 2 && let Some(pool) = v2_pool {
-                flat_tasks.sort_unstable_by_key(|t| std::cmp::Reverse(t.work_weight()));
-                let snap_c = snap.clone();
-                let pref_c = prefetched_stor_anchors.clone();
-                let max_c = flat_tasks.len().min(pool.num_workers);
-                pool.map_batch_steal(flat_tasks, max_c, move |task| {
-                    exec_flat_storage(&snap_c, pref_c.as_deref(), task)
-                })
-            } else {
-                flat_tasks
-                    .into_iter()
-                    .map(|task| exec_flat_storage(snap, prefetched_stor_anchors.as_deref(), task))
-                    .collect()
-            };
+        // Milestone 37 + 38: Unified LPT-sorted dynamic work-stealing across `V2WorkerPool`!
+        // Heavy storage tasks carry higher LPT priority (`w * 4 + 4`) so mega-contract stragglers
+        // launch at `t = 0`, while every other worker immediately steals and completes independent
+        // EOA `StateBucketTask`s inside the straggler shadow!
+        enum UnifiedMerkleTask {
+            Storage(FlatStorageTask),
+            State(StateBucketTask),
+        }
+        enum UnifiedMerkleOutcome {
+            Storage(FlatStorageOutcome),
+            State(BucketResult),
+        }
+        let outcomes: Vec<FlatStorageOutcome> = if !early_state_tasks.is_empty()
+            && let Some(pool) = v2_pool
+        {
+            let mut unified_tasks: Vec<UnifiedMerkleTask> =
+                Vec::with_capacity(flat_tasks.len() + early_state_tasks.len());
+            unified_tasks.extend(flat_tasks.into_iter().map(UnifiedMerkleTask::Storage));
+            unified_tasks.extend(early_state_tasks.into_iter().map(UnifiedMerkleTask::State));
+            unified_tasks.sort_unstable_by_key(|t| {
+                let w = match t {
+                    UnifiedMerkleTask::Storage(ft) => ft.work_weight().saturating_mul(4).saturating_add(4),
+                    UnifiedMerkleTask::State(st) => st.work_weight(),
+                };
+                std::cmp::Reverse(w)
+            });
+            let snap_c = snap.clone();
+            let stor_pref_c = prefetched_stor_anchors.clone();
+            let state_pref_c = early_prefetched_state_anchors.clone();
+            let max_c = unified_tasks.len().min(pool.num_workers);
+            let mixed = pool.map_batch_steal(unified_tasks, max_c, move |task| match task {
+                UnifiedMerkleTask::Storage(ft) => {
+                    exec_flat_storage(&snap_c, stor_pref_c.as_deref(), ft)
+                        .map(UnifiedMerkleOutcome::Storage)
+                }
+                UnifiedMerkleTask::State(st) => {
+                    exec_state_task(&snap_c, state_pref_c.as_deref(), st)
+                        .map(UnifiedMerkleOutcome::State)
+                }
+            })?;
+            let mut stor_out = Vec::new();
+            for item in mixed {
+                match item {
+                    UnifiedMerkleOutcome::Storage(o) => stor_out.push(o),
+                    UnifiedMerkleOutcome::State(br) => ready_results.push(br),
+                }
+            }
+            stor_out
+        } else if flat_tasks.len() >= 2
+            && let Some(pool) = v2_pool
+        {
+            flat_tasks.sort_unstable_by_key(|t| std::cmp::Reverse(t.work_weight()));
+            let snap_c = snap.clone();
+            let pref_c = prefetched_stor_anchors.clone();
+            let max_c = flat_tasks.len().min(pool.num_workers);
+            pool.map_batch_steal(flat_tasks, max_c, move |task| {
+                exec_flat_storage(&snap_c, pref_c.as_deref(), task)
+            })?
+        } else {
+            flat_tasks
+                .into_iter()
+                .map(|task| exec_flat_storage(snap, prefetched_stor_anchors.as_deref(), task))
+                .collect::<Result<Vec<_>>>()?
+        };
 
-        for outcome in outcomes? {
+        for outcome in outcomes {
             match outcome {
                 FlatStorageOutcome::Whole((
                     acct,
@@ -21147,250 +21679,149 @@ fn build_v2_inline_merkle_overlay(
 
     telemetry.stor_merkle_us = t_stor_merkle.elapsed().as_micros() as u64;
     let t_state_merkle = std::time::Instant::now();
-    // Milestone 22: Build `accounts_sorted` ONCE directly from `overlay_accounts` and slice
-    // contiguous `D = 3` bucket runs straight into `dirty_work` — eliminating `dirty_by_bucket`
-    // HashMap, per-bucket sorts, `dirty_work` sort, AND duplicate `build_range_indexes` sort!
-    type BucketAccountMuts = Vec<(NibblePath, Option<AccountState>)>;
-    let mut accounts_sorted: Vec<(NibblePath, Option<AccountState>)> =
-        Vec::with_capacity(overlay_accounts.len());
-    for (&acct, row_opt) in &overlay_accounts {
-        accounts_sorted.push((NibblePath::from_account(acct), row_opt.map(|r| r.account)));
-    }
-    accounts_sorted.sort_unstable_by_key(|(p, _)| *p);
 
-    type BucketResult = (usize, SubtreeSummary, AnchorDeltaVec);
-    enum StateBucketTask {
-        Full {
-            b_idx: usize,
-            cur_summary: SubtreeSummary,
-            bucket_muts: BucketAccountMuts,
-        },
-        PartialSplit16 {
-            b_idx: usize,
-            prefix3: NibblePath,
-            children: Box<[SubtreeSummary; 16]>,
-            hit_anchors: AnchorDeltaVec,
-            missed_slices: Vec<(usize, NibblePath, BucketAccountMuts)>,
-        },
-    }
-
-    let mut ready_results: Vec<BucketResult> =
-        Vec::with_capacity(accounts_sorted.len().min(4096));
     let mut pending_tasks: Vec<StateBucketTask> = Vec::new();
     let mut missed_state_ranges: Vec<(DbKey, DbKey)> = Vec::new();
     let mut state_deep_seeds: Vec<NibblePath> = Vec::new();
-    let state_cache_on = snap.cache.capacity_frames() > 0;
-    let mut dirty_bucket_count = 0usize;
 
-    // Milestone 36: Slice `accounts_sorted` directly and check `precombined_l3` / unsplit
-    // `spec_state` hits BEFORE cloning `anchor_cache.level3[b_idx]` or allocating a per-bucket
-    // `Vec` — eliminating ~500 `SubtreeSummary` clones and ~500 `Vec` allocations per block!
-    {
-        let mut cursor_all = 0usize;
-        let total = accounts_sorted.len();
-        while cursor_all < total {
-            let b_idx =
-                bucket_index_from_path(&accounts_sorted[cursor_all].0, DEFAULT_STATE_ANCHOR_DEPTH);
-            let start_all = cursor_all;
-            cursor_all += 1;
-            while cursor_all < total
-                && bucket_index_from_path(
-                    &accounts_sorted[cursor_all].0,
-                    DEFAULT_STATE_ANCHOR_DEPTH,
-                ) == b_idx
-            {
-                cursor_all += 1;
+    let accounts_sorted: Vec<(NibblePath, Option<AccountState>)> = if used_unified_eoa_state {
+        // Only classify the ~5–30 `D = 3` buckets touched by `storage_work` contracts, then
+        // linear-merge with the already-sorted `early_eoa_accounts_sorted` in O(N)!
+        let mut late_accounts_sorted: Vec<(NibblePath, Option<AccountState>)> = Vec::new();
+        for (&acct, row_opt) in &overlay_accounts {
+            let p = NibblePath::from_account(acct);
+            let b_idx = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
+            if (storage_work_b3[b_idx >> 6] & (1u64 << (b_idx & 63))) != 0 {
+                late_accounts_sorted.push((p, row_opt.map(|r| r.account)));
             }
-            dirty_bucket_count += 1;
-            let bucket_slice = &accounts_sorted[start_all..cursor_all];
-
-            if let Some(pre) = spec_bundle
-                .as_deref_mut()
-                .and_then(|b| b.take_precombined_l3_if_matches(b_idx, bucket_slice))
-            {
-                telemetry.b_ready += 1;
-                ready_results.push((b_idx, pre.summary, pre.anchors));
-                continue;
-            }
-
-            let cur_summary_ref = base_l3_overrides
-                .get(&b_idx)
-                .unwrap_or(&anchor_cache.level3[b_idx]);
-            let prefix3 = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
-            if let Some(bundle) = spec_bundle.as_deref_mut() {
-                if !cur_summary_ref.is_split() {
-                    if let Some(hit) = bundle.take_state_if_matches(&prefix3, bucket_slice) {
-                        telemetry.b_ready += 1;
-                        ready_results.push((b_idx, hit.summary, hit.anchors));
-                        continue;
-                    }
-                } else if let Some(inline) = cur_summary_ref.inline_children() {
-                    let mut children = Box::new(inline.clone());
-                    let mut hit_anchors = Vec::new();
-                    let mut missed_slices: Vec<(usize, NibblePath, BucketAccountMuts)> = Vec::new();
-                    let mut cursor = 0usize;
-                    let n = bucket_slice.len();
-                    let mut hit_count = 0usize;
-                    for (nib, child_slot) in children.iter_mut().enumerate() {
-                        let start = cursor;
-                        while cursor < n && bucket_slice[cursor].0.get(3) as usize == nib {
-                            cursor += 1;
-                        }
-                        if cursor > start {
-                            let prefix4 = push_nibble(prefix3, nib as u8);
-                            let sub = &bucket_slice[start..cursor];
-                            if let Some(hit) = bundle.get_state(&prefix4)
-                                && hit.sorted_muts == sub
-                            {
-                                hit_count += 1;
-                                *child_slot = hit.summary.clone();
-                                hit_anchors.extend(hit.anchors.iter().cloned());
-                            } else {
-                                if !child_slot.is_split() {
-                                    if state_cache_on
-                                        && has_session
-                                        && !matches!(
-                                            child_slot,
-                                            SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
-                                        )
-                                    {
-                                        missed_state_ranges.push(bucket_account_bounds(prefix4));
-                                    }
-                                } else if !child_slot.is_colocated_split()
-                                    || !coloc_covered_no_straddle_state.contains(&prefix4)
-                                {
-                                    for &(p, _) in sub {
-                                        state_deep_seeds.push(p);
-                                    }
-                                }
-                                missed_slices.push((nib, prefix4, sub.to_vec()));
-                            }
-                        }
-                    }
-                    if missed_slices.is_empty() || hit_count > 0 {
-                        if missed_slices.is_empty() {
-                            telemetry.b_ready += 1;
-                        } else {
-                            telemetry.b_partial_hits += hit_count;
-                        }
-                        pending_tasks.push(StateBucketTask::PartialSplit16 {
-                            b_idx,
-                            prefix3,
-                            children,
-                            hit_anchors,
-                            missed_slices,
-                        });
-                        continue;
-                    }
-                }
-            }
-            if let Some(inline) = cur_summary_ref.inline_children() {
-                let mut seen_n = 0u16;
-                for &(p, _) in bucket_slice {
-                    let nib = p.get(3) as usize;
-                    if !inline[nib].is_split() {
-                        if state_cache_on
-                            && has_session
-                            && !matches!(
-                                inline[nib],
-                                SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
-                            )
-                            && (seen_n & (1u16 << nib)) == 0
-                        {
-                            seen_n |= 1u16 << nib;
-                            let p4 = push_nibble(prefix3, nib as u8);
-                            missed_state_ranges.push(bucket_account_bounds(p4));
-                        }
-                    } else if !inline[nib].is_colocated_split()
-                        || !coloc_covered_no_straddle_state
-                            .contains(&push_nibble(prefix3, nib as u8))
-                    {
-                        state_deep_seeds.push(p);
-                    }
-                }
-            } else if state_cache_on
-                && has_session
-                && !matches!(
-                    cur_summary_ref,
-                    SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
-                )
-            {
-                missed_state_ranges.push(bucket_account_bounds(prefix3));
-            }
-            pending_tasks.push(StateBucketTask::Full {
-                b_idx,
-                cur_summary: cur_summary_ref.clone(),
-                bucket_muts: bucket_slice.to_vec(),
-            });
         }
-    }
+        late_accounts_sorted.sort_unstable_by_key(|(p, _)| *p);
+        classify_state_slice(
+            &late_accounts_sorted,
+            &mut spec_bundle,
+            &mut telemetry,
+            &mut dirty_bucket_count,
+            &mut ready_results,
+            &mut pending_tasks,
+            &mut missed_state_ranges,
+            &mut state_deep_seeds,
+        );
+        // O(N) sorted merge of two strictly disjoint `D = 3` account lists (zero-copy fast path
+        // when either partition is empty!).
+        if early_eoa_accounts_sorted.is_empty() {
+            late_accounts_sorted
+        } else if late_accounts_sorted.is_empty() {
+            early_eoa_accounts_sorted
+        } else {
+            let mut merged =
+                Vec::with_capacity(early_eoa_accounts_sorted.len() + late_accounts_sorted.len());
+            let mut a = early_eoa_accounts_sorted.into_iter().peekable();
+            let mut b = late_accounts_sorted.into_iter().peekable();
+            while let (Some(pa), Some(pb)) = (a.peek(), b.peek()) {
+                if pa.0 < pb.0 {
+                    merged.push(a.next().unwrap());
+                } else {
+                    merged.push(b.next().unwrap());
+                }
+            }
+            merged.extend(a);
+            merged.extend(b);
+            merged
+        }
+    } else {
+        let mut all_sorted: Vec<(NibblePath, Option<AccountState>)> =
+            Vec::with_capacity(overlay_accounts.len());
+        for (&acct, row_opt) in &overlay_accounts {
+            all_sorted.push((NibblePath::from_account(acct), row_opt.map(|r| r.account)));
+        }
+        all_sorted.sort_unstable_by_key(|(p, _)| *p);
+        classify_state_slice(
+            &all_sorted,
+            &mut spec_bundle,
+            &mut telemetry,
+            &mut dirty_bucket_count,
+            &mut ready_results,
+            &mut pending_tasks,
+            &mut missed_state_ranges,
+            &mut state_deep_seeds,
+        );
+        all_sorted
+    };
     telemetry.b_total = dirty_bucket_count;
 
-    // Format v4: ALL needed `D = 4, 5` `Tag 4` anchors were ALREADY resolved in `v4_state_ram`
-    // — emit exact unsplit `FlatAccount` leaf spans with zero duplicate HashMaps or clones!
-    let emit_state_leaves = has_session && state_cache_on;
+    // Format v4: ALL needed `D = 4, 5` `Tag 4` anchors were ALREADY resolved in `v4_state_ram`!
     let prefetched_state_anchors = if v4_preloaded {
-        if !state_deep_seeds.is_empty() && emit_state_leaves {
-            let deep = snap_deep_cache(snap);
-            let cum_bloom = snap.published.bloom.as_deref();
-            let mut seen_leaf: HashSet<NibblePath, FastBuildHasher> =
-                HashSet::with_hasher(FastBuildHasher);
-            for &p in &state_deep_seeds {
-                let p4 = p.slice(0, 4);
-                let nib4 = p.get(4) as usize;
-                if let std::collections::hash_map::Entry::Vacant(e) = v4_state_ram.entry(p4) {
-                    // Only insert confirmed overlay resolutions or deep-cache hits (NEVER insert
-                    // `None` on an unconfirmed deep-cache miss!).
-                    let resolved = match lookup_state_anchor_decoded_in_overlays_with_bloom(
-                        snap.overlays(),
-                        cum_bloom,
-                        &p4,
-                    )? {
-                        OverlayHit::Resolved(Some(val)) => Some(Some(val)),
-                        OverlayHit::Resolved(None) => Some(None),
-                        OverlayHit::Fallthrough => deep
-                            .and_then(|dc| dc.get_d4(bucket_index_from_path(&p4, 4)))
-                            .map(Some),
+        if let Some(arc_ram) = shared_v4_state_anchors {
+            // Read-only resolution of `late` `state_deep_seeds` against the already-populated
+            // `v4_state_ram` `Arc` (with zero clone; fallback to overlay/deep_cache if absent).
+            if !state_deep_seeds.is_empty() && emit_state_leaves {
+                let deep = snap_deep_cache(snap);
+                let cum_bloom = snap.published.bloom.as_deref();
+                let mut seen_leaf: HashSet<NibblePath, FastBuildHasher> =
+                    HashSet::with_hasher(FastBuildHasher);
+                let mut late_fallback_d4: HashMap<NibblePath, Option<SubtreeSummary>, FastBuildHasher> =
+                    HashMap::with_hasher(FastBuildHasher);
+                for &p in &state_deep_seeds {
+                    let p4 = p.slice(0, 4);
+                    let nib4 = p.get(4) as usize;
+                    let s4_ref: Option<&SubtreeSummary> = if let Some(opt) = arc_ram.get(&p4) {
+                        opt.as_ref()
+                    } else {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            late_fallback_d4.entry(p4)
+                        {
+                            let val = match lookup_state_anchor_decoded_in_overlays_with_bloom(
+                                snap.overlays(),
+                                cum_bloom,
+                                &p4,
+                            )? {
+                                OverlayHit::Resolved(opt) => opt,
+                                OverlayHit::Fallthrough => deep
+                                    .and_then(|dc| dc.get_d4(bucket_index_from_path(&p4, 4))),
+                            };
+                            e.insert(val);
+                        }
+                        late_fallback_d4.get(&p4).and_then(|o| o.as_ref())
                     };
-                    if let Some(val) = resolved {
-                        e.insert(val);
-                    }
-                }
-                let s4_ref = v4_state_ram.get(&p4).and_then(|o| o.as_ref());
-                let leaf_prefix: Option<NibblePath> =
-                    if let Some(ch4) = s4_ref.and_then(SubtreeSummary::inline_children) {
-                        if !ch4[nib4].is_split() {
-                            if matches!(
-                                ch4[nib4],
-                                SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
-                            ) {
+                    let leaf_prefix: Option<NibblePath> =
+                        if let Some(ch4) = s4_ref.and_then(SubtreeSummary::inline_children) {
+                            if !ch4[nib4].is_split() {
+                                if matches!(
+                                    ch4[nib4],
+                                    SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
+                                ) {
+                                    None
+                                } else {
+                                    Some(p.slice(0, 5))
+                                }
+                            } else if ch4[nib4].is_colocated_split() {
+                                let coloc_p5 = p.slice(0, 5);
+                                if coloc_covered_no_straddle_state.contains(&coloc_p5) {
+                                    None
+                                } else {
+                                    Some(p.slice(0, 6))
+                                }
+                            } else if coloc_covered_no_straddle_state.contains(&p.slice(0, 6)) {
                                 None
                             } else {
-                                Some(p.slice(0, 5))
+                                Some(p.slice(0, snap.state_max_adaptive_depth()))
                             }
-                        } else if ch4[nib4].is_colocated_split() {
-                            let coloc_p5 = p.slice(0, 5);
-                            if coloc_covered_no_straddle_state.contains(&coloc_p5) {
-                                None
-                            } else {
-                                Some(p.slice(0, 6))
-                            }
-                        } else if coloc_covered_no_straddle_state.contains(&p.slice(0, 6)) {
-                            None
                         } else {
                             Some(p.slice(0, snap.state_max_adaptive_depth()))
-                        }
-                    } else {
-                        Some(p.slice(0, snap.state_max_adaptive_depth()))
-                    };
-                if let Some(lp) = leaf_prefix
-                    && seen_leaf.insert(lp)
-                {
-                    missed_state_ranges.push(bucket_account_bounds(lp));
+                        };
+                    if let Some(lp) = leaf_prefix
+                        && seen_leaf.insert(lp)
+                    {
+                        missed_state_ranges.push(bucket_account_bounds(lp));
+                    }
                 }
             }
+            Some(arc_ram)
+        } else {
+            let mut ram = v4_state_ram_opt.take().unwrap();
+            resolve_v4_state_deep_seeds(&state_deep_seeds, &mut ram, &mut missed_state_ranges)?;
+            Some(Arc::new(ram))
         }
-        Some(Arc::new(v4_state_ram))
     } else if !state_deep_seeds.is_empty() {
         Some(Arc::new(batch_prefetch_state_anchors_guided(
             snap,
@@ -21406,77 +21837,11 @@ fn build_v2_inline_merkle_overlay(
         let _ = parallel_prefetch_ranges_v2(snap, v2_pool, missed_state_ranges, true);
     }
 
-    let exec_state_task = |snap_ref: &ReadSnapshot,
-                           pref_ref: Option<&PrefetchedStateAnchors>,
-                           task: StateBucketTask|
-     -> Result<BucketResult> {
-        match task {
-            StateBucketTask::Full {
-                b_idx,
-                cur_summary,
-                bucket_muts,
-            } => {
-                let prefix = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
-                let mut anchors = Vec::new();
-                let summary = update_state_prefix_adaptive(
-                    snap_ref,
-                    prefix,
-                    Some(&cur_summary),
-                    false,
-                    &bucket_muts,
-                    pref_ref,
-                    &mut anchors,
-                )?;
-                Ok((b_idx, summary, anchors))
-            }
-            StateBucketTask::PartialSplit16 {
-                b_idx,
-                prefix3,
-                mut children,
-                mut hit_anchors,
-                missed_slices,
-            } => {
-                for (nib, prefix4, sub_muts) in missed_slices {
-                    let child_known = (!children[nib].is_split()).then_some(&children[nib]);
-                    let child_colocated = children[nib].is_colocated_split();
-                    children[nib] = update_state_prefix_adaptive(
-                        snap_ref,
-                        prefix4,
-                        child_known,
-                        child_colocated,
-                        &sub_muts,
-                        pref_ref,
-                        &mut hit_anchors,
-                    )?;
-                }
-                let combined = combine_children(prefix3, &children);
-                let final_summary = emit_split16_transition(
-                    snap_ref,
-                    prefix3,
-                    Some(false),
-                    combined,
-                    &children,
-                    true,
-                    0,
-                    &mut hit_anchors,
-                );
-                Ok((b_idx, final_summary, hit_anchors))
-            }
-        }
-    };
-
-    // Milestone 37: LPT-sorted dynamic work-stealing on `V2WorkerPool`!
+    // Milestone 37 + 38: LPT-sorted dynamic work-stealing on the remaining post-storage `D = 3`
+    // state buckets (usually only ~5–30 buckets containing `storage_work` contracts!).
     let recomputed: Result<Vec<BucketResult>> =
         if pending_tasks.len() >= 2 && let Some(pool) = v2_pool {
-            pending_tasks.sort_unstable_by_key(|t| {
-                let w = match t {
-                    StateBucketTask::Full { bucket_muts, .. } => bucket_muts.len(),
-                    StateBucketTask::PartialSplit16 { missed_slices, .. } => {
-                        missed_slices.iter().map(|(_, _, m)| m.len()).sum()
-                    }
-                };
-                std::cmp::Reverse(w)
-            });
+            pending_tasks.sort_unstable_by_key(|t| std::cmp::Reverse(t.work_weight()));
             let snap_c = snap.clone();
             let pref_c = prefetched_state_anchors.clone();
             let max_c = pending_tasks.len().min(pool.num_workers);

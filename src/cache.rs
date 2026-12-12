@@ -306,12 +306,26 @@ pub struct CacheKey {
     pub birth_generation: u64,
 }
 
+#[inline]
+fn bump_freq_saturating(freq: &AtomicU8) {
+    let mut cur = freq.load(Ordering::Relaxed);
+    while cur < 3 {
+        match freq.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueueKind {
     Free,
     Small,
     Main,
     PinnedUpper,
+    /// Milestone 31: Format v6 pinned `merkle_root` leaf (`level == 0`) with dedicated O(1)
+    /// Clock-LRU queue, immune to `physical_root` flat-leaf scans and `level >= 2` safe.
+    PinnedLeaf,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -351,9 +365,15 @@ struct Shard {
     small: VecDeque<usize>,
     main: VecDeque<usize>,
     /// Dedicated protected FIFO/Clock queue for pinned upper-tree `BranchPage`s (`level >= 1`).
-    /// Cold leaf scans (`level == 0`) NEVER evict frames from `pinned_upper`.
+    /// Cold `physical_root` leaf scans (`level == 0`) NEVER evict frames from `pinned_upper`.
     pinned_upper: VecDeque<usize>,
+    /// Milestone 31: Dedicated O(1) Clock-LRU queue for Format v6 pinned `merkle_root` leaves
+    /// (`level == 0`). Shares `upper_pin_cap` with `pinned_upper`, guarantees a `25%` floor
+    /// (`pinned_leaf_floor`) against retired CoW branch generations (reclaiming only `level == 1`
+    /// branches, never `level >= 2`), and leaves `100%` of `upper_pin_cap` to branches on v1–v5!
+    pinned_leaves: VecDeque<usize>,
     upper_pin_cap: usize,
+    pinned_leaf_floor: usize,
     ghost_queue: VecDeque<CacheKey>,
     ghost_set: HashSet<CacheKey, FastBuildHasher>,
     ghost_cap: usize,
@@ -363,6 +383,7 @@ struct Shard {
 impl Shard {
     fn new(cap: usize, upper_pin_cap: usize, preallocate: bool) -> Self {
         let ghost_cap = cap;
+        let pinned_leaf_floor = upper_pin_cap / 4;
         if preallocate {
             let mut frames = Vec::with_capacity(cap);
             frames.resize_with(cap, || None);
@@ -390,7 +411,9 @@ impl Shard {
                 small: VecDeque::with_capacity(small_cap),
                 main: VecDeque::with_capacity(main_cap),
                 pinned_upper: VecDeque::with_capacity(upper_pin_cap),
+                pinned_leaves: VecDeque::new(),
                 upper_pin_cap,
+                pinned_leaf_floor,
                 ghost_queue: VecDeque::with_capacity(ghost_cap),
                 ghost_set: HashSet::with_capacity_and_hasher(ghost_cap, FastBuildHasher),
                 ghost_cap,
@@ -410,7 +433,9 @@ impl Shard {
             small: VecDeque::new(),
             main: VecDeque::new(),
             pinned_upper: VecDeque::new(),
+            pinned_leaves: VecDeque::new(),
             upper_pin_cap,
+            pinned_leaf_floor,
             ghost_queue: VecDeque::new(),
             ghost_set: HashSet::with_hasher(FastBuildHasher),
             ghost_cap,
@@ -458,6 +483,27 @@ impl Shard {
             if f > 0 {
                 self.freqs[slot].store(f - 1, Ordering::Relaxed);
                 self.main.push_back(slot);
+            } else {
+                return Some(self.release_slot(slot, evictions));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn pinned_total(&self) -> usize {
+        self.pinned_upper.len() + self.pinned_leaves.len()
+    }
+
+    fn evict_pinned_leaf(
+        &mut self,
+        evictions: &AtomicU64,
+    ) -> Option<(usize, Option<Arc<AlignedPage>>)> {
+        while let Some(slot) = self.pinned_leaves.pop_front() {
+            let f = self.freqs[slot].load(Ordering::Relaxed);
+            if f > 0 {
+                self.freqs[slot].store(f - 1, Ordering::Relaxed);
+                self.pinned_leaves.push_back(slot);
             } else {
                 return Some(self.release_slot(slot, evictions));
             }
@@ -541,6 +587,7 @@ impl Shard {
         page: Arc<AlignedPage>,
         parsed_branch: Option<Arc<ParsedBranch>>,
         level: u8,
+        pinned_leaf: bool,
         evictions: &AtomicU64,
         promotions: &AtomicU64,
         ghost_hits: &AtomicU64,
@@ -553,7 +600,7 @@ impl Shard {
             return Some(page);
         }
 
-        let leaf_avail = self.cap.saturating_sub(self.pinned_upper.len());
+        let leaf_avail = self.cap.saturating_sub(self.pinned_total());
         let eff_small_cap = if leaf_avail >= 2 {
             (leaf_avail / 10).max(1)
         } else {
@@ -561,20 +608,36 @@ impl Shard {
         };
         let eff_main_cap = leaf_avail.saturating_sub(eff_small_cap);
 
-        // Upper-tree branch page admission (`level >= 1`): admit into protected pinned tier
-        // whenever upper-branch pinning is enabled, so cold leaf scans can NEVER evict branches!
+        // Tier 2/3: Upper-tree `BranchPage` admission (`level >= 1`).
+        // Reclaims excess `pinned_leaves` above `pinned_leaf_floor` first (O(1)), then rotates
+        // old/retired `level == 1` branches inside `pinned_upper` so retired CoW branch
+        // generations can never permanently starve Format v6's `pinned_leaf_floor`!
         if level >= 1 && self.upper_pin_cap > 0 {
-            let slot_and_evicted = if self.pinned_upper.len() >= self.upper_pin_cap {
-                self.evict_pinned_upper(evictions)
-                    .or_else(|| self.alloc_slot().map(|s| (s, None)))
-                    .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
-                    .or_else(|| self.evict_main(evictions))
+            let slot_and_evicted = if self.pinned_total() >= self.upper_pin_cap {
+                if self.pinned_leaves.len() > self.pinned_leaf_floor {
+                    self.evict_pinned_leaf(evictions)
+                        .or_else(|| self.evict_pinned_upper(evictions))
+                } else {
+                    self.evict_pinned_upper(evictions)
+                        .or_else(|| self.evict_pinned_leaf(evictions))
+                }
+                .or_else(|| self.alloc_slot().map(|s| (s, None)))
+                .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
+                .or_else(|| self.evict_main(evictions))
             } else {
                 self.alloc_slot()
                     .map(|s| (s, None))
                     .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
                     .or_else(|| self.evict_main(evictions))
-                    .or_else(|| self.evict_pinned_upper(evictions))
+                    .or_else(|| {
+                        if self.pinned_leaves.len() > self.pinned_leaf_floor {
+                            self.evict_pinned_leaf(evictions)
+                                .or_else(|| self.evict_pinned_upper(evictions))
+                        } else {
+                            self.evict_pinned_upper(evictions)
+                                .or_else(|| self.evict_pinned_leaf(evictions))
+                        }
+                    })
             };
             let Some((slot, evicted_page)) = slot_and_evicted else {
                 return Some(page);
@@ -592,6 +655,52 @@ impl Shard {
             let lvl = (level as usize).min(7);
             self.level_counts[lvl] += 1;
             return evicted_page;
+        }
+
+        // Tier 1: Format v6 pinned `merkle_root` leaf (`level == 0, pinned_leaf == true`).
+        // Dedicated O(1) Clock-LRU queue (`pinned_leaves`), immune to `physical_root` flat-leaf
+        // scans, reclaiming at most retired `level == 1` branches up to `pinned_leaf_floor`
+        // (NEVER evicting `level >= 2` branches!).
+        if level == 0 && pinned_leaf && self.upper_pin_cap > 0 {
+            let can_reclaim_l1 =
+                self.pinned_leaves.len() < self.pinned_leaf_floor && self.level_counts[1] > 0;
+            let can_pin = self.pinned_total() < self.upper_pin_cap
+                || !self.pinned_leaves.is_empty()
+                || can_reclaim_l1;
+            if can_pin {
+                let slot_and_evicted = if self.pinned_total() >= self.upper_pin_cap {
+                    if can_reclaim_l1 {
+                        self.evict_pinned_upper(evictions)
+                            .or_else(|| self.evict_pinned_leaf(evictions))
+                    } else {
+                        self.evict_pinned_leaf(evictions)
+                    }
+                    .or_else(|| self.alloc_slot().map(|s| (s, None)))
+                    .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
+                    .or_else(|| self.evict_main(evictions))
+                } else {
+                    self.alloc_slot()
+                        .map(|s| (s, None))
+                        .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
+                        .or_else(|| self.evict_main(evictions))
+                        .or_else(|| self.evict_pinned_leaf(evictions))
+                };
+                let Some((slot, evicted_page)) = slot_and_evicted else {
+                    return Some(page);
+                };
+                self.frames[slot] = Some(page);
+                self.branches[slot] = None;
+                self.freqs[slot].store(1, Ordering::Relaxed);
+                self.meta[slot] = FrameMeta {
+                    key,
+                    level: 0,
+                    queue: QueueKind::PinnedLeaf,
+                };
+                self.pinned_leaves.push_back(slot);
+                self.index.insert(key, slot);
+                self.level_counts[0] += 1;
+                return evicted_page;
+            }
         }
 
         // Standard S3-FIFO admission for leaf pages (`level == 0`) or unpinned mode.
@@ -649,6 +758,7 @@ impl Shard {
         self.small.clear();
         self.main.clear();
         self.pinned_upper.clear();
+        self.pinned_leaves.clear();
         self.ghost_queue.clear();
         self.ghost_set.clear();
         for frame in &mut self.frames {
@@ -855,11 +965,20 @@ impl S3FifoPageCache {
         self.pin_upper_branches
     }
 
-    /// Aggregate maximum number of frames protected for upper-tree `BranchPage`s (`level >= 1`).
+    /// Aggregate maximum number of frames protected for upper-tree `BranchPage`s (`level >= 1`)
+    /// and Format v6 pinned `merkle_root` leaves.
     pub fn upper_pin_capacity_frames(&self) -> usize {
         self.shards
             .iter()
             .map(|s| s.read().unwrap().upper_pin_cap)
+            .sum()
+    }
+
+    /// Number of Format v6 pinned `merkle_root` leaf frames currently resident in `pinned_leaves`.
+    pub fn pinned_leaf_frames(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.read().unwrap().pinned_leaves.len())
             .sum()
     }
 
@@ -982,10 +1101,7 @@ impl S3FifoPageCache {
             && let Some(ref page) = shard.frames[slot]
         {
             if shard.meta[slot].queue != QueueKind::PinnedUpper {
-                let cur = shard.freqs[slot].load(Ordering::Relaxed);
-                if cur < 3 {
-                    shard.freqs[slot].store(cur + 1, Ordering::Relaxed);
-                }
+                bump_freq_saturating(&shard.freqs[slot]);
             }
             self.hits.inc();
             return Some(Arc::clone(page));
@@ -1009,12 +1125,11 @@ impl S3FifoPageCache {
         if let Some(&slot) = shard.index.get(&key)
             && let Some(ref page) = shard.frames[slot]
         {
-            // Never dirty frequency counters on pinned upper pages or saturated (`>= 3`) leaves!
+            // Never dirty frequency counters on pinned branch pages or saturated (`>= 3`) leaves!
+            // Pinned merkle leaves and S3-FIFO leaves use monotonic saturating CAS so concurrent
+            // readers under a shared lock can never decrement `freq`.
             if shard.meta[slot].queue != QueueKind::PinnedUpper {
-                let cur = shard.freqs[slot].load(Ordering::Relaxed);
-                if cur < 3 {
-                    shard.freqs[slot].store(cur + 1, Ordering::Relaxed);
-                }
+                bump_freq_saturating(&shard.freqs[slot]);
             }
             self.hits.inc();
             return Some(f(page));
@@ -1040,10 +1155,7 @@ impl S3FifoPageCache {
             && let Some(ref page) = shard.frames[slot]
         {
             if shard.meta[slot].queue != QueueKind::PinnedUpper {
-                let cur = shard.freqs[slot].load(Ordering::Relaxed);
-                if cur < 3 {
-                    shard.freqs[slot].store(cur + 1, Ordering::Relaxed);
-                }
+                bump_freq_saturating(&shard.freqs[slot]);
             }
             self.hits.inc();
             return Some(f(page, shard.branches[slot].as_deref()));
@@ -1089,6 +1201,7 @@ impl S3FifoPageCache {
                 page,
                 parsed_branch,
                 level,
+                false,
                 &self.evictions,
                 &self.promotions,
                 &self.ghost_hits,
@@ -1102,6 +1215,31 @@ impl S3FifoPageCache {
             if dirty == 1 || dirty == 8 || dirty == 32 || dirty.is_multiple_of(128) {
                 self.maybe_refresh_upper_pin_snapshot();
             }
+        }
+    }
+
+    /// Milestone 31: Zero-copy admission of a verified Format v6 `merkle_root` leaf (`level == 0`)
+    /// into the protected `pinned_upper` tier (Clock-LRU among pinned leaves, strictly below
+    /// `BranchPage`s `level >= 1`, and 100% immune to `physical_root` flat-leaf scan eviction!).
+    pub fn insert_arc_pinned_leaf(&self, key: CacheKey, page: Arc<AlignedPage>) {
+        if self.shards.is_empty() {
+            return;
+        }
+        let evicted = {
+            let mut shard = self.shards[self.shard_idx(key)].write().unwrap();
+            shard.insert(
+                key,
+                page,
+                None,
+                0,
+                true,
+                &self.evictions,
+                &self.promotions,
+                &self.ghost_hits,
+            )
+        };
+        if let Some(evicted_page) = evicted {
+            self.frame_pool.push(evicted_page);
         }
     }
 

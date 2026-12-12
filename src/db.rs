@@ -1749,13 +1749,14 @@ impl DbInner {
         } else {
             jump_table
         };
-        let _ = tree::multi_get_with_jump(
+        let _ = tree::multi_get_with_jump_pinned(
             disk.effective_merkle_root(),
             disk.next_id,
             &keys,
             self.store.as_ref(),
             &self.cache,
             eff_jt,
+            self.format_major >= FORMAT_MAJOR_V6,
             |idx, res| {
                 if first_err.is_some() {
                     return;
@@ -1989,12 +1990,15 @@ impl DbInner {
                     }
                     if !merkle_ops.is_empty() {
                         let op_keys: Vec<DbKey> = merkle_ops.iter().map(|(k, _)| *k).collect();
-                        let _ = tree::multi_get(
+                        let _ = tree::multi_get_with_jump_pinned(
                             base_disk.merkle_root,
                             base_disk.next_id,
                             &op_keys,
                             self.store.as_ref(),
                             &self.cache,
+                            None,
+                            self.format_major >= FORMAT_MAJOR_V6,
+                            |_, _| {},
                         );
                     }
                 }
@@ -2020,7 +2024,7 @@ impl DbInner {
                     }
                 };
                 let merkle_out = if !merkle_ops.is_empty() || !wiped_owners.is_empty() {
-                    tree::apply_mutations_for_format(
+                    tree::apply_mutations_for_format_pinned(
                         base_disk.merkle_root,
                         base_disk.next_id,
                         &wiped_owners,
@@ -2031,6 +2035,7 @@ impl DbInner {
                         new_gen,
                         safe_floor,
                         compact_v5,
+                        self.format_major >= FORMAT_MAJOR_V6,
                     )?
                 } else {
                     tree::TreeCommitOutput {
@@ -2155,6 +2160,8 @@ impl DbInner {
         // cold re-reads or redundant CRC32C checks!
         if self.cache.capacity_frames() > 0 {
             let instance_id = self.store.instance_id();
+            let is_v6 = self.format_major >= FORMAT_MAJOR_V6;
+            let merkle_leaf_cap = if is_v6 { 8_192 } else { 512 };
             let mut flat_leaves_admitted = 0usize;
             let mut merkle_leaves_admitted = 0usize;
             for (idx, (pid, page)) in all_dirty_pages.drain(..).enumerate() {
@@ -2176,7 +2183,7 @@ impl DbInner {
                 } else if kind == PageKind::Data as u8 || kind == PageKind::DataV5 as u8 {
                     let is_merkle_leaf = idx >= merkle_dirty_start;
                     let admit = if is_merkle_leaf {
-                        if merkle_leaves_admitted < 512 {
+                        if merkle_leaves_admitted < merkle_leaf_cap {
                             merkle_leaves_admitted += 1;
                             true
                         } else {
@@ -2189,15 +2196,16 @@ impl DbInner {
                         false
                     };
                     if admit {
-                        self.cache.insert_arc(
-                            crate::cache::CacheKey {
-                                instance_id,
-                                page_id: pid,
-                                birth_generation: new_gen,
-                            },
-                            Arc::new(page),
-                            0,
-                        );
+                        let ckey = crate::cache::CacheKey {
+                            instance_id,
+                            page_id: pid,
+                            birth_generation: new_gen,
+                        };
+                        if is_merkle_leaf && is_v6 {
+                            self.cache.insert_arc_pinned_leaf(ckey, Arc::new(page));
+                        } else {
+                            self.cache.insert_arc(ckey, Arc::new(page), 0);
+                        }
                     }
                 }
             }
@@ -6995,11 +7003,12 @@ impl Database {
                 }
 
                 let to_admit: Vec<PageRef> = leaf_refs.iter().copied().flatten().collect();
-                let _ = tree::admit_missing_leaves(
+                let _ = tree::admit_missing_leaves_pinned(
                     snap.published.disk.next_id,
                     to_admit,
                     snap.store.as_ref(),
                     &snap.cache,
+                    snap.is_format_v6(),
                 )
                 .map_err(DbError::Tree)?;
 
@@ -11495,18 +11504,27 @@ fn lookup_storage_anchor_v2_routed(
             }
             let key = DbKey::storage_merkle_anchor(acct, prefix)
                 .expect("valid v2 storage anchor prefix");
-            let (tree_root, jump_tbl) = if colocated {
-                (snap.published.disk.physical_root, snap.jump_table.as_deref())
+            let (tree_root, jump_tbl, pin_leaf) = if colocated {
+                (
+                    snap.published.disk.physical_root,
+                    snap.jump_table.as_deref(),
+                    false,
+                )
             } else {
-                (snap.merkle_root(), snap.merkle_jump_table())
+                (
+                    snap.merkle_root(),
+                    snap.merkle_jump_table(),
+                    snap.is_format_v6(),
+                )
             };
-            let fetched: Option<(u64, SubtreeSummary)> = tree::point_get_with_jump(
+            let fetched: Option<(u64, SubtreeSummary)> = tree::point_get_with_jump_pinned(
                 tree_root,
                 snap.published.disk.next_id,
                 &key,
                 snap.store.as_ref(),
                 &snap.cache,
                 jump_tbl,
+                pin_leaf,
                 |opt| -> Result<Option<(u64, SubtreeSummary)>> {
                     match opt {
                         Some(bytes) => Ok(Some(SubtreeSummary::decode_storage(bytes)?)),
@@ -11596,12 +11614,12 @@ fn parallel_fetch_storage_anchor_keys(
     order.sort_unstable_by(|&a, &b| disk_keys[a].cmp(&disk_keys[b]));
     let sorted_keys: Vec<DbKey> = order.iter().map(|&i| disk_keys[i]).collect();
 
-    // Phase 1a: Resolve level-0 leaf `PageRef`s (parallel branch walk when `>= 64` keys).
-    let leaf_refs: Vec<Option<PageRef>> = if sorted_keys.len() >= 64
+    // Phase 1a: Resolve level-0 leaf `PageRef`s (parallel branch walk when `>= 16` keys).
+    let leaf_refs: Vec<Option<PageRef>> = if sorted_keys.len() >= 16
         && let Some(pool) = v2_pool
         && pool.num_workers > 1
     {
-        let shards = (sorted_keys.len() / 32).clamp(2, pool.num_workers);
+        let shards = (sorted_keys.len() / 8).clamp(2, pool.num_workers);
         let chunk_size = sorted_keys.len().div_ceil(shards);
         let tasks: Vec<Vec<DbKey>> = sorted_keys
             .chunks(chunk_size)
@@ -11639,12 +11657,14 @@ fn parallel_fetch_storage_anchor_keys(
     };
 
     // Phase 1b: ONE coalesced ascending `io_uring` leaf-read wave for ALL missing leaves!
+    let pin_merkle = snap.is_format_v6();
     let to_admit: Vec<PageRef> = leaf_refs.iter().copied().flatten().collect();
-    let _ = tree::admit_missing_leaves(
+    let _ = tree::admit_missing_leaves_pinned(
         snap.published.disk.next_id,
         to_admit,
         snap.store.as_ref(),
         &snap.cache,
+        pin_merkle,
     )
     .map_err(DbError::Tree)?;
 
@@ -11679,13 +11699,14 @@ fn parallel_fetch_storage_anchor_keys(
             None => {
                 // Evicted on tiny thrashing cache: exact fallback read!
                 let mut dec: Result<Option<(u64, SubtreeSummary)>> = Ok(None);
-                tree::point_get_with_jump(
+                tree::point_get_with_jump_pinned(
                     snap.merkle_root(),
                     snap.published.disk.next_id,
                     &key,
                     snap.store.as_ref(),
                     &snap.cache,
                     snap.merkle_jump_table(),
+                    pin_merkle,
                     |val_opt| {
                         if let Some(bytes) = val_opt {
                             dec = SubtreeSummary::decode_storage(bytes)
@@ -12109,13 +12130,14 @@ fn lookup_storage_anchors_batch_v2(
     }
     if !disk_keys.is_empty() {
         let mut first_err: Option<DbError> = None;
-        let _ = tree::multi_get_with_jump(
+        let _ = tree::multi_get_with_jump_pinned(
             snap.merkle_root(),
             snap.published.disk.next_id,
             &disk_keys,
             snap.store.as_ref(),
             &snap.cache,
             snap.merkle_jump_table(),
+            snap.is_format_v6(),
             |idx, res| {
                 if first_err.is_some() {
                     return;
@@ -12184,18 +12206,27 @@ fn lookup_state_anchor_v2_routed(
                 }
             }
             let key = DbKey::state_merkle_anchor(prefix).expect("valid v2 state anchor prefix");
-            let (tree_root, jump_tbl) = if colocated {
-                (snap.published.disk.physical_root, snap.jump_table.as_deref())
+            let (tree_root, jump_tbl, pin_leaf) = if colocated {
+                (
+                    snap.published.disk.physical_root,
+                    snap.jump_table.as_deref(),
+                    false,
+                )
             } else {
-                (snap.merkle_root(), snap.merkle_jump_table())
+                (
+                    snap.merkle_root(),
+                    snap.merkle_jump_table(),
+                    snap.is_format_v6(),
+                )
             };
-            let fetched: Option<SubtreeSummary> = tree::point_get_with_jump(
+            let fetched: Option<SubtreeSummary> = tree::point_get_with_jump_pinned(
                 tree_root,
                 snap.published.disk.next_id,
                 &key,
                 snap.store.as_ref(),
                 &snap.cache,
                 jump_tbl,
+                pin_leaf,
                 |opt| -> Result<Option<SubtreeSummary>> {
                     match opt {
                         Some(bytes) => Ok(Some(SubtreeSummary::decode(bytes)?)),
@@ -12284,11 +12315,11 @@ fn parallel_fetch_state_anchor_keys(
     order.sort_unstable_by(|&a, &b| disk_keys[a].cmp(&disk_keys[b]));
     let sorted_keys: Vec<DbKey> = order.iter().map(|&i| disk_keys[i]).collect();
 
-    let leaf_refs: Vec<Option<PageRef>> = if sorted_keys.len() >= 64
+    let leaf_refs: Vec<Option<PageRef>> = if sorted_keys.len() >= 16
         && let Some(pool) = v2_pool
         && pool.num_workers > 1
     {
-        let shards = (sorted_keys.len() / 32).clamp(2, pool.num_workers);
+        let shards = (sorted_keys.len() / 8).clamp(2, pool.num_workers);
         let chunk_size = sorted_keys.len().div_ceil(shards);
         let tasks: Vec<Vec<DbKey>> = sorted_keys
             .chunks(chunk_size)
@@ -12324,12 +12355,14 @@ fn parallel_fetch_state_anchor_keys(
         .map_err(DbError::Tree)?
     };
 
+    let pin_merkle = snap.is_format_v6();
     let to_admit: Vec<PageRef> = leaf_refs.iter().copied().flatten().collect();
-    let _ = tree::admit_missing_leaves(
+    let _ = tree::admit_missing_leaves_pinned(
         snap.published.disk.next_id,
         to_admit,
         snap.store.as_ref(),
         &snap.cache,
+        pin_merkle,
     )
     .map_err(DbError::Tree)?;
 
@@ -12361,13 +12394,14 @@ fn parallel_fetch_state_anchor_keys(
             Some(res) => res?,
             None => {
                 let mut dec: Result<Option<SubtreeSummary>> = Ok(None);
-                tree::point_get_with_jump(
+                tree::point_get_with_jump_pinned(
                     snap.merkle_root(),
                     snap.published.disk.next_id,
                     &key,
                     snap.store.as_ref(),
                     &snap.cache,
                     snap.merkle_jump_table(),
+                    pin_merkle,
                     |val_opt| {
                         if let Some(bytes) = val_opt {
                             dec = SubtreeSummary::decode(bytes)
@@ -12557,13 +12591,14 @@ fn lookup_state_anchors_batch_v2(
     }
     if !disk_keys.is_empty() {
         let mut first_err: Option<DbError> = None;
-        let _ = tree::multi_get_with_jump(
+        let _ = tree::multi_get_with_jump_pinned(
             snap.merkle_root(),
             snap.published.disk.next_id,
             &disk_keys,
             snap.store.as_ref(),
             &snap.cache,
             snap.merkle_jump_table(),
+            snap.is_format_v6(),
             |idx, res| {
                 if first_err.is_some() {
                     return;
@@ -12615,13 +12650,14 @@ fn load_state_bucket_anchors_v2(snap: &ReadSnapshot, depth: usize) -> Result<Vec
 
     if !disk_keys.is_empty() {
         let mut first_err: Option<DbError> = None;
-        let _ = tree::multi_get_with_jump(
+        let _ = tree::multi_get_with_jump_pinned(
             snap.merkle_root(),
             snap.published.disk.next_id,
             &disk_keys,
             snap.store.as_ref(),
             &snap.cache,
             snap.merkle_jump_table(),
+            snap.is_format_v6(),
             |idx, res| {
                 if first_err.is_some() {
                     return;
@@ -14298,8 +14334,14 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                         let unique_leaves: Vec<PageRef> =
                             leaf_opts.iter().flatten().copied().collect();
                         if !cancelled.load(Ordering::Acquire)
-                            && tree::admit_missing_leaves(next_id, unique_leaves, store, &snap.cache)
-                                .is_ok()
+                            && tree::admit_missing_leaves_pinned(
+                                next_id,
+                                unique_leaves,
+                                store,
+                                &snap.cache,
+                                snap.is_format_v6(),
+                            )
+                            .is_ok()
                             && let Some(dc) = snap_deep_cache(&snap)
                         {
                             for (idx, &lref_opt) in leaf_opts.iter().enumerate() {
@@ -15642,11 +15684,12 @@ impl V2SessionActor {
                     let unique_leaves: Vec<PageRef> =
                         leaf_refs.iter().flatten().copied().collect();
                     if !unique_leaves.is_empty() && !cancelled.load(Ordering::Acquire) {
-                        let _ = tree::admit_missing_leaves(
+                        let _ = tree::admit_missing_leaves_pinned(
                             snap.published.disk.next_id,
                             unique_leaves,
                             snap.store.as_ref(),
                             &snap.cache,
+                            snap.is_format_v6(),
                         );
                     }
                     if !cancelled.load(Ordering::Acquire)
@@ -18417,11 +18460,12 @@ fn build_v2_inline_merkle_overlay(
             order.sort_unstable_by(|&a, &b| keys[a].cmp(&keys[b]));
             let sorted_keys: Vec<DbKey> = order.iter().map(|&i| keys[i]).collect();
 
-            let leaf_refs: Vec<Option<PageRef>> = if sorted_keys.len() >= 64
+            let pin_merkle = snap.is_format_v6();
+            let leaf_refs: Vec<Option<PageRef>> = if sorted_keys.len() >= 16
                 && let Some(pool) = v2_pool
                 && pool.num_workers > 1
             {
-                let shards = (sorted_keys.len() / 32).clamp(2, pool.num_workers);
+                let shards = (sorted_keys.len() / 8).clamp(2, pool.num_workers);
                 let chunk_size = sorted_keys.len().div_ceil(shards);
                 let tasks: Vec<Vec<DbKey>> = sorted_keys
                     .chunks(chunk_size)
@@ -18458,11 +18502,12 @@ fn build_v2_inline_merkle_overlay(
             };
 
             let to_admit: Vec<PageRef> = leaf_refs.iter().copied().flatten().collect();
-            let _ = tree::admit_missing_leaves(
+            let _ = tree::admit_missing_leaves_pinned(
                 snap.published.disk.next_id,
                 to_admit,
                 snap.store.as_ref(),
                 &snap.cache,
+                pin_merkle,
             )
             .map_err(DbError::Tree)?;
 
@@ -18473,6 +18518,7 @@ fn build_v2_inline_merkle_overlay(
                               kind: UnifiedKeyKind|
              -> Result<DecodedUnified> {
                 let dc_ref = snap_deep_cache(snap_ref);
+                let pin_leaf = snap_ref.is_format_v6();
                 match kind {
                     UnifiedKeyKind::Storage(acct, prefix) => {
                         let decoded = if let Some(lref) = lref_opt {
@@ -18494,13 +18540,14 @@ fn build_v2_inline_merkle_overlay(
                                 Some(res) => res?,
                                 None => {
                                     let mut dec: Result<Option<(u64, SubtreeSummary)>> = Ok(None);
-                                    tree::point_get_with_jump(
+                                    tree::point_get_with_jump_pinned(
                                         snap_ref.merkle_root(),
                                         snap_ref.published.disk.next_id,
                                         &key,
                                         snap_ref.store.as_ref(),
                                         &snap_ref.cache,
                                         snap_ref.merkle_jump_table(),
+                                        pin_leaf,
                                         |val_opt| {
                                             if let Some(bytes) = val_opt {
                                                 dec = SubtreeSummary::decode_storage(bytes)
@@ -18543,13 +18590,14 @@ fn build_v2_inline_merkle_overlay(
                                 Some(res) => res?,
                                 None => {
                                     let mut dec: Result<Option<SubtreeSummary>> = Ok(None);
-                                    tree::point_get_with_jump(
+                                    tree::point_get_with_jump_pinned(
                                         snap_ref.merkle_root(),
                                         snap_ref.published.disk.next_id,
                                         &key,
                                         snap_ref.store.as_ref(),
                                         &snap_ref.cache,
                                         snap_ref.merkle_jump_table(),
+                                        pin_leaf,
                                         |val_opt| {
                                             if let Some(bytes) = val_opt {
                                                 dec = SubtreeSummary::decode(bytes)
@@ -18579,11 +18627,11 @@ fn build_v2_inline_merkle_overlay(
                 }
             };
 
-            if n >= 64
+            if n >= 16
                 && let Some(pool) = v2_pool
                 && pool.num_workers > 1
             {
-                let shards = (n / 32).clamp(2, pool.num_workers);
+                let shards = (n / 8).clamp(2, pool.num_workers);
                 let chunk_size = n.div_ceil(shards);
                 let decode_tasks: Vec<Vec<(DbKey, Option<PageRef>, UnifiedKeyKind)>> = order
                     .chunks(chunk_size)
@@ -19205,10 +19253,9 @@ fn build_v2_inline_merkle_overlay(
                     for d in 1..MAX_ADAPTIVE_DEPTH {
                         let prefix = sp.slice(0, d);
                         let next_nib = sp.get(d) as usize;
-                        let gs_opt: Option<(u64, SubtreeSummary)> =
-                            if let Some(hit) = v4_stor_ram.get(&(acct, prefix)) {
-                                hit.clone()
-                            } else {
+                        let entry_ref = match v4_stor_ram.entry((acct, prefix)) {
+                            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(v) => {
                                 let resolved = match lookup_storage_anchor_in_overlays_with_bloom(
                                     snap.overlays(),
                                     cum_bloom,
@@ -19232,12 +19279,13 @@ fn build_v2_inline_merkle_overlay(
                                         }
                                     }
                                 };
-                                v4_stor_ram.insert((acct, prefix), resolved.clone());
-                                resolved
-                            };
-                        let sum_opt = gs_opt.and_then(|(g, s)| (g == expected_gen).then_some(s));
-                        if let Some(ch) = sum_opt.as_ref().and_then(SubtreeSummary::inline_children)
-                        {
+                                v.insert(resolved)
+                            }
+                        };
+                        let sum_opt = entry_ref
+                            .as_ref()
+                            .and_then(|(g, s)| (*g == expected_gen).then_some(s));
+                        if let Some(ch) = sum_opt.and_then(SubtreeSummary::inline_children) {
                             if !ch[next_nib].is_split() {
                                 if matches!(
                                     ch[next_nib],

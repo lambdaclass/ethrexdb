@@ -592,6 +592,35 @@ pub fn point_get_with_jump<R, F>(
 where
     F: FnOnce(Option<&[u8]>) -> R,
 {
+    point_get_with_jump_pinned(
+        physical_root,
+        max_next_id,
+        key,
+        store,
+        cache,
+        jump_table,
+        false,
+        on_leaf,
+    )
+}
+
+/// Milestone 31: Same as [`point_get_with_jump`], with optional `pin_leaf` so Format v6
+/// `merkle_root` leaves are admitted into `S3FifoPageCache`'s scan-immune `pinned_upper` tier
+/// (strictly below `BranchPage`s).
+#[allow(clippy::too_many_arguments)]
+pub fn point_get_with_jump_pinned<R, F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    key: &DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    pin_leaf: bool,
+    on_leaf: F,
+) -> Result<R, TreeError>
+where
+    F: FnOnce(Option<&[u8]>) -> R,
+{
     enum PointStep<R> {
         Branch(PageRef, u8),
         Leaf(R),
@@ -774,7 +803,11 @@ where
             PageKind::Data | PageKind::DataV5 => {
                 let f = on_leaf.take().expect("point_get_with leaf invoked once");
                 let out = view.get_with(key, f);
-                cache.insert_arc(ckey, page, 0);
+                if pin_leaf {
+                    cache.insert_arc_pinned_leaf(ckey, page);
+                } else {
+                    cache.insert_arc(ckey, page, 0);
+                }
                 return Ok(out);
             }
             _ => {
@@ -1326,6 +1359,34 @@ pub fn multi_get_with_jump<F>(
     store: &dyn PageStore,
     cache: &S3FifoPageCache,
     jump_table: Option<&PrefixJumpTable>,
+    on_leaf: F,
+) -> TraversalStats
+where
+    F: FnMut(usize, Result<Option<&[u8]>, TreeError>),
+{
+    multi_get_with_jump_pinned(
+        physical_root,
+        max_next_id,
+        keys,
+        store,
+        cache,
+        jump_table,
+        false,
+        on_leaf,
+    )
+}
+
+/// Milestone 31: Same as [`multi_get_with_jump`], with optional `pin_leaf` so Format v6
+/// `merkle_root` leaves are admitted into `S3FifoPageCache`'s scan-immune `pinned_upper` tier.
+#[allow(clippy::too_many_arguments)]
+pub fn multi_get_with_jump_pinned<F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    keys: &[DbKey],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    pin_leaf: bool,
     mut on_leaf: F,
 ) -> TraversalStats
 where
@@ -1682,15 +1743,16 @@ where
                                                 for &pos in positions {
                                                     view.get_with(&keys[pos], |v| on_leaf(pos, Ok(v)));
                                                 }
-                                                cache.insert_arc(
-                                                    CacheKey {
-                                                        instance_id,
-                                                        page_id: page_ref.id,
-                                                        birth_generation: page_ref.birth_generation,
-                                                    },
-                                                    page,
-                                                    0,
-                                                );
+                                                let leaf_ckey = CacheKey {
+                                                    instance_id,
+                                                    page_id: page_ref.id,
+                                                    birth_generation: page_ref.birth_generation,
+                                                };
+                                                if pin_leaf {
+                                                    cache.insert_arc_pinned_leaf(leaf_ckey, page);
+                                                } else {
+                                                    cache.insert_arc(leaf_ckey, page, 0);
+                                                }
                                             }
                                             _ => {
                                                 let err = TreeError::Page(PageError::UnexpectedKind {
@@ -2101,6 +2163,7 @@ struct CowTx<'a> {
     max_next_id: PageId,
     compact_v3: bool,
     compact_v5: bool,
+    pin_leaves: bool,
     scratch: Vec<Option<MutableNode>>,
     retired_pages: Vec<PageId>,
     metrics: MutationMetrics,
@@ -2122,6 +2185,7 @@ impl<'a> CowTx<'a> {
         max_next_id: PageId,
         compact_v3: bool,
         compact_v5: bool,
+        pin_leaves: bool,
     ) -> Self {
         Self {
             store,
@@ -2129,6 +2193,7 @@ impl<'a> CowTx<'a> {
             max_next_id,
             compact_v3,
             compact_v5,
+            pin_leaves,
             scratch: Vec::new(),
             retired_pages: Vec::new(),
             metrics: MutationMetrics::default(),
@@ -2158,7 +2223,11 @@ impl<'a> CowTx<'a> {
         let page = batch.outcomes.into_iter().next().unwrap()?;
         let view = KvPageView::decode(&page, Some(page_ref), None, Some(self.max_next_id))?;
         let level = view.header.tree_level;
-        self.cache.insert_arc(ckey, Arc::clone(&page), level);
+        if level == 0 && self.pin_leaves {
+            self.cache.insert_arc_pinned_leaf(ckey, Arc::clone(&page));
+        } else {
+            self.cache.insert_arc(ckey, Arc::clone(&page), level);
+        }
         Ok(page)
     }
 
@@ -3456,7 +3525,7 @@ pub fn build_initial_tree(
     allocator: &mut EpochAllocator,
     generation: u64,
 ) -> Result<TreeCommitOutput, TreeError> {
-    let mut tx = CowTx::new(store, cache, allocator.next_id(), false, false);
+    let mut tx = CowTx::new(store, cache, allocator.next_id(), false, false, false);
     let root_sid = tx.alloc_scratch(MutableNode::Data {
         entries: Vec::new(),
     });
@@ -3562,6 +3631,37 @@ pub fn apply_mutations_for_format(
     safe_floor: u64,
     compact_v5: bool,
 ) -> Result<TreeCommitOutput, TreeError> {
+    apply_mutations_for_format_pinned(
+        root,
+        max_next_id,
+        wiped_owners,
+        ops,
+        store,
+        cache,
+        allocator,
+        new_gen,
+        safe_floor,
+        compact_v5,
+        false,
+    )
+}
+
+/// Milestone 31: Same as [`apply_mutations_for_format`], with `pin_leaves` so Format v6
+/// `merkle_root` CoW leaf reads are admitted into `S3FifoPageCache`'s `pinned_leaves` tier.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_mutations_for_format_pinned(
+    root: PageRef,
+    max_next_id: PageId,
+    wiped_owners: &[AccountHash],
+    ops: &[(DbKey, TreeOp)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    allocator: &mut EpochAllocator,
+    new_gen: u64,
+    safe_floor: u64,
+    compact_v5: bool,
+    pin_leaves: bool,
+) -> Result<TreeCommitOutput, TreeError> {
     // Peek root page kind to detect Format v3/v4/v5 `FanOutPage`.
     let root_ckey = CacheKey {
         instance_id: store.instance_id(),
@@ -3588,10 +3688,11 @@ pub fn apply_mutations_for_format(
             new_gen,
             safe_floor,
             compact_v5,
+            pin_leaves,
         );
     }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, false, compact_v5);
+    let mut tx = CowTx::new(store, cache, max_next_id, false, compact_v5, pin_leaves);
     let mut cur_root = NodeHandle::Committed(root);
 
     // 1. Erase old storage ranges for wiped owners first.
@@ -3647,6 +3748,7 @@ fn apply_mutations_fanout(
     new_gen: u64,
     safe_floor: u64,
     compact_v5: bool,
+    pin_leaves: bool,
 ) -> Result<TreeCommitOutput, TreeError> {
     if wiped_owners.is_empty() && ops.is_empty() {
         // Still produce a clean no-op CommitOutput (identical to v1/v2 empty mutation tx).
@@ -3677,7 +3779,7 @@ fn apply_mutations_fanout(
         touched[b as usize] = true;
     }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, true, compact_v5);
+    let mut tx = CowTx::new(store, cache, max_next_id, true, compact_v5, pin_leaves);
     let mut dirty_roots: Vec<(usize, NodeHandle)> = Vec::new();
     let mut any_changed = false;
 
@@ -4403,7 +4505,7 @@ pub fn compact_underfilled_for_format(
     if page_kind_fast(&root_page) == Some(PageKind::FanOut) {
         let fview = FanOutPageView::decode(&root_page, Some(root), Some(max_next_id))?;
         let mut fanout = fview.to_owned_fanout();
-        let mut tx = CowTx::new(store, cache, max_next_id, true, compact_v5);
+        let mut tx = CowTx::new(store, cache, max_next_id, true, compact_v5, false);
         let mut pages_scanned = 1u64;
         let mut pages_merged = 0u64;
         let relocate_above = allocator.lowest_eligible_free_id(safe_floor);
@@ -4500,7 +4602,7 @@ pub fn compact_underfilled_for_format(
         ));
     }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, false, compact_v5);
+    let mut tx = CowTx::new(store, cache, max_next_id, false, compact_v5, false);
     let mut pages_scanned = 0u64;
     let mut pages_merged = 0u64;
     let relocate_above = allocator.lowest_eligible_free_id(safe_floor);
@@ -5900,9 +6002,22 @@ pub fn collect_keys_leaves_frontier(
 /// (in parallel when `>= 16` cold leaves), and admit them into `cache`.
 pub fn admit_missing_leaves(
     max_next_id: PageId,
+    leaf_refs: Vec<PageRef>,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+) -> Result<usize, TreeError> {
+    admit_missing_leaves_pinned(max_next_id, leaf_refs, store, cache, false)
+}
+
+/// Milestone 31: Same as [`admit_missing_leaves`], with optional `pin_leaf` so Format v6
+/// `merkle_root` leaves are admitted into `S3FifoPageCache`'s scan-immune `pinned_upper` tier
+/// (strictly below `BranchPage`s).
+pub fn admit_missing_leaves_pinned(
+    max_next_id: PageId,
     mut leaf_refs: Vec<PageRef>,
     store: &dyn PageStore,
     cache: &S3FifoPageCache,
+    pin_leaf: bool,
 ) -> Result<usize, TreeError> {
     if leaf_refs.is_empty() || cache.capacity_frames() == 0 {
         return Ok(0);
@@ -5983,15 +6098,16 @@ pub fn admit_missing_leaves(
                 });
             for batch_ok in verified? {
                 for (lref, page) in batch_ok {
-                    cache.insert_arc(
-                        CacheKey {
-                            instance_id,
-                            page_id: lref.id,
-                            birth_generation: lref.birth_generation,
-                        },
-                        page,
-                        0,
-                    );
+                    let ckey = CacheKey {
+                        instance_id,
+                        page_id: lref.id,
+                        birth_generation: lref.birth_generation,
+                    };
+                    if pin_leaf {
+                        cache.insert_arc_pinned_leaf(ckey, page);
+                    } else {
+                        cache.insert_arc(ckey, page, 0);
+                    }
                 }
             }
             return Ok(fetched);
@@ -6008,15 +6124,16 @@ pub fn admit_missing_leaves(
                 actual: view.header.kind,
             }));
         }
-        cache.insert_arc(
-            CacheKey {
-                instance_id,
-                page_id: lref.id,
-                birth_generation: lref.birth_generation,
-            },
-            page,
-            0,
-        );
+        let ckey = CacheKey {
+            instance_id,
+            page_id: lref.id,
+            birth_generation: lref.birth_generation,
+        };
+        if pin_leaf {
+            cache.insert_arc_pinned_leaf(ckey, page);
+        } else {
+            cache.insert_arc(ckey, page, 0);
+        }
     }
     Ok(fetched)
 }

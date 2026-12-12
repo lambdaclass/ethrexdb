@@ -1816,3 +1816,246 @@ fn milestone29_off_core0_storage_overlap_and_coloc_prefetch() {
     db_ref.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone31_v6_merkle_leaf_pinning_branch_protection_and_clock_lru() {
+    use ethrexdb::cache::{CacheKey, S3FifoPageCache};
+    use ethrexdb::page::AlignedPage;
+    use std::sync::Arc;
+
+    // 1. Direct S3FifoPageCache tier-priority proof:
+    //    Build a tiny single-shard cache (`16` frames -> `upper_pin_cap = 8`, `leaf = 8`).
+    //    Verify:
+    //    (a) Pinned Format v6 `merkle_root` leaves survive a 10x cold `physical_root` leaf flood!
+    //    (b) Real `BranchPage`s (`level == 1` AND `level >= 2`) are 100% immune to `pinned_leaf`
+    //        floods — `pinned_leaf` ONLY evicts colder `pinned_leaf`s!
+    //    (c) Clock-LRU inside `pinned_leaf`: a hot hit `pinned_leaf` survives a wave of 1-hit
+    //        cold `pinned_leaf`s.
+    //    (d) When `pinned_upper` is 100% full of real branches (`level >= 1`), newly arriving
+    //        `pinned_leaf`s gracefully fall back to S3-FIFO without evicting a single branch!
+    let cache = S3FifoPageCache::with_options(12 * (4096 + 256), true);
+    assert!(cache.capacity_frames() <= 15 && cache.capacity_frames() >= 8);
+    let upper_cap = cache.upper_pin_capacity_frames();
+    assert!(upper_cap >= 4, "expected upper_pin_cap >= 4, got {upper_cap}");
+
+    let mk_key = |id: u64| CacheKey {
+        instance_id: 1,
+        page_id: id,
+        birth_generation: 1,
+    };
+    let page = || Arc::new(AlignedPage::zeroed());
+
+    // Admit 1 L2 branch + 1 L1 branch + 2 pinned merkle leaves.
+    cache.insert_arc(mk_key(100), page(), 2);
+    cache.insert_arc(mk_key(101), page(), 1);
+    cache.insert_arc_pinned_leaf(mk_key(200), page());
+    cache.insert_arc_pinned_leaf(mk_key(201), page());
+    assert_eq!(cache.pinned_leaf_frames(), 2);
+
+    // (a) Flood 64 cold regular `physical_root` flat leaves (`level == 0`).
+    for i in 1_000..1_064u64 {
+        cache.insert_arc(mk_key(i), page(), 0);
+    }
+    assert!(cache.contains(mk_key(100)), "L2 branch must survive flat-leaf flood");
+    assert!(cache.contains(mk_key(101)), "L1 branch must survive flat-leaf flood");
+    assert!(
+        cache.contains(mk_key(200)) && cache.contains(mk_key(201)),
+        "Format v6 pinned merkle_root leaves MUST survive flat-leaf scan floods!"
+    );
+
+    // (b) & (c) Hit `200` twice so its Clock frequency climbs to `3` while `201` stays at `1`.
+    // Then flood `upper_cap` new cold `pinned_leaf`s: L2 & L1 branches MUST stay 100% intact,
+    // and hot `200` should outlive cold `201`!
+    assert!(cache.get(mk_key(200)).is_some());
+    assert!(cache.get(mk_key(200)).is_some());
+    let mut cold_evicted = false;
+    for i in 2_000..(2_000 + (upper_cap as u64) * 2) {
+        cache.insert_arc_pinned_leaf(mk_key(i), page());
+        if !cache.contains(mk_key(201)) && cache.contains(mk_key(200)) {
+            cold_evicted = true;
+        }
+    }
+    assert!(cache.contains(mk_key(100)), "L2 branch must be immune to pinned_leaf flood");
+    assert!(cache.contains(mk_key(101)), "L1 branch must be immune to pinned_leaf flood");
+    assert!(
+        cold_evicted,
+        "Clock-LRU inside pinned_leaf tier must evict cold 1-hit leaf (201) before hot leaf (200)"
+    );
+
+    // (d) Retired `level == 1` branch floods MUST NOT permanently starve `pinned_leaves` below
+    //     its `25%` floor (`upper_cap / 4`), while `level >= 2` branches remain 100% immune!
+    let expected_floor = upper_cap / 4;
+    for i in 3_000..(3_000 + (upper_cap as u64) * 3) {
+        cache.insert_arc(mk_key(i), page(), 1);
+    }
+    assert!(
+        cache.pinned_leaf_frames() >= expected_floor,
+        "retired L1 branch churn must preserve pinned_leaf_floor ({expected_floor}), got {}",
+        cache.pinned_leaf_frames()
+    );
+    assert!(cache.contains(mk_key(100)), "L2 branch must survive L1 branch churn");
+
+    // (e) Fill `upper_pin_cap` 100% with `level >= 2` branches -> `pinned_leaves` falls back
+    //     cleanly to S3-FIFO and NEVER evicts a single `level >= 2` branch!
+    let l2_cache = S3FifoPageCache::with_options(12 * (4096 + 256), true);
+    let l2_upper = l2_cache.upper_pin_capacity_frames();
+    for i in 5_000..(5_000 + l2_upper as u64) {
+        l2_cache.insert_arc(mk_key(i), page(), 2);
+    }
+    let l2_keys: Vec<CacheKey> = (5_000..(5_000 + l2_upper as u64))
+        .filter(|&id| l2_cache.contains(mk_key(id)))
+        .map(mk_key)
+        .collect();
+    assert_eq!(l2_keys.len(), l2_upper);
+    for i in 6_000..6_032u64 {
+        l2_cache.insert_arc_pinned_leaf(mk_key(i), page());
+    }
+    assert_eq!(
+        l2_cache.pinned_leaf_frames(),
+        0,
+        "pinned_leaf must fall back to S3-FIFO when pinned_upper is 100% L2+ branches"
+    );
+    for bk in &l2_keys {
+        assert!(
+            l2_cache.contains(*bk),
+            "pinned_leaf fallback MUST NEVER evict an L2+ BranchPage ({bk:?})"
+        );
+    }
+
+    // 2. End-to-end Format v6 Database check: multi-block commits, checkpoint, cold reopen,
+    //    parallel `run_unified_wave` (`n >= 16` real `merkle_root` keys!) AND `stor_deep_seeds`
+    //    (`D >= 2` split storage prefixes in `merkle_root`), plus Yellow Paper parity!
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m31-v6-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_v6 = dir.join("m31_v6.dat");
+    let cfg = Config::default()
+        .cache_bytes(2 * 1024 * 1024)
+        .auto_checkpoint(false);
+
+    let dense_slot = |p0: u8, p1: u8, idx: u64| -> SlotHash {
+        let mut h = keccak256(&idx.to_le_bytes()).0;
+        h[0] = (p0 << 4) | (p1 & 0x0f);
+        SlotHash(H256(h))
+    };
+
+    let mut bulk_accounts: Vec<BulkFlatAccount> = Vec::new();
+    let mega_contracts: Vec<AccountHash> = (0..4)
+        .map(|i| test_acct(&format!("m31-mega-{i}")))
+        .collect();
+    // Each mega contract has >= 28 slots under 4 distinct `(p0, p1)` 2-nibble prefixes so BOTH
+    // `D = 0`, `D = 1` (`merkle_root`), and `D = 2` (`CoLocatedSplitBranchAt`) are split —
+    // exercising `run_unified_wave(n >= 16)` AND `stor_deep_seeds` directly!
+    for (i, &c) in mega_contracts.iter().enumerate() {
+        let mut slots: Vec<(SlotHash, U256)> = Vec::new();
+        for p0 in 0..4u8 {
+            for p1 in 0..2u8 {
+                for s in 0..24u64 {
+                    slots.push((
+                        dense_slot(p0, p1, (i as u64) * 10_000 + (p0 as u64) * 100 + s),
+                        U256::from_u64(s + 1),
+                    ));
+                }
+            }
+        }
+        slots.sort_by_key(|(s, _)| *s);
+        slots.dedup_by_key(|(s, _)| *s);
+        bulk_accounts.push((
+            c,
+            AccountState {
+                nonce: i as u64 + 1,
+                balance: U256::from_u64(1000),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: H256([0x44u8; 32]),
+            },
+            slots,
+        ));
+    }
+    // 28 dense accounts per 2-byte prefix (`D=3` splits into `D=4` in `merkle_root`!) across
+    // 4 prefixes so state `D=4` anchors also enter `run_unified_wave`!
+    let mut dense_eoas: Vec<AccountHash> = Vec::new();
+    for g in 0..4u8 {
+        for i in 0..28u64 {
+            let a = dense_acct([0xA0 + g, 0x10, 0x20], i);
+            dense_eoas.push(a);
+            bulk_accounts.push((
+                a,
+                AccountState {
+                    nonce: 1,
+                    balance: U256::from_u64(i + 10),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                },
+                Vec::new(),
+            ));
+        }
+    }
+    bulk_accounts.sort_by_key(|a| a.0);
+
+    let store: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::create_new(&p_v6).unwrap());
+    let (db, _stats, init_root) = Database::bulk_load_v6_streaming(
+        store,
+        cfg,
+        0,
+        keccak256(b"m31-genesis"),
+        BulkConfig::default(),
+        bulk_accounts.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), init_root);
+    db.shutdown().unwrap();
+    drop(db);
+
+    // Cold reopen + commit 4 blocks touching >= 20 dense accounts & all 4 mega contracts across
+    // all 4 split `D=1` prefixes (>= 20 `merkle_root` keys in `run_unified_wave` + `stor_deep_seeds`!).
+    let store2: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::open(&p_v6).unwrap());
+    let db = Database::open(store2, cfg).unwrap();
+    for blk in 1..=4u64 {
+        let parent = db.head_block();
+        let bh = keccak256(format!("m31-blk-{blk}").as_bytes());
+        let mut blk_accts = Vec::new();
+        for i in 0..24usize {
+            let a = dense_eoas[(blk as usize * 7 + i * 3) % dense_eoas.len()];
+            blk_accts.push((
+                a,
+                Some(AccountState {
+                    nonce: blk + 1,
+                    balance: U256::from_u64(blk * 100 + i as u64),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            ));
+        }
+        let mut blk_stor = Vec::new();
+        for (i, &c) in mega_contracts.iter().enumerate() {
+            let mut ups = Vec::new();
+            for p0 in 0..4u8 {
+                let s = dense_slot(
+                    p0,
+                    (blk as u8) & 1,
+                    (i as u64) * 10_000 + (p0 as u64) * 100 + ((blk * 5) % 24),
+                );
+                ups.push((s, Some(U256::from_u64(blk * 10_000 + p0 as u64 + 1))));
+            }
+            blk_stor.push((c, ups));
+        }
+        let rec = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bh,
+                accounts: blk_accts,
+                storage: blk_stor,
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        if blk == 2 || blk == 4 {
+            db.checkpoint_through(bh).unwrap();
+            assert_eq!(db.verify_inline_merkle_v2().unwrap(), rec.state_root);
+        }
+    }
+    let scrub = db.scrub_all_pages().expect("m31 scrub_all_pages");
+    assert_eq!(scrub.state_root, db.head_block().state_root);
+    assert_v6_anchor_invariants(&db, "m31 final");
+    db.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

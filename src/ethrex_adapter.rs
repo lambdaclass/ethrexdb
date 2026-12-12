@@ -1484,7 +1484,10 @@ pub fn build_flat_block_update_from_account_updates(
 
         if let Some(info) = upd.info {
             entry.account = Some(Some(info));
-        } else if entry.deleted_earlier && matches!(entry.account, Some(None)) {
+        } else if entry.deleted_earlier
+            && matches!(entry.account, Some(None))
+            && !upd.added_storage.is_empty()
+        {
             entry.account = Some(Some(AccountState::default()));
         }
 

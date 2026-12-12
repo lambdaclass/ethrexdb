@@ -588,6 +588,11 @@ enum FilterBackend {
 ///    suffer false negatives even as they gain new slots.
 pub struct StorageSlotFilter {
     db_uuid: [u8; 16],
+    /// Immutable durable disk generation at which this filter was originally built/loaded.
+    /// Monotonic checkpoint updates guarantee zero false negatives for every snapshot at
+    /// `disk_gen >= base_disk_generation`, while older pinned snapshots (`disk_gen <
+    /// base_disk_generation`) MUST NOT consult this replacement filter!
+    base_disk_generation: u64,
     /// Monotonic durable generation up through which all durable writes have been inserted.
     disk_generation: AtomicU64,
     /// `None` => `AllStorage` mode; `Some(set)` => `MegaContractsOnly` / `L3HotTopK` mode.
@@ -614,6 +619,7 @@ impl StorageSlotFilter {
             .collect();
         Self {
             db_uuid,
+            base_disk_generation: initial_disk_generation,
             disk_generation: AtomicU64::new(initial_disk_generation),
             covered_owners,
             backend: FilterBackend::Bloom {
@@ -645,6 +651,7 @@ impl StorageSlotFilter {
         fence(Ordering::Release);
         Self {
             db_uuid,
+            base_disk_generation: initial_disk_generation,
             disk_generation: AtomicU64::new(initial_disk_generation),
             covered_owners,
             backend: FilterBackend::Ribbon {
@@ -1081,6 +1088,14 @@ impl StorageSlotFilter {
         Ok(())
     }
 
+    /// Immutable durable generation at which this filter was built/loaded.
+    /// Any snapshot pinned at `snap_disk_gen >= base_disk_generation()` is guaranteed zero false
+    /// negatives; older snapshots (`snap_disk_gen < base_disk_generation()`) must bypass this filter.
+    #[inline]
+    pub fn base_disk_generation(&self) -> u64 {
+        self.base_disk_generation
+    }
+
     /// Load and strictly validate a sidecar `.sflt` file (`EDBSFLT1` Bloom OR `EDBSFLT2` Ribbon)
     /// against `(expected_uuid, expected_gen, expected_root)`.
     ///
@@ -1167,6 +1182,7 @@ impl StorageSlotFilter {
 
         Ok(Some(Self {
             db_uuid,
+            base_disk_generation: disk_gen,
             disk_generation: AtomicU64::new(disk_gen),
             covered_owners,
             backend: FilterBackend::Bloom {
@@ -1284,6 +1300,7 @@ impl StorageSlotFilter {
         let base = RibbonBase::from_shards_with_scheme(fingerprint_bits, shard_scheme, shards);
         Ok(Some(Self {
             db_uuid,
+            base_disk_generation: disk_gen,
             disk_generation: AtomicU64::new(disk_gen),
             covered_owners,
             backend: FilterBackend::Ribbon {

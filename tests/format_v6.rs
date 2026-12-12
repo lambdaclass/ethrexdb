@@ -962,3 +962,154 @@ fn format_v6_deterministic_async_swarm_vopr_12_seeds() {
     assert!(total_proofs > 100);
     assert!(total_checker > 10);
 }
+
+#[test]
+fn milestone26_astra_p1_soundness_and_single_leaf_direct_delta() {
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m26-p1-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let v1_path = dir.join("v1.dat");
+    let v6_path = dir.join("v6.dat");
+    let snap_path = dir.join("snap.dat");
+
+    let cfg = Config::default()
+        .cache_bytes(4 * 1024 * 1024)
+        .auto_checkpoint(false)
+        .async_checkpoint(false);
+
+    // 1. P1 #3: Direct `commit_flat_v2` rejects Format v1 databases cleanly!
+    {
+        let store1 = Arc::new(ethrexdb::PosixFileStore::create_new(&v1_path).unwrap());
+        let db1 = Database::create(
+            store1,
+            cfg,
+            ethrexdb::BlockId {
+                number: 0,
+                hash: keccak256(b"m26-v1"),
+                state_root: EMPTY_TRIE_HASH,
+            },
+            None,
+        )
+        .unwrap();
+        let parent = db1.head_block();
+        let err = db1
+            .commit_flat_v2(FlatBlockUpdate {
+                parent,
+                block_number: 1,
+                block_hash: keccak256(b"m26-v1-blk1"),
+                accounts: Vec::new(),
+                storage: Vec::new(),
+                wiped_storages: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ethrexdb::DbError::Page(ethrexdb::PageError::UnsupportedVersion { major: 1, .. })
+            ),
+            "expected UnsupportedVersion on Format v1 commit_flat_v2, got {err:?}"
+        );
+        db1.shutdown().unwrap();
+    }
+
+    // 2. Format v6 DB for P1 #1 (wipe-only absent account), P1 #2 (pinned snapshot vs filter
+    //    replacement after slot deletion), P1 #4 (no-replace snapshot/migrate), and direct
+    //    Empty/SingleLeaf delta application!
+    let store6 = Arc::new(ethrexdb::PosixFileStore::create_new(&v6_path).unwrap());
+    let db = Database::create_v6(
+        store6,
+        cfg,
+        ethrexdb::BlockId {
+            number: 0,
+            hash: keccak256(b"m26-v6"),
+            state_root: EMPTY_TRIE_HASH,
+        },
+    )
+    .unwrap();
+
+    let contract = test_acct("m26-contract");
+    let slot_a = test_slot("m26-slot-a");
+    let slot_b = test_slot("m26-slot-b");
+    let absent_acct = test_acct("m26-absent-wipe-only");
+
+    // Block 1: create contract with 2 slots and checkpoint to disk gen G0.
+    let p0 = db.head_block();
+    let h1 = keccak256(b"m26-blk1");
+    let acct_st = AccountState {
+        nonce: 1,
+        balance: U256::from_u64(999),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    let r1 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: p0,
+            block_number: 1,
+            block_hash: h1,
+            accounts: vec![(contract, Some(acct_st))],
+            storage: vec![(
+                contract,
+                vec![
+                    (slot_a, Some(U256::from_u64(111))),
+                    (slot_b, Some(U256::from_u64(222))),
+                ],
+            )],
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db.checkpoint_through(h1).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), r1.state_root);
+
+    // Pin a ReadSnapshot at G0 (where slot_a == 111 is durable!).
+    let pinned_snap = db.begin_read(At::BlockHash(h1)).unwrap();
+    assert_eq!(
+        pinned_snap.storage(contract, slot_a).unwrap(),
+        Some(U256::from_u64(111))
+    );
+
+    // Block 2: P1 #1 wipe-only on absent_acct MUST preserve absence & identical state_root,
+    // AND delete slot_a from contract then checkpoint to G1 + rebuild replacement .sflt!
+    let p1 = db.head_block();
+    let h2 = keccak256(b"m26-blk2");
+    let r2 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: p1,
+            block_number: 2,
+            block_hash: h2,
+            accounts: Vec::new(),
+            storage: vec![(contract, vec![(slot_a, None)])],
+            wiped_storages: vec![absent_acct],
+        })
+        .unwrap();
+    assert_eq!(
+        db.begin_read(At::Head).unwrap().account(absent_acct).unwrap(),
+        None,
+        "wipe-only update must NOT create an absent account!"
+    );
+    db.checkpoint_through(h2).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), r2.state_root);
+
+    // Rebuild storage filter at G1 (where slot_a is DELETED!).
+    db.build_storage_filter(1024 * 1024, 0).unwrap();
+
+    // P1 #2 check: pinned_snap at G0 MUST STILL see slot_a == 111, AND a new read at G1 sees None!
+    assert_eq!(
+        pinned_snap.storage(contract, slot_a).unwrap(),
+        Some(U256::from_u64(111))
+    );
+    assert_eq!(
+        db.begin_read(At::Head).unwrap().storage(contract, slot_a).unwrap(),
+        None
+    );
+    drop(pinned_snap);
+
+    // P1 #4 check: snapshot_to_file and migrate_to_v6 MUST refuse to overwrite existing paths
+    // (including the live source database pathname!).
+    assert!(db.snapshot_to_file(&v6_path).is_err());
+    assert!(db.migrate_to_v6(&v6_path, BulkConfig::default()).is_err());
+    db.snapshot_to_file(&snap_path).unwrap();
+    assert!(db.snapshot_to_file(&snap_path).is_err());
+
+    assert_v6_anchor_invariants(&db, "m26 final");
+    db.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

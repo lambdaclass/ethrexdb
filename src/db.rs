@@ -1907,6 +1907,7 @@ impl Actor for CheckpointActor {
     const HAS_STOPPED: bool = true;
 
     fn started(&mut self, _ctx: &ActorContext<Self>) -> impl Into<ActorInit<Self>> {
+        crate::io::uring::lower_background_thread_priority_and_yield_core0();
         let mut coord = self
             .inner
             .coord_lock
@@ -21246,7 +21247,7 @@ fn build_v2_inline_merkle_overlay(
     > = HashMap::with_capacity_and_hasher(total_slot_hint, FastBuildHasher);
     let mut storage_by_account: HashMap<
         AccountHash,
-        Vec<(NibblePath, Option<FlatStorageRow>)>,
+        crate::ring::AccountStorageSorted,
         FastBuildHasher,
     > = HashMap::with_capacity_and_hasher(stor_acct_hint, FastBuildHasher);
     type StorAnchorBatch = (AccountHash, u64, AnchorDeltaVec);
@@ -21397,6 +21398,8 @@ fn build_v2_inline_merkle_overlay(
                 if let Some((sorted_muts, sorted_slots)) = pre_sorted_opt {
                     let mut acct_sorted_rows: Vec<(NibblePath, Option<FlatStorageRow>)> =
                         Vec::with_capacity(sorted_muts.len());
+                    let mut prefix_u64: Vec<u64> = Vec::with_capacity(sorted_muts.len());
+                    let mut nibble0_mask: u16 = 0;
                     for (&(sp, val_opt), &slot) in sorted_muts.iter().zip(sorted_slots.iter()) {
                         let row_opt = val_opt.map(|v| FlatStorageRow {
                             storage_generation: new_gen,
@@ -21404,10 +21407,20 @@ fn build_v2_inline_merkle_overlay(
                         });
                         overlay_storage_slots.insert((acct, slot), row_opt);
                         bloom.insert_slot(acct, slot);
+                        let top = crate::ring::nibble_path_top16_u64(&sp);
+                        nibble0_mask |= 1u16 << ((top >> 60) as usize);
+                        prefix_u64.push(top);
                         acct_sorted_rows.push((sp, row_opt));
                     }
                     if !acct_sorted_rows.is_empty() {
-                        storage_by_account.insert(acct, acct_sorted_rows);
+                        storage_by_account.insert(
+                            acct,
+                            crate::ring::AccountStorageSorted {
+                                nibble0_mask,
+                                prefix_u64,
+                                entries: acct_sorted_rows,
+                            },
+                        );
                     }
                     sorted_muts
                 } else {
@@ -24996,8 +25009,11 @@ fn build_v2_inline_merkle_overlay(
         state_root,
     };
 
-    // Milestone 22: `accounts_sorted`, `storage_by_account`, and `bloom` were ALL built inline
-    // during overlay assembly — ZERO redundant re-sorting or 5-HashMap bloom scan on Core 0!
+    // Milestone 22 + 55: `accounts_sorted`, `storage_by_account`, compact prefix indexes, and
+    // `bloom` were ALL built inline during overlay assembly — ZERO redundant re-sorting or
+    // 5-HashMap bloom scan on Core 0!
+    let (accounts_prefix_u64, accounts_d2_offsets) =
+        crate::ring::build_account_prefix_index(&accounts_sorted);
     let mut overlay = CommitOverlay {
         block,
         parent: update.parent,
@@ -25012,6 +25028,8 @@ fn build_v2_inline_merkle_overlay(
         storage_anchors_colocated: overlay_storage_anchors_colocated,
         account_anchor_locs: overlay_account_anchor_locs,
         accounts_sorted,
+        accounts_prefix_u64,
+        accounts_d2_offsets,
         storage_by_account,
         state_anchors_l3,
         bloom,

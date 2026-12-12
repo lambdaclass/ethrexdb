@@ -1517,3 +1517,131 @@ impl PageStore for IoUringDirectStore {
         self.frame_pool.store(None);
     }
 }
+
+/// Clear only the single lowest CPU ID present in `set` when at least 2 CPUs are set.
+/// Returns `Some(cleared_cpu)` if a CPU was cleared, or `None` if `< 2` CPUs are set.
+#[allow(unsafe_code)]
+fn clear_lowest_cpu_in_mask(set: &mut libc::cpu_set_t) -> Option<usize> {
+    // SAFETY: `set` is a valid initialized `libc::cpu_set_t`.
+    if unsafe { libc::CPU_COUNT(set) } < 2 {
+        return None;
+    }
+    let max_cpus = std::mem::size_of::<libc::cpu_set_t>() * 8;
+    for cpu in 0..max_cpus {
+        // SAFETY: `cpu < size_of::<cpu_set_t>() * 8`, strictly within `cpuset.bits`.
+        if unsafe { libc::CPU_ISSET(cpu, set) } {
+            // SAFETY: `cpu < size_of::<cpu_set_t>() * 8`; `CPU_COUNT(set) >= 2` guarantees
+            // at least 1 runnable CPU remains set.
+            unsafe { libc::CPU_CLR(cpu, set) };
+            return Some(cpu);
+        }
+    }
+    None
+}
+
+#[allow(unsafe_code)]
+fn lower_background_thread_priority_and_yield_core0_inner() -> (bool, Option<usize>, bool) {
+    // SAFETY: On Linux, `setpriority(PRIO_PROCESS, 0, 19)` sets the calling thread's nice value
+    // to +19 (lowest normal-class priority). No pointers or memory safety invariants are involved.
+    let prio_ok = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) } == 0;
+
+    // SAFETY: `libc::cpu_set_t` is plain POD bitmask storage; all-zero initialization is valid
+    // before passing its exact byte size to `sched_getaffinity(0, ...)`.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::cpu_set_t>();
+    // SAFETY: `set` is a valid aligned `cpu_set_t` with exact byte length `size`; `pid == 0`
+    // targets only the calling thread.
+    if unsafe { libc::sched_getaffinity(0, size, &mut set) } == 0
+        && let Some(cleared) = clear_lowest_cpu_in_mask(&mut set)
+    {
+        // SAFETY: `set` is a valid non-empty `cpu_set_t` of byte length `size`.
+        let aff_ok = unsafe { libc::sched_setaffinity(0, size, &set) } == 0;
+        return (prio_ok, Some(cleared), aff_ok);
+    }
+    (prio_ok, None, false)
+}
+
+/// Milestone 55: Best-effort lowering of the calling background worker thread's CPU scheduling
+/// priority (`nice +19`, matching RocksDB's `LowerThreadPoolCPUPriority`) and removal of ONLY the
+/// lowest CPU ID from its affinity mask when at least 2 CPUs are available, so background
+/// checkpointing (`ethrexdb-ckpt`) never preempts Core-0 block execution.
+///
+/// Silently ignores `EPERM`/`EINVAL` in restricted containers, sandboxes, or >1024-CPU hosts.
+pub(crate) fn lower_background_thread_priority_and_yield_core0() {
+    let _ = lower_background_thread_priority_and_yield_core0_inner();
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::{
+        clear_lowest_cpu_in_mask, lower_background_thread_priority_and_yield_core0_inner,
+    };
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn mask_selection_handles_single_sparse_and_high_cpu_ids() {
+        // Single CPU: untouched.
+        let mut single: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        unsafe { libc::CPU_SET(7, &mut single) };
+        assert_eq!(clear_lowest_cpu_in_mask(&mut single), None);
+        assert!(unsafe { libc::CPU_ISSET(7, &single) });
+
+        // High CPU IDs (> 128, catching musl CPU_SETSIZE=128 vs 1024-bit cpu_set_t).
+        let mut high: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::CPU_SET(130, &mut high);
+            libc::CPU_SET(200, &mut high);
+        }
+        assert_eq!(clear_lowest_cpu_in_mask(&mut high), Some(130));
+        assert!(!unsafe { libc::CPU_ISSET(130, &high) });
+        assert!(unsafe { libc::CPU_ISSET(200, &high) });
+        assert_eq!(unsafe { libc::CPU_COUNT(&high) }, 1);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn background_thread_lowers_nice_and_yields_lowest_cpu() {
+        let handle = std::thread::spawn(|| {
+            let mut before: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::cpu_set_t>();
+            let max_cpus = size * 8;
+            let got_before = unsafe { libc::sched_getaffinity(0, size, &mut before) } == 0;
+            let before_count = if got_before {
+                unsafe { libc::CPU_COUNT(&before) }
+            } else {
+                0
+            };
+            let lowest_before = if got_before && before_count >= 2 {
+                (0..max_cpus).find(|&cpu| unsafe { libc::CPU_ISSET(cpu, &before) })
+            } else {
+                None
+            };
+
+            let (prio_ok, cleared, aff_ok) =
+                lower_background_thread_priority_and_yield_core0_inner();
+
+            if prio_ok {
+                let prio = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+                assert_eq!(prio, 19, "expected background thread nice value == 19");
+            }
+
+            if let Some(low_cpu) = lowest_before {
+                assert_eq!(cleared, Some(low_cpu));
+                if aff_ok {
+                    let mut after: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+                    assert_eq!(unsafe { libc::sched_getaffinity(0, size, &mut after) }, 0);
+                    assert!(
+                        !unsafe { libc::CPU_ISSET(low_cpu, &after) },
+                        "lowest CPU {low_cpu} should be cleared from background thread affinity"
+                    );
+                    assert_eq!(
+                        unsafe { libc::CPU_COUNT(&after) },
+                        before_count - 1,
+                        "only the single lowest CPU should be removed"
+                    );
+                }
+            }
+        });
+        handle.join().unwrap();
+    }
+}

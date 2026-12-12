@@ -80,13 +80,19 @@ pub struct CommitOverlay {
         HashMap<(AccountHash, CompactAnchorPrefix), Option<(u64, SubtreeSummary)>, FastBuildHasher>,
     /// Format v6 2-bit `StorageAnchorLoc` hints for modified accounts in this block (`0 B` on disk).
     pub account_anchor_locs: HashMap<AccountHash, StorageAnchorLoc, FastBuildHasher>,
-    /// Pre-sorted flat-account index (`(64-nibble path, Option<AccountState>)`) for O(log N)
+    /// Pre-sorted flat-account index (`(64-nibble path, Option<AccountState>)`) for O(1)/O(log N)
     /// prefix range queries across arbitrary overlay depths (eliminates O(L * A) full scans!).
     pub accounts_sorted: Vec<(NibblePath, Option<AccountState>)>,
-    /// Pre-grouped per-account sorted storage slot index (`acct -> sorted (slot_path, Option<row>)`)
-    /// for O(1 + log K) per-contract overlay range lookups.
-    pub storage_by_account:
-        HashMap<AccountHash, Vec<(NibblePath, Option<FlatStorageRow>)>, FastBuildHasher>,
+    /// Milestone 55: Parallel compact 8-byte top-16-nibble prefix keys matching `accounts_sorted`
+    /// (`8 B/entry` = 8 entries per L1 cache line instead of 160-byte stride).
+    pub accounts_prefix_u64: Vec<u64>,
+    /// Milestone 55: Exact `D = 2` (`256`-bucket) offset table over `accounts_sorted` (`1,028 B`),
+    /// allocated when `accounts_sorted.len() > ACCOUNTS_D2_OFFSET_THRESHOLD` for O(1) `D = 1`/`D = 2`
+    /// slicing and ~1 ns empty rejection at `D >= 2`.
+    pub accounts_d2_offsets: Option<Box<[u32; 257]>>,
+    /// Pre-grouped per-account compact sorted storage slot index (`acct -> AccountStorageSorted`)
+    /// for 1-bit-test negative rejection & cache-dense `u64` prefix slicing.
+    pub storage_by_account: HashMap<AccountHash, AccountStorageSorted, FastBuildHasher>,
     /// Pre-decoded `D = 3` state anchor deltas (`(bucket_idx, SubtreeSummary)`) so multi-overlay
     /// Format v2–v6 commits apply `l3_overrides` in O(dirty) without scanning `D >= 4` anchors.
     pub state_anchors_l3: Vec<(usize, SubtreeSummary)>,
@@ -144,6 +150,173 @@ fn estimate_state_l3_extra_bytes(l3: &[(usize, SubtreeSummary)]) -> usize {
     total
 }
 
+/// Threshold above which `CommitOverlay` allocates its 1,028-byte `D = 2` jump table.
+/// Below this count, `accounts_prefix_u64` fits in `<= 1.5` L1 cache lines and linear-scans directly.
+const ACCOUNTS_D2_OFFSET_THRESHOLD: usize = 12;
+
+/// Pack the first 16 nibbles of `p` into a big-endian `u64` (zero-padded for shorter paths).
+#[inline]
+pub(crate) fn nibble_path_top16_u64(p: &NibblePath) -> u64 {
+    let pb = p.packed_bytes();
+    if pb.len() >= 8 {
+        debug_assert!(p.len() != 15 || (pb[7] & 0x0f) == 0);
+        u64::from_be_bytes([pb[0], pb[1], pb[2], pb[3], pb[4], pb[5], pb[6], pb[7]])
+    } else {
+        let mut buf = [0u8; 8];
+        buf[..pb.len()].copy_from_slice(pb);
+        u64::from_be_bytes(buf)
+    }
+}
+
+/// Inclusive `(lo, hi)` top-16-nibble `u64` bounds matching `prefix` for `1 <= prefix.len() <= 16`.
+#[inline]
+fn prefix_u64_bounds(prefix: &NibblePath) -> (u64, u64) {
+    let len = prefix.len();
+    debug_assert!((1..=16).contains(&len));
+    let lo = nibble_path_top16_u64(prefix);
+    let hi = lo | if len == 16 { 0 } else { u64::MAX >> (len * 4) };
+    (lo, hi)
+}
+
+/// Locate `[start..end)` of all elements in monotonically non-decreasing `keys` with `lo <= k <= hi`.
+/// Linear-scans short slices (`<= 12` entries = `<= 1.5` L1 cache lines) to avoid branch mispredicts.
+#[inline]
+fn range_in_u64_slice(keys: &[u64], lo: u64, hi: u64) -> (usize, usize) {
+    let n = keys.len();
+    if n == 0 || keys[n - 1] < lo || keys[0] > hi {
+        return (0, 0);
+    }
+    if n <= 12 {
+        let mut start = 0usize;
+        while start < n && keys[start] < lo {
+            start += 1;
+        }
+        let mut end = start;
+        while end < n && keys[end] <= hi {
+            end += 1;
+        }
+        return (start, end);
+    }
+    let start = keys.partition_point(|&k| k < lo);
+    let end = start + keys[start..].partition_point(|&k| k <= hi);
+    (start, end)
+}
+
+/// Build the compact `accounts_prefix_u64` array and optional `D = 2` (`256`-bucket) offset table
+/// from an already-sorted 64-nibble `accounts_sorted` slice.
+pub(crate) fn build_account_prefix_index(
+    accounts_sorted: &[(NibblePath, Option<AccountState>)],
+) -> (Vec<u64>, Option<Box<[u32; 257]>>) {
+    let n = accounts_sorted.len();
+    assert!(
+        n <= u32::MAX as usize,
+        "accounts_sorted length {n} exceeds u32::MAX"
+    );
+    let mut prefix_u64 = Vec::with_capacity(n);
+    if n <= ACCOUNTS_D2_OFFSET_THRESHOLD {
+        for (p, _) in accounts_sorted {
+            debug_assert_eq!(p.len(), 64);
+            prefix_u64.push(nibble_path_top16_u64(p));
+        }
+        return (prefix_u64, None);
+    }
+    let mut offsets = Box::new([0u32; 257]);
+    for (p, _) in accounts_sorted {
+        debug_assert_eq!(p.len(), 64);
+        let top = nibble_path_top16_u64(p);
+        prefix_u64.push(top);
+        let d2 = (top >> 56) as usize;
+        offsets[d2 + 1] += 1;
+    }
+    let mut acc = 0u32;
+    for slot in &mut offsets[1..] {
+        acc += *slot;
+        *slot = acc;
+    }
+    debug_assert_eq!(offsets[0], 0);
+    debug_assert_eq!(offsets[256] as usize, n);
+    (prefix_u64, Some(offsets))
+}
+
+/// Milestone 55: Compact per-account sorted storage slot index for 1-bit-test negative rejection
+/// (`nibble0_mask`) and cache-dense 8-byte-stride `prefix_u64` prefix slicing.
+#[derive(Clone, Debug, Default)]
+pub struct AccountStorageSorted {
+    pub nibble0_mask: u16,
+    pub prefix_u64: Vec<u64>,
+    pub entries: Vec<(NibblePath, Option<FlatStorageRow>)>,
+}
+
+impl AccountStorageSorted {
+    /// Construct from already-sorted 64-nibble storage entries.
+    #[inline]
+    pub fn from_sorted(entries: Vec<(NibblePath, Option<FlatStorageRow>)>) -> Self {
+        let mut nibble0_mask = 0u16;
+        let mut prefix_u64 = Vec::with_capacity(entries.len());
+        for (p, _) in &entries {
+            debug_assert_eq!(p.len(), 64);
+            let top = nibble_path_top16_u64(p);
+            nibble0_mask |= 1u16 << ((top >> 60) as usize);
+            prefix_u64.push(top);
+        }
+        Self {
+            nibble0_mask,
+            prefix_u64,
+            entries,
+        }
+    }
+
+    /// Sort `entries` ascending by 64-nibble path and rebuild `nibble0_mask` + `prefix_u64` in place.
+    #[inline]
+    pub fn sort_and_index_in_place(&mut self) {
+        self.entries.sort_unstable_by_key(|(p, _)| *p);
+        self.entries.shrink_to_fit();
+        self.nibble0_mask = 0;
+        self.prefix_u64.clear();
+        self.prefix_u64.reserve_exact(self.entries.len());
+        for (p, _) in &self.entries {
+            debug_assert_eq!(p.len(), 64);
+            let top = nibble_path_top16_u64(p);
+            self.nibble0_mask |= 1u16 << ((top >> 60) as usize);
+            self.prefix_u64.push(top);
+        }
+    }
+
+    /// Prefix slice over this account's sorted storage entries matching `prefix`.
+    #[inline]
+    pub fn in_prefix(&self, prefix: &NibblePath) -> &[(NibblePath, Option<FlatStorageRow>)] {
+        if self.entries.is_empty() {
+            return &[];
+        }
+        let p_len = prefix.len();
+        if p_len == 0 {
+            return &self.entries;
+        }
+        if p_len > 64 {
+            return &[];
+        }
+        if (self.nibble0_mask & (1u16 << (prefix.get(0) as usize))) == 0 {
+            return &[];
+        }
+        debug_assert_eq!(self.prefix_u64.len(), self.entries.len());
+        if p_len <= 16 {
+            let (lo, hi) = prefix_u64_bounds(prefix);
+            let (start, end) = range_in_u64_slice(&self.prefix_u64, lo, hi);
+            return &self.entries[start..end];
+        }
+        let top16 = nibble_path_top16_u64(prefix);
+        let (u_start, u_end) = range_in_u64_slice(&self.prefix_u64, top16, top16);
+        if u_start == u_end {
+            return &[];
+        }
+        let sub = &self.entries[u_start..u_end];
+        let (lo, hi) = prefix_bounds_64(prefix);
+        let s = sub.partition_point(|(p, _)| *p < lo);
+        let e = s + sub[s..].partition_point(|(p, _)| *p <= hi);
+        &sub[s..e]
+    }
+}
+
 #[inline]
 fn prefix_bounds_64(prefix: &NibblePath) -> (NibblePath, NibblePath) {
     let mut lo_packed = [0u8; 32];
@@ -166,8 +339,9 @@ fn prefix_bounds_64(prefix: &NibblePath) -> (NibblePath, NibblePath) {
 }
 
 impl CommitOverlay {
-    /// Populate `accounts_sorted`, `storage_by_account`, and `bloom` from `accounts` and
-    /// `storage_slots` once when publishing the immutable overlay.
+    /// Populate `accounts_sorted`, `accounts_prefix_u64`, `accounts_d2_offsets`,
+    /// `storage_by_account`, and `bloom` from `accounts` and `storage_slots` once when publishing
+    /// the immutable overlay.
     pub fn build_range_indexes(&mut self) {
         self.accounts_sorted.clear();
         self.accounts_sorted.reserve(self.accounts.len());
@@ -176,16 +350,20 @@ impl CommitOverlay {
                 .push((NibblePath::from_account(acct), row_opt.map(|r| r.account)));
         }
         self.accounts_sorted.sort_unstable_by_key(|(p, _)| *p);
+        let (prefix_u64, d2_offsets) = build_account_prefix_index(&self.accounts_sorted);
+        self.accounts_prefix_u64 = prefix_u64;
+        self.accounts_d2_offsets = d2_offsets;
 
         self.storage_by_account.clear();
         for (&(acct, slot), &row_opt) in &self.storage_slots {
             self.storage_by_account
                 .entry(acct)
                 .or_default()
+                .entries
                 .push((NibblePath::from_h256(&slot.0), row_opt));
         }
-        for vec in self.storage_by_account.values_mut() {
-            vec.sort_unstable_by_key(|(p, _)| *p);
+        for sorted in self.storage_by_account.values_mut() {
+            sorted.sort_and_index_in_place();
         }
         self.build_bloom();
     }
@@ -220,58 +398,116 @@ impl CommitOverlay {
         *self.bloom = b;
     }
 
-    /// O(log N) prefix slice over this overlay's modified accounts matching `prefix`.
+    /// O(1) / O(log K) prefix slice over this overlay's modified accounts matching `prefix`.
     #[inline]
     pub fn accounts_in_prefix(&self, prefix: &NibblePath) -> &[(NibblePath, Option<AccountState>)] {
         if self.accounts_sorted.is_empty() {
             return &[];
         }
-        if prefix.is_empty() {
+        let p_len = prefix.len();
+        if p_len == 0 {
             return &self.accounts_sorted;
         }
+        if p_len > 64 {
+            return &[];
+        }
+        if let Some(ref offsets) = self.accounts_d2_offsets {
+            if p_len == 1 {
+                let n0 = prefix.get(0) as usize;
+                let start = offsets[n0 << 4] as usize;
+                let end = offsets[(n0 + 1) << 4] as usize;
+                return &self.accounts_sorted[start..end];
+            }
+            let d2 = ((prefix.get(0) as usize) << 4) | (prefix.get(1) as usize);
+            let d2_start = offsets[d2] as usize;
+            let d2_end = offsets[d2 + 1] as usize;
+            if d2_start == d2_end {
+                return &[];
+            }
+            if p_len == 2 {
+                return &self.accounts_sorted[d2_start..d2_end];
+            }
+            if p_len <= 16 {
+                let (lo, hi) = prefix_u64_bounds(prefix);
+                let (rel_s, rel_e) =
+                    range_in_u64_slice(&self.accounts_prefix_u64[d2_start..d2_end], lo, hi);
+                return &self.accounts_sorted[d2_start + rel_s..d2_start + rel_e];
+            }
+            let top16 = nibble_path_top16_u64(prefix);
+            let (rel_s, rel_e) =
+                range_in_u64_slice(&self.accounts_prefix_u64[d2_start..d2_end], top16, top16);
+            if rel_s == rel_e {
+                return &[];
+            }
+            let sub = &self.accounts_sorted[d2_start + rel_s..d2_start + rel_e];
+            let (lo, hi) = prefix_bounds_64(prefix);
+            let s = sub.partition_point(|(p, _)| *p < lo);
+            let e = s + sub[s..].partition_point(|(p, _)| *p <= hi);
+            return &sub[s..e];
+        }
+        debug_assert_eq!(self.accounts_prefix_u64.len(), self.accounts_sorted.len());
+        if p_len <= 16 {
+            let (lo, hi) = prefix_u64_bounds(prefix);
+            let (start, end) = range_in_u64_slice(&self.accounts_prefix_u64, lo, hi);
+            return &self.accounts_sorted[start..end];
+        }
+        let top16 = nibble_path_top16_u64(prefix);
+        let (u_start, u_end) = range_in_u64_slice(&self.accounts_prefix_u64, top16, top16);
+        if u_start == u_end {
+            return &[];
+        }
+        let sub = &self.accounts_sorted[u_start..u_end];
         let (lo, hi) = prefix_bounds_64(prefix);
-        let start = self.accounts_sorted.partition_point(|(p, _)| *p < lo);
-        let end = start + self.accounts_sorted[start..].partition_point(|(p, _)| *p <= hi);
-        &self.accounts_sorted[start..end]
+        let s = sub.partition_point(|(p, _)| *p < lo);
+        let e = s + sub[s..].partition_point(|(p, _)| *p <= hi);
+        &sub[s..e]
     }
 
-    /// O(1 + log K) prefix slice over this overlay's modified storage slots for `(acct, prefix)`.
+    /// O(1) negative-reject / O(log K) prefix slice over this overlay's modified storage slots for
+    /// `(acct, prefix)`.
     #[inline]
     pub fn storage_in_prefix(
         &self,
         acct: AccountHash,
         prefix: &NibblePath,
     ) -> &[(NibblePath, Option<FlatStorageRow>)] {
-        let Some(vec) = self.storage_by_account.get(&acct) else {
+        let Some(sorted) = self.storage_by_account.get(&acct) else {
             return &[];
         };
-        if prefix.is_empty() {
-            return vec;
-        }
-        let (lo, hi) = prefix_bounds_64(prefix);
-        let start = vec.partition_point(|(p, _)| *p < lo);
-        let end = start + vec[start..].partition_point(|(p, _)| *p <= hi);
-        &vec[start..end]
+        sorted.in_prefix(prefix)
     }
 
-    pub fn estimate_bytes(&self) -> usize {
+    #[inline]
+    fn estimate_non_anchor_bytes(&self) -> usize {
         let mut total = std::mem::size_of::<Self>();
         total += self.accounts.len() * 128;
         total += self.accounts_sorted.len() * 160;
+        total += self.accounts_prefix_u64.len() * 8;
+        if self.accounts_d2_offsets.is_some() {
+            total += std::mem::size_of::<[u32; 257]>();
+        }
         total += self.wiped_owners.len() * 48;
         total += self.storage_slots.len() * 160;
+        if !self.storage_by_account.is_empty() {
+            total += self.storage_by_account.len() * 96 + self.storage_slots.len() * 128;
+        }
         for (p, v) in &self.state_nodes {
             total += p.packed_len() + 64 + v.as_ref().map_or(0, |n| n.rlp.len() + 48);
         }
         for ((_, p), v) in &self.storage_nodes {
             total += 32 + p.packed_len() + 64 + v.as_ref().map_or(0, |n| n.node.rlp.len() + 56);
         }
+        total += estimate_state_l3_extra_bytes(&self.state_anchors_l3);
+        total += self.account_anchor_locs.len() * 40;
+        total
+    }
+
+    pub fn estimate_bytes(&self) -> usize {
+        let mut total = self.estimate_non_anchor_bytes();
         total += estimate_state_anchor_map_bytes(&self.state_anchors);
         total += estimate_state_anchor_map_bytes(&self.state_anchors_colocated);
         total += estimate_storage_anchor_map_bytes(&self.storage_anchors);
         total += estimate_storage_anchor_map_bytes(&self.storage_anchors_colocated);
-        total += estimate_state_l3_extra_bytes(&self.state_anchors_l3);
-        total += self.account_anchor_locs.len() * 40;
         total
     }
 
@@ -283,20 +519,7 @@ impl CommitOverlay {
         state_anchor_bytes: usize,
         storage_anchor_bytes: usize,
     ) -> usize {
-        let mut total = std::mem::size_of::<Self>();
-        total += self.accounts.len() * 128;
-        total += self.accounts_sorted.len() * 160;
-        total += self.wiped_owners.len() * 48;
-        total += self.storage_slots.len() * 160;
-        for (p, v) in &self.state_nodes {
-            total += p.packed_len() + 64 + v.as_ref().map_or(0, |n| n.rlp.len() + 48);
-        }
-        for ((_, p), v) in &self.storage_nodes {
-            total += 32 + p.packed_len() + 64 + v.as_ref().map_or(0, |n| n.node.rlp.len() + 56);
-        }
-        total += state_anchor_bytes + storage_anchor_bytes;
-        total += estimate_state_l3_extra_bytes(&self.state_anchors_l3);
-        total += self.account_anchor_locs.len() * 40;
+        let total = self.estimate_non_anchor_bytes() + state_anchor_bytes + storage_anchor_bytes;
         debug_assert_eq!(total, self.estimate_bytes());
         total
     }
@@ -1544,4 +1767,305 @@ pub fn fold_overlays_for_checkpoint_v6(overlays: &[Arc<CommitOverlay>]) -> DualC
         phys_ops.into_iter().collect(),
         merkle_ops.into_iter().collect(),
     )
+}
+
+#[cfg(test)]
+mod prefix_index_tests {
+    use super::*;
+    use crate::key::{U256, keccak256};
+
+    fn empty_overlay() -> CommitOverlay {
+        CommitOverlay {
+            block: BlockId::default(),
+            parent: BlockId::default(),
+            state_nodes: HashMap::with_hasher(FastBuildHasher),
+            accounts: HashMap::with_hasher(FastBuildHasher),
+            wiped_owners: HashMap::with_hasher(FastBuildHasher),
+            storage_nodes: HashMap::with_hasher(FastBuildHasher),
+            storage_slots: HashMap::with_hasher(FastBuildHasher),
+            state_anchors: HashMap::with_hasher(FastBuildHasher),
+            state_anchors_colocated: HashMap::with_hasher(FastBuildHasher),
+            storage_anchors: HashMap::with_hasher(FastBuildHasher),
+            storage_anchors_colocated: HashMap::with_hasher(FastBuildHasher),
+            account_anchor_locs: HashMap::with_hasher(FastBuildHasher),
+            accounts_sorted: Vec::new(),
+            accounts_prefix_u64: Vec::new(),
+            accounts_d2_offsets: None,
+            storage_by_account: HashMap::with_hasher(FastBuildHasher),
+            state_anchors_l3: Vec::new(),
+            bloom: Box::default(),
+            approx_bytes: 0,
+        }
+    }
+
+    fn ref_accounts_in_prefix(
+        sorted: &[(NibblePath, Option<AccountState>)],
+        prefix: &NibblePath,
+    ) -> Vec<(NibblePath, Option<AccountState>)> {
+        sorted
+            .iter()
+            .copied()
+            .filter(|(p, _)| p.starts_with(prefix))
+            .collect()
+    }
+
+    fn ref_storage_in_prefix(
+        sorted: &[(NibblePath, Option<FlatStorageRow>)],
+        prefix: &NibblePath,
+    ) -> Vec<(NibblePath, Option<FlatStorageRow>)> {
+        sorted
+            .iter()
+            .copied()
+            .filter(|(p, _)| p.starts_with(prefix))
+            .collect()
+    }
+
+    fn make_hash_with_prefix(prefix_bytes: &[u8], tag: u64) -> H256 {
+        let mut h = keccak256(&tag.to_le_bytes()).0;
+        let n = prefix_bytes.len().min(32);
+        h[..n].copy_from_slice(&prefix_bytes[..n]);
+        H256(h)
+    }
+
+    fn check_all_depths_for_overlay(ov: &CommitOverlay, owner: AccountHash, probes: &[NibblePath]) {
+        const DEPTHS: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 15, 16, 17, 32, 63, 64];
+
+        // 1. Exhaustive D=0, D=1 (16), D=2 (256) probes!
+        assert_eq!(
+            ov.accounts_in_prefix(&NibblePath::empty()),
+            ref_accounts_in_prefix(&ov.accounts_sorted, &NibblePath::empty())
+        );
+        let stor_entries = ov
+            .storage_by_account
+            .get(&owner)
+            .map(|s| s.entries.as_slice())
+            .unwrap_or(&[]);
+        assert_eq!(
+            ov.storage_in_prefix(owner, &NibblePath::empty()),
+            ref_storage_in_prefix(stor_entries, &NibblePath::empty())
+        );
+
+        for n0 in 0u8..16 {
+            let p1 = NibblePath::from_nibbles(&[n0]).unwrap();
+            assert_eq!(
+                ov.accounts_in_prefix(&p1),
+                ref_accounts_in_prefix(&ov.accounts_sorted, &p1),
+                "accounts D=1 mismatch for {p1:?}"
+            );
+            assert_eq!(
+                ov.storage_in_prefix(owner, &p1),
+                ref_storage_in_prefix(stor_entries, &p1),
+                "storage D=1 mismatch for {p1:?}"
+            );
+            for n1 in 0u8..16 {
+                let p2 = NibblePath::from_nibbles(&[n0, n1]).unwrap();
+                assert_eq!(
+                    ov.accounts_in_prefix(&p2),
+                    ref_accounts_in_prefix(&ov.accounts_sorted, &p2),
+                    "accounts D=2 mismatch for {p2:?}"
+                );
+                assert_eq!(
+                    ov.storage_in_prefix(owner, &p2),
+                    ref_storage_in_prefix(stor_entries, &p2),
+                    "storage D=2 mismatch for {p2:?}"
+                );
+            }
+        }
+
+        // 2. Every probe key sliced to all tested depths (plus adjacent neighbor prefixes and
+        // overlong 65-nibble queries!).
+        for key in probes {
+            let mut overlong = *key;
+            overlong.push(0).unwrap();
+            assert!(ov.accounts_in_prefix(&overlong).is_empty());
+            assert!(ov.storage_in_prefix(owner, &overlong).is_empty());
+            for &d in DEPTHS {
+                let pref = key.slice(0, d);
+                assert_eq!(
+                    ov.accounts_in_prefix(&pref),
+                    ref_accounts_in_prefix(&ov.accounts_sorted, &pref),
+                    "accounts D={d} mismatch for {pref:?}"
+                );
+                assert_eq!(
+                    ov.storage_in_prefix(owner, &pref),
+                    ref_storage_in_prefix(stor_entries, &pref),
+                    "storage D={d} mismatch for {pref:?}"
+                );
+                // Mutate the last nibble to test near-miss boundaries (before/after matches).
+                if d > 0 {
+                    let mut nibs = pref.to_nibbles();
+                    let orig = nibs[d - 1];
+                    for alt in [orig.wrapping_sub(1) & 0x0f, orig.wrapping_add(1) & 0x0f] {
+                        nibs[d - 1] = alt;
+                        let alt_pref = NibblePath::from_nibbles(&nibs).unwrap();
+                        assert_eq!(
+                            ov.accounts_in_prefix(&alt_pref),
+                            ref_accounts_in_prefix(&ov.accounts_sorted, &alt_pref),
+                            "accounts near-miss D={d} mismatch for {alt_pref:?}"
+                        );
+                        assert_eq!(
+                            ov.storage_in_prefix(owner, &alt_pref),
+                            ref_storage_in_prefix(stor_entries, &alt_pref),
+                            "storage near-miss D={d} mismatch for {alt_pref:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. `estimate_bytes_with_precomputed` matches `estimate_bytes` bit-for-bit!
+        let state_b = estimate_state_anchor_map_bytes(&ov.state_anchors)
+            + estimate_state_anchor_map_bytes(&ov.state_anchors_colocated);
+        let stor_b = estimate_storage_anchor_map_bytes(&ov.storage_anchors)
+            + estimate_storage_anchor_map_bytes(&ov.storage_anchors_colocated);
+        assert_eq!(
+            ov.estimate_bytes_with_precomputed(state_b, stor_b),
+            ov.estimate_bytes()
+        );
+    }
+
+    #[test]
+    fn prefix_index_empty_single_boundary_and_dense_equivalence() {
+        let owner = AccountHash(keccak256(b"test-owner"));
+        let absent_owner = AccountHash(keccak256(b"absent-owner"));
+
+        // Case 1: Empty overlay.
+        let mut ov_empty = empty_overlay();
+        ov_empty.build_range_indexes();
+        assert!(ov_empty.accounts_d2_offsets.is_none());
+        let empty_probes = vec![
+            NibblePath::from_h256(&H256([0x00; 32])),
+            NibblePath::from_h256(&H256([0xff; 32])),
+            NibblePath::from_h256(&keccak256(b"probe-0")),
+        ];
+        check_all_depths_for_overlay(&ov_empty, owner, &empty_probes);
+
+        // Case 2: Single account + single storage slot overlay (including min/max 0x00 & 0xff keys).
+        for boundary_byte in [0x00u8, 0x5a, 0xff] {
+            let mut ov1 = empty_overlay();
+            let a = AccountHash(H256([boundary_byte; 32]));
+            let s = SlotHash(H256([boundary_byte; 32]));
+            ov1.accounts.insert(
+                a,
+                Some(FlatAccountRow {
+                    storage_generation: 1,
+                    account: AccountState {
+                        nonce: 7,
+                        ..AccountState::default()
+                    },
+                }),
+            );
+            ov1.storage_slots.insert(
+                (owner, s),
+                Some(FlatStorageRow {
+                    storage_generation: 1,
+                    value: U256::from_u64(42),
+                }),
+            );
+            ov1.build_range_indexes();
+            assert!(ov1.accounts_d2_offsets.is_none());
+            let probes = vec![
+                NibblePath::from_account(a),
+                NibblePath::from_h256(&H256([0x00; 32])),
+                NibblePath::from_h256(&H256([0xff; 32])),
+            ];
+            check_all_depths_for_overlay(&ov1, owner, &probes);
+            assert!(ov1.storage_in_prefix(absent_owner, &probes[0]).is_empty());
+        }
+
+        // Case 3: Boundary counts around `ACCOUNTS_D2_OFFSET_THRESHOLD` (12 = no table, 13 = table).
+        for count in [12usize, 13usize] {
+            let mut ov = empty_overlay();
+            let mut probes = Vec::new();
+            for i in 0..count {
+                let ah = AccountHash(keccak256(&(i as u64 + 1000).to_le_bytes()));
+                let sh = SlotHash(keccak256(&(i as u64 + 2000).to_le_bytes()));
+                ov.accounts.insert(
+                    ah,
+                    if i % 3 == 0 {
+                        None
+                    } else {
+                        Some(FlatAccountRow {
+                            storage_generation: 1,
+                            account: AccountState {
+                                nonce: i as u64,
+                                ..AccountState::default()
+                            },
+                        })
+                    },
+                );
+                ov.storage_slots.insert(
+                    (owner, sh),
+                    if i % 4 == 0 {
+                        None
+                    } else {
+                        Some(FlatStorageRow {
+                            storage_generation: 1,
+                            value: U256::from_u64(i as u64 + 1),
+                        })
+                    },
+                );
+                probes.push(NibblePath::from_account(ah));
+                probes.push(NibblePath::from_h256(&sh.0));
+            }
+            ov.build_range_indexes();
+            assert_eq!(
+                ov.accounts_d2_offsets.is_some(),
+                count > ACCOUNTS_D2_OFFSET_THRESHOLD
+            );
+            check_all_depths_for_overlay(&ov, owner, &probes);
+        }
+
+        // Case 4: Dense overlay (500 uniform + 40 clustered sharing 16+ leading nibbles,
+        // exercising >12 entries in a single D=2 bucket AND >16-nibble prefix disambiguation!).
+        let mut ov_dense = empty_overlay();
+        let mut dense_probes = Vec::new();
+        for i in 0u64..500 {
+            let ah = AccountHash(keccak256(&(i + 10_000).to_le_bytes()));
+            ov_dense.accounts.insert(
+                ah,
+                Some(FlatAccountRow {
+                    storage_generation: 1,
+                    account: AccountState {
+                        nonce: i,
+                        ..AccountState::default()
+                    },
+                }),
+            );
+            if i < 40 {
+                dense_probes.push(NibblePath::from_account(ah));
+            }
+        }
+        let shared_top16: [u8; 8] = [0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89];
+        for i in 0u64..40 {
+            let ah = AccountHash(make_hash_with_prefix(&shared_top16, i + 50_000));
+            ov_dense.accounts.insert(ah, None);
+            dense_probes.push(NibblePath::from_account(ah));
+            let sh = SlotHash(make_hash_with_prefix(&shared_top16, i + 60_000));
+            ov_dense.storage_slots.insert(
+                (owner, sh),
+                Some(FlatStorageRow {
+                    storage_generation: 2,
+                    value: U256::from_u64(i + 1),
+                }),
+            );
+            dense_probes.push(NibblePath::from_h256(&sh.0));
+        }
+        for i in 0u64..200 {
+            let sh = SlotHash(keccak256(&(i + 70_000).to_le_bytes()));
+            ov_dense.storage_slots.insert(
+                (owner, sh),
+                Some(FlatStorageRow {
+                    storage_generation: 2,
+                    value: U256::from_u64(i + 1),
+                }),
+            );
+            if i < 30 {
+                dense_probes.push(NibblePath::from_h256(&sh.0));
+            }
+        }
+        ov_dense.build_range_indexes();
+        assert!(ov_dense.accounts_d2_offsets.is_some());
+        check_all_depths_for_overlay(&ov_dense, owner, &dense_probes);
+    }
 }

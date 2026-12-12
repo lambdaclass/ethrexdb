@@ -4,6 +4,12 @@ pub mod fault;
 pub mod posix;
 #[cfg(target_os = "linux")]
 pub mod uring;
+#[cfg(not(target_os = "linux"))]
+pub(crate) mod uring {
+    /// Safe no-op stub on non-Linux platforms.
+    #[inline]
+    pub(crate) fn lower_background_thread_priority_and_yield_core0() {}
+}
 
 use std::io;
 use std::sync::Arc;

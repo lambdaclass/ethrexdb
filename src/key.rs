@@ -4,7 +4,6 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use thiserror::Error;
-use tiny_keccak::{Hasher, Keccak};
 
 /// 32-byte Ethereum hash / fixed-size digest.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -184,14 +183,11 @@ pub const EMPTY_KECCAK_HASH: H256 = H256([
     0xa4, 0x70,
 ]);
 
-/// Compute Ethereum Keccak-256 digest.
+/// Compute Ethereum Keccak-256 digest (uses runtime-dispatched AVX-512VL XMM `vpternlogq` +
+/// `vprolq` when available, falling back to scalar `tiny_keccak`).
 #[inline]
 pub fn keccak256(data: &[u8]) -> H256 {
-    let mut hasher = Keccak::v256();
-    hasher.update(data);
-    let mut out = [0u8; 32];
-    hasher.finalize(&mut out);
-    H256(out)
+    crate::keccak_simd::keccak256_fast(data)
 }
 
 #[inline]

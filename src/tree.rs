@@ -605,8 +605,7 @@ where
 }
 
 /// Milestone 31: Same as [`point_get_with_jump`], with optional `pin_leaf` so Format v6
-/// `merkle_root` leaves are admitted into `S3FifoPageCache`'s scan-immune `pinned_upper` tier
-/// (strictly below `BranchPage`s).
+/// `merkle_root` leaves are admitted into `S3FifoPageCache`'s scan-immune `pinned_leaves` tier.
 #[allow(clippy::too_many_arguments)]
 pub fn point_get_with_jump_pinned<R, F>(
     physical_root: PageRef,
@@ -620,6 +619,43 @@ pub fn point_get_with_jump_pinned<R, F>(
 ) -> Result<R, TreeError>
 where
     F: FnOnce(Option<&[u8]>) -> R,
+{
+    visit_leaf_for_key_with_jump_pinned(
+        physical_root,
+        max_next_id,
+        key,
+        store,
+        cache,
+        jump_table,
+        pin_leaf,
+        |view_opt| match view_opt {
+            Some(view) => view.get_with(key, on_leaf),
+            None => on_leaf(None),
+        },
+    )
+}
+
+/// Milestone 34: Descend ONCE to the verified leaf page containing `key` (using lock-free
+/// `UpperTreePinSnapshot` for `level >= 2`) and invoke `on_leaf(Some(&KvPageView))` while holding
+/// the cache shard read lock (or `on_leaf(None)` when `FanOutPage` has a null bucket).
+///
+/// # Locking contract
+/// On a cache hit, `on_leaf` runs while holding the shard's read lock; callers MUST NOT perform
+/// nested `S3FifoPageCache` lookups or admissions inside `on_leaf` (which would deadlock on a
+/// same-shard write lock).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn visit_leaf_for_key_with_jump_pinned<R, F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    key: &DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    pin_leaf: bool,
+    on_leaf: F,
+) -> Result<R, TreeError>
+where
+    F: FnOnce(Option<&KvPageView<'_>>) -> R,
 {
     enum PointStep<R> {
         Branch(PageRef, u8),
@@ -636,7 +672,7 @@ where
     let upper_snap = upper_guard.as_deref();
 
     #[inline]
-    fn route_cached_page<R, F: FnOnce(Option<&[u8]>) -> R>(
+    fn route_cached_page<R, F: FnOnce(Option<&KvPageView<'_>>) -> R>(
         page: &AlignedPage,
         parsed_branch: Option<&ParsedBranch>,
         cur_ref: PageRef,
@@ -698,7 +734,7 @@ where
             )),
             PageKind::Data | PageKind::DataV5 => {
                 let f = on_leaf.take().expect("point_get_with leaf invoked once");
-                Ok(PointStep::Leaf(view.get_with(key, f)))
+                Ok(PointStep::Leaf(f(Some(&view))))
             }
             _ => Err(TreeError::Page(PageError::UnexpectedKind {
                 expected: PageKind::Data,
@@ -802,7 +838,7 @@ where
             }
             PageKind::Data | PageKind::DataV5 => {
                 let f = on_leaf.take().expect("point_get_with leaf invoked once");
-                let out = view.get_with(key, f);
+                let out = f(Some(&view));
                 if pin_leaf {
                     cache.insert_arc_pinned_leaf(ckey, page);
                 } else {

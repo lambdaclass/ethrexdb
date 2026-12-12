@@ -2391,3 +2391,210 @@ fn milestone33_exact_d4_hit_filter_merkle_first_prefetch_and_single_ram_map() {
     db_ref.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone34_coloc_single_leaf_fusion_early_coloc_pipeline_and_d2_fanout() {
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m34-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_v6 = dir.join("m34_v6.dat");
+    let p_ref = dir.join("m34_ref.dat");
+
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .pin_upper_branches(true)
+        .auto_checkpoint(false)
+        .async_checkpoint(false)
+        .storage_row_cache_bytes(0);
+
+    // Build a deep mega-contract whose `D = 1` nibble `0x0` is deeply split at `D = 2` (with
+    // co-located leaf-splits across all 16 `D = 2` sub-nibbles `0x00..=0x0f`, each holding 24
+    // slots -> guarantees `CoLocatedSplitBranchAt` at `D = 2`, testing BOTH single-leaf fused
+    // co-located reads AND `SplitChildD2` fan-out when >= 32 slots in nibble `0x0` mutate!).
+    let mega = test_acct("m34-mega-contract");
+    let make_slot = |nib0: u8, nib1: u8, nib2: u8, idx: u64| -> SlotHash {
+        let mut h = keccak256(&idx.to_be_bytes()).0;
+        h[0] = ((nib0 & 0x0f) << 4) | (nib1 & 0x0f);
+        h[1] = ((nib2 & 0x0f) << 4) | (h[1] & 0x0f);
+        SlotHash(H256(h))
+    };
+
+    let mut mega_slots: Vec<(SlotHash, U256)> = Vec::new();
+    let mut tracked_slots: Vec<SlotHash> = Vec::new();
+    for n1 in 0..16u8 {
+        for n2 in 0..4u8 {
+            for k in 0..6u64 {
+                let s = make_slot(0x0, n1, n2, (n1 as u64) * 1000 + (n2 as u64) * 100 + k);
+                if k == 0 {
+                    tracked_slots.push(s);
+                }
+                mega_slots.push((s, U256::from_u64(10 + k)));
+            }
+        }
+    }
+    // Also populate nibbles `1..=3` so `D = 0` is `SplitBranch16` in `merkle_root`.
+    for n0 in 1..=3u8 {
+        for k in 0..32u64 {
+            let s = make_slot(n0, (k & 0x0f) as u8, 0, 100_000 + (n0 as u64) * 100 + k);
+            mega_slots.push((s, U256::from_u64(500 + k)));
+        }
+    }
+    mega_slots.sort_by_key(|(s, _)| *s);
+    mega_slots.dedup_by_key(|(s, _)| *s);
+
+    // Also create a dense `D = 4` co-located state bucket (`0x3b_0_0..`) to exercise
+    // `load_colocated_state_leaf_bundle` with both disk-only and overlay-dirty runs!
+    let make_state_acct = |n4: u8, idx: u16| -> AccountHash {
+        let mut h = keccak256(&idx.to_be_bytes()).0;
+        h[0] = 0x3b;
+        h[1] = 0x00;
+        h[2] = ((n4 & 0x0f) << 4) | (h[2] & 0x0f);
+        AccountHash(H256(h))
+    };
+    type BulkRow = (AccountHash, AccountState, Vec<(SlotHash, U256)>);
+    let mut bulk: Vec<BulkRow> = vec![(
+        mega,
+        AccountState {
+            nonce: 1,
+            balance: U256::from_u64(999_999),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: H256([0x44u8; 32]),
+        },
+        mega_slots,
+    )];
+    let mut state_accts = Vec::new();
+    for n4 in 0..8u8 {
+        for k in 0..6u16 {
+            let a = make_state_acct(n4, (n4 as u16) * 100 + k);
+            if k == 0 {
+                state_accts.push(a);
+            }
+            bulk.push((
+                a,
+                AccountState {
+                    nonce: 1,
+                    balance: U256::from_u64(100 + k as u64),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                },
+                Vec::new(),
+            ));
+        }
+    }
+    bulk.sort_by_key(|(a, _, _)| *a);
+
+    let s1: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::create_new(&p_v6).unwrap());
+    let (db, _, r0) = Database::bulk_load_v6_streaming(
+        s1,
+        cfg,
+        0,
+        keccak256(b"m34-genesis"),
+        BulkConfig::default(),
+        bulk.clone().into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    db.shutdown().unwrap();
+    drop(db);
+
+    let s_ref: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::create_new(&p_ref).unwrap());
+    let (db_ref, _, r0_ref) = Database::bulk_load_v6_streaming(
+        s_ref,
+        cfg,
+        0,
+        keccak256(b"m34-genesis"),
+        BulkConfig::default(),
+        bulk.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(r0, r0_ref);
+
+    // Cold reopen so `S3FifoPageCache` & `V2DeepAnchorCache` start empty.
+    let s2: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::open(&p_v6).unwrap());
+    let db = Database::open(s2, cfg).unwrap();
+
+    // Commit 5 blocks (covering cold disk, multi-block uncheckpointed overlays, deletes,
+    // inserts, and checkpoints!) mutating 48 slots in `mega` nibble `0x0` (triggering `D = 2`
+    // fan-out + single-leaf co-located storage fusion + concurrent `early_coloc`) plus 6 dense
+    // state accounts (triggering single-leaf co-located state fusion!).
+    for blk in 1..=5u64 {
+        let parent = db.head_block();
+        let parent_ref = db_ref.head_block();
+        let bh = keccak256(format!("m34-blk-{blk}").as_bytes());
+        let mut sess = db.begin_v2_block_session(parent, blk, bh).unwrap();
+
+        let mut slot_muts: Vec<(SlotHash, Option<U256>)> = Vec::new();
+        for (idx, &sh) in tracked_slots.iter().take(48).enumerate() {
+            let val = if (idx as u64 + blk).is_multiple_of(7) {
+                None // delete
+            } else {
+                Some(U256::from_u64(blk * 10_000 + idx as u64 + 1))
+            };
+            slot_muts.push((sh, val));
+        }
+        // Also insert 8 brand-new slots into nibble `0x0` (testing insert + split transitions!).
+        for k in 0..8u64 {
+            slot_muts.push((
+                make_slot(0x0, (k * 2) as u8, 0xf, 900_000 + blk * 100 + k),
+                Some(U256::from_u64(blk * 1_000_000 + k + 1)),
+            ));
+        }
+
+        let acct_muts: Vec<(AccountHash, Option<AccountState>)> = state_accts
+            .iter()
+            .take(6)
+            .enumerate()
+            .map(|(i, &a)| {
+                (
+                    a,
+                    Some(AccountState {
+                        nonce: 1 + blk,
+                        balance: U256::from_u64(50_000 + blk * 100 + i as u64),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                )
+            })
+            .collect();
+
+        // Warm only a subset via `V2PrefetchActor` so `v4_wave` has BOTH RAM-cached `early_coloc`
+        // keys AND cold `unified_keys` (exercising M34 #2 concurrent `early_coloc` + `v4_wave`!).
+        let warm_slots: Vec<(AccountHash, SlotHash)> =
+            slot_muts.iter().take(8).map(|&(s, _)| (mega, s)).collect();
+        sess.prefetch_touched_with_slots(&[mega], &warm_slots);
+
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bh,
+                accounts: acct_muts.clone(),
+                storage: vec![(mega, slot_muts.clone())],
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        let rec_ref = db_ref
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: parent_ref,
+                block_number: blk,
+                block_hash: bh,
+                accounts: acct_muts,
+                storage: vec![(mega, slot_muts)],
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            rec.state_root, rec_ref.state_root,
+            "blk {blk}: M34 coloc single-leaf fusion / early_coloc / D=2 fanout root mismatch"
+        );
+        if blk == 3 || blk == 5 {
+            db.checkpoint_through(bh).unwrap();
+            assert_eq!(db.verify_inline_merkle_v2().unwrap(), rec.state_root);
+        }
+    }
+
+    let scrub = db.scrub_all_pages().expect("m34 scrub_all_pages");
+    assert_eq!(scrub.state_root, db.head_block().state_root);
+    assert_v6_anchor_invariants(&db, "m34 final");
+    db.shutdown().unwrap();
+    db_ref.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -39,6 +39,44 @@ pub enum CodecError {
     MalformedRlp(&'static str),
 }
 
+/// Format v6 2-bit storage root-anchor placement hint stored inside `SlimAccount.flags` bits
+/// `0x0c` (`0 B` disk overhead, strictly `0` in Formats v1–v5).
+///
+/// Eliminates all negative `merkle_root` probes on inline (`<= 8` slot) and leaf-split
+/// co-located contracts (`9..~128` slots).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum StorageAnchorLoc {
+    /// Legacy Format v1–v5 account or EOA (`storage_root == EMPTY_TRIE_HASH`).
+    #[default]
+    Unknown = 0,
+    /// Format v6 small contract (`<= V6_STORAGE_SPLIT_THRESHOLD` live slots): no `Tag 5` anchor
+    /// exists in either tree — scan flat slots directly on the `SLOAD` page!
+    Inline = 1,
+    /// Format v6 medium leaf-split contract: `D = 0` `Tag 5` anchor lives CO-LOCATED in
+    /// `physical_root` immediately after `FlatAccount(acct)` on the same `DataV5` leaf page!
+    CoLocated = 2,
+    /// Format v6 large/mega interior-split contract: `D = 0` `Tag 5` anchor lives in `merkle_root`.
+    MerkleTree = 3,
+}
+
+impl StorageAnchorLoc {
+    #[inline]
+    pub const fn from_flags(flags: u8) -> Self {
+        match (flags >> 2) & 0x03 {
+            0 => Self::Unknown,
+            1 => Self::Inline,
+            2 => Self::CoLocated,
+            _ => Self::MerkleTree,
+        }
+    }
+
+    #[inline]
+    pub const fn to_flag_bits(self) -> u8 {
+        (self as u8) << 2
+    }
+}
+
 /// Canonical Ethereum account state matching `ethrex_common::types::AccountState`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccountState {
@@ -147,9 +185,16 @@ impl AccountState {
 
     /// Encode into `ethrexdb` `SlimAccount` disk format per ARCHITECTURE.md §2.
     pub fn encode_slim(&self, out: &mut Vec<u8>) {
+        self.encode_slim_with_loc(out, StorageAnchorLoc::Unknown);
+    }
+
+    /// Encode into `SlimAccount` with an optional Format v6 2-bit `StorageAnchorLoc` hint
+    /// packed into `flags` bits `0x0c` (`0 B` overhead; forced to `Unknown` when storage is empty).
+    pub fn encode_slim_with_loc(&self, out: &mut Vec<u8>, loc: StorageAnchorLoc) {
         let mut flags = 0u8;
         if self.storage_root != EMPTY_TRIE_HASH {
             flags |= 0x01;
+            flags |= loc.to_flag_bits();
         }
         if self.code_hash != EMPTY_KECCAK_HASH {
             flags |= 0x02;
@@ -178,8 +223,20 @@ impl AccountState {
         out
     }
 
-    /// Decode and strictly validate `SlimAccount` disk format per ARCHITECTURE.md §2.
+    /// Decode and strictly validate `SlimAccount` disk format per ARCHITECTURE.md §2 (v1–v5 strict).
     pub fn decode_slim(input: &[u8]) -> Result<Self, CodecError> {
+        Self::decode_slim_inner(input, false).map(|(acct, _)| acct)
+    }
+
+    /// Decode `SlimAccount` allowing Format v6 2-bit `StorageAnchorLoc` hints in `flags` bits `0x0c`.
+    pub fn decode_slim_v6(input: &[u8]) -> Result<(Self, StorageAnchorLoc), CodecError> {
+        Self::decode_slim_inner(input, true)
+    }
+
+    fn decode_slim_inner(
+        input: &[u8],
+        allow_v6_loc: bool,
+    ) -> Result<(Self, StorageAnchorLoc), CodecError> {
         if input.len() < 3 {
             return Err(CodecError::Truncated {
                 expected: 3,
@@ -187,7 +244,12 @@ impl AccountState {
             });
         }
         let flags = input[0];
-        if (flags & !0x03) != 0 {
+        let allowed_mask = if allow_v6_loc { 0x0f } else { 0x03 };
+        if (flags & !allowed_mask) != 0 {
+            return Err(CodecError::UnknownSlimFlags(flags));
+        }
+        let loc = StorageAnchorLoc::from_flags(flags);
+        if (flags & 0x01) == 0 && loc != StorageAnchorLoc::Unknown {
             return Err(CodecError::UnknownSlimFlags(flags));
         }
         let nonce_len = input[1] as usize;
@@ -259,12 +321,15 @@ impl AccountState {
             EMPTY_KECCAK_HASH
         };
 
-        Ok(Self {
-            nonce,
-            balance,
-            storage_root,
-            code_hash,
-        })
+        Ok((
+            Self {
+                nonce,
+                balance,
+                storage_root,
+                code_hash,
+            },
+            loc,
+        ))
     }
 }
 
@@ -277,13 +342,22 @@ pub struct FlatAccountRow {
 
 impl FlatAccountRow {
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_v6(StorageAnchorLoc::Unknown)
+    }
+
+    pub fn encode_v6(&self, loc: StorageAnchorLoc) -> Vec<u8> {
         let mut out = Vec::with_capacity(83);
         out.extend_from_slice(&self.storage_generation.to_le_bytes());
-        self.account.encode_slim(&mut out);
+        self.account.encode_slim_with_loc(&mut out, loc);
         out
     }
 
     pub fn decode(input: &[u8]) -> Result<Self, CodecError> {
+        Self::decode_v6(input).map(|(row, _)| row)
+    }
+
+    /// Strict Format v1–v5 decode (rejects bits `0x0c` in `SlimAccount.flags`).
+    pub fn decode_strict_legacy(input: &[u8]) -> Result<Self, CodecError> {
         if input.len() < 8 {
             return Err(CodecError::Truncated {
                 expected: 8,
@@ -296,6 +370,25 @@ impl FlatAccountRow {
             storage_generation,
             account,
         })
+    }
+
+    /// Decode `(FlatAccountRow, StorageAnchorLoc)` (handles both legacy v1–v5 and Format v6).
+    pub fn decode_v6(input: &[u8]) -> Result<(Self, StorageAnchorLoc), CodecError> {
+        if input.len() < 8 {
+            return Err(CodecError::Truncated {
+                expected: 8,
+                actual: input.len(),
+            });
+        }
+        let storage_generation = u64::from_le_bytes(input[0..8].try_into().unwrap());
+        let (account, loc) = AccountState::decode_slim_v6(&input[8..])?;
+        Ok((
+            Self {
+                storage_generation,
+                account,
+            },
+            loc,
+        ))
     }
 }
 

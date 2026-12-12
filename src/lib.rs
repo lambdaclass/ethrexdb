@@ -30,7 +30,7 @@ pub use cache::{
     CacheStats, PageFramePool, PageFramePoolStats, S3FifoPageCache, UpperTreePinSnapshot,
 };
 pub use code_slab::{CodeScrubReport, CodeSlab, CodeSlabStats};
-pub use codec::{AccountState, CodecError, NodeKind, NodeValue};
+pub use codec::{AccountState, CodecError, NodeKind, NodeValue, StorageAnchorLoc};
 pub use db::{
     AccountStorageDelta, At, Batch, BulkFlatAccount, Config, Database, DbError, Durable,
     FlatBlockUpdate, MigrateReport, ReadSnapshot, Result, ScrubRangeReport, ScrubReport,
@@ -62,8 +62,9 @@ pub use merkle_v2::{
 };
 pub use page::{
     AlignedPage, DATA_V5_SLOT_BYTES, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3,
-    FORMAT_MAJOR_V4, FORMAT_MAJOR_V5, FanOutPage, FanOutPageView, FreeExtent, PAGE_SIZE, PageError,
-    PageId, PageKind, PageRef, ParsedBranch, ROOT_HEADER_LEN, ROOT_HEADER_LEN_V4, RootPage,
+    FORMAT_MAJOR_V4, FORMAT_MAJOR_V5, FORMAT_MAJOR_V6, FanOutPage, FanOutPageView, FreeExtent,
+    PAGE_SIZE, PageError, PageId, PageKind, PageRef, ParsedBranch, ROOT_HEADER_LEN,
+    ROOT_HEADER_LEN_V4, RootPage,
 };
 pub use ring::{BlockId, RingError};
 pub use row_cache::{HotRowCache, RowCacheStats};

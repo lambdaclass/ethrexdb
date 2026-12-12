@@ -25,7 +25,7 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::cache::{FastBuildHasher, StripedCounter};
-use crate::codec::FlatAccountRow;
+use crate::codec::{FlatAccountRow, StorageAnchorLoc};
 use crate::key::{AccountHash, SlotHash, U256};
 
 /// Conservative memory charge per cached account row (key + value + hash slot + clock slot).
@@ -326,11 +326,13 @@ struct CachedStorageVal {
     value: Option<U256>,
 }
 
+type CachedAccountEntry = Option<(FlatAccountRow, StorageAnchorLoc)>;
+
 /// Fixed-budget sharded decoded hot-row cache (NSDI '24 SIEVE eviction) for accounts, storage
 /// slots, and compact `AccountHash -> Option<u64>` owner-generation incarnation tokens.
 pub struct HotRowCache {
     owner_gen_shards: Vec<RwLock<SieveShard<AccountHash, Option<u64>>>>,
-    account_shards: Vec<RwLock<SieveShard<AccountHash, Option<FlatAccountRow>>>>,
+    account_shards: Vec<RwLock<SieveShard<AccountHash, CachedAccountEntry>>>,
     storage_shards: Vec<RwLock<SieveShard<(AccountHash, SlotHash), CachedStorageVal>>>,
     /// Even `g * 2` = stable at disk generation `g`; odd = checkpoint invalidation in progress.
     gen_state: AtomicU64,
@@ -545,6 +547,17 @@ impl HotRowCache {
         disk_gen: u64,
         acct: AccountHash,
     ) -> Option<Option<FlatAccountRow>> {
+        self.get_account_with_loc(disk_gen, acct)
+            .map(|opt| opt.map(|(row, _)| row))
+    }
+
+    /// Format v6 MVCC-safe lookup of `(FlatAccountRow, StorageAnchorLoc)` at `disk_gen`.
+    #[inline]
+    pub fn get_account_with_loc(
+        &self,
+        disk_gen: u64,
+        acct: AccountHash,
+    ) -> Option<Option<(FlatAccountRow, StorageAnchorLoc)>> {
         if self.account_shards.is_empty() {
             return None;
         }
@@ -575,6 +588,21 @@ impl HotRowCache {
         disk_gen: u64,
         acct: AccountHash,
         row: Option<FlatAccountRow>,
+    ) {
+        self.insert_account_with_loc(
+            disk_gen,
+            acct,
+            row.map(|r| (r, StorageAnchorLoc::Unknown)),
+        );
+    }
+
+    /// Format v6: admit a verified disk `(FlatAccountRow, StorageAnchorLoc)` at `disk_gen`.
+    #[inline]
+    pub fn insert_account_with_loc(
+        &self,
+        disk_gen: u64,
+        acct: AccountHash,
+        row: Option<(FlatAccountRow, StorageAnchorLoc)>,
     ) {
         if self.account_shards.is_empty() {
             return;

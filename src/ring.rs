@@ -7,7 +7,9 @@ use arc_swap::ArcSwap;
 use thiserror::Error;
 
 use crate::cache::FastBuildHasher;
-use crate::codec::{AccountState, FlatAccountRow, FlatStorageRow, NodeValue, StorageNodeRow};
+use crate::codec::{
+    AccountState, FlatAccountRow, FlatStorageRow, NodeValue, StorageAnchorLoc, StorageNodeRow,
+};
 use crate::key::{AccountHash, DbKey, H256, NibblePath, SlotHash};
 use crate::merkle_v2::SubtreeSummary;
 use crate::page::{PageId, PageRef};
@@ -59,10 +61,18 @@ pub struct CommitOverlay {
     pub wiped_owners: HashMap<AccountHash, u64, FastBuildHasher>,
     pub storage_nodes: HashMap<(AccountHash, NibblePath), Option<StorageNodeRow>, FastBuildHasher>,
     pub storage_slots: HashMap<(AccountHash, SlotHash), Option<FlatStorageRow>, FastBuildHasher>,
-    /// Format v2–v4 compact state inline-Merkle anchors (`Tag 4`).
+    /// Format v2–v6 compact state inline-Merkle anchors (`Tag 4` in `merkle_root` for v4–v6,
+    /// `physical_root` for v2–v3).
     pub state_anchors: HashMap<NibblePath, Option<Vec<u8>>, FastBuildHasher>,
-    /// Format v2–v4 compact storage inline-Merkle anchors (`Tag 5`: `storage_gen || summary`).
+    /// Format v6 co-located leaf-split state anchors (`Tag 4` stored inside `physical_root`).
+    pub state_anchors_colocated: HashMap<NibblePath, Option<Vec<u8>>, FastBuildHasher>,
+    /// Format v2–v6 compact storage inline-Merkle anchors (`Tag 5` in `merkle_root` for v4–v6,
+    /// `physical_root` for v2–v3).
     pub storage_anchors: HashMap<(AccountHash, NibblePath), Option<Vec<u8>>, FastBuildHasher>,
+    /// Format v6 co-located leaf-split storage anchors (`Tag 5` stored inside `physical_root`).
+    pub storage_anchors_colocated: HashMap<(AccountHash, NibblePath), Option<Vec<u8>>, FastBuildHasher>,
+    /// Format v6 2-bit `StorageAnchorLoc` hints for modified accounts in this block (`0 B` on disk).
+    pub account_anchor_locs: HashMap<AccountHash, StorageAnchorLoc, FastBuildHasher>,
     /// Pre-sorted flat-account index (`(64-nibble path, Option<AccountState>)`) for O(log N)
     /// prefix range queries across arbitrary overlay depths (eliminates O(L * A) full scans!).
     pub accounts_sorted: Vec<(NibblePath, Option<AccountState>)>,
@@ -144,7 +154,13 @@ impl CommitOverlay {
         for prefix in self.state_anchors.keys() {
             b.insert_state_anchor(prefix);
         }
+        for prefix in self.state_anchors_colocated.keys() {
+            b.insert_state_anchor(prefix);
+        }
         for &(acct, prefix) in self.storage_anchors.keys() {
+            b.insert_storage_anchor(acct, &prefix);
+        }
+        for &(acct, prefix) in self.storage_anchors_colocated.keys() {
             b.insert_storage_anchor(acct, &prefix);
         }
         *self.bloom = b;
@@ -199,9 +215,16 @@ impl CommitOverlay {
         for (p, v) in &self.state_anchors {
             total += p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
         }
+        for (p, v) in &self.state_anchors_colocated {
+            total += p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
+        }
         for ((_, p), v) in &self.storage_anchors {
             total += 32 + p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
         }
+        for ((_, p), v) in &self.storage_anchors_colocated {
+            total += 32 + p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
+        }
+        total += self.account_anchor_locs.len() * 40;
         total
     }
 }
@@ -441,6 +464,7 @@ impl OverlayBloom {
 /// write-through at `new_gen`.
 pub(crate) struct NetFlatOverlay {
     pub(crate) accounts: HashMap<AccountHash, Option<FlatAccountRow>, FastBuildHasher>,
+    pub(crate) account_anchor_locs: HashMap<AccountHash, StorageAnchorLoc, FastBuildHasher>,
     pub(crate) storage_slots:
         HashMap<(AccountHash, SlotHash), Option<FlatStorageRow>, FastBuildHasher>,
 }
@@ -451,6 +475,7 @@ impl NetFlatOverlay {
             return None;
         }
         let mut accounts = HashMap::with_hasher(FastBuildHasher);
+        let mut account_anchor_locs = HashMap::with_hasher(FastBuildHasher);
         let mut storage_slots = HashMap::with_hasher(FastBuildHasher);
         for layer in overlays {
             let mut any_wipe_or_del = !layer.wiped_owners.is_empty();
@@ -465,6 +490,16 @@ impl NetFlatOverlay {
             }
             for (&acct, &row_opt) in &layer.accounts {
                 accounts.insert(acct, row_opt);
+                if row_opt.is_some() {
+                    let loc = layer
+                        .account_anchor_locs
+                        .get(&acct)
+                        .copied()
+                        .unwrap_or(StorageAnchorLoc::Unknown);
+                    account_anchor_locs.insert(acct, loc);
+                } else {
+                    account_anchor_locs.remove(&acct);
+                }
             }
             for (&k, &row_opt) in &layer.storage_slots {
                 storage_slots.insert(k, row_opt);
@@ -472,6 +507,7 @@ impl NetFlatOverlay {
         }
         Some(Self {
             accounts,
+            account_anchor_locs,
             storage_slots,
         })
     }
@@ -898,6 +934,101 @@ pub fn lookup_storage_anchor_in_overlays_with_bloom(
     OverlayHit::Fallthrough
 }
 
+/// Format v6 cumulative-Bloom + per-layer-Bloom gated lookup for co-located leaf-split state
+/// anchors (`physical_root`) in overlays.
+#[inline]
+pub fn lookup_state_anchor_colocated_in_overlays_with_bloom(
+    overlays: &[Arc<CommitOverlay>],
+    cumulative_bloom: Option<&OverlayBloom>,
+    prefix: &NibblePath,
+) -> OverlayHit<Vec<u8>> {
+    if overlays.is_empty() {
+        return OverlayHit::Fallthrough;
+    }
+    if let Some(b) = cumulative_bloom
+        && !b.might_contain_state_anchor(prefix)
+    {
+        return OverlayHit::Fallthrough;
+    }
+    for layer in overlays.iter().rev() {
+        if layer.bloom.might_contain_state_anchor(prefix)
+            && let Some(val) = layer.state_anchors_colocated.get(prefix)
+        {
+            return OverlayHit::Resolved(val.clone());
+        }
+    }
+    OverlayHit::Fallthrough
+}
+
+/// Format v6 cumulative-Bloom + per-layer-Bloom gated lookup for co-located leaf-split storage
+/// anchors (`physical_root`) in overlays (respecting wipe/delete barriers).
+#[inline]
+pub fn lookup_storage_anchor_colocated_in_overlays_with_bloom(
+    overlays: &[Arc<CommitOverlay>],
+    cumulative_bloom: Option<&OverlayBloom>,
+    account: AccountHash,
+    prefix: &NibblePath,
+) -> OverlayHit<Vec<u8>> {
+    if overlays.is_empty() {
+        return OverlayHit::Fallthrough;
+    }
+    if let Some(b) = cumulative_bloom
+        && !b.might_contain_storage_anchor(account, prefix)
+        && !b.might_contain_wiped(account)
+    {
+        return OverlayHit::Fallthrough;
+    }
+    for layer in overlays.iter().rev() {
+        if layer.bloom.might_contain_storage_anchor(account, prefix)
+            && let Some(val) = layer.storage_anchors_colocated.get(&(account, *prefix))
+        {
+            return OverlayHit::Resolved(val.clone());
+        }
+        if layer.bloom.might_contain_wiped(account)
+            && (layer.wiped_owners.contains_key(&account)
+                || matches!(layer.accounts.get(&account), Some(None)))
+        {
+            return OverlayHit::Resolved(None);
+        }
+    }
+    OverlayHit::Fallthrough
+}
+
+/// Format v6 lookup for an account's `StorageAnchorLoc` hint in overlays.
+#[inline]
+pub fn lookup_account_anchor_loc_in_overlays(
+    overlays: &[Arc<CommitOverlay>],
+    cumulative_bloom: Option<&OverlayBloom>,
+    account: AccountHash,
+) -> OverlayHit<StorageAnchorLoc> {
+    if overlays.is_empty() {
+        return OverlayHit::Fallthrough;
+    }
+    if let Some(b) = cumulative_bloom
+        && !b.might_contain_account(account)
+        && !b.might_contain_wiped(account)
+    {
+        return OverlayHit::Fallthrough;
+    }
+    for layer in overlays.iter().rev() {
+        if layer.bloom.might_contain_account(account)
+            && let Some(acc_opt) = layer.accounts.get(&account)
+        {
+            return match acc_opt {
+                None => OverlayHit::Resolved(None),
+                Some(_) => OverlayHit::Resolved(Some(
+                    layer
+                        .account_anchor_locs
+                        .get(&account)
+                        .copied()
+                        .unwrap_or(StorageAnchorLoc::Unknown),
+                )),
+            };
+        }
+    }
+    OverlayHit::Fallthrough
+}
+
 /// Fold a chronological slice of sealed `CommitOverlay`s into `(wiped_owners, sorted_tree_ops)`
 /// for CoW B+ tree checkpoint application.
 pub fn fold_overlays_for_checkpoint(
@@ -1007,4 +1138,130 @@ pub fn fold_overlays_for_checkpoint(
     wiped_owners.sort();
     let sorted_ops: Vec<(DbKey, TreeOp)> = ops.into_iter().collect();
     (wiped_owners, sorted_ops)
+}
+
+/// Output of Format v6 dual-tree checkpoint folding: `(wiped_owners, physical_ops, merkle_ops)`.
+pub type DualCheckpointFold = (Vec<AccountHash>, Vec<(DbKey, TreeOp)>, Vec<(DbKey, TreeOp)>);
+
+/// Format v6 (`FORMAT_MAJOR_V6 = 6`) dual-tree checkpoint fold: produces strictly separated
+/// `(wiped_owners, physical_ops, merkle_ops)` where `physical_ops` receives `FlatAccount`
+/// (encoded with 2-bit `StorageAnchorLoc`), `FlatStorage`, AND co-located leaf-split `Tag 4`/`5`
+/// anchors, while `merkle_ops` receives strictly upper `Tag 4`/`5` anchors.
+pub fn fold_overlays_for_checkpoint_v6(overlays: &[Arc<CommitOverlay>]) -> DualCheckpointFold {
+    let mut wiped_set: HashSet<AccountHash> = HashSet::new();
+    let mut phys_ops: BTreeMap<DbKey, TreeOp> = BTreeMap::new();
+    let mut merkle_ops: BTreeMap<DbKey, TreeOp> = BTreeMap::new();
+
+    for layer in overlays {
+        // 1. Apply wipe/account-delete barriers FIRST to BOTH trees.
+        for &owner in layer.wiped_owners.keys() {
+            wiped_set.insert(owner);
+            let (lo, hi) = DbKey::storage_range_bounds(owner);
+            phys_ops.retain(|k, _| *k < lo || *k > hi);
+            merkle_ops.retain(|k, _| *k < lo || *k > hi);
+        }
+        for (&owner, acc_opt) in &layer.accounts {
+            if acc_opt.is_none() {
+                wiped_set.insert(owner);
+                let (lo, hi) = DbKey::storage_range_bounds(owner);
+                phys_ops.retain(|k, _| *k < lo || *k > hi);
+                merkle_ops.retain(|k, _| *k < lo || *k > hi);
+            }
+        }
+
+        // 2. Flat accounts (`physical_root`, with Format v6 2-bit `StorageAnchorLoc` hint).
+        for (&account, row_opt) in &layer.accounts {
+            let key = DbKey::flat_account(account);
+            match row_opt {
+                Some(row) => {
+                    let loc = layer
+                        .account_anchor_locs
+                        .get(&account)
+                        .copied()
+                        .unwrap_or(StorageAnchorLoc::Unknown);
+                    phys_ops.insert(key, TreeOp::Put(row.encode_v6(loc)));
+                }
+                None => {
+                    phys_ops.insert(key, TreeOp::Delete);
+                }
+            }
+        }
+
+        // 3. Flat storage slots (`physical_root`).
+        for ((account, slot), row_opt) in &layer.storage_slots {
+            let key = DbKey::flat_storage(*account, *slot);
+            match row_opt {
+                Some(row) => {
+                    let encoded = row.encode().expect("non-zero storage value");
+                    phys_ops.insert(key, TreeOp::Put(encoded));
+                }
+                None => {
+                    phys_ops.insert(key, TreeOp::Delete);
+                }
+            }
+        }
+
+        // 4. Upper state anchors (`merkle_root`).
+        for (prefix, val_opt) in &layer.state_anchors {
+            let key = DbKey::state_merkle_anchor(*prefix).expect("validated v6 state anchor");
+            match val_opt {
+                Some(bytes) => {
+                    merkle_ops.insert(key, TreeOp::Put(bytes.clone()));
+                }
+                None => {
+                    merkle_ops.insert(key, TreeOp::Delete);
+                }
+            }
+        }
+
+        // 5. Co-located leaf-split state anchors (`physical_root`).
+        for (prefix, val_opt) in &layer.state_anchors_colocated {
+            let key =
+                DbKey::state_merkle_anchor(*prefix).expect("validated v6 colocated state anchor");
+            match val_opt {
+                Some(bytes) => {
+                    phys_ops.insert(key, TreeOp::Put(bytes.clone()));
+                }
+                None => {
+                    phys_ops.insert(key, TreeOp::Delete);
+                }
+            }
+        }
+
+        // 6. Upper storage anchors (`merkle_root`).
+        for ((account, prefix), val_opt) in &layer.storage_anchors {
+            let key = DbKey::storage_merkle_anchor(*account, *prefix)
+                .expect("validated v6 storage anchor");
+            match val_opt {
+                Some(bytes) => {
+                    merkle_ops.insert(key, TreeOp::Put(bytes.clone()));
+                }
+                None => {
+                    merkle_ops.insert(key, TreeOp::Delete);
+                }
+            }
+        }
+
+        // 7. Co-located leaf-split storage anchors (`physical_root`).
+        for ((account, prefix), val_opt) in &layer.storage_anchors_colocated {
+            let key = DbKey::storage_merkle_anchor(*account, *prefix)
+                .expect("validated v6 colocated storage anchor");
+            match val_opt {
+                Some(bytes) => {
+                    phys_ops.insert(key, TreeOp::Put(bytes.clone()));
+                }
+                None => {
+                    phys_ops.insert(key, TreeOp::Delete);
+                }
+            }
+        }
+    }
+
+    let mut wiped_owners: Vec<AccountHash> = wiped_set.into_iter().collect();
+    wiped_owners.sort();
+    (
+        wiped_owners,
+        phys_ops.into_iter().collect(),
+        merkle_ops.into_iter().collect(),
+    )
 }

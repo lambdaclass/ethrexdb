@@ -22,6 +22,13 @@ pub const FORMAT_MAJOR_V4: u16 = 4;
 /// contracts, `4 B` compact directory slots, 0-byte `storage_generation == 1` elision / LEB128
 /// varint gen, and trailing-zero `U256` trimming).
 pub const FORMAT_MAJOR_V5: u16 = 5;
+/// Format v6 (`FORMAT_MAJOR_V6 = 6`): True Co-Located Leaf-Merkle Architecture.
+/// Combines Format v5's `DataV5` compression + `FanOutPage`/`BranchV3` + tiny hyper-dense upper
+/// `merkle_root` (`~10x` smaller) with leaf-level `SplitBranch16` anchors (`State D = 6` and
+/// leaf-split `Storage Tag 5`) co-located directly inside `physical_root` `DataV5` leaf pages
+/// alongside their flat rows via nibble-boundary-aware splits + 2-bit `StorageAnchorLoc` hints
+/// on `FlatAccountRow` (zero negative `merkle_root` probes on small contracts!).
+pub const FORMAT_MAJOR_V6: u16 = 6;
 pub const FORMAT_MINOR: u16 = 0;
 pub const ROOT_HEADER_LEN: u16 = 192;
 /// Format v4/v5 superblock header length: adds `merkle_root: PageRef` (`16 B`) at bytes `192..208`
@@ -332,6 +339,7 @@ impl RootPage {
             && format_major != FORMAT_MAJOR_V3
             && format_major != FORMAT_MAJOR_V4
             && format_major != FORMAT_MAJOR_V5
+            && format_major != FORMAT_MAJOR_V6
         {
             return Err(PageError::UnsupportedVersion {
                 major: format_major,
@@ -414,7 +422,8 @@ impl RootPage {
             && major != FORMAT_MAJOR_V2
             && major != FORMAT_MAJOR_V3
             && major != FORMAT_MAJOR_V4
-            && major != FORMAT_MAJOR_V5)
+            && major != FORMAT_MAJOR_V5
+            && major != FORMAT_MAJOR_V6)
             || minor != FORMAT_MINOR
         {
             return Err(PageError::UnsupportedVersion { major, minor });

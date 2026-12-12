@@ -1,0 +1,936 @@
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use ethrexdb::codec::{AccountState, FlatAccountRow, StorageAnchorLoc};
+#[cfg(target_os = "linux")]
+use ethrexdb::io::uring::IoUringDirectStore;
+use ethrexdb::key::{DbKey, KeyTag};
+use ethrexdb::merkle_v2::{DEFAULT_STATE_ANCHOR_DEPTH, MptChildRef, SubtreeSummary};
+use ethrexdb::sim::{VoprConfig, run_vopr_seed_v6};
+use ethrexdb::{
+    AccountHash, At, BulkConfig, BulkError, BulkFlatAccount, Config, Database, EMPTY_KECCAK_HASH,
+    EMPTY_TRIE_HASH, EthrexStateStore, FORMAT_MAJOR_V6, FaultInjectingMemoryStore, FlatBlockUpdate,
+    H256, NibblePath, PageStore, SlotHash, U256, keccak256, verify_mpt_proof,
+};
+#[cfg(not(target_os = "linux"))]
+use ethrexdb::PosixFileStore;
+
+fn test_acct(seed: &str) -> AccountHash {
+    AccountHash(keccak256(seed.as_bytes()))
+}
+
+fn test_slot(seed: &str) -> SlotHash {
+    SlotHash(keccak256(seed.as_bytes()))
+}
+
+fn dense_acct(prefix: [u8; 3], idx: u64) -> AccountHash {
+    let mut h = keccak256(&idx.to_le_bytes()).0;
+    h[0] = prefix[0];
+    h[1] = prefix[1];
+    h[2] = prefix[2];
+    AccountHash(H256(h))
+}
+
+fn u256_wei(eth_units: u64) -> U256 {
+    let mut b = [0u8; 32];
+    b[8..16].copy_from_slice(&eth_units.to_be_bytes());
+    U256(b)
+}
+
+/// Assert Format v6's fundamental dual-tree anchor partition invariants on disk:
+/// 1. Every `Tag 4`/`5` anchor in `physical_root` decodes cleanly and `is_leaf_split()`.
+/// 2. Every `Tag 4` (`D > 3`) / `Tag 5` anchor in `merkle_root` decodes cleanly and is NOT `is_leaf_split()`.
+/// 3. `physical_root` anchors and `merkle_root` anchors are 100% disjoint (ZERO cross-tree zombies).
+fn assert_v6_anchor_invariants(db: &Database, label: &str) -> (usize, usize) {
+    assert!(db.is_format_v6(), "{label}: expected Format v6");
+    let mut phys_anchors: BTreeSet<DbKey> = BTreeSet::new();
+    db.visit_durable_entries_streaming(|key, val| {
+        match key.tag {
+            KeyTag::StateMerkleAnchor => {
+                let sum = SubtreeSummary::decode(val).expect("decode phys Tag 4");
+                assert!(
+                    sum.is_leaf_split(),
+                    "{label}: physical_root Tag 4 {:?} must be leaf_split, got {sum:?}",
+                    key.path
+                );
+                phys_anchors.insert(key);
+            }
+            KeyTag::StorageMerkleAnchor => {
+                let (_, sum) = SubtreeSummary::decode_storage(val).expect("decode phys Tag 5");
+                assert!(
+                    sum.is_leaf_split(),
+                    "{label}: physical_root Tag 5 {:?} must be leaf_split, got {sum:?}",
+                    key.path
+                );
+                phys_anchors.insert(key);
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+    .expect("scan physical_root");
+
+    let mut merkle_anchors = 0usize;
+    db.visit_durable_merkle_entries_streaming(|key, val| {
+        assert!(
+            !phys_anchors.contains(&key),
+            "{label}: cross-tree ZOMBIE anchor {:?} found in BOTH physical_root and merkle_root!",
+            key
+        );
+        match key.tag {
+            KeyTag::StateMerkleAnchor => {
+                let sum = SubtreeSummary::decode(val).expect("decode merkle Tag 4");
+                if key.path.len() > DEFAULT_STATE_ANCHOR_DEPTH {
+                    assert!(
+                        !sum.is_leaf_split(),
+                        "{label}: merkle_root D>3 Tag 4 {:?} must NOT be leaf_split!",
+                        key.path
+                    );
+                }
+                merkle_anchors += 1;
+            }
+            KeyTag::StorageMerkleAnchor => {
+                let (_, sum) = SubtreeSummary::decode_storage(val).expect("decode merkle Tag 5");
+                assert!(
+                    !sum.is_leaf_split(),
+                    "{label}: merkle_root Tag 5 {:?} must NOT be leaf_split!",
+                    key.path
+                );
+                merkle_anchors += 1;
+            }
+            other => panic!("{label}: unexpected key tag {other:?} inside merkle_root"),
+        }
+        Ok(())
+    })
+    .expect("scan merkle_root");
+
+    (phys_anchors.len(), merkle_anchors)
+}
+
+#[test]
+fn format_v6_codec_storage_anchor_loc_and_colocated_summary_roundtrip() {
+    // 1. StorageAnchorLoc packed in SlimAccount.flags bits 0x0c -> 0 B overhead!
+    let contract_acct = AccountState {
+        nonce: 42,
+        balance: u256_wei(7),
+        storage_root: H256([0x55; 32]),
+        code_hash: H256([0xAA; 32]),
+    };
+    let mut legacy_buf = Vec::new();
+    contract_acct.encode_slim(&mut legacy_buf);
+    let legacy_len = legacy_buf.len();
+    for loc in [
+        StorageAnchorLoc::Unknown,
+        StorageAnchorLoc::Inline,
+        StorageAnchorLoc::CoLocated,
+        StorageAnchorLoc::MerkleTree,
+    ] {
+        let mut enc = Vec::new();
+        contract_acct.encode_slim_with_loc(&mut enc, loc);
+        assert_eq!(enc.len(), legacy_len, "0 B overhead for {loc:?}");
+        let (dec, dec_loc) = AccountState::decode_slim_v6(&enc).expect("decode_slim_v6");
+        assert_eq!(dec, contract_acct);
+        assert_eq!(dec_loc, loc);
+
+        if loc != StorageAnchorLoc::Unknown {
+            // Strict legacy decoder MUST reject bits 0x0c for v1-v5 fuzz soundness!
+            assert!(
+                AccountState::decode_slim(&enc).is_err(),
+                "legacy decode_slim must reject non-zero v6 loc bits for {loc:?}"
+            );
+        }
+
+        let row = FlatAccountRow {
+            storage_generation: 3,
+            account: contract_acct,
+        };
+        let row_enc = row.encode_v6(loc);
+        let (row_dec, row_loc) = FlatAccountRow::decode_v6(&row_enc).expect("decode_v6");
+        assert_eq!(row_dec, row);
+        assert_eq!(row_loc, loc);
+    }
+
+    // Empty storage_root forces StorageAnchorLoc::Unknown regardless of passed hint.
+    let eoa = AccountState {
+        nonce: 1,
+        balance: U256::from_u64(100),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    let mut eoa_enc = Vec::new();
+    eoa.encode_slim_with_loc(&mut eoa_enc, StorageAnchorLoc::CoLocated);
+    let (eoa_dec, eoa_loc) = AccountState::decode_slim_v6(&eoa_enc).unwrap();
+    assert_eq!(eoa_dec, eoa);
+    assert_eq!(eoa_loc, StorageAnchorLoc::Unknown);
+    assert!(AccountState::decode_slim(&eoa_enc).is_ok());
+
+    // 2. SubtreeSummary::CoLocatedSplitBranchAt standalone (wire tag 6) & compact child (ctag 4).
+    let path = NibblePath::from_nibbles(&[0xA, 0xB, 0xC, 0xD]).unwrap();
+    let coloc = SubtreeSummary::CoLocatedSplitBranchAt {
+        branch_path: path,
+        branch_ref: MptChildRef::Hash(H256([0x33; 32])),
+    };
+    assert!(coloc.is_colocated_split());
+    assert!(coloc.is_split());
+    let coloc_enc = coloc.encode();
+    assert_eq!(coloc_enc[0], 6, "wire tag 6 for CoLocatedSplitBranchAt");
+    assert_eq!(SubtreeSummary::decode(&coloc_enc).unwrap(), coloc);
+
+    let mut children: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+    children[2] = SubtreeSummary::CoLocatedSplitBranchAt {
+        branch_path: NibblePath::from_nibbles(&[0xA, 0xB, 0xC, 0x2]).unwrap(),
+        branch_ref: MptChildRef::Hash(H256([0x77; 32])),
+    };
+    children[9] = SubtreeSummary::SplitBranchAt {
+        branch_path: NibblePath::from_nibbles(&[0xA, 0xB, 0xC, 0x9]).unwrap(),
+        branch_ref: MptChildRef::Hash(H256([0x88; 32])),
+    };
+    let parent = SubtreeSummary::SplitBranch16 {
+        branch_path: NibblePath::from_nibbles(&[0xA, 0xB, 0xC]).unwrap(),
+        branch_ref: MptChildRef::Hash(H256([0x99; 32])),
+        children: Arc::new(children),
+    };
+    assert!(!parent.is_leaf_split());
+    let enc_v4 = parent.encode_v4();
+    assert_eq!(enc_v4[0], 5);
+    let dec_v4 = SubtreeSummary::decode(&enc_v4).expect("decode wire tag 5 with ctag=4");
+    assert_eq!(dec_v4, parent);
+
+    // Storage wrapper roundtrip.
+    let s_enc = parent.encode_storage_v4(19);
+    let (s_gen, s_dec) = SubtreeSummary::decode_storage(&s_enc).expect("decode storage tag 5");
+    assert_eq!(s_gen, 19);
+    assert_eq!(s_dec, parent);
+}
+
+#[test]
+fn format_v6_vs_v5_merkle_root_shrinkage_bit_identical_root_and_proofs() {
+    // Realistic mainnet-shaped workload:
+    // - 8,000 random EOAs
+    // - 256 dense accounts under 0xAB,0xCD,0x0* forcing D=5/6/7 state splits & co-location!
+    // - 600 small/medium contracts (4..=48 slots -> Inline and CoLocated D=0 Tag 5!)
+    // - 4 mega-contracts (600 slots each -> MerkleTree D=0/1 + CoLocated D=2/3 leaf splits!)
+    let mut bulk: Vec<BulkFlatAccount> = Vec::with_capacity(8_900);
+    let mut eoa_accts = Vec::new();
+    let mut dense_accts = Vec::new();
+    let mut inline_contracts = Vec::new();
+    let mut coloc_contracts = Vec::new();
+    let mut mega_contracts = Vec::new();
+
+    for i in 0..8_000u64 {
+        let a = test_acct(&format!("v6-eoa-{i}"));
+        if i < 32 {
+            eoa_accts.push(a);
+        }
+        bulk.push((
+            a,
+            AccountState {
+                nonce: i % 100,
+                balance: u256_wei(i + 1),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            Vec::new(),
+        ));
+    }
+    for i in 0..256u64 {
+        let a = dense_acct([0xAB, 0xCD, 0x00], i);
+        dense_accts.push(a);
+        bulk.push((
+            a,
+            AccountState {
+                nonce: i + 1,
+                balance: U256::from_u64(50_000 + i),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            Vec::new(),
+        ));
+    }
+    for c in 0..600u64 {
+        let a = test_acct(&format!("v6-med-c-{c}"));
+        // Mix Inline (<= 20 slots) and CoLocated (24..=56 slots).
+        let n_slots = if c % 3 == 0 {
+            4 + (c % 12)
+        } else {
+            24 + (c % 33)
+        };
+        let mut slots = Vec::with_capacity(n_slots as usize);
+        for s in 0..n_slots {
+            slots.push((
+                test_slot(&format!("v6-med-{c}-{s}")),
+                u256_wei(c * 100 + s + 1),
+            ));
+        }
+        slots.sort_by_key(|(s, _)| *s);
+        if c % 3 == 0 && inline_contracts.len() < 8 {
+            inline_contracts.push((a, slots.clone()));
+        } else if c % 3 != 0 && coloc_contracts.len() < 8 {
+            coloc_contracts.push((a, slots.clone()));
+        }
+        bulk.push((
+            a,
+            AccountState {
+                nonce: 1,
+                balance: U256::from_u64(c + 1),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: keccak256(&c.to_le_bytes()),
+            },
+            slots,
+        ));
+    }
+    for m in 0..4u64 {
+        let a = test_acct(&format!("v6-mega-{m}"));
+        let mut slots = Vec::with_capacity(600);
+        for s in 0..600u64 {
+            slots.push((
+                test_slot(&format!("v6-mega-{m}-{s}")),
+                U256::from_u64(m * 100_000 + s + 1),
+            ));
+        }
+        slots.sort_by_key(|(s, _)| *s);
+        mega_contracts.push((a, slots.clone()));
+        bulk.push((
+            a,
+            AccountState {
+                nonce: 10,
+                balance: u256_wei(999 + m),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: keccak256(&[0xEE, m as u8]),
+            },
+            slots,
+        ));
+    }
+    bulk.sort_by_key(|(a, _, _)| *a);
+
+    let bhash0 = keccak256(b"format-v6-vs-v5-genesis");
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .row_cache_bytes(4 * 1024 * 1024)
+        .auto_checkpoint(true)
+        .async_checkpoint(true)
+        .checkpoint_lag(4);
+
+    let store_v5 = Arc::new(FaultInjectingMemoryStore::new());
+    let (db_v5, _stats_v5, root_v5) = Database::bulk_load_v5_streaming(
+        store_v5.clone(),
+        cfg,
+        0,
+        bhash0,
+        BulkConfig::default(),
+        bulk.iter().cloned().map(Ok::<_, BulkError>),
+    )
+    .expect("bulk_load_v5");
+
+    let store_v6 = Arc::new(FaultInjectingMemoryStore::new());
+    let (db_v6, _stats_v6, root_v6) = Database::bulk_load_v6_streaming(
+        store_v6.clone(),
+        cfg,
+        0,
+        bhash0,
+        BulkConfig::default(),
+        bulk.iter().cloned().map(Ok::<_, BulkError>),
+    )
+    .expect("bulk_load_v6");
+
+    assert_eq!(db_v6.format_major(), FORMAT_MAJOR_V6);
+    assert!(db_v6.is_format_v6());
+    assert_eq!(
+        root_v6, root_v5,
+        "Format v6 bulk load state_root MUST be 100% bit-identical to Format v5!"
+    );
+
+    // Prove dramatic `merkle_root` shrinkage from co-locating leaf-split anchors!
+    let m5 = db_v5.merkle_tree_stats().unwrap().unwrap();
+    let m6 = db_v6.merkle_tree_stats().unwrap().unwrap();
+    println!(
+        "Format v6 vs v5 merkle_root shrinkage: v5 leaves={} -> v6 leaves={}",
+        m5.leaf_pages, m6.leaf_pages
+    );
+    assert!(
+        m6.leaf_pages < m5.leaf_pages,
+        "Format v6 merkle_root leaves ({}) must shrink vs Format v5 ({})",
+        m6.leaf_pages,
+        m5.leaf_pages
+    );
+    let (phys_cnt, merkle_cnt) = assert_v6_anchor_invariants(&db_v6, "after bulk_load_v6");
+    assert!(
+        phys_cnt > 100,
+        "expected many co-located leaf-split anchors in physical_root, got {phys_cnt}"
+    );
+    assert!(
+        merkle_cnt > 0,
+        "expected upper anchors in merkle_root, got {merkle_cnt}"
+    );
+
+    // Check StorageAnchorLoc classification on disk for Inline, CoLocated, and MerkleTree contracts.
+    {
+        let snap6 = db_v6.begin_read(At::Head).unwrap();
+        for (a, _) in &inline_contracts {
+            let (_, loc) = snap6.account_row_with_loc(*a).unwrap().unwrap();
+            assert_eq!(loc, StorageAnchorLoc::Inline, "small contract must be Inline");
+        }
+        for (a, _) in &coloc_contracts {
+            let (_, loc) = snap6.account_row_with_loc(*a).unwrap().unwrap();
+            assert!(
+                matches!(loc, StorageAnchorLoc::CoLocated | StorageAnchorLoc::MerkleTree),
+                "medium contract must be CoLocated or MerkleTree, got {loc:?}"
+            );
+        }
+        for (a, _) in &mega_contracts {
+            let (_, loc) = snap6.account_row_with_loc(*a).unwrap().unwrap();
+            assert_eq!(
+                loc,
+                StorageAnchorLoc::MerkleTree,
+                "600-slot mega-contract must be MerkleTree"
+            );
+        }
+    }
+
+    // Execute 12 live blocks alternating direct commit_flat_v2 and V2BlockCommitSession,
+    // mutating dense D=6/7 accounts, Inline/CoLocated/Mega contracts, and SELFDESTRUCT+recreate.
+    for blk in 1..=12u64 {
+        let p5 = db_v5.head_block();
+        let p6 = db_v6.head_block();
+        let bhash = keccak256(&format!("v6-vs-v5-blk-{blk}").into_bytes());
+
+        let mut accts = Vec::new();
+        let mut stor = Vec::new();
+        let mut wiped = Vec::new();
+
+        // Mutate 6 dense accounts (forcing D=5/6/7 state updates & deletions).
+        for j in 0..6usize {
+            let a = dense_accts[((blk as usize) * 17 + j * 13) % dense_accts.len()];
+            if blk == 7 && j == 0 {
+                accts.push((a, None));
+                wiped.push(a);
+            } else {
+                accts.push((
+                    a,
+                    Some(AccountState {
+                        nonce: blk * 10 + j as u64,
+                        balance: U256::from_u64(1_000_000 + blk * 100 + j as u64),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                ));
+            }
+        }
+        // Mutate EOAs.
+        let eoa = eoa_accts[(blk as usize) % eoa_accts.len()];
+        accts.push((
+            eoa,
+            Some(AccountState {
+                nonce: blk + 5,
+                balance: u256_wei(blk * 11),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+
+        // Mutate Inline, CoLocated, and Mega contracts.
+        for (idx, (a, slots)) in inline_contracts.iter().take(2).enumerate() {
+            let mut sm = Vec::new();
+            sm.push((slots[0].0, Some(U256::from_u64(blk * 1000 + idx as u64 + 1))));
+            sm.push((
+                test_slot(&format!("inline-new-{blk}-{idx}")),
+                Some(U256::from_u64(blk * 77 + 1)),
+            ));
+            stor.push((*a, sm));
+        }
+        for (idx, (a, slots)) in coloc_contracts.iter().take(2).enumerate() {
+            let mut sm = Vec::new();
+            sm.push((
+                slots[blk as usize % slots.len()].0,
+                Some(U256::from_u64(blk * 500 + idx as u64 + 3)),
+            ));
+            if blk % 2 == 0 {
+                sm.push((slots[(blk as usize + 1) % slots.len()].0, None));
+            }
+            stor.push((*a, sm));
+        }
+        for (m, (a, slots)) in mega_contracts.iter().enumerate() {
+            let mut sm = Vec::new();
+            for k in 0..8usize {
+                let sh = slots[(blk as usize * 31 + k * 73) % slots.len()].0;
+                sm.push((
+                    sh,
+                    Some(U256::from_u64(blk * 10_000 + m as u64 * 100 + k as u64 + 1)),
+                ));
+            }
+            if blk == 5 && m == 0 {
+                // SELFDESTRUCT + recreate mega contract #0 with 12 fresh slots!
+                wiped.push(*a);
+                accts.push((
+                    *a,
+                    Some(AccountState {
+                        nonce: 99,
+                        balance: U256::from_u64(555),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                ));
+                sm.clear();
+                for k in 0..12u64 {
+                    sm.push((
+                        test_slot(&format!("recreated-{k}")),
+                        Some(U256::from_u64(k + 1)),
+                    ));
+                }
+            }
+            stor.push((*a, sm));
+        }
+
+        let (r5, r6) = if blk % 2 == 0 {
+            let mut s5 = db_v5.begin_v2_block_session(p5, blk, bhash).unwrap();
+            let mut s6 = db_v6.begin_v2_block_session(p6, blk, bhash).unwrap();
+            s5.submit_account_deltas(&accts);
+            s6.submit_account_deltas(&accts);
+            for (a, sm) in &stor {
+                let is_wiped = wiped.contains(a);
+                s5.submit_storage_deltas(*a, sm, is_wiped);
+                s6.submit_storage_deltas(*a, sm, is_wiped);
+            }
+            let u5 = FlatBlockUpdate {
+                parent: p5,
+                block_number: blk,
+                block_hash: bhash,
+                accounts: accts.clone(),
+                storage: stor.clone(),
+                wiped_storages: wiped.clone(),
+            };
+            let u6 = FlatBlockUpdate {
+                parent: p6,
+                block_number: blk,
+                block_hash: bhash,
+                accounts: accts,
+                storage: stor,
+                wiped_storages: wiped,
+            };
+            (
+                s5.finish(u5).unwrap().state_root,
+                s6.finish(u6).unwrap().state_root,
+            )
+        } else {
+            let u5 = FlatBlockUpdate {
+                parent: p5,
+                block_number: blk,
+                block_hash: bhash,
+                accounts: accts.clone(),
+                storage: stor.clone(),
+                wiped_storages: wiped.clone(),
+            };
+            let u6 = FlatBlockUpdate {
+                parent: p6,
+                block_number: blk,
+                block_hash: bhash,
+                accounts: accts,
+                storage: stor,
+                wiped_storages: wiped,
+            };
+            (
+                db_v5.commit_flat_v2(u5).unwrap().state_root,
+                db_v6.commit_flat_v2(u6).unwrap().state_root,
+            )
+        };
+        assert_eq!(
+            r6, r5,
+            "Block #{blk}: Format v6 state_root MUST be 100% bit-identical to Format v5!"
+        );
+    }
+
+    db_v5.checkpoint_through(db_v5.head_block().hash).unwrap();
+    db_v6.checkpoint_through(db_v6.head_block().hash).unwrap();
+    assert_eq!(db_v6.verify_inline_merkle_v2().unwrap(), db_v6.state_root());
+    assert_v6_anchor_invariants(&db_v6, "after 12 blocks + checkpoint");
+
+    let (audit6, _) = db_v6.audit_allocator_and_stats().expect("audit v6");
+    assert_eq!(
+        audit6.live_tree_pages + audit6.free_list_meta_pages + audit6.free_or_quarantined_pages,
+        audit6.next_id - 2,
+        "zero page leaks on Format v6"
+    );
+
+    // Verify canonical Yellow Paper MPT inclusion + exclusion proofs across ALL account tiers!
+    let snap6 = db_v6.begin_read(At::Head).unwrap();
+    let root = snap6.state_root();
+    let absent_acct = test_acct("totally-absent-account");
+    let absent_slot = test_slot("totally-absent-slot");
+
+    let p_absent = snap6.get_proof_v6(absent_acct, &[]).unwrap();
+    assert!(p_absent.state.is_none());
+    assert_eq!(
+        verify_mpt_proof(root, &NibblePath::from_account(absent_acct), &p_absent.account_proof)
+            .expect("exclusion proof for absent account"),
+        None
+    );
+
+    for &a in dense_accts.iter().take(6) {
+        let p = snap6.get_proof_v6(a, &[]).unwrap();
+        let exp = p.state.map(|st| st.encode_rlp());
+        assert_eq!(
+            verify_mpt_proof(root, &NibblePath::from_account(a), &p.account_proof)
+                .expect("dense D=6/7 account proof"),
+            exp
+        );
+    }
+    for (a, slots) in inline_contracts
+        .iter()
+        .take(2)
+        .chain(coloc_contracts.iter().take(2))
+        .chain(mega_contracts.iter().take(2))
+    {
+        let probe_slots = [slots[0].0, slots[slots.len() / 2].0, absent_slot];
+        let p = snap6.get_proof_v6(*a, &probe_slots).unwrap();
+        let acc = p.state.expect("contract exists");
+        assert_eq!(
+            verify_mpt_proof(root, &NibblePath::from_account(*a), &p.account_proof)
+                .expect("contract account proof"),
+            Some(acc.encode_rlp())
+        );
+        for sp in &p.storage_proofs {
+            let exp_val = (!sp.value.is_zero()).then(|| {
+                let mut b = Vec::new();
+                ethrexdb::codec::rlp_encode_u256(&sp.value, &mut b);
+                b
+            });
+            assert_eq!(
+                verify_mpt_proof(
+                    acc.storage_root,
+                    &NibblePath::from_h256(&sp.slot.0),
+                    &sp.proof,
+                )
+                .expect("contract storage proof"),
+                exp_val
+            );
+        }
+    }
+
+    db_v5.shutdown().unwrap();
+    db_v6.shutdown().unwrap();
+}
+
+#[test]
+fn format_v6_exhaustive_contract_lifecycle_transitions_and_zero_zombie_anchors() {
+    // Drive a single contract across EVERY Format v6 transition:
+    // Empty -> Inline (4) -> CoLocated (24) -> MerkleTree (260) -> CoLocated (24)
+    //       -> Inline (4) -> Empty -> SELFDESTRUCT+recreate (24) -> Reorg -> Checkpoint -> Compact!
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let cfg = Config::default()
+        .cache_bytes(8 * 1024 * 1024)
+        .row_cache_bytes(2 * 1024 * 1024)
+        .auto_checkpoint(false)
+        .async_checkpoint(false);
+    let genesis = ethrexdb::BlockId {
+        number: 0,
+        hash: keccak256(b"v6-lifecycle-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let db = Database::create_v6(store.clone(), cfg, genesis).expect("create_v6");
+
+    let contract = test_acct("lifecycle-contract");
+    let all_slots: Vec<SlotHash> = (0..500u64)
+        .map(|i| test_slot(&format!("lc-slot-{i}")))
+        .collect();
+    let mut live_slots: BTreeMap<SlotHash, U256> = BTreeMap::new();
+    let mut blk = 0u64;
+
+    let mut apply_stage = |target_count: usize,
+                           wipe: bool,
+                           expect_loc: StorageAnchorLoc,
+                           label: &str| {
+        blk += 1;
+        let parent = db.head_block();
+        let bhash = keccak256(&format!("lc-blk-{blk}-{label}").into_bytes());
+        let mut sm = Vec::new();
+        if wipe {
+            live_slots.clear();
+        }
+        // Add up to target_count or delete excess slots.
+        for (i, &sh) in all_slots.iter().enumerate() {
+            if i < target_count {
+                let val = U256::from_u64(blk * 1000 + i as u64 + 1);
+                live_slots.insert(sh, val);
+                sm.push((sh, Some(val)));
+            } else if live_slots.remove(&sh).is_some() {
+                sm.push((sh, None));
+            }
+        }
+        let rec = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bhash,
+                accounts: vec![(
+                    contract,
+                    Some(AccountState {
+                        nonce: blk,
+                        balance: U256::from_u64(blk * 10),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                )],
+                storage: vec![(contract, sm)],
+                wiped_storages: if wipe { vec![contract] } else { Vec::new() },
+            })
+            .expect(label);
+        db.checkpoint_through(bhash).expect("checkpoint");
+        assert_eq!(
+            db.verify_inline_merkle_v2().unwrap(),
+            rec.state_root,
+            "{label}: verify_inline_merkle_v2 mismatch"
+        );
+        assert_v6_anchor_invariants(&db, label);
+
+        let snap = db.begin_read(At::Head).unwrap();
+        let (row, loc) = snap.account_row_with_loc(contract).unwrap().unwrap();
+        assert_eq!(
+            loc, expect_loc,
+            "{label}: expected StorageAnchorLoc::{expect_loc:?}, got {loc:?}"
+        );
+        // Verify MPT proof at every single lifecycle stage!
+        let probe = [all_slots[0], all_slots[target_count.min(299)], all_slots[299]];
+        let proof = snap.get_proof_v6(contract, &probe).unwrap();
+        let acc = proof.state.unwrap();
+        assert_eq!(acc.storage_root, row.account.storage_root);
+        assert_eq!(
+            verify_mpt_proof(
+                rec.state_root,
+                &NibblePath::from_account(contract),
+                &proof.account_proof,
+            )
+            .expect("account proof"),
+            Some(acc.encode_rlp())
+        );
+        for sp in &proof.storage_proofs {
+            let exp_val = live_slots.get(&sp.slot).map(|v| {
+                let mut b = Vec::new();
+                ethrexdb::codec::rlp_encode_u256(v, &mut b);
+                b
+            });
+            assert_eq!(
+                verify_mpt_proof(
+                    acc.storage_root,
+                    &NibblePath::from_h256(&sp.slot.0),
+                    &sp.proof,
+                )
+                .expect("storage proof"),
+                exp_val
+            );
+        }
+    };
+
+    apply_stage(8, false, StorageAnchorLoc::Inline, "empty->inline(8)");
+    apply_stage(36, false, StorageAnchorLoc::CoLocated, "inline->colocated(36)");
+    apply_stage(
+        480,
+        false,
+        StorageAnchorLoc::MerkleTree,
+        "colocated->merkletree(480)",
+    );
+    // Shrinking 480 -> 4 collapses every D=1 split child (<=1 slot per nibble), transitioning
+    // D=0 cleanly from merkle_root -> physical_root (MerkleTree -> CoLocated) with 0 zombies!
+    apply_stage(
+        4,
+        false,
+        StorageAnchorLoc::CoLocated,
+        "merkletree->colocated(4)",
+    );
+    // Shrinking 4 -> 1 collapses D=0 itself (SingleLeaf), transitioning CoLocated -> Inline!
+    apply_stage(1, false, StorageAnchorLoc::Inline, "colocated->inline(1)");
+    apply_stage(0, false, StorageAnchorLoc::Unknown, "inline->empty(0)");
+    apply_stage(
+        36,
+        true,
+        StorageAnchorLoc::CoLocated,
+        "wipe+recreate->colocated(36)",
+    );
+
+    // Uncommitted block + rollback test across CoLocated -> MerkleTree!
+    let pre_reorg_head = db.head_block();
+    blk += 1;
+    let mut big_sm = Vec::new();
+    for (i, &sh) in all_slots.iter().enumerate().take(480) {
+        big_sm.push((sh, Some(U256::from_u64(999_000 + i as u64))));
+    }
+    db.commit_flat_v2(FlatBlockUpdate {
+        parent: pre_reorg_head,
+        block_number: blk,
+        block_hash: keccak256(b"reorg-branch"),
+        accounts: Vec::new(),
+        storage: vec![(contract, big_sm)],
+        wiped_storages: Vec::new(),
+    })
+    .unwrap();
+    db.rollback(1).unwrap();
+    assert_eq!(db.state_root(), pre_reorg_head.state_root);
+    let snap = db.begin_read(At::Head).unwrap();
+    assert_eq!(
+        snap.account_row_with_loc(contract).unwrap().unwrap().1,
+        StorageAnchorLoc::CoLocated
+    );
+
+    // Online compaction + tail shrink must preserve Format v6 invariants and zero leaks!
+    let _ = db.compact_underfilled_pages(80, 64).unwrap();
+    assert_eq!(
+        db.verify_inline_merkle_v2().unwrap(),
+        pre_reorg_head.state_root
+    );
+    assert_v6_anchor_invariants(&db, "after compaction");
+    let (audit, _) = db.audit_allocator_and_stats().unwrap();
+    assert_eq!(
+        audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages,
+        audit.next_id - 2
+    );
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn format_v6_migrate_from_v5_ribbon_sflt_and_cold_uring_reopen() {
+    let dir = std::env::temp_dir().join(format!("ethrexdb_v6_mig_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let v5_path = dir.join("src_v5.dat");
+    let v6_path = dir.join("dst_v6.dat");
+    let sflt_path = dir.join("dst_v6.sflt");
+
+    let mut bulk: Vec<BulkFlatAccount> = Vec::new();
+    let mut known_slots: Vec<(AccountHash, SlotHash, U256)> = Vec::new();
+    for c in 0..40u64 {
+        let a = test_acct(&format!("mig-c-{c}"));
+        let n_slots = if c < 2 { 220 } else { 20 };
+        let mut slots = Vec::with_capacity(n_slots);
+        for s in 0..n_slots {
+            let sh = test_slot(&format!("mig-{c}-{s}"));
+            let val = U256::from_u64(c * 10_000 + s as u64 + 1);
+            slots.push((sh, val));
+            known_slots.push((a, sh, val));
+        }
+        slots.sort_by_key(|(s, _)| *s);
+        bulk.push((
+            a,
+            AccountState {
+                nonce: c + 1,
+                balance: u256_wei(c + 1),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            slots,
+        ));
+    }
+    bulk.sort_by_key(|(a, _, _)| *a);
+
+    let bhash0 = keccak256(b"mig-v5-to-v6");
+    let cfg = Config::default()
+        .cache_bytes(8 * 1024 * 1024)
+        .auto_checkpoint(false)
+        .async_checkpoint(false);
+
+    // 1. Create Format v5 on disk and migrate_to_v6.
+    let (v5_store_wrap, _, root_v5) = EthrexStateStore::bulk_load_v5_streaming_path(
+        &v5_path,
+        cfg,
+        10,
+        bhash0,
+        BulkConfig::default(),
+        bulk.iter().cloned().map(Ok::<_, BulkError>),
+    )
+    .expect("bulk_load_v5_streaming_path");
+    let rep = v5_store_wrap
+        .migrate_to_v6(&v6_path, BulkConfig::default())
+        .expect("migrate_to_v6");
+    assert_eq!(rep.source_format, 5);
+    assert_eq!(rep.target_format, 6);
+    assert_eq!(rep.block_number, 10);
+    assert_eq!(rep.state_root, root_v5);
+    v5_store_wrap.shutdown().unwrap();
+
+    // 2. Cold reopen migrated Format v6 with O_DIRECT io_uring (Linux) + Ribbon .sflt!
+    #[cfg(target_os = "linux")]
+    let v6_store: Arc<dyn PageStore> =
+        Arc::new(IoUringDirectStore::open(&v6_path, 64, 2).expect("open O_DIRECT v6"));
+    #[cfg(not(target_os = "linux"))]
+    let v6_store: Arc<dyn PageStore> = Arc::new(PosixFileStore::open(&v6_path).unwrap());
+
+    let db6 = Database::open(v6_store.clone(), cfg).expect("Database::open migrated v6");
+    assert!(db6.is_format_v6());
+    assert_eq!(db6.state_root(), root_v5);
+    assert_eq!(db6.verify_inline_merkle_v2().unwrap(), root_v5);
+    assert_v6_anchor_invariants(&db6, "migrated v6");
+
+    // Build + save + reload Ribbon .sflt on Format v6 (verifies zero false negatives!).
+    let fstats = db6.build_storage_filter_ribbon(4 * 1024 * 1024, 0).unwrap();
+    assert!(fstats.covered_slots >= known_slots.len() as u64);
+    db6.save_storage_filter(&sflt_path).unwrap();
+    db6.load_storage_filter(&sflt_path).unwrap();
+
+    let snap = db6.begin_read(At::Head).unwrap();
+    for &(a, s, val) in known_slots.iter().take(200) {
+        assert_eq!(snap.storage(a, s).unwrap(), Some(val));
+    }
+    // Cold absent SLOADs should be rejected by Ribbon filter cleanly.
+    let absent = test_slot("definitely-absent-slot");
+    assert_eq!(snap.storage(known_slots[0].0, absent).unwrap(), None);
+
+    // Commit a new block via V2BlockCommitSession + checkpoint on O_DIRECT v6!
+    let parent = db6.head_block();
+    let bhash1 = keccak256(b"v6-post-migrate-blk");
+    let mut sess = db6.begin_v2_block_session(parent, 11, bhash1).unwrap();
+    let sm = vec![(absent, Some(U256::from_u64(42_4242)))];
+    sess.submit_storage_deltas(known_slots[0].0, &sm, false);
+    let rec = sess
+        .finish(FlatBlockUpdate {
+            parent,
+            block_number: 11,
+            block_hash: bhash1,
+            accounts: Vec::new(),
+            storage: vec![(known_slots[0].0, sm)],
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db6.checkpoint_through(bhash1).unwrap();
+    assert_eq!(db6.verify_inline_merkle_v2().unwrap(), rec.state_root);
+    assert_v6_anchor_invariants(&db6, "post-migrate commit");
+    let snap2 = db6.begin_read(At::Head).unwrap();
+    assert_eq!(
+        snap2.storage(known_slots[0].0, absent).unwrap(),
+        Some(U256::from_u64(42_4242))
+    );
+
+    let (audit, _) = db6.audit_allocator_and_stats().unwrap();
+    assert_eq!(
+        audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages,
+        audit.next_id - 2
+    );
+    db6.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn format_v6_deterministic_async_swarm_vopr_12_seeds() {
+    let vcfg = VoprConfig {
+        steps: 60,
+        async_checkpoint: true,
+        max_ring_depth: 10,
+        check_bitrot: true,
+        swarm: true,
+    };
+    let mut total_commits = 0usize;
+    let mut total_crashes = 0usize;
+    let mut total_proofs = 0usize;
+    let mut total_checker = 0usize;
+    for i in 0..12u64 {
+        let seed = 0xF006_0000_0000_0001u64.wrapping_add(i);
+        let st = run_vopr_seed_v6(seed, vcfg).unwrap_or_else(|e| panic!("VOPR v6 failed: {e}"));
+        total_commits += st.commits;
+        total_crashes += st.power_loss_crashes;
+        total_proofs += st.proofs_verified;
+        total_checker += st.storage_checker_passes;
+    }
+    assert!(total_commits > 100);
+    assert!(total_crashes > 10);
+    assert!(total_proofs > 100);
+    assert!(total_checker > 10);
+}

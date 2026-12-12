@@ -593,6 +593,7 @@ struct StreamingTreeBuilder<'a> {
     write_batch_pages: usize,
     compact_v3: bool,
     compact_v5: bool,
+    colocate_v6: bool,
     skip_storage_owner_check: bool,
 
     next_id: Rc<Cell<PageId>>,
@@ -661,6 +662,7 @@ impl<'a> StreamingTreeBuilder<'a> {
             write_batch_pages,
             compact_v3,
             compact_v5,
+            colocate_v6: false,
             skip_storage_owner_check,
             next_id,
             write_buf: Vec::with_capacity(write_batch_pages),
@@ -732,7 +734,16 @@ impl<'a> StreamingTreeBuilder<'a> {
         self.logical_bytes += (key.path.packed_len() + 1 + value.len()) as u64;
 
         let projected = self.leaf_current.projected_bytes_with(key, &value);
-        if !self.leaf_current.is_empty() && projected > self.leaf_target_bytes {
+        // Format v6 nibble-boundary-aware bulk flush: before inserting a co-located leaf-split
+        // anchor into a >=84%-full `DataV5` leaf page, seal the previous page so the anchor and
+        // its flat rows start together on the exact same 4 KiB page while keeping ~90% fill!
+        let v6_anchor_flush = self.colocate_v6
+            && !self.leaf_current.is_empty()
+            && self.leaf_current.encoded_bytes >= 3450
+            && (key.tag == KeyTag::StateMerkleAnchor
+                || (key.tag == KeyTag::StorageMerkleAnchor && key.path.len() > 64));
+        if (!self.leaf_current.is_empty() && projected > self.leaf_target_bytes) || v6_anchor_flush
+        {
             // Seal `leaf_current`. If we already had a `leaf_pending_prev`, emit it now!
             let sealed = self.leaf_current.take();
             if let Some(prev) = self.leaf_pending_prev.replace(sealed) {
@@ -1209,6 +1220,186 @@ where
     BulkError: From<E>,
 {
     bulk_load_dual_into_store(store, generation, expected_state_root, config, true, iter)
+}
+
+/// Format v6 (`FORMAT_MAJOR_V6 = 6`) dual-tree streaming bulk loader (`PageKind::DataV5` leaves):
+/// routes `FlatAccount` (with 2-bit `StorageAnchorLoc`), `FlatStorage`, AND co-located leaf-split
+/// `Tag 4`/`Tag 5` anchors (`colocated == true`) into `physical_root` with nibble-boundary-aware
+/// leaf flushing, while routing strictly upper `Tag 4`/`Tag 5` anchors (`colocated == false`) into
+/// the tiny hyper-dense `merkle_root`.
+pub(crate) fn bulk_load_v6_dual_into_store<I, E>(
+    store: &dyn PageStore,
+    generation: u64,
+    expected_state_root: H256,
+    config: BulkConfig,
+    iter: I,
+) -> Result<BulkBuildOutputV4, BulkError>
+where
+    I: IntoIterator<Item = Result<(DbKey, Vec<u8>, bool), E>>,
+    BulkError: From<E>,
+{
+    let start = Instant::now();
+    let shared_next_id = Rc::new(Cell::new(2));
+    let mut flat_builder = StreamingTreeBuilder::new_with_shared_id(
+        store,
+        generation,
+        expected_state_root,
+        config,
+        true,
+        true,
+        Rc::clone(&shared_next_id),
+        false,
+    )?;
+    flat_builder.colocate_v6 = true;
+    let mut merkle_builder = StreamingTreeBuilder::new_with_shared_id(
+        store,
+        generation,
+        EMPTY_TRIE_HASH,
+        config,
+        true,
+        true,
+        Rc::clone(&shared_next_id),
+        true,
+    )?;
+    let mut flat_fanout = FanOutPage::empty(PageRef::NULL);
+    let mut merkle_fanout = FanOutPage::empty(PageRef::NULL);
+    let mut flat_bucket: Option<u8> = None;
+    let mut merkle_bucket: Option<u8> = None;
+
+    for item in iter {
+        let (k, v, colocated) = item?;
+        let Some(b) = fanout_bucket_for_key(&k) else {
+            return Err(BulkError::Page(PageError::InvalidPrefixLen(
+                k.path.len() as u8,
+            )));
+        };
+        let to_merkle =
+            matches!(k.tag, KeyTag::StateMerkleAnchor | KeyTag::StorageMerkleAnchor) && !colocated;
+        if to_merkle {
+            if k.tag == KeyTag::StorageMerkleAnchor {
+                let (row_gen, _) = crate::merkle_v2::SubtreeSummary::decode_storage(&v)?;
+                let acct = AccountHash(
+                    k.path
+                        .prefix_h256()
+                        .expect("validated storage anchor owner"),
+                );
+                match flat_builder.current_owner {
+                    Some((owner, owner_gen, _)) if owner == acct => {
+                        if row_gen != owner_gen {
+                            return Err(BulkError::StorageGenerationMismatch {
+                                account: acct,
+                                owner_gen,
+                                row_gen,
+                            });
+                        }
+                    }
+                    _ => return Err(BulkError::OrphanStorageRow { account: acct }),
+                }
+            }
+            if let Some(prev_b) = merkle_bucket
+                && prev_b != b
+                && let Some((sub_root, sub_lvl)) = merkle_builder.finish_subtree()?
+            {
+                merkle_fanout.children[prev_b as usize] = sub_root;
+                merkle_fanout.child_levels[prev_b as usize] = sub_lvl;
+            }
+            merkle_bucket = Some(b);
+            merkle_builder.push(k, v)?;
+        } else {
+            if let Some(prev_b) = flat_bucket
+                && prev_b != b
+                && let Some((sub_root, sub_lvl)) = flat_builder.finish_subtree()?
+            {
+                flat_fanout.children[prev_b as usize] = sub_root;
+                flat_fanout.child_levels[prev_b as usize] = sub_lvl;
+            }
+            flat_bucket = Some(b);
+            flat_builder.push(k, v)?;
+        }
+    }
+
+    if let Some(last_b) = flat_bucket
+        && let Some((sub_root, sub_lvl)) = flat_builder.finish_subtree()?
+    {
+        flat_fanout.children[last_b as usize] = sub_root;
+        flat_fanout.child_levels[last_b as usize] = sub_lvl;
+    } else if flat_builder.entries == 0 && flat_builder.expected_state_root != EMPTY_TRIE_HASH {
+        return Err(BulkError::NonEmptyRootForEmptyImport(
+            flat_builder.expected_state_root,
+        ));
+    }
+
+    if let Some(last_b) = merkle_bucket
+        && let Some((sub_root, sub_lvl)) = merkle_builder.finish_subtree()?
+    {
+        merkle_fanout.children[last_b as usize] = sub_root;
+        merkle_fanout.child_levels[last_b as usize] = sub_lvl;
+    }
+
+    let flat_root_ref = flat_builder.alloc_ref();
+    flat_fanout.own_ref = flat_root_ref;
+    let flat_height = flat_fanout.tree_level() + 1;
+    let encoded_flat = flat_fanout.encode()?;
+    flat_builder.branch_pages += 1;
+    flat_builder.branch_used_bytes += FANOUT_USED_BYTES as u64;
+    flat_builder.enqueue_page(flat_root_ref.id, encoded_flat)?;
+    flat_builder.flush_writes()?;
+
+    let merkle_root_ref = merkle_builder.alloc_ref();
+    merkle_fanout.own_ref = merkle_root_ref;
+    let merkle_height = merkle_fanout.tree_level() + 1;
+    let encoded_merkle = merkle_fanout.encode()?;
+    merkle_builder.branch_pages += 1;
+    merkle_builder.branch_used_bytes += FANOUT_USED_BYTES as u64;
+    merkle_builder.enqueue_page(merkle_root_ref.id, encoded_merkle)?;
+    merkle_builder.flush_writes()?;
+
+    let elapsed_s = start.elapsed().as_secs_f64();
+    let entries = flat_builder.entries + merkle_builder.entries;
+    let leaf_pages = flat_builder.leaf_pages + merkle_builder.leaf_pages;
+    let branch_pages = flat_builder.branch_pages + merkle_builder.branch_pages;
+    let leaf_used = flat_builder.leaf_used_bytes + merkle_builder.leaf_used_bytes;
+    let branch_used = flat_builder.branch_used_bytes + merkle_builder.branch_used_bytes;
+    let total_pages = leaf_pages + branch_pages;
+    let leaf_fill_factor = if leaf_pages == 0 {
+        0.0
+    } else {
+        leaf_used as f64 / (leaf_pages as f64 * PAGE_SIZE as f64)
+    };
+    let branch_fill_factor = if branch_pages == 0 {
+        0.0
+    } else {
+        branch_used as f64 / (branch_pages as f64 * PAGE_SIZE as f64)
+    };
+    let avg_fill_factor = if total_pages == 0 {
+        0.0
+    } else {
+        (leaf_used + branch_used) as f64 / (total_pages as f64 * PAGE_SIZE as f64)
+    };
+
+    Ok(BulkBuildOutputV4 {
+        physical_root: flat_root_ref,
+        merkle_root: merkle_root_ref,
+        next_id: shared_next_id.get(),
+        stats: BulkLoadStats {
+            entries,
+            leaf_pages,
+            branch_pages,
+            total_pages,
+            tree_height: flat_height.max(merkle_height),
+            logical_bytes: flat_builder.logical_bytes + merkle_builder.logical_bytes,
+            physical_bytes: total_pages * PAGE_SIZE as u64,
+            leaf_fill_factor,
+            branch_fill_factor,
+            avg_fill_factor,
+            elapsed_ms: elapsed_s * 1000.0,
+            rows_per_sec: if elapsed_s > 0.0 {
+                entries as f64 / elapsed_s
+            } else {
+                0.0
+            },
+        },
+    })
 }
 
 fn bulk_load_dual_into_store<I, E>(

@@ -3525,6 +3525,43 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
             }
         }
         if let Some((_, idx)) = best {
+            // Format v6 nibble-boundary-aware split: when this `DataV5` leaf page carries
+            // co-located leaf-split Merkle anchors (`Tag 4` / `Tag 5`), prefer cutting right
+            // BEFORE an anchor boundary (keeping each anchor + its flat rows together on the same
+            // 4 KiB page!) as long as both halves fit cleanly and stay >= 30% full.
+            let mut best_aligned: Option<(usize, usize)> = None; // (dist_from_idx, split)
+            for (pos, (k, _)) in entries.iter().enumerate().skip(1) {
+                let is_anchor_start = matches!(
+                    k.tag,
+                    KeyTag::StateMerkleAnchor | KeyTag::StorageMerkleAnchor
+                ) || (k.tag == KeyTag::FlatAccount
+                    && pos + 1 < n
+                    && entries[pos + 1].0.tag == KeyTag::StorageMerkleAnchor
+                    && entries[pos + 1].0.path.len() == 64
+                    && entries[pos + 1].0.path == k.path);
+                if !is_anchor_start {
+                    continue;
+                }
+                // Don't cut right between `FlatAccount(acct)` and its co-located `D = 0` anchor.
+                if k.tag == KeyTag::StorageMerkleAnchor
+                    && k.path.len() == 64
+                    && entries[pos - 1].0.tag == KeyTag::FlatAccount
+                    && entries[pos - 1].0.path == k.path
+                {
+                    continue;
+                }
+                let dist = pos.abs_diff(idx);
+                if best_aligned.is_some_and(|(b_dist, _)| dist >= b_dist) {
+                    continue;
+                }
+                let (l_sz, r_sz) = eval_split(pos);
+                if l_sz <= PAGE_SIZE && r_sz <= PAGE_SIZE && l_sz.min(r_sz) >= 1200 {
+                    best_aligned = Some((dist, pos));
+                }
+            }
+            if let Some((_, aligned_idx)) = best_aligned {
+                return Some(aligned_idx);
+            }
             return Some(idx);
         }
     }

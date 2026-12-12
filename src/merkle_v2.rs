@@ -51,6 +51,22 @@ pub const ADAPTIVE_STORAGE_SPLIT_THRESHOLD: usize = 20;
 /// Maximum adaptive anchor depth (`16^6 = 16.7M` buckets => ~18 entries / 1 page even at 300M rows).
 pub const MAX_ADAPTIVE_DEPTH: usize = 6;
 
+/// Format v6 (`FORMAT_MAJOR_V6 = 6`) adaptive state trie max depth (`D = 6` leaf-split -> `D = 7`
+/// micro-buckets of `~1.6` accounts on 435M-account Mainnet, co-located in `physical_root`!).
+pub const V6_STATE_MAX_ADAPTIVE_DEPTH: usize = 7;
+
+/// Format v6 adaptive storage trie max depth (`D = 6` leaf-split -> `D = 7` micro-buckets even for
+/// `100M+`-slot Glamsterdam mega-contracts, co-located in `physical_root`!).
+pub const V6_STORAGE_MAX_ADAPTIVE_DEPTH: usize = 7;
+
+/// Format v6 state leaf-split threshold (buckets with `> 6` accounts get a `SplitBranch16` anchor;
+/// bottom leaf-splits co-locate right inside `physical_root` `DataV5` leaf pages!).
+pub const V6_STATE_SPLIT_THRESHOLD: usize = 16;
+
+/// Format v6 storage leaf-split threshold (contracts/prefixes with `> 8` slots get a
+/// `SplitBranch16` anchor; bottom leaf-splits co-locate right inside `physical_root` `DataV5`!).
+pub const V6_STORAGE_SPLIT_THRESHOLD: usize = 20;
+
 /// Exact Ethereum Yellow Paper MPT child reference (Eq. 194):
 /// - `Empty`: empty slot (`0x80` in Branch RLP)
 /// - `Inline`: raw node RLP when `rlp.len() < 32` (embedded verbatim without hashing)
@@ -171,8 +187,17 @@ pub enum SubtreeSummary {
     },
     /// Adaptive split marker: identical MPT semantics to `BranchAt`, AND signals that this
     /// prefix exceeded the adaptive split threshold so its 16 child prefixes (`prefix || 0..15`)
-    /// maintain independent `Tag 4` / `Tag 5` `SubtreeSummary` anchors for O(1) incremental updates.
+    /// maintain independent `Tag 4` / `Tag 5` `SubtreeSummary` anchors in `merkle_root` (v4/v5/v6)
+    /// or `physical_root` (v2/v3) for O(1) incremental updates.
     SplitBranchAt {
+        branch_path: NibblePath,
+        branch_ref: MptChildRef,
+    },
+    /// Format v6 (`FORMAT_MAJOR_V6 = 6`) co-located leaf-split marker (`wire tag 6`, `ctag = 4`
+    /// inside `wire tag 5`): identical MPT semantics to `SplitBranchAt`, AND signals that this
+    /// leaf-level `SplitBranch16` anchor lives **CO-LOCATED inside `physical_root`** right next
+    /// to its `FlatAccount` / `FlatStorage` rows on the same `DataV5` leaf page!
+    CoLocatedSplitBranchAt {
         branch_path: NibblePath,
         branch_ref: MptChildRef,
     },
@@ -192,7 +217,30 @@ pub enum SubtreeSummary {
 impl SubtreeSummary {
     #[inline]
     pub fn is_split(&self) -> bool {
-        matches!(self, Self::SplitBranchAt { .. } | Self::SplitBranch16 { .. })
+        matches!(
+            self,
+            Self::SplitBranchAt { .. }
+                | Self::CoLocatedSplitBranchAt { .. }
+                | Self::SplitBranch16 { .. }
+        )
+    }
+
+    /// Returns `true` if this child marker points to a Format v6 co-located leaf-split anchor
+    /// stored inside `physical_root` (rather than `merkle_root`).
+    #[inline]
+    pub fn is_colocated_split(&self) -> bool {
+        matches!(self, Self::CoLocatedSplitBranchAt { .. })
+    }
+
+    /// Returns `true` if this `SplitBranch16` is a leaf-level split (none of its 16 children are
+    /// themselves split), meaning Format v6 co-locates it inside `physical_root` right next to its
+    /// flat rows (except `State D = 3`, which always stays in `merkle_root` for `V2StateAnchorCache`).
+    #[inline]
+    pub fn is_leaf_split(&self) -> bool {
+        match self {
+            Self::SplitBranch16 { children, .. } => children.iter().all(|c| !c.is_split()),
+            _ => false,
+        }
     }
 
     #[inline]
@@ -228,6 +276,33 @@ impl SubtreeSummary {
         }
     }
 
+    /// Format v6 variant of [`compact_child`]: collapses a leaf-split `SplitBranch16` (no split
+    /// children) into [`Self::CoLocatedSplitBranchAt`] so its parent routes directly to
+    /// `physical_root`, and an interior `SplitBranch16` into [`Self::SplitBranchAt`] (`merkle_root`).
+    #[inline]
+    pub fn compact_child_v6(&self) -> Self {
+        match self {
+            Self::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                children,
+            } => {
+                if children.iter().all(|c| !c.is_split()) {
+                    Self::CoLocatedSplitBranchAt {
+                        branch_path: *branch_path,
+                        branch_ref: *branch_ref,
+                    }
+                } else {
+                    Self::SplitBranchAt {
+                        branch_path: *branch_path,
+                        branch_ref: *branch_ref,
+                    }
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
     #[inline]
     pub fn into_split(self) -> Self {
         match self {
@@ -242,17 +317,34 @@ impl SubtreeSummary {
         }
     }
 
-    /// Wrap a combined `BranchAt`/`SplitBranchAt`/`SplitBranch16` with its 16 compact direct
-    /// child summaries into a `SplitBranch16` (zero sibling anchor reads on subsequent updates!).
+    /// Wrap a combined `BranchAt`/`SplitBranchAt`/`CoLocatedSplitBranchAt`/`SplitBranch16` with
+    /// its 16 compact direct child summaries into a `SplitBranch16`.
     pub fn into_split16(self, children: &[SubtreeSummary; 16]) -> Self {
         let compact: Arc<[SubtreeSummary; 16]> =
             Arc::new(std::array::from_fn(|i| children[i].compact_child()));
+        self.into_split16_with_arc(compact)
+    }
+
+    /// Format v6 variant of [`into_split16`]: records leaf-split children as
+    /// [`Self::CoLocatedSplitBranchAt`] (`physical_root`) and interior-split children as
+    /// [`Self::SplitBranchAt`] (`merkle_root`).
+    pub fn into_split16_v6(self, children: &[SubtreeSummary; 16]) -> Self {
+        let compact: Arc<[SubtreeSummary; 16]> =
+            Arc::new(std::array::from_fn(|i| children[i].compact_child_v6()));
+        self.into_split16_with_arc(compact)
+    }
+
+    fn into_split16_with_arc(self, compact: Arc<[SubtreeSummary; 16]>) -> Self {
         match self {
             Self::BranchAt {
                 branch_path,
                 branch_ref,
             }
             | Self::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | Self::CoLocatedSplitBranchAt {
                 branch_path,
                 branch_ref,
             }
@@ -290,11 +382,15 @@ impl SubtreeSummary {
             | Self::SplitBranchAt {
                 branch_path,
                 branch_ref,
+            }
+            | Self::CoLocatedSplitBranchAt {
+                branch_path,
+                branch_ref,
             } => {
-                let tag_byte = if matches!(self, Self::SplitBranchAt { .. }) {
-                    3u8
-                } else {
-                    2u8
+                let tag_byte = match self {
+                    Self::SplitBranchAt { .. } => 3u8,
+                    Self::CoLocatedSplitBranchAt { .. } => 6u8,
+                    _ => 2u8,
                 };
                 let p_bytes = branch_path.packed_bytes();
                 let mut out = Vec::with_capacity(2 + p_bytes.len() + 33);
@@ -357,7 +453,9 @@ impl SubtreeSummary {
         let mut out = Vec::with_capacity(match self {
             Self::Empty => 1,
             Self::SingleLeaf { value_rlp, .. } => 35 + value_rlp.len(),
-            Self::BranchAt { .. } | Self::SplitBranchAt { .. } => 42,
+            Self::BranchAt { .. }
+            | Self::SplitBranchAt { .. }
+            | Self::CoLocatedSplitBranchAt { .. } => 42,
             Self::SplitBranch16 { .. } => 580,
         });
         self.encode_v4_into(&mut out);
@@ -411,6 +509,13 @@ impl SubtreeSummary {
                             ..
                         } if cp.len() == child_depth && *cp == expected_path => {
                             out.push(2u8);
+                            out.extend_from_slice(h.as_bytes());
+                        }
+                        Self::CoLocatedSplitBranchAt {
+                            branch_path: cp,
+                            branch_ref: MptChildRef::Hash(h),
+                        } if cp.len() == child_depth && *cp == expected_path => {
+                            out.push(4u8);
                             out.extend_from_slice(h.as_bytes());
                         }
                         other => {
@@ -480,7 +585,7 @@ impl SubtreeSummary {
                     value_rlp: input[35..expected].to_vec(),
                 })
             }
-            2..=5 => {
+            2..=6 => {
                 let kind_tag = input[0];
                 if input.len() < 3 {
                     return Err(CodecError::Truncated {
@@ -542,7 +647,7 @@ impl SubtreeSummary {
                         pos += 1;
                         match ctag {
                             0 => children_vec.push(Self::Empty),
-                            1 | 2 => {
+                            1 | 2 | 4 => {
                                 if pos + 32 > input.len() {
                                     return Err(CodecError::Truncated {
                                         expected: pos + 32,
@@ -561,8 +666,13 @@ impl SubtreeSummary {
                                         branch_path: cpath,
                                         branch_ref: MptChildRef::Hash(H256(h)),
                                     });
-                                } else {
+                                } else if ctag == 2 {
                                     children_vec.push(Self::SplitBranchAt {
+                                        branch_path: cpath,
+                                        branch_ref: MptChildRef::Hash(H256(h)),
+                                    });
+                                } else {
+                                    children_vec.push(Self::CoLocatedSplitBranchAt {
                                         branch_path: cpath,
                                         branch_ref: MptChildRef::Hash(H256(h)),
                                     });
@@ -641,6 +751,11 @@ impl SubtreeSummary {
                             branch_path,
                             branch_ref,
                         })
+                    } else if kind_tag == 6 {
+                        Ok(Self::CoLocatedSplitBranchAt {
+                            branch_path,
+                            branch_ref,
+                        })
                     } else {
                         Ok(Self::BranchAt {
                             branch_path,
@@ -689,6 +804,10 @@ impl SubtreeSummary {
                 branch_ref,
             }
             | Self::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | Self::CoLocatedSplitBranchAt {
                 branch_path,
                 branch_ref,
             }
@@ -799,6 +918,10 @@ fn resolve_16_children_simd(
                 branch_ref,
             }
             | SubtreeSummary::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | SubtreeSummary::CoLocatedSplitBranchAt {
                 branch_path,
                 branch_ref,
             }
@@ -3752,6 +3875,10 @@ fn emit_split_chain_proof(
                     branch_path,
                     branch_ref,
                 }
+                | SubtreeSummary::CoLocatedSplitBranchAt {
+                    branch_path,
+                    branch_ref,
+                }
                 | SubtreeSummary::SplitBranch16 {
                     branch_path,
                     branch_ref,
@@ -3894,6 +4021,10 @@ fn emit_upper_proof(
                     branch_path,
                     branch_ref,
                 }
+                | SubtreeSummary::CoLocatedSplitBranchAt {
+                    branch_path,
+                    branch_ref,
+                }
                 | SubtreeSummary::SplitBranch16 {
                     branch_path,
                     branch_ref,
@@ -3950,6 +4081,7 @@ fn emit_upper_proof(
             }
             SubtreeSummary::BranchAt { branch_path, .. }
             | SubtreeSummary::SplitBranchAt { branch_path, .. }
+            | SubtreeSummary::CoLocatedSplitBranchAt { branch_path, .. }
             | SubtreeSummary::SplitBranch16 { branch_path, .. } => {
                 if branch_path.len() == child_depth {
                     emit_upper_proof(
@@ -3986,6 +4118,7 @@ fn emit_upper_proof(
                         let sub_branch_ref = match &children[target_nib] {
                             SubtreeSummary::BranchAt { branch_ref, .. }
                             | SubtreeSummary::SplitBranchAt { branch_ref, .. }
+                            | SubtreeSummary::CoLocatedSplitBranchAt { branch_ref, .. }
                             | SubtreeSummary::SplitBranch16 { branch_ref, .. } => *branch_ref,
                             _ => unreachable!(),
                         };
@@ -4017,6 +4150,7 @@ fn emit_upper_proof(
                         let sub_branch_ref = match &children[target_nib] {
                             SubtreeSummary::BranchAt { branch_ref, .. }
                             | SubtreeSummary::SplitBranchAt { branch_ref, .. }
+                            | SubtreeSummary::CoLocatedSplitBranchAt { branch_ref, .. }
                             | SubtreeSummary::SplitBranch16 { branch_ref, .. } => *branch_ref,
                             _ => unreachable!(),
                         };

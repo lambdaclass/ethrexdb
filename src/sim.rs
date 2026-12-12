@@ -546,8 +546,11 @@ fn verify_durable_invariants_v2(
     // and assert 100% 1-to-1 equivalence with the independent model (ZERO zombie accounts, ZERO
     // zombie live-incarnation storage slots, ZERO silent payload drift!).
     if let Some(world) = durable_world {
+        let is_v6 = db.is_format_v6();
         let mut disk_accts: HashMap<AccountHash, FlatAccountRow> = HashMap::new();
         let mut disk_slots: Vec<(AccountHash, SlotHash, FlatStorageRow)> = Vec::new();
+        let mut v6_phys_anchors: std::collections::BTreeSet<crate::key::DbKey> =
+            std::collections::BTreeSet::new();
         db.visit_durable_entries_streaming(|key, val| {
             match key.tag {
                 KeyTag::FlatAccount => {
@@ -563,11 +566,74 @@ fn verify_durable_invariants_v2(
                         .map_err(|e| DbError::Io(crate::io::IoError::Injected(format!("{e}"))))?;
                     disk_slots.push((a, s, row));
                 }
+                KeyTag::StateMerkleAnchor if is_v6 => {
+                    let sum = crate::merkle_v2::SubtreeSummary::decode(val)
+                        .map_err(|e| DbError::Io(crate::io::IoError::Injected(format!("{e}"))))?;
+                    if !sum.is_leaf_split() {
+                        return Err(DbError::Io(crate::io::IoError::Injected(format!(
+                            "Format v6 physical_root StateMerkleAnchor {:?} is NOT leaf_split: {sum:?}",
+                            key.path
+                        ))));
+                    }
+                    v6_phys_anchors.insert(key);
+                }
+                KeyTag::StorageMerkleAnchor if is_v6 => {
+                    let (_, sum) = crate::merkle_v2::SubtreeSummary::decode_storage(val)
+                        .map_err(|e| DbError::Io(crate::io::IoError::Injected(format!("{e}"))))?;
+                    if !sum.is_leaf_split() {
+                        return Err(DbError::Io(crate::io::IoError::Injected(format!(
+                            "Format v6 physical_root StorageMerkleAnchor {:?} is NOT leaf_split: {sum:?}",
+                            key.path
+                        ))));
+                    }
+                    v6_phys_anchors.insert(key);
+                }
                 _ => {}
             }
             Ok(())
         })
         .map_err(|e| format!("{ctx}: StorageChecker streaming scan failed: {e}"))?;
+
+        if is_v6 {
+            db.visit_durable_merkle_entries_streaming(|key, val| {
+                if v6_phys_anchors.contains(&key) {
+                    return Err(DbError::Io(crate::io::IoError::Injected(format!(
+                        "Format v6 cross-tree DUPLICATE anchor {:?} present in BOTH physical_root and merkle_root!",
+                        key
+                    ))));
+                }
+                match key.tag {
+                    KeyTag::StateMerkleAnchor => {
+                        let sum = crate::merkle_v2::SubtreeSummary::decode(val).map_err(|e| {
+                            DbError::Io(crate::io::IoError::Injected(format!("{e}")))
+                        })?;
+                        if key.path.len() > crate::merkle_v2::DEFAULT_STATE_ANCHOR_DEPTH
+                            && sum.is_leaf_split()
+                        {
+                            return Err(DbError::Io(crate::io::IoError::Injected(format!(
+                                "Format v6 merkle_root D>3 StateMerkleAnchor {:?} is unexpectedly leaf_split!",
+                                key.path
+                            ))));
+                        }
+                    }
+                    KeyTag::StorageMerkleAnchor => {
+                        let (_, sum) =
+                            crate::merkle_v2::SubtreeSummary::decode_storage(val).map_err(|e| {
+                                DbError::Io(crate::io::IoError::Injected(format!("{e}")))
+                            })?;
+                        if sum.is_leaf_split() {
+                            return Err(DbError::Io(crate::io::IoError::Injected(format!(
+                                "Format v6 merkle_root StorageMerkleAnchor {:?} is unexpectedly leaf_split!",
+                                key.path
+                            ))));
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("{ctx}: Format v6 merkle_root StorageChecker failed: {e}"))?;
+        }
 
         if disk_accts.len() != world.accounts.len() {
             return Err(format!(
@@ -831,6 +897,12 @@ pub fn run_vopr_seed_v5(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String
     run_vopr_seed_inline_merkle(seed, vcfg, 5)
 }
 
+/// Run one deterministic VOPR simulation seed against **Format v6** (true co-located leaf-Merkle
+/// `physical_root` + compact upper `merkle_root` + `DataV5` + `CheckpointActor`).
+pub fn run_vopr_seed_v6(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String> {
+    run_vopr_seed_inline_merkle(seed, vcfg, 6)
+}
+
 fn run_vopr_seed_inline_merkle(
     seed: u64,
     vcfg: VoprConfig,
@@ -849,6 +921,7 @@ fn run_vopr_seed_inline_merkle(
 
     let init_cfg = build_vopr_db_cfg(vcfg, &mut rng, false);
     let mut db = match format_major {
+        6 => Database::create_v6(store.clone(), init_cfg, genesis.block),
         5 => Database::create_v5(store.clone(), init_cfg, genesis.block),
         4 => Database::create_v4(store.clone(), init_cfg, genesis.block),
         3 => Database::create_v3(store.clone(), init_cfg, genesis.block),

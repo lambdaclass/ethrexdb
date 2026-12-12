@@ -18,10 +18,10 @@ use ethrexdb::IoUringDirectStore;
 
 fn print_usage() {
     eprintln!(
-        "Usage: ethrexdb-migrate <SRC_DB> <DST_V5_DB> [--uring] [--json]\n\
+        "Usage: ethrexdb-migrate <SRC_DB> <DST_DB> [--format <v5|v6>] [--uring] [--json]\n\
          \n\
-         Stream-migrates a Format v2/v3/v4/v5 ethrexdb file into a fresh compressed Format v5 DB\n\
-         in O(height) RAM with bit-identical canonical state_root verification."
+         Stream-migrates a Format v2/v3/v4/v5/v6 ethrexdb file into a fresh Format v5 (default)\n\
+         or co-located leaf-Merkle Format v6 DB in O(height) RAM with bit-identical state_root."
     );
 }
 
@@ -30,11 +30,25 @@ fn main() -> ExitCode {
     let mut positional: Vec<PathBuf> = Vec::new();
     let mut use_uring = false;
     let mut json = false;
+    let mut target_format: u16 = 5;
 
-    for arg in &args {
-        match arg.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--uring" => use_uring = true,
             "--json" => json = true,
+            "--format" => {
+                i += 1;
+                match args.get(i).map(String::as_str) {
+                    Some("v5") | Some("5") => target_format = 5,
+                    Some("v6") | Some("6") => target_format = 6,
+                    other => {
+                        eprintln!("Invalid --format value: {other:?} (expected v5 or v6)");
+                        print_usage();
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--help" | "-h" => {
                 print_usage();
                 return ExitCode::SUCCESS;
@@ -46,6 +60,7 @@ fn main() -> ExitCode {
             }
             p => positional.push(PathBuf::from(p)),
         }
+        i += 1;
     }
 
     if positional.len() != 2 {
@@ -93,10 +108,14 @@ fn main() -> ExitCode {
         }
     };
 
-    let report = match db.migrate_to_v5(dst_path, BulkConfig::default()) {
+    let report = match if target_format == 6 {
+        db.migrate_to_v6(dst_path, BulkConfig::default())
+    } else {
+        db.migrate_to_v5(dst_path, BulkConfig::default())
+    } {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("MIGRATE FAILED (migrate_to_v5): {e}");
+            eprintln!("MIGRATE FAILED (migrate_to_v{target_format}): {e}");
             return ExitCode::FAILURE;
         }
     };

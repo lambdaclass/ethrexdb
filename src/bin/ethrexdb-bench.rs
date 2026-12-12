@@ -137,7 +137,7 @@ fn parse_args() -> Args {
                     "session-v2" => Workload::SessionV2,
                     "deep-d6-v2" => Workload::DeepD6V2,
                     "v3-vs-v2" => Workload::V3VsV2,
-                    "v4-vs-v3" | "v5-vs-v4" => Workload::V4VsV3,
+                    "v4-vs-v3" | "v5-vs-v4" | "v6-vs-v5" => Workload::V4VsV3,
                     "m14" => Workload::M14,
                     other => panic!("unknown workload: {other}"),
                 };
@@ -2353,6 +2353,15 @@ fn run_v4_vs_v3(db_path: &Path, args: &Args) {
             .checkpoint_lag(16);
         let t0 = Instant::now();
         let (db, bstats, init_root) = match major {
+            6 => Database::bulk_load_v6_streaming(
+                store,
+                cfg,
+                0,
+                bhash0,
+                BulkConfig::default(),
+                bulk.iter().cloned().map(Ok::<_, ethrexdb::BulkError>),
+            )
+            .expect("bulk_load_v6"),
             5 => Database::bulk_load_v5_streaming(
                 store,
                 cfg,
@@ -2467,7 +2476,7 @@ fn run_v4_vs_v3(db_path: &Path, args: &Args) {
             None => "unified".to_string(),
         };
         println!(
-            "V5VsV4VsV3 [{label}] ({:?}, cache={}MiB) | bulk={bulk_ms:.0}ms size={:.2}MiB (leaves={}, branches={}) {m_desc} | cold_blk1={cold_ms:.2}ms (io_calls={cold_io_calls}, io_pages={cold_io_pages}) | steady p50={p50:.2}ms p95={p95:.2}ms (io_calls/blk={avg_calls:.1}, io_pages/blk={avg_pages:.1})",
+            "V6VsV5VsV4 [{label}] ({:?}, cache={}MiB) | bulk={bulk_ms:.0}ms size={:.2}MiB (leaves={}, branches={}) {m_desc} | cold_blk1={cold_ms:.2}ms (io_calls={cold_io_calls}, io_pages={cold_io_pages}) | steady p50={p50:.2}ms p95={p95:.2}ms (io_calls/blk={avg_calls:.1}, io_pages/blk={avg_pages:.1})",
             args.backend,
             args.cache_bytes / (1024 * 1024),
             bstats.physical_bytes as f64 / (1024.0 * 1024.0),
@@ -2480,14 +2489,14 @@ fn run_v4_vs_v3(db_path: &Path, args: &Args) {
         final_root
     };
 
-    let p_v3 = db_path.with_extension("cmp_v3.dat");
     let p_v4 = db_path.with_extension("cmp_v4.dat");
     let p_v5 = db_path.with_extension("cmp_v5.dat");
-    let r3 = run_one("Format_v3", 3, &p_v3);
+    let p_v6 = db_path.with_extension("cmp_v6.dat");
     let r4 = run_one("Format_v4", 4, &p_v4);
     let r5 = run_one("Format_v5", 5, &p_v5);
-    assert_eq!(r3, r4, "Format v3 and Format v4 final state roots MUST match!");
+    let r6 = run_one("Format_v6", 6, &p_v6);
     assert_eq!(r4, r5, "Format v4 and Format v5 final state roots MUST match!");
+    assert_eq!(r5, r6, "Format v5 and Format v6 final state roots MUST match!");
 }
 
 fn run_m14(db_path: &Path, args: &Args) {

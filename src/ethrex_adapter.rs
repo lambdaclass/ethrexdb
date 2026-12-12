@@ -372,6 +372,22 @@ impl EthrexStateView {
         self.snapshot.get_proof_v5(account, slots)
     }
 
+    /// Format v6 alias for [`Self::get_proof_v2`] (co-located leaf-Merkle + compact `merkle_root`).
+    #[inline]
+    pub fn get_proof_v6(&self, address: &Address, raw_slots: &[H256]) -> Result<AccountProofV2> {
+        self.get_proof_v2(address, raw_slots)
+    }
+
+    /// Format v6 alias for [`Self::get_proof_v2_hashed`].
+    #[inline]
+    pub fn get_proof_v6_hashed(
+        &self,
+        account: AccountHash,
+        slots: &[SlotHash],
+    ) -> Result<AccountProofV2> {
+        self.snapshot.get_proof_v6(account, slots)
+    }
+
     /// Mirrors `ethrex_storage::StateView::account_states_batch`: hashes each 20-byte address
     /// once and resolves all accounts, parallel-sharding across worker threads when `len > 16`
     /// to overlap decode + cache lookups with `io_uring` page fetches.
@@ -810,6 +826,17 @@ impl EthrexStateStore {
         self.db.migrate_to_v5(dst_path, bulk_config)
     }
 
+    /// Format v6: Stream-migrate this Format v2/v3/v4/v5/v6 DB into a fresh co-located leaf-Merkle
+    /// Format v6 file at `dst_path` in O(height) RAM with bit-identical `state_root` verification.
+    #[inline]
+    pub fn migrate_to_v6(
+        &self,
+        dst_path: impl AsRef<Path>,
+        bulk_config: BulkConfig,
+    ) -> Result<MigrateReport> {
+        self.db.migrate_to_v6(dst_path, bulk_config)
+    }
+
     /// Milestone 23: Incremental low-priority idle-slot CRC32C scrubber over `[start_page,
     /// start_page + count)` with zero `S3FifoPageCache` pollution.
     #[inline]
@@ -968,6 +995,13 @@ impl EthrexStateStore {
     #[inline]
     pub fn is_format_v5(&self) -> bool {
         self.db.is_format_v5()
+    }
+
+    /// Return `true` if the backing database uses Format v6 (`FORMAT_MAJOR_V6 = 6`, co-located
+    /// leaf-Merkle `physical_root` + compact upper `merkle_root`).
+    #[inline]
+    pub fn is_format_v6(&self) -> bool {
+        self.db.is_format_v6()
     }
 
     /// Configure automatic idle background sibling compaction on the backing database.
@@ -1228,6 +1262,71 @@ impl EthrexStateStore {
         #[cfg(not(target_os = "linux"))]
         let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
         let (db, stats, root) = Database::bulk_load_v5_streaming(
+            store,
+            config,
+            block_number,
+            block_hash,
+            bulk_config,
+            sorted_accounts,
+        )?;
+        Ok((Self::new(Arc::new(db)), stats, root))
+    }
+
+    /// Create a brand-new Format v6 (`FORMAT_MAJOR_V6 = 6`, co-located leaf-Merkle `physical_root`
+    /// + compact upper `merkle_root` + `DataV5`) database at `path` using buffered Linux `io_uring`.
+    pub fn create_v6_buffered_path(path: &Path, config: Config, genesis: BlockId) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new_buffered(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
+        Ok(Self::new(Arc::new(Database::create_v6(
+            store, config, genesis,
+        )?)))
+    }
+
+    /// Create a brand-new Format v6 (`FORMAT_MAJOR_V6 = 6`) database at `path` using strict
+    /// `O_DIRECT` Linux `io_uring` (`64 / 4`).
+    pub fn create_v6_direct_path(path: &Path, config: Config, genesis: BlockId) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
+        Ok(Self::new(Arc::new(Database::create_v6(
+            store, config, genesis,
+        )?)))
+    }
+
+    /// Stream a sorted mainnet/testnet flat-state iterator directly into a new Format v6 co-located
+    /// leaf-Merkle database at `path` in constant `O(1/4096)` RAM using buffered Linux `io_uring`.
+    pub fn bulk_load_v6_streaming_path<I, E>(
+        path: &Path,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        bulk_config: BulkConfig,
+        sorted_accounts: I,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        I: IntoIterator<Item = std::result::Result<BulkFlatAccount, E>>,
+        BulkError: From<E>,
+    {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new_buffered(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
+        let (db, stats, root) = Database::bulk_load_v6_streaming(
             store,
             config,
             block_number,

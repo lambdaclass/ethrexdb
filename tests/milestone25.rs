@@ -303,6 +303,8 @@ fn milestone25_session_actor_coalesced_ingress_batch_prefetch_and_dedup() {
         warmed_stor_anchors >= 16,
         "coalesced ingress prefetch must warm Tag 5 anchors into V2DeepAnchorCache before finish(), got {warmed_stor_anchors}"
     );
+    // Allow Wave 3 worker hashing to settle before finish() cancels pending spec jobs.
+    std::thread::sleep(Duration::from_millis(30));
 
     let receipt = sess
         .finish(FlatBlockUpdate {

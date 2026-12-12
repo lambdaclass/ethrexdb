@@ -772,22 +772,25 @@ struct V2PoolQueue {
     priority_jobs: VecDeque<V2PoolJob>,
     /// Lane 1 (Milestone 19 #2 / 25): fast speculative state-bucket jobs (`SessionAccountDeltas`,
     /// ~80 µs) + `.sflt` `0 -> X` leaf warming — scheduled strictly 1:1 alongside `spec_storage_jobs`!
-    spec_state_jobs: VecDeque<V2PoolJob>,
+    /// Tagged with owning session's `cancelled` flag so an older session can NEVER cancel a newer
+    /// session's queued work (Codex Astra P2 #2).
+    spec_state_jobs: VecDeque<(Arc<AtomicBool>, V2PoolJob)>,
     /// Lane 2 (Milestone 19 #2 / 25): heavy speculative storage-root jobs (`SessionStorageDeltas` /
     /// `SessionContractUpdate` / `D = 1` mega-contract sibling fanout, ~500–1500 µs).
-    spec_storage_jobs: VecDeque<V2PoolJob>,
+    spec_storage_jobs: VecDeque<(Arc<AtomicBool>, V2PoolJob)>,
     /// Lane 3 (lowest): background prefetch jobs (`SessionPrefetch` / `SessionPrefetchStorage`),
     /// strictly yielding to all merkle lanes.
-    prefetch_jobs: VecDeque<V2PoolJob>,
+    prefetch_jobs: VecDeque<(Arc<AtomicBool>, V2PoolJob)>,
     /// Milestone 25: Strict alternating 1:1 fairness bit between `spec_storage_jobs` and
     /// `spec_state_jobs` so NEITHER mega-contracts (`stor_ready`) NOR account buckets (`b_ready`)
     /// ever starve each other under exec load!
     next_spec_is_storage: bool,
     /// Number of workers currently executing a speculative/prefetch job (Lanes 1..3).
     active_spec_workers: usize,
-    /// Number of live `V2BlockCommitSession` instances currently in the `exec` phase (`> 0`
-    /// engages `effective_exec_spec_cap()`; cleared immediately on `finish()` or `Drop`!).
-    exec_phase_sessions: usize,
+    /// Session IDs of live `V2BlockCommitSession` instances currently in the `exec` phase
+    /// (`!is_empty()` engages `effective_exec_spec_cap()`; scoped per-session so dropping an
+    /// older session never prematurely releases a newer session's exec cap!).
+    exec_phase_sessions: Vec<u64>,
     /// Base exec-phase speculative worker cap (`4` on `6..=8`-core `SIGMA`, `(w * 2 / 3).clamp(4, 10)`
     /// on `>= 12`-core `UTILITY`, or explicit `Config::exec_spec_worker_cap`).
     max_exec_spec_workers: usize,
@@ -821,12 +824,13 @@ impl V2PoolQueue {
 
     #[inline]
     fn has_spec_capacity(&self) -> bool {
-        self.exec_phase_sessions == 0 || self.active_spec_workers < self.effective_exec_spec_cap()
+        self.exec_phase_sessions.is_empty()
+            || self.active_spec_workers < self.effective_exec_spec_cap()
     }
 
     #[inline]
     fn remaining_spec_capacity(&self) -> usize {
-        if self.exec_phase_sessions == 0 {
+        if self.exec_phase_sessions.is_empty() {
             usize::MAX
         } else {
             self.effective_exec_spec_cap()
@@ -846,25 +850,25 @@ impl V2PoolQueue {
     #[inline]
     fn pop_next_spec_job(&mut self) -> Option<V2PoolJob> {
         if self.next_spec_is_storage {
-            if let Some(j) = self.spec_storage_jobs.pop_front() {
+            if let Some((_, j)) = self.spec_storage_jobs.pop_front() {
                 self.next_spec_is_storage = false;
                 return Some(j);
             }
-            if let Some(j) = self.spec_state_jobs.pop_front() {
+            if let Some((_, j)) = self.spec_state_jobs.pop_front() {
                 self.next_spec_is_storage = true;
                 return Some(j);
             }
         } else {
-            if let Some(j) = self.spec_state_jobs.pop_front() {
+            if let Some((_, j)) = self.spec_state_jobs.pop_front() {
                 self.next_spec_is_storage = true;
                 return Some(j);
             }
-            if let Some(j) = self.spec_storage_jobs.pop_front() {
+            if let Some((_, j)) = self.spec_storage_jobs.pop_front() {
                 self.next_spec_is_storage = false;
                 return Some(j);
             }
         }
-        self.prefetch_jobs.pop_front()
+        self.prefetch_jobs.pop_front().map(|(_, j)| j)
     }
 }
 
@@ -921,7 +925,7 @@ impl V2WorkerPool {
                 prefetch_jobs: VecDeque::new(),
                 next_spec_is_storage: true,
                 active_spec_workers: 0,
-                exec_phase_sessions: 0,
+                exec_phase_sessions: Vec::new(),
                 max_exec_spec_workers,
                 relief_exec_spec_workers,
                 adaptive_exec_cap,
@@ -983,19 +987,22 @@ impl V2WorkerPool {
     /// Engage the exec-phase speculative worker cap while a `V2BlockCommitSession` executes EVM
     /// transactions on Core 0 (paired with [`Self::leave_exec_phase`] on `finish()` / `Drop`).
     #[inline]
-    fn enter_exec_phase(&self) {
+    fn enter_exec_phase(&self, session_id: u64) {
         let (lock, _) = &*self.state;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        q.exec_phase_sessions = q.exec_phase_sessions.saturating_add(1);
+        if !q.exec_phase_sessions.contains(&session_id) {
+            q.exec_phase_sessions.push(session_id);
+        }
     }
 
-    /// Immediately release the exec-phase worker cap on entering `finish()` (or `Drop`) so all
-    /// `num_workers` threads jump onto `finish()`'s `priority_jobs` without delay!
+    /// Immediately release `session_id`'s exec-phase worker cap on entering `finish()` (or `Drop`)
+    /// so all `num_workers` threads jump onto `finish()`'s `priority_jobs` without delay, while
+    /// never disturbing any newer concurrent session's exec cap!
     #[inline]
-    fn leave_exec_phase(&self) {
+    fn leave_exec_phase(&self, session_id: u64) {
         let (lock, cvar) = &*self.state;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        q.exec_phase_sessions = q.exec_phase_sessions.saturating_sub(1);
+        q.exec_phase_sessions.retain(|&id| id != session_id);
         if q.idle_workers > 0 && (!q.priority_jobs.is_empty() || q.has_any_spec_job()) {
             cvar.notify_all();
         }
@@ -1019,11 +1026,11 @@ impl V2WorkerPool {
 
     /// Enqueue a fast speculative state-bucket job (Lane 1 — scheduled 1:1 with storage jobs!).
     #[inline]
-    fn spawn_state(&self, job: V2PoolJob) {
+    fn spawn_state(&self, cancelled: Arc<AtomicBool>, job: V2PoolJob) {
         let (lock, cvar) = &*self.state;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !q.closed {
-            q.spec_state_jobs.push_back(job);
+            q.spec_state_jobs.push_back((cancelled, job));
             let wakes = q.idle_workers.min(q.remaining_spec_capacity());
             if wakes > 0 {
                 if wakes == 1 {
@@ -1037,11 +1044,11 @@ impl V2WorkerPool {
 
     /// Enqueue a heavy speculative storage-root job (Lane 2 — scheduled 1:1 with state jobs!).
     #[inline]
-    fn spawn_storage(&self, job: V2PoolJob) {
+    fn spawn_storage(&self, cancelled: Arc<AtomicBool>, job: V2PoolJob) {
         let (lock, cvar) = &*self.state;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !q.closed {
-            q.spec_storage_jobs.push_back(job);
+            q.spec_storage_jobs.push_back((cancelled, job));
             let wakes = q.idle_workers.min(q.remaining_spec_capacity());
             if wakes > 0 {
                 if wakes == 1 {
@@ -1055,11 +1062,11 @@ impl V2WorkerPool {
 
     /// Enqueue a lowest-priority background prefetch job (Lane 3 — yields to all merkle lanes).
     #[inline]
-    fn spawn_prefetch(&self, job: V2PoolJob) {
+    fn spawn_prefetch(&self, cancelled: Arc<AtomicBool>, job: V2PoolJob) {
         let (lock, cvar) = &*self.state;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !q.closed {
-            q.prefetch_jobs.push_back(job);
+            q.prefetch_jobs.push_back((cancelled, job));
             if q.idle_workers > 0 && q.has_spec_capacity() {
                 cvar.notify_one();
             }
@@ -1068,12 +1075,17 @@ impl V2WorkerPool {
 
     /// Push a batch of fast state-bucket speculative jobs (Lane 1) under ONE lock acquisition.
     #[inline]
-    fn spawn_state_batch(&self, jobs: impl IntoIterator<Item = V2PoolJob>) -> usize {
+    fn spawn_state_batch(
+        &self,
+        cancelled: &Arc<AtomicBool>,
+        jobs: impl IntoIterator<Item = V2PoolJob>,
+    ) -> usize {
         let (lock, cvar) = &*self.state;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !q.closed {
             let before = q.spec_state_jobs.len();
-            q.spec_state_jobs.extend(jobs);
+            q.spec_state_jobs
+                .extend(jobs.into_iter().map(|j| (Arc::clone(cancelled), j)));
             let added = q.spec_state_jobs.len() - before;
             let cap_rem = q.remaining_spec_capacity();
             let wakes = added.min(q.idle_workers).min(cap_rem);
@@ -1094,12 +1106,17 @@ impl V2WorkerPool {
 
     /// Push a batch of heavy storage speculative jobs (Lane 2) under ONE lock acquisition.
     #[inline]
-    fn spawn_storage_batch(&self, jobs: impl IntoIterator<Item = V2PoolJob>) -> usize {
+    fn spawn_storage_batch(
+        &self,
+        cancelled: &Arc<AtomicBool>,
+        jobs: impl IntoIterator<Item = V2PoolJob>,
+    ) -> usize {
         let (lock, cvar) = &*self.state;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !q.closed {
             let before = q.spec_storage_jobs.len();
-            q.spec_storage_jobs.extend(jobs);
+            q.spec_storage_jobs
+                .extend(jobs.into_iter().map(|j| (Arc::clone(cancelled), j)));
             let added = q.spec_storage_jobs.len() - before;
             let cap_rem = q.remaining_spec_capacity();
             let wakes = added.min(q.idle_workers).min(cap_rem);
@@ -1118,21 +1135,35 @@ impl V2WorkerPool {
         }
     }
 
-    /// Immediately discard all unstarted queued speculative AND prefetch jobs when a session
-    /// enters `finish()` so `finish()`'s `priority_jobs` never compete with stale `exec` work!
+    /// Immediately discard all unstarted queued speculative AND prefetch jobs belonging to
+    /// `target_cancelled` (or already cancelled) when a session enters `finish()`/`Drop`/`Abort`,
+    /// leaving any newer active session's queued jobs completely untouched (Codex Astra P2 #2).
     /// Drops closures OUTSIDE the queue mutex (zero lock-order inversion with RAII worker guards!)
     /// and returns the number of dropped speculative jobs (`spec_state` + `spec_storage`).
     #[inline]
-    fn clear_speculative_queue(&self) -> usize {
-        let (dropped_state, dropped_stor, dropped_pref) = {
+    fn clear_speculative_queue_for(&self, target_cancelled: &Arc<AtomicBool>) -> usize {
+        let mut dropped_state: Vec<V2PoolJob> = Vec::new();
+        let mut dropped_stor: Vec<V2PoolJob> = Vec::new();
+        let mut dropped_pref: Vec<V2PoolJob> = Vec::new();
+        {
             let (lock, _) = &*self.state;
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                std::mem::take(&mut q.spec_state_jobs),
-                std::mem::take(&mut q.spec_storage_jobs),
-                std::mem::take(&mut q.prefetch_jobs),
-            )
-        };
+            let drain_matching = |src: &mut VecDeque<(Arc<AtomicBool>, V2PoolJob)>,
+                                  dst: &mut Vec<V2PoolJob>| {
+                let mut kept = VecDeque::with_capacity(src.len());
+                while let Some((c, job)) = src.pop_front() {
+                    if Arc::ptr_eq(&c, target_cancelled) || c.load(Ordering::Relaxed) {
+                        dst.push(job);
+                    } else {
+                        kept.push_back((c, job));
+                    }
+                }
+                *src = kept;
+            };
+            drain_matching(&mut q.spec_state_jobs, &mut dropped_state);
+            drain_matching(&mut q.spec_storage_jobs, &mut dropped_stor);
+            drain_matching(&mut q.prefetch_jobs, &mut dropped_pref);
+        }
         let count = dropped_state.len() + dropped_stor.len();
         drop(dropped_state);
         drop(dropped_stor);
@@ -2333,12 +2364,21 @@ impl DbInner {
                         || ckpt.last_metrics.retired_pages >= 32;
                     if !is_closing && periodic_check {
                         let target_fill = (min_fill.saturating_add(25)).clamp(70, 90);
-                        let _ = self.compact_underfilled_locked(
-                            &mut ckpt,
-                            target_fill,
-                            max_merges,
-                            Some(f64::from(min_fill) / 100.0),
-                        );
+                        if self
+                            .compact_underfilled_locked(
+                                &mut ckpt,
+                                target_fill,
+                                max_merges,
+                                Some(f64::from(min_fill) / 100.0),
+                            )
+                            .is_err()
+                            && ckpt.tainted
+                        {
+                            if let Ok(mut coord) = self.coord_lock.lock() {
+                                coord.tainted = true;
+                            }
+                            self.caller_cvar.notify_all();
+                        }
                     }
                 }
             }
@@ -2392,23 +2432,24 @@ impl DbInner {
             safe_floor,
             compact_v5,
         )?;
-        let (merkle_out_opt, merkle_scanned, merkle_merged) = if self.format_major >= FORMAT_MAJOR_V4
-        {
-            tree::compact_underfilled_for_format(
-                base_disk.merkle_root,
-                base_disk.next_id,
-                target_fill_pct,
-                max_merges,
-                self.store.as_ref(),
-                &self.cache,
-                &mut next_alloc,
-                new_gen,
-                safe_floor,
-                compact_v5,
-            )?
-        } else {
-            (None, 0, 0)
-        };
+        let merkle_budget = max_merges.saturating_sub(flat_merged as usize);
+        let (merkle_out_opt, merkle_scanned, merkle_merged) =
+            if self.format_major >= FORMAT_MAJOR_V4 && merkle_budget > 0 {
+                tree::compact_underfilled_for_format(
+                    base_disk.merkle_root,
+                    base_disk.next_id,
+                    target_fill_pct,
+                    merkle_budget,
+                    self.store.as_ref(),
+                    &self.cache,
+                    &mut next_alloc,
+                    new_gen,
+                    safe_floor,
+                    compact_v5,
+                )?
+            } else {
+                (None, 0, 0)
+            };
         let pages_scanned = flat_scanned + merkle_scanned;
         let pages_merged = flat_merged + merkle_merged;
 
@@ -2497,10 +2538,18 @@ impl DbInner {
             data: &encoded_root,
         }]) {
             ckpt.tainted = true;
+            if let Ok(mut coord) = self.coord_lock.lock() {
+                coord.tainted = true;
+            }
+            self.caller_cvar.notify_all();
             return Err(err.into());
         }
         if let Err(err) = self.store.sync_data() {
             ckpt.tainted = true;
+            if let Ok(mut coord) = self.coord_lock.lock() {
+                coord.tainted = true;
+            }
+            self.caller_cvar.notify_all();
             return Err(err.into());
         }
 
@@ -2607,11 +2656,14 @@ impl Database {
         store: Arc<dyn PageStore>,
         cache: Arc<S3FifoPageCache>,
         ring: ReorgRing,
-        config: Config,
+        mut config: Config,
         ckpt: CheckpointState,
         lease: Arc<StoreLease>,
         format_major: u16,
     ) -> Result<Self> {
+        // Codex Astra P2 #6: Normalize public `max_pending_sealed == 0` so async auto-checkpoint
+        // backpressure can never spin indefinitely when callers construct `Config` via struct literal.
+        config.max_pending_sealed = config.max_pending_sealed.max(1);
         store.attach_frame_pool(cache.frame_pool());
         let initial_disk = ring.load().disk.clone();
         let initial_durable = Durable {
@@ -5121,7 +5173,7 @@ impl Database {
                 .map_err(|_| DbError::Shutdown)?;
         }
         if let Some(ref pool) = self.inner.v2_pool {
-            pool.enter_exec_phase();
+            pool.enter_exec_phase(session_id);
         }
         Ok(V2BlockCommitSession {
             db: self,
@@ -5332,6 +5384,39 @@ impl Database {
             self.checkpoint_through_sync_registered(seal_hash)?;
         }
 
+        // Flamegraph win: drop `snap` synchronously (releases MVCC pin/lease immediately), then
+        // offload freeing the large `SpeculativeBundle` HashMaps off Core 0 onto `V2WorkerPool`!
+        if let Some(bundle) = spec_bundle
+            && let Some(ref pool) = self.inner.v2_pool
+        {
+            let SpeculativeBundle {
+                snap,
+                anchor_cache,
+                l3_overrides,
+                storage,
+                storage_children,
+                storage_root_anchors,
+                state,
+                precombined_l3,
+                parent_accounts,
+                ..
+            } = bundle;
+            drop(snap);
+            drop(anchor_cache);
+            pool.spawn_prefetch(
+                Arc::new(AtomicBool::new(false)),
+                Box::new(move || {
+                    drop(l3_overrides);
+                    drop(storage);
+                    drop(storage_children);
+                    drop(storage_root_anchors);
+                    drop(state);
+                    drop(precombined_l3);
+                    drop(parent_accounts);
+                }),
+            );
+        }
+
         Ok(V2CommitReceipt {
             visible: Visible { block: final_block },
             state_root: final_block.state_root,
@@ -5388,6 +5473,10 @@ impl Database {
     /// `io_uring` leaf reads!
     pub fn verify_inline_merkle_v2(&self) -> Result<H256> {
         let disk = self.inner.ring.load().disk.clone();
+        self.verify_inline_merkle_v2_on_disk(&disk)
+    }
+
+    fn verify_inline_merkle_v2_on_disk(&self, disk: &DiskVersion) -> Result<H256> {
         let num_buckets = 1usize << (DEFAULT_STATE_ANCHOR_DEPTH * 4);
         let mut level3: Vec<SubtreeSummary> = vec![SubtreeSummary::Empty; num_buckets];
 
@@ -6013,8 +6102,16 @@ impl Database {
             ))));
         }
 
-        // 3. On Format v4/v5, decode EVERY pure-anchor payload in `merkle_root` directly from disk
-        //    in parallel across all root subtrees (256 `FanOutPage` subtrees + 256-page batches!).
+        // 3. On Format v4/v5/v6, decode EVERY pure-anchor payload in `merkle_root` directly from
+        //    disk in parallel across all root subtrees (using strict format-aware decoding!) and
+        //    on Format v6 ALSO verify every physical_root anchor (`is_leaf_split()`), zero
+        //    cross-tree duplicate anchor keys, and `StorageAnchorLoc` consistency against ONE
+        //    single pinned `Arc<DiskVersion>` (Codex Astra P2 #4 & #5)!
+        let is_v6 = self.is_format_v6();
+        let merkle_d0_gens: Mutex<HashMap<AccountHash, u64, FastBuildHasher>> =
+            Mutex::new(HashMap::with_hasher(FastBuildHasher));
+        let merkle_v6_keys: Mutex<HashSet<DbKey, FastBuildHasher>> =
+            Mutex::new(HashSet::with_hasher(FastBuildHasher));
         let merkle_anchors_verified = if !disk.merkle_root.is_null() {
             let (m_subtrees, _) = tree::collect_root_subtrees(
                 disk.merkle_root,
@@ -6037,6 +6134,8 @@ impl Database {
                     for _ in 0..num_workers {
                         s.spawn(|| {
                             let mut local_count = 0u64;
+                            let mut local_d0: Vec<(AccountHash, u64)> = Vec::new();
+                            let mut local_keys: Vec<DbKey> = Vec::new();
                             let mut run = || -> Result<()> {
                                 while !abort.load(Ordering::Relaxed) {
                                     let idx = cursor.fetch_add(1, Ordering::Relaxed);
@@ -6055,17 +6154,56 @@ impl Database {
                                             }
                                             match key.tag {
                                                 KeyTag::StateMerkleAnchor => {
-                                                    let _ = SubtreeSummary::decode(val)?;
+                                                    let sum = SubtreeSummary::decode_for_format(
+                                                        val, is_v6,
+                                                    )?;
+                                                    if is_v6
+                                                        && key.path.len()
+                                                            > DEFAULT_STATE_ANCHOR_DEPTH
+                                                        && sum.is_leaf_split()
+                                                    {
+                                                        return Err(DbError::Io(IoError::Injected(
+                                                            format!(
+                                                                "scrub: Format v6 merkle_root D>3 StateMerkleAnchor {:?} is leaf_split",
+                                                                key.path
+                                                            ),
+                                                        )));
+                                                    }
+                                                    if is_v6 {
+                                                        local_keys.push(key);
+                                                    }
                                                     local_count += 1;
                                                 }
                                                 KeyTag::StorageMerkleAnchor => {
-                                                    let _ = SubtreeSummary::decode_storage(val)?;
+                                                    let (g, sum) =
+                                                        SubtreeSummary::decode_storage_for_format(
+                                                            val, is_v6,
+                                                        )?;
+                                                    if is_v6 && sum.is_leaf_split() {
+                                                        return Err(DbError::Io(IoError::Injected(
+                                                            format!(
+                                                                "scrub: Format v6 merkle_root StorageMerkleAnchor {:?} is leaf_split",
+                                                                key.path
+                                                            ),
+                                                        )));
+                                                    }
+                                                    if is_v6 {
+                                                        if key.path.len() == 64 {
+                                                            let a = AccountHash(
+                                                                key.path
+                                                                    .prefix_h256()
+                                                                    .expect("D=0 storage owner"),
+                                                            );
+                                                            local_d0.push((a, g));
+                                                        }
+                                                        local_keys.push(key);
+                                                    }
                                                     local_count += 1;
                                                 }
                                                 other => {
                                                     return Err(DbError::Io(IoError::Injected(
                                                         format!(
-                                                            "scrub found unexpected key tag {other:?} inside Format v4/v5 merkle_root"
+                                                            "scrub found unexpected key tag {other:?} inside Format v4/v5/v6 merkle_root"
                                                         ),
                                                     )));
                                                 }
@@ -6079,6 +6217,10 @@ impl Database {
                             match run() {
                                 Ok(()) => {
                                     total_verified.fetch_add(local_count, Ordering::Relaxed);
+                                    if is_v6 {
+                                        merkle_d0_gens.lock().unwrap().extend(local_d0);
+                                        merkle_v6_keys.lock().unwrap().extend(local_keys);
+                                    }
                                 }
                                 Err(e) => {
                                     abort.store(true, Ordering::Relaxed);
@@ -6096,6 +6238,8 @@ impl Database {
                 }
             } else {
                 let mut count = 0u64;
+                let mut d0_guard = merkle_d0_gens.lock().unwrap();
+                let mut keys_guard = merkle_v6_keys.lock().unwrap();
                 tree::visit_all_entries_streaming(
                     disk.merkle_root,
                     disk.next_id,
@@ -6103,16 +6247,44 @@ impl Database {
                     |key, val| -> Result<()> {
                         match key.tag {
                             KeyTag::StateMerkleAnchor => {
-                                let _ = SubtreeSummary::decode(val)?;
+                                let sum = SubtreeSummary::decode_for_format(val, is_v6)?;
+                                if is_v6
+                                    && key.path.len() > DEFAULT_STATE_ANCHOR_DEPTH
+                                    && sum.is_leaf_split()
+                                {
+                                    return Err(DbError::Io(IoError::Injected(format!(
+                                        "scrub: Format v6 merkle_root D>3 StateMerkleAnchor {:?} is leaf_split",
+                                        key.path
+                                    ))));
+                                }
+                                if is_v6 {
+                                    keys_guard.insert(key);
+                                }
                                 count += 1;
                             }
                             KeyTag::StorageMerkleAnchor => {
-                                let _ = SubtreeSummary::decode_storage(val)?;
+                                let (g, sum) =
+                                    SubtreeSummary::decode_storage_for_format(val, is_v6)?;
+                                if is_v6 && sum.is_leaf_split() {
+                                    return Err(DbError::Io(IoError::Injected(format!(
+                                        "scrub: Format v6 merkle_root StorageMerkleAnchor {:?} is leaf_split",
+                                        key.path
+                                    ))));
+                                }
+                                if is_v6 {
+                                    if key.path.len() == 64 {
+                                        let a = AccountHash(
+                                            key.path.prefix_h256().expect("D=0 storage owner"),
+                                        );
+                                        d0_guard.insert(a, g);
+                                    }
+                                    keys_guard.insert(key);
+                                }
                                 count += 1;
                             }
                             other => {
                                 return Err(DbError::Io(IoError::Injected(format!(
-                                    "scrub found unexpected key tag {other:?} inside Format v4/v5 merkle_root"
+                                    "scrub found unexpected key tag {other:?} inside Format v4/v5/v6 merkle_root"
                                 ))));
                             }
                         }
@@ -6125,11 +6297,96 @@ impl Database {
         } else {
             0u64
         };
+
+        // 3b. On Format v6, also scrub physical_root co-located anchors (`is_leaf_split()`),
+        //     zero cross-tree duplicate anchor keys, and `FlatAccountRow` `StorageAnchorLoc` hints
+        //     against the EXACT SAME pinned `Arc<DiskVersion>`!
+        let mut total_anchors_verified = merkle_anchors_verified;
+        if is_v6 {
+            let merkle_d0 = merkle_d0_gens.into_inner().unwrap();
+            let merkle_keys = merkle_v6_keys.into_inner().unwrap();
+            let mut phys_d0_gens: HashMap<AccountHash, u64, FastBuildHasher> =
+                HashMap::with_hasher(FastBuildHasher);
+            let mut v6_accts: Vec<(AccountHash, u64, H256, StorageAnchorLoc)> = Vec::new();
+            let mut phys_anchors = 0u64;
+            tree::visit_all_entries_streaming(
+                disk.physical_root,
+                disk.next_id,
+                self.inner.store.as_ref(),
+                |key, val| -> Result<()> {
+                    match key.tag {
+                        KeyTag::FlatAccount => {
+                            let (row, loc) = FlatAccountRow::decode_for_format(val, true)?;
+                            let a = AccountHash(key.path.prefix_h256().expect("64-nibble account"));
+                            v6_accts.push((a, row.storage_generation, row.account.storage_root, loc));
+                        }
+                        KeyTag::StateMerkleAnchor => {
+                            if merkle_keys.contains(&key) {
+                                return Err(DbError::Io(IoError::Injected(format!(
+                                    "scrub: Format v6 cross-tree duplicate StateMerkleAnchor {:?}",
+                                    key.path
+                                ))));
+                            }
+                            let sum = SubtreeSummary::decode_for_format(val, true)?;
+                            if !sum.is_leaf_split() {
+                                return Err(DbError::Io(IoError::Injected(format!(
+                                    "scrub: Format v6 physical_root StateMerkleAnchor {:?} is NOT leaf_split",
+                                    key.path
+                                ))));
+                            }
+                            phys_anchors += 1;
+                        }
+                        KeyTag::StorageMerkleAnchor => {
+                            if merkle_keys.contains(&key) {
+                                return Err(DbError::Io(IoError::Injected(format!(
+                                    "scrub: Format v6 cross-tree duplicate StorageMerkleAnchor {:?}",
+                                    key.path
+                                ))));
+                            }
+                            let (g, sum) = SubtreeSummary::decode_storage_for_format(val, true)?;
+                            if !sum.is_leaf_split() {
+                                return Err(DbError::Io(IoError::Injected(format!(
+                                    "scrub: Format v6 physical_root StorageMerkleAnchor {:?} is NOT leaf_split",
+                                    key.path
+                                ))));
+                            }
+                            if key.path.len() == 64 {
+                                let a = AccountHash(
+                                    key.path.prefix_h256().expect("D=0 storage owner"),
+                                );
+                                phys_d0_gens.insert(a, g);
+                            }
+                            phys_anchors += 1;
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                },
+            )?;
+            for (a, sgen, sroot, loc) in v6_accts {
+                let want = if sroot == EMPTY_TRIE_HASH {
+                    StorageAnchorLoc::Unknown
+                } else if phys_d0_gens.get(&a).copied() == Some(sgen) {
+                    StorageAnchorLoc::CoLocated
+                } else if merkle_d0.get(&a).copied() == Some(sgen) {
+                    StorageAnchorLoc::MerkleTree
+                } else {
+                    StorageAnchorLoc::Inline
+                };
+                if loc != want {
+                    return Err(DbError::Io(IoError::Injected(format!(
+                        "scrub: Format v6 StorageAnchorLoc mismatch for {a:?}: disk={loc:?} expected={want:?}"
+                    ))));
+                }
+            }
+            total_anchors_verified += phys_anchors;
+        }
         drop(ckpt);
 
-        // 4. On Format v2–v4, recompute canonical Yellow Paper state_root from flat disk pages!
+        // 4. On Format v2–v6, recompute canonical Yellow Paper state_root from the EXACT SAME
+        //    pinned `Arc<DiskVersion>` (zero generation race against concurrent checkpoints)!
         if self.inner.format_major >= FORMAT_MAJOR_V2 {
-            let recomputed = self.verify_inline_merkle_v2()?;
+            let recomputed = self.verify_inline_merkle_v2_on_disk(&disk)?;
             if recomputed != disk.block.state_root {
                 return Err(DbError::Io(IoError::Injected(format!(
                     "scrub state_root mismatch: recomputed {recomputed:?} != durable {:?}",
@@ -6137,6 +6394,7 @@ impl Database {
                 ))));
             }
         }
+        let merkle_anchors_verified = total_anchors_verified;
 
         Ok(ScrubReport {
             generation: disk.generation,
@@ -6650,12 +6908,13 @@ impl Database {
         })
     }
 
-    /// Milestone 23: Streaming O(height)-RAM Format `v2/v3/v4 -> v5` migration!
+    /// Milestone 23: Streaming Format `v2/v3/v4 -> v5` migration!
     ///
     /// Pins the latest durable checkpoint (`Arc<DiskVersion>`), streams live flat accounts and
     /// live-incarnation storage slots (automatically garbage-collecting any orphaned pre-`SELFDESTRUCT`
-    /// storage rows!) via a bounded `sync_channel(64)` directly into `bulk_load_v5_streaming`,
-    /// verifies bit-identical canonical `state_root`, syncs, and atomically renames into `dst_path`!
+    /// storage rows!) via a bounded `sync_channel(8)` directly into `bulk_load_v5_streaming`,
+    /// verifies bit-identical canonical `state_root`, syncs, and publishes via atomic no-replace
+    /// `hard_link` into `dst_path`! Peak RAM is `O(max_single_contract_slots + max_d3_bucket_accounts)`.
     pub fn migrate_to_v5(
         &self,
         dst_path: impl AsRef<Path>,
@@ -6665,8 +6924,9 @@ impl Database {
     }
 
     /// Stream any live Format v2/v3/v4/v5/v6 database into a freshly compacted Format v6
-    /// (`FORMAT_MAJOR_V6 = 6`, True Co-Located Leaf-Merkle) file in `O(height)` RAM with atomic
-    /// publish and bit-identical Yellow Paper `state_root` verification!
+    /// (`FORMAT_MAJOR_V6 = 6`, True Co-Located Leaf-Merkle) file with atomic no-replace publish
+    /// and bit-identical Yellow Paper `state_root` verification! Peak RAM is
+    /// `O(max_single_contract_slots + max_d3_bucket_accounts)`.
     pub fn migrate_to_v6(
         &self,
         dst_path: impl AsRef<Path>,
@@ -6726,7 +6986,7 @@ impl Database {
                 .async_checkpoint(false);
 
             let (tx, rx) =
-                std::sync::mpsc::sync_channel::<std::result::Result<BulkFlatAccount, BulkError>>(64);
+                std::sync::mpsc::sync_channel::<std::result::Result<BulkFlatAccount, BulkError>>(8);
             let src_store = Arc::clone(&self.inner.store);
             let phys_root = pinned_disk.physical_root;
             let next_id = pinned_disk.next_id;
@@ -13386,7 +13646,8 @@ impl ActorHandler<SessionPrefetch> for V2PrefetchActor {
         let snap = sess.snap.clone();
         let cancelled = Arc::clone(&sess.cancelled);
         if let Some(pool) = pool {
-            pool.spawn_prefetch(Box::new(move || {
+            let cancel_tag = Arc::clone(&cancelled);
+            pool.spawn_prefetch(cancel_tag, Box::new(move || {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
@@ -13772,7 +14033,8 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
         let snap = sess.snap.clone();
         let cancelled = Arc::clone(&sess.cancelled);
         if let Some(pool) = pool {
-            pool.spawn_prefetch(Box::new(move || {
+            let cancel_tag = Arc::clone(&cancelled);
+            pool.spawn_prefetch(cancel_tag, Box::new(move || {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
@@ -13966,7 +14228,8 @@ impl ActorHandler<SessionPrefetchStorage> for V2PrefetchActor {
         let snap = sess.snap.clone();
         let cancelled = Arc::clone(&sess.cancelled);
         if let Some(pool) = pool {
-            pool.spawn_prefetch(Box::new(move || {
+            let cancel_tag = Arc::clone(&cancelled);
+            pool.spawn_prefetch(cancel_tag, Box::new(move || {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
@@ -14639,6 +14902,7 @@ impl V2SessionActor {
         {
             let has_contracts = !storage_only_specs.is_empty() || !contract_specs.is_empty();
             let pool_c = Arc::clone(pool);
+            let cancel_tag = Arc::clone(&cancelled);
             let coalesce_job: V2PoolJob = Box::new(move || {
                 if cancelled.load(Ordering::Acquire) {
                     return;
@@ -15064,7 +15328,7 @@ impl V2SessionActor {
                         ));
                     }
                     if !stor_jobs.is_empty() {
-                        let _ = pool_c.spawn_storage_batch(stor_jobs);
+                        let _ = pool_c.spawn_storage_batch(&cancelled, stor_jobs);
                     }
 
                     let mut st_jobs: Vec<V2PoolJob> = Vec::with_capacity(state_specs.len());
@@ -15086,15 +15350,15 @@ impl V2SessionActor {
                         ));
                     }
                     if !st_jobs.is_empty() {
-                        let _ = pool_c.spawn_state_batch(st_jobs);
+                        let _ = pool_c.spawn_state_batch(&cancelled, st_jobs);
                     }
                 }
                 finish_spec_running(&running, &wr_arc, &cvar);
             });
             if has_contracts {
-                pool.spawn_storage(coalesce_job);
+                pool.spawn_storage(cancel_tag, coalesce_job);
             } else {
-                pool.spawn_state(coalesce_job);
+                pool.spawn_state(cancel_tag, coalesce_job);
             }
             return;
         }
@@ -15159,10 +15423,10 @@ impl V2SessionActor {
         }
         if let Some(ref pool) = pool {
             if !stor_jobs.is_empty() {
-                let _ = pool.spawn_storage_batch(stor_jobs);
+                let _ = pool.spawn_storage_batch(&cancelled, stor_jobs);
             }
             if !st_jobs.is_empty() {
-                let _ = pool.spawn_state_batch(st_jobs);
+                let _ = pool.spawn_state_batch(&cancelled, st_jobs);
             }
         }
     }
@@ -15239,7 +15503,7 @@ impl ActorHandler<SessionAbort> for V2SessionActor {
         {
             old.cancelled.store(true, Ordering::Release);
             if let Some(ref pool) = self.v2_pool {
-                pool.clear_speculative_queue();
+                pool.clear_speculative_queue_for(&old.cancelled);
             }
         }
     }
@@ -15393,8 +15657,8 @@ impl Drop for V2BlockCommitSession<'_> {
         if !self.finished {
             self.cancelled.store(true, Ordering::Release);
             if let Some(ref pool) = self.db.inner.v2_pool {
-                pool.clear_speculative_queue();
-                pool.leave_exec_phase();
+                pool.clear_speculative_queue_for(&self.cancelled);
+                pool.leave_exec_phase(self.session_id);
             }
             let _ = self.prefetch_actor.send(SessionAbort {
                 session_id: self.session_id,
@@ -15637,8 +15901,8 @@ impl<'a> V2BlockCommitSession<'a> {
         let finish_start = std::time::Instant::now();
         self.cancelled.store(true, Ordering::Release);
         let spec_dropped = self.db.inner.v2_pool.as_ref().map_or(0, |pool| {
-            let dropped = pool.clear_speculative_queue();
-            pool.leave_exec_phase();
+            let dropped = pool.clear_speculative_queue_for(&self.cancelled);
+            pool.leave_exec_phase(self.session_id);
             dropped
         }) as u64;
         let _ = self.prefetch_actor.send(SessionAbort {
@@ -16293,7 +16557,7 @@ fn run_speculative_storage_job(
                     drop(guard);
                 }));
             }
-            let _ = pool.spawn_storage_batch(sibling_jobs);
+            let _ = pool.spawn_storage_batch(&cancelled, sibling_jobs);
 
             // Compute nibble 0 inline on the current worker thread!
             let child_prefix = push_nibble(NibblePath::empty(), first.0 as u8);
@@ -17973,9 +18237,40 @@ fn build_v2_inline_merkle_overlay(
             }
             if is_v6 {
                 match item.parent_loc {
-                    StorageAnchorLoc::Inline | StorageAnchorLoc::Unknown => {
+                    StorageAnchorLoc::Inline => {
                         item.root_anchor = None;
                         continue;
+                    }
+                    StorageAnchorLoc::Unknown => {
+                        if item.acct_state.storage_root == EMPTY_TRIE_HASH {
+                            item.root_anchor = None;
+                            continue;
+                        }
+                        // Non-empty v6 contract with `Unknown` hint (e.g. defensive legacy/corrupt
+                        // hint parity with `get_proof_v6`): probe `merkle_root` first (fallthrough)
+                        // and also check co-located physical anchor if absent there.
+                        match lookup_storage_anchor_colocated_in_overlays_with_bloom(
+                            snap.overlays(),
+                            snap.published.bloom.as_deref(),
+                            item.acct,
+                            &NibblePath::empty(),
+                        ) {
+                            OverlayHit::Resolved(Some(bytes)) => {
+                                let (g, s) = SubtreeSummary::decode_storage_for_format(&bytes, true)?;
+                                if g == item.new_gen {
+                                    item.root_anchor = Some(s);
+                                    continue;
+                                }
+                            }
+                            OverlayHit::Resolved(None) => {}
+                            OverlayHit::Fallthrough => {
+                                coloc_disk_keys.push(
+                                    DbKey::storage_merkle_anchor(item.acct, NibblePath::empty())
+                                        .expect("valid v6 colocated root storage anchor"),
+                                );
+                                coloc_item_indices.push((idx, item.new_gen));
+                            }
+                        }
                     }
                     StorageAnchorLoc::CoLocated => {
                         match lookup_storage_anchor_colocated_in_overlays_with_bloom(

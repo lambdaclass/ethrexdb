@@ -76,6 +76,17 @@ pub struct EpochAllocator {
     next_id: PageId,
     /// Metadata page IDs holding the currently durable free-list chain.
     free_list_pages: Vec<PageId>,
+    /// Minimum `death_generation` across all non-empty entries in `extents` (`u64::MAX` if empty).
+    /// When `safe_floor < min_death_generation`, zero extents are eligible -> O(1) instant skip!
+    min_death_generation: u64,
+    /// Cached `(safe_floor, hot_end)` for monotonic O(1)-amortized extent scan cursors.
+    cursor_safe_floor: u64,
+    cursor_hot_end: PageId,
+    cursor_hot: usize,
+    cursor_cold: usize,
+    cursor_any: usize,
+    /// True if any exhausted extent (`page_count == 0`) awaits single-pass compaction.
+    has_zero_extents: bool,
     /// Telemetry: total pages reused from eligible extents.
     reused_pages: u64,
     /// Telemetry: total pages allocated by extending `next_id`.
@@ -95,6 +106,13 @@ impl EpochAllocator {
             extents: Vec::new(),
             next_id: next_id.max(2),
             free_list_pages: Vec::new(),
+            min_death_generation: u64::MAX,
+            cursor_safe_floor: u64::MAX,
+            cursor_hot_end: 0,
+            cursor_hot: 0,
+            cursor_cold: 0,
+            cursor_any: 0,
+            has_zero_extents: false,
             reused_pages: 0,
             tail_allocated_pages: 0,
             tail_reclaimed_pages: 0,
@@ -136,10 +154,24 @@ impl EpochAllocator {
             cur = decoded.next_page;
         }
 
+        let min_death_generation = extents
+            .iter()
+            .filter(|e| e.page_count > 0)
+            .map(|e| e.death_generation)
+            .min()
+            .unwrap_or(u64::MAX);
+
         Ok(Self {
             extents,
             next_id: root.next_id,
             free_list_pages,
+            min_death_generation,
+            cursor_safe_floor: u64::MAX,
+            cursor_hot_end: 0,
+            cursor_hot: 0,
+            cursor_cold: 0,
+            cursor_any: 0,
+            has_zero_extents: false,
             reused_pages: 0,
             tail_allocated_pages: 0,
             tail_reclaimed_pages: 0,
@@ -203,14 +235,67 @@ impl EpochAllocator {
         }
     }
 
-    /// Debit the first page from `self.extents[idx]`, removing the extent if exhausted.
+    #[inline]
+    fn reset_cursors(&mut self) {
+        self.min_death_generation = self
+            .extents
+            .iter()
+            .filter(|e| e.page_count > 0)
+            .map(|e| e.death_generation)
+            .min()
+            .unwrap_or(u64::MAX);
+        self.cursor_safe_floor = u64::MAX;
+        self.cursor_hot_end = 0;
+        self.cursor_hot = 0;
+        self.cursor_cold = 0;
+        self.cursor_any = 0;
+    }
+
+    #[inline]
+    fn ensure_cursors(&mut self, safe_floor: u64, hot_end: PageId) {
+        if self.cursor_safe_floor != safe_floor || self.cursor_hot_end != hot_end {
+            self.cursor_safe_floor = safe_floor;
+            self.cursor_hot_end = hot_end;
+            self.cursor_hot = 0;
+            self.cursor_any = 0;
+            self.cursor_cold = if hot_end > 2 {
+                self.extents.partition_point(|e| e.first_id < hot_end)
+            } else {
+                0
+            };
+        }
+    }
+
+    #[inline]
+    fn compact_zero_extents(&mut self) {
+        if self.has_zero_extents {
+            self.extents.retain(|e| e.page_count > 0);
+            self.has_zero_extents = false;
+            self.reset_cursors();
+        }
+    }
+
+    /// Debit the first page from `self.extents[idx]`, removing or lazily marking empty in O(1).
     #[inline]
     fn debit_extent_start(&mut self, idx: usize) -> PageId {
         let id = self.extents[idx].first_id;
         self.extents[idx].first_id += 1;
         self.extents[idx].page_count -= 1;
         if self.extents[idx].page_count == 0 {
-            self.extents.remove(idx);
+            if self.extents.len() <= 256 {
+                self.extents.remove(idx);
+                if self.cursor_hot > idx {
+                    self.cursor_hot -= 1;
+                }
+                if self.cursor_cold > idx {
+                    self.cursor_cold -= 1;
+                }
+                if self.cursor_any > idx {
+                    self.cursor_any -= 1;
+                }
+            } else {
+                self.has_zero_extents = true;
+            }
         }
         self.reused_pages += 1;
         id
@@ -222,28 +307,43 @@ impl EpochAllocator {
     /// - `Cold` prefers eligible extents in `[hot_zone_end, next_id)`.
     /// - Falls back seamlessly to `alloc_one(safe_floor)` if the preferred zone has no eligible
     ///   free extent (guaranteeing **zero** extra space amplification and never splitting extents!).
+    /// - Strictly **O(1) amortized** per allocation via `min_death_generation` fast-path +
+    ///   monotonic zone cursors + lazy zero-extent compaction (fixing the `O(N^2)` checkpoint CPU
+    ///   bottleneck under pinned snapshots & large free-lists!).
     pub fn alloc_one_with_lifetime(&mut self, safe_floor: u64, lifetime: PageLifetime) -> PageId {
+        if self.extents.is_empty() || safe_floor < self.min_death_generation {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.tail_allocated_pages += 1;
+            return id;
+        }
         let hot_end = self.hot_zone_end();
+        self.ensure_cursors(safe_floor, hot_end);
         if hot_end > 2 {
             match lifetime {
                 PageLifetime::Hot => {
-                    for idx in 0..self.extents.len() {
-                        if self.extents[idx].first_id >= hot_end {
+                    while self.cursor_hot < self.extents.len() {
+                        let e = self.extents[self.cursor_hot];
+                        if e.first_id >= hot_end {
                             break;
                         }
-                        if self.extents[idx].death_generation <= safe_floor {
+                        if e.page_count > 0 && e.death_generation <= safe_floor {
                             self.hot_zone_reused_pages += 1;
+                            let idx = self.cursor_hot;
                             return self.debit_extent_start(idx);
                         }
+                        self.cursor_hot += 1;
                     }
                 }
                 PageLifetime::Cold => {
-                    let start_idx = self.extents.partition_point(|e| e.first_id < hot_end);
-                    for idx in start_idx..self.extents.len() {
-                        if self.extents[idx].death_generation <= safe_floor {
+                    while self.cursor_cold < self.extents.len() {
+                        let e = self.extents[self.cursor_cold];
+                        if e.page_count > 0 && e.death_generation <= safe_floor {
                             self.cold_zone_reused_pages += 1;
+                            let idx = self.cursor_cold;
                             return self.debit_extent_start(idx);
                         }
+                        self.cursor_cold += 1;
                     }
                 }
             }
@@ -254,6 +354,9 @@ impl EpochAllocator {
     /// Lowest `PageId` currently available for reuse (`death_generation <= safe_floor`), used by
     /// online compaction to relocate stranded high-ID tail pages down into low free holes.
     pub fn lowest_eligible_free_id(&self, safe_floor: u64) -> Option<PageId> {
+        if self.extents.is_empty() || safe_floor < self.min_death_generation {
+            return None;
+        }
         self.extents
             .iter()
             .filter(|e| e.death_generation <= safe_floor && e.page_count > 0)
@@ -267,19 +370,22 @@ impl EpochAllocator {
     }
 
     /// Allocate one page ID, debiting from the start of the first eligible extent
-    /// (`death_generation <= safe_floor`) or extending `next_id`.
+    /// (`death_generation <= safe_floor`) or extending `next_id` in **O(1) amortized** time.
     pub fn alloc_one(&mut self, safe_floor: u64) -> PageId {
-        for idx in 0..self.extents.len() {
-            if self.extents[idx].death_generation <= safe_floor {
-                let id = self.extents[idx].first_id;
-                self.extents[idx].first_id += 1;
-                self.extents[idx].page_count -= 1;
-                if self.extents[idx].page_count == 0 {
-                    self.extents.remove(idx);
+        if !self.extents.is_empty() && safe_floor >= self.min_death_generation {
+            let hot_end = self.hot_zone_end();
+            self.ensure_cursors(safe_floor, hot_end);
+            while self.cursor_any < self.extents.len() {
+                let e = self.extents[self.cursor_any];
+                if e.page_count > 0 && e.death_generation <= safe_floor {
+                    let idx = self.cursor_any;
+                    return self.debit_extent_start(idx);
                 }
-                self.reused_pages += 1;
-                return id;
+                self.cursor_any += 1;
             }
+            // Exhausted all eligible extents at `safe_floor`: bump lower bound so subsequent
+            // allocations at this `safe_floor` skip the loop in 1 branch!
+            self.min_death_generation = safe_floor.saturating_add(1);
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -343,6 +449,7 @@ impl EpochAllocator {
             // FreeListPages are rewritten on EVERY checkpoint -> group in hot LBA zone!
             meta_ids.push(self.alloc_one_with_lifetime(safe_floor, PageLifetime::Hot));
         }
+        self.compact_zero_extents();
         // Debiting from starts can only preserve or reduce extent count.
         debug_assert!(self.extents.len() <= meta_pages_needed * MAX_EXTENTS_PER_PAGE);
 
@@ -375,7 +482,16 @@ impl EpochAllocator {
     }
 
     fn coalesce(&mut self) {
-        if self.extents.len() <= 1 {
+        self.has_zero_extents = false;
+        if self.extents.is_empty() {
+            self.reset_cursors();
+            return;
+        }
+        if self.extents.len() == 1 {
+            if self.extents[0].page_count == 0 {
+                self.extents.clear();
+            }
+            self.reset_cursors();
             return;
         }
         self.extents.sort_by_key(|e| e.first_id);
@@ -394,6 +510,7 @@ impl EpochAllocator {
             merged.push(ext);
         }
         self.extents = merged;
+        self.reset_cursors();
     }
 }
 

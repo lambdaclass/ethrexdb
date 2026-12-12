@@ -545,8 +545,14 @@ impl SubtreeSummary {
         out
     }
 
-    /// Decode a Format v2/v3/v4 `Tag 4` anchor record (wire tags `0..=5`).
+    /// Decode a Format v2..=v6 `Tag 4` anchor record (wire tags `0..=6`).
     pub fn decode(input: &[u8]) -> Result<Self, CodecError> {
+        Self::decode_for_format(input, true)
+    }
+
+    /// Format-aware decode: strictly rejects Format v6 placement markers (`wire tag 6`
+    /// `CoLocatedSplitBranchAt` and compact child `ctag = 4`) when `allow_v6 == false`.
+    pub fn decode_for_format(input: &[u8], allow_v6: bool) -> Result<Self, CodecError> {
         if input.is_empty() {
             return Err(CodecError::Truncated {
                 expected: 1,
@@ -587,6 +593,11 @@ impl SubtreeSummary {
             }
             2..=6 => {
                 let kind_tag = input[0];
+                if kind_tag == 6 && !allow_v6 {
+                    return Err(CodecError::MalformedRlp(
+                        "Format v6 CoLocatedSplitBranchAt marker not allowed on legacy format",
+                    ));
+                }
                 if input.len() < 3 {
                     return Err(CodecError::Truncated {
                         expected: 3,
@@ -648,6 +659,11 @@ impl SubtreeSummary {
                         match ctag {
                             0 => children_vec.push(Self::Empty),
                             1 | 2 | 4 => {
+                                if ctag == 4 && !allow_v6 {
+                                    return Err(CodecError::MalformedRlp(
+                                        "Format v6 compact CoLocatedSplitBranchAt child tag not allowed on legacy format",
+                                    ));
+                                }
                                 if pos + 32 > input.len() {
                                     return Err(CodecError::Truncated {
                                         expected: pos + 32,
@@ -694,7 +710,7 @@ impl SubtreeSummary {
                                         actual: input.len(),
                                     });
                                 }
-                                children_vec.push(Self::decode(&input[pos..pos + clen])?);
+                                children_vec.push(Self::decode_for_format(&input[pos..pos + clen], allow_v6)?);
                                 pos += clen;
                             }
                             _ => {
@@ -730,7 +746,7 @@ impl SubtreeSummary {
                                 actual: input.len(),
                             });
                         }
-                        children_vec.push(Self::decode(&input[pos..pos + clen])?);
+                        children_vec.push(Self::decode_for_format(&input[pos..pos + clen], allow_v6)?);
                         pos += clen;
                     }
                     if input.len() > pos {
@@ -779,6 +795,15 @@ impl SubtreeSummary {
 
     /// Decode a wipe-safe `Tag 5` storage anchor record `(storage_generation, SubtreeSummary)`.
     pub fn decode_storage(input: &[u8]) -> Result<(u64, Self), CodecError> {
+        Self::decode_storage_for_format(input, true)
+    }
+
+    /// Format-aware decode of a `Tag 5` storage anchor record (rejects v6 placement markers when
+    /// `allow_v6 == false`).
+    pub fn decode_storage_for_format(
+        input: &[u8],
+        allow_v6: bool,
+    ) -> Result<(u64, Self), CodecError> {
         if input.len() < 8 {
             return Err(CodecError::Truncated {
                 expected: 8,
@@ -786,7 +811,7 @@ impl SubtreeSummary {
             });
         }
         let storage_generation = u64::from_le_bytes(input[0..8].try_into().unwrap());
-        let summary = Self::decode(&input[8..])?;
+        let summary = Self::decode_for_format(&input[8..], allow_v6)?;
         Ok((storage_generation, summary))
     }
 

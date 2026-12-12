@@ -1113,3 +1113,97 @@ fn milestone26_astra_p1_soundness_and_single_leaf_direct_delta() {
     db.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone26b_astra_p2_hardening_regression() {
+    // 1. P2 #5: `SubtreeSummary::decode_for_format(..., false)` MUST reject wire tag 6 and
+    //    compact child `ctag = 4` (`CoLocatedSplitBranchAt`) on legacy Formats v1-v5!
+    let coloc = SubtreeSummary::CoLocatedSplitBranchAt {
+        branch_path: NibblePath::from_nibbles(&[1, 2, 3, 4]).unwrap(),
+        branch_ref: MptChildRef::Hash(keccak256(b"m26b-coloc-ref")),
+    };
+    let enc_coloc = coloc.encode();
+    assert!(SubtreeSummary::decode_for_format(&enc_coloc, true).is_ok());
+    assert!(SubtreeSummary::decode_for_format(&enc_coloc, false).is_err());
+
+    let mut ch: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+    ch[0] = SubtreeSummary::CoLocatedSplitBranchAt {
+        branch_path: NibblePath::from_nibbles(&[1, 2, 3, 0]).unwrap(),
+        branch_ref: MptChildRef::Hash(keccak256(b"m26b-ch0")),
+    };
+    let parent_split = SubtreeSummary::SplitBranch16 {
+        branch_path: NibblePath::from_nibbles(&[1, 2, 3]).unwrap(),
+        branch_ref: MptChildRef::Hash(keccak256(b"m26b-parent")),
+        children: Arc::new(ch),
+    };
+    let enc_parent_v4 = parent_split.encode_v4();
+    assert!(SubtreeSummary::decode_for_format(&enc_parent_v4, true).is_ok());
+    assert!(SubtreeSummary::decode_for_format(&enc_parent_v4, false).is_err());
+
+    // 2. P2 #6: `Config { max_pending_sealed: 0, .. }` with async auto-checkpoint MUST normalize
+    //    to >= 1 and commit cleanly without spinning!
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m26b-p2-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let v6_path = dir.join("v6_p2.dat");
+    let mut cfg = Config::default()
+        .cache_bytes(4 * 1024 * 1024)
+        .auto_checkpoint(true)
+        .async_checkpoint(true)
+        .checkpoint_lag(1);
+    cfg.max_pending_sealed = 0; // direct struct-field zero!
+
+    let store = Arc::new(ethrexdb::PosixFileStore::create_new(&v6_path).unwrap());
+    let db = Database::create_v6(
+        store,
+        cfg,
+        ethrexdb::BlockId {
+            number: 0,
+            hash: keccak256(b"m26b-genesis"),
+            state_root: EMPTY_TRIE_HASH,
+        },
+    )
+    .unwrap();
+
+    // Commit a medium co-located contract (`30` slots > V6_STORAGE_SPLIT_THRESHOLD=20)
+    // while also exercising overlapping old/new sessions (P2 #2) + full Format v6 scrub (P2 #4)!
+    let p0 = db.head_block();
+    let old_sess = db
+        .begin_v2_block_session(p0, 1, keccak256(b"m26b-stale-blk"))
+        .unwrap();
+    let mut new_sess = db
+        .begin_v2_block_session(p0, 1, keccak256(b"m26b-real-blk"))
+        .unwrap();
+    let acct = test_acct("m26b-coloc-contract");
+    let slots: Vec<(SlotHash, Option<U256>)> = (0..30u64)
+        .map(|i| (test_slot(&format!("m26b-s-{i}")), Some(U256::from_u64(i + 1))))
+        .collect();
+    let st = AccountState {
+        nonce: 1,
+        balance: U256::from_u64(42),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    new_sess.submit_contract_update(acct, Some(st), &slots, false);
+    drop(old_sess); // Dropping older session MUST NOT disrupt newer session!
+    let rec = new_sess
+        .finish(FlatBlockUpdate {
+            parent: p0,
+            block_number: 1,
+            block_hash: keccak256(b"m26b-real-blk"),
+            accounts: vec![(acct, Some(st))],
+            storage: vec![(acct, slots)],
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db.checkpoint_through(keccak256(b"m26b-real-blk")).unwrap();
+
+    // P2 #4: `scrub_all_pages()` verifies physical anchors, merkle anchors, StorageAnchorLoc,
+    // AND recomputes canonical state_root against ONE pinned `DiskVersion`!
+    let scrub = db.scrub_all_pages().expect("Format v6 scrub_all_pages");
+    assert_eq!(scrub.state_root, rec.state_root);
+    assert!(scrub.merkle_anchors_verified > 0);
+    assert_v6_anchor_invariants(&db, "m26b final");
+
+    db.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

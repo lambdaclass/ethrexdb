@@ -379,3 +379,59 @@ fn milestone12_hot_cold_lifetime_partitioning_and_multi_gib_cache_scaling() {
     assert_eq!(st2.max_deep_pinned_contracts, 64);
     assert_eq!(st2.max_pinned_entries, 65_536);
 }
+
+#[test]
+fn epoch_allocator_o1_amortized_50k_extents_pinned_and_reused() {
+    // Regression test for the 496 GiB Mainnet flamegraph finding (`CowTx::plan_finalize` = 43% CPU):
+    // 50,000 scattered 1-page extents + 50,000 allocations must be strictly O(1) amortized
+    // BOTH under a pinned snapshot (`safe_floor < min_death_generation`) AND when reusing all
+    // 50,000 extents (`safe_floor >= min_death_generation`) with zero O(N^2) Vec::remove memmoves!
+    let mut alloc = EpochAllocator::new(200_000);
+    let retired: Vec<PageId> = (0..50_000u64).map(|i| 2 + i * 3).collect();
+    let (_, _) = alloc.finalize_checkpoint(&retired, 1, 0).unwrap();
+    assert_eq!(alloc.extents().len(), 50_000);
+
+    // Phase 1: Pinned snapshot at gen=0 (`safe_floor=0 < death=1`) -> 50,000 allocations O(1).
+    let t0 = std::time::Instant::now();
+    for i in 0..50_000u64 {
+        let lt = if i % 4 == 0 {
+            ethrexdb::alloc::PageLifetime::Hot
+        } else {
+            ethrexdb::alloc::PageLifetime::Cold
+        };
+        let id = alloc.alloc_one_with_lifetime(0, lt);
+        assert!(id >= 200_000);
+    }
+    let pinned_ms = t0.elapsed().as_millis();
+    assert!(
+        pinned_ms < 250,
+        "O(1) pinned-snapshot 50k alloc took {pinned_ms} ms (possible O(N^2) regression!)"
+    );
+
+    // Phase 2: Snapshot advances (`safe_floor=1 >= death=1`) -> reuse all 50,000 scattered extents O(1)!
+    let t1 = std::time::Instant::now();
+    let mut reused = std::collections::HashSet::with_capacity(50_000);
+    for i in 0..50_000u64 {
+        let lt = if i % 4 == 0 {
+            ethrexdb::alloc::PageLifetime::Hot
+        } else {
+            ethrexdb::alloc::PageLifetime::Cold
+        };
+        let id = alloc.alloc_one_with_lifetime(1, lt);
+        assert!(id < 200_000, "expected reuse from eligible extent, got {id}");
+        assert!(reused.insert(id), "duplicate reused PageId {id}");
+    }
+    let reuse_ms = t1.elapsed().as_millis();
+    assert!(
+        reuse_ms < 250,
+        "O(1) reuse 50k scattered extents took {reuse_ms} ms (possible O(N^2) regression!)"
+    );
+
+    // Finalize checkpoint compacts all lazily zeroed extents cleanly (0 zero-length extents on disk)
+    // and retires ONLY the previous checkpoint's FreeListPage metadata pages!
+    let prev_meta = alloc.free_list_pages().len() as u64;
+    let (_fl_pages, fl_head) = alloc.finalize_checkpoint(&[], 2, 1).unwrap();
+    assert!(!fl_head.is_null());
+    assert!(alloc.extents().iter().all(|e| e.page_count > 0));
+    assert_eq!(alloc.free_and_quarantined_count(), prev_meta);
+}

@@ -3500,6 +3500,15 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
         (l_sz, r_sz)
     };
 
+    let breaks_owner_anchor_pair = |pos: usize| -> bool {
+        pos > 0
+            && pos < n
+            && entries[pos].0.tag == KeyTag::StorageMerkleAnchor
+            && entries[pos].0.path.len() == 64
+            && entries[pos - 1].0.tag == KeyTag::FlatAccount
+            && entries[pos - 1].0.path == entries[pos].0.path
+    };
+
     if compact_v5 && n > 12 {
         let mut lo = 1usize;
         let mut hi = n - 1;
@@ -3514,17 +3523,23 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
         }
         let win_lo = lo.saturating_sub(3).max(1);
         let win_hi = (lo + 3).min(n - 1);
-        let mut best: Option<(usize, usize)> = None;
+        let mut best_safe: Option<(usize, usize)> = None;
+        let mut best_any: Option<(usize, usize)> = None;
         for split in win_lo..=win_hi {
             let (l_sz, r_sz) = eval_split(split);
             if l_sz <= PAGE_SIZE && r_sz <= PAGE_SIZE {
                 let max_sz = l_sz.max(r_sz);
-                if best.is_none_or(|(b_sz, _)| max_sz < b_sz) {
-                    best = Some((max_sz, split));
+                if best_any.is_none_or(|(b_sz, _)| max_sz < b_sz) {
+                    best_any = Some((max_sz, split));
+                }
+                if !breaks_owner_anchor_pair(split)
+                    && best_safe.is_none_or(|(b_sz, _)| max_sz < b_sz)
+                {
+                    best_safe = Some((max_sz, split));
                 }
             }
         }
-        if let Some((_, idx)) = best {
+        if let Some((_, idx)) = best_safe.or(best_any) {
             // Format v6 nibble-boundary-aware split: when this `DataV5` leaf page carries
             // co-located leaf-split Merkle anchors (`Tag 4` / `Tag 5`), prefer cutting right
             // BEFORE an anchor boundary (keeping each anchor + its flat rows together on the same
@@ -3539,15 +3554,7 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
                     && entries[pos + 1].0.tag == KeyTag::StorageMerkleAnchor
                     && entries[pos + 1].0.path.len() == 64
                     && entries[pos + 1].0.path == k.path);
-                if !is_anchor_start {
-                    continue;
-                }
-                // Don't cut right between `FlatAccount(acct)` and its co-located `D = 0` anchor.
-                if k.tag == KeyTag::StorageMerkleAnchor
-                    && k.path.len() == 64
-                    && entries[pos - 1].0.tag == KeyTag::FlatAccount
-                    && entries[pos - 1].0.path == k.path
-                {
+                if !is_anchor_start || breaks_owner_anchor_pair(pos) {
                     continue;
                 }
                 let dist = pos.abs_diff(idx);
@@ -3566,7 +3573,8 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
         }
     }
 
-    let mut best: Option<(usize, usize)> = None; // (max_size, split_idx)
+    let mut best_safe: Option<(usize, usize)> = None; // (max_size, split_idx)
+    let mut best_any: Option<(usize, usize)> = None;
     for split in 1..n {
         let l_sz = encoded_data_page_bytes_for_format(compact_v5, split, |i| {
             (entries[i].0, entries[i].1.as_slice())
@@ -3579,12 +3587,15 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
         });
         if r_sz <= PAGE_SIZE {
             let max_sz = l_sz.max(r_sz);
-            if best.is_none_or(|(b_sz, _)| max_sz < b_sz) {
-                best = Some((max_sz, split));
+            if best_any.is_none_or(|(b_sz, _)| max_sz < b_sz) {
+                best_any = Some((max_sz, split));
+            }
+            if !breaks_owner_anchor_pair(split) && best_safe.is_none_or(|(b_sz, _)| max_sz < b_sz) {
+                best_safe = Some((max_sz, split));
             }
         }
     }
-    best.map(|(_, idx)| idx)
+    best_safe.or(best_any).map(|(_, idx)| idx)
 }
 
 /// Recursively partition an overflowing data entry slice until every piece fits in 4 KiB.

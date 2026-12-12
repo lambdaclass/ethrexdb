@@ -547,17 +547,20 @@ fn verify_durable_invariants_v2(
     // zombie live-incarnation storage slots, ZERO silent payload drift!).
     if let Some(world) = durable_world {
         let is_v6 = db.is_format_v6();
-        let mut disk_accts: HashMap<AccountHash, FlatAccountRow> = HashMap::new();
+        let mut disk_accts: HashMap<AccountHash, (FlatAccountRow, crate::codec::StorageAnchorLoc)> =
+            HashMap::new();
         let mut disk_slots: Vec<(AccountHash, SlotHash, FlatStorageRow)> = Vec::new();
         let mut v6_phys_anchors: std::collections::BTreeSet<crate::key::DbKey> =
             std::collections::BTreeSet::new();
+        let mut v6_phys_d0_gens: HashMap<AccountHash, u64> = HashMap::new();
+        let mut v6_merkle_d0_gens: HashMap<AccountHash, u64> = HashMap::new();
         db.visit_durable_entries_streaming(|key, val| {
             match key.tag {
                 KeyTag::FlatAccount => {
                     let a = AccountHash(key.path.prefix_h256().expect("FlatAccount 64 nibbles"));
-                    let (row, _) = FlatAccountRow::decode_for_format(val, is_v6)
+                    let (row, loc) = FlatAccountRow::decode_for_format(val, is_v6)
                         .map_err(|e| DbError::Io(crate::io::IoError::Injected(format!("{e}"))))?;
-                    disk_accts.insert(a, row);
+                    disk_accts.insert(a, (row, loc));
                 }
                 KeyTag::FlatStorage => {
                     let a = AccountHash(key.path.prefix_h256().expect("FlatStorage owner"));
@@ -567,7 +570,7 @@ fn verify_durable_invariants_v2(
                     disk_slots.push((a, s, row));
                 }
                 KeyTag::StateMerkleAnchor if is_v6 => {
-                    let sum = crate::merkle_v2::SubtreeSummary::decode(val)
+                    let sum = crate::merkle_v2::SubtreeSummary::decode_for_format(val, true)
                         .map_err(|e| DbError::Io(crate::io::IoError::Injected(format!("{e}"))))?;
                     if !sum.is_leaf_split() {
                         return Err(DbError::Io(crate::io::IoError::Injected(format!(
@@ -578,13 +581,18 @@ fn verify_durable_invariants_v2(
                     v6_phys_anchors.insert(key);
                 }
                 KeyTag::StorageMerkleAnchor if is_v6 => {
-                    let (_, sum) = crate::merkle_v2::SubtreeSummary::decode_storage(val)
-                        .map_err(|e| DbError::Io(crate::io::IoError::Injected(format!("{e}"))))?;
+                    let (sgen, sum) =
+                        crate::merkle_v2::SubtreeSummary::decode_storage_for_format(val, true)
+                            .map_err(|e| DbError::Io(crate::io::IoError::Injected(format!("{e}"))))?;
                     if !sum.is_leaf_split() {
                         return Err(DbError::Io(crate::io::IoError::Injected(format!(
                             "Format v6 physical_root StorageMerkleAnchor {:?} is NOT leaf_split: {sum:?}",
                             key.path
                         ))));
+                    }
+                    if key.path.len() == 64 {
+                        let a = AccountHash(key.path.prefix_h256().expect("D=0 storage owner"));
+                        v6_phys_d0_gens.insert(a, sgen);
                     }
                     v6_phys_anchors.insert(key);
                 }
@@ -604,9 +612,10 @@ fn verify_durable_invariants_v2(
                 }
                 match key.tag {
                     KeyTag::StateMerkleAnchor => {
-                        let sum = crate::merkle_v2::SubtreeSummary::decode(val).map_err(|e| {
-                            DbError::Io(crate::io::IoError::Injected(format!("{e}")))
-                        })?;
+                        let sum =
+                            crate::merkle_v2::SubtreeSummary::decode_for_format(val, true).map_err(|e| {
+                                DbError::Io(crate::io::IoError::Injected(format!("{e}")))
+                            })?;
                         if key.path.len() > crate::merkle_v2::DEFAULT_STATE_ANCHOR_DEPTH
                             && sum.is_leaf_split()
                         {
@@ -617,15 +626,20 @@ fn verify_durable_invariants_v2(
                         }
                     }
                     KeyTag::StorageMerkleAnchor => {
-                        let (_, sum) =
-                            crate::merkle_v2::SubtreeSummary::decode_storage(val).map_err(|e| {
-                                DbError::Io(crate::io::IoError::Injected(format!("{e}")))
-                            })?;
+                        let (sgen, sum) =
+                            crate::merkle_v2::SubtreeSummary::decode_storage_for_format(val, true)
+                                .map_err(|e| {
+                                    DbError::Io(crate::io::IoError::Injected(format!("{e}")))
+                                })?;
                         if sum.is_leaf_split() {
                             return Err(DbError::Io(crate::io::IoError::Injected(format!(
                                 "Format v6 merkle_root StorageMerkleAnchor {:?} is unexpectedly leaf_split!",
                                 key.path
                             ))));
+                        }
+                        if key.path.len() == 64 {
+                            let a = AccountHash(key.path.prefix_h256().expect("D=0 storage owner"));
+                            v6_merkle_d0_gens.insert(a, sgen);
                         }
                     }
                     _ => {}
@@ -642,7 +656,7 @@ fn verify_durable_invariants_v2(
                 world.accounts.len()
             ));
         }
-        for (&a, row) in &disk_accts {
+        for (&a, (row, loc)) in &disk_accts {
             let Some(exp_st) = world.accounts.get(&a) else {
                 return Err(format!(
                     "{ctx}: StorageChecker ZOMBIE account on disk: {a:?}"
@@ -659,13 +673,29 @@ fn verify_durable_invariants_v2(
                     row.account
                 ));
             }
+            if is_v6 {
+                let want_loc = if row.account.storage_root == EMPTY_TRIE_HASH {
+                    crate::codec::StorageAnchorLoc::Unknown
+                } else if v6_phys_d0_gens.get(&a).copied() == Some(row.storage_generation) {
+                    crate::codec::StorageAnchorLoc::CoLocated
+                } else if v6_merkle_d0_gens.get(&a).copied() == Some(row.storage_generation) {
+                    crate::codec::StorageAnchorLoc::MerkleTree
+                } else {
+                    crate::codec::StorageAnchorLoc::Inline
+                };
+                if *loc != want_loc {
+                    return Err(format!(
+                        "{ctx}: Format v6 StorageAnchorLoc mismatch for {a:?}: disk={loc:?} expected={want_loc:?}"
+                    ));
+                }
+            }
         }
 
         let mut live_slot_count = 0usize;
         for (a, s, srow) in disk_slots {
             // Only slots matching a live owner's current `storage_generation` are live; obsolete
             // pre-SELFDESTRUCT tombstones from older incarnations are logically invisible by design.
-            if let Some(arow) = disk_accts.get(&a)
+            if let Some((arow, _)) = disk_accts.get(&a)
                 && srow.storage_generation == arow.storage_generation
             {
                 let exp_v = world

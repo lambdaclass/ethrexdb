@@ -744,12 +744,39 @@ impl<'a> StreamingTreeBuilder<'a> {
                 || (key.tag == KeyTag::StorageMerkleAnchor && key.path.len() > 64));
         if (!self.leaf_current.is_empty() && projected > self.leaf_target_bytes) || v6_anchor_flush
         {
+            // Codex Astra P2 #1: Keep `(FlatAccount(acct), D=0 StorageMerkleAnchor(acct))` as an
+            // indivisible packing unit so co-located root anchors always share the owner's 4 KiB page!
+            let carried_owner = if self.colocate_v6
+                && self.leaf_current.entries.len() > 1
+                && self
+                    .leaf_current
+                    .entries
+                    .last()
+                    .is_some_and(|(pk, _)| is_colocated_owner_anchor_pair(pk, &key))
+            {
+                let (pk, pv) = self.leaf_current.entries.last().unwrap();
+                let pair_bytes = data_entries_encoded_bytes(
+                    &[(*pk, pv.clone()), (key, value.clone())],
+                    self.compact_v5,
+                );
+                if pair_bytes <= PAGE_SIZE {
+                    self.leaf_current.entries.pop()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Seal `leaf_current`. If we already had a `leaf_pending_prev`, emit it now!
             let sealed = self.leaf_current.take();
             if let Some(prev) = self.leaf_pending_prev.replace(sealed) {
                 let summary = self.emit_leaf_page(&prev)?;
                 self.leaf_emitted_any = true;
                 self.push_to_branch(0, summary)?;
+            }
+            if let Some((ok, ov)) = carried_owner {
+                let owner_proj = self.leaf_current.projected_bytes_with(ok, &ov);
+                self.leaf_current.push(ok, ov, owner_proj);
             }
             let fresh_projected = self.leaf_current.projected_bytes_with(key, &value);
             self.leaf_current.push(key, value, fresh_projected);
@@ -946,7 +973,7 @@ impl<'a> StreamingTreeBuilder<'a> {
                         None
                     }
                 } else {
-                    let split = choose_balanced_leaf_split(&combined, self.compact_v5)?;
+                    let split = choose_balanced_leaf_split(&combined, self.compact_v5, self.colocate_v6)?;
                     let left_summary = self.emit_leaf_page(&combined[..split])?;
                     let right_summary = self.emit_leaf_page(&combined[split..])?;
                     self.push_to_branch(0, left_summary)?;
@@ -1604,11 +1631,21 @@ fn branch_children_encoded_bytes(children: &[ChildSummary], compact_v3: bool) ->
     encoded_branch_page_bytes_for_format(compact_v3, fences.len(), |i| fences[i])
 }
 
+#[inline]
+fn is_colocated_owner_anchor_pair(prev: &DbKey, cur: &DbKey) -> bool {
+    prev.tag == KeyTag::FlatAccount
+        && cur.tag == KeyTag::StorageMerkleAnchor
+        && cur.path.len() == 64
+        && prev.path == cur.path
+}
+
 fn choose_balanced_leaf_split(
     entries: &[(DbKey, Vec<u8>)],
     compact_v5: bool,
+    colocate_v6: bool,
 ) -> Result<usize, BulkError> {
-    let mut best: Option<(usize, usize)> = None;
+    let mut best_safe: Option<(usize, usize)> = None;
+    let mut best_any: Option<(usize, usize)> = None;
     for split in 1..entries.len() {
         let left_bytes = data_entries_encoded_bytes(&entries[..split], compact_v5);
         if left_bytes > PAGE_SIZE {
@@ -1617,16 +1654,22 @@ fn choose_balanced_leaf_split(
         let right_bytes = data_entries_encoded_bytes(&entries[split..], compact_v5);
         if right_bytes <= PAGE_SIZE {
             let max_side = left_bytes.max(right_bytes);
-            match best {
-                None => best = Some((max_side, split)),
-                Some((best_max, _)) if max_side < best_max => best = Some((max_side, split)),
-                _ => {}
+            if best_any.is_none_or(|(best_max, _)| max_side < best_max) {
+                best_any = Some((max_side, split));
+            }
+            let breaks_pair = colocate_v6
+                && is_colocated_owner_anchor_pair(&entries[split - 1].0, &entries[split].0);
+            if !breaks_pair && best_safe.is_none_or(|(best_max, _)| max_side < best_max) {
+                best_safe = Some((max_side, split));
             }
         }
     }
-    best.map(|(_, s)| s).ok_or(BulkError::Page(PageError::PageOverflow {
-        needed: data_entries_encoded_bytes(entries, compact_v5),
-    }))
+    best_safe
+        .or(best_any)
+        .map(|(_, s)| s)
+        .ok_or(BulkError::Page(PageError::PageOverflow {
+            needed: data_entries_encoded_bytes(entries, compact_v5),
+        }))
 }
 
 fn choose_balanced_branch_split(

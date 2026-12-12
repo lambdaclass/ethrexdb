@@ -92,7 +92,7 @@ fn oracle_world_state_root(
 
 fn dummy_summary(tag: u64) -> SubtreeSummary {
     SubtreeSummary::BranchAt {
-        branch_path: NibblePath::empty(),
+        branch_path: ethrexdb::CompactPath::empty(),
         branch_ref: MptChildRef::Hash(hash_tag(b"m19_sum", tag)),
     }
 }

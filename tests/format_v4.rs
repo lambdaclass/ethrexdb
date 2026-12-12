@@ -92,7 +92,7 @@ fn format_v4_root_page_and_compact_wire_tag5_roundtrip_and_rejections() {
     ));
 
     // Compact `wire tag 5` roundtrip & size savings vs `wire tag 4`!
-    let parent_path = NibblePath::from_nibbles(&[0xa, 0x3, 0xf]).unwrap();
+    let parent_path = ethrexdb::CompactPath::from_nibbles(&[0xa, 0x3, 0xf]).unwrap();
     let children: [SubtreeSummary; 16] = std::array::from_fn(|i| {
         if i == 0 {
             SubtreeSummary::Empty

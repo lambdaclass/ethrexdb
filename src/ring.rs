@@ -233,17 +233,32 @@ impl CommitOverlay {
         for ((_, p), v) in &self.storage_anchors_colocated {
             total += 32 + p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
         }
-        // Milestone 36 + 37: Account for decoded `Arc<[SubtreeSummary; 16]>` side caches and
-        // `D = 3` `SplitBranch16` entries retained in `state_anchors_l3` so `overlay_budget_bytes`
-        // accurately bounds heap memory without storing redundant `D = 3` entries in
-        // `state_anchors_decoded`.
+        // Milestone 36 + 37 + 46: Accurately account for decoded `SubtreeSummary` side caches and
+        // `D = 3` `SplitBranch16` entries (`80 B × 16 = 1,280 B` child array + `Arc` + entry =
+        // `1,344`/`1,376 B` per true `SplitBranch16`, and `128`/`160 B` for non-split entries).
         let l3_splits = self
             .state_anchors_l3
             .iter()
             .filter(|(_, s)| s.inline_children().is_some())
             .count();
-        total += (l3_splits + self.state_anchors_decoded.len()) * 1856;
-        total += self.storage_anchors_decoded.len() * 1888;
+        let l3_non_splits = self.state_anchors_l3.len() - l3_splits;
+        let state_dec_splits = self
+            .state_anchors_decoded
+            .values()
+            .filter(|s| s.inline_children().is_some())
+            .count();
+        let state_dec_non_splits = self.state_anchors_decoded.len() - state_dec_splits;
+        let stor_dec_splits = self
+            .storage_anchors_decoded
+            .values()
+            .filter(|(_, s)| s.inline_children().is_some())
+            .count();
+        let stor_dec_non_splits = self.storage_anchors_decoded.len() - stor_dec_splits;
+        total += l3_splits * 1384
+            + l3_non_splits * 88
+            + state_dec_splits * 1448
+            + state_dec_non_splits * 152;
+        total += stor_dec_splits * 1488 + stor_dec_non_splits * 192;
         total += self.account_anchor_locs.len() * 40;
         total
     }

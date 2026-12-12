@@ -1729,6 +1729,11 @@ struct DbInner {
     /// 2-slot `(cur, prev)` Format v2 `D = 3` state anchor cache eliminating the ~8–10 ms
     /// 4,096-anchor reload whenever `CheckpointActor` flips `base_disk -> new_disk` concurrently!
     v2_anchor_cache: RwLock<V2AnchorCacheSlots>,
+    /// Milestone 46: Single-slot lock-free `(tip_block, disk_physical_root, Arc<[SubtreeSummary; 256]>)`
+    /// cache (~20 KiB) so linear blocks only re-hash `D = 2` buckets modified by THIS block's
+    /// `state_anchors_l3` (~55 vs ~250 Keccaks on Core 0 = 4.5× fewer!), with zero per-overlay
+    /// memory overhead and automatic invalidation on reorgs, rollbacks, checkpoints, & legacy commits!
+    tip_l2_cache: arc_swap::ArcSwapOption<CachedTipL2>,
     /// Persistent parallel merkleization & background overlap worker pool (Format v2–v4).
     v2_pool: Option<Arc<V2WorkerPool>>,
     /// Milestone 17 / 25: 4-sharded disjoint `spawned-concurrency` session actors partitioned by
@@ -3177,6 +3182,7 @@ impl Database {
             jump_table: ArcSwap::from_pointee((initial_jump, None)),
             merkle_jump_table: ArcSwap::from_pointee((initial_merkle_jump, None)),
             v2_anchor_cache: RwLock::new((None, None)),
+            tip_l2_cache: arc_swap::ArcSwapOption::empty(),
             v2_pool,
             v2_session_shards: v2_session_shards.clone(),
             v2_session_ingress,
@@ -5437,6 +5443,7 @@ impl Database {
                         // Admit overlay atomically while holding `pub_lock -> coord_lock`!
                         let overlay = Arc::clone(overlay);
                         let (_, seal_hash) = self.inner.ring.append_overlay(overlay)?;
+                        self.inner.tip_l2_cache.store(None);
                         coord.last_committed = Some((diff.parent, diff.block));
 
                         if async_auto {
@@ -5650,11 +5657,19 @@ impl Database {
                 let b_snap = bundle.snap.clone();
                 let b_anchor_cache = Arc::clone(&bundle.anchor_cache);
                 let b_l3 = Arc::clone(&bundle.l3_overrides);
-                let (overlay, sroots, dbuckets, telemetry) = build_v2_inline_merkle_overlay(
+                let snap_phys_root = b_snap.published.disk.physical_root;
+                let parent_l2 = self
+                    .inner
+                    .tip_l2_cache
+                    .load_full()
+                    .filter(|e| e.block == b_snap.block() && e.physical_root == snap_phys_root)
+                    .map(|e| (e.block.state_root, Arc::clone(&e.level2)));
+                let (overlay, sroots, dbuckets, telemetry, next_l2) = build_v2_inline_merkle_overlay(
                     &update,
                     &b_snap,
                     &b_anchor_cache,
                     Some(&b_l3),
+                    parent_l2.as_ref().map(|(r, l)| (*r, l)),
                     self.inner.v2_pool.as_deref(),
                     Some(bundle),
                     preindexed.take(),
@@ -5665,7 +5680,15 @@ impl Database {
                         budget,
                     }));
                 }
-                cached_build = Some((update.parent, Arc::new(overlay), sroots, dbuckets, telemetry));
+                cached_build = Some((
+                    update.parent,
+                    Arc::new(overlay),
+                    sroots,
+                    dbuckets,
+                    telemetry,
+                    snap_phys_root,
+                    next_l2,
+                ));
             }
         }
 
@@ -5702,7 +5725,7 @@ impl Database {
 
                 if async_auto && cur.rollback_floor >= self.inner.config.max_pending_sealed {
                     (None, Some(None))
-                } else if let Some((norm_parent, ref overlay, _, _, _)) = cached_build
+                } else if let Some((norm_parent, ref overlay, _, _, _, _, _)) = cached_build
                     && norm_parent == head
                 {
                     if budget > 0 && overlay.approx_bytes > budget {
@@ -5719,10 +5742,15 @@ impl Database {
                     {
                         (None, Some(Some(overlay.approx_bytes)))
                     } else {
-                        let (_, overlay, sroots, dbuckets, telemetry) =
+                        let (_, overlay, sroots, dbuckets, telemetry, snap_phys_root, next_l2) =
                             cached_build.take().expect("matched cached_build");
                         let block = overlay.block;
                         let (_, seal_hash) = self.inner.ring.append_overlay(overlay)?;
+                        self.inner.tip_l2_cache.store(Some(Arc::new(CachedTipL2 {
+                            block,
+                            physical_root: snap_phys_root,
+                            level2: next_l2,
+                        })));
                         coord.last_committed = Some((update.parent, block));
                         final_block = block;
                         final_storage_roots = sroots;
@@ -5793,11 +5821,19 @@ impl Database {
                 if snap.v2_anchors.is_none() {
                     snap.v2_anchors = Some(Arc::clone(&anchor_cache));
                 }
-                let (overlay, sroots, dbuckets, telemetry) = build_v2_inline_merkle_overlay(
+                let snap_phys_root = snap.published.disk.physical_root;
+                let parent_l2 = self
+                    .inner
+                    .tip_l2_cache
+                    .load_full()
+                    .filter(|e| e.block == snap.block() && e.physical_root == snap_phys_root)
+                    .map(|e| (e.block.state_root, Arc::clone(&e.level2)));
+                let (overlay, sroots, dbuckets, telemetry, next_l2) = build_v2_inline_merkle_overlay(
                     &update,
                     &snap,
                     &anchor_cache,
                     None,
+                    parent_l2.as_ref().map(|(r, l)| (*r, l)),
                     self.inner.v2_pool.as_deref(),
                     spec_bundle.as_mut(),
                     preindexed.take(),
@@ -5808,7 +5844,15 @@ impl Database {
                         budget,
                     }));
                 }
-                cached_build = Some((snap_head, Arc::new(overlay), sroots, dbuckets, telemetry));
+                cached_build = Some((
+                    snap_head,
+                    Arc::new(overlay),
+                    sroots,
+                    dbuckets,
+                    telemetry,
+                    snap_phys_root,
+                    next_l2,
+                ));
             }
         }
 
@@ -6399,6 +6443,7 @@ impl Database {
         }
         let head = self.inner.ring.rollback(depth)?;
         if depth > 0 {
+            self.inner.tip_l2_cache.store(None);
             let cur = self.inner.ring.load();
             coord.last_committed = if cur.tip > 0 {
                 let ov = &cur.overlays[cur.tip - 1];
@@ -8243,7 +8288,7 @@ impl ReadSnapshot {
                                     }
                                     SubtreeSummary::SingleLeaf { key, .. } => {
                                         need_slot_scan = false;
-                                        if *key == sp {
+                                        if key.to_nibble_path() == sp {
                                             value = self.storage(account, slot)?.unwrap_or(U256::ZERO);
                                         }
                                         break;
@@ -13737,16 +13782,17 @@ fn update_storage_prefix_adaptive(
             }) = existing
             && (sorted_muts.len() < thresh || depth >= max_d)
         {
+            let base_key_np = base_key.to_nibble_path();
             let mut merged: Vec<(NibblePath, Vec<u8>)> =
                 Vec::with_capacity(sorted_muts.len() + 1);
             let mut base_emitted = false;
             let mut buf = [0u8; 33];
             for &(mp, mv) in sorted_muts {
-                if !base_emitted && *base_key < mp {
-                    merged.push((*base_key, base_rlp.to_vec()));
+                if !base_emitted && base_key_np < mp {
+                    merged.push((base_key_np, base_rlp.to_vec()));
                     base_emitted = true;
                 }
-                if !base_emitted && *base_key == mp {
+                if !base_emitted && base_key_np == mp {
                     base_emitted = true;
                 }
                 if let Some(v) = mv {
@@ -13755,7 +13801,7 @@ fn update_storage_prefix_adaptive(
                 }
             }
             if !base_emitted {
-                merged.push((*base_key, base_rlp.to_vec()));
+                merged.push((base_key_np, base_rlp.to_vec()));
             }
             let summary = crate::merkle_v2::compute_summary_from_sorted_flat(&merged);
             if depth == 0 {
@@ -14090,15 +14136,16 @@ fn update_state_prefix_adaptive(
             }) = existing
             && (sorted_muts.len() < thresh || depth >= max_d)
         {
+            let base_key_np = base_key.to_nibble_path();
             let mut merged: Vec<(NibblePath, Vec<u8>)> =
                 Vec::with_capacity(sorted_muts.len() + 1);
             let mut base_emitted = false;
             for &(mp, mv) in sorted_muts {
-                if !base_emitted && *base_key < mp {
-                    merged.push((*base_key, base_rlp.to_vec()));
+                if !base_emitted && base_key_np < mp {
+                    merged.push((base_key_np, base_rlp.to_vec()));
                     base_emitted = true;
                 }
-                if !base_emitted && *base_key == mp {
+                if !base_emitted && base_key_np == mp {
                     base_emitted = true;
                 }
                 if let Some(acct) = mv {
@@ -14106,7 +14153,7 @@ fn update_state_prefix_adaptive(
                 }
             }
             if !base_emitted {
-                merged.push((*base_key, base_rlp.to_vec()));
+                merged.push((base_key_np, base_rlp.to_vec()));
             }
             let summary = crate::merkle_v2::compute_summary_from_sorted_flat(&merged);
             if depth == DEFAULT_STATE_ANCHOR_DEPTH {
@@ -14179,18 +14226,27 @@ fn update_state_prefix_adaptive(
     }
 }
 
+struct CachedTipL2 {
+    block: BlockId,
+    physical_root: PageRef,
+    level2: Arc<[SubtreeSummary; 256]>,
+}
+
 type CachedV2Build = (
     BlockId,
     Arc<CommitOverlay>,
     Vec<(AccountHash, H256)>,
     usize,
     V2SessionTelemetry,
+    PageRef,
+    Arc<[SubtreeSummary; 256]>,
 );
 type V2OverlayBuild = (
     CommitOverlay,
     Vec<(AccountHash, H256)>,
     usize,
     V2SessionTelemetry,
+    Arc<[SubtreeSummary; 256]>,
 );
 
 #[derive(Clone, Debug)]
@@ -19039,11 +19095,13 @@ impl PreIndexedBlockUpdate {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_v2_inline_merkle_overlay(
     update: &FlatBlockUpdate,
     snap: &ReadSnapshot,
     anchor_cache: &V2StateAnchorCache,
     preloaded_l3: Option<&HashMap<usize, SubtreeSummary, FastBuildHasher>>,
+    parent_l2: Option<(H256, &Arc<[SubtreeSummary; 256]>)>,
     v2_pool: Option<&V2WorkerPool>,
     mut spec_bundle: Option<&mut SpeculativeBundle>,
     preindexed: Option<PreIndexedBlockUpdate>,
@@ -22350,11 +22408,14 @@ fn build_v2_inline_merkle_overlay(
         state_anchors_l3.push((b_idx, summary));
     }
 
-    // Dirty-only layered upper bubbling (`D=3 -> 2 -> 1 -> 0`) using the flattened 32 KiB
-    // `[Option<&SubtreeSummary>; 4096]` stack table — ZERO `HashMap` clones, ZERO per-block
-    // `state_anchors_l2` allocations/clones, and ZERO B+ tree lookups!
-    let state_root =
-        anchor_cache.compute_root_with_layered_overrides(base_l3_overrides, &state_anchors_l3);
+    // Milestone 46: Incremental `D = 2` state-root bubbling using the cached tip `parent_l2`
+    // (`~55` dirty `D = 2` Keccaks instead of `~250` on linear tip commits = 4.5× fewer!),
+    // falling back seamlessly to full `anchor_cache.level2` on checkpoint flips/reorgs/restarts!
+    let (state_root, next_l2) = anchor_cache.compute_root_and_l2_with_parent(
+        base_l3_overrides,
+        &state_anchors_l3,
+        parent_l2,
+    );
     let block = BlockId {
         number: update.block_number,
         hash: update.block_hash,
@@ -22386,7 +22447,7 @@ fn build_v2_inline_merkle_overlay(
     };
     overlay.approx_bytes = overlay.estimate_bytes();
     telemetry.publish_us = t_publish.elapsed().as_micros() as u64;
-    Ok((overlay, updated_storage_roots, dirty_bucket_count, telemetry))
+    Ok((overlay, updated_storage_roots, dirty_bucket_count, telemetry, next_l2))
 }
 
 // ============================================================================

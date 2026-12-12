@@ -366,7 +366,7 @@ fn milestone20_slot_guided_merkle_root_anchor_warming_populates_d4_and_d0_to_d2(
 
 fn dummy_summary(tag: u64) -> SubtreeSummary {
     SubtreeSummary::BranchAt {
-        branch_path: NibblePath::empty(),
+        branch_path: ethrexdb::CompactPath::empty(),
         branch_ref: MptChildRef::Hash(hash_tag(b"m20b_sum", tag)),
     }
 }

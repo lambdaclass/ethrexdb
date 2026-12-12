@@ -29,7 +29,7 @@ fn synth_summary(seed: u64) -> SubtreeSummary {
     let mut buf = [0u8; 8];
     buf.copy_from_slice(&seed.to_le_bytes());
     SubtreeSummary::BranchAt {
-        branch_path: NibblePath::empty(),
+        branch_path: ethrexdb::CompactPath::empty(),
         branch_ref: MptChildRef::Hash(keccak256(&buf)),
     }
 }

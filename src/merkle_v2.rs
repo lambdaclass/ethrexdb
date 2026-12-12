@@ -25,7 +25,9 @@ use crate::codec::{
     AccountState, CodecError, rlp_decode_bytes, rlp_decode_list, rlp_encode_u256_stack,
 };
 use crate::keccak_simd::keccak256_batch;
-use crate::key::{AccountHash, EMPTY_TRIE_HASH, H256, NibblePath, SlotHash, U256, keccak256};
+use crate::key::{
+    AccountHash, CompactPath, EMPTY_TRIE_HASH, H256, NibblePath, SlotHash, U256, keccak256,
+};
 use crate::page::PageRef;
 
 /// Default upper anchor depth for the Format v2 state trie (`D = 3` -> `4,096` prefix buckets,
@@ -168,8 +170,8 @@ impl InlineBranchNode {
 ///
 /// Stores up to `38` bytes inline with ZERO heap allocation (covering **100%** of all Ethereum
 /// storage slot RLP payloads, which are `<= 33` bytes!) and falls back to compact `Box<[u8]>` for
-/// longer account RLPs (`70..=110` bytes). Fits completely inside [`SubtreeSummary`]'s existing
-/// `112`-byte enum footprint (`sizeof(SubtreeSummary)` stays `<= 112` bytes!).
+/// longer account RLPs (`70..=110` bytes). Fits completely inside [`SubtreeSummary`]'s compact
+/// `80`-byte enum footprint (`sizeof(SubtreeSummary)` stays `<= 80` bytes!).
 #[derive(Clone, Debug)]
 pub struct SmallRlp(SmallRlpRepr);
 
@@ -279,13 +281,13 @@ pub enum SubtreeSummary {
     Empty,
     /// Exactly 1 live key `(full_64_nibble_key, canonical_value_rlp)` under this prefix.
     SingleLeaf {
-        key: NibblePath,
+        key: CompactPath,
         value_rlp: SmallRlp,
     },
     /// At least 2 live keys under this prefix whose topmost Ethereum MPT Branch sits at
     /// `branch_path` (`branch_path.len() >= prefix.len()`) with exact Branch reference `branch_ref`.
     BranchAt {
-        branch_path: NibblePath,
+        branch_path: CompactPath,
         branch_ref: MptChildRef,
     },
     /// Adaptive split marker: identical MPT semantics to `BranchAt`, AND signals that this
@@ -293,7 +295,7 @@ pub enum SubtreeSummary {
     /// maintain independent `Tag 4` / `Tag 5` `SubtreeSummary` anchors in `merkle_root` (v4/v5/v6)
     /// or `physical_root` (v2/v3) for O(1) incremental updates.
     SplitBranchAt {
-        branch_path: NibblePath,
+        branch_path: CompactPath,
         branch_ref: MptChildRef,
     },
     /// Format v6 (`FORMAT_MAJOR_V6 = 6`) co-located leaf-split marker (`wire tag 6`, `ctag = 4`
@@ -301,7 +303,7 @@ pub enum SubtreeSummary {
     /// leaf-level `SplitBranch16` anchor lives **CO-LOCATED inside `physical_root`** right next
     /// to its `FlatAccount` / `FlatStorage` rows on the same `DataV5` leaf page!
     CoLocatedSplitBranchAt {
-        branch_path: NibblePath,
+        branch_path: CompactPath,
         branch_ref: MptChildRef,
     },
     /// Inline-16 adaptive split anchor (wire tag `4`): identical MPT semantics to `BranchAt` /
@@ -311,13 +313,13 @@ pub enum SubtreeSummary {
     ///
     /// Eliminates ALL 15 sibling anchor B+ tree lookups on every incremental dirty update!
     SplitBranch16 {
-        branch_path: NibblePath,
+        branch_path: CompactPath,
         branch_ref: MptChildRef,
         children: Arc<[SubtreeSummary; 16]>,
     },
 }
 
-const _: () = assert!(std::mem::size_of::<SubtreeSummary>() <= 112);
+const _: () = assert!(std::mem::size_of::<SubtreeSummary>() <= 80);
 
 impl SubtreeSummary {
     #[inline]
@@ -746,7 +748,7 @@ impl SubtreeSummary {
                         actual: input.len(),
                     });
                 }
-                let key = NibblePath::from_packed_checked(&input[1..33], 64)
+                let key = CompactPath::from_packed_checked(&input[1..33], 64)
                     .map_err(|_| CodecError::MalformedRlp("invalid SingleLeaf key"))?;
                 let rlp_len = u16::from_le_bytes([input[33], input[34]]) as usize;
                 let expected = 35 + rlp_len;
@@ -786,7 +788,7 @@ impl SubtreeSummary {
                         actual: input.len(),
                     });
                 }
-                let branch_path = NibblePath::from_packed_checked(&input[2..ref_off], plen)
+                let branch_path = CompactPath::from_packed_checked(&input[2..ref_off], plen)
                     .map_err(|_| CodecError::MalformedRlp("invalid BranchAt path"))?;
                 let tag = input[ref_off];
                 let (branch_ref, mut pos) = if tag == 0 {
@@ -1006,7 +1008,7 @@ impl SubtreeSummary {
         match self {
             Self::Empty => MptChildRef::Empty,
             Self::SingleLeaf { key, value_rlp } => {
-                encode_leaf_mpt_ref(&key.slice(child_depth, 64), value_rlp)
+                encode_leaf_compact_mpt_ref(&key.slice(child_depth, 64), value_rlp)
             }
             Self::BranchAt {
                 branch_path,
@@ -1030,7 +1032,7 @@ impl SubtreeSummary {
                     *branch_ref
                 } else {
                     let ext_nibbles = branch_path.slice(child_depth, branch_path.len());
-                    encode_extension_mpt_ref(&ext_nibbles, *branch_ref)
+                    encode_extension_compact_mpt_ref(&ext_nibbles, *branch_ref)
                 }
             }
         }
@@ -1105,7 +1107,8 @@ fn resolve_16_children_simd(
             SubtreeSummary::SingleLeaf { key, value_rlp } => {
                 if value_rlp.len() <= 200 {
                     let rem = key.slice(child_depth, 64);
-                    let (start, end) = encode_leaf_rlp_into(&rem, value_rlp, &mut slabs[pending_len]);
+                    let (start, end) =
+                        encode_leaf_rlp_compact_into(&rem, value_rlp, &mut slabs[pending_len]);
                     let len = end - start;
                     if len < 32 {
                         let mut bytes = [0u8; 31];
@@ -1119,7 +1122,8 @@ fn resolve_16_children_simd(
                         pending_len += 1;
                     }
                 } else {
-                    branch.children[i] = encode_leaf_mpt_ref(&key.slice(child_depth, 64), value_rlp);
+                    branch.children[i] =
+                        encode_leaf_compact_mpt_ref(&key.slice(child_depth, 64), value_rlp);
                 }
             }
             SubtreeSummary::BranchAt {
@@ -1145,7 +1149,8 @@ fn resolve_16_children_simd(
                 } else {
                     let ext_nibbles = branch_path.slice(child_depth, branch_path.len());
                     let mut tmp = [0u8; 96];
-                    let (start, end) = encode_extension_rlp_into(&ext_nibbles, *branch_ref, &mut tmp);
+                    let (start, end) =
+                        encode_extension_rlp_compact_into(&ext_nibbles, *branch_ref, &mut tmp);
                     let len = end - start;
                     if len < 32 {
                         let mut bytes = [0u8; 31];
@@ -1221,7 +1226,7 @@ pub(crate) fn combine_child_refs_batch(
                     let mut bytes = [0u8; 31];
                     bytes[..len].copy_from_slice(&buf[start..end]);
                     out[g_idx] = SubtreeSummary::BranchAt {
-                        branch_path: *prefix,
+                        branch_path: CompactPath::from_mpt_path(*prefix),
                         branch_ref: MptChildRef::Inline {
                             len: len as u8,
                             bytes,
@@ -1245,7 +1250,7 @@ pub(crate) fn combine_child_refs_batch(
         keccak256_batch(&refs, &mut hashes);
         for (&(g_idx, prefix, _, _), h) in pending_meta.iter().zip(hashes) {
             out[g_idx] = SubtreeSummary::BranchAt {
-                branch_path: prefix,
+                branch_path: CompactPath::from_mpt_path(prefix),
                 branch_ref: MptChildRef::Hash(h),
             };
         }
@@ -1268,12 +1273,12 @@ pub fn compute_summary_from_sorted_flat(entries: &[(NibblePath, Vec<u8>)]) -> Su
     match entries.len() {
         0 => SubtreeSummary::Empty,
         1 => SubtreeSummary::SingleLeaf {
-            key: entries[0].0,
+            key: CompactPath::from_mpt_path(entries[0].0),
             value_rlp: SmallRlp::from_slice(&entries[0].1),
         },
         2 => {
             let lcp = entries[0].0.common_prefix_len(&entries[1].0);
-            let branch_path = entries[0].0.slice(0, lcp);
+            let branch_path = CompactPath::from_mpt_path(entries[0].0.slice(0, lcp));
             let branch_ref = compute_branch_ref_sorted(entries, lcp);
             SubtreeSummary::BranchAt {
                 branch_path,
@@ -1282,7 +1287,7 @@ pub fn compute_summary_from_sorted_flat(entries: &[(NibblePath, Vec<u8>)]) -> Su
         }
         n => {
             let lcp = entries[0].0.common_prefix_len(&entries[n - 1].0);
-            let branch_path = entries[0].0.slice(0, lcp);
+            let branch_path = CompactPath::from_mpt_path(entries[0].0.slice(0, lcp));
             let leaf_refs = precompute_flat_leaf_refs_simd(entries);
             let branch_ref = compute_branch_ref_prehashed(
                 entries.len(),
@@ -1389,7 +1394,7 @@ fn compute_summary_from_sorted_accounts_large(
         let branch_ref = compute_branch_ref_prehashed(n, |i| &entries[i].0, &sc.leaf_refs, 0, n, lcp);
         sc.maybe_shrink();
         SubtreeSummary::BranchAt {
-            branch_path,
+            branch_path: CompactPath::from_mpt_path(branch_path),
             branch_ref,
         }
     };
@@ -1407,7 +1412,7 @@ fn compute_summary_from_sorted_slots_large(
     entries: &[(NibblePath, U256)],
     lcp: usize,
 ) -> SubtreeSummary {
-    let branch_path = entries[0].0.slice(0, lcp);
+    let branch_path = CompactPath::from_mpt_path(entries[0].0.slice(0, lcp));
     let n = entries.len();
     let run_with_scratch = |sc: &mut MerkleSimdScratch| -> SubtreeSummary {
         sc.leaf_refs.clear();
@@ -1474,12 +1479,12 @@ pub fn compute_summary_from_sorted_accounts(entries: &[(NibblePath, AccountState
     match entries.len() {
         0 => SubtreeSummary::Empty,
         1 => SubtreeSummary::SingleLeaf {
-            key: entries[0].0,
+            key: CompactPath::from_mpt_path(entries[0].0),
             value_rlp: SmallRlp::from_vec(entries[0].1.encode_rlp()),
         },
         2 => {
             let lcp = entries[0].0.common_prefix_len(&entries[1].0);
-            let branch_path = entries[0].0.slice(0, lcp);
+            let branch_path = CompactPath::from_mpt_path(entries[0].0.slice(0, lcp));
             let branch_ref = compute_branch_ref_sorted_accounts(entries, lcp);
             SubtreeSummary::BranchAt {
                 branch_path,
@@ -1488,7 +1493,7 @@ pub fn compute_summary_from_sorted_accounts(entries: &[(NibblePath, AccountState
         }
         n if n <= 64 => {
             let lcp = entries[0].0.common_prefix_len(&entries[n - 1].0);
-            let branch_path = entries[0].0.slice(0, lcp);
+            let branch_path = CompactPath::from_mpt_path(entries[0].0.slice(0, lcp));
             let mut leaf_refs = [MptChildRef::Empty; 64];
             precompute_account_leaf_refs_simd_stack(entries, &mut leaf_refs[..n]);
             let branch_ref = compute_branch_ref_prehashed(
@@ -1522,13 +1527,13 @@ pub fn compute_summary_from_sorted_slots(entries: &[(NibblePath, U256)]) -> Subt
             let mut buf = [0u8; 33];
             let rlp = rlp_encode_u256_stack(&entries[0].1, &mut buf);
             SubtreeSummary::SingleLeaf {
-                key: entries[0].0,
+                key: CompactPath::from_mpt_path(entries[0].0),
                 value_rlp: SmallRlp::from_slice(rlp),
             }
         }
         2 => {
             let lcp = entries[0].0.common_prefix_len(&entries[1].0);
-            let branch_path = entries[0].0.slice(0, lcp);
+            let branch_path = CompactPath::from_mpt_path(entries[0].0.slice(0, lcp));
             let branch_ref = compute_branch_ref_sorted_slots(entries, lcp);
             SubtreeSummary::BranchAt {
                 branch_path,
@@ -1537,7 +1542,7 @@ pub fn compute_summary_from_sorted_slots(entries: &[(NibblePath, U256)]) -> Subt
         }
         n if n <= 64 => {
             let lcp = entries[0].0.common_prefix_len(&entries[n - 1].0);
-            let branch_path = entries[0].0.slice(0, lcp);
+            let branch_path = CompactPath::from_mpt_path(entries[0].0.slice(0, lcp));
             let mut leaf_refs = [MptChildRef::Empty; 64];
             precompute_slot_leaf_refs_simd_stack(entries, &mut leaf_refs[..n]);
             let branch_ref = compute_branch_ref_prehashed(
@@ -2030,7 +2035,7 @@ fn combine_child_refs(prefix: NibblePath, children: &[&SubtreeSummary; 16]) -> S
             let child_depth = prefix.len() + 1;
             let branch = resolve_16_children_simd(children, child_depth);
             SubtreeSummary::BranchAt {
-                branch_path: prefix,
+                branch_path: CompactPath::from_mpt_path(prefix),
                 branch_ref: branch.compute_mpt_ref(),
             }
         }
@@ -2092,6 +2097,84 @@ pub fn bucket_index_from_path(path: &NibblePath, depth: usize) -> usize {
 /// Encode `path` using Ethereum Yellow Paper Appendix C Hex-Prefix (HP) compact encoding
 /// into a 33-byte stack buffer (zero heap allocations).
 #[inline]
+fn encode_hp_compact_stack<'a>(path: &CompactPath, is_leaf: bool, buf: &'a mut [u8; 33]) -> &'a [u8] {
+    let n = path.len();
+    let flag: u8 = if is_leaf { 2 } else { 0 };
+    if (n & 1) == 1 {
+        buf[0] = ((flag | 1) << 4) | path.get(0);
+        let pairs = n / 2;
+        for i in 0..pairs {
+            buf[1 + i] = (path.get(1 + i * 2) << 4) | path.get(2 + i * 2);
+        }
+        &buf[..1 + pairs]
+    } else {
+        buf[0] = flag << 4;
+        let pairs = n / 2;
+        for i in 0..pairs {
+            buf[1 + i] = (path.get(i * 2) << 4) | path.get(i * 2 + 1);
+        }
+        &buf[..1 + pairs]
+    }
+}
+
+#[inline]
+fn encode_leaf_rlp_compact_into(
+    remaining_path: &CompactPath,
+    value_rlp: &[u8],
+    dst: &mut [u8],
+) -> (usize, usize) {
+    let mut hp_buf = [0u8; 33];
+    let hp = encode_hp_compact_stack(remaining_path, true, &mut hp_buf);
+    let mut pos = 3usize;
+    pos = write_rlp_bytes(hp, dst, pos);
+    pos = write_rlp_bytes(value_rlp, dst, pos);
+    let start = write_rlp_list_header_prefix(dst, 3, pos - 3);
+    (start, pos)
+}
+
+#[inline]
+fn encode_extension_rlp_compact_into(
+    shared_path: &CompactPath,
+    child: MptChildRef,
+    dst: &mut [u8; 96],
+) -> (usize, usize) {
+    let mut hp_buf = [0u8; 33];
+    let hp = encode_hp_compact_stack(shared_path, false, &mut hp_buf);
+    let mut pos = 3usize;
+    pos = write_rlp_bytes(hp, dst, pos);
+    pos = child.write_rlp_item(dst, pos);
+    let start = write_rlp_list_header_prefix(dst, 3, pos - 3);
+    (start, pos)
+}
+
+#[inline]
+fn encode_leaf_compact_mpt_ref(remaining_path: &CompactPath, value_rlp: &[u8]) -> MptChildRef {
+    let mut hp_buf = [0u8; 33];
+    let hp = encode_hp_compact_stack(remaining_path, true, &mut hp_buf);
+    if value_rlp.len() <= 200 {
+        let mut buf = [0u8; 256];
+        let mut pos = 3usize;
+        pos = write_rlp_bytes(hp, &mut buf, pos);
+        pos = write_rlp_bytes(value_rlp, &mut buf, pos);
+        let start = write_rlp_list_header_prefix(&mut buf, 3, pos - 3);
+        MptChildRef::from_node_rlp(&buf[start..pos])
+    } else {
+        let mut buf = vec![0u8; value_rlp.len() + 64];
+        let mut pos = 3usize;
+        pos = write_rlp_bytes(hp, &mut buf, pos);
+        pos = write_rlp_bytes(value_rlp, &mut buf, pos);
+        let start = write_rlp_list_header_prefix(&mut buf, 3, pos - 3);
+        MptChildRef::from_node_rlp(&buf[start..pos])
+    }
+}
+
+#[inline]
+fn encode_extension_compact_mpt_ref(shared_path: &CompactPath, child: MptChildRef) -> MptChildRef {
+    let mut buf = [0u8; 96];
+    let (start, end) = encode_extension_rlp_compact_into(shared_path, child, &mut buf);
+    MptChildRef::from_node_rlp(&buf[start..end])
+}
+
 fn encode_hp_stack<'a>(path: &NibblePath, is_leaf: bool, buf: &'a mut [u8; 33]) -> &'a [u8] {
     let n = path.len();
     let flag: u8 = if is_leaf { 2 } else { 0 };
@@ -3949,6 +4032,104 @@ impl V2StateAnchorCache {
         combine_children(NibblePath::empty(), &l1_final).to_root_hash()
     }
 
+    /// Milestone 46: Incremental `D = 2` state-root bubbling using the previous tip block's
+    /// cached `parent_l2: Option<&[SubtreeSummary; 256]>`!
+    /// - On linear tip progression (`parent_l2 = Some(prev_l2)`), re-hashes ONLY `D = 2` buckets
+    ///   dirtied by THIS block's `delta_updates` (`~55` vs `~250` = **4.5× fewer Keccak-256 hashes
+    ///   on Core 0!**) while bubbling `D = 1 -> D = 0` over `base_overrides ∪ delta_updates`.
+    /// - On checkpoint flip / reorg / restart (`parent_l2 = None`), rebuilds all dirty `D = 2`
+    ///   buckets from `self.level2` and returns the fresh `Arc<[SubtreeSummary; 256]>` for the
+    ///   next block!
+    pub fn compute_root_and_l2_with_parent<S: std::hash::BuildHasher>(
+        &self,
+        base_overrides: &HashMap<usize, SubtreeSummary, S>,
+        delta_updates: &[(usize, SubtreeSummary)],
+        parent_l2: Option<(H256, &Arc<[SubtreeSummary; 256]>)>,
+    ) -> (H256, Arc<[SubtreeSummary; 256]>) {
+        if delta_updates.is_empty()
+            && let Some((prev_root, prev_l2)) = parent_l2
+        {
+            return (prev_root, Arc::clone(prev_l2));
+        }
+        let mut l2_next: [SubtreeSummary; 256] = match parent_l2 {
+            Some((_, prev)) => (**prev).clone(),
+            None => std::array::from_fn(|i| self.level2[i].clone()),
+        };
+        if base_overrides.is_empty() && delta_updates.is_empty() {
+            return (self.root.to_root_hash(), Arc::new(l2_next));
+        }
+        let mut l3_eff: [Option<&SubtreeSummary>; 4096] = [None; 4096];
+        let mut dirty_l2_bits = [0u64; 4];
+        let mut dirty_l1_mask: u16 = 0;
+        let has_parent_l2 = parent_l2.is_some();
+        for (&b, s) in base_overrides {
+            l3_eff[b] = Some(s);
+            let p2 = b >> 4;
+            dirty_l1_mask |= 1u16 << (p2 >> 4);
+            if !has_parent_l2 {
+                dirty_l2_bits[p2 >> 6] |= 1u64 << (p2 & 63);
+            }
+        }
+        for (b, s) in delta_updates {
+            l3_eff[*b] = Some(s);
+            let p2 = *b >> 4;
+            dirty_l1_mask |= 1u16 << (p2 >> 4);
+            dirty_l2_bits[p2 >> 6] |= 1u64 << (p2 & 63);
+        }
+
+        let mut l2_indices: Vec<usize> = Vec::with_capacity(64);
+        let mut l2_groups: Vec<(NibblePath, [&SubtreeSummary; 16])> = Vec::with_capacity(64);
+        for (word_idx, &word) in dirty_l2_bits.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let p2 = (word_idx << 6) | tz;
+                let prefix = prefix_from_bucket_index(p2, 2);
+                let base = p2 * 16;
+                let children: [&SubtreeSummary; 16] = std::array::from_fn(|c| {
+                    let idx = base + c;
+                    l3_eff[idx].unwrap_or(&self.level3[idx])
+                });
+                l2_indices.push(p2);
+                l2_groups.push((prefix, children));
+            }
+        }
+        if !l2_groups.is_empty() {
+            let mut l2_results = Vec::with_capacity(l2_groups.len());
+            combine_child_refs_batch(&l2_groups, &mut l2_results);
+            for (p2, summary) in l2_indices.into_iter().zip(l2_results) {
+                l2_next[p2] = summary;
+            }
+        }
+
+        let mut l1_final = self.level1.clone();
+        let mut l1_indices: Vec<usize> = Vec::with_capacity(16);
+        let mut l1_groups: Vec<(NibblePath, [&SubtreeSummary; 16])> = Vec::with_capacity(16);
+        let mut l1_bits = dirty_l1_mask;
+        while l1_bits != 0 {
+            let p1 = l1_bits.trailing_zeros() as usize;
+            l1_bits &= l1_bits - 1;
+            let prefix = prefix_from_bucket_index(p1, 1);
+            let base = p1 * 16;
+            let children: [&SubtreeSummary; 16] = std::array::from_fn(|c| &l2_next[base + c]);
+            l1_indices.push(p1);
+            l1_groups.push((prefix, children));
+        }
+        if !l1_groups.is_empty() {
+            let mut l1_results = Vec::with_capacity(l1_groups.len());
+            combine_child_refs_batch(&l1_groups, &mut l1_results);
+            for (p1, summary) in l1_indices.into_iter().zip(l1_results) {
+                l1_final[p1] = summary;
+            }
+        }
+
+        (
+            combine_children(NibblePath::empty(), &l1_final).to_root_hash(),
+            Arc::new(l2_next),
+        )
+    }
+
     /// Incrementally update this cache in-place after a checkpoint publishes `new_root`,
     /// rebubbling ONLY the modified `D = 3` buckets!
     pub fn apply_committed_updates(
@@ -4264,7 +4445,8 @@ fn emit_split_chain_proof(
         if only_nib == target_nib {
             match &children[only_nib] {
                 SubtreeSummary::SingleLeaf { key, value_rlp } => {
-                    let leaf_rlp = encode_leaf_rlp_vec(&key.slice(entry_depth, 64), value_rlp);
+                    let leaf_rlp =
+                        encode_leaf_rlp_vec(&key.slice(entry_depth, 64).to_nibble_path(), value_rlp);
                     if is_root || leaf_rlp.len() >= 32 {
                         out.push(leaf_rlp);
                     }
@@ -4284,7 +4466,8 @@ fn emit_split_chain_proof(
         } else {
             match &children[only_nib] {
                 SubtreeSummary::SingleLeaf { key, value_rlp } => {
-                    let leaf_rlp = encode_leaf_rlp_vec(&key.slice(entry_depth, 64), value_rlp);
+                    let leaf_rlp =
+                        encode_leaf_rlp_vec(&key.slice(entry_depth, 64).to_nibble_path(), value_rlp);
                     if is_root || leaf_rlp.len() >= 32 {
                         out.push(leaf_rlp);
                     }
@@ -4308,7 +4491,7 @@ fn emit_split_chain_proof(
                 } => {
                     if branch_path.len() > entry_depth {
                         let ext_rlp = encode_extension_rlp_vec(
-                            &branch_path.slice(entry_depth, branch_path.len()),
+                            &branch_path.slice(entry_depth, branch_path.len()).to_nibble_path(),
                             *branch_ref,
                         );
                         if is_root || ext_rlp.len() >= 32 {
@@ -4345,7 +4528,8 @@ fn emit_split_chain_proof(
     match &children[target_nib] {
         SubtreeSummary::Empty => {}
         SubtreeSummary::SingleLeaf { key, value_rlp } => {
-            let leaf_rlp = encode_leaf_rlp_vec(&key.slice(child_depth, 64), value_rlp);
+            let leaf_rlp =
+                encode_leaf_rlp_vec(&key.slice(child_depth, 64).to_nibble_path(), value_rlp);
             if leaf_rlp.len() >= 32 {
                 out.push(leaf_rlp);
             }
@@ -4430,7 +4614,8 @@ fn emit_upper_proof(
             let start_depth = if is_root { 0 } else { cur_depth };
             match &children[only_nib] {
                 SubtreeSummary::SingleLeaf { key, value_rlp } => {
-                    let leaf_rlp = encode_leaf_rlp_vec(&key.slice(start_depth, 64), value_rlp);
+                    let leaf_rlp =
+                        encode_leaf_rlp_vec(&key.slice(start_depth, 64).to_nibble_path(), value_rlp);
                     if is_root || leaf_rlp.len() >= 32 {
                         out.push(leaf_rlp);
                     }
@@ -4454,7 +4639,7 @@ fn emit_upper_proof(
                 } => {
                     if branch_path.len() > start_depth {
                         let ext_rlp = encode_extension_rlp_vec(
-                            &branch_path.slice(start_depth, branch_path.len()),
+                            &branch_path.slice(start_depth, branch_path.len()).to_nibble_path(),
                             *branch_ref,
                         );
                         if is_root || ext_rlp.len() >= 32 {
@@ -4496,7 +4681,8 @@ fn emit_upper_proof(
     if cur_depth < 2 {
         match &children[target_nib] {
             SubtreeSummary::SingleLeaf { key, value_rlp } => {
-                let leaf_rlp = encode_leaf_rlp_vec(&key.slice(child_depth, 64), value_rlp);
+                let leaf_rlp =
+                    encode_leaf_rlp_vec(&key.slice(child_depth, 64).to_nibble_path(), value_rlp);
                 if leaf_rlp.len() >= 32 {
                     out.push(leaf_rlp);
                 }
@@ -4522,7 +4708,8 @@ fn emit_upper_proof(
                         out,
                     );
                 } else {
-                    let bp3 = bucket_index_from_path(branch_path, branch_path.len().min(3));
+                    let bp_np = branch_path.to_nibble_path();
+                    let bp3 = bucket_index_from_path(&bp_np, branch_path.len().min(3));
                     if branch_path.len() >= 3 && bp3 == b3 {
                         emit_split_chain_proof(
                             split_chain,
@@ -4536,7 +4723,7 @@ fn emit_upper_proof(
                     } else if branch_path.len() < 3 {
                         let target_matches_ext = (child_depth..branch_path.len())
                             .all(|i| target.get(i) == branch_path.get(i));
-                        let sub_b2 = bucket_index_from_path(branch_path, 2);
+                        let sub_b2 = bucket_index_from_path(&bp_np, 2);
                         let sub_branch_ref = match &children[target_nib] {
                             SubtreeSummary::BranchAt { branch_ref, .. }
                             | SubtreeSummary::SplitBranchAt { branch_ref, .. }
@@ -4545,7 +4732,7 @@ fn emit_upper_proof(
                             _ => unreachable!(),
                         };
                         let ext_rlp = encode_extension_rlp_vec(
-                            &branch_path.slice(child_depth, branch_path.len()),
+                            &branch_path.slice(child_depth, branch_path.len()).to_nibble_path(),
                             sub_branch_ref,
                         );
                         if ext_rlp.len() >= 32 {
@@ -4577,7 +4764,7 @@ fn emit_upper_proof(
                             _ => unreachable!(),
                         };
                         let ext_rlp = encode_extension_rlp_vec(
-                            &branch_path.slice(child_depth, branch_path.len()),
+                            &branch_path.slice(child_depth, branch_path.len()).to_nibble_path(),
                             sub_branch_ref,
                         );
                         if ext_rlp.len() >= 32 {
@@ -4763,7 +4950,7 @@ mod tests {
             (p, st)
         };
         let single = |p: NibblePath, st: AccountState| SubtreeSummary::SingleLeaf {
-            key: p,
+            key: CompactPath::from_mpt_path(p),
             value_rlp: SmallRlp::from_vec(st.encode_rlp()),
         };
         let (p0, s0) = make_acct("m39-0", 0x1, 0x2, 0x0, 1);

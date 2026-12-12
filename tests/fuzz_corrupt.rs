@@ -335,19 +335,19 @@ fn exhaustive_root_page_v4_single_bit_flip_crc_detection_and_wire_tag5() {
     // Exhaustive truncation + bit-flip fuzzing of Format v4 `wire tag 5` (`encode_v4` / `encode_storage_v4`)!
     let mut children = [const { SubtreeSummary::Empty }; 16];
     children[0] = SubtreeSummary::SingleLeaf {
-        key: NibblePath::from_h256(&keccak256(b"leaf-0")),
+        key: ethrexdb::CompactPath::from_h256(&keccak256(b"leaf-0")),
         value_rlp: ethrexdb::merkle_v2::SmallRlp::from_slice(&[0x81, 0x42]),
     };
     children[7] = SubtreeSummary::SplitBranchAt {
-        branch_path: NibblePath::from_nibbles(&[0x7]).unwrap(),
+        branch_path: ethrexdb::CompactPath::from_nibbles(&[0x7]).unwrap(),
         branch_ref: MptChildRef::Hash(keccak256(b"split-7")),
     };
     children[15] = SubtreeSummary::BranchAt {
-        branch_path: NibblePath::from_nibbles(&[0xF, 0x1]).unwrap(),
+        branch_path: ethrexdb::CompactPath::from_nibbles(&[0xF, 0x1]).unwrap(),
         branch_ref: MptChildRef::Hash(keccak256(b"branch-15")),
     };
     let split16 = SubtreeSummary::SplitBranch16 {
-        branch_path: NibblePath::from_nibbles(&[0x1, 0x2, 0x3]).unwrap(),
+        branch_path: ethrexdb::CompactPath::from_nibbles(&[0x1, 0x2, 0x3]).unwrap(),
         branch_ref: MptChildRef::Hash(keccak256(b"split16-root")),
         children: Arc::new(children),
     };

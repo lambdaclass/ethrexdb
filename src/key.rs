@@ -796,3 +796,292 @@ impl DbKey {
         }
     }
 }
+
+/// Compact 33-byte (`<= 64`-nibble / `<= 32`-byte) nibble path for Ethereum account & storage
+/// MPT summaries ([`crate::merkle_v2::SubtreeSummary`]).
+///
+/// Every Ethereum account hash or storage slot hash is strictly `<= 64` nibbles (`32` bytes), so
+/// storing `[u8; 32]` instead of [`NibblePath`]'s `[u8; 64]` shrinks `SubtreeSummary` from
+/// `112 B -> 80 B` (`-28.6%`) and `[SubtreeSummary; 16]` from `1,792 B -> 1,280 B` (`-512 B` /
+/// `-8` cache lines per `SplitBranch16`!).
+#[derive(Clone, Copy)]
+pub struct CompactPath {
+    len: u8,
+    bytes: [u8; 32],
+}
+
+const _: () = assert!(std::mem::size_of::<CompactPath>() == 33);
+
+impl PartialEq for CompactPath {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        let n = self.packed_len();
+        self.bytes[..n] == other.bytes[..n]
+    }
+}
+
+impl Eq for CompactPath {}
+
+impl std::hash::Hash for CompactPath {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u8(self.len);
+        state.write(&self.bytes[..self.packed_len()]);
+    }
+}
+
+impl Default for CompactPath {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl PartialOrd for CompactPath {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CompactPath {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        let min_len = self.len.min(other.len) as usize;
+        let full_bytes = min_len >> 1;
+        let ord = self.bytes[..full_bytes].cmp(&other.bytes[..full_bytes]);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        if (min_len & 1) == 1 {
+            let a = self.bytes[full_bytes] & 0xf0;
+            let b = other.bytes[full_bytes] & 0xf0;
+            if a != b {
+                return a.cmp(&b);
+            }
+        }
+        self.len.cmp(&other.len)
+    }
+}
+
+impl fmt::Debug for CompactPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CompactPath(len={}, ", self.len)?;
+        for i in 0..self.len() {
+            write!(f, "{:x}", self.get(i))?;
+        }
+        write!(f, ")")
+    }
+}
+
+impl CompactPath {
+    pub const MAX_NIBBLES: usize = 64;
+
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            len: 0,
+            bytes: [0u8; 32],
+        }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub const fn packed_len(&self) -> usize {
+        (self.len as usize).div_ceil(2)
+    }
+
+    #[inline]
+    pub fn packed_bytes(&self) -> &[u8] {
+        &self.bytes[..self.packed_len()]
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> u8 {
+        debug_assert!(idx < self.len as usize);
+        let b = self.bytes[idx >> 1];
+        if (idx & 1) == 0 {
+            b >> 4
+        } else {
+            b & 0x0f
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, nibble: u8) -> Result<(), KeyError> {
+        if nibble > 0x0f {
+            return Err(KeyError::InvalidNibble(nibble));
+        }
+        let idx = self.len as usize;
+        if idx >= Self::MAX_NIBBLES {
+            return Err(KeyError::PathTooLong(idx + 1));
+        }
+        if (idx & 1) == 0 {
+            self.bytes[idx >> 1] = nibble << 4;
+        } else {
+            self.bytes[idx >> 1] |= nibble;
+        }
+        self.len += 1;
+        Ok(())
+    }
+
+    pub fn from_nibbles(nibbles: &[u8]) -> Result<Self, KeyError> {
+        if nibbles.len() > Self::MAX_NIBBLES {
+            return Err(KeyError::PathTooLong(nibbles.len()));
+        }
+        let mut out = Self::empty();
+        for &n in nibbles {
+            out.push(n)?;
+        }
+        Ok(out)
+    }
+
+    #[inline]
+    pub fn from_packed_checked(packed: &[u8], nibble_len: usize) -> Result<Self, KeyError> {
+        if nibble_len > Self::MAX_NIBBLES {
+            return Err(KeyError::PathTooLong(nibble_len));
+        }
+        let expected = nibble_len.div_ceil(2);
+        if packed.len() != expected {
+            return Err(KeyError::InvalidPackedLen {
+                nibbles: nibble_len,
+                expected,
+                actual: packed.len(),
+            });
+        }
+        if (nibble_len & 1) == 1 && (packed[expected - 1] & 0x0f) != 0 {
+            return Err(KeyError::NonZeroOddPadding);
+        }
+        let mut bytes = [0u8; 32];
+        bytes[..expected].copy_from_slice(packed);
+        Ok(Self {
+            len: nibble_len as u8,
+            bytes,
+        })
+    }
+
+    #[inline]
+    pub fn from_h256(h: &H256) -> Self {
+        Self {
+            len: 64,
+            bytes: h.0,
+        }
+    }
+
+    #[inline]
+    pub fn from_account(a: AccountHash) -> Self {
+        Self::from_h256(&a.0)
+    }
+
+    #[inline]
+    pub fn from_nibble_path(p: &NibblePath) -> Result<Self, KeyError> {
+        if p.len() > Self::MAX_NIBBLES {
+            return Err(KeyError::PathTooLong(p.len()));
+        }
+        let mut bytes = [0u8; 32];
+        let n = p.packed_len();
+        bytes[..n].copy_from_slice(p.packed_bytes());
+        Ok(Self { len: p.len, bytes })
+    }
+
+    /// Infallible conversion for validated `<= 64`-nibble Ethereum MPT paths.
+    #[inline]
+    pub fn from_mpt_path(p: NibblePath) -> Self {
+        Self::from_nibble_path(&p).expect("Ethereum MPT path length must be <= 64 nibbles")
+    }
+
+    #[inline]
+    pub fn to_nibble_path(self) -> NibblePath {
+        let mut bytes = [0u8; 64];
+        let n = self.packed_len();
+        bytes[..n].copy_from_slice(&self.bytes[..n]);
+        NibblePath {
+            len: self.len,
+            bytes,
+        }
+    }
+
+    #[inline]
+    pub fn slice(&self, start: usize, end: usize) -> Self {
+        assert!(
+            start <= end && end <= self.len as usize,
+            "CompactPath::slice out of bounds: {start}..{end} (len={})",
+            self.len
+        );
+        let new_len = end - start;
+        if new_len == 0 {
+            return Self::empty();
+        }
+        if (start & 1) == 0 {
+            let byte_start = start >> 1;
+            let byte_count = new_len.div_ceil(2);
+            let mut bytes = [0u8; 32];
+            bytes[..byte_count].copy_from_slice(&self.bytes[byte_start..byte_start + byte_count]);
+            if (new_len & 1) == 1 {
+                bytes[byte_count - 1] &= 0xf0;
+            }
+            Self {
+                len: new_len as u8,
+                bytes,
+            }
+        } else {
+            let mut out = Self::empty();
+            for i in start..end {
+                let nib = self.get(i);
+                let dst = i - start;
+                if (dst & 1) == 0 {
+                    out.bytes[dst >> 1] = nib << 4;
+                } else {
+                    out.bytes[dst >> 1] |= nib;
+                }
+            }
+            out.len = new_len as u8;
+            out
+        }
+    }
+
+    #[inline]
+    pub fn common_prefix_len(&self, other: &Self) -> usize {
+        let min_len = self.len.min(other.len) as usize;
+        let full_bytes = min_len >> 1;
+        for i in 0..full_bytes {
+            let diff = self.bytes[i] ^ other.bytes[i];
+            if diff != 0 {
+                return (i << 1) + usize::from((diff & 0xf0) == 0);
+            }
+        }
+        if (min_len & 1) == 1 && (self.bytes[full_bytes] & 0xf0) != (other.bytes[full_bytes] & 0xf0)
+        {
+            return full_bytes << 1;
+        }
+        min_len
+    }
+}
+
+impl From<CompactPath> for NibblePath {
+    #[inline]
+    fn from(p: CompactPath) -> Self {
+        p.to_nibble_path()
+    }
+}
+
+impl TryFrom<NibblePath> for CompactPath {
+    type Error = KeyError;
+
+    #[inline]
+    fn try_from(p: NibblePath) -> Result<Self, KeyError> {
+        Self::from_nibble_path(&p)
+    }
+}

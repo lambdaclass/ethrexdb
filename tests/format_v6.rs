@@ -4135,3 +4135,358 @@ fn milestone43_bloom_gated_prefix_merges_and_coloc_lower_bound() {
     drop(db_ref);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone44_lockfree_upper_pin_and_zero_alloc_single_child_range_scan() {
+    use ethrexdb::H256;
+    use ethrexdb::cache::S3FifoPageCache;
+    use ethrexdb::io::PageStore;
+    use ethrexdb::io::fault::FaultInjectingMemoryStore;
+    use ethrexdb::key::{DbKey, KeyTag, NibblePath};
+    use ethrexdb::page::PageId;
+    use ethrexdb::tree::{
+        self, TreeOp, collect_keys_leaves_frontier, collect_range_leaves_frontier,
+        prefetch_keys_with_jump, scan_accounts_in_range, scan_range_with_jump,
+    };
+
+    // 1. Direct tree walker parity across H=1 single-leaf root AND multi-level FanOut+BranchV3+DataV5!
+    // (a) H=1 single-leaf root:
+    {
+        let store = FaultInjectingMemoryStore::new();
+        let cache = S3FifoPageCache::new(1024 * 1024);
+        let mut alloc = ethrexdb::alloc::EpochAllocator::new(2);
+        let a1 = test_acct("m44-h1-a1");
+        let a2 = test_acct("m44-h1-a2");
+        let k1 = DbKey::flat_account(a1);
+        let k2 = DbKey::flat_storage(a1, test_slot("m44-h1-s1"));
+        let k3 = DbKey::flat_account(a2);
+        let mut ops = vec![
+            (k1, TreeOp::Put(vec![1u8; 16])),
+            (k2, TreeOp::Put(vec![2u8; 32])),
+            (k3, TreeOp::Put(vec![3u8; 16])),
+        ];
+        ops.sort_by_key(|(k, _)| *k);
+        let empty = ethrexdb::page::encode_data_page_for_format(
+            true,
+            ethrexdb::page::PageRef::new(alloc.alloc_one(0), 0),
+            &[],
+        )
+        .unwrap();
+        let empty_ref = ethrexdb::page::PageRef::new(2, 0);
+        store
+            .write_pages(&[ethrexdb::WritePage {
+                id: empty_ref.id,
+                data: &empty,
+            }])
+            .unwrap();
+        let out = tree::apply_mutations_for_format(
+            empty_ref,
+            alloc.next_id(),
+            &[],
+            &ops,
+            &store,
+            &cache,
+            &mut alloc,
+            1,
+            0,
+            true,
+        )
+        .unwrap();
+        let w_dirty: Vec<ethrexdb::WritePage<'_>> = out
+            .dirty_pages
+            .iter()
+            .map(|(id, data)| ethrexdb::WritePage { id: *id, data })
+            .collect();
+        store.write_pages(&w_dirty).unwrap();
+        let root = out.new_root;
+        let max_id: PageId = alloc.next_id();
+
+        let lo = DbKey {
+            path: NibblePath::from_h256(&H256([0x00; 32])),
+            tag: KeyTag::FlatAccount,
+        };
+        let hi = DbKey {
+            path: NibblePath::from_h256(&H256([0xFF; 32])),
+            tag: KeyTag::StorageMerkleAnchor,
+        };
+        // Cold H=1 scan_range_with_jump + verify cache population!
+        let mut got_all = Vec::new();
+        scan_range_with_jump(root, max_id, lo, hi, &store, &cache, None, |k, v| {
+            got_all.push((k, v.to_vec()));
+        })
+        .unwrap();
+        assert_eq!(got_all.len(), 3);
+        let mut got_accts = Vec::new();
+        scan_accounts_in_range(root, max_id, lo, hi, &store, &cache, None, |k, v| {
+            got_accts.push((k, v.to_vec()));
+        })
+        .unwrap();
+        assert_eq!(got_accts.len(), 2);
+        assert!(got_accts.iter().all(|(k, _)| k.tag == KeyTag::FlatAccount));
+    }
+
+    // (b) Multi-level Format v6 tree (FanOut + L2/L1 BranchV3 + DataV5) with a 700-slot mega-contract
+    //     for `SingleAccountChild::Empty` pruning + single-child fast path + multi-child fallback
+    //     + empty FanOut bucket + `UpperTreePinSnapshot` lock-free reads!
+    let store = FaultInjectingMemoryStore::new();
+    let cache = S3FifoPageCache::new(16 * 1024 * 1024);
+    let mut alloc = ethrexdb::alloc::EpochAllocator::new(2);
+    let mut oracle: BTreeMap<DbKey, Vec<u8>> = BTreeMap::new();
+
+    // Populate buckets 0x10..=0x13 (leaving bucket 0xFE completely empty for FastRangeResult::Empty).
+    let mut mega_acct = [0u8; 32];
+    mega_acct[0] = 0x11;
+    mega_acct[1] = 0x50;
+    let mega_hash = AccountHash(H256(mega_acct));
+    oracle.insert(DbKey::flat_account(mega_hash), vec![0xAA; 48]);
+    for s in 0..700u32 {
+        let mut sb = [0u8; 32];
+        sb[0] = (s >> 8) as u8;
+        sb[1] = (s & 0xFF) as u8;
+        sb[31] = 0x42;
+        oracle.insert(
+            DbKey::flat_storage(mega_hash, SlotHash(H256(sb))),
+            vec![(s & 0xFF) as u8; 32],
+        );
+    }
+    // Add 360 accounts across buckets 0x10, 0x11 (before & after mega_acct), 0x12, 0x13
+    for bucket in [0x10u8, 0x11, 0x12, 0x13] {
+        for i in 0..90u16 {
+            let mut ab = [0u8; 32];
+            ab[0] = bucket;
+            ab[1] = if i < 45 {
+                0x10 + (i as u8)
+            } else {
+                0x80 + ((i - 45) as u8)
+            };
+            ab[2] = (i & 0xFF) as u8;
+            let ah = AccountHash(H256(ab));
+            oracle.insert(DbKey::flat_account(ah), vec![bucket; 36]);
+            for j in 0..3u8 {
+                let mut sb = [0u8; 32];
+                sb[0] = j;
+                sb[31] = (i & 0xFF) as u8;
+                oracle.insert(DbKey::flat_storage(ah, SlotHash(H256(sb))), vec![j + 1; 24]);
+            }
+        }
+    }
+
+    let init = tree::build_initial_fanout_tree(&mut alloc, 0).unwrap();
+    let w_init: Vec<ethrexdb::WritePage<'_>> = init
+        .dirty_pages
+        .iter()
+        .map(|(id, data)| ethrexdb::WritePage { id: *id, data })
+        .collect();
+    store.write_pages(&w_init).unwrap();
+    let ops: Vec<(DbKey, TreeOp)> = oracle
+        .iter()
+        .map(|(k, v)| (*k, TreeOp::Put(v.clone())))
+        .collect();
+    let out = tree::apply_mutations_for_format(
+        init.new_root,
+        alloc.next_id(),
+        &[],
+        &ops,
+        &store,
+        &cache,
+        &mut alloc,
+        1,
+        0,
+        true,
+    )
+    .unwrap();
+    let w_out: Vec<ethrexdb::WritePage<'_>> = out
+        .dirty_pages
+        .iter()
+        .map(|(id, data)| ethrexdb::WritePage { id: *id, data })
+        .collect();
+    store.write_pages(&w_out).unwrap();
+    let root = out.new_root;
+    let max_id: PageId = alloc.next_id();
+
+    // Build PrefixJumpTable + warm ALL upper branches into `UpperTreePinSnapshot`!
+    let jt = tree::build_prefix_jump_table(root, max_id, &store, &cache).unwrap();
+    cache.refresh_upper_pin_snapshot();
+    assert!(
+        cache.upper_pin_snapshot_len() > 0,
+        "expected FanOut / level>=2 branches pinned in UpperTreePinSnapshot"
+    );
+
+    // Helper verifying `scan_range_with_jump` and `scan_accounts_in_range` match `oracle`!
+    let verify_range = |lo: DbKey, hi: DbKey, use_jt: bool, c: &S3FifoPageCache| {
+        let j = if use_jt { Some(&jt) } else { None };
+        let exp_all: Vec<(DbKey, Vec<u8>)> = oracle
+            .range(lo..=hi)
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        let mut got_all = Vec::new();
+        scan_range_with_jump(root, max_id, lo, hi, &store, c, j, |k, v| {
+            got_all.push((k, v.to_vec()));
+        })
+        .unwrap();
+        assert_eq!(got_all, exp_all, "scan_range_with_jump mismatch");
+
+        let exp_accts: Vec<(DbKey, Vec<u8>)> = oracle
+            .range(lo..=hi)
+            .filter(|(k, _)| k.tag == KeyTag::FlatAccount)
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        let mut got_accts = Vec::new();
+        scan_accounts_in_range(root, max_id, lo, hi, &store, c, j, |k, v| {
+            got_accts.push((k, v.to_vec()));
+        })
+        .unwrap();
+        assert_eq!(got_accts, exp_accts, "scan_accounts_in_range mismatch");
+    };
+
+    // Case 1: Empty FanOut bucket (0xFE) -> FastRangeResult::Empty!
+    verify_range(
+        DbKey::flat_account(AccountHash(H256([0xFE; 32]))),
+        DbKey::flat_storage(AccountHash(H256([0xFE; 32])), SlotHash(H256([0xFF; 32]))),
+        false,
+        &cache,
+    );
+
+    // Case 2: Narrow single-leaf storage range inside mega-contract -> FastRangeResult::Leaf (0 Vecs)
+    //         AND `scan_accounts_in_range` triggers `SingleAccountChild::Empty` pruning!
+    {
+        let mut s_lo = [0u8; 32];
+        s_lo[0] = 0x01;
+        s_lo[1] = 0x20;
+        let mut s_hi = [0u8; 32];
+        s_hi[0] = 0x01;
+        s_hi[1] = 0x25;
+        let lo = DbKey::flat_storage(mega_hash, SlotHash(H256(s_lo)));
+        let hi = DbKey::flat_storage(mega_hash, SlotHash(H256(s_hi)));
+        // Cold cache first to confirm cold single-leaf miss populates the exact leaf `CacheKey`!
+        let expected_leaf =
+            collect_keys_leaves_frontier(root, max_id, &[lo], &store, &cache, Some(&jt)).unwrap()
+                [0]
+            .expect("target leaf must exist");
+        let expected_leaf_ckey = ethrexdb::cache::CacheKey {
+            instance_id: store.instance_id(),
+            page_id: expected_leaf.id,
+            birth_generation: expected_leaf.birth_generation,
+        };
+        let cold_cache = S3FifoPageCache::new(16 * 1024 * 1024);
+        assert!(!cold_cache.contains(expected_leaf_ckey));
+        verify_range(lo, hi, false, &cold_cache);
+        assert!(
+            cold_cache.contains(expected_leaf_ckey),
+            "cold single-leaf miss must admit the target leaf into cache"
+        );
+        // Now hot UpperTreePinSnapshot + hot leaf!
+        verify_range(lo, hi, false, &cache);
+        verify_range(lo, hi, true, &cache);
+    }
+
+    // Case 3: Bucket 0x11 full range crossing mega_acct (multi-child fallback + mega storage pruning!)
+    {
+        let mut lo_a = [0u8; 32];
+        lo_a[0] = 0x11;
+        let mut hi_a = [0xFFu8; 32];
+        hi_a[0] = 0x11;
+        let lo = DbKey::flat_account(AccountHash(H256(lo_a)));
+        let hi = DbKey::flat_storage(AccountHash(H256(hi_a)), SlotHash(H256([0xFF; 32])));
+        verify_range(lo, hi, false, &cache);
+        verify_range(lo, hi, true, &cache);
+    }
+
+    // Case 4: Multi-bucket range crossing 0x10..=0x13 (FanOut multi-bucket fallback!)
+    {
+        let mut lo_a = [0u8; 32];
+        lo_a[0] = 0x10;
+        let mut hi_a = [0xFFu8; 32];
+        hi_a[0] = 0x13;
+        let lo = DbKey::flat_account(AccountHash(H256(lo_a)));
+        let hi = DbKey::flat_storage(AccountHash(H256(hi_a)), SlotHash(H256([0xFF; 32])));
+        verify_range(lo, hi, false, &cache);
+        verify_range(lo, hi, true, &cache);
+    }
+
+    // Case 5: `collect_range_leaves_frontier`, `collect_keys_leaves_frontier`, and
+    //         `prefetch_keys_with_jump` parity with `UpperTreePinSnapshot` vs cold cache!
+    let ranges = vec![
+        (
+            DbKey::flat_account(AccountHash(H256([0x10; 32]))),
+            DbKey::flat_storage(AccountHash(H256([0x11; 32])), SlotHash(H256([0xFF; 32]))),
+        ),
+        (
+            DbKey::flat_account(mega_hash),
+            DbKey::flat_storage(mega_hash, SlotHash(H256([0xFF; 32]))),
+        ),
+        (
+            DbKey::flat_account(AccountHash(H256([0xFE; 32]))),
+            DbKey::flat_storage(AccountHash(H256([0xFE; 32])), SlotHash(H256([0xFF; 32]))),
+        ),
+    ];
+    let cold_c2 = S3FifoPageCache::new(16 * 1024 * 1024);
+    for acct_only in [false, true] {
+        let mut l_hot = collect_range_leaves_frontier(
+            root,
+            max_id,
+            &ranges,
+            &store,
+            &cache,
+            Some(&jt),
+            acct_only,
+        )
+        .unwrap();
+        let mut l_cold = collect_range_leaves_frontier(
+            root,
+            max_id,
+            &ranges,
+            &store,
+            &cold_c2,
+            None,
+            acct_only,
+        )
+        .unwrap();
+        l_hot.sort_unstable_by_key(|r| r.id);
+        l_hot.dedup();
+        l_cold.sort_unstable_by_key(|r| r.id);
+        l_cold.dedup();
+        assert_eq!(
+            l_hot, l_cold,
+            "collect_range_leaves_frontier mismatch (acct_only={acct_only})"
+        );
+    }
+
+    let sample_keys: Vec<DbKey> = oracle
+        .keys()
+        .step_by(17)
+        .copied()
+        .chain(std::iter::once(DbKey::flat_account(AccountHash(H256([
+            0xFE; 32
+        ])))))
+        .collect();
+    let k_hot =
+        collect_keys_leaves_frontier(root, max_id, &sample_keys, &store, &cache, Some(&jt))
+            .unwrap();
+    let k_cold =
+        collect_keys_leaves_frontier(root, max_id, &sample_keys, &store, &cold_c2, None).unwrap();
+    assert_eq!(k_hot, k_cold, "collect_keys_leaves_frontier mismatch");
+    assert!(
+        k_hot.last().unwrap().is_none(),
+        "empty FanOut bucket must yield None"
+    );
+
+    let pf_stats = prefetch_keys_with_jump(root, max_id, &sample_keys, &store, &cache, Some(&jt));
+    assert!(pf_stats.cache_hits > 0);
+
+    // Case 6: Corrupt FanOutPage with child level == 255 must be rejected at decode time
+    // (preventing Byzantine parent=255 -> child=255 self-cycles in every walker).
+    let mut bad_fanout = ethrexdb::page::FanOutPage::empty(ethrexdb::page::PageRef::new(99, 1));
+    bad_fanout.children[0x11] = ethrexdb::page::PageRef::new(99, 1);
+    bad_fanout.child_levels[0x11] = u8::MAX;
+    let bad_page = bad_fanout.encode().unwrap();
+    let dec = ethrexdb::page::FanOutPageView::decode(
+        &bad_page,
+        Some(ethrexdb::page::PageRef::new(99, 1)),
+        Some(100),
+    );
+    assert!(
+        matches!(dec, Err(ethrexdb::page::PageError::InvalidTreeLevel(u8::MAX))),
+        "FanOutPageView::decode must reject u8::MAX child level, got {dec:?}"
+    );
+}

@@ -830,6 +830,143 @@ impl ParsedBranch {
             self.children[idx - 1]
         }
     }
+}
+
+/// Zero-allocation classification of `FlatAccount`-bearing children overlapping `[lo, hi]`.
+#[derive(Debug, Clone, Copy)]
+pub enum SingleAccountChild {
+    /// Mathematically zero `KeyTag::FlatAccount` entries can exist in `[lo, hi]` beneath this branch.
+    Empty,
+    /// Exactly one child subtree `(PageRef, child_lo, child_hi)` overlaps `[lo, hi]`.
+    One(PageRef, Option<DbKey>, Option<DbKey>),
+    /// Two or more child subtrees overlap `[lo, hi]` (caller falls back to multi-child collector).
+    Multi,
+}
+
+impl ParsedBranch {
+    /// Visit all child `PageRef`s whose key range overlaps `[lo, hi]` in ascending order with
+    /// ZERO heap allocation.
+    #[inline]
+    pub fn visit_overlapping_children(
+        &self,
+        page: &AlignedPage,
+        lo: &DbKey,
+        hi: &DbKey,
+        mut f: impl FnMut(PageRef),
+    ) {
+        let i_lo = self.child_index(page, lo);
+        let i_hi = self.child_index(page, hi);
+        for idx in i_lo..=i_hi {
+            if idx == 0 {
+                f(self.leftmost);
+            } else {
+                f(self.children[idx - 1]);
+            }
+        }
+    }
+
+    /// Zero-allocation fast path returning `Some(child)` when `[lo, hi]` falls entirely inside ONE
+    /// child subtree (`95%+` of all leaf-bucket range scans!).
+    #[inline]
+    pub fn single_overlapping_child(
+        &self,
+        page: &AlignedPage,
+        lo: &DbKey,
+        hi: &DbKey,
+    ) -> Option<PageRef> {
+        let i_lo = self.child_index(page, lo);
+        let i_hi = self.child_index(page, hi);
+        if i_lo == i_hi {
+            Some(if i_lo == 0 {
+                self.leftmost
+            } else {
+                self.children[i_lo - 1]
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Zero-allocation fast path for `FlatAccount`-only `[lo, hi]` range routing.
+    /// Prunes interior non-account subtrees BEFORE classifying `Multi`, so mega-contract ranges
+    /// crossing pure-`FlatStorage` children stay zero-allocation `Empty` or `One`!
+    #[inline]
+    pub fn single_overlapping_account_child(
+        &self,
+        page: &AlignedPage,
+        lo: &DbKey,
+        hi: &DbKey,
+        parent_lo: Option<&DbKey>,
+        parent_hi: Option<&DbKey>,
+    ) -> SingleAccountChild {
+        let n = self.children.len();
+        let i_lo = self.child_index(page, lo);
+        let i_hi = self.child_index(page, hi);
+        let mut prev_sep = if i_lo == 0 {
+            parent_lo.copied()
+        } else {
+            Some(self.sep_key(page, i_lo - 1))
+        };
+        let mut found = SingleAccountChild::Empty;
+        for idx in i_lo..=i_hi {
+            let next_sep = if idx < n {
+                Some(self.sep_key(page, idx))
+            } else {
+                parent_hi.copied()
+            };
+            if interval_can_contain_flat_account(prev_sep.as_ref(), next_sep.as_ref()) {
+                if !matches!(found, SingleAccountChild::Empty) {
+                    return SingleAccountChild::Multi;
+                }
+                let child = if idx == 0 {
+                    self.leftmost
+                } else {
+                    self.children[idx - 1]
+                };
+                found = SingleAccountChild::One(child, prev_sep, next_sep);
+            }
+            prev_sep = next_sep;
+        }
+        found
+    }
+
+    /// Visit ONLY child `(PageRef, child_lo, child_hi)` subtrees overlapping `[lo, hi]` that can
+    /// mathematically contain at least one `KeyTag::FlatAccount` key, with ZERO heap allocation.
+    #[inline]
+    pub fn visit_overlapping_account_children(
+        &self,
+        page: &AlignedPage,
+        lo: &DbKey,
+        hi: &DbKey,
+        parent_lo: Option<&DbKey>,
+        parent_hi: Option<&DbKey>,
+        mut f: impl FnMut(PageRef, Option<DbKey>, Option<DbKey>),
+    ) {
+        let n = self.children.len();
+        let i_lo = self.child_index(page, lo);
+        let i_hi = self.child_index(page, hi);
+        let mut prev_sep = if i_lo == 0 {
+            parent_lo.copied()
+        } else {
+            Some(self.sep_key(page, i_lo - 1))
+        };
+        for idx in i_lo..=i_hi {
+            let next_sep = if idx < n {
+                Some(self.sep_key(page, idx))
+            } else {
+                parent_hi.copied()
+            };
+            if interval_can_contain_flat_account(prev_sep.as_ref(), next_sep.as_ref()) {
+                let child = if idx == 0 {
+                    self.leftmost
+                } else {
+                    self.children[idx - 1]
+                };
+                f(child, prev_sep, next_sep);
+            }
+            prev_sep = next_sep;
+        }
+    }
 
     /// Return all child `PageRef`s whose key interval overlaps `[lo, hi]` using two O(log n)
     /// L1-resident `u64` binary searches (zero linear key decoding!).
@@ -3482,6 +3619,9 @@ impl<'a> FanOutPageView<'a> {
                     next_id,
                 });
             }
+            if lvl == u8::MAX {
+                return Err(PageError::InvalidTreeLevel(lvl));
+            }
             active += 1;
             max_child = Some(max_child.map_or(lvl, |m| m.max(lvl)));
         }
@@ -3492,7 +3632,7 @@ impl<'a> FanOutPageView<'a> {
                 expected_lo: active as usize,
             });
         }
-        let expected_tree_level = max_child.map_or(1, |m| m.saturating_add(1));
+        let expected_tree_level = max_child.map_or(1, |m| m + 1);
         if header.tree_level != expected_tree_level {
             return Err(PageError::InvalidTreeLevel(header.tree_level));
         }

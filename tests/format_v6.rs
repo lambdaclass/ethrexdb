@@ -3134,3 +3134,271 @@ fn milestone37_steal_lpt_d2_threshold8_and_tier_full_pin_cache() {
     drop(db_ref);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone39_early_wave_eoa_parallel_stor_deep_seeds_and_layered_root() {
+    use ethrexdb::merkle_v2::{V2StateAnchorCache, compute_root_from_sorted_accounts};
+    use std::collections::HashMap;
+
+    // 1. Direct unit check of flattened `[Option<&SubtreeSummary>; 4096]` in
+    //    `V2StateAnchorCache::compute_root_with_layered_overrides` (base_overrides + overlapping
+    //    delta_updates including explicit `SubtreeSummary::Empty` override!).
+    let mut base_l3 = vec![SubtreeSummary::Empty; 4096];
+    let mut expected_accts: Vec<(NibblePath, AccountState)> = Vec::new();
+    let make_acct = |tag: &str, nib0: u8, nib1: u8, nib2: u8, bal: u64| -> (NibblePath, AccountState) {
+        let mut raw = keccak256(tag.as_bytes()).0;
+        raw[0] = (nib0 << 4) | nib1;
+        raw[1] = (nib2 << 4) | (raw[1] & 0x0F);
+        let p = NibblePath::from_account(AccountHash(H256(raw)));
+        let st = AccountState {
+            nonce: bal,
+            balance: U256::from_u64(bal * 1000),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        (p, st)
+    };
+    let (p_keep, s_keep) = make_acct("m39-keep", 0x1, 0x2, 0x3, 1);
+    let (p_base, s_base) = make_acct("m39-base", 0x4, 0x5, 0x6, 2);
+    let (p_over_old, s_over_old) = make_acct("m39-over-old", 0x7, 0x8, 0x9, 3);
+    let (p_over_new, s_over_new) = make_acct("m39-over-new", 0x7, 0x8, 0x9, 4);
+    let (p_del, s_del) = make_acct("m39-del", 0xA, 0xB, 0xC, 5);
+    let single = |p: NibblePath, st: AccountState| SubtreeSummary::SingleLeaf {
+        key: p,
+        value_rlp: st.encode_rlp(),
+    };
+    base_l3[0x123] = single(p_keep, s_keep);
+    base_l3[0xABC] = single(p_del, s_del);
+    let cache = V2StateAnchorCache::from_level3(ethrexdb::PageRef::new(0, 0), base_l3);
+
+    let mut base_overrides: HashMap<usize, SubtreeSummary, ethrexdb::cache::FastBuildHasher> =
+        HashMap::with_hasher(ethrexdb::cache::FastBuildHasher);
+    base_overrides.insert(0x456, single(p_base, s_base));
+    base_overrides.insert(0x789, single(p_over_old, s_over_old));
+
+    let delta_updates = vec![
+        (0x789usize, single(p_over_new, s_over_new)),
+        (0xABCusize, SubtreeSummary::Empty),
+    ];
+    let layered_root = cache.compute_root_with_layered_overrides(&base_overrides, &delta_updates);
+    expected_accts.push((p_keep, s_keep));
+    expected_accts.push((p_base, s_base));
+    expected_accts.push((p_over_new, s_over_new));
+    expected_accts.sort_unstable_by_key(|(p, _)| *p);
+    assert_eq!(
+        layered_root,
+        compute_root_from_sorted_accounts(&expected_accts),
+        "compute_root_with_layered_overrides mismatch with delta overriding base & Empty deletion"
+    );
+
+    // 2. End-to-end Format v6 test exercising:
+    //    - EarlyWaveEoaJoinGuard overlapping RAM-ready independent EOA buckets with `v4_wave`,
+    //    - 3-way disjointness across `storage_work_b3`, `v4_state_wait_b3`, and `wave_eoa_b3_done`,
+    //    - `>= 128` parallel `stor_deep_seeds` on a mega-contract with D=2 splits,
+    //    - BOTH mixed storage+EOA blocks AND EOA-only blocks (`has_wave_eoa_done` branch)
+    //    matching Format v4 Yellow Paper oracle bit-for-bit!
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m39-v6-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_v6 = dir.join("m39_v6.dat");
+    let p_v4 = dir.join("m39_v4.dat");
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .auto_checkpoint(false);
+
+    let mega = {
+        let mut raw = keccak256(b"m39-mega-contract").0;
+        raw[0] = 0x10;
+        raw[1] = 0x10 | (raw[1] & 0x0F); // D=3 bucket 0x101
+        AccountHash(H256(raw))
+    };
+    // Seed 1,600 slots across all 16 D=1 nibbles x 16 D=2 sub-nibbles so D=1..2 split deeply!
+    let mut init_slots = Vec::with_capacity(1600);
+    for d1 in 0..16u8 {
+        for d2 in 0..16u8 {
+            for k in 0..6u64 {
+                let mut raw = keccak256(format!("m39-s-{d1}-{d2}-{k}").as_bytes()).0;
+                raw[0] = (d1 << 4) | d2;
+                init_slots.push((SlotHash(H256(raw)), U256::from_u64(1000 + k)));
+            }
+        }
+    }
+    init_slots.sort_by_key(|(s, _)| *s);
+
+    // Independent EOAs across 64 distinct D=3 buckets (`0x200..0x23F` -> eligible for `wave_eoa`!)
+    // + EOAs sharing `mega`'s D=3 bucket `0x101` (`storage_work_b3` -> must wait for late pass!)
+    // + 48 dense EOAs in split D=3 bucket `0x300` (`v4_state_wait_b3` when D=4 misses RAM!)
+    let mut indep_eoas = Vec::with_capacity(64);
+    for i in 0..64u16 {
+        let b = 0x200u16 + i;
+        let mut raw = keccak256(format!("m39-indep-{i}").as_bytes()).0;
+        raw[0] = (b >> 4) as u8;
+        raw[1] = (((b & 0xF) as u8) << 4) | (raw[1] & 0x0F);
+        indep_eoas.push(AccountHash(H256(raw)));
+    }
+    let mut shared_b3_eoas = Vec::with_capacity(4);
+    for i in 0..4u8 {
+        let mut raw = keccak256(format!("m39-shared-{i}").as_bytes()).0;
+        raw[0] = 0x10;
+        raw[1] = 0x10 | ((i + 1) & 0x0F); // same D=3 bucket 0x101 as `mega`
+        shared_b3_eoas.push(AccountHash(H256(raw)));
+    }
+    let mut dense_wait_eoas = Vec::with_capacity(48);
+    for i in 0..48u8 {
+        let mut raw = keccak256(format!("m39-dense-{i}").as_bytes()).0;
+        raw[0] = 0x30;
+        raw[1] = i % 16; // D=3 bucket 0x300, spread across all 16 D=4 nibbles
+        dense_wait_eoas.push(AccountHash(H256(raw)));
+    }
+
+    let mut bulk: Vec<BulkFlatAccount> = Vec::new();
+    bulk.push((
+        mega,
+        AccountState {
+            nonce: 1,
+            balance: U256::from_u64(50_000),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: keccak256(b"m39-code"),
+        },
+        init_slots,
+    ));
+    for (idx, &a) in indep_eoas
+        .iter()
+        .chain(shared_b3_eoas.iter())
+        .chain(dense_wait_eoas.iter())
+        .enumerate()
+    {
+        bulk.push((
+            a,
+            AccountState {
+                nonce: (idx + 1) as u64,
+                balance: U256::from_u64(((idx + 1) as u64) * 77),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            Vec::new(),
+        ));
+    }
+    bulk.sort_by_key(|(a, _, _)| *a);
+
+    let (db, _, r6) = Database::bulk_load_v6_streaming(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_v6).unwrap()),
+        cfg,
+        0,
+        keccak256(b"m39-genesis"),
+        BulkConfig::default(),
+        bulk.clone().into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    let (db_ref, _, r4) = Database::bulk_load_v4_streaming(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_v4).unwrap()),
+        cfg,
+        0,
+        keccak256(b"m39-genesis"),
+        BulkConfig::default(),
+        bulk.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(r6, r4);
+
+    // Block 1..=4: Mix heavy `>= 160` storage mutations (triggering `stor_deep_seeds.len() >= 128`
+    // parallel `map_batch` + `unified_keys.len() >= 8` + `wave_eoa` overlap) with an EOA-only
+    // block (`blk == 3`: empty `storage_work` + `v4_state_wait_b3` via `dense_wait_eoas` ->
+    // exercises `has_wave_eoa_done` complement path!).
+    for blk in 1..=4u64 {
+        let p = db.head_block();
+        let pr = db_ref.head_block();
+        let bh = keccak256(format!("m39-blk-{blk}").as_bytes());
+        let storage_updates = if blk == 3 {
+            Vec::new()
+        } else {
+            let mut sm = Vec::with_capacity(160);
+            for d1 in 0..16u8 {
+                for d2 in 0..10u8 {
+                    let mut raw = keccak256(format!("m39-mut-{blk}-{d1}-{d2}").as_bytes()).0;
+                    raw[0] = (d1 << 4) | d2;
+                    let val = if blk == 2 && d2 == 0 {
+                        None
+                    } else {
+                        Some(U256::from_u64(blk * 10_000 + (d1 as u64) * 32 + d2 as u64))
+                    };
+                    sm.push((SlotHash(H256(raw)), val));
+                }
+            }
+            vec![(mega, sm)]
+        };
+
+        let mut accts = Vec::new();
+        for (i, &a) in indep_eoas.iter().enumerate() {
+            accts.push((
+                a,
+                Some(AccountState {
+                    nonce: blk * 10 + i as u64,
+                    balance: U256::from_u64(blk * 1000 + i as u64),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            ));
+        }
+        for (i, &a) in shared_b3_eoas.iter().enumerate() {
+            accts.push((
+                a,
+                Some(AccountState {
+                    nonce: blk * 20 + i as u64,
+                    balance: U256::from_u64(blk * 2000 + i as u64),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            ));
+        }
+        for (i, &a) in dense_wait_eoas.iter().take(16).enumerate() {
+            accts.push((
+                a,
+                Some(AccountState {
+                    nonce: blk * 30 + i as u64,
+                    balance: U256::from_u64(blk * 3000 + i as u64),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            ));
+        }
+
+        let mut sess = db.begin_v2_block_session(p, blk, bh).unwrap();
+        sess.submit_account_deltas(&accts[..12]);
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent: p,
+                block_number: blk,
+                block_hash: bh,
+                accounts: accts.clone(),
+                storage: storage_updates.clone(),
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        let rec_ref = db_ref
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: pr,
+                block_number: blk,
+                block_hash: bh,
+                accounts: accts,
+                storage: storage_updates,
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            rec.state_root, rec_ref.state_root,
+            "blk {blk}: M39 root mismatch vs Format v4 oracle"
+        );
+        if blk == 2 || blk == 4 {
+            db.checkpoint_through(bh).unwrap();
+            assert_eq!(db.verify_inline_merkle_v2().unwrap(), rec.state_root);
+        }
+    }
+    let final_root = db.head_block().state_root;
+    assert_eq!(db.scrub_all_pages().unwrap().state_root, final_root);
+    assert_v6_anchor_invariants(&db, "m39 final");
+    db.shutdown().unwrap();
+    drop(db);
+    db_ref.shutdown().unwrap();
+    drop(db_ref);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3699,14 +3699,18 @@ impl V2StateAnchorCache {
         if base_overrides.is_empty() && delta_updates.is_empty() {
             return self.root.to_root_hash();
         }
-        let mut l3_delta: [Option<&SubtreeSummary>; 4096] = [None; 4096];
+        // Milestone 39: Flatten `base_overrides` + `delta_updates` into one L1-friendly stack
+        // array (`[Option<&SubtreeSummary>; 4096]`), replacing up to 4,096 `HashMap::get` probes
+        // during `D = 2` bubbling with direct array indexing!
+        let mut l3_eff: [Option<&SubtreeSummary>; 4096] = [None; 4096];
         let mut dirty_l2_bits = [0u64; 4];
-        for &b in base_overrides.keys() {
+        for (&b, s) in base_overrides {
+            l3_eff[b] = Some(s);
             let p2 = b >> 4;
             dirty_l2_bits[p2 >> 6] |= 1u64 << (p2 & 63);
         }
         for (b, s) in delta_updates {
-            l3_delta[*b] = Some(s);
+            l3_eff[*b] = Some(s);
             let p2 = *b >> 4;
             dirty_l2_bits[p2 >> 6] |= 1u64 << (p2 & 63);
         }
@@ -3726,13 +3730,7 @@ impl V2StateAnchorCache {
                 let base = p2 * 16;
                 let children: [&SubtreeSummary; 16] = std::array::from_fn(|c| {
                     let idx = base + c;
-                    if let Some(d) = l3_delta[idx] {
-                        d
-                    } else if let Some(b) = base_overrides.get(&idx) {
-                        b
-                    } else {
-                        &self.level3[idx]
-                    }
+                    l3_eff[idx].unwrap_or(&self.level3[idx])
                 });
                 l2_indices.push(p2);
                 l2_groups.push((prefix, children));

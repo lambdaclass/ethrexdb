@@ -36,8 +36,8 @@ use crate::diff::{
     normalize_diff_prevalidated, translate_ethrex_key,
 };
 use crate::hot_subtree_cache::{
-    HotBucketEntry, HotBucketSlots, HotStorageBucketCache, HotStorageBucketStats,
-    MAX_AUTH_BUCKET_SLOTS, MIN_AUTH_BUCKET_SLOTS,
+    HotBucketSlots, HotStorageBucketCache, HotStorageBucketStats, MAX_AUTH_BUCKET_SLOTS,
+    MIN_AUTH_BUCKET_SLOTS,
 };
 use crate::io::{IoError, IoStatsSnapshot, PageStore, WritePage};
 use crate::key::{
@@ -1783,11 +1783,11 @@ struct DbInner {
     row_cache: Arc<HotRowCache>,
     hot_subtree_cache: Arc<HotStorageBucketCache>,
     /// Milestone 53: Packed `(epoch: u48 << 16) | (streak: u16)` atomic tracking consecutive
-    /// committed blocks whose `stor_pref + stor_exec + state_merkle` incurred `<= 2` cold page
-    /// reads/misses. Once `streak >= 4` on `>= 2 GiB` page caches, skips redundant leaf-range
-    /// prefetching; every open, checkpoint, compaction, rollback, legacy commit, or `clear_cache`
-    /// atomically increments `epoch` and resets `streak = 0` so in-flight builds cannot commit a
-    /// stale sample across a reset!
+    /// committed blocks whose leaf-prefetch + leaf-scan I/O (`parallel_prefetch_mixed_ranges_v2` +
+    /// `stor_exec` + `state_merkle`) incurred `<= 12` cold page reads/misses. Once `streak >= 4`
+    /// on `>= 2 GiB` page caches, skips redundant leaf-range prefetching; every open, checkpoint,
+    /// compaction, rollback, legacy commit, or `clear_cache` atomically increments `epoch` and
+    /// resets `streak = 0` so in-flight builds cannot commit a stale sample across a reset!
     warm_streak_state: AtomicU64,
     /// Milestone 14 / 18: Optional lock-free empty-slot rejection filter (Bloom v1 or Ribbon +
     /// Live Delta v2) guarding durable `FlatStorage` lookups (~4–10 ns rejection, 0% false negatives).
@@ -12473,9 +12473,9 @@ fn try_update_bucket_with_auth(
     ))
 }
 
-/// Milestone 53: Preloaded co-located Format v6 unsplit storage child update that populates
-/// `HotStorageBucketCache` with precomputed [`StorageBucketAuth`] and immediately uses it to
-/// avoid double-hashing on the warming miss!
+/// Milestone 53: Preloaded co-located Format v6 unsplit storage child update that warms
+/// `HotStorageBucketCache` with compact durable base slots (`auth: None` on 1st touch — zero
+/// extra hashing on 1-touch buckets; 2nd touch lazily promotes `StorageBucketAuth`!).
 #[allow(clippy::too_many_arguments)]
 fn merge_preloaded_storage_prefix_with_auth(
     snap: &ReadSnapshot,
@@ -12506,65 +12506,8 @@ fn merge_preloaded_storage_prefix_with_auth(
             .iter()
             .map(|&(p, v)| (CompactPath::from_mpt_path(p), v))
             .collect();
-        let auth = if preloaded_base.len() >= MIN_AUTH_BUCKET_SLOTS
-            && preloaded_base.len() <= MAX_AUTH_BUCKET_SLOTS
-            && child_depth < 64
-        {
-            Some(Arc::new(compute_storage_bucket_auth(
-                child_depth,
-                preloaded_base,
-            )))
-        } else {
-            None
-        };
-        snap.hot_subtree_cache.insert_entry(
-            disk_gen,
-            acct,
-            cp,
-            expected_gen,
-            HotBucketEntry {
-                slots: Arc::clone(&compact),
-                auth: auth.clone(),
-            },
-        );
-        if let Some(ref auth_arc) = auth {
-            let fast_res = V2_WORKER_SCRATCH.with(|cell| {
-                let run = |sc: &mut V2WorkerScratch| -> Option<SubtreeSummary> {
-                    let has_ov = collect_eff_muts_no_wipe(
-                        snap,
-                        acct,
-                        expected_gen,
-                        &child_prefix,
-                        sorted_muts,
-                        sc,
-                    );
-                    let eff_muts: &[(NibblePath, Option<U256>)] = if has_ov {
-                        &sc.eff_slot_muts
-                    } else {
-                        sorted_muts
-                    };
-                    let res = try_update_bucket_with_auth(
-                        child_prefix,
-                        &compact,
-                        auth_arc,
-                        eff_muts,
-                        thresh,
-                        max_d,
-                    );
-                    sc.maybe_shrink();
-                    res
-                };
-                if let Ok(mut guard) = cell.try_borrow_mut() {
-                    run(&mut guard)
-                } else {
-                    let mut local = V2WorkerScratch::default();
-                    run(&mut local)
-                }
-            });
-            if let Some(summary) = fast_res {
-                return summary;
-            }
-        }
+        snap.hot_subtree_cache
+            .insert(disk_gen, acct, cp, expected_gen, compact);
     }
 
     merge_preloaded_storage_prefix_with_scratch(
@@ -12585,8 +12528,12 @@ fn merge_preloaded_storage_prefix_with_auth(
 }
 
 /// Milestone 53: Unsplit multi-leaf storage bucket update combining Bf-Tree `HotStorageBucketCache`
-/// with O(dirty) [`StorageBucketAuth`] incremental recomputation (zero clean-nibble leaf unpacking,
-/// RLP encoding, or Keccak-256 hashing on warm hits, and zero double-hashing on warming misses!).
+/// with **2nd-touch lazy [`StorageBucketAuth`] promotion**:
+/// - 1st-touch miss admits compact `(slots, auth: None)` (exact M52 cost — zero extra hashing on
+///   1-touch buckets!).
+/// - 2nd-touch hit lazily computes & promotes `StorageBucketAuth` once (`4..=64` slots,
+///   `depth < 64`) and immediately applies it on that hit (zero double-hashing!).
+/// - 3rd+ hits run purely O(dirty) with zero clean-nibble leaf unpacking, RLP encoding, or hashing!
 #[allow(clippy::too_many_arguments)]
 fn update_unsplit_storage_bucket_adaptive(
     snap: &ReadSnapshot,
@@ -12643,35 +12590,76 @@ fn update_unsplit_storage_bucket_adaptive(
             } else {
                 sorted_muts
             };
-            if let Some(ref auth) = cached.auth
-                && let Some(summary) = try_update_bucket_with_auth(
+            if let Some(ref auth) = cached.auth {
+                if let Some(summary) = try_update_bucket_with_auth(
                     prefix,
                     &cached.slots,
                     auth,
                     eff_muts,
                     thresh,
                     max_d,
-                )
-            {
-                snap.hot_subtree_cache.record_fast_hit();
-                if depth == 0 && existing.is_some() {
-                    out_anchors.push(AnchorDelta {
-                        prefix: cp,
-                        colocated: was_colocated,
-                        summary: None,
-                    });
+                ) {
+                    snap.hot_subtree_cache.record_fast_hit();
+                    if depth == 0 && existing.is_some() {
+                        out_anchors.push(AnchorDelta {
+                            prefix: cp,
+                            colocated: was_colocated,
+                            summary: None,
+                        });
+                    }
+                    sc.maybe_shrink();
+                    return Ok(summary);
                 }
-                sc.maybe_shrink();
-                return Ok(summary);
+                // Fallback (>8 dirty nibbles or crossing split threshold): unpack & merge.
+                sc.base_slots.clear();
+                sc.base_slots.reserve(cached.slots.len());
+                for &(cpath, val) in cached.slots.iter() {
+                    sc.base_slots.push((cpath.to_nibble_path(), val));
+                }
+            } else {
+                // 2nd-touch HIT with `auth: None`: unpack durable base slots once, lazily promote
+                // `StorageBucketAuth` for buckets with `4..=64` slots (`depth < 64`), and apply
+                // it immediately on this very hit (zero double-hashing)!
+                sc.base_slots.clear();
+                sc.base_slots.reserve(cached.slots.len());
+                for &(cpath, val) in cached.slots.iter() {
+                    sc.base_slots.push((cpath.to_nibble_path(), val));
+                }
+                if sc.base_slots.len() >= MIN_AUTH_BUCKET_SLOTS
+                    && sc.base_slots.len() <= MAX_AUTH_BUCKET_SLOTS
+                    && depth < 64
+                {
+                    let auth = Arc::new(compute_storage_bucket_auth(depth, &sc.base_slots));
+                    snap.hot_subtree_cache.promote_auth(
+                        disk_gen,
+                        acct,
+                        cp,
+                        expected_gen,
+                        Arc::clone(&cached.slots),
+                        Arc::clone(&auth),
+                    );
+                    if let Some(summary) = try_update_bucket_with_auth(
+                        prefix,
+                        &cached.slots,
+                        &auth,
+                        eff_muts,
+                        thresh,
+                        max_d,
+                    ) {
+                        snap.hot_subtree_cache.record_fast_hit();
+                        if depth == 0 && existing.is_some() {
+                            out_anchors.push(AnchorDelta {
+                                prefix: cp,
+                                colocated: was_colocated,
+                                summary: None,
+                            });
+                        }
+                        sc.maybe_shrink();
+                        return Ok(summary);
+                    }
+                }
             }
 
-            // Fallback (2-3 slots without auth, >8 dirty nibbles, or crossing split threshold):
-            // unpack compact base slots and merge directly with already-collected `eff_muts`.
-            sc.base_slots.clear();
-            sc.base_slots.reserve(cached.slots.len());
-            for &(cpath, val) in cached.slots.iter() {
-                sc.base_slots.push((cpath.to_nibble_path(), val));
-            }
             let res = if eff_muts.is_empty() {
                 finish_unsplit(&sc.base_slots, out_anchors)
             } else {
@@ -12683,6 +12671,8 @@ fn update_unsplit_storage_bucket_adaptive(
         }
 
         // 2. Cache MISS / disabled / owner-wiped path: scan durable `physical_root` base slots.
+        //    First-touch miss admits ONLY compact `(slots, auth: None)` — zero extra hashing tax
+        //    on 1-touch buckets; 2nd touch lazily promotes `StorageBucketAuth`!
         sc.base_slots.clear();
         let (lo, hi) = storage_prefix_bounds(acct, prefix);
         let mut decode_err: Option<DbError> = None;
@@ -12727,62 +12717,8 @@ fn update_unsplit_storage_bucket_adaptive(
                 .iter()
                 .map(|&(p, v)| (CompactPath::from_mpt_path(p), v))
                 .collect();
-            let auth = if sc.base_slots.len() >= MIN_AUTH_BUCKET_SLOTS
-                && sc.base_slots.len() <= MAX_AUTH_BUCKET_SLOTS
-                && depth < 64
-            {
-                Some(Arc::new(compute_storage_bucket_auth(depth, &sc.base_slots)))
-            } else {
-                None
-            };
-            snap.hot_subtree_cache.insert_entry(
-                disk_gen,
-                acct,
-                cp,
-                expected_gen,
-                HotBucketEntry {
-                    slots: Arc::clone(&compact),
-                    auth: auth.clone(),
-                },
-            );
-
-            // Reuse the freshly computed `StorageBucketAuth` right away so cold/warming misses
-            // never double-hash all `N` slots!
-            if let Some(ref auth_arc) = auth {
-                let has_ov =
-                    collect_eff_muts_no_wipe(snap, acct, expected_gen, &prefix, sorted_muts, sc);
-                let eff_muts: &[(NibblePath, Option<U256>)] = if has_ov {
-                    &sc.eff_slot_muts
-                } else {
-                    sorted_muts
-                };
-                if let Some(summary) = try_update_bucket_with_auth(
-                    prefix,
-                    &compact,
-                    auth_arc,
-                    eff_muts,
-                    thresh,
-                    max_d,
-                ) {
-                    if depth == 0 && existing.is_some() {
-                        out_anchors.push(AnchorDelta {
-                            prefix: cp,
-                            colocated: was_colocated,
-                            summary: None,
-                        });
-                    }
-                    sc.maybe_shrink();
-                    return Ok(summary);
-                }
-                let res = if eff_muts.is_empty() {
-                    finish_unsplit(&sc.base_slots, out_anchors)
-                } else {
-                    merge_sorted_kv_into(&sc.base_slots, eff_muts, &mut sc.merged_slots);
-                    finish_unsplit(&sc.merged_slots, out_anchors)
-                };
-                sc.maybe_shrink();
-                return Ok(res);
-            }
+            snap.hot_subtree_cache
+                .insert(disk_gen, acct, cp, expected_gen, compact);
         }
 
         let overlays = snap.overlays();
@@ -15181,8 +15117,10 @@ const WARM_LEAF_PREFETCH_SKIP_STREAK: u32 = 4;
 /// Milestone 53: Minimum page cache capacity (`2 GiB`) required for warm leaf-prefetch skip
 /// (never triggers on cold `1 GiB` SIGMA caches where coalesced `io_uring` prefetch is vital!).
 const WARM_LEAF_PREFETCH_MIN_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024;
-/// Milestone 53: Maximum cold pages read/missed across a block still considered warm.
-const WARM_LOW_MISS_MAX_PAGES: u64 = 2;
+/// Milestone 53: Maximum leaf-prefetch + leaf-scan cold page reads/misses still considered warm
+/// (on `>= 2 GiB` caches, a handful of buffered OS-page-cache reads cost ~15 us inline vs ~469 us
+/// for an unconditional `parallel_prefetch_mixed_ranges_v2` barrier).
+const WARM_LOW_MISS_MAX_PAGES: u64 = 12;
 
 /// Pure predicate for adaptive warm leaf-prefetch skip activation.
 #[inline]
@@ -20042,10 +19980,6 @@ fn build_v2_inline_merkle_overlay(
         cvar_us: spec_bundle.as_deref().map_or(0, |b| b.cvar_us),
         ..V2SessionTelemetry::default()
     };
-    // Milestone 53: Sample lock-free I/O page reads at the start of `build_v2_inline_merkle_overlay`
-    // (before `acct_ranges` prefetch, `t_parent`, `v4_wave`, `coloc`, `stor_pref`, `stor_exec`, and
-    // `state_merkle`) so ANY cold disk page read anywhere in the commit prevents false warm streaks!
-    let io_reads_before_merkle = snap.store.stats().read_pages_completed;
 
     let PreIndexedBlockUpdate {
         mut wiped_set,
@@ -22043,6 +21977,10 @@ fn build_v2_inline_merkle_overlay(
     // contracts into parallel `D = 1`/`D = 2` child tasks and overlap remaining independent EOA
     // `D = 3` state buckets inside the SAME coalesced `io_uring` prefetch + LPT work-stealing batch!
     let t_stor_merkle = std::time::Instant::now();
+    // Milestone 53: Track leaf-prefetch + leaf-scan I/O ONLY (excluding `v4_wave` / `coloc` /
+    // root-anchor reads) by resetting `io_reads_before_leaf` right before
+    // `parallel_prefetch_mixed_ranges_v2` and sampling through the end of `state_merkle`.
+    let mut io_reads_before_leaf = snap.store.stats().read_pages_completed;
     let had_storage_work = !storage_work.is_empty();
     let mut stor_miss_pg_observed = 0u64;
     let mut stor_miss_counter_reset = false;
@@ -22896,6 +22834,10 @@ fn build_v2_inline_merkle_overlay(
             None
         };
 
+        // Sample immediately before `parallel_prefetch_mixed_ranges_v2` so we capture ALL leaf
+        // prefetch + `stor_exec` + `state_merkle` I/O while excluding `v4_wave` / `coloc` /
+        // root-anchor disk reads!
+        io_reads_before_leaf = snap.store.stats().read_pages_completed;
         if do_leaf_prefetch && (!stor_ranges.is_empty() || !early_state_ranges.is_empty()) {
             let _ = parallel_prefetch_mixed_ranges_v2(
                 snap,
@@ -23082,6 +23024,11 @@ fn build_v2_inline_merkle_overlay(
         let stor_miss_after = snap.cache.misses_count();
         stor_miss_counter_reset = stor_miss_after < stor_miss_before;
         let stor_miss_pg = stor_miss_after.saturating_sub(stor_miss_before);
+        let stor_leaf_io_pg = snap
+            .store
+            .stats()
+            .read_pages_completed
+            .saturating_sub(io_reads_before_leaf);
         stor_miss_pg_observed = stor_miss_pg;
         if hot_enabled {
             telemetry.hot_hits = snap
@@ -23248,7 +23195,7 @@ fn build_v2_inline_merkle_overlay(
             use std::io::Write;
             let _ = writeln!(
                 std::io::stderr().lock(),
-                "[M48_STOR] blk={} tasks={} exec_us={} max_us={} fin_us={} miss_pg={} warm_pref_skip={} hot_hits={} hot_fast_hits={} hot_misses={} hot_used_mb={:.1}",
+                "[M48_STOR] blk={} tasks={} exec_us={} max_us={} fin_us={} miss_pg={} leaf_io_pg={} warm_pref_skip={} hot_hits={} hot_fast_hits={} hot_misses={} hot_used_mb={:.1}",
                 update.block_number,
                 stor_task_cnt,
                 stor_exec_us,
@@ -23257,6 +23204,7 @@ fn build_v2_inline_merkle_overlay(
                     .map_or(0, |a| a.load(Ordering::Relaxed)),
                 tf.elapsed().as_micros(),
                 stor_miss_pg,
+                stor_leaf_io_pg,
                 u8::from(warm_pref_skip),
                 telemetry.hot_hits,
                 telemetry.hot_fast_hits,
@@ -23606,17 +23554,18 @@ fn build_v2_inline_merkle_overlay(
                 .collect()
         };
     let recomputed = recomputed?;
-    let io_reads_after_merkle = snap.store.stats().read_pages_completed;
+    let io_reads_after_leaf = snap.store.stats().read_pages_completed;
     let warm_sample: Option<bool> =
-        if io_reads_after_merkle < io_reads_before_merkle || stor_miss_counter_reset {
+        if io_reads_after_leaf < io_reads_before_leaf || stor_miss_counter_reset {
             // Concurrent `reset_io_stats()` / `clear_cache()`: never count as a warm 0-miss block.
             Some(false)
         } else {
-            let cold_io_pages = io_reads_after_merkle - io_reads_before_merkle;
-            let total_cold = cold_io_pages.max(stor_miss_pg_observed);
+            let leaf_io_pages = io_reads_after_leaf - io_reads_before_leaf;
+            let is_warm = leaf_io_pages <= WARM_LOW_MISS_MAX_PAGES
+                && stor_miss_pg_observed <= WARM_LOW_MISS_MAX_PAGES;
             if had_storage_work {
-                Some(total_cold <= WARM_LOW_MISS_MAX_PAGES)
-            } else if warm_pref_skip && total_cold > WARM_LOW_MISS_MAX_PAGES {
+                Some(is_warm)
+            } else if warm_pref_skip && !is_warm {
                 Some(false)
             } else {
                 None

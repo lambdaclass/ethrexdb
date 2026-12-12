@@ -7157,12 +7157,13 @@ fn milestone53_bftree_auth_subtrees_parity_all_edge_cases() {
         st_b2.inserts >= 5,
         "expected HotStorageBucketCache inserts for all 5 buckets (including coloc child E), got {st_b2:?}"
     );
+    let used_before_b3 = st_b2.used_bytes;
 
-    // Block 3 (warm auth fast hits WITH overlay-dirty siblings!):
-    // - A: 4 dirty nibbles (<= 8 -> fast_hit!) while nibble 0 is overlay-dirty from Block 2
-    // - B: 20-slot bucket receiving overwrite + delete+insert (exact count = 20 -> fast_hit!)
-    // - E: co-located D=1 child nibble 0x0 warm hit -> fast_hit!
-    let fast_before_b3 = db_hot.hot_subtree_cache_stats().fast_hits;
+    // Block 3 (2nd-touch lazy auth promotion + fast hits WITH overlay-dirty siblings!):
+    // - A: 4 dirty nibbles (<= 8 -> promotes auth & fast_hit!) while nibble 0 is overlay-dirty
+    // - B: 20-slot bucket receiving overwrite + delete+insert (exact count = 20 -> promotes auth & fast_hit!)
+    // - E: co-located D=1 child nibble 0x0 warm hit -> promotes auth & fast_hit!
+    let fast_before_b3 = st_b2.fast_hits;
     let (_, rec_b3) = commit_both(
         3,
         3,
@@ -7192,6 +7193,11 @@ fn milestone53_bftree_auth_subtrees_parity_all_edge_cases() {
         Vec::new(),
     );
     let st_b3 = db_hot.hot_subtree_cache_stats();
+    assert!(
+        st_b3.used_bytes > used_before_b3,
+        "expected 2nd-touch lazy StorageBucketAuth promotion to charge auth bytes: before={used_before_b3}, after={}",
+        st_b3.used_bytes
+    );
     assert!(
         st_b3.fast_hits >= fast_before_b3 + 3,
         "expected >= 3 O(dirty) auth fast_hits on A, B(20-slot), and E(coloc child), got before={fast_before_b3}, after={st_b3:?}"
@@ -7576,27 +7582,28 @@ fn milestone53_warm_leaf_prefetch_skip_streak_and_resets() {
         "clear_cache MUST reset warm_low_miss_streak to 0"
     );
 
-    // Cold block right after clear_cache reading > 2 pages from disk MUST keep streak == 0 (P1 #1)!
-    // Use 64 contracts x 16 slots (1,024 slots -> ~10+ DataV5 leaf pages >> 2-page warm threshold).
+    // Cold block right after clear_cache reading > 12 pure-storage leaf pages via session prefetch
+    // MUST keep streak == 0 (P1 #1)! Use 8 contracts x 800 slots (6,400 slots -> ~60 pure-storage
+    // DataV5 leaf pages that do NOT share pages with `FlatAccount`, >> 12-page warm threshold).
     type ColdStorUpdates = Vec<(AccountHash, Vec<(SlotHash, Option<U256>)>)>;
-    let cold_accts: Vec<(AccountHash, Option<AccountState>)> = (0..64u64)
+    let cold_accts: Vec<(AccountHash, Option<AccountState>)> = (0..8u64)
         .map(|c| {
             (
-                test_acct(&format!("m53-cold-c-{c}")),
+                test_acct(&format!("m53-cold-mega-{c}")),
                 Some(AccountState { nonce: 1, ..Default::default() }),
             )
         })
         .collect();
-    let cold_stor_seed: ColdStorUpdates = (0..64u64)
+    let cold_stor_seed: ColdStorUpdates = (0..8u64)
         .map(|c| {
-            let a = test_acct(&format!("m53-cold-c-{c}"));
-            let s: Vec<(SlotHash, Option<U256>)> = (0..16u64)
+            let a = test_acct(&format!("m53-cold-mega-{c}"));
+            let s: Vec<(SlotHash, Option<U256>)> = (0..800u64)
                 .map(|j| {
                     (
                         SlotHash(keccak256(
-                            &[b"m53-cold".as_slice(), &c.to_le_bytes(), &j.to_le_bytes()].concat(),
+                            &[b"m53-cold-m".as_slice(), &c.to_le_bytes(), &j.to_le_bytes()].concat(),
                         )),
-                        Some(U256::from_u64(c * 100 + j + 1)),
+                        Some(U256::from_u64(c * 10_000 + j + 1)),
                     )
                 })
                 .collect();
@@ -7615,10 +7622,10 @@ fn milestone53_warm_leaf_prefetch_skip_streak_and_resets() {
     .unwrap();
     db.checkpoint_through(bh_seed_cold).unwrap();
     db.clear_cache();
-    let cold_touch_accts: Vec<(AccountHash, Option<AccountState>)> = (0..64u64)
+    let cold_touch_accts: Vec<(AccountHash, Option<AccountState>)> = (0..8u64)
         .map(|c| {
             (
-                test_acct(&format!("m53-cold-c-{c}")),
+                test_acct(&format!("m53-cold-mega-{c}")),
                 Some(AccountState { nonce: 2, ..Default::default() }),
             )
         })
@@ -7626,22 +7633,35 @@ fn milestone53_warm_leaf_prefetch_skip_streak_and_resets() {
     let cold_touch_stor: ColdStorUpdates = cold_stor_seed
         .iter()
         .enumerate()
-        .map(|(c, (a, s))| (*a, vec![(s[0].0, Some(U256::from_u64(777_000 + c as u64)))]))
+        .map(|(c, (a, s))| {
+            // Touch 64 slots per contract spanning all 16 nibbles -> forces >12 cold leaf reads!
+            let touches: Vec<(SlotHash, Option<U256>)> = s
+                .iter()
+                .step_by(12)
+                .enumerate()
+                .map(|(k, &(sh, _))| (sh, Some(U256::from_u64(777_000 + (c * 1000 + k) as u64))))
+                .collect();
+            (*a, touches)
+        })
         .collect();
     let bh_cold_hit = keccak256(b"m53-cold-hit");
-    db.commit_flat_v2(FlatBlockUpdate {
-        parent: db.head_block(),
-        block_number: 12,
-        block_hash: bh_cold_hit,
-        accounts: cold_touch_accts,
-        storage: cold_touch_stor,
-        wiped_storages: Vec::new(),
-    })
-    .unwrap();
+    let cold_sess = db
+        .begin_v2_block_session(db.head_block(), 12, bh_cold_hit)
+        .unwrap();
+    cold_sess
+        .finish(FlatBlockUpdate {
+            parent: db.head_block(),
+            block_number: 12,
+            block_hash: bh_cold_hit,
+            accounts: cold_touch_accts,
+            storage: cold_touch_stor,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
     assert_eq!(
         db.warm_low_miss_streak(),
         0,
-        "cold multi-page disk reads during prefetch/merkle MUST prevent warm_low_miss_streak increment"
+        "cold multi-page leaf reads during prefetch/merkle MUST prevent warm_low_miss_streak increment"
     );
     let last_bh = bh_cold_hit;
 

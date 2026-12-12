@@ -806,6 +806,60 @@ impl HotStorageBucketCache {
         }
     }
 
+    /// Milestone 53: 2nd-touch lazy promotion attaching precomputed [`StorageBucketAuth`] to a
+    /// proven-hot cached mini-bucket (strictly honoring `budget_bytes`, MVCC epoch gate, and
+    /// shard-locked byte accounting without double-counting `inserts`).
+    #[inline]
+    pub fn promote_auth(
+        &self,
+        disk_gen: u64,
+        acct: AccountHash,
+        prefix: CompactAnchorPrefix,
+        storage_generation: u64,
+        slots: HotBucketSlots,
+        auth: Arc<StorageBucketAuth>,
+    ) {
+        if !self.is_enabled() || disk_gen >= MAX_VALID_DISK_GEN {
+            return;
+        }
+        let want = disk_gen * 2;
+        if self.gen_seq.load(Ordering::Acquire) != want {
+            return;
+        }
+        let _gate = self.epoch_gate.read().unwrap();
+        if self.gen_seq.load(Ordering::Acquire) != want {
+            return;
+        }
+        let idx = self.shard_idx(acct, prefix);
+        let mut sh = self.shards[idx].write().unwrap();
+        let before = sh.index.len();
+        let before_bytes = sh.used_bytes;
+        let _ = sh.insert(
+            (acct, prefix),
+            storage_generation,
+            HotBucketEntry {
+                slots,
+                auth: Some(auth),
+            },
+            &self.evictions,
+        );
+        let after = sh.index.len();
+        let after_bytes = sh.used_bytes;
+        if after > before {
+            self.live_entries.fetch_add(after - before, Ordering::Relaxed);
+        } else if before > after {
+            self.live_entries.fetch_sub(before - after, Ordering::Relaxed);
+        }
+        if after_bytes > before_bytes {
+            self.total_used_bytes
+                .fetch_add(after_bytes - before_bytes, Ordering::Relaxed);
+        } else if before_bytes > after_bytes {
+            self.total_used_bytes
+                .fetch_sub(before_bytes - after_bytes, Ordering::Relaxed);
+        }
+        drop(sh);
+    }
+
     /// Advance the durable epoch on checkpoint or compaction (`old_disk_gen -> new_disk_gen`),
     /// invalidating every wiped/deleted owner and all ancestor prefixes (`0..=7`) of every
     /// modified durable storage slot while preserving MVCC isolation for pinned snapshots.

@@ -2218,3 +2218,176 @@ fn milestone32_v6_deep_storage_guided_prefetch_coloc_and_hit_nibble_skip() {
     db_ref.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone33_exact_d4_hit_filter_merkle_first_prefetch_and_single_ram_map() {
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m33-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_v6 = dir.join("m33_v6.dat");
+    let p_ref = dir.join("m33_ref.dat");
+
+    let cfg = Config::default()
+        .cache_bytes(8 * 1024 * 1024)
+        .pin_upper_branches(true)
+        .auto_checkpoint(false)
+        .async_checkpoint(false)
+        .storage_row_cache_bytes(0);
+
+    // Construct a dense `D = 3` bucket (`0x2a0..`) with 2 split `D = 4` sub-buckets:
+    // - nibble `0` (`0x2a00..`) holding 24 EOAs (including `eoa_a`),
+    // - nibble `1` (`0x2a01..`) holding 24 accounts (including split `contract_b` with 40 slots).
+    let make_acct = |nib3: u8, idx: u16| -> AccountHash {
+        let mut h = [0u8; 32];
+        h[0] = 0x2a;
+        h[1] = nib3 & 0x0f;
+        let tag = keccak256(&idx.to_be_bytes());
+        h[2..].copy_from_slice(&tag.0[2..]);
+        AccountHash(H256(h))
+    };
+    type BulkAcctRow = (AccountHash, AccountState, Vec<(SlotHash, U256)>);
+    let mut bulk_accts: Vec<BulkAcctRow> = Vec::new();
+    let mut eoa_a = AccountHash(H256::ZERO);
+    let mut contract_b = AccountHash(H256::ZERO);
+    let mut contract_b_slots: Vec<SlotHash> = Vec::new();
+
+    for i in 0..24u16 {
+        let a = make_acct(0x0, i);
+        if i == 0 {
+            eoa_a = a;
+        }
+        bulk_accts.push((
+            a,
+            AccountState {
+                nonce: 1,
+                balance: U256::from_u64(1_000 + i as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            Vec::new(),
+        ));
+    }
+    for i in 0..24u16 {
+        let a = make_acct(0x1, 100 + i);
+        let mut slots = Vec::new();
+        if i == 0 {
+            contract_b = a;
+            for s in 0..48u64 {
+                let sh = SlotHash(keccak256(format!("m33-b-slot-{s}").as_bytes()));
+                contract_b_slots.push(sh);
+                slots.push((sh, U256::from_u64(s + 1)));
+            }
+            slots.sort_by_key(|(s, _)| *s);
+            slots.dedup_by_key(|(s, _)| *s);
+        }
+        bulk_accts.push((
+            a,
+            AccountState {
+                nonce: 2,
+                balance: U256::from_u64(5_000 + i as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: if i == 0 {
+                    H256([0x88u8; 32])
+                } else {
+                    EMPTY_KECCAK_HASH
+                },
+            },
+            slots,
+        ));
+    }
+    bulk_accts.sort_by_key(|(a, _, _)| *a);
+
+    let s1: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::create_new(&p_v6).unwrap());
+    let (db, _, r0) = Database::bulk_load_v6_streaming(
+        s1,
+        cfg,
+        0,
+        keccak256(b"m33-genesis"),
+        BulkConfig::default(),
+        bulk_accts.clone().into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    db.shutdown().unwrap();
+    drop(db);
+
+    let s_ref: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::create_new(&p_ref).unwrap());
+    let (db_ref, _, r0_ref) = Database::bulk_load_v6_streaming(
+        s_ref,
+        cfg,
+        0,
+        keccak256(b"m33-genesis"),
+        BulkConfig::default(),
+        bulk_accts.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(r0, r0_ref);
+
+    // Cold reopen so caches start completely empty.
+    let s2: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::open(&p_v6).unwrap());
+    let db = Database::open(s2, cfg).unwrap();
+
+    let mut total_partial_hits = 0usize;
+    for blk in 1..=4u64 {
+        let parent = db.head_block();
+        let parent_ref = db_ref.head_block();
+        let bh = keccak256(format!("m33-blk-{blk}").as_bytes());
+        let mut sess = db.begin_v2_block_session(parent, blk, bh).unwrap();
+
+        let new_eoa = AccountState {
+            nonce: 1 + blk,
+            balance: U256::from_u64(10_000 + blk),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let slot_mut = (
+            contract_b_slots[(blk as usize * 5) % contract_b_slots.len()],
+            Some(U256::from_u64(777_000 + blk)),
+        );
+
+        // Speculatively hash ONLY `eoa_a` (so `D=3` bucket `0x2a0` gets precombined with `eoa_a`!),
+        // while `contract_b` in the SAME `D=3` bucket (`D=4` nibble 1) arrives ONLY at `finish()`!
+        sess.prefetch_touched_with_slots(&[eoa_a, contract_b], &[(contract_b, slot_mut.0)]);
+        sess.submit_account_deltas(&[(eoa_a, Some(new_eoa))]);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bh,
+                accounts: vec![(eoa_a, Some(new_eoa))],
+                storage: vec![(contract_b, vec![slot_mut])],
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        let rec_ref = db_ref
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: parent_ref,
+                block_number: blk,
+                block_hash: bh,
+                accounts: vec![(eoa_a, Some(new_eoa))],
+                storage: vec![(contract_b, vec![slot_mut])],
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            rec.state_root, rec_ref.state_root,
+            "blk {blk}: M33 exact D=4 hit filter / single RAM map root mismatch"
+        );
+        total_partial_hits += rec.session_telemetry.b_partial_hits;
+        if blk == 2 || blk == 4 {
+            db.checkpoint_through(bh).unwrap();
+            assert_eq!(db.verify_inline_merkle_v2().unwrap(), rec.state_root);
+        }
+    }
+    assert!(
+        total_partial_hits >= 1,
+        "expected >= 1 partial D=4 hit across 4 blocks while contract_b invalidated precombined_l3"
+    );
+
+    let scrub = db.scrub_all_pages().expect("m33 scrub_all_pages");
+    assert_eq!(scrub.state_root, db.head_block().state_root);
+    assert_v6_anchor_invariants(&db, "m33 final");
+    db.shutdown().unwrap();
+    db_ref.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

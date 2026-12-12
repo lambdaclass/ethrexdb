@@ -35,7 +35,10 @@ use crate::diff::{
     DiffError, NodeKey, ParentStateView, StateDiff, TranslatedEthrexKey, normalize_diff,
     normalize_diff_prevalidated, translate_ethrex_key,
 };
-use crate::hot_subtree_cache::{HotStorageBucketCache, HotStorageBucketStats};
+use crate::hot_subtree_cache::{
+    HotBucketEntry, HotBucketSlots, HotStorageBucketCache, HotStorageBucketStats,
+    MAX_AUTH_BUCKET_SLOTS, MIN_AUTH_BUCKET_SLOTS,
+};
 use crate::io::{IoError, IoStatsSnapshot, PageStore, WritePage};
 use crate::key::{
     AccountHash, CompactAnchorPrefix, CompactPath, DbKey, EMPTY_TRIE_HASH, H256, KeyTag,
@@ -43,13 +46,15 @@ use crate::key::{
 };
 use crate::merkle_v2::{
     ADAPTIVE_STATE_SPLIT_THRESHOLD, ADAPTIVE_STORAGE_SPLIT_THRESHOLD, AccountProofV2,
-    DEFAULT_STATE_ANCHOR_DEPTH, MAX_ADAPTIVE_DEPTH, StorageProofV2, SubtreeSummary,
-    V2DeepAnchorStats, V2StateAnchorCache, V6_STATE_MAX_ADAPTIVE_DEPTH, V6_STATE_SPLIT_THRESHOLD,
-    V6_STORAGE_MAX_ADAPTIVE_DEPTH, V6_STORAGE_SPLIT_THRESHOLD, bucket_index_from_path,
-    build_mpt_proof_from_sorted_flat, build_mpt_proof_with_level3_and_split_chain,
-    build_mpt_proof_with_split_chain, combine_bucket_summaries_to_root, combine_children,
-    compute_root_from_sorted_slots, compute_summary_from_sorted_accounts,
-    compute_summary_from_sorted_slots, prefix_from_bucket_index,
+    DEFAULT_STATE_ANCHOR_DEPTH, MAX_ADAPTIVE_DEPTH, StorageBucketAuth, StorageProofV2,
+    SubtreeSummary, V2DeepAnchorStats, V2StateAnchorCache, V6_STATE_MAX_ADAPTIVE_DEPTH,
+    V6_STATE_SPLIT_THRESHOLD, V6_STORAGE_MAX_ADAPTIVE_DEPTH, V6_STORAGE_SPLIT_THRESHOLD,
+    bucket_index_from_path, build_mpt_proof_from_sorted_flat,
+    build_mpt_proof_with_level3_and_split_chain, build_mpt_proof_with_split_chain,
+    combine_auth_with_dirty_children, combine_bucket_summaries_to_root, combine_children,
+    compute_root_from_sorted_slots, compute_storage_bucket_auth,
+    compute_summary_from_sorted_accounts, compute_summary_from_sorted_slots,
+    prefix_from_bucket_index,
 };
 use crate::page::{
     AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FORMAT_MAJOR_V4, FORMAT_MAJOR_V5,
@@ -171,6 +176,16 @@ pub struct V2SessionTelemetry {
     pub state_merkle_us: u64,
     /// Wall-clock microseconds combining L2/L1/root & assembling `CommitOverlay`.
     pub publish_us: u64,
+    /// Milestone 53: Whether adaptive warm leaf-prefetch skip was active for this block.
+    pub warm_pref_skip: bool,
+    /// Milestone 53: `HotStorageBucketCache` hits during this block's storage merkle.
+    pub hot_hits: u64,
+    /// Milestone 53: `HotStorageBucketCache` O(dirty) authenticated fast-path hits during this block.
+    pub hot_fast_hits: u64,
+    /// Milestone 53: `HotStorageBucketCache` misses during this block's storage merkle.
+    pub hot_misses: u64,
+    /// Milestone 53: `HotStorageBucketCache` bytes resident after this block's storage merkle.
+    pub hot_used_bytes: usize,
 }
 
 impl V2SessionTelemetry {
@@ -1767,6 +1782,13 @@ struct DbInner {
     cache: Arc<S3FifoPageCache>,
     row_cache: Arc<HotRowCache>,
     hot_subtree_cache: Arc<HotStorageBucketCache>,
+    /// Milestone 53: Packed `(epoch: u48 << 16) | (streak: u16)` atomic tracking consecutive
+    /// committed blocks whose `stor_pref + stor_exec + state_merkle` incurred `<= 2` cold page
+    /// reads/misses. Once `streak >= 4` on `>= 2 GiB` page caches, skips redundant leaf-range
+    /// prefetching; every open, checkpoint, compaction, rollback, legacy commit, or `clear_cache`
+    /// atomically increments `epoch` and resets `streak = 0` so in-flight builds cannot commit a
+    /// stale sample across a reset!
+    warm_streak_state: AtomicU64,
     /// Milestone 14 / 18: Optional lock-free empty-slot rejection filter (Bloom v1 or Ribbon +
     /// Live Delta v2) guarding durable `FlatStorage` lookups (~4–10 ns rejection, 0% false negatives).
     storage_filter: ArcSwap<Option<Arc<StorageSlotFilter>>>,
@@ -1968,6 +1990,44 @@ impl Drop for WaiterCleanupGuard<'_> {
 }
 
 impl DbInner {
+    /// Load `(epoch, streak)` atomically for adaptive warm leaf-prefetch skip.
+    #[inline]
+    fn load_warm_streak(&self) -> (u64, u32) {
+        let s = self.warm_streak_state.load(Ordering::Acquire);
+        (s >> 16, (s & 0xffff) as u32)
+    }
+
+    /// Atomically increment the warm-streak epoch and reset `streak = 0` so any concurrent
+    /// in-flight build discards its stale sample upon publication.
+    #[inline]
+    fn reset_warm_streak(&self) {
+        let _ = self
+            .warm_streak_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+                let next_epoch = (s >> 16).wrapping_add(1);
+                Some(next_epoch << 16)
+            });
+    }
+
+    /// Apply a committed block's warm/cold sample if and only if no reset occurred since
+    /// `sample_epoch` was captured.
+    #[inline]
+    fn record_warm_streak_sample(&self, sample_epoch: u64, warm_sample: Option<bool>) {
+        let Some(is_warm) = warm_sample else {
+            return;
+        };
+        let _ = self
+            .warm_streak_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+                if (s >> 16) != sample_epoch {
+                    return None;
+                }
+                let cur = (s & 0xffff) as u16;
+                let next = if is_warm { cur.saturating_add(1) } else { 0 };
+                Some((sample_epoch << 16) | (next as u64))
+            });
+    }
+
     #[inline]
     fn try_load_jump_table(&self, disk: &DiskVersion) -> Option<Arc<PrefixJumpTable>> {
         let pair = self.jump_table.load();
@@ -2608,6 +2668,7 @@ impl DbInner {
             self.hot_subtree_cache
                 .advance_epoch(new_gen, dirty_slots, wiped_owners);
         }
+        self.reset_warm_streak();
 
         if let Some(ref filter) = **self.storage_filter.load() {
             let written_slots = sealed_overlays.iter().flat_map(|ov| {
@@ -3053,6 +3114,7 @@ impl DbInner {
             self.hot_subtree_cache
                 .advance_epoch(new_gen, std::iter::empty(), std::iter::empty());
         }
+        self.reset_warm_streak();
 
         if let Some(ref filter) = **self.storage_filter.load() {
             filter.insert_batch_and_advance(new_gen, std::iter::empty());
@@ -3230,6 +3292,7 @@ impl Database {
             cache,
             row_cache,
             hot_subtree_cache,
+            warm_streak_state: AtomicU64::new(0),
             storage_filter: ArcSwap::from_pointee(None),
             empty_sload_tracker: Arc::new(EmptySloadTracker::new()),
             jump_table: ArcSwap::from_pointee((initial_jump, None)),
@@ -5498,6 +5561,7 @@ impl Database {
                         let overlay = Arc::clone(overlay);
                         let (_, seal_hash) = self.inner.ring.append_overlay(overlay)?;
                         self.inner.tip_l2_cache.store(None);
+                        self.inner.reset_warm_streak();
                         coord.last_committed = Some((diff.parent, diff.block));
 
                         if async_auto {
@@ -5719,16 +5783,19 @@ impl Database {
                     .load_full()
                     .filter(|e| e.block == b_snap.block() && e.physical_root == snap_phys_root)
                     .map(|e| (e.block.state_root, Arc::clone(&e.level2)));
-                let (overlay, sroots, dbuckets, telemetry, next_l2) = build_v2_inline_merkle_overlay(
-                    &update,
-                    &b_snap,
-                    &b_anchor_cache,
-                    Some(&b_l3),
-                    parent_l2.as_ref().map(|(r, l)| (*r, l)),
-                    self.inner.v2_pool.as_deref(),
-                    Some(bundle),
-                    preindexed.take(),
-                )?;
+                let warm_streak_snap = self.inner.load_warm_streak();
+                let (overlay, sroots, dbuckets, telemetry, next_l2, warm_feedback) =
+                    build_v2_inline_merkle_overlay(
+                        &update,
+                        &b_snap,
+                        &b_anchor_cache,
+                        Some(&b_l3),
+                        parent_l2.as_ref().map(|(r, l)| (*r, l)),
+                        self.inner.v2_pool.as_deref(),
+                        Some(bundle),
+                        preindexed.take(),
+                        warm_streak_snap,
+                    )?;
                 if budget > 0 && overlay.approx_bytes > budget {
                     return Err(DbError::Ring(RingError::OverlayBudgetExceeded {
                         used: overlay.approx_bytes,
@@ -5743,6 +5810,7 @@ impl Database {
                     telemetry,
                     snap_phys_root,
                     next_l2,
+                    warm_feedback,
                 ));
             }
         }
@@ -5780,7 +5848,7 @@ impl Database {
 
                 if async_auto && cur.rollback_floor >= self.inner.config.max_pending_sealed {
                     (None, Some(None))
-                } else if let Some((norm_parent, ref overlay, _, _, _, _, _)) = cached_build
+                } else if let Some((norm_parent, ref overlay, _, _, _, _, _, _)) = cached_build
                     && norm_parent == head
                 {
                     if budget > 0 && overlay.approx_bytes > budget {
@@ -5797,8 +5865,16 @@ impl Database {
                     {
                         (None, Some(Some(overlay.approx_bytes)))
                     } else {
-                        let (_, overlay, sroots, dbuckets, telemetry, snap_phys_root, next_l2) =
-                            cached_build.take().expect("matched cached_build");
+                        let (
+                            _,
+                            overlay,
+                            sroots,
+                            dbuckets,
+                            telemetry,
+                            snap_phys_root,
+                            next_l2,
+                            (sample_epoch, warm_sample),
+                        ) = cached_build.take().expect("matched cached_build");
                         let block = overlay.block;
                         let (_, seal_hash) = self.inner.ring.append_overlay(overlay)?;
                         self.inner.tip_l2_cache.store(Some(Arc::new(CachedTipL2 {
@@ -5806,6 +5882,8 @@ impl Database {
                             physical_root: snap_phys_root,
                             level2: next_l2,
                         })));
+                        self.inner
+                            .record_warm_streak_sample(sample_epoch, warm_sample);
                         coord.last_committed = Some((update.parent, block));
                         final_block = block;
                         final_storage_roots = sroots;
@@ -5884,16 +5962,19 @@ impl Database {
                     .load_full()
                     .filter(|e| e.block == snap.block() && e.physical_root == snap_phys_root)
                     .map(|e| (e.block.state_root, Arc::clone(&e.level2)));
-                let (overlay, sroots, dbuckets, telemetry, next_l2) = build_v2_inline_merkle_overlay(
-                    &update,
-                    &snap,
-                    &anchor_cache,
-                    None,
-                    parent_l2.as_ref().map(|(r, l)| (*r, l)),
-                    self.inner.v2_pool.as_deref(),
-                    spec_bundle.as_mut(),
-                    preindexed.take(),
-                )?;
+                let warm_streak_snap = self.inner.load_warm_streak();
+                let (overlay, sroots, dbuckets, telemetry, next_l2, warm_feedback) =
+                    build_v2_inline_merkle_overlay(
+                        &update,
+                        &snap,
+                        &anchor_cache,
+                        None,
+                        parent_l2.as_ref().map(|(r, l)| (*r, l)),
+                        self.inner.v2_pool.as_deref(),
+                        spec_bundle.as_mut(),
+                        preindexed.take(),
+                        warm_streak_snap,
+                    )?;
                 if budget > 0 && overlay.approx_bytes > budget {
                     return Err(DbError::Ring(RingError::OverlayBudgetExceeded {
                         used: overlay.approx_bytes,
@@ -5908,6 +5989,7 @@ impl Database {
                     telemetry,
                     snap_phys_root,
                     next_l2,
+                    warm_feedback,
                 ));
             }
         }
@@ -6500,6 +6582,7 @@ impl Database {
         let head = self.inner.ring.rollback(depth)?;
         if depth > 0 {
             self.inner.tip_l2_cache.store(None);
+            self.inner.reset_warm_streak();
             let cur = self.inner.ring.load();
             coord.last_committed = if cur.tip > 0 {
                 let ov = &cur.overlays[cur.tip - 1];
@@ -7844,6 +7927,11 @@ impl Database {
         self.inner.hot_subtree_cache.stats()
     }
 
+    /// Current consecutive low-miss block streak for adaptive warm leaf-prefetch skip.
+    pub fn warm_low_miss_streak(&self) -> u32 {
+        self.inner.load_warm_streak().1
+    }
+
     /// Current Milestone 9 Format v2 deep anchor cache (`D = 4`, `D = 5`, `Tag 5`) statistics.
     pub fn v2_deep_anchor_stats(&self) -> Option<V2DeepAnchorStats> {
         let guard = self.inner.v2_anchor_cache.read().ok()?;
@@ -7874,6 +7962,7 @@ impl Database {
         self.inner.row_cache.reset_stats();
         self.inner.hot_subtree_cache.clear();
         self.inner.hot_subtree_cache.reset_stats();
+        self.inner.reset_warm_streak();
         self.inner.jump_table.store(Arc::new((None, None)));
         self.inner.merkle_jump_table.store(Arc::new((None, None)));
         if let Ok(mut guard) = self.inner.v2_anchor_cache.write() {
@@ -11585,6 +11674,7 @@ struct V2WorkerScratch {
     merged_slots: Vec<(NibblePath, U256)>,
     ov_slot_map: HashMap<NibblePath, Option<U256>, FastBuildHasher>,
     ov_slot_muts: Vec<(NibblePath, Option<U256>)>,
+    eff_slot_muts: Vec<(NibblePath, Option<U256>)>,
     base_accts: Vec<(NibblePath, AccountState)>,
     merged_accts: Vec<(NibblePath, AccountState)>,
     ov_acct_map: HashMap<NibblePath, Option<AccountState>, FastBuildHasher>,
@@ -11602,11 +11692,28 @@ impl V2WorkerScratch {
         if self.merged_slots.capacity() > MAX_RETAINED_WORKER_SCRATCH {
             self.merged_slots.shrink_to(MAX_RETAINED_WORKER_SCRATCH);
         }
+        if self.ov_slot_map.capacity() > MAX_RETAINED_WORKER_SCRATCH {
+            self.ov_slot_map.clear();
+            self.ov_slot_map.shrink_to(MAX_RETAINED_WORKER_SCRATCH);
+        }
+        if self.ov_slot_muts.capacity() > MAX_RETAINED_WORKER_SCRATCH {
+            self.ov_slot_muts.shrink_to(MAX_RETAINED_WORKER_SCRATCH);
+        }
+        if self.eff_slot_muts.capacity() > MAX_RETAINED_WORKER_SCRATCH {
+            self.eff_slot_muts.shrink_to(MAX_RETAINED_WORKER_SCRATCH);
+        }
         if self.base_accts.capacity() > MAX_RETAINED_WORKER_SCRATCH {
             self.base_accts.shrink_to(MAX_RETAINED_WORKER_SCRATCH);
         }
         if self.merged_accts.capacity() > MAX_RETAINED_WORKER_SCRATCH {
             self.merged_accts.shrink_to(MAX_RETAINED_WORKER_SCRATCH);
+        }
+        if self.ov_acct_map.capacity() > MAX_RETAINED_WORKER_SCRATCH {
+            self.ov_acct_map.clear();
+            self.ov_acct_map.shrink_to(MAX_RETAINED_WORKER_SCRATCH);
+        }
+        if self.ov_acct_muts.capacity() > MAX_RETAINED_WORKER_SCRATCH {
+            self.ov_acct_muts.shrink_to(MAX_RETAINED_WORKER_SCRATCH);
         }
     }
 }
@@ -11860,11 +11967,28 @@ fn load_colocated_storage_leaf_bundle(
             let mut contained_mask = 0u16;
             if let Some(inline) = anchor.inline_children() {
                 let last_key = view.key_at(len - 1);
+                let disk_gen = snap.published.disk.generation;
+                let hot_check = snap.hot_subtree_cache.is_enabled()
+                    && !owner_wiped_in_overlays(snap, acct);
                 for &(nib, child_prefix, _, _) in dirty_slices {
                     let ch = &inline[nib];
                     if !ch.is_split()
                         && !matches!(ch, SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. })
                     {
+                        if hot_check
+                            && let Some(child_cp) =
+                                CompactAnchorPrefix::from_nibble_path(&child_prefix)
+                            && snap.hot_subtree_cache.contains_auth(
+                                disk_gen,
+                                acct,
+                                child_cp,
+                                expected_gen,
+                            )
+                        {
+                            // Milestone 53: Already auth-cached in `HotStorageBucketCache` — skip
+                            // decoding `DataV5` sibling slots and take the O(dirty) auth fast path!
+                            continue;
+                        }
                         let (_, child_hi) = storage_prefix_bounds(acct, child_prefix);
                         if last_key > child_hi {
                             contained_mask |= 1u16 << nib;
@@ -12032,84 +12156,632 @@ fn owner_wiped_in_overlays(snap: &ReadSnapshot, acct: AccountHash) -> bool {
     false
 }
 
-fn scan_and_merge_storage_prefix_with_scratch<R>(
+/// Maximum dirty nibbles at `prefix.len()` for taking the O(dirty) `StorageBucketAuth` fast path.
+/// Above 8 dirty nibbles (> half the branch), full SIMD `compute_summary_from_sorted_slots` batches
+/// all surviving leaves together faster.
+const HOT_AUTH_MAX_DIRTY_NIBBLES: usize = 8;
+
+#[inline]
+fn count_merged_compact_and_muts(
+    base: &[(CompactPath, U256)],
+    muts: &[(NibblePath, Option<U256>)],
+) -> usize {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut cnt = 0usize;
+    while i < base.len() && j < muts.len() {
+        let bp = base[i].0.to_nibble_path();
+        let (mp, mv) = muts[j];
+        match bp.cmp(&mp) {
+            std::cmp::Ordering::Less => {
+                cnt += 1;
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                if mv.is_some() {
+                    cnt += 1;
+                }
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                if mv.is_some() {
+                    cnt += 1;
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    cnt += base.len() - i;
+    while j < muts.len() {
+        if muts[j].1.is_some() {
+            cnt += 1;
+        }
+        j += 1;
+    }
+    cnt
+}
+
+#[inline]
+fn merge_compact_base_and_muts_into_slice(
+    base: &[(CompactPath, U256)],
+    muts: &[(NibblePath, Option<U256>)],
+    dst: &mut [(NibblePath, U256)],
+) -> usize {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut out = 0usize;
+    while i < base.len() && j < muts.len() {
+        let bp = base[i].0.to_nibble_path();
+        let (mp, mv) = muts[j];
+        match bp.cmp(&mp) {
+            std::cmp::Ordering::Less => {
+                dst[out] = (bp, base[i].1);
+                out += 1;
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                if let Some(v) = mv {
+                    dst[out] = (mp, v);
+                    out += 1;
+                }
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                if let Some(v) = mv {
+                    dst[out] = (mp, v);
+                    out += 1;
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    while i < base.len() {
+        dst[out] = (base[i].0.to_nibble_path(), base[i].1);
+        out += 1;
+        i += 1;
+    }
+    while j < muts.len() {
+        if let Some(v) = muts[j].1 {
+            dst[out] = (muts[j].0, v);
+            out += 1;
+        }
+        j += 1;
+    }
+    out
+}
+
+fn merge_compact_base_and_muts_into_vec(
+    base: &[(CompactPath, U256)],
+    muts: &[(NibblePath, Option<U256>)],
+    dst: &mut Vec<(NibblePath, U256)>,
+) {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < base.len() && j < muts.len() {
+        let bp = base[i].0.to_nibble_path();
+        let (mp, mv) = muts[j];
+        match bp.cmp(&mp) {
+            std::cmp::Ordering::Less => {
+                dst.push((bp, base[i].1));
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                if let Some(v) = mv {
+                    dst.push((mp, v));
+                }
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                if let Some(v) = mv {
+                    dst.push((mp, v));
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    while i < base.len() {
+        dst.push((base[i].0.to_nibble_path(), base[i].1));
+        i += 1;
+    }
+    while j < muts.len() {
+        if let Some(v) = muts[j].1 {
+            dst.push((muts[j].0, v));
+        }
+        j += 1;
+    }
+}
+
+/// Milestone 53: Collect live overlay slot mutations for `(acct, prefix)` and merge them linearly
+/// with already-sorted `sorted_muts` (current mutations win on equal key) into `sc.eff_slot_muts`
+/// when `!owner_wiped_in_overlays(snap, acct)`.
+///
+/// Returns `true` if live overlays contributed any mutations (so callers use `&sc.eff_slot_muts`),
+/// or `false` if live overlays did not touch `(acct, prefix)` (so callers borrow `sorted_muts`
+/// directly with ZERO HashMap/Vec work!).
+#[inline]
+fn collect_eff_muts_no_wipe(
+    snap: &ReadSnapshot,
+    acct: AccountHash,
+    expected_gen: u64,
+    prefix: &NibblePath,
+    sorted_muts: &[(NibblePath, Option<U256>)],
+    sc: &mut V2WorkerScratch,
+) -> bool {
+    let overlays = snap.overlays();
+    if overlays.is_empty()
+        || snap
+            .cumulative_bloom()
+            .is_some_and(|b| !b.might_contain_storage_owner(acct))
+    {
+        return false;
+    }
+    sc.ov_slot_map.clear();
+    for layer in overlays {
+        if !layer.bloom.might_contain_storage_owner(acct) {
+            continue;
+        }
+        debug_assert!(
+            !(layer.bloom.might_contain_wiped(acct)
+                && (layer.wiped_owners.contains_key(&acct)
+                    || matches!(layer.accounts.get(&acct), Some(None)))),
+            "collect_eff_muts_no_wipe called for owner wiped in overlays"
+        );
+        for &(sp, row_opt) in layer.storage_in_prefix(acct, prefix) {
+            match row_opt {
+                Some(r) if r.storage_generation == expected_gen => {
+                    sc.ov_slot_map.insert(sp, Some(r.value));
+                }
+                _ => {
+                    sc.ov_slot_map.insert(sp, None);
+                }
+            }
+        }
+    }
+    if sc.ov_slot_map.is_empty() {
+        return false;
+    }
+    sc.ov_slot_muts.clear();
+    sc.ov_slot_muts
+        .extend(sc.ov_slot_map.iter().map(|(&k, &v)| (k, v)));
+    sc.ov_slot_muts.sort_unstable_by_key(|(p, _)| *p);
+
+    // 2-pointer sorted merge: `sorted_muts` overrides `ov_slot_muts` on equal key, without ever
+    // inserting `sorted_muts` into `ov_slot_map` or re-sorting `sorted_muts`!
+    sc.eff_slot_muts.clear();
+    sc.eff_slot_muts
+        .reserve(sc.ov_slot_muts.len() + sorted_muts.len());
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < sc.ov_slot_muts.len() && j < sorted_muts.len() {
+        let ov = sc.ov_slot_muts[i];
+        let cur = sorted_muts[j];
+        match ov.0.cmp(&cur.0) {
+            std::cmp::Ordering::Less => {
+                sc.eff_slot_muts.push(ov);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                sc.eff_slot_muts.push(cur);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                sc.eff_slot_muts.push(cur);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    sc.eff_slot_muts.extend_from_slice(&sc.ov_slot_muts[i..]);
+    sc.eff_slot_muts.extend_from_slice(&sorted_muts[j..]);
+    true
+}
+
+/// Milestone 53: O(dirty) authenticated mini-bucket update using precomputed [`StorageBucketAuth`].
+///
+/// Recomputes ONLY the nibbles touched by `eff_muts` (live overlays + `sorted_muts`), preserving
+/// exact split-threshold soundness (`> thresh && depth < max_d` returns `None` so the caller falls
+/// through to the full-slot split path) and 100% bit-identical Ethereum MPT summaries across
+/// 0-slot collapse (`Empty`), 1-slot collapse (`SingleLeaf`), and multi-slot branches with ZERO
+/// clean-nibble leaf unpacking, RLP encoding, or Keccak-256 hashing!
+fn try_update_bucket_with_auth(
+    prefix: NibblePath,
+    base_slots: &[(CompactPath, U256)],
+    auth: &StorageBucketAuth,
+    eff_muts: &[(NibblePath, Option<U256>)],
+    thresh: usize,
+    max_d: usize,
+) -> Option<SubtreeSummary> {
+    let depth = prefix.len();
+    if depth >= 64 {
+        return None;
+    }
+
+    let mut dirty_slices = [(0usize, 0usize, 0usize); 16];
+    let mut dirty_len = 0usize;
+    let mut cur = 0usize;
+    let mlen = eff_muts.len();
+    let mut added_upper = 0usize;
+    for &(sp, mv) in eff_muts {
+        if mv.is_some() {
+            added_upper += 1;
+        }
+        debug_assert_eq!(sp.slice(0, depth), prefix);
+    }
+    for nib in 0..16usize {
+        let st = cur;
+        while cur < mlen && eff_muts[cur].0.get(depth) as usize == nib {
+            cur += 1;
+        }
+        if cur > st {
+            dirty_slices[dirty_len] = (nib, st, cur);
+            dirty_len += 1;
+        }
+    }
+    debug_assert_eq!(cur, mlen);
+
+    if dirty_len > HOT_AUTH_MAX_DIRTY_NIBBLES {
+        return None;
+    }
+
+    let base_len = base_slots.len();
+    if base_len + added_upper > thresh && depth < max_d {
+        let mut live_total = base_len as isize;
+        for &(nib, m_start, m_end) in &dirty_slices[..dirty_len] {
+            let b_start = auth.child_offsets[nib] as usize;
+            let b_end = auth.child_offsets[nib + 1] as usize;
+            let base_nib = &base_slots[b_start..b_end];
+            let muts_nib = &eff_muts[m_start..m_end];
+            let merged_nib_len = count_merged_compact_and_muts(base_nib, muts_nib);
+            live_total += merged_nib_len as isize - base_nib.len() as isize;
+        }
+        if (live_total as usize) > thresh {
+            return None;
+        }
+    }
+
+    let mut dirty_updates: [(usize, SubtreeSummary); HOT_AUTH_MAX_DIRTY_NIBBLES] =
+        std::array::from_fn(|_| (0usize, SubtreeSummary::Empty));
+    let mut stack_buf = [(NibblePath::empty(), U256::ZERO); 64];
+    let mut heap_buf: Vec<(NibblePath, U256)> = Vec::new();
+
+    for (idx, &(nib, m_start, m_end)) in dirty_slices[..dirty_len].iter().enumerate() {
+        let b_start = auth.child_offsets[nib] as usize;
+        let b_end = auth.child_offsets[nib + 1] as usize;
+        let base_nib = &base_slots[b_start..b_end];
+        let muts_nib = &eff_muts[m_start..m_end];
+        let max_nib_len = base_nib.len() + muts_nib.len();
+        let summary = if max_nib_len <= stack_buf.len() {
+            let n = merge_compact_base_and_muts_into_slice(base_nib, muts_nib, &mut stack_buf);
+            compute_summary_from_sorted_slots(&stack_buf[..n])
+        } else {
+            heap_buf.clear();
+            heap_buf.reserve(max_nib_len);
+            merge_compact_base_and_muts_into_vec(base_nib, muts_nib, &mut heap_buf);
+            compute_summary_from_sorted_slots(&heap_buf)
+        };
+        dirty_updates[idx] = (nib, summary);
+    }
+
+    Some(combine_auth_with_dirty_children(
+        prefix,
+        auth,
+        base_slots,
+        &dirty_updates[..dirty_len],
+    ))
+}
+
+/// Milestone 53: Preloaded co-located Format v6 unsplit storage child update that populates
+/// `HotStorageBucketCache` with precomputed [`StorageBucketAuth`] and immediately uses it to
+/// avoid double-hashing on the warming miss!
+#[allow(clippy::too_many_arguments)]
+fn merge_preloaded_storage_prefix_with_auth(
+    snap: &ReadSnapshot,
+    acct: AccountHash,
+    expected_gen: u64,
+    child_prefix: NibblePath,
+    preloaded_base: &[(NibblePath, U256)],
+    sorted_muts: &[(NibblePath, Option<U256>)],
+    thresh: usize,
+    max_d: usize,
+    out_anchors: &mut AnchorDeltaVec,
+) -> SubtreeSummary {
+    let child_depth = child_prefix.len();
+    let cache_cp = if snap.hot_subtree_cache.is_enabled() {
+        CompactAnchorPrefix::from_nibble_path(&child_prefix)
+    } else {
+        None
+    };
+    let wiped_in_overlays = cache_cp.is_some() && owner_wiped_in_overlays(snap, acct);
+
+    if let Some(cp) = cache_cp
+        && !wiped_in_overlays
+        && preloaded_base.len() >= 2
+        && preloaded_base.len() <= thresh
+    {
+        let disk_gen = snap.published.disk.generation;
+        let compact: HotBucketSlots = preloaded_base
+            .iter()
+            .map(|&(p, v)| (CompactPath::from_mpt_path(p), v))
+            .collect();
+        let auth = if preloaded_base.len() >= MIN_AUTH_BUCKET_SLOTS
+            && preloaded_base.len() <= MAX_AUTH_BUCKET_SLOTS
+            && child_depth < 64
+        {
+            Some(Arc::new(compute_storage_bucket_auth(
+                child_depth,
+                preloaded_base,
+            )))
+        } else {
+            None
+        };
+        snap.hot_subtree_cache.insert_entry(
+            disk_gen,
+            acct,
+            cp,
+            expected_gen,
+            HotBucketEntry {
+                slots: Arc::clone(&compact),
+                auth: auth.clone(),
+            },
+        );
+        if let Some(ref auth_arc) = auth {
+            let fast_res = V2_WORKER_SCRATCH.with(|cell| {
+                let run = |sc: &mut V2WorkerScratch| -> Option<SubtreeSummary> {
+                    let has_ov = collect_eff_muts_no_wipe(
+                        snap,
+                        acct,
+                        expected_gen,
+                        &child_prefix,
+                        sorted_muts,
+                        sc,
+                    );
+                    let eff_muts: &[(NibblePath, Option<U256>)] = if has_ov {
+                        &sc.eff_slot_muts
+                    } else {
+                        sorted_muts
+                    };
+                    let res = try_update_bucket_with_auth(
+                        child_prefix,
+                        &compact,
+                        auth_arc,
+                        eff_muts,
+                        thresh,
+                        max_d,
+                    );
+                    sc.maybe_shrink();
+                    res
+                };
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    run(&mut guard)
+                } else {
+                    let mut local = V2WorkerScratch::default();
+                    run(&mut local)
+                }
+            });
+            if let Some(summary) = fast_res {
+                return summary;
+            }
+        }
+    }
+
+    merge_preloaded_storage_prefix_with_scratch(
+        snap,
+        acct,
+        expected_gen,
+        child_prefix,
+        preloaded_base,
+        sorted_muts,
+        |sorted_slots| {
+            if sorted_slots.len() > thresh && child_depth < max_d {
+                emit_adaptive_storage_anchors_deltas_v6(child_prefix, sorted_slots, out_anchors)
+            } else {
+                compute_summary_from_sorted_slots(sorted_slots)
+            }
+        },
+    )
+}
+
+/// Milestone 53: Unsplit multi-leaf storage bucket update combining Bf-Tree `HotStorageBucketCache`
+/// with O(dirty) [`StorageBucketAuth`] incremental recomputation (zero clean-nibble leaf unpacking,
+/// RLP encoding, or Keccak-256 hashing on warm hits, and zero double-hashing on warming misses!).
+#[allow(clippy::too_many_arguments)]
+fn update_unsplit_storage_bucket_adaptive(
     snap: &ReadSnapshot,
     acct: AccountHash,
     expected_gen: u64,
     prefix: NibblePath,
+    cp: CompactAnchorPrefix,
+    existing: Option<&SubtreeSummary>,
+    was_colocated: bool,
     sorted_muts: &[(NibblePath, Option<U256>)],
-    f: impl FnOnce(&[(NibblePath, U256)]) -> R,
-) -> Result<R> {
-    let run = |sc: &mut V2WorkerScratch| -> Result<R> {
-        sc.base_slots.clear();
-        let disk_gen = snap.published.disk.generation;
-        let cache_cp = if snap.hot_subtree_cache.is_enabled() {
-            CompactAnchorPrefix::from_nibble_path(&prefix)
+    thresh: usize,
+    max_d: usize,
+    out_anchors: &mut AnchorDeltaVec,
+) -> Result<SubtreeSummary> {
+    let depth = prefix.len();
+    let finish_unsplit = |sorted_slots: &[(NibblePath, U256)],
+                          out_anchors: &mut AnchorDeltaVec|
+     -> SubtreeSummary {
+        if sorted_slots.len() > thresh && depth < max_d {
+            if snap.is_format_v6() {
+                emit_adaptive_storage_anchors_deltas_v6(prefix, sorted_slots, out_anchors)
+            } else {
+                emit_adaptive_storage_anchors_deltas(prefix, sorted_slots, out_anchors)
+            }
         } else {
-            None
-        };
-        let wiped_in_overlays = cache_cp.is_some() && owner_wiped_in_overlays(snap, acct);
-        let mut cache_hit = false;
+            let summary = compute_summary_from_sorted_slots(sorted_slots);
+            if depth == 0 && existing.is_some() {
+                out_anchors.push(AnchorDelta {
+                    prefix: cp,
+                    colocated: was_colocated,
+                    summary: None,
+                });
+            }
+            summary
+        }
+    };
 
-        if let Some(cp) = cache_cp
+    let mut run = |sc: &mut V2WorkerScratch| -> Result<SubtreeSummary> {
+        let disk_gen = snap.published.disk.generation;
+        let cache_enabled = snap.hot_subtree_cache.is_enabled();
+        let wiped_in_overlays = cache_enabled && owner_wiped_in_overlays(snap, acct);
+
+        // 1. HotStorageBucketCache HIT path
+        if cache_enabled
             && !wiped_in_overlays
-            && let Some(cached_slots) =
-                snap.hot_subtree_cache.get(disk_gen, acct, cp, expected_gen)
+            && let Some(cached) = snap
+                .hot_subtree_cache
+                .get_entry(disk_gen, acct, cp, expected_gen)
         {
-            sc.base_slots.reserve(cached_slots.len());
-            for &(cpath, val) in cached_slots.iter() {
+            let has_ov =
+                collect_eff_muts_no_wipe(snap, acct, expected_gen, &prefix, sorted_muts, sc);
+            let eff_muts: &[(NibblePath, Option<U256>)] = if has_ov {
+                &sc.eff_slot_muts
+            } else {
+                sorted_muts
+            };
+            if let Some(ref auth) = cached.auth
+                && let Some(summary) = try_update_bucket_with_auth(
+                    prefix,
+                    &cached.slots,
+                    auth,
+                    eff_muts,
+                    thresh,
+                    max_d,
+                )
+            {
+                snap.hot_subtree_cache.record_fast_hit();
+                if depth == 0 && existing.is_some() {
+                    out_anchors.push(AnchorDelta {
+                        prefix: cp,
+                        colocated: was_colocated,
+                        summary: None,
+                    });
+                }
+                sc.maybe_shrink();
+                return Ok(summary);
+            }
+
+            // Fallback (2-3 slots without auth, >8 dirty nibbles, or crossing split threshold):
+            // unpack compact base slots and merge directly with already-collected `eff_muts`.
+            sc.base_slots.clear();
+            sc.base_slots.reserve(cached.slots.len());
+            for &(cpath, val) in cached.slots.iter() {
                 sc.base_slots.push((cpath.to_nibble_path(), val));
             }
-            cache_hit = true;
+            let res = if eff_muts.is_empty() {
+                finish_unsplit(&sc.base_slots, out_anchors)
+            } else {
+                merge_sorted_kv_into(&sc.base_slots, eff_muts, &mut sc.merged_slots);
+                finish_unsplit(&sc.merged_slots, out_anchors)
+            };
+            sc.maybe_shrink();
+            return Ok(res);
         }
 
-        if !cache_hit {
-            let (lo, hi) = storage_prefix_bounds(acct, prefix);
-            let mut decode_err: Option<DbError> = None;
+        // 2. Cache MISS / disabled / owner-wiped path: scan durable `physical_root` base slots.
+        sc.base_slots.clear();
+        let (lo, hi) = storage_prefix_bounds(acct, prefix);
+        let mut decode_err: Option<DbError> = None;
 
-            tree::scan_range_leaf_views_with_jump(
-                snap.published.disk.physical_root,
-                snap.published.disk.next_id,
-                lo,
-                hi,
-                snap.store.as_ref(),
-                &snap.cache,
-                snap.jump_table.as_deref(),
-                |view| {
-                    if decode_err.is_some() {
-                        return;
-                    }
-                    let start_i = view.lower_bound(&lo);
-                    let end_i = view.upper_bound_from(start_i, &hi);
-                    for i in start_i..end_i {
-                        match view.decode_flat_storage_at(i, expected_gen) {
-                            Ok(Some(pair)) => sc.base_slots.push(pair),
-                            Ok(None) => {}
-                            Err(e) => {
-                                decode_err = Some(DbError::from(e));
-                                return;
-                            }
+        tree::scan_range_leaf_views_with_jump(
+            snap.published.disk.physical_root,
+            snap.published.disk.next_id,
+            lo,
+            hi,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+            |view| {
+                if decode_err.is_some() {
+                    return;
+                }
+                let start_i = view.lower_bound(&lo);
+                let end_i = view.upper_bound_from(start_i, &hi);
+                for i in start_i..end_i {
+                    match view.decode_flat_storage_at(i, expected_gen) {
+                        Ok(Some(pair)) => sc.base_slots.push(pair),
+                        Ok(None) => {}
+                        Err(e) => {
+                            decode_err = Some(DbError::from(e));
+                            return;
                         }
                     }
-                },
-            )?;
-            if let Some(e) = decode_err {
-                return Err(e);
-            }
-
-            if let Some(cp) = cache_cp
-                && !wiped_in_overlays
-            {
-                let thresh = snap.storage_split_threshold();
-                if sc.base_slots.len() >= 2 && sc.base_slots.len() <= thresh {
-                    let compact: Arc<[(CompactPath, U256)]> = sc
-                        .base_slots
-                        .iter()
-                        .map(|&(p, v)| (CompactPath::from_mpt_path(p), v))
-                        .collect();
-                    snap.hot_subtree_cache
-                        .insert(disk_gen, acct, cp, expected_gen, compact);
                 }
+            },
+        )?;
+        if let Some(e) = decode_err {
+            return Err(e);
+        }
+
+        if cache_enabled
+            && !wiped_in_overlays
+            && sc.base_slots.len() >= 2
+            && sc.base_slots.len() <= thresh
+        {
+            let compact: HotBucketSlots = sc
+                .base_slots
+                .iter()
+                .map(|&(p, v)| (CompactPath::from_mpt_path(p), v))
+                .collect();
+            let auth = if sc.base_slots.len() >= MIN_AUTH_BUCKET_SLOTS
+                && sc.base_slots.len() <= MAX_AUTH_BUCKET_SLOTS
+                && depth < 64
+            {
+                Some(Arc::new(compute_storage_bucket_auth(depth, &sc.base_slots)))
+            } else {
+                None
+            };
+            snap.hot_subtree_cache.insert_entry(
+                disk_gen,
+                acct,
+                cp,
+                expected_gen,
+                HotBucketEntry {
+                    slots: Arc::clone(&compact),
+                    auth: auth.clone(),
+                },
+            );
+
+            // Reuse the freshly computed `StorageBucketAuth` right away so cold/warming misses
+            // never double-hash all `N` slots!
+            if let Some(ref auth_arc) = auth {
+                let has_ov =
+                    collect_eff_muts_no_wipe(snap, acct, expected_gen, &prefix, sorted_muts, sc);
+                let eff_muts: &[(NibblePath, Option<U256>)] = if has_ov {
+                    &sc.eff_slot_muts
+                } else {
+                    sorted_muts
+                };
+                if let Some(summary) = try_update_bucket_with_auth(
+                    prefix,
+                    &compact,
+                    auth_arc,
+                    eff_muts,
+                    thresh,
+                    max_d,
+                ) {
+                    if depth == 0 && existing.is_some() {
+                        out_anchors.push(AnchorDelta {
+                            prefix: cp,
+                            colocated: was_colocated,
+                            summary: None,
+                        });
+                    }
+                    sc.maybe_shrink();
+                    return Ok(summary);
+                }
+                let res = if eff_muts.is_empty() {
+                    finish_unsplit(&sc.base_slots, out_anchors)
+                } else {
+                    merge_sorted_kv_into(&sc.base_slots, eff_muts, &mut sc.merged_slots);
+                    finish_unsplit(&sc.merged_slots, out_anchors)
+                };
+                sc.maybe_shrink();
+                return Ok(res);
             }
         }
 
@@ -12153,10 +12825,10 @@ fn scan_and_merge_storage_prefix_with_scratch<R>(
         }
 
         let res = if sorted_muts.is_empty() {
-            f(&sc.base_slots)
+            finish_unsplit(&sc.base_slots, out_anchors)
         } else {
             merge_sorted_kv_into(&sc.base_slots, sorted_muts, &mut sc.merged_slots);
-            f(&sc.merged_slots)
+            finish_unsplit(&sc.merged_slots, out_anchors)
         };
         sc.maybe_shrink();
         Ok(res)
@@ -13997,25 +14669,16 @@ fn update_storage_prefix_adaptive(
                 {
                     pre_cursor += 1;
                 }
-                let child_depth = depth + 1;
-                children[nib] = merge_preloaded_storage_prefix_with_scratch(
+                children[nib] = merge_preloaded_storage_prefix_with_auth(
                     snap,
                     acct,
                     expected_gen,
                     child_prefix,
                     &preloaded_base_slots[p_start..pre_cursor],
                     &sorted_muts[start..end],
-                    |sorted_slots| {
-                        if sorted_slots.len() > thresh && child_depth < max_d {
-                            emit_adaptive_storage_anchors_deltas_v6(
-                                child_prefix,
-                                sorted_slots,
-                                out_anchors,
-                            )
-                        } else {
-                            compute_summary_from_sorted_slots(sorted_slots)
-                        }
-                    },
+                    thresh,
+                    max_d,
+                    out_anchors,
                 );
                 continue;
             }
@@ -14218,31 +14881,18 @@ fn update_storage_prefix_adaptive(
             return Ok(summary);
         }
 
-        scan_and_merge_storage_prefix_with_scratch(
+        update_unsplit_storage_bucket_adaptive(
             snap,
             acct,
             expected_gen,
             prefix,
+            cp,
+            existing,
+            was_colocated,
             sorted_muts,
-            |sorted_slots| {
-                if sorted_slots.len() > thresh && depth < max_d {
-                    if snap.is_format_v6() {
-                        emit_adaptive_storage_anchors_deltas_v6(prefix, sorted_slots, out_anchors)
-                    } else {
-                        emit_adaptive_storage_anchors_deltas(prefix, sorted_slots, out_anchors)
-                    }
-                } else {
-                    let summary = compute_summary_from_sorted_slots(sorted_slots);
-                    if depth == 0 && existing.is_some() {
-                        out_anchors.push(AnchorDelta {
-                            prefix: cp,
-                            colocated: was_colocated,
-                            summary: None,
-                        });
-                    }
-                    summary
-                }
-            },
+            thresh,
+            max_d,
+            out_anchors,
         )
     }
 }
@@ -14526,6 +15176,23 @@ struct CachedTipL2 {
     level2: Arc<[SubtreeSummary; 256]>,
 }
 
+/// Milestone 53: Consecutive low-miss blocks required before skipping redundant leaf prefetch.
+const WARM_LEAF_PREFETCH_SKIP_STREAK: u32 = 4;
+/// Milestone 53: Minimum page cache capacity (`2 GiB`) required for warm leaf-prefetch skip
+/// (never triggers on cold `1 GiB` SIGMA caches where coalesced `io_uring` prefetch is vital!).
+const WARM_LEAF_PREFETCH_MIN_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Milestone 53: Maximum cold pages read/missed across a block still considered warm.
+const WARM_LOW_MISS_MAX_PAGES: u64 = 2;
+
+/// Pure predicate for adaptive warm leaf-prefetch skip activation.
+#[inline]
+pub(crate) const fn should_skip_warm_leaf_prefetch(page_cache_bytes: usize, streak: u32) -> bool {
+    page_cache_bytes >= WARM_LEAF_PREFETCH_MIN_CACHE_BYTES
+        && streak >= WARM_LEAF_PREFETCH_SKIP_STREAK
+}
+
+type WarmStreakFeedback = (u64, Option<bool>);
+
 type CachedV2Build = (
     BlockId,
     Arc<CommitOverlay>,
@@ -14534,6 +15201,7 @@ type CachedV2Build = (
     V2SessionTelemetry,
     PageRef,
     Arc<[SubtreeSummary; 256]>,
+    WarmStreakFeedback,
 );
 type V2OverlayBuild = (
     CommitOverlay,
@@ -14541,6 +15209,7 @@ type V2OverlayBuild = (
     usize,
     V2SessionTelemetry,
     Arc<[SubtreeSummary; 256]>,
+    WarmStreakFeedback,
 );
 
 #[derive(Clone, Debug)]
@@ -19364,6 +20033,7 @@ fn build_v2_inline_merkle_overlay(
     v2_pool: Option<&V2WorkerPool>,
     mut spec_bundle: Option<&mut SpeculativeBundle>,
     preindexed: Option<PreIndexedBlockUpdate>,
+    warm_streak_snapshot: (u64, u32),
 ) -> Result<V2OverlayBuild> {
     let mut telemetry = V2SessionTelemetry {
         spec_dropped: spec_bundle.as_deref().map_or(0, |b| b.spec_dropped),
@@ -19372,6 +20042,10 @@ fn build_v2_inline_merkle_overlay(
         cvar_us: spec_bundle.as_deref().map_or(0, |b| b.cvar_us),
         ..V2SessionTelemetry::default()
     };
+    // Milestone 53: Sample lock-free I/O page reads at the start of `build_v2_inline_merkle_overlay`
+    // (before `acct_ranges` prefetch, `t_parent`, `v4_wave`, `coloc`, `stor_pref`, `stor_exec`, and
+    // `state_merkle`) so ANY cold disk page read anywhere in the commit prevents false warm streaks!
+    let io_reads_before_merkle = snap.store.stats().read_pages_completed;
 
     let PreIndexedBlockUpdate {
         mut wiped_set,
@@ -19718,7 +20392,11 @@ fn build_v2_inline_merkle_overlay(
     };
 
     let state_cache_on = snap.cache.capacity_frames() > 0;
-    let emit_state_leaves = has_session && state_cache_on;
+    let (warm_sample_epoch, warm_streak_before) = warm_streak_snapshot;
+    let warm_pref_skip =
+        should_skip_warm_leaf_prefetch(snap.cache.capacity_bytes(), warm_streak_before);
+    telemetry.warm_pref_skip = warm_pref_skip;
+    let emit_state_leaves = has_session && state_cache_on && !warm_pref_skip;
     let mut ready_results: Vec<BucketResult> =
         Vec::with_capacity((overlay_accounts.len() + storage_work.len()).min(4096));
     let mut dirty_bucket_count = 0usize;
@@ -21365,6 +22043,9 @@ fn build_v2_inline_merkle_overlay(
     // contracts into parallel `D = 1`/`D = 2` child tasks and overlap remaining independent EOA
     // `D = 3` state buckets inside the SAME coalesced `io_uring` prefetch + LPT work-stealing batch!
     let t_stor_merkle = std::time::Instant::now();
+    let had_storage_work = !storage_work.is_empty();
+    let mut stor_miss_pg_observed = 0u64;
+    let mut stor_miss_counter_reset = false;
     let mut used_unified_eoa_state = false;
     let mut storage_work_b3: [u64; 64] = [0u64; 64];
     let mut early_eoa_accounts_sorted: Vec<(NibblePath, Option<AccountState>)> = Vec::new();
@@ -21759,6 +22440,7 @@ fn build_v2_inline_merkle_overlay(
         let mut stor_ranges: Vec<(DbKey, DbKey)> = Vec::new();
         let mut stor_deep_seeds: Vec<(AccountHash, u64, NibblePath)> = Vec::new();
         let cache_on = snap.cache.capacity_frames() > 0;
+        let do_leaf_prefetch = cache_on && !warm_pref_skip;
 
         for item in storage_work {
             if !item.is_fresh_or_wiped
@@ -21830,7 +22512,7 @@ fn build_v2_inline_merkle_overlay(
                             continue;
                         }
                         if !children[nib].is_split() {
-                            if cache_on
+                            if do_leaf_prefetch
                                 && !matches!(
                                     children[nib],
                                     SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
@@ -21846,7 +22528,7 @@ fn build_v2_inline_merkle_overlay(
                             // Milestone 48: Prefetch straddling `D = 1` co-located split leaves
                             // (`D = 2` child ranges) into the coalesced `io_uring` wave whenever
                             // `coloc_covered_no_straddle` could not prove single-leaf containment!
-                            if cache_on {
+                            if do_leaf_prefetch {
                                 let cp1 = CompactAnchorPrefix::from_bucket_index(nib, 1);
                                 if !coloc_covered_no_straddle.contains(&(item.acct, cp1)) {
                                     let mut seen_d2 = 0u16;
@@ -21862,7 +22544,7 @@ fn build_v2_inline_merkle_overlay(
                                     }
                                 }
                             }
-                        } else {
+                        } else if !v4_preloaded || do_leaf_prefetch {
                             for &(sp, _) in sub {
                                 stor_deep_seeds.push((item.acct, item.new_gen, sp));
                             }
@@ -21961,7 +22643,7 @@ fn build_v2_inline_merkle_overlay(
                     for &(sp, _) in &item.sorted_muts {
                         let nib = sp.get(0) as usize;
                         if !inline[nib].is_split() {
-                            if cache_on
+                            if do_leaf_prefetch
                                 && !matches!(
                                     inline[nib],
                                     SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
@@ -21976,7 +22658,7 @@ fn build_v2_inline_merkle_overlay(
                                 }
                             }
                         } else if inline[nib].is_colocated_split() {
-                            if cache_on {
+                            if do_leaf_prefetch {
                                 let d2_key = ((nib as u8) << 4) | sp.get(1);
                                 if last_coloc_d2 != Some(d2_key) {
                                     last_coloc_d2 = Some(d2_key);
@@ -21989,11 +22671,11 @@ fn build_v2_inline_merkle_overlay(
                                     }
                                 }
                             }
-                        } else {
+                        } else if !v4_preloaded || do_leaf_prefetch {
                             stor_deep_seeds.push((item.acct, item.new_gen, sp));
                         }
                     }
-                } else if cache_on
+                } else if do_leaf_prefetch
                     && !(item.root_was_colocated
                         && coloc_covered_no_straddle
                             .contains(&(item.acct, CompactAnchorPrefix::EMPTY)))
@@ -22011,7 +22693,7 @@ fn build_v2_inline_merkle_overlay(
         let mut coloc_stor_opt = Some(coloc_covered_no_straddle);
         let prefetched_stor_anchors = if v4_preloaded {
             let arc_stor_ram = Arc::new(v4_stor_ram);
-            if !stor_deep_seeds.is_empty() && cache_on {
+            if !stor_deep_seeds.is_empty() && do_leaf_prefetch {
                 if stor_deep_seeds.len() >= 128
                     && let Some(pool) = v2_pool
                 {
@@ -22208,13 +22890,13 @@ fn build_v2_inline_merkle_overlay(
                 snap,
                 v2_pool,
                 &stor_deep_seeds,
-                cache_on.then_some(&mut stor_ranges),
+                do_leaf_prefetch.then_some(&mut stor_ranges),
             )?))
         } else {
             None
         };
 
-        if cache_on && (!stor_ranges.is_empty() || !early_state_ranges.is_empty()) {
+        if do_leaf_prefetch && (!stor_ranges.is_empty() || !early_state_ranges.is_empty()) {
             let _ = parallel_prefetch_mixed_ranges_v2(
                 snap,
                 v2_pool,
@@ -22309,10 +22991,17 @@ fn build_v2_inline_merkle_overlay(
         }
         let telem_on = m48_telem_enabled();
         let t_stor_exec = telem_on.then(std::time::Instant::now);
-        let stor_miss_before = if telem_on {
-            snap.cache.stats().misses
+        // Milestone 53: Lock-free `misses_count()` (0 shard locks!) around `stor_exec`.
+        let stor_miss_before = snap.cache.misses_count();
+        let hot_enabled = snap.hot_subtree_cache.is_enabled();
+        let (hot_hits_before, hot_fast_before, hot_misses_before) = if hot_enabled {
+            (
+                snap.hot_subtree_cache.hits_approx(),
+                snap.hot_subtree_cache.fast_hits_approx(),
+                snap.hot_subtree_cache.misses_approx(),
+            )
         } else {
-            0
+            (0, 0, 0)
         };
         let stor_max_task_us: Option<Arc<AtomicU64>> = telem_on.then(|| Arc::new(AtomicU64::new(0)));
         let stor_task_cnt = flat_tasks.len() + early_state_tasks.len();
@@ -22390,11 +23079,25 @@ fn build_v2_inline_merkle_overlay(
                 .collect::<Result<Vec<_>>>()?
         };
         let stor_exec_us = t_stor_exec.map_or(0, |t| t.elapsed().as_micros() as u64);
-        let stor_miss_pg = if telem_on {
-            snap.cache.stats().misses.saturating_sub(stor_miss_before)
-        } else {
-            0
-        };
+        let stor_miss_after = snap.cache.misses_count();
+        stor_miss_counter_reset = stor_miss_after < stor_miss_before;
+        let stor_miss_pg = stor_miss_after.saturating_sub(stor_miss_before);
+        stor_miss_pg_observed = stor_miss_pg;
+        if hot_enabled {
+            telemetry.hot_hits = snap
+                .hot_subtree_cache
+                .hits_approx()
+                .saturating_sub(hot_hits_before);
+            telemetry.hot_fast_hits = snap
+                .hot_subtree_cache
+                .fast_hits_approx()
+                .saturating_sub(hot_fast_before);
+            telemetry.hot_misses = snap
+                .hot_subtree_cache
+                .misses_approx()
+                .saturating_sub(hot_misses_before);
+            telemetry.hot_used_bytes = snap.hot_subtree_cache.used_bytes_approx();
+        }
         let t_stor_fin = telem_on.then(std::time::Instant::now);
 
         for outcome in outcomes {
@@ -22545,7 +23248,7 @@ fn build_v2_inline_merkle_overlay(
             use std::io::Write;
             let _ = writeln!(
                 std::io::stderr().lock(),
-                "[M48_STOR] blk={} tasks={} exec_us={} max_us={} fin_us={} miss_pg={}",
+                "[M48_STOR] blk={} tasks={} exec_us={} max_us={} fin_us={} miss_pg={} warm_pref_skip={} hot_hits={} hot_fast_hits={} hot_misses={} hot_used_mb={:.1}",
                 update.block_number,
                 stor_task_cnt,
                 stor_exec_us,
@@ -22554,6 +23257,11 @@ fn build_v2_inline_merkle_overlay(
                     .map_or(0, |a| a.load(Ordering::Relaxed)),
                 tf.elapsed().as_micros(),
                 stor_miss_pg,
+                u8::from(warm_pref_skip),
+                telemetry.hot_hits,
+                telemetry.hot_fast_hits,
+                telemetry.hot_misses,
+                telemetry.hot_used_bytes as f64 / (1024.0 * 1024.0),
             );
         }
         defer_drop_on_v2_pool(
@@ -22565,6 +23273,9 @@ fn build_v2_inline_merkle_overlay(
             ),
         );
     } else {
+        if snap.hot_subtree_cache.is_enabled() {
+            telemetry.hot_used_bytes = snap.hot_subtree_cache.used_bytes_approx();
+        }
         defer_drop_on_v2_pool(v2_pool, (v4_stor_ram, coloc_covered_no_straddle));
     }
 
@@ -22895,6 +23606,22 @@ fn build_v2_inline_merkle_overlay(
                 .collect()
         };
     let recomputed = recomputed?;
+    let io_reads_after_merkle = snap.store.stats().read_pages_completed;
+    let warm_sample: Option<bool> =
+        if io_reads_after_merkle < io_reads_before_merkle || stor_miss_counter_reset {
+            // Concurrent `reset_io_stats()` / `clear_cache()`: never count as a warm 0-miss block.
+            Some(false)
+        } else {
+            let cold_io_pages = io_reads_after_merkle - io_reads_before_merkle;
+            let total_cold = cold_io_pages.max(stor_miss_pg_observed);
+            if had_storage_work {
+                Some(total_cold <= WARM_LOW_MISS_MAX_PAGES)
+            } else if warm_pref_skip && total_cold > WARM_LOW_MISS_MAX_PAGES {
+                Some(false)
+            } else {
+                None
+            }
+        };
     telemetry.state_merkle_us = t_state_merkle.elapsed().as_micros() as u64;
     defer_drop_on_v2_pool(
         v2_pool,
@@ -23100,7 +23827,14 @@ fn build_v2_inline_merkle_overlay(
     overlay.approx_bytes =
         overlay.estimate_bytes_with_precomputed(state_anchor_bytes, stor_anchor_bytes);
     telemetry.publish_us = t_publish.elapsed().as_micros() as u64;
-    Ok((overlay, updated_storage_roots, dirty_bucket_count, telemetry, next_l2))
+    Ok((
+        overlay,
+        updated_storage_roots,
+        dirty_bucket_count,
+        telemetry,
+        next_l2,
+        (warm_sample_epoch, warm_sample),
+    ))
 }
 
 // ============================================================================
@@ -24076,4 +24810,26 @@ fn collect_storage_owners_l3_hot_parallel(
         .collect();
     sorted.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     Ok((total_slots, hot_slot_counts, sorted))
+}
+
+#[cfg(test)]
+mod m53_warm_skip_tests {
+    use super::should_skip_warm_leaf_prefetch;
+
+    #[test]
+    fn warm_leaf_prefetch_skip_exact_boundaries() {
+        const GIB: usize = 1024 * 1024 * 1024;
+        // Below 2 GiB (including 1 GiB cold SIGMA): NEVER skips regardless of streak!
+        for streak in [0, 3, 4, 10, u32::MAX] {
+            assert!(!should_skip_warm_leaf_prefetch(0, streak));
+            assert!(!should_skip_warm_leaf_prefetch(GIB, streak));
+            assert!(!should_skip_warm_leaf_prefetch(2 * GIB - 1, streak));
+        }
+        // At >= 2 GiB page cache: activates strictly at streak >= 4!
+        assert!(!should_skip_warm_leaf_prefetch(2 * GIB, 0));
+        assert!(!should_skip_warm_leaf_prefetch(2 * GIB, 3));
+        assert!(should_skip_warm_leaf_prefetch(2 * GIB, 4));
+        assert!(should_skip_warm_leaf_prefetch(4 * GIB, 4));
+        assert!(should_skip_warm_leaf_prefetch(4 * GIB, 100));
+    }
 }

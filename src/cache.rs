@@ -976,6 +976,17 @@ impl S3FifoPageCache {
     }
 
     #[inline]
+    pub fn capacity_bytes(&self) -> usize {
+        self.capacity_frames.saturating_mul(crate::page::PAGE_SIZE)
+    }
+
+    /// Lock-free miss counter load (avoids acquiring all shard read locks in [`Self::stats`]).
+    #[inline]
+    pub fn misses_count(&self) -> u64 {
+        self.misses.load()
+    }
+
+    #[inline]
     pub fn pin_upper_branches(&self) -> bool {
         self.pin_upper_branches
     }

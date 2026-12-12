@@ -1965,6 +1965,16 @@ fn compute_branch_ref_prehashed_inner<'a, F: Fn(usize) -> &'a NibblePath>(
     hi: usize,
     branch_depth: usize,
 ) -> MptChildRef {
+    compute_branch_node_prehashed_inner(key_at, leaf_refs, lo, hi, branch_depth).compute_mpt_ref()
+}
+
+fn compute_branch_node_prehashed_inner<'a, F: Fn(usize) -> &'a NibblePath>(
+    key_at: &F,
+    leaf_refs: &[MptChildRef],
+    lo: usize,
+    hi: usize,
+    branch_depth: usize,
+) -> InlineBranchNode {
     let mut branch = InlineBranchNode::default();
     let mut ext_slabs = [[0u8; 96]; 16];
     let mut ext_meta: [(usize, usize, usize); 16] = [(0, 0, 0); 16];
@@ -2081,7 +2091,236 @@ fn compute_branch_ref_prehashed_inner<'a, F: Fn(usize) -> &'a NibblePath>(
         }
     }
 
-    branch.compute_mpt_ref()
+    branch
+}
+
+/// Milestone 53: Precomputed per-nibble authenticated MPT child references at `depth = prefix.len()`
+/// for an unsplit durable storage mini-bucket (`2..=64` sorted base slots).
+///
+/// Stores strictly the 16 canonical [`MptChildRef`]s at `child_depth = depth + 1` (`528 B`,
+/// `Copy`, ZERO heap `SmallRlp`) plus exact nibble slice boundaries `child_offsets[0..17]`
+/// partitioning `slots` and `non_empty_mask`, enabling O(dirty) incremental root recomputation
+/// with ZERO RLP encoding or Keccak-256 hashing of clean nibbles!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageBucketAuth {
+    pub child_refs: [MptChildRef; 16],
+    pub child_offsets: [u8; 17],
+    pub non_empty_mask: u16,
+}
+
+/// Compute [`StorageBucketAuth`] strictly from sorted durable base `(NibblePath, U256)` slots
+/// sharing a `depth`-nibble prefix (`2..=64` slots, `depth < 64`).
+///
+/// Uses ONE SIMD `keccak256_batch` across all base leaves and batched child branches/extensions.
+pub fn compute_storage_bucket_auth(
+    depth: usize,
+    entries: &[(NibblePath, U256)],
+) -> StorageBucketAuth {
+    let n = entries.len();
+    assert!(
+        (2..=64).contains(&n),
+        "compute_storage_bucket_auth requires 2..=64 sorted slots, got {n}"
+    );
+    assert!(
+        depth < 64,
+        "compute_storage_bucket_auth requires depth < 64, got {depth}"
+    );
+    #[cfg(debug_assertions)]
+    {
+        let pfx = entries[0].0.slice(0, depth);
+        for i in 0..n {
+            debug_assert_eq!(entries[i].0.len(), 64);
+            debug_assert_eq!(entries[i].0.slice(0, depth), pfx);
+            if i > 0 {
+                debug_assert!(entries[i - 1].0 < entries[i].0);
+            }
+        }
+    }
+
+    let mut child_offsets = [0u8; 17];
+    let mut non_empty_mask = 0u16;
+    let mut cursor = 0usize;
+    for (nib, slot) in child_offsets.iter_mut().enumerate().take(16) {
+        *slot = cursor as u8;
+        let start = cursor;
+        while cursor < n && entries[cursor].0.get(depth) as usize == nib {
+            cursor += 1;
+        }
+        if cursor > start {
+            non_empty_mask |= 1u16 << nib;
+        }
+    }
+    child_offsets[16] = n as u8;
+    debug_assert_eq!(cursor, n);
+
+    let mut leaf_refs = [MptChildRef::Empty; 64];
+    precompute_slot_leaf_refs_simd_stack(entries, &mut leaf_refs[..n]);
+    let key_at = |i: usize| &entries[i].0;
+    let branch = compute_branch_node_prehashed_inner(&key_at, &leaf_refs[..n], 0, n, depth);
+
+    StorageBucketAuth {
+        child_refs: branch.children,
+        child_offsets,
+        non_empty_mask,
+    }
+}
+
+/// Milestone 53: Combine precomputed [`StorageBucketAuth`] with ONLY the newly computed
+/// [`SubtreeSummary`] values of dirty nibbles (`dirty_updates`), producing a [`SubtreeSummary`]
+/// 100% bit-identical to `compute_summary_from_sorted_slots(&all_merged)` across 0-slot collapse
+/// (`Empty`), 1-slot/single-nibble collapse (`SingleLeaf` / deep `BranchAt`), and multi-nibble
+/// branches — with ZERO RLP encoding or Keccak-256 hashing for all clean nibbles!
+pub fn combine_auth_with_dirty_children(
+    prefix: NibblePath,
+    auth: &StorageBucketAuth,
+    base_slots: &[(CompactPath, U256)],
+    dirty_updates: &[(usize, SubtreeSummary)],
+) -> SubtreeSummary {
+    debug_assert!(prefix.len() < 64);
+    debug_assert_eq!(auth.child_offsets[16] as usize, base_slots.len());
+    debug_assert!(dirty_updates.len() <= 16);
+
+    let mut live_mask = auth.non_empty_mask;
+    let mut dirty_mask = 0u16;
+    for (nib, summary) in dirty_updates {
+        debug_assert!(*nib < 16);
+        let bit = 1u16 << *nib;
+        debug_assert_eq!(dirty_mask & bit, 0, "duplicate nibble in dirty_updates");
+        dirty_mask |= bit;
+        if matches!(summary, SubtreeSummary::Empty) {
+            live_mask &= !bit;
+        } else {
+            live_mask |= bit;
+        }
+    }
+
+    match live_mask.count_ones() {
+        0 => SubtreeSummary::Empty,
+        1 => {
+            let only_nib = live_mask.trailing_zeros() as usize;
+            if (dirty_mask & (1u16 << only_nib)) != 0 {
+                for (nib, summary) in dirty_updates {
+                    if *nib == only_nib {
+                        return summary.compact_child();
+                    }
+                }
+                unreachable!("dirty_mask bit set without matching dirty_updates entry");
+            }
+            let start = auth.child_offsets[only_nib] as usize;
+            let end = auth.child_offsets[only_nib + 1] as usize;
+            let cnt = end - start;
+            debug_assert!(cnt > 0 && cnt <= 64);
+            let mut stack = [(NibblePath::empty(), U256::ZERO); 64];
+            for (dst, &(cpath, val)) in stack[..cnt].iter_mut().zip(&base_slots[start..end]) {
+                *dst = (cpath.to_nibble_path(), val);
+            }
+            compute_summary_from_sorted_slots(&stack[..cnt])
+        }
+        _ => {
+            let mut branch = InlineBranchNode {
+                children: auth.child_refs,
+            };
+            let child_depth = prefix.len() + 1;
+            // Max storage leaf RLP <= 71 B, max extension RLP <= 72 B -> 96 B slab fits both.
+            let mut slabs = [[0u8; 96]; 16];
+            let mut pending_meta: [(usize, usize, usize); 16] = [(0, 0, 0); 16];
+            let mut pending_len = 0usize;
+
+            for (nib, ch) in dirty_updates {
+                let i = *nib;
+                match ch {
+                    SubtreeSummary::Empty => {
+                        branch.children[i] = MptChildRef::Empty;
+                    }
+                    SubtreeSummary::SingleLeaf { key, value_rlp } => {
+                        if value_rlp.len() <= 50 {
+                            let rem = key.slice(child_depth, 64);
+                            let (start, end) = encode_leaf_rlp_compact_into(
+                                &rem,
+                                value_rlp,
+                                &mut slabs[pending_len],
+                            );
+                            let len = end - start;
+                            if len < 32 {
+                                let mut bytes = [0u8; 31];
+                                bytes[..len].copy_from_slice(&slabs[pending_len][start..end]);
+                                branch.children[i] = MptChildRef::Inline {
+                                    len: len as u8,
+                                    bytes,
+                                };
+                            } else {
+                                pending_meta[pending_len] = (i, start, end);
+                                pending_len += 1;
+                            }
+                        } else {
+                            branch.children[i] =
+                                encode_leaf_compact_mpt_ref(&key.slice(child_depth, 64), value_rlp);
+                        }
+                    }
+                    SubtreeSummary::BranchAt {
+                        branch_path,
+                        branch_ref,
+                    }
+                    | SubtreeSummary::SplitBranchAt {
+                        branch_path,
+                        branch_ref,
+                    }
+                    | SubtreeSummary::CoLocatedSplitBranchAt {
+                        branch_path,
+                        branch_ref,
+                    }
+                    | SubtreeSummary::SplitBranch16 {
+                        branch_path,
+                        branch_ref,
+                        ..
+                    } => {
+                        debug_assert!(branch_path.len() >= child_depth);
+                        if branch_path.len() == child_depth {
+                            branch.children[i] = *branch_ref;
+                        } else {
+                            let ext_nibbles = branch_path.slice(child_depth, branch_path.len());
+                            let (start, end) = encode_extension_rlp_compact_into(
+                                &ext_nibbles,
+                                *branch_ref,
+                                &mut slabs[pending_len],
+                            );
+                            let len = end - start;
+                            if len < 32 {
+                                let mut bytes = [0u8; 31];
+                                bytes[..len].copy_from_slice(&slabs[pending_len][start..end]);
+                                branch.children[i] = MptChildRef::Inline {
+                                    len: len as u8,
+                                    bytes,
+                                };
+                            } else {
+                                pending_meta[pending_len] = (i, start, end);
+                                pending_len += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if pending_len > 0 {
+                let mut refs: [&[u8]; 16] = [&[]; 16];
+                let mut hashes = [H256::ZERO; 16];
+                for idx in 0..pending_len {
+                    let (_, start, end) = pending_meta[idx];
+                    refs[idx] = &slabs[idx][start..end];
+                }
+                keccak256_batch(&refs[..pending_len], &mut hashes[..pending_len]);
+                for idx in 0..pending_len {
+                    let (nib, _, _) = pending_meta[idx];
+                    branch.children[nib] = MptChildRef::Hash(hashes[idx]);
+                }
+            }
+
+            SubtreeSummary::BranchAt {
+                branch_path: CompactPath::from_mpt_path(prefix),
+                branch_ref: branch.compute_mpt_ref(),
+            }
+        }
+    }
 }
 
 /// Compute the exact Ethereum MPT root hash directly from a sorted slice of `(key, rlp)` entries.
@@ -5170,5 +5409,245 @@ mod tests {
         let mut exp2 = vec![(p1, s1), (p2_a, s2_a), (p2_b, s2_b)];
         exp2.sort_unstable_by_key(|(p, _)| *p);
         assert_eq!(root2, compute_root_from_sorted_accounts(&exp2));
+    }
+
+    #[test]
+    fn milestone53_storage_bucket_auth_exact_parity_all_edge_cases() {
+        use std::collections::BTreeMap;
+
+        fn mk_slot(prefix: &[u8], nib: u8, sub_nibs: &[u8], seed: u64) -> NibblePath {
+            let mut h = keccak256(&seed.to_le_bytes()).0;
+            let mut nibs = [0u8; 64];
+            for i in 0..32 {
+                nibs[i * 2] = h[i] >> 4;
+                nibs[i * 2 + 1] = h[i] & 0x0f;
+            }
+            for (i, &b) in prefix.iter().enumerate() {
+                nibs[i] = b;
+            }
+            nibs[prefix.len()] = nib;
+            for (j, &b) in sub_nibs.iter().enumerate() {
+                nibs[prefix.len() + 1 + j] = b;
+            }
+            for i in 0..32 {
+                h[i] = (nibs[i * 2] << 4) | nibs[i * 2 + 1];
+            }
+            NibblePath::from_h256(&H256(h))
+        }
+
+        fn verify_case(
+            prefix_nibs: &[u8],
+            base: &[(NibblePath, U256)],
+            muts: &[(NibblePath, Option<U256>)],
+        ) {
+            let depth = prefix_nibs.len();
+            let prefix = NibblePath::from_nibbles(prefix_nibs).unwrap();
+            let mut base_sorted = base.to_vec();
+            base_sorted.sort_unstable_by_key(|(p, _)| *p);
+            let auth = compute_storage_bucket_auth(depth, &base_sorted);
+            let compact: Vec<(CompactPath, U256)> = base_sorted
+                .iter()
+                .map(|&(p, v)| (CompactPath::from_mpt_path(p), v))
+                .collect();
+
+            // Reference: full map merge + compute_summary_from_sorted_slots
+            let mut full: BTreeMap<NibblePath, U256> = base_sorted.iter().copied().collect();
+            let mut dirty_nibs: BTreeMap<usize, Vec<(NibblePath, Option<U256>)>> = BTreeMap::new();
+            for &(p, v) in muts {
+                match v {
+                    Some(val) => {
+                        full.insert(p, val);
+                    }
+                    None => {
+                        full.remove(&p);
+                    }
+                }
+                dirty_nibs
+                    .entry(p.get(depth) as usize)
+                    .or_default()
+                    .push((p, v));
+            }
+            let expected_vec: Vec<(NibblePath, U256)> = full.into_iter().collect();
+            let expected = compute_summary_from_sorted_slots(&expected_vec);
+
+            // Fast path via StorageBucketAuth + combine_auth_with_dirty_children
+            let mut dirty_updates = Vec::new();
+            for (nib, nmuts) in dirty_nibs {
+                let st = auth.child_offsets[nib] as usize;
+                let en = auth.child_offsets[nib + 1] as usize;
+                let mut nmap: BTreeMap<NibblePath, U256> =
+                    base_sorted[st..en].iter().copied().collect();
+                for (p, v) in nmuts {
+                    match v {
+                        Some(val) => {
+                            nmap.insert(p, val);
+                        }
+                        None => {
+                            nmap.remove(&p);
+                        }
+                    }
+                }
+                let nvec: Vec<(NibblePath, U256)> = nmap.into_iter().collect();
+                dirty_updates.push((nib, compute_summary_from_sorted_slots(&nvec)));
+            }
+            let actual = combine_auth_with_dirty_children(prefix, &auth, &compact, &dirty_updates);
+            assert_eq!(
+                actual, expected,
+                "StorageBucketAuth mismatch at depth={depth}, base={}, muts={}",
+                base_sorted.len(),
+                muts.len()
+            );
+            assert_eq!(actual.to_root_hash(), expected.to_root_hash());
+        }
+
+        // 1. 0-slot collapse (delete all 4 slots across 4 nibbles -> Empty)
+        let p0 = &[][..];
+        let base4 = vec![
+            (mk_slot(p0, 0x1, &[], 1), U256::from_u64(1)),
+            (mk_slot(p0, 0x3, &[], 2), U256::from_u64(2)),
+            (mk_slot(p0, 0x7, &[], 3), U256::from_u64(3)),
+            (mk_slot(p0, 0xf, &[], 4), U256::from_u64(4)),
+        ];
+        verify_case(
+            p0,
+            &base4,
+            &base4.iter().map(|&(p, _)| (p, None)).collect::<Vec<_>>(),
+        );
+
+        // 2. 1-slot collapse where surviving slot is CLEAN (delete 3 nibbles, 1 clean survives)
+        verify_case(
+            p0,
+            &base4,
+            &base4[1..].iter().map(|&(p, _)| (p, None)).collect::<Vec<_>>(),
+        );
+
+        // 3. 1-slot collapse where surviving slot is DIRTY (delete 3, overwrite 1)
+        verify_case(
+            p0,
+            &base4,
+            &[
+                (base4[0].0, Some(U256::from_u64(999))),
+                (base4[1].0, None),
+                (base4[2].0, None),
+                (base4[3].0, None),
+            ],
+        );
+
+        // 4. All 4 base slots in ONE single nibble (shared deep extension) + add new nibble
+        let p2 = &[0xa, 0xb][..];
+        let single_nib_base = vec![
+            (mk_slot(p2, 0x5, &[0x9, 0x9, 0x9, 0x1], 10), U256::from_u64(10)),
+            (mk_slot(p2, 0x5, &[0x9, 0x9, 0x9, 0x2], 11), U256::from_u64(20)),
+            (mk_slot(p2, 0x5, &[0x9, 0x9, 0x9, 0x3], 12), U256::from_u64(30)),
+            (mk_slot(p2, 0x5, &[0x9, 0x9, 0x9, 0x4], 13), U256::from_u64(40)),
+        ];
+        // Add a slot in a different nibble (triggers clean nibble extension reuse!)
+        verify_case(
+            p2,
+            &single_nib_base,
+            &[(mk_slot(p2, 0xc, &[], 14), Some(U256::from_u64(50)))],
+        );
+        // Mutate inside the same single nibble (collapses back to single nibble BranchAt!)
+        verify_case(
+            p2,
+            &single_nib_base,
+            &[(single_nib_base[0].0, Some(U256::from_u64(111)))],
+        );
+        // Delete 3 of 4 in same nibble -> SingleLeaf!
+        verify_case(
+            p2,
+            &single_nib_base,
+            &[
+                (single_nib_base[1].0, None),
+                (single_nib_base[2].0, None),
+                (single_nib_base[3].0, None),
+            ],
+        );
+
+        // 5. Collapse to 1 surviving clean multi-slot nibble (extension preservation!)
+        let mut ext_base = single_nib_base.clone();
+        ext_base.push((mk_slot(p2, 0xd, &[], 15), U256::from_u64(60)));
+        verify_case(p2, &ext_base, &[(ext_base[4].0, None)]);
+
+        // 5b. Inline (<32 B) vs Hashed (>=32 B) leaf RLP boundary at deep depth (depth = 48):
+        //     remaining path = 15 nibbles (8 B HP) + 1 B U256(1) -> ~12 B (<32 B, MptChildRef::Inline!)
+        //     vs U256::MAX (33 B RLP) -> >40 B (>=32 B, MptChildRef::Hash!).
+        let deep_pfx: Vec<u8> = (0..48u8).map(|i| i & 0x0f).collect();
+        let deep_base = vec![
+            (mk_slot(&deep_pfx, 0x1, &[], 501), U256::from_u64(1)),
+            (mk_slot(&deep_pfx, 0x2, &[], 502), U256::from_u64(2)),
+            (mk_slot(&deep_pfx, 0x3, &[], 503), U256([0xff; 32])),
+            (mk_slot(&deep_pfx, 0x4, &[], 504), U256::from_u64(4)),
+        ];
+        // Verify clean inline leaf + dirty inline leaf + dirty hashed leaf!
+        verify_case(
+            &deep_pfx,
+            &deep_base,
+            &[
+                (deep_base[1].0, Some(U256::from_u64(7))),
+                (deep_base[2].0, Some(U256::from_u64(3))),
+                (mk_slot(&deep_pfx, 0x9, &[], 505), Some(U256([0xab; 32]))),
+            ],
+        );
+
+        // 5c. >64 survivors inside a single dirty nibble (exercises heap path at max_d):
+        let mut big_muts: Vec<(NibblePath, Option<U256>)> = Vec::with_capacity(70);
+        for i in 0..70u64 {
+            big_muts.push((mk_slot(p0, 0x2, &[], 9000 + i), Some(U256::from_u64(i + 1))));
+        }
+        verify_case(p0, &base4, &big_muts);
+
+        // 6. Randomized fuzzing across depths 0..=7, 4..=20 base slots, 0..=10 mutations
+        let mut rng_state = 0x53a7_1337_dead_beef_u64;
+        let mut next_u64 = || -> u64 {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            rng_state
+        };
+        for case in 0..500u64 {
+            let depth = (next_u64() % 8) as usize;
+            let pfx: Vec<u8> = (0..depth).map(|_| (next_u64() & 0x0f) as u8).collect();
+            let base_cnt = 4 + (next_u64() % 17) as usize; // 4..=20
+            let mut base_map = BTreeMap::new();
+            let mut seed_i = case * 1000;
+            while base_map.len() < base_cnt {
+                seed_i += 1;
+                // Occasionally force collisions in the same nibble / sub-extension
+                let nib = if (next_u64() & 3) == 0 {
+                    (next_u64() & 3) as u8
+                } else {
+                    (next_u64() & 0x0f) as u8
+                };
+                let sub = if (next_u64() & 7) == 0 {
+                    &[0x2u8, 0x3][..]
+                } else {
+                    &[][..]
+                };
+                let sp = mk_slot(&pfx, nib, sub, seed_i);
+                let val = U256::from_u64((next_u64() % 1_000_000) + 1);
+                base_map.insert(sp, val);
+            }
+            let base: Vec<(NibblePath, U256)> = base_map.into_iter().collect();
+            let mut_cnt = (next_u64() % 9) as usize;
+            let mut mut_map = BTreeMap::new();
+            for _ in 0..mut_cnt {
+                let kind = next_u64() % 3;
+                if kind == 0 {
+                    let idx = (next_u64() as usize) % base.len();
+                    mut_map.insert(base[idx].0, None);
+                } else if kind == 1 {
+                    let idx = (next_u64() as usize) % base.len();
+                    mut_map.insert(base[idx].0, Some(U256::from_u64((next_u64() % 999) + 1)));
+                } else {
+                    seed_i += 1;
+                    let nib = (next_u64() & 0x0f) as u8;
+                    let sp = mk_slot(&pfx, nib, &[], seed_i);
+                    mut_map.insert(sp, Some(U256::from_u64((next_u64() % 999) + 1)));
+                }
+            }
+            let muts: Vec<(NibblePath, Option<U256>)> = mut_map.into_iter().collect();
+            verify_case(&pfx, &base, &muts);
+        }
     }
 }

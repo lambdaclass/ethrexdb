@@ -40,11 +40,13 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::cache::{FastBuildHasher, StripedCounter};
 use crate::key::{AccountHash, CompactAnchorPrefix, CompactPath, SlotHash, U256};
+use crate::merkle_v2::StorageBucketAuth;
 
 /// Maximum number of concurrent SIEVE shards (`64` shards minimize contention across 16 workers).
 const HOT_BUCKET_MAX_SHARDS: usize = 64;
 
-/// Minimum byte budget per shard so even small test budgets can hold 20-slot buckets (`~1.5 KiB`).
+/// Minimum byte budget per shard so even small test budgets can hold 20-slot buckets (`~2.1 KiB`
+/// with precomputed `StorageBucketAuth`).
 const MIN_SHARD_BUDGET_BYTES: usize = 4 * 1024;
 
 /// Sentinel index for the intrusive SIEVE doubly-linked list.
@@ -52,7 +54,18 @@ const SIEVE_NONE: u32 = u32::MAX;
 
 /// Conservative fixed memory overhead per cached mini-bucket (SIEVE entry + visited bit +
 /// HashMap bucket slack + `Arc` header + allocator alignment).
-const ENTRY_FIXED_OVERHEAD_BYTES: usize = 168;
+const ENTRY_FIXED_OVERHEAD_BYTES: usize = 176;
+
+/// Conservative heap charge for an attached `Arc<StorageBucketAuth>` (`16 B` ArcInner header +
+/// `size_of::<StorageBucketAuth>()` = `564 B`, rounded up to `592 B` for allocator slab slack).
+const AUTH_OVERHEAD_BYTES: usize = 592;
+
+/// Minimum durable base slot count required to attach precomputed [`StorageBucketAuth`].
+pub const MIN_AUTH_BUCKET_SLOTS: usize = 4;
+
+/// Maximum durable base slot count supported by stack-only [`StorageBucketAuth`] (`u8` offsets &
+/// `64`-slot stack SIMD slab).
+pub const MAX_AUTH_BUCKET_SLOTS: usize = 64;
 
 /// Compact payload bytes per cached storage slot (`CompactPath` 33 B + `U256` 32 B = 65 B).
 const BYTES_PER_SLOT: usize = std::mem::size_of::<(CompactPath, U256)>();
@@ -69,12 +82,22 @@ const GEN_SEQ_OVERFLOW: u64 = u64::MAX;
 
 const _: () = assert!(BYTES_PER_SLOT == 65);
 const _: () = assert!(std::mem::size_of::<(AccountHash, CompactAnchorPrefix)>() == 36);
+const _: () = assert!(AUTH_OVERHEAD_BYTES >= 16 + std::mem::size_of::<StorageBucketAuth>());
 
 /// Key identifying an unsplit durable storage prefix bucket (`36` bytes).
 pub type HotBucketKey = (AccountHash, CompactAnchorPrefix);
 
 /// Compact shared slice of sorted durable base storage slots (`65` bytes per slot).
 pub type HotBucketSlots = Arc<[(CompactPath, U256)]>;
+
+/// Cached durable base storage mini-bucket: compact sorted `(CompactPath, U256)` slots plus
+/// optional precomputed 16-child authenticated MPT references ([`StorageBucketAuth`]) for buckets
+/// with `4..=64` durable base slots and `prefix.len() < 64`.
+#[derive(Clone, Debug)]
+pub struct HotBucketEntry {
+    pub slots: HotBucketSlots,
+    pub auth: Option<Arc<StorageBucketAuth>>,
+}
 
 /// Telemetry snapshot for [`HotStorageBucketCache`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,6 +107,7 @@ pub struct HotStorageBucketStats {
     pub entries: usize,
     pub shards: usize,
     pub hits: u64,
+    pub fast_hits: u64,
     pub misses: u64,
     pub inserts: u64,
     pub evictions: u64,
@@ -94,7 +118,7 @@ pub struct HotStorageBucketStats {
 #[derive(Clone, Debug)]
 struct HotBucketVal {
     storage_generation: u64,
-    slots: HotBucketSlots,
+    entry: HotBucketEntry,
 }
 
 #[derive(Debug)]
@@ -137,7 +161,7 @@ impl SieveBucketShard {
     }
 
     #[inline]
-    fn get(&self, key: &HotBucketKey, expected_gen: u64) -> Option<HotBucketSlots> {
+    fn get(&self, key: &HotBucketKey, expected_gen: u64) -> Option<HotBucketEntry> {
         let &slot = self.index.get(key)?;
         let val = self.entries[slot].val.as_ref()?;
         if val.storage_generation != expected_gen {
@@ -146,7 +170,7 @@ impl SieveBucketShard {
         if !self.visited[slot].load(Ordering::Relaxed) {
             self.visited[slot].store(true, Ordering::Relaxed);
         }
-        Some(Arc::clone(&val.slots))
+        Some(val.entry.clone())
     }
 
     #[inline]
@@ -156,6 +180,16 @@ impl SieveBucketShard {
                 .val
                 .as_ref()
                 .is_some_and(|v| v.storage_generation == expected_gen)
+        })
+    }
+
+    #[inline]
+    fn contains_auth(&self, key: &HotBucketKey, expected_gen: u64) -> bool {
+        self.index.get(key).is_some_and(|&slot| {
+            self.entries[slot]
+                .val
+                .as_ref()
+                .is_some_and(|v| v.storage_generation == expected_gen && v.entry.auth.is_some())
         })
     }
 
@@ -229,12 +263,13 @@ impl SieveBucketShard {
         &mut self,
         key: HotBucketKey,
         storage_generation: u64,
-        slots: HotBucketSlots,
+        entry: HotBucketEntry,
         evictions: &AtomicU64,
     ) -> bool {
-        let weight = HotStorageBucketCache::entry_bytes(slots.len());
-        if weight > self.budget_bytes || self.budget_bytes == 0 {
-            self.remove(&key);
+        let weight =
+            HotStorageBucketCache::entry_bytes_with_auth(entry.slots.len(), entry.auth.is_some());
+        if weight > self.budget_bytes || self.budget_bytes == 0 || weight > u32::MAX as usize {
+            let _ = self.remove(&key);
             return false;
         }
         if let Some(&slot) = self.index.get(&key) {
@@ -243,7 +278,7 @@ impl SieveBucketShard {
             if base_bytes + weight <= self.budget_bytes {
                 self.entries[slot].val = Some(HotBucketVal {
                     storage_generation,
-                    slots,
+                    entry,
                 });
                 self.entries[slot].weight = weight as u32;
                 self.used_bytes = base_bytes + weight;
@@ -253,7 +288,7 @@ impl SieveBucketShard {
                 return true;
             }
             // Entry grew past remaining slack: remove first so we never self-evict.
-            self.remove(&key);
+            let _ = self.remove(&key);
         }
 
         while self.used_bytes + weight > self.budget_bytes {
@@ -265,7 +300,7 @@ impl SieveBucketShard {
 
         let val = Some(HotBucketVal {
             storage_generation,
-            slots,
+            entry,
         });
         let slot = if let Some(s) = self.free_slots.pop() {
             self.entries[s] = SieveBucketEntry {
@@ -297,7 +332,7 @@ impl SieveBucketShard {
         true
     }
 
-    fn remove(&mut self, key: &HotBucketKey) -> bool {
+    fn remove(&mut self, key: &HotBucketKey) -> Option<usize> {
         if let Some(slot) = self.index.remove(key) {
             let old_weight = self.entries[slot].weight as usize;
             self.unlink(slot);
@@ -306,22 +341,24 @@ impl SieveBucketShard {
             self.visited[slot].store(false, Ordering::Relaxed);
             self.used_bytes = self.used_bytes.saturating_sub(old_weight);
             self.free_slots.push(slot);
-            true
+            Some(old_weight)
         } else {
-            false
+            None
         }
     }
 
-    fn remove_matching<F: Fn(&HotBucketKey) -> bool>(&mut self, pred: F) -> usize {
+    fn remove_matching<F: Fn(&HotBucketKey) -> bool>(&mut self, pred: F) -> (usize, usize) {
         let doomed: Vec<(HotBucketKey, usize)> = self
             .index
             .iter()
             .filter_map(|(&k, &slot)| pred(&k).then_some((k, slot)))
             .collect();
         let count = doomed.len();
+        let mut removed_bytes = 0usize;
         for (k, slot) in doomed {
             self.index.remove(&k);
             let old_weight = self.entries[slot].weight as usize;
+            removed_bytes += old_weight;
             self.unlink(slot);
             self.entries[slot].val = None;
             self.entries[slot].weight = 0;
@@ -329,14 +366,18 @@ impl SieveBucketShard {
             self.used_bytes = self.used_bytes.saturating_sub(old_weight);
             self.free_slots.push(slot);
         }
-        count
+        (count, removed_bytes)
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.visited.clear();
+        self.visited.shrink_to_fit();
         self.index.clear();
+        self.index.shrink_to_fit();
         self.free_slots.clear();
+        self.free_slots.shrink_to_fit();
         self.used_bytes = 0;
         self.head = SIEVE_NONE;
         self.tail = SIEVE_NONE;
@@ -377,6 +418,7 @@ impl PrevEpochDirtyBuckets {
 #[derive(Debug)]
 pub struct HotStorageBucketCache {
     budget_bytes: usize,
+    prev_dirty_budget_bytes: usize,
     shard_mask: usize,
     /// Even `2 * disk_gen` when quiescent; odd `2 * disk_gen + 1` while `advance_epoch` mutates;
     /// `GEN_SEQ_OVERFLOW` (`u64::MAX`, odd) if `disk_gen >= MAX_VALID_DISK_GEN`.
@@ -388,7 +430,9 @@ pub struct HotStorageBucketCache {
     prev_epoch_dirty: RwLock<PrevEpochDirtyBuckets>,
     shards: Vec<RwLock<SieveBucketShard>>,
     live_entries: AtomicUsize,
+    total_used_bytes: AtomicUsize,
     hits: StripedCounter,
+    fast_hits: StripedCounter,
     misses: StripedCounter,
     inserts: StripedCounter,
     prefetch_skips: StripedCounter,
@@ -398,10 +442,17 @@ pub struct HotStorageBucketCache {
 
 impl HotStorageBucketCache {
     /// Conservative memory charge (in bytes) for caching an unsplit mini-bucket of `slot_count`
-    /// durable storage slots.
+    /// durable storage slots without precomputed [`StorageBucketAuth`].
     #[inline]
     pub const fn entry_bytes(slot_count: usize) -> usize {
-        ENTRY_FIXED_OVERHEAD_BYTES + slot_count * BYTES_PER_SLOT
+        ENTRY_FIXED_OVERHEAD_BYTES.saturating_add(slot_count.saturating_mul(BYTES_PER_SLOT))
+    }
+
+    /// Conservative memory charge (in bytes) for caching an unsplit mini-bucket of `slot_count`
+    /// durable storage slots with optional precomputed [`StorageBucketAuth`].
+    #[inline]
+    pub const fn entry_bytes_with_auth(slot_count: usize, has_auth: bool) -> usize {
+        Self::entry_bytes(slot_count).saturating_add(if has_auth { AUTH_OVERHEAD_BYTES } else { 0 })
     }
 
     /// Default Bf-Tree mini-bucket budget for an auto-sized `total_cache_bytes` configuration
@@ -445,14 +496,20 @@ impl HotStorageBucketCache {
 
     /// Construct a new `HotStorageBucketCache` strictly bounded by `budget_bytes` (`0` disables
     /// the cache with zero shard allocations).
+    ///
+    /// Carves `prev_dirty_budget_bytes` (`budget_bytes / 16`) strictly inside `budget_bytes` so
+    /// `sum(shard.used_bytes) + prev_epoch_dirty_bytes <= budget_bytes` holds at all times.
     pub fn new(budget_bytes: usize, initial_disk_gen: u64) -> Self {
-        let (shards, shard_mask) = if budget_bytes == 0 {
+        let prev_dirty_budget_bytes = budget_bytes / 16;
+        let shard_budget_total = budget_bytes.saturating_sub(prev_dirty_budget_bytes);
+        let (shards, shard_mask) = if budget_bytes == 0 || shard_budget_total == 0 {
             (Vec::new(), 0)
         } else {
-            let raw = (budget_bytes / MIN_SHARD_BUDGET_BYTES).clamp(1, HOT_BUCKET_MAX_SHARDS);
+            let raw =
+                (shard_budget_total / MIN_SHARD_BUDGET_BYTES).clamp(1, HOT_BUCKET_MAX_SHARDS);
             let num_shards = 1usize << (usize::BITS - 1 - raw.leading_zeros());
-            let base = budget_bytes / num_shards;
-            let rem = budget_bytes % num_shards;
+            let base = shard_budget_total / num_shards;
+            let rem = shard_budget_total % num_shards;
             let shards = (0..num_shards)
                 .map(|i| RwLock::new(SieveBucketShard::new(base + usize::from(i < rem))))
                 .collect();
@@ -465,6 +522,7 @@ impl HotStorageBucketCache {
         };
         Self {
             budget_bytes,
+            prev_dirty_budget_bytes,
             shard_mask,
             gen_seq: AtomicU64::new(initial_seq),
             advance_mu: Mutex::new(()),
@@ -472,7 +530,9 @@ impl HotStorageBucketCache {
             prev_epoch_dirty: RwLock::new(PrevEpochDirtyBuckets::default()),
             shards,
             live_entries: AtomicUsize::new(0),
+            total_used_bytes: AtomicUsize::new(0),
             hits: StripedCounter::new(),
+            fast_hits: StripedCounter::new(),
             misses: StripedCounter::new(),
             inserts: StripedCounter::new(),
             prefetch_skips: StripedCounter::new(),
@@ -512,6 +572,21 @@ impl HotStorageBucketCache {
         prefix: CompactAnchorPrefix,
         expected_gen: u64,
     ) -> Option<HotBucketSlots> {
+        self.get_entry(disk_gen, acct, prefix, expected_gen)
+            .map(|e| e.slots)
+    }
+
+    /// Lock-free (against `epoch_gate`) lookup of committed durable base storage slots AND
+    /// optional precomputed [`StorageBucketAuth`] for `(acct, prefix)` at `disk_gen`, verified
+    /// against `expected_gen`.
+    #[inline]
+    pub fn get_entry(
+        &self,
+        disk_gen: u64,
+        acct: AccountHash,
+        prefix: CompactAnchorPrefix,
+        expected_gen: u64,
+    ) -> Option<HotBucketEntry> {
         if !self.is_enabled() || disk_gen >= MAX_VALID_DISK_GEN {
             return None;
         }
@@ -590,12 +665,80 @@ impl HotStorageBucketCache {
         present && self.gen_seq.load(Ordering::Acquire) == active_seq
     }
 
+    /// Fast lock-free check verifying that `(acct, prefix)` is resident at `disk_gen` /
+    /// `expected_gen` WITH precomputed [`StorageBucketAuth`] (used by co-located leaf bundle
+    /// loading to skip redundant `DataV5` slot decoding when an O(dirty) auth hit is available).
+    #[inline]
+    pub fn contains_auth(
+        &self,
+        disk_gen: u64,
+        acct: AccountHash,
+        prefix: CompactAnchorPrefix,
+        expected_gen: u64,
+    ) -> bool {
+        if !self.is_enabled() || disk_gen >= MAX_VALID_DISK_GEN {
+            return false;
+        }
+        let want = disk_gen * 2;
+        let seq = self.gen_seq.load(Ordering::Acquire);
+        let active_seq = if seq == want {
+            want
+        } else if want.checked_add(2) == Some(seq) {
+            let dirty = self.prev_epoch_dirty.read().unwrap();
+            if dirty.valid_for_disk_gen != disk_gen
+                || dirty.wiped_owners.contains(&acct)
+                || dirty.dirty_prefixes.contains(&(acct, prefix))
+            {
+                return false;
+            }
+            seq
+        } else {
+            return false;
+        };
+        let idx = self.shard_idx(acct, prefix);
+        let present = self.shards[idx]
+            .read()
+            .unwrap()
+            .contains_auth(&(acct, prefix), expected_gen);
+        present && self.gen_seq.load(Ordering::Acquire) == active_seq
+    }
+
+    #[inline]
+    pub fn record_fast_hit(&self) {
+        self.fast_hits.inc();
+    }
+
     #[inline]
     pub fn record_prefetch_skip(&self) {
         self.prefetch_skips.inc();
     }
 
-    /// Admit strictly pre-overlay committed durable base storage slots into the active `disk_gen`.
+    /// Lock-free O(1) point-in-time byte usage estimate (exact when quiescent).
+    #[inline]
+    pub fn used_bytes_approx(&self) -> usize {
+        self.total_used_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Lock-free O(1) hit counter load for per-block telemetry.
+    #[inline]
+    pub fn hits_approx(&self) -> u64 {
+        self.hits.load()
+    }
+
+    /// Lock-free O(1) authenticated fast-path hit counter load for per-block telemetry.
+    #[inline]
+    pub fn fast_hits_approx(&self) -> u64 {
+        self.fast_hits.load()
+    }
+
+    /// Lock-free O(1) miss counter load for per-block telemetry.
+    #[inline]
+    pub fn misses_approx(&self) -> u64 {
+        self.misses.load()
+    }
+
+    /// Admit strictly pre-overlay committed durable base storage slots (without precomputed auth)
+    /// into the active `disk_gen`.
     #[inline]
     pub fn insert(
         &self,
@@ -604,6 +747,26 @@ impl HotStorageBucketCache {
         prefix: CompactAnchorPrefix,
         storage_generation: u64,
         slots: HotBucketSlots,
+    ) {
+        self.insert_entry(
+            disk_gen,
+            acct,
+            prefix,
+            storage_generation,
+            HotBucketEntry { slots, auth: None },
+        );
+    }
+
+    /// Admit strictly pre-overlay committed durable base storage slots with optional precomputed
+    /// [`StorageBucketAuth`] into the active `disk_gen`.
+    #[inline]
+    pub fn insert_entry(
+        &self,
+        disk_gen: u64,
+        acct: AccountHash,
+        prefix: CompactAnchorPrefix,
+        storage_generation: u64,
+        entry: HotBucketEntry,
     ) {
         if !self.is_enabled() || disk_gen >= MAX_VALID_DISK_GEN {
             return;
@@ -619,14 +782,25 @@ impl HotStorageBucketCache {
         let idx = self.shard_idx(acct, prefix);
         let mut sh = self.shards[idx].write().unwrap();
         let before = sh.index.len();
-        let admitted = sh.insert((acct, prefix), storage_generation, slots, &self.evictions);
+        let before_bytes = sh.used_bytes;
+        let admitted = sh.insert((acct, prefix), storage_generation, entry, &self.evictions);
         let after = sh.index.len();
-        drop(sh);
+        let after_bytes = sh.used_bytes;
+        // Publish count and byte deltas while still holding the shard write lock so concurrent
+        // evictions on the same shard can never reorder a subtraction ahead of an addition!
         if after > before {
             self.live_entries.fetch_add(after - before, Ordering::Relaxed);
         } else if before > after {
             self.live_entries.fetch_sub(before - after, Ordering::Relaxed);
         }
+        if after_bytes > before_bytes {
+            self.total_used_bytes
+                .fetch_add(after_bytes - before_bytes, Ordering::Relaxed);
+        } else if before_bytes > after_bytes {
+            self.total_used_bytes
+                .fetch_sub(before_bytes - after_bytes, Ordering::Relaxed);
+        }
+        drop(sh);
         if admitted {
             self.inserts.inc();
         }
@@ -663,6 +837,7 @@ impl HotStorageBucketCache {
                 sh.clear();
             }
             self.live_entries.store(0, Ordering::Relaxed);
+            self.total_used_bytes.store(0, Ordering::Relaxed);
             if cleared > 0 {
                 self.invalidations.fetch_add(cleared, Ordering::Relaxed);
             }
@@ -673,7 +848,7 @@ impl HotStorageBucketCache {
             return;
         }
 
-        let max_dirty_entries = (self.budget_bytes / 4) / PREV_DIRTY_ENTRY_BYTES;
+        let max_dirty_entries = self.prev_dirty_budget_bytes / PREV_DIRTY_ENTRY_BYTES;
         let cache_empty = self.live_entries.load(Ordering::Relaxed) == 0;
         let mut overflowed = false;
         let mut wiped_set: HashSet<AccountHash, FastBuildHasher> =
@@ -729,28 +904,35 @@ impl HotStorageBucketCache {
                 sh.clear();
             }
             self.live_entries.store(0, Ordering::Relaxed);
+            self.total_used_bytes.store(0, Ordering::Relaxed);
             if cleared > 0 {
                 self.invalidations.fetch_add(cleared, Ordering::Relaxed);
             }
             self.prev_epoch_dirty.write().unwrap().clear_and_invalidate();
         } else {
             let mut removed_total = 0usize;
+            let mut removed_bytes = 0usize;
             if !wiped_set.is_empty() {
                 for shard in &self.shards {
-                    removed_total += shard
+                    let (cnt, bytes) = shard
                         .write()
                         .unwrap()
                         .remove_matching(|(acct, _)| wiped_set.contains(acct));
+                    removed_total += cnt;
+                    removed_bytes += bytes;
                 }
             }
             for &(acct, cp) in &dirty_prefixes {
                 let idx = self.shard_idx(acct, cp);
-                if self.shards[idx].write().unwrap().remove(&(acct, cp)) {
+                if let Some(bytes) = self.shards[idx].write().unwrap().remove(&(acct, cp)) {
                     removed_total += 1;
+                    removed_bytes += bytes;
                 }
             }
             if removed_total > 0 {
                 self.live_entries.fetch_sub(removed_total, Ordering::Relaxed);
+                self.total_used_bytes
+                    .fetch_sub(removed_bytes, Ordering::Relaxed);
                 self.invalidations
                     .fetch_add(removed_total as u64, Ordering::Relaxed);
             }
@@ -779,12 +961,14 @@ impl HotStorageBucketCache {
             shard.write().unwrap().clear();
         }
         self.live_entries.store(0, Ordering::Relaxed);
+        self.total_used_bytes.store(0, Ordering::Relaxed);
         self.prev_epoch_dirty.write().unwrap().clear_and_invalidate();
     }
 
     /// Reset telemetry counters.
     pub fn reset_stats(&self) {
         self.hits.reset();
+        self.fast_hits.reset();
         self.misses.reset();
         self.inserts.reset();
         self.prefetch_skips.reset();
@@ -807,6 +991,7 @@ impl HotStorageBucketCache {
             entries,
             shards: self.shards.len(),
             hits: self.hits.load(),
+            fast_hits: self.fast_hits.load(),
             misses: self.misses.load(),
             inserts: self.inserts.load(),
             evictions: self.evictions.load(Ordering::Relaxed),
@@ -820,6 +1005,7 @@ impl HotStorageBucketCache {
 mod tests {
     use super::*;
     use crate::key::{H256, NibblePath, keccak256};
+    use crate::merkle_v2::compute_storage_bucket_auth;
 
     fn mk_acct(i: u64) -> AccountHash {
         AccountHash(keccak256(&i.to_le_bytes()))
@@ -841,28 +1027,45 @@ mod tests {
         v.into()
     }
 
+    fn mk_entry(slots: HotBucketSlots, with_auth: bool) -> HotBucketEntry {
+        let auth = if with_auth && slots.len() >= MIN_AUTH_BUCKET_SLOTS {
+            let unpacked: Vec<(NibblePath, U256)> = slots
+                .iter()
+                .map(|&(p, v)| (p.to_nibble_path(), v))
+                .collect();
+            Some(Arc::new(compute_storage_bucket_auth(0, &unpacked)))
+        } else {
+            None
+        };
+        HotBucketEntry { slots, auth }
+    }
+
     #[test]
     fn hot_storage_bucket_cache_strict_byte_budget_and_sieve_eviction() {
         let budget = 32 * 1024; // 32 KiB across 8 shards of 4 KiB each
         let cache = HotStorageBucketCache::new(budget, 0);
         assert!(cache.is_enabled());
 
-        // Oversubscribe by > 10x: 400 buckets * ~818 B = ~327 KiB >> 32 KiB.
+        // Oversubscribe by > 15x with precomputed StorageBucketAuth (~1.4 KiB/entry >> 32 KiB).
         for i in 0..400u64 {
             let acct = mk_acct(i);
             let cp = CompactAnchorPrefix::from_bucket_index((i as usize) & 0x0f, 1);
             let slots = mk_slots(i, 10);
-            cache.insert(0, acct, cp, 1, slots);
+            cache.insert_entry(0, acct, cp, 1, mk_entry(slots, true));
             let st = cache.stats();
             assert!(
                 st.used_bytes <= budget,
                 "byte budget exceeded at insert {i}: used={} > budget={budget}",
                 st.used_bytes
             );
+            assert_eq!(cache.used_bytes_approx(), st.used_bytes);
         }
         let st = cache.stats();
         assert!(st.used_bytes <= budget);
-        assert!(st.evictions > 0, "expected SIEVE evictions under 10x oversubscription");
+        assert!(
+            st.evictions > 0,
+            "expected SIEVE evictions under 15x oversubscription"
+        );
         assert!(st.entries > 0);
     }
 
@@ -885,20 +1088,31 @@ mod tests {
 
         let slots_v0 = mk_slots(10, 4);
         let slots_sib = mk_slots(20, 4);
-        let slots_other = mk_slots(30, 4);
+        let slots_other = mk_slots(30, 3);
 
-        cache.insert(0, acct, cp0, 1, Arc::clone(&slots_v0));
-        cache.insert(0, acct, cp1_hit, 1, Arc::clone(&slots_v0));
-        cache.insert(0, acct, cp2_hit, 1, Arc::clone(&slots_v0));
-        cache.insert(0, acct, cp2_sibling, 1, Arc::clone(&slots_sib));
+        cache.insert_entry(0, acct, cp0, 1, mk_entry(Arc::clone(&slots_v0), true));
+        cache.insert_entry(0, acct, cp1_hit, 1, mk_entry(Arc::clone(&slots_v0), true));
+        cache.insert_entry(0, acct, cp2_hit, 1, mk_entry(Arc::clone(&slots_v0), true));
+        cache.insert_entry(0, acct, cp2_sibling, 1, mk_entry(Arc::clone(&slots_sib), true));
         cache.insert(0, other, cp0, 1, Arc::clone(&slots_other));
 
+        // Verify `contains_auth` distinguishes auth vs non-auth entries and checks generation.
+        assert!(cache.contains_auth(0, acct, cp2_hit, 1));
+        assert!(!cache.contains_auth(0, acct, cp2_hit, 2));
+        assert!(cache.contains(0, other, cp0, 1));
+        assert!(!cache.contains_auth(0, other, cp0, 1));
+
         // Verify wrong storage_generation NEVER hits!
-        assert!(cache.get(0, acct, cp2_hit, 2).is_none());
-        assert_eq!(cache.get(0, acct, cp2_hit, 1).as_deref(), Some(&*slots_v0));
+        assert!(cache.get_entry(0, acct, cp2_hit, 2).is_none());
+        let hit = cache.get_entry(0, acct, cp2_hit, 1).expect("expected hit");
+        assert_eq!(&*hit.slots, &*slots_v0);
+        assert!(hit.auth.is_some());
+        cache.record_fast_hit();
+        assert_eq!(cache.stats().fast_hits, 1);
 
         // Advance checkpoint 0 -> 1 touching ONLY (acct, touched_slot) and wiping `other`.
         cache.advance_epoch(1, [(acct, touched_slot)], [other]);
+        assert_eq!(cache.used_bytes_approx(), cache.stats().used_bytes);
 
         // Pre-checkpoint snapshot (disk_gen = 0):
         // - Touched ancestor prefixes (cp0, cp1_hit, cp2_hit) MUST miss!
@@ -907,29 +1121,27 @@ mod tests {
         assert!(cache.get(0, acct, cp0, 1).is_none());
         assert!(cache.get(0, acct, cp1_hit, 1).is_none());
         assert!(cache.get(0, acct, cp2_hit, 1).is_none());
+        assert!(!cache.contains_auth(0, acct, cp2_hit, 1));
         assert!(cache.get(0, other, cp0, 1).is_none());
-        assert_eq!(
-            cache.get(0, acct, cp2_sibling, 1).as_deref(),
-            Some(&*slots_sib)
-        );
+        assert_eq!(cache.get(0, acct, cp2_sibling, 1).as_deref(), Some(&*slots_sib));
+        assert!(cache.contains_auth(0, acct, cp2_sibling, 1));
 
         // Post-checkpoint reader (disk_gen = 1) populates new value for `cp2_hit`.
         let slots_v1 = mk_slots(99, 5);
-        cache.insert(1, acct, cp2_hit, 1, Arc::clone(&slots_v1));
+        cache.insert_entry(1, acct, cp2_hit, 1, mk_entry(Arc::clone(&slots_v1), true));
         assert_eq!(cache.get(1, acct, cp2_hit, 1).as_deref(), Some(&*slots_v1));
 
         // Pinned pre-checkpoint snapshot (disk_gen = 0) STILL MUST NOT see `slots_v1`!
         assert!(cache.get(0, acct, cp2_hit, 1).is_none());
+        assert!(!cache.contains_auth(0, acct, cp2_hit, 1));
 
         // Advance checkpoint 1 -> 2: snapshot at disk_gen = 0 is now 2 epochs behind -> ALL miss!
         cache.advance_epoch(2, std::iter::empty(), std::iter::empty());
         assert!(cache.get(0, acct, cp2_sibling, 1).is_none());
         // Snapshot at disk_gen = 1 still hits untouched entries!
         assert_eq!(cache.get(1, acct, cp2_hit, 1).as_deref(), Some(&*slots_v1));
-        assert_eq!(
-            cache.get(2, acct, cp2_hit, 1).as_deref(),
-            Some(&*slots_v1)
-        );
+        assert_eq!(cache.get(2, acct, cp2_hit, 1).as_deref(), Some(&*slots_v1));
+        assert_eq!(cache.used_bytes_approx(), cache.stats().used_bytes);
         // Verify NibblePath roundtrip compatibility
         assert_eq!(
             NibblePath::from(slots_v1[0].0),
@@ -949,12 +1161,14 @@ mod tests {
         cache.insert(0, acct, cp, 1, mk_slots(1, 3));
         cache.insert(0, untouched, cp, 1, mk_slots(2, 3));
         assert_eq!(cache.stats().entries, 2);
+        assert_eq!(cache.used_bytes_approx(), cache.stats().used_bytes);
 
         let huge_dirty: Vec<(AccountHash, SlotHash)> = (0..200u64)
             .map(|i| (acct, SlotHash(keccak256(&i.to_le_bytes()))))
             .collect();
         cache.advance_epoch(1, huge_dirty, std::iter::empty());
         assert_eq!(cache.stats().entries, 0, "overflowed advance must clear shards");
+        assert_eq!(cache.used_bytes_approx(), 0);
         {
             let prev = cache.prev_epoch_dirty.read().unwrap();
             assert_eq!(prev.valid_for_disk_gen, u64::MAX);
@@ -963,7 +1177,7 @@ mod tests {
         }
         // Post-checkpoint insert at gen 1 MUST NOT be visible to prev-epoch gen 0 reader!
         let s1 = mk_slots(9, 4);
-        cache.insert(1, untouched, cp, 1, Arc::clone(&s1));
+        cache.insert_entry(1, untouched, cp, 1, mk_entry(Arc::clone(&s1), true));
         assert!(cache.get(0, untouched, cp, 1).is_none());
         assert_eq!(cache.get(1, untouched, cp, 1).as_deref(), Some(&*s1));
 
@@ -978,9 +1192,11 @@ mod tests {
         assert!(cache.get(hi_gen, untouched, cp, 1).is_none());
         assert!(cache.get(hi_gen2, untouched, cp, 1).is_none());
         assert!(!cache.contains(hi_gen, untouched, cp, 1));
+        assert!(!cache.contains_auth(hi_gen, untouched, cp, 1));
         cache.insert(hi_gen, untouched, cp, 1, mk_slots(10, 3));
         cache.advance_epoch(hi_gen, std::iter::empty(), std::iter::empty());
         assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.used_bytes_approx(), 0);
         assert!(cache.get(hi_gen, untouched, cp, 1).is_none());
         assert!(cache.get(hi_gen2, untouched, cp, 1).is_none());
 

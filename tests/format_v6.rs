@@ -2059,3 +2059,162 @@ fn milestone31_v6_merkle_leaf_pinning_branch_protection_and_clock_lru() {
     db.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone32_v6_deep_storage_guided_prefetch_coloc_and_hit_nibble_skip() {
+    // Build a Format v6 DB with a 3-level split mega-contract (`D=0`, `D=1`, `D=2` in
+    // `merkle_root`, `D=3` `CoLocatedSplitBranchAt` in `physical_root`), cold-reopen, exercise
+    // `V2BlockCommitSession::prefetch_touched_with_slots` + `submit_contract_storage_overlap` +
+    // partial `D=1` nibble overlap + multi-block overlay chains, and verify bit-identical Yellow
+    // Paper `state_root` + Format v6 anchor invariants + zero leaks!
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m32-v6-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_v6 = dir.join("m32_v6.dat");
+    let p_ref = dir.join("m32_ref.dat");
+    let cfg = Config::default()
+        .cache_bytes(4 * 1024 * 1024)
+        .auto_checkpoint(false);
+
+    let deep_slot = |p0: u8, p1: u8, p2: u8, idx: u64| -> SlotHash {
+        let mut h = keccak256(&idx.to_le_bytes()).0;
+        h[0] = (p0 << 4) | (p1 & 0x0f);
+        h[1] = (p2 << 4) | (h[1] & 0x0f);
+        SlotHash(H256(h))
+    };
+
+    let mega = test_acct("m32-usdt-mega");
+    let mut slots: Vec<(SlotHash, U256)> = Vec::new();
+    // Create 24 slots under `(p0, p1, p2)` for `p0 in 0..4, p1 in 0..2, p2 in 0..2`
+    // so `D=0`, `D=1`, `D=2` are ALL split in `merkle_root` and `D=3` is `CoLocatedSplitBranchAt`!
+    for p0 in 0..4u8 {
+        for p1 in 0..2u8 {
+            for p2 in 0..2u8 {
+                for s in 0..24u64 {
+                    slots.push((
+                        deep_slot(
+                            p0,
+                            p1,
+                            p2,
+                            (p0 as u64) * 10_000 + (p1 as u64) * 1_000 + (p2 as u64) * 100 + s,
+                        ),
+                        U256::from_u64(s + 1),
+                    ));
+                }
+            }
+        }
+    }
+    slots.sort_by_key(|(s, _)| *s);
+    slots.dedup_by_key(|(s, _)| *s);
+
+    let bulk_accts = vec![(
+        mega,
+        AccountState {
+            nonce: 1,
+            balance: U256::from_u64(5000),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: H256([0x77u8; 32]),
+        },
+        slots,
+    )];
+
+    let s1: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::create_new(&p_v6).unwrap());
+    let (db, _, r0) = Database::bulk_load_v6_streaming(
+        s1,
+        cfg,
+        0,
+        keccak256(b"m32-genesis"),
+        BulkConfig::default(),
+        bulk_accts.clone().into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    db.shutdown().unwrap();
+    drop(db);
+
+    let s_ref: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::create_new(&p_ref).unwrap());
+    let (db_ref, _, r0_ref) = Database::bulk_load_v6_streaming(
+        s_ref,
+        cfg,
+        0,
+        keccak256(b"m32-genesis"),
+        BulkConfig::default(),
+        bulk_accts.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(r0, r0_ref);
+
+    // Cold reopen so `S3FifoPageCache` & `V2DeepAnchorCache` start completely empty!
+    let s2: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::open(&p_v6).unwrap());
+    let db = Database::open(s2, cfg).unwrap();
+
+    for blk in 1..=5u64 {
+        let parent = db.head_block();
+        let parent_ref = db_ref.head_block();
+        let bh = keccak256(format!("m32-blk-{blk}").as_bytes());
+        let mut sess = db.begin_v2_block_session(parent, blk, bh).unwrap();
+
+        // Wave 1: Warm slots across ALL 4 deep `D=0..=3` subtrees via `V2PrefetchActor`,
+        // submit speculative storage overlap on nibbles `0..2`, then mutate nibbles `2..4` late
+        // (testing BOTH partial `D=1` nibble hit skip in `v4w`/`coloc` AND deep `D=2` warming!).
+        let mut all_ups = Vec::new();
+        let mut wave_slots = Vec::new();
+        for p0 in 0..4u8 {
+            let s = deep_slot(
+                p0,
+                (blk as u8) & 1,
+                ((blk >> 1) as u8) & 1,
+                (p0 as u64) * 10_000
+                    + (((blk as u8) & 1) as u64) * 1_000
+                    + ((((blk >> 1) as u8) & 1) as u64) * 100
+                    + ((blk * 3) % 24),
+            );
+            wave_slots.push((mega, s));
+            all_ups.push((s, Some(U256::from_u64(blk * 1_000 + p0 as u64 + 1))));
+        }
+        sess.prefetch_touched_with_slots(&[mega], &wave_slots);
+        // Submit partial nibbles `0..2` speculatively, leaving `2..4` for `finish()`.
+        sess.submit_contract_storage_overlap(mega, &all_ups[..2], false);
+        // Wait for speculative nibble workers + deep prefetcher to complete on small test DB.
+        std::thread::sleep(std::time::Duration::from_millis(35));
+
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bh,
+                accounts: Vec::new(),
+                storage: vec![(mega, all_ups.clone())],
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        assert!(
+            rec.session_telemetry.stor_nibble_hits >= 2,
+            "blk {blk}: expected >= 2 speculative D=1 nibble hits (and skipped from v4w/coloc!), got {:?}",
+            rec.session_telemetry
+        );
+        let rec_ref = db_ref
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: parent_ref,
+                block_number: blk,
+                block_hash: bh,
+                accounts: Vec::new(),
+                storage: vec![(mega, all_ups)],
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            rec.state_root, rec_ref.state_root,
+            "blk {blk}: M32 deep guided prefetch & partial hit skip root mismatch"
+        );
+        if blk == 3 || blk == 5 {
+            db.checkpoint_through(bh).unwrap();
+            assert_eq!(db.verify_inline_merkle_v2().unwrap(), rec.state_root);
+        }
+    }
+
+    let scrub = db.scrub_all_pages().expect("m32 scrub_all_pages");
+    assert_eq!(scrub.state_root, db.head_block().state_root);
+    assert_v6_anchor_invariants(&db, "m32 final");
+    db.shutdown().unwrap();
+    db_ref.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

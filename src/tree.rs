@@ -6046,7 +6046,10 @@ pub fn admit_missing_leaves_pinned(
     let pairs: Vec<(PageRef, Result<Arc<AlignedPage>, IoError>)> =
         missing.into_iter().zip(batch.outcomes).collect();
 
-    if pairs.len() >= 16 {
+    // Milestone 32: After M27's zero-copy in-place `KvPageView::decode`, verifying `< 96` 4 KiB
+    // pages takes ~25–140 us serially — faster than spawning & joining 8 OS pthreads via
+    // `std::thread::scope` (`~150–250 us` `clone()`/`futex()` overhead per wave!).
+    if pairs.len() >= 96 {
         let threads = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)

@@ -8,21 +8,21 @@
 
 ### Current Standing vs `12 GiB` RocksDB (`496 GiB` Real Mainnet, `26539878..=26540005`, `128/128` Bit-Identical)
 
-| Metric | `12 GiB` RocksDB (`#7875` `io_uring`) | `ethrexdb` Format v6 + M29 (`302d0b3`) | Delta |
+| Metric | `12 GiB` RocksDB (`#7875` `io_uring`) | `ethrexdb` Format v6 + M31 (`f30c167`) | Delta |
 |---|---:|---:|---|
 | **Live DB Size (Disk)** | `470.11 GiB` (`496.08 GiB` total) | **`148.29 GiB`** (`merkle_root` only `2.37 GiB`) | **`3.17×` smaller (`-68.5%`)** |
-| **Cold `6c` `O_DIRECT` `all128` mean** | `66.89 ms` | **`67.11 ms`** (`SPEC=64 W=4`: **`66.41 ms`**) | **TIED / WIN (`-0.48 ms` tuned)** |
-| **Cold `6c` `O_DIRECT` `all128 p95`** | `122.34 ms` | **`107.59 ms`** (`1 GiB` cache) | **WIN (`-14.75 ms` / `-12.1%`)** |
-| **Cold `6c` `O_DIRECT` `all128 p99`** | `561.04 ms` | **`127.30 ms`** (`1 GiB` cache) | **`4.41×` lower tail** |
-| **Cold `6c` `O_DIRECT` `15–30M` mean** | `78.20 ms` | **`73.61 ms`** (`1 GiB` cache) | **`-5.9%` WIN (`-4.59 ms`)** |
-| **Cold `6c` Peak RSS** | `13.33 GiB` | **`5.12 GiB`** | **`-61.6%` RAM** |
-| **Cold `6c` `steady` mean** | `35.94 ms` (`e=25.66 / d=8.56`) | **`47.85 ms`** (`e=31.21 / d=15.58`, `-2.84 ms` vs M26b) | Attacking `v4_wave` (`4.37 ms`) + `stor_m` (`4.85 ms`) in M31 |
-| **Warm `16c` `all128` mean** | `36.26 ms` | **`37.46 ms`** (`4 GiB` cache) | Only `+1.20 ms` away! |
-| **Warm `16c` `all128 15–30M`** | `51.45 ms` | **`49.66 ms`** (`4 GiB` cache) | **WIN (`-1.79 ms`)** |
-| **Warm `16c` `all128 p99`** | `362.90 ms` | **`57.50 ms`** (`4 GiB` cache) | **`6.31×` lower tail** |
-| **Warm `16c` Peak RSS** | `13.45 GiB` | **`9.04 GiB`** | **`-32.8%` RAM** |
-| **Warm `16c` `setup + exec`** | `11.12 ms` (`0.906 + 10.21`) | **`11.33 ms`** (`0.011 + 11.32`) | **Essentially tied (`+0.21 ms`!)** |
-| **Warm `16c` `steady` mean** | `13.96 ms` (`e=10.21 / d=2.04`) | **`22.17 ms`** (`SPEC=64 W=4`: **`21.76 ms`**, `-4.00 ms` vs M26b!) | Attacking `v4_wave` (`2.90 ms`) + `stor_m` (`2.32 ms`) in M31 |
+| **Cold `6c` `O_DIRECT` `all128` mean** | `64.99–66.89 ms` | **`67.03 ms`** (`M29 SPEC=64 W=4`: **`66.41 ms`**) | **Essentially tied** |
+| **Cold `6c` `O_DIRECT` `all128 p95`** | `113.36–122.34 ms` | **`104.10–104.83 ms`** (`1 GiB` cache) | **WIN (`-8.5` to `-18.2 ms`)** |
+| **Cold `6c` `O_DIRECT` `all128 p99`** | `550.43–561.04 ms` | **`120.38–120.51 ms`** (`1 GiB` cache) | **`4.57×` lower tail** |
+| **Cold `6c` `O_DIRECT` `15–30M` mean** | `76.10–78.20 ms` | **`72.93–73.07 ms`** (`1 GiB` cache) | **`-4.0%` to `-6.7%` WIN** |
+| **Cold `6c` Peak RSS** | `13.71 GiB` | **`5.84 GiB`** | **`-57.4%` RAM** |
+| **Cold `6c` `steady` mean** | `35.14–35.94 ms` (`e=24.91 / d=8.50`) | **`48.14–48.32 ms`** (`e=31.53 / d=15.53`) | Fixed Format v6 `D=2..6` prefetch black-hole in M32! |
+| **Warm `16c` `all128` mean** | `35.85 ms` | **`36.28 ms`** (`4 GiB` cache) | **Only `+0.43 ms` away!** |
+| **Warm `16c` `all128 15–30M`** | `51.63 ms` | **`48.29 ms`** (`4 GiB` cache) | **WIN (`-3.34 ms` / `-6.5%`)** |
+| **Warm `16c` `all128 p99`** | `368.42 ms` | **`53.83 ms`** (`telem`: **`48.34 ms`**) | **`6.84×–7.5×` lower tail** |
+| **Warm `16c` Peak RSS** | `13.86 GiB` | **`9.49 GiB`** | **`-31.5%` RAM** |
+| **Warm `16c` `setup + exec`** | `10.65–11.12 ms` | **`11.07–11.27 ms`** (`0.011 + 11.06`) | **Essentially tied** |
+| **Warm `16c` `steady` mean** | `13.26 ms` (`e=9.77 / d=1.82`) | **`21.63 ms`** (`telem`: **`21.02 ms`**, **`p50 = 19.52 ms`** — broke 20 ms!) | Attacking mega-contract `v4w` (`2.70 ms`) & `storm` (`2.31 ms`) in M32 |
 
 ### Chronological Wins & Format Progression
 
@@ -39,7 +39,9 @@
 | **Milestone 27** | `cd0ac6d` | Zero-copy in-place `KvPageView::decode`, eliminated `506 ms` redundant `CowTx` `KvPageView::decode`, zero-merge sharded `SpeculativeBundle` + bounded off-Core-0 `FlatBlockUpdate` drop, parallel `v6_coloc_phys_keys`, `4×` L1 anchor `OverlayBloom` + zero-clone RAM probes, AVX-512 pure-leaf child branch batching + batched `split_accums` | `199/199` tests, `300/300` VOPR, `0` P0/P1 Astra findings; **496 GiB Mainnet benchmark + fresh flamegraph queued on `concrete-ci2`** |
 | **Milestone 28** | `01a7973` | Non-cancelling promoted `finish()` drain (`promote_speculative_queue_for`, isolated `prefetch_cancelled`, `SpecJobRunningGuard`, `FinishCleanupGuard`), full wall-clock `V2SessionTelemetry` phase breakdown, `map_batch` `catch_unwind` panic-deadlock fix, lock-checked `!cancelled` speculative enqueues | `200/200` tests, `300/300` VOPR (v6 `4.23 s`, v5 `4.25 s`, v4 `4.13 s`), `0` clippy warnings, `9/9` two-round Codex Astra findings fixed |
 | **Milestone 29** | `302d0b3` | Zero-Core-0-I/O `submit_contract_storage_overlap[_owned]` (`ContractAccountUpdate::Unchanged`, 100% non-blocking shard actor), parent-location-first `coalesce_job` routing Format v6 `CoLocated` `D=0` & `CoLocatedSplitBranchAt` `D=1..=2` straight into `physical_root`'s coalesced `io_uring` wave | **496 GiB Mainnet 2-round `AB/BA` NEW RECORDS:** `ccd16` `steady = 22.17 ms` (`-4.00 ms` / `-15.3%` vs M26b; `SPEC=64 W=4` **`21.76 ms`**, `all128 p99 = 57.50 ms` = **`6.31×` better than RocksDB**, `setup+exec = 11.33 vs 11.12 ms`!); `cold_mask6t` `steady = 47.85 ms` (`-2.84 ms` vs M26b, `all128 = 67.11 ms` / `66.41 ms` tuned, `p99 = 127.30 ms` = **`4.41×` better**, `5.12 GiB` RSS **`-61.6%`**); `M28_TELEM` exposed exact `finish()` split (`v4_wave = 2.90/4.37 ms`, `stor_m = 2.32/4.85 ms`, `state_m = 1.23/2.55 ms`, `parent = 0.04 ms`!) |
-| **Milestone 30** | *(pushed)* | Single-descent range-partitioned `CowTx::apply_ops_batch` & `apply_ops_batch_root` (linear `O(N+M)` leaf merge, attacking `CheckpointActor` `35.6%` CPU) + all 5 Codex Astra fixes (P0 2-leaf FanOut committed-sibling collapse, P1 multi-level delete-all seam rebalance, interior split rebalance, v6 bulk co-location, `shrink_to_fit`) | `202/202` tests, `300/300` async Swarm VOPR, `720/720` deep all-format VOPR, `0` clippy warnings, `0` unsafe outside `uring.rs` |
+| **Milestone 30** | `d9e54d2` | Single-descent range-partitioned `CowTx::apply_ops_batch` & `apply_ops_batch_root` (linear `O(N+M)` leaf merge, attacking `CheckpointActor` `35.6%` CPU) + all 5 Codex Astra fixes (P0 2-leaf FanOut committed-sibling collapse, P1 multi-level delete-all seam rebalance, interior split rebalance, v6 bulk co-location, `shrink_to_fit`) | `202/202` tests, `300/300` async Swarm VOPR, `720/720` deep all-format VOPR, `0` clippy warnings, `0` unsafe outside `uring.rs` |
+| **Milestone 31** | `f30c167` | Dedicated O(1) Clock-LRU `QueueKind::PinnedLeaf` (`Shard::pinned_leaves`) with `25%` `pinned_leaf_floor` against retired CoW branches, monotonic CAS `bump_freq_saturating`, complete Format v6 `merkle_root` wiring (incl. checkpoint dirty leaf admit `512 -> 8,192` & `CowTx::read_committed`), `run_unified_wave` `n >= 16` parallelization, zero-clone `stor_deep_seeds` + all 6 Codex Astra P2s | **496 GiB Mainnet NEW WARM RECORDS:** `ccd16` `steady = 21.02 ms` telem / `21.63 ms` 2-round AB/BA (**`p50 = 19.52 ms`** — first sub-20 ms p50!, `all128 = 36.28 vs 35.85 ms` RocksDB — only `+0.43 ms` away!, `all128 15-30M = 48.29 vs 51.63 ms` `-3.34 ms` WIN, `all128 p99 = 48.34–53.83 ms` = **`6.84×–7.5×` lower tail**!); per-block telemetry exposed the **Format v6 `D = 2..6` storage anchor prefetch black-hole** (`blk 26539932`: `b=696/706`, `sr=219/227` yet `v4w=6.22 ms / 1002k`!) |
+| **Milestone 32** | *(pushed)* | Fixed Format v6 `batch_prefetch_storage_anchors_guided` `D = 2..6` drop-bug + `CoLocatedSplitBranchAt` warming in `V2PrefetchActor`/`SessionContractUpdate`, fixed cold-v6 `prefetched_storage_anchors` dedup poisoning & overlay-first `D=0` lookup, anti-starvation 1-worker `prefetch_jobs` lane (`effective_exec_spec_cap >= 2`) + `catch_unwind` worker panic containment, `hit_nib_mask` skip in `v4w`/`coloc`, raised `admit_missing_leaves_pinned` scoped-thread threshold `16 -> 96` | `204/204` tests, `300/300` async Swarm VOPR, `0` clippy warnings, `0` unsafe outside `uring.rs`, all 7 Codex Astra findings resolved (incl. pre-existing P1 worker panic containment & cold-v6 dedup poisoning!); **496 GiB Mainnet build & benchmark launching next** |
 
 ### `ethrexdb` Dead-Ends / Lessons Learned
 1. **1.61 GiB AllStorage Ribbon `.sflt` vs 64 MiB L3-Hot Ribbon:** On 496 GiB Mainnet, training a `64–67 MiB` Ribbon filter strictly on top empty-SLOAD DeFi contracts (`~816–880` contracts, `~71.7M` slots) beat the `1.61 GiB` AllStorage Ribbon on BOTH `ccd16` and `cold_mask6t` while saving `~1.55 GiB` RAM (stays L3-hot + leaves RAM for `S3FifoPageCache`).
@@ -77,4 +79,4 @@
 | `#7907` (`aff30915`) | Zero-store-probe `WarmedTx` apply, single-probe holds, flat `AccountSlotReads` | **MERGED (WIN — pushed UTILITY to `14.22 ms`, `#1` by `-9.93%`!)** |
 | **SIGMA PR A (`use_direct_reads = true`)** | Constrained `<= 32 GiB` RocksDB `use_direct_reads = true` (tested at `14 GiB` on `cold_mask6t`) | **REJECTED (DEAD-END)** — Confirmed Codex Astra's RocksDB `10.4.2` blocking `MultiRead` finding: faster `exec` (`23.80 vs 24.30 ms`) & cold `all128` (`64.85 ms`), **but regressed `drain` `+1.49 ms` (`7.99 vs 6.50 ms`) and `steady` `+1.04 ms` (`33.25 vs 32.21 ms`)** |
 | **SIGMA PR C (`trie_cold` + Wave-1→2 pivot)** | Decoupled `SpeculativeTrieBatch` via `account_trie_cold_streak` + adaptive Wave-1→2 pivot on `<= 7` CPUs | **REJECTED (DEAD-END)** — Regressed `cold_mask6t` by **`+7.17 ms` isolated (`39.63 vs 32.46 ms`)** and **`+0.86 ms` stacked (`33.07 vs 32.21 ms`)** (same warm-block contention trap as reverted `#7887`) |
-| **SIGMA `14 GiB` Buffered `HyperClockCache`** | Raise `24..=32 GiB` SIGMA `HyperClockCache` cap `10 → 14 GiB` (buffered, zero `O_DIRECT`) | **Round-1 win (`32.21 vs 32.46 ms`, `45M+ 53.49 vs 54.14 ms`, `13.65 GiB` RSS)** — running clean 2-pair `base_10g` vs `base_14g` confirmation now |
+| **SIGMA `14 GiB` Buffered `HyperClockCache`** | Raise `24..=32 GiB` SIGMA `HyperClockCache` cap `10 → 14 GiB` (buffered, zero `O_DIRECT`) | **NO SIGNAL ON 128-BLOCK REPLAY (NOT SHIPPED)** — Clean pair `r1` was flat (`base_10g 34.33 ms` vs `base_14g 34.72 ms`, `all128 71.20 vs 71.25 ms`, `+1.47 GiB` RSS); `r2` had a `gha` NVMe spike on `base_10g` (`39.85 ms`). Do not ship speculative cache increases without verified steady-state gain |

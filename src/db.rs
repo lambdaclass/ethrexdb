@@ -808,6 +808,10 @@ struct V2PoolQueue {
     next_spec_is_storage: bool,
     /// Number of workers currently executing a speculative/prefetch job (Lanes 1..3).
     active_spec_workers: usize,
+    /// Milestone 32: Number of workers currently executing a Lane-3 `prefetch_jobs` task (`0` or `1`
+    /// reserved anti-starvation slot so `V2PrefetchActor`'s deep `D = 1..6` anchor prefetcher
+    /// never starves behind heavy `spec_state_jobs` / `spec_storage_jobs` bursts!).
+    active_prefetch_workers: usize,
     /// Session IDs of live `V2BlockCommitSession` instances currently in the `exec` phase
     /// (`!is_empty()` engages `effective_exec_spec_cap()`; scoped per-session so dropping an
     /// older session never prematurely releases a newer session's exec cap!).
@@ -866,35 +870,47 @@ impl V2PoolQueue {
             || !self.prefetch_jobs.is_empty()
     }
 
-    /// Pop the next speculative job using strict alternating 1:1 fairness between
-    /// `spec_storage_jobs` and `spec_state_jobs`, both strictly ahead of `prefetch_jobs`.
+    /// Pop the next speculative job, reserving at most 1 anti-starvation slot for `prefetch_jobs`
+    /// whenever `>= 2` speculative slots are available, while maintaining strict alternating 1:1
+    /// fairness between `spec_storage_jobs` and `spec_state_jobs` across all remaining workers.
+    ///
+    /// Returns `(job, is_prefetch)`.
     #[inline]
-    fn pop_next_spec_job(&mut self) -> Option<V2PoolJob> {
+    fn pop_next_spec_job(&mut self) -> Option<(V2PoolJob, bool)> {
+        let can_reserve_prefetch =
+            self.exec_phase_sessions.is_empty() || self.effective_exec_spec_cap() >= 2;
+        if can_reserve_prefetch
+            && self.active_prefetch_workers == 0
+            && let Some((_, j)) = self.prefetch_jobs.pop_front()
+        {
+            return Some((j, true));
+        }
         if self.next_spec_is_storage {
             if let Some((_, j)) = self.spec_storage_jobs.pop_front() {
                 self.next_spec_is_storage = false;
-                return Some(j);
+                return Some((j, false));
             }
             if let Some((_, j)) = self.spec_state_jobs.pop_front() {
                 self.next_spec_is_storage = true;
-                return Some(j);
+                return Some((j, false));
             }
         } else {
             if let Some((_, j)) = self.spec_state_jobs.pop_front() {
                 self.next_spec_is_storage = true;
-                return Some(j);
+                return Some((j, false));
             }
             if let Some((_, j)) = self.spec_storage_jobs.pop_front() {
                 self.next_spec_is_storage = false;
-                return Some(j);
+                return Some((j, false));
             }
         }
-        self.prefetch_jobs.pop_front().map(|(_, j)| j)
+        self.prefetch_jobs.pop_front().map(|(_, j)| (j, true))
     }
 }
 
 struct SpecWorkerGuard {
     state: Arc<(Mutex<V2PoolQueue>, Condvar)>,
+    is_prefetch: bool,
 }
 
 impl Drop for SpecWorkerGuard {
@@ -902,6 +918,9 @@ impl Drop for SpecWorkerGuard {
         let (lock, cvar) = &*self.state;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         q.active_spec_workers = q.active_spec_workers.saturating_sub(1);
+        if self.is_prefetch {
+            q.active_prefetch_workers = q.active_prefetch_workers.saturating_sub(1);
+        }
         if q.idle_workers > 0 && q.has_spec_capacity() && q.has_any_spec_job() {
             cvar.notify_one();
         }
@@ -946,6 +965,7 @@ impl V2WorkerPool {
                 prefetch_jobs: VecDeque::new(),
                 next_spec_is_storage: true,
                 active_spec_workers: 0,
+                active_prefetch_workers: 0,
                 exec_phase_sessions: Vec::new(),
                 max_exec_spec_workers,
                 relief_exec_spec_workers,
@@ -967,13 +987,16 @@ impl V2WorkerPool {
                             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 if let Some((_, j)) = q.priority_jobs.pop_front() {
-                                    break Some((j, false));
+                                    break Some((j, false, false));
                                 }
                                 if q.has_spec_capacity()
-                                    && let Some(j) = q.pop_next_spec_job()
+                                    && let Some((j, is_prefetch)) = q.pop_next_spec_job()
                                 {
                                     q.active_spec_workers += 1;
-                                    break Some((j, true));
+                                    if is_prefetch {
+                                        q.active_prefetch_workers += 1;
+                                    }
+                                    break Some((j, true, is_prefetch));
                                 }
                                 if q.closed {
                                     break None;
@@ -984,11 +1007,14 @@ impl V2WorkerPool {
                             }
                         };
                         match next {
-                            Some((f, is_spec)) => {
+                            Some((f, is_spec, is_prefetch)) => {
                                 let _guard = is_spec.then(|| SpecWorkerGuard {
                                     state: Arc::clone(&st),
+                                    is_prefetch,
                                 });
-                                f();
+                                // Contain panics inside pool jobs so a panicking speculative job
+                                // never permanently kills a worker thread or deadlocks `map_batch`!
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
                             }
                             None => return,
                         }
@@ -11743,7 +11769,31 @@ fn batch_prefetch_storage_anchors_guided(
     snap: &ReadSnapshot,
     v2_pool: Option<&V2WorkerPool>,
     seeds: &[(AccountHash, u64, NibblePath)],
+    out_leaf_ranges: Option<&mut Vec<(DbKey, DbKey)>>,
+) -> Result<PrefetchedStorageAnchors> {
+    batch_prefetch_storage_anchors_guided_with_coloc(
+        snap,
+        v2_pool,
+        seeds,
+        out_leaf_ranges,
+        None,
+        None,
+    )
+}
+
+/// Milestone 32: Format v6-aware depth-guided `Tag 5` (`D = 1..max_d`) storage anchor batcher.
+///
+/// Fixes the Format v6 `D = 2..=6` prefetch black-hole where the v4/v5 `d = 1..=2` fused block
+/// skipped `p2` on Format v6 and then aborted all `d >= 2` descent (`resolved_12.get(p2) == None`),
+/// AND collects discovered Format v6 `CoLocatedSplitBranchAt` anchor keys into `out_coloc_keys`
+/// so `V2PrefetchActor` & `SessionContractUpdate` warm them in `physical_root` during `exec`!
+fn batch_prefetch_storage_anchors_guided_with_coloc(
+    snap: &ReadSnapshot,
+    v2_pool: Option<&V2WorkerPool>,
+    seeds: &[(AccountHash, u64, NibblePath)],
     mut out_leaf_ranges: Option<&mut Vec<(DbKey, DbKey)>>,
+    mut out_coloc_keys: Option<&mut Vec<DbKey>>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PrefetchedStorageAnchors> {
     let mut out: PrefetchedStorageAnchors =
         HashMap::with_capacity_and_hasher(seeds.len() * 2, FastBuildHasher);
@@ -11752,17 +11802,24 @@ fn batch_prefetch_storage_anchors_guided(
     }
     let deep = snap_deep_cache(snap);
     let cum_bloom = snap.published.bloom.as_deref();
+    let max_d = snap
+        .storage_max_adaptive_depth()
+        .saturating_sub(1)
+        .max(MAX_ADAPTIVE_DEPTH);
 
-    // Milestone 16: For Format v4 (`merkle_root` pure-anchor `H ~ 3`), collapse `d = 1..=2` into
-    // ONE wave for already-split `d = 0` contracts (95%+ of Mainnet!) while keeping `d = 3..5`
-    // STRICTLY CONDITIONAL on `ch[next_nib].is_split()` — ZERO nonexistent `d = 3..5` probes and
-    // ~2 ns Bloom-gated overlay skips!
+    // Milestone 16 (Format v4/v5 ONLY): collapse `d = 1..=2` into ONE wave for already-split
+    // `d = 0` contracts while keeping `d = 3..5` strictly conditional. Format v6 uses the clean
+    // level-by-level loop below (`d = 1..max_d`) so `CoLocatedSplitBranchAt` stops `merkle_root`
+    // probing at the exact co-located depth without dropping `d >= 2` mega-contract anchors!
     let mut active: Vec<(AccountHash, u64, NibblePath)> = seeds.to_vec();
     let mut seen_leaf: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
         HashSet::with_hasher(FastBuildHasher);
     let mut start_d = 1usize;
 
-    if snap.is_format_v4() {
+    if snap.is_format_v4() && !snap.is_format_v6() {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(out);
+        }
         let mut seen_12: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
             HashSet::with_capacity_and_hasher(seeds.len() * 2, FastBuildHasher);
         let mut resolved_12: HashMap<(AccountHash, NibblePath), SubtreeSummary, FastBuildHasher> =
@@ -11848,7 +11905,7 @@ fn batch_prefetch_storage_anchors_guided(
             }
         }
 
-        if !disk_keys.is_empty() {
+        if !disk_keys.is_empty() && !cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             let fetched = parallel_fetch_storage_anchor_keys(snap, v2_pool, disk_keys, disk_meta)?;
             for (acct, prefix, val) in fetched {
                 if let Some((g, ref s)) = val
@@ -11916,8 +11973,8 @@ fn batch_prefetch_storage_anchors_guided(
         start_d = 3;
     }
 
-    for d in start_d..MAX_ADAPTIVE_DEPTH {
-        if active.is_empty() {
+    for d in start_d..max_d {
+        if active.is_empty() || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             break;
         }
         let mut seen_lvl: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
@@ -11966,7 +12023,7 @@ fn batch_prefetch_storage_anchors_guided(
             }
         }
 
-        if !disk_keys.is_empty() {
+        if !disk_keys.is_empty() && !cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             let fetched = parallel_fetch_storage_anchor_keys(snap, v2_pool, disk_keys, disk_meta)?;
             for (acct, prefix, val) in fetched {
                 if let Some((g, ref s)) = val
@@ -11989,16 +12046,30 @@ fn batch_prefetch_storage_anchors_guided(
                 .map(|ch| &ch[next_nib]);
             let child_is_merkle_split =
                 child_ref.is_some_and(|c| c.is_split() && !c.is_colocated_split());
-            if child_is_merkle_split && d + 1 < MAX_ADAPTIVE_DEPTH {
+            if child_is_merkle_split && d + 1 < max_d {
                 next_active.push((acct, expected_gen, sp));
-            } else if let Some(ref mut ranges) = out_leaf_ranges {
-                let leaf_prefix = match child_ref {
-                    Some(c) if c.is_colocated_split() => sp.slice(0, (d + 2).min(64)),
-                    Some(_) => sp.slice(0, d + 1),
-                    None => sp.slice(0, snap.storage_max_adaptive_depth()),
-                };
-                if seen_leaf.insert((acct, leaf_prefix)) {
-                    ranges.push(storage_prefix_bounds(acct, leaf_prefix));
+            } else {
+                if child_ref.is_some_and(SubtreeSummary::is_colocated_split)
+                    && let Some(ref mut coloc) = out_coloc_keys
+                    && let Ok(k) = DbKey::storage_merkle_anchor(acct, sp.slice(0, d + 1))
+                {
+                    coloc.push(k);
+                }
+                if let Some(ref mut ranges) = out_leaf_ranges {
+                    let is_v6 = snap.is_format_v6();
+                    let leaf_prefix_opt = match child_ref {
+                        // Direct in-RAM `Empty` delta application is Format v6-only; keep scanning
+                        // on v4/v5 and on `SingleLeaf` (which can split on `>= 20` mutations).
+                        Some(SubtreeSummary::Empty) if is_v6 => None,
+                        Some(c) if c.is_colocated_split() => Some(sp.slice(0, (d + 2).min(64))),
+                        Some(_) => Some(sp.slice(0, d + 1)),
+                        None => Some(sp.slice(0, snap.storage_max_adaptive_depth())),
+                    };
+                    if let Some(leaf_prefix) = leaf_prefix_opt
+                        && seen_leaf.insert((acct, leaf_prefix))
+                    {
+                        ranges.push(storage_prefix_bounds(acct, leaf_prefix));
+                    }
                 }
             }
         }
@@ -14078,8 +14149,12 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
             } else {
                 None
             };
+            let will_probe_root = known_v6_loc == Some(StorageAnchorLoc::CoLocated)
+                || !is_v6
+                || known_v6_loc == Some(StorageAnchorLoc::MerkleTree);
             if !known_empty_storage
                 && known_v6_loc != Some(StorageAnchorLoc::Inline)
+                && will_probe_root
                 && sess.prefetched_storage_roots.insert(acct)
                 && sess
                     .prefetched_storage_anchors
@@ -14422,25 +14497,56 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                     );
                 }
 
-                // Conditional deep follow-up (`D = 3..5` storage for split mega-contracts) using
-                // the now-warm `V2DeepAnchorCache`!
-                if !cancelled.load(Ordering::Acquire)
-                    && !fresh_slots.is_empty()
-                    && let Some(dc) = snap_deep_cache(&snap)
-                {
+                // Conditional deep follow-up (`D = 1..6` storage for split mega-contracts) using
+                // overlays FIRST (so recently modified USDT/USDC/WETH mega-contracts always match!)
+                // then `V2DeepAnchorCache`, warming BOTH `merkle_root` anchors AND Format v6
+                // `CoLocatedSplitBranchAt` `physical_root` anchors during `exec`!
+                if !cancelled.load(Ordering::Acquire) && !fresh_slots.is_empty() {
+                    let dc_opt = snap_deep_cache(&snap);
+                    let cb = snap.published.bloom.as_deref();
+                    let mut root_cache: HashMap<
+                        AccountHash,
+                        Option<(u64, SubtreeSummary)>,
+                        FastBuildHasher,
+                    > = HashMap::with_hasher(FastBuildHasher);
                     let mut deep_stor_seeds: Vec<(AccountHash, u64, NibblePath)> = Vec::new();
                     let mut stor_leaf_ranges: Vec<(DbKey, DbKey)> = Vec::new();
                     let mut seen_unsplit: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
                         HashSet::with_hasher(FastBuildHasher);
                     for (acct, slot) in fresh_slots {
-                        let Some((g, root_sum)) = dc.get_storage(acct, NibblePath::empty()) else {
+                        let root_entry = root_cache.entry(acct).or_insert_with(|| {
+                            match lookup_storage_anchor_in_overlays_with_bloom(
+                                snap.overlays(),
+                                cb,
+                                acct,
+                                &NibblePath::empty(),
+                            ) {
+                                OverlayHit::Resolved(Some(bytes)) => {
+                                    SubtreeSummary::decode_storage(&bytes).ok()
+                                }
+                                OverlayHit::Resolved(None) => None,
+                                OverlayHit::Fallthrough => {
+                                    dc_opt.and_then(|dc| dc.get_storage(acct, NibblePath::empty()))
+                                }
+                            }
+                        });
+                        let Some((g, ref root_sum)) = *root_entry else {
                             continue;
                         };
                         if let Some(ch0) = root_sum.inline_children() {
                             let sp = NibblePath::from_h256(&slot.0);
-                            if ch0[sp.get(0) as usize].is_split() {
+                            let c0 = &ch0[sp.get(0) as usize];
+                            if c0.is_colocated_split() {
+                                if let Ok(k1) = DbKey::storage_merkle_anchor(acct, sp.slice(0, 1)) {
+                                    direct_slot_keys.push(k1);
+                                }
+                                let p2 = sp.slice(0, 2);
+                                if seen_unsplit.insert((acct, p2)) {
+                                    stor_leaf_ranges.push(storage_prefix_bounds(acct, p2));
+                                }
+                            } else if c0.is_split() {
                                 deep_stor_seeds.push((acct, g, sp));
-                            } else {
+                            } else if !(snap.is_format_v6() && matches!(c0, SubtreeSummary::Empty)) {
                                 let p1 = sp.slice(0, 1);
                                 if seen_unsplit.insert((acct, p1)) {
                                     stor_leaf_ranges.push(storage_prefix_bounds(acct, p1));
@@ -14449,11 +14555,13 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                         }
                     }
                     if !deep_stor_seeds.is_empty() {
-                        let _ = batch_prefetch_storage_anchors_guided(
+                        let _ = batch_prefetch_storage_anchors_guided_with_coloc(
                             &snap,
                             None,
                             &deep_stor_seeds,
                             Some(&mut stor_leaf_ranges),
+                            Some(&mut direct_slot_keys),
+                            Some(&cancelled),
                         );
                     }
                     if !cancelled.load(Ordering::Acquire) && !stor_leaf_ranges.is_empty() {
@@ -14585,9 +14693,18 @@ impl ActorHandler<SessionPrefetchStorage> for V2PrefetchActor {
                     if let Some(ch) = root_sum.inline_children() {
                         let sp = NibblePath::from_h256(&slot.0);
                         let nib = sp.get(0) as usize;
-                        if ch[nib].is_split() {
+                        if ch[nib].is_colocated_split() {
+                            if let Ok(k1) = DbKey::storage_merkle_anchor(acct, sp.slice(0, 1)) {
+                                direct_slot_keys.push(k1);
+                            }
+                            let p2 = sp.slice(0, 2);
+                            if seen_unsplit.insert((acct, p2)) {
+                                leaf_ranges.push(storage_prefix_bounds(acct, p2));
+                            }
+                        } else if ch[nib].is_split() {
                             seeds.push((acct, g, sp));
-                        } else {
+                        } else if !(snap.is_format_v6() && matches!(ch[nib], SubtreeSummary::Empty))
+                        {
                             let p1 = sp.slice(0, 1);
                             if seen_unsplit.insert((acct, p1)) {
                                 leaf_ranges.push(storage_prefix_bounds(acct, p1));
@@ -14601,11 +14718,13 @@ impl ActorHandler<SessionPrefetchStorage> for V2PrefetchActor {
                     }
                 }
                 if !seeds.is_empty() {
-                    let _ = batch_prefetch_storage_anchors_guided(
+                    let _ = batch_prefetch_storage_anchors_guided_with_coloc(
                         &snap,
                         None,
                         &seeds,
                         Some(&mut leaf_ranges),
+                        Some(&mut direct_slot_keys),
+                        Some(&cancelled),
                     );
                 }
                 if cancelled.load(Ordering::Acquire) {
@@ -16989,6 +17108,7 @@ fn run_speculative_storage_job(
         let mut missed_nibs: Vec<(usize, usize, usize)> = Vec::new();
         let mut deep_stor_seeds: Vec<(AccountHash, u64, NibblePath)> = Vec::new();
         let mut leaf_ranges: Vec<(DbKey, DbKey)> = Vec::new();
+        let mut coloc_keys: Vec<DbKey> = Vec::new();
         let cache_on = snap.cache.capacity_frames() > 0;
         {
             let wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -17002,11 +17122,23 @@ fn run_speculative_storage_job(
                     children[nib] = hit.summary.clone();
                     local_anchors.extend(hit.anchors.iter().cloned());
                 } else {
-                    if children[nib].is_split() && !children[nib].is_colocated_split() {
+                    if children[nib].is_colocated_split() {
+                        if cache_on
+                            && let Ok(k1) = DbKey::storage_merkle_anchor(
+                                account,
+                                push_nibble(NibblePath::empty(), nib as u8),
+                            )
+                        {
+                            coloc_keys.push(k1);
+                        }
+                    } else if children[nib].is_split() {
                         for &(sp, _) in sub {
                             deep_stor_seeds.push((account, new_gen, sp));
                         }
-                    } else if !children[nib].is_split() && cache_on {
+                    } else if cache_on
+                        && !(snap.is_format_v6()
+                            && matches!(children[nib], SubtreeSummary::Empty))
+                    {
                         leaf_ranges.push(storage_prefix_bounds(
                             account,
                             push_nibble(NibblePath::empty(), nib as u8),
@@ -17018,11 +17150,13 @@ fn run_speculative_storage_job(
         }
 
         let prefetched_stor = if !deep_stor_seeds.is_empty() {
-            match batch_prefetch_storage_anchors_guided(
+            match batch_prefetch_storage_anchors_guided_with_coloc(
                 &snap,
                 None,
                 &deep_stor_seeds,
                 cache_on.then_some(&mut leaf_ranges),
+                cache_on.then_some(&mut coloc_keys),
+                Some(&cancelled),
             ) {
                 Ok(m) => Some(Arc::new(m)),
                 Err(_) => {
@@ -17035,7 +17169,19 @@ fn run_speculative_storage_job(
         } else {
             None
         };
-        if cache_on && !leaf_ranges.is_empty() {
+        if cache_on && !cancelled.load(Ordering::Acquire) && !coloc_keys.is_empty() {
+            coloc_keys.sort_unstable();
+            coloc_keys.dedup();
+            let _ = tree::prefetch_keys_with_jump(
+                snap.published.disk.physical_root,
+                snap.published.disk.next_id,
+                &coloc_keys,
+                snap.store.as_ref(),
+                &snap.cache,
+                snap.jump_table.as_deref(),
+            );
+        }
+        if cache_on && !cancelled.load(Ordering::Acquire) && !leaf_ranges.is_empty() {
             let _ = tree::prefetch_ranges(
                 snap.published.disk.physical_root,
                 snap.published.disk.next_id,
@@ -18216,8 +18362,32 @@ fn build_v2_inline_merkle_overlay(
                         })
                     });
                 if let Some(ch0_kinds) = d0_child_kinds {
+                    // Milestone 32: Skip `v4w` & `coloc` probes for `D = 1` nibbles that ALREADY
+                    // match `spec_bundle.get_storage_child(item.acct, nib)`!
+                    let mut hit_nib_mask = 0u16;
+                    if let Some(bundle) = spec_bundle {
+                        let mut cur = 0usize;
+                        let n = item.sorted_muts.len();
+                        for nib in 0..16usize {
+                            let st = cur;
+                            while cur < n && item.sorted_muts[cur].0.get(0) as usize == nib {
+                                cur += 1;
+                            }
+                            if cur > st
+                                && let Some(hit) = bundle.get_storage_child(item.acct, nib as u8)
+                                && hit.expected_gen == item.new_gen
+                                && hit.sorted_sub_muts == item.sorted_muts[st..cur]
+                            {
+                                hit_nib_mask |= 1u16 << nib;
+                            }
+                        }
+                    }
                     for &(sp, _) in &item.sorted_muts {
-                        let k0 = ch0_kinds[sp.get(0) as usize];
+                        let nib0 = sp.get(0) as usize;
+                        if (hit_nib_mask & (1u16 << nib0)) != 0 {
+                            continue;
+                        }
+                        let k0 = ch0_kinds[nib0];
                         if k0 == 2 {
                             if let Ok(k) = DbKey::storage_merkle_anchor(item.acct, sp.slice(0, 1)) {
                                 v6_coloc_phys_keys.push(k);

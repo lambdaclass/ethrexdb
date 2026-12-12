@@ -241,8 +241,20 @@ fn milestone24_v2_deep_anchor_multi_gib_scaling_and_pinned_cap_soundness() {
     let mut wiped = HashSet::new();
     wiped.insert(hot_b);
     let updates = vec![
-        ((hot_a, prefix_d2(5)), Some((2, synth_summary(9_005)))),
-        ((hot_a, prefix_d2(60)), Some((2, synth_summary(9_060)))),
+        (
+            (
+                hot_a,
+                ethrexdb::CompactAnchorPrefix::from_nibble_path(&prefix_d2(5)).unwrap(),
+            ),
+            Some((2, synth_summary(9_005))),
+        ),
+        (
+            (
+                hot_a,
+                ethrexdb::CompactAnchorPrefix::from_nibble_path(&prefix_d2(60)).unwrap(),
+            ),
+            Some((2, synth_summary(9_060))),
+        ),
     ];
     let ep2 = ep1.clone_with_checkpoint_updates(&[], &[], &wiped, &updates);
 

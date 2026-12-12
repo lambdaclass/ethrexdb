@@ -10,7 +10,7 @@ use crate::cache::FastBuildHasher;
 use crate::codec::{
     AccountState, FlatAccountRow, FlatStorageRow, NodeValue, StorageAnchorLoc, StorageNodeRow,
 };
-use crate::key::{AccountHash, DbKey, H256, NibblePath, SlotHash};
+use crate::key::{AccountHash, CompactAnchorPrefix, DbKey, H256, NibblePath, SlotHash};
 use crate::merkle_v2::SubtreeSummary;
 use crate::page::{PageId, PageRef};
 use crate::tree::TreeOp;
@@ -63,19 +63,21 @@ pub struct CommitOverlay {
     pub storage_slots: HashMap<(AccountHash, SlotHash), Option<FlatStorageRow>, FastBuildHasher>,
     /// Format v2–v6 compact state inline-Merkle anchors (`Tag 4` in `merkle_root` for v4–v6,
     /// `physical_root` for v2–v3).
-    /// Milestone 50: Stored directly as `Option<SubtreeSummary>` (zero wire `encode_v4` / `Vec<u8>`
-    /// allocs on the critical `finish()` path; encoded ONCE per dirty key asynchronously inside
+    /// Milestone 50 + 51: Keyed by 4-byte [`CompactAnchorPrefix`] (`65 B -> 4 B`) and stored
+    /// directly as `Option<SubtreeSummary>` (encoded ONCE per dirty key asynchronously inside
     /// `fold_overlays_for_checkpoint[_v6]`!).
-    pub state_anchors: HashMap<NibblePath, Option<SubtreeSummary>, FastBuildHasher>,
+    pub state_anchors: HashMap<CompactAnchorPrefix, Option<SubtreeSummary>, FastBuildHasher>,
     /// Format v6 co-located leaf-split state anchors (`Tag 4` stored inside `physical_root`).
-    pub state_anchors_colocated: HashMap<NibblePath, Option<SubtreeSummary>, FastBuildHasher>,
+    pub state_anchors_colocated:
+        HashMap<CompactAnchorPrefix, Option<SubtreeSummary>, FastBuildHasher>,
     /// Format v2–v6 compact storage inline-Merkle anchors (`Tag 5` in `merkle_root` for v4–v6,
-    /// `physical_root` for v2–v3), storing `(storage_generation, SubtreeSummary)` directly.
+    /// `physical_root` for v2–v3), keyed by 36-byte `(AccountHash, CompactAnchorPrefix)` and
+    /// storing `(storage_generation, SubtreeSummary)` directly.
     pub storage_anchors:
-        HashMap<(AccountHash, NibblePath), Option<(u64, SubtreeSummary)>, FastBuildHasher>,
+        HashMap<(AccountHash, CompactAnchorPrefix), Option<(u64, SubtreeSummary)>, FastBuildHasher>,
     /// Format v6 co-located leaf-split storage anchors (`Tag 5` stored inside `physical_root`).
     pub storage_anchors_colocated:
-        HashMap<(AccountHash, NibblePath), Option<(u64, SubtreeSummary)>, FastBuildHasher>,
+        HashMap<(AccountHash, CompactAnchorPrefix), Option<(u64, SubtreeSummary)>, FastBuildHasher>,
     /// Format v6 2-bit `StorageAnchorLoc` hints for modified accounts in this block (`0 B` on disk).
     pub account_anchor_locs: HashMap<AccountHash, StorageAnchorLoc, FastBuildHasher>,
     /// Pre-sorted flat-account index (`(64-nibble path, Option<AccountState>)`) for O(log N)
@@ -95,30 +97,34 @@ pub struct CommitOverlay {
     pub approx_bytes: usize,
 }
 
-/// Milestone 50: Exact RAM weight for a `state_anchors` / `state_anchors_colocated` map storing
-/// `Option<SubtreeSummary>` directly (charging per-entry table overhead + `SubtreeSummary::heap_bytes()`
-/// including `SmallRlp::Heap` account RLPs, shared between `CommitOverlay::estimate_bytes` and
-/// off-Core-0 `build_state_anchor_maps_into` so accounting can never drift).
+/// Milestone 50 + 51: O(1)-per-entry zero-deref RAM weight for a `state_anchors` /
+/// `state_anchors_colocated` map (`4 B` key + `80 B` value + table slack = `96 B` + O(1)
+/// `SubtreeSummary::heap_bytes()`), shared between `CommitOverlay::estimate_bytes` and off-Core-0
+/// `build_state_anchor_maps_into` so accounting can never drift.
 #[inline]
 pub fn estimate_state_anchor_map_bytes(
-    map: &HashMap<NibblePath, Option<SubtreeSummary>, FastBuildHasher>,
+    map: &HashMap<CompactAnchorPrefix, Option<SubtreeSummary>, FastBuildHasher>,
 ) -> usize {
-    let mut total = map.len() * 152;
+    let mut total = map.len() * 96;
     for s in map.values().flatten() {
         total += s.heap_bytes();
     }
     total
 }
 
-/// Milestone 50: Exact RAM weight for a `storage_anchors` / `storage_anchors_colocated` map
-/// storing `Option<(u64, SubtreeSummary)>` directly (charging per-entry table overhead +
-/// `SubtreeSummary::heap_bytes()`, shared between `CommitOverlay::estimate_bytes` and off-Core-0
-/// `build_stor_anchor_maps_into` so accounting can never drift).
+/// Milestone 50 + 51: O(1)-per-entry zero-deref RAM weight for a `storage_anchors` /
+/// `storage_anchors_colocated` map (`36 B` key + `88 B` value + table slack = `136 B` + O(1)
+/// `SubtreeSummary::heap_bytes()`), shared between `CommitOverlay::estimate_bytes` and off-Core-0
+/// `build_stor_anchor_maps_into` so accounting can never drift.
 #[inline]
 pub fn estimate_storage_anchor_map_bytes(
-    map: &HashMap<(AccountHash, NibblePath), Option<(u64, SubtreeSummary)>, FastBuildHasher>,
+    map: &HashMap<
+        (AccountHash, CompactAnchorPrefix),
+        Option<(u64, SubtreeSummary)>,
+        FastBuildHasher,
+    >,
 ) -> usize {
-    let mut total = map.len() * 192;
+    let mut total = map.len() * 136;
     for (_, s) in map.values().flatten() {
         total += s.heap_bytes();
     }
@@ -199,17 +205,17 @@ impl CommitOverlay {
         for &(acct, slot) in self.storage_slots.keys() {
             b.insert_slot(acct, slot);
         }
-        for prefix in self.state_anchors.keys() {
+        for &prefix in self.state_anchors.keys() {
             b.insert_state_anchor(prefix);
         }
-        for prefix in self.state_anchors_colocated.keys() {
+        for &prefix in self.state_anchors_colocated.keys() {
             b.insert_state_anchor(prefix);
         }
         for &(acct, prefix) in self.storage_anchors.keys() {
-            b.insert_storage_anchor(acct, &prefix);
+            b.insert_storage_anchor(acct, prefix);
         }
         for &(acct, prefix) in self.storage_anchors_colocated.keys() {
-            b.insert_storage_anchor(acct, &prefix);
+            b.insert_storage_anchor(acct, prefix);
         }
         *self.bloom = b;
     }
@@ -387,28 +393,17 @@ impl OverlayBloom {
     }
 
     #[inline]
-    fn state_anchor_positions(prefix: &NibblePath) -> (usize, usize) {
-        let pb = prefix.packed_bytes();
-        let b0 = *pb.first().unwrap_or(&0) as u64;
-        let b1 = *pb.get(1).unwrap_or(&0) as u64;
-        let b2 = *pb.get(2).unwrap_or(&0) as u64;
-        let b3 = *pb.get(3).unwrap_or(&0) as u64;
-        let v = (prefix.len() as u64) | (b0 << 8) | (b1 << 16) | (b2 << 24) | (b3 << 32);
-        let h = v.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    fn state_anchor_positions(prefix: CompactAnchorPrefix) -> (usize, usize) {
+        let h = (prefix.raw_u32() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let h1 = ((h >> 32) as usize) & STATE_ANCHOR_BLOOM_MASK;
         let h2 = ((h >> 48) as usize) & STATE_ANCHOR_BLOOM_MASK;
         (h1, h2)
     }
 
     #[inline]
-    fn storage_anchor_positions(a: AccountHash, prefix: &NibblePath) -> (usize, usize) {
-        let ab = a.0.as_bytes();
-        let pb = prefix.packed_bytes();
-        let a0 = u64::from_le_bytes(ab[0..8].try_into().unwrap());
-        let b0 = *pb.first().unwrap_or(&0) as u64;
-        let b1 = *pb.get(1).unwrap_or(&0) as u64;
-        let b2 = *pb.get(2).unwrap_or(&0) as u64;
-        let pv = (prefix.len() as u64) | (b0 << 8) | (b1 << 16) | (b2 << 24);
+    fn storage_anchor_positions(a: AccountHash, prefix: CompactAnchorPrefix) -> (usize, usize) {
+        let a0 = u64::from_le_bytes(a.0.as_bytes()[0..8].try_into().unwrap());
+        let pv = prefix.raw_u32() as u64;
         let h = (a0 ^ pv.wrapping_mul(0xbf58_476d_1ce4_e5b9)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let h1 = ((h >> 32) as usize) & STOR_ANCHOR_BLOOM_MASK;
         let h2 = ((h >> 48) as usize) & STOR_ANCHOR_BLOOM_MASK;
@@ -416,7 +411,7 @@ impl OverlayBloom {
     }
 
     #[inline]
-    pub fn insert_state_anchor(&mut self, prefix: &NibblePath) {
+    pub fn insert_state_anchor(&mut self, prefix: CompactAnchorPrefix) {
         self.has_state_anchors = true;
         let (h1, h2) = Self::state_anchor_positions(prefix);
         self.state_anchor_bits[h1 >> 6] |= 1u64 << (h1 & 63);
@@ -424,7 +419,7 @@ impl OverlayBloom {
     }
 
     #[inline]
-    pub fn insert_storage_anchor(&mut self, a: AccountHash, prefix: &NibblePath) {
+    pub fn insert_storage_anchor(&mut self, a: AccountHash, prefix: CompactAnchorPrefix) {
         self.has_stor_anchors = true;
         let (h1, h2) = Self::storage_anchor_positions(a, prefix);
         self.stor_anchor_bits[h1 >> 6] |= 1u64 << (h1 & 63);
@@ -432,7 +427,7 @@ impl OverlayBloom {
     }
 
     #[inline]
-    pub fn might_contain_state_anchor(&self, prefix: &NibblePath) -> bool {
+    pub fn might_contain_state_anchor(&self, prefix: CompactAnchorPrefix) -> bool {
         if !self.has_state_anchors {
             return false;
         }
@@ -442,7 +437,7 @@ impl OverlayBloom {
     }
 
     #[inline]
-    pub fn might_contain_storage_anchor(&self, a: AccountHash, prefix: &NibblePath) -> bool {
+    pub fn might_contain_storage_anchor(&self, a: AccountHash, prefix: CompactAnchorPrefix) -> bool {
         if !self.has_stor_anchors {
             return false;
         }
@@ -1023,19 +1018,18 @@ pub fn lookup_storage_node_in_overlays(
 #[inline]
 pub fn lookup_state_anchor_in_overlays(
     overlays: &[Arc<CommitOverlay>],
-    prefix: &NibblePath,
+    prefix: CompactAnchorPrefix,
 ) -> OverlayHit<SubtreeSummary> {
     lookup_state_anchor_in_overlays_with_bloom(overlays, None, prefix)
 }
 
-/// Milestone 50: Zero-decode, infallible cumulative-Bloom + per-layer-Bloom gated borrowed state
-/// anchor lookup (`OverlayHit<&SubtreeSummary>`), skipping all `N_overlays` layers in ~1.5 ns on
-/// negative bloom check.
+/// Milestone 50 + 51: Zero-decode, infallible cumulative-Bloom + per-layer-Bloom gated borrowed
+/// state anchor lookup (`OverlayHit<&SubtreeSummary>`), keyed by 4-byte `CompactAnchorPrefix`!
 #[inline]
 pub fn lookup_state_anchor_in_overlays_with_bloom_ref<'a>(
     overlays: &'a [Arc<CommitOverlay>],
     cumulative_bloom: Option<&OverlayBloom>,
-    prefix: &NibblePath,
+    prefix: CompactAnchorPrefix,
 ) -> OverlayHit<&'a SubtreeSummary> {
     if overlays.is_empty() {
         return OverlayHit::Fallthrough;
@@ -1047,7 +1041,7 @@ pub fn lookup_state_anchor_in_overlays_with_bloom_ref<'a>(
     }
     for layer in overlays.iter().rev() {
         if layer.bloom.might_contain_state_anchor(prefix)
-            && let Some(val) = layer.state_anchors.get(prefix)
+            && let Some(val) = layer.state_anchors.get(&prefix)
         {
             return OverlayHit::Resolved(val.as_ref());
         }
@@ -1055,14 +1049,14 @@ pub fn lookup_state_anchor_in_overlays_with_bloom_ref<'a>(
     OverlayHit::Fallthrough
 }
 
-/// Milestone 50: Zero-decode cumulative-Bloom + per-layer-Bloom gated state anchor lookup:
+/// Milestone 50 + 51: Zero-decode cumulative-Bloom + per-layer-Bloom gated state anchor lookup:
 /// returns a ~5 ns `Arc`-backed `SubtreeSummary` directly from `layer.state_anchors` while
 /// strictly preserving deletion barriers.
 #[inline]
 pub fn lookup_state_anchor_in_overlays_with_bloom(
     overlays: &[Arc<CommitOverlay>],
     cumulative_bloom: Option<&OverlayBloom>,
-    prefix: &NibblePath,
+    prefix: CompactAnchorPrefix,
 ) -> OverlayHit<SubtreeSummary> {
     match lookup_state_anchor_in_overlays_with_bloom_ref(overlays, cumulative_bloom, prefix) {
         OverlayHit::Resolved(opt) => OverlayHit::Resolved(opt.cloned()),
@@ -1076,19 +1070,20 @@ pub fn lookup_state_anchor_in_overlays_with_bloom(
 pub fn lookup_storage_anchor_in_overlays(
     overlays: &[Arc<CommitOverlay>],
     account: AccountHash,
-    prefix: &NibblePath,
+    prefix: CompactAnchorPrefix,
 ) -> OverlayHit<(u64, SubtreeSummary)> {
     lookup_storage_anchor_in_overlays_with_bloom(overlays, None, account, prefix)
 }
 
-/// Milestone 50: Zero-decode, infallible cumulative-Bloom + per-layer-Bloom gated borrowed storage
-/// anchor lookup (`OverlayHit<(u64, &SubtreeSummary)>`), preserving wipe/account-delete barriers.
+/// Milestone 50 + 51: Zero-decode, infallible cumulative-Bloom + per-layer-Bloom gated borrowed
+/// storage anchor lookup (`OverlayHit<(u64, &SubtreeSummary)>`), preserving wipe/account-delete
+/// barriers.
 #[inline]
 pub fn lookup_storage_anchor_in_overlays_with_bloom_ref<'a>(
     overlays: &'a [Arc<CommitOverlay>],
     cumulative_bloom: Option<&OverlayBloom>,
     account: AccountHash,
-    prefix: &NibblePath,
+    prefix: CompactAnchorPrefix,
 ) -> OverlayHit<(u64, &'a SubtreeSummary)> {
     if overlays.is_empty() {
         return OverlayHit::Fallthrough;
@@ -1101,7 +1096,7 @@ pub fn lookup_storage_anchor_in_overlays_with_bloom_ref<'a>(
     }
     for layer in overlays.iter().rev() {
         if layer.bloom.might_contain_storage_anchor(account, prefix)
-            && let Some(val) = layer.storage_anchors.get(&(account, *prefix))
+            && let Some(val) = layer.storage_anchors.get(&(account, prefix))
         {
             return OverlayHit::Resolved(val.as_ref().map(|(g, s)| (*g, s)));
         }
@@ -1115,7 +1110,7 @@ pub fn lookup_storage_anchor_in_overlays_with_bloom_ref<'a>(
     OverlayHit::Fallthrough
 }
 
-/// Milestone 50: Zero-decode cumulative-Bloom + per-layer-Bloom gated storage anchor lookup:
+/// Milestone 50 + 51: Zero-decode cumulative-Bloom + per-layer-Bloom gated storage anchor lookup:
 /// returns a ~5 ns `Arc`-backed `(u64, SubtreeSummary)` directly from `layer.storage_anchors`
 /// while strictly preserving wipe/account-delete barriers!
 #[inline]
@@ -1123,7 +1118,7 @@ pub fn lookup_storage_anchor_in_overlays_with_bloom(
     overlays: &[Arc<CommitOverlay>],
     cumulative_bloom: Option<&OverlayBloom>,
     account: AccountHash,
-    prefix: &NibblePath,
+    prefix: CompactAnchorPrefix,
 ) -> OverlayHit<(u64, SubtreeSummary)> {
     match lookup_storage_anchor_in_overlays_with_bloom_ref(
         overlays,
@@ -1142,7 +1137,7 @@ pub fn lookup_storage_anchor_in_overlays_with_bloom(
 pub fn lookup_state_anchor_colocated_in_overlays_with_bloom(
     overlays: &[Arc<CommitOverlay>],
     cumulative_bloom: Option<&OverlayBloom>,
-    prefix: &NibblePath,
+    prefix: CompactAnchorPrefix,
 ) -> OverlayHit<SubtreeSummary> {
     if overlays.is_empty() {
         return OverlayHit::Fallthrough;
@@ -1154,7 +1149,7 @@ pub fn lookup_state_anchor_colocated_in_overlays_with_bloom(
     }
     for layer in overlays.iter().rev() {
         if layer.bloom.might_contain_state_anchor(prefix)
-            && let Some(val) = layer.state_anchors_colocated.get(prefix)
+            && let Some(val) = layer.state_anchors_colocated.get(&prefix)
         {
             return OverlayHit::Resolved(val.clone());
         }
@@ -1169,7 +1164,7 @@ pub fn lookup_storage_anchor_colocated_in_overlays_with_bloom(
     overlays: &[Arc<CommitOverlay>],
     cumulative_bloom: Option<&OverlayBloom>,
     account: AccountHash,
-    prefix: &NibblePath,
+    prefix: CompactAnchorPrefix,
 ) -> OverlayHit<(u64, SubtreeSummary)> {
     if overlays.is_empty() {
         return OverlayHit::Fallthrough;
@@ -1182,7 +1177,7 @@ pub fn lookup_storage_anchor_colocated_in_overlays_with_bloom(
     }
     for layer in overlays.iter().rev() {
         if layer.bloom.might_contain_storage_anchor(account, prefix)
-            && let Some(val) = layer.storage_anchors_colocated.get(&(account, *prefix))
+            && let Some(val) = layer.storage_anchors_colocated.get(&(account, prefix))
         {
             return OverlayHit::Resolved(val.clone());
         }
@@ -1243,10 +1238,13 @@ pub fn fold_overlays_for_checkpoint(
 ) -> (Vec<AccountHash>, Vec<(DbKey, TreeOp)>) {
     let mut wiped_set: HashSet<AccountHash> = HashSet::new();
     let mut ops: BTreeMap<DbKey, TreeOp> = BTreeMap::new();
-    let mut state_anc: HashMap<NibblePath, Option<&SubtreeSummary>, FastBuildHasher> =
+    let mut state_anc: HashMap<CompactAnchorPrefix, Option<&SubtreeSummary>, FastBuildHasher> =
         HashMap::with_hasher(FastBuildHasher);
-    let mut stor_anc: HashMap<(AccountHash, NibblePath), Option<(u64, &SubtreeSummary)>, FastBuildHasher> =
-        HashMap::with_hasher(FastBuildHasher);
+    let mut stor_anc: HashMap<
+        (AccountHash, CompactAnchorPrefix),
+        Option<(u64, &SubtreeSummary)>,
+        FastBuildHasher,
+    > = HashMap::with_hasher(FastBuildHasher);
 
     for layer in overlays {
         debug_assert!(
@@ -1339,7 +1337,8 @@ pub fn fold_overlays_for_checkpoint(
 
     // Encode each surviving anchor ONCE per dirty key across the entire checkpoint window!
     for (prefix, val_opt) in state_anc {
-        let key = DbKey::state_merkle_anchor(prefix).expect("validated v2 state anchor");
+        let key =
+            DbKey::state_merkle_anchor(prefix.to_nibble_path()).expect("validated v2 state anchor");
         match val_opt {
             Some(summary) => {
                 let bytes = if use_v4_encoding {
@@ -1355,8 +1354,8 @@ pub fn fold_overlays_for_checkpoint(
         }
     }
     for ((account, prefix), val_opt) in stor_anc {
-        let key =
-            DbKey::storage_merkle_anchor(account, prefix).expect("validated v2 storage anchor");
+        let key = DbKey::storage_merkle_anchor(account, prefix.to_nibble_path())
+            .expect("validated v2 storage anchor");
         match val_opt {
             Some((storage_gen, summary)) => {
                 let bytes = if use_v4_encoding {
@@ -1393,14 +1392,17 @@ pub fn fold_overlays_for_checkpoint_v6(overlays: &[Arc<CommitOverlay>]) -> DualC
     let mut wiped_set: HashSet<AccountHash> = HashSet::new();
     let mut phys_ops: BTreeMap<DbKey, TreeOp> = BTreeMap::new();
     let mut merkle_ops: BTreeMap<DbKey, TreeOp> = BTreeMap::new();
-    let mut state_anc: HashMap<NibblePath, Option<&SubtreeSummary>, FastBuildHasher> =
+    let mut state_anc: HashMap<CompactAnchorPrefix, Option<&SubtreeSummary>, FastBuildHasher> =
         HashMap::with_hasher(FastBuildHasher);
-    let mut state_anc_coloc: HashMap<NibblePath, Option<&SubtreeSummary>, FastBuildHasher> =
+    let mut state_anc_coloc: HashMap<CompactAnchorPrefix, Option<&SubtreeSummary>, FastBuildHasher> =
         HashMap::with_hasher(FastBuildHasher);
-    let mut stor_anc: HashMap<(AccountHash, NibblePath), Option<(u64, &SubtreeSummary)>, FastBuildHasher> =
-        HashMap::with_hasher(FastBuildHasher);
+    let mut stor_anc: HashMap<
+        (AccountHash, CompactAnchorPrefix),
+        Option<(u64, &SubtreeSummary)>,
+        FastBuildHasher,
+    > = HashMap::with_hasher(FastBuildHasher);
     let mut stor_anc_coloc: HashMap<
-        (AccountHash, NibblePath),
+        (AccountHash, CompactAnchorPrefix),
         Option<(u64, &SubtreeSummary)>,
         FastBuildHasher,
     > = HashMap::with_hasher(FastBuildHasher);
@@ -1487,7 +1489,8 @@ pub fn fold_overlays_for_checkpoint_v6(overlays: &[Arc<CommitOverlay>]) -> DualC
 
     // Encode each surviving anchor ONCE per dirty key across all overlays!
     for (prefix, val_opt) in state_anc {
-        let key = DbKey::state_merkle_anchor(prefix).expect("validated v6 state anchor");
+        let key =
+            DbKey::state_merkle_anchor(prefix.to_nibble_path()).expect("validated v6 state anchor");
         match val_opt {
             Some(summary) => {
                 merkle_ops.insert(key, TreeOp::Put(summary.encode_v4()));
@@ -1498,7 +1501,8 @@ pub fn fold_overlays_for_checkpoint_v6(overlays: &[Arc<CommitOverlay>]) -> DualC
         }
     }
     for (prefix, val_opt) in state_anc_coloc {
-        let key = DbKey::state_merkle_anchor(prefix).expect("validated v6 colocated state anchor");
+        let key = DbKey::state_merkle_anchor(prefix.to_nibble_path())
+            .expect("validated v6 colocated state anchor");
         match val_opt {
             Some(summary) => {
                 phys_ops.insert(key, TreeOp::Put(summary.encode_v4()));
@@ -1509,8 +1513,8 @@ pub fn fold_overlays_for_checkpoint_v6(overlays: &[Arc<CommitOverlay>]) -> DualC
         }
     }
     for ((account, prefix), val_opt) in stor_anc {
-        let key =
-            DbKey::storage_merkle_anchor(account, prefix).expect("validated v6 storage anchor");
+        let key = DbKey::storage_merkle_anchor(account, prefix.to_nibble_path())
+            .expect("validated v6 storage anchor");
         match val_opt {
             Some((storage_gen, summary)) => {
                 merkle_ops.insert(key, TreeOp::Put(summary.encode_storage_v4(storage_gen)));
@@ -1521,7 +1525,7 @@ pub fn fold_overlays_for_checkpoint_v6(overlays: &[Arc<CommitOverlay>]) -> DualC
         }
     }
     for ((account, prefix), val_opt) in stor_anc_coloc {
-        let key = DbKey::storage_merkle_anchor(account, prefix)
+        let key = DbKey::storage_merkle_anchor(account, prefix.to_nibble_path())
             .expect("validated v6 colocated storage anchor");
         match val_opt {
             Some((storage_gen, summary)) => {

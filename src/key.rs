@@ -1085,3 +1085,138 @@ impl TryFrom<NibblePath> for CompactPath {
         Self::from_nibble_path(&p)
     }
 }
+
+/// Milestone 51: 4-byte (`u32`) inline-Merkle anchor prefix (`len in 0..=7` nibbles).
+///
+/// Every Format v2–v6 state and storage adaptive anchor prefix has `len <= 6`
+/// (`V6_*_MAX_ADAPTIVE_DEPTH = 7`), so packing `(len: 4 bits) | (nibbles[0..len]: 28 bits)` into a
+/// single `u32` shrinks:
+/// - State anchor HashMap keys from `65 B -> 4 B` (`16×` smaller, single-instruction `u32` Hash/Eq),
+/// - Storage anchor HashMap keys `(AccountHash, prefix)` from `97 B -> 36 B` (`-63%`),
+/// - `AnchorDelta` from `152 B -> 88 B` (`-42%`),
+/// - `V2DeepAnchorCache` storage/pinned shards by `~17 MiB` of L3 working set,
+/// - `from_path_prefix(path, d)` from a 65-byte `[u8; 64]` copy to 3 CPU instructions!
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
+pub struct CompactAnchorPrefix(u32);
+
+const _: () = assert!(std::mem::size_of::<CompactAnchorPrefix>() == 4);
+const _: () = assert!(std::mem::size_of::<(AccountHash, CompactAnchorPrefix)>() == 36);
+
+impl CompactAnchorPrefix {
+    /// Maximum nibble length representable in 28 nibble bits (`0..=7`).
+    pub const MAX_LEN: usize = 7;
+
+    /// Empty 0-nibble root anchor prefix (`D = 0`).
+    pub const EMPTY: Self = Self(0);
+
+    #[inline]
+    pub const fn empty() -> Self {
+        Self::EMPTY
+    }
+
+    #[inline]
+    pub const fn raw_u32(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn len(self) -> usize {
+        (self.0 >> 28) as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Exact integer bucket index (`0..(1 << (len * 4))`) in 1 CPU instruction!
+    #[inline]
+    pub const fn bucket_index(self) -> usize {
+        (self.0 & 0x0fff_ffff) as usize
+    }
+
+    /// Construct from `(idx, depth)` where `depth <= 7` and `idx < (1 << (depth * 4))`.
+    #[inline]
+    pub const fn from_bucket_index(idx: usize, depth: usize) -> Self {
+        assert!(depth <= Self::MAX_LEN, "CompactAnchorPrefix depth exceeds MAX_LEN (7)");
+        assert!(
+            idx < (1usize << (depth * 4)),
+            "CompactAnchorPrefix bucket_idx out of bounds for depth"
+        );
+        Self(((depth as u32) << 28) | ((idx as u32) & 0x0fff_ffff))
+    }
+
+    /// Extract the first `len` nibbles (`len <= 7`) of `path` in 3 CPU instructions (zero
+    /// 65-byte `NibblePath::slice` copy!).
+    #[inline]
+    pub fn from_path_prefix(path: &NibblePath, len: usize) -> Self {
+        assert!(
+            len <= Self::MAX_LEN && len <= path.len(),
+            "CompactAnchorPrefix::from_path_prefix len {len} out of bounds (path len {})",
+            path.len()
+        );
+        if len == 0 {
+            return Self::EMPTY;
+        }
+        let raw = u32::from_be_bytes([path.bytes[0], path.bytes[1], path.bytes[2], path.bytes[3]]);
+        let nibs = raw >> (32 - len * 4);
+        Self(((len as u32) << 28) | nibs)
+    }
+
+    /// Fallible conversion from an arbitrary [`NibblePath`] (`Some` iff `path.len() <= 7`).
+    #[inline]
+    pub fn from_nibble_path(path: &NibblePath) -> Option<Self> {
+        let len = path.len();
+        if len > Self::MAX_LEN {
+            return None;
+        }
+        Some(Self::from_path_prefix(path, len))
+    }
+
+    /// Append a single nibble (`0..=15`), returning `None` if `len == 7` or `nib > 15`.
+    #[inline]
+    pub const fn push(self, nib: u8) -> Option<Self> {
+        let len = self.len();
+        if len >= Self::MAX_LEN || nib > 15 {
+            return None;
+        }
+        Some(Self(
+            (((len + 1) as u32) << 28) | ((self.0 & 0x0fff_ffff) << 4) | (nib as u32),
+        ))
+    }
+
+    /// Return the nibble at `idx < self.len()`.
+    #[inline]
+    pub const fn get(self, idx: usize) -> u8 {
+        let len = self.len();
+        assert!(idx < len, "CompactAnchorPrefix::get out of bounds");
+        ((self.0 >> ((len - 1 - idx) * 4)) & 0x0f) as u8
+    }
+
+    /// Expand back to a canonical [`NibblePath`] (4 instructions, zero loop!).
+    #[inline]
+    pub fn to_nibble_path(self) -> NibblePath {
+        let len = self.len();
+        if len == 0 {
+            return NibblePath::empty();
+        }
+        let shifted = (self.0 & 0x0fff_ffff) << (32 - len * 4);
+        let be = shifted.to_be_bytes();
+        let mut bytes = [0u8; 64];
+        bytes[0] = be[0];
+        bytes[1] = be[1];
+        bytes[2] = be[2];
+        bytes[3] = be[3];
+        NibblePath {
+            len: len as u8,
+            bytes,
+        }
+    }
+}
+
+impl From<CompactAnchorPrefix> for NibblePath {
+    #[inline]
+    fn from(p: CompactAnchorPrefix) -> Self {
+        p.to_nibble_path()
+    }
+}

@@ -346,9 +346,11 @@ fn exhaustive_root_page_v4_single_bit_flip_crc_detection_and_wire_tag5() {
         branch_path: ethrexdb::CompactPath::from_nibbles(&[0xF, 0x1]).unwrap(),
         branch_ref: MptChildRef::Hash(keccak256(b"branch-15")),
     };
+    let child_heap_bytes = SubtreeSummary::compute_children_heap_bytes(&children);
     let split16 = SubtreeSummary::SplitBranch16 {
         branch_path: ethrexdb::CompactPath::from_nibbles(&[0x1, 0x2, 0x3]).unwrap(),
         branch_ref: MptChildRef::Hash(keccak256(b"split16-root")),
+        child_heap_bytes,
         children: Arc::new(children),
     };
     let enc_state = split16.encode_v4();

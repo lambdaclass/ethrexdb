@@ -194,9 +194,11 @@ fn format_v6_codec_storage_anchor_loc_and_colocated_summary_roundtrip() {
         branch_path: ethrexdb::CompactPath::from_nibbles(&[0xA, 0xB, 0xC, 0x9]).unwrap(),
         branch_ref: MptChildRef::Hash(H256([0x88; 32])),
     };
+    let child_heap_bytes = SubtreeSummary::compute_children_heap_bytes(&children);
     let parent = SubtreeSummary::SplitBranch16 {
         branch_path: ethrexdb::CompactPath::from_nibbles(&[0xA, 0xB, 0xC]).unwrap(),
         branch_ref: MptChildRef::Hash(H256([0x99; 32])),
+        child_heap_bytes,
         children: Arc::new(children),
     };
     assert!(!parent.is_leaf_split());
@@ -1131,9 +1133,11 @@ fn milestone26b_astra_p2_hardening_regression() {
         branch_path: ethrexdb::CompactPath::from_nibbles(&[1, 2, 3, 0]).unwrap(),
         branch_ref: MptChildRef::Hash(keccak256(b"m26b-ch0")),
     };
+    let child_heap_bytes = SubtreeSummary::compute_children_heap_bytes(&ch);
     let parent_split = SubtreeSummary::SplitBranch16 {
         branch_path: ethrexdb::CompactPath::from_nibbles(&[1, 2, 3]).unwrap(),
         branch_ref: MptChildRef::Hash(keccak256(b"m26b-parent")),
+        child_heap_bytes,
         children: Arc::new(ch),
     };
     let enc_parent_v4 = parent_split.encode_v4();
@@ -4534,9 +4538,11 @@ fn milestone45_small_rlp_stack_decode_owned_unwrap_and_v5_key_at() {
         key: ethrexdb::CompactPath::from_h256(&keccak256(b"m45-acct-leaf")),
         value_rlp: SmallRlp::from_vec(vec![0xF8; 88]),
     };
+    let child_heap_bytes = SubtreeSummary::compute_children_heap_bytes(&children);
     let s16 = SubtreeSummary::SplitBranch16 {
         branch_path: ethrexdb::CompactPath::empty(),
         branch_ref: ethrexdb::merkle_v2::MptChildRef::Hash(keccak256(b"m45-s16")),
+        child_heap_bytes,
         children: Arc::new(children),
     };
     for enc in [s16.encode(), s16.encode_v4()] {
@@ -6083,5 +6089,254 @@ fn milestone50_zero_encode_overlays_deferred_checkpoint_parity() {
         drop(snap);
         reopened.shutdown().unwrap();
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn milestone51_compact_anchor_prefix_and_o1_heap_bytes() {
+    use ethrexdb::merkle_v2::{MptChildRef, SmallRlp, SubtreeSummary};
+    use ethrexdb::{
+        AccountHash, AccountState, At, BlockId, CompactAnchorPrefix, Config, Database,
+        FlatBlockUpdate, NibblePath, SlotHash, U256,
+    };
+
+    // 1. Compile-time & runtime layout invariants: 4-byte `CompactAnchorPrefix`, 36-byte storage
+    //    anchor key, and zero-bloat `<= 80 B` `SubtreeSummary`!
+    assert_eq!(std::mem::size_of::<CompactAnchorPrefix>(), 4);
+    assert_eq!(std::mem::size_of::<(AccountHash, CompactAnchorPrefix)>(), 36);
+    assert!(std::mem::size_of::<SubtreeSummary>() <= 80);
+
+    // 2. Exhaustive `CompactAnchorPrefix` roundtrip across depths 0..=7 + overflow rejection at 8.
+    assert!(CompactAnchorPrefix::EMPTY.is_empty());
+    assert_eq!(CompactAnchorPrefix::EMPTY.len(), 0);
+    assert_eq!(CompactAnchorPrefix::EMPTY.bucket_index(), 0);
+    assert_eq!(CompactAnchorPrefix::EMPTY.to_nibble_path(), NibblePath::empty());
+    let full = NibblePath::from_h256(&keccak256(b"m51-full-key"));
+    let mut built = CompactAnchorPrefix::EMPTY;
+    for d in 0..=CompactAnchorPrefix::MAX_LEN {
+        let np = full.slice(0, d);
+        let cp = CompactAnchorPrefix::from_path_prefix(&full, d);
+        assert_eq!(cp, built);
+        assert_eq!(CompactAnchorPrefix::from_nibble_path(&np), Some(cp));
+        assert_eq!(cp.len(), d);
+        assert_eq!(cp.to_nibble_path(), np);
+        for i in 0..d {
+            assert_eq!(cp.get(i), np.get(i));
+        }
+        let b_idx = cp.bucket_index();
+        assert_eq!(CompactAnchorPrefix::from_bucket_index(b_idx, d), cp);
+        if d < CompactAnchorPrefix::MAX_LEN {
+            built = built.push(full.get(d)).expect("push within MAX_LEN");
+        } else {
+            assert_eq!(built.push(0xA), None, "push past MAX_LEN=7 must return None");
+        }
+    }
+    assert_eq!(
+        CompactAnchorPrefix::from_nibble_path(&full.slice(0, 8)),
+        None,
+        "len=8 path must return None"
+    );
+
+    // 3. O(1) `child_heap_bytes` parity across `into_split16[_v6]_owned`, `encode` (tag 4), and
+    //    `encode_v4` (tag 5) with both inline (<=33 B) and heap (>33 B) `SingleLeaf` children!
+    let mut children: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+    children[0] = SubtreeSummary::SingleLeaf {
+        key: ethrexdb::CompactPath::from_h256(&keccak256(b"m51-inline")),
+        value_rlp: SmallRlp::from_slice(&[0xAA; 33]),
+    };
+    children[1] = SubtreeSummary::SingleLeaf {
+        key: ethrexdb::CompactPath::from_h256(&keccak256(b"m51-heap-1")),
+        value_rlp: SmallRlp::from_vec(vec![0xBB; 72]),
+    };
+    children[15] = SubtreeSummary::SingleLeaf {
+        key: ethrexdb::CompactPath::from_h256(&keccak256(b"m51-heap-15")),
+        value_rlp: SmallRlp::from_vec(vec![0xCC; 96]),
+    };
+    let expected_child_heap = 72 + 96;
+    assert_eq!(
+        SubtreeSummary::compute_children_heap_bytes(&children),
+        expected_child_heap as u16
+    );
+    let expected_total_heap = 16 + 16 * std::mem::size_of::<SubtreeSummary>() + expected_child_heap;
+    let base_branch = SubtreeSummary::BranchAt {
+        branch_path: ethrexdb::CompactPath::from_nibbles(&[0x1, 0x2, 0x3]).unwrap(),
+        branch_ref: MptChildRef::Hash(keccak256(b"m51-branch")),
+    };
+    for s16 in [
+        base_branch.clone().into_split16_owned(children.clone()),
+        base_branch.clone().into_split16_v6_owned(children.clone()),
+    ] {
+        assert_eq!(s16.heap_bytes(), expected_total_heap);
+        for (tag, bytes) in [("tag4", s16.encode()), ("tag5", s16.encode_v4())] {
+            let dec = SubtreeSummary::decode_for_format(&bytes, true).unwrap();
+            assert_eq!(dec, s16, "{tag} equality");
+            assert_eq!(
+                dec.heap_bytes(),
+                expected_total_heap,
+                "{tag} decoded O(1) heap_bytes parity"
+            );
+        }
+    }
+
+    // Overflow sentinel parity: two 40,000-byte synthetic leaves (> u16::MAX) still report
+    // exact 80,000 child bytes via `u16::MAX` sentinel fallback!
+    let mut big_children: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+    big_children[0] = SubtreeSummary::SingleLeaf {
+        key: ethrexdb::CompactPath::from_h256(&keccak256(b"m51-big-0")),
+        value_rlp: SmallRlp::from_vec(vec![0x11; 40_000]),
+    };
+    big_children[1] = SubtreeSummary::SingleLeaf {
+        key: ethrexdb::CompactPath::from_h256(&keccak256(b"m51-big-1")),
+        value_rlp: SmallRlp::from_vec(vec![0x22; 40_000]),
+    };
+    let big_s16 = base_branch.into_split16_owned(big_children);
+    assert_eq!(
+        big_s16.heap_bytes(),
+        16 + 16 * std::mem::size_of::<SubtreeSummary>() + 80_000
+    );
+
+    // 4. End-to-end Format v6 + v4 session/overlay/checkpoint/reopen parity exercising
+    //    `CompactAnchorPrefix` overlays, `V2DeepAnchorCache`, and `early_coloc` on small waves
+    //    (`1 <= unified_keys.len() < 8`).
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m51-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = Config::default()
+        .cache_bytes(4 * 1024 * 1024)
+        .auto_checkpoint(false);
+    let p_v6 = dir.join("v6.dat");
+    let p_v4 = dir.join("v4.dat");
+    let genesis = BlockId {
+        number: 0,
+        hash: keccak256(b"m51-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let db_v6 = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_v6).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+    let db_v4 = Database::create_v4(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_v4).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+
+    let mega = AccountHash(keccak256(b"m51-mega"));
+    let coloc_c = AccountHash(keccak256(b"m51-coloc"));
+    let bh1 = keccak256(b"m51-b1");
+    let accts1 = vec![
+        (mega, Some(AccountState { nonce: 1, ..Default::default() })),
+        (coloc_c, Some(AccountState { nonce: 1, ..Default::default() })),
+    ];
+    // Cluster 24 slots under nibble `0x0*` so `mega` creates an interior `MerkleTree` root (`D=0`)
+    // + co-located `D=1 0x0` child, ensuring `unified_keys.len() == 1` (< 8) on cold block 2
+    // while `coloc_c` puts a co-located key into `v6_coloc_phys_keys` (`early_coloc` overlap)!
+    let mega_slot = |i: u64| {
+        let mut h = keccak256(&i.to_le_bytes()).0;
+        if i < 24 {
+            h[0] &= 0x0f;
+        }
+        SlotHash(ethrexdb::H256(h))
+    };
+    let mega_slots: Vec<(SlotHash, Option<U256>)> = (0..40u64)
+        .map(|i| (mega_slot(i), Some(U256::from_u64(i + 1))))
+        .collect();
+    let coloc_slots: Vec<(SlotHash, Option<U256>)> = (0..24u64)
+        .map(|i| {
+            (
+                SlotHash(keccak256(&(10_000 + i).to_le_bytes())),
+                Some(U256::from_u64(i + 10)),
+            )
+        })
+        .collect();
+    let stor1 = vec![(mega, mega_slots), (coloc_c, coloc_slots)];
+    let r1_v6 = db_v6
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_v6.head_block(),
+            block_number: 1,
+            block_hash: bh1,
+            accounts: accts1.clone(),
+            storage: stor1.clone(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    let r1_v4 = db_v4
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_v4.head_block(),
+            block_number: 1,
+            block_hash: bh1,
+            accounts: accts1,
+            storage: stor1,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(r1_v6.state_root, r1_v4.state_root);
+    db_v6.checkpoint_through(bh1).unwrap();
+    db_v4.checkpoint_through(bh1).unwrap();
+
+    // Cold reopen so block 2 triggers a small `v4_wave` (`unified_keys.len() < 8`) concurrently
+    // with `early_coloc` on `coloc_c`!
+    db_v6.shutdown().unwrap();
+    db_v4.shutdown().unwrap();
+    drop(db_v6);
+    drop(db_v4);
+    let db_v6 = Database::open(Arc::new(ethrexdb::PosixFileStore::open(&p_v6).unwrap()), cfg).unwrap();
+    let db_v4 = Database::open(Arc::new(ethrexdb::PosixFileStore::open(&p_v4).unwrap()), cfg).unwrap();
+
+    let bh2 = keccak256(b"m51-b2");
+    let accts2 = vec![
+        (mega, Some(AccountState { nonce: 2, ..Default::default() })),
+        (coloc_c, Some(AccountState { nonce: 2, ..Default::default() })),
+    ];
+    let s0 = mega_slot(0);
+    let c0 = SlotHash(keccak256(&10_000u64.to_le_bytes()));
+    let c1 = SlotHash(keccak256(&10_001u64.to_le_bytes()));
+    let stor2 = vec![
+        (mega, vec![(s0, Some(U256::from_u64(999)))]),
+        (coloc_c, vec![(c0, Some(U256::from_u64(888))), (c1, None)]),
+    ];
+    let sess_v6 = db_v6
+        .begin_v2_block_session(db_v6.head_block(), 2, bh2)
+        .unwrap();
+    let r2_v6 = sess_v6
+        .finish(FlatBlockUpdate {
+            parent: db_v6.head_block(),
+            block_number: 2,
+            block_hash: bh2,
+            accounts: accts2.clone(),
+            storage: stor2.clone(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    assert!(
+        r2_v6.session_telemetry.v4_wave_keys > 0 && r2_v6.session_telemetry.v4_wave_keys < 8,
+        "expected small merkle_root wave (1..7 keys) to trigger lowered early_coloc guard, got {}",
+        r2_v6.session_telemetry.v4_wave_keys
+    );
+    assert!(
+        r2_v6.session_telemetry.coloc_keys > 0,
+        "expected early_coloc to queue co-located keys concurrently with small v4_wave"
+    );
+    let r2_v4 = db_v4
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_v4.head_block(),
+            block_number: 2,
+            block_hash: bh2,
+            accounts: accts2,
+            storage: stor2,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(r2_v6.state_root, r2_v4.state_root, "block 2 v6 vs v4 parity");
+    db_v6.checkpoint_through(bh2).unwrap();
+    db_v4.checkpoint_through(bh2).unwrap();
+    assert_eq!(db_v6.verify_inline_merkle_v2().unwrap(), r2_v6.state_root);
+    assert_eq!(db_v4.verify_inline_merkle_v2().unwrap(), r2_v4.state_root);
+    assert_eq!(db_v6.begin_read(At::Head).unwrap().storage(coloc_c, c1).unwrap(), None);
+
+    db_v6.shutdown().unwrap();
+    db_v4.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

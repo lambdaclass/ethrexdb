@@ -26,7 +26,8 @@ use crate::codec::{
 };
 use crate::keccak_simd::keccak256_batch;
 use crate::key::{
-    AccountHash, CompactPath, EMPTY_TRIE_HASH, H256, NibblePath, SlotHash, U256, keccak256,
+    AccountHash, CompactAnchorPrefix, CompactPath, EMPTY_TRIE_HASH, H256, NibblePath, SlotHash,
+    U256, keccak256,
 };
 use crate::page::PageRef;
 
@@ -274,7 +275,7 @@ impl From<&[u8]> for SmallRlp {
 /// Combining 16 child `SubtreeSummary` values at prefix `p` produces the exact parent
 /// `SubtreeSummary` without ever emitting illegal 1-child Branch nodes and automatically
 /// collapsing branches back into Leaves or Extensions on deletions!
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, Eq, Default)]
 pub enum SubtreeSummary {
     /// 0 live keys under this prefix.
     #[default]
@@ -316,10 +317,78 @@ pub enum SubtreeSummary {
         branch_path: CompactPath,
         branch_ref: MptChildRef,
         children: Arc<[SubtreeSummary; 16]>,
+        /// Milestone 51: Precomputed sum of child `SmallRlp::Heap` bytes (packed into existing
+        /// alignment padding so `size_of::<SubtreeSummary>()` stays `<= 80 B`!) enabling O(1)
+        /// zero-deref `SubtreeSummary::heap_bytes()` without chasing 16 children per anchor!
+        child_heap_bytes: u16,
     },
 }
 
 const _: () = assert!(std::mem::size_of::<SubtreeSummary>() <= 80);
+
+impl PartialEq for SubtreeSummary {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (
+                Self::SingleLeaf {
+                    key: k1,
+                    value_rlp: v1,
+                },
+                Self::SingleLeaf {
+                    key: k2,
+                    value_rlp: v2,
+                },
+            ) => k1 == k2 && v1 == v2,
+            (
+                Self::BranchAt {
+                    branch_path: p1,
+                    branch_ref: r1,
+                },
+                Self::BranchAt {
+                    branch_path: p2,
+                    branch_ref: r2,
+                },
+            )
+            | (
+                Self::SplitBranchAt {
+                    branch_path: p1,
+                    branch_ref: r1,
+                },
+                Self::SplitBranchAt {
+                    branch_path: p2,
+                    branch_ref: r2,
+                },
+            )
+            | (
+                Self::CoLocatedSplitBranchAt {
+                    branch_path: p1,
+                    branch_ref: r1,
+                },
+                Self::CoLocatedSplitBranchAt {
+                    branch_path: p2,
+                    branch_ref: r2,
+                },
+            ) => p1 == p2 && r1 == r2,
+            (
+                Self::SplitBranch16 {
+                    branch_path: p1,
+                    branch_ref: r1,
+                    children: c1,
+                    ..
+                },
+                Self::SplitBranch16 {
+                    branch_path: p2,
+                    branch_ref: r2,
+                    children: c2,
+                    ..
+                },
+            ) => p1 == p2 && r1 == r2 && c1 == c2,
+            _ => false,
+        }
+    }
+}
 
 impl SubtreeSummary {
     #[inline]
@@ -406,6 +475,7 @@ impl SubtreeSummary {
                 branch_path,
                 branch_ref,
                 children,
+                ..
             } => {
                 if children.iter().all(|c| !c.is_split()) {
                     Self::CoLocatedSplitBranchAt {
@@ -447,6 +517,7 @@ impl SubtreeSummary {
                 branch_path,
                 branch_ref,
                 children,
+                ..
             } => {
                 if children.iter().all(|c| !c.is_split()) {
                     Self::CoLocatedSplitBranchAt {
@@ -502,22 +573,46 @@ impl SubtreeSummary {
         self.into_split16_with_arc(compact)
     }
 
-    /// Milestone 50: Exact owned heap bytes held by this `SubtreeSummary` (`SmallRlp` boxed
-    /// account RLPs + `Arc<[SubtreeSummary; 16]>` child array and any boxed child RLPs).
+    /// Precompute the total `SmallRlp::Heap` byte weight of 16 inline children (called once at
+    /// `SplitBranch16` creation/decode while all 16 children are already hot in L1 registers).
+    #[inline]
+    pub fn compute_children_heap_bytes(children: &[SubtreeSummary; 16]) -> u16 {
+        let mut sum = 0usize;
+        for c in children {
+            if let Self::SingleLeaf { value_rlp, .. } = c {
+                sum += value_rlp.heap_bytes();
+            }
+        }
+        sum.min(u16::MAX as usize) as u16
+    }
+
+    /// Milestone 50 + 51: O(1) zero-deref exact owned heap bytes held by this `SubtreeSummary`
+    /// (`SmallRlp` boxed account RLPs + `Arc<[SubtreeSummary; 16]>` child array + precomputed
+    /// `child_heap_bytes`, with ZERO `Arc` pointer chase inside `pub_maps`/`stor_maps`!
+    /// Uses `u16::MAX` as an overflow sentinel falling back to exact child scan for synthetic
+    /// >64 KiB payloads).
     #[inline]
     pub fn heap_bytes(&self) -> usize {
         match self {
             Self::SingleLeaf { value_rlp, .. } => value_rlp.heap_bytes(),
-            Self::SplitBranch16 { children, .. } => {
-                let child_rlp: usize = children
-                    .iter()
-                    .map(|c| match c {
-                        Self::SingleLeaf { value_rlp, .. } => value_rlp.heap_bytes(),
-                        _ => 0,
-                    })
-                    .sum();
+            Self::SplitBranch16 {
+                child_heap_bytes,
+                children,
+                ..
+            } => {
+                let extra = if *child_heap_bytes == u16::MAX {
+                    children
+                        .iter()
+                        .map(|c| match c {
+                            Self::SingleLeaf { value_rlp, .. } => value_rlp.heap_bytes(),
+                            _ => 0,
+                        })
+                        .sum()
+                } else {
+                    *child_heap_bytes as usize
+                };
                 // 16-byte ArcInner header + `size_of::<[SubtreeSummary; 16]>()` (1,280 B)
-                16 + std::mem::size_of::<[SubtreeSummary; 16]>() + child_rlp
+                16 + std::mem::size_of::<[SubtreeSummary; 16]>() + extra
             }
             Self::Empty
             | Self::BranchAt { .. }
@@ -551,11 +646,15 @@ impl SubtreeSummary {
                 branch_path,
                 branch_ref,
                 ..
-            } => Self::SplitBranch16 {
-                branch_path,
-                branch_ref,
-                children: compact,
-            },
+            } => {
+                let child_heap_bytes = Self::compute_children_heap_bytes(&compact);
+                Self::SplitBranch16 {
+                    branch_path,
+                    branch_ref,
+                    children: compact,
+                    child_heap_bytes,
+                }
+            }
             other => other,
         }
     }
@@ -615,6 +714,7 @@ impl SubtreeSummary {
                 branch_path,
                 branch_ref,
                 children,
+                ..
             } => {
                 let p_bytes = branch_path.packed_bytes();
                 let mut out = Vec::with_capacity(2 + p_bytes.len() + 33 + 16 * 40);
@@ -667,6 +767,7 @@ impl SubtreeSummary {
                 branch_path,
                 branch_ref,
                 children,
+                ..
             } if branch_path.len() < 64 => {
                 let p_bytes = branch_path.packed_bytes();
                 let child_depth = branch_path.len() + 1;
@@ -929,10 +1030,12 @@ impl SubtreeSummary {
                     if input.len() > pos {
                         return Err(CodecError::TrailingBytes(input.len() - pos));
                     }
+                    let child_heap_bytes = Self::compute_children_heap_bytes(&arr);
                     Ok(Self::SplitBranch16 {
                         branch_path,
                         branch_ref,
                         children: Arc::new(arr),
+                        child_heap_bytes,
                     })
                 } else if kind_tag == 4 {
                     let mut arr: [SubtreeSummary; 16] = std::array::from_fn(|_| Self::Empty);
@@ -963,10 +1066,12 @@ impl SubtreeSummary {
                     if input.len() > pos {
                         return Err(CodecError::TrailingBytes(input.len() - pos));
                     }
+                    let child_heap_bytes = Self::compute_children_heap_bytes(&arr);
                     Ok(Self::SplitBranch16 {
                         branch_path,
                         branch_ref,
                         children: Arc::new(arr),
+                        child_heap_bytes,
                     })
                 } else {
                     if input.len() > pos {
@@ -2662,7 +2767,7 @@ enum D4AnchorStore {
 ///   recreate stale reads, and checkpoint flips purge wiped owners & remove deleted anchors.
 /// - On checkpoint flip (`old_root -> new_root`), `clone_with_checkpoint_updates` creates a
 ///   fresh independent instance with all newly committed durable anchors written through in RAM.
-pub type StorageAnchorKey = (AccountHash, NibblePath);
+pub type StorageAnchorKey = (AccountHash, CompactAnchorPrefix);
 pub type StorageAnchorVal = Option<(u64, SubtreeSummary)>;
 pub type StorageAnchorUpdate = (StorageAnchorKey, StorageAnchorVal);
 type D5ShardVec = Vec<RwLock<SieveAnchorShard<u32, SubtreeSummary>>>;
@@ -3083,16 +3188,9 @@ impl V2DeepAnchorCache {
     }
 
     #[inline]
-    fn storage_shard_idx(acct: AccountHash, prefix: &NibblePath) -> usize {
+    fn storage_shard_idx(acct: AccountHash, prefix: CompactAnchorPrefix) -> usize {
         let a0 = u64::from_le_bytes(acct.0.0[0..8].try_into().unwrap());
-        let pb = prefix.packed_bytes();
-        let b0 = pb.first().copied().unwrap_or(0);
-        let b1 = pb.get(1).copied().unwrap_or(0);
-        let b2 = pb.get(2).copied().unwrap_or(0);
-        let p0 = u64::from(b0)
-            | (u64::from(b1) << 8)
-            | (u64::from(b2) << 16)
-            | ((prefix.len() as u64) << 24);
+        let p0 = prefix.raw_u32() as u64;
         let h = a0
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ p0.wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -3270,6 +3368,16 @@ impl V2DeepAnchorCache {
 
     #[inline]
     pub fn get_storage(&self, acct: AccountHash, prefix: NibblePath) -> Option<(u64, SubtreeSummary)> {
+        let cp = CompactAnchorPrefix::from_nibble_path(&prefix)?;
+        self.get_storage_compact(acct, cp)
+    }
+
+    #[inline]
+    pub fn get_storage_compact(
+        &self,
+        acct: AccountHash,
+        prefix: CompactAnchorPrefix,
+    ) -> Option<(u64, SubtreeSummary)> {
         let want = self.expected_seq();
         let seq = self.core.epoch_seq.load(Ordering::Acquire);
         let active_seq = if seq == want {
@@ -3305,7 +3413,7 @@ impl V2DeepAnchorCache {
                 return Some(cloned);
             }
         }
-        let res = self.core.storage_shards[Self::storage_shard_idx(acct, &prefix)]
+        let res = self.core.storage_shards[Self::storage_shard_idx(acct, prefix)]
             .read()
             .unwrap()
             .get(&(acct, prefix));
@@ -3356,6 +3464,12 @@ impl V2DeepAnchorCache {
 
     #[inline]
     pub fn contains_storage(&self, acct: AccountHash, prefix: NibblePath) -> bool {
+        CompactAnchorPrefix::from_nibble_path(&prefix)
+            .is_some_and(|cp| self.contains_storage_compact(acct, cp))
+    }
+
+    #[inline]
+    pub fn contains_storage_compact(&self, acct: AccountHash, prefix: CompactAnchorPrefix) -> bool {
         let want = self.expected_seq();
         let seq = self.core.epoch_seq.load(Ordering::Acquire);
         let active_seq = if seq == want {
@@ -3380,7 +3494,7 @@ impl V2DeepAnchorCache {
         {
             true
         } else {
-            self.core.storage_shards[Self::storage_shard_idx(acct, &prefix)]
+            self.core.storage_shards[Self::storage_shard_idx(acct, prefix)]
                 .read()
                 .unwrap()
                 .contains(&(acct, prefix))
@@ -3395,7 +3509,7 @@ impl V2DeepAnchorCache {
     fn try_insert_pinned_single_tier(
         &self,
         acct: AccountHash,
-        prefix: NibblePath,
+        prefix: CompactAnchorPrefix,
         owner_gen: u64,
         summary: SubtreeSummary,
     ) -> Result<(), SubtreeSummary> {
@@ -3405,7 +3519,7 @@ impl V2DeepAnchorCache {
         if let Some(existing) = psh.get_mut(&(acct, prefix)) {
             *existing = (owner_gen, summary);
             drop(psh);
-            self.core.storage_shards[Self::storage_shard_idx(acct, &prefix)]
+            self.core.storage_shards[Self::storage_shard_idx(acct, prefix)]
                 .write()
                 .unwrap()
                 .remove(&(acct, prefix));
@@ -3432,7 +3546,7 @@ impl V2DeepAnchorCache {
         }
         psh.insert((acct, prefix), (owner_gen, summary));
         drop(psh);
-        self.core.storage_shards[Self::storage_shard_idx(acct, &prefix)]
+        self.core.storage_shards[Self::storage_shard_idx(acct, prefix)]
             .write()
             .unwrap()
             .remove(&(acct, prefix));
@@ -3440,7 +3554,7 @@ impl V2DeepAnchorCache {
     }
 
     #[inline]
-    fn remove_pinned_entry(&self, acct: AccountHash, prefix: NibblePath) {
+    fn remove_pinned_entry(&self, acct: AccountHash, prefix: CompactAnchorPrefix) {
         let removed = self.core.pinned_shards[Self::pinned_shard_idx(acct)]
             .write()
             .unwrap()
@@ -3486,6 +3600,19 @@ impl V2DeepAnchorCache {
         acct: AccountHash,
         prefix: NibblePath,
         owner_gen: u64,
+        summary: SubtreeSummary,
+    ) {
+        if let Some(cp) = CompactAnchorPrefix::from_nibble_path(&prefix) {
+            self.insert_storage_compact(acct, cp, owner_gen, summary);
+        }
+    }
+
+    #[inline]
+    pub fn insert_storage_compact(
+        &self,
+        acct: AccountHash,
+        prefix: CompactAnchorPrefix,
+        owner_gen: u64,
         mut summary: SubtreeSummary,
     ) {
         let want = self.expected_seq();
@@ -3526,7 +3653,7 @@ impl V2DeepAnchorCache {
                 }
             }
         }
-        self.core.storage_shards[Self::storage_shard_idx(acct, &prefix)]
+        self.core.storage_shards[Self::storage_shard_idx(acct, prefix)]
             .write()
             .unwrap()
             .insert((acct, prefix), (owner_gen, summary));
@@ -3535,7 +3662,7 @@ impl V2DeepAnchorCache {
     fn maybe_promote_hot_contract(
         &self,
         acct: AccountHash,
-        prefix: NibblePath,
+        prefix: CompactAnchorPrefix,
         owner_gen: u64,
         summary: &SubtreeSummary,
     ) {
@@ -3700,7 +3827,7 @@ impl V2DeepAnchorCache {
                                 *g,
                                 s.clone(),
                             ) {
-                                self.core.storage_shards[Self::storage_shard_idx(*acct, prefix)]
+                                self.core.storage_shards[Self::storage_shard_idx(*acct, *prefix)]
                                     .write()
                                     .unwrap()
                                     .insert((*acct, *prefix), (*g, returned));
@@ -3708,14 +3835,14 @@ impl V2DeepAnchorCache {
                         }
                         None => {
                             self.remove_pinned_entry(*acct, *prefix);
-                            self.core.storage_shards[Self::storage_shard_idx(*acct, prefix)]
+                            self.core.storage_shards[Self::storage_shard_idx(*acct, *prefix)]
                                 .write()
                                 .unwrap()
                                 .remove(&(*acct, *prefix));
                         }
                     }
                 } else {
-                    let mut ssh = self.core.storage_shards[Self::storage_shard_idx(*acct, prefix)]
+                    let mut ssh = self.core.storage_shards[Self::storage_shard_idx(*acct, *prefix)]
                         .write()
                         .unwrap();
                     match val {

@@ -112,9 +112,11 @@ fn format_v4_root_page_and_compact_wire_tag5_roundtrip_and_rejections() {
             }
         }
     });
+    let child_heap_bytes = SubtreeSummary::compute_children_heap_bytes(&children);
     let s16 = SubtreeSummary::SplitBranch16 {
         branch_path: parent_path,
         branch_ref: MptChildRef::Hash(h_u64(b"root", 1)),
+        child_heap_bytes,
         children: Arc::new(children),
     };
     let enc_v2 = s16.encode();

@@ -140,14 +140,16 @@ fn milestone19_p0_hot_contract_pin_table_multi_checkpoint_coherence_and_d3_pinni
     }
 
     // Advance epoch with updates + `None` collapses across BOTH pinned and evicted contracts!
+    let cp_d0 = ethrexdb::CompactAnchorPrefix::from_nibble_path(&p_d0).unwrap();
+    let cp_d3 = ethrexdb::CompactAnchorPrefix::from_nibble_path(&p_d3).unwrap();
     let mut updates = Vec::new();
     for (i, &a) in accts.iter().enumerate() {
         if i % 3 == 0 {
-            updates.push(((a, p_d0), None)); // collapsed!
-            updates.push(((a, p_d3), None)); // collapsed!
+            updates.push(((a, cp_d0), None)); // collapsed!
+            updates.push(((a, cp_d3), None)); // collapsed!
         } else {
-            updates.push(((a, p_d0), Some((2, dummy_summary(90_000 + i as u64)))));
-            updates.push(((a, p_d3), Some((2, dummy_summary(95_000 + i as u64)))));
+            updates.push(((a, cp_d0), Some((2, dummy_summary(90_000 + i as u64)))));
+            updates.push(((a, cp_d3), Some((2, dummy_summary(95_000 + i as u64)))));
         }
     }
     let empty_wipes: HashSet<AccountHash> = HashSet::new();
@@ -321,7 +323,10 @@ fn milestone19_cow_epoch_deep_anchor_cache_mvcc_isolation_and_zero_clone_speed()
         let d4_up = vec![(step as usize, Some(dummy_summary(50_000 + step)))];
         let d5_up = vec![(step as u32, Some(dummy_summary(60_000 + step)))];
         let st_up = vec![(
-            (AccountHash(hash_tag(b"m19_cow_a", step)), p0),
+            (
+                AccountHash(hash_tag(b"m19_cow_a", step)),
+                ethrexdb::CompactAnchorPrefix::EMPTY,
+            ),
             Some((step + 2, dummy_summary(70_000 + step))),
         )];
         deep = deep.clone_with_checkpoint_updates(&d4_up, &d5_up, &empty_wipes, &st_up);
@@ -694,15 +699,17 @@ fn milestone19_deep_anchor_cache_epoch_mismatch_never_inherits_sibling_summaries
         }
         assert_eq!(h1.stats().pinned_contracts, 1);
 
+        let cp_d0 = ethrexdb::CompactAnchorPrefix::from_nibble_path(&p_d0).unwrap();
+        let cp_d2 = ethrexdb::CompactAnchorPrefix::from_nibble_path(&p_d2).unwrap();
         // Sibling A advances `h1` along lineage A, overwriting bucket 10 / 100 / pinned / sieve!
         let h2a = h1.clone_with_checkpoint_updates(
             &[(10, Some(dummy_summary(10_999)))],
             &[(100, Some(dummy_summary(100_999)))],
             &empty_wipes,
             &[
-                ((acct_sieve, p_d0), Some((2, dummy_summary(300_999)))),
-                ((acct_pinned, p_d0), Some((2, dummy_summary(400_999)))),
-                ((acct_pinned, p_d2), Some((2, dummy_summary(500_999)))),
+                ((acct_sieve, cp_d0), Some((2, dummy_summary(300_999)))),
+                ((acct_pinned, cp_d0), Some((2, dummy_summary(400_999)))),
+                ((acct_pinned, cp_d2), Some((2, dummy_summary(500_999)))),
             ],
         );
         assert_eq!(h2a.get_d4(10), Some(dummy_summary(10_999)));

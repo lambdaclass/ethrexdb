@@ -54,8 +54,8 @@ pub use io::uring::{
 pub use io::{IoError, IoStatsSnapshot, PageStore, ReadBatch, WritePage};
 pub use keccak_simd::{keccak256_batch, simd_keccak_lanes};
 pub use key::{
-    AccountHash, CompactPath, DbKey, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, KeyError, KeyTag,
-    NibblePath, SlotHash, U256, hash_address, hash_slot, keccak256,
+    AccountHash, CompactAnchorPrefix, CompactPath, DbKey, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256,
+    KeyError, KeyTag, NibblePath, SlotHash, U256, hash_address, hash_slot, keccak256,
 };
 pub use merkle_v2::{
     AccountProofV2, ProofError, StorageProofV2, V2DeepAnchorStats, verify_mpt_proof,

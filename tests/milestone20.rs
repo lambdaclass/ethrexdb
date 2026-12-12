@@ -529,14 +529,16 @@ fn milestone20b_fix2_deep_anchor_cache_mid_block_checkpoint_high_hit_rate_and_mv
     let mut d4_updates = Vec::new();
     let mut d5_updates = Vec::new();
     let mut stor_updates = Vec::new();
+    let cp_d0 = ethrexdb::CompactAnchorPrefix::from_nibble_path(&p_d0).unwrap();
+    let cp_d2 = ethrexdb::CompactAnchorPrefix::from_nibble_path(&p_d2).unwrap();
     for &idx in &mutated_indices {
         d4_updates.push((d4_keys[idx], Some(dummy_summary(90_000 + idx as u64))));
         d5_updates.push((d5_keys[idx], Some(dummy_summary(91_000 + idx as u64))));
         stor_updates.push((
-            (accts[idx], p_d0),
+            (accts[idx], cp_d0),
             Some((2, dummy_summary(92_000 + idx as u64))),
         ));
-        stor_updates.push(((accts[idx], p_d2), None));
+        stor_updates.push(((accts[idx], cp_d2), None));
     }
     let mut wiped = HashSet::new();
     wiped.insert(accts[wiped_idx]);

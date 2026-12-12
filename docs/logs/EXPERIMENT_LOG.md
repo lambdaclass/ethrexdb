@@ -6,24 +6,20 @@
 
 ## Track 1 — `lambdaclass/ethrexdb` (Custom 4 KiB CoW + `io_uring` `O_DIRECT` State Engine)
 
-### Current Standing vs `12 GiB` RocksDB (`496 GiB` Real Mainnet, `26539878..=26540005`, `128/128` Bit-Identical)
+### Current Standing vs `12 GiB` RocksDB (`496 GiB` Real Mainnet, `26539878..=26540005`, `ethrex@a44c747c`, `128/128` Bit-Identical)
 
-| Metric | `12 GiB` RocksDB (`#7875` `io_uring`) | `ethrexdb` Format v6 + M50 (`00f4553`) | Delta |
+| Metric | `12 GiB` RocksDB (`a44c747c`) | `ethrexdb` Format v6 + M55 (`15d49a9`) | Delta |
 |---|---:|---:|---|
 | **Live DB Size (Disk)** | `470.11 GiB` (`496.08 GiB` total) | **`148.29 GiB`** (`merkle_root` only `2.37 GiB`) | **`3.17×` smaller (`-68.5%`)** |
-| **Cold `6c` `O_DIRECT` `all128` mean** | `65.53 ms` (`r1=65.18 / r2=65.89`) | **`61.09 ms`** (**`r1=61.12 / r2=61.06`**, telem **`60.13 ms`**!) | **`-4.44 ms` (`-6.78%`) BIGGEST COLD WIN EVER!** |
-| **Cold `6c` `O_DIRECT` `all128 p95`** | `113.03 ms` | **`87.42 ms`** (telem **`81.35 ms`** ALL-TIME RECORD!) | **`-25.61 ms` (`-22.7%`) WIN!** |
-| **Cold `6c` `O_DIRECT` `all128 p99`** | `539.64 ms` | **`107.98 ms`** (`r2=105.38 ms`, `1 GiB` cache) | **`5.00×` lower tail!** |
-| **Cold `6c` `O_DIRECT` `15–30M` / `45+M`** | `76.62 ms` / `85.78 ms` | **`68.56 ms` / `76.91 ms`** (telem `45M+ = 74.48 ms`!) | **WIN BOTH (`-8.06 ms` / `-8.87 ms`)!** |
-| **Cold `6c` Peak RSS** | `13.30 GiB` | **`5.64 GiB`** (`5,774 MiB`, `r2=5.57 GiB` ALL-TIME LOWEST!) | **`-57.6%` RAM (`-7.66 GiB`)!** |
-| **Cold `6c` `steady` mean** | `35.27 ms` (`e=25.25 / d=8.35`) | **`42.28 ms`** (telem **`41.17 ms`**, **`p50=38.59/r2=37.83 ms`**, **`d=9.68/telem=9.46 ms`**!) | **FIRST SUB-9.5 MS COLD DRAIN (`+1.33 ms` vs 12 GiB RocksDB on 1 GiB O_DIRECT)!** |
-| **Warm `16c` `all128` mean** | `34.94 ms` (`r1=35.00 / r2=34.88`) | **`31.56 ms`** (**`r1=31.46 / r2=31.66 ms`** — FIRST SUB-32 MS!) | **`-3.38 ms` (`-9.67%`) ANNIHILATION WIN BOTH!** |
-| **Warm `16c` `all128 p95`** | `40.44 ms` | **`33.99 ms`** (`r2=33.85 ms` FIRST SUB-34 MS!) | **`-6.45 ms` (`-16.0%`) WIN!** |
-| **Warm `16c` `all128 15–30M` / `45+M`** | `50.36 ms` / `34.87 ms` | **`44.97 ms` / `27.68 ms`** (`4 GiB` cache — FIRST SUB-28 MS `45+M`!) | **WIN BOTH (`-5.39 ms` / `-7.19 ms` `-20.6%`)!** |
-| **Warm `16c` `all128 p99`** | `360.06 ms` | **`44.84 ms`** (`r2=42.42 ms`, telem `42.10 ms`) | **`8.03×` lower tail!** |
-| **Warm `16c` Peak RSS** | `13.34 GiB` | **`9.54 GiB`** (`9,771 MiB`, `-391 MiB` vs M49!) | **`-28.5%` RAM (`-3.80 GiB`)!** |
-| **Warm `16c` `setup + exec`** | `10.33 ms` (`0.86 + 9.47`) | **`10.24 ms` (`0.010 + 10.23`, `r1=10.15 ms`!)** | **BEAT `12 GiB` ROCKSDB (`-0.09 ms`)!** |
-| **Warm `16c` `steady` mean** | `12.86 ms` (`e=9.47 / d=1.80`) | **`16.07 ms`** (**`r1=15.99 ms`**, **`p50=14.44 ms`**, **`d=5.00/r2=4.98 ms`**, **`45M+=26.98 ms`**!) | **FIRST SUB-16 MS STEADY ROUND, SUB-14.5 MS p50 & SUB-5.0 MS WARM DRAIN!** |
+| **Cold `6c` `O_DIRECT` `all128` mean** | `64.47 ms` | **`56.64 ms`** (`r1=56.83 / r2=56.44 ms`) | **`-7.83 ms` (`-12.1%`) CRUSHING WIN!** |
+| **Cold `6c` `O_DIRECT` `all128 p99`** | `512.93 ms` | **`106.12 ms`** (`r2=103.88 ms`, `1 GiB` cache) | **`4.83×` lower tail!** |
+| **Cold `6c` `O_DIRECT` Merkle drain** | `8.10 ms` | **`5.77 ms`** (`r2=5.67 ms`, `1 GiB` cache!) | **`-2.33 ms` (`-28.8%`) FASTER ON `12×` LESS CACHE!** |
+| **Cold `6c` `O_DIRECT` Peak RSS** | `10.34 GiB` | **`5.75 GiB`** | **`-44.4%` RAM (`-4.59 GiB`)!** |
+| **Cold `6c` `steady` mean** | **`34.43 ms`** (`e=24.74 / d=8.10`) | `37.32 ms` (`e=30.55 / d=5.77`) | `+2.89 ms` (entire gap is cold `O_DIRECT` `exec`!) |
+| **Warm `16c` `all128` mean** | `31.84 ms` | **`29.15 ms`** (`r1=29.25 / r2=29.04 ms`) | **`-2.69 ms` (`-8.4%`) WIN!** |
+| **Warm `16c` `all128 p99`** | `272.88 ms` | **`42.34 ms`** (`r2=40.69 ms`) | **`6.44×` lower tail!** |
+| **Warm `16c` Peak RSS** | `10.47 GiB` | **`9.23 GiB`** (`4 GiB` cache) | **`-11.8%` RAM (`-1.24 GiB`)!** |
+| **Warm `16c` `steady` mean** | **`11.76 ms`** (`e=8.82 / d=1.60`) | `13.55 ms` (`r2=13.38`, `e=9.78 / d=2.95`) | `+1.79 ms` (`+0.96 exec` + `+1.35 drain` - `0.66 setup`) |
 
 ### Chronological Wins & Format Progression
 
@@ -66,6 +62,7 @@
 | **TreePass (`FAST '27`)** *(tested & deleted)* | `d1c574f` *(deleted)* | 64 KiB lock-free `TreePassSketch` + CoW `old_ref -> new_ref` S3-FIFO popularity inheritance on isolated worktree `/tmp/wt-ethrexdb-treepass` | **REJECTED & DELETED** — Same-run 2-pair `AB/BA` vs M51: neutral on warm `4 GiB` `ccd16` (`17.45 vs 17.43 ms`, `+0.02 ms`, `d = 4.88 vs 4.76`) and **regressed `+3.42 ms` on `1 GiB` cold `cold_mask6t`** (`46.09 vs 42.67 ms`, `e = 35.90 vs 32.84`) because promoting CoW-mutated flat leaves directly to `Main` displaced hot `SLOAD` pages. Worktree, branch & remote binary cleanly deleted |
 | **Milestone 53 / 53b (Bf-Tree Auth Mini-Buckets v2)** | `ba4f103`, `bb12c27` | `548 B` `Copy` `StorageBucketAuth` (`[MptChildRef; 16]`) inside `HotStorageBucketCache` with 2nd-touch lazy `promote_auth`, leaf-only adaptive warm leaf-prefetch skip (`>= 2 GiB`), lock-free `misses_count()` + Codex Astra audit (`0 P0`, all 2 P1 + 7 P2 fixed) | **496 GiB Mainnet (Rebased onto `ethrex@a44c747c`, `128/128` bit-identical):** `ccd16` (`4 GiB` equal-RAM): **`steady = 16.14 vs 17.04 ms` old M52 (`-0.90 ms`)**, idle warm **`15.74 ms` / first sub-4 ms warm drain `d = 3.94 ms`**, **`all128 = 31.58 ms`** beating `12 GiB` RocksDB `a44c747c` (`32.32 ms`, `-0.74 ms`) with `4.6×` lower `p99` & `-1.5 GiB` RAM; `hot_used_mb` `-42%` (`40.0 → 23.2 MiB`), `~71%` fast hits; `231/231` tests & `100/100` VOPR PASS |
 | **Milestone 54 (Wave-1 Pre-Merkle + Mempool Warmer)** | `1b00897` | Clonable `Send + Sync` `V2SessionPrefetchHandle::submit_wave1_hints` (pre-anchor + pre-`StorageBucketAuth` from Wave-1 at `t = 2 ms` via bounded serial cancellable admission) + `Database::prewarm_merkle_working_set` (11.9s idle-slot mempool warmer) + Codex Astra audit (`0 P0`, all 3 P1 fixed) | **496 GiB Mainnet 2-Round `AB/BA` (`ethrex@a44c747c`, `128/128` bit-identical — WON BOTH PROFILES BOTH ROUNDS!):** **`cold_mask6t` (`1 GiB` `O_DIRECT`)** **`drain = 6.97 vs 8.53 ms` (`-1.56 ms` / `-18.3%`, `r2 = 6.83 ms` — BEAT 10–12 GiB BUFFERED ROCKSDB's `8.21–8.54 ms` COLD DRAIN WITH `10×` LESS CACHE!)**, `steady = 42.15 vs 43.36 ms` (`-1.21 ms`, `r2 = 41.21 ms`!), `all128 = 62.03 vs 63.09 ms`; **`ccd16` (`4 GiB` equal-RAM)** **`drain = 3.91 vs 4.32 ms` (`-0.41 ms` / `-9.5%`, `r2 = 3.80 ms` FIRST SUB-4 MS MEAN!)**, `steady = 16.18 vs 16.46 ms` (`-0.28 ms`, `p99 35.60 vs 38.34`), `hot_fast_hits +22.4%`, `hot_misses -27.4%` |
+| **Milestone 55 (`perf` Flamegraph Killers)** | `15d49a9` | `ethrexdb-ckpt` `nice +19` + Core-0 affinity yield (`src/io/uring.rs`, `src/db.rs`), O(1) `CommitOverlay` prefix index (`accounts_d2_offsets` + `nibble0_mask` + `prefix_u64` in `src/ring.rs`), zero-`unsafe` AVX-512VL 1/2/4-lane Keccak-256 (`src/keccak_simd.rs`) + Codex Astra audit (`0 P0 / 0 P1`, all 6 P2s polished) | **496 GiB Mainnet `AB/BA` (`ethrex@a44c747c`, `128/128` bit-identical — ALL-TIME RECORDS!):** **`ccd16` (`4 GiB` equal-RAM)** **`steady = 13.55 ms` (`r2 = 13.38 ms`, `-1.65 ms` / `-10.9%` vs warm M54!)**, **FIRST SUB-3.0 MS WARM DRAIN `d = 2.95 ms` (`r2 = 2.88 ms`, `-23.4%`!)**, `e = 9.78 ms`, **`all128 = 29.15 vs 31.84 ms` RocksDB (`-8.4%`, `6.4×` lower p99!)**; **`cold_mask6t` (`1 GiB` `O_DIRECT`)** **`steady = 37.32 ms` (`r2 = 37.15 ms`, `-2.27 ms` vs M54!)**, **`drain = 5.77 ms` (`r2 = 5.67 ms`, `-28.8%` FASTER than 12 GiB RocksDB `8.10 ms`!)**, **`all128 = 56.64 vs 64.47 ms` RocksDB (`-12.1%`, `4.8×` lower p99!)**, `RSS = 5.75 vs 10.34 GiB` (`-44%`) |
 
 ### `ethrexdb` Dead-Ends / Lessons Learned
 1. **1.61 GiB AllStorage Ribbon `.sflt` vs 64 MiB L3-Hot Ribbon:** On 496 GiB Mainnet, training a `64–67 MiB` Ribbon filter strictly on top empty-SLOAD DeFi contracts (`~816–880` contracts, `~71.7M` slots) beat the `1.61 GiB` AllStorage Ribbon on BOTH `ccd16` and `cold_mask6t` while saving `~1.55 GiB` RAM (stays L3-hot + leaves RAM for `S3FifoPageCache`).

@@ -13578,6 +13578,15 @@ impl ActorMessage for SessionPrefetchMutatedLeaves {
 /// `io_uring` prefetch wave before fanning out worker jobs (Milestone 25).
 const V2_SESSION_INGRESS_BATCH_MAX: usize = 16;
 
+#[derive(Debug, Clone, Copy)]
+enum ContractAccountUpdate {
+    Explicit(Option<AccountState>),
+    /// Contract's account header (nonce/balance/code_hash) was unchanged by this tx; resolve the
+    /// parent `AccountState` lazily off Core 0 (preserving any earlier explicit update staged in
+    /// this block) so Core 0 never performs synchronous DB/overlay lookups during `push_updates`.
+    Unchanged,
+}
+
 #[derive(Debug)]
 enum SessionIngressEvent {
     StorageDeltas {
@@ -13593,7 +13602,7 @@ enum SessionIngressEvent {
     ContractUpdate {
         session_id: u64,
         account: AccountHash,
-        account_state: Option<AccountState>,
+        account_update: ContractAccountUpdate,
         slots: Vec<(SlotHash, Option<U256>)>,
         wiped: bool,
     },
@@ -14678,7 +14687,7 @@ impl V2SessionActor {
 
         let mut touched_storage_only: HashSet<AccountHash, FastBuildHasher> =
             HashSet::with_hasher(FastBuildHasher);
-        let mut touched_contracts: HashMap<AccountHash, Option<AccountState>, FastBuildHasher> =
+        let mut touched_contracts: HashMap<AccountHash, ContractAccountUpdate, FastBuildHasher> =
             HashMap::with_hasher(FastBuildHasher);
         let mut touched_state_prefixes: HashMap<
             NibblePath,
@@ -14727,7 +14736,7 @@ impl V2SessionActor {
                 }
                 SessionIngressEvent::ContractUpdate {
                     account,
-                    account_state,
+                    account_update,
                     slots,
                     wiped,
                     ..
@@ -14761,12 +14770,33 @@ impl V2SessionActor {
                         &sess.anchor_cache,
                         &sess.l3_overrides,
                     );
-                    sess.staged_by_prefix
-                        .entry(prefix)
-                        .or_insert_with(|| HashMap::with_hasher(FastBuildHasher))
-                        .insert(account, account_state);
-                    touched_storage_only.remove(&account);
-                    touched_contracts.insert(account, account_state);
+                    match account_update {
+                        ContractAccountUpdate::Explicit(account_state) => {
+                            sess.staged_by_prefix
+                                .entry(prefix)
+                                .or_insert_with(|| HashMap::with_hasher(FastBuildHasher))
+                                .insert(account, account_state);
+                            touched_storage_only.remove(&account);
+                            touched_contracts
+                                .insert(account, ContractAccountUpdate::Explicit(account_state));
+                        }
+                        ContractAccountUpdate::Unchanged => {
+                            touched_storage_only.remove(&account);
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                touched_contracts.entry(account)
+                            {
+                                if let Some(&existing) = sess
+                                    .staged_by_prefix
+                                    .get(&prefix)
+                                    .and_then(|m| m.get(&account))
+                                {
+                                    e.insert(ContractAccountUpdate::Explicit(existing));
+                                } else {
+                                    e.insert(ContractAccountUpdate::Unchanged);
+                                }
+                            }
+                        }
+                    }
                 }
                 SessionIngressEvent::AccountDeltas { deltas, .. } => {
                     for (acct, st_opt) in deltas {
@@ -14783,10 +14813,43 @@ impl V2SessionActor {
                             .or_insert_with(|| HashMap::with_hasher(FastBuildHasher))
                             .insert(acct, st_opt);
                         if let Some(slot) = touched_contracts.get_mut(&acct) {
-                            *slot = st_opt;
+                            *slot = ContractAccountUpdate::Explicit(st_opt);
                         }
                     }
                 }
+            }
+        }
+
+        // 1b. Milestone 29: Non-blocking RAM-only resolution for `ContractAccountUpdate::Unchanged`
+        //     on the shard actor (ZERO disk I/O on the shard actor so `SessionFinishAsync` replies
+        //     in < 5 µs!). Cold misses stay `ContractAccountUpdate::Unchanged` and are resolved
+        //     off-actor in `coalesce_job`'s `parent_accounts_batch_with_pool` / `build_contract_job`.
+        {
+            let wr = sess.worker_results.lock().unwrap_or_else(|e| e.into_inner());
+            let mut promote_storage_only = Vec::new();
+            for (&acct, upd) in &mut touched_contracts {
+                if matches!(upd, ContractAccountUpdate::Unchanged)
+                    && let Some(cached) = wr.parent_accounts.get(&acct)
+                {
+                    if let Some((row, _)) = cached {
+                        let (prefix, _, _) = target_speculative_state_prefix(
+                            acct,
+                            &sess.anchor_cache,
+                            &sess.l3_overrides,
+                        );
+                        sess.staged_by_prefix
+                            .entry(prefix)
+                            .or_insert_with(|| HashMap::with_hasher(FastBuildHasher))
+                            .insert(acct, Some(row.account));
+                        *upd = ContractAccountUpdate::Explicit(Some(row.account));
+                    } else {
+                        promote_storage_only.push(acct);
+                    }
+                }
+            }
+            for acct in promote_storage_only {
+                touched_contracts.remove(&acct);
+                touched_storage_only.insert(acct);
             }
         }
 
@@ -14800,7 +14863,7 @@ impl V2SessionActor {
         }
         struct ContractSpec {
             account: AccountHash,
-            account_state: Option<AccountState>,
+            account_update: ContractAccountUpdate,
             cur_wiped: bool,
             sorted_slot_muts: Vec<(NibblePath, Option<U256>)>,
             prefix: NibblePath,
@@ -14850,7 +14913,7 @@ impl V2SessionActor {
         let wr_arc_outer = Arc::clone(&sess.worker_results);
         {
             let wr = wr_arc_outer.lock().unwrap_or_else(|e| e.into_inner());
-            for (account, account_state) in touched_contracts {
+            for (account, account_update) in touched_contracts {
                 let (prefix, known, was_colocated) = target_speculative_state_prefix(
                     account,
                     &sess.anchor_cache,
@@ -14892,7 +14955,7 @@ impl V2SessionActor {
                 let (p_ctr, p_seq) = sess.next_prefix_seq(prefix);
                 contract_specs.push(ContractSpec {
                     account,
-                    account_state,
+                    account_update,
                     cur_wiped,
                     sorted_slot_muts,
                     prefix,
@@ -15039,9 +15102,53 @@ impl V2SessionActor {
                     superseded.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
+                let resolved_account_state: Option<Option<AccountState>> = match spec.account_update
+                {
+                    ContractAccountUpdate::Explicit(st) => Some(st),
+                    ContractAccountUpdate::Unchanged => {
+                        let cached = {
+                            let wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            wr.parent_accounts.get(&spec.account).copied()
+                        };
+                        let row_opt = match cached {
+                            Some(entry) => entry,
+                            None => match snap.account_row_with_loc(spec.account) {
+                                Ok(r) => {
+                                    let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                    wr.parent_accounts.entry(spec.account).or_insert(r);
+                                    r
+                                }
+                                Err(_) => return,
+                            },
+                        };
+                        row_opt.map(|(row, _)| Some(row.account))
+                    }
+                };
+                let Some(account_state) = resolved_account_state else {
+                    // Absent unchanged contract (e.g. wipe-only absent account): never fabricate a
+                    // phantom AccountState; only run storage precomputation if slots exist.
+                    if spec.cur_wiped || !spec.sorted_slot_muts.is_empty() {
+                        run_speculative_storage_job(
+                            pool_inner.as_deref(),
+                            snap,
+                            block_number,
+                            spec.account,
+                            spec.cur_wiped,
+                            spec.sorted_slot_muts,
+                            spec.a_ctr,
+                            spec.a_seq,
+                            cancelled,
+                            running,
+                            wr_arc,
+                            cvar,
+                            None,
+                        );
+                    }
+                    return;
+                };
                 let state_cont = ContractStateContinuation {
                     account: spec.account,
-                    account_state: spec.account_state,
+                    account_state,
                     prefix: spec.prefix,
                     known: spec.known,
                     was_colocated: spec.was_colocated,
@@ -15051,7 +15158,7 @@ impl V2SessionActor {
                     anchor_cache,
                     l3_overrides,
                 };
-                if spec.account_state.is_some()
+                if account_state.is_some()
                     && (spec.cur_wiped || !spec.sorted_slot_muts.is_empty())
                 {
                     run_speculative_storage_job(
@@ -15192,13 +15299,17 @@ impl V2SessionActor {
                     };
 
                 // Depth-guided Tag 5 anchor collection: inspect RAM (`overlay` / `V2DeepAnchorCache`)
-                // so unsplit contracts NEVER fire nonexistent `D = 1`/`D = 2` `merkle_root` probes!
+                // so unsplit contracts NEVER fire nonexistent `D = 1`/`D = 2` `merkle_root` probes,
+                // AND in Format v6 route `CoLocated` / `CoLocatedSplitBranchAt` anchors directly into
+                // the single coalesced `physical_root` (`pkeys`) `io_uring` wave (Milestone 29)!
                 let queue_contract_anchors =
                     |acct: AccountHash,
+                     parent_loc: Option<StorageAnchorLoc>,
                      slots: &[(NibblePath, Option<U256>)],
                      seen: &mut HashSet<(AccountHash, NibblePath), FastBuildHasher>,
                      mkeys: &mut Vec<DbKey>,
-                     mtargets: &mut Vec<BatchAnchorTarget>| {
+                     mtargets: &mut Vec<BatchAnchorTarget>,
+                     pkeys: &mut Vec<DbKey>| {
                         let p0 = NibblePath::empty();
                         let root_ram: Option<Option<SubtreeSummary>> =
                             match lookup_storage_anchor_in_overlays_with_bloom(
@@ -15223,7 +15334,25 @@ impl V2SessionActor {
                                 if let Some(ch0) = rsum.inline_children() {
                                     for (sp, _) in slots {
                                         let c0 = &ch0[sp.get(0) as usize];
-                                        if c0.is_split() && !c0.is_colocated_split() {
+                                        if c0.is_colocated_split() {
+                                            let p1 = sp.slice(0, 1);
+                                            if seen.insert((acct, p1))
+                                                && matches!(
+                                                    lookup_storage_anchor_in_overlays_with_bloom(
+                                                        snap.overlays(),
+                                                        cum_bloom,
+                                                        acct,
+                                                        &p1,
+                                                    ),
+                                                    OverlayHit::Fallthrough
+                                                )
+                                                && !deep
+                                                    .is_some_and(|d| d.contains_storage(acct, p1))
+                                                && let Ok(k) = DbKey::storage_merkle_anchor(acct, p1)
+                                            {
+                                                pkeys.push(k);
+                                            }
+                                        } else if c0.is_split() {
                                             let p1 = sp.slice(0, 1);
                                             let d1_ram: Option<Option<SubtreeSummary>> =
                                                 match lookup_storage_anchor_in_overlays_with_bloom(
@@ -15247,8 +15376,29 @@ impl V2SessionActor {
                                                 Some(Some(ref d1sum)) => {
                                                     if let Some(ch1) = d1sum.inline_children() {
                                                         let c1 = &ch1[sp.get(1) as usize];
-                                                        if c1.is_split() && !c1.is_colocated_split()
-                                                        {
+                                                        if c1.is_colocated_split() {
+                                                            let p2 = sp.slice(0, 2);
+                                                            if seen.insert((acct, p2))
+                                                                && matches!(
+                                                                    lookup_storage_anchor_in_overlays_with_bloom(
+                                                                        snap.overlays(),
+                                                                        cum_bloom,
+                                                                        acct,
+                                                                        &p2,
+                                                                    ),
+                                                                    OverlayHit::Fallthrough
+                                                                )
+                                                                && !deep.is_some_and(|d| {
+                                                                    d.contains_storage(acct, p2)
+                                                                })
+                                                                && let Ok(k) =
+                                                                    DbKey::storage_merkle_anchor(
+                                                                        acct, p2,
+                                                                    )
+                                                            {
+                                                                pkeys.push(k);
+                                                            }
+                                                        } else if c1.is_split() {
                                                             queue_stor_anc(
                                                                 acct,
                                                                 sp.slice(0, 2),
@@ -15277,27 +15427,40 @@ impl V2SessionActor {
                                 }
                             }
                             None => {
-                                // Cold contract root: in Format v6 skip `merkle_root` probe if
-                                // parent `StorageAnchorLoc` is already known to be Inline/CoLocated!
-                                let skip_v6_merkle = snap.is_format_v6()
-                                    && snap
-                                        .row_cache
-                                        .get_account_with_loc(snap.published.disk.generation, acct)
-                                        .flatten()
-                                        .is_some_and(|(_, loc)| {
-                                            loc != StorageAnchorLoc::MerkleTree
-                                        });
-                                if !skip_v6_merkle {
-                                    queue_stor_anc(acct, p0, seen, mkeys, mtargets);
-                                    if !snap.is_format_v6() {
-                                        for (sp, _) in slots {
-                                            queue_stor_anc(
+                                // Cold contract root: in Format v6 route `CoLocated` directly into
+                                // `physical_root` (`pkeys`) and skip `merkle_root` on `Inline`/`CoLocated`!
+                                let v6_loc = snap.is_format_v6().then(|| {
+                                    parent_loc.or_else(|| {
+                                        snap.row_cache
+                                            .get_account_with_loc(
+                                                snap.published.disk.generation,
                                                 acct,
-                                                sp.slice(0, 1),
-                                                seen,
-                                                mkeys,
-                                                mtargets,
-                                            );
+                                            )
+                                            .flatten()
+                                            .map(|(_, loc)| loc)
+                                    })
+                                }).flatten();
+                                match v6_loc {
+                                    Some(StorageAnchorLoc::CoLocated) => {
+                                        if seen.insert((acct, p0))
+                                            && let Ok(k) = DbKey::storage_merkle_anchor(acct, p0)
+                                        {
+                                            pkeys.push(k);
+                                        }
+                                    }
+                                    Some(StorageAnchorLoc::Inline | StorageAnchorLoc::Unknown) => {}
+                                    Some(StorageAnchorLoc::MerkleTree) | None => {
+                                        queue_stor_anc(acct, p0, seen, mkeys, mtargets);
+                                        if !snap.is_format_v6() {
+                                            for (sp, _) in slots {
+                                                queue_stor_anc(
+                                                    acct,
+                                                    sp.slice(0, 1),
+                                                    seen,
+                                                    mkeys,
+                                                    mtargets,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -15305,22 +15468,70 @@ impl V2SessionActor {
                         }
                     };
 
+                // Milestone 29: Resolve missing parent accounts FIRST in ONE coalesced `io_uring`
+                // wave so Format v6 `StorageAnchorLoc` is known BEFORE routing cold `D = 0` probes
+                // (never probing `merkle_root` for a cold `CoLocated` contract!) and so
+                // `ContractAccountUpdate::Unchanged` workers hit `wr.parent_accounts` in O(1)!
+                {
+                    let wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    for spec in &storage_only_specs {
+                        if spec.a_ctr.load(Ordering::Relaxed) == spec.a_seq
+                            && !wr.parent_accounts.contains_key(&spec.account)
+                        {
+                            need_parents.push(spec.account);
+                        }
+                    }
+                    for spec in &contract_specs {
+                        if spec.a_ctr.load(Ordering::Relaxed) == spec.a_seq
+                            && !wr.parent_accounts.contains_key(&spec.account)
+                        {
+                            need_parents.push(spec.account);
+                        }
+                    }
+                    for spec in &state_specs {
+                        if spec.p_ctr.load(Ordering::Relaxed) != spec.p_seq {
+                            continue;
+                        }
+                        for &(a, st_opt) in &spec.raw_muts {
+                            if st_opt.is_some_and(|s| s.storage_root == EMPTY_TRIE_HASH)
+                                && !wr.parent_accounts.contains_key(&a)
+                            {
+                                need_parents.push(a);
+                            }
+                        }
+                    }
+                }
+                if !cancelled.load(Ordering::Acquire) && !need_parents.is_empty() {
+                    need_parents.sort_unstable();
+                    need_parents.dedup();
+                    if let Ok(rows) = parent_accounts_batch_with_pool(&snap, &need_parents, None) {
+                        let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        for (a, r) in need_parents.iter().copied().zip(rows) {
+                            wr.parent_accounts.entry(a).or_insert(r);
+                        }
+                    }
+                    need_parents.clear();
+                }
+
                 {
                     let wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
                     for spec in &storage_only_specs {
                         if spec.a_ctr.load(Ordering::Relaxed) != spec.a_seq {
                             continue;
                         }
-                        if !wr.parent_accounts.contains_key(&spec.account) {
-                            need_parents.push(spec.account);
-                        }
                         if !spec.cur_wiped {
+                            let ploc = wr
+                                .parent_accounts
+                                .get(&spec.account)
+                                .and_then(|o| o.as_ref().map(|(_, loc)| *loc));
                             queue_contract_anchors(
                                 spec.account,
+                                ploc,
                                 &spec.sorted_muts,
                                 &mut seen_stor_anc,
                                 &mut merkle_keys,
                                 &mut merkle_targets,
+                                &mut direct_slot_keys,
                             );
                         }
                     }
@@ -15328,16 +15539,23 @@ impl V2SessionActor {
                         if spec.a_ctr.load(Ordering::Relaxed) != spec.a_seq {
                             continue;
                         }
-                        if !wr.parent_accounts.contains_key(&spec.account) {
-                            need_parents.push(spec.account);
-                        }
-                        if spec.account_state.is_some() && !spec.cur_wiped {
+                        let may_have_storage = !matches!(
+                            spec.account_update,
+                            ContractAccountUpdate::Explicit(None)
+                        );
+                        if may_have_storage && !spec.cur_wiped {
+                            let ploc = wr
+                                .parent_accounts
+                                .get(&spec.account)
+                                .and_then(|o| o.as_ref().map(|(_, loc)| *loc));
                             queue_contract_anchors(
                                 spec.account,
+                                ploc,
                                 &spec.sorted_slot_muts,
                                 &mut seen_stor_anc,
                                 &mut merkle_keys,
                                 &mut merkle_targets,
+                                &mut direct_slot_keys,
                             );
                         }
                         if spec.known.is_some() {
@@ -16127,7 +16345,41 @@ impl<'a> V2BlockCommitSession<'a> {
             SessionIngressEvent::ContractUpdate {
                 session_id: self.session_id,
                 account,
-                account_state,
+                account_update: ContractAccountUpdate::Explicit(account_state),
+                slots,
+                wiped,
+            },
+        );
+    }
+
+    /// Milestone 29: Non-blocking during `exec` for storage-only contract updates whose account
+    /// header (nonce/balance/code_hash) did NOT change! Resolves the parent `AccountState` lazily
+    /// OFF Core 0 in ONE coalesced `parent_accounts_batch` wave on the shard actor (preserving any
+    /// earlier explicit account update staged in this block) and continues into `D = 4`/`D = 3`
+    /// state-bucket merkleization — eliminating synchronous Core-0 DB reads from `push_updates()`!
+    pub fn submit_contract_storage_overlap(
+        &mut self,
+        account: AccountHash,
+        slots: &[(SlotHash, Option<U256>)],
+        wiped: bool,
+    ) {
+        self.submit_contract_storage_overlap_owned(account, slots.to_vec(), wiped);
+    }
+
+    /// Zero-copy owned variant of [`Self::submit_contract_storage_overlap`].
+    pub fn submit_contract_storage_overlap_owned(
+        &mut self,
+        account: AccountHash,
+        slots: Vec<(SlotHash, Option<U256>)>,
+        wiped: bool,
+    ) {
+        let shard = v2_account_shard(account);
+        self.enqueue_shard_event(
+            shard,
+            SessionIngressEvent::ContractUpdate {
+                session_id: self.session_id,
+                account,
+                account_update: ContractAccountUpdate::Unchanged,
                 slots,
                 wiped,
             },

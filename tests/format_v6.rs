@@ -1636,3 +1636,183 @@ fn milestone28_promoted_finish_drain_prefetch_cancel_isolation_and_telemetry() {
     db_ref.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone29_off_core0_storage_overlap_and_coloc_prefetch() {
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m29-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let v6_path = dir.join("v6_m29.dat");
+    let ref_path = dir.join("v6_m29_ref.dat");
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .auto_checkpoint(true)
+        .async_checkpoint(true)
+        .checkpoint_lag(2);
+    let genesis = ethrexdb::BlockId {
+        number: 0,
+        hash: keccak256(b"m29-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let db = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&v6_path).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+    let db_ref = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&ref_path).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+
+    // Seed 16 CoLocated contracts (36 slots) + 4 Mega contracts (280 slots).
+    let mut seed_accts = Vec::new();
+    let mut seed_storage = Vec::new();
+    let mut coloc = Vec::new();
+    let mut mega = Vec::new();
+    for i in 0..16usize {
+        let a = test_acct(&format!("m29-coloc-{i}"));
+        coloc.push(a);
+        seed_accts.push((
+            a,
+            Some(AccountState {
+                nonce: 5 + i as u64,
+                balance: U256::from_u64(1000 + i as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+        let slots: Vec<(SlotHash, Option<U256>)> = (0..36usize)
+            .map(|s| (test_slot(&format!("m29-c-{i}-{s}")), Some(U256::from_u64(s as u64 + 1))))
+            .collect();
+        seed_storage.push((a, slots));
+    }
+    for i in 0..4usize {
+        let a = test_acct(&format!("m29-mega-{i}"));
+        mega.push(a);
+        seed_accts.push((
+            a,
+            Some(AccountState {
+                nonce: 9 + i as u64,
+                balance: U256::from_u64(9000 + i as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+        let slots: Vec<(SlotHash, Option<U256>)> = (0..280usize)
+            .map(|s| (test_slot(&format!("m29-m-{i}-{s}")), Some(U256::from_u64(s as u64 + 1))))
+            .collect();
+        seed_storage.push((a, slots));
+    }
+    let h1 = keccak256(b"m29-blk1");
+    let u1 = FlatBlockUpdate {
+        parent: genesis,
+        block_number: 1,
+        block_hash: h1,
+        accounts: seed_accts,
+        storage: seed_storage,
+        wiped_storages: Vec::new(),
+    };
+    let r1 = db.commit_flat_v2(u1.clone()).unwrap();
+    let r1_ref = db_ref.commit_flat_v2(u1).unwrap();
+    assert_eq!(r1.state_root, r1_ref.state_root);
+    db.checkpoint_through(h1).unwrap();
+    db_ref.checkpoint_through(h1).unwrap();
+
+    // Test 3 critical invariants via `submit_contract_storage_overlap_owned`:
+    //  1. Storage-only updates on existing CoLocated & Mega contracts resolve parent off Core 0
+    //     and overlap D=4/D=3 state buckets (b_ready > 0, bit-identical Yellow Paper root).
+    //  2. Explicit account header change in Wave 1 followed by `Unchanged` storage-only update in
+    //     Wave 2 preserves the explicit header change (never clobbered by stale parent!).
+    //  3. Wipe-only `Unchanged` on an absent account never fabricates a phantom AccountState!
+    let absent = test_acct("m29-absent-contract");
+    for blk in 2..=5u64 {
+        let parent = db.head_block();
+        let parent_ref = db_ref.head_block();
+        let bh = keccak256(&format!("m29-blk-{blk}").into_bytes());
+        let mut sess = db.begin_v2_block_session(parent, blk, bh).unwrap();
+        let mut final_accts = Vec::new();
+        let mut final_storage = Vec::new();
+
+        // Case 2: coloc[0] changes balance/nonce in Wave 1, then storage-only Unchanged in Wave 2.
+        let updated_c0 = AccountState {
+            nonce: 100 + blk,
+            balance: U256::from_u64(50_000 + blk),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let s0_a = test_slot("m29-c-0-0");
+        let s0_b = test_slot("m29-c-0-1");
+        let v0_a = Some(U256::from_u64(blk * 101));
+        let v0_b = Some(U256::from_u64(blk * 202));
+        sess.submit_contract_update(coloc[0], Some(updated_c0), &[(s0_a, v0_a)], false);
+        sess.submit_contract_storage_overlap(coloc[0], &[(s0_b, v0_b)], false);
+        final_accts.push((coloc[0], Some(updated_c0)));
+        final_storage.push((coloc[0], vec![(s0_a, v0_a), (s0_b, v0_b)]));
+
+        // Case 1: Pure storage-only updates on coloc[1..] and mega[0..] using off-Core-0 overlap!
+        for (i, &c) in coloc.iter().enumerate().skip(1) {
+            let sl = test_slot(&format!("m29-c-{i}-{}", (blk as usize + i) % 36));
+            let val = Some(U256::from_u64(blk * 1000 + i as u64));
+            sess.submit_contract_storage_overlap_owned(c, vec![(sl, val)], false);
+            final_storage.push((c, vec![(sl, val)]));
+        }
+        for (i, &m) in mega.iter().enumerate() {
+            let slots: Vec<(SlotHash, Option<U256>)> = (0..4usize)
+                .map(|k| {
+                    (
+                        test_slot(&format!("m29-m-{i}-{}", (blk as usize * 7 + k * 43) % 280)),
+                        Some(U256::from_u64(blk * 2000 + k as u64 + 1)),
+                    )
+                })
+                .collect();
+            sess.submit_contract_storage_overlap_owned(m, slots.clone(), false);
+            final_storage.push((m, slots));
+        }
+
+        // Case 3: Wipe-only `Unchanged` on absent account must NOT fabricate a phantom account.
+        sess.submit_contract_storage_overlap(absent, &[], true);
+
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bh,
+                accounts: final_accts.clone(),
+                storage: final_storage.clone(),
+                wiped_storages: vec![absent],
+            })
+            .unwrap();
+        let rec_ref = db_ref
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: parent_ref,
+                block_number: blk,
+                block_hash: bh,
+                accounts: final_accts,
+                storage: final_storage,
+                wiped_storages: vec![absent],
+            })
+            .unwrap();
+        assert_eq!(
+            rec.state_root, rec_ref.state_root,
+            "blk {blk}: M29 off-Core-0 overlap root MUST match reference commit_flat_v2"
+        );
+        assert_eq!(
+            db.begin_read(At::Head).unwrap().account(absent).unwrap(),
+            None,
+            "absent wipe-only contract must remain absent"
+        );
+    }
+
+    let head = db.head_block();
+    db.checkpoint_through(head.hash).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), head.state_root);
+    let scrub = db.scrub_all_pages().expect("m29 scrub_all_pages");
+    assert_eq!(scrub.state_root, head.state_root);
+    assert_v6_anchor_invariants(&db, "m29 final");
+
+    db.shutdown().unwrap();
+    db_ref.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

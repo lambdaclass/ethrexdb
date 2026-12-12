@@ -262,6 +262,38 @@ impl CommitOverlay {
         total += self.account_anchor_locs.len() * 40;
         total
     }
+
+    /// Milestone 49: Identical to [`Self::estimate_bytes`], reusing exact state/storage anchor
+    /// byte totals computed off Core 0 inside parallel anchor-map builders (verified bit-exact
+    /// via `debug_assert_eq!` against `self.estimate_bytes()`).
+    pub fn estimate_bytes_with_precomputed(
+        &self,
+        state_anchor_bytes: usize,
+        storage_anchor_bytes: usize,
+    ) -> usize {
+        let mut total = std::mem::size_of::<Self>();
+        total += self.accounts.len() * 128;
+        total += self.accounts_sorted.len() * 160;
+        total += self.wiped_owners.len() * 48;
+        total += self.storage_slots.len() * 160;
+        for (p, v) in &self.state_nodes {
+            total += p.packed_len() + 64 + v.as_ref().map_or(0, |n| n.rlp.len() + 48);
+        }
+        for ((_, p), v) in &self.storage_nodes {
+            total += 32 + p.packed_len() + 64 + v.as_ref().map_or(0, |n| n.node.rlp.len() + 56);
+        }
+        total += state_anchor_bytes + storage_anchor_bytes;
+        let l3_splits = self
+            .state_anchors_l3
+            .iter()
+            .filter(|(_, s)| s.inline_children().is_some())
+            .count();
+        let l3_non_splits = self.state_anchors_l3.len() - l3_splits;
+        total += l3_splits * 1384 + l3_non_splits * 88;
+        total += self.account_anchor_locs.len() * 40;
+        debug_assert_eq!(total, self.estimate_bytes());
+        total
+    }
 }
 
 const ACCT_BLOOM_WORDS: usize = 128; // 8,192 bits = 1 KiB
@@ -498,7 +530,7 @@ impl OverlayBloom {
             && ((self.wiped_bits[h2 >> 6] >> (h2 & 63)) & 1) != 0
     }
 
-    /// Merge only state-anchor bloom bits (512 B) from a parallel state-anchor builder.
+    /// Merge only state-anchor bloom bits (2 KiB) from a parallel state-anchor builder.
     #[inline]
     pub fn or_state_anchors_from(&mut self, other: &Self) {
         if other.has_state_anchors {
@@ -507,6 +539,21 @@ impl OverlayBloom {
                 .state_anchor_bits
                 .iter_mut()
                 .zip(other.state_anchor_bits.iter())
+            {
+                *dst |= src;
+            }
+        }
+    }
+
+    /// Merge only storage-anchor bloom bits (4 KiB) from a parallel storage-anchor builder.
+    #[inline]
+    pub fn or_storage_anchors_from(&mut self, other: &Self) {
+        if other.has_stor_anchors {
+            self.has_stor_anchors = true;
+            for (dst, &src) in self
+                .stor_anchor_bits
+                .iter_mut()
+                .zip(other.stor_anchor_bits.iter())
             {
                 *dst |= src;
             }

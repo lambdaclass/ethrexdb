@@ -1587,15 +1587,17 @@ fn leaf_parent_branch_depth<'a, F: Fn(usize) -> &'a NibblePath>(
     left.max(right)
 }
 
-/// Stack-only SIMD batch leaf hasher for `<= 64` sorted accounts (`0` heap allocations!).
-fn precompute_account_leaf_refs_simd_stack(
+/// Stack-only SIMD batch leaf hasher with right-sized `const CAP` stack slabs (`<= 8` / `<= 24` /
+/// `<= 64`) to avoid zero-initializing 10 KiB on small Format v6 buckets (`<= 16` accounts).
+fn precompute_account_leaf_refs_simd_stack_cap<const CAP: usize>(
     entries: &[(NibblePath, AccountState)],
     out: &mut [MptChildRef],
 ) {
     let n = entries.len();
+    debug_assert!(n <= CAP);
     // Max account leaf RLP = 3 (list) + 34 (HP) + 3 (val hdr) + 112 (account RLP) = 152 B <= 160 B!
-    let mut slabs = [[0u8; 160]; 64];
-    let mut pending_meta: [(usize, usize, usize); 64] = [(0, 0, 0); 64];
+    let mut slabs = [[0u8; 160]; CAP];
+    let mut pending_meta: [(usize, usize, usize); CAP] = [(0, 0, 0); CAP];
     let mut pending_len = 0usize;
     let key_at = |i: usize| &entries[i].0;
 
@@ -1620,8 +1622,8 @@ fn precompute_account_leaf_refs_simd_stack(
     }
 
     if pending_len > 0 {
-        let mut refs: [&[u8]; 64] = [&[]; 64];
-        let mut hashes = [H256::ZERO; 64];
+        let mut refs: [&[u8]; CAP] = [&[]; CAP];
+        let mut hashes = [H256::ZERO; CAP];
         for idx in 0..pending_len {
             let (_, start, end) = pending_meta[idx];
             refs[idx] = &slabs[idx][start..end];
@@ -1634,12 +1636,29 @@ fn precompute_account_leaf_refs_simd_stack(
     }
 }
 
-/// Stack-only SIMD batch leaf hasher for `<= 64` sorted storage slots (`0` heap allocations!).
-fn precompute_slot_leaf_refs_simd_stack(entries: &[(NibblePath, U256)], out: &mut [MptChildRef]) {
+#[inline]
+fn precompute_account_leaf_refs_simd_stack(
+    entries: &[(NibblePath, AccountState)],
+    out: &mut [MptChildRef],
+) {
+    match entries.len() {
+        0..=8 => precompute_account_leaf_refs_simd_stack_cap::<8>(entries, out),
+        9..=24 => precompute_account_leaf_refs_simd_stack_cap::<24>(entries, out),
+        _ => precompute_account_leaf_refs_simd_stack_cap::<64>(entries, out),
+    }
+}
+
+/// Stack-only SIMD batch leaf hasher with right-sized `const CAP` stack slabs (`<= 8` / `<= 24` /
+/// `<= 64`) to avoid zero-initializing 5 KiB on small Format v6 buckets (`<= 20` slots).
+fn precompute_slot_leaf_refs_simd_stack_cap<const CAP: usize>(
+    entries: &[(NibblePath, U256)],
+    out: &mut [MptChildRef],
+) {
     let n = entries.len();
+    debug_assert!(n <= CAP);
     // Max storage slot leaf RLP = 3 (list) + 34 (HP) + 1 (val hdr) + 33 (U256 RLP) = 71 B <= 80 B!
-    let mut slabs = [[0u8; 80]; 64];
-    let mut pending_meta: [(usize, usize, usize); 64] = [(0, 0, 0); 64];
+    let mut slabs = [[0u8; 80]; CAP];
+    let mut pending_meta: [(usize, usize, usize); CAP] = [(0, 0, 0); CAP];
     let mut pending_len = 0usize;
     let key_at = |i: usize| &entries[i].0;
 
@@ -1664,8 +1683,8 @@ fn precompute_slot_leaf_refs_simd_stack(entries: &[(NibblePath, U256)], out: &mu
     }
 
     if pending_len > 0 {
-        let mut refs: [&[u8]; 64] = [&[]; 64];
-        let mut hashes = [H256::ZERO; 64];
+        let mut refs: [&[u8]; CAP] = [&[]; CAP];
+        let mut hashes = [H256::ZERO; CAP];
         for idx in 0..pending_len {
             let (_, start, end) = pending_meta[idx];
             refs[idx] = &slabs[idx][start..end];
@@ -1675,6 +1694,15 @@ fn precompute_slot_leaf_refs_simd_stack(entries: &[(NibblePath, U256)], out: &mu
             let (entry_idx, _, _) = pending_meta[idx];
             out[entry_idx] = MptChildRef::Hash(hashes[idx]);
         }
+    }
+}
+
+#[inline]
+fn precompute_slot_leaf_refs_simd_stack(entries: &[(NibblePath, U256)], out: &mut [MptChildRef]) {
+    match entries.len() {
+        0..=8 => precompute_slot_leaf_refs_simd_stack_cap::<8>(entries, out),
+        9..=24 => precompute_slot_leaf_refs_simd_stack_cap::<24>(entries, out),
+        _ => precompute_slot_leaf_refs_simd_stack_cap::<64>(entries, out),
     }
 }
 
@@ -1738,16 +1766,17 @@ fn compute_branch_ref_prehashed<'a, F: Fn(usize) -> &'a NibblePath>(
 }
 
 /// Encode and hash a batch of pure-leaf child branches simultaneously via multi-lane AVX-512/AVX2
-/// `keccak256_batch` (keeps the 8.7 KiB `[u8; 544]` stack slab strictly outside recursive frames!).
+/// `keccak256_batch` with right-sized `const CAP` stack slabs (`<= 4` -> 2.1 KiB vs 8.7 KiB!).
 #[inline(never)]
-fn hash_pure_leaf_child_branches_simd<'a, F: Fn(usize) -> &'a NibblePath>(
+fn hash_pure_leaf_child_branches_simd_cap<'a, const CAP: usize, F: Fn(usize) -> &'a NibblePath>(
     key_at: &F,
     leaf_refs: &[MptChildRef],
     pure_children: &[(usize, usize, usize, usize)],
     out_refs: &mut [MptChildRef; 16],
 ) {
-    let mut slabs = [[0u8; 544]; 16];
-    let mut pending_meta: [(usize, usize, usize); 16] = [(0, 0, 0); 16];
+    debug_assert!(pure_children.len() <= CAP);
+    let mut slabs = [[0u8; 544]; CAP];
+    let mut pending_meta: [(usize, usize, usize); CAP] = [(0, 0, 0); CAP];
     let mut pending_len = 0usize;
 
     for (slot_idx, &(_nib, start, end, sub_lcp)) in pure_children.iter().enumerate() {
@@ -1772,8 +1801,8 @@ fn hash_pure_leaf_child_branches_simd<'a, F: Fn(usize) -> &'a NibblePath>(
     }
 
     if pending_len > 0 {
-        let mut refs: [&[u8]; 16] = [&[]; 16];
-        let mut hashes = [H256::ZERO; 16];
+        let mut refs: [&[u8]; CAP] = [&[]; CAP];
+        let mut hashes = [H256::ZERO; CAP];
         for idx in 0..pending_len {
             let (_, s, e) = pending_meta[idx];
             refs[idx] = &slabs[idx][s..e];
@@ -1783,6 +1812,20 @@ fn hash_pure_leaf_child_branches_simd<'a, F: Fn(usize) -> &'a NibblePath>(
             let (slot_idx, _, _) = pending_meta[idx];
             out_refs[slot_idx] = MptChildRef::Hash(hashes[idx]);
         }
+    }
+}
+
+#[inline]
+fn hash_pure_leaf_child_branches_simd<'a, F: Fn(usize) -> &'a NibblePath>(
+    key_at: &F,
+    leaf_refs: &[MptChildRef],
+    pure_children: &[(usize, usize, usize, usize)],
+    out_refs: &mut [MptChildRef; 16],
+) {
+    if pure_children.len() <= 4 {
+        hash_pure_leaf_child_branches_simd_cap::<4, _>(key_at, leaf_refs, pure_children, out_refs);
+    } else {
+        hash_pure_leaf_child_branches_simd_cap::<16, _>(key_at, leaf_refs, pure_children, out_refs);
     }
 }
 

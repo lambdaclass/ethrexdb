@@ -19243,25 +19243,9 @@ fn build_v2_inline_merkle_overlay(
         Vec<(NibblePath, Option<FlatStorageRow>)>,
         FastBuildHasher,
     > = HashMap::with_capacity_and_hasher(stor_acct_hint, FastBuildHasher);
-    let mut overlay_storage_anchors: HashMap<
-        (AccountHash, NibblePath),
-        Option<Vec<u8>>,
-        FastBuildHasher,
-    > = HashMap::with_capacity_and_hasher((stor_acct_hint * 4).max(32), FastBuildHasher);
-    let mut overlay_storage_anchors_decoded: HashMap<
-        (AccountHash, NibblePath),
-        (u64, SubtreeSummary),
-        FastBuildHasher,
-    > = HashMap::with_capacity_and_hasher((stor_acct_hint * 4).max(32), FastBuildHasher);
-    let mut overlay_storage_anchors_colocated: HashMap<
-        (AccountHash, NibblePath),
-        Option<Vec<u8>>,
-        FastBuildHasher,
-    > = if snap.is_format_v6() && stor_acct_hint > 0 {
-        HashMap::with_capacity_and_hasher(stor_acct_hint.min(512), FastBuildHasher)
-    } else {
-        HashMap::with_hasher(FastBuildHasher)
-    };
+    type StorAnchorBatch = (AccountHash, u64, AnchorDeltaVec);
+    let mut stor_anchor_batches: Vec<StorAnchorBatch> = Vec::with_capacity(stor_acct_hint * 2);
+    let mut total_stor_anchor_deltas = 0usize;
     let mut overlay_account_anchor_locs: HashMap<AccountHash, StorageAnchorLoc, FastBuildHasher> =
         if snap.is_format_v6() {
             HashMap::with_capacity_and_hasher(all_touched_vec.len(), FastBuildHasher)
@@ -19433,20 +19417,9 @@ fn build_v2_inline_merkle_overlay(
                 telemetry.stor_ready += 1;
                 acct_state.storage_root = spec_entry.storage_root;
                 updated_storage_roots.push((acct, spec_entry.storage_root));
-                for delta in spec_entry.anchors {
-                    bloom.insert_storage_anchor(acct, &delta.prefix);
-                    if delta.colocated {
-                        overlay_storage_anchors_colocated
-                            .insert((acct, delta.prefix), delta.value);
-                    } else {
-                        if let (Some(_), Some(dec)) = (&delta.value, delta.decoded) {
-                            overlay_storage_anchors_decoded
-                                .insert((acct, delta.prefix), (new_gen, dec));
-                        } else {
-                            overlay_storage_anchors_decoded.remove(&(acct, delta.prefix));
-                        }
-                        overlay_storage_anchors.insert((acct, delta.prefix), delta.value);
-                    }
+                if !spec_entry.anchors.is_empty() {
+                    total_stor_anchor_deltas += spec_entry.anchors.len();
+                    stor_anchor_batches.push((acct, new_gen, spec_entry.anchors));
                 }
                 if is_v6 {
                     overlay_account_anchor_locs.insert(acct, spec_entry.anchor_loc);
@@ -21549,7 +21522,6 @@ fn build_v2_inline_merkle_overlay(
             acct_state: AccountState,
             root_was_colocated: bool,
             children: Box<[SubtreeSummary; 16]>,
-            anchors: AnchorDeltaVec,
         }
 
         struct SplitD1Accum {
@@ -21558,7 +21530,6 @@ fn build_v2_inline_merkle_overlay(
             nib1: usize,
             prefix1: NibblePath,
             children: Box<[SubtreeSummary; 16]>,
-            anchors: AnchorDeltaVec,
         }
 
         struct SplitChildTask {
@@ -21778,7 +21749,6 @@ fn build_v2_inline_merkle_overlay(
                                     nib1: nib,
                                     prefix1: child_prefix,
                                     children: Box::new(d1_inline.clone()),
-                                    anchors: Vec::new(),
                                 });
                                 continue;
                             }
@@ -21796,13 +21766,16 @@ fn build_v2_inline_merkle_overlay(
                             sub_muts: sub.to_vec(),
                         })));
                     }
+                    if !hit_anchors.is_empty() {
+                        total_stor_anchor_deltas += hit_anchors.len();
+                        stor_anchor_batches.push((item.acct, item.new_gen, hit_anchors));
+                    }
                     split_accums.push(SplitContractAccum {
                         acct: item.acct,
                         new_gen: item.new_gen,
                         acct_state: item.acct_state,
                         root_was_colocated: item.root_was_colocated,
                         children,
-                        anchors: hit_anchors,
                     });
                     continue;
                 }
@@ -22241,20 +22214,9 @@ fn build_v2_inline_merkle_overlay(
                     local_anchors,
                 )) => {
                     updated_storage_roots.push((acct, sroot));
-                    for delta in local_anchors {
-                        bloom.insert_storage_anchor(acct, &delta.prefix);
-                        if delta.colocated {
-                            overlay_storage_anchors_colocated
-                                .insert((acct, delta.prefix), delta.value);
-                        } else {
-                            if let (Some(_), Some(dec)) = (&delta.value, delta.decoded) {
-                                overlay_storage_anchors_decoded
-                                    .insert((acct, delta.prefix), (new_gen, dec));
-                            } else {
-                                overlay_storage_anchors_decoded.remove(&(acct, delta.prefix));
-                            }
-                            overlay_storage_anchors.insert((acct, delta.prefix), delta.value);
-                        }
+                    if !local_anchors.is_empty() {
+                        total_stor_anchor_deltas += local_anchors.len();
+                        stor_anchor_batches.push((acct, new_gen, local_anchors));
                     }
                     if is_v6 {
                         overlay_account_anchor_locs.insert(acct, anchor_loc);
@@ -22276,7 +22238,10 @@ fn build_v2_inline_merkle_overlay(
                 } => {
                     let acc = &mut split_accums[c_idx];
                     acc.children[nib] = summary;
-                    acc.anchors.extend(anchors);
+                    if !anchors.is_empty() {
+                        total_stor_anchor_deltas += anchors.len();
+                        stor_anchor_batches.push((acc.acct, acc.new_gen, anchors));
+                    }
                 }
                 FlatStorageOutcome::SplitChildD2 {
                     d1_idx,
@@ -22286,7 +22251,11 @@ fn build_v2_inline_merkle_overlay(
                 } => {
                     let d1 = &mut split_d1_accums[d1_idx];
                     d1.children[nib2] = summary;
-                    d1.anchors.extend(anchors);
+                    if !anchors.is_empty() {
+                        let acc = &split_accums[d1.c_idx];
+                        total_stor_anchor_deltas += anchors.len();
+                        stor_anchor_batches.push((acc.acct, acc.new_gen, anchors));
+                    }
                 }
             }
         }
@@ -22307,10 +22276,11 @@ fn build_v2_inline_merkle_overlay(
                 crate::merkle_v2::combine_child_refs_batch(&groups, &mut batched_d1);
             }
             let mut d1_iter = batched_d1.into_iter();
-            for mut d1 in split_d1_accums {
+            for d1 in split_d1_accums {
                 let combined = d1_iter
                     .next()
                     .unwrap_or_else(|| combine_children(d1.prefix1, &d1.children));
+                let mut d1_anchors = Vec::new();
                 let summary = emit_split16_transition(
                     snap,
                     d1.prefix1,
@@ -22319,11 +22289,14 @@ fn build_v2_inline_merkle_overlay(
                     *d1.children,
                     false,
                     d1.new_gen,
-                    &mut d1.anchors,
+                    &mut d1_anchors,
                 );
                 let acc = &mut split_accums[d1.c_idx];
                 acc.children[d1.nib1] = summary;
-                acc.anchors.extend(d1.anchors);
+                if !d1_anchors.is_empty() {
+                    total_stor_anchor_deltas += d1_anchors.len();
+                    stor_anchor_batches.push((acc.acct, d1.new_gen, d1_anchors));
+                }
             }
         }
 
@@ -22345,6 +22318,7 @@ fn build_v2_inline_merkle_overlay(
             let combined = combined_iter
                 .next()
                 .unwrap_or_else(|| combine_children(NibblePath::empty(), &acc.children));
+            let mut root_anchors = Vec::new();
             let final_summary = emit_split16_transition(
                 snap,
                 NibblePath::empty(),
@@ -22353,7 +22327,7 @@ fn build_v2_inline_merkle_overlay(
                 *acc.children,
                 false,
                 acc.new_gen,
-                &mut acc.anchors,
+                &mut root_anchors,
             );
             let sroot = final_summary.to_root_hash();
             if is_v6 {
@@ -22362,19 +22336,9 @@ fn build_v2_inline_merkle_overlay(
             }
             acc.acct_state.storage_root = sroot;
             updated_storage_roots.push((acc.acct, sroot));
-            for delta in acc.anchors {
-                bloom.insert_storage_anchor(acc.acct, &delta.prefix);
-                if delta.colocated {
-                    overlay_storage_anchors_colocated.insert((acc.acct, delta.prefix), delta.value);
-                } else {
-                    if let (Some(_), Some(dec)) = (&delta.value, delta.decoded) {
-                        overlay_storage_anchors_decoded
-                            .insert((acc.acct, delta.prefix), (acc.new_gen, dec));
-                    } else {
-                        overlay_storage_anchors_decoded.remove(&(acc.acct, delta.prefix));
-                    }
-                    overlay_storage_anchors.insert((acc.acct, delta.prefix), delta.value);
-                }
+            if !root_anchors.is_empty() {
+                total_stor_anchor_deltas += root_anchors.len();
+                stor_anchor_batches.push((acc.acct, acc.new_gen, root_anchors));
             }
             overlay_accounts.insert(
                 acc.acct,
@@ -22410,6 +22374,158 @@ fn build_v2_inline_merkle_overlay(
         );
     } else {
         defer_drop_on_v2_pool(v2_pool, (v4_stor_ram, coloc_covered_no_straddle));
+    }
+
+    // Milestone 49: Offload ALL write-only storage-anchor HashMap + 1 KiB bloom + exact
+    // `estimate_bytes` assembly onto a background `V2WorkerPool` worker right here — running
+    // 100% concurrently with `state_m` + `compute_root_and_l2_with_parent` + `pub_maps`!
+    type StorAnchorMapsOnly = (
+        HashMap<(AccountHash, NibblePath), Option<Vec<u8>>, FastBuildHasher>,
+        HashMap<(AccountHash, NibblePath), (u64, SubtreeSummary), FastBuildHasher>,
+        HashMap<(AccountHash, NibblePath), Option<Vec<u8>>, FastBuildHasher>,
+        usize,
+    );
+    type StorAnchorMapsBundle = (StorAnchorMapsOnly, OverlayBloom);
+    let build_stor_anchor_maps_into = |batches: Vec<StorAnchorBatch>,
+                                       dst_bloom: &mut OverlayBloom|
+     -> StorAnchorMapsOnly {
+        let mut non_coloc_cnt = 0usize;
+        let mut coloc_cnt = 0usize;
+        let mut dec_cnt = 0usize;
+        for (_, _, anchors) in &batches {
+            for delta in anchors {
+                if delta.colocated {
+                    coloc_cnt += 1;
+                } else {
+                    non_coloc_cnt += 1;
+                    if delta.value.is_some() && delta.decoded.is_some() {
+                        dec_cnt += 1;
+                    }
+                }
+            }
+        }
+        let mut ov_stor: HashMap<(AccountHash, NibblePath), Option<Vec<u8>>, FastBuildHasher> =
+            HashMap::with_capacity_and_hasher(non_coloc_cnt, FastBuildHasher);
+        let mut ov_stor_dec: HashMap<
+            (AccountHash, NibblePath),
+            (u64, SubtreeSummary),
+            FastBuildHasher,
+        > = HashMap::with_capacity_and_hasher(dec_cnt, FastBuildHasher);
+        let mut ov_stor_coloc: HashMap<
+            (AccountHash, NibblePath),
+            Option<Vec<u8>>,
+            FastBuildHasher,
+        > = HashMap::with_capacity_and_hasher(coloc_cnt, FastBuildHasher);
+        for (acct, new_gen, anchors) in batches {
+            for delta in anchors {
+                dst_bloom.insert_storage_anchor(acct, &delta.prefix);
+                if delta.colocated {
+                    ov_stor_coloc.insert((acct, delta.prefix), delta.value);
+                } else {
+                    if let (Some(_), Some(dec)) = (&delta.value, delta.decoded) {
+                        ov_stor_dec.insert((acct, delta.prefix), (new_gen, dec));
+                    } else {
+                        ov_stor_dec.remove(&(acct, delta.prefix));
+                    }
+                    ov_stor.insert((acct, delta.prefix), delta.value);
+                }
+            }
+        }
+        let mut stor_bytes = 0usize;
+        for ((_, p), v) in &ov_stor {
+            stor_bytes += 32 + p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
+        }
+        for ((_, p), v) in &ov_stor_coloc {
+            stor_bytes += 32 + p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
+        }
+        let stor_dec_splits = ov_stor_dec
+            .values()
+            .filter(|(_, s)| s.inline_children().is_some())
+            .count();
+        let stor_dec_non_splits = ov_stor_dec.len() - stor_dec_splits;
+        stor_bytes += stor_dec_splits * 1488 + stor_dec_non_splits * 192;
+        (ov_stor, ov_stor_dec, ov_stor_coloc, stor_bytes)
+    };
+
+    type StorMapsOutcome =
+        std::result::Result<StorAnchorMapsBundle, Box<dyn std::any::Any + Send>>;
+    type StorMapsSignal = Arc<(Mutex<(bool, Option<StorMapsOutcome>)>, Condvar)>;
+    struct StorMapsJoinGuard(Option<StorMapsSignal>);
+    impl StorMapsJoinGuard {
+        fn join_bundle(&mut self) -> Option<StorAnchorMapsBundle> {
+            let sig = self.0.take()?;
+            let (lock, cvar) = &*sig;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !g.0 {
+                g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            match g.1.take() {
+                Some(Ok(bundle)) => Some(bundle),
+                Some(Err(payload)) => std::panic::resume_unwind(payload),
+                None => panic!("stor_maps background job finished without outcome"),
+            }
+        }
+    }
+    impl Drop for StorMapsJoinGuard {
+        fn drop(&mut self) {
+            if let Some(sig) = self.0.take() {
+                let (lock, cvar) = &*sig;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !g.0 {
+                    g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                if !std::thread::panicking()
+                    && let Some(Err(payload)) = g.1.take()
+                {
+                    drop(g);
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        }
+    }
+
+    let mut stor_maps_guard = StorMapsJoinGuard(None);
+    let mut inline_stor_batches: Option<Vec<StorAnchorBatch>> = None;
+    if total_stor_anchor_deltas >= 32
+        && let Some(pool) = v2_pool
+        && pool.num_workers > 0
+    {
+        let input_slot = Arc::new(Mutex::new(Some(stor_anchor_batches)));
+        let sig: StorMapsSignal = Arc::new((Mutex::new((false, None)), Condvar::new()));
+        let input_c = Arc::clone(&input_slot);
+        let sig_c = Arc::clone(&sig);
+        let queued = pool.spawn_priority_oneshot(Box::new(move || {
+            struct DoneGuard(StorMapsSignal);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    let (lock, cvar) = &*self.0;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    g.0 = true;
+                    cvar.notify_all();
+                }
+            }
+            let _done = DoneGuard(Arc::clone(&sig_c));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let batches = input_c
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .unwrap_or_default();
+                let mut stor_bloom = OverlayBloom::default();
+                let maps = build_stor_anchor_maps_into(batches, &mut stor_bloom);
+                (maps, stor_bloom)
+            }));
+            let (lock, _) = &*sig_c;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.1 = Some(res);
+        }));
+        if queued {
+            stor_maps_guard.0 = Some(sig);
+        } else {
+            inline_stor_batches = input_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    } else {
+        inline_stor_batches = Some(stor_anchor_batches);
     }
 
     telemetry.stor_merkle_us = t_stor_merkle.elapsed().as_micros() as u64;
@@ -22612,19 +22728,16 @@ fn build_v2_inline_merkle_overlay(
         ),
     );
     let t_publish = std::time::Instant::now();
-    if overlay_storage_anchors_colocated.is_empty()
-        && overlay_storage_anchors_colocated.capacity() > 0
-    {
-        overlay_storage_anchors_colocated.shrink_to_fit();
-    }
 
-    // Milestone 48: Partition `state_anchors_l3` (needed by Core-0 `compute_root_and_l2_with_parent`)
-    // from `all_anchor_vecs` (needed only to assemble overlay state-anchor HashMaps + bloom), then
-    // overlap Core-0 `D = 2` root bubbling WITH background state-anchor HashMap construction!
+    // Milestone 48 + 49: Partition `state_anchors_l3` (needed by Core-0 `compute_root_and_l2_with_parent`)
+    // from `all_anchor_vecs` (needed only to assemble overlay state-anchor HashMaps + 512 B bloom +
+    // exact state-anchor byte count), then overlap Core-0 `D = 2` root bubbling WITH background
+    // state-anchor HashMap construction!
     type StateAnchorMapsOnly = (
         HashMap<NibblePath, Option<Vec<u8>>, FastBuildHasher>,
         HashMap<NibblePath, SubtreeSummary, FastBuildHasher>,
         HashMap<NibblePath, Option<Vec<u8>>, FastBuildHasher>,
+        usize,
     );
     type StateAnchorMapsBundle = (StateAnchorMapsOnly, OverlayBloom);
     let build_state_anchor_maps_into =
@@ -22676,10 +22789,24 @@ fn build_v2_inline_merkle_overlay(
                     }
                 }
             }
+            let mut state_bytes = 0usize;
+            for (p, v) in &ov_state_anchors {
+                state_bytes += p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
+            }
+            for (p, v) in &ov_state_anchors_colocated {
+                state_bytes += p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
+            }
+            let state_dec_splits = ov_state_anchors_decoded
+                .values()
+                .filter(|s| s.inline_children().is_some())
+                .count();
+            let state_dec_non_splits = ov_state_anchors_decoded.len() - state_dec_splits;
+            state_bytes += state_dec_splits * 1448 + state_dec_non_splits * 152;
             (
                 ov_state_anchors,
                 ov_state_anchors_decoded,
                 ov_state_anchors_colocated,
+                state_bytes,
             )
         };
 
@@ -22721,6 +22848,12 @@ fn build_v2_inline_merkle_overlay(
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while !g.0 {
                     g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                if !std::thread::panicking()
+                    && let Some(Err(payload)) = g.1.take()
+                {
+                    drop(g);
+                    std::panic::resume_unwind(payload);
                 }
             }
         }
@@ -22782,11 +22915,23 @@ fn build_v2_inline_merkle_overlay(
         overlay_state_anchors,
         overlay_state_anchors_decoded,
         overlay_state_anchors_colocated,
+        state_anchor_bytes,
     ) = if let Some((maps, state_bloom)) = pub_maps_guard.join_bundle() {
         bloom.or_state_anchors_from(&state_bloom);
         maps
     } else {
         build_state_anchor_maps_into(inline_anchor_vecs.unwrap_or_default(), &mut bloom)
+    };
+    let (
+        overlay_storage_anchors,
+        overlay_storage_anchors_decoded,
+        overlay_storage_anchors_colocated,
+        stor_anchor_bytes,
+    ) = if let Some((maps, stor_bloom)) = stor_maps_guard.join_bundle() {
+        bloom.or_storage_anchors_from(&stor_bloom);
+        maps
+    } else {
+        build_stor_anchor_maps_into(inline_stor_batches.unwrap_or_default(), &mut bloom)
     };
     let block = BlockId {
         number: update.block_number,
@@ -22817,7 +22962,8 @@ fn build_v2_inline_merkle_overlay(
         bloom,
         approx_bytes: 0,
     };
-    overlay.approx_bytes = overlay.estimate_bytes();
+    overlay.approx_bytes =
+        overlay.estimate_bytes_with_precomputed(state_anchor_bytes, stor_anchor_bytes);
     telemetry.publish_us = t_publish.elapsed().as_micros() as u64;
     Ok((overlay, updated_storage_roots, dirty_bucket_count, telemetry, next_l2))
 }

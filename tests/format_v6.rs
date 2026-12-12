@@ -3568,3 +3568,156 @@ fn milestone40_l2_overlay_caching_reorg_checkpoint_and_d2_threshold4() {
     drop(db_ref);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone41_preindexed_edge_cases_and_backpressure_parity() {
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m41-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_v6 = dir.join("v6_m41.dat");
+    let p_ref = dir.join("v4_m41_ref.dat");
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .auto_checkpoint(true)
+        .async_checkpoint(true)
+        .checkpoint_lag(2)
+        .max_pending_sealed(2);
+    let genesis = ethrexdb::BlockId {
+        number: 0,
+        hash: keccak256(b"m41-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let db = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_v6).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+    let db_ref = Database::create_v4(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_ref).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+
+    let a_dup = test_acct("m41-dup");
+    let a_del = test_acct("m41-del");
+    let a_recreate = test_acct("m41-recreate");
+    let a_absent_wipe = test_acct("m41-absent-wipe");
+    let a_empty_slice = test_acct("m41-empty-slice");
+    let s1 = test_slot("m41-slot-1");
+    let s2 = test_slot("m41-slot-2");
+    let s3 = test_slot("m41-slot-3");
+
+    let mk_acct = |nonce: u64, bal: u64| AccountState {
+        nonce,
+        balance: U256::from_u64(bal),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+
+    // Block 1: seed accounts and storage.
+    let bh1 = keccak256(b"m41-blk-1");
+    let u1 = FlatBlockUpdate {
+        parent: genesis,
+        block_number: 1,
+        block_hash: bh1,
+        accounts: vec![
+            (a_dup, Some(mk_acct(1, 100))),
+            (a_del, Some(mk_acct(2, 200))),
+            (a_recreate, Some(mk_acct(3, 300))),
+        ],
+        storage: vec![
+            (
+                a_dup,
+                vec![
+                    (s1, Some(U256::from_u64(10))),
+                    (s2, Some(U256::from_u64(20))),
+                ],
+            ),
+            (a_del, vec![(s1, Some(U256::from_u64(30)))]),
+            (a_recreate, vec![(s1, Some(U256::from_u64(40)))]),
+        ],
+        wiped_storages: Vec::new(),
+    };
+    let r1 = db.commit_flat_v2(u1.clone()).unwrap();
+    let r1_ref = db_ref.commit_flat_v2(u1).unwrap();
+    assert_eq!(r1.state_root, r1_ref.state_root);
+
+    // Blocks 2..=7: exercise every PreIndexedBlockUpdate edge case + count backpressure (`max_pending_sealed=2`):
+    // - duplicate accounts (update -> delete -> recreate, and recreate -> delete)
+    // - duplicate/zeroed/overwritten storage slots across multiple slices for same contract
+    // - deleted account with non-empty storage writes
+    // - wiped-only absent account + empty slot slices
+    for blk in 2..=7u64 {
+        let p = db.head_block();
+        let pr = db_ref.head_block();
+        let bh = keccak256(format!("m41-blk-{blk}").as_bytes());
+        let accounts = vec![
+            (a_dup, Some(mk_acct(blk, blk * 10))),
+            (a_dup, Some(mk_acct(blk + 100, blk * 20))),
+            (a_del, Some(mk_acct(blk, 5))),
+            (a_del, None),
+            (a_recreate, None),
+            (a_recreate, Some(mk_acct(blk + 1, blk * 33))),
+        ];
+        let storage = vec![
+            (
+                a_dup,
+                vec![
+                    (s1, Some(U256::from_u64(blk * 100))),
+                    (s2, Some(U256::ZERO)),
+                    (s1, None),
+                    (s3, Some(U256::from_u64(blk + 1))),
+                ],
+            ),
+            (a_dup, Vec::new()),
+            (
+                a_dup,
+                vec![
+                    (s1, Some(U256::from_u64(blk * 200))),
+                    (s3, Some(U256::ZERO)),
+                ],
+            ),
+            (a_del, vec![(s2, Some(U256::from_u64(999)))]),
+            (a_recreate, vec![(s2, Some(U256::from_u64(blk * 7)))]),
+            (a_absent_wipe, Vec::new()),
+            (a_empty_slice, Vec::new()),
+        ];
+        let wiped = vec![a_recreate, a_absent_wipe, a_absent_wipe];
+
+        let mut sess = db.begin_v2_block_session(p, blk, bh).unwrap();
+        sess.submit_storage_deltas(a_dup, &[(s1, Some(U256::from_u64(blk * 200)))], false);
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent: p,
+                block_number: blk,
+                block_hash: bh,
+                accounts: accounts.clone(),
+                storage: storage.clone(),
+                wiped_storages: wiped.clone(),
+            })
+            .unwrap();
+        let rec_ref = db_ref
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: pr,
+                block_number: blk,
+                block_hash: bh,
+                accounts,
+                storage,
+                wiped_storages: wiped,
+            })
+            .unwrap();
+        assert_eq!(rec.state_root, rec_ref.state_root, "m41 blk {blk} root mismatch");
+    }
+
+    let head = db.head_block();
+    db.checkpoint_through(head.hash).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), head.state_root);
+    assert_eq!(db.scrub_all_pages().unwrap().state_root, head.state_root);
+    assert_v6_anchor_invariants(&db, "m41 final");
+    db.shutdown().unwrap();
+    drop(db);
+    db_ref.shutdown().unwrap();
+    drop(db_ref);
+    let _ = std::fs::remove_dir_all(&dir);
+}

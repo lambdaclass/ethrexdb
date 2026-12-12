@@ -5516,7 +5516,7 @@ impl Database {
     /// Paper `storage_root` and the exact block `state_root` directly from co-located 4 KiB pages
     /// + compact `Tag 4`/`Tag 5` `SplitBranch16` anchors, and publishes atomically into the ring.
     pub fn commit_flat_v2(&self, update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
-        self.commit_flat_v2_inner(update, None)
+        self.commit_flat_v2_inner(update, None, None)
     }
 
     /// Begin a streaming Format v2 block commit session overlapping background page prefetching,
@@ -5608,6 +5608,7 @@ impl Database {
         &self,
         update: FlatBlockUpdate,
         mut spec_bundle: Option<SpeculativeBundle>,
+        mut preindexed: Option<PreIndexedBlockUpdate>,
     ) -> Result<V2CommitReceipt> {
         if self.inner.format_major < FORMAT_MAJOR_V2 {
             return Err(DbError::Page(PageError::UnsupportedVersion {
@@ -5640,6 +5641,7 @@ impl Database {
                     Some(&b_l3),
                     self.inner.v2_pool.as_deref(),
                     Some(bundle),
+                    preindexed.take(),
                 )?;
                 if budget > 0 && overlay.approx_bytes > budget {
                     return Err(DbError::Ring(RingError::OverlayBudgetExceeded {
@@ -5782,6 +5784,7 @@ impl Database {
                     None,
                     self.inner.v2_pool.as_deref(),
                     spec_bundle.as_mut(),
+                    preindexed.take(),
                 )?;
                 if budget > 0 && overlay.approx_bytes > budget {
                     return Err(DbError::Ring(RingError::OverlayBudgetExceeded {
@@ -5798,67 +5801,25 @@ impl Database {
             self.checkpoint_through_sync_registered(seal_hash)?;
         }
 
-        // Flamegraph win: drop `snap` synchronously (releases MVCC pin/lease immediately), then
-        // offload freeing `SpeculativeBundle` shard maps AND `FlatBlockUpdate` off Core 0 onto
-        // `V2WorkerPool` (strictly bounded at `<= 16` in-flight deferred drops so memory never
-        // grows unboundedly under heavy speculative load!).
-        const MAX_PENDING_DEFERRED_DROPS: usize = 16;
-        if let Some(ref pool) = self.inner.v2_pool {
-            let can_defer = {
-                let mut cur = pool.pending_deferred_drops.load(Ordering::Acquire);
-                loop {
-                    if cur >= MAX_PENDING_DEFERRED_DROPS {
-                        break false;
-                    }
-                    match pool.pending_deferred_drops.compare_exchange_weak(
-                        cur,
-                        cur + 1,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => break true,
-                        Err(next) => cur = next,
-                    }
-                }
-            };
-            if let Some(bundle) = spec_bundle {
-                let SpeculativeBundle {
-                    snap,
-                    anchor_cache,
-                    l3_overrides,
-                    shards,
-                    ..
-                } = bundle;
-                drop(snap);
-                drop(anchor_cache);
-                if can_defer {
-                    let ctr = Arc::clone(&pool.pending_deferred_drops);
-                    pool.spawn_prefetch(
-                        Arc::new(AtomicBool::new(false)),
-                        Box::new(move || {
-                            drop(l3_overrides);
-                            drop(shards);
-                            drop(update);
-                            ctr.fetch_sub(1, Ordering::Release);
-                        }),
-                    );
-                } else {
-                    drop(l3_overrides);
-                    drop(shards);
-                    drop(update);
-                }
-            } else if can_defer && (!update.accounts.is_empty() || !update.storage.is_empty()) {
-                let ctr = Arc::clone(&pool.pending_deferred_drops);
-                pool.spawn_prefetch(
-                    Arc::new(AtomicBool::new(false)),
-                    Box::new(move || {
-                        drop(update);
-                        ctr.fetch_sub(1, Ordering::Release);
-                    }),
-                );
-            } else if can_defer {
-                pool.pending_deferred_drops.fetch_sub(1, Ordering::Release);
-            }
+        // Flamegraph win + Milestone 40/41 RAII permit-safe deferred drop: drop `snap` synchronously
+        // (releases MVCC pin/lease immediately), then offload freeing `SpeculativeBundle` shard maps
+        // AND `FlatBlockUpdate` off Core 0 onto `V2WorkerPool` (strictly bounded at `<= 16` permits!).
+        if let Some(bundle) = spec_bundle {
+            let SpeculativeBundle {
+                snap,
+                anchor_cache,
+                l3_overrides,
+                shards,
+                ..
+            } = bundle;
+            drop(snap);
+            drop(anchor_cache);
+            defer_drop_on_v2_pool(
+                self.inner.v2_pool.as_deref(),
+                (l3_overrides, shards, update),
+            );
+        } else if !update.accounts.is_empty() || !update.storage.is_empty() {
+            defer_drop_on_v2_pool(self.inner.v2_pool.as_deref(), update);
         }
 
         Ok(V2CommitReceipt {
@@ -17562,6 +17523,26 @@ impl<'a> V2BlockCommitSession<'a> {
                 .map_err(|_| DbError::Shutdown)?;
             rxs.push(rx);
         }
+        // Milestone 41: Overlap Core-0 block-update indexing & storage-slot sorting/deduplication
+        // WITH the bounded `cvar_us` promoted-drain wait (`450–1,200 µs`) while background workers
+        // finish promoted speculative jobs! Zero locks, zero I/O, 100% required regardless of hits!
+        // Size-gated (`<= 8,192` slot writes / accounts) and skipped under count backpressure so
+        // oversized synthetic blocks cancel promptly and blocked sessions retain zero extra heap.
+        const EAGER_PREINDEX_MAX_ITEMS: usize = 8192;
+        let async_auto = self.db.inner.config.auto_checkpoint
+            && self.db.inner.config.async_checkpoint;
+        let backpressured = async_auto
+            && self.db.inner.ring.load().rollback_floor
+                >= self.db.inner.config.max_pending_sealed;
+        let total_slot_writes: usize = update.storage.iter().map(|(_, s)| s.len()).sum();
+        let preindexed = if !backpressured
+            && update.accounts.len() <= EAGER_PREINDEX_MAX_ITEMS
+            && total_slot_writes <= EAGER_PREINDEX_MAX_ITEMS
+        {
+            Some(PreIndexedBlockUpdate::build(&update))
+        } else {
+            None
+        };
         let recv_hard_deadline = shared_deadline + std::time::Duration::from_millis(5);
         for (s_idx, rx) in rxs.into_iter().enumerate() {
             let rem = recv_hard_deadline.saturating_duration_since(std::time::Instant::now());
@@ -17604,7 +17585,8 @@ impl<'a> V2BlockCommitSession<'a> {
             cvar_us,
         });
 
-        self.db.commit_flat_v2_inner(update, spec_bundle)
+        self.db
+            .commit_flat_v2_inner(update, spec_bundle, preindexed)
     }
 }
 
@@ -18799,6 +18781,174 @@ fn parent_accounts_batch_with_pool(
     Ok(out)
 }
 
+/// Milestone 40 #4 + 41: Offload dropping large ephemeral Merkle structures off Core 0 onto
+/// `V2WorkerPool` under a bounded `<= 16` permit cap using an RAII `DeferredDropPermit` guard
+/// (releasing on execution, rejection, or panic unwind; synchronous drop if full or no pool!).
+fn defer_drop_on_v2_pool<T: Send + 'static>(pool: Option<&V2WorkerPool>, value: T) {
+    struct DeferredDropPermit(Arc<AtomicUsize>);
+    impl Drop for DeferredDropPermit {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+    const MAX_PENDING_DEFERRED_DROPS: usize = 16;
+    if let Some(pool) = pool {
+        let mut cur = pool.pending_deferred_drops.load(Ordering::Acquire);
+        let reserved = loop {
+            if cur >= MAX_PENDING_DEFERRED_DROPS {
+                break false;
+            }
+            match pool.pending_deferred_drops.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break true,
+                Err(next) => cur = next,
+            }
+        };
+        if reserved {
+            let permit = DeferredDropPermit(Arc::clone(&pool.pending_deferred_drops));
+            pool.spawn_prefetch(
+                Arc::new(AtomicBool::new(false)),
+                Box::new(move || {
+                    drop(value);
+                    drop(permit);
+                }),
+            );
+            return;
+        }
+    }
+    drop(value);
+}
+
+type PreSortedContractSlots = (Vec<(NibblePath, Option<U256>)>, Vec<SlotHash>);
+
+/// Milestone 41: Pre-indexed, pre-sorted `FlatBlockUpdate` built on Core 0 DURING the
+/// `V2BlockCommitSession::finish()` promoted-drain `cvar_us` window (`450–1,200 µs`), turning
+/// serial HashMap indexing & storage-slot sorting/deduplication into `0 µs` wall-clock!
+struct PreIndexedBlockUpdate {
+    wiped_set: HashSet<AccountHash, FastBuildHasher>,
+    acct_updates: HashMap<AccountHash, Option<AccountState>, FastBuildHasher>,
+    sorted_storage: HashMap<AccountHash, PreSortedContractSlots, FastBuildHasher>,
+    total_slot_hint: usize,
+    all_touched_vec: Vec<AccountHash>,
+}
+
+impl PreIndexedBlockUpdate {
+    fn build(update: &FlatBlockUpdate) -> Self {
+        let mut wiped_set: HashSet<AccountHash, FastBuildHasher> =
+            HashSet::with_capacity_and_hasher(update.wiped_storages.len(), FastBuildHasher);
+        wiped_set.extend(update.wiped_storages.iter().copied());
+
+        let mut acct_updates: HashMap<AccountHash, Option<AccountState>, FastBuildHasher> =
+            HashMap::with_capacity_and_hasher(update.accounts.len(), FastBuildHasher);
+        for &(acct, st_opt) in &update.accounts {
+            acct_updates.insert(acct, st_opt);
+        }
+
+        enum SlotSliceRef {
+            Single(usize),
+            Multi(Vec<usize>),
+        }
+        let mut total_slot_hint = 0usize;
+        let mut slot_slice_refs: HashMap<AccountHash, SlotSliceRef, FastBuildHasher> =
+            HashMap::with_capacity_and_hasher(update.storage.len(), FastBuildHasher);
+        for (idx, (acct, slots)) in update.storage.iter().enumerate() {
+            if slots.is_empty() {
+                continue;
+            }
+            total_slot_hint += slots.len();
+            match slot_slice_refs.get_mut(acct) {
+                None => {
+                    slot_slice_refs.insert(*acct, SlotSliceRef::Single(idx));
+                }
+                Some(SlotSliceRef::Single(prev)) => {
+                    let first = *prev;
+                    *slot_slice_refs.get_mut(acct).unwrap() = SlotSliceRef::Multi(vec![first, idx]);
+                }
+                Some(SlotSliceRef::Multi(v)) => {
+                    v.push(idx);
+                }
+            }
+        }
+
+        let mut all_touched: HashSet<AccountHash, FastBuildHasher> =
+            HashSet::with_capacity_and_hasher(
+                acct_updates.len() + slot_slice_refs.len() + wiped_set.len(),
+                FastBuildHasher,
+            );
+        all_touched.extend(acct_updates.keys().copied());
+        all_touched.extend(slot_slice_refs.keys().copied());
+        all_touched.extend(wiped_set.iter().copied());
+        let all_touched_vec: Vec<AccountHash> = all_touched.into_iter().collect();
+
+        // Pre-sort & deduplicate every non-deleted contract's storage slots in ONE pass (keeping
+        // last write per duplicate slot, matching exact `update.storage` order!).
+        let mut sorted_storage: HashMap<AccountHash, PreSortedContractSlots, FastBuildHasher> =
+            HashMap::with_capacity_and_hasher(slot_slice_refs.len(), FastBuildHasher);
+        let mut raw_slot_scratch: Vec<(NibblePath, usize, SlotHash, Option<U256>)> = Vec::new();
+        for (acct, sref) in slot_slice_refs {
+            if matches!(acct_updates.get(&acct), Some(None)) {
+                continue;
+            }
+            raw_slot_scratch.clear();
+            let mut seq = 0usize;
+            match sref {
+                SlotSliceRef::Single(idx) => {
+                    let slice = &update.storage[idx].1;
+                    raw_slot_scratch.reserve(slice.len());
+                    for &(slot, val_opt) in slice {
+                        let norm = val_opt.filter(|v| !v.is_zero());
+                        raw_slot_scratch.push((NibblePath::from_h256(&slot.0), seq, slot, norm));
+                        seq += 1;
+                    }
+                }
+                SlotSliceRef::Multi(indices) => {
+                    for idx in indices {
+                        for &(slot, val_opt) in &update.storage[idx].1 {
+                            let norm = val_opt.filter(|v| !v.is_zero());
+                            raw_slot_scratch.push((
+                                NibblePath::from_h256(&slot.0),
+                                seq,
+                                slot,
+                                norm,
+                            ));
+                            seq += 1;
+                        }
+                    }
+                }
+            }
+            raw_slot_scratch.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let raw_len = raw_slot_scratch.len();
+            let mut sorted_muts: Vec<(NibblePath, Option<U256>)> = Vec::with_capacity(raw_len);
+            let mut sorted_slots: Vec<SlotHash> = Vec::with_capacity(raw_len);
+            let mut i = 0usize;
+            while i < raw_len {
+                let sp = raw_slot_scratch[i].0;
+                let mut last = i;
+                while last + 1 < raw_len && raw_slot_scratch[last + 1].0 == sp {
+                    last += 1;
+                }
+                let (_, _, slot, val_opt) = raw_slot_scratch[last];
+                sorted_muts.push((sp, val_opt));
+                sorted_slots.push(slot);
+                i = last + 1;
+            }
+            sorted_storage.insert(acct, (sorted_muts, sorted_slots));
+        }
+
+        Self {
+            wiped_set,
+            acct_updates,
+            sorted_storage,
+            total_slot_hint,
+            all_touched_vec,
+        }
+    }
+}
+
 fn build_v2_inline_merkle_overlay(
     update: &FlatBlockUpdate,
     snap: &ReadSnapshot,
@@ -18806,6 +18956,7 @@ fn build_v2_inline_merkle_overlay(
     preloaded_l3: Option<&HashMap<usize, SubtreeSummary, FastBuildHasher>>,
     v2_pool: Option<&V2WorkerPool>,
     mut spec_bundle: Option<&mut SpeculativeBundle>,
+    preindexed: Option<PreIndexedBlockUpdate>,
 ) -> Result<V2OverlayBuild> {
     let mut telemetry = V2SessionTelemetry {
         spec_dropped: spec_bundle.as_deref().map_or(0, |b| b.spec_dropped),
@@ -18815,51 +18966,20 @@ fn build_v2_inline_merkle_overlay(
         ..V2SessionTelemetry::default()
     };
 
-    let mut wiped_set: HashSet<AccountHash, FastBuildHasher> =
-        HashSet::with_capacity_and_hasher(update.wiped_storages.len(), FastBuildHasher);
-    wiped_set.extend(update.wiped_storages.iter().copied());
-    let mut acct_updates: HashMap<AccountHash, Option<AccountState>, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(update.accounts.len(), FastBuildHasher);
-    for &(acct, st_opt) in &update.accounts {
-        acct_updates.insert(acct, st_opt);
-    }
+    let PreIndexedBlockUpdate {
+        mut wiped_set,
+        acct_updates,
+        mut sorted_storage,
+        total_slot_hint,
+        all_touched_vec,
+    } = preindexed.unwrap_or_else(|| PreIndexedBlockUpdate::build(update));
 
-    // Milestone 22: Zero nested per-contract `HashMap` allocations! Index directly into
-    // `&update.storage` slices (99.9% of contracts appear once -> zero extra heap alloc).
-    enum SlotSliceRef {
-        Single(usize),
-        Multi(Vec<usize>),
-    }
-    let mut total_slot_hint = 0usize;
-    let mut slot_slice_refs: HashMap<AccountHash, SlotSliceRef, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(update.storage.len(), FastBuildHasher);
-    for (idx, (acct, slots)) in update.storage.iter().enumerate() {
-        if slots.is_empty() {
-            continue;
-        }
-        total_slot_hint += slots.len();
-        match slot_slice_refs.get_mut(acct) {
-            None => {
-                slot_slice_refs.insert(*acct, SlotSliceRef::Single(idx));
-            }
-            Some(SlotSliceRef::Single(prev)) => {
-                let first = *prev;
-                *slot_slice_refs.get_mut(acct).unwrap() = SlotSliceRef::Multi(vec![first, idx]);
-            }
-            Some(SlotSliceRef::Multi(v)) => {
-                v.push(idx);
-            }
-        }
-    }
-
+    let stor_acct_hint = sorted_storage.len();
     let mut bloom = Box::<OverlayBloom>::default();
     let mut wiped_owners: HashMap<AccountHash, u64, FastBuildHasher> =
         HashMap::with_capacity_and_hasher(update.wiped_storages.len(), FastBuildHasher);
     let mut overlay_accounts: HashMap<AccountHash, Option<FlatAccountRow>, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(
-            acct_updates.len() + slot_slice_refs.len() + wiped_set.len(),
-            FastBuildHasher,
-        );
+        HashMap::with_capacity_and_hasher(all_touched_vec.len(), FastBuildHasher);
     let mut overlay_storage_slots: HashMap<
         (AccountHash, SlotHash),
         Option<FlatStorageRow>,
@@ -18869,17 +18989,17 @@ fn build_v2_inline_merkle_overlay(
         AccountHash,
         Vec<(NibblePath, Option<FlatStorageRow>)>,
         FastBuildHasher,
-    > = HashMap::with_capacity_and_hasher(slot_slice_refs.len(), FastBuildHasher);
+    > = HashMap::with_capacity_and_hasher(stor_acct_hint, FastBuildHasher);
     let mut overlay_storage_anchors: HashMap<
         (AccountHash, NibblePath),
         Option<Vec<u8>>,
         FastBuildHasher,
-    > = HashMap::with_capacity_and_hasher((slot_slice_refs.len() * 4).max(32), FastBuildHasher);
+    > = HashMap::with_capacity_and_hasher((stor_acct_hint * 4).max(32), FastBuildHasher);
     let mut overlay_storage_anchors_decoded: HashMap<
         (AccountHash, NibblePath),
         (u64, SubtreeSummary),
         FastBuildHasher,
-    > = HashMap::with_capacity_and_hasher((slot_slice_refs.len() * 4).max(32), FastBuildHasher);
+    > = HashMap::with_capacity_and_hasher((stor_acct_hint * 4).max(32), FastBuildHasher);
     let mut overlay_storage_anchors_colocated: HashMap<
         (AccountHash, NibblePath),
         Option<Vec<u8>>,
@@ -18887,25 +19007,12 @@ fn build_v2_inline_merkle_overlay(
     > = HashMap::with_hasher(FastBuildHasher);
     let mut overlay_account_anchor_locs: HashMap<AccountHash, StorageAnchorLoc, FastBuildHasher> =
         if snap.is_format_v6() {
-            HashMap::with_capacity_and_hasher(
-                acct_updates.len() + slot_slice_refs.len() + wiped_set.len(),
-                FastBuildHasher,
-            )
+            HashMap::with_capacity_and_hasher(all_touched_vec.len(), FastBuildHasher)
         } else {
             HashMap::with_hasher(FastBuildHasher)
         };
     let mut updated_storage_roots: Vec<(AccountHash, H256)> =
-        Vec::with_capacity(slot_slice_refs.len() + wiped_set.len());
-
-    // Collect every touched account deterministically.
-    let mut all_touched: HashSet<AccountHash, FastBuildHasher> =
-        HashSet::with_capacity_and_hasher(
-            acct_updates.len() + slot_slice_refs.len() + wiped_set.len(),
-            FastBuildHasher,
-        );
-    all_touched.extend(acct_updates.keys().copied());
-    all_touched.extend(slot_slice_refs.keys().copied());
-    all_touched.extend(wiped_set.iter().copied());
+        Vec::with_capacity(stor_acct_hint + wiped_set.len());
 
     // Borrow pre-collected `l3_overrides` from `V2BlockCommitSession` with ZERO 3,500-entry
     // `HashMap` clone on Core 0!
@@ -18923,11 +19030,11 @@ fn build_v2_inline_merkle_overlay(
     // `V2BlockCommitSession::finish()`, skip unconditional prefetch completely and prefetch ONLY
     // the ~4–14% missed contracts & missed state buckets below!
     let has_session = spec_bundle.is_some();
-    if !has_session && snap.cache.capacity_frames() > 0 && !all_touched.is_empty() {
-        let mut acct_ranges: Vec<(DbKey, DbKey)> = Vec::with_capacity(all_touched.len());
+    if !has_session && snap.cache.capacity_frames() > 0 && !all_touched_vec.is_empty() {
+        let mut acct_ranges: Vec<(DbKey, DbKey)> = Vec::with_capacity(all_touched_vec.len());
         let mut _deep_paths: Vec<NibblePath> = Vec::new();
         let mut seen: HashSet<u64, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
-        for &acct in &all_touched {
+        for &acct in &all_touched_vec {
             push_v2_prefetch_ranges_for_account(
                 acct,
                 anchor_cache,
@@ -18945,7 +19052,6 @@ fn build_v2_inline_merkle_overlay(
     // Reuse parent `FlatAccountRow`s already resolved by `V2SessionActor` during `exec`, calling
     // parallel `parent_accounts_batch_with_pool` ONLY on the missed subset!
     let t_parent = std::time::Instant::now();
-    let all_touched_vec: Vec<AccountHash> = all_touched.into_iter().collect();
     let parent_rows: Vec<Option<(FlatAccountRow, StorageAnchorLoc)>> = if let Some(bundle) =
         spec_bundle.as_deref()
         && bundle.has_parent_accounts
@@ -18976,7 +19082,6 @@ fn build_v2_inline_merkle_overlay(
 
     // Resolve touched accounts, reuse any exact speculative storage roots, and queue remaining work.
     let mut storage_work: Vec<StorageWorkItem> = Vec::new();
-    let mut raw_slot_scratch: Vec<(NibblePath, usize, SlotHash, Option<U256>)> = Vec::new();
     let is_v6 = snap.is_format_v6();
 
     for (acct, parent_row_loc) in all_touched_vec.into_iter().zip(parent_rows) {
@@ -18993,8 +19098,8 @@ fn build_v2_inline_merkle_overlay(
         }
 
         let is_wiped = wiped_set.contains(&acct);
-        let slot_ref_opt = slot_slice_refs.get(&acct);
-        let has_slot_writes = slot_ref_opt.is_some();
+        let pre_sorted_opt = sorted_storage.remove(&acct);
+        let has_slot_writes = pre_sorted_opt.is_some();
 
         // Codex Astra P1 #1 fix: a wipe-only update (`removed_storage = true`, no account info,
         // no slot writes) targeting an already-absent account must preserve absence rather than
@@ -19041,65 +19146,26 @@ fn build_v2_inline_merkle_overlay(
 
         if is_wiped || has_slot_writes {
             telemetry.stor_total += 1;
-            let mut sorted_muts: Vec<(NibblePath, Option<U256>)> = Vec::new();
-            if let Some(sref) = slot_ref_opt {
-                raw_slot_scratch.clear();
-                let mut seq = 0usize;
-                match sref {
-                    SlotSliceRef::Single(idx) => {
-                        let slice = &update.storage[*idx].1;
-                        raw_slot_scratch.reserve(slice.len());
-                        for &(slot, val_opt) in slice {
-                            let norm = val_opt.filter(|v| !v.is_zero());
-                            raw_slot_scratch.push((NibblePath::from_h256(&slot.0), seq, slot, norm));
-                            seq += 1;
-                        }
+            let sorted_muts: Vec<(NibblePath, Option<U256>)> =
+                if let Some((sorted_muts, sorted_slots)) = pre_sorted_opt {
+                    let mut acct_sorted_rows: Vec<(NibblePath, Option<FlatStorageRow>)> =
+                        Vec::with_capacity(sorted_muts.len());
+                    for (&(sp, val_opt), &slot) in sorted_muts.iter().zip(sorted_slots.iter()) {
+                        let row_opt = val_opt.map(|v| FlatStorageRow {
+                            storage_generation: new_gen,
+                            value: v,
+                        });
+                        overlay_storage_slots.insert((acct, slot), row_opt);
+                        bloom.insert_slot(acct, slot);
+                        acct_sorted_rows.push((sp, row_opt));
                     }
-                    SlotSliceRef::Multi(indices) => {
-                        for &idx in indices {
-                            for &(slot, val_opt) in &update.storage[idx].1 {
-                                let norm = val_opt.filter(|v| !v.is_zero());
-                                raw_slot_scratch.push((
-                                    NibblePath::from_h256(&slot.0),
-                                    seq,
-                                    slot,
-                                    norm,
-                                ));
-                                seq += 1;
-                            }
-                        }
+                    if !acct_sorted_rows.is_empty() {
+                        storage_by_account.insert(acct, acct_sorted_rows);
                     }
-                }
-                // Sort by `(NibblePath, producer_seq)` and keep the LAST write per duplicate slot,
-                // simultaneously building `sorted_muts`, `overlay_storage_slots`, `bloom`, and
-                // pre-sorted `storage_by_account` in ONE pass (zero 2nd sort in CommitOverlay!).
-                raw_slot_scratch.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                let raw_len = raw_slot_scratch.len();
-                sorted_muts.reserve(raw_len);
-                let mut acct_sorted_rows: Vec<(NibblePath, Option<FlatStorageRow>)> =
-                    Vec::with_capacity(raw_len);
-                let mut i = 0usize;
-                while i < raw_len {
-                    let sp = raw_slot_scratch[i].0;
-                    let mut last = i;
-                    while last + 1 < raw_len && raw_slot_scratch[last + 1].0 == sp {
-                        last += 1;
-                    }
-                    let (_, _, slot, val_opt) = raw_slot_scratch[last];
-                    sorted_muts.push((sp, val_opt));
-                    let row_opt = val_opt.map(|v| FlatStorageRow {
-                        storage_generation: new_gen,
-                        value: v,
-                    });
-                    overlay_storage_slots.insert((acct, slot), row_opt);
-                    bloom.insert_slot(acct, slot);
-                    acct_sorted_rows.push((sp, row_opt));
-                    i = last + 1;
-                }
-                if !acct_sorted_rows.is_empty() {
-                    storage_by_account.insert(acct, acct_sorted_rows);
-                }
-            }
+                    sorted_muts
+                } else {
+                    Vec::new()
+                };
 
             // O(1) zero-clone speculative reuse if background `V2BlockCommitSession` already
             // hashed the exact same `(is_wiped, sorted_muts)` during `exec`!
@@ -19284,50 +19350,6 @@ fn build_v2_inline_merkle_overlay(
         HashSet::with_hasher(FastBuildHasher);
     let mut coloc_covered_no_straddle_state: HashSet<NibblePath, FastBuildHasher> =
         HashSet::with_hasher(FastBuildHasher);
-
-    // Milestone 40 #4: Offload dropping large ephemeral Merkle HashMaps/Arcs (`v4_stor_ram`,
-    // `prefetched_state_anchors`, `coloc_covered_*`) off Core 0 using the pool's existing bounded
-    // `pending_deferred_drops` budget (`<= 16`, synchronous fallback if full or no pool!).
-    // Uses an RAII `DeferredDropPermit` guard so permits ALWAYS release on execution, rejection,
-    // or panic unwind (Codex Astra P2 fix!).
-    fn defer_drop_on_v2_pool<T: Send + 'static>(pool: Option<&V2WorkerPool>, value: T) {
-        struct DeferredDropPermit(Arc<AtomicUsize>);
-        impl Drop for DeferredDropPermit {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Release);
-            }
-        }
-        const MAX_PENDING_DEFERRED_DROPS: usize = 16;
-        if let Some(pool) = pool {
-            let mut cur = pool.pending_deferred_drops.load(Ordering::Acquire);
-            let reserved = loop {
-                if cur >= MAX_PENDING_DEFERRED_DROPS {
-                    break false;
-                }
-                match pool.pending_deferred_drops.compare_exchange_weak(
-                    cur,
-                    cur + 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break true,
-                    Err(next) => cur = next,
-                }
-            };
-            if reserved {
-                let permit = DeferredDropPermit(Arc::clone(&pool.pending_deferred_drops));
-                pool.spawn_prefetch(
-                    Arc::new(AtomicBool::new(false)),
-                    Box::new(move || {
-                        drop(value);
-                        drop(permit);
-                    }),
-                );
-                return;
-            }
-        }
-        drop(value);
-    }
 
     let classify_state_slice =
         |slice: &[(NibblePath, Option<AccountState>)],
@@ -21166,7 +21188,7 @@ fn build_v2_inline_merkle_overlay(
                 }
                 // Only enter the split path for a 1-nibble contract when `D = 2` actually splits
                 // into `>= 2` sub-nibbles (avoiding a `sub.to_vec()` copy for single-task Whole!).
-                const SPLIT_CHILD_D2_MIN_SLOTS: usize = 4;
+                const SPLIT_CHILD_D2_MIN_SLOTS: usize = 8;
                 let single_nib_can_d2_split = dirty_slices.len() == 1
                     && !any_nibble_hit
                     && item.sorted_muts.len() >= SPLIT_CHILD_D2_MIN_SLOTS
@@ -22069,34 +22091,11 @@ fn build_v2_inline_merkle_overlay(
         state_anchors_l3.push((b_idx, summary));
     }
 
-    // Milestone 40 #2: Reuse cached `D = 2` summaries from prior uncheckpointed overlays so only
-    // `D = 2` groups touched by THIS block's `state_anchors_l3` are re-hashed on Core 0!
-    let mut base_l2_overrides: [Option<&SubtreeSummary>; 256] = [None; 256];
-    let mut base_l2_valid = true;
-    for layer in snap.overlays() {
-        if !layer.state_anchors_l2.is_empty() {
-            for (p2, summary) in &layer.state_anchors_l2 {
-                if *p2 < 256 {
-                    base_l2_overrides[*p2] = Some(summary);
-                }
-            }
-        } else if !layer.state_anchors_l3.is_empty() || !layer.state_anchors.is_empty() {
-            base_l2_valid = false;
-            break;
-        }
-    }
-    if !base_l2_valid {
-        base_l2_overrides = [None; 256];
-    }
-
-    // Dirty-only layered upper bubbling (`D=3 -> 2 -> 1 -> 0`) with ZERO 3,500-entry `HashMap`
-    // clone, ZERO `l2_overrides` HashMap allocation, ZERO unchanged `D = 2` re-hashing, and ZERO
-    // B+ tree lookups!
-    let (state_root, state_anchors_l2) = anchor_cache.compute_root_with_layered_overrides_l2(
-        base_l3_overrides,
-        &base_l2_overrides,
-        &state_anchors_l3,
-    );
+    // Dirty-only layered upper bubbling (`D=3 -> 2 -> 1 -> 0`) using the flattened 32 KiB
+    // `[Option<&SubtreeSummary>; 4096]` stack table — ZERO `HashMap` clones, ZERO per-block
+    // `state_anchors_l2` allocations/clones, and ZERO B+ tree lookups!
+    let state_root =
+        anchor_cache.compute_root_with_layered_overrides(base_l3_overrides, &state_anchors_l3);
     let block = BlockId {
         number: update.block_number,
         hash: update.block_hash,
@@ -22121,7 +22120,6 @@ fn build_v2_inline_merkle_overlay(
         accounts_sorted,
         storage_by_account,
         state_anchors_l3,
-        state_anchors_l2,
         state_anchors_decoded: overlay_state_anchors_decoded,
         storage_anchors_decoded: overlay_storage_anchors_decoded,
         bloom,

@@ -498,6 +498,21 @@ impl OverlayBloom {
             && ((self.wiped_bits[h2 >> 6] >> (h2 & 63)) & 1) != 0
     }
 
+    /// Merge only state-anchor bloom bits (512 B) from a parallel state-anchor builder.
+    #[inline]
+    pub fn or_state_anchors_from(&mut self, other: &Self) {
+        if other.has_state_anchors {
+            self.has_state_anchors = true;
+            for (dst, &src) in self
+                .state_anchor_bits
+                .iter_mut()
+                .zip(other.state_anchor_bits.iter())
+            {
+                *dst |= src;
+            }
+        }
+    }
+
     pub fn or_assign(&mut self, other: &Self) {
         for (dst, &src) in self.acct_bits.iter_mut().zip(other.acct_bits.iter()) {
             *dst |= src;

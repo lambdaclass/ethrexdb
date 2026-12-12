@@ -5232,3 +5232,208 @@ fn milestone47_direct_storage_decode_upper_bound_and_fused_prep() {
     db_v4.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone48_pool_admit_straddling_coloc_and_parallel_pub() {
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m48-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .auto_checkpoint(true)
+        .async_checkpoint(false)
+        .checkpoint_lag(4);
+    let genesis = ethrexdb::BlockId {
+        number: 0,
+        hash: keccak256(b"m48-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let v6_path = dir.join("v6.dat");
+    let v4_path = dir.join("v4.dat");
+    let db_v6 = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&v6_path).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+    let db_v4 = Database::create_v4(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&v4_path).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+
+    // Seed:
+    // - 1 contract with 160 slots concentrated in D=1 nibble `0x4` (straddling multiple 4 KiB
+    //   DataV5 leaves -> exercises straddling D=1 CoLocatedSplit leaf prefetch!),
+    // - 160 diverse EOAs across >= 80 distinct D=3 buckets (exercises `total_state_anchor_deltas >= 64`
+    //   parallel `pub_us` background state-anchor HashMap + OverlayBloom construction!),
+    // - 32 additional contracts (exercising `admit_missing_leaves_on_pool` >= 16 leaves on cold reopen!).
+    let straddle_contract = test_acct("m48-straddle-d1-coloc");
+    let mut seed_accts: Vec<(AccountHash, Option<AccountState>)> = Vec::new();
+    let mut seed_stor = Vec::new();
+
+    let st0 = AccountState {
+        nonce: 1,
+        balance: U256::from_u64(1000),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    seed_accts.push((straddle_contract, Some(st0)));
+    let mut straddle_slots = Vec::new();
+    // 120 slots in nibble 0x4 (spread across D=2 nibbles 0..15) + 40 slots in other D=1 nibbles
+    for i in 0..120u16 {
+        let mut sb = [0u8; 32];
+        sb[0] = 0x40 | ((i % 16) as u8);
+        sb[1] = (i >> 4) as u8;
+        sb[31] = (i & 0xff) as u8;
+        straddle_slots.push((
+            SlotHash(H256(sb)),
+            Some(U256([0x11u8.wrapping_add(i as u8); 32])),
+        ));
+    }
+    for i in 0..40u16 {
+        let mut sb = [0u8; 32];
+        sb[0] = (((i % 15) + 1) as u8) << 4;
+        if sb[0] == 0x40 {
+            sb[0] = 0x50;
+        }
+        sb[31] = i as u8;
+        straddle_slots.push((SlotHash(H256(sb)), Some(U256::from_u64(100 + u64::from(i)))));
+    }
+    seed_stor.push((straddle_contract, straddle_slots));
+
+    let extra_contracts: Vec<AccountHash> = (0..32u64)
+        .map(|i| test_acct(&format!("m48-extra-c-{i}")))
+        .collect();
+    for (ci, &c) in extra_contracts.iter().enumerate() {
+        seed_accts.push((c, Some(st0)));
+        let slots: Vec<(SlotHash, Option<U256>)> = (0..28u64)
+            .map(|s| {
+                (
+                    test_slot(&format!("m48-ec{ci}-s{s}")),
+                    Some(U256::from_u64(1000 + s)),
+                )
+            })
+            .collect();
+        seed_stor.push((c, slots));
+    }
+    let eoas: Vec<AccountHash> = (0..160u64)
+        .map(|i| test_acct(&format!("m48-eoa-{i}")))
+        .collect();
+    for (i, &a) in eoas.iter().enumerate() {
+        seed_accts.push((
+            a,
+            Some(AccountState {
+                nonce: 1 + i as u64,
+                balance: U256::from_u64(5000 + i as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+    }
+
+    let bh1 = keccak256(b"m48-blk1");
+    let r6_1 = db_v6
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_v6.head_block(),
+            block_number: 1,
+            block_hash: bh1,
+            accounts: seed_accts.clone(),
+            storage: seed_stor.clone(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    let r4_1 = db_v4
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_v4.head_block(),
+            block_number: 1,
+            block_hash: bh1,
+            accounts: seed_accts,
+            storage: seed_stor,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(r6_1.state_root, r4_1.state_root);
+    db_v6.checkpoint_through(bh1).unwrap();
+    db_v4.checkpoint_through(bh1).unwrap();
+
+    // Cold reopen v6 so `S3FifoPageCache` starts 100% cold (forces `admit_missing_leaves_on_pool`
+    // to fetch & verify >= 20 cold leaves in parallel across `V2WorkerPool`!).
+    db_v6.shutdown().unwrap();
+    drop(db_v6);
+    let db_v6 = Database::open(
+        Arc::new(ethrexdb::PosixFileStore::open(&v6_path).unwrap()),
+        cfg,
+    )
+    .unwrap();
+
+    let bh2 = keccak256(b"m48-blk2");
+    let mut blk2_accts: Vec<(AccountHash, Option<AccountState>)> = Vec::new();
+    let mut blk2_stor = Vec::new();
+    for (i, &a) in eoas.iter().enumerate() {
+        blk2_accts.push((
+            a,
+            Some(AccountState {
+                nonce: 50 + i as u64,
+                balance: U256::from_u64(9999 + i as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+    }
+    let mut s_muts = Vec::new();
+    for j in 0..8u8 {
+        let mut sb = [0u8; 32];
+        sb[0] = 0x40 | (j * 2);
+        sb[1] = 0x77;
+        sb[31] = 0xaa + j;
+        s_muts.push((SlotHash(H256(sb)), Some(U256::from_u64(7000 + u64::from(j)))));
+    }
+    // Also mutate a second D=1 nibble (`0x5`) so `straddle_contract` enters the split-contract path!
+    let mut sb2 = [0u8; 32];
+    sb2[0] = 0x51;
+    sb2[31] = 0xef;
+    s_muts.push((SlotHash(H256(sb2)), Some(U256::from_u64(9999))));
+    blk2_stor.push((straddle_contract, s_muts));
+    for (ci, &c) in extra_contracts.iter().enumerate() {
+        blk2_stor.push((
+            c,
+            vec![(
+                test_slot(&format!("m48-ec{ci}-cold-upd")),
+                Some(U256::from_u64(4242 + ci as u64)),
+            )],
+        ));
+    }
+
+    let mut sess = db_v6
+        .begin_v2_block_session(db_v6.head_block(), 2, bh2)
+        .unwrap();
+    sess.submit_account_deltas(&blk2_accts[..32]);
+    let r6_2 = sess
+        .finish(FlatBlockUpdate {
+            parent: db_v6.head_block(),
+            block_number: 2,
+            block_hash: bh2,
+            accounts: blk2_accts.clone(),
+            storage: blk2_stor.clone(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    let r4_2 = db_v4
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_v4.head_block(),
+            block_number: 2,
+            block_hash: bh2,
+            accounts: blk2_accts,
+            storage: blk2_stor,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(r6_2.state_root, r4_2.state_root, "m48 blk2 state_root mismatch");
+    db_v6.checkpoint_through(bh2).unwrap();
+    assert_eq!(db_v6.verify_inline_merkle_v2().unwrap(), r6_2.state_root);
+    assert_v6_anchor_invariants(&db_v6, "m48 final");
+    db_v6.shutdown().unwrap();
+    db_v4.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

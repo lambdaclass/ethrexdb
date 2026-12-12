@@ -6410,22 +6410,35 @@ pub fn admit_missing_leaves(
     admit_missing_leaves_pinned(max_next_id, leaf_refs, store, cache, false)
 }
 
-/// Milestone 31: Same as [`admit_missing_leaves`], with optional `pin_leaf` so Format v6
-/// `merkle_root` leaves are admitted into `S3FifoPageCache`'s scan-immune `pinned_upper` tier
-/// (strictly below `BranchPage`s).
-pub fn admit_missing_leaves_pinned(
+/// Milestone 48: Deduplicate & batch-read uncached leaf pages without verifying them yet, so
+/// callers with a persistent `V2WorkerPool` can run CRC32C + `KvPageView::decode` + sharded
+/// `S3FifoPageCache` admission in parallel without spawning OS pthreads via `std::thread::scope`.
+pub(crate) type RawFetchedLeafBatch = Vec<(PageRef, Result<Arc<AlignedPage>, IoError>)>;
+
+pub(crate) fn fetch_missing_leaves_raw(
     max_next_id: PageId,
     mut leaf_refs: Vec<PageRef>,
     store: &dyn PageStore,
     cache: &S3FifoPageCache,
-    pin_leaf: bool,
-) -> Result<usize, TreeError> {
+) -> Result<RawFetchedLeafBatch, TreeError> {
     if leaf_refs.is_empty() || cache.capacity_frames() == 0 {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let instance_id = store.instance_id();
     leaf_refs.sort_unstable_by_key(|r| r.id);
     leaf_refs.dedup();
+
+    for &r in &leaf_refs {
+        if r.id < 2 {
+            return Err(TreeError::Page(PageError::InvalidPageRef(r)));
+        }
+        if r.id >= max_next_id {
+            return Err(TreeError::Page(PageError::PageRefOutOfBounds {
+                page_ref: r,
+                next_id: max_next_id,
+            }));
+        }
+    }
 
     let missing: Vec<PageRef> = leaf_refs
         .into_iter()
@@ -6438,14 +6451,71 @@ pub fn admit_missing_leaves_pinned(
         })
         .collect();
     if missing.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
     let pids: Vec<PageId> = missing.iter().map(|r| r.id).collect();
-    let fetched = pids.len();
     let batch = store.read_pages(&pids).map_err(TreeError::Io)?;
-    let pairs: Vec<(PageRef, Result<Arc<AlignedPage>, IoError>)> =
-        missing.into_iter().zip(batch.outcomes).collect();
+    if batch.outcomes.len() != missing.len() {
+        return Err(TreeError::Io(IoError::UnexpectedEof {
+            page_id: missing[0].id,
+            got: batch.outcomes.len(),
+        }));
+    }
+    Ok(missing.into_iter().zip(batch.outcomes).collect())
+}
+
+/// Milestone 48: Verify a chunk of fetched leaf pages (`CRC32C` + structural `KvPageView::decode`
+/// + `is_data()`) and admit them directly into `S3FifoPageCache` (thread-safe across 64 shards!).
+pub(crate) fn verify_and_admit_leaf_chunk(
+    max_next_id: PageId,
+    instance_id: u64,
+    pairs: RawFetchedLeafBatch,
+    cache: &S3FifoPageCache,
+    pin_leaf: bool,
+) -> Result<usize, TreeError> {
+    let mut admitted = 0usize;
+    for (lref, outcome) in pairs {
+        let page = outcome.map_err(TreeError::Io)?;
+        let view = KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
+            .map_err(TreeError::Page)?;
+        if !view.is_data() {
+            return Err(TreeError::Page(PageError::UnexpectedKind {
+                expected: PageKind::Data,
+                actual: view.header.kind,
+            }));
+        }
+        let ckey = CacheKey {
+            instance_id,
+            page_id: lref.id,
+            birth_generation: lref.birth_generation,
+        };
+        if pin_leaf {
+            cache.insert_arc_pinned_leaf(ckey, page);
+        } else {
+            cache.insert_arc(ckey, page, 0);
+        }
+        admitted += 1;
+    }
+    Ok(admitted)
+}
+
+/// Milestone 31: Same as [`admit_missing_leaves`], with optional `pin_leaf` so Format v6
+/// `merkle_root` leaves are admitted into `S3FifoPageCache`'s scan-immune `pinned_upper` tier
+/// (strictly below `BranchPage`s).
+pub fn admit_missing_leaves_pinned(
+    max_next_id: PageId,
+    leaf_refs: Vec<PageRef>,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    pin_leaf: bool,
+) -> Result<usize, TreeError> {
+    let pairs = fetch_missing_leaves_raw(max_next_id, leaf_refs, store, cache)?;
+    if pairs.is_empty() {
+        return Ok(0);
+    }
+    let instance_id = store.instance_id();
+    let fetched = pairs.len();
 
     // Milestone 32: After M27's zero-copy in-place `KvPageView::decode`, verifying `< 96` 4 KiB
     // pages takes ~25–140 us serially — faster than spawning & joining 8 OS pthreads via

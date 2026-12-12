@@ -259,11 +259,14 @@ const STATE_ANCHOR_BLOOM_WORDS: usize = 256; // 16,384 bits = 2 KiB
 const STATE_ANCHOR_BLOOM_MASK: usize = (STATE_ANCHOR_BLOOM_WORDS * 64) - 1;
 const STOR_ANCHOR_BLOOM_WORDS: usize = 512; // 32,768 bits = 4 KiB
 const STOR_ANCHOR_BLOOM_MASK: usize = (STOR_ANCHOR_BLOOM_WORDS * 64) - 1;
+const STOR_OWNER_BLOOM_WORDS: usize = 32; // 2,048 bits = 256 B
+const STOR_OWNER_BLOOM_MASK: usize = (STOR_OWNER_BLOOM_WORDS * 64) - 1;
+const DIRTY_B3_WORDS: usize = 64; // 4,096 bits = 512 B (exact D=3 state bucket bitmap!)
 
-/// Ultra-fast L1-resident (~11.1 KiB) zero-hash Bloom filter exploiting the fact that Ethereum
+/// Ultra-fast L1-resident (~11.9 KiB) zero-hash Bloom filter exploiting the fact that Ethereum
 /// `AccountHash` and `SlotHash` are already uniform Keccak-256 digests:
-/// - **~1.5 ns negative lookup** skips ALL `16` overlay layers for ~98%+ of `SLOAD`/`BALANCE` and
-///   Format v2–v6 `Tag 4`/`Tag 5` anchor lookups (eliminating the `O(N_overlays)` scan storm!).
+/// - **~1.5 ns negative lookup** skips ALL `16` overlay layers for ~98%+ of `SLOAD`/`BALANCE`,
+///   Format v2–v6 `Tag 4`/`Tag 5` anchor lookups, and prefix-merge overlay scans!
 /// - **~0.4 µs `append_overlay` merge** via pure bitwise-OR (zero `HashMap` cloning under `pub_lock`!).
 #[derive(Clone, Debug)]
 pub struct OverlayBloom {
@@ -272,9 +275,12 @@ pub struct OverlayBloom {
     wiped_bits: [u64; WIPED_BLOOM_WORDS],
     state_anchor_bits: [u64; STATE_ANCHOR_BLOOM_WORDS],
     stor_anchor_bits: [u64; STOR_ANCHOR_BLOOM_WORDS],
+    storage_owner_bits: [u64; STOR_OWNER_BLOOM_WORDS],
+    dirty_b3_mask: [u64; DIRTY_B3_WORDS],
     pub has_wipes: bool,
     pub has_state_anchors: bool,
     pub has_stor_anchors: bool,
+    pub has_storage_owners: bool,
 }
 
 impl Default for OverlayBloom {
@@ -285,9 +291,12 @@ impl Default for OverlayBloom {
             wiped_bits: [0u64; WIPED_BLOOM_WORDS],
             state_anchor_bits: [0u64; STATE_ANCHOR_BLOOM_WORDS],
             stor_anchor_bits: [0u64; STOR_ANCHOR_BLOOM_WORDS],
+            storage_owner_bits: [0u64; STOR_OWNER_BLOOM_WORDS],
+            dirty_b3_mask: [0u64; DIRTY_B3_WORDS],
             has_wipes: false,
             has_state_anchors: false,
             has_stor_anchors: false,
+            has_storage_owners: false,
         }
     }
 }
@@ -319,6 +328,14 @@ impl OverlayBloom {
         let b = a.0.as_bytes();
         let h1 = (u16::from_le_bytes([b[4], b[5]]) as usize) & WIPED_BLOOM_MASK;
         let h2 = (u16::from_le_bytes([b[6], b[7]]) as usize) & WIPED_BLOOM_MASK;
+        (h1, h2)
+    }
+
+    #[inline]
+    fn storage_owner_positions(a: AccountHash) -> (usize, usize) {
+        let b = a.0.as_bytes();
+        let h1 = (u16::from_le_bytes([b[8], b[9]]) as usize) & STOR_OWNER_BLOOM_MASK;
+        let h2 = (u16::from_le_bytes([b[10], b[11]]) as usize) & STOR_OWNER_BLOOM_MASK;
         (h1, h2)
     }
 
@@ -392,6 +409,17 @@ impl OverlayBloom {
         let (h1, h2) = Self::acct_positions(a);
         self.acct_bits[h1 >> 6] |= 1u64 << (h1 & 63);
         self.acct_bits[h2 >> 6] |= 1u64 << (h2 & 63);
+        let b = a.0.as_bytes();
+        let b3 = ((b[0] as usize) << 4) | ((b[1] >> 4) as usize);
+        self.dirty_b3_mask[b3 >> 6] |= 1u64 << (b3 & 63);
+    }
+
+    #[inline]
+    fn insert_storage_owner(&mut self, a: AccountHash) {
+        self.has_storage_owners = true;
+        let (h1, h2) = Self::storage_owner_positions(a);
+        self.storage_owner_bits[h1 >> 6] |= 1u64 << (h1 & 63);
+        self.storage_owner_bits[h2 >> 6] |= 1u64 << (h2 & 63);
     }
 
     #[inline]
@@ -399,6 +427,7 @@ impl OverlayBloom {
         let (h1, h2) = Self::slot_positions(a, s);
         self.slot_bits[h1 >> 6] |= 1u64 << (h1 & 63);
         self.slot_bits[h2 >> 6] |= 1u64 << (h2 & 63);
+        self.insert_storage_owner(a);
     }
 
     #[inline]
@@ -407,6 +436,27 @@ impl OverlayBloom {
         let (h1, h2) = Self::wiped_positions(a);
         self.wiped_bits[h1 >> 6] |= 1u64 << (h1 & 63);
         self.wiped_bits[h2 >> 6] |= 1u64 << (h2 & 63);
+        self.insert_storage_owner(a);
+    }
+
+    /// Exact `O(1)` check for whether any account in `D = 3` bucket `b3` (`0..4096`) was modified
+    /// in the overlay(s) summarized by this bloom (0% false positives at `D = 3`!).
+    #[inline]
+    pub fn has_dirty_state_b3(&self, b3: usize) -> bool {
+        debug_assert!(b3 < 4096);
+        ((self.dirty_b3_mask[b3 >> 6] >> (b3 & 63)) & 1) != 0
+    }
+
+    /// `O(1)` check for whether `a` had ANY storage write, storage wipe, or account deletion in
+    /// the overlay(s) summarized by this bloom.
+    #[inline]
+    pub fn might_contain_storage_owner(&self, a: AccountHash) -> bool {
+        if !self.has_storage_owners {
+            return false;
+        }
+        let (h1, h2) = Self::storage_owner_positions(a);
+        ((self.storage_owner_bits[h1 >> 6] >> (h1 & 63)) & 1) != 0
+            && ((self.storage_owner_bits[h2 >> 6] >> (h2 & 63)) & 1) != 0
     }
 
     #[inline]
@@ -452,6 +502,23 @@ impl OverlayBloom {
                 .state_anchor_bits
                 .iter_mut()
                 .zip(other.state_anchor_bits.iter())
+            {
+                *dst |= src;
+            }
+        }
+        for (dst, &src) in self
+            .dirty_b3_mask
+            .iter_mut()
+            .zip(other.dirty_b3_mask.iter())
+        {
+            *dst |= src;
+        }
+        if other.has_storage_owners {
+            self.has_storage_owners = true;
+            for (dst, &src) in self
+                .storage_owner_bits
+                .iter_mut()
+                .zip(other.storage_owner_bits.iter())
             {
                 *dst |= src;
             }

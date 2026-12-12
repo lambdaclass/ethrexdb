@@ -3897,3 +3897,241 @@ fn milestone42_total_parallelism_owned_split16_and_parallel_state_prep() {
     drop(db_ref);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone43_bloom_gated_prefix_merges_and_coloc_lower_bound() {
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m43-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_v6 = dir.join("v6_m43.dat");
+    let p_v4 = dir.join("v4_m43_ref.dat");
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .auto_checkpoint(false)
+        .async_checkpoint(false);
+
+    // Seed:
+    //  - 2 co-located contracts (`c_coloc_a`, `c_coloc_b`) each with slots across ALL 16 nibbles
+    //    (32 slots each -> CoLocated D=0 SplitBranch16 on 1 leaf page!) so non-contiguous dirty
+    //    nibble jumps (`0x1`, `0x7`, `0xE`) skip untouched nibbles `0x0`, `0x2..0x6`, `0x8..0xD`, `0xF`!
+    //  - 48 accounts under D=3 prefix `0x456` (CoLocated D=4 SplitBranch16 on 1 leaf page!)
+    //  - 16 untouched accounts under `0x789` (exercising Bloom-gated overlay skip!).
+    let c_coloc_a = test_acct("m43-coloc-a");
+    let c_coloc_b = test_acct("m43-coloc-b");
+    let mut bulk = Vec::new();
+    let mk_slots = |tag: &str| -> Vec<(SlotHash, U256)> {
+        let mut out = Vec::with_capacity(32);
+        for nib in 0..16u8 {
+            for k in 0..2u8 {
+                let mut raw = keccak256(format!("{tag}-{nib}-{k}").as_bytes()).0;
+                raw[0] = (nib << 4) | (k & 0x0F);
+                out.push((
+                    SlotHash(H256(raw)),
+                    U256::from_u64((nib as u64 + 1) * 100 + k as u64 + 1),
+                ));
+            }
+        }
+        out
+    };
+    let slots_a = mk_slots("m43-a");
+    let slots_b = mk_slots("m43-b");
+    for (a, sl) in [(c_coloc_a, slots_a.clone()), (c_coloc_b, slots_b.clone())] {
+        bulk.push((
+            a,
+            AccountState {
+                nonce: 1,
+                balance: U256::from_u64(5000),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            sl,
+        ));
+    }
+    let mut state_coloc = Vec::with_capacity(48);
+    for i in 0..48usize {
+        let mut raw = keccak256(format!("m43-state-coloc-{i}").as_bytes()).0;
+        raw[0] = 0x45;
+        raw[1] = 0x60;
+        raw[2] = (((i % 16) as u8) << 4) | (raw[2] & 0x0F);
+        let a = AccountHash(H256(raw));
+        state_coloc.push(a);
+        bulk.push((
+            a,
+            AccountState {
+                nonce: i as u64 + 1,
+                balance: U256::from_u64((i as u64 + 1) * 100),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            Vec::new(),
+        ));
+    }
+    let mut untouched = Vec::with_capacity(16);
+    for i in 0..16usize {
+        let mut raw = keccak256(format!("m43-untouched-{i}").as_bytes()).0;
+        raw[0] = 0x78;
+        raw[1] = 0x90 | ((i % 16) as u8);
+        let a = AccountHash(H256(raw));
+        untouched.push(a);
+        bulk.push((
+            a,
+            AccountState {
+                nonce: 1,
+                balance: U256::from_u64(999),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            Vec::new(),
+        ));
+    }
+    bulk.sort_by_key(|(a, _, _)| *a);
+
+    let (db, _, r6) = Database::bulk_load_v6_streaming(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_v6).unwrap()),
+        cfg,
+        0,
+        keccak256(b"m43-genesis"),
+        BulkConfig::default(),
+        bulk.clone().into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    let (db_ref, _, r4) = Database::bulk_load_v4_streaming(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_v4).unwrap()),
+        cfg,
+        0,
+        keccak256(b"m43-genesis"),
+        BulkConfig::default(),
+        bulk.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(r6, r4);
+
+    // Commit 10 uncheckpointed blocks building deep overlay stacks:
+    //  - non-contiguous dirty nibbles (0x1, 0x7, 0xE) on co-located contracts & state bucket
+    //  - wipe + recreate on `c_coloc_b` at blk 5, delete + recreate at blk 7
+    //  - historical `At::Block` proof check at blk 4 while tip is at blk 10 (tests `overlay_end < tip`!)
+    let mut blk4_hash = H256::ZERO;
+    for blk in 1..=10u64 {
+        let p = db.head_block();
+        let pr = db_ref.head_block();
+        let bh = keccak256(format!("m43-blk-{blk}").as_bytes());
+        if blk == 4 {
+            blk4_hash = bh;
+        }
+        let mut accts = Vec::new();
+        let mut stor = Vec::new();
+        let mut wiped = Vec::new();
+
+        // Non-contiguous nibbles 0x1 & 0xE on `c_coloc_a` (`len <= 2` triggers `D=0` co-located
+        // single-descent `load_colocated_storage_leaf_bundle` lower_bound jump!):
+        let a_muts: Vec<(SlotHash, Option<U256>)> = [1usize, 14]
+            .into_iter()
+            .map(|nib| {
+                let (sh, _) = slots_a[nib * 2];
+                let v = if blk % 4 == 0 && nib == 1 {
+                    None
+                } else {
+                    Some(U256::from_u64(blk * 10_000 + nib as u64))
+                };
+                (sh, v)
+            })
+            .collect();
+        stor.push((c_coloc_a, a_muts));
+
+        if blk == 5 {
+            wiped.push(c_coloc_b);
+            stor.push((c_coloc_b, vec![(slots_b[4].0, Some(U256::from_u64(5555)))]));
+        } else if blk == 7 {
+            accts.push((c_coloc_b, None));
+        } else if blk == 8 {
+            accts.push((
+                c_coloc_b,
+                Some(AccountState {
+                    nonce: 88,
+                    balance: U256::from_u64(8888),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            ));
+            stor.push((c_coloc_b, vec![(slots_b[20].0, Some(U256::from_u64(8888)))]));
+        } else if blk >= 9 {
+            stor.push((
+                c_coloc_b,
+                vec![(slots_b[2].0, Some(U256::from_u64(blk * 99)))],
+            ));
+        }
+
+        // Non-contiguous nibbles 0x1, 0x7, 0xE on `state_coloc` (D=3 bucket 0x456):
+        for nib in [1usize, 7, 14] {
+            accts.push((
+                state_coloc[nib],
+                Some(AccountState {
+                    nonce: blk * 10 + nib as u64,
+                    balance: U256::from_u64(blk * 1000 + nib as u64),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            ));
+        }
+        // Touch `untouched[0]` only on blk 10 (after 9 overlays with zero touches in `0x789`!).
+        if blk == 10 {
+            accts.push((
+                untouched[0],
+                Some(AccountState {
+                    nonce: 99,
+                    balance: U256::from_u64(12345),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            ));
+        }
+
+        let mut sess = db.begin_v2_block_session(p, blk, bh).unwrap();
+        sess.submit_account_deltas(&accts);
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent: p,
+                block_number: blk,
+                block_hash: bh,
+                accounts: accts.clone(),
+                storage: stor.clone(),
+                wiped_storages: wiped.clone(),
+            })
+            .unwrap();
+        let rec_ref = db_ref
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: pr,
+                block_number: blk,
+                block_hash: bh,
+                accounts: accts,
+                storage: stor,
+                wiped_storages: wiped,
+            })
+            .unwrap();
+        assert_eq!(rec.state_root, rec_ref.state_root, "m43 blk {blk} root mismatch");
+    }
+
+    // Historical `At::BlockHash(blk4_hash)` snapshot (`overlay_end < published.tip`) proof parity!
+    let snap4_v6 = db.begin_read(At::BlockHash(blk4_hash)).unwrap();
+    let snap4_v4 = db_ref.begin_read(At::BlockHash(blk4_hash)).unwrap();
+    let proof4_v6 = snap4_v6
+        .get_proof_v6(c_coloc_b, &[slots_b[4].0, slots_b[20].0])
+        .unwrap();
+    let proof4_v4 = snap4_v4
+        .get_proof_v4(c_coloc_b, &[slots_b[4].0, slots_b[20].0])
+        .unwrap();
+    assert_eq!(proof4_v6.account, proof4_v4.account);
+    assert_eq!(proof4_v6.storage_proofs, proof4_v4.storage_proofs);
+    drop(snap4_v6);
+    drop(snap4_v4);
+
+    let head = db.head_block();
+    db.checkpoint_through(head.hash).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), head.state_root);
+    assert_eq!(db.scrub_all_pages().unwrap().state_root, head.state_root);
+    assert_v6_anchor_invariants(&db, "m43 final");
+    db.shutdown().unwrap();
+    drop(db);
+    db_ref.shutdown().unwrap();
+    drop(db_ref);
+    let _ = std::fs::remove_dir_all(&dir);
+}

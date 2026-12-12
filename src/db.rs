@@ -5499,11 +5499,15 @@ impl Database {
             // Phase 2: Normalize diff OUTSIDE `pub_lock` so cold parent reads never stall
             // concurrent `rollback()` or post-barrier checkpoint publication!
             if let Some((snap_head, snap)) = parent_snap {
-                let norm = if reconcile_mpt {
+                let mut norm = if reconcile_mpt {
                     normalize_diff(&diff, &snap, false)?
                 } else {
                     normalize_diff_prevalidated(&diff, &snap, false)?
                 };
+                if self.inner.format_major >= FORMAT_MAJOR_V2 {
+                    norm.build_range_indexes();
+                    norm.approx_bytes = norm.estimate_bytes();
+                }
                 if budget > 0 && norm.approx_bytes > budget {
                     return Err(DbError::Ring(RingError::OverlayBudgetExceeded {
                         used: norm.approx_bytes,
@@ -7950,6 +7954,18 @@ impl ReadSnapshot {
     #[inline]
     fn overlays(&self) -> &[Arc<CommitOverlay>] {
         &self.published.overlays[..self.overlay_end]
+    }
+
+    /// Cumulative Bloom filter valid strictly when this snapshot views the full published tip
+    /// (`overlay_end == published.tip`), preventing stale bits from later overlays from leaking
+    /// into historical snapshots.
+    #[inline]
+    fn cumulative_bloom(&self) -> Option<&OverlayBloom> {
+        if self.overlay_end == self.published.tip {
+            self.published.bloom.as_deref()
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -11407,11 +11423,19 @@ fn merge_preloaded_storage_prefix_with_scratch<R>(
         sc.base_slots.extend_from_slice(preloaded_base);
 
         let overlays = snap.overlays();
-        if !overlays.is_empty() {
+        if !overlays.is_empty()
+            && snap
+                .cumulative_bloom()
+                .is_none_or(|b| b.might_contain_storage_owner(acct))
+        {
             sc.ov_slot_map.clear();
             for layer in overlays {
-                if layer.wiped_owners.contains_key(&acct)
-                    || matches!(layer.accounts.get(&acct), Some(None))
+                if !layer.bloom.might_contain_storage_owner(acct) {
+                    continue;
+                }
+                if layer.bloom.might_contain_wiped(acct)
+                    && (layer.wiped_owners.contains_key(&acct)
+                        || matches!(layer.accounts.get(&acct), Some(None)))
                 {
                     sc.base_slots.clear();
                     sc.ov_slot_map.clear();
@@ -11470,9 +11494,20 @@ fn merge_preloaded_state_prefix_with_scratch<R>(
         sc.base_accts.extend_from_slice(preloaded_base);
 
         let overlays = snap.overlays();
-        if !overlays.is_empty() {
+        let b3_gate = (prefix.len() >= 3).then(|| bucket_index_from_path(&prefix, 3));
+        if !overlays.is_empty()
+            && match (b3_gate, snap.cumulative_bloom()) {
+                (Some(b3), Some(cum)) => cum.has_dirty_state_b3(b3),
+                _ => true,
+            }
+        {
             sc.ov_acct_map.clear();
             for layer in overlays {
+                if let Some(b3) = b3_gate
+                    && !layer.bloom.has_dirty_state_b3(b3)
+                {
+                    continue;
+                }
                 for &(p, st_opt) in layer.accounts_in_prefix(&prefix) {
                     sc.ov_acct_map.insert(p, st_opt);
                 }
@@ -11522,7 +11557,6 @@ fn load_colocated_storage_leaf_bundle(
     prefix: NibblePath,
     dirty_slices: &[(usize, NibblePath, usize, usize)],
 ) -> Result<ColocStorageBundle> {
-    let depth = prefix.len();
     let anchor_key =
         DbKey::storage_merkle_anchor(acct, prefix).expect("valid v6 colocated storage anchor");
     let res: Result<ColocStorageBundle> = tree::visit_leaf_for_key_with_jump_pinned(
@@ -11557,7 +11591,6 @@ fn load_colocated_storage_leaf_bundle(
                 return Ok((None, 0u16, Vec::new()));
             }
             let mut contained_mask = 0u16;
-            let mut max_hi: Option<DbKey> = None;
             if let Some(inline) = anchor.inline_children() {
                 let last_key = view.key_at(len - 1);
                 for &(nib, child_prefix, _, _) in dirty_slices {
@@ -11568,9 +11601,6 @@ fn load_colocated_storage_leaf_bundle(
                         let (_, child_hi) = storage_prefix_bounds(acct, child_prefix);
                         if last_key > child_hi {
                             contained_mask |= 1u16 << nib;
-                            if max_hi.is_none_or(|m| child_hi > m) {
-                                max_hi = Some(child_hi);
-                            }
                         }
                     }
                 }
@@ -11578,32 +11608,41 @@ fn load_colocated_storage_leaf_bundle(
             if contained_mask == 0 {
                 return Ok((Some(anchor), 0u16, Vec::new()));
             }
-            let limit_hi = max_hi.expect("contained_mask != 0 sets max_hi");
+            // Milestone 43: Jump straight to each dirty nibble via `view.lower_bound(&child_lo)`
+            // instead of linearly decoding `DataV5` keys across untouched sibling nibbles!
+            // `trailing_zeros()` visits set nibbles in strictly ascending `0..15` order, so
+            // `base_slots` remains strictly sorted by `NibblePath`.
             let mut base_slots: Vec<(NibblePath, U256)> = Vec::new();
             let mut decode_err: Option<DbError> = None;
-            for i in (start_i + 1)..len {
-                if view.entry_tag(i) != KeyTag::FlatStorage {
-                    continue;
-                }
-                let k = view.key_at(i);
-                if k > limit_hi {
-                    break;
-                }
-                let nib = k.path.get(64 + depth) as usize;
-                if (contained_mask & (1u16 << nib)) == 0 {
-                    continue;
-                }
-                view.with_value_at(i, |v| match FlatStorageRow::decode(v) {
-                    Ok(row) => {
-                        if row.storage_generation == expected_gen {
-                            base_slots.push((k.path.slice(64, 128), row.value));
+            let mut scan_floor = start_i + 1;
+            let mut rem_mask = contained_mask;
+            while rem_mask != 0 {
+                let nib = rem_mask.trailing_zeros() as usize;
+                rem_mask &= rem_mask - 1;
+                let child_prefix = push_nibble(prefix, nib as u8);
+                let (child_lo, child_hi) = storage_prefix_bounds(acct, child_prefix);
+                let mut i = view.lower_bound(&child_lo).max(scan_floor);
+                while i < len {
+                    let k = view.key_at(i);
+                    if k > child_hi {
+                        break;
+                    }
+                    if k.tag == KeyTag::FlatStorage {
+                        view.with_value_at(i, |v| match FlatStorageRow::decode(v) {
+                            Ok(row) => {
+                                if row.storage_generation == expected_gen {
+                                    base_slots.push((k.path.slice(64, 128), row.value));
+                                }
+                            }
+                            Err(e) => decode_err = Some(DbError::from(e)),
+                        });
+                        if let Some(e) = decode_err {
+                            return Err(e);
                         }
                     }
-                    Err(e) => decode_err = Some(DbError::from(e)),
-                });
-                if let Some(e) = decode_err {
-                    return Err(e);
+                    i += 1;
                 }
+                scan_floor = i;
             }
             Ok((Some(anchor), contained_mask, base_slots))
         },
@@ -11620,7 +11659,6 @@ fn load_colocated_state_leaf_bundle(
     prefix: NibblePath,
     dirty_slices: &[(usize, NibblePath, usize, usize)],
 ) -> Result<ColocStateBundle> {
-    let depth = prefix.len();
     let anchor_key = DbKey::state_merkle_anchor(prefix).expect("valid v6 colocated state anchor");
     let res: Result<ColocStateBundle> = tree::visit_leaf_for_key_with_jump_pinned(
         snap.published.disk.physical_root,
@@ -11646,7 +11684,6 @@ fn load_colocated_state_leaf_bundle(
                 SubtreeSummary::decode_for_format(b, true).map_err(DbError::from)
             })?;
             let mut contained_mask = 0u16;
-            let mut max_hi: Option<DbKey> = None;
             if let Some(inline) = anchor.inline_children() {
                 let last_key = view.key_at(len - 1);
                 for &(nib, child_prefix, _, _) in dirty_slices {
@@ -11657,9 +11694,6 @@ fn load_colocated_state_leaf_bundle(
                         let (_, child_hi) = bucket_account_bounds(child_prefix);
                         if last_key > child_hi {
                             contained_mask |= 1u16 << nib;
-                            if max_hi.is_none_or(|m| child_hi > m) {
-                                max_hi = Some(child_hi);
-                            }
                         }
                     }
                 }
@@ -11667,30 +11701,35 @@ fn load_colocated_state_leaf_bundle(
             if contained_mask == 0 {
                 return Ok((Some(anchor), 0u16, Vec::new()));
             }
-            let limit_hi = max_hi.expect("contained_mask != 0 sets max_hi");
             let mut base_accts: Vec<(NibblePath, AccountState)> = Vec::new();
             let mut decode_err: Option<DbError> = None;
-            for i in (start_i + 1)..len {
-                if view.entry_tag(i) != KeyTag::FlatAccount {
-                    continue;
-                }
-                let k = view.key_at(i);
-                if k > limit_hi {
-                    break;
-                }
-                let nib = k.path.get(depth) as usize;
-                if (contained_mask & (1u16 << nib)) == 0 {
-                    continue;
-                }
-                view.with_value_at(i, |v| match FlatAccountRow::decode_for_format(v, true) {
-                    Ok((row, _)) => {
-                        base_accts.push((k.path, row.account));
+            let mut scan_floor = start_i + 1;
+            let mut rem_mask = contained_mask;
+            while rem_mask != 0 {
+                let nib = rem_mask.trailing_zeros() as usize;
+                rem_mask &= rem_mask - 1;
+                let child_prefix = push_nibble(prefix, nib as u8);
+                let (child_lo, child_hi) = bucket_account_bounds(child_prefix);
+                let mut i = view.lower_bound(&child_lo).max(scan_floor);
+                while i < len {
+                    let k = view.key_at(i);
+                    if k > child_hi {
+                        break;
                     }
-                    Err(e) => decode_err = Some(DbError::from(e)),
-                });
-                if let Some(e) = decode_err {
-                    return Err(e);
+                    if k.tag == KeyTag::FlatAccount {
+                        view.with_value_at(i, |v| match FlatAccountRow::decode_for_format(v, true) {
+                            Ok((row, _)) => {
+                                base_accts.push((k.path, row.account));
+                            }
+                            Err(e) => decode_err = Some(DbError::from(e)),
+                        });
+                        if let Some(e) = decode_err {
+                            return Err(e);
+                        }
+                    }
+                    i += 1;
                 }
+                scan_floor = i;
             }
             Ok((Some(anchor), contained_mask, base_accts))
         },
@@ -11739,11 +11778,19 @@ fn scan_and_merge_storage_prefix_with_scratch<R>(
         }
 
         let overlays = snap.overlays();
-        if !overlays.is_empty() {
+        if !overlays.is_empty()
+            && snap
+                .cumulative_bloom()
+                .is_none_or(|b| b.might_contain_storage_owner(acct))
+        {
             sc.ov_slot_map.clear();
             for layer in overlays {
-                if layer.wiped_owners.contains_key(&acct)
-                    || matches!(layer.accounts.get(&acct), Some(None))
+                if !layer.bloom.might_contain_storage_owner(acct) {
+                    continue;
+                }
+                if layer.bloom.might_contain_wiped(acct)
+                    && (layer.wiped_owners.contains_key(&acct)
+                        || matches!(layer.accounts.get(&acct), Some(None)))
                 {
                     sc.base_slots.clear();
                     sc.ov_slot_map.clear();
@@ -11824,9 +11871,20 @@ fn scan_and_merge_state_prefix_with_scratch<R>(
         }
 
         let overlays = snap.overlays();
-        if !overlays.is_empty() {
+        let b3_gate = (prefix.len() >= 3).then(|| bucket_index_from_path(&prefix, 3));
+        if !overlays.is_empty()
+            && match (b3_gate, snap.cumulative_bloom()) {
+                (Some(b3), Some(cum)) => cum.has_dirty_state_b3(b3),
+                _ => true,
+            }
+        {
             sc.ov_acct_map.clear();
             for layer in overlays {
+                if let Some(b3) = b3_gate
+                    && !layer.bloom.has_dirty_state_b3(b3)
+                {
+                    continue;
+                }
                 for &(p, st_opt) in layer.accounts_in_prefix(&prefix) {
                     sc.ov_acct_map.insert(p, st_opt);
                 }
@@ -19022,7 +19080,11 @@ fn build_v2_inline_merkle_overlay(
         (AccountHash, NibblePath),
         Option<Vec<u8>>,
         FastBuildHasher,
-    > = HashMap::with_hasher(FastBuildHasher);
+    > = if snap.is_format_v6() && stor_acct_hint > 0 {
+        HashMap::with_capacity_and_hasher(stor_acct_hint.min(512), FastBuildHasher)
+    } else {
+        HashMap::with_hasher(FastBuildHasher)
+    };
     let mut overlay_account_anchor_locs: HashMap<AccountHash, StorageAnchorLoc, FastBuildHasher> =
         if snap.is_format_v6() {
             HashMap::with_capacity_and_hasher(all_touched_vec.len(), FastBuildHasher)
@@ -22220,18 +22282,38 @@ fn build_v2_inline_merkle_overlay(
     );
     let t_publish = std::time::Instant::now();
 
+    let mut state_non_coloc_cnt = 0usize;
+    let mut state_coloc_cnt = 0usize;
+    let mut state_d4_decoded_cnt = 0usize;
+    for (_, _, anchors) in ready_results.iter().chain(recomputed.iter()) {
+        for delta in anchors {
+            if delta.colocated {
+                state_coloc_cnt += 1;
+            } else {
+                state_non_coloc_cnt += 1;
+                if delta.prefix.len() >= 4 && delta.value.is_some() && delta.decoded.is_some() {
+                    state_d4_decoded_cnt += 1;
+                }
+            }
+        }
+    }
     let mut overlay_state_anchors: HashMap<NibblePath, Option<Vec<u8>>, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(dirty_bucket_count * 2, FastBuildHasher);
+        HashMap::with_capacity_and_hasher(state_non_coloc_cnt, FastBuildHasher);
     // Milestone 37: Only store `D >= 4` decoded state anchors (`D = 3` is already in
     // `state_anchors_l3` and never looked up via `state_anchors_decoded`, cutting `pub_us`
     // inserts & retained HashMap overhead by ~85%!).
     let mut overlay_state_anchors_decoded: HashMap<NibblePath, SubtreeSummary, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher((dirty_bucket_count / 4).max(16), FastBuildHasher);
+        HashMap::with_capacity_and_hasher(state_d4_decoded_cnt, FastBuildHasher);
     let mut overlay_state_anchors_colocated: HashMap<
         NibblePath,
         Option<Vec<u8>>,
         FastBuildHasher,
-    > = HashMap::with_hasher(FastBuildHasher);
+    > = HashMap::with_capacity_and_hasher(state_coloc_cnt, FastBuildHasher);
+    if overlay_storage_anchors_colocated.is_empty()
+        && overlay_storage_anchors_colocated.capacity() > 0
+    {
+        overlay_storage_anchors_colocated.shrink_to_fit();
+    }
     let mut state_anchors_l3: Vec<(usize, SubtreeSummary)> =
         Vec::with_capacity(dirty_bucket_count);
 

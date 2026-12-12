@@ -198,6 +198,35 @@ This eliminates ~50% of storage-engine surface area while delivering ~95% of the
 - [x] **Zero-Downtime Tooling:** [x] Online MVCC hot backup/snapshot (`Database::snapshot_to_file` / `ethrexdb-snapshot`, `src/bin/ethrexdb-snapshot.rs`), [x] streaming O(height)-RAM DB version migration (`Database::migrate_to_v5` / `ethrexdb-migrate`, `src/bin/ethrexdb-migrate.rs`), [x] `ethrexdb-filter` parallel `.sflt` builder/verifier CLI (`src/bin/ethrexdb-filter.rs`), [x] `ethrexdb-verify` parallel offline integrity scrubber CLI (`src/bin/ethrexdb-verify.rs`), and [x] incremental idle-slot CRC32C scrubber (`Database::scrub_page_range`).
 - [ ] **Glamsterdam / BAL & Gigagas Tuning:** Parallel BAL-driven multi-page `io_uring` prefetch + lock-free parallel state-root commits targeting `100–1000 Mgas/s` sustained throughput with flat `p99` latency.
 
+### Priorities after a sustained lead over RocksDB
+
+Start both tracks in parallel once ethrexdb is materially faster than tuned RocksDB in steady state. Demonstrate a repeatable margin beyond run-to-run variation on long mainnet replays across both six-core and sixteen-core profiles. Match hardware, memory limits, validation and durability. Report cold startup separately and check p99, checkpoint lag and memory growth across many checkpoints. Continue required protocol support and correctness fixes throughout.
+
+#### Plan a whole block from its Block-Level Access List
+
+Treat each [EIP-7928 Block-Level Access List (BAL)](https://eips.ethereum.org/EIPS/eip-7928) as input to one physical execution plan shared by ethrex and ethrexdb. Extend the existing `prefetch_block_access_hints`, `warm_batch_cancellable` and optimistic BAL state-root paths. The goal is to overlap storage and hashing with execution and shrink the work left after the final transaction.
+
+- [ ] **Resolve and deduplicate reads.** Pin the parent snapshot, resolve overlays and owner generations, then map accounts, slots, code and Merkle anchors to pages. Coalesce requests by physical page identity as each tree level becomes known. Issue bounded parallel `io_uring` batches and let consumers start as soon as their inputs are ready.
+- [ ] **Schedule validation and hashing.** Use indexed changes to prepare transaction pre-states and partition validation work in ethrex. Read-only slot entries lack per-transaction indices, so do not infer a complete dependency graph from the BAL. In ethrexdb, prepare dirty storage branches and their dependent account and state hashes. Share resolved pre-state paths with optional witness generation and verify witness replay against the parent root.
+- [ ] **Keep speculative work isolated.** Bound planning memory and I/O. Discard stale plans on parent changes. Check the BAL commitment and structure, independently execute and validate accesses and changes, and verify receipts and the state root before publication. Preserve invalid-block rejection and the existing path for blocks without a BAL.
+- [ ] **Measure incremental benefit.** Compare the current BAL path, planned I/O alone and the full planner on identical warm and cold replays. Track end-to-end validation, outstanding Merkle work at execution end, physical reads, duplicate requests, peak RSS and p99. Require equivalent acceptance, rejection and outputs, including after reorgs. Test shared hot slots, disjoint reads and long dependency chains.
+
+Research to apply here includes [RainBlock](https://www.usenix.org/conference/atc21/presentation/ponnapalli) for separating state retrieval from execution, the [BAL devnet benchmark](https://notes.ethereum.org/rAipT2luQEOUV8pnJlD5Gg) for workload selection and the [EthPandaOps tracing proposal](https://notes.ethereum.org/@ethpandaops/bal-otel) for measuring overlap.
+
+#### Formally verify storage primitives
+
+Complement the [six TLA+ models](specs/README.md), crash tests and simulations with machine-checked proofs. Start with pure Merkle updates and overlay semantics. Pilot [Verus](https://verus-lang.github.io/verus/guide/) on the Rust implementation or Lean with an explicit refinement proof connecting the implementation to the model.
+
+- [ ] **Merkle updates.** Prove that applying ordered writes and deletes to a valid parent incrementally yields the same Ethereum root as rebuilding the canonical trie from the resulting state. Cover path compression, branch collapse on deletion and the RLP boundary between inline and hashed children.
+- [ ] **Overlay merging.** Prove that reading the merged overlay over a base snapshot gives the same result as applying each overlay in order, including repeated writes and tombstones.
+- [ ] **Storage wipes.** Prove that a wipe followed by account recreation cannot expose slots from an earlier generation in the new snapshot.
+- [ ] **Epoch allocation.** Prove that pages reachable from live snapshots or required recovery roots cannot be reclaimed.
+- [ ] **Checkpoint publication.** Prove that readers see a consistent snapshot across a root switch and that recovery selects a complete durable state under the stated crash model.
+- [ ] **Page encoding.** Prove that decoding the encoding of each valid page preserves its logical contents.
+- [ ] **Speculative computation.** Prove that every accepted result agrees with canonical computation for the validated parent and ordered inputs.
+
+Replay proofs in CI and document the exact Rust functions covered, trusted assumptions and unverified boundaries. For persistence, evaluate [PoWER (OSDI 2025)](https://www.usenix.org/conference/osdi25/presentation/leblanc) as a way to require that each write preserve recoverability. Model ethrexdb’s own sync barriers, torn writes and storage faults explicitly.
+
 ---
 
 ## Expected Performance Trajectory

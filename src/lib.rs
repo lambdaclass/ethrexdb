@@ -36,10 +36,10 @@ pub use cache::{
 pub use code_slab::{CodeScrubReport, CodeSlab, CodeSlabStats};
 pub use codec::{AccountState, CodecError, NodeKind, NodeValue, StorageAnchorLoc};
 pub use db::{
-    AccountStorageDelta, At, Batch, BulkFlatAccount, Config, Database, DbError, Durable,
-    FlatBlockUpdate, MigrateReport, PrewarmStats, ReadSnapshot, Result, ScrubRangeReport,
-    ScrubReport, SnapshotReport, V2BlockCommitSession, V2CommitReceipt, V2SessionPrefetchHandle,
-    V2SessionTelemetry, Visible, WarmBatchReport,
+    AccountStorageDelta, At, Batch, BranchError, BranchLimits, BulkFlatAccount, Config, Database,
+    DbError, Durable, FlatBlockUpdate, MigrateReport, PrewarmStats, ReadSnapshot, Result,
+    ScrubRangeReport, ScrubReport, SnapshotReport, StateBranch, V2BlockCommitSession,
+    V2CommitReceipt, V2SessionPrefetchHandle, V2SessionTelemetry, Visible, WarmBatchReport,
 };
 pub use diff::{DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key};
 pub use ethrex_adapter::{

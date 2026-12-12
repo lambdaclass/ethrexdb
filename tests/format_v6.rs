@@ -1207,3 +1207,207 @@ fn milestone26b_astra_p2_hardening_regression() {
     db.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone27_zero_copy_decode_sharded_session_and_simd_branches() {
+    use ethrexdb::merkle_v2::{
+        compute_root_from_sorted_accounts, compute_root_from_sorted_slots,
+        compute_summary_from_sorted_flat,
+    };
+
+    // 1. Verify AVX-512/AVX2 batched pure-leaf child branch hashing matches exact flat reference
+    //    across n = 2..=96 accounts & storage slots (covering pure-leaf, nested, inline <32B, and
+    //    shared-prefix extension nodes!).
+    for n in [2usize, 3, 5, 16, 24, 48, 64, 96] {
+        let mut slots: Vec<(NibblePath, U256)> = (0..n)
+            .map(|i| {
+                let h = keccak256(&format!("m27-slot-{n}-{i}").into_bytes());
+                (NibblePath::from_h256(&h), U256::from_u64((i as u64) + 1))
+            })
+            .collect();
+        slots.sort_unstable_by_key(|(p, _)| *p);
+        let fast_root = compute_root_from_sorted_slots(&slots);
+        let flat_entries: Vec<(NibblePath, Vec<u8>)> = slots
+            .iter()
+            .map(|(p, v)| {
+                let mut rlp = Vec::new();
+                ethrexdb::codec::rlp_encode_u256(v, &mut rlp);
+                (*p, rlp)
+            })
+            .collect();
+        let ref_root = compute_summary_from_sorted_flat(&flat_entries).to_root_hash();
+        assert_eq!(fast_root, ref_root, "slot SIMD branch mismatch for n={n}");
+
+        let mut accts: Vec<(NibblePath, AccountState)> = (0..n)
+            .map(|i| {
+                let h = keccak256(&format!("m27-acct-{n}-{i}").into_bytes());
+                let st = AccountState {
+                    nonce: i as u64,
+                    balance: U256::from_u64((i as u64) * 1000 + 7),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                };
+                (NibblePath::from_h256(&h), st)
+            })
+            .collect();
+        accts.sort_unstable_by_key(|(p, _)| *p);
+        let fast_aroot = compute_root_from_sorted_accounts(&accts);
+        let flat_accts: Vec<(NibblePath, Vec<u8>)> = accts
+            .iter()
+            .map(|(p, a)| (*p, a.encode_rlp()))
+            .collect();
+        let ref_aroot = compute_summary_from_sorted_flat(&flat_accts).to_root_hash();
+        assert_eq!(fast_aroot, ref_aroot, "acct SIMD branch mismatch for n={n}");
+    }
+
+    // 2. Verify zero-merge sharded `SpeculativeBundle` + parallel `v6_coloc_phys_keys` + batched
+    //    `split_accums` across 48 co-located & mega contracts + 128 EOAs spanning all 4 shards!
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m27-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let v6_path = dir.join("v6_m27.dat");
+    let store = Arc::new(ethrexdb::PosixFileStore::create_new(&v6_path).unwrap());
+    let db = Database::create_v6(
+        store,
+        Config::default()
+            .cache_bytes(16 * 1024 * 1024)
+            .auto_checkpoint(true)
+            .async_checkpoint(true)
+            .checkpoint_lag(2),
+        ethrexdb::BlockId {
+            number: 0,
+            hash: keccak256(b"m27-genesis"),
+            state_root: EMPTY_TRIE_HASH,
+        },
+    )
+    .unwrap();
+
+    // Seed 40 co-located contracts (36 slots each) + 8 mega contracts (300 slots each) + 128 EOAs.
+    let mut seed_accts = Vec::new();
+    let mut seed_storage = Vec::new();
+    let mut coloc_contracts = Vec::new();
+    let mut mega_contracts = Vec::new();
+    for i in 0..40usize {
+        let a = test_acct(&format!("m27-coloc-{i}"));
+        coloc_contracts.push(a);
+        seed_accts.push((
+            a,
+            Some(AccountState {
+                nonce: 1,
+                balance: U256::from_u64(i as u64 + 10),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+        let slots: Vec<(SlotHash, Option<U256>)> = (0..36usize)
+            .map(|s| (test_slot(&format!("m27-c-{i}-{s}")), Some(U256::from_u64(s as u64 + 1))))
+            .collect();
+        seed_storage.push((a, slots));
+    }
+    for i in 0..8usize {
+        let a = test_acct(&format!("m27-mega-{i}"));
+        mega_contracts.push(a);
+        seed_accts.push((
+            a,
+            Some(AccountState {
+                nonce: 2,
+                balance: U256::from_u64(i as u64 + 100),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+        let slots: Vec<(SlotHash, Option<U256>)> = (0..300usize)
+            .map(|s| (test_slot(&format!("m27-m-{i}-{s}")), Some(U256::from_u64(s as u64 + 1))))
+            .collect();
+        seed_storage.push((a, slots));
+    }
+    for i in 0..128usize {
+        let a = test_acct(&format!("m27-eoa-{i}"));
+        seed_accts.push((
+            a,
+            Some(AccountState {
+                nonce: i as u64,
+                balance: U256::from_u64(i as u64 * 17 + 1),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+    }
+    let p0 = db.head_block();
+    let h1 = keccak256(b"m27-blk1");
+    let r1 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: p0,
+            block_number: 1,
+            block_hash: h1,
+            accounts: seed_accts,
+            storage: seed_storage,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db.checkpoint_through(h1).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), r1.state_root);
+
+    // Block 2..=5 via `V2BlockCommitSession` exercising all 4 disjoint shards, parallel
+    // `v6_coloc_phys_keys` (>= 32 keys), batched `split_accums` (>= 3 mega contracts), and
+    // zero-copy `KvPageView::decode` on cold misses!
+    for blk in 2..=5u64 {
+        let parent = db.head_block();
+        let bh = keccak256(&format!("m27-blk-{blk}").into_bytes());
+        let mut sess = db.begin_v2_block_session(parent, blk, bh).unwrap();
+        let mut accts = Vec::new();
+        let mut storage = Vec::new();
+        for (i, &c) in coloc_contracts.iter().enumerate() {
+            let slot = test_slot(&format!("m27-c-{i}-{}", (blk as usize) % 36));
+            let val = Some(U256::from_u64(blk * 100 + i as u64));
+            if i % 2 == 0 {
+                sess.submit_storage_deltas(c, &[(slot, val)], false);
+            }
+            storage.push((c, vec![(slot, val)]));
+        }
+        for (i, &m) in mega_contracts.iter().enumerate() {
+            let slots: Vec<(SlotHash, Option<U256>)> = (0..4usize)
+                .map(|k| {
+                    (
+                        test_slot(&format!("m27-m-{i}-{}", (blk as usize * 7 + k * 53) % 300)),
+                        Some(U256::from_u64(blk * 1000 + k as u64 + 1)),
+                    )
+                })
+                .collect();
+            if i % 2 == 0 {
+                sess.submit_storage_deltas(m, &slots, false);
+            }
+            storage.push((m, slots));
+        }
+        for i in 0..32usize {
+            let a = test_acct(&format!("m27-eoa-{}", (blk as usize * 13 + i) % 128));
+            let st = AccountState {
+                nonce: blk + i as u64,
+                balance: U256::from_u64(blk * 999 + i as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            accts.push((a, Some(st)));
+        }
+        sess.submit_account_deltas(&accts[..16]);
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bh,
+                accounts: accts,
+                storage,
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(db.head_block().state_root, rec.state_root);
+    }
+    let final_head = db.head_block();
+    db.checkpoint_through(final_head.hash).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), final_head.state_root);
+    let scrub = db.scrub_all_pages().expect("m27 scrub_all_pages");
+    assert_eq!(scrub.state_root, final_head.state_root);
+    assert!(scrub.merkle_anchors_verified > 0);
+    assert_v6_anchor_invariants(&db, "m27 final");
+    db.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

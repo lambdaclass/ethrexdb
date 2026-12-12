@@ -2165,15 +2165,29 @@ impl<'a> CowTx<'a> {
                     PageKind::Data | PageKind::DataV5 => MutableNode::Data {
                         entries: view.to_data_entries(),
                     },
-                    PageKind::Branch | PageKind::BranchV3 => MutableNode::Branch {
-                        level: view.header.tree_level,
-                        leftmost: NodeHandle::Committed(view.header.aux_ref),
-                        entries: view
-                            .to_branch_entries()
-                            .into_iter()
-                            .map(|(k, r)| (k, NodeHandle::Committed(r)))
-                            .collect(),
-                    },
+                    PageKind::Branch | PageKind::BranchV3 => {
+                        if view.header.aux_ref.id >= self.max_next_id {
+                            return Err(TreeError::Page(PageError::PageRefOutOfBounds {
+                                page_ref: view.header.aux_ref,
+                                next_id: self.max_next_id,
+                            }));
+                        }
+                        let mut branch_entries = Vec::with_capacity(view.len());
+                        for (k, r) in view.to_branch_entries() {
+                            if r.id >= self.max_next_id {
+                                return Err(TreeError::Page(PageError::PageRefOutOfBounds {
+                                    page_ref: r,
+                                    next_id: self.max_next_id,
+                                }));
+                            }
+                            branch_entries.push((k, NodeHandle::Committed(r)));
+                        }
+                        MutableNode::Branch {
+                            level: view.header.tree_level,
+                            leftmost: NodeHandle::Committed(view.header.aux_ref),
+                            entries: branch_entries,
+                        }
+                    }
                     other => {
                         return Err(TreeError::Page(PageError::UnexpectedKind {
                             expected: PageKind::Data,
@@ -2205,8 +2219,7 @@ impl<'a> CowTx<'a> {
             }
             NodeHandle::Committed(page_ref) => {
                 let page = self.read_committed(page_ref)?;
-                let view =
-                    KvPageView::decode(&page, Some(page_ref), None, Some(self.max_next_id))?;
+                let view = KvPageView::from_verified_cached_checked(&page, page_ref)?;
                 self.retired_pages.push(page_ref.id);
                 if view.is_branch() {
                     self.retire_subtree(NodeHandle::Committed(view.header.aux_ref))?;
@@ -2231,7 +2244,7 @@ impl<'a> CowTx<'a> {
             NodeHandle::Dirty(sid) => matches!(self.scratch[sid], Some(MutableNode::Branch { .. })),
             NodeHandle::Committed(r) => {
                 let page = self.read_committed(r)?;
-                let view = KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
+                let view = KvPageView::from_verified_cached_checked(&page, r)?;
                 view.is_branch()
             }
         };
@@ -2243,8 +2256,7 @@ impl<'a> CowTx<'a> {
                     // Check if key actually exists before dirtying a committed leaf!
                     if let NodeHandle::Committed(r) = handle {
                         let page = self.read_committed(r)?;
-                        let view =
-                            KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
+                        let view = KvPageView::from_verified_cached_checked(&page, r)?;
                         if !view.is_data() {
                             return Err(TreeError::Page(PageError::UnexpectedKind {
                                 expected: PageKind::Data,
@@ -2403,7 +2415,7 @@ impl<'a> CowTx<'a> {
             NodeHandle::Dirty(sid) => matches!(self.scratch[sid], Some(MutableNode::Branch { .. })),
             NodeHandle::Committed(r) => {
                 let page = self.read_committed(r)?;
-                let view = KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
+                let view = KvPageView::from_verified_cached_checked(&page, r)?;
                 view.is_branch()
             }
         };
@@ -2413,8 +2425,7 @@ impl<'a> CowTx<'a> {
             let has_hit = match handle {
                 NodeHandle::Committed(r) => {
                     let page = self.read_committed(r)?;
-                    let view =
-                        KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
+                    let view = KvPageView::from_verified_cached_checked(&page, r)?;
                     if !view.is_data() {
                         return Err(TreeError::Page(PageError::UnexpectedKind {
                             expected: PageKind::Data,
@@ -2530,28 +2541,15 @@ impl<'a> CowTx<'a> {
             }
             NodeHandle::Committed(r) => {
                 let page = self.read_committed(r)?;
-                let view = KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
+                let view = KvPageView::from_verified_cached_checked(&page, r)?;
                 if !view.is_branch() {
                     return Err(TreeError::Page(PageError::UnexpectedKind {
                         expected: PageKind::Branch,
                         actual: view.header.kind,
                     }));
                 }
-                let mut lo = 0usize;
-                let mut hi = view.len();
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    if view.key_at(mid) <= *key {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                if lo == 0 {
-                    Ok((0, NodeHandle::Committed(view.header.aux_ref)))
-                } else {
-                    Ok((lo, NodeHandle::Committed(view.child_ref_at(lo - 1))))
-                }
+                let (idx, child_ref) = view.child_index_and_ref_for(key);
+                Ok((idx, NodeHandle::Committed(child_ref)))
             }
         }
     }
@@ -2572,7 +2570,7 @@ impl<'a> CowTx<'a> {
             }
             NodeHandle::Committed(r) => {
                 let page = self.read_committed(r)?;
-                let view = KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
+                let view = KvPageView::from_verified_cached_checked(&page, r)?;
                 if !view.is_branch() {
                     return Err(TreeError::Page(PageError::UnexpectedKind {
                         expected: PageKind::Branch,
@@ -2648,7 +2646,7 @@ impl<'a> CowTx<'a> {
             }),
             NodeHandle::Committed(r) => {
                 let page = self.read_committed(r)?;
-                let view = KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
+                let view = KvPageView::from_verified_cached_checked(&page, r)?;
                 Ok(view.is_data() && view.is_empty())
             }
         }
@@ -2662,7 +2660,7 @@ impl<'a> CowTx<'a> {
                 .is_underfull(self.compact_v3, self.compact_v5)),
             NodeHandle::Committed(r) => {
                 let page = self.read_committed(r)?;
-                let view = KvPageView::decode(&page, Some(r), None, Some(self.max_next_id))?;
+                let view = KvPageView::from_verified_cached_checked(&page, r)?;
                 Ok(view.occupied_bytes() < UNDERFLOW_THRESHOLD)
             }
         }
@@ -5556,8 +5554,9 @@ pub fn admit_missing_leaves(
             let verified: Result<Vec<VerifiedPageBatch>, TreeError> =
                 std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(threads);
+                    let mut inline_chunks = Vec::new();
                     for chunk in pairs.chunks(chunk_size) {
-                        handles.push(scope.spawn(move || -> Result<VerifiedPageBatch, TreeError> {
+                        let verify_chunk = move || -> Result<VerifiedPageBatch, TreeError> {
                             let mut ok_pages = Vec::with_capacity(chunk.len());
                             for (lref, outcome) in chunk {
                                 let page = match outcome {
@@ -5580,9 +5579,14 @@ pub fn admit_missing_leaves(
                                 ok_pages.push((*lref, page));
                             }
                             Ok(ok_pages)
-                        }));
+                        };
+                        match std::thread::Builder::new().spawn_scoped(scope, verify_chunk) {
+                            Ok(h) => handles.push(h),
+                            Err(_) => inline_chunks.push(verify_chunk()?),
+                        }
                     }
-                    let mut all = Vec::with_capacity(threads);
+                    let mut all = Vec::with_capacity(handles.len() + inline_chunks.len());
+                    all.extend(inline_chunks);
                     for h in handles {
                         all.push(h.join().expect("prefetch verify panic")?);
                     }

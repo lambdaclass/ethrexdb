@@ -999,7 +999,7 @@ fn resolve_16_children_simd(
 
 /// Batch-combine multiple `(prefix, 16 child summaries)` groups simultaneously via AVX-512/AVX2
 /// multi-lane Keccak-256 (hashes 8 × 532-byte MPT branch nodes in parallel!).
-fn combine_child_refs_batch(
+pub(crate) fn combine_child_refs_batch(
     groups: &[(NibblePath, [&SubtreeSummary; 16])],
     out: &mut Vec<SubtreeSummary>,
 ) {
@@ -1548,6 +1548,55 @@ fn compute_branch_ref_prehashed<'a, F: Fn(usize) -> &'a NibblePath>(
     compute_branch_ref_prehashed_inner(&key_at, leaf_refs, lo, hi, branch_depth)
 }
 
+/// Encode and hash a batch of pure-leaf child branches simultaneously via multi-lane AVX-512/AVX2
+/// `keccak256_batch` (keeps the 8.7 KiB `[u8; 544]` stack slab strictly outside recursive frames!).
+#[inline(never)]
+fn hash_pure_leaf_child_branches_simd<'a, F: Fn(usize) -> &'a NibblePath>(
+    key_at: &F,
+    leaf_refs: &[MptChildRef],
+    pure_children: &[(usize, usize, usize, usize)],
+    out_refs: &mut [MptChildRef; 16],
+) {
+    let mut slabs = [[0u8; 544]; 16];
+    let mut pending_meta: [(usize, usize, usize); 16] = [(0, 0, 0); 16];
+    let mut pending_len = 0usize;
+
+    for (slot_idx, &(_nib, start, end, sub_lcp)) in pure_children.iter().enumerate() {
+        let mut child_branch = InlineBranchNode::default();
+        for (j, &leaf_ref) in leaf_refs.iter().enumerate().take(end).skip(start) {
+            let cnib = key_at(j).get(sub_lcp) as usize;
+            child_branch.children[cnib] = leaf_ref;
+        }
+        let (s, e) = encode_branch_rlp_into(&child_branch.children, &mut slabs[pending_len]);
+        let len = e - s;
+        if len < 32 {
+            let mut bytes = [0u8; 31];
+            bytes[..len].copy_from_slice(&slabs[pending_len][s..e]);
+            out_refs[slot_idx] = MptChildRef::Inline {
+                len: len as u8,
+                bytes,
+            };
+        } else {
+            pending_meta[pending_len] = (slot_idx, s, e);
+            pending_len += 1;
+        }
+    }
+
+    if pending_len > 0 {
+        let mut refs: [&[u8]; 16] = [&[]; 16];
+        let mut hashes = [H256::ZERO; 16];
+        for idx in 0..pending_len {
+            let (_, s, e) = pending_meta[idx];
+            refs[idx] = &slabs[idx][s..e];
+        }
+        keccak256_batch(&refs[..pending_len], &mut hashes[..pending_len]);
+        for idx in 0..pending_len {
+            let (slot_idx, _, _) = pending_meta[idx];
+            out_refs[slot_idx] = MptChildRef::Hash(hashes[idx]);
+        }
+    }
+}
+
 fn compute_branch_ref_prehashed_inner<'a, F: Fn(usize) -> &'a NibblePath>(
     key_at: &F,
     leaf_refs: &[MptChildRef],
@@ -1560,6 +1609,12 @@ fn compute_branch_ref_prehashed_inner<'a, F: Fn(usize) -> &'a NibblePath>(
     let mut ext_meta: [(usize, usize, usize); 16] = [(0, 0, 0); 16];
     let mut ext_len = 0usize;
 
+    // Collect pure-leaf child branches (`count in 2..=16`, all distinct nibbles at `sub_lcp`) so
+    // we can batch-hash all of them in ONE AVX-512/AVX2 `keccak256_batch` call AFTER any deeper
+    // recursive calls unwind (zero stack amplification!).
+    let mut pure_children: [(usize, usize, usize, usize); 16] = [(0, 0, 0, 0); 16];
+    let mut pure_len = 0usize;
+
     let mut i = lo;
     while i < hi {
         let nib = key_at(i).get(branch_depth) as usize;
@@ -1568,12 +1623,67 @@ fn compute_branch_ref_prehashed_inner<'a, F: Fn(usize) -> &'a NibblePath>(
         while i < hi && key_at(i).get(branch_depth) as usize == nib {
             i += 1;
         }
-        if i - start == 1 {
+        let count = i - start;
+        if count == 1 {
             branch.children[nib] = leaf_refs[start];
         } else {
             let sub_lcp = key_at(start).common_prefix_len(key_at(i - 1));
-            let sub_branch =
-                compute_branch_ref_prehashed_inner(key_at, leaf_refs, start, i, sub_lcp);
+            let is_pure_leaf_branch = if count <= 16 {
+                let mut distinct = true;
+                let mut prev_n = key_at(start).get(sub_lcp);
+                for j in (start + 1)..i {
+                    let cur_n = key_at(j).get(sub_lcp);
+                    if cur_n == prev_n {
+                        distinct = false;
+                        break;
+                    }
+                    prev_n = cur_n;
+                }
+                distinct
+            } else {
+                false
+            };
+
+            if is_pure_leaf_branch {
+                pure_children[pure_len] = (nib, start, i, sub_lcp);
+                pure_len += 1;
+            } else {
+                let sub_branch =
+                    compute_branch_ref_prehashed_inner(key_at, leaf_refs, start, i, sub_lcp);
+                if sub_lcp > branch_depth + 1 {
+                    let shared = key_at(start).slice(branch_depth + 1, sub_lcp);
+                    let (s, e) =
+                        encode_extension_rlp_into(&shared, sub_branch, &mut ext_slabs[ext_len]);
+                    let len = e - s;
+                    if len < 32 {
+                        let mut bytes = [0u8; 31];
+                        bytes[..len].copy_from_slice(&ext_slabs[ext_len][s..e]);
+                        branch.children[nib] = MptChildRef::Inline {
+                            len: len as u8,
+                            bytes,
+                        };
+                    } else {
+                        ext_meta[ext_len] = (nib, s, e);
+                        ext_len += 1;
+                    }
+                } else {
+                    branch.children[nib] = sub_branch;
+                }
+            }
+        }
+    }
+
+    if pure_len > 0 {
+        let mut pure_refs = [MptChildRef::Empty; 16];
+        hash_pure_leaf_child_branches_simd(
+            key_at,
+            leaf_refs,
+            &pure_children[..pure_len],
+            &mut pure_refs,
+        );
+        for (slot_idx, &(nib, start, _end, sub_lcp)) in pure_children[..pure_len].iter().enumerate()
+        {
+            let sub_branch = pure_refs[slot_idx];
             if sub_lcp > branch_depth + 1 {
                 let shared = key_at(start).slice(branch_depth + 1, sub_lcp);
                 let (s, e) =

@@ -758,6 +758,7 @@ impl WorkerCoord {
 struct V2WorkerPool {
     state: Arc<(Mutex<V2PoolQueue>, Condvar)>,
     num_workers: usize,
+    pending_deferred_drops: Arc<AtomicUsize>,
     handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -980,6 +981,7 @@ impl V2WorkerPool {
         Self {
             state,
             num_workers: handles.len().max(1),
+            pending_deferred_drops: Arc::new(AtomicUsize::new(0)),
             handles: Mutex::new(handles),
         }
     }
@@ -5385,36 +5387,66 @@ impl Database {
         }
 
         // Flamegraph win: drop `snap` synchronously (releases MVCC pin/lease immediately), then
-        // offload freeing the large `SpeculativeBundle` HashMaps off Core 0 onto `V2WorkerPool`!
-        if let Some(bundle) = spec_bundle
-            && let Some(ref pool) = self.inner.v2_pool
-        {
-            let SpeculativeBundle {
-                snap,
-                anchor_cache,
-                l3_overrides,
-                storage,
-                storage_children,
-                storage_root_anchors,
-                state,
-                precombined_l3,
-                parent_accounts,
-                ..
-            } = bundle;
-            drop(snap);
-            drop(anchor_cache);
-            pool.spawn_prefetch(
-                Arc::new(AtomicBool::new(false)),
-                Box::new(move || {
+        // offload freeing `SpeculativeBundle` shard maps AND `FlatBlockUpdate` off Core 0 onto
+        // `V2WorkerPool` (strictly bounded at `<= 16` in-flight deferred drops so memory never
+        // grows unboundedly under heavy speculative load!).
+        const MAX_PENDING_DEFERRED_DROPS: usize = 16;
+        if let Some(ref pool) = self.inner.v2_pool {
+            let can_defer = {
+                let mut cur = pool.pending_deferred_drops.load(Ordering::Acquire);
+                loop {
+                    if cur >= MAX_PENDING_DEFERRED_DROPS {
+                        break false;
+                    }
+                    match pool.pending_deferred_drops.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break true,
+                        Err(next) => cur = next,
+                    }
+                }
+            };
+            if let Some(bundle) = spec_bundle {
+                let SpeculativeBundle {
+                    snap,
+                    anchor_cache,
+                    l3_overrides,
+                    shards,
+                    ..
+                } = bundle;
+                drop(snap);
+                drop(anchor_cache);
+                if can_defer {
+                    let ctr = Arc::clone(&pool.pending_deferred_drops);
+                    pool.spawn_prefetch(
+                        Arc::new(AtomicBool::new(false)),
+                        Box::new(move || {
+                            drop(l3_overrides);
+                            drop(shards);
+                            drop(update);
+                            ctr.fetch_sub(1, Ordering::Release);
+                        }),
+                    );
+                } else {
                     drop(l3_overrides);
-                    drop(storage);
-                    drop(storage_children);
-                    drop(storage_root_anchors);
-                    drop(state);
-                    drop(precombined_l3);
-                    drop(parent_accounts);
-                }),
-            );
+                    drop(shards);
+                    drop(update);
+                }
+            } else if can_defer && (!update.accounts.is_empty() || !update.storage.is_empty()) {
+                let ctr = Arc::clone(&pool.pending_deferred_drops);
+                pool.spawn_prefetch(
+                    Arc::new(AtomicBool::new(false)),
+                    Box::new(move || {
+                        drop(update);
+                        ctr.fetch_sub(1, Ordering::Release);
+                    }),
+                );
+            } else if can_defer {
+                pool.pending_deferred_drops.fetch_sub(1, Ordering::Release);
+            }
         }
 
         Ok(V2CommitReceipt {
@@ -11432,6 +11464,7 @@ fn parallel_fetch_storage_anchor_keys(
     // Phase 1a: Resolve level-0 leaf `PageRef`s (parallel branch walk when `>= 64` keys).
     let leaf_refs: Vec<Option<PageRef>> = if sorted_keys.len() >= 64
         && let Some(pool) = v2_pool
+        && pool.num_workers > 1
     {
         let shards = (sorted_keys.len() / 32).clamp(2, pool.num_workers);
         let chunk_size = sorted_keys.len().div_ceil(shards);
@@ -11837,7 +11870,7 @@ fn parallel_prefetch_ranges_v2(
         // Sort ascending by `lo` so adjacent ranges in each shard share upper `BranchPage`s!
         ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         ranges.dedup();
-        if ranges.len() >= 64 {
+        if ranges.len() >= 64 && pool.num_workers > 1 {
             let shards = (ranges.len() / 32).clamp(2, pool.num_workers);
             let chunk_size = ranges.len().div_ceil(shards);
             let mut tasks: Vec<Vec<(DbKey, DbKey)>> = Vec::with_capacity(shards);
@@ -12118,6 +12151,7 @@ fn parallel_fetch_state_anchor_keys(
 
     let leaf_refs: Vec<Option<PageRef>> = if sorted_keys.len() >= 64
         && let Some(pool) = v2_pool
+        && pool.num_workers > 1
     {
         let shards = (sorted_keys.len() / 32).clamp(2, pool.num_workers);
         let chunk_size = sorted_keys.len().div_ceil(shards);
@@ -13184,20 +13218,69 @@ fn v2_account_shard(acct: AccountHash) -> usize {
     (acct.as_bytes()[0] >> 6) as usize
 }
 
-/// Complete handoff returned by `V2BlockCommitSession::finish` after merging all 4 disjoint shards.
+/// Zero-merge sharded handoff returned by `V2BlockCommitSession::finish` directly from all 4
+/// disjoint `V2SessionActor` shards (zero Core-0 HashMap merging/rehashing/dropping!).
 struct SpeculativeBundle {
     snap: ReadSnapshot,
     anchor_cache: Arc<V2StateAnchorCache>,
     l3_overrides: Arc<HashMap<usize, SubtreeSummary, FastBuildHasher>>,
-    storage: SpeculativeStorageMap,
-    storage_children: SpeculativeStorageChildMap,
-    storage_root_anchors: SpeculativeStorageRootAnchorMap,
-    state: SpeculativeStateMap,
-    precombined_l3: PrecombinedL3Map,
-    parent_accounts: SessionParentAccountMap,
+    shards: [Option<ShardSpeculativeBundle>; V2_SESSION_SHARDS],
+    has_parent_accounts: bool,
     spec_dropped: u64,
     spec_superseded: u64,
     cvar_us: u64,
+}
+
+impl SpeculativeBundle {
+    #[inline]
+    fn get_storage(&self, acct: &AccountHash) -> Option<&SpeculativeStorageEntry> {
+        self.shards[v2_account_shard(*acct)]
+            .as_ref()
+            .and_then(|s| s.storage.get(acct))
+    }
+
+    #[inline]
+    fn get_storage_child(&self, acct: AccountHash, nib: u8) -> Option<&SpeculativeStorageChildEntry> {
+        self.shards[v2_account_shard(acct)]
+            .as_ref()
+            .and_then(|s| s.storage_children.get(&(acct, nib)))
+    }
+
+    #[inline]
+    fn get_storage_root_anchor(
+        &self,
+        acct: AccountHash,
+        gen_id: u64,
+    ) -> Option<&Option<SubtreeSummary>> {
+        self.shards[v2_account_shard(acct)]
+            .as_ref()
+            .and_then(|s| s.storage_root_anchors.get(&(acct, gen_id)))
+    }
+
+    #[inline]
+    fn get_parent_account(&self, acct: &AccountHash) -> Option<&Option<(FlatAccountRow, StorageAnchorLoc)>> {
+        self.shards[v2_account_shard(*acct)]
+            .as_ref()
+            .and_then(|s| s.parent_accounts.get(acct))
+    }
+
+    #[inline]
+    fn get_state(&self, prefix: &NibblePath) -> Option<&SpeculativeStateEntry> {
+        debug_assert!(!prefix.is_empty());
+        let shard = (prefix.get(0) >> 2) as usize;
+        self.shards[shard]
+            .as_ref()
+            .and_then(|s| s.state.get(prefix))
+    }
+
+    #[inline]
+    fn get_precombined_l3(&self, b_idx: usize) -> Option<&PrecombinedL3Entry> {
+        debug_assert!(b_idx < 4096);
+        let shard = b_idx >> 10;
+        self.shards[shard]
+            .as_ref()
+            .and_then(|s| s.precombined_l3.get(&b_idx))
+    }
 }
 
 /// Per-shard disjoint speculative handoff returned by each `V2SessionActor` on `SessionFinish`.
@@ -15926,17 +16009,13 @@ impl<'a> V2BlockCommitSession<'a> {
         update.block_hash = self.block_hash;
 
         let shared_deadline = finish_start + std::time::Duration::from_micros(200);
-        let mut storage: SpeculativeStorageMap = HashMap::with_hasher(FastBuildHasher);
-        let mut storage_children: SpeculativeStorageChildMap = HashMap::with_hasher(FastBuildHasher);
-        let mut storage_root_anchors: SpeculativeStorageRootAnchorMap =
-            HashMap::with_hasher(FastBuildHasher);
-        let mut state: SpeculativeStateMap = HashMap::with_hasher(FastBuildHasher);
-        let mut precombined_l3: PrecombinedL3Map = HashMap::with_hasher(FastBuildHasher);
-        let mut parent_accounts: SessionParentAccountMap = HashMap::with_hasher(FastBuildHasher);
+        let mut shards: [Option<ShardSpeculativeBundle>; V2_SESSION_SHARDS] =
+            [None, None, None, None];
         let mut any_bundle = false;
+        let mut has_parent_accounts = false;
 
-        // Milestone 26: Dispatch `SessionFinishAsync` to ALL 4 shards concurrently BEFORE waiting
-        // on any reply so all 4 shards drain & wake up in parallel under ONE shared 200 µs budget!
+        // Milestone 26+27: Dispatch `SessionFinishAsync` to ALL 4 shards concurrently and keep
+        // their disjoint HashMaps in `shards[0..4]` with ZERO Core-0 HashMap merging/rehashing!
         let mut rxs = Vec::with_capacity(self.shards.len());
         for shard in &self.shards {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -15949,15 +16028,13 @@ impl<'a> V2BlockCommitSession<'a> {
                 .map_err(|_| DbError::Shutdown)?;
             rxs.push(rx);
         }
-        for rx in rxs {
+        for (s_idx, rx) in rxs.into_iter().enumerate() {
             if let Some(part) = rx.recv().map_err(|_| DbError::Shutdown)? {
                 any_bundle = true;
-                storage.extend(part.storage);
-                storage_children.extend(part.storage_children);
-                storage_root_anchors.extend(part.storage_root_anchors);
-                state.extend(part.state);
-                precombined_l3.extend(part.precombined_l3);
-                parent_accounts.extend(part.parent_accounts);
+                if !part.parent_accounts.is_empty() {
+                    has_parent_accounts = true;
+                }
+                shards[s_idx] = Some(part);
             }
         }
         let cvar_us = finish_start.elapsed().as_micros() as u64;
@@ -15967,12 +16044,8 @@ impl<'a> V2BlockCommitSession<'a> {
             snap: self.snap.clone(),
             anchor_cache: Arc::clone(&self.anchor_cache),
             l3_overrides: Arc::clone(&self.l3_overrides),
-            storage,
-            storage_children,
-            storage_root_anchors,
-            state,
-            precombined_l3,
-            parent_accounts,
+            shards,
+            has_parent_accounts,
             spec_dropped,
             spec_superseded,
             cvar_us,
@@ -16976,7 +17049,7 @@ fn parent_accounts_batch_with_pool(
         order.sort_unstable_by(|&a, &b| disk_keys[a].cmp(&disk_keys[b]));
         let sorted_keys: Vec<DbKey> = order.iter().map(|&i| disk_keys[i]).collect();
 
-        let shards = (n / 24).clamp(2, pool.num_workers);
+        let shards = (n / 24).clamp(1, pool.num_workers.max(1));
         let chunk_size = n.div_ceil(shards);
         let tasks: Vec<Vec<DbKey>> = sorted_keys
             .chunks(chunk_size)
@@ -17151,12 +17224,6 @@ fn build_v2_inline_merkle_overlay(
         cvar_us: spec_bundle.map_or(0, |b| b.cvar_us),
         ..V2SessionTelemetry::default()
     };
-    let speculative = spec_bundle.map(|b| &b.storage);
-    let spec_storage_children = spec_bundle.map(|b| &b.storage_children);
-    let spec_storage_roots = spec_bundle.map(|b| &b.storage_root_anchors);
-    let spec_state = spec_bundle.map(|b| &b.state);
-    let spec_precombined_l3 = spec_bundle.map(|b| &b.precombined_l3);
-    let spec_parents = spec_bundle.map(|b| &b.parent_accounts);
 
     let mut wiped_set: HashSet<AccountHash, FastBuildHasher> =
         HashSet::with_capacity_and_hasher(update.wiped_storages.len(), FastBuildHasher);
@@ -17283,16 +17350,16 @@ fn build_v2_inline_merkle_overlay(
     // Reuse parent `FlatAccountRow`s already resolved by `V2SessionActor` during `exec`, calling
     // parallel `parent_accounts_batch_with_pool` ONLY on the missed subset!
     let all_touched_vec: Vec<AccountHash> = all_touched.into_iter().collect();
-    let parent_rows: Vec<Option<(FlatAccountRow, StorageAnchorLoc)>> = if let Some(sp) =
-        spec_parents
-        && !sp.is_empty()
+    let parent_rows: Vec<Option<(FlatAccountRow, StorageAnchorLoc)>> = if let Some(bundle) =
+        spec_bundle
+        && bundle.has_parent_accounts
     {
         let mut resolved: Vec<Option<(FlatAccountRow, StorageAnchorLoc)>> =
             vec![None; all_touched_vec.len()];
         let mut missed_indices: Vec<usize> = Vec::new();
         let mut missed_accts: Vec<AccountHash> = Vec::new();
         for (idx, &acct) in all_touched_vec.iter().enumerate() {
-            if let Some(&row_opt) = sp.get(&acct) {
+            if let Some(&row_opt) = bundle.get_parent_account(&acct) {
                 resolved[idx] = row_opt;
             } else {
                 missed_indices.push(idx);
@@ -17439,7 +17506,7 @@ fn build_v2_inline_merkle_overlay(
 
             // O(1) speculative reuse if background `V2BlockCommitSession` already hashed the exact
             // same `(is_wiped, sorted_muts)` during `exec`!
-            if let Some(spec_entry) = speculative.and_then(|m| m.get(&acct))
+            if let Some(spec_entry) = spec_bundle.and_then(|b| b.get_storage(&acct))
                 && spec_entry.wiped == is_wiped
                 && spec_entry.sorted_muts == sorted_muts
             {
@@ -17536,17 +17603,20 @@ fn build_v2_inline_merkle_overlay(
         let mut cond_state_seeds: Vec<NibblePath> = Vec::new();
         let mut v6_coloc_phys_keys: Vec<DbKey> = Vec::new();
 
-        let resolve_stor_ram = |acct: AccountHash,
-                                prefix: NibblePath,
-                                ram: &mut HashMap<
+        // Milestone 27: Zero-clone RAM anchor resolution (populates `ram` once on hit and
+        // returns `bool`, letting callers borrow `&v4_stor_ram[&k]` with ZERO `SubtreeSummary`
+        // `Box<[SubtreeSummary; 16]>` heap clones across repeated mega-contract slots!).
+        let ensure_stor_ram = |acct: AccountHash,
+                               prefix: NibblePath,
+                               ram: &mut HashMap<
             (AccountHash, NibblePath),
             Option<(u64, SubtreeSummary)>,
             FastBuildHasher,
         >,
-                                smap: &mut PrefetchedStorageAnchors|
-         -> Result<Option<Option<(u64, SubtreeSummary)>>> {
-            if let Some(hit) = ram.get(&(acct, prefix)) {
-                return Ok(Some(hit.clone()));
+                               smap: &mut PrefetchedStorageAnchors|
+         -> Result<bool> {
+            if ram.contains_key(&(acct, prefix)) {
+                return Ok(true);
             }
             match lookup_storage_anchor_in_overlays_with_bloom(
                 snap.overlays(),
@@ -17556,22 +17626,22 @@ fn build_v2_inline_merkle_overlay(
             ) {
                 OverlayHit::Resolved(Some(bytes)) => {
                     let dec = SubtreeSummary::decode_storage(&bytes)?;
-                    ram.insert((acct, prefix), Some(dec.clone()));
-                    Ok(Some(Some(dec)))
+                    ram.insert((acct, prefix), Some(dec));
+                    Ok(true)
                 }
                 OverlayHit::Resolved(None) => {
                     ram.insert((acct, prefix), None);
-                    Ok(Some(None))
+                    Ok(true)
                 }
                 OverlayHit::Fallthrough => {
                     if let Some(dc) = deep_cache
                         && let Some((g, s)) = dc.get_storage(acct, prefix)
                     {
                         smap.insert((acct, prefix), Some((g, s.clone())));
-                        ram.insert((acct, prefix), Some((g, s.clone())));
-                        return Ok(Some(Some((g, s))));
+                        ram.insert((acct, prefix), Some((g, s)));
+                        return Ok(true);
                     }
-                    Ok(None)
+                    Ok(false)
                 }
             }
         };
@@ -17585,8 +17655,8 @@ fn build_v2_inline_merkle_overlay(
             // fold CoLocated `D = 0` root anchors directly into the coalesced `physical_root` wave!
             if is_v6 && item.parent_loc != StorageAnchorLoc::MerkleTree {
                 if item.parent_loc == StorageAnchorLoc::CoLocated
-                    && !spec_storage_roots
-                        .is_some_and(|m| m.contains_key(&(item.acct, item.new_gen)))
+                    && !spec_bundle
+                        .is_some_and(|b| b.get_storage_root_anchor(item.acct, item.new_gen).is_some())
                     && matches!(
                         lookup_storage_anchor_colocated_in_overlays_with_bloom(
                             snap.overlays(),
@@ -17603,147 +17673,155 @@ fn build_v2_inline_merkle_overlay(
                 continue;
             }
             let p0 = NibblePath::empty();
-            let root_ram: Option<Option<SubtreeSummary>> = if let Some(cached_root) =
-                spec_storage_roots.and_then(|m| m.get(&(item.acct, item.new_gen)))
+            let root_in_ram = if let Some(cached_root) =
+                spec_bundle.and_then(|b| b.get_storage_root_anchor(item.acct, item.new_gen))
             {
                 let entry = cached_root.clone().map(|s| (item.new_gen, s));
                 v4_stor_ram.insert((item.acct, p0), entry);
-                Some(cached_root.clone())
+                true
             } else {
-                resolve_stor_ram(item.acct, p0, &mut v4_stor_ram, &mut stor_map)?
-                    .map(|opt| opt.and_then(|(g, s)| (g == item.new_gen).then_some(s)))
+                ensure_stor_ram(item.acct, p0, &mut v4_stor_ram, &mut stor_map)?
             };
 
-            match root_ram {
-                Some(None) => {}
-                Some(Some(root_sum)) => {
-                    if let Some(ch0) = root_sum.inline_children() {
-                        for &(sp, _) in &item.sorted_muts {
-                            let c0 = &ch0[sp.get(0) as usize];
-                            if c0.is_colocated_split() {
-                                if let Ok(k) =
-                                    DbKey::storage_merkle_anchor(item.acct, sp.slice(0, 1))
-                                {
-                                    v6_coloc_phys_keys.push(k);
+            if root_in_ram {
+                // Borrow `root_sum`'s 16 children classification (32 bytes on stack!) so we can
+                // mutate `v4_stor_ram` freely for `d = 1..MAX_ADAPTIVE_DEPTH` with ZERO clones!
+                let d0_child_kinds: Option<[u8; 16]> = v4_stor_ram
+                    .get(&(item.acct, p0))
+                    .and_then(|o| o.as_ref())
+                    .and_then(|(g, s)| (*g == item.new_gen).then_some(s))
+                    .and_then(SubtreeSummary::inline_children)
+                    .map(|ch0| {
+                        std::array::from_fn(|i| {
+                            if ch0[i].is_colocated_split() {
+                                2u8
+                            } else if ch0[i].is_split() {
+                                1u8
+                            } else {
+                                0u8
+                            }
+                        })
+                    });
+                if let Some(ch0_kinds) = d0_child_kinds {
+                    for &(sp, _) in &item.sorted_muts {
+                        let k0 = ch0_kinds[sp.get(0) as usize];
+                        if k0 == 2 {
+                            if let Ok(k) = DbKey::storage_merkle_anchor(item.acct, sp.slice(0, 1)) {
+                                v6_coloc_phys_keys.push(k);
+                            }
+                            continue;
+                        }
+                        if k0 == 0 {
+                            continue;
+                        }
+                        for d in 1..MAX_ADAPTIVE_DEPTH {
+                            let pd = sp.slice(0, d);
+                            if ensure_stor_ram(item.acct, pd, &mut v4_stor_ram, &mut stor_map)? {
+                                let child_kind = v4_stor_ram
+                                    .get(&(item.acct, pd))
+                                    .and_then(|o| o.as_ref())
+                                    .and_then(|(g, s)| (*g == item.new_gen).then_some(s))
+                                    .and_then(SubtreeSummary::inline_children)
+                                    .map_or(0u8, |ch| {
+                                        let c = &ch[sp.get(d) as usize];
+                                        if c.is_colocated_split() {
+                                            2u8
+                                        } else if c.is_split() {
+                                            1u8
+                                        } else {
+                                            0u8
+                                        }
+                                    });
+                                if child_kind == 2 {
+                                    if let Ok(k) = DbKey::storage_merkle_anchor(
+                                        item.acct,
+                                        sp.slice(0, d + 1),
+                                    ) {
+                                        v6_coloc_phys_keys.push(k);
+                                    }
+                                    break;
+                                }
+                                if child_kind == 0 {
+                                    break;
                                 }
                                 continue;
                             }
-                            if !c0.is_split() {
-                                continue;
+                            if seen_stor.insert((item.acct, pd))
+                                && let Ok(k) = DbKey::storage_merkle_anchor(item.acct, pd)
+                            {
+                                unified_keys.push(k);
+                                unified_kinds.push(UnifiedKeyKind::Storage(item.acct, pd));
                             }
-                            for d in 1..MAX_ADAPTIVE_DEPTH {
-                                let pd = sp.slice(0, d);
-                                if let Some(opt_gs) = resolve_stor_ram(
+                            if d == 1 && !is_v6 {
+                                let p2 = sp.slice(0, 2);
+                                if !ensure_stor_ram(
                                     item.acct,
-                                    pd,
+                                    p2,
                                     &mut v4_stor_ram,
                                     &mut stor_map,
-                                )? {
-                                    let child_ref = opt_gs
-                                        .and_then(|(g, s)| (g == item.new_gen).then_some(s))
-                                        .and_then(|s| {
-                                            s.inline_children()
-                                                .map(|ch| ch[sp.get(d) as usize].clone())
-                                        });
-                                    if let Some(ref c) = child_ref
-                                        && c.is_colocated_split()
-                                    {
-                                        if let Ok(k) = DbKey::storage_merkle_anchor(
-                                            item.acct,
-                                            sp.slice(0, d + 1),
-                                        ) {
-                                            v6_coloc_phys_keys.push(k);
-                                        }
-                                        break;
-                                    }
-                                    if !child_ref.is_some_and(|c| c.is_split()) {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                if seen_stor.insert((item.acct, pd))
-                                    && let Ok(k) = DbKey::storage_merkle_anchor(item.acct, pd)
+                                )? && seen_stor.insert((item.acct, p2))
+                                    && let Ok(k2) = DbKey::storage_merkle_anchor(item.acct, p2)
                                 {
-                                    unified_keys.push(k);
-                                    unified_kinds.push(UnifiedKeyKind::Storage(item.acct, pd));
+                                    unified_keys.push(k2);
+                                    unified_kinds.push(UnifiedKeyKind::Storage(item.acct, p2));
                                 }
-                                if d == 1 && !is_v6 {
-                                    let p2 = sp.slice(0, 2);
-                                    if resolve_stor_ram(
-                                        item.acct,
-                                        p2,
-                                        &mut v4_stor_ram,
-                                        &mut stor_map,
-                                    )?
-                                    .is_none()
-                                        && seen_stor.insert((item.acct, p2))
-                                        && let Ok(k2) =
-                                            DbKey::storage_merkle_anchor(item.acct, p2)
-                                    {
-                                        unified_keys.push(k2);
-                                        unified_kinds
-                                            .push(UnifiedKeyKind::Storage(item.acct, p2));
-                                    }
-                                    cond_stor_seeds.push((item.acct, item.new_gen, sp, 2));
-                                } else if d + 1 < MAX_ADAPTIVE_DEPTH
-                                    || (is_v6 && d < MAX_ADAPTIVE_DEPTH)
-                                {
-                                    cond_stor_seeds.push((item.acct, item.new_gen, sp, d));
-                                }
-                                break;
+                                cond_stor_seeds.push((item.acct, item.new_gen, sp, 2));
+                            } else if d + 1 < MAX_ADAPTIVE_DEPTH
+                                || (is_v6 && d < MAX_ADAPTIVE_DEPTH)
+                            {
+                                cond_stor_seeds.push((item.acct, item.new_gen, sp, d));
                             }
+                            break;
                         }
                     }
                 }
-                None => {
-                    if seen_stor.insert((item.acct, p0))
-                        && let Ok(k) = DbKey::storage_merkle_anchor(item.acct, p0)
-                    {
-                        unified_keys.push(k);
-                        unified_kinds.push(UnifiedKeyKind::Storage(item.acct, p0));
+            } else {
+                if seen_stor.insert((item.acct, p0))
+                    && let Ok(k) = DbKey::storage_merkle_anchor(item.acct, p0)
+                {
+                    unified_keys.push(k);
+                    unified_kinds.push(UnifiedKeyKind::Storage(item.acct, p0));
+                }
+                if !is_v6 {
+                    for &(sp, _) in &item.sorted_muts {
+                        let p1 = sp.slice(0, 1);
+                        if !ensure_stor_ram(item.acct, p1, &mut v4_stor_ram, &mut stor_map)?
+                            && seen_stor.insert((item.acct, p1))
+                            && let Ok(k1) = DbKey::storage_merkle_anchor(item.acct, p1)
+                        {
+                            unified_keys.push(k1);
+                            unified_kinds.push(UnifiedKeyKind::Storage(item.acct, p1));
+                        }
+                        cond_stor_seeds.push((item.acct, item.new_gen, sp, 1));
                     }
-                    if !is_v6 {
-                        for &(sp, _) in &item.sorted_muts {
-                            let p1 = sp.slice(0, 1);
-                            if resolve_stor_ram(item.acct, p1, &mut v4_stor_ram, &mut stor_map)?
-                                .is_none()
-                                && seen_stor.insert((item.acct, p1))
-                                && let Ok(k1) = DbKey::storage_merkle_anchor(item.acct, p1)
-                            {
-                                unified_keys.push(k1);
-                                unified_kinds.push(UnifiedKeyKind::Storage(item.acct, p1));
-                            }
-                            cond_stor_seeds.push((item.acct, item.new_gen, sp, 1));
-                        }
-                    } else {
-                        for &(sp, _) in &item.sorted_muts {
-                            cond_stor_seeds.push((item.acct, item.new_gen, sp, 0));
-                        }
+                } else {
+                    for &(sp, _) in &item.sorted_muts {
+                        cond_stor_seeds.push((item.acct, item.new_gen, sp, 0));
                     }
                 }
             }
         }
 
-        let resolve_state_ram = |pd: NibblePath,
-                                 ram: &mut HashMap<
+        let ensure_state_ram = |pd: NibblePath,
+                                ram: &mut HashMap<
             NibblePath,
             Option<SubtreeSummary>,
             FastBuildHasher,
         >,
-                                 smap: &mut PrefetchedStateAnchors|
-         -> Result<Option<Option<SubtreeSummary>>> {
-            if let Some(hit) = ram.get(&pd) {
-                return Ok(Some(hit.clone()));
+                                smap: &mut PrefetchedStateAnchors|
+         -> Result<bool> {
+            if ram.contains_key(&pd) {
+                return Ok(true);
             }
             match lookup_state_anchor_in_overlays_with_bloom(snap.overlays(), cum_bloom, &pd) {
                 OverlayHit::Resolved(Some(bytes)) => {
                     let s = SubtreeSummary::decode(&bytes)?;
-                    ram.insert(pd, Some(s.clone()));
-                    Ok(Some(Some(s)))
+                    ram.insert(pd, Some(s));
+                    Ok(true)
                 }
                 OverlayHit::Resolved(None) => {
                     ram.insert(pd, None);
-                    Ok(Some(None))
+                    Ok(true)
                 }
                 OverlayHit::Fallthrough => {
                     if let Some(dc) = deep_cache {
@@ -17754,11 +17832,11 @@ fn build_v2_inline_merkle_overlay(
                         };
                         if let Some(s) = hit {
                             smap.insert(pd, Some(s.clone()));
-                            ram.insert(pd, Some(s.clone()));
-                            return Ok(Some(Some(s)));
+                            ram.insert(pd, Some(s));
+                            return Ok(true);
                         }
                     }
-                    Ok(None)
+                    Ok(false)
                 }
             }
         };
@@ -17772,7 +17850,7 @@ fn build_v2_inline_merkle_overlay(
         {
             let p = NibblePath::from_account(acct);
             let b_idx = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
-            if spec_precombined_l3.is_some_and(|m| m.contains_key(&b_idx)) {
+            if spec_bundle.is_some_and(|b| b.get_precombined_l3(b_idx).is_some()) {
                 continue;
             }
             let cur_l3 = base_l3_overrides
@@ -17788,53 +17866,59 @@ fn build_v2_inline_merkle_overlay(
                 }
                 if c3.is_split() {
                     let p4 = p.slice(0, 4);
-                    match resolve_state_ram(p4, &mut v4_state_ram, &mut state_map)? {
-                        Some(Some(s4)) => {
-                            if let Some(ch4) = s4.inline_children() {
+                    if ensure_state_ram(p4, &mut v4_state_ram, &mut state_map)? {
+                        let c4_kind = v4_state_ram
+                            .get(&p4)
+                            .and_then(|o| o.as_ref())
+                            .and_then(SubtreeSummary::inline_children)
+                            .map_or(0u8, |ch4| {
                                 let c4 = &ch4[p.get(4) as usize];
                                 if c4.is_colocated_split() {
-                                    if let Ok(k) = DbKey::state_merkle_anchor(p.slice(0, 5)) {
-                                        v6_coloc_phys_keys.push(k);
-                                    }
+                                    2u8
                                 } else if c4.is_split() {
-                                    let p5 = p.slice(0, 5);
-                                    match resolve_state_ram(p5, &mut v4_state_ram, &mut state_map)?
-                                    {
-                                        Some(Some(s5)) => {
-                                            if s5.inline_children().is_some_and(|ch5| {
-                                                ch5[p.get(5) as usize].is_colocated_split()
-                                            }) && let Ok(k) =
-                                                DbKey::state_merkle_anchor(p.slice(0, 6))
-                                            {
-                                                v6_coloc_phys_keys.push(k);
-                                            }
-                                        }
-                                        Some(None) => {}
-                                        None => {
-                                            if seen_state.insert(p5)
-                                                && let Ok(k) = DbKey::state_merkle_anchor(p5)
-                                            {
-                                                unified_keys.push(k);
-                                                unified_kinds.push(UnifiedKeyKind::State(p5));
-                                            }
-                                            if is_v6 {
-                                                cond_state_seeds.push(p);
-                                            }
-                                        }
-                                    }
+                                    1u8
+                                } else {
+                                    0u8
+                                }
+                            });
+                        if c4_kind == 2 {
+                            if let Ok(k) = DbKey::state_merkle_anchor(p.slice(0, 5)) {
+                                v6_coloc_phys_keys.push(k);
+                            }
+                        } else if c4_kind == 1 {
+                            let p5 = p.slice(0, 5);
+                            if ensure_state_ram(p5, &mut v4_state_ram, &mut state_map)? {
+                                if v4_state_ram
+                                    .get(&p5)
+                                    .and_then(|o| o.as_ref())
+                                    .and_then(SubtreeSummary::inline_children)
+                                    .is_some_and(|ch5| {
+                                        ch5[p.get(5) as usize].is_colocated_split()
+                                    })
+                                    && let Ok(k) = DbKey::state_merkle_anchor(p.slice(0, 6))
+                                {
+                                    v6_coloc_phys_keys.push(k);
+                                }
+                            } else {
+                                if seen_state.insert(p5)
+                                    && let Ok(k) = DbKey::state_merkle_anchor(p5)
+                                {
+                                    unified_keys.push(k);
+                                    unified_kinds.push(UnifiedKeyKind::State(p5));
+                                }
+                                if is_v6 {
+                                    cond_state_seeds.push(p);
                                 }
                             }
                         }
-                        Some(None) => {}
-                        None => {
-                            if seen_state.insert(p4)
-                                && let Ok(k) = DbKey::state_merkle_anchor(p4)
-                            {
-                                unified_keys.push(k);
-                                unified_kinds.push(UnifiedKeyKind::State(p4));
-                            }
-                            cond_state_seeds.push(p);
+                    } else {
+                        if seen_state.insert(p4)
+                            && let Ok(k) = DbKey::state_merkle_anchor(p4)
+                        {
+                            unified_keys.push(k);
+                            unified_kinds.push(UnifiedKeyKind::State(p4));
                         }
+                        cond_state_seeds.push(p);
                     }
                 }
             }
@@ -17865,6 +17949,7 @@ fn build_v2_inline_merkle_overlay(
 
             let leaf_refs: Vec<Option<PageRef>> = if sorted_keys.len() >= 64
                 && let Some(pool) = v2_pool
+                && pool.num_workers > 1
             {
                 let shards = (sorted_keys.len() / 32).clamp(2, pool.num_workers);
                 let chunk_size = sorted_keys.len().div_ceil(shards);
@@ -18026,6 +18111,7 @@ fn build_v2_inline_merkle_overlay(
 
             if n >= 64
                 && let Some(pool) = v2_pool
+                && pool.num_workers > 1
             {
                 let shards = (n / 32).clamp(2, pool.num_workers);
                 let chunk_size = n.div_ceil(shards);
@@ -18145,7 +18231,7 @@ fn build_v2_inline_merkle_overlay(
                 }
                 let next_d = fetched_d + 1;
                 let p_next = sp.slice(0, next_d);
-                if resolve_stor_ram(acct, p_next, &mut v4_stor_ram, &mut stor_map)?.is_none()
+                if !ensure_stor_ram(acct, p_next, &mut v4_stor_ram, &mut stor_map)?
                     && seen_stor.insert((acct, p_next))
                     && let Ok(k) = DbKey::storage_merkle_anchor(acct, p_next)
                 {
@@ -18175,9 +18261,11 @@ fn build_v2_inline_merkle_overlay(
                     continue;
                 }
                 let p5 = p.slice(0, 5);
-                if let Some(Some(s5)) = v4_state_ram.get(&p5) {
-                    if s5
-                        .inline_children()
+                if ensure_state_ram(p5, &mut v4_state_ram, &mut state_map)? {
+                    if v4_state_ram
+                        .get(&p5)
+                        .and_then(|o| o.as_ref())
+                        .and_then(SubtreeSummary::inline_children)
                         .is_some_and(|ch5| ch5[p.get(5) as usize].is_colocated_split())
                         && let Ok(k) = DbKey::state_merkle_anchor(p.slice(0, 6))
                     {
@@ -18185,16 +18273,14 @@ fn build_v2_inline_merkle_overlay(
                     }
                     continue;
                 }
-                if resolve_state_ram(p5, &mut v4_state_ram, &mut state_map)?.is_none() {
-                    if seen_state.insert(p5)
-                        && let Ok(k) = DbKey::state_merkle_anchor(p5)
-                    {
-                        next_keys.push(k);
-                        next_kinds.push(UnifiedKeyKind::State(p5));
-                    }
-                    if is_v6 {
-                        next_state.push(p);
-                    }
+                if seen_state.insert(p5)
+                    && let Ok(k) = DbKey::state_merkle_anchor(p5)
+                {
+                    next_keys.push(k);
+                    next_kinds.push(UnifiedKeyKind::State(p5));
+                }
+                if is_v6 {
+                    next_state.push(p);
                 }
             }
 
@@ -18213,20 +18299,62 @@ fn build_v2_inline_merkle_overlay(
             active_state = next_state;
         }
 
-        // Format v6: ONE coalesced ascending `physical_root` `io_uring` wave warming ALL
-        // discovered `CoLocatedSplitBranchAt` anchors (AND their co-located `FlatAccount` /
-        // `FlatStorage` sibling rows on the exact same 4 KiB `DataV5` leaf pages!).
+        // Format v6 (Milestone 27): Parallel `V2WorkerPool`-sharded branch frontier walk + ONE
+        // coalesced ascending `physical_root` `io_uring` leaf-admit wave warming ALL discovered
+        // `CoLocatedSplitBranchAt` anchors AND their co-located sibling rows on the exact same
+        // 4 KiB `DataV5` leaf pages (eliminates single-threaded Core-0 `prefetch_keys_with_jump`!).
         if !v6_coloc_phys_keys.is_empty() {
             v6_coloc_phys_keys.sort_unstable();
             v6_coloc_phys_keys.dedup();
-            let _ = tree::prefetch_keys_with_jump(
-                snap.published.disk.physical_root,
-                snap.published.disk.next_id,
-                &v6_coloc_phys_keys,
-                snap.store.as_ref(),
-                &snap.cache,
-                snap.jump_table.as_deref(),
-            );
+            let phys_leaf_refs: Vec<PageRef> = if v6_coloc_phys_keys.len() >= 32
+                && let Some(pool) = v2_pool
+                && pool.num_workers > 1
+            {
+                let shards = (v6_coloc_phys_keys.len() / 16).clamp(2, pool.num_workers);
+                let chunk_size = v6_coloc_phys_keys.len().div_ceil(shards);
+                let tasks: Vec<Vec<DbKey>> = v6_coloc_phys_keys
+                    .chunks(chunk_size)
+                    .map(|c| c.to_vec())
+                    .collect();
+                let max_c = tasks.len().min(pool.num_workers);
+                let snap_c = snap.clone();
+                match pool.map_batch(tasks, max_c, move |kc| {
+                    tree::collect_keys_leaves_frontier(
+                        snap_c.published.disk.physical_root,
+                        snap_c.published.disk.next_id,
+                        &kc,
+                        snap_c.store.as_ref(),
+                        &snap_c.cache,
+                        snap_c.jump_table.as_deref(),
+                    )
+                    .map_err(DbError::Tree)
+                }) {
+                    Ok(chunks) => chunks
+                        .into_iter()
+                        .flat_map(|c| c.into_iter().flatten())
+                        .collect(),
+                    Err(_) => Vec::new(),
+                }
+            } else {
+                tree::collect_keys_leaves_frontier(
+                    snap.published.disk.physical_root,
+                    snap.published.disk.next_id,
+                    &v6_coloc_phys_keys,
+                    snap.store.as_ref(),
+                    &snap.cache,
+                    snap.jump_table.as_deref(),
+                )
+                .map(|v| v.into_iter().flatten().collect())
+                .unwrap_or_default()
+            };
+            if !phys_leaf_refs.is_empty() {
+                let _ = tree::admit_missing_leaves(
+                    snap.published.disk.next_id,
+                    phys_leaf_refs,
+                    snap.store.as_ref(),
+                    &snap.cache,
+                );
+            }
         }
 
         v4_stor_preloaded = Some(stor_map);
@@ -18248,7 +18376,7 @@ fn build_v2_inline_merkle_overlay(
                 continue;
             }
             if let Some(cached_root) =
-                spec_storage_roots.and_then(|m| m.get(&(item.acct, item.new_gen)))
+                spec_bundle.and_then(|b| b.get_storage_root_anchor(item.acct, item.new_gen))
             {
                 item.root_anchor = cached_root.clone();
                 continue;
@@ -18488,9 +18616,9 @@ fn build_v2_inline_merkle_overlay(
                 }
                 // Check per-`D=1`-nibble incremental speculative cache EVEN for 1-nibble late hits!
                 let mut any_nibble_hit = false;
-                if let Some(sc_map) = spec_storage_children {
+                if let Some(bundle) = spec_bundle {
                     for &(nib, start, end) in &dirty_slices {
-                        if let Some(hit) = sc_map.get(&(item.acct, nib as u8))
+                        if let Some(hit) = bundle.get_storage_child(item.acct, nib as u8)
                             && hit.expected_gen == item.new_gen
                             && hit.sorted_sub_muts == item.sorted_muts[start..end]
                         {
@@ -18505,8 +18633,8 @@ fn build_v2_inline_merkle_overlay(
                     let mut hit_anchors: AnchorDeltaVec = Vec::new();
                     for (nib, start, end) in dirty_slices {
                         let sub = &item.sorted_muts[start..end];
-                        if let Some(hit) = spec_storage_children
-                            .and_then(|m| m.get(&(item.acct, nib as u8)))
+                        if let Some(hit) = spec_bundle
+                            .and_then(|b| b.get_storage_child(item.acct, nib as u8))
                             .filter(|h| h.expected_gen == item.new_gen && h.sorted_sub_muts == sub)
                         {
                             telemetry.stor_nibble_hits += 1;
@@ -18779,9 +18907,24 @@ fn build_v2_inline_merkle_overlay(
             }
         }
 
-        // Finalize split mega-contracts: combine their 16 inline `D = 1` children (~2 µs each).
+        // Finalize split mega-contracts: batch-combine via AVX-512/AVX2 `combine_child_refs_batch`
+        // whenever `>= 3` mega-contracts finalize in the same block!
+        let mut batched_combined: Vec<SubtreeSummary> = Vec::new();
+        if split_accums.len() >= 3 {
+            let groups: Vec<(NibblePath, [&SubtreeSummary; 16])> = split_accums
+                .iter()
+                .map(|acc| {
+                    let refs: [&SubtreeSummary; 16] = std::array::from_fn(|i| &acc.children[i]);
+                    (NibblePath::empty(), refs)
+                })
+                .collect();
+            crate::merkle_v2::combine_child_refs_batch(&groups, &mut batched_combined);
+        }
+        let mut combined_iter = batched_combined.into_iter();
         for mut acc in split_accums {
-            let combined = combine_children(NibblePath::empty(), &acc.children);
+            let combined = combined_iter
+                .next()
+                .unwrap_or_else(|| combine_children(NibblePath::empty(), &acc.children));
             let final_summary = emit_split16_transition(
                 snap,
                 NibblePath::empty(),
@@ -18886,17 +19029,17 @@ fn build_v2_inline_merkle_overlay(
         // Fast path (Milestone 8): O(1) swap-in of background pre-combined & pre-encoded `D = 3`
         // `SplitBranch16` buckets — ZERO `combine_children`, ZERO `split16.encode()`, ZERO worker
         // dispatch, and ZERO `Box<[SubtreeSummary; 16]>` clone on Core 0!
-        if let Some(pre) = spec_precombined_l3.and_then(|m| m.get(&b_idx))
+        if let Some(pre) = spec_bundle.and_then(|b| b.get_precombined_l3(b_idx))
             && pre.sorted_bucket_muts == bucket_muts
         {
             telemetry.b_ready += 1;
             ready_results.push((b_idx, pre.summary.clone(), pre.anchors.clone()));
             continue;
         }
-        if let Some(ss) = spec_state {
+        if let Some(bundle) = spec_bundle {
             let prefix3 = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
             if !cur_summary.is_split() {
-                if let Some(hit) = ss.get(&prefix3)
+                if let Some(hit) = bundle.get_state(&prefix3)
                     && hit.sorted_muts == bucket_muts
                 {
                     telemetry.b_ready += 1;
@@ -18918,7 +19061,7 @@ fn build_v2_inline_merkle_overlay(
                     if cursor > start {
                         let prefix4 = push_nibble(prefix3, nib as u8);
                         let sub = &bucket_muts[start..cursor];
-                        if let Some(hit) = ss.get(&prefix4)
+                        if let Some(hit) = bundle.get_state(&prefix4)
                             && hit.sorted_muts == sub
                         {
                             hit_count += 1;
@@ -19013,9 +19156,7 @@ fn build_v2_inline_merkle_overlay(
             for &p in &state_deep_seeds {
                 let p4 = p.slice(0, 4);
                 let nib4 = p.get(4) as usize;
-                let s4_opt: Option<SubtreeSummary> = if let Some(hit) = v4_state_ram.get(&p4) {
-                    hit.clone()
-                } else {
+                if let std::collections::hash_map::Entry::Vacant(e) = v4_state_ram.entry(p4) {
                     let resolved = match lookup_state_anchor_in_overlays_with_bloom(
                         snap.overlays(),
                         cum_bloom,
@@ -19036,11 +19177,11 @@ fn build_v2_inline_merkle_overlay(
                             }
                         }
                     };
-                    v4_state_ram.insert(p4, resolved.clone());
-                    resolved
-                };
+                    e.insert(resolved);
+                }
+                let s4_ref = v4_state_ram.get(&p4).and_then(|o| o.as_ref());
                 let leaf_prefix: Option<NibblePath> =
-                    if let Some(ch4) = s4_opt.as_ref().and_then(SubtreeSummary::inline_children) {
+                    if let Some(ch4) = s4_ref.and_then(SubtreeSummary::inline_children) {
                         if !ch4[nib4].is_split() {
                             if matches!(
                                 ch4[nib4],

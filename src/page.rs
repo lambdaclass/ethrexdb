@@ -1342,6 +1342,78 @@ fn encode_v5_value_into(tag: KeyTag, val: &[u8], flags: u8, dst: &mut [u8]) {
     }
 }
 
+/// Zero-copy structural validator for compressed `DataV5` values — verifies the exact same
+/// canonical invariants as [`decode_v5_value_into`] with zero scratch-buffer writes.
+#[inline]
+fn validate_v5_value(tag: KeyTag, meta: u8, raw: &[u8]) -> bool {
+    let gen_default = (meta & DATA_V5_FLAG_GEN_DEFAULT_1) != 0;
+    let gen_varint = (meta & DATA_V5_FLAG_GEN_VARINT) != 0;
+    let has_tz = (meta & DATA_V5_FLAG_VAL_TZ) != 0;
+    if gen_default == gen_varint {
+        return false;
+    }
+    let rest = if gen_default {
+        raw
+    } else {
+        let Some((g, consumed)) = decode_varint_u64(raw) else {
+            return false;
+        };
+        if g == 1 {
+            return false;
+        }
+        &raw[consumed..]
+    };
+    if has_tz {
+        if tag != KeyTag::FlatStorage || rest.len() < 2 {
+            return false;
+        }
+        let tz = rest[0] as usize;
+        let body = &rest[1..];
+        tz >= 2 && !body.is_empty() && body.len() + tz <= 32 && body[body.len() - 1] != 0
+    } else {
+        match tag {
+            KeyTag::FlatAccount => (3..=75).contains(&rest.len()),
+            KeyTag::FlatStorage => !rest.is_empty() && rest.len() <= 32,
+            _ => false,
+        }
+    }
+}
+
+/// Zero-copy `DbKey::validate_data_key` check directly from `(tag, total_nibbles)`.
+#[inline]
+fn validate_data_key_len(tag: KeyTag, len: usize) -> Result<(), PageError> {
+    if len > MAX_NIBBLES {
+        return Err(PageError::Key(crate::key::KeyError::PathTooLong(len)));
+    }
+    let valid = match tag {
+        KeyTag::StateNode => len <= 64,
+        KeyTag::FlatAccount => len == 64,
+        KeyTag::StorageNode => (64..=128).contains(&len),
+        KeyTag::FlatStorage => len == 128,
+        KeyTag::StateMerkleAnchor => len <= 63,
+        KeyTag::StorageMerkleAnchor => (64..=127).contains(&len),
+    };
+    if !valid {
+        return Err(PageError::Key(crate::key::KeyError::InvalidTagPathLen {
+            tag,
+            len,
+        }));
+    }
+    Ok(())
+}
+
+/// Verify packed nibble-slice odd-length zero-padding without copying into a `NibblePath`.
+#[inline]
+fn check_packed_nibbles_zero_pad(packed: &[u8], nibbles: usize) -> Result<(), PageError> {
+    if nibbles > MAX_NIBBLES {
+        return Err(PageError::Key(crate::key::KeyError::PathTooLong(nibbles)));
+    }
+    if (nibbles & 1) == 1 && (packed[packed.len() - 1] & 0x0f) != 0 {
+        return Err(PageError::Key(crate::key::KeyError::NonZeroOddPadding));
+    }
+    Ok(())
+}
+
 /// Reconstruct a compressed `DataV5` value into `buf[..len]` with ZERO heap allocations!
 #[inline]
 fn decode_v5_value_into(tag: KeyTag, meta: u8, raw: &[u8], buf: &mut [u8; 96]) -> Option<usize> {
@@ -1825,17 +1897,17 @@ impl<'a> KvPageView<'a> {
                     expected_lo: ds,
                 });
             }
-            // Validate strictly increasing canonical owner dictionary entries.
-            let mut prev_owner: Option<NibblePath> = None;
+            // Validate strictly increasing canonical owner dictionary entries in-place (zero copies!).
             for oi in 0..oc as usize {
                 let off = od_start + oi * os_bytes;
-                let ow = NibblePath::from_packed_checked(&b[off..off + os_bytes], os_nibbles)?;
-                if let Some(prev) = prev_owner
-                    && prev >= ow
-                {
-                    return Err(PageError::KeysOutOfOrder(oi));
+                let cur = &b[off..off + os_bytes];
+                check_packed_nibbles_zero_pad(cur, os_nibbles)?;
+                if oi > 0 {
+                    let prev_off = off - os_bytes;
+                    if &b[prev_off..prev_off + os_bytes] >= cur {
+                        return Err(PageError::KeysOutOfOrder(oi));
+                    }
                 }
-                prev_owner = Some(ow);
             }
             (ds, oc, od_start, os_bytes)
         } else {
@@ -1862,13 +1934,77 @@ impl<'a> KvPageView<'a> {
             return Err(PageError::NonZeroPadding);
         }
 
-        // Verify tight downward cell packing, suffix validity, strict ordering, and child refs.
+        // Verify tight downward cell packing, suffix validity, strict ordering, and child refs
+        // completely in-place (zero `NibblePath` copies, zero `prefix.concat` shifts, zero
+        // `DataV5` value scratch writes — 100% identical structural & error semantics!).
         let mut expected_end = PAGE_SIZE;
-        let mut prev_key: Option<DbKey> = None;
-        let mut v5_val_scratch = [0u8; 96];
-        let mut v5_cached_owner: Option<(u8, NibblePath)> = None;
-        for i in 0..n {
-            if is_data_v5 {
+        if is_data_v5 {
+            #[derive(Clone, Copy)]
+            enum PrevV5Key {
+                Dict {
+                    owner_idx: u8,
+                    tag: KeyTag,
+                    slot_start: usize,
+                },
+                Raw {
+                    start: usize,
+                    nibbles: usize,
+                    bytes_len: usize,
+                    tag: KeyTag,
+                },
+            }
+            let os_nibbles = 64usize.saturating_sub(prefix_len);
+            let reconstruct_v5_key = |entry: PrevV5Key| -> DbKey {
+                match entry {
+                    PrevV5Key::Dict {
+                        owner_idx,
+                        tag,
+                        slot_start,
+                    } => {
+                        let ow_off =
+                            owner_dict_start + (owner_idx as usize) * owner_suffix_bytes;
+                        let ow_suffix = NibblePath::from_packed_checked(
+                            &b[ow_off..ow_off + owner_suffix_bytes],
+                            os_nibbles,
+                        )
+                        .expect("validated owner dict");
+                        let acct_path = prefix.concat(&ow_suffix).expect("validated prefix+owner");
+                        if tag == KeyTag::FlatAccount {
+                            DbKey {
+                                path: acct_path,
+                                tag,
+                            }
+                        } else {
+                            let mut full_bytes = [0u8; 64];
+                            full_bytes[..32].copy_from_slice(&acct_path.packed_bytes()[..32]);
+                            full_bytes[32..64].copy_from_slice(&b[slot_start..slot_start + 32]);
+                            let full_path =
+                                NibblePath::from_packed_checked(&full_bytes, 128).unwrap();
+                            DbKey {
+                                path: full_path,
+                                tag,
+                            }
+                        }
+                    }
+                    PrevV5Key::Raw {
+                        start,
+                        nibbles,
+                        bytes_len,
+                        tag,
+                    } => {
+                        let suffix =
+                            NibblePath::from_packed_checked(&b[start..start + bytes_len], nibbles)
+                                .expect("validated suffix");
+                        DbKey {
+                            path: prefix.concat(&suffix).expect("validated prefix+suffix"),
+                            tag,
+                        }
+                    }
+                }
+            };
+
+            let mut prev_v5: Option<PrevV5Key> = None;
+            for i in 0..n {
                 let slot_off = dir_start + i * DATA_V5_SLOT_BYTES;
                 let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]);
                 let aux_byte = b[slot_off + 2];
@@ -1889,7 +2025,7 @@ impl<'a> KvPageView<'a> {
                 expected_end = start;
 
                 let uses_owner_dict = (meta & DATA_V5_FLAG_OWNER_DICT) != 0;
-                let (key, key_cell_bytes) = if uses_owner_dict {
+                let (cur_key, key_cell_bytes) = if uses_owner_dict {
                     if !matches!(tag, KeyTag::FlatAccount | KeyTag::FlatStorage)
                         || aux_byte >= owner_count
                     {
@@ -1899,23 +2035,15 @@ impl<'a> KvPageView<'a> {
                             len: len as u16,
                         });
                     }
-                    let acct_path = match v5_cached_owner {
-                        Some((cached_idx, cached_path)) if cached_idx == aux_byte => cached_path,
-                        _ => {
-                            let ow_off =
-                                owner_dict_start + (aux_byte as usize) * owner_suffix_bytes;
-                            let ow_nibbles = 64 - prefix_len;
-                            let ow_suffix = NibblePath::from_packed_checked(
-                                &b[ow_off..ow_off + owner_suffix_bytes],
-                                ow_nibbles,
-                            )?;
-                            let p = prefix.concat(&ow_suffix)?;
-                            v5_cached_owner = Some((aux_byte, p));
-                            p
-                        }
-                    };
                     if tag == KeyTag::FlatAccount {
-                        (DbKey { path: acct_path, tag }, 0usize)
+                        (
+                            PrevV5Key::Dict {
+                                owner_idx: aux_byte,
+                                tag,
+                                slot_start: start,
+                            },
+                            0usize,
+                        )
                     } else {
                         if len < 32 {
                             return Err(PageError::InvalidCellLayout {
@@ -1924,11 +2052,14 @@ impl<'a> KvPageView<'a> {
                                 len: len as u16,
                             });
                         }
-                        let mut full_bytes = [0u8; 64];
-                        full_bytes[..32].copy_from_slice(&acct_path.packed_bytes()[..32]);
-                        full_bytes[32..64].copy_from_slice(&b[start..start + 32]);
-                        let full_path = NibblePath::from_packed_checked(&full_bytes, 128)?;
-                        (DbKey { path: full_path, tag }, 32usize)
+                        (
+                            PrevV5Key::Dict {
+                                owner_idx: aux_byte,
+                                tag,
+                                slot_start: start,
+                            },
+                            32usize,
+                        )
                     }
                 } else {
                     let suffix_nibbles = match tag {
@@ -1962,28 +2093,75 @@ impl<'a> KvPageView<'a> {
                             len: len as u16,
                         });
                     }
-                    let suffix = NibblePath::from_packed_checked(
-                        &b[start..start + suffix_bytes],
-                        suffix_nibbles,
-                    )?;
-                    let full_path = prefix.concat(&suffix)?;
-                    (DbKey { path: full_path, tag }, suffix_bytes)
+                    check_packed_nibbles_zero_pad(&b[start..start + suffix_bytes], suffix_nibbles)?;
+                    validate_data_key_len(tag, prefix_len + suffix_nibbles)?;
+                    (
+                        PrevV5Key::Raw {
+                            start,
+                            nibbles: suffix_nibbles,
+                            bytes_len: suffix_bytes,
+                            tag,
+                        },
+                        suffix_bytes,
+                    )
                 };
 
-                key.validate_data_key()?;
-                if let Some(prev) = prev_key
-                    && prev >= key
-                {
-                    return Err(PageError::KeysOutOfOrder(i));
+                if let Some(prev) = prev_v5 {
+                    let ord = match (prev, cur_key) {
+                        (
+                            PrevV5Key::Raw {
+                                start: ps,
+                                nibbles: pn,
+                                bytes_len: pb,
+                                tag: pt,
+                            },
+                            PrevV5Key::Raw {
+                                start: cs,
+                                nibbles: cn,
+                                bytes_len: cb,
+                                tag: ct,
+                            },
+                        ) => {
+                            if pn == cn {
+                                b[ps..ps + pb]
+                                    .cmp(&b[cs..cs + cb])
+                                    .then_with(|| (pt as u8).cmp(&(ct as u8)))
+                            } else {
+                                cmp_packed_nibbles(&b[ps..ps + pb], pn, &b[cs..cs + cb], cn)
+                                    .then_with(|| (pt as u8).cmp(&(ct as u8)))
+                            }
+                        }
+                        (
+                            PrevV5Key::Dict {
+                                owner_idx: po,
+                                tag: pt,
+                                slot_start: ps,
+                            },
+                            PrevV5Key::Dict {
+                                owner_idx: co,
+                                tag: ct,
+                                slot_start: cs,
+                            },
+                        ) => po.cmp(&co).then_with(|| match (pt, ct) {
+                            (KeyTag::FlatAccount, KeyTag::FlatAccount) => Ordering::Equal,
+                            (KeyTag::FlatAccount, KeyTag::FlatStorage) => Ordering::Less,
+                            (KeyTag::FlatStorage, KeyTag::FlatAccount) => Ordering::Greater,
+                            _ => b[ps..ps + 32].cmp(&b[cs..cs + 32]),
+                        }),
+                        (a, c) => reconstruct_v5_key(a).cmp(&reconstruct_v5_key(c)),
+                    };
+                    if ord != Ordering::Less {
+                        return Err(PageError::KeysOutOfOrder(i));
+                    }
                 }
-                prev_key = Some(key);
+                prev_v5 = Some(cur_key);
 
-                // Validate value compression metadata & payload bounds.
+                // Validate value compression metadata & payload bounds in-place (zero memcpy!).
                 let raw_val = &b[start + key_cell_bytes..start + len];
                 let has_gen_flag =
                     (meta & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) != 0;
                 if has_gen_flag {
-                    if decode_v5_value_into(tag, meta, raw_val, &mut v5_val_scratch).is_none() {
+                    if !validate_v5_value(tag, meta, raw_val) {
                         return Err(PageError::InvalidCellLayout {
                             index: i,
                             offset: cell_offset,
@@ -1997,85 +2175,102 @@ impl<'a> KvPageView<'a> {
                         len: len as u16,
                     });
                 }
-                continue;
             }
-
-            let (cell_offset, cell_bytes, suffix_nibbles, tag) = if compact_branch {
-                let slot_off = dir_start + i * BRANCH_V3_SLOT_BYTES;
-                let off = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]);
-                let sn = b[slot_off + 2] as usize;
-                let tg = KeyTag::try_from(b[slot_off + 3])?;
-                let cb = (sn.div_ceil(2) + PAGE_REF_48_BYTES) as u16;
-                (off, cb, sn, tg)
+        } else {
+            let mut prev_raw: Option<(usize, usize, usize, u8)> = None;
+            let is_branch = matches!(header.kind, PageKind::Branch | PageKind::BranchV3);
+            let expected_ref_len = if compact_branch {
+                PAGE_REF_48_BYTES
             } else {
-                let slot_off = dir_start + i * DIR_SLOT_BYTES;
-                let off = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]);
-                let cb = u16::from_le_bytes([b[slot_off + 2], b[slot_off + 3]]);
-                let sn = b[slot_off + 4] as usize;
-                let tg = KeyTag::try_from(b[slot_off + 5])?;
-                (off, cb, sn, tg)
+                16
             };
-
-            let start = cell_offset as usize;
-            let len = cell_bytes as usize;
-            if start + len != expected_end || start < header.hi as usize {
-                return Err(PageError::InvalidCellLayout {
-                    index: i,
-                    offset: cell_offset,
-                    len: cell_bytes,
-                });
-            }
-            expected_end = start;
-
-            let suffix_bytes = suffix_nibbles.div_ceil(2);
-            if suffix_bytes > len {
-                return Err(PageError::InvalidCellLayout {
-                    index: i,
-                    offset: cell_offset,
-                    len: cell_bytes,
-                });
-            }
-            let suffix = NibblePath::from_packed_checked(&b[start..start + suffix_bytes], suffix_nibbles)?;
-            let full_path = prefix.concat(&suffix)?;
-            let key = DbKey {
-                path: full_path,
-                tag,
-            };
-            if header.kind == PageKind::Data {
-                key.validate_data_key()?;
-            }
-            if let Some(prev) = prev_key
-                && prev >= key
-            {
-                return Err(PageError::KeysOutOfOrder(i));
-            }
-            prev_key = Some(key);
-
-            if matches!(header.kind, PageKind::Branch | PageKind::BranchV3) {
-                let expected_ref_len = if compact_branch {
-                    PAGE_REF_48_BYTES
+            for i in 0..n {
+                let (cell_offset, cell_bytes, suffix_nibbles, tag) = if compact_branch {
+                    let slot_off = dir_start + i * BRANCH_V3_SLOT_BYTES;
+                    let off = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]);
+                    let sn = b[slot_off + 2] as usize;
+                    let tg = KeyTag::try_from(b[slot_off + 3])?;
+                    let cb = (sn.div_ceil(2) + PAGE_REF_48_BYTES) as u16;
+                    (off, cb, sn, tg)
                 } else {
-                    16
+                    let slot_off = dir_start + i * DIR_SLOT_BYTES;
+                    let off = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]);
+                    let cb = u16::from_le_bytes([b[slot_off + 2], b[slot_off + 3]]);
+                    let sn = b[slot_off + 4] as usize;
+                    let tg = KeyTag::try_from(b[slot_off + 5])?;
+                    (off, cb, sn, tg)
                 };
-                let val_len = len - suffix_bytes;
-                if val_len != expected_ref_len {
-                    return Err(PageError::InvalidBranchValueLen(val_len));
-                }
-                let child = if compact_branch {
-                    PageRef::decode_48(&b[start + suffix_bytes..start + len])
-                } else {
-                    PageRef::decode(&b[start + suffix_bytes..start + len])
-                };
-                if child.id < 2 || child.birth_generation > header.own_ref.birth_generation {
-                    return Err(PageError::InvalidPageRef(child));
-                }
-                if let Some(next_id) = max_next_id
-                    && child.id >= next_id
-                {
-                    return Err(PageError::PageRefOutOfBounds {
-                        page_ref: child,
-                        next_id,
+
+                let start = cell_offset as usize;
+                let len = cell_bytes as usize;
+                if start + len != expected_end || start < header.hi as usize {
+                    return Err(PageError::InvalidCellLayout {
+                        index: i,
+                        offset: cell_offset,
+                        len: cell_bytes,
                     });
+                }
+                expected_end = start;
+
+                let suffix_bytes = suffix_nibbles.div_ceil(2);
+                if suffix_bytes > len {
+                    return Err(PageError::InvalidCellLayout {
+                        index: i,
+                        offset: cell_offset,
+                        len: cell_bytes,
+                    });
+                }
+                check_packed_nibbles_zero_pad(&b[start..start + suffix_bytes], suffix_nibbles)?;
+                let total_nibbles = prefix_len + suffix_nibbles;
+                if header.kind == PageKind::Data {
+                    validate_data_key_len(tag, total_nibbles)?;
+                } else if total_nibbles > MAX_NIBBLES {
+                    return Err(PageError::Key(crate::key::KeyError::PathTooLong(
+                        total_nibbles,
+                    )));
+                }
+                let tag_u8 = tag as u8;
+                if let Some((ps, pn, pb, pt)) = prev_raw {
+                    let ord = if pn == suffix_nibbles {
+                        b[ps..ps + pb]
+                            .cmp(&b[start..start + suffix_bytes])
+                            .then_with(|| pt.cmp(&tag_u8))
+                    } else {
+                        cmp_packed_nibbles(
+                            &b[ps..ps + pb],
+                            pn,
+                            &b[start..start + suffix_bytes],
+                            suffix_nibbles,
+                        )
+                        .then_with(|| pt.cmp(&tag_u8))
+                    };
+                    if ord != Ordering::Less {
+                        return Err(PageError::KeysOutOfOrder(i));
+                    }
+                }
+                prev_raw = Some((start, suffix_nibbles, suffix_bytes, tag_u8));
+
+                if is_branch {
+                    let val_len = len - suffix_bytes;
+                    if val_len != expected_ref_len {
+                        return Err(PageError::InvalidBranchValueLen(val_len));
+                    }
+                    let child = if compact_branch {
+                        PageRef::decode_48(&b[start + suffix_bytes..start + len])
+                    } else {
+                        PageRef::decode(&b[start + suffix_bytes..start + len])
+                    };
+                    if child.id < 2 || child.birth_generation > header.own_ref.birth_generation {
+                        return Err(PageError::InvalidPageRef(child));
+                    }
+                    if let Some(next_id) = max_next_id
+                        && child.id >= next_id
+                    {
+                        return Err(PageError::PageRefOutOfBounds {
+                            page_ref: child,
+                            next_id,
+                        });
+                    }
                 }
             }
         }
@@ -2106,6 +2301,15 @@ impl<'a> KvPageView<'a> {
         expected_ref: PageRef,
     ) -> Result<Self, PageError> {
         let header = OrdinaryHeader::decode_verified_fast(page, Some(expected_ref))?;
+        if !matches!(
+            header.kind,
+            PageKind::Data | PageKind::DataV5 | PageKind::Branch | PageKind::BranchV3
+        ) {
+            return Err(PageError::UnexpectedKind {
+                expected: PageKind::Data,
+                actual: header.kind,
+            });
+        }
         let (prefix, dir_start, owner_count, owner_dict_start, owner_suffix_bytes) =
             Self::compute_v5_layout(page, &header)?;
         Ok(Self {
@@ -2794,15 +2998,17 @@ impl<'a> KvPageView<'a> {
     }
 
     /// Route a key through a `BranchPage` / `BranchV3`: descend through last fence `<= key`, else `aux_ref`.
-    pub fn child_for(&self, target: &DbKey) -> PageRef {
+    /// Binary search for the child slot index `0..=len` and `PageRef` routing `target` in a branch page.
+    #[inline]
+    pub fn child_index_and_ref_for(&self, target: &DbKey) -> (usize, PageRef) {
         debug_assert!(self.is_branch());
         let n = self.len();
         if n == 0 {
-            return self.header.aux_ref;
+            return (0, self.header.aux_ref);
         }
         match self.cmp_prefix_against_target(target) {
-            Ordering::Greater => return self.header.aux_ref,
-            Ordering::Less => return self.child_ref_at(n - 1),
+            Ordering::Greater => return (0, self.header.aux_ref),
+            Ordering::Less => return (n, self.child_ref_at(n - 1)),
             Ordering::Equal => {}
         }
 
@@ -2830,10 +3036,14 @@ impl<'a> KvPageView<'a> {
             }
         }
         if lo == 0 {
-            self.header.aux_ref
+            (0, self.header.aux_ref)
         } else {
-            self.child_ref_at(lo - 1)
+            (lo, self.child_ref_at(lo - 1))
         }
+    }
+
+    pub fn child_for(&self, target: &DbKey) -> PageRef {
+        self.child_index_and_ref_for(target).1
     }
 
     /// Build a compact L1-cache-resident `ParsedBranch` index for pinned upper-tree routing

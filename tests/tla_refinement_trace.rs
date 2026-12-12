@@ -464,6 +464,9 @@ fn refinement_trace_async_checkpoint_and_reorg_matches_tla_spec() {
         // `ToggleOffline(TRUE)` -> `WorkerFail` -> `ToggleOffline(FALSE)` -> `WorkerRetry`)!
         if step == 10 {
             let h = db.head_block().hash;
+            // Drain any in-flight background checkpoint first so `set_offline(true)` deterministically
+            // faults at pre-barrier write/read (untainted, retryable) rather than racing mid-Barrier-2.
+            db.wait_idle().unwrap();
             store.set_offline(true);
             let _ = db.checkpoint_through(h);
             store.set_offline(false);

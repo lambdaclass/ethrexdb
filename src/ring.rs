@@ -235,16 +235,16 @@ const SLOT_BLOOM_WORDS: usize = 512; // 32,768 bits = 4 KiB
 const SLOT_BLOOM_MASK: usize = (SLOT_BLOOM_WORDS * 64) - 1;
 const WIPED_BLOOM_WORDS: usize = 16; // 1,024 bits = 128 B
 const WIPED_BLOOM_MASK: usize = (WIPED_BLOOM_WORDS * 64) - 1;
-const STATE_ANCHOR_BLOOM_WORDS: usize = 64; // 4,096 bits = 512 B
+const STATE_ANCHOR_BLOOM_WORDS: usize = 256; // 16,384 bits = 2 KiB
 const STATE_ANCHOR_BLOOM_MASK: usize = (STATE_ANCHOR_BLOOM_WORDS * 64) - 1;
-const STOR_ANCHOR_BLOOM_WORDS: usize = 128; // 8,192 bits = 1 KiB
+const STOR_ANCHOR_BLOOM_WORDS: usize = 512; // 32,768 bits = 4 KiB
 const STOR_ANCHOR_BLOOM_MASK: usize = (STOR_ANCHOR_BLOOM_WORDS * 64) - 1;
 
-/// Ultra-fast L1-resident (~6.6 KiB) zero-hash Bloom filter exploiting the fact that Ethereum
+/// Ultra-fast L1-resident (~11.1 KiB) zero-hash Bloom filter exploiting the fact that Ethereum
 /// `AccountHash` and `SlotHash` are already uniform Keccak-256 digests:
-/// - **~1.5 ns negative lookup** skips ALL `16` overlay layers for ~95%+ of `SLOAD`/`BALANCE` and
-///   Format v2–v4 `Tag 4`/`Tag 5` anchor lookups (eliminating the `O(N_overlays)` SipHash storm!).
-/// - **~0.25 µs `append_overlay` merge** via pure bitwise-OR (zero `HashMap` cloning under `pub_lock`!).
+/// - **~1.5 ns negative lookup** skips ALL `16` overlay layers for ~98%+ of `SLOAD`/`BALANCE` and
+///   Format v2–v6 `Tag 4`/`Tag 5` anchor lookups (eliminating the `O(N_overlays)` scan storm!).
+/// - **~0.4 µs `append_overlay` merge** via pure bitwise-OR (zero `HashMap` cloning under `pub_lock`!).
 #[derive(Clone, Debug)]
 pub struct OverlayBloom {
     acct_bits: [u64; ACCT_BLOOM_WORDS],

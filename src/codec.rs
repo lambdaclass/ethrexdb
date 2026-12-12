@@ -838,10 +838,13 @@ pub fn rlp_decode_bytes(input: &[u8]) -> Result<&[u8], CodecError> {
     } else {
         return Err(CodecError::MalformedRlp("expected RLP byte string, got list"));
     };
-    if input.len() != start + len {
+    let Some(end) = start.checked_add(len) else {
+        return Err(CodecError::MalformedRlp("RLP byte string length overflow"));
+    };
+    if input.len() != end {
         return Err(CodecError::MalformedRlp("RLP byte string length mismatch"));
     }
-    Ok(&input[start..start + len])
+    Ok(&input[start..end])
 }
 
 pub fn rlp_decode_u64(input: &[u8]) -> Result<u64, CodecError> {

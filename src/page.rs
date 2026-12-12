@@ -6,7 +6,8 @@ use std::ops::{Deref, DerefMut};
 
 use thiserror::Error;
 
-use crate::key::{DbKey, H256, KeyError, KeyTag, MAX_NIBBLES, NibblePath};
+use crate::codec::{CodecError, FlatStorageRow};
+use crate::key::{DbKey, H256, KeyError, KeyTag, MAX_NIBBLES, NibblePath, U256};
 
 pub const PAGE_SIZE: usize = 4096;
 pub const PAGE_SHIFT: u8 = 12;
@@ -3040,6 +3041,247 @@ impl<'a> KvPageView<'a> {
             }
         }
         lo
+    }
+
+    /// Raw packed-byte binary search over `start..len()` returning the smallest directory index
+    /// whose key is strictly `> target` (exclusive upper bound for inclusive `[lo, hi]` scans).
+    /// Eliminates per-row `key_at(i)` + `k > hi` comparisons across range scans!
+    pub fn upper_bound_from(&self, start: usize, target: &DbKey) -> usize {
+        let n = self.len();
+        let start = start.min(n);
+        if start >= n {
+            return n;
+        }
+        match self.cmp_prefix_against_target(target) {
+            Ordering::Greater => return start,
+            Ordering::Less => return n,
+            Ordering::Equal => {}
+        }
+
+        let p = self.prefix.len();
+        let target_nibbles = target.path.len() - p;
+        let target_tag = target.tag as u8;
+        let sliced_buf: NibblePath;
+        let target_suffix: &[u8] = if (p & 1) == 0 {
+            &target.path.packed_bytes()[p / 2..]
+        } else {
+            sliced_buf = target.path.slice(p, target.path.len());
+            sliced_buf.packed_bytes()
+        };
+
+        let mut lo = start;
+        let mut hi = n;
+        if self.header.kind == PageKind::DataV5 {
+            if self.owner_count == 0 {
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if self.cmp_entry_suffix_v5_no_dict(
+                        mid,
+                        p,
+                        target_suffix,
+                        target_nibbles,
+                        target_tag,
+                    ) != Ordering::Greater
+                    {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            } else {
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if self.cmp_entry_suffix_v5_with_dict(
+                        mid,
+                        p,
+                        target,
+                        target_suffix,
+                        target_nibbles,
+                        target_tag,
+                    ) != Ordering::Greater
+                    {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            }
+            return lo;
+        }
+
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.cmp_entry_suffix(mid, target, target_suffix, target_nibbles, target_tag)
+                != Ordering::Greater
+            {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Milestone 47: Zero-staging-buffer `FlatStorage` row decoder at directory index `idx`.
+    ///
+    /// - Returns `Ok(None)` immediately for non-`FlatStorage` entries (zero key/value decode).
+    /// - Validates canonical `FlatStorageRow` encoding even when `storage_generation != expected_gen`
+    ///   (preserving strict Byzantine corruption detection), then skips slot-key extraction on
+    ///   generation mismatch.
+    /// - On `DataV5`, decodes `(storage_generation, U256)` straight from the compressed cell (zero
+    ///   `[u8; 96]` stack staging buffer) and extracts only the 32-byte `SlotHash` directly into a
+    ///   64-nibble `NibblePath` (zero 64-byte full `DbKey` reconstruction or `.slice(64, 128)`!).
+    #[inline]
+    pub fn decode_flat_storage_at(
+        &self,
+        idx: usize,
+        expected_gen: u64,
+    ) -> Result<Option<(NibblePath, U256)>, CodecError> {
+        debug_assert!(idx < self.len());
+        if self.header.kind == PageKind::Data {
+            if self.entry_tag(idx) != KeyTag::FlatStorage {
+                return Ok(None);
+            }
+            let row = FlatStorageRow::decode(self.value_at(idx))?;
+            if row.storage_generation != expected_gen {
+                return Ok(None);
+            }
+            let k = self.key_at(idx);
+            return Ok(Some((k.path.slice(64, 128), row.value)));
+        }
+        if self.header.kind != PageKind::DataV5 {
+            return Ok(None);
+        }
+
+        let b = &self.page.0;
+        let (cell_offset, cell_bytes, _aux_byte, meta) = self.slot_v5_raw(idx);
+        let Ok(tag) = KeyTag::try_from(meta & 0x07) else {
+            return Ok(None);
+        };
+        if tag != KeyTag::FlatStorage {
+            return Ok(None);
+        }
+
+        let has_owner_dict = (meta & DATA_V5_FLAG_OWNER_DICT) != 0;
+        let prefix_len = self.prefix.len();
+        let key_cell_bytes = if has_owner_dict {
+            32
+        } else {
+            (128 - prefix_len).div_ceil(2)
+        };
+        if key_cell_bytes > cell_bytes {
+            return Err(CodecError::Truncated {
+                expected: key_cell_bytes,
+                actual: cell_bytes,
+            });
+        }
+        let raw_val = &b[cell_offset + key_cell_bytes..cell_offset + cell_bytes];
+
+        let val_u256 = if (meta & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) != 0 {
+            let gen_default = (meta & DATA_V5_FLAG_GEN_DEFAULT_1) != 0;
+            let gen_varint = (meta & DATA_V5_FLAG_GEN_VARINT) != 0;
+            if gen_default && gen_varint {
+                return Err(CodecError::Truncated {
+                    expected: 8,
+                    actual: raw_val.len(),
+                });
+            }
+            let (sgen, rest) = if gen_default {
+                (1u64, raw_val)
+            } else {
+                let (g, consumed) = decode_varint_u64(raw_val).ok_or(CodecError::Truncated {
+                    expected: 1,
+                    actual: raw_val.len(),
+                })?;
+                if g == 1 {
+                    return Err(CodecError::Truncated {
+                        expected: 8,
+                        actual: 0,
+                    });
+                }
+                (g, &raw_val[consumed..])
+            };
+
+            if (meta & DATA_V5_FLAG_VAL_TZ) != 0 {
+                if rest.len() < 2 {
+                    return Err(CodecError::Truncated {
+                        expected: 2,
+                        actual: rest.len(),
+                    });
+                }
+                let tz = rest[0] as usize;
+                let body = &rest[1..];
+                if tz < 2 || body.is_empty() || body[body.len() - 1] == 0 {
+                    return Err(CodecError::ZeroStorageValue);
+                }
+                let total_len = body.len() + tz;
+                if total_len > 32 {
+                    return Err(CodecError::StorageValueTooLong(total_len));
+                }
+                if body[0] == 0 {
+                    return Err(CodecError::LeadingZero);
+                }
+                if sgen != expected_gen {
+                    return Ok(None);
+                }
+                let mut u = [0u8; 32];
+                u[32 - total_len..32 - tz].copy_from_slice(body);
+                U256(u)
+            } else {
+                if rest.is_empty() {
+                    return Err(CodecError::ZeroStorageValue);
+                }
+                if rest.len() > 32 {
+                    return Err(CodecError::StorageValueTooLong(rest.len()));
+                }
+                if rest[0] == 0 {
+                    return Err(CodecError::LeadingZero);
+                }
+                if sgen != expected_gen {
+                    return Ok(None);
+                }
+                let mut u = [0u8; 32];
+                u[32 - rest.len()..].copy_from_slice(rest);
+                U256(u)
+            }
+        } else {
+            let row = FlatStorageRow::decode(raw_val)?;
+            if row.storage_generation != expected_gen {
+                return Ok(None);
+            }
+            row.value
+        };
+
+        let slot_path = if has_owner_dict {
+            let mut slot_bytes = [0u8; 32];
+            slot_bytes.copy_from_slice(&b[cell_offset..cell_offset + 32]);
+            NibblePath::from_h256(&H256(slot_bytes))
+        } else if (prefix_len & 1) == 0 {
+            if prefix_len == 64 {
+                let mut slot_bytes = [0u8; 32];
+                slot_bytes.copy_from_slice(&b[cell_offset..cell_offset + 32]);
+                NibblePath::from_h256(&H256(slot_bytes))
+            } else if prefix_len > 64 {
+                let slot_p_bytes = (prefix_len - 64) >> 1;
+                let mut slot_bytes = [0u8; 32];
+                slot_bytes[..slot_p_bytes]
+                    .copy_from_slice(&self.prefix.packed_bytes()[32..32 + slot_p_bytes]);
+                slot_bytes[slot_p_bytes..]
+                    .copy_from_slice(&b[cell_offset..cell_offset + (32 - slot_p_bytes)]);
+                NibblePath::from_h256(&H256(slot_bytes))
+            } else {
+                let acct_rem_bytes = 32 - (prefix_len >> 1);
+                let mut slot_bytes = [0u8; 32];
+                slot_bytes.copy_from_slice(
+                    &b[cell_offset + acct_rem_bytes..cell_offset + acct_rem_bytes + 32],
+                );
+                NibblePath::from_h256(&H256(slot_bytes))
+            }
+        } else {
+            self.key_at(idx).path.slice(64, 128)
+        };
+
+        Ok(Some((slot_path, val_u256)))
     }
 
     /// Route a key through a `BranchPage` / `BranchV3`, returning child slot index `0..=len()`.

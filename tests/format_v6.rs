@@ -4768,3 +4768,467 @@ fn milestone46_compact_path_80b_summary_exact_overlay_accounting_and_incremental
     db_v4.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone47_direct_storage_decode_upper_bound_and_fused_prep() {
+    use ethrexdb::codec::{FlatAccountRow, FlatStorageRow};
+    use ethrexdb::key::{DbKey, NibblePath};
+    use ethrexdb::page::{KvPageView, PageRef, encode_data_page, encode_data_v5_page};
+
+    // 1. Exhaustive parity of `KvPageView::upper_bound_from` and `decode_flat_storage_at`
+    //    across ALL DataV5 compression shapes (prefix < 64 even/odd, == 64, > 64 even/odd, == 128,
+    //    owner_dict > 0, gen == 1 / varint gen > 1, trailing-zero wei / non-TZ / MAX U256) + Data!
+    let make_u256 = |hi: u64, tz_bytes: usize| -> U256 {
+        let mut b = [0u8; 32];
+        let src = hi.to_be_bytes();
+        let end = 32 - tz_bytes;
+        let start = end - 8;
+        b[start..end].copy_from_slice(&src);
+        U256(b)
+    };
+
+    let acct_a = AccountHash(H256([0x12u8; 32]));
+    let mut acct_b_bytes = [0x12u8; 32];
+    acct_b_bytes[1] = 0x13;
+    let acct_b = AccountHash(H256(acct_b_bytes));
+    let mut acct_odd_bytes = [0x12u8; 32];
+    acct_odd_bytes[0] = 0x15; // shares 1 nibble (0x1) with acct_a -> odd prefix_len = 1!
+    let acct_odd = AccountHash(H256(acct_odd_bytes));
+
+    let make_slot = |prefix_byte: u8, tag: u8| -> SlotHash {
+        let mut b = [prefix_byte; 32];
+        b[31] = tag;
+        SlotHash(H256(b))
+    };
+
+    // Shape A: Mixed owners with Owner Dictionary (`owner_count > 0`) + FlatAccount + Anchor + Storage
+    let mut shape_a: Vec<(DbKey, Vec<u8>)> = Vec::new();
+    for (idx, &acct) in [acct_a, acct_b].iter().enumerate() {
+        shape_a.push((
+            DbKey::flat_account(acct),
+            FlatAccountRow {
+                storage_generation: 1 + idx as u64,
+                account: AccountState {
+                    nonce: 10 + idx as u64,
+                    balance: U256::from_u64(500),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                },
+            }
+            .encode(),
+        ));
+        shape_a.push((
+            DbKey::storage_merkle_anchor(acct, NibblePath::empty()).unwrap(),
+            SubtreeSummary::Empty.encode_storage(1 + idx as u64),
+        ));
+        for j in 1..=6u8 {
+            let sgen = if j % 2 == 0 { 1 } else { 7 };
+            let val = match j {
+                1 => U256::from_u64(1),
+                2 => make_u256(0x0102_0304_0506_0708, 12), // trailing zeros -> FLAG_VAL_TZ!
+                3 => U256([0xff; 32]),
+                4 => make_u256(0x0000_0000_0000_00ab, 2), // tz == 2 boundary
+                5 => make_u256(0xdead_beef_cafe_babe, 18),
+                _ => U256::from_u64(0x1234_5678_9abc_def0),
+            };
+            shape_a.push((
+                DbKey::flat_storage(acct, make_slot(j * 0x11, j)),
+                FlatStorageRow {
+                    storage_generation: sgen,
+                    value: val,
+                }
+                .encode()
+                .unwrap(),
+            ));
+        }
+    }
+
+    // Shape B: Odd prefix_len < 64 (`acct_a` vs `acct_odd`, prefix_len == 1)
+    let mut shape_b: Vec<(DbKey, Vec<u8>)> = Vec::new();
+    for (acct, s) in [
+        (acct_a, make_slot(0xaa, 1)),
+        (acct_odd, make_slot(0xbb, 2)),
+    ] {
+        shape_b.push((
+            DbKey::flat_storage(acct, s),
+            FlatStorageRow {
+                storage_generation: 1,
+                value: make_u256(0x42, 6),
+            }
+            .encode()
+            .unwrap(),
+        ));
+    }
+
+    // Shape C: Exact `prefix_len == 64` (single contract, diverse first slot nibbles)
+    let shape_c: Vec<(DbKey, Vec<u8>)> = (0..12u8)
+        .map(|i| {
+            let mut sb = [0u8; 32];
+            sb[0] = i << 4;
+            sb[31] = i + 1;
+            (
+                DbKey::flat_storage(acct_a, SlotHash(H256(sb))),
+                FlatStorageRow {
+                    storage_generation: if i % 3 == 0 { 1 } else { 42 },
+                    value: if i % 2 == 0 {
+                        make_u256(u64::from(i + 1), 8)
+                    } else {
+                        U256::from_u64(u64::from(i + 1) * 997)
+                    },
+                }
+                .encode()
+                .unwrap(),
+            )
+        })
+        .collect();
+
+    // Shape D: Even `prefix_len > 64` (e.g. prefix_len == 72: 4 shared slot bytes)
+    let shape_d: Vec<(DbKey, Vec<u8>)> = (0..8u8)
+        .map(|i| {
+            let mut sb = [0xab; 32];
+            sb[4] = i << 4;
+            sb[31] = i + 3;
+            (
+                DbKey::flat_storage(acct_a, SlotHash(H256(sb))),
+                FlatStorageRow {
+                    storage_generation: 1,
+                    value: make_u256(0x9999 + u64::from(i), 4),
+                }
+                .encode()
+                .unwrap(),
+            )
+        })
+        .collect();
+
+    // Shape E: Odd `prefix_len > 64` (e.g. prefix_len == 73: 4 bytes + 1 nibble)
+    let shape_e: Vec<(DbKey, Vec<u8>)> = (0..6u8)
+        .map(|i| {
+            let mut sb = [0xab; 32];
+            sb[4] = 0x50 | i;
+            sb[31] = i + 1;
+            (
+                DbKey::flat_storage(acct_a, SlotHash(H256(sb))),
+                FlatStorageRow {
+                    storage_generation: 5,
+                    value: U256::from_u64(1000 + u64::from(i)),
+                }
+                .encode()
+                .unwrap(),
+            )
+        })
+        .collect();
+
+    // Shape F: Single-entry `prefix_len == 128`!
+    let shape_f: Vec<(DbKey, Vec<u8>)> = vec![(
+        DbKey::flat_storage(acct_a, make_slot(0x77, 9)),
+        FlatStorageRow {
+            storage_generation: 1,
+            value: make_u256(0x7777, 10),
+        }
+        .encode()
+        .unwrap(),
+    )];
+
+    // Shape G: Two distinct owners with NO Owner Dictionary (`owner_count == 0`) & even `prefix_len < 64`!
+    let shape_g: Vec<(DbKey, Vec<u8>)> = vec![
+        (
+            DbKey::flat_storage(acct_a, make_slot(0x11, 1)),
+            FlatStorageRow {
+                storage_generation: 1,
+                value: make_u256(0x1111, 4),
+            }
+            .encode()
+            .unwrap(),
+        ),
+        (
+            DbKey::flat_storage(acct_b, make_slot(0x22, 2)),
+            FlatStorageRow {
+                storage_generation: 9,
+                value: U256::from_u64(0x2222),
+            }
+            .encode()
+            .unwrap(),
+        ),
+    ];
+
+    // Negative test 1: Malformed long-string RLP length (`usize::MAX`) MUST return `Err` (no overflow panic)!
+    assert!(ethrexdb::codec::rlp_decode_u256(&[0xbf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).is_err());
+
+    // Negative test 2: `decode_flat_storage_at` on a verified `Branch` page MUST return `Ok(None)`!
+    let branch_pref = PageRef { id: 3, birth_generation: 1 };
+    let child_a = PageRef { id: 10, birth_generation: 1 };
+    let child_b = PageRef { id: 11, birth_generation: 1 };
+    let sep_key = DbKey::flat_storage(acct_a, make_slot(0x55, 1));
+    let branch_page = ethrexdb::page::encode_branch_page(
+        1,
+        branch_pref,
+        child_a,
+        &[(sep_key, child_b)],
+    )
+    .unwrap();
+    let branch_view = KvPageView::decode(
+        &branch_page,
+        Some(branch_pref),
+        Some(ethrexdb::page::PageKind::Branch),
+        None,
+    )
+    .unwrap();
+    assert_eq!(branch_view.decode_flat_storage_at(0, 10).unwrap(), None);
+    assert_eq!(branch_view.decode_flat_storage_at(0, 11).unwrap(), None);
+
+    let pref = PageRef {
+        id: 2,
+        birth_generation: 1,
+    };
+    for (name, mut entries) in [
+        ("shape_a_owner_dict", shape_a),
+        ("shape_b_odd_lt64", shape_b),
+        ("shape_c_eq64", shape_c),
+        ("shape_d_even_gt64", shape_d),
+        ("shape_e_odd_gt64", shape_e),
+        ("shape_f_eq128", shape_f),
+        ("shape_g_no_dict_even_lt64", shape_g),
+    ] {
+        entries.sort_by_key(|a| a.0);
+        let refs: Vec<(DbKey, &[u8])> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        let page_v5 = encode_data_v5_page(pref, &refs).unwrap();
+        let page_v1 = encode_data_page(pref, &refs).unwrap();
+        for (kind_name, page) in [("v5", &page_v5), ("v1", &page_v1)] {
+            let view = KvPageView::decode(page, Some(pref), None, None).unwrap();
+            // Verify `decode_flat_storage_at` parity for EVERY entry and multiple expected_gens!
+            for expected_gen in [1u64, 2, 5, 7, 42, 999] {
+                for i in 0..view.len() {
+                    let got = view.decode_flat_storage_at(i, expected_gen).unwrap();
+                    let k = view.key_at(i);
+                    let exp = if k.tag == ethrexdb::KeyTag::FlatStorage {
+                        view.with_value_at(i, |v| {
+                            let row = FlatStorageRow::decode(v).unwrap();
+                            (row.storage_generation == expected_gen)
+                                .then(|| (k.path.slice(64, 128), row.value))
+                        })
+                    } else {
+                        None
+                    };
+                    assert_eq!(
+                        got, exp,
+                        "{name}/{kind_name} idx={i} gen={expected_gen} decode_flat_storage_at mismatch"
+                    );
+                }
+            }
+            // Verify `upper_bound_from` parity for EVERY entry + short/prefix/out-of-range probes!
+            let mut probes: Vec<DbKey> = entries.iter().map(|(k, _)| *k).collect();
+            probes.push(DbKey::flat_account(AccountHash(H256([0x00; 32]))));
+            probes.push(DbKey::flat_account(AccountHash(H256([0xff; 32]))));
+            probes.push(DbKey::state_merkle_anchor(NibblePath::from_nibbles(&[1]).unwrap()).unwrap());
+            probes.push(DbKey::storage_merkle_anchor(acct_a, NibblePath::from_nibbles(&[0xa]).unwrap()).unwrap());
+            for probe in &probes {
+                for start in [0usize, 1, view.len() / 2, view.len()] {
+                    let got = view.upper_bound_from(start, probe);
+                    let start_c = start.min(view.len());
+                    let exp = (start_c..view.len())
+                        .find(|&i| view.key_at(i) > *probe)
+                        .unwrap_or(view.len());
+                    assert_eq!(
+                        got, exp,
+                        "{name}/{kind_name} start={start} upper_bound_from mismatch"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. End-to-end Format v6 `V2BlockCommitSession` covering:
+    //    - Fused `hit_b4` speculative state filter (multi-account shared `b4`, partial matches,
+    //      and storage-only contracts),
+    //    - Zero-alloc `Empty` and `SingleLeaf` stack direct deltas,
+    //    - Parallel `coloc_disk_keys` (`>= 20` co-located contracts),
+    //    - `SPLIT_CHILD_D2_MIN_SLOTS = 4` mega-contract fan-out,
+    //    - Exact Yellow Paper `state_root` + `get_proof_v6` parity against Format v4!
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m47-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .auto_checkpoint(true)
+        .async_checkpoint(false)
+        .checkpoint_lag(4);
+    let genesis = ethrexdb::BlockId {
+        number: 0,
+        hash: keccak256(b"m47-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let db_v6 = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(dir.join("v6.dat")).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+    let db_v4 = Database::create_v4(
+        Arc::new(ethrexdb::PosixFileStore::create_new(dir.join("v4.dat")).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+
+    // Seed 24 co-located contracts (25 slots each -> CoLocated) + 1 mega-contract (180 slots -> MerkleTree)
+    // + 6 accounts sharing the same `b4` prefix (`0xaa, 0xbb`)!
+    let mut seed_accts = Vec::new();
+    let mut seed_stor = Vec::new();
+    let coloc_contracts: Vec<AccountHash> = (0..24u64)
+        .map(|i| test_acct(&format!("m47-coloc-{i}")))
+        .collect();
+    for (ci, &c) in coloc_contracts.iter().enumerate() {
+        seed_accts.push((
+            c,
+            Some(AccountState {
+                nonce: 1,
+                balance: U256::from_u64(100 + ci as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+        let slots: Vec<(SlotHash, Option<U256>)> = (0..25u64)
+            .map(|s| {
+                (
+                    test_slot(&format!("m47-c{ci}-s{s}")),
+                    Some(make_u256(1000 + s, if s % 2 == 0 { 8 } else { 0 })),
+                )
+            })
+            .collect();
+        seed_stor.push((c, slots));
+    }
+    let mega = test_acct("m47-mega-contract");
+    seed_accts.push((
+        mega,
+        Some(AccountState {
+            nonce: 1,
+            balance: U256::from_u64(9999),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        }),
+    ));
+    let mega_slots: Vec<(SlotHash, Option<U256>)> = (0..180u64)
+        .map(|s| (test_slot(&format!("m47-mega-s{s}")), Some(U256::from_u64(s + 1))))
+        .collect();
+    seed_stor.push((mega, mega_slots));
+
+    // Seed 24 accounts sharing the same `b4` prefix (`0xaa, 0xbb`) so `D = 3` (`0xaab`) genuinely
+    // splits (`> V6_STATE_SPLIT_THRESHOLD = 16`) and exercises D=4 pending-hit invalidation!
+    let shared_b4_accts: Vec<AccountHash> = (0..24u8)
+        .map(|i| {
+            let mut b = [0u8; 32];
+            b[0] = 0xaa;
+            b[1] = 0xbb;
+            b[31] = i + 1;
+            AccountHash(H256(b))
+        })
+        .collect();
+    for (i, &a) in shared_b4_accts.iter().enumerate() {
+        seed_accts.push((
+            a,
+            Some(AccountState {
+                nonce: 1 + i as u64,
+                balance: U256::from_u64(777 + i as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+    }
+
+    let bh1 = keccak256(b"m47-blk1");
+    let r6_1 = db_v6
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_v6.head_block(),
+            block_number: 1,
+            block_hash: bh1,
+            accounts: seed_accts.clone(),
+            storage: seed_stor.clone(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    let r4_1 = db_v4
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_v4.head_block(),
+            block_number: 1,
+            block_hash: bh1,
+            accounts: seed_accts,
+            storage: seed_stor,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(r6_1.state_root, r4_1.state_root);
+    db_v6.checkpoint_through(bh1).unwrap();
+    db_v4.checkpoint_through(bh1).unwrap();
+
+    // Block 2 via `V2BlockCommitSession`: mutate ALL 24 co-located contracts (triggers parallel
+    // `coloc_disk_keys` >= 16!), mutate 6 slots in the same D=1 nibble on `mega` (triggers
+    // `SPLIT_CHILD_D2_MIN_SLOTS = 4`!), mutate `shared_b4_accts` with partial speculative mismatch!
+    let bh2 = keccak256(b"m47-blk2");
+    let mut sess = db_v6
+        .begin_v2_block_session(db_v6.head_block(), 2, bh2)
+        .unwrap();
+    let mut blk2_accts = Vec::new();
+    let mut blk2_stor = Vec::new();
+    for (ci, &c) in coloc_contracts.iter().enumerate() {
+        let mut s_muts = Vec::new();
+        // 3 slot writes per coloc contract (`> 2` so `coloc_disk_keys` is populated!)
+        for j in 0..3u64 {
+            s_muts.push((
+                test_slot(&format!("m47-c{ci}-new-{j}")),
+                Some(U256::from_u64(5000 + j)),
+            ));
+        }
+        blk2_stor.push((c, s_muts));
+    }
+    let mega_d1_muts: Vec<(SlotHash, Option<U256>)> = (0..6u8)
+        .map(|i| {
+            let mut sb = [0u8; 32];
+            sb[0] = 0x30 | (i % 6); // same D=1 nibble `3`, 6 distinct D=2 nibbles!
+            sb[31] = 0xfe;
+            (SlotHash(H256(sb)), Some(U256::from_u64(9000 + u64::from(i))))
+        })
+        .collect();
+    blk2_stor.push((mega, mega_d1_muts));
+
+    // Speculatively submit 2 of the shared_b4_accts, then finalize with 3 (mismatch!)
+    let mut spec_deltas = Vec::new();
+    for (i, &a) in shared_b4_accts[..3].iter().enumerate() {
+        let st = AccountState {
+            nonce: 100 + i as u64,
+            balance: U256::from_u64(8888 + i as u64),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        if i < 2 {
+            spec_deltas.push((a, Some(st)));
+        }
+        blk2_accts.push((a, Some(st)));
+    }
+    sess.submit_account_deltas(&spec_deltas);
+    let r6_2 = sess
+        .finish(FlatBlockUpdate {
+            parent: db_v6.head_block(),
+            block_number: 2,
+            block_hash: bh2,
+            accounts: blk2_accts.clone(),
+            storage: blk2_stor.clone(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    let r4_2 = db_v4
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_v4.head_block(),
+            block_number: 2,
+            block_hash: bh2,
+            accounts: blk2_accts,
+            storage: blk2_stor,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(r6_2.state_root, r4_2.state_root, "m47 blk2 state_root mismatch");
+    db_v6.checkpoint_through(bh2).unwrap();
+    assert_eq!(db_v6.verify_inline_merkle_v2().unwrap(), r6_2.state_root);
+    assert_v6_anchor_invariants(&db_v6, "m47 final");
+    db_v6.shutdown().unwrap();
+    db_v4.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

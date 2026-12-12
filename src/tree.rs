@@ -4955,12 +4955,12 @@ pub fn scan_range_with_jump<F>(
     store: &dyn PageStore,
     cache: &S3FifoPageCache,
     jump_table: Option<&PrefixJumpTable>,
-    on_entry: F,
+    mut on_entry: F,
 ) -> Result<(), TreeError>
 where
     F: FnMut(DbKey, &[u8]),
 {
-    scan_range_inner(
+    scan_range_leaf_views_inner(
         physical_root,
         max_next_id,
         lo,
@@ -4969,7 +4969,42 @@ where
         cache,
         jump_table,
         false,
-        on_entry,
+        |view| visit_leaf_view_range(view, &lo, &hi, false, &mut on_entry),
+    )
+}
+
+/// Milestone 47: Ordered inclusive leaf-view range scan `[lo, hi]` passing each verified leaf
+/// [`KvPageView`] directly to `on_leaf` so callers can execute zero-staging-buffer `DataV5`
+/// storage/account decoders with `lower_bound` + `upper_bound_from`!
+///
+/// # Locking contract
+/// On cache hits, `on_leaf` executes while holding an `S3FifoPageCache` shard read lock.
+/// Callers MUST NOT re-enter `cache` (e.g., triggering cold reads or cache admission) from
+/// inside `on_leaf`, or they risk self-deadlock on the same shard lock.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_range_leaf_views_with_jump<F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    lo: DbKey,
+    hi: DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    on_leaf: F,
+) -> Result<(), TreeError>
+where
+    F: FnMut(&KvPageView<'_>),
+{
+    scan_range_leaf_views_inner(
+        physical_root,
+        max_next_id,
+        lo,
+        hi,
+        store,
+        cache,
+        jump_table,
+        false,
+        on_leaf,
     )
 }
 
@@ -4986,12 +5021,12 @@ pub fn scan_accounts_in_range<F>(
     store: &dyn PageStore,
     cache: &S3FifoPageCache,
     jump_table: Option<&PrefixJumpTable>,
-    on_account: F,
+    mut on_account: F,
 ) -> Result<(), TreeError>
 where
     F: FnMut(DbKey, &[u8]),
 {
-    scan_range_inner(
+    scan_range_leaf_views_inner(
         physical_root,
         max_next_id,
         lo,
@@ -5000,7 +5035,7 @@ where
         cache,
         jump_table,
         true,
-        on_account,
+        |view| visit_leaf_view_range(view, &lo, &hi, true, &mut on_account),
     )
 }
 
@@ -5030,10 +5065,10 @@ fn fast_descend_single_range<F>(
     upper_snap: Option<&UpperTreePinSnapshot>,
     instance_id: u64,
     cache: &S3FifoPageCache,
-    on_entry: &mut F,
+    on_leaf: &mut F,
 ) -> Result<FastRangeResult, TreeError>
 where
-    F: FnMut(DbKey, &[u8]),
+    F: FnMut(&KvPageView<'_>),
 {
     enum FastStep {
         Next(PageRef, u8, Option<DbKey>, Option<DbKey>),
@@ -5167,7 +5202,7 @@ where
             }
             match view.header.kind {
                 PageKind::Data | PageKind::DataV5 => {
-                    visit_leaf_view_range(&view, lo, hi, account_only, on_entry);
+                    on_leaf(&view);
                     Ok(FastStep::Visited)
                 }
                 PageKind::Branch | PageKind::BranchV3 => {
@@ -5240,23 +5275,18 @@ fn visit_leaf_view_range<F>(
     F: FnMut(DbKey, &[u8]),
 {
     let start_i = view.lower_bound(lo);
+    let end_i = view.upper_bound_from(start_i, hi);
     if account_only {
-        for i in start_i..view.len() {
+        for i in start_i..end_i {
             if view.entry_tag(i) != KeyTag::FlatAccount {
                 continue;
             }
             let k = view.key_at(i);
-            if k > *hi {
-                break;
-            }
             view.with_value_at(i, |v| on_entry(k, v));
         }
     } else {
-        for i in start_i..view.len() {
+        for i in start_i..end_i {
             let k = view.key_at(i);
-            if k > *hi {
-                break;
-            }
             view.with_value_at(i, |v| on_entry(k, v));
         }
     }
@@ -5268,16 +5298,13 @@ fn visit_leaf_view_range<F>(
 fn visit_single_leaf_range<F>(
     lref: PageRef,
     max_next_id: PageId,
-    lo: &DbKey,
-    hi: &DbKey,
-    account_only: bool,
     instance_id: u64,
     store: &dyn PageStore,
     cache: &S3FifoPageCache,
-    on_entry: &mut F,
+    on_leaf: &mut F,
 ) -> Result<(), TreeError>
 where
-    F: FnMut(DbKey, &[u8]),
+    F: FnMut(&KvPageView<'_>),
 {
     let ckey = CacheKey {
         instance_id,
@@ -5292,7 +5319,7 @@ where
                 actual: view.header.kind,
             }));
         }
-        visit_leaf_view_range(&view, lo, hi, account_only, on_entry);
+        on_leaf(&view);
         Ok(())
     });
     match hit {
@@ -5308,7 +5335,7 @@ where
                     actual: view.header.kind,
                 }));
             }
-            visit_leaf_view_range(&view, lo, hi, account_only, on_entry);
+            on_leaf(&view);
             cache.insert_arc(ckey, page, 0);
             Ok(())
         }
@@ -5316,7 +5343,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_range_inner<F>(
+fn scan_range_leaf_views_inner<F>(
     physical_root: PageRef,
     max_next_id: PageId,
     lo: DbKey,
@@ -5325,10 +5352,10 @@ fn scan_range_inner<F>(
     cache: &S3FifoPageCache,
     jump_table: Option<&PrefixJumpTable>,
     account_only: bool,
-    mut on_entry: F,
+    mut on_leaf: F,
 ) -> Result<(), TreeError>
 where
-    F: FnMut(DbKey, &[u8]),
+    F: FnMut(&KvPageView<'_>),
 {
     if lo > hi {
         return Ok(());
@@ -5350,20 +5377,17 @@ where
         upper_snap,
         instance_id,
         cache,
-        &mut on_entry,
+        &mut on_leaf,
     )? {
         FastRangeResult::Visited | FastRangeResult::Empty => return Ok(()),
         FastRangeResult::Leaf(lref) => {
             return visit_single_leaf_range(
                 lref,
                 max_next_id,
-                &lo,
-                &hi,
-                account_only,
                 instance_id,
                 store,
                 cache,
-                &mut on_entry,
+                &mut on_leaf,
             );
         }
         FastRangeResult::Children(initial_level) => collect_single_range_leaves_ordered_from_level(
@@ -5395,13 +5419,10 @@ where
         return visit_single_leaf_range(
             leaf_refs[0],
             max_next_id,
-            &lo,
-            &hi,
-            account_only,
             instance_id,
             store,
             cache,
-            &mut on_entry,
+            &mut on_leaf,
         );
     }
 
@@ -5459,7 +5480,7 @@ where
                     actual: view.header.kind,
                 }));
             }
-            visit_leaf_view_range(&view, &lo, &hi, account_only, &mut on_entry);
+            on_leaf(&view);
             Ok(())
         });
         match hit {
@@ -5477,7 +5498,7 @@ where
                         actual: view.header.kind,
                     }));
                 }
-                visit_leaf_view_range(&view, &lo, &hi, account_only, &mut on_entry);
+                on_leaf(&view);
             }
         }
     }

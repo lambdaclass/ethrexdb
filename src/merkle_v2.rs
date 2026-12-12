@@ -303,6 +303,47 @@ impl SubtreeSummary {
         }
     }
 
+    /// Zero-clone owned variant of [`compact_child`], moving `SingleLeaf.value_rlp` in-place.
+    #[inline]
+    pub fn into_compact_child(self) -> Self {
+        match self {
+            Self::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                ..
+            } => Self::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            },
+            other => other,
+        }
+    }
+
+    /// Zero-clone owned variant of [`compact_child_v6`], moving `SingleLeaf.value_rlp` in-place.
+    #[inline]
+    pub fn into_compact_child_v6(self) -> Self {
+        match self {
+            Self::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                children,
+            } => {
+                if children.iter().all(|c| !c.is_split()) {
+                    Self::CoLocatedSplitBranchAt {
+                        branch_path,
+                        branch_ref,
+                    }
+                } else {
+                    Self::SplitBranchAt {
+                        branch_path,
+                        branch_ref,
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
     #[inline]
     pub fn into_split(self) -> Self {
         match self {
@@ -325,12 +366,26 @@ impl SubtreeSummary {
         self.into_split16_with_arc(compact)
     }
 
+    /// Zero-clone owned variant of [`into_split16`], moving all 16 children without cloning
+    /// `SingleLeaf.value_rlp` heap buffers.
+    pub fn into_split16_owned(self, children: [SubtreeSummary; 16]) -> Self {
+        let compact: Arc<[SubtreeSummary; 16]> = Arc::new(children.map(Self::into_compact_child));
+        self.into_split16_with_arc(compact)
+    }
+
     /// Format v6 variant of [`into_split16`]: records leaf-split children as
     /// [`Self::CoLocatedSplitBranchAt`] (`physical_root`) and interior-split children as
     /// [`Self::SplitBranchAt`] (`merkle_root`).
     pub fn into_split16_v6(self, children: &[SubtreeSummary; 16]) -> Self {
         let compact: Arc<[SubtreeSummary; 16]> =
             Arc::new(std::array::from_fn(|i| children[i].compact_child_v6()));
+        self.into_split16_with_arc(compact)
+    }
+
+    /// Zero-clone owned Format v6 variant of [`into_split16_v6`], moving all 16 children in-place.
+    pub fn into_split16_v6_owned(self, children: [SubtreeSummary; 16]) -> Self {
+        let compact: Arc<[SubtreeSummary; 16]> =
+            Arc::new(children.map(Self::into_compact_child_v6));
         self.into_split16_with_arc(compact)
     }
 

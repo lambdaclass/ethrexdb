@@ -170,14 +170,20 @@ impl StorageFilterStats {
     }
 }
 
+#[repr(align(64))]
+struct PaddedEmptySloadShard {
+    misses: AtomicU64,
+    shard: Mutex<EmptySloadShard>,
+}
+
 /// Bounded `~48 KiB` Space-Saving heavy-hitter table tracking which contracts suffer the most
 /// empty (`0`) `SLOAD` misses during live EVM execution.
 ///
-/// Uses `16` disjoint shards (`64` entries each = `1,024` tracked contracts) with non-blocking
-/// `try_lock()` on hot read paths so concurrent readers NEVER stall or allocate!
+/// Uses `16` cache-line-padded disjoint shards (`64` entries each = `1,024` tracked contracts) with
+/// per-shard `AtomicU64` counters and non-blocking `try_lock()` on hot read paths so concurrent
+/// readers NEVER bounce a global cache line, stall, or allocate!
 pub struct EmptySloadTracker {
-    shards: [Mutex<EmptySloadShard>; Self::NUM_SHARDS],
-    total_empty_misses: AtomicU64,
+    shards: [PaddedEmptySloadShard; Self::NUM_SHARDS],
 }
 
 struct EmptySloadShard {
@@ -190,12 +196,12 @@ impl EmptySloadTracker {
 
     pub fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| {
-                Mutex::new(EmptySloadShard {
+            shards: std::array::from_fn(|_| PaddedEmptySloadShard {
+                misses: AtomicU64::new(0),
+                shard: Mutex::new(EmptySloadShard {
                     entries: Vec::with_capacity(Self::ENTRIES_PER_SHARD),
-                })
+                }),
             }),
-            total_empty_misses: AtomicU64::new(0),
         }
     }
 
@@ -209,8 +215,9 @@ impl EmptySloadTracker {
     /// stalling EVM execution).
     #[inline]
     pub fn record_empty_miss(&self, acct: AccountHash) {
-        self.total_empty_misses.fetch_add(1, Ordering::Relaxed);
-        let Ok(mut shard) = self.shards[Self::shard_idx(acct)].try_lock() else {
+        let slot = &self.shards[Self::shard_idx(acct)];
+        slot.misses.fetch_add(1, Ordering::Relaxed);
+        let Ok(mut shard) = slot.shard.try_lock() else {
             return;
         };
         for (a, cnt) in &mut shard.entries {
@@ -236,17 +243,21 @@ impl EmptySloadTracker {
         }
     }
 
-    /// Total empty durable `SLOAD` misses observed since creation or last reset.
+    /// Total empty durable `SLOAD` misses observed since creation or last reset (exact when
+    /// quiescent; a concurrent [`Self::reset`] clears shards sequentially without a global lock).
     #[inline]
     pub fn total_empty_misses(&self) -> u64 {
-        self.total_empty_misses.load(Ordering::Relaxed)
+        self.shards
+            .iter()
+            .map(|s| s.misses.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// Return all tracked `(AccountHash, approx_empty_misses)` sorted descending by miss count.
     pub fn snapshot(&self) -> Vec<(AccountHash, u64)> {
         let mut out = Vec::with_capacity(Self::NUM_SHARDS * Self::ENTRIES_PER_SHARD);
-        for shard_lock in &self.shards {
-            let shard = shard_lock.lock().unwrap_or_else(|p| p.into_inner());
+        for slot in &self.shards {
+            let shard = slot.shard.lock().unwrap_or_else(|p| p.into_inner());
             out.extend_from_slice(&shard.entries);
         }
         out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -255,9 +266,9 @@ impl EmptySloadTracker {
 
     /// Clear all tracked heavy hitters and reset total miss counter.
     pub fn reset(&self) {
-        self.total_empty_misses.store(0, Ordering::Relaxed);
-        for shard_lock in &self.shards {
-            let mut shard = shard_lock.lock().unwrap_or_else(|p| p.into_inner());
+        for slot in &self.shards {
+            slot.misses.store(0, Ordering::Relaxed);
+            let mut shard = slot.shard.lock().unwrap_or_else(|p| p.into_inner());
             shard.entries.clear();
         }
     }

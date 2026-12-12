@@ -1036,9 +1036,13 @@ impl V2WorkerPool {
                 handles.push(h);
             }
         }
+        let live_workers = handles.len();
+        if live_workers == 0 {
+            state.0.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        }
         Self {
             state,
-            num_workers: handles.len().max(1),
+            num_workers: live_workers,
             pending_deferred_drops: Arc::new(AtomicUsize::new(0)),
             handles: Mutex::new(handles),
         }
@@ -1377,6 +1381,14 @@ impl V2WorkerPool {
 
     /// Execute `items` across the persistent worker pool (running the final chunk on the caller
     /// thread to eliminate wakeup latency on the tail slice!).
+    /// Total foreground + background parallelism available during synchronous `finish()` batches:
+    /// `self.num_workers` background threads PLUS the calling thread (`avail_cores` total on
+    /// 6-core SIGMA & 16-core UTILITY!).
+    #[inline]
+    fn total_parallelism(&self) -> usize {
+        self.num_workers.saturating_add(1)
+    }
+
     fn map_batch<T, R, F>(&self, items: Vec<T>, max_chunks: usize, f: F) -> Result<Vec<R>>
     where
         T: Send + 'static,
@@ -1387,7 +1399,7 @@ impl V2WorkerPool {
         if total == 0 {
             return Ok(Vec::new());
         }
-        let n_chunks = self.num_workers.min(max_chunks).min(total).max(1);
+        let n_chunks = self.total_parallelism().min(max_chunks).min(total).max(1);
         if n_chunks <= 1 {
             return items.into_iter().map(f).collect();
         }
@@ -1526,7 +1538,7 @@ impl V2WorkerPool {
         if total == 0 {
             return Ok(Vec::new());
         }
-        let n_workers = self.num_workers.min(max_workers).min(total).max(1);
+        let n_workers = self.total_parallelism().min(max_workers).min(total).max(1);
         if n_workers <= 1 {
             return items.into_iter().map(f).collect();
         }
@@ -11072,7 +11084,7 @@ fn emit_adaptive_storage_anchors_bulk_v6(
                 );
             }
         }
-        let split16 = combine_children(prefix, &child_summaries).into_split16_v6(&child_summaries);
+        let split16 = combine_children(prefix, &child_summaries).into_split16_v6_owned(child_summaries);
         let colocated = split16.is_leaf_split();
         out.push((prefix, split16.encode_storage_v4(storage_gen), colocated));
         split16
@@ -11106,7 +11118,7 @@ fn emit_adaptive_state_anchors_bulk_v6(
                 );
             }
         }
-        let split16 = combine_children(prefix, &child_summaries).into_split16_v6(&child_summaries);
+        let split16 = combine_children(prefix, &child_summaries).into_split16_v6_owned(child_summaries);
         let colocated = depth > DEFAULT_STATE_ANCHOR_DEPTH && split16.is_leaf_split();
         out.push((prefix, split16.encode_v4(), colocated));
         split16
@@ -11148,7 +11160,7 @@ fn emit_adaptive_storage_anchors_bulk(
                 );
             }
         }
-        let split16 = combine_children(prefix, &child_summaries).into_split16(&child_summaries);
+        let split16 = combine_children(prefix, &child_summaries).into_split16_owned(child_summaries);
         let encoded = if compact_v4 {
             split16.encode_storage_v4(storage_gen)
         } else {
@@ -11190,7 +11202,7 @@ fn emit_adaptive_state_anchors_bulk(
                 );
             }
         }
-        let split16 = combine_children(prefix, &child_summaries).into_split16(&child_summaries);
+        let split16 = combine_children(prefix, &child_summaries).into_split16_owned(child_summaries);
         let encoded = if compact_v4 {
             split16.encode_v4()
         } else {
@@ -12158,15 +12170,15 @@ fn parallel_fetch_storage_anchor_keys(
     // Phase 1a: Resolve level-0 leaf `PageRef`s (parallel branch walk when `>= 16` keys).
     let leaf_refs: Vec<Option<PageRef>> = if sorted_keys.len() >= 16
         && let Some(pool) = v2_pool
-        && pool.num_workers > 1
     {
-        let shards = (sorted_keys.len() / 8).clamp(2, pool.num_workers);
+        let par = pool.total_parallelism();
+        let shards = (sorted_keys.len() / 8).clamp(2, par);
         let chunk_size = sorted_keys.len().div_ceil(shards);
         let tasks: Vec<Vec<DbKey>> = sorted_keys
             .chunks(chunk_size)
             .map(|c| c.to_vec())
             .collect();
-        let max_c = tasks.len().min(pool.num_workers);
+        let max_c = tasks.len().min(par);
         let snap_c = snap.clone();
         // `V2WorkerPool::map_batch` strictly preserves exact `0..tasks.len()` shard order!
         let chunks = pool.map_batch(tasks, max_c, move |kc| {
@@ -12606,14 +12618,15 @@ fn parallel_prefetch_ranges_v2(
     if ranges.is_empty() || snap.cache.capacity_frames() == 0 {
         return Ok(());
     }
-    if ranges.len() >= 64
+    if ranges.len() >= 16
         && let Some(pool) = v2_pool
     {
         // Sort ascending by `lo` so adjacent ranges in each shard share upper `BranchPage`s!
         ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         ranges.dedup();
-        if ranges.len() >= 64 && pool.num_workers > 1 {
-            let shards = (ranges.len() / 32).clamp(2, pool.num_workers);
+        let par = pool.total_parallelism();
+        if ranges.len() >= 16 && par > 1 {
+            let shards = (ranges.len() / 8).clamp(2, par);
             let chunk_size = ranges.len().div_ceil(shards);
             let mut tasks: Vec<Vec<(DbKey, DbKey)>> = Vec::with_capacity(shards);
             let mut iter = ranges.into_iter();
@@ -12625,7 +12638,7 @@ fn parallel_prefetch_ranges_v2(
                 tasks.push(chunk);
             }
             let snap_c = snap.clone();
-            let max_c = tasks.len().min(pool.num_workers);
+            let max_c = tasks.len().min(par);
             let leaf_chunks = pool
                 .map_batch(tasks, max_c, move |chunk| {
                     tree::collect_range_leaves_frontier(
@@ -12704,10 +12717,10 @@ fn parallel_prefetch_mixed_ranges_v2(
     state_ranges.dedup();
 
     let total_ranges = stor_ranges.len() + state_ranges.len();
-    let all_leaves: Vec<PageRef> = if total_ranges >= 32
+    let all_leaves: Vec<PageRef> = if total_ranges >= 16
         && let Some(pool) = v2_pool
-        && pool.num_workers > 1
     {
+        let par = pool.total_parallelism();
         let mut tasks: Vec<(Vec<(DbKey, DbKey)>, bool)> = Vec::new();
         let push_sharded = |ranges: Vec<(DbKey, DbKey)>,
                             account_only: bool,
@@ -12715,7 +12728,7 @@ fn parallel_prefetch_mixed_ranges_v2(
             if ranges.is_empty() {
                 return;
             }
-            let shards = (ranges.len() / 32).clamp(1, pool.num_workers);
+            let shards = (ranges.len() / 8).clamp(1, par);
             let chunk_size = ranges.len().div_ceil(shards);
             let mut iter = ranges.into_iter();
             loop {
@@ -12729,7 +12742,7 @@ fn parallel_prefetch_mixed_ranges_v2(
         push_sharded(stor_ranges, false, &mut tasks);
         push_sharded(state_ranges, true, &mut tasks);
         let snap_c = snap.clone();
-        let max_c = tasks.len().min(pool.num_workers);
+        let max_c = tasks.len().min(par);
         let leaf_chunks = pool.map_batch(tasks, max_c, move |(chunk, acct_only)| {
             tree::collect_range_leaves_frontier(
                 snap_c.published.disk.physical_root,
@@ -13007,15 +13020,15 @@ fn parallel_fetch_state_anchor_keys(
 
     let leaf_refs: Vec<Option<PageRef>> = if sorted_keys.len() >= 16
         && let Some(pool) = v2_pool
-        && pool.num_workers > 1
     {
-        let shards = (sorted_keys.len() / 8).clamp(2, pool.num_workers);
+        let par = pool.total_parallelism();
+        let shards = (sorted_keys.len() / 8).clamp(2, par);
         let chunk_size = sorted_keys.len().div_ceil(shards);
         let tasks: Vec<Vec<DbKey>> = sorted_keys
             .chunks(chunk_size)
             .map(|c| c.to_vec())
             .collect();
-        let max_c = tasks.len().min(pool.num_workers);
+        let max_c = tasks.len().min(par);
         let snap_c = snap.clone();
         let chunks = pool.map_batch(tasks, max_c, move |kc| {
             tree::collect_keys_leaves_frontier(
@@ -13581,7 +13594,7 @@ fn update_storage_prefix_adaptive(
             prefix,
             Some(was_colocated),
             combined,
-            &children,
+            children,
             false,
             expected_gen,
             out_anchors,
@@ -13931,7 +13944,7 @@ fn update_state_prefix_adaptive(
             prefix,
             Some(was_colocated),
             combined,
-            &children,
+            children,
             true,
             0,
             out_anchors,
@@ -14147,7 +14160,7 @@ fn emit_split16_transition(
     prefix: NibblePath,
     was_colocated: Option<bool>,
     combined: SubtreeSummary,
-    children: &[SubtreeSummary; 16],
+    children: [SubtreeSummary; 16],
     is_state: bool,
     storage_gen: u64,
     out_anchors: &mut AnchorDeltaVec,
@@ -14159,9 +14172,9 @@ fn emit_split16_transition(
         | SubtreeSummary::CoLocatedSplitBranchAt { .. }
         | SubtreeSummary::SplitBranch16 { .. } => {
             let split16 = if is_v6 {
-                combined.into_split16_v6(children)
+                combined.into_split16_v6_owned(children)
             } else {
-                combined.into_split16(children)
+                combined.into_split16_owned(children)
             };
             let now_colocated = is_v6
                 && split16.is_leaf_split()
@@ -17653,7 +17666,7 @@ fn publish_spec_state_and_precombine(
         prefix3,
         Some(false),
         combined,
-        &children,
+        children,
         true,
         0,
         &mut anchors,
@@ -17778,8 +17791,12 @@ impl ParallelSplitContractState {
             let mut computed_sr = None;
             if !self.failed.load(Ordering::Acquire) {
                 let mut acc = self.accum.lock().unwrap_or_else(|e| e.into_inner());
-                let (ref children, ref mut local_anchors) = *acc;
-                let combined = combine_children(NibblePath::empty(), children);
+                let (ref mut children_box, ref mut local_anchors) = *acc;
+                let children = std::mem::replace(
+                    &mut **children_box,
+                    std::array::from_fn(|_| SubtreeSummary::Empty),
+                );
+                let combined = combine_children(NibblePath::empty(), &children);
                 let final_summary = emit_split16_transition(
                     snap,
                     NibblePath::empty(),
@@ -18278,7 +18295,7 @@ fn run_speculative_storage_job(
             NibblePath::empty(),
             Some(root_was_colocated),
             combined,
-            &children,
+            *children,
             false,
             new_gen,
             &mut local_anchors,
@@ -18620,13 +18637,14 @@ fn parent_accounts_batch_with_pool(
         order.sort_unstable_by(|&a, &b| disk_keys[a].cmp(&disk_keys[b]));
         let sorted_keys: Vec<DbKey> = order.iter().map(|&i| disk_keys[i]).collect();
 
-        let shards = (n / 24).clamp(1, pool.num_workers.max(1));
+        let par = pool.total_parallelism();
+        let shards = (n / 24).clamp(1, par);
         let chunk_size = n.div_ceil(shards);
         let tasks: Vec<Vec<DbKey>> = sorted_keys
             .chunks(chunk_size)
             .map(|c| c.to_vec())
             .collect();
-        let max_c = tasks.len().min(pool.num_workers);
+        let max_c = tasks.len().min(par);
         let snap_c = snap.clone();
         let leaf_chunks = pool.map_batch(tasks, max_c, move |kc| {
             tree::collect_keys_leaves_frontier(
@@ -18670,7 +18688,7 @@ fn parent_accounts_batch_with_pool(
                     .collect()
             })
             .collect();
-        let max_d = decode_tasks.len().min(pool.num_workers);
+        let max_d = decode_tasks.len().min(par);
         let snap_d = snap.clone();
         let decoded_chunks = pool.map_batch(decode_tasks, max_d, move |chunk| {
             let instance_id = snap_d.store.instance_id();
@@ -19324,7 +19342,7 @@ fn build_v2_inline_merkle_overlay(
                     prefix3,
                     Some(false),
                     combined,
-                    &children,
+                    *children,
                     true,
                     0,
                     &mut hit_anchors,
@@ -19884,10 +19902,9 @@ fn build_v2_inline_merkle_overlay(
             if stor_prep_chunks.len() >= 2
                 && stor_prep_total_slots >= 48
                 && let Some(pool) = v2_pool
-                && pool.num_workers > 1
             {
                 stor_prep_chunks.sort_unstable_by_key(|c| std::cmp::Reverse(c.slots.len()));
-                let max_c = stor_prep_chunks.len().min(pool.num_workers);
+                let max_c = stor_prep_chunks.len().min(pool.total_parallelism());
                 let snap_c = snap.clone();
                 let parts = pool.map_batch_steal(stor_prep_chunks, max_c, move |chunk| {
                     run_stor_prep_chunk(&snap_c, chunk)
@@ -20085,9 +20102,16 @@ fn build_v2_inline_merkle_overlay(
             }
         }
 
-        // Seed unified state anchor prefetch from ALL mutated accounts (including storage-only
-        // contracts whose `storage_root` changes without appearing in `update.accounts`!).
-        let mut seed_state_path = |p: NibblePath| -> Result<()> {
+        // Milestone 42: Seed unified state anchor prefetch from ALL mutated accounts (including
+        // storage-only contracts whose `storage_root` changes without appearing in
+        // `update.accounts`!). Partition O(1) `D = 3` co-located leaves inline on Core 0 and
+        // shard deep `D = 4/5` RAM anchor checks across `V2WorkerPool` when `>= 48` seeds!
+        let mut state_d4_seeds: Vec<NibblePath> = Vec::with_capacity(if spec_bundle.is_some() {
+            precomputed_state_paths.len()
+        } else {
+            overlay_accounts.len() + storage_work.len()
+        });
+        let mut collect_state_seed = |p: NibblePath| {
             let b_idx = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
             let cur_l3 = base_l3_overrides
                 .get(&b_idx)
@@ -20098,12 +20122,91 @@ fn build_v2_inline_merkle_overlay(
                     if let Ok(k) = DbKey::state_merkle_anchor(p.slice(0, 4)) {
                         v6_coloc_phys_keys.push(k);
                     }
-                    return Ok(());
+                } else if c3.is_split() {
+                    state_d4_seeds.push(p);
                 }
-                if c3.is_split() {
+            }
+        };
+        if spec_bundle.is_some() {
+            for (p, _) in precomputed_state_paths {
+                collect_state_seed(p);
+            }
+        } else {
+            for acct in overlay_accounts
+                .keys()
+                .copied()
+                .chain(storage_work.iter().map(|w| w.acct))
+            {
+                collect_state_seed(NibblePath::from_account(acct));
+            }
+        }
+
+        if state_d4_seeds.len() >= 48
+            && let Some(pool) = v2_pool
+        {
+            struct StatePrepOut {
+                ram: PrefetchedStateAnchors,
+                unified: Vec<(NibblePath, DbKey)>,
+                coloc: Vec<DbKey>,
+                cond: Vec<NibblePath>,
+            }
+            let par = pool.total_parallelism();
+            let shards = (state_d4_seeds.len() / 24).clamp(2, par);
+            let chunk_size = state_d4_seeds.len().div_ceil(shards);
+            let chunks: Vec<Vec<NibblePath>> = state_d4_seeds
+                .chunks(chunk_size)
+                .map(|c| c.to_vec())
+                .collect();
+            let max_c = chunks.len().min(par);
+            let snap_c = snap.clone();
+            let mut parts = pool.map_batch(chunks, max_c, move |chunk| {
+                let dc_ref = snap_deep_cache(&snap_c);
+                let bloom_ref = snap_c.published.bloom.as_deref();
+                let v6_flag = snap_c.is_format_v6();
+                let mut local_ram: PrefetchedStateAnchors =
+                    HashMap::with_capacity_and_hasher(chunk.len(), FastBuildHasher);
+                let mut local_seen: HashSet<NibblePath, FastBuildHasher> =
+                    HashSet::with_hasher(FastBuildHasher);
+                let mut local_unified: Vec<(NibblePath, DbKey)> = Vec::new();
+                let mut local_coloc: Vec<DbKey> = Vec::new();
+                let mut local_cond: Vec<NibblePath> = Vec::new();
+
+                let ensure_local = |pd: NibblePath, ram: &mut PrefetchedStateAnchors| -> Result<bool> {
+                    match ram.entry(pd) {
+                        std::collections::hash_map::Entry::Occupied(_) => Ok(true),
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            match lookup_state_anchor_decoded_in_overlays_with_bloom(
+                                snap_c.overlays(),
+                                bloom_ref,
+                                &pd,
+                            )? {
+                                OverlayHit::Resolved(opt) => {
+                                    v.insert(opt);
+                                    Ok(true)
+                                }
+                                OverlayHit::Fallthrough => {
+                                    if let Some(dc) = dc_ref {
+                                        let hit = if pd.len() == 4 {
+                                            dc.get_d4(bucket_index_from_path(&pd, 4))
+                                        } else {
+                                            dc.get_d5(bucket_index_from_path(&pd, 5) as u32)
+                                        };
+                                        if let Some(s) = hit {
+                                            v.insert(Some(s));
+                                            return Ok(true);
+                                        }
+                                    }
+                                    Ok(false)
+                                }
+                            }
+                        }
+                    }
+                };
+
+                for p in chunk {
                     let p4 = p.slice(0, 4);
-                    if ensure_state_ram(p4, &mut v4_state_ram)? {
-                        let c4_kind = v4_state_ram
+                    if ensure_local(p4, &mut local_ram)? {
+                        let c4_kind = local_ram
                             .get(&p4)
                             .and_then(|o| o.as_ref())
                             .and_then(SubtreeSummary::inline_children)
@@ -20119,12 +20222,12 @@ fn build_v2_inline_merkle_overlay(
                             });
                         if c4_kind == 2 {
                             if let Ok(k) = DbKey::state_merkle_anchor(p.slice(0, 5)) {
-                                v6_coloc_phys_keys.push(k);
+                                local_coloc.push(k);
                             }
                         } else if c4_kind == 1 {
                             let p5 = p.slice(0, 5);
-                            if ensure_state_ram(p5, &mut v4_state_ram)? {
-                                if v4_state_ram
+                            if ensure_local(p5, &mut local_ram)? {
+                                if local_ram
                                     .get(&p5)
                                     .and_then(|o| o.as_ref())
                                     .and_then(SubtreeSummary::inline_children)
@@ -20133,44 +20236,103 @@ fn build_v2_inline_merkle_overlay(
                                     })
                                     && let Ok(k) = DbKey::state_merkle_anchor(p.slice(0, 6))
                                 {
-                                    v6_coloc_phys_keys.push(k);
+                                    local_coloc.push(k);
                                 }
                             } else {
-                                if seen_state.insert(p5)
+                                if local_seen.insert(p5)
                                     && let Ok(k) = DbKey::state_merkle_anchor(p5)
                                 {
-                                    unified_keys.push(k);
-                                    unified_kinds.push(UnifiedKeyKind::State(p5));
+                                    local_unified.push((p5, k));
                                 }
-                                if is_v6 {
-                                    cond_state_seeds.push(p);
+                                if v6_flag {
+                                    local_cond.push(p);
                                 }
                             }
                         }
                     } else {
-                        if seen_state.insert(p4)
+                        if local_seen.insert(p4)
                             && let Ok(k) = DbKey::state_merkle_anchor(p4)
                         {
-                            unified_keys.push(k);
-                            unified_kinds.push(UnifiedKeyKind::State(p4));
+                            local_unified.push((p4, k));
                         }
-                        cond_state_seeds.push(p);
+                        local_cond.push(p);
                     }
                 }
+                Ok(StatePrepOut {
+                    ram: local_ram,
+                    unified: local_unified,
+                    coloc: local_coloc,
+                    cond: local_cond,
+                })
+            })?;
+            for part in &mut parts {
+                v4_state_ram.extend(part.ram.drain());
             }
-            Ok(())
-        };
-        if spec_bundle.is_some() {
-            for (p, _) in precomputed_state_paths {
-                seed_state_path(p)?;
+            for part in parts {
+                for (pd, k) in part.unified {
+                    if !v4_state_ram.contains_key(&pd) && seen_state.insert(pd) {
+                        unified_keys.push(k);
+                        unified_kinds.push(UnifiedKeyKind::State(pd));
+                    }
+                }
+                v6_coloc_phys_keys.extend(part.coloc);
+                cond_state_seeds.extend(part.cond);
             }
         } else {
-            for acct in overlay_accounts
-                .keys()
-                .copied()
-                .chain(storage_work.iter().map(|w| w.acct))
-            {
-                seed_state_path(NibblePath::from_account(acct))?;
+            for p in state_d4_seeds {
+                let p4 = p.slice(0, 4);
+                if ensure_state_ram(p4, &mut v4_state_ram)? {
+                    let c4_kind = v4_state_ram
+                        .get(&p4)
+                        .and_then(|o| o.as_ref())
+                        .and_then(SubtreeSummary::inline_children)
+                        .map_or(0u8, |ch4| {
+                            let c4 = &ch4[p.get(4) as usize];
+                            if c4.is_colocated_split() {
+                                2u8
+                            } else if c4.is_split() {
+                                1u8
+                            } else {
+                                0u8
+                            }
+                        });
+                    if c4_kind == 2 {
+                        if let Ok(k) = DbKey::state_merkle_anchor(p.slice(0, 5)) {
+                            v6_coloc_phys_keys.push(k);
+                        }
+                    } else if c4_kind == 1 {
+                        let p5 = p.slice(0, 5);
+                        if ensure_state_ram(p5, &mut v4_state_ram)? {
+                            if v4_state_ram
+                                .get(&p5)
+                                .and_then(|o| o.as_ref())
+                                .and_then(SubtreeSummary::inline_children)
+                                .is_some_and(|ch5| ch5[p.get(5) as usize].is_colocated_split())
+                                && let Ok(k) = DbKey::state_merkle_anchor(p.slice(0, 6))
+                            {
+                                v6_coloc_phys_keys.push(k);
+                            }
+                        } else {
+                            if seen_state.insert(p5)
+                                && let Ok(k) = DbKey::state_merkle_anchor(p5)
+                            {
+                                unified_keys.push(k);
+                                unified_kinds.push(UnifiedKeyKind::State(p5));
+                            }
+                            if is_v6 {
+                                cond_state_seeds.push(p);
+                            }
+                        }
+                    }
+                } else {
+                    if seen_state.insert(p4)
+                        && let Ok(k) = DbKey::state_merkle_anchor(p4)
+                    {
+                        unified_keys.push(k);
+                        unified_kinds.push(UnifiedKeyKind::State(p4));
+                    }
+                    cond_state_seeds.push(p);
+                }
             }
         }
 
@@ -20190,15 +20352,16 @@ fn build_v2_inline_merkle_overlay(
             let pin_merkle = snap.is_format_v6();
             let leaf_refs: Vec<Option<PageRef>> = if sorted_keys.len() >= 16
                 && let Some(pool) = v2_pool
-                && pool.num_workers > 1
+                && pool.num_workers > 0
             {
-                let shards = (sorted_keys.len() / 8).clamp(2, pool.num_workers);
+                let par = pool.total_parallelism();
+                let shards = (sorted_keys.len() / 8).clamp(2, par);
                 let chunk_size = sorted_keys.len().div_ceil(shards);
                 let tasks: Vec<Vec<DbKey>> = sorted_keys
                     .chunks(chunk_size)
                     .map(|c| c.to_vec())
                     .collect();
-                let max_c = tasks.len().min(pool.num_workers);
+                let max_c = tasks.len().min(par);
                 let snap_c = snap.clone();
                 let chunks = pool.map_batch(tasks, max_c, move |kc| {
                     tree::collect_keys_leaves_frontier(
@@ -20356,9 +20519,9 @@ fn build_v2_inline_merkle_overlay(
 
             if n >= 16
                 && let Some(pool) = v2_pool
-                && pool.num_workers > 1
             {
-                let shards = (n / 8).clamp(2, pool.num_workers);
+                let par = pool.total_parallelism();
+                let shards = (n / 8).clamp(2, par);
                 let chunk_size = n.div_ceil(shards);
                 let decode_tasks: Vec<Vec<(DbKey, Option<PageRef>, UnifiedKeyKind)>> = order
                     .chunks(chunk_size)
@@ -20378,7 +20541,7 @@ fn build_v2_inline_merkle_overlay(
                             .collect()
                     })
                     .collect();
-                let max_d = decode_tasks.len().min(pool.num_workers);
+                let max_d = decode_tasks.len().min(par);
                 let snap_d = snap.clone();
                 let decoded_chunks = pool.map_batch(decode_tasks, max_d, move |chunk| {
                     let iid = snap_d.store.instance_id();
@@ -20751,15 +20914,15 @@ fn build_v2_inline_merkle_overlay(
                 telemetry.coloc_keys += v6_coloc_phys_keys.len();
                 let leaf_opts: Vec<Option<PageRef>> = if v6_coloc_phys_keys.len() >= 32
                     && let Some(pool) = v2_pool
-                    && pool.num_workers > 1
                 {
-                    let shards = (v6_coloc_phys_keys.len() / 16).clamp(2, pool.num_workers);
+                    let par = pool.total_parallelism();
+                    let shards = (v6_coloc_phys_keys.len() / 16).clamp(2, par);
                     let chunk_size = v6_coloc_phys_keys.len().div_ceil(shards);
                     let tasks: Vec<Vec<DbKey>> = v6_coloc_phys_keys
                         .chunks(chunk_size)
                         .map(|c| c.to_vec())
                         .collect();
-                    let max_c = tasks.len().min(pool.num_workers);
+                    let max_c = tasks.len().min(par);
                     let snap_c = snap.clone();
                     match pool.map_batch(tasks, max_c, move |kc| {
                         tree::collect_keys_leaves_frontier(
@@ -21362,16 +21525,16 @@ fn build_v2_inline_merkle_overlay(
             if !stor_deep_seeds.is_empty() && cache_on {
                 if stor_deep_seeds.len() >= 128
                     && let Some(pool) = v2_pool
-                    && pool.num_workers > 1
                 {
+                    let par = pool.total_parallelism();
                     let coloc_arc = Arc::new(coloc_stor_opt.take().unwrap());
-                    let shards = (stor_deep_seeds.len() / 64).clamp(2, pool.num_workers);
+                    let shards = (stor_deep_seeds.len() / 64).clamp(2, par);
                     let chunk_size = stor_deep_seeds.len().div_ceil(shards);
                     let chunks: Vec<Vec<(AccountHash, u64, NibblePath)>> = stor_deep_seeds
                         .chunks(chunk_size)
                         .map(|c| c.to_vec())
                         .collect();
-                    let max_c = chunks.len().min(pool.num_workers);
+                    let max_c = chunks.len().min(par);
                     let snap_c = snap.clone();
                     let ram_c = Arc::clone(&arc_stor_ram);
                     let range_parts = pool.map_batch(chunks, max_c, move |chunk| {
@@ -21653,7 +21816,7 @@ fn build_v2_inline_merkle_overlay(
             let snap_c = snap.clone();
             let stor_pref_c = prefetched_stor_anchors.clone();
             let state_pref_c = early_prefetched_state_anchors.clone();
-            let max_c = unified_tasks.len().min(pool.num_workers);
+            let max_c = unified_tasks.len().min(pool.total_parallelism());
             let mixed = pool.map_batch_steal(unified_tasks, max_c, move |task| match task {
                 UnifiedMerkleTask::Storage(ft) => {
                     exec_flat_storage(&snap_c, stor_pref_c.as_deref(), ft)
@@ -21678,7 +21841,7 @@ fn build_v2_inline_merkle_overlay(
             flat_tasks.sort_unstable_by_key(|t| std::cmp::Reverse(t.work_weight()));
             let snap_c = snap.clone();
             let pref_c = prefetched_stor_anchors.clone();
-            let max_c = flat_tasks.len().min(pool.num_workers);
+            let max_c = flat_tasks.len().min(pool.total_parallelism());
             pool.map_batch_steal(flat_tasks, max_c, move |task| {
                 exec_flat_storage(&snap_c, pref_c.as_deref(), task)
             })?
@@ -21775,7 +21938,7 @@ fn build_v2_inline_merkle_overlay(
                     d1.prefix1,
                     Some(false),
                     combined,
-                    &d1.children,
+                    *d1.children,
                     false,
                     d1.new_gen,
                     &mut d1.anchors,
@@ -21809,7 +21972,7 @@ fn build_v2_inline_merkle_overlay(
                 NibblePath::empty(),
                 Some(acc.root_was_colocated),
                 combined,
-                &acc.children,
+                *acc.children,
                 false,
                 acc.new_gen,
                 &mut acc.anchors,
@@ -22034,7 +22197,7 @@ fn build_v2_inline_merkle_overlay(
             pending_tasks.sort_unstable_by_key(|t| std::cmp::Reverse(t.work_weight()));
             let snap_c = snap.clone();
             let pref_c = prefetched_state_anchors.clone();
-            let max_c = pending_tasks.len().min(pool.num_workers);
+            let max_c = pending_tasks.len().min(pool.total_parallelism());
             pool.map_batch_steal(pending_tasks, max_c, move |task| {
                 exec_state_task(&snap_c, pref_c.as_deref(), task)
             })

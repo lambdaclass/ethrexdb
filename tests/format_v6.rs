@@ -3721,3 +3721,179 @@ fn milestone41_preindexed_edge_cases_and_backpressure_parity() {
     drop(db_ref);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone42_total_parallelism_owned_split16_and_parallel_state_prep() {
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m42-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_v6 = dir.join("v6_m42.dat");
+    let p_v4 = dir.join("v4_m42_ref.dat");
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .auto_checkpoint(true)
+        .async_checkpoint(true)
+        .checkpoint_lag(3);
+
+    // Seed 600 accounts sharing D=4 prefix `0x1230` (37+ accounts per D=5 nibble -> forces
+    // D=3 -> D=4 -> D=5 splits in BOTH v4 AND v6 so `c3.is_split() && !c3.is_colocated_split()`
+    // produces >= 96 deep `state_d4_seeds`, firing Milestone 42's parallel `state_d4_seeds >= 48`,
+    // `total_parallelism()`, sharded `>= 16` range prefetch, and zero-clone `into_split16_v6_owned`!).
+    let mut bulk = Vec::new();
+    let mut deep_accts = Vec::with_capacity(600);
+    for i in 0..600usize {
+        let mut raw = keccak256(format!("m42-deep-acct-{i}").as_bytes()).0;
+        raw[0] = 0x12;
+        raw[1] = 0x30;
+        raw[2] = (((i & 0x0F) as u8) << 4) | (((i >> 4) & 0x0F) as u8);
+        let a = AccountHash(H256(raw));
+        deep_accts.push(a);
+        let slots = if i < 20 {
+            (0..28usize)
+                .map(|s| {
+                    (
+                        test_slot(&format!("m42-s-{i}-{s}")),
+                        U256::from_u64((i as u64 + 1) * 100 + s as u64),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        bulk.push((
+            a,
+            AccountState {
+                nonce: i as u64 + 1,
+                balance: U256::from_u64((i as u64 + 1) * 777),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            slots,
+        ));
+    }
+    let mut shard_accts = Vec::with_capacity(4);
+    for shard_id in 0..4u8 {
+        let mut raw = keccak256(format!("m42-shard-acct-{shard_id}").as_bytes()).0;
+        raw[0] = (raw[0] & 0xF0) | shard_id;
+        let a = AccountHash(H256(raw));
+        shard_accts.push(a);
+        bulk.push((
+            a,
+            AccountState {
+                nonce: 1,
+                balance: U256::from_u64(1000),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            Vec::new(),
+        ));
+    }
+    bulk.sort_by_key(|(a, _, _)| *a);
+
+    let (db, _, r6) = Database::bulk_load_v6_streaming(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_v6).unwrap()),
+        cfg,
+        0,
+        keccak256(b"m42-genesis"),
+        BulkConfig::default(),
+        bulk.clone().into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    let (db_ref, _, r4) = Database::bulk_load_v4_streaming(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_v4).unwrap()),
+        cfg,
+        0,
+        keccak256(b"m42-genesis"),
+        BulkConfig::default(),
+        bulk.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(r6, r4);
+
+    // Commit 5 blocks mutating 96 deep D=4/5 accounts + 20 contracts each (triggers parallel
+    // `state_d4_seeds >= 48` + `parallel_prefetch_mixed_ranges_v2` + owned `SplitBranch16`!).
+    for blk in 1..=5u64 {
+        let p = db.head_block();
+        let pr = db_ref.head_block();
+        let bh = keccak256(format!("m42-blk-{blk}").as_bytes());
+        let mut accts = Vec::with_capacity(96);
+        let mut stor = Vec::with_capacity(20);
+        for i in 0..96usize {
+            let idx = (i * 2 + blk as usize) % deep_accts.len();
+            let a = deep_accts[idx];
+            let st = if blk == 3 && i == 50 {
+                None
+            } else {
+                Some(AccountState {
+                    nonce: blk * 100 + i as u64,
+                    balance: U256::from_u64(blk * 10_000 + i as u64),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                })
+            };
+            accts.push((a, st));
+        }
+        for (i, &a) in deep_accts.iter().enumerate().take(20) {
+            let s = test_slot(&format!("m42-s-{i}-{}", (blk as usize * 3 + i) % 28));
+            let val = if blk == 4 && i % 2 == 0 {
+                None
+            } else {
+                Some(U256::from_u64(blk * 555 + i as u64))
+            };
+            stor.push((a, vec![(s, val)]));
+        }
+
+        let mut sess = db.begin_v2_block_session(p, blk, bh).unwrap();
+        sess.submit_account_deltas(&accts[..16]);
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent: p,
+                block_number: blk,
+                block_hash: bh,
+                accounts: accts.clone(),
+                storage: stor.clone(),
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        let rec_ref = db_ref
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: pr,
+                block_number: blk,
+                block_hash: bh,
+                accounts: accts,
+                storage: stor,
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(rec.state_root, rec_ref.state_root, "m42 blk {blk} root mismatch");
+    }
+
+    // Exercise PaddedEmptySloadShard concurrently across 4 threads spanning distinct shards +
+    // verify exact total & reset.
+    db.reset_empty_sload_tracker();
+    std::thread::scope(|sc| {
+        for (t, &acct) in shard_accts.iter().enumerate() {
+            let db_ref_t = &db;
+            sc.spawn(move || {
+                let snap = db_ref_t.begin_read(At::Head).unwrap();
+                for k in 0..64u64 {
+                    let missing = test_slot(&format!("m42-absent-{t}-{k}"));
+                    assert_eq!(snap.get_storage_direct(acct, missing).unwrap(), None);
+                }
+            });
+        }
+    });
+    assert_eq!(db.empty_sload_total_misses(), 256);
+    db.reset_empty_sload_tracker();
+    assert_eq!(db.empty_sload_total_misses(), 0);
+
+    let head = db.head_block();
+    db.checkpoint_through(head.hash).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), head.state_root);
+    assert_eq!(db.scrub_all_pages().unwrap().state_root, head.state_root);
+    assert_v6_anchor_invariants(&db, "m42 final");
+    db.shutdown().unwrap();
+    drop(db);
+    db_ref.shutdown().unwrap();
+    drop(db_ref);
+    let _ = std::fs::remove_dir_all(&dir);
+}

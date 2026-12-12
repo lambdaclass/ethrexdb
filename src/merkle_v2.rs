@@ -3696,18 +3696,48 @@ impl V2StateAnchorCache {
         base_overrides: &HashMap<usize, SubtreeSummary, S>,
         delta_updates: &[(usize, SubtreeSummary)],
     ) -> H256 {
-        if base_overrides.is_empty() && delta_updates.is_empty() {
-            return self.root.to_root_hash();
+        let no_l2: [Option<&SubtreeSummary>; 256] = [None; 256];
+        self.compute_root_with_layered_overrides_l2(base_overrides, &no_l2, delta_updates)
+            .0
+    }
+
+    /// Milestone 40: Internal incremental `D = 2`-cached layered root computation!
+    ///
+    /// Reuses precomputed `base_l2_overrides` from prior uncheckpointed overlays (strictly
+    /// validated against the same parent snapshot as `base_overrides` by `build_v2_inline_merkle_overlay`)
+    /// so only `D = 2` groups touched by THIS block's `delta_updates` (plus any `base_overrides`
+    /// entry lacking a cached `base_l2_overrides[b >> 4]`) are hashed at `D = 2`. Kept `pub(crate)`
+    /// so external callers cannot supply mismatched `(base_overrides, base_l2_overrides)` inputs!
+    pub(crate) fn compute_root_with_layered_overrides_l2<S: std::hash::BuildHasher>(
+        &self,
+        base_overrides: &HashMap<usize, SubtreeSummary, S>,
+        base_l2_overrides: &[Option<&SubtreeSummary>; 256],
+        delta_updates: &[(usize, SubtreeSummary)],
+    ) -> (H256, Vec<(usize, SubtreeSummary)>) {
+        if base_overrides.is_empty()
+            && delta_updates.is_empty()
+            && base_l2_overrides.iter().all(Option::is_none)
+        {
+            return (self.root.to_root_hash(), Vec::new());
         }
-        // Milestone 39: Flatten `base_overrides` + `delta_updates` into one L1-friendly stack
-        // array (`[Option<&SubtreeSummary>; 4096]`), replacing up to 4,096 `HashMap::get` probes
-        // during `D = 2` bubbling with direct array indexing!
+        // Flatten `base_overrides` + `delta_updates` into one L1-friendly stack array
+        // (`[Option<&SubtreeSummary>; 4096]`), replacing up to 4,096 `HashMap::get` probes during
+        // `D = 2` bubbling with direct array indexing!
         let mut l3_eff: [Option<&SubtreeSummary>; 4096] = [None; 4096];
         let mut dirty_l2_bits = [0u64; 4];
+        let mut dirty_l1_mask: u16 = 0;
+
+        for (p2, opt) in base_l2_overrides.iter().enumerate() {
+            if opt.is_some() {
+                dirty_l1_mask |= 1u16 << (p2 >> 4);
+            }
+        }
         for (&b, s) in base_overrides {
             l3_eff[b] = Some(s);
             let p2 = b >> 4;
-            dirty_l2_bits[p2 >> 6] |= 1u64 << (p2 & 63);
+            if base_l2_overrides[p2].is_none() {
+                dirty_l2_bits[p2 >> 6] |= 1u64 << (p2 & 63);
+            }
         }
         for (b, s) in delta_updates {
             l3_eff[*b] = Some(s);
@@ -3716,8 +3746,6 @@ impl V2StateAnchorCache {
         }
 
         let mut l2_over: [Option<SubtreeSummary>; 256] = std::array::from_fn(|_| None);
-        let mut dirty_l1_mask: u16 = 0;
-
         let mut l2_indices: Vec<usize> = Vec::with_capacity(64);
         let mut l2_groups: Vec<(NibblePath, [&SubtreeSummary; 16])> = Vec::with_capacity(64);
         for (word_idx, &word) in dirty_l2_bits.iter().enumerate() {
@@ -3739,7 +3767,10 @@ impl V2StateAnchorCache {
         }
         let mut l2_results = Vec::with_capacity(l2_groups.len());
         combine_child_refs_batch(&l2_groups, &mut l2_results);
+        let mut new_l2_updates: Vec<(usize, SubtreeSummary)> =
+            Vec::with_capacity(l2_indices.len());
         for (p2, summary) in l2_indices.into_iter().zip(l2_results) {
+            new_l2_updates.push((p2, summary.clone()));
             l2_over[p2] = Some(summary);
         }
 
@@ -3754,7 +3785,10 @@ impl V2StateAnchorCache {
             let base = p1 * 16;
             let children: [&SubtreeSummary; 16] = std::array::from_fn(|c| {
                 let idx = base + c;
-                l2_over[idx].as_ref().unwrap_or(&self.level2[idx])
+                l2_over[idx]
+                    .as_ref()
+                    .or(base_l2_overrides[idx])
+                    .unwrap_or(&self.level2[idx])
             });
             l1_indices.push(p1);
             l1_groups.push((prefix, children));
@@ -3765,7 +3799,10 @@ impl V2StateAnchorCache {
             l1_final[p1] = summary;
         }
 
-        combine_children(NibblePath::empty(), &l1_final).to_root_hash()
+        (
+            combine_children(NibblePath::empty(), &l1_final).to_root_hash(),
+            new_l2_updates,
+        )
     }
 
     /// Incrementally update this cache in-place after a checkpoint publishes `new_root`,
@@ -4555,5 +4592,76 @@ pub fn verify_mpt_proof(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::FastBuildHasher;
+    use crate::page::PageRef;
+    use crate::{AccountHash, AccountState, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, U256, keccak256};
+
+    #[test]
+    fn milestone40_l2_cached_layered_root_matches_full_recomputation() {
+        let mut base_l3 = vec![SubtreeSummary::Empty; 4096];
+        let make_acct = |tag: &str, nib0: u8, nib1: u8, nib2: u8, bal: u64| -> (NibblePath, AccountState) {
+            let mut raw = keccak256(tag.as_bytes()).0;
+            raw[0] = (nib0 << 4) | nib1;
+            raw[1] = (nib2 << 4) | (raw[1] & 0x0F);
+            let p = NibblePath::from_account(AccountHash(H256(raw)));
+            let st = AccountState {
+                nonce: bal,
+                balance: U256::from_u64(bal * 500),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            (p, st)
+        };
+        let single = |p: NibblePath, st: AccountState| SubtreeSummary::SingleLeaf {
+            key: p,
+            value_rlp: st.encode_rlp(),
+        };
+        let (p0, s0) = make_acct("m40-0", 0x1, 0x2, 0x0, 1);
+        let (p1, s1) = make_acct("m40-1", 0x1, 0x2, 0x1, 2);
+        let (p2_a, s2_a) = make_acct("m40-2a", 0x5, 0x6, 0x3, 3);
+        let (p2_b, s2_b) = make_acct("m40-2b", 0x5, 0x6, 0x4, 4);
+        base_l3[0x120] = single(p0, s0);
+        let cache = V2StateAnchorCache::from_level3(PageRef::new(0, 0), base_l3);
+
+        let mut base_l3_ov: HashMap<usize, SubtreeSummary, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher);
+        let d1 = vec![(0x121, single(p1, s1)), (0x563, single(p2_a, s2_a))];
+        let no_l2: [Option<&SubtreeSummary>; 256] = [None; 256];
+        let (root1, l2_1) = cache.compute_root_with_layered_overrides_l2(&base_l3_ov, &no_l2, &d1);
+        assert_eq!(l2_1.len(), 2);
+        assert_eq!(root1, cache.compute_root_with_layered_overrides(&base_l3_ov, &d1));
+
+        for (b, s) in &d1 {
+            base_l3_ov.insert(*b, s.clone());
+        }
+        let mut base_l2_arr: [Option<&SubtreeSummary>; 256] = [None; 256];
+        for (p2, s) in &l2_1 {
+            base_l2_arr[*p2] = Some(s);
+        }
+        let d2 = vec![(0x564, single(p2_b, s2_b)), (0x120, SubtreeSummary::Empty)];
+        let (root2, l2_2) = cache.compute_root_with_layered_overrides_l2(&base_l3_ov, &base_l2_arr, &d2);
+        assert_eq!(root2, cache.compute_root_with_layered_overrides(&base_l3_ov, &d2));
+
+        let (p3, s3) = make_acct("m40-3", 0x9, 0xA, 0x0, 9);
+        for (b, s) in &d2 {
+            base_l3_ov.insert(*b, s.clone());
+        }
+        for (p2, s) in &l2_2 {
+            base_l2_arr[*p2] = Some(s);
+        }
+        let d3 = vec![(0x9A0, single(p3, s3))];
+        let (root3, l2_3) = cache.compute_root_with_layered_overrides_l2(&base_l3_ov, &base_l2_arr, &d3);
+        assert_eq!(l2_3.len(), 1);
+        assert_eq!(l2_3[0].0, 0x9A);
+        let mut exp = vec![(p1, s1), (p2_a, s2_a), (p2_b, s2_b), (p3, s3)];
+        exp.sort_unstable_by_key(|(p, _)| *p);
+        assert_eq!(root3, compute_root_from_sorted_accounts(&exp));
+        assert_eq!(root3, cache.compute_root_with_layered_overrides(&base_l3_ov, &d3));
     }
 }

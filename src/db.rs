@@ -19284,11 +19284,50 @@ fn build_v2_inline_merkle_overlay(
         HashSet::with_hasher(FastBuildHasher);
     let mut coloc_covered_no_straddle_state: HashSet<NibblePath, FastBuildHasher> =
         HashSet::with_hasher(FastBuildHasher);
-    // Milestone 39: `D = 3` buckets already completed concurrently during `v4_wave` (disjoint from
-    // `storage_work_b3` and `v4_state_wait_b3`) + their pre-sorted account rows!
-    let mut wave_eoa_b3_done: [u64; 64] = [0u64; 64];
-    let mut wave_eoa_accounts_sorted: Vec<(NibblePath, Option<AccountState>)> = Vec::new();
-    let mut has_wave_eoa_done = false;
+
+    // Milestone 40 #4: Offload dropping large ephemeral Merkle HashMaps/Arcs (`v4_stor_ram`,
+    // `prefetched_state_anchors`, `coloc_covered_*`) off Core 0 using the pool's existing bounded
+    // `pending_deferred_drops` budget (`<= 16`, synchronous fallback if full or no pool!).
+    // Uses an RAII `DeferredDropPermit` guard so permits ALWAYS release on execution, rejection,
+    // or panic unwind (Codex Astra P2 fix!).
+    fn defer_drop_on_v2_pool<T: Send + 'static>(pool: Option<&V2WorkerPool>, value: T) {
+        struct DeferredDropPermit(Arc<AtomicUsize>);
+        impl Drop for DeferredDropPermit {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+        const MAX_PENDING_DEFERRED_DROPS: usize = 16;
+        if let Some(pool) = pool {
+            let mut cur = pool.pending_deferred_drops.load(Ordering::Acquire);
+            let reserved = loop {
+                if cur >= MAX_PENDING_DEFERRED_DROPS {
+                    break false;
+                }
+                match pool.pending_deferred_drops.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break true,
+                    Err(next) => cur = next,
+                }
+            };
+            if reserved {
+                let permit = DeferredDropPermit(Arc::clone(&pool.pending_deferred_drops));
+                pool.spawn_prefetch(
+                    Arc::new(AtomicBool::new(false)),
+                    Box::new(move || {
+                        drop(value);
+                        drop(permit);
+                    }),
+                );
+                return;
+            }
+        }
+        drop(value);
+    }
 
     let classify_state_slice =
         |slice: &[(NibblePath, Option<AccountState>)],
@@ -20026,10 +20065,6 @@ fn build_v2_inline_merkle_overlay(
 
         // Seed unified state anchor prefetch from ALL mutated accounts (including storage-only
         // contracts whose `storage_root` changes without appearing in `update.accounts`!).
-        // Milestone 39: Track every `D = 3` bucket that queues ANY `v4_wave` or `coloc` state key
-        // in a 512-byte bitmap (`v4_state_wait_b3`) so 100%-RAM-ready EOA `D = 3` buckets can run
-        // CONCURRENTLY WITH `v4_wave` + `early_coloc`!
-        let mut v4_state_wait_b3: [u64; 64] = [0u64; 64];
         let mut seed_state_path = |p: NibblePath| -> Result<()> {
             let b_idx = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
             let cur_l3 = base_l3_overrides
@@ -20038,7 +20073,6 @@ fn build_v2_inline_merkle_overlay(
             if let Some(ch3) = cur_l3.inline_children() {
                 let c3 = &ch3[p.get(3) as usize];
                 if c3.is_colocated_split() {
-                    v4_state_wait_b3[b_idx >> 6] |= 1u64 << (b_idx & 63);
                     if let Ok(k) = DbKey::state_merkle_anchor(p.slice(0, 4)) {
                         v6_coloc_phys_keys.push(k);
                     }
@@ -20062,7 +20096,6 @@ fn build_v2_inline_merkle_overlay(
                                 }
                             });
                         if c4_kind == 2 {
-                            v4_state_wait_b3[b_idx >> 6] |= 1u64 << (b_idx & 63);
                             if let Ok(k) = DbKey::state_merkle_anchor(p.slice(0, 5)) {
                                 v6_coloc_phys_keys.push(k);
                             }
@@ -20078,11 +20111,9 @@ fn build_v2_inline_merkle_overlay(
                                     })
                                     && let Ok(k) = DbKey::state_merkle_anchor(p.slice(0, 6))
                                 {
-                                    v4_state_wait_b3[b_idx >> 6] |= 1u64 << (b_idx & 63);
                                     v6_coloc_phys_keys.push(k);
                                 }
                             } else {
-                                v4_state_wait_b3[b_idx >> 6] |= 1u64 << (b_idx & 63);
                                 if seen_state.insert(p5)
                                     && let Ok(k) = DbKey::state_merkle_anchor(p5)
                                 {
@@ -20095,7 +20126,6 @@ fn build_v2_inline_merkle_overlay(
                             }
                         }
                     } else {
-                        v4_state_wait_b3[b_idx >> 6] |= 1u64 << (b_idx & 63);
                         if seen_state.insert(p4)
                             && let Ok(k) = DbKey::state_merkle_anchor(p4)
                         {
@@ -20557,279 +20587,6 @@ fn build_v2_inline_merkle_overlay(
             }
         }
 
-        // Milestone 39 #1: Overlap 100%-RAM-ready independent EOA `StateBucketTask`s CONCURRENTLY
-        // WITH `v4_wave` + `early_coloc`! Any `D = 3` bucket in `overlay_accounts` that is NEITHER
-        // in `storage_work_b3` NOR in `v4_state_wait_b3` has zero dependency on `storage_work`,
-        // `v4_wave`, or `coloc` — letting idle `V2WorkerPool` workers execute 60–85% of `state_m`
-        // during `merkle_root` disk I/O with ZERO clone of `v4_state_ram`!
-        struct EarlyWaveEoaState {
-            rem: usize,
-            results: Vec<BucketResult>,
-            err: Option<DbError>,
-            panic: Option<Box<dyn std::any::Any + Send>>,
-        }
-        struct EarlyWaveEoaJoinGuard(Option<Arc<(Mutex<EarlyWaveEoaState>, Condvar)>>);
-        impl EarlyWaveEoaJoinGuard {
-            fn join_into(
-                &mut self,
-                ready_results: &mut Vec<BucketResult>,
-            ) -> Result<()> {
-                if let Some(sig) = self.0.take() {
-                    let (lock, cvar) = &*sig;
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while st.rem > 0 {
-                        st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
-                    }
-                    let panic = st.panic.take();
-                    let err = st.err.take();
-                    let out = std::mem::take(&mut st.results);
-                    drop(st);
-                    if let Some(payload) = panic {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                            drop(err);
-                            drop(out);
-                        }));
-                        std::panic::resume_unwind(payload);
-                    }
-                    if let Some(e) = err {
-                        return Err(e);
-                    }
-                    ready_results.extend(out);
-                }
-                Ok(())
-            }
-        }
-        impl Drop for EarlyWaveEoaJoinGuard {
-            fn drop(&mut self) {
-                if let Some(sig) = self.0.take() {
-                    let (lock, cvar) = &*sig;
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while st.rem > 0 {
-                        st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
-                    }
-                    let panic = st.panic.take();
-                    let err = st.err.take();
-                    let out = std::mem::take(&mut st.results);
-                    drop(st);
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                        drop(panic);
-                        drop(err);
-                        drop(out);
-                    }));
-                }
-            }
-        }
-
-        let mut early_wave_eoa_guard = EarlyWaveEoaJoinGuard(None);
-        let mut arc_base_state_ram: Option<Arc<PrefetchedStateAnchors>> = None;
-        if unified_keys.len() >= 8
-            && let Some(pool) = v2_pool
-            && pool.num_workers >= 4
-            && !overlay_accounts.is_empty()
-        {
-            let mut excl_b3 = v4_state_wait_b3;
-            for w in &storage_work {
-                let p = NibblePath::from_account(w.acct);
-                let b_idx = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
-                excl_b3[b_idx >> 6] |= 1u64 << (b_idx & 63);
-            }
-            let mut candidate_accts: Vec<(NibblePath, Option<AccountState>)> = Vec::new();
-            for (&acct, row_opt) in &overlay_accounts {
-                let p = NibblePath::from_account(acct);
-                let b_idx = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
-                if (excl_b3[b_idx >> 6] & (1u64 << (b_idx & 63))) == 0 {
-                    candidate_accts.push((p, row_opt.map(|r| r.account)));
-                }
-            }
-            if !candidate_accts.is_empty() {
-                candidate_accts.sort_unstable_by_key(|(p, _)| *p);
-                let mut wave_tasks: Vec<StateBucketTask> = Vec::new();
-                let mut wave_ranges: Vec<(DbKey, DbKey)> = Vec::new();
-                let mut wave_deep_seeds: Vec<NibblePath> = Vec::new();
-                let mut wave_ready: Vec<BucketResult> = Vec::new();
-                let mut wave_dirty_cnt = 0usize;
-                let mut wave_telem = V2SessionTelemetry::default();
-                classify_state_slice(
-                    &candidate_accts,
-                    &mut spec_bundle,
-                    &coloc_covered_no_straddle_state,
-                    &mut wave_telem,
-                    &mut wave_dirty_cnt,
-                    &mut wave_ready,
-                    &mut wave_tasks,
-                    &mut wave_ranges,
-                    &mut wave_deep_seeds,
-                );
-                resolve_v4_state_deep_seeds(
-                    &wave_deep_seeds,
-                    &mut v4_state_ram,
-                    &coloc_covered_no_straddle_state,
-                    &mut wave_ranges,
-                )?;
-                // Commit classification results for ALL `candidate_accts` (`wave_ready` + `wave_tasks`).
-                for &(p, _) in &candidate_accts {
-                    let b_idx = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
-                    wave_eoa_b3_done[b_idx >> 6] |= 1u64 << (b_idx & 63);
-                }
-                has_wave_eoa_done = true;
-                wave_eoa_accounts_sorted = candidate_accts;
-                dirty_bucket_count += wave_dirty_cnt;
-                telemetry.b_ready += wave_telem.b_ready;
-                telemetry.b_partial_hits += wave_telem.b_partial_hits;
-                ready_results.extend(wave_ready);
-
-                if !wave_tasks.is_empty() {
-                    let arc_ram = Arc::new(std::mem::take(&mut v4_state_ram));
-                    arc_base_state_ram = Some(Arc::clone(&arc_ram));
-                    wave_tasks.sort_unstable_by_key(StateBucketTask::work_weight);
-                    let n_workers = (wave_tasks.len() / 6)
-                        .clamp(1, (pool.num_workers / 3).clamp(1, 5))
-                        .min(wave_tasks.len());
-                    let shared_tasks = Arc::new(Mutex::new(wave_tasks));
-                    let shared_ranges = Arc::new(Mutex::new(Some(wave_ranges)));
-                    let aborted = Arc::new(AtomicBool::new(false));
-                    let sig = Arc::new((
-                        Mutex::new(EarlyWaveEoaState {
-                            rem: 0,
-                            results: Vec::new(),
-                            err: None,
-                            panic: None,
-                        }),
-                        Condvar::new(),
-                    ));
-                    let mut spawned = 0usize;
-                    for _ in 0..n_workers {
-                        {
-                            let mut st = sig.0.lock().unwrap_or_else(|e| e.into_inner());
-                            st.rem += 1;
-                        }
-                        let sig_c = Arc::clone(&sig);
-                        let tasks_c = Arc::clone(&shared_tasks);
-                        let ranges_c = Arc::clone(&shared_ranges);
-                        let ab_c = Arc::clone(&aborted);
-                        let snap_c = snap.clone();
-                        let ram_c = Arc::clone(&arc_ram);
-                        let do_pref = emit_state_leaves;
-                        let queued = pool.spawn_priority_oneshot(Box::new(move || {
-                            let outcome =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    // First worker to wake takes & drops `ranges_c` lock BEFORE
-                                    // sorting/prefetching so sibling EOA workers never block on I/O!
-                                    let taken_ranges = if do_pref {
-                                        ranges_c.lock().unwrap_or_else(|e| e.into_inner()).take()
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(mut ranges) = taken_ranges
-                                        && !ranges.is_empty()
-                                    {
-                                        ranges.sort_unstable_by(|a, b| {
-                                            a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
-                                        });
-                                        ranges.dedup();
-                                        let _ = tree::prefetch_account_ranges(
-                                            snap_c.published.disk.physical_root,
-                                            snap_c.published.disk.next_id,
-                                            &ranges,
-                                            snap_c.store.as_ref(),
-                                            &snap_c.cache,
-                                            snap_c.jump_table.as_deref(),
-                                        );
-                                    }
-                                    let mut local_out: Vec<BucketResult> = Vec::new();
-                                    loop {
-                                        if ab_c.load(Ordering::Relaxed) {
-                                            break;
-                                        }
-                                        let next = tasks_c
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .pop();
-                                        let Some(task) = next else {
-                                            break;
-                                        };
-                                        match exec_state_task(&snap_c, Some(ram_c.as_ref()), task) {
-                                            Ok(br) => local_out.push(br),
-                                            Err(e) => {
-                                                ab_c.store(true, Ordering::Relaxed);
-                                                return Err(e);
-                                            }
-                                        }
-                                    }
-                                    Ok(local_out)
-                                }));
-                            if outcome.is_err() {
-                                ab_c.store(true, Ordering::Relaxed);
-                            }
-                            // Drop worker's `Arc<PrefetchedStateAnchors>` BEFORE signaling `rem==0`
-                            // so foreground `Arc::try_unwrap` succeeds zero-copy without racing!
-                            drop(ram_c);
-                            drop(snap_c);
-                            drop(tasks_c);
-                            drop(ranges_c);
-                            let (lock, cvar) = &*sig_c;
-                            let mut discarded_panic: Option<Box<dyn std::any::Any + Send>> = None;
-                            let mut discarded_err: Option<DbError> = None;
-                            {
-                                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                                match outcome {
-                                    Ok(Ok(out)) => st.results.extend(out),
-                                    Ok(Err(e)) => {
-                                        if st.err.is_none() {
-                                            st.err = Some(e);
-                                        } else {
-                                            discarded_err = Some(e);
-                                        }
-                                    }
-                                    Err(payload) => {
-                                        if st.panic.is_none() {
-                                            st.panic = Some(payload);
-                                        } else {
-                                            discarded_panic = Some(payload);
-                                        }
-                                    }
-                                }
-                                st.rem = st.rem.saturating_sub(1);
-                                if st.rem == 0 {
-                                    cvar.notify_all();
-                                }
-                            }
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                                drop(discarded_panic);
-                                drop(discarded_err);
-                            }));
-                        }));
-                        if queued {
-                            spawned += 1;
-                        } else {
-                            let (lock, cvar) = &*sig;
-                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            st.rem = st.rem.saturating_sub(1);
-                            if st.rem == 0 {
-                                cvar.notify_all();
-                            }
-                            break;
-                        }
-                    }
-                    if spawned > 0 {
-                        early_wave_eoa_guard.0 = Some(sig);
-                    } else {
-                        // Pool closed: execute inline before `v4_wave`.
-                        let rem_tasks =
-                            std::mem::take(&mut *shared_tasks.lock().unwrap_or_else(|e| e.into_inner()));
-                        for task in rem_tasks {
-                            ready_results.push(exec_state_task(snap, Some(arc_ram.as_ref()), task)?);
-                        }
-                        drop(arc_ram);
-                        if let Some(arc_back) = arc_base_state_ram.take() {
-                            v4_state_ram = Arc::try_unwrap(arc_back)
-                                .unwrap_or_else(|a| (*a).clone());
-                        }
-                    }
-                }
-            }
-        }
-
         telemetry.v4_wave_keys += unified_keys.len();
         run_unified_wave(
             unified_keys,
@@ -20896,7 +20653,6 @@ fn build_v2_inline_merkle_overlay(
                 let p4 = p.slice(0, 4);
                 let c4 = v4_state_ram
                     .get(&p4)
-                    .or_else(|| arc_base_state_ram.as_deref().and_then(|m| m.get(&p4)))
                     .and_then(|o| o.as_ref())
                     .and_then(SubtreeSummary::inline_children)
                     .map(|ch4| &ch4[p.get(4) as usize]);
@@ -20910,10 +20666,9 @@ fn build_v2_inline_merkle_overlay(
                     continue;
                 }
                 let p5 = p.slice(0, 5);
-                let p5_in_base = arc_base_state_ram.as_deref().and_then(|m| m.get(&p5));
-                if p5_in_base.is_some() || ensure_state_ram(p5, &mut v4_state_ram)? {
-                    if p5_in_base
-                        .or_else(|| v4_state_ram.get(&p5))
+                if ensure_state_ram(p5, &mut v4_state_ram)? {
+                    if v4_state_ram
+                        .get(&p5)
                         .and_then(|o| o.as_ref())
                         .and_then(SubtreeSummary::inline_children)
                         .is_some_and(|ch5| ch5[p.get(5) as usize].is_colocated_split())
@@ -21038,15 +20793,6 @@ fn build_v2_inline_merkle_overlay(
             }
             telemetry.coloc_us = t_coloc.elapsed().as_micros() as u64;
         }
-        // Milestone 39 #1: Join concurrent `early_wave_eoa` workers (if spawned) and restore
-        // `v4_state_ram` with zero clones by unwrapping `arc_base_state_ram` + extending wave hits!
-        early_wave_eoa_guard.join_into(&mut ready_results)?;
-        if let Some(arc_back) = arc_base_state_ram.take() {
-            let mut base_ram =
-                Arc::try_unwrap(arc_back).unwrap_or_else(|a| (*a).clone());
-            base_ram.extend(v4_state_ram);
-            v4_state_ram = base_ram;
-        }
     }
 
     // Batch-fetch root `Tag 5` storage anchors for ALL missed contracts in ONE coalesced traversal
@@ -21077,9 +20823,7 @@ fn build_v2_inline_merkle_overlay(
                 let p = NibblePath::from_account(acct);
                 let b_idx = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
                 let bit = 1u64 << (b_idx & 63);
-                if (storage_work_b3[b_idx >> 6] & bit) == 0
-                    && (wave_eoa_b3_done[b_idx >> 6] & bit) == 0
-                {
+                if (storage_work_b3[b_idx >> 6] & bit) == 0 {
                     early_eoa_accounts_sorted.push((p, row_opt.map(|r| r.account)));
                 }
             }
@@ -21422,9 +21166,10 @@ fn build_v2_inline_merkle_overlay(
                 }
                 // Only enter the split path for a 1-nibble contract when `D = 2` actually splits
                 // into `>= 2` sub-nibbles (avoiding a `sub.to_vec()` copy for single-task Whole!).
+                const SPLIT_CHILD_D2_MIN_SLOTS: usize = 4;
                 let single_nib_can_d2_split = dirty_slices.len() == 1
                     && !any_nibble_hit
-                    && item.sorted_muts.len() >= 8
+                    && item.sorted_muts.len() >= SPLIT_CHILD_D2_MIN_SLOTS
                     && {
                         let (nib0, s0, e0) = dirty_slices[0];
                         let sub0 = &item.sorted_muts[s0..e0];
@@ -21472,11 +21217,11 @@ fn build_v2_inline_merkle_overlay(
                             }
                         }
                         let child_prefix = push_nibble(NibblePath::empty(), nib as u8);
-                        // Milestone 34 #3 + 37: Fan out heavy `D = 1` mega-contract nibbles (`>= 8`
+                        // Milestone 34 #3 + 37 + 40: Fan out `D = 1` mega-contract nibbles (`>= 4`
                         // dirty slots across `>= 2` `D = 2` sub-nibbles) into parallel `D = 2`
                         // tasks across `V2WorkerPool` whenever their `D = 1` `SplitBranch16`
                         // anchor is already resolved in `v4_stor_ram`!
-                        if sub.len() >= 8
+                        if sub.len() >= SPLIT_CHILD_D2_MIN_SLOTS
                             && children[nib].is_split()
                             && !children[nib].is_colocated_split()
                             && let Some(Some((g1, d1_sum))) =
@@ -21589,6 +21334,7 @@ fn build_v2_inline_merkle_overlay(
         // Format v4: ALL needed `Tag 5` anchors were ALREADY resolved in `v4_stor_ram`!
         // Milestone 39 #2: Parallelize heavy `stor_deep_seeds` (`>= 128`, up to 2,000 slots on
         // 60 Mgas mega-blocks!) read-only across `V2WorkerPool` with zero `v4_stor_ram` cloning!
+        let mut coloc_stor_opt = Some(coloc_covered_no_straddle);
         let prefetched_stor_anchors = if v4_preloaded {
             let arc_stor_ram = Arc::new(v4_stor_ram);
             if !stor_deep_seeds.is_empty() && cache_on {
@@ -21596,7 +21342,7 @@ fn build_v2_inline_merkle_overlay(
                     && let Some(pool) = v2_pool
                     && pool.num_workers > 1
                 {
-                    let coloc_arc = Arc::new(coloc_covered_no_straddle);
+                    let coloc_arc = Arc::new(coloc_stor_opt.take().unwrap());
                     let shards = (stor_deep_seeds.len() / 64).clamp(2, pool.num_workers);
                     let chunk_size = stor_deep_seeds.len().div_ceil(shards);
                     let chunks: Vec<Vec<(AccountHash, u64, NibblePath)>> = stor_deep_seeds
@@ -21741,7 +21487,10 @@ fn build_v2_inline_merkle_overlay(
                                     break;
                                 } else if ch[next_nib].is_colocated_split() {
                                     let coloc_p = sp.slice(0, d + 1);
-                                    if coloc_covered_no_straddle.contains(&(acct, coloc_p)) {
+                                    if coloc_stor_opt
+                                        .as_ref()
+                                        .is_some_and(|s| s.contains(&(acct, coloc_p)))
+                                    {
                                         leaf_prefix = None;
                                     } else {
                                         leaf_prefix = Some(sp.slice(0, (d + 2).min(64)));
@@ -22073,6 +21822,16 @@ fn build_v2_inline_merkle_overlay(
             );
             bloom.insert_account(acc.acct);
         }
+        defer_drop_on_v2_pool(
+            v2_pool,
+            (
+                prefetched_stor_anchors,
+                early_prefetched_state_anchors,
+                coloc_stor_opt,
+            ),
+        );
+    } else {
+        defer_drop_on_v2_pool(v2_pool, (v4_stor_ram, coloc_covered_no_straddle));
     }
 
     telemetry.stor_merkle_us = t_stor_merkle.elapsed().as_micros() as u64;
@@ -22130,32 +21889,7 @@ fn build_v2_inline_merkle_overlay(
             &mut missed_state_ranges,
             &mut state_deep_seeds,
         );
-        let eoa_all = merge_two_sorted(wave_eoa_accounts_sorted, early_eoa_accounts_sorted);
-        merge_two_sorted(eoa_all, late_accounts_sorted)
-    } else if has_wave_eoa_done {
-        // `storage_work` was empty (or pool had 1 worker), but `wave_eoa` already classified and
-        // executed `wave_eoa_b3_done` buckets concurrently with `v4_wave`!
-        let mut rem_sorted: Vec<(NibblePath, Option<AccountState>)> = Vec::new();
-        for (&acct, row_opt) in &overlay_accounts {
-            let p = NibblePath::from_account(acct);
-            let b_idx = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
-            if (wave_eoa_b3_done[b_idx >> 6] & (1u64 << (b_idx & 63))) == 0 {
-                rem_sorted.push((p, row_opt.map(|r| r.account)));
-            }
-        }
-        rem_sorted.sort_unstable_by_key(|(p, _)| *p);
-        classify_state_slice(
-            &rem_sorted,
-            &mut spec_bundle,
-            &coloc_covered_no_straddle_state,
-            &mut telemetry,
-            &mut dirty_bucket_count,
-            &mut ready_results,
-            &mut pending_tasks,
-            &mut missed_state_ranges,
-            &mut state_deep_seeds,
-        );
-        merge_two_sorted(wave_eoa_accounts_sorted, rem_sorted)
+        merge_two_sorted(early_eoa_accounts_sorted, late_accounts_sorted)
     } else {
         let mut all_sorted: Vec<(NibblePath, Option<AccountState>)> =
             Vec::with_capacity(overlay_accounts.len());
@@ -22180,7 +21914,7 @@ fn build_v2_inline_merkle_overlay(
 
     // Format v4: ALL needed `D = 4, 5` `Tag 4` anchors were ALREADY resolved in `v4_state_ram`!
     let prefetched_state_anchors = if v4_preloaded {
-        if let Some(arc_ram) = shared_v4_state_anchors {
+        if let Some(arc_ram) = shared_v4_state_anchors.take() {
             // Read-only resolution of `late` `state_deep_seeds` against the already-populated
             // `v4_state_ram` `Arc` (with zero clone; fallback to overlay/deep_cache if absent).
             if !state_deep_seeds.is_empty() && emit_state_leaves {
@@ -22290,6 +22024,15 @@ fn build_v2_inline_merkle_overlay(
         };
     let recomputed = recomputed?;
     telemetry.state_merkle_us = t_state_merkle.elapsed().as_micros() as u64;
+    defer_drop_on_v2_pool(
+        v2_pool,
+        (
+            prefetched_state_anchors,
+            shared_v4_state_anchors,
+            v4_state_ram_opt,
+            coloc_covered_no_straddle_state,
+        ),
+    );
     let t_publish = std::time::Instant::now();
 
     let mut overlay_state_anchors: HashMap<NibblePath, Option<Vec<u8>>, FastBuildHasher> =
@@ -22326,10 +22069,34 @@ fn build_v2_inline_merkle_overlay(
         state_anchors_l3.push((b_idx, summary));
     }
 
+    // Milestone 40 #2: Reuse cached `D = 2` summaries from prior uncheckpointed overlays so only
+    // `D = 2` groups touched by THIS block's `state_anchors_l3` are re-hashed on Core 0!
+    let mut base_l2_overrides: [Option<&SubtreeSummary>; 256] = [None; 256];
+    let mut base_l2_valid = true;
+    for layer in snap.overlays() {
+        if !layer.state_anchors_l2.is_empty() {
+            for (p2, summary) in &layer.state_anchors_l2 {
+                if *p2 < 256 {
+                    base_l2_overrides[*p2] = Some(summary);
+                }
+            }
+        } else if !layer.state_anchors_l3.is_empty() || !layer.state_anchors.is_empty() {
+            base_l2_valid = false;
+            break;
+        }
+    }
+    if !base_l2_valid {
+        base_l2_overrides = [None; 256];
+    }
+
     // Dirty-only layered upper bubbling (`D=3 -> 2 -> 1 -> 0`) with ZERO 3,500-entry `HashMap`
-    // clone, ZERO `l2_overrides` HashMap allocation, and ZERO B+ tree lookups!
-    let state_root =
-        anchor_cache.compute_root_with_layered_overrides(base_l3_overrides, &state_anchors_l3);
+    // clone, ZERO `l2_overrides` HashMap allocation, ZERO unchanged `D = 2` re-hashing, and ZERO
+    // B+ tree lookups!
+    let (state_root, state_anchors_l2) = anchor_cache.compute_root_with_layered_overrides_l2(
+        base_l3_overrides,
+        &base_l2_overrides,
+        &state_anchors_l3,
+    );
     let block = BlockId {
         number: update.block_number,
         hash: update.block_hash,
@@ -22354,6 +22121,7 @@ fn build_v2_inline_merkle_overlay(
         accounts_sorted,
         storage_by_account,
         state_anchors_l3,
+        state_anchors_l2,
         state_anchors_decoded: overlay_state_anchors_decoded,
         storage_anchors_decoded: overlay_storage_anchors_decoded,
         bloom,

@@ -83,6 +83,10 @@ pub struct CommitOverlay {
     /// Pre-decoded `D = 3` state anchor deltas (`(bucket_idx, SubtreeSummary)`) so multi-overlay
     /// Format v2–v4 commits apply `l3_overrides` in O(dirty) with zero wire decoding.
     pub state_anchors_l3: Vec<(usize, SubtreeSummary)>,
+    /// Milestone 40: Cached dirty `D = 2` state-bucket summaries computed by this block (at most
+    /// 256 entries), allowing subsequent uncheckpointed blocks to skip re-hashing unchanged
+    /// `base_l3_overrides` `D = 2` groups while remaining 100% exact across rollbacks & checkpoints!
+    pub state_anchors_l2: Vec<(usize, SubtreeSummary)>,
     /// Milestone 36: Pre-decoded non-colocated `SplitBranch16` `Tag 4` state anchors (`Arc` clone
     /// in ~5 ns instead of re-decoding wire bytes across 15 uncheckpointed overlays!).
     /// Authoritative presence/deletion always comes from `state_anchors`.
@@ -244,6 +248,16 @@ impl CommitOverlay {
             .count();
         total += (l3_splits + self.state_anchors_decoded.len()) * 1152;
         total += self.storage_anchors_decoded.len() * 1184;
+        total += self.state_anchors_l2.capacity()
+            * std::mem::size_of::<(usize, SubtreeSummary)>()
+            + self
+                .state_anchors_l2
+                .iter()
+                .map(|(_, s)| match s {
+                    SubtreeSummary::SingleLeaf { value_rlp, .. } => value_rlp.capacity(),
+                    _ => 0,
+                })
+                .sum::<usize>();
         total += self.account_anchor_locs.len() * 40;
         total
     }

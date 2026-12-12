@@ -460,8 +460,6 @@ fn normalize_diff_inner(
         accounts_sorted: Vec::new(),
         storage_by_account: HashMap::with_hasher(FastBuildHasher),
         state_anchors_l3: Vec::new(),
-        state_anchors_decoded: HashMap::with_hasher(FastBuildHasher),
-        storage_anchors_decoded: HashMap::with_hasher(FastBuildHasher),
         bloom: Box::default(),
         approx_bytes: 0,
     };

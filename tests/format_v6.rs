@@ -5667,3 +5667,421 @@ fn milestone49_parallel_stor_maps_precomputed_bytes_and_sized_slabs() {
     db_v4.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn milestone50_zero_encode_overlays_deferred_checkpoint_parity() {
+    // Milestone 50: Zero-encode `SubtreeSummary` overlays + deferred single-encode checkpoint
+    // folding (`fold_overlays_for_checkpoint_v6`, `fold_overlays_for_checkpoint(..., true)` for
+    // v4/v5, and `fold_overlays_for_checkpoint(..., false)` for v2/v3).
+    //
+    // Exercises:
+    // 1. 18 consecutive blocks with `checkpoint_lag = 16` mutating the same mega-contract & state
+    //    buckets across multiple uncheckpointed overlays (multi-overlay deduplication + zero-decode
+    //    colocated & upper overlay lookups),
+    // 2. Co-located <-> `merkle_root` transitions (contract growing 4 -> 36 -> 90 -> 6 slots),
+    // 3. `SELFDESTRUCT` + recreate + account deletion inside the SAME 16-block checkpoint window
+    //    (verifying wipe/delete barriers discard pre-wipe staged anchors & preserve post-wipe ones),
+    // 4. Bit-identical Yellow Paper roots, `get_proof_v2` proofs, `verify_inline_merkle_v2`, and
+    //    full disk reopen across Format v6, Format v4 (`use_v4_encoding = true`), and Format v3
+    //    (`use_v4_encoding = false`)!
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m50-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_v6 = dir.join("v6.dat");
+    let p_v4 = dir.join("v4.dat");
+    let p_v3 = dir.join("v3.dat");
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .auto_checkpoint(false)
+        .async_checkpoint(false);
+    let genesis = ethrexdb::BlockId {
+        number: 0,
+        hash: keccak256(b"m50-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let db_v6 = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_v6).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+    let db_v4 = Database::create_v4(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_v4).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+    let db_v3 = Database::create_v3(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_v3).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+
+    let mega = test_acct("m50-mega");
+    let trans = test_acct("m50-transition");
+    let wiped = test_acct("m50-wiped-recreated");
+    let deleted = test_acct("m50-deleted");
+    // 40 accounts sharing the same D=3 prefix (`0x555*`) so state bucket splits & collapses!
+    let mut clustered_accts = Vec::new();
+    for i in 0..40u64 {
+        let mut h = keccak256(format!("m50-cluster-{i}").as_bytes()).0;
+        h[0] = 0x55;
+        h[1] = 0x50 | ((i as u8) & 0x0f);
+        clustered_accts.push(AccountHash(ethrexdb::H256(h)));
+    }
+
+    let mk_acct = |nonce: u64| AccountState {
+        nonce,
+        balance: U256::from_u64(10_000 + nonce * 17),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+
+    for blk in 1..=18u64 {
+        let bh = keccak256(format!("m50-blk-{blk}").as_bytes());
+        type StorUpdate = (AccountHash, Vec<(SlotHash, Option<U256>)>);
+        let mut accts: Vec<(AccountHash, Option<AccountState>)> = Vec::new();
+        let mut stor: Vec<StorUpdate> = Vec::new();
+        let mut wipes: Vec<AccountHash> = Vec::new();
+
+        // Mega contract: seeded with 80 slots on blk 1 (deep MerkleTree), overwritten every block!
+        let mut mega_muts = Vec::new();
+        if blk == 1 {
+            for j in 0..80u64 {
+                mega_muts.push((test_slot(&format!("m50-mega-{j}")), Some(U256::from_u64(j + 1))));
+            }
+            accts.push((mega, Some(mk_acct(1))));
+        } else {
+            for j in 0..6u64 {
+                let idx = (blk * 5 + j) % 80;
+                mega_muts.push((
+                    test_slot(&format!("m50-mega-{idx}")),
+                    Some(U256::from_u64(blk * 100 + j + 1)),
+                ));
+            }
+        }
+        stor.push((mega, mega_muts));
+
+        // Transition contract: Inline (4 slots, blk 1) -> CoLocated (24 spread slots, blk 3) ->
+        // MerkleTree (24 slots concentrated under nibble 0x0* so D=1 splits & D=0 moves
+        // physical_root -> merkle_root on blk 6!) -> Inline collapse (delete clustered slots, blk 10)!
+        let clustered_slot = |j: u64| -> SlotHash {
+            let mut h = keccak256(format!("m50-tr-n0-{j}").as_bytes()).0;
+            h[0] &= 0x0f; // force nibble 0 == 0x0 so >= 21 slots split D=1!
+            SlotHash(ethrexdb::H256(h))
+        };
+        if blk == 1 {
+            accts.push((trans, Some(mk_acct(1))));
+            stor.push((
+                trans,
+                (0..4u64)
+                    .map(|j| (test_slot(&format!("m50-tr-{j}")), Some(U256::from_u64(j + 10))))
+                    .collect(),
+            ));
+        } else if blk == 3 {
+            stor.push((
+                trans,
+                (4..24u64)
+                    .map(|j| (test_slot(&format!("m50-tr-{j}")), Some(U256::from_u64(j + 30))))
+                    .collect(),
+            ));
+        } else if blk == 6 {
+            stor.push((
+                trans,
+                (0..24u64)
+                    .map(|j| (clustered_slot(j), Some(U256::from_u64(j + 60))))
+                    .collect(),
+            ));
+        } else if blk == 10 {
+            let mut dels: Vec<(SlotHash, Option<U256>)> = (0..24u64)
+                .map(|j| (clustered_slot(j), None))
+                .collect();
+            for j in 6..24u64 {
+                dels.push((test_slot(&format!("m50-tr-{j}")), None));
+            }
+            stor.push((trans, dels));
+        } else if blk > 10 {
+            stor.push((
+                trans,
+                vec![(
+                    test_slot(&format!("m50-tr-{}", blk % 6)),
+                    Some(U256::from_u64(blk * 77)),
+                )],
+            ));
+        }
+
+        // Wiped + recreated & deleted contracts inside the SAME uncheckpointed 18-block window:
+        // blk 2: 24 slots under nibble 0x1* (deep MerkleTree + CoLocated anchors staged),
+        // blk 5: SELFDESTRUCT + recreate `wiped` with 4 slots (discards staged pre-wipe anchors!),
+        // blk 8: grow `wiped` back to 28 slots under nibble 0x2*, blk 12: delete `deleted`!
+        let wiped_slot_pre = |j: u64| -> SlotHash {
+            let mut h = keccak256(format!("m50-w1-{j}").as_bytes()).0;
+            h[0] = 0x10 | (h[0] & 0x0f);
+            SlotHash(ethrexdb::H256(h))
+        };
+        let wiped_slot_post = |j: u64| -> SlotHash {
+            let mut h = keccak256(format!("m50-w2-{j}").as_bytes()).0;
+            h[0] = 0x20 | (h[0] & 0x0f);
+            SlotHash(ethrexdb::H256(h))
+        };
+        if blk == 2 {
+            accts.push((wiped, Some(mk_acct(2))));
+            stor.push((
+                wiped,
+                (0..24u64)
+                    .map(|j| (wiped_slot_pre(j), Some(U256::from_u64(j + 200))))
+                    .collect(),
+            ));
+            accts.push((deleted, Some(mk_acct(2))));
+            stor.push((
+                deleted,
+                (0..24u64)
+                    .map(|j| (wiped_slot_pre(100 + j), Some(U256::from_u64(j + 300))))
+                    .collect(),
+            ));
+        } else if blk == 5 {
+            wipes.push(wiped);
+            accts.push((wiped, Some(mk_acct(5))));
+            stor.push((
+                wiped,
+                (0..4u64)
+                    .map(|j| (wiped_slot_post(j), Some(U256::from_u64(j + 500))))
+                    .collect(),
+            ));
+        } else if blk == 8 {
+            stor.push((
+                wiped,
+                (4..28u64)
+                    .map(|j| (wiped_slot_post(j), Some(U256::from_u64(j + 800))))
+                    .collect(),
+            ));
+        } else if blk == 12 {
+            accts.push((deleted, None));
+        }
+
+        // Clustered state bucket (`0x555*`): split across D=3/D=4 on blk 1, mutate on odd blocks,
+        // delete half on blk 14!
+        if blk == 1 {
+            for (i, &a) in clustered_accts.iter().enumerate() {
+                accts.push((a, Some(mk_acct(i as u64 + 1))));
+            }
+        } else if blk == 14 {
+            for &a in &clustered_accts[..24] {
+                accts.push((a, None));
+            }
+        } else if blk % 2 == 1 {
+            let a = clustered_accts[(blk as usize * 3) % clustered_accts.len()];
+            accts.push((a, Some(mk_acct(blk * 10))));
+        }
+
+        let mut sess = db_v6
+            .begin_v2_block_session(db_v6.head_block(), blk, bh)
+            .unwrap();
+        if !accts.is_empty() {
+            sess.submit_account_deltas(&accts[..accts.len().min(8)]);
+        }
+        for (c, muts) in &stor {
+            let is_w = wipes.contains(c);
+            sess.submit_contract_update(*c, None, muts, is_w);
+        }
+        let r6 = sess
+            .finish(FlatBlockUpdate {
+                parent: db_v6.head_block(),
+                block_number: blk,
+                block_hash: bh,
+                accounts: accts.clone(),
+                storage: stor.clone(),
+                wiped_storages: wipes.clone(),
+            })
+            .unwrap();
+        let r4 = db_v4
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: db_v4.head_block(),
+                block_number: blk,
+                block_hash: bh,
+                accounts: accts.clone(),
+                storage: stor.clone(),
+                wiped_storages: wipes.clone(),
+            })
+            .unwrap();
+        let r3 = db_v3
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: db_v3.head_block(),
+                block_number: blk,
+                block_hash: bh,
+                accounts: accts,
+                storage: stor,
+                wiped_storages: wipes,
+            })
+            .unwrap();
+        assert_eq!(r6.state_root, r4.state_root, "m50 v6 vs v4 root mismatch blk {blk}");
+        assert_eq!(r6.state_root, r3.state_root, "m50 v6 vs v3 root mismatch blk {blk}");
+
+        // Verify cross-tree promotion (`CoLocated` blk 3 -> `MerkleTree` blk 6) and
+        // cryptographic proofs BEFORE checkpoint (blk 6 & blk 11) and at tip (blk 18)!
+        if blk == 6 || blk == 11 || blk == 18 {
+            let snap = db_v6.begin_read(At::Head).unwrap();
+            let slots_to_prove = [
+                test_slot("m50-mega-0"),
+                wiped_slot_pre(0),
+                wiped_slot_post(0),
+            ];
+            for acct in [mega, trans, wiped, deleted, clustered_accts[30]] {
+                let proof = snap.get_proof_v6(acct, &slots_to_prove).unwrap();
+                let exp_acct = proof.state.map(|a| a.encode_rlp());
+                assert_eq!(
+                    verify_mpt_proof(
+                        r6.state_root,
+                        &NibblePath::from_account(acct),
+                        &proof.account_proof,
+                    )
+                    .unwrap(),
+                    exp_acct,
+                    "m50 blk {blk} account proof mismatch"
+                );
+                if let Some(st) = proof.state {
+                    for sp in &proof.storage_proofs {
+                        let exp_slot = if sp.value.is_zero() {
+                            None
+                        } else {
+                            let mut buf = Vec::new();
+                            ethrexdb::codec::rlp_encode_u256(&sp.value, &mut buf);
+                            Some(buf)
+                        };
+                        assert_eq!(
+                            verify_mpt_proof(
+                                st.storage_root,
+                                &NibblePath::from_h256(&sp.slot.0),
+                                &sp.proof,
+                            )
+                            .unwrap(),
+                            exp_slot,
+                            "m50 blk {blk} storage proof mismatch"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Force ONE 18-block checkpoint fold on all 3 formats, verify exact wire codecs
+    // (wire tag 5 on v6/v4 vs legacy wire tag 4 on v3!), zero zombie anchors for `deleted`,
+    // `trans`, and `wiped` pre-wipe nibble 0x1, plus full disk reopen!
+    let head_hash = db_v6.head_block().hash;
+    let final_root = db_v6.head_block().state_root;
+    db_v6.checkpoint_through(head_hash).unwrap();
+    db_v4.checkpoint_through(head_hash).unwrap();
+    db_v3.checkpoint_through(head_hash).unwrap();
+    assert_eq!(db_v6.verify_inline_merkle_v2().unwrap(), final_root);
+    assert_eq!(db_v4.verify_inline_merkle_v2().unwrap(), final_root);
+    assert_eq!(db_v3.verify_inline_merkle_v2().unwrap(), final_root);
+    assert_v6_anchor_invariants(&db_v6, "m50 post-checkpoint");
+
+    // Verify exact durable wire codec tags AND staged wipe/delete barrier cleanup!
+    let check_wire_tags = |db: &Database, expect_v4_tag: bool, label: &str| {
+        let mut saw_split_state = 0usize;
+        let mut saw_split_stor = 0usize;
+        let mut inspect = |key: DbKey, val: &[u8]| -> ethrexdb::Result<()> {
+            match key.tag {
+                KeyTag::StateMerkleAnchor => {
+                    let wire_tag = val[0];
+                    if wire_tag == 4 || wire_tag == 5 {
+                        assert_eq!(
+                            wire_tag,
+                            if expect_v4_tag { 5 } else { 4 },
+                            "{label}: wrong state SplitBranch16 wire tag on {:?}",
+                            key.path
+                        );
+                        saw_split_state += 1;
+                    }
+                }
+                KeyTag::StorageMerkleAnchor => {
+                    assert!(val.len() >= 9, "{label}: truncated storage anchor");
+                    let wire_tag = val[8];
+                    if wire_tag == 4 || wire_tag == 5 {
+                        assert_eq!(
+                            wire_tag,
+                            if expect_v4_tag { 5 } else { 4 },
+                            "{label}: wrong storage SplitBranch16 wire tag on {:?}",
+                            key.path
+                        );
+                        saw_split_stor += 1;
+                    }
+                    // Deleted owner must have ZERO surviving storage anchors on disk!
+                    let del_prefix = NibblePath::from_account(deleted);
+                    assert!(
+                        !key.path.starts_with(&del_prefix),
+                        "{label}: zombie storage anchor for deleted account!"
+                    );
+                    // Wiped owner's pre-wipe nibble `0x1` D=1 anchor must NOT survive!
+                    let wiped_pre_d1 = DbKey::storage_merkle_anchor(
+                        wiped,
+                        NibblePath::from_nibbles(&[1]).unwrap(),
+                    )
+                    .unwrap();
+                    assert_ne!(
+                        key, wiped_pre_d1,
+                        "{label}: pre-wipe staged D=1 anchor survived wipe barrier!"
+                    );
+                    // Demoted `trans` contract (`MerkleTree` on blk 6 -> `CoLocated` on blk 10):
+                    // its `D=1` `0x0` child anchor must be deleted on BOTH trees!
+                    let tr_d1 = DbKey::storage_merkle_anchor(
+                        trans,
+                        NibblePath::from_nibbles(&[0]).unwrap(),
+                    )
+                    .unwrap();
+                    assert_ne!(
+                        key, tr_d1,
+                        "{label}: collapsed trans D=1 0x0 anchor survived!"
+                    );
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+        db.visit_durable_entries_streaming(&mut inspect).unwrap();
+        if db.is_format_v4() || db.is_format_v5() || db.is_format_v6() {
+            db.visit_durable_merkle_entries_streaming(&mut inspect)
+                .unwrap();
+        }
+        assert!(saw_split_state > 0, "{label}: expected split state anchors");
+        assert!(saw_split_stor > 0, "{label}: expected split storage anchors");
+    };
+    check_wire_tags(&db_v6, true, "v6");
+    check_wire_tags(&db_v4, true, "v4");
+    check_wire_tags(&db_v3, false, "v3");
+
+    db_v6.shutdown().unwrap();
+    db_v4.shutdown().unwrap();
+    db_v3.shutdown().unwrap();
+    drop(db_v6);
+    drop(db_v4);
+    drop(db_v3);
+
+    let wiped_pre0 = {
+        let mut h = keccak256(b"m50-w1-0").0;
+        h[0] = 0x10 | (h[0] & 0x0f);
+        SlotHash(ethrexdb::H256(h))
+    };
+    let wiped_post0 = {
+        let mut h = keccak256(b"m50-w2-0").0;
+        h[0] = 0x20 | (h[0] & 0x0f);
+        SlotHash(ethrexdb::H256(h))
+    };
+    for (label, path) in [("v6", &p_v6), ("v4", &p_v4), ("v3", &p_v3)] {
+        let reopened = Database::open(
+            Arc::new(ethrexdb::PosixFileStore::open(path).unwrap()),
+            cfg,
+        )
+        .unwrap();
+        assert_eq!(reopened.head_block().state_root, final_root, "reopen {label} root");
+        assert_eq!(reopened.verify_inline_merkle_v2().unwrap(), final_root, "reopen {label} verify");
+        let snap = reopened.begin_read(At::Head).unwrap();
+        assert_eq!(snap.storage(wiped, wiped_pre0).unwrap(), None);
+        assert_eq!(snap.storage(wiped, wiped_post0).unwrap(), Some(U256::from_u64(500)));
+        assert_eq!(snap.account(deleted).unwrap(), None);
+        drop(snap);
+        reopened.shutdown().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

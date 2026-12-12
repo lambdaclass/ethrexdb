@@ -502,6 +502,30 @@ impl SubtreeSummary {
         self.into_split16_with_arc(compact)
     }
 
+    /// Milestone 50: Exact owned heap bytes held by this `SubtreeSummary` (`SmallRlp` boxed
+    /// account RLPs + `Arc<[SubtreeSummary; 16]>` child array and any boxed child RLPs).
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::SingleLeaf { value_rlp, .. } => value_rlp.heap_bytes(),
+            Self::SplitBranch16 { children, .. } => {
+                let child_rlp: usize = children
+                    .iter()
+                    .map(|c| match c {
+                        Self::SingleLeaf { value_rlp, .. } => value_rlp.heap_bytes(),
+                        _ => 0,
+                    })
+                    .sum();
+                // 16-byte ArcInner header + `size_of::<[SubtreeSummary; 16]>()` (1,280 B)
+                16 + std::mem::size_of::<[SubtreeSummary; 16]>() + child_rlp
+            }
+            Self::Empty
+            | Self::BranchAt { .. }
+            | Self::SplitBranchAt { .. }
+            | Self::CoLocatedSplitBranchAt { .. } => 0,
+        }
+    }
+
     /// Zero-clone owned Format v6 variant of [`into_split16_v6`], moving all 16 children in-place.
     pub fn into_split16_v6_owned(self, children: [SubtreeSummary; 16]) -> Self {
         let compact: Arc<[SubtreeSummary; 16]> =

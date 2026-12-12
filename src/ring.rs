@@ -63,14 +63,19 @@ pub struct CommitOverlay {
     pub storage_slots: HashMap<(AccountHash, SlotHash), Option<FlatStorageRow>, FastBuildHasher>,
     /// Format v2–v6 compact state inline-Merkle anchors (`Tag 4` in `merkle_root` for v4–v6,
     /// `physical_root` for v2–v3).
-    pub state_anchors: HashMap<NibblePath, Option<Vec<u8>>, FastBuildHasher>,
+    /// Milestone 50: Stored directly as `Option<SubtreeSummary>` (zero wire `encode_v4` / `Vec<u8>`
+    /// allocs on the critical `finish()` path; encoded ONCE per dirty key asynchronously inside
+    /// `fold_overlays_for_checkpoint[_v6]`!).
+    pub state_anchors: HashMap<NibblePath, Option<SubtreeSummary>, FastBuildHasher>,
     /// Format v6 co-located leaf-split state anchors (`Tag 4` stored inside `physical_root`).
-    pub state_anchors_colocated: HashMap<NibblePath, Option<Vec<u8>>, FastBuildHasher>,
+    pub state_anchors_colocated: HashMap<NibblePath, Option<SubtreeSummary>, FastBuildHasher>,
     /// Format v2–v6 compact storage inline-Merkle anchors (`Tag 5` in `merkle_root` for v4–v6,
-    /// `physical_root` for v2–v3).
-    pub storage_anchors: HashMap<(AccountHash, NibblePath), Option<Vec<u8>>, FastBuildHasher>,
+    /// `physical_root` for v2–v3), storing `(storage_generation, SubtreeSummary)` directly.
+    pub storage_anchors:
+        HashMap<(AccountHash, NibblePath), Option<(u64, SubtreeSummary)>, FastBuildHasher>,
     /// Format v6 co-located leaf-split storage anchors (`Tag 5` stored inside `physical_root`).
-    pub storage_anchors_colocated: HashMap<(AccountHash, NibblePath), Option<Vec<u8>>, FastBuildHasher>,
+    pub storage_anchors_colocated:
+        HashMap<(AccountHash, NibblePath), Option<(u64, SubtreeSummary)>, FastBuildHasher>,
     /// Format v6 2-bit `StorageAnchorLoc` hints for modified accounts in this block (`0 B` on disk).
     pub account_anchor_locs: HashMap<AccountHash, StorageAnchorLoc, FastBuildHasher>,
     /// Pre-sorted flat-account index (`(64-nibble path, Option<AccountState>)`) for O(log N)
@@ -81,22 +86,56 @@ pub struct CommitOverlay {
     pub storage_by_account:
         HashMap<AccountHash, Vec<(NibblePath, Option<FlatStorageRow>)>, FastBuildHasher>,
     /// Pre-decoded `D = 3` state anchor deltas (`(bucket_idx, SubtreeSummary)`) so multi-overlay
-    /// Format v2–v4 commits apply `l3_overrides` in O(dirty) with zero wire decoding.
+    /// Format v2–v6 commits apply `l3_overrides` in O(dirty) without scanning `D >= 4` anchors.
     pub state_anchors_l3: Vec<(usize, SubtreeSummary)>,
-    /// Milestone 36: Pre-decoded non-colocated `SplitBranch16` `Tag 4` state anchors (`Arc` clone
-    /// in ~5 ns instead of re-decoding wire bytes across 15 uncheckpointed overlays!).
-    /// Authoritative presence/deletion always comes from `state_anchors`.
-    pub state_anchors_decoded: HashMap<NibblePath, SubtreeSummary, FastBuildHasher>,
-    /// Milestone 36: Pre-decoded non-colocated `SplitBranch16` `Tag 5` storage anchors (`Arc` clone
-    /// in ~5 ns instead of re-decoding wire bytes across 15 uncheckpointed overlays!).
-    /// Authoritative presence/deletion/wipe barriers always come from `storage_anchors`.
-    pub storage_anchors_decoded:
-        HashMap<(AccountHash, NibblePath), (u64, SubtreeSummary), FastBuildHasher>,
     /// L1-resident zero-hash Bloom filter covering this overlay's modified accounts, storage
     /// slots, wiped/deleted owners, and `Tag 4`/`Tag 5` Merkle anchors (built once outside
     /// `pub_lock`).
     pub bloom: Box<OverlayBloom>,
     pub approx_bytes: usize,
+}
+
+/// Milestone 50: Exact RAM weight for a `state_anchors` / `state_anchors_colocated` map storing
+/// `Option<SubtreeSummary>` directly (charging per-entry table overhead + `SubtreeSummary::heap_bytes()`
+/// including `SmallRlp::Heap` account RLPs, shared between `CommitOverlay::estimate_bytes` and
+/// off-Core-0 `build_state_anchor_maps_into` so accounting can never drift).
+#[inline]
+pub fn estimate_state_anchor_map_bytes(
+    map: &HashMap<NibblePath, Option<SubtreeSummary>, FastBuildHasher>,
+) -> usize {
+    let mut total = map.len() * 152;
+    for s in map.values().flatten() {
+        total += s.heap_bytes();
+    }
+    total
+}
+
+/// Milestone 50: Exact RAM weight for a `storage_anchors` / `storage_anchors_colocated` map
+/// storing `Option<(u64, SubtreeSummary)>` directly (charging per-entry table overhead +
+/// `SubtreeSummary::heap_bytes()`, shared between `CommitOverlay::estimate_bytes` and off-Core-0
+/// `build_stor_anchor_maps_into` so accounting can never drift).
+#[inline]
+pub fn estimate_storage_anchor_map_bytes(
+    map: &HashMap<(AccountHash, NibblePath), Option<(u64, SubtreeSummary)>, FastBuildHasher>,
+) -> usize {
+    let mut total = map.len() * 192;
+    for (_, s) in map.values().flatten() {
+        total += s.heap_bytes();
+    }
+    total
+}
+
+#[inline]
+fn estimate_state_l3_extra_bytes(l3: &[(usize, SubtreeSummary)]) -> usize {
+    // `SplitBranch16` entries share their `Arc<[SubtreeSummary; 16]>` with `state_anchors`;
+    // top-level `SingleLeaf` clones own an independent `SmallRlp::Heap` box.
+    let mut total = l3.len() * 88;
+    for (_, s) in l3 {
+        if let SubtreeSummary::SingleLeaf { value_rlp, .. } = s {
+            total += value_rlp.heap_bytes();
+        }
+    }
+    total
 }
 
 #[inline]
@@ -221,49 +260,16 @@ impl CommitOverlay {
         for ((_, p), v) in &self.storage_nodes {
             total += 32 + p.packed_len() + 64 + v.as_ref().map_or(0, |n| n.node.rlp.len() + 56);
         }
-        for (p, v) in &self.state_anchors {
-            total += p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
-        }
-        for (p, v) in &self.state_anchors_colocated {
-            total += p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
-        }
-        for ((_, p), v) in &self.storage_anchors {
-            total += 32 + p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
-        }
-        for ((_, p), v) in &self.storage_anchors_colocated {
-            total += 32 + p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
-        }
-        // Milestone 36 + 37 + 46: Accurately account for decoded `SubtreeSummary` side caches and
-        // `D = 3` `SplitBranch16` entries (`80 B × 16 = 1,280 B` child array + `Arc` + entry =
-        // `1,344`/`1,376 B` per true `SplitBranch16`, and `128`/`160 B` for non-split entries).
-        let l3_splits = self
-            .state_anchors_l3
-            .iter()
-            .filter(|(_, s)| s.inline_children().is_some())
-            .count();
-        let l3_non_splits = self.state_anchors_l3.len() - l3_splits;
-        let state_dec_splits = self
-            .state_anchors_decoded
-            .values()
-            .filter(|s| s.inline_children().is_some())
-            .count();
-        let state_dec_non_splits = self.state_anchors_decoded.len() - state_dec_splits;
-        let stor_dec_splits = self
-            .storage_anchors_decoded
-            .values()
-            .filter(|(_, s)| s.inline_children().is_some())
-            .count();
-        let stor_dec_non_splits = self.storage_anchors_decoded.len() - stor_dec_splits;
-        total += l3_splits * 1384
-            + l3_non_splits * 88
-            + state_dec_splits * 1448
-            + state_dec_non_splits * 152;
-        total += stor_dec_splits * 1488 + stor_dec_non_splits * 192;
+        total += estimate_state_anchor_map_bytes(&self.state_anchors);
+        total += estimate_state_anchor_map_bytes(&self.state_anchors_colocated);
+        total += estimate_storage_anchor_map_bytes(&self.storage_anchors);
+        total += estimate_storage_anchor_map_bytes(&self.storage_anchors_colocated);
+        total += estimate_state_l3_extra_bytes(&self.state_anchors_l3);
         total += self.account_anchor_locs.len() * 40;
         total
     }
 
-    /// Milestone 49: Identical to [`Self::estimate_bytes`], reusing exact state/storage anchor
+    /// Milestone 49 + 50: Identical to [`Self::estimate_bytes`], reusing exact state/storage anchor
     /// byte totals computed off Core 0 inside parallel anchor-map builders (verified bit-exact
     /// via `debug_assert_eq!` against `self.estimate_bytes()`).
     pub fn estimate_bytes_with_precomputed(
@@ -283,13 +289,7 @@ impl CommitOverlay {
             total += 32 + p.packed_len() + 64 + v.as_ref().map_or(0, |n| n.node.rlp.len() + 56);
         }
         total += state_anchor_bytes + storage_anchor_bytes;
-        let l3_splits = self
-            .state_anchors_l3
-            .iter()
-            .filter(|(_, s)| s.inline_children().is_some())
-            .count();
-        let l3_non_splits = self.state_anchors_l3.len() - l3_splits;
-        total += l3_splits * 1384 + l3_non_splits * 88;
+        total += estimate_state_l3_extra_bytes(&self.state_anchors_l3);
         total += self.account_anchor_locs.len() * 40;
         debug_assert_eq!(total, self.estimate_bytes());
         total
@@ -1018,107 +1018,25 @@ pub fn lookup_storage_node_in_overlays(
     OverlayHit::Fallthrough
 }
 
-/// Resolve a Format v2–v4 state inline-Merkle anchor in overlays (per-layer L1 Bloom gated!).
+/// Resolve a Format v2–v6 state inline-Merkle anchor in overlays (per-layer L1 Bloom gated,
+/// zero wire decoding!).
 #[inline]
 pub fn lookup_state_anchor_in_overlays(
     overlays: &[Arc<CommitOverlay>],
     prefix: &NibblePath,
-) -> OverlayHit<Vec<u8>> {
+) -> OverlayHit<SubtreeSummary> {
     lookup_state_anchor_in_overlays_with_bloom(overlays, None, prefix)
 }
 
-/// Milestone 36: Zero-decode cumulative-Bloom + per-layer-Bloom gated state anchor lookup!
-/// Returns a ~5 ns `Arc`-backed `SubtreeSummary` directly from `layer.state_anchors_decoded` on
-/// hit (falling back to wire decode only if an overlay lacked the decoded cache), while strictly
-/// preserving deletion barriers from `layer.state_anchors`.
-#[inline]
-pub fn lookup_state_anchor_decoded_in_overlays_with_bloom(
-    overlays: &[Arc<CommitOverlay>],
-    cumulative_bloom: Option<&OverlayBloom>,
-    prefix: &NibblePath,
-) -> Result<OverlayHit<SubtreeSummary>, crate::codec::CodecError> {
-    if overlays.is_empty() {
-        return Ok(OverlayHit::Fallthrough);
-    }
-    if let Some(b) = cumulative_bloom
-        && !b.might_contain_state_anchor(prefix)
-    {
-        return Ok(OverlayHit::Fallthrough);
-    }
-    for layer in overlays.iter().rev() {
-        if layer.bloom.might_contain_state_anchor(prefix)
-            && let Some(val) = layer.state_anchors.get(prefix)
-        {
-            return match val {
-                Some(bytes) => {
-                    if let Some(dec) = layer.state_anchors_decoded.get(prefix) {
-                        Ok(OverlayHit::Resolved(Some(dec.clone())))
-                    } else {
-                        Ok(OverlayHit::Resolved(Some(SubtreeSummary::decode(bytes)?)))
-                    }
-                }
-                None => Ok(OverlayHit::Resolved(None)),
-            };
-        }
-    }
-    Ok(OverlayHit::Fallthrough)
-}
-
-/// Milestone 36: Zero-decode cumulative-Bloom + per-layer-Bloom gated storage anchor lookup!
-/// Returns a ~5 ns `Arc`-backed `(u64, SubtreeSummary)` directly from
-/// `layer.storage_anchors_decoded` on hit while strictly preserving wipe/delete barriers from
-/// `layer.storage_anchors` / `wiped_owners` / `accounts`.
-#[inline]
-pub fn lookup_storage_anchor_decoded_in_overlays_with_bloom(
-    overlays: &[Arc<CommitOverlay>],
-    cumulative_bloom: Option<&OverlayBloom>,
-    account: AccountHash,
-    prefix: &NibblePath,
-) -> Result<OverlayHit<(u64, SubtreeSummary)>, crate::codec::CodecError> {
-    if overlays.is_empty() {
-        return Ok(OverlayHit::Fallthrough);
-    }
-    if let Some(b) = cumulative_bloom
-        && !b.might_contain_storage_anchor(account, prefix)
-        && !b.might_contain_wiped(account)
-    {
-        return Ok(OverlayHit::Fallthrough);
-    }
-    for layer in overlays.iter().rev() {
-        if layer.bloom.might_contain_storage_anchor(account, prefix)
-            && let Some(val) = layer.storage_anchors.get(&(account, *prefix))
-        {
-            return match val {
-                Some(bytes) => {
-                    if let Some(dec) = layer.storage_anchors_decoded.get(&(account, *prefix)) {
-                        Ok(OverlayHit::Resolved(Some(dec.clone())))
-                    } else {
-                        Ok(OverlayHit::Resolved(Some(SubtreeSummary::decode_storage(
-                            bytes,
-                        )?)))
-                    }
-                }
-                None => Ok(OverlayHit::Resolved(None)),
-            };
-        }
-        if layer.bloom.might_contain_wiped(account)
-            && (layer.wiped_owners.contains_key(&account)
-                || matches!(layer.accounts.get(&account), Some(None)))
-        {
-            return Ok(OverlayHit::Resolved(None));
-        }
-    }
-    Ok(OverlayHit::Fallthrough)
-}
-
-/// Cumulative-Bloom + per-layer-Bloom gated zero-copy state anchor lookup (`OverlayHit<&[u8]>`),
-/// eliminating `Vec<u8>` heap allocations + memcpy on every overlay anchor decode!
+/// Milestone 50: Zero-decode, infallible cumulative-Bloom + per-layer-Bloom gated borrowed state
+/// anchor lookup (`OverlayHit<&SubtreeSummary>`), skipping all `N_overlays` layers in ~1.5 ns on
+/// negative bloom check.
 #[inline]
 pub fn lookup_state_anchor_in_overlays_with_bloom_ref<'a>(
     overlays: &'a [Arc<CommitOverlay>],
     cumulative_bloom: Option<&OverlayBloom>,
     prefix: &NibblePath,
-) -> OverlayHit<&'a [u8]> {
+) -> OverlayHit<&'a SubtreeSummary> {
     if overlays.is_empty() {
         return OverlayHit::Fallthrough;
     }
@@ -1131,46 +1049,47 @@ pub fn lookup_state_anchor_in_overlays_with_bloom_ref<'a>(
         if layer.bloom.might_contain_state_anchor(prefix)
             && let Some(val) = layer.state_anchors.get(prefix)
         {
-            return OverlayHit::Resolved(val.as_deref());
+            return OverlayHit::Resolved(val.as_ref());
         }
     }
     OverlayHit::Fallthrough
 }
 
-/// Cumulative-Bloom + per-layer-Bloom gated state anchor lookup: ~1.5 ns negative skip across ALL
-/// `N_overlays` layers (eliminating the `O(N_overlays)` HashMap storm!).
+/// Milestone 50: Zero-decode cumulative-Bloom + per-layer-Bloom gated state anchor lookup:
+/// returns a ~5 ns `Arc`-backed `SubtreeSummary` directly from `layer.state_anchors` while
+/// strictly preserving deletion barriers.
 #[inline]
 pub fn lookup_state_anchor_in_overlays_with_bloom(
     overlays: &[Arc<CommitOverlay>],
     cumulative_bloom: Option<&OverlayBloom>,
     prefix: &NibblePath,
-) -> OverlayHit<Vec<u8>> {
+) -> OverlayHit<SubtreeSummary> {
     match lookup_state_anchor_in_overlays_with_bloom_ref(overlays, cumulative_bloom, prefix) {
-        OverlayHit::Resolved(opt) => OverlayHit::Resolved(opt.map(|b| b.to_vec())),
+        OverlayHit::Resolved(opt) => OverlayHit::Resolved(opt.cloned()),
         OverlayHit::Fallthrough => OverlayHit::Fallthrough,
     }
 }
 
-/// Resolve a Format v2–v4 storage inline-Merkle anchor in overlays (respecting wipe barriers,
-/// per-layer L1 Bloom gated!).
+/// Resolve a Format v2–v6 storage inline-Merkle anchor in overlays (respecting wipe barriers,
+/// per-layer L1 Bloom gated, zero wire decoding!).
 #[inline]
 pub fn lookup_storage_anchor_in_overlays(
     overlays: &[Arc<CommitOverlay>],
     account: AccountHash,
     prefix: &NibblePath,
-) -> OverlayHit<Vec<u8>> {
+) -> OverlayHit<(u64, SubtreeSummary)> {
     lookup_storage_anchor_in_overlays_with_bloom(overlays, None, account, prefix)
 }
 
-/// Cumulative-Bloom + per-layer-Bloom gated zero-copy storage anchor lookup (`OverlayHit<&[u8]>`),
-/// preserving wipe/account-delete barriers with zero `Vec<u8>` allocations!
+/// Milestone 50: Zero-decode, infallible cumulative-Bloom + per-layer-Bloom gated borrowed storage
+/// anchor lookup (`OverlayHit<(u64, &SubtreeSummary)>`), preserving wipe/account-delete barriers.
 #[inline]
 pub fn lookup_storage_anchor_in_overlays_with_bloom_ref<'a>(
     overlays: &'a [Arc<CommitOverlay>],
     cumulative_bloom: Option<&OverlayBloom>,
     account: AccountHash,
     prefix: &NibblePath,
-) -> OverlayHit<&'a [u8]> {
+) -> OverlayHit<(u64, &'a SubtreeSummary)> {
     if overlays.is_empty() {
         return OverlayHit::Fallthrough;
     }
@@ -1184,7 +1103,7 @@ pub fn lookup_storage_anchor_in_overlays_with_bloom_ref<'a>(
         if layer.bloom.might_contain_storage_anchor(account, prefix)
             && let Some(val) = layer.storage_anchors.get(&(account, *prefix))
         {
-            return OverlayHit::Resolved(val.as_deref());
+            return OverlayHit::Resolved(val.as_ref().map(|(g, s)| (*g, s)));
         }
         if layer.bloom.might_contain_wiped(account)
             && (layer.wiped_owners.contains_key(&account)
@@ -1196,34 +1115,35 @@ pub fn lookup_storage_anchor_in_overlays_with_bloom_ref<'a>(
     OverlayHit::Fallthrough
 }
 
-/// Cumulative-Bloom + per-layer-Bloom gated storage anchor lookup: ~2 ns negative skip across ALL
-/// `N_overlays` layers while strictly preserving wipe/account-delete barriers!
+/// Milestone 50: Zero-decode cumulative-Bloom + per-layer-Bloom gated storage anchor lookup:
+/// returns a ~5 ns `Arc`-backed `(u64, SubtreeSummary)` directly from `layer.storage_anchors`
+/// while strictly preserving wipe/account-delete barriers!
 #[inline]
 pub fn lookup_storage_anchor_in_overlays_with_bloom(
     overlays: &[Arc<CommitOverlay>],
     cumulative_bloom: Option<&OverlayBloom>,
     account: AccountHash,
     prefix: &NibblePath,
-) -> OverlayHit<Vec<u8>> {
+) -> OverlayHit<(u64, SubtreeSummary)> {
     match lookup_storage_anchor_in_overlays_with_bloom_ref(
         overlays,
         cumulative_bloom,
         account,
         prefix,
     ) {
-        OverlayHit::Resolved(opt) => OverlayHit::Resolved(opt.map(|b| b.to_vec())),
+        OverlayHit::Resolved(opt) => OverlayHit::Resolved(opt.map(|(g, s)| (g, s.clone()))),
         OverlayHit::Fallthrough => OverlayHit::Fallthrough,
     }
 }
 
-/// Format v6 cumulative-Bloom + per-layer-Bloom gated lookup for co-located leaf-split state
-/// anchors (`physical_root`) in overlays.
+/// Format v6 zero-decode cumulative-Bloom + per-layer-Bloom gated lookup for co-located leaf-split
+/// state anchors (`physical_root`) in overlays.
 #[inline]
 pub fn lookup_state_anchor_colocated_in_overlays_with_bloom(
     overlays: &[Arc<CommitOverlay>],
     cumulative_bloom: Option<&OverlayBloom>,
     prefix: &NibblePath,
-) -> OverlayHit<Vec<u8>> {
+) -> OverlayHit<SubtreeSummary> {
     if overlays.is_empty() {
         return OverlayHit::Fallthrough;
     }
@@ -1242,15 +1162,15 @@ pub fn lookup_state_anchor_colocated_in_overlays_with_bloom(
     OverlayHit::Fallthrough
 }
 
-/// Format v6 cumulative-Bloom + per-layer-Bloom gated lookup for co-located leaf-split storage
-/// anchors (`physical_root`) in overlays (respecting wipe/delete barriers).
+/// Format v6 zero-decode cumulative-Bloom + per-layer-Bloom gated lookup for co-located leaf-split
+/// storage anchors (`physical_root`) in overlays (respecting wipe/delete barriers).
 #[inline]
 pub fn lookup_storage_anchor_colocated_in_overlays_with_bloom(
     overlays: &[Arc<CommitOverlay>],
     cumulative_bloom: Option<&OverlayBloom>,
     account: AccountHash,
     prefix: &NibblePath,
-) -> OverlayHit<Vec<u8>> {
+) -> OverlayHit<(u64, SubtreeSummary)> {
     if overlays.is_empty() {
         return OverlayHit::Fallthrough;
     }
@@ -1313,25 +1233,40 @@ pub fn lookup_account_anchor_loc_in_overlays(
 
 /// Fold a chronological slice of sealed `CommitOverlay`s into `(wiped_owners, sorted_tree_ops)`
 /// for CoW B+ tree checkpoint application.
+///
+/// Milestone 50: Deduplicates all `state_anchors` and `storage_anchors` across the checkpoint
+/// window in exact chronological order (respecting wipe/delete barriers) and wire-encodes ONLY the
+/// surviving final `SubtreeSummary` per dirty key asynchronously on `CheckpointActor`!
 pub fn fold_overlays_for_checkpoint(
     overlays: &[Arc<CommitOverlay>],
+    use_v4_encoding: bool,
 ) -> (Vec<AccountHash>, Vec<(DbKey, TreeOp)>) {
     let mut wiped_set: HashSet<AccountHash> = HashSet::new();
     let mut ops: BTreeMap<DbKey, TreeOp> = BTreeMap::new();
+    let mut state_anc: HashMap<NibblePath, Option<&SubtreeSummary>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+    let mut stor_anc: HashMap<(AccountHash, NibblePath), Option<(u64, &SubtreeSummary)>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
 
     for layer in overlays {
+        debug_assert!(
+            layer.state_anchors_colocated.is_empty() && layer.storage_anchors_colocated.is_empty(),
+            "colocated anchors must only be folded via fold_overlays_for_checkpoint_v6"
+        );
         // 1. Apply wipe/account-delete barriers FIRST: discard any prior staged storage rows
-        //    for those owners and schedule physical range deletion on disk!
+        //    AND staged storage anchors for those owners, and schedule physical range deletion!
         for &owner in layer.wiped_owners.keys() {
             wiped_set.insert(owner);
             let (lo, hi) = DbKey::storage_range_bounds(owner);
             ops.retain(|k, _| *k < lo || *k > hi);
+            stor_anc.retain(|(a, _), _| *a != owner);
         }
         for (&owner, acc_opt) in &layer.accounts {
             if acc_opt.is_none() {
                 wiped_set.insert(owner);
                 let (lo, hi) = DbKey::storage_range_bounds(owner);
                 ops.retain(|k, _| *k < lo || *k > hi);
+                stor_anc.retain(|(a, _), _| *a != owner);
             }
         }
 
@@ -1388,30 +1323,51 @@ pub fn fold_overlays_for_checkpoint(
             }
         }
 
-        // 6. Apply Format v2 state inline-Merkle anchors (`Tag 4`).
-        for (prefix, val_opt) in &layer.state_anchors {
-            let key = DbKey::state_merkle_anchor(*prefix).expect("validated v2 state anchor");
-            match val_opt {
-                Some(bytes) => {
-                    ops.insert(key, TreeOp::Put(bytes.clone()));
-                }
-                None => {
-                    ops.insert(key, TreeOp::Delete);
-                }
-            }
+        // 6. Stage Format v2–v5 state inline-Merkle anchors (`Tag 4`) without encoding yet.
+        for (&prefix, val_opt) in &layer.state_anchors {
+            state_anc.insert(prefix, val_opt.as_ref());
         }
 
-        // 7. Apply surviving post-wipe Format v2 storage inline-Merkle anchors (`Tag 5`).
-        for ((account, prefix), val_opt) in &layer.storage_anchors {
-            let key = DbKey::storage_merkle_anchor(*account, *prefix)
-                .expect("validated v2 storage anchor");
-            match val_opt {
-                Some(bytes) => {
-                    ops.insert(key, TreeOp::Put(bytes.clone()));
-                }
-                None => {
-                    ops.insert(key, TreeOp::Delete);
-                }
+        // 7. Stage surviving post-wipe Format v2–v5 storage inline-Merkle anchors (`Tag 5`).
+        for (&(account, prefix), val_opt) in &layer.storage_anchors {
+            stor_anc.insert(
+                (account, prefix),
+                val_opt.as_ref().map(|(g, s)| (*g, s)),
+            );
+        }
+    }
+
+    // Encode each surviving anchor ONCE per dirty key across the entire checkpoint window!
+    for (prefix, val_opt) in state_anc {
+        let key = DbKey::state_merkle_anchor(prefix).expect("validated v2 state anchor");
+        match val_opt {
+            Some(summary) => {
+                let bytes = if use_v4_encoding {
+                    summary.encode_v4()
+                } else {
+                    summary.encode()
+                };
+                ops.insert(key, TreeOp::Put(bytes));
+            }
+            None => {
+                ops.insert(key, TreeOp::Delete);
+            }
+        }
+    }
+    for ((account, prefix), val_opt) in stor_anc {
+        let key =
+            DbKey::storage_merkle_anchor(account, prefix).expect("validated v2 storage anchor");
+        match val_opt {
+            Some((storage_gen, summary)) => {
+                let bytes = if use_v4_encoding {
+                    summary.encode_storage_v4(storage_gen)
+                } else {
+                    summary.encode_storage(storage_gen)
+                };
+                ops.insert(key, TreeOp::Put(bytes));
+            }
+            None => {
+                ops.insert(key, TreeOp::Delete);
             }
         }
     }
@@ -1429,18 +1385,35 @@ pub type DualCheckpointFold = (Vec<AccountHash>, Vec<(DbKey, TreeOp)>, Vec<(DbKe
 /// `(wiped_owners, physical_ops, merkle_ops)` where `physical_ops` receives `FlatAccount`
 /// (encoded with 2-bit `StorageAnchorLoc`), `FlatStorage`, AND co-located leaf-split `Tag 4`/`5`
 /// anchors, while `merkle_ops` receives strictly upper `Tag 4`/`5` anchors.
+///
+/// Milestone 50: Deduplicates all 4 anchor maps across the checkpoint window (respecting wipe /
+/// account-delete barriers in exact chronological order) and encodes ONLY surviving final
+/// `SubtreeSummary` values ONCE per dirty key asynchronously on `CheckpointActor`!
 pub fn fold_overlays_for_checkpoint_v6(overlays: &[Arc<CommitOverlay>]) -> DualCheckpointFold {
     let mut wiped_set: HashSet<AccountHash> = HashSet::new();
     let mut phys_ops: BTreeMap<DbKey, TreeOp> = BTreeMap::new();
     let mut merkle_ops: BTreeMap<DbKey, TreeOp> = BTreeMap::new();
+    let mut state_anc: HashMap<NibblePath, Option<&SubtreeSummary>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+    let mut state_anc_coloc: HashMap<NibblePath, Option<&SubtreeSummary>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+    let mut stor_anc: HashMap<(AccountHash, NibblePath), Option<(u64, &SubtreeSummary)>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+    let mut stor_anc_coloc: HashMap<
+        (AccountHash, NibblePath),
+        Option<(u64, &SubtreeSummary)>,
+        FastBuildHasher,
+    > = HashMap::with_hasher(FastBuildHasher);
 
     for layer in overlays {
-        // 1. Apply wipe/account-delete barriers FIRST to BOTH trees.
+        // 1. Apply wipe/account-delete barriers FIRST to BOTH trees & staged storage anchor maps.
         for &owner in layer.wiped_owners.keys() {
             wiped_set.insert(owner);
             let (lo, hi) = DbKey::storage_range_bounds(owner);
             phys_ops.retain(|k, _| *k < lo || *k > hi);
             merkle_ops.retain(|k, _| *k < lo || *k > hi);
+            stor_anc.retain(|(a, _), _| *a != owner);
+            stor_anc_coloc.retain(|(a, _), _| *a != owner);
         }
         for (&owner, acc_opt) in &layer.accounts {
             if acc_opt.is_none() {
@@ -1448,6 +1421,8 @@ pub fn fold_overlays_for_checkpoint_v6(overlays: &[Arc<CommitOverlay>]) -> DualC
                 let (lo, hi) = DbKey::storage_range_bounds(owner);
                 phys_ops.retain(|k, _| *k < lo || *k > hi);
                 merkle_ops.retain(|k, _| *k < lo || *k > hi);
+                stor_anc.retain(|(a, _), _| *a != owner);
+                stor_anc_coloc.retain(|(a, _), _| *a != owner);
             }
         }
 
@@ -1483,58 +1458,77 @@ pub fn fold_overlays_for_checkpoint_v6(overlays: &[Arc<CommitOverlay>]) -> DualC
             }
         }
 
-        // 4. Upper state anchors (`merkle_root`).
-        for (prefix, val_opt) in &layer.state_anchors {
-            let key = DbKey::state_merkle_anchor(*prefix).expect("validated v6 state anchor");
-            match val_opt {
-                Some(bytes) => {
-                    merkle_ops.insert(key, TreeOp::Put(bytes.clone()));
-                }
-                None => {
-                    merkle_ops.insert(key, TreeOp::Delete);
-                }
-            }
+        // 4. Stage upper state anchors (`merkle_root`).
+        for (&prefix, val_opt) in &layer.state_anchors {
+            state_anc.insert(prefix, val_opt.as_ref());
         }
 
-        // 5. Co-located leaf-split state anchors (`physical_root`).
-        for (prefix, val_opt) in &layer.state_anchors_colocated {
-            let key =
-                DbKey::state_merkle_anchor(*prefix).expect("validated v6 colocated state anchor");
-            match val_opt {
-                Some(bytes) => {
-                    phys_ops.insert(key, TreeOp::Put(bytes.clone()));
-                }
-                None => {
-                    phys_ops.insert(key, TreeOp::Delete);
-                }
-            }
+        // 5. Stage co-located leaf-split state anchors (`physical_root`).
+        for (&prefix, val_opt) in &layer.state_anchors_colocated {
+            state_anc_coloc.insert(prefix, val_opt.as_ref());
         }
 
-        // 6. Upper storage anchors (`merkle_root`).
-        for ((account, prefix), val_opt) in &layer.storage_anchors {
-            let key = DbKey::storage_merkle_anchor(*account, *prefix)
-                .expect("validated v6 storage anchor");
-            match val_opt {
-                Some(bytes) => {
-                    merkle_ops.insert(key, TreeOp::Put(bytes.clone()));
-                }
-                None => {
-                    merkle_ops.insert(key, TreeOp::Delete);
-                }
-            }
+        // 6. Stage upper storage anchors (`merkle_root`).
+        for (&(account, prefix), val_opt) in &layer.storage_anchors {
+            stor_anc.insert(
+                (account, prefix),
+                val_opt.as_ref().map(|(g, s)| (*g, s)),
+            );
         }
 
-        // 7. Co-located leaf-split storage anchors (`physical_root`).
-        for ((account, prefix), val_opt) in &layer.storage_anchors_colocated {
-            let key = DbKey::storage_merkle_anchor(*account, *prefix)
-                .expect("validated v6 colocated storage anchor");
-            match val_opt {
-                Some(bytes) => {
-                    phys_ops.insert(key, TreeOp::Put(bytes.clone()));
-                }
-                None => {
-                    phys_ops.insert(key, TreeOp::Delete);
-                }
+        // 7. Stage co-located leaf-split storage anchors (`physical_root`).
+        for (&(account, prefix), val_opt) in &layer.storage_anchors_colocated {
+            stor_anc_coloc.insert(
+                (account, prefix),
+                val_opt.as_ref().map(|(g, s)| (*g, s)),
+            );
+        }
+    }
+
+    // Encode each surviving anchor ONCE per dirty key across all overlays!
+    for (prefix, val_opt) in state_anc {
+        let key = DbKey::state_merkle_anchor(prefix).expect("validated v6 state anchor");
+        match val_opt {
+            Some(summary) => {
+                merkle_ops.insert(key, TreeOp::Put(summary.encode_v4()));
+            }
+            None => {
+                merkle_ops.insert(key, TreeOp::Delete);
+            }
+        }
+    }
+    for (prefix, val_opt) in state_anc_coloc {
+        let key = DbKey::state_merkle_anchor(prefix).expect("validated v6 colocated state anchor");
+        match val_opt {
+            Some(summary) => {
+                phys_ops.insert(key, TreeOp::Put(summary.encode_v4()));
+            }
+            None => {
+                phys_ops.insert(key, TreeOp::Delete);
+            }
+        }
+    }
+    for ((account, prefix), val_opt) in stor_anc {
+        let key =
+            DbKey::storage_merkle_anchor(account, prefix).expect("validated v6 storage anchor");
+        match val_opt {
+            Some((storage_gen, summary)) => {
+                merkle_ops.insert(key, TreeOp::Put(summary.encode_storage_v4(storage_gen)));
+            }
+            None => {
+                merkle_ops.insert(key, TreeOp::Delete);
+            }
+        }
+    }
+    for ((account, prefix), val_opt) in stor_anc_coloc {
+        let key = DbKey::storage_merkle_anchor(account, prefix)
+            .expect("validated v6 colocated storage anchor");
+        match val_opt {
+            Some((storage_gen, summary)) => {
+                phys_ops.insert(key, TreeOp::Put(summary.encode_storage_v4(storage_gen)));
+            }
+            None => {
+                phys_ops.insert(key, TreeOp::Delete);
             }
         }
     }

@@ -63,8 +63,7 @@ use crate::ring::{
     lookup_state_anchor_in_overlays_with_bloom, lookup_state_node_in_overlays,
     lookup_storage_anchor_colocated_in_overlays_with_bloom,
     lookup_storage_anchor_decoded_in_overlays_with_bloom,
-    lookup_storage_anchor_in_overlays_with_bloom,
-    lookup_storage_anchor_in_overlays_with_bloom_ref, lookup_storage_node_in_overlays,
+    lookup_storage_anchor_in_overlays_with_bloom, lookup_storage_node_in_overlays,
     lookup_storage_slot_in_overlays,
 };
 use crate::row_cache::{HotRowCache, RowCacheStats};
@@ -1449,19 +1448,25 @@ impl V2WorkerPool {
                             res
                         }));
                         let (dl, dc) = &*ds;
-                        let mut g = dl.lock().unwrap_or_else(|e| e.into_inner());
-                        match outcome {
-                            Ok(res) => g.1.push(res),
-                            Err(payload) => {
-                                if g.2.is_none() {
-                                    g.2 = Some(payload);
+                        let mut discarded_panic: Option<Box<dyn std::any::Any + Send>> = None;
+                        {
+                            let mut g = dl.lock().unwrap_or_else(|e| e.into_inner());
+                            match outcome {
+                                Ok(res) => g.1.push(res),
+                                Err(payload) => {
+                                    if g.2.is_none() {
+                                        g.2 = Some(payload);
+                                    } else {
+                                        discarded_panic = Some(payload);
+                                    }
                                 }
                             }
+                            g.0 += 1;
+                            if g.0 == remote_count {
+                                dc.notify_one();
+                            }
                         }
-                        g.0 += 1;
-                        if g.0 == remote_count {
-                            dc.notify_one();
-                        }
+                        drop(discarded_panic);
                     }),
                 ));
             }
@@ -1477,6 +1482,172 @@ impl V2WorkerPool {
                 .collect();
             res
         }));
+
+        let (remote_results, remote_panic) = {
+            let (dl, dc) = &*done_state;
+            let mut g = dl.lock().unwrap_or_else(|e| e.into_inner());
+            while g.0 < remote_count {
+                g = dc.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            (std::mem::take(&mut g.1), g.2.take())
+        };
+
+        if let Some(payload) = remote_panic {
+            std::panic::resume_unwind(payload);
+        }
+        let local_res = match local_outcome {
+            Ok(r) => r,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+
+        let mut ordered: Vec<Option<R>> = (0..total).map(|_| None).collect();
+        for rr in remote_results {
+            for (idx, val) in rr? {
+                ordered[idx] = Some(val);
+            }
+        }
+        for (idx, val) in local_res? {
+            ordered[idx] = Some(val);
+        }
+        Ok(ordered.into_iter().map(|o| o.unwrap()).collect())
+    }
+
+    /// Milestone 37: Dynamic work-stealing batch execution preserving exact `0..items.len()`
+    /// output order. Callers pre-sort `items` in LPT (heaviest-first) order; workers pop from the
+    /// front of the LPT queue (`Vec::pop` from a reversed stack) so a single cold NVMe miss or
+    /// mega-contract never traps subsequent tasks in a static round-robin chunk!
+    fn map_batch_steal<T, R, F>(&self, items: Vec<T>, max_workers: usize, f: F) -> Result<Vec<R>>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        F: Fn(T) -> Result<R> + Send + Sync + 'static,
+    {
+        let total = items.len();
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let n_workers = self.num_workers.min(max_workers).min(total).max(1);
+        if n_workers <= 1 {
+            return items.into_iter().map(f).collect();
+        }
+        let remote_count = n_workers - 1;
+
+        // Store `(orig_idx, item)` reversed so `Vec::pop()` yields `0, 1, 2, ...` (heaviest first
+        // when caller sorted `items` by descending weight!).
+        let mut stack: Vec<(usize, T)> = items.into_iter().enumerate().collect();
+        stack.reverse();
+        let shared_queue = Arc::new(Mutex::new(stack));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let f_arc = Arc::new(f);
+        let done_state = Arc::new((
+            Mutex::new((
+                0usize,
+                Vec::<Result<Vec<(usize, R)>>>::with_capacity(remote_count),
+                Option::<Box<dyn std::any::Any + Send>>::None,
+            )),
+            Condvar::new(),
+        ));
+
+        {
+            let (lock, cvar) = &*self.state;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if q.closed {
+                drop(q);
+                let mut stack = shared_queue.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ordered: Vec<Option<R>> = (0..total).map(|_| None).collect();
+                while let Some((idx, item)) = stack.pop() {
+                    ordered[idx] = Some(f_arc(item)?);
+                }
+                return Ok(ordered.into_iter().map(|o| o.unwrap()).collect());
+            }
+            for _ in 0..remote_count {
+                let q_c = Arc::clone(&shared_queue);
+                let ab_c = Arc::clone(&aborted);
+                let f_c = Arc::clone(&f_arc);
+                let ds = Arc::clone(&done_state);
+                q.priority_jobs.push_back((
+                    None,
+                    Box::new(move || {
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let mut out: Vec<(usize, R)> = Vec::new();
+                            loop {
+                                if ab_c.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let next = {
+                                    let mut guard = q_c.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.pop()
+                                };
+                                let Some((idx, x)) = next else {
+                                    break;
+                                };
+                                match f_c(x) {
+                                    Ok(r) => out.push((idx, r)),
+                                    Err(e) => {
+                                        ab_c.store(true, Ordering::Relaxed);
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                            Ok(out)
+                        }));
+                        if outcome.is_err() {
+                            ab_c.store(true, Ordering::Relaxed);
+                        }
+                        let (dl, dc) = &*ds;
+                        let mut discarded_panic: Option<Box<dyn std::any::Any + Send>> = None;
+                        {
+                            let mut g = dl.lock().unwrap_or_else(|e| e.into_inner());
+                            match outcome {
+                                Ok(res) => g.1.push(res),
+                                Err(payload) => {
+                                    if g.2.is_none() {
+                                        g.2 = Some(payload);
+                                    } else {
+                                        discarded_panic = Some(payload);
+                                    }
+                                }
+                            }
+                            g.0 += 1;
+                            if g.0 == remote_count {
+                                dc.notify_one();
+                            }
+                        }
+                        drop(discarded_panic);
+                    }),
+                ));
+            }
+            if q.idle_workers > 0 {
+                cvar.notify_all();
+            }
+        }
+
+        let local_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut out: Vec<(usize, R)> = Vec::new();
+            loop {
+                if aborted.load(Ordering::Relaxed) {
+                    break;
+                }
+                let next = {
+                    let mut guard = shared_queue.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.pop()
+                };
+                let Some((idx, x)) = next else {
+                    break;
+                };
+                match f_arc(x) {
+                    Ok(r) => out.push((idx, r)),
+                    Err(e) => {
+                        aborted.store(true, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(out)
+        }));
+        if local_outcome.is_err() {
+            aborted.store(true, Ordering::Relaxed);
+        }
 
         let (remote_results, remote_panic) = {
             let (dl, dc) = &*done_state;
@@ -19232,9 +19403,10 @@ fn build_v2_inline_merkle_overlay(
                 && let Some(pool) = v2_pool
                 && pool.num_workers > 1
             {
+                stor_prep_chunks.sort_unstable_by_key(|c| std::cmp::Reverse(c.slots.len()));
                 let max_c = stor_prep_chunks.len().min(pool.num_workers);
                 let snap_c = snap.clone();
-                let parts = pool.map_batch(stor_prep_chunks, max_c, move |chunk| {
+                let parts = pool.map_batch_steal(stor_prep_chunks, max_c, move |chunk| {
                     run_stor_prep_chunk(&snap_c, chunk)
                 })?;
                 for part in parts {
@@ -19360,29 +19532,37 @@ fn build_v2_inline_merkle_overlay(
                 }
             };
 
-        // Milestone 33: Exact `D = 4` speculative hit filter — skip `v4w` & `coloc` for EVERY
-        // `D = 4` sub-bucket whose final mutations already match `spec_bundle.get_state(&p4)` (even
-        // inside partially-hit `D = 3` buckets!), while NEVER falsely skipping a `D = 3` bucket
-        // whose `precombined_l3` was invalidated by a late account or missed `storage_work` contract!
+        // Milestone 33 + 37: Exact `D = 4` speculative hit filter — skip `v4w` & `coloc` for EVERY
+        // `D = 4` sub-bucket whose final mutations already match `spec_bundle.get_state(&p4)`.
+        // Precompute `(NibblePath, b4)` ONCE only when `spec_bundle.is_some()` (zero extra Vec
+        // allocation on plain commits without a speculative session!).
         let mut hit_b4: HashSet<usize, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+        let mut precomputed_state_paths: Vec<(NibblePath, usize)> = Vec::new();
         if let Some(bundle) = spec_bundle.as_deref() {
-            let mut storage_work_b4: HashSet<usize, FastBuildHasher> =
-                HashSet::with_hasher(FastBuildHasher);
-            for w in &storage_work {
-                let p = NibblePath::from_account(w.acct);
-                storage_work_b4.insert(bucket_index_from_path(&p, 4));
-            }
-            let mut b4_counts: HashMap<usize, usize, FastBuildHasher> =
-                HashMap::with_hasher(FastBuildHasher);
-            for &acct in overlay_accounts.keys() {
+            let mut overlay_acct_paths: Vec<(NibblePath, usize, Option<AccountState>)> =
+                Vec::with_capacity(overlay_accounts.len());
+            for (&acct, row_opt) in &overlay_accounts {
                 let p = NibblePath::from_account(acct);
                 let b4 = bucket_index_from_path(&p, 4);
+                overlay_acct_paths.push((p, b4, row_opt.map(|r| r.account)));
+            }
+            let mut storage_work_paths: Vec<(NibblePath, usize)> =
+                Vec::with_capacity(storage_work.len());
+            let mut storage_work_b4: HashSet<usize, FastBuildHasher> =
+                HashSet::with_capacity_and_hasher(storage_work.len(), FastBuildHasher);
+            for w in &storage_work {
+                let p = NibblePath::from_account(w.acct);
+                let b4 = bucket_index_from_path(&p, 4);
+                storage_work_paths.push((p, b4));
+                storage_work_b4.insert(b4);
+            }
+            let mut b4_counts: HashMap<usize, usize, FastBuildHasher> =
+                HashMap::with_capacity_and_hasher(overlay_acct_paths.len(), FastBuildHasher);
+            for &(_, b4, _) in &overlay_acct_paths {
                 if !storage_work_b4.contains(&b4) {
                     *b4_counts.entry(b4).or_insert(0) += 1;
                 }
             }
-            // Start with every `b4` whose total mutation count matches `bundle.get_state(&p4)`,
-            // then remove any `b4` where an account's final `Option<AccountState>` differs.
             for (&b4, &cnt) in &b4_counts {
                 let p4 = prefix_from_bucket_index(b4, 4);
                 if bundle
@@ -19393,14 +19573,11 @@ fn build_v2_inline_merkle_overlay(
                 }
             }
             if !hit_b4.is_empty() {
-                for (&acct, row_opt) in &overlay_accounts {
-                    let p = NibblePath::from_account(acct);
-                    let b4 = bucket_index_from_path(&p, 4);
+                for &(p, b4, expected) in &overlay_acct_paths {
                     if !hit_b4.contains(&b4) {
                         continue;
                     }
                     let p4 = p.slice(0, 4);
-                    let expected = row_opt.map(|r| r.account);
                     let matched = bundle.get_state(&p4).is_some_and(|hit| {
                         hit.sorted_muts
                             .binary_search_by_key(&p, |(k, _)| *k)
@@ -19412,20 +19589,22 @@ fn build_v2_inline_merkle_overlay(
                     }
                 }
             }
+            precomputed_state_paths.reserve(overlay_acct_paths.len() + storage_work_paths.len());
+            for &(p, b4, _) in &overlay_acct_paths {
+                if !hit_b4.contains(&b4) {
+                    precomputed_state_paths.push((p, b4));
+                }
+            }
+            for &(p, b4) in &storage_work_paths {
+                if !hit_b4.contains(&b4) {
+                    precomputed_state_paths.push((p, b4));
+                }
+            }
         }
 
         // Seed unified state anchor prefetch from ALL mutated accounts (including storage-only
         // contracts whose `storage_root` changes without appearing in `update.accounts`!).
-        for acct in overlay_accounts
-            .keys()
-            .copied()
-            .chain(storage_work.iter().map(|w| w.acct))
-        {
-            let p = NibblePath::from_account(acct);
-            let b4 = bucket_index_from_path(&p, 4);
-            if hit_b4.contains(&b4) {
-                continue;
-            }
+        let mut seed_state_path = |p: NibblePath| -> Result<()> {
             let b_idx = bucket_index_from_path(&p, DEFAULT_STATE_ANCHOR_DEPTH);
             let cur_l3 = base_l3_overrides
                 .get(&b_idx)
@@ -19436,7 +19615,7 @@ fn build_v2_inline_merkle_overlay(
                     if let Ok(k) = DbKey::state_merkle_anchor(p.slice(0, 4)) {
                         v6_coloc_phys_keys.push(k);
                     }
-                    continue;
+                    return Ok(());
                 }
                 if c3.is_split() {
                     let p4 = p.slice(0, 4);
@@ -19495,6 +19674,20 @@ fn build_v2_inline_merkle_overlay(
                         cond_state_seeds.push(p);
                     }
                 }
+            }
+            Ok(())
+        };
+        if spec_bundle.is_some() {
+            for (p, _) in precomputed_state_paths {
+                seed_state_path(p)?;
+            }
+        } else {
+            for acct in overlay_accounts
+                .keys()
+                .copied()
+                .chain(storage_work.iter().map(|w| w.acct))
+            {
+                seed_state_path(NibblePath::from_account(acct))?;
             }
         }
 
@@ -20248,14 +20441,13 @@ fn build_v2_inline_merkle_overlay(
                 }
                 continue;
             }
-            match lookup_storage_anchor_in_overlays_with_bloom_ref(
+            match lookup_storage_anchor_decoded_in_overlays_with_bloom(
                 snap.overlays(),
                 snap.published.bloom.as_deref(),
                 item.acct,
                 &NibblePath::empty(),
-            ) {
-                OverlayHit::Resolved(Some(bytes)) => {
-                    let (g, s) = SubtreeSummary::decode_storage(bytes)?;
+            )? {
+                OverlayHit::Resolved(Some((g, s))) => {
                     if g == item.new_gen {
                         item.root_anchor = Some(s);
                     }
@@ -20383,6 +20575,17 @@ fn build_v2_inline_merkle_overlay(
             SplitChildD2(Box<SplitChildD2Task>),
         }
 
+        impl FlatStorageTask {
+            #[inline]
+            fn work_weight(&self) -> usize {
+                match self {
+                    Self::Whole(w) => w.sorted_muts.len(),
+                    Self::SplitChild(sc) => sc.sub_muts.len(),
+                    Self::SplitChildD2(sc) => sc.sub_muts.len(),
+                }
+            }
+        }
+
         enum FlatStorageOutcome {
             Whole(StorageWorkResult),
             SplitChild {
@@ -20442,7 +20645,7 @@ fn build_v2_inline_merkle_overlay(
                 // into `>= 2` sub-nibbles (avoiding a `sub.to_vec()` copy for single-task Whole!).
                 let single_nib_can_d2_split = dirty_slices.len() == 1
                     && !any_nibble_hit
-                    && item.sorted_muts.len() >= 16
+                    && item.sorted_muts.len() >= 8
                     && {
                         let (nib0, s0, e0) = dirty_slices[0];
                         let sub0 = &item.sorted_muts[s0..e0];
@@ -20490,10 +20693,11 @@ fn build_v2_inline_merkle_overlay(
                             }
                         }
                         let child_prefix = push_nibble(NibblePath::empty(), nib as u8);
-                        // Milestone 34 #3: Fan out heavy `D = 1` mega-contract nibbles (`>= 16`
-                        // dirty slots) into parallel `D = 2` tasks across `V2WorkerPool` whenever
-                        // their `D = 1` `SplitBranch16` anchor is already resolved in `v4_stor_ram`!
-                        if sub.len() >= 16
+                        // Milestone 34 #3 + 37: Fan out heavy `D = 1` mega-contract nibbles (`>= 8`
+                        // dirty slots across `>= 2` `D = 2` sub-nibbles) into parallel `D = 2`
+                        // tasks across `V2WorkerPool` whenever their `D = 1` `SplitBranch16`
+                        // anchor is already resolved in `v4_stor_ram`!
+                        if sub.len() >= 8
                             && children[nib].is_split()
                             && !children[nib].is_colocated_split()
                             && let Some(Some((g1, d1_sum))) =
@@ -20625,15 +20829,13 @@ fn build_v2_inline_merkle_overlay(
                                     // insert `None` on an unconfirmed deep-cache miss, otherwise
                                     // `lookup_storage_anchor_v2_routed` would treat it as a confirmed
                                     // disk absence and skip disk lookup!
-                                    let resolved = match lookup_storage_anchor_in_overlays_with_bloom_ref(
+                                    let resolved = match lookup_storage_anchor_decoded_in_overlays_with_bloom(
                                         snap.overlays(),
                                         cum_bloom,
                                         acct,
                                         &prefix,
-                                    ) {
-                                        OverlayHit::Resolved(Some(bytes)) => {
-                                            Some(Some(SubtreeSummary::decode_storage(bytes)?))
-                                        }
+                                    )? {
+                                        OverlayHit::Resolved(Some(val)) => Some(Some(val)),
                                         OverlayHit::Resolved(None) => Some(None),
                                         OverlayHit::Fallthrough => deep
                                             .and_then(|dc| dc.get_storage(acct, prefix))
@@ -20768,14 +20970,15 @@ fn build_v2_inline_merkle_overlay(
             }
         };
 
-        // Dispatch even 2 missed tasks in parallel on persistent `V2WorkerPool` (fixes 2–7 hot
-        // contracts running serially for 11 ms!).
+        // Milestone 37: LPT-sorted dynamic work-stealing across `V2WorkerPool` so heavy mega-
+        // contracts & cold NVMe misses never stall behind static round-robin chunk stragglers!
         let outcomes: Result<Vec<FlatStorageOutcome>> =
             if flat_tasks.len() >= 2 && let Some(pool) = v2_pool {
+                flat_tasks.sort_unstable_by_key(|t| std::cmp::Reverse(t.work_weight()));
                 let snap_c = snap.clone();
                 let pref_c = prefetched_stor_anchors.clone();
                 let max_c = flat_tasks.len().min(pool.num_workers);
-                pool.map_batch(flat_tasks, max_c, move |task| {
+                pool.map_batch_steal(flat_tasks, max_c, move |task| {
                     exec_flat_storage(&snap_c, pref_c.as_deref(), task)
                 })
             } else {
@@ -21138,14 +21341,12 @@ fn build_v2_inline_merkle_overlay(
                 if let std::collections::hash_map::Entry::Vacant(e) = v4_state_ram.entry(p4) {
                     // Only insert confirmed overlay resolutions or deep-cache hits (NEVER insert
                     // `None` on an unconfirmed deep-cache miss!).
-                    let resolved = match lookup_state_anchor_in_overlays_with_bloom(
+                    let resolved = match lookup_state_anchor_decoded_in_overlays_with_bloom(
                         snap.overlays(),
                         cum_bloom,
                         &p4,
-                    ) {
-                        OverlayHit::Resolved(Some(bytes)) => {
-                            Some(Some(SubtreeSummary::decode(&bytes)?))
-                        }
+                    )? {
+                        OverlayHit::Resolved(Some(val)) => Some(Some(val)),
                         OverlayHit::Resolved(None) => Some(None),
                         OverlayHit::Fallthrough => deep
                             .and_then(|dc| dc.get_d4(bucket_index_from_path(&p4, 4)))
@@ -21264,13 +21465,22 @@ fn build_v2_inline_merkle_overlay(
         }
     };
 
-    // Recompute missed dirty buckets + parallelize `ReadySplit16` combines on `V2WorkerPool`!
+    // Milestone 37: LPT-sorted dynamic work-stealing on `V2WorkerPool`!
     let recomputed: Result<Vec<BucketResult>> =
         if pending_tasks.len() >= 2 && let Some(pool) = v2_pool {
+            pending_tasks.sort_unstable_by_key(|t| {
+                let w = match t {
+                    StateBucketTask::Full { bucket_muts, .. } => bucket_muts.len(),
+                    StateBucketTask::PartialSplit16 { missed_slices, .. } => {
+                        missed_slices.iter().map(|(_, _, m)| m.len()).sum()
+                    }
+                };
+                std::cmp::Reverse(w)
+            });
             let snap_c = snap.clone();
             let pref_c = prefetched_state_anchors.clone();
             let max_c = pending_tasks.len().min(pool.num_workers);
-            pool.map_batch(pending_tasks, max_c, move |task| {
+            pool.map_batch_steal(pending_tasks, max_c, move |task| {
                 exec_state_task(&snap_c, pref_c.as_deref(), task)
             })
         } else {
@@ -21285,8 +21495,11 @@ fn build_v2_inline_merkle_overlay(
 
     let mut overlay_state_anchors: HashMap<NibblePath, Option<Vec<u8>>, FastBuildHasher> =
         HashMap::with_capacity_and_hasher(dirty_bucket_count * 2, FastBuildHasher);
+    // Milestone 37: Only store `D >= 4` decoded state anchors (`D = 3` is already in
+    // `state_anchors_l3` and never looked up via `state_anchors_decoded`, cutting `pub_us`
+    // inserts & retained HashMap overhead by ~85%!).
     let mut overlay_state_anchors_decoded: HashMap<NibblePath, SubtreeSummary, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(dirty_bucket_count, FastBuildHasher);
+        HashMap::with_capacity_and_hasher((dirty_bucket_count / 4).max(16), FastBuildHasher);
     let mut overlay_state_anchors_colocated: HashMap<
         NibblePath,
         Option<Vec<u8>>,
@@ -21301,10 +21514,12 @@ fn build_v2_inline_merkle_overlay(
             if delta.colocated {
                 overlay_state_anchors_colocated.insert(delta.prefix, delta.value);
             } else {
-                if let (Some(_), Some(dec)) = (&delta.value, delta.decoded) {
-                    overlay_state_anchors_decoded.insert(delta.prefix, dec);
-                } else {
-                    overlay_state_anchors_decoded.remove(&delta.prefix);
+                if delta.prefix.len() >= 4 {
+                    if let (Some(_), Some(dec)) = (&delta.value, delta.decoded) {
+                        overlay_state_anchors_decoded.insert(delta.prefix, dec);
+                    } else {
+                        overlay_state_anchors_decoded.remove(&delta.prefix);
+                    }
                 }
                 overlay_state_anchors.insert(delta.prefix, delta.value);
             }

@@ -2886,3 +2886,251 @@ fn milestone35_o1_pin_table_coloc_skip_d0_fusion_and_state_first_drain() {
     db_reopen.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Milestone 37: Verifies:
+/// 1. `V2DeepAnchorCache` `pinned_tier_full` / `deep_pinned_tier_full` concurrent 8-thread
+///    `get_storage()` coherence + checkpoint wipe resetting tier-full flags cleanly so new
+///    contracts re-promote deterministically.
+/// 2. LPT-sorted `V2WorkerPool::map_batch_steal` + lowered `SplitChildD2` threshold (`>= 8` dirty
+///    slots across `>= 2` `D=2` sub-nibbles) + `D >= 4`-only `state_anchors_decoded` gating across
+///    multi-block Format v6 commits vs Format v4 Yellow Paper oracle!
+#[test]
+fn milestone37_steal_lpt_d2_threshold8_and_tier_full_pin_cache() {
+    use ethrexdb::merkle_v2::{SubtreeSummary, V2DeepAnchorCache};
+    use std::collections::HashSet;
+
+    // 1. Concurrent `get_storage()` with full `pinned` & `deep_pinned` tiers + wipe reset!
+    let deep = Arc::new(
+        V2DeepAnchorCache::new_for_cache_bytes(4 * 1024 * 1024).expect("deep anchor cache"),
+    );
+    let p0 = NibblePath::empty();
+    let p3 = NibblePath::from_nibbles(&[1, 2, 3]).unwrap();
+    let dummy_sum = SubtreeSummary::SingleLeaf {
+        key: NibblePath::from_account(test_acct("m37-leaf")),
+        value_rlp: vec![0x81, 0x77],
+    };
+    let accts: Vec<AccountHash> = (0..20)
+        .map(|i| test_acct(&format!("m37-acct-{i}")))
+        .collect();
+    // Fill all 16 pinned + 4 deep_pinned slots.
+    for (i, &a) in accts.iter().take(16).enumerate() {
+        let touches = if i < 4 { 10 } else { 4 };
+        for _ in 0..touches {
+            deep.insert_storage(a, p0, 1, dummy_sum.clone());
+            deep.insert_storage(a, p3, 1, dummy_sum.clone());
+        }
+    }
+    // Insert unpinned contracts 16..20 into SIEVE and hammer `get_storage` from 8 threads.
+    for &a in &accts[16..] {
+        deep.insert_storage(a, p0, 1, dummy_sum.clone());
+        deep.insert_storage(a, p3, 1, dummy_sum.clone());
+    }
+    std::thread::scope(|s| {
+        for tid in 0..8usize {
+            let d = Arc::clone(&deep);
+            let accts_ref = &accts;
+            let expected = &dummy_sum;
+            s.spawn(move || {
+                for r in 0..64usize {
+                    let a = accts_ref[(tid + r) % accts_ref.len()];
+                    assert_eq!(d.get_storage(a, p0).unwrap().1, *expected);
+                    assert_eq!(d.get_storage(a, p3).unwrap().1, *expected);
+                }
+            });
+        }
+    });
+    // Wipe 2 deep-pinned contracts at checkpoint -> tier-full flags MUST clear so pre-seeded
+    // SIEVE newcomers re-promote deterministically via `get_storage()` alone (catching stale flags!).
+    let mut wiped = HashSet::new();
+    wiped.insert(accts[0]);
+    wiped.insert(accts[1]);
+    let deep_next = deep.clone_with_checkpoint_updates(&[], &[], &wiped, &[]);
+    assert_eq!(deep_next.stats().pinned_contracts, 14);
+    for &a in &accts[16..18] {
+        for _ in 0..10 {
+            assert_eq!(deep_next.get_storage(a, p0).unwrap().1, dummy_sum);
+            assert_eq!(deep_next.get_storage(a, p3).unwrap().1, dummy_sum);
+        }
+    }
+    assert_eq!(deep_next.stats().pinned_contracts, 16);
+    let hits_before = deep_next.stats().pinned_contract_hits;
+    assert_eq!(deep_next.get_storage(accts[16], p3).unwrap().1, dummy_sum);
+    assert_eq!(
+        deep_next.stats().pinned_contract_hits - hits_before,
+        1,
+        "newcomer must promote to D=3 deep_pinned via get_storage after checkpoint wipe clears tier_full"
+    );
+
+    // 2. End-to-end Format v6 `map_batch_steal` + `SplitChildD2` (`8..15` dirty slots per `D=1`
+    //    nibble!) + `D >= 4` `state_anchors_decoded` parity vs Format v4 Yellow Paper oracle!
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m37-v6-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_v6 = dir.join("m37_v6.dat");
+    let p_v4 = dir.join("m37_v4.dat");
+    let cfg = Config::default()
+        .cache_bytes(4 * 1024 * 1024)
+        .auto_checkpoint(false);
+
+    let mega = test_acct("m37-mega");
+    let mut init_slots = Vec::new();
+    // Seed `D=1=0x0` with 12 slots in EACH `D=2` sub-nibble (`0x00..0x0F`, 192 slots) plus slots
+    // across `D=1=0x1..0xF` so `D=1=0x0` is a real non-colocated `SplitBranch16` in `merkle_root`
+    // (exceeding `ADAPTIVE_STORAGE_SPLIT_THRESHOLD` inside `D=2` -> exercises `SplitChildD2`!).
+    for sub in 0..16u8 {
+        for k in 0..12u64 {
+            let mut raw = keccak256(format!("m37-d2-{sub}-{k}").as_bytes()).0;
+            raw[0] = sub; // D=1=0, D=2=sub
+            init_slots.push((SlotHash(H256(raw)), U256::from_u64(100 + k)));
+        }
+    }
+    for d1 in 1..16u8 {
+        for k in 0..24u64 {
+            let mut raw = keccak256(format!("m37-other-{d1}-{k}").as_bytes()).0;
+            raw[0] = (d1 << 4) | ((k % 16) as u8);
+            init_slots.push((SlotHash(H256(raw)), U256::from_u64(500 + k)));
+        }
+    }
+    init_slots.sort_by_key(|(s, _)| *s);
+
+    // Pack 40 EOAs into a SINGLE `D=3` bucket (`0xAA_A*`) so `D=3` splits into `D=4` state
+    // anchors (exercising `overlay_state_anchors_decoded` `D >= 4` gating + `state_deep_seeds`!).
+    let mut dense_eoas: Vec<AccountHash> = Vec::with_capacity(40);
+    for i in 0..40u64 {
+        let mut raw = keccak256(format!("m37-dense-eoa-{i}").as_bytes()).0;
+        raw[0] = 0xAA;
+        raw[1] = 0xA0 | ((i % 16) as u8);
+        dense_eoas.push(AccountHash(H256(raw)));
+    }
+
+    let mut bulk_accounts: Vec<BulkFlatAccount> = Vec::new();
+    bulk_accounts.push((
+        mega,
+        AccountState {
+            nonce: 1,
+            balance: U256::from_u64(99_999),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: keccak256(b"m37-mega"),
+        },
+        init_slots,
+    ));
+    for (i, &eoa) in dense_eoas.iter().enumerate() {
+        bulk_accounts.push((
+            eoa,
+            AccountState {
+                nonce: (i + 1) as u64,
+                balance: U256::from_u64(((i + 1) as u64) * 100),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            Vec::new(),
+        ));
+    }
+    bulk_accounts.sort_by_key(|(a, _, _)| *a);
+
+    let s_v6: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::create_new(&p_v6).unwrap());
+    let (db, _, r_v6) = Database::bulk_load_v6_streaming(
+        s_v6,
+        cfg,
+        0,
+        keccak256(b"m37-genesis"),
+        BulkConfig::default(),
+        bulk_accounts.clone().into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    let s_v4: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::create_new(&p_v4).unwrap());
+    let (db_ref, _, r_v4) = Database::bulk_load_v4_streaming(
+        s_v4,
+        cfg,
+        0,
+        keccak256(b"m37-genesis"),
+        BulkConfig::default(),
+        bulk_accounts.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(r_v6, r_v4);
+    assert_eq!(db.head_block().state_root, db_ref.head_block().state_root);
+
+    // Mutate 10 slots inside `D=1=0x0` (triggering M37 `SplitChildD2` `8..15`-slot fan-out) PLUS
+    // 45 slots across `D=1=0x1..0xF` (55 total >= 48 parallel `v4_prep` gate!) AND 16 dense EOAs
+    // inside the split `D=3` bucket (`0xAAA*` -> `D=4` `state_anchors_decoded`) across 6 blocks!
+    for blk in 1..=6u64 {
+        let parent = db.head_block();
+        let parent_ref = db_ref.head_block();
+        let bh = keccak256(format!("m37-blk-{blk}").as_bytes());
+        let mut stor_muts = Vec::new();
+        for sub_nib in 0..10u8 {
+            let mut raw = keccak256(format!("m37-mut-{blk}-{sub_nib}").as_bytes()).0;
+            raw[0] = sub_nib; // D=1=0, D=2=sub_nib
+            let val = if blk % 3 == 0 && sub_nib % 4 == 0 {
+                None
+            } else {
+                Some(U256::from_u64(blk * 1_000 + sub_nib as u64))
+            };
+            stor_muts.push((SlotHash(H256(raw)), val));
+        }
+        for d1 in 1..16u8 {
+            for k in 0..3u64 {
+                let mut raw = keccak256(format!("m37-extra-{blk}-{d1}-{k}").as_bytes()).0;
+                raw[0] = (d1 << 4) | (((blk + k) % 16) as u8);
+                stor_muts.push((
+                    SlotHash(H256(raw)),
+                    Some(U256::from_u64(blk * 50 + (d1 as u64) * 7 + k)),
+                ));
+            }
+        }
+        let storage_updates = vec![(mega, stor_muts)];
+        let acct_muts: Vec<(AccountHash, Option<AccountState>)> = (0..16usize)
+            .map(|i| {
+                (
+                    dense_eoas[(i + blk as usize * 3) % dense_eoas.len()],
+                    Some(AccountState {
+                        nonce: blk + i as u64,
+                        balance: U256::from_u64(blk * 10_000 + i as u64),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                )
+            })
+            .collect();
+
+        let mut sess = db.begin_v2_block_session(parent, blk, bh).unwrap();
+        sess.submit_account_deltas(&acct_muts[..6]);
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bh,
+                accounts: acct_muts.clone(),
+                storage: storage_updates.clone(),
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        let rec_ref = db_ref
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: parent_ref,
+                block_number: blk,
+                block_hash: bh,
+                accounts: acct_muts,
+                storage: storage_updates,
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            rec.state_root, rec_ref.state_root,
+            "blk {blk}: M37 root mismatch vs Format v4 oracle"
+        );
+        if blk == 3 || blk == 6 {
+            db.checkpoint_through(bh).unwrap();
+            assert_eq!(db.verify_inline_merkle_v2().unwrap(), rec.state_root);
+        }
+    }
+
+    let final_root = db.head_block().state_root;
+    assert_eq!(db.scrub_all_pages().unwrap().state_root, final_root);
+    assert_v6_anchor_invariants(&db, "m37 final");
+    db.shutdown().unwrap();
+    drop(db);
+    db_ref.shutdown().unwrap();
+    drop(db_ref);
+    let _ = std::fs::remove_dir_all(&dir);
+}

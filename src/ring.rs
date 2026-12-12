@@ -233,9 +233,16 @@ impl CommitOverlay {
         for ((_, p), v) in &self.storage_anchors_colocated {
             total += 32 + p.packed_len() + 48 + v.as_ref().map_or(0, Vec::len);
         }
-        // Milestone 36: Account for decoded `Arc<[SubtreeSummary; 16]>` side caches so
-        // `overlay_budget_bytes` backpressure accurately bounds retained heap memory.
-        total += self.state_anchors_decoded.len() * 1152;
+        // Milestone 36 + 37: Account for decoded `Arc<[SubtreeSummary; 16]>` side caches and
+        // `D = 3` `SplitBranch16` entries retained in `state_anchors_l3` so `overlay_budget_bytes`
+        // accurately bounds heap memory without storing redundant `D = 3` entries in
+        // `state_anchors_decoded`.
+        let l3_splits = self
+            .state_anchors_l3
+            .iter()
+            .filter(|(_, s)| s.inline_children().is_some())
+            .count();
+        total += (l3_splits + self.state_anchors_decoded.len()) * 1152;
         total += self.storage_anchors_decoded.len() * 1184;
         total += self.account_anchor_locs.len() * 40;
         total

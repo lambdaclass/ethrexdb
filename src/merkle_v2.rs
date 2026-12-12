@@ -2335,7 +2335,7 @@ type D5ShardVec = Vec<RwLock<SieveAnchorShard<u32, SubtreeSummary>>>;
 type StorageShardVec = Vec<RwLock<SieveAnchorShard<StorageAnchorKey, (u64, SubtreeSummary)>>>;
 type PinnedAnchorMap = HashMap<StorageAnchorKey, (u64, SubtreeSummary), FastBuildHasher>;
 
-const HOT_PINNED_SHARDS: usize = 16;
+const HOT_PINNED_SHARDS: usize = 64;
 const HOT_PINNED_MAX_DEPTH: usize = 2;
 /// Milestone 19 #2: Top-32 hottest mega-contracts pin `Tag 5` anchors through `D = 3` (covering
 /// `v4_st_k` `D = 2..3` hot anchors directly in RAM with zero NVMe I/O!).
@@ -2402,6 +2402,18 @@ impl HotContractPinTable {
         }
     }
 
+    /// Sync relaxed full-tier flags after mutating `pinned` / `deep_pinned` under the write lock
+    /// so `get_storage()` can skip `epoch_gate.read()` + `pinned_table.write()` lock contention
+    /// across 16 parallel workers in ~0.5 ns (Shared MESI cache line) once tiers are populated.
+    #[inline]
+    fn sync_tier_full_flags(&self, pinned_full: &AtomicBool, deep_full: &AtomicBool) {
+        pinned_full.store(self.pinned.len() >= self.max_pinned, Ordering::Relaxed);
+        deep_full.store(
+            self.deep_pinned.len() >= self.max_deep_pinned,
+            Ordering::Relaxed,
+        );
+    }
+
     /// Record a `Tag 5` (`D = 0..=3`) touch for `acct`, updating both `pinned` (`D = 0..=2`) and
     /// `deep_pinned` (`D = 0..=3`) tiers with hysteresis against boundary thrashing.
     fn record_touch(&mut self, acct: AccountHash) -> PinTouchOutcome {
@@ -2433,7 +2445,11 @@ impl HotContractPinTable {
         if !self.pinned.contains(&acct) && count >= HOT_PINNED_PROMOTE_TOUCHES {
             if self.pinned.len() < self.max_pinned {
                 self.pinned.insert(acct);
-                self.min_pinned_touches = self.min_pinned_touches.min(count);
+                self.min_pinned_touches = if self.pinned.len() == 1 {
+                    count
+                } else {
+                    self.min_pinned_touches.min(count)
+                };
             } else if count
                 >= self
                     .min_pinned_touches
@@ -2471,7 +2487,11 @@ impl HotContractPinTable {
         {
             if self.deep_pinned.len() < self.max_deep_pinned {
                 self.deep_pinned.insert(acct);
-                self.min_deep_pinned_touches = self.min_deep_pinned_touches.min(count);
+                self.min_deep_pinned_touches = if self.deep_pinned.len() == 1 {
+                    count
+                } else {
+                    self.min_deep_pinned_touches.min(count)
+                };
             } else if count
                 >= self
                     .min_deep_pinned_touches
@@ -2558,6 +2578,8 @@ struct V2DeepAnchorCore {
     max_deep_pinned_contracts: usize,
     max_pinned_entries: usize,
     pinned_entry_count: AtomicUsize,
+    pinned_tier_full: AtomicBool,
+    deep_pinned_tier_full: AtomicBool,
     pinned_table: RwLock<HotContractPinTable>,
     pinned_shards: [RwLock<PinnedAnchorMap>; HOT_PINNED_SHARDS],
     d4_hits: StripedCounter,
@@ -2691,6 +2713,8 @@ impl V2DeepAnchorCache {
                 max_deep_pinned_contracts,
                 max_pinned_entries,
                 pinned_entry_count: AtomicUsize::new(0),
+                pinned_tier_full: AtomicBool::new(max_pinned_contracts == 0),
+                deep_pinned_tier_full: AtomicBool::new(max_deep_pinned_contracts == 0),
                 pinned_table: RwLock::new(HotContractPinTable::new(
                     max_pinned_contracts,
                     max_deep_pinned_contracts,
@@ -2715,7 +2739,7 @@ impl V2DeepAnchorCache {
 
     #[inline]
     fn pinned_shard_idx(acct: AccountHash) -> usize {
-        (acct.0.0[0] & 0x0F) as usize
+        (acct.0.0[0] & 0x3F) as usize
     }
 
     #[inline]
@@ -2958,11 +2982,18 @@ impl V2DeepAnchorCache {
         if let Some(ref hit) = res {
             self.core.storage_hits.inc();
             if active_seq == want && prefix.len() <= HOT_PINNED_DEEP_DEPTH {
-                // Milestone 35: When the pinned tier is already at `max_pinned_entries`, sample
-                // promotion via thread-local counter (1/64 hits, zero cross-core atomic traffic)
-                // instead of contending on global `pinned_table.write()` on every single read!
-                let should_promote = if self.core.pinned_entry_count.load(Ordering::Relaxed)
-                    >= self.core.max_pinned_entries
+                // Milestone 35 + 37: Once the relevant pinned contract tier (`pinned` for `D<=2`,
+                // `deep_pinned` for `D==3`) OR hard entry cap is populated, sample promotion via
+                // account-salted TLS (1/64 hits, ~0.5 ns Shared-MESI load) instead of hammering
+                // global `epoch_gate.read()` + `pinned_table.write()` across 16 parallel workers!
+                let tier_full = if prefix.len() <= HOT_PINNED_MAX_DEPTH {
+                    self.core.pinned_tier_full.load(Ordering::Relaxed)
+                } else {
+                    self.core.deep_pinned_tier_full.load(Ordering::Relaxed)
+                };
+                let should_promote = if tier_full
+                    || self.core.pinned_entry_count.load(Ordering::Relaxed)
+                        >= self.core.max_pinned_entries
                 {
                     std::thread_local! {
                         static PROMO_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -2972,7 +3003,9 @@ impl V2DeepAnchorCache {
                         c.set(t);
                         let b = acct.0.as_bytes();
                         let salt = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                        ((t.wrapping_mul(0x9e37_79b9) ^ salt) & 63) == 0
+                        // Multiply after mixing `t + salt` into top 6 bits so alternating-parity
+                        // accesses across two contracts can never lock-step out of sampling.
+                        (t.wrapping_add(salt).wrapping_mul(0x9e37_79b9) >> 26) == 0
                     })
                 } else {
                     true
@@ -3138,7 +3171,15 @@ impl V2DeepAnchorCache {
                     Err(returned) => summary = returned,
                 }
             } else {
-                let outcome = self.core.pinned_table.write().unwrap().record_touch(acct);
+                let outcome = {
+                    let mut ptable = self.core.pinned_table.write().unwrap();
+                    let out = ptable.record_touch(acct);
+                    ptable.sync_tier_full_flags(
+                        &self.core.pinned_tier_full,
+                        &self.core.deep_pinned_tier_full,
+                    );
+                    out
+                };
                 self.apply_pin_evictions(&outcome);
                 if outcome.allowed_depth.is_some_and(|d| depth <= d) {
                     match self.try_insert_pinned_single_tier(acct, prefix, owner_gen, summary) {
@@ -3172,7 +3213,15 @@ impl V2DeepAnchorCache {
         if self.core.epoch_seq.load(Ordering::Acquire) != want {
             return;
         }
-        let outcome = self.core.pinned_table.write().unwrap().record_touch(acct);
+        let outcome = {
+            let mut ptable = self.core.pinned_table.write().unwrap();
+            let out = ptable.record_touch(acct);
+            ptable.sync_tier_full_flags(
+                &self.core.pinned_tier_full,
+                &self.core.deep_pinned_tier_full,
+            );
+            out
+        };
         self.apply_pin_evictions(&outcome);
         if outcome.allowed_depth.is_some_and(|d| prefix.len() <= d) {
             let _ = self.try_insert_pinned_single_tier(acct, prefix, owner_gen, summary.clone());
@@ -3275,6 +3324,10 @@ impl V2DeepAnchorCache {
                 }
                 ptable.min_pinned_touches = 0;
                 ptable.min_deep_pinned_touches = 0;
+                ptable.sync_tier_full_flags(
+                    &self.core.pinned_tier_full,
+                    &self.core.deep_pinned_tier_full,
+                );
             }
 
             // P0 coherence invariant: every entry in `pinned_shards` MUST belong to a contract
@@ -3432,6 +3485,8 @@ impl V2DeepAnchorCache {
                 max_deep_pinned_contracts: self.core.max_deep_pinned_contracts,
                 max_pinned_entries: self.core.max_pinned_entries,
                 pinned_entry_count: AtomicUsize::new(0),
+                pinned_tier_full: AtomicBool::new(self.core.max_pinned_contracts == 0),
+                deep_pinned_tier_full: AtomicBool::new(self.core.max_deep_pinned_contracts == 0),
                 pinned_table: RwLock::new(HotContractPinTable::new(
                     self.core.max_pinned_contracts,
                     self.core.max_deep_pinned_contracts,

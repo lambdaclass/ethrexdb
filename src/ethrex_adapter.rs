@@ -870,6 +870,11 @@ impl EthrexStateStore {
     }
 
     #[inline]
+    pub fn hot_subtree_cache_stats(&self) -> crate::hot_subtree_cache::HotStorageBucketStats {
+        self.db.hot_subtree_cache_stats()
+    }
+
+    #[inline]
     pub fn build_storage_filter(
         &self,
         max_budget_bytes: usize,

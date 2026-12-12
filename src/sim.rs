@@ -145,9 +145,11 @@ fn build_vopr_db_cfg(vcfg: VoprConfig, rng: &mut SimRng, is_v1: bool) -> Config 
     const PAGE_CACHES: [usize; 5] = [0, 32 * 1024, 128 * 1024, 512 * 1024, 2 * 1024 * 1024];
     const ROW_CACHES: [usize; 4] = [0, 16 * 1024, 128 * 1024, 512 * 1024];
     const OWNER_GEN_CACHES: [usize; 3] = [0, 8 * 1024, 64 * 1024];
+    const HOT_SUBTREE_CACHES: [usize; 4] = [0, 16 * 1024, 128 * 1024, 512 * 1024];
     let cache_bytes = PAGE_CACHES[rng.gen_range(PAGE_CACHES.len())];
     let row_cache_bytes = ROW_CACHES[rng.gen_range(ROW_CACHES.len())];
     let owner_gen_cache_bytes = OWNER_GEN_CACHES[rng.gen_range(OWNER_GEN_CACHES.len())];
+    let hot_subtree_cache_bytes = HOT_SUBTREE_CACHES[rng.gen_range(HOT_SUBTREE_CACHES.len())];
     let storage_row_cache_bytes = if rng.gen_bool(1, 3) { Some(0) } else { None };
     let pin_upper_branches = rng.gen_bool(2, 3);
     let checkpoint_lag = if vcfg.async_checkpoint {
@@ -160,6 +162,7 @@ fn build_vopr_db_cfg(vcfg: VoprConfig, rng: &mut SimRng, is_v1: bool) -> Config 
         cache_bytes,
         row_cache_bytes,
         owner_gen_cache_bytes,
+        hot_subtree_cache_bytes,
         storage_row_cache_bytes,
         pin_upper_branches,
         ring_capacity: vcfg.max_ring_depth,

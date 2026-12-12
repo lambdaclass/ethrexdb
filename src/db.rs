@@ -35,10 +35,11 @@ use crate::diff::{
     DiffError, NodeKey, ParentStateView, StateDiff, TranslatedEthrexKey, normalize_diff,
     normalize_diff_prevalidated, translate_ethrex_key,
 };
+use crate::hot_subtree_cache::{HotStorageBucketCache, HotStorageBucketStats};
 use crate::io::{IoError, IoStatsSnapshot, PageStore, WritePage};
 use crate::key::{
-    AccountHash, CompactAnchorPrefix, DbKey, EMPTY_TRIE_HASH, H256, KeyTag, NibblePath, SlotHash,
-    U256,
+    AccountHash, CompactAnchorPrefix, CompactPath, DbKey, EMPTY_TRIE_HASH, H256, KeyTag,
+    NibblePath, SlotHash, U256,
 };
 use crate::merkle_v2::{
     ADAPTIVE_STATE_SPLIT_THRESHOLD, ADAPTIVE_STORAGE_SPLIT_THRESHOLD, AccountProofV2,
@@ -325,6 +326,15 @@ pub struct Config {
     /// owner-generation table (~56 B/contract: eliminates the extra `flat_account` NVMe page
     /// read on cold storage slot lookups; `0` uses only the 15% slice of `row_cache_bytes`).
     pub owner_gen_cache_bytes: usize,
+    /// Optional fixed byte budget for the Bf-Tree compact authenticated mini-bucket cache
+    /// (`HotStorageBucketCache`) caching committed durable base slots of unsplit multi-slot
+    /// storage buckets (`2..=storage_split_threshold` slots; `0` disables unless overridden by
+    /// `ETHREXDB_HOT_SUBTREE_MIB`).
+    pub hot_subtree_cache_bytes: usize,
+    /// Allow `ETHREXDB_HOT_SUBTREE_MIB` to override `hot_subtree_cache_bytes` at open/create
+    /// time (default `true`; set to `false` via [`Config::hot_subtree_cache_bytes_strict`] to
+    /// isolate deterministic parity/budget tests from ambient shell environment variables).
+    pub hot_subtree_cache_env_override: bool,
     /// Optional explicit byte budget override for the `HotRowCache` storage tier (`row_stor`).
     /// - `None` (default): automatic 75% slice of `row_cache_bytes`.
     /// - `Some(0)`: disables `row_stor` completely (zero RAM / zero lock / zero ghost-filter CPU
@@ -371,6 +381,8 @@ impl Default for Config {
             cache_bytes: 64 * 1024 * 1024,
             row_cache_bytes: 0,
             owner_gen_cache_bytes: 0,
+            hot_subtree_cache_bytes: 0,
+            hot_subtree_cache_env_override: true,
             storage_row_cache_bytes: None,
             pin_upper_branches: true,
             preallocate_page_frames: false,
@@ -398,6 +410,20 @@ impl Config {
 
     pub fn owner_gen_cache_bytes(mut self, bytes: usize) -> Self {
         self.owner_gen_cache_bytes = bytes;
+        self
+    }
+
+    /// Set the byte budget for the Bf-Tree compact authenticated mini-bucket cache
+    /// (`HotStorageBucketCache`) caching unsplit durable multi-slot storage buckets.
+    pub fn hot_subtree_cache_bytes(mut self, bytes: usize) -> Self {
+        self.hot_subtree_cache_bytes = bytes;
+        self
+    }
+
+    /// Set a strict byte budget for `HotStorageBucketCache` that ignores `ETHREXDB_HOT_SUBTREE_MIB`.
+    pub fn hot_subtree_cache_bytes_strict(mut self, bytes: usize) -> Self {
+        self.hot_subtree_cache_bytes = bytes;
+        self.hot_subtree_cache_env_override = false;
         self
     }
 
@@ -543,6 +569,32 @@ impl Config {
                 self.owner_gen_cache_bytes,
             )
         }
+    }
+    /// Effective `(page_cache_bytes, row_cache_bytes, owner_gen_cache_bytes, hot_subtree_cache_bytes)`
+    /// RAM budgets, automatically carving the Bf-Tree `HotStorageBucketCache` strictly inside
+    /// `cache_bytes` on `>= 2 GiB` caches (`128 MiB` at `2..3 GiB`, `256 MiB` at `>= 3 GiB`, `0`
+    /// below `2 GiB`) unless explicitly configured or overridden by `ETHREXDB_HOT_SUBTREE_MIB`.
+    #[inline]
+    pub fn effective_all_cache_budgets(&self) -> (usize, usize, usize, usize) {
+        let (page, row, og) = self.effective_cache_budgets();
+        let env_override = if self.hot_subtree_cache_env_override {
+            HotStorageBucketCache::env_override_bytes()
+        } else {
+            None
+        };
+        if let Some(env_bytes) = env_override {
+            return (page, row, og, env_bytes);
+        }
+        if self.hot_subtree_cache_bytes > 0 || !self.hot_subtree_cache_env_override {
+            return (page, row, og, self.hot_subtree_cache_bytes);
+        }
+        if self.row_cache_bytes == 0 && self.owner_gen_cache_bytes == 0 {
+            let auto_hot = HotStorageBucketCache::auto_budget_for_total_cache(self.cache_bytes);
+            if auto_hot > 0 && page > auto_hot {
+                return (page - auto_hot, row, og, auto_hot);
+            }
+        }
+        (page, row, og, 0)
     }
 }
 
@@ -1714,6 +1766,7 @@ struct DbInner {
     store: Arc<dyn PageStore>,
     cache: Arc<S3FifoPageCache>,
     row_cache: Arc<HotRowCache>,
+    hot_subtree_cache: Arc<HotStorageBucketCache>,
     /// Milestone 14 / 18: Optional lock-free empty-slot rejection filter (Bloom v1 or Ribbon +
     /// Live Delta v2) guarding durable `FlatStorage` lookups (~4–10 ns rejection, 0% false negatives).
     storage_filter: ArcSwap<Option<Arc<StorageSlotFilter>>>,
@@ -2541,6 +2594,21 @@ impl DbInner {
             }
         }
 
+        if self.hot_subtree_cache.is_enabled() {
+            let dirty_slots = sealed_overlays
+                .iter()
+                .flat_map(|ov| ov.storage_slots.keys().copied());
+            let wiped_owners = sealed_overlays.iter().flat_map(|ov| {
+                ov.wiped_owners.keys().copied().chain(
+                    ov.accounts
+                        .iter()
+                        .filter_map(|(&acct, row)| row.is_none().then_some(acct)),
+                )
+            });
+            self.hot_subtree_cache
+                .advance_epoch(new_gen, dirty_slots, wiped_owners);
+        }
+
         if let Some(ref filter) = **self.storage_filter.load() {
             let written_slots = sealed_overlays.iter().flat_map(|ov| {
                 ov.storage_slots
@@ -2981,6 +3049,11 @@ impl DbInner {
             self.row_cache
                 .advance_generation(new_gen, std::iter::empty(), std::iter::empty());
         }
+        if self.hot_subtree_cache.is_enabled() {
+            self.hot_subtree_cache
+                .advance_epoch(new_gen, std::iter::empty(), std::iter::empty());
+        }
+
         if let Some(ref filter) = **self.storage_filter.load() {
             filter.insert_batch_and_advance(new_gen, std::iter::empty());
         }
@@ -3072,11 +3145,16 @@ impl Database {
         };
         let initial_metrics = ckpt.last_metrics;
         let initial_reused = ckpt.allocator.reused_pages();
-        let (_, eff_row_bytes, eff_og_bytes) = config.effective_cache_budgets();
+        let (_, eff_row_bytes, eff_og_bytes, eff_hot_subtree_bytes) =
+            config.effective_all_cache_budgets();
         let row_cache = Arc::new(HotRowCache::with_tier_budgets(
             eff_row_bytes,
             eff_og_bytes,
             config.storage_row_cache_bytes,
+            initial_disk.generation,
+        ));
+        let hot_subtree_cache = Arc::new(HotStorageBucketCache::new(
+            eff_hot_subtree_bytes,
             initial_disk.generation,
         ));
         let initial_jump = tree::build_prefix_jump_table(
@@ -3151,6 +3229,7 @@ impl Database {
             store,
             cache,
             row_cache,
+            hot_subtree_cache,
             storage_filter: ArcSwap::from_pointee(None),
             empty_sload_tracker: Arc::new(EmptySloadTracker::new()),
             jump_table: ArcSwap::from_pointee((initial_jump, None)),
@@ -3370,7 +3449,7 @@ impl Database {
             return Err(DbError::AlreadyInitialized);
         }
 
-        let (eff_page_bytes, _, _) = config.effective_cache_budgets();
+        let (eff_page_bytes, _, _, _) = config.effective_all_cache_budgets();
         let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
@@ -3474,7 +3553,7 @@ impl Database {
             return Err(DbError::AlreadyInitialized);
         }
 
-        let (eff_page_bytes, _, _) = config.effective_cache_budgets();
+        let (eff_page_bytes, _, _, _) = config.effective_all_cache_budgets();
         let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
@@ -3561,7 +3640,7 @@ impl Database {
             return Err(DbError::AlreadyInitialized);
         }
 
-        let (eff_page_bytes, _, _) = config.effective_cache_budgets();
+        let (eff_page_bytes, _, _, _) = config.effective_all_cache_budgets();
         let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
@@ -3683,7 +3762,7 @@ impl Database {
             return Err(DbError::AlreadyInitialized);
         }
 
-        let (eff_page_bytes, _, _) = config.effective_cache_budgets();
+        let (eff_page_bytes, _, _, _) = config.effective_all_cache_budgets();
         let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
@@ -3947,7 +4026,7 @@ impl Database {
         }])?;
         store.sync_data()?;
 
-        let (eff_page_bytes, _, _) = config.effective_cache_budgets();
+        let (eff_page_bytes, _, _, _) = config.effective_all_cache_budgets();
         let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
@@ -4129,7 +4208,7 @@ impl Database {
         }])?;
         store.sync_data()?;
 
-        let (eff_page_bytes, _, _) = config.effective_cache_budgets();
+        let (eff_page_bytes, _, _, _) = config.effective_all_cache_budgets();
         let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
@@ -4279,7 +4358,7 @@ impl Database {
         }])?;
         store.sync_data()?;
 
-        let (eff_page_bytes, _, _) = config.effective_cache_budgets();
+        let (eff_page_bytes, _, _, _) = config.effective_all_cache_budgets();
         let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
@@ -4403,7 +4482,7 @@ impl Database {
         }])?;
         store.sync_data()?;
 
-        let (eff_page_bytes, _, _) = config.effective_cache_budgets();
+        let (eff_page_bytes, _, _, _) = config.effective_all_cache_budgets();
         let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
@@ -4583,7 +4662,7 @@ impl Database {
         }])?;
         store.sync_data()?;
 
-        let (eff_page_bytes, _, _) = config.effective_cache_budgets();
+        let (eff_page_bytes, _, _, _) = config.effective_all_cache_budgets();
         let cache = Arc::new(S3FifoPageCache::with_full_options(
             eff_page_bytes,
             config.pin_upper_branches,
@@ -4727,6 +4806,7 @@ impl Database {
             store: Arc::clone(&self.inner.store),
             cache: Arc::clone(&self.inner.cache),
             row_cache: Arc::clone(&self.inner.row_cache),
+            hot_subtree_cache: Arc::clone(&self.inner.hot_subtree_cache),
             storage_filter,
             empty_sload_tracker: Arc::clone(&self.inner.empty_sload_tracker),
             jump_table,
@@ -5460,6 +5540,7 @@ impl Database {
                         store: Arc::clone(&self.inner.store),
                         cache: Arc::clone(&self.inner.cache),
                         row_cache: Arc::clone(&self.inner.row_cache),
+                        hot_subtree_cache: Arc::clone(&self.inner.hot_subtree_cache),
                         storage_filter,
                         empty_sload_tracker: Arc::clone(&self.inner.empty_sload_tracker),
                         jump_table,
@@ -5771,6 +5852,7 @@ impl Database {
                         store: Arc::clone(&self.inner.store),
                         cache: Arc::clone(&self.inner.cache),
                         row_cache: Arc::clone(&self.inner.row_cache),
+                        hot_subtree_cache: Arc::clone(&self.inner.hot_subtree_cache),
                         storage_filter,
                         empty_sload_tracker: Arc::clone(&self.inner.empty_sload_tracker),
                         jump_table,
@@ -7757,6 +7839,11 @@ impl Database {
         self.inner.row_cache.stats()
     }
 
+    /// Current Bf-Tree compact authenticated mini-bucket (`HotStorageBucketCache`) statistics.
+    pub fn hot_subtree_cache_stats(&self) -> HotStorageBucketStats {
+        self.inner.hot_subtree_cache.stats()
+    }
+
     /// Current Milestone 9 Format v2 deep anchor cache (`D = 4`, `D = 5`, `Tag 5`) statistics.
     pub fn v2_deep_anchor_stats(&self) -> Option<V2DeepAnchorStats> {
         let guard = self.inner.v2_anchor_cache.read().ok()?;
@@ -7785,6 +7872,8 @@ impl Database {
         self.inner.cache.reset_stats();
         self.inner.row_cache.clear();
         self.inner.row_cache.reset_stats();
+        self.inner.hot_subtree_cache.clear();
+        self.inner.hot_subtree_cache.reset_stats();
         self.inner.jump_table.store(Arc::new((None, None)));
         self.inner.merkle_jump_table.store(Arc::new((None, None)));
         if let Ok(mut guard) = self.inner.v2_anchor_cache.write() {
@@ -7871,6 +7960,7 @@ pub struct ReadSnapshot {
     store: Arc<dyn PageStore>,
     cache: Arc<S3FifoPageCache>,
     row_cache: Arc<HotRowCache>,
+    hot_subtree_cache: Arc<HotStorageBucketCache>,
     storage_filter: Option<Arc<StorageSlotFilter>>,
     empty_sload_tracker: Arc<EmptySloadTracker>,
     jump_table: Option<Arc<PrefixJumpTable>>,
@@ -11897,6 +11987,51 @@ fn load_colocated_state_leaf_bundle(
     res
 }
 
+#[inline]
+fn hot_subtree_covers(
+    snap: &ReadSnapshot,
+    acct: AccountHash,
+    cp: CompactAnchorPrefix,
+    expected_gen: u64,
+) -> bool {
+    if !snap.hot_subtree_cache.is_enabled() {
+        return false;
+    }
+    if owner_wiped_in_overlays(snap, acct) {
+        return false;
+    }
+    if snap
+        .hot_subtree_cache
+        .contains(snap.published.disk.generation, acct, cp, expected_gen)
+    {
+        snap.hot_subtree_cache.record_prefetch_skip();
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn owner_wiped_in_overlays(snap: &ReadSnapshot, acct: AccountHash) -> bool {
+    let overlays = snap.overlays();
+    if overlays.is_empty() {
+        return false;
+    }
+    if let Some(cum) = snap.cumulative_bloom()
+        && !cum.might_contain_wiped(acct)
+    {
+        return false;
+    }
+    for layer in overlays {
+        if layer.bloom.might_contain_wiped(acct)
+            && (layer.wiped_owners.contains_key(&acct)
+                || matches!(layer.accounts.get(&acct), Some(None)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn scan_and_merge_storage_prefix_with_scratch<R>(
     snap: &ReadSnapshot,
     acct: AccountHash,
@@ -11907,37 +12042,75 @@ fn scan_and_merge_storage_prefix_with_scratch<R>(
 ) -> Result<R> {
     let run = |sc: &mut V2WorkerScratch| -> Result<R> {
         sc.base_slots.clear();
-        let (lo, hi) = storage_prefix_bounds(acct, prefix);
-        let mut decode_err: Option<DbError> = None;
+        let disk_gen = snap.published.disk.generation;
+        let cache_cp = if snap.hot_subtree_cache.is_enabled() {
+            CompactAnchorPrefix::from_nibble_path(&prefix)
+        } else {
+            None
+        };
+        let wiped_in_overlays = cache_cp.is_some() && owner_wiped_in_overlays(snap, acct);
+        let mut cache_hit = false;
 
-        tree::scan_range_leaf_views_with_jump(
-            snap.published.disk.physical_root,
-            snap.published.disk.next_id,
-            lo,
-            hi,
-            snap.store.as_ref(),
-            &snap.cache,
-            snap.jump_table.as_deref(),
-            |view| {
-                if decode_err.is_some() {
-                    return;
-                }
-                let start_i = view.lower_bound(&lo);
-                let end_i = view.upper_bound_from(start_i, &hi);
-                for i in start_i..end_i {
-                    match view.decode_flat_storage_at(i, expected_gen) {
-                        Ok(Some(pair)) => sc.base_slots.push(pair),
-                        Ok(None) => {}
-                        Err(e) => {
-                            decode_err = Some(DbError::from(e));
-                            return;
+        if let Some(cp) = cache_cp
+            && !wiped_in_overlays
+            && let Some(cached_slots) =
+                snap.hot_subtree_cache.get(disk_gen, acct, cp, expected_gen)
+        {
+            sc.base_slots.reserve(cached_slots.len());
+            for &(cpath, val) in cached_slots.iter() {
+                sc.base_slots.push((cpath.to_nibble_path(), val));
+            }
+            cache_hit = true;
+        }
+
+        if !cache_hit {
+            let (lo, hi) = storage_prefix_bounds(acct, prefix);
+            let mut decode_err: Option<DbError> = None;
+
+            tree::scan_range_leaf_views_with_jump(
+                snap.published.disk.physical_root,
+                snap.published.disk.next_id,
+                lo,
+                hi,
+                snap.store.as_ref(),
+                &snap.cache,
+                snap.jump_table.as_deref(),
+                |view| {
+                    if decode_err.is_some() {
+                        return;
+                    }
+                    let start_i = view.lower_bound(&lo);
+                    let end_i = view.upper_bound_from(start_i, &hi);
+                    for i in start_i..end_i {
+                        match view.decode_flat_storage_at(i, expected_gen) {
+                            Ok(Some(pair)) => sc.base_slots.push(pair),
+                            Ok(None) => {}
+                            Err(e) => {
+                                decode_err = Some(DbError::from(e));
+                                return;
+                            }
                         }
                     }
+                },
+            )?;
+            if let Some(e) = decode_err {
+                return Err(e);
+            }
+
+            if let Some(cp) = cache_cp
+                && !wiped_in_overlays
+            {
+                let thresh = snap.storage_split_threshold();
+                if sc.base_slots.len() >= 2 && sc.base_slots.len() <= thresh {
+                    let compact: Arc<[(CompactPath, U256)]> = sc
+                        .base_slots
+                        .iter()
+                        .map(|&(p, v)| (CompactPath::from_mpt_path(p), v))
+                        .collect();
+                    snap.hot_subtree_cache
+                        .insert(disk_gen, acct, cp, expected_gen, compact);
                 }
-            },
-        )?;
-        if let Some(e) = decode_err {
-            return Err(e);
+            }
         }
 
         let overlays = snap.overlays();
@@ -12689,7 +12862,14 @@ fn batch_prefetch_storage_anchors_guided_with_coloc(
             if !ch1[n1].is_split() {
                 if let Some(ref mut ranges) = out_leaf_ranges {
                     let lp = sp.slice(0, 2);
-                    if seen_leaf.insert((acct, lp)) {
+                    if seen_leaf.insert((acct, lp))
+                        && !hot_subtree_covers(
+                            snap,
+                            acct,
+                            CompactAnchorPrefix::from_path_prefix(&sp, 2),
+                            expected_gen,
+                        )
+                    {
                         ranges.push(storage_prefix_bounds(acct, lp));
                     }
                 }
@@ -12712,12 +12892,21 @@ fn batch_prefetch_storage_anchors_guided_with_coloc(
             if ch2[n2].is_split() && !ch2[n2].is_colocated_split() {
                 next_active.push((acct, expected_gen, sp));
             } else if let Some(ref mut ranges) = out_leaf_ranges {
-                let lp = if ch2[n2].is_colocated_split() {
+                let is_coloc = ch2[n2].is_colocated_split();
+                let lp = if is_coloc {
                     sp.slice(0, 4)
                 } else {
                     sp.slice(0, 3)
                 };
-                if seen_leaf.insert((acct, lp)) {
+                if seen_leaf.insert((acct, lp))
+                    && (is_coloc
+                        || !hot_subtree_covers(
+                            snap,
+                            acct,
+                            CompactAnchorPrefix::from_path_prefix(&sp, 3),
+                            expected_gen,
+                        ))
+                {
                     ranges.push(storage_prefix_bounds(acct, lp));
                 }
             }
@@ -12816,12 +13005,18 @@ fn batch_prefetch_storage_anchors_guided_with_coloc(
                         // Direct in-RAM `Empty` delta application is Format v6-only; keep scanning
                         // on v4/v5 and on `SingleLeaf` (which can split on `>= 20` mutations).
                         Some(SubtreeSummary::Empty) if is_v6 => None,
-                        Some(c) if c.is_colocated_split() => Some(sp.slice(0, (d + 2).min(64))),
-                        Some(_) => Some(sp.slice(0, d + 1)),
-                        None => Some(sp.slice(0, snap.storage_max_adaptive_depth())),
+                        Some(c) if c.is_colocated_split() => {
+                            Some((sp.slice(0, (d + 2).min(64)), None))
+                        }
+                        Some(_) => Some((
+                            sp.slice(0, d + 1),
+                            Some(CompactAnchorPrefix::from_path_prefix(&sp, d + 1)),
+                        )),
+                        None => Some((sp.slice(0, snap.storage_max_adaptive_depth()), None)),
                     };
-                    if let Some(leaf_prefix) = leaf_prefix_opt
+                    if let Some((leaf_prefix, hot_cp)) = leaf_prefix_opt
                         && seen_leaf.insert((acct, leaf_prefix))
+                        && hot_cp.is_none_or(|cp| !hot_subtree_covers(snap, acct, cp, expected_gen))
                     {
                         ranges.push(storage_prefix_bounds(acct, leaf_prefix));
                     }
@@ -15626,7 +15821,9 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                                 deep_stor_seeds.push((acct, g, sp));
                             } else if !(snap.is_format_v6() && matches!(c0, SubtreeSummary::Empty)) {
                                 let cp1 = CompactAnchorPrefix::from_path_prefix(&sp, 1);
-                                if seen_unsplit.insert((acct, cp1)) {
+                                if seen_unsplit.insert((acct, cp1))
+                                    && !hot_subtree_covers(&snap, acct, cp1, g)
+                                {
                                     stor_leaf_ranges.push(storage_prefix_bounds(acct, sp.slice(0, 1)));
                                 }
                             }
@@ -15797,11 +15994,15 @@ impl ActorHandler<SessionPrefetchStorage> for V2PrefetchActor {
                         } else if !(snap.is_format_v6() && matches!(ch[nib], SubtreeSummary::Empty))
                         {
                             let cp1 = CompactAnchorPrefix::from_path_prefix(&sp, 1);
-                            if seen_unsplit.insert((acct, cp1)) {
+                            if seen_unsplit.insert((acct, cp1))
+                                && !hot_subtree_covers(&snap, acct, cp1, g)
+                            {
                                 leaf_ranges.push(storage_prefix_bounds(acct, sp.slice(0, 1)));
                             }
                         }
-                    } else if seen_unsplit.insert((acct, CompactAnchorPrefix::EMPTY)) {
+                    } else if seen_unsplit.insert((acct, CompactAnchorPrefix::EMPTY))
+                        && !hot_subtree_covers(&snap, acct, CompactAnchorPrefix::EMPTY, g)
+                    {
                         // Non-split contract (`D = 0` inline summary): warm its compact
                         // `FlatStorage` leaf span (typically 1 page) during `exec` so `drain`
                         // never stalls on `.sflt`-skipped `0 -> X` SSTORE sibling scans!
@@ -18271,10 +18472,13 @@ fn run_speculative_storage_job(
                         && !(snap.is_format_v6()
                             && matches!(children[nib], SubtreeSummary::Empty))
                     {
-                        leaf_ranges.push(storage_prefix_bounds(
-                            account,
-                            push_nibble(NibblePath::empty(), nib as u8),
-                        ));
+                        let cp1 = CompactAnchorPrefix::from_bucket_index(nib, 1);
+                        if !hot_subtree_covers(&snap, account, cp1, new_gen) {
+                            leaf_ranges.push(storage_prefix_bounds(
+                                account,
+                                push_nibble(NibblePath::empty(), nib as u8),
+                            ));
+                        }
                     }
                     missed_nibs.push((nib, start, end));
                 }
@@ -21632,8 +21836,11 @@ fn build_v2_inline_merkle_overlay(
                                     SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
                                 )
                             {
-                                let p1 = push_nibble(NibblePath::empty(), nib as u8);
-                                stor_ranges.push(storage_prefix_bounds(item.acct, p1));
+                                let cp1 = CompactAnchorPrefix::from_bucket_index(nib, 1);
+                                if !hot_subtree_covers(snap, item.acct, cp1, item.new_gen) {
+                                    let p1 = push_nibble(NibblePath::empty(), nib as u8);
+                                    stor_ranges.push(storage_prefix_bounds(item.acct, p1));
+                                }
                             }
                         } else if children[nib].is_colocated_split() {
                             // Milestone 48: Prefetch straddling `D = 1` co-located split leaves
@@ -21762,8 +21969,11 @@ fn build_v2_inline_merkle_overlay(
                                 && (seen_unsplit & (1u16 << nib)) == 0
                             {
                                 seen_unsplit |= 1u16 << nib;
-                                let p1 = push_nibble(NibblePath::empty(), nib as u8);
-                                stor_ranges.push(storage_prefix_bounds(item.acct, p1));
+                                let cp1 = CompactAnchorPrefix::from_bucket_index(nib, 1);
+                                if !hot_subtree_covers(snap, item.acct, cp1, item.new_gen) {
+                                    let p1 = push_nibble(NibblePath::empty(), nib as u8);
+                                    stor_ranges.push(storage_prefix_bounds(item.acct, p1));
+                                }
                             }
                         } else if inline[nib].is_colocated_split() {
                             if cache_on {
@@ -21787,6 +21997,7 @@ fn build_v2_inline_merkle_overlay(
                     && !(item.root_was_colocated
                         && coloc_covered_no_straddle
                             .contains(&(item.acct, CompactAnchorPrefix::EMPTY)))
+                    && !hot_subtree_covers(snap, item.acct, CompactAnchorPrefix::EMPTY, item.new_gen)
                 {
                     stor_ranges.push(storage_prefix_bounds(item.acct, NibblePath::empty()));
                 }
@@ -21828,6 +22039,7 @@ fn build_v2_inline_merkle_overlay(
                         let mut out: Vec<(DbKey, DbKey)> = Vec::new();
                         for (acct, expected_gen, sp) in chunk {
                             let mut leaf_depth: Option<usize> = Some(MAX_ADAPTIVE_DEPTH);
+                            let mut check_hot = false;
                             for d in 1..MAX_ADAPTIVE_DEPTH {
                                 let cp = CompactAnchorPrefix::from_path_prefix(&sp, d);
                                 let next_nib = sp.get(d) as usize;
@@ -21869,6 +22081,7 @@ fn build_v2_inline_merkle_overlay(
                                             leaf_depth = None;
                                         } else {
                                             leaf_depth = Some(d + 1);
+                                            check_hot = true;
                                         }
                                         break;
                                     } else if ch[next_nib].is_colocated_split() {
@@ -21885,11 +22098,19 @@ fn build_v2_inline_merkle_overlay(
                                     break;
                                 }
                             }
-                            if let Some(ld) = leaf_depth
-                                && local_seen
-                                    .insert((acct, CompactAnchorPrefix::from_path_prefix(&sp, ld)))
-                            {
-                                out.push(storage_prefix_bounds(acct, sp.slice(0, ld)));
+                            if let Some(ld) = leaf_depth {
+                                let leaf_cp = CompactAnchorPrefix::from_path_prefix(&sp, ld);
+                                if local_seen.insert((acct, leaf_cp))
+                                    && (!check_hot
+                                        || !hot_subtree_covers(
+                                            &snap_c,
+                                            acct,
+                                            leaf_cp,
+                                            expected_gen,
+                                        ))
+                                {
+                                    out.push(storage_prefix_bounds(acct, sp.slice(0, ld)));
+                                }
                             }
                         }
                         Ok(out)
@@ -21909,6 +22130,7 @@ fn build_v2_inline_merkle_overlay(
                     > = HashMap::with_hasher(FastBuildHasher);
                     for &(acct, expected_gen, sp) in &stor_deep_seeds {
                         let mut leaf_depth: Option<usize> = Some(MAX_ADAPTIVE_DEPTH);
+                        let mut check_hot = false;
                         for d in 1..MAX_ADAPTIVE_DEPTH {
                             let cp = CompactAnchorPrefix::from_path_prefix(&sp, d);
                             let next_nib = sp.get(d) as usize;
@@ -21948,6 +22170,7 @@ fn build_v2_inline_merkle_overlay(
                                         leaf_depth = None;
                                     } else {
                                         leaf_depth = Some(d + 1);
+                                        check_hot = true;
                                     }
                                     break;
                                 } else if ch[next_nib].is_colocated_split() {
@@ -21967,11 +22190,14 @@ fn build_v2_inline_merkle_overlay(
                                 break;
                             }
                         }
-                        if let Some(ld) = leaf_depth
-                            && seen_leaf
-                                .insert((acct, CompactAnchorPrefix::from_path_prefix(&sp, ld)))
-                        {
-                            stor_ranges.push(storage_prefix_bounds(acct, sp.slice(0, ld)));
+                        if let Some(ld) = leaf_depth {
+                            let leaf_cp = CompactAnchorPrefix::from_path_prefix(&sp, ld);
+                            if seen_leaf.insert((acct, leaf_cp))
+                                && (!check_hot
+                                    || !hot_subtree_covers(snap, acct, leaf_cp, expected_gen))
+                            {
+                                stor_ranges.push(storage_prefix_bounds(acct, sp.slice(0, ld)));
+                            }
                         }
                     }
                 }

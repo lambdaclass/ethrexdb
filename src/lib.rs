@@ -10,6 +10,7 @@ pub mod codec;
 pub mod db;
 pub mod diff;
 pub mod ethrex_adapter;
+pub mod hot_subtree_cache;
 pub mod io;
 pub mod keccak_simd;
 pub mod key;
@@ -44,6 +45,7 @@ pub use ethrex_adapter::{
     build_state_diff_from_account_updates, encode_ethrex_flat_account_key,
     encode_ethrex_flat_storage_key, encode_ethrex_storage_node_key,
 };
+pub use hot_subtree_cache::{HotStorageBucketCache, HotStorageBucketStats};
 pub use io::fault::{FaultInjectingMemoryStore, InjectedFault};
 pub use io::posix::PosixFileStore;
 #[cfg(target_os = "linux")]

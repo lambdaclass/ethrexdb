@@ -6340,3 +6340,652 @@ fn milestone51_compact_anchor_prefix_and_o1_heap_bytes() {
     db_v4.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bftree_hot_storage_bucket_cache_soundness_reorg_wipe_and_hit_parity() {
+    let dir = std::env::temp_dir().join(format!(
+        "ethrexdb-bftree-hot-subtrees-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let p_hot = dir.join("hot.db");
+    let p_ref = dir.join("ref.db");
+    let genesis = ethrexdb::BlockId {
+        number: 0,
+        hash: keccak256(b"bftree-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let base_cfg = Config {
+        cache_bytes: 2 * 1024 * 1024,
+        row_cache_bytes: 0,
+        owner_gen_cache_bytes: 0,
+        hot_subtree_cache_bytes: 0,
+        hot_subtree_cache_env_override: false,
+        auto_checkpoint: false,
+        async_checkpoint: false,
+        ring_capacity: 16,
+        ..Default::default()
+    };
+    let hot_cfg = base_cfg.hot_subtree_cache_bytes_strict(256 * 1024);
+
+    let db_hot = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_hot).unwrap()),
+        hot_cfg,
+        genesis,
+    )
+    .unwrap();
+    let db_ref = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_ref).unwrap()),
+        base_cfg,
+        genesis,
+    )
+    .unwrap();
+
+    // 1. Seed three distinct contracts:
+    //    - `unsplit_c`: 8 slots (unsplit D = 0 multi-slot bucket)
+    //    - `mega_c`: 128 slots across 16 D = 1 buckets (~8 slots each -> unsplit D = 1 buckets!)
+    //    - `wipe_c`: 10 slots (will be SELFDESTRUCT / wiped + recreated with bumped generation)
+    let unsplit_c = test_acct("bftree-unsplit-c");
+    let mega_c = test_acct("bftree-mega-c");
+    let wipe_c = test_acct("bftree-wipe-c");
+
+    let unsplit_slots: Vec<SlotHash> = (0..8u64)
+        .map(|i| SlotHash(keccak256(&[b"u".as_slice(), &i.to_le_bytes()].concat())))
+        .collect();
+    let mega_slots: Vec<SlotHash> = (0..128u64)
+        .map(|i| {
+            let mut h = keccak256(&[b"m".as_slice(), &i.to_le_bytes()].concat()).0;
+            // Distribute deterministically: 8 slots per D = 1 nibble (0x0..0xf).
+            h[0] = (((i % 16) as u8) << 4) | (h[0] & 0x0f);
+            SlotHash(H256(h))
+        })
+        .collect();
+    let wipe_slots: Vec<SlotHash> = (0..10u64)
+        .map(|i| SlotHash(keccak256(&[b"w".as_slice(), &i.to_le_bytes()].concat())))
+        .collect();
+
+    type StorageUpdates = Vec<(AccountHash, Vec<(SlotHash, Option<U256>)>)>;
+    let commit_both = |block_number: u64,
+                       bh: H256,
+                       accounts: Vec<(AccountHash, Option<AccountState>)>,
+                       storage: StorageUpdates,
+                       wiped_storages: Vec<AccountHash>|
+     -> H256 {
+        let r_hot = db_hot
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: db_hot.head_block(),
+                block_number,
+                block_hash: bh,
+                accounts: accounts.clone(),
+                storage: storage.clone(),
+                wiped_storages: wiped_storages.clone(),
+            })
+            .unwrap();
+        let r_ref = db_ref
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: db_ref.head_block(),
+                block_number,
+                block_hash: bh,
+                accounts,
+                storage,
+                wiped_storages,
+            })
+            .unwrap();
+        assert_eq!(
+            r_hot.state_root, r_ref.state_root,
+            "block {block_number}: HotStorageBucketCache root diverged from uncached reference"
+        );
+        r_hot.state_root
+    };
+
+    let verify_proofs_parity = |label: &str, expected_root: H256, check_slots: &[(AccountHash, Vec<SlotHash>)]| {
+        let s_hot = db_hot.begin_read(At::Head).unwrap();
+        let s_ref = db_ref.begin_read(At::Head).unwrap();
+        assert_eq!(s_hot.state_root(), expected_root, "{label}: hot root");
+        assert_eq!(s_ref.state_root(), expected_root, "{label}: ref root");
+        for (acct, slots) in check_slots {
+            let p_hot = s_hot.get_proof_v6(*acct, slots).unwrap();
+            let p_ref = s_ref.get_proof_v6(*acct, slots).unwrap();
+            assert_eq!(p_hot, p_ref, "{label}: proof mismatch for {acct:?}");
+            let expected_acct_rlp = p_hot.state.map(|a| a.encode_rlp());
+            assert_eq!(
+                verify_mpt_proof(
+                    expected_root,
+                    &NibblePath::from_account(*acct),
+                    &p_hot.account_proof,
+                )
+                .unwrap_or_else(|e| panic!("{label}: account MPT proof failed: {e}")),
+                expected_acct_rlp,
+                "{label}: account MPT proof value mismatch"
+            );
+            if let Some(a) = p_hot.state {
+                for sp in &p_hot.storage_proofs {
+                    let expected_slot_rlp = (!sp.value.is_zero()).then(|| {
+                        let mut buf = [0u8; 33];
+                        ethrexdb::codec::rlp_encode_u256_stack(&sp.value, &mut buf).to_vec()
+                    });
+                    assert_eq!(
+                        verify_mpt_proof(
+                            a.storage_root,
+                            &NibblePath::from_h256(&sp.slot.0),
+                            &sp.proof,
+                        )
+                        .unwrap_or_else(|e| panic!("{label}: storage MPT proof failed: {e}")),
+                        expected_slot_rlp,
+                        "{label}: storage MPT proof value mismatch"
+                    );
+                }
+            }
+        }
+    };
+
+    // Block 1: Initial durable state -> checkpoint to disk.generation = 1.
+    let bh1 = keccak256(b"bftree-b1");
+    let r1 = commit_both(
+        1,
+        bh1,
+        vec![
+            (unsplit_c, Some(AccountState { nonce: 1, balance: u256_wei(10), ..Default::default() })),
+            (mega_c, Some(AccountState { nonce: 1, balance: u256_wei(20), ..Default::default() })),
+            (wipe_c, Some(AccountState { nonce: 1, balance: u256_wei(30), ..Default::default() })),
+        ],
+        vec![
+            (
+                unsplit_c,
+                unsplit_slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &s)| (s, Some(U256::from_u64(100 + i as u64))))
+                    .collect(),
+            ),
+            (
+                mega_c,
+                mega_slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &s)| (s, Some(U256::from_u64(1_000 + i as u64))))
+                    .collect(),
+            ),
+            (
+                wipe_c,
+                wipe_slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &s)| (s, Some(U256::from_u64(2_000 + i as u64))))
+                    .collect(),
+            ),
+        ],
+        Vec::new(),
+    );
+    db_hot.checkpoint_through(bh1).unwrap();
+    db_ref.checkpoint_through(bh1).unwrap();
+    assert_eq!(db_hot.verify_inline_merkle_v2().unwrap(), r1);
+
+    // Block 2 (live overlay #1): First warm miss on unsplit_c, mega_c buckets (nib 0 & 1), wipe_c -> populates cache!
+    let bh2 = keccak256(b"bftree-b2");
+    let r2 = commit_both(
+        2,
+        bh2,
+        vec![
+            (unsplit_c, Some(AccountState { nonce: 2, balance: u256_wei(11), ..Default::default() })),
+            (mega_c, Some(AccountState { nonce: 2, balance: u256_wei(21), ..Default::default() })),
+            (wipe_c, Some(AccountState { nonce: 2, balance: u256_wei(31), ..Default::default() })),
+        ],
+        vec![
+            (unsplit_c, vec![(unsplit_slots[0], Some(U256::from_u64(999)))]),
+            (
+                mega_c,
+                vec![
+                    (mega_slots[0], Some(U256::from_u64(8_001))),
+                    (mega_slots[1], Some(U256::from_u64(8_002))),
+                ],
+            ),
+            (wipe_c, vec![(wipe_slots[0], Some(U256::from_u64(7_001)))]),
+        ],
+        Vec::new(),
+    );
+    let st_after_b2 = db_hot.hot_subtree_cache_stats();
+    assert!(
+        st_after_b2.inserts >= 3,
+        "expected HotStorageBucketCache inserts for unsplit D=0/D=1 buckets, got {st_after_b2:?}"
+    );
+    assert!(st_after_b2.used_bytes <= st_after_b2.budget_bytes);
+
+    // Block 3 (live overlay #2 on top of Block 2): Repeated updates MUST HIT cache & skip prefetch!
+    let bh3 = keccak256(b"bftree-b3");
+    let r3 = commit_both(
+        3,
+        bh3,
+        vec![
+            (unsplit_c, Some(AccountState { nonce: 3, balance: u256_wei(12), ..Default::default() })),
+            (mega_c, Some(AccountState { nonce: 3, balance: u256_wei(22), ..Default::default() })),
+        ],
+        vec![
+            (
+                unsplit_c,
+                vec![
+                    (unsplit_slots[1], Some(U256::from_u64(1_111))),
+                    (unsplit_slots[2], None),
+                ],
+            ),
+            (
+                mega_c,
+                vec![
+                    (mega_slots[16], Some(U256::from_u64(9_001))), // same D=1 nib 0 bucket as mega_slots[0]
+                    (mega_slots[17], None),                         // same D=1 nib 1 bucket as mega_slots[1]
+                ],
+            ),
+        ],
+        Vec::new(),
+    );
+    let st_after_b3 = db_hot.hot_subtree_cache_stats();
+    assert!(
+        st_after_b3.hits >= 3,
+        "expected measurable HotStorageBucketCache hits avoiding physical_root scans, got {st_after_b3:?}"
+    );
+    assert!(
+        st_after_b3.prefetch_skips >= 1,
+        "expected stor_ranges prefetch skips on cached unsplit buckets, got {st_after_b3:?}"
+    );
+    verify_proofs_parity(
+        "block3",
+        r3,
+        &[
+            (unsplit_c, vec![unsplit_slots[0], unsplit_slots[1], unsplit_slots[2]]),
+            (mega_c, vec![mega_slots[0], mega_slots[16], mega_slots[17]]),
+            (wipe_c, vec![wipe_slots[0], wipe_slots[1]]),
+        ],
+    );
+
+    // Reorg / rollback Block 3 -> Block 2, then commit competing fork Block 3b!
+    db_hot.rollback(1).unwrap();
+    db_ref.rollback(1).unwrap();
+    assert_eq!(db_hot.head_block().state_root, r2);
+    let bh3b = keccak256(b"bftree-b3b");
+    let r3b = commit_both(
+        3,
+        bh3b,
+        vec![
+            (unsplit_c, Some(AccountState { nonce: 30, balance: u256_wei(13), ..Default::default() })),
+            (mega_c, Some(AccountState { nonce: 30, balance: u256_wei(23), ..Default::default() })),
+        ],
+        vec![
+            (unsplit_c, vec![(unsplit_slots[3], Some(U256::from_u64(3_333)))]),
+            (mega_c, vec![(mega_slots[32], Some(U256::from_u64(4_444)))]),
+        ],
+        Vec::new(),
+    );
+    verify_proofs_parity(
+        "block3b-reorg",
+        r3b,
+        &[
+            (unsplit_c, vec![unsplit_slots[0], unsplit_slots[2], unsplit_slots[3]]),
+            (mega_c, vec![mega_slots[0], mega_slots[17], mega_slots[32]]),
+        ],
+    );
+
+    // Block 4: SELFDESTRUCT / storage wipe + same-block recreate on `wipe_c` (bumps storage_generation!).
+    let bh4 = keccak256(b"bftree-b4-wipe");
+    let new_wipe_slots: Vec<SlotHash> = (100..104u64)
+        .map(|i| SlotHash(keccak256(&[b"wn".as_slice(), &i.to_le_bytes()].concat())))
+        .collect();
+    let r4 = commit_both(
+        4,
+        bh4,
+        vec![(
+            wipe_c,
+            Some(AccountState {
+                nonce: 1,
+                balance: u256_wei(99),
+                ..Default::default()
+            }),
+        )],
+        vec![(
+            wipe_c,
+            new_wipe_slots
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| (s, Some(U256::from_u64(50_000 + i as u64))))
+                .collect(),
+        )],
+        vec![wipe_c],
+    );
+
+    // Block 5: Touch `wipe_c` AGAIN while the wipe is STILL in live overlays (plus `unsplit_c`).
+    let bh5 = keccak256(b"bftree-b5-post-wipe-ov");
+    let r5 = commit_both(
+        5,
+        bh5,
+        vec![
+            (wipe_c, Some(AccountState { nonce: 2, balance: u256_wei(100), ..Default::default() })),
+            (unsplit_c, Some(AccountState { nonce: 31, balance: u256_wei(14), ..Default::default() })),
+        ],
+        vec![
+            (wipe_c, vec![(new_wipe_slots[0], Some(U256::from_u64(55_555)))]),
+            (unsplit_c, vec![(unsplit_slots[4], Some(U256::from_u64(44_444)))]),
+        ],
+        Vec::new(),
+    );
+    let _ = r4;
+    verify_proofs_parity(
+        "block5-post-wipe",
+        r5,
+        &[
+            (wipe_c, vec![wipe_slots[0], wipe_slots[5], new_wipe_slots[0], new_wipe_slots[1]]),
+            (unsplit_c, vec![unsplit_slots[0], unsplit_slots[3], unsplit_slots[4]]),
+        ],
+    );
+
+    // Pin BOTH an MVCC read snapshot AND a `V2BlockCommitSession` at Block 5 (holding a pinned
+    // pre-checkpoint `ReadSnapshot` at `disk.generation == 1`) BEFORE checkpoint #2!
+    let snap_b5 = db_hot.begin_read(At::Head).unwrap();
+    let bh6 = keccak256(b"bftree-b6");
+    let sess_pre_ckpt = db_hot
+        .begin_v2_block_session(db_hot.head_block(), 6, bh6)
+        .unwrap();
+    assert_eq!(snap_b5.state_root(), r5);
+    assert_eq!(
+        snap_b5.storage(unsplit_c, unsplit_slots[4]).unwrap(),
+        Some(U256::from_u64(44_444))
+    );
+    assert_eq!(snap_b5.storage(wipe_c, wipe_slots[0]).unwrap(), None);
+    assert_eq!(
+        snap_b5.storage(wipe_c, new_wipe_slots[0]).unwrap(),
+        Some(U256::from_u64(55_555))
+    );
+
+    // Checkpoint #2 through Block 5 -> advances epoch (`disk_gen: 1 -> 2`), invalidates touched
+    // prefixes & wiped owner while populating `prev_epoch_dirty` for `disk_gen == 1`!
+    db_hot.checkpoint_through(bh5).unwrap();
+    db_ref.checkpoint_through(bh5).unwrap();
+    let st_after_ckpt2 = db_hot.hot_subtree_cache_stats();
+    assert!(
+        st_after_ckpt2.invalidations > 0,
+        "expected checkpoint epoch invalidations, got {st_after_ckpt2:?}"
+    );
+
+    // Refill `HotStorageBucketCache` at `disk_gen == 2` with post-checkpoint Block-5 durable
+    // buckets for `unsplit_c` & `wipe_c` via a temporary commit + rollback, then finish the
+    // pinned pre-checkpoint `sess_pre_ckpt` (`disk_gen == 1`) to directly exercise
+    // `scan_and_merge_storage_prefix_with_scratch` on a pinned pre-checkpoint snapshot after
+    // checkpoint + post-checkpoint cache refill!
+    let bh6_refill = keccak256(b"bftree-b6-refill");
+    db_hot
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_hot.head_block(),
+            block_number: 6,
+            block_hash: bh6_refill,
+            accounts: vec![
+                (unsplit_c, Some(AccountState { nonce: 99, balance: u256_wei(99), ..Default::default() })),
+                (wipe_c, Some(AccountState { nonce: 99, balance: u256_wei(99), ..Default::default() })),
+            ],
+            storage: vec![
+                (unsplit_c, vec![(unsplit_slots[7], Some(U256::from_u64(999_999)))]),
+                (wipe_c, vec![(new_wipe_slots[3], Some(U256::from_u64(888_888)))]),
+            ],
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db_hot.rollback(1).unwrap();
+
+    // Block 6: Finish `sess_pre_ckpt` (pinned at `disk_gen == 1`) mutating `unsplit_c`, `wipe_c`,
+    // and an untouched `mega_c` bucket, and verify 100% bit-identical state root vs `db_ref`!
+    let b6_accts = vec![
+        (unsplit_c, Some(AccountState { nonce: 32, balance: u256_wei(15), ..Default::default() })),
+        (wipe_c, Some(AccountState { nonce: 3, balance: u256_wei(101), ..Default::default() })),
+        (mega_c, Some(AccountState { nonce: 31, balance: u256_wei(24), ..Default::default() })),
+    ];
+    let b6_stor = vec![
+        (unsplit_c, vec![(unsplit_slots[4], Some(U256::from_u64(66_666)))]),
+        (wipe_c, vec![(new_wipe_slots[1], Some(U256::from_u64(77_777)))]),
+        (mega_c, vec![(mega_slots[2], Some(U256::from_u64(88_888)))]),
+    ];
+    let r6_hot = sess_pre_ckpt
+        .finish(FlatBlockUpdate {
+            parent: db_hot.head_block(),
+            block_number: 6,
+            block_hash: bh6,
+            accounts: b6_accts.clone(),
+            storage: b6_stor.clone(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    let r6_ref = db_ref
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_ref.head_block(),
+            block_number: 6,
+            block_hash: bh6,
+            accounts: b6_accts,
+            storage: b6_stor,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        r6_hot.state_root, r6_ref.state_root,
+        "pinned pre-checkpoint session merge diverged after checkpoint + cache refill!"
+    );
+    db_hot.checkpoint_through(bh6).unwrap();
+    db_ref.checkpoint_through(bh6).unwrap();
+
+    // Block 7: Mutate again at new epoch -> warms & hits post-checkpoint buckets cleanly.
+    let bh7 = keccak256(b"bftree-b7");
+    let r7 = commit_both(
+        7,
+        bh7,
+        vec![
+            (unsplit_c, Some(AccountState { nonce: 33, balance: u256_wei(16), ..Default::default() })),
+            (wipe_c, Some(AccountState { nonce: 4, balance: u256_wei(102), ..Default::default() })),
+        ],
+        vec![
+            (unsplit_c, vec![(unsplit_slots[5], Some(U256::from_u64(99_999)))]),
+            (wipe_c, vec![(new_wipe_slots[2], Some(U256::from_u64(11_111)))]),
+        ],
+        Vec::new(),
+    );
+    let bh8 = keccak256(b"bftree-b8");
+    let hits_before_b8 = db_hot.hot_subtree_cache_stats().hits;
+    let r8 = commit_both(
+        8,
+        bh8,
+        vec![
+            (unsplit_c, Some(AccountState { nonce: 34, balance: u256_wei(17), ..Default::default() })),
+            (wipe_c, Some(AccountState { nonce: 5, balance: u256_wei(103), ..Default::default() })),
+        ],
+        vec![
+            (unsplit_c, vec![(unsplit_slots[6], Some(U256::from_u64(12_345)))]),
+            (wipe_c, vec![(new_wipe_slots[3], Some(U256::from_u64(54_321)))]),
+        ],
+        Vec::new(),
+    );
+    assert!(
+        db_hot.hot_subtree_cache_stats().hits > hits_before_b8,
+        "expected fresh post-checkpoint hits at Block 8"
+    );
+    let _ = r7;
+    verify_proofs_parity(
+        "block8",
+        r8,
+        &[
+            (unsplit_c, vec![unsplit_slots[4], unsplit_slots[5], unsplit_slots[6]]),
+            (wipe_c, vec![wipe_slots[0], new_wipe_slots[0], new_wipe_slots[1], new_wipe_slots[3]]),
+            (mega_c, vec![mega_slots[0], mega_slots[2], mega_slots[32]]),
+        ],
+    );
+
+    // MVCC verification: pinned pre-checkpoint snapshot `snap_b5` MUST STILL see exact Block 5
+    // values & valid Block 5 MPT proofs (zero post-checkpoint contamination!).
+    assert_eq!(snap_b5.state_root(), r5);
+    assert_eq!(
+        snap_b5.storage(unsplit_c, unsplit_slots[4]).unwrap(),
+        Some(U256::from_u64(44_444))
+    );
+    assert_eq!(
+        snap_b5.storage(wipe_c, new_wipe_slots[1]).unwrap(),
+        Some(U256::from_u64(50_001))
+    );
+    let p_b5 = snap_b5
+        .get_proof_v6(unsplit_c, &[unsplit_slots[4], unsplit_slots[6]])
+        .unwrap();
+    let b5_acct = p_b5.state.expect("unsplit_c existed at b5");
+    assert_eq!(
+        verify_mpt_proof(
+            r5,
+            &NibblePath::from_account(unsplit_c),
+            &p_b5.account_proof,
+        )
+        .expect("pinned MVCC Block 5 account proof must remain valid"),
+        Some(b5_acct.encode_rlp())
+    );
+    for sp in &p_b5.storage_proofs {
+        let rlp = (!sp.value.is_zero()).then(|| {
+            let mut buf = [0u8; 33];
+            ethrexdb::codec::rlp_encode_u256_stack(&sp.value, &mut buf).to_vec()
+        });
+        assert_eq!(
+            verify_mpt_proof(
+                b5_acct.storage_root,
+                &NibblePath::from_h256(&sp.slot.0),
+                &sp.proof,
+            )
+            .expect("pinned MVCC Block 5 storage proof must remain valid"),
+            rlp
+        );
+    }
+    drop(snap_b5);
+
+    // Final checkpoint + full inline-Merkle & allocator verification.
+    db_hot.checkpoint_through(bh8).unwrap();
+    db_ref.checkpoint_through(bh8).unwrap();
+    assert_eq!(db_hot.verify_inline_merkle_v2().unwrap(), r8);
+    assert_eq!(db_ref.verify_inline_merkle_v2().unwrap(), r8);
+    let audit = db_hot.audit_allocator().unwrap();
+    assert_eq!(
+        audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages,
+        audit.next_id - 2,
+        "zero page leaks"
+    );
+
+    // Strict byte budget enforcement under >10x oversubscription on a live Format v6 DB.
+    let p_tight = dir.join("tight.db");
+    let tight_budget = 16 * 1024; // 16 KiB
+    let db_tight = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(&p_tight).unwrap()),
+        base_cfg.hot_subtree_cache_bytes_strict(tight_budget),
+        genesis,
+    )
+    .unwrap();
+    let mut seed_accts = Vec::with_capacity(240);
+    let mut seed_stor = Vec::with_capacity(240);
+    let mut touch_accts = Vec::with_capacity(240);
+    let mut touch_stor = Vec::with_capacity(240);
+    for c in 0..240u64 {
+        let a = test_acct(&format!("tight-contract-{c}"));
+        let s0 = SlotHash(keccak256(&[b"ts0".as_slice(), &c.to_le_bytes()].concat()));
+        let slots: Vec<(SlotHash, Option<U256>)> = (0..8u64)
+            .map(|j| {
+                let s = if j == 0 {
+                    s0
+                } else {
+                    SlotHash(keccak256(
+                        &[b"ts".as_slice(), &c.to_le_bytes(), &j.to_le_bytes()].concat(),
+                    ))
+                };
+                (s, Some(U256::from_u64(c * 100 + j + 1)))
+            })
+            .collect();
+        seed_accts.push((a, Some(AccountState { nonce: 1, ..Default::default() })));
+        seed_stor.push((a, slots));
+        touch_accts.push((a, Some(AccountState { nonce: 2, ..Default::default() })));
+        touch_stor.push((a, vec![(s0, Some(U256::from_u64(999_000 + c)))]));
+    }
+    let tbh1 = keccak256(b"tight-b1");
+    db_tight
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_tight.head_block(),
+            block_number: 1,
+            block_hash: tbh1,
+            accounts: seed_accts,
+            storage: seed_stor,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    db_tight.checkpoint_through(tbh1).unwrap();
+    let tbh2 = keccak256(b"tight-b2");
+    let tr2 = db_tight
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_tight.head_block(),
+            block_number: 2,
+            block_hash: tbh2,
+            accounts: touch_accts,
+            storage: touch_stor,
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+    let tight_st = db_tight.hot_subtree_cache_stats();
+    assert!(
+        tight_st.used_bytes <= tight_budget,
+        "tight budget violated: used={} > budget={tight_budget}",
+        tight_st.used_bytes
+    );
+    assert!(
+        tight_st.evictions > 0,
+        "expected SIEVE evictions under 10x oversubscription, got {tight_st:?}"
+    );
+    db_tight.checkpoint_through(tbh2).unwrap();
+    assert_eq!(db_tight.verify_inline_merkle_v2().unwrap(), tr2.state_root);
+
+    db_tight.shutdown().unwrap();
+    db_hot.shutdown().unwrap();
+    db_ref.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn milestone52_bftree_auto_cache_tiers_preserve_exact_total_budget() {
+    const MIB: usize = 1024 * 1024;
+    const GIB: usize = 1024 * MIB;
+
+    assert_eq!(
+        ethrexdb::HotStorageBucketCache::auto_budget_for_total_cache(GIB),
+        0
+    );
+    assert_eq!(
+        ethrexdb::HotStorageBucketCache::auto_budget_for_total_cache(2 * GIB - 1),
+        0
+    );
+    assert_eq!(
+        ethrexdb::HotStorageBucketCache::auto_budget_for_total_cache(2 * GIB),
+        128 * MIB
+    );
+    assert_eq!(
+        ethrexdb::HotStorageBucketCache::auto_budget_for_total_cache(3 * GIB),
+        256 * MIB
+    );
+    assert_eq!(
+        ethrexdb::HotStorageBucketCache::auto_budget_for_total_cache(4 * GIB),
+        256 * MIB
+    );
+
+    if ethrexdb::HotStorageBucketCache::env_override_bytes().is_none() {
+        for (total, expected_hot) in [
+            (GIB, 0),
+            (2 * GIB, 128 * MIB),
+            (4 * GIB, 256 * MIB),
+        ] {
+            let cfg = Config::default().cache_bytes(total);
+            let (p, r, og, hs) = cfg.effective_all_cache_budgets();
+            assert_eq!(hs, expected_hot, "total={total}");
+            assert_eq!(p + r + og + hs, total, "total RAM must stay exact");
+        }
+    }
+
+    // Strict 0 disables auto-carving regardless of total cache size or env.
+    let cfg_strict_off = Config::default()
+        .cache_bytes(4 * GIB)
+        .hot_subtree_cache_bytes_strict(0);
+    let (p, r, og, hs) = cfg_strict_off.effective_all_cache_budgets();
+    assert_eq!(hs, 0);
+    assert_eq!(p + r + og, 4 * GIB);
+}

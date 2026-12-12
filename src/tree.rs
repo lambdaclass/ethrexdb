@@ -10,6 +10,7 @@ use crate::alloc::{EpochAllocator, PageLifetime};
 use crate::cache::{CacheKey, FastBuildHasher, S3FifoPageCache, UpperTreePinSnapshot};
 use crate::io::{IoError, PageStore};
 use crate::key::{AccountHash, DbKey, KeyTag};
+use crate::leaf_dir::PublishedLeafDir;
 use crate::page::{
     AlignedPage, FanOutPage, FanOutPageView, KvPageView, PAGE_SIZE, PageError, PageId, PageKind,
     PageRef, ParsedBranch, SingleAccountChild, encode_branch_page_for_format,
@@ -641,6 +642,136 @@ where
     )
 }
 
+enum LidxLeafProbe<R> {
+    Resolved(R),
+    Fallback,
+}
+
+/// CoW Live-Leaf Interior Theorem verifier for a single `.lidx` candidate leaf view.
+#[inline]
+fn probe_lidx_leaf_view<R, F: FnOnce(Option<&[u8]>) -> R>(
+    view: &KvPageView<'_>,
+    expected_ref: PageRef,
+    snapshot_gen: u64,
+    key: &DbKey,
+    on_leaf: &mut Option<F>,
+) -> LidxLeafProbe<R> {
+    if !matches!(view.header.kind, PageKind::Data | PageKind::DataV5)
+        || view.header.own_ref != expected_ref
+        || view.header.own_ref.birth_generation > snapshot_gen
+        || view.is_empty()
+    {
+        return LidxLeafProbe::Fallback;
+    }
+    let found = view.get_with(key, |opt| {
+        opt.map(|bytes| {
+            let f = on_leaf.take().expect("lidx leaf callback invoked once");
+            f(Some(bytes))
+        })
+    });
+    if let Some(res) = found {
+        return LidxLeafProbe::Resolved(res);
+    }
+    let n = view.len();
+    if n >= 2 && view.key_at(0) < *key && *key < view.key_at(n - 1) {
+        let f = on_leaf.take().expect("lidx leaf callback invoked once");
+        return LidxLeafProbe::Resolved(f(None));
+    }
+    LidxLeafProbe::Fallback
+}
+
+/// Milestone 57: 1-hop `.lidx`-accelerated single-key point lookup with mathematically sound
+/// fallback to [`point_get_with_jump`] on retired, boundary, or non-flat keys.
+///
+/// # Locking contract
+/// On a cache hit, `on_leaf` runs while holding the `S3FifoPageCache` shard read lock; callers
+/// MUST NOT perform nested `S3FifoPageCache` lookups, admissions, or clears inside `on_leaf`.
+#[allow(clippy::too_many_arguments)]
+pub fn point_get_with_jump_and_lidx<R, F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    key: &DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+    on_leaf: F,
+) -> Result<R, TreeError>
+where
+    F: FnOnce(Option<&[u8]>) -> R,
+{
+    let mut on_leaf = Some(on_leaf);
+    if let Some(pld) = lidx
+        && pld.bound_physical_root() == physical_root
+    {
+        if let Some(expected_ref) = pld.lookup_live_key(key).filter(|r| r.id < max_next_id) {
+            let instance_id = store.instance_id();
+            let ckey = CacheKey {
+                instance_id,
+                page_id: expected_ref.id,
+                birth_generation: expected_ref.birth_generation,
+            };
+            let snapshot_gen = pld.dir.snapshot_gen();
+            let cached = cache.get_with(ckey, |page| {
+                match KvPageView::from_verified_cached_checked(page, expected_ref) {
+                    Ok(view) => {
+                        probe_lidx_leaf_view(&view, expected_ref, snapshot_gen, key, &mut on_leaf)
+                    }
+                    Err(_) => LidxLeafProbe::Fallback,
+                }
+            });
+            match cached {
+                Some(LidxLeafProbe::Resolved(val)) => {
+                    pld.dir.record_hit();
+                    return Ok(val);
+                }
+                Some(LidxLeafProbe::Fallback) => {
+                    pld.dir.record_fallback();
+                }
+                None => {
+                    pld.dir.record_disk_read();
+                    // On any speculative I/O or decode error, fall back to authoritative B+ tree
+                    // descent so real errors on the authoritative path are propagated while errors
+                    // on a non-authoritative prefix-collision candidate never fail a healthy key.
+                    if let Ok(mut batch) = store.read_pages(&[expected_ref.id])
+                        && let Some(Ok(page)) = batch.outcomes.pop()
+                        && let Ok(view) =
+                            KvPageView::decode(&page, Some(expected_ref), None, Some(max_next_id))
+                    {
+                        let probe = probe_lidx_leaf_view(
+                            &view,
+                            expected_ref,
+                            snapshot_gen,
+                            key,
+                            &mut on_leaf,
+                        );
+                        let is_leaf = view.is_leaf();
+                        if is_leaf {
+                            cache.insert_arc(ckey, page, 0);
+                        }
+                        if let LidxLeafProbe::Resolved(val) = probe {
+                            pld.dir.record_hit();
+                            return Ok(val);
+                        }
+                    }
+                    pld.dir.record_fallback();
+                }
+            }
+        } else {
+            pld.dir.record_fallback();
+        }
+    }
+    point_get_with_jump(
+        physical_root,
+        max_next_id,
+        key,
+        store,
+        cache,
+        jump_table,
+        on_leaf.expect("point_get_with_jump_and_lidx callback unused"),
+    )
+}
+
 /// Milestone 31: Same as [`point_get_with_jump`], with optional `pin_leaf` so Format v6
 /// `merkle_root` leaves are admitted into `S3FifoPageCache`'s scan-immune `pinned_leaves` tier.
 #[allow(clippy::too_many_arguments)]
@@ -890,6 +1021,404 @@ where
                 }));
             }
         }
+    }
+}
+
+/// Milestone 57: 1-hop `.lidx`-accelerated 2-key coalesced lookup (used by cold `OwnerGen`
+/// misses in `ReadSnapshot::storage` for `[FlatAccount(a), FlatStorage(a, s)]`): resolves BOTH
+/// keys in ONE single 1-page (co-located) or 2-page ascending `io_uring` `read_pages` call with
+/// zero `L2`/`L1` hops, falling back cleanly per unresolved key!
+///
+/// # Locking contract
+/// On a cache hit, `on_key0` / `on_key1` run while holding the `S3FifoPageCache` shard read lock;
+/// callers MUST NOT perform nested `S3FifoPageCache` lookups, admissions, or clears inside them.
+#[allow(clippy::too_many_arguments)]
+pub fn point_get_pair_with_jump_and_lidx<R0, R1, F0, F1>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    key0: &DbKey,
+    key1: &DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+    on_key0: F0,
+    on_key1: F1,
+) -> (Result<R0, TreeError>, Result<R1, TreeError>)
+where
+    F0: FnOnce(Option<&[u8]>) -> R0,
+    F1: FnOnce(Option<&[u8]>) -> R1,
+{
+    let Some(pld) = lidx.filter(|p| p.bound_physical_root() == physical_root) else {
+        return point_get_pair_with_jump(
+            physical_root,
+            max_next_id,
+            key0,
+            key1,
+            store,
+            cache,
+            jump_table,
+            on_key0,
+            on_key1,
+        );
+    };
+
+    let instance_id = store.instance_id();
+    let snapshot_gen = pld.dir.snapshot_gen();
+    let ref0 = pld.lookup_live_key(key0).filter(|r| r.id < max_next_id);
+    let ref1 = pld.lookup_live_key(key1).filter(|r| r.id < max_next_id);
+    let mut on0 = Some(on_key0);
+    let mut on1 = Some(on_key1);
+
+    let (r0, r1) = match (ref0, ref1) {
+        (Some(r0), Some(r1)) => (r0, r1),
+        (Some(r0), None) => {
+            // Preserve 0-I/O cache hit on the live key when the peer leaf is retired.
+            let ckey0 = CacheKey {
+                instance_id,
+                page_id: r0.id,
+                birth_generation: r0.birth_generation,
+            };
+            if let Some(LidxLeafProbe::Resolved(v0)) = cache.get_with(ckey0, |page| {
+                match KvPageView::from_verified_cached_checked(page, r0) {
+                    Ok(view) => probe_lidx_leaf_view(&view, r0, snapshot_gen, key0, &mut on0),
+                    Err(_) => LidxLeafProbe::Fallback,
+                }
+            }) {
+                pld.dir.record_hit();
+                pld.dir.record_fallback();
+                return (
+                    Ok(v0),
+                    point_get_with_jump(
+                        physical_root,
+                        max_next_id,
+                        key1,
+                        store,
+                        cache,
+                        jump_table,
+                        on1.expect("key1 callback unused"),
+                    ),
+                );
+            }
+            pld.dir.record_fallbacks(2);
+            return point_get_pair_with_jump(
+                physical_root,
+                max_next_id,
+                key0,
+                key1,
+                store,
+                cache,
+                jump_table,
+                on0.expect("key0 callback unused"),
+                on1.expect("key1 callback unused"),
+            );
+        }
+        (None, Some(r1)) => {
+            let ckey1 = CacheKey {
+                instance_id,
+                page_id: r1.id,
+                birth_generation: r1.birth_generation,
+            };
+            if let Some(LidxLeafProbe::Resolved(v1)) = cache.get_with(ckey1, |page| {
+                match KvPageView::from_verified_cached_checked(page, r1) {
+                    Ok(view) => probe_lidx_leaf_view(&view, r1, snapshot_gen, key1, &mut on1),
+                    Err(_) => LidxLeafProbe::Fallback,
+                }
+            }) {
+                pld.dir.record_hit();
+                pld.dir.record_fallback();
+                return (
+                    point_get_with_jump(
+                        physical_root,
+                        max_next_id,
+                        key0,
+                        store,
+                        cache,
+                        jump_table,
+                        on0.expect("key0 callback unused"),
+                    ),
+                    Ok(v1),
+                );
+            }
+            pld.dir.record_fallbacks(2);
+            return point_get_pair_with_jump(
+                physical_root,
+                max_next_id,
+                key0,
+                key1,
+                store,
+                cache,
+                jump_table,
+                on0.expect("key0 callback unused"),
+                on1.expect("key1 callback unused"),
+            );
+        }
+        (None, None) => {
+            pld.dir.record_fallbacks(2);
+            return point_get_pair_with_jump(
+                physical_root,
+                max_next_id,
+                key0,
+                key1,
+                store,
+                cache,
+                jump_table,
+                on0.expect("key0 callback unused"),
+                on1.expect("key1 callback unused"),
+            );
+        }
+    };
+
+    let mut out0: Option<Result<R0, TreeError>> = None;
+    let mut out1: Option<Result<R1, TreeError>> = None;
+    let mut need0 = false;
+    let mut need1 = false;
+
+    let ckey0 = CacheKey {
+        instance_id,
+        page_id: r0.id,
+        birth_generation: r0.birth_generation,
+    };
+
+    if r0 == r1 {
+        let hit = cache.get_with(ckey0, |page| {
+            match KvPageView::from_verified_cached_checked(page, r0) {
+                Ok(view) => {
+                    let p0 = probe_lidx_leaf_view(&view, r0, snapshot_gen, key0, &mut on0);
+                    let p1 = probe_lidx_leaf_view(&view, r0, snapshot_gen, key1, &mut on1);
+                    (p0, p1)
+                }
+                Err(_) => (LidxLeafProbe::Fallback, LidxLeafProbe::Fallback),
+            }
+        });
+        match hit {
+            Some((p0, p1)) => {
+                if let LidxLeafProbe::Resolved(v) = p0 {
+                    out0 = Some(Ok(v));
+                    pld.dir.record_hit();
+                } else {
+                    pld.dir.record_fallback();
+                }
+                if let LidxLeafProbe::Resolved(v) = p1 {
+                    out1 = Some(Ok(v));
+                    pld.dir.record_hit();
+                } else {
+                    pld.dir.record_fallback();
+                }
+            }
+            None => {
+                need0 = true;
+                need1 = true;
+            }
+        }
+    } else {
+        match cache.get_with(ckey0, |page| {
+            match KvPageView::from_verified_cached_checked(page, r0) {
+                Ok(view) => probe_lidx_leaf_view(&view, r0, snapshot_gen, key0, &mut on0),
+                Err(_) => LidxLeafProbe::Fallback,
+            }
+        }) {
+            Some(LidxLeafProbe::Resolved(v)) => {
+                out0 = Some(Ok(v));
+                pld.dir.record_hit();
+            }
+            Some(LidxLeafProbe::Fallback) => {
+                pld.dir.record_fallback();
+            }
+            None => need0 = true,
+        }
+        let ckey1 = CacheKey {
+            instance_id,
+            page_id: r1.id,
+            birth_generation: r1.birth_generation,
+        };
+        match cache.get_with(ckey1, |page| {
+            match KvPageView::from_verified_cached_checked(page, r1) {
+                Ok(view) => probe_lidx_leaf_view(&view, r1, snapshot_gen, key1, &mut on1),
+                Err(_) => LidxLeafProbe::Fallback,
+            }
+        }) {
+            Some(LidxLeafProbe::Resolved(v)) => {
+                out1 = Some(Ok(v));
+                pld.dir.record_hit();
+            }
+            Some(LidxLeafProbe::Fallback) => {
+                pld.dir.record_fallback();
+            }
+            None => need1 = true,
+        }
+    }
+
+    if need0 && need1 && r0 == r1 {
+        pld.dir.record_disk_read();
+        if let Ok(mut batch) = store.read_pages(&[r0.id])
+            && let Some(Ok(page)) = batch.outcomes.pop()
+            && let Ok(view) = KvPageView::decode(&page, Some(r0), None, Some(max_next_id))
+        {
+            let p0 = probe_lidx_leaf_view(&view, r0, snapshot_gen, key0, &mut on0);
+            let p1 = probe_lidx_leaf_view(&view, r0, snapshot_gen, key1, &mut on1);
+            let is_leaf = view.is_leaf();
+            if is_leaf {
+                cache.insert_arc(ckey0, page, 0);
+            }
+            if let LidxLeafProbe::Resolved(v) = p0 {
+                out0 = Some(Ok(v));
+                pld.dir.record_hit();
+            } else {
+                pld.dir.record_fallback();
+            }
+            if let LidxLeafProbe::Resolved(v) = p1 {
+                out1 = Some(Ok(v));
+                pld.dir.record_hit();
+            } else {
+                pld.dir.record_fallback();
+            }
+        } else {
+            pld.dir.record_fallbacks(2);
+        }
+    } else if need0 && need1 {
+        let swapped = r1.id < r0.id;
+        let ids = if swapped {
+            [r1.id, r0.id]
+        } else {
+            [r0.id, r1.id]
+        };
+        pld.dir.record_disk_reads(2);
+        if let Ok(batch) = store.read_pages(&ids) {
+            let mut iter = batch.outcomes.into_iter();
+            let first_res = iter.next().unwrap();
+            let second_res = iter.next().unwrap();
+            let (res_page0, res_page1) = if swapped {
+                (second_res, first_res)
+            } else {
+                (first_res, second_res)
+            };
+            if let Ok(page) = res_page0
+                && let Ok(view) = KvPageView::decode(&page, Some(r0), None, Some(max_next_id))
+            {
+                let p0 = probe_lidx_leaf_view(&view, r0, snapshot_gen, key0, &mut on0);
+                let is_leaf = view.is_leaf();
+                if is_leaf {
+                    cache.insert_arc(ckey0, page, 0);
+                }
+                if let LidxLeafProbe::Resolved(v) = p0 {
+                    out0 = Some(Ok(v));
+                    pld.dir.record_hit();
+                } else {
+                    pld.dir.record_fallback();
+                }
+            } else {
+                pld.dir.record_fallback();
+            }
+            let ckey1 = CacheKey {
+                instance_id,
+                page_id: r1.id,
+                birth_generation: r1.birth_generation,
+            };
+            if let Ok(page) = res_page1
+                && let Ok(view) = KvPageView::decode(&page, Some(r1), None, Some(max_next_id))
+            {
+                let p1 = probe_lidx_leaf_view(&view, r1, snapshot_gen, key1, &mut on1);
+                let is_leaf = view.is_leaf();
+                if is_leaf {
+                    cache.insert_arc(ckey1, page, 0);
+                }
+                if let LidxLeafProbe::Resolved(v) = p1 {
+                    out1 = Some(Ok(v));
+                    pld.dir.record_hit();
+                } else {
+                    pld.dir.record_fallback();
+                }
+            } else {
+                pld.dir.record_fallback();
+            }
+        } else {
+            pld.dir.record_fallbacks(2);
+        }
+    } else if need0 {
+        pld.dir.record_disk_read();
+        if let Ok(mut batch) = store.read_pages(&[r0.id])
+            && let Some(Ok(page)) = batch.outcomes.pop()
+            && let Ok(view) = KvPageView::decode(&page, Some(r0), None, Some(max_next_id))
+        {
+            let p0 = probe_lidx_leaf_view(&view, r0, snapshot_gen, key0, &mut on0);
+            let is_leaf = view.is_leaf();
+            if is_leaf {
+                cache.insert_arc(ckey0, page, 0);
+            }
+            if let LidxLeafProbe::Resolved(v) = p0 {
+                out0 = Some(Ok(v));
+                pld.dir.record_hit();
+            } else {
+                pld.dir.record_fallback();
+            }
+        } else {
+            pld.dir.record_fallback();
+        }
+    } else if need1 {
+        let ckey1 = CacheKey {
+            instance_id,
+            page_id: r1.id,
+            birth_generation: r1.birth_generation,
+        };
+        pld.dir.record_disk_read();
+        if let Ok(mut batch) = store.read_pages(&[r1.id])
+            && let Some(Ok(page)) = batch.outcomes.pop()
+            && let Ok(view) = KvPageView::decode(&page, Some(r1), None, Some(max_next_id))
+        {
+            let p1 = probe_lidx_leaf_view(&view, r1, snapshot_gen, key1, &mut on1);
+            let is_leaf = view.is_leaf();
+            if is_leaf {
+                cache.insert_arc(ckey1, page, 0);
+            }
+            if let LidxLeafProbe::Resolved(v) = p1 {
+                out1 = Some(Ok(v));
+                pld.dir.record_hit();
+            } else {
+                pld.dir.record_fallback();
+            }
+        } else {
+            pld.dir.record_fallback();
+        }
+    }
+
+    match (out0, out1) {
+        (Some(a), Some(b)) => (a, b),
+        (Some(a), None) => (
+            a,
+            point_get_with_jump(
+                physical_root,
+                max_next_id,
+                key1,
+                store,
+                cache,
+                jump_table,
+                on1.expect("key1 callback unused"),
+            ),
+        ),
+        (None, Some(b)) => (
+            point_get_with_jump(
+                physical_root,
+                max_next_id,
+                key0,
+                store,
+                cache,
+                jump_table,
+                on0.expect("key0 callback unused"),
+            ),
+            b,
+        ),
+        (None, None) => point_get_pair_with_jump(
+            physical_root,
+            max_next_id,
+            key0,
+            key1,
+            store,
+            cache,
+            jump_table,
+            on0.expect("key0 callback unused"),
+            on1.expect("key1 callback unused"),
+        ),
     }
 }
 
@@ -1447,6 +1976,275 @@ where
         false,
         on_leaf,
     )
+}
+
+/// Milestone 57: 1-hop `.lidx`-accelerated batched multi-get resolving all live `.lidx` keys in
+/// bounded (`<= 1,024`-page / `4 MiB`) coalesced ascending `L0` `read_pages` waves, falling back
+/// to [`multi_get_with_jump`] strictly for retired, boundary, error, or non-flat keys.
+///
+/// # Locking contract
+/// On a cache hit, `on_leaf` runs while holding the `S3FifoPageCache` shard read lock; callers
+/// MUST NOT perform nested `S3FifoPageCache` lookups, admissions, or clears inside `on_leaf`.
+#[allow(clippy::too_many_arguments)]
+pub fn multi_get_with_jump_and_lidx<F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    keys: &[DbKey],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+    mut on_leaf: F,
+) -> TraversalStats
+where
+    F: FnMut(usize, Result<Option<&[u8]>, TreeError>),
+{
+    const LIDX_MULTI_GET_CHUNK_PAGES: usize = 1_024;
+
+    let Some(pld) = lidx.filter(|p| p.bound_physical_root() == physical_root) else {
+        return multi_get_with_jump(
+            physical_root,
+            max_next_id,
+            keys,
+            store,
+            cache,
+            jump_table,
+            on_leaf,
+        );
+    };
+    if keys.is_empty() {
+        return TraversalStats::default();
+    }
+
+    let instance_id = store.instance_id();
+    let snapshot_gen = pld.dir.snapshot_gen();
+    let mut stats = TraversalStats::default();
+    let mut candidates: Vec<(PageRef, usize)> = Vec::with_capacity(keys.len());
+    let mut fallback_positions: Vec<usize> = Vec::new();
+
+    for (pos, key) in keys.iter().enumerate() {
+        if let Some(pref) = pld.lookup_live_key(key).filter(|r| r.id < max_next_id) {
+            candidates.push((pref, pos));
+        } else {
+            fallback_positions.push(pos);
+        }
+    }
+
+    let mut lidx_hits = 0u64;
+    let mut lidx_fallbacks = fallback_positions.len() as u64;
+
+    if !candidates.is_empty() {
+        candidates.sort_unstable_by_key(|&(r, _)| (r.id, r.birth_generation));
+        let mut cold_groups: Vec<(PageRef, usize, usize)> = Vec::new();
+        let mut cold_pids: Vec<PageId> = Vec::new();
+
+        let mut i = 0usize;
+        while i < candidates.len() {
+            let expected_ref = candidates[i].0;
+            let g_start = i;
+            while i < candidates.len() && candidates[i].0 == expected_ref {
+                i += 1;
+            }
+            let g_end = i;
+
+            let ckey = CacheKey {
+                instance_id,
+                page_id: expected_ref.id,
+                birth_generation: expected_ref.birth_generation,
+            };
+            let hit = cache.get_with(ckey, |page| {
+                let Ok(view) = KvPageView::from_verified_cached_checked(page, expected_ref) else {
+                    for &(_, pos) in &candidates[g_start..g_end] {
+                        fallback_positions.push(pos);
+                        lidx_fallbacks += 1;
+                    }
+                    return;
+                };
+                if !matches!(view.header.kind, PageKind::Data | PageKind::DataV5)
+                    || view.header.own_ref != expected_ref
+                    || view.header.own_ref.birth_generation > snapshot_gen
+                    || view.is_empty()
+                {
+                    for &(_, pos) in &candidates[g_start..g_end] {
+                        fallback_positions.push(pos);
+                        lidx_fallbacks += 1;
+                    }
+                    return;
+                }
+                let n = view.len();
+                let mut bounds: Option<(DbKey, DbKey)> = None;
+                for &(_, pos) in &candidates[g_start..g_end] {
+                    let key = &keys[pos];
+                    let found = view.get_with(key, |opt| {
+                        if let Some(bytes) = opt {
+                            on_leaf(pos, Ok(Some(bytes)));
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if found {
+                        lidx_hits += 1;
+                    } else if n >= 2 {
+                        let (lo, hi) =
+                            bounds.get_or_insert_with(|| (view.key_at(0), view.key_at(n - 1)));
+                        if *lo < *key && *key < *hi {
+                            on_leaf(pos, Ok(None));
+                            lidx_hits += 1;
+                        } else {
+                            fallback_positions.push(pos);
+                            lidx_fallbacks += 1;
+                        }
+                    } else {
+                        fallback_positions.push(pos);
+                        lidx_fallbacks += 1;
+                    }
+                }
+            });
+
+            if hit.is_some() {
+                stats.cache_hits += 1;
+                stats.level_hits[0] += 1;
+                stats.tree_height_observed = stats.tree_height_observed.max(1);
+            } else {
+                cold_groups.push((expected_ref, g_start, g_end));
+                cold_pids.push(expected_ref.id);
+            }
+        }
+
+        if !cold_pids.is_empty() {
+            for (group_chunk, pid_chunk) in cold_groups
+                .chunks(LIDX_MULTI_GET_CHUNK_PAGES)
+                .zip(cold_pids.chunks(LIDX_MULTI_GET_CHUNK_PAGES))
+            {
+                stats.dependent_rounds += 1;
+                stats.pages_fetched += pid_chunk.len() as u64;
+                stats.cache_misses += pid_chunk.len() as u64;
+                stats.level_misses[0] += pid_chunk.len() as u32;
+                stats.tree_height_observed = stats.tree_height_observed.max(1);
+                pld.dir.record_disk_reads(pid_chunk.len() as u64);
+
+                match store.read_pages(pid_chunk) {
+                    Err(_) => {
+                        // Fall back to authoritative B+ tree so real errors on the authoritative
+                        // path propagate while errors on speculative collisions never fail healthy keys.
+                        for &(_, g_start, g_end) in group_chunk {
+                            for &(_, pos) in &candidates[g_start..g_end] {
+                                fallback_positions.push(pos);
+                                lidx_fallbacks += 1;
+                            }
+                        }
+                    }
+                    Ok(batch) => {
+                        for (&(expected_ref, g_start, g_end), outcome) in
+                            group_chunk.iter().zip(batch.outcomes)
+                        {
+                            match outcome {
+                                Err(_) => {
+                                    for &(_, pos) in &candidates[g_start..g_end] {
+                                        fallback_positions.push(pos);
+                                        lidx_fallbacks += 1;
+                                    }
+                                }
+                                Ok(page) => {
+                                    let Ok(view) = KvPageView::decode(
+                                        &page,
+                                        Some(expected_ref),
+                                        None,
+                                        Some(max_next_id),
+                                    ) else {
+                                        for &(_, pos) in &candidates[g_start..g_end] {
+                                            fallback_positions.push(pos);
+                                            lidx_fallbacks += 1;
+                                        }
+                                        continue;
+                                    };
+                                    let valid_leaf = matches!(
+                                        view.header.kind,
+                                        PageKind::Data | PageKind::DataV5
+                                    ) && view.header.own_ref == expected_ref
+                                        && view.header.own_ref.birth_generation <= snapshot_gen
+                                        && !view.is_empty();
+                                    if valid_leaf {
+                                        let n = view.len();
+                                        let mut bounds: Option<(DbKey, DbKey)> = None;
+                                        for &(_, pos) in &candidates[g_start..g_end] {
+                                            let key = &keys[pos];
+                                            let found = view.get_with(key, |opt| {
+                                                if let Some(bytes) = opt {
+                                                    on_leaf(pos, Ok(Some(bytes)));
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            });
+                                            if found {
+                                                lidx_hits += 1;
+                                            } else if n >= 2 {
+                                                let (lo, hi) = bounds.get_or_insert_with(|| {
+                                                    (view.key_at(0), view.key_at(n - 1))
+                                                });
+                                                if *lo < *key && *key < *hi {
+                                                    on_leaf(pos, Ok(None));
+                                                    lidx_hits += 1;
+                                                } else {
+                                                    fallback_positions.push(pos);
+                                                    lidx_fallbacks += 1;
+                                                }
+                                            } else {
+                                                fallback_positions.push(pos);
+                                                lidx_fallbacks += 1;
+                                            }
+                                        }
+                                        let ckey = CacheKey {
+                                            instance_id,
+                                            page_id: expected_ref.id,
+                                            birth_generation: expected_ref.birth_generation,
+                                        };
+                                        cache.insert_arc(ckey, page, 0);
+                                    } else {
+                                        for &(_, pos) in &candidates[g_start..g_end] {
+                                            fallback_positions.push(pos);
+                                            lidx_fallbacks += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pld.dir.record_hits(lidx_hits);
+    pld.dir.record_fallbacks(lidx_fallbacks);
+
+    if !fallback_positions.is_empty() {
+        let fb_keys: Vec<DbKey> = fallback_positions.iter().map(|&p| keys[p]).collect();
+        let fb_stats = multi_get_with_jump(
+            physical_root,
+            max_next_id,
+            &fb_keys,
+            store,
+            cache,
+            jump_table,
+            |fb_idx, res| on_leaf(fallback_positions[fb_idx], res),
+        );
+        stats.dependent_rounds += fb_stats.dependent_rounds;
+        stats.cache_hits += fb_stats.cache_hits;
+        stats.cache_misses += fb_stats.cache_misses;
+        stats.pages_fetched += fb_stats.pages_fetched;
+        stats.tree_height_observed = stats
+            .tree_height_observed
+            .max(fb_stats.tree_height_observed);
+        for lvl in 0..8 {
+            stats.level_hits[lvl] += fb_stats.level_hits[lvl];
+            stats.level_misses[lvl] += fb_stats.level_misses[lvl];
+        }
+    }
+
+    stats
 }
 
 /// Milestone 31: Same as [`multi_get_with_jump`], with optional `pin_leaf` so Format v6

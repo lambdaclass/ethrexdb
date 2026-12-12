@@ -11,6 +11,7 @@ use crate::codec::{
     AccountState, FlatAccountRow, FlatStorageRow, NodeValue, StorageAnchorLoc, StorageNodeRow,
 };
 use crate::key::{AccountHash, CompactAnchorPrefix, DbKey, H256, NibblePath, SlotHash};
+use crate::leaf_dir::PublishedLeafDir;
 use crate::merkle_v2::SubtreeSummary;
 use crate::page::{PageId, PageRef};
 use crate::tree::TreeOp;
@@ -913,6 +914,8 @@ pub struct Published {
     pub rollback_floor: usize,
     /// L1-resident cumulative Bloom filter covering `overlays[..tip]` (~1.5 ns negative check!).
     pub bloom: Option<Arc<OverlayBloom>>,
+    /// Optional Milestone 57 1-hop `.lidx` leaf directory + MVCC-consistent retired-leaf bitmap.
+    pub lidx: Option<Arc<PublishedLeafDir>>,
 }
 
 impl Published {
@@ -974,6 +977,7 @@ impl ReorgRing {
             tip: 0,
             rollback_floor: 0,
             bloom: None,
+            lidx: None,
         };
         Self {
             published: ArcSwap::from_pointee(initial),
@@ -1053,6 +1057,7 @@ impl ReorgRing {
             tip: new_tip,
             rollback_floor: new_floor,
             bloom: Some(Arc::new(next_bloom)),
+            lidx: cur.lidx.clone(),
         };
         self.published.store(Arc::new(next));
         Ok((head, overflow_seal_hash))
@@ -1073,6 +1078,7 @@ impl ReorgRing {
             tip: new_tip,
             rollback_floor: cur.rollback_floor,
             bloom: OverlayBloom::from_overlays(&cur.overlays[..new_tip]),
+            lidx: cur.lidx.clone(),
         };
         let head = next.head_block();
         self.published.store(Arc::new(next));
@@ -1101,6 +1107,7 @@ impl ReorgRing {
                 tip: cur.tip,
                 rollback_floor: new_floor,
                 bloom: cur.bloom.clone(),
+                lidx: cur.lidx.clone(),
             };
             self.published.store(Arc::new(next));
         }
@@ -1126,7 +1133,15 @@ impl ReorgRing {
 
     /// Rebase the **current** active suffix onto `new_disk` after checkpoint durability succeeds.
     /// Crucially preserves any concurrent `rollback()` that shortened `tip` during checkpoint I/O!
-    pub(crate) fn rebase_after_checkpoint(&self, new_disk: Arc<DiskVersion>, sealed_count: usize) {
+    /// Installs `precomputed_lidx` in O(1) when `cur.lidx` still matches `expected_prev_lidx`
+    /// (so retired-set sorting/copying never blocks commits/rollbacks under `pub_lock`!).
+    pub(crate) fn rebase_after_checkpoint(
+        &self,
+        new_disk: Arc<DiskVersion>,
+        sealed_count: usize,
+        expected_prev_lidx: Option<&Arc<PublishedLeafDir>>,
+        precomputed_lidx: Option<Arc<PublishedLeafDir>>,
+    ) {
         let cur = self.published.load_full();
         debug_assert!(sealed_count <= cur.rollback_floor);
         debug_assert!(sealed_count <= cur.tip);
@@ -1136,18 +1151,27 @@ impl ReorgRing {
         let remaining_overlays: Vec<Arc<CommitOverlay>> =
             cur.overlays[sealed_count..cur.tip].to_vec();
 
+        let next_lidx = match (cur.lidx.as_ref(), expected_prev_lidx) {
+            (Some(cur_pld), Some(exp_pld)) if Arc::ptr_eq(cur_pld, exp_pld) => precomputed_lidx,
+            // If `clear_leaf_directory` or a concurrent swap changed `lidx` while outside
+            // `pub_lock`, never install stale state against `new_disk`.
+            _ => None,
+        };
+
         let next = Published {
             disk: new_disk,
             bloom: OverlayBloom::from_overlays(&remaining_overlays),
             overlays: Arc::from(remaining_overlays.into_boxed_slice()),
             tip: remaining_tip,
             rollback_floor: remaining_floor,
+            lidx: next_lidx,
         };
         self.published.store(Arc::new(next));
     }
 
     /// Atomically swap the durable `DiskVersion` after an online compaction pass (which is a
     /// logical identity transformation preserving all active overlays and rollback floor).
+    /// Cleanly detaches any active `.lidx` since compaction merges/rewrites `physical_root` leaves.
     pub(crate) fn replace_disk_version(&self, new_disk: Arc<DiskVersion>) {
         let cur = self.published.load_full();
         let next = Published {
@@ -1156,6 +1180,21 @@ impl ReorgRing {
             tip: cur.tip,
             rollback_floor: cur.rollback_floor,
             bloom: cur.bloom.clone(),
+            lidx: None,
+        };
+        self.published.store(Arc::new(next));
+    }
+
+    /// Atomically attach or detach a `.lidx` leaf directory (caller holds `pub_lock`).
+    pub(crate) fn set_leaf_dir(&self, lidx: Option<Arc<PublishedLeafDir>>) {
+        let cur = self.published.load_full();
+        let next = Published {
+            disk: cur.disk.clone(),
+            overlays: cur.overlays.clone(),
+            tip: cur.tip,
+            rollback_floor: cur.rollback_floor,
+            bloom: cur.bloom.clone(),
+            lidx,
         };
         self.published.store(Arc::new(next));
     }

@@ -225,4 +225,10 @@ pub trait PageStore: Send + Sync {
     /// Detach any attached `PageFramePool` (called on `Database::shutdown` / drop so pooled
     /// frames are freed immediately even if the caller retains the `PageStore`).
     fn detach_frame_pool(&self) {}
+
+    /// Optional filesystem path of the backing database file, used for automatic sidecar discovery
+    /// (e.g., `<db_path>.lidx`). Returns `None` for in-memory or virtual stores.
+    fn backing_path(&self) -> Option<&std::path::Path> {
+        None
+    }
 }

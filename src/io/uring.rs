@@ -3,7 +3,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, ThreadId};
@@ -445,6 +445,8 @@ pub struct IoUringDirectStore {
     overflow_workers: Vec<Mutex<UringWorker>>,
     next_overflow: AtomicUsize,
     file: File,
+    path: PathBuf,
+    has_exclusive_lock: bool,
     direct_io: bool,
     dio_align: usize,
     queue_depth: usize,
@@ -514,7 +516,41 @@ impl IoUringDirectStore {
         } else {
             verify_buffered_alignment(&file)?
         };
-        Self::from_file(file, direct_io, dio_align, queue_depth, worker_count)
+        Self::from_file(
+            file,
+            path.to_path_buf(),
+            true,
+            direct_io,
+            dio_align,
+            queue_depth,
+            worker_count,
+        )
+    }
+
+    /// Open an existing database file strictly read-only with Linux `io_uring` (zero writes, no
+    /// exclusive flock), suitable for offline read-only sidecar builders like `ethrexdb-lidx`.
+    pub fn open_read_only_with_options(
+        path: impl AsRef<Path>,
+        queue_depth: usize,
+        worker_count: usize,
+        direct_io: bool,
+    ) -> Result<Self, IoError> {
+        let path = path.as_ref();
+        let file = open_uring_file_readonly(path, direct_io)?;
+        let dio_align = if direct_io {
+            verify_direct_alignment(&file)?
+        } else {
+            verify_buffered_alignment(&file)?
+        };
+        Self::from_file(
+            file,
+            path.to_path_buf(),
+            false,
+            direct_io,
+            dio_align,
+            queue_depth,
+            worker_count,
+        )
     }
 
     /// Create a brand-new database file using Linux `io_uring` with explicit `direct_io` control.
@@ -533,7 +569,15 @@ impl IoUringDirectStore {
             verify_buffered_alignment(&file)?
         };
         sync_parent_dir(path)?;
-        Self::from_file(file, direct_io, dio_align, queue_depth, worker_count)
+        Self::from_file(
+            file,
+            path.to_path_buf(),
+            true,
+            direct_io,
+            dio_align,
+            queue_depth,
+            worker_count,
+        )
     }
 
     /// Returns `true` when this store uses `O_DIRECT`, or `false` in buffered `io_uring` mode.
@@ -559,6 +603,8 @@ impl IoUringDirectStore {
 
     fn from_file(
         file: File,
+        path: PathBuf,
+        has_exclusive_lock: bool,
         direct_io: bool,
         dio_align: usize,
         queue_depth: usize,
@@ -586,6 +632,8 @@ impl IoUringDirectStore {
             overflow_workers,
             next_overflow: AtomicUsize::new(0),
             file,
+            path,
+            has_exclusive_lock,
             direct_io,
             dio_align,
             queue_depth: depth,
@@ -631,8 +679,28 @@ impl Drop for IoUringDirectStore {
             }
         }
         self.overflow_workers.clear();
-        let _ = rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock);
+        if self.has_exclusive_lock {
+            let _ = rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock);
+        }
     }
+}
+
+fn open_uring_file_readonly(path: &Path, direct_io: bool) -> Result<File, IoError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if direct_io {
+        opts.custom_flags(OFlags::DIRECT.bits() as i32);
+    }
+    opts.open(path).map_err(|e| {
+        if direct_io && e.raw_os_error() == Some(22) {
+            IoError::DirectIoUnsupported(format!(
+                "filesystem at {} rejected O_DIRECT (EINVAL)",
+                path.display()
+            ))
+        } else {
+            IoError::Os(e)
+        }
+    })
 }
 
 fn open_uring_file(path: &Path, create_new: bool, direct_io: bool) -> Result<File, IoError> {
@@ -1503,6 +1571,10 @@ impl PageStore for IoUringDirectStore {
 
     fn detach_frame_pool(&self) {
         self.frame_pool.store(None);
+    }
+
+    fn backing_path(&self) -> Option<&Path> {
+        Some(&self.path)
     }
 }
 

@@ -49,3 +49,7 @@ path = "src/bin/ethrexdb-snapshot.rs"
 [[bin]]
 name = "ethrexdb-migrate"
 path = "src/bin/ethrexdb-migrate.rs"
+
+[[bin]]
+name = "ethrexdb-lidx"
+path = "src/bin/ethrexdb-lidx.rs"

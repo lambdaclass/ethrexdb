@@ -1037,6 +1037,36 @@ impl EthrexStateStore {
         self.db.storage_filter_stats()
     }
 
+    /// Milestone 57: Build and attach a compact 1-hop `.lidx` [`crate::LeafDirectory`] from `L1`
+    /// branches only (zero `L0` leaf reads!).
+    #[inline]
+    pub fn build_leaf_directory(&self) -> Result<crate::leaf_dir::LeafDirStats> {
+        self.db.build_leaf_directory()
+    }
+
+    #[inline]
+    pub fn save_leaf_directory(&self, path: &std::path::Path) -> Result<bool> {
+        self.db.save_leaf_directory(path)
+    }
+
+    #[inline]
+    pub fn load_leaf_directory(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Option<crate::leaf_dir::LeafDirStats>> {
+        self.db.load_leaf_directory(path)
+    }
+
+    #[inline]
+    pub fn clear_leaf_directory(&self) {
+        self.db.clear_leaf_directory();
+    }
+
+    #[inline]
+    pub fn leaf_directory_stats(&self) -> Option<crate::leaf_dir::LeafDirStats> {
+        self.db.leaf_directory_stats()
+    }
+
     #[inline]
     pub fn checkpoint_through(&self, block_hash: H256) -> Result<Durable> {
         self.db.checkpoint_through(block_hash)

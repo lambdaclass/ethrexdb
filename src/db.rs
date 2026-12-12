@@ -45,6 +45,9 @@ use crate::key::{
     AccountHash, CompactAnchorPrefix, CompactPath, DbKey, EMPTY_TRIE_HASH, H256, KeyTag,
     NibblePath, SlotHash, U256,
 };
+use crate::leaf_dir::{
+    LeafDirError, LeafDirIdentity, LeafDirStats, LeafDirectory, PublishedLeafDir, default_lidx_path,
+};
 use crate::merkle_v2::{
     ADAPTIVE_STATE_SPLIT_THRESHOLD, ADAPTIVE_STORAGE_SPLIT_THRESHOLD, AccountProofV2,
     DEFAULT_STATE_ANCHOR_DEPTH, MAX_ADAPTIVE_DEPTH, StorageBucketAuth, StorageProofV2,
@@ -101,6 +104,8 @@ pub enum DbError {
     Diff(#[from] DiffError),
     #[error("bulk load error: {0}")]
     Bulk(#[from] BulkError),
+    #[error("leaf directory error: {0}")]
+    LeafDir(#[from] LeafDirError),
     #[error("database file already initialized")]
     AlreadyInitialized,
     #[error("no valid root page found on open")]
@@ -2398,7 +2403,7 @@ impl DbInner {
         // anchors + 2-bit `StorageAnchorLoc` `FlatAccount` hints into `physical_root` and strictly
         // upper anchors into `merkle_root` via `fold_overlays_for_checkpoint_v6`.
         let compact_v5 = self.format_major >= FORMAT_MAJOR_V5;
-        let (_wiped_owners, new_physical_root, new_merkle_root, mut all_dirty_pages, all_retired_pages, metrics, merkle_dirty_start) =
+        let (_wiped_owners, new_physical_root, new_merkle_root, mut all_dirty_pages, all_retired_pages, flat_retired_len, metrics, merkle_dirty_start) =
             if self.format_major >= FORMAT_MAJOR_V4 {
                 let (wiped_owners, flat_ops, merkle_ops) = if self.format_major >= FORMAT_MAJOR_V6 {
                     fold_overlays_for_checkpoint_v6(&sealed_overlays)
@@ -2487,6 +2492,7 @@ impl DbInner {
                 let merkle_start = dirty.len();
                 dirty.extend(merkle_out.dirty_pages);
                 let mut retired = flat_out.retired_pages;
+                let flat_retired_len = retired.len();
                 retired.extend(merkle_out.retired_pages);
                 let combined_metrics = MutationMetrics {
                     dirty_pages: flat_out.metrics.dirty_pages + merkle_out.metrics.dirty_pages,
@@ -2507,6 +2513,7 @@ impl DbInner {
                     merkle_out.new_root,
                     dirty,
                     retired,
+                    flat_retired_len,
                     combined_metrics,
                     merkle_start,
                 )
@@ -2537,12 +2544,14 @@ impl DbInner {
                     safe_floor,
                 )?;
                 let n_dirty = tree_out.dirty_pages.len();
+                let flat_retired_len = tree_out.retired_pages.len();
                 (
                     wiped_owners,
                     tree_out.new_root,
                     PageRef::NULL,
                     tree_out.dirty_pages,
                     tree_out.retired_pages,
+                    flat_retired_len,
                     tree_out.metrics,
                     n_dirty,
                 )
@@ -2797,6 +2806,17 @@ impl DbInner {
         let persisted: HashSet<H256> = sealed_overlays.iter().map(|o| o.block.hash).collect();
         let last_ov = sealed_overlays.last().unwrap();
         let tip_pair = (last_ov.parent, last_ov.block);
+        // Milestone 57: Pre-compute the next MVCC `PublishedLeafDir` retired-leaf bitmap BEFORE
+        // acquiring `pub_lock` / `coord_lock` so large retirement batches never stall commits or
+        // rollbacks during publication!
+        let prev_lidx = self.ring.load().lidx.clone();
+        let precomputed_lidx = prev_lidx.as_ref().and_then(|prev| {
+            prev.advance_for_checkpoint(
+                new_disk.generation,
+                new_disk.physical_root,
+                &all_retired_pages[..flat_retired_len],
+            )
+        });
         {
             let _pub_guard = self.lock_pub()?;
             let mut coord = self.lock_coord()?;
@@ -2817,8 +2837,12 @@ impl DbInner {
             {
                 coord.pending_sync_auto_seal = None;
             }
-            self.ring
-                .rebase_after_checkpoint(Arc::clone(&new_disk), sealed_overlays.len());
+            self.ring.rebase_after_checkpoint(
+                Arc::clone(&new_disk),
+                sealed_overlays.len(),
+                prev_lidx.as_ref(),
+                precomputed_lidx,
+            );
             if coord.pending_sync_auto_seal.is_none() {
                 coord.last_error = None;
             }
@@ -4877,6 +4901,38 @@ impl Database {
             config.overlay_budget_bytes,
         );
 
+        // Milestone 57: Auto-load matching `<db_path>.lidx` (or `ETHREXDB_LIDX_PATH`) unless
+        // disabled via `ETHREXDB_LIDX=0`. Fails closed silently on missing/stale/corrupt sidecars.
+        let lidx_disabled = std::env::var("ETHREXDB_LIDX")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"));
+        if !lidx_disabled {
+            let candidate_path: Option<PathBuf> = std::env::var("ETHREXDB_LIDX_PATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .or_else(|| store.backing_path().map(default_lidx_path));
+            if let Some(lidx_path) = candidate_path {
+                let t0 = std::time::Instant::now();
+                let expected_id = LeafDirIdentity::from_root_page(&winner);
+                if let Ok(Some(dir)) = LeafDirectory::load_from_path(&lidx_path, expected_id) {
+                    let leaves = dir.leaf_count();
+                    let multi = dir.multi_owner_count();
+                    let ram_mb = dir.memory_bytes() as f64 / (1024.0 * 1024.0);
+                    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    ring.set_leaf_dir(Some(Arc::new(PublishedLeafDir::new(Arc::new(dir)))));
+                    eprintln!(
+                        "[ethrexdb] lidx_loaded=true path={} leaves={} multi_owners={} ram_mb={:.2} load_ms={:.2}",
+                        lidx_path.display(),
+                        leaves,
+                        multi,
+                        ram_mb,
+                        load_ms,
+                    );
+                }
+            }
+        }
+
         let ckpt = CheckpointState {
             db_uuid: winner.db_uuid,
             genesis_hash: winner.genesis_hash,
@@ -5209,6 +5265,106 @@ impl Database {
         (**self.inner.storage_filter.load())
             .as_ref()
             .map(|f| f.stats())
+    }
+
+    /// Milestone 57: Build and atomically attach a compact 1-hop `.lidx` [`LeafDirectory`] from
+    /// the current durable `physical_root`'s `L1` branches (ZERO `L0` leaf reads!).
+    pub fn build_leaf_directory(&self) -> Result<LeafDirStats> {
+        let ckpt = self.inner.checkpoint_lock.lock().unwrap();
+        let disk = Arc::clone(&self.inner.ring.load().disk);
+        let identity = LeafDirIdentity {
+            db_uuid: ckpt.db_uuid,
+            state_root: disk.block.state_root,
+            block_hash: disk.block.hash,
+            snapshot_gen: disk.generation,
+            physical_root: disk.physical_root,
+            next_id: disk.next_id,
+        };
+        let dir = LeafDirectory::build_from_physical_root(
+            identity,
+            self.inner.store.as_ref(),
+            Some(&self.inner.cache),
+        )?;
+        let stats = dir.stats(0);
+        let attached = Arc::new(PublishedLeafDir::new(Arc::new(dir)));
+        {
+            let _pub_guard = self.inner.lock_pub()?;
+            self.inner.ring.set_leaf_dir(Some(attached));
+        }
+        drop(ckpt);
+        Ok(stats)
+    }
+
+    /// Persist the active [`LeafDirectory`] atomically to `path` via an exclusively created
+    /// same-directory temporary file + `sync_all` + `rename` + parent-dir fsync.
+    ///
+    /// Returns `Ok(true)` if saved, or `Ok(false)` if no directory is attached OR if checkpoints
+    /// have advanced the durable head past the directory's `snapshot_gen` (preventing writing a
+    /// sidecar that would be rejected immediately on reopen; call `build_leaf_directory()` first
+    /// to refresh it for the current head).
+    pub fn save_leaf_directory(&self, path: &Path) -> Result<bool> {
+        let _ckpt = self.inner.checkpoint_lock.lock().unwrap();
+        let pub_snap = self.inner.ring.load();
+        let Some(ref pld) = pub_snap.lidx else {
+            return Ok(false);
+        };
+        if pld.dir.snapshot_gen() != pub_snap.disk.generation
+            || pld.dir.base_physical_root() != pub_snap.disk.physical_root
+        {
+            return Ok(false);
+        }
+        pld.dir.save_to_path(path)?;
+        Ok(true)
+    }
+
+    /// Load and strictly verify a sidecar `.lidx` file against the database's exact durable head
+    /// `(db_uuid, state_root, block_hash, generation, physical_root, next_id)`. Fails closed
+    /// (`Ok(None)`) on missing/corrupt/stale files without attaching.
+    pub fn load_leaf_directory(&self, path: &Path) -> Result<Option<LeafDirStats>> {
+        let ckpt = self.inner.checkpoint_lock.lock().unwrap();
+        let disk = Arc::clone(&self.inner.ring.load().disk);
+        let identity = LeafDirIdentity {
+            db_uuid: ckpt.db_uuid,
+            state_root: disk.block.state_root,
+            block_hash: disk.block.hash,
+            snapshot_gen: disk.generation,
+            physical_root: disk.physical_root,
+            next_id: disk.next_id,
+        };
+        let loaded = LeafDirectory::load_from_path(path, identity)?;
+        match loaded {
+            Some(dir) => {
+                let stats = dir.stats(0);
+                let attached = Arc::new(PublishedLeafDir::new(Arc::new(dir)));
+                {
+                    let _pub_guard = self.inner.lock_pub()?;
+                    self.inner.ring.set_leaf_dir(Some(attached));
+                }
+                drop(ckpt);
+                Ok(Some(stats))
+            }
+            None => {
+                drop(ckpt);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Detach any active [`LeafDirectory`] (freeing its RAM once active snapshots drop).
+    pub fn clear_leaf_directory(&self) {
+        if let Ok(_pub_guard) = self.inner.lock_pub() {
+            self.inner.ring.set_leaf_dir(None);
+        }
+    }
+
+    /// Telemetry and shape snapshot for the currently attached [`LeafDirectory`] (`None` if inactive).
+    pub fn leaf_directory_stats(&self) -> Option<LeafDirStats> {
+        self.inner
+            .ring
+            .load()
+            .lidx
+            .as_ref()
+            .map(|pld| pld.dir.stats(pld.retired.len()))
     }
 
     /// Return the per-shard Ribbon row counts for the active `StorageSlotFilter` (`None` if
@@ -8792,13 +8948,14 @@ impl ReadSnapshot {
             return Ok(hit);
         }
         let key = DbKey::flat_account(a);
-        let decoded = tree::point_get_with_jump(
+        let decoded = tree::point_get_with_jump_and_lidx(
             self.published.disk.physical_root,
             self.published.disk.next_id,
             &key,
             self.store.as_ref(),
             &self.cache,
             self.jump_table.as_deref(),
+            self.published.lidx.as_deref(),
             |opt| match opt {
                 Some(bytes) => FlatAccountRow::decode_for_format(bytes, self.is_format_v6())
                     .map(Some)
@@ -8842,13 +8999,14 @@ impl ReadSnapshot {
             }
         }
         let key = DbKey::flat_account(a);
-        let decoded = tree::point_get_with_jump(
+        let decoded = tree::point_get_with_jump_and_lidx(
             self.published.disk.physical_root,
             self.published.disk.next_id,
             &key,
             self.store.as_ref(),
             &self.cache,
             self.jump_table.as_deref(),
+            self.published.lidx.as_deref(),
             |opt| match opt {
                 Some(bytes) => FlatAccountRow::decode_for_format(bytes, self.is_format_v6())
                     .map(Some)
@@ -8932,13 +9090,14 @@ impl ReadSnapshot {
                         return Ok(hit);
                     }
                     let key = DbKey::flat_storage(a, s);
-                    let row = tree::point_get_with_jump(
+                    let row = tree::point_get_with_jump_and_lidx(
                         self.published.disk.physical_root,
                         self.published.disk.next_id,
                         &key,
                         self.store.as_ref(),
                         &self.cache,
                         self.jump_table.as_deref(),
+                        self.published.lidx.as_deref(),
                         |opt| match opt {
                             Some(bytes) => FlatStorageRow::decode(bytes)
                                 .map(Some)
@@ -8964,7 +9123,7 @@ impl ReadSnapshot {
                 // contracts, or 1 single ascending `io_uring_enter` round across 2 pages!).
                 let acct_key = DbKey::flat_account(a);
                 let slot_key = DbKey::flat_storage(a, s);
-                let (acct_tree_res, slot_tree_res) = tree::point_get_pair_with_jump(
+                let (acct_tree_res, slot_tree_res) = tree::point_get_pair_with_jump_and_lidx(
                     self.published.disk.physical_root,
                     self.published.disk.next_id,
                     &acct_key,
@@ -8972,6 +9131,7 @@ impl ReadSnapshot {
                     self.store.as_ref(),
                     &self.cache,
                     self.jump_table.as_deref(),
+                    self.published.lidx.as_deref(),
                     |opt| match opt {
                         Some(bytes) => FlatAccountRow::decode_for_format(bytes, self.is_format_v6())
                             .map(Some)
@@ -9185,13 +9345,14 @@ impl ReadSnapshot {
             return (out, TraversalStats::default());
         }
 
-        let stats = tree::multi_get_with_jump(
+        let stats = tree::multi_get_with_jump_and_lidx(
             self.published.disk.physical_root,
             self.published.disk.next_id,
             &disk_keys,
             self.store.as_ref(),
             &self.cache,
             self.jump_table.as_deref(),
+            self.published.lidx.as_deref(),
             |disk_idx, res| {
                 let (pos, acct) = disk_positions[disk_idx];
                 out[pos] = match res {
@@ -9396,7 +9557,10 @@ impl ReadSnapshot {
         let mut stats = TraversalStats::default();
         if !disk_keys.is_empty() {
             let mut fast_wave_ok = false;
-            if disk_keys.len() >= 32 && self.cache.capacity_frames() > 0 {
+            if self.published.lidx.is_none()
+                && disk_keys.len() >= 32
+                && self.cache.capacity_frames() > 0
+            {
                 let phys_root = self.published.disk.physical_root;
                 let next_id = self.published.disk.next_id;
                 let store = self.store.as_ref();
@@ -9510,13 +9674,14 @@ impl ReadSnapshot {
             }
 
             if !fast_wave_ok {
-                stats = tree::multi_get_with_jump(
+                stats = tree::multi_get_with_jump_and_lidx(
                     self.published.disk.physical_root,
                     self.published.disk.next_id,
                     &disk_keys,
                     self.store.as_ref(),
                     &self.cache,
                     self.jump_table.as_deref(),
+                    self.published.lidx.as_deref(),
                     |disk_idx, res| {
                         if is_acct_idx[disk_idx] {
                             let acct = acct_at_idx[disk_idx];
@@ -9771,13 +9936,14 @@ impl ReadSnapshot {
         let stats = if disk_keys.is_empty() {
             TraversalStats::default()
         } else {
-            tree::multi_get_with_jump(
+            tree::multi_get_with_jump_and_lidx(
                 self.published.disk.physical_root,
                 self.published.disk.next_id,
                 &disk_keys,
                 self.store.as_ref(),
                 &self.cache,
                 self.jump_table.as_deref(),
+                self.published.lidx.as_deref(),
                 |disk_idx, res| {
                     if is_owner_idx[disk_idx] {
                         let owner = owner_at_idx[disk_idx];
@@ -10912,13 +11078,14 @@ impl ParentStateView for ReadSnapshot {
         }
         if !disk_keys.is_empty() {
             let mut first_err: Option<DiffError> = None;
-            let _ = tree::multi_get_with_jump(
+            let _ = tree::multi_get_with_jump_and_lidx(
                 self.published.disk.physical_root,
                 self.published.disk.next_id,
                 &disk_keys,
                 self.store.as_ref(),
                 &self.cache,
                 self.jump_table.as_deref(),
+                self.published.lidx.as_deref(),
                 |disk_idx, res| {
                     if first_err.is_some() {
                         return;

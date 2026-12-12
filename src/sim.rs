@@ -1285,6 +1285,14 @@ fn run_vopr_seed_inline_merkle(
                 }
                 stats.sflt_checks += 1;
             }
+            // Milestone 57: Periodically build/refresh live 1-hop `.lidx` (`LeafDirectory`) inside
+            // VOPR so subsequent commits, checkpoints (retiring leaves!), rollbacks, compactions,
+            // and MVCC readers continuously fuzz-test `.lidx` soundness against the oracle!
+            if rng.gen_bool(1, 3) {
+                let _ = db
+                    .build_leaf_directory()
+                    .map_err(|e| format!("{ctx}: build_leaf_directory failed: {e}"))?;
+            }
         } else if action < 83 {
             // === ACTION 4: Live online compaction under a pinned MVCC snapshot ===
             let pinned_world = history.last().unwrap().clone();

@@ -3,7 +3,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -24,6 +24,7 @@ use crate::page::{AlignedPage, PAGE_SIZE, PageId};
 /// Portable POSIX positional-I/O backend using `pread`/`pwrite` and exclusive `flock`.
 pub struct PosixFileStore {
     file: File,
+    path: PathBuf,
     instance_id: u64,
     logical_len: AtomicU64,
     prealloc_len: AtomicU64,
@@ -45,6 +46,7 @@ impl PosixFileStore {
         sync_parent_dir(path)?;
         Ok(Self {
             file,
+            path: path.to_path_buf(),
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(0),
             prealloc_len: AtomicU64::new(0),
@@ -75,6 +77,7 @@ impl PosixFileStore {
         lock_exclusive(&file)?;
         let store = Self {
             file,
+            path: path.to_path_buf(),
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(0),
             prealloc_len: AtomicU64::new(0),
@@ -93,11 +96,30 @@ impl PosixFileStore {
 
     /// Open an existing database file (never creates or truncates) under exclusive `flock`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, IoError> {
+        let path = path.as_ref();
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         lock_exclusive(&file)?;
         let cur_len = file.metadata()?.len();
         Ok(Self {
             file,
+            path: path.to_path_buf(),
+            instance_id: next_instance_id(),
+            logical_len: AtomicU64::new(cur_len),
+            prealloc_len: AtomicU64::new(cur_len),
+            telemetry: IoTelemetry::default(),
+            frame_pool: ArcSwapOption::empty(),
+        })
+    }
+
+    /// Open an existing database file strictly read-only (zero writes, no exclusive flock),
+    /// suitable for offline read-only sidecar builders like `ethrexdb-lidx`.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, IoError> {
+        let path = path.as_ref();
+        let file = OpenOptions::new().read(true).open(path)?;
+        let cur_len = file.metadata()?.len();
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(cur_len),
             prealloc_len: AtomicU64::new(cur_len),
@@ -341,5 +363,9 @@ impl PageStore for PosixFileStore {
 
     fn detach_frame_pool(&self) {
         self.frame_pool.store(None);
+    }
+
+    fn backing_path(&self) -> Option<&Path> {
+        Some(&self.path)
     }
 }

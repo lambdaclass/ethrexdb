@@ -14,6 +14,7 @@ pub mod hot_subtree_cache;
 pub mod io;
 pub mod keccak_simd;
 pub mod key;
+pub mod leaf_dir;
 pub mod merkle_v2;
 pub mod page;
 pub mod ring;
@@ -61,6 +62,11 @@ pub use keccak_simd::{keccak256_batch, simd_keccak_lanes};
 pub use key::{
     AccountHash, CompactAnchorPrefix, CompactPath, DbKey, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256,
     KeyError, KeyTag, NibblePath, SlotHash, U256, hash_address, hash_slot, keccak256,
+};
+pub use leaf_dir::{
+    CompactLeafEntry, LIDX_MAGIC_V1, LIDX_VERSION_V1, LeafDirError, LeafDirIdentity, LeafDirStats,
+    LeafDirectory, MAX_RETIRED_LEAVES, MultiOwnerSpan, PublishedLeafDir, RetiredLeafSet,
+    default_lidx_path,
 };
 pub use merkle_v2::{
     AccountProofV2, ProofError, StorageProofV2, V2DeepAnchorStats, verify_mpt_proof,

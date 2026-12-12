@@ -2488,6 +2488,11 @@ impl<'a> KvPageView<'a> {
     }
 
     #[inline]
+    pub fn is_leaf(&self) -> bool {
+        matches!(self.header.kind, PageKind::Data | PageKind::DataV5)
+    }
+
+    #[inline]
     fn slot_v5_meta_fast(&self, idx: usize) -> (usize, u8, u8) {
         let b = &self.page.0;
         let slot_off = self.dir_start + idx * DATA_V5_SLOT_BYTES;

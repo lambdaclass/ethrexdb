@@ -863,14 +863,14 @@ pub fn lookup_state_anchor_in_overlays(
     lookup_state_anchor_in_overlays_with_bloom(overlays, None, prefix)
 }
 
-/// Cumulative-Bloom + per-layer-Bloom gated state anchor lookup: ~1.5 ns negative skip across ALL
-/// `N_overlays` layers (eliminating the `O(N_overlays)` HashMap storm!).
+/// Cumulative-Bloom + per-layer-Bloom gated zero-copy state anchor lookup (`OverlayHit<&[u8]>`),
+/// eliminating `Vec<u8>` heap allocations + memcpy on every overlay anchor decode!
 #[inline]
-pub fn lookup_state_anchor_in_overlays_with_bloom(
-    overlays: &[Arc<CommitOverlay>],
+pub fn lookup_state_anchor_in_overlays_with_bloom_ref<'a>(
+    overlays: &'a [Arc<CommitOverlay>],
     cumulative_bloom: Option<&OverlayBloom>,
     prefix: &NibblePath,
-) -> OverlayHit<Vec<u8>> {
+) -> OverlayHit<&'a [u8]> {
     if overlays.is_empty() {
         return OverlayHit::Fallthrough;
     }
@@ -883,10 +883,24 @@ pub fn lookup_state_anchor_in_overlays_with_bloom(
         if layer.bloom.might_contain_state_anchor(prefix)
             && let Some(val) = layer.state_anchors.get(prefix)
         {
-            return OverlayHit::Resolved(val.clone());
+            return OverlayHit::Resolved(val.as_deref());
         }
     }
     OverlayHit::Fallthrough
+}
+
+/// Cumulative-Bloom + per-layer-Bloom gated state anchor lookup: ~1.5 ns negative skip across ALL
+/// `N_overlays` layers (eliminating the `O(N_overlays)` HashMap storm!).
+#[inline]
+pub fn lookup_state_anchor_in_overlays_with_bloom(
+    overlays: &[Arc<CommitOverlay>],
+    cumulative_bloom: Option<&OverlayBloom>,
+    prefix: &NibblePath,
+) -> OverlayHit<Vec<u8>> {
+    match lookup_state_anchor_in_overlays_with_bloom_ref(overlays, cumulative_bloom, prefix) {
+        OverlayHit::Resolved(opt) => OverlayHit::Resolved(opt.map(|b| b.to_vec())),
+        OverlayHit::Fallthrough => OverlayHit::Fallthrough,
+    }
 }
 
 /// Resolve a Format v2–v4 storage inline-Merkle anchor in overlays (respecting wipe barriers,
@@ -900,15 +914,15 @@ pub fn lookup_storage_anchor_in_overlays(
     lookup_storage_anchor_in_overlays_with_bloom(overlays, None, account, prefix)
 }
 
-/// Cumulative-Bloom + per-layer-Bloom gated storage anchor lookup: ~2 ns negative skip across ALL
-/// `N_overlays` layers while strictly preserving wipe/account-delete barriers!
+/// Cumulative-Bloom + per-layer-Bloom gated zero-copy storage anchor lookup (`OverlayHit<&[u8]>`),
+/// preserving wipe/account-delete barriers with zero `Vec<u8>` allocations!
 #[inline]
-pub fn lookup_storage_anchor_in_overlays_with_bloom(
-    overlays: &[Arc<CommitOverlay>],
+pub fn lookup_storage_anchor_in_overlays_with_bloom_ref<'a>(
+    overlays: &'a [Arc<CommitOverlay>],
     cumulative_bloom: Option<&OverlayBloom>,
     account: AccountHash,
     prefix: &NibblePath,
-) -> OverlayHit<Vec<u8>> {
+) -> OverlayHit<&'a [u8]> {
     if overlays.is_empty() {
         return OverlayHit::Fallthrough;
     }
@@ -922,7 +936,7 @@ pub fn lookup_storage_anchor_in_overlays_with_bloom(
         if layer.bloom.might_contain_storage_anchor(account, prefix)
             && let Some(val) = layer.storage_anchors.get(&(account, *prefix))
         {
-            return OverlayHit::Resolved(val.clone());
+            return OverlayHit::Resolved(val.as_deref());
         }
         if layer.bloom.might_contain_wiped(account)
             && (layer.wiped_owners.contains_key(&account)
@@ -932,6 +946,26 @@ pub fn lookup_storage_anchor_in_overlays_with_bloom(
         }
     }
     OverlayHit::Fallthrough
+}
+
+/// Cumulative-Bloom + per-layer-Bloom gated storage anchor lookup: ~2 ns negative skip across ALL
+/// `N_overlays` layers while strictly preserving wipe/account-delete barriers!
+#[inline]
+pub fn lookup_storage_anchor_in_overlays_with_bloom(
+    overlays: &[Arc<CommitOverlay>],
+    cumulative_bloom: Option<&OverlayBloom>,
+    account: AccountHash,
+    prefix: &NibblePath,
+) -> OverlayHit<Vec<u8>> {
+    match lookup_storage_anchor_in_overlays_with_bloom_ref(
+        overlays,
+        cumulative_bloom,
+        account,
+        prefix,
+    ) {
+        OverlayHit::Resolved(opt) => OverlayHit::Resolved(opt.map(|b| b.to_vec())),
+        OverlayHit::Fallthrough => OverlayHit::Fallthrough,
+    }
 }
 
 /// Format v6 cumulative-Bloom + per-layer-Bloom gated lookup for co-located leaf-split state

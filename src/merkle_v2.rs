@@ -2364,6 +2364,11 @@ struct HotContractPinTable {
     pinned: HashSet<AccountHash, FastBuildHasher>,
     deep_pinned: HashSet<AccountHash, FastBuildHasher>,
     touches: HashMap<AccountHash, u32, FastBuildHasher>,
+    /// Milestone 35: Monotonic lower-bound cache of minimum touch counts in `pinned` and
+    /// `deep_pinned`, turning hot-path `record_touch` eviction checks from O(512)/O(64)
+    /// HashMap scans into a single O(1) integer comparison!
+    min_pinned_touches: u32,
+    min_deep_pinned_touches: u32,
     /// Set whenever a contract is evicted from `pinned` or demoted from `deep_pinned` so the
     /// next checkpoint's `epoch_gate.write()` barrier runs a single exact `pinned_shards` prune
     /// pass (eliminating any late-inserter race) while steady checkpoints with zero evictions
@@ -2379,6 +2384,8 @@ impl HotContractPinTable {
             pinned: HashSet::with_hasher(FastBuildHasher),
             deep_pinned: HashSet::with_hasher(FastBuildHasher),
             touches: HashMap::with_hasher(FastBuildHasher),
+            min_pinned_touches: 0,
+            min_deep_pinned_touches: 0,
             needs_prune: false,
         }
     }
@@ -2411,6 +2418,8 @@ impl HotContractPinTable {
                     *v >>= 1;
                     *v > 0 || self.pinned.contains(k)
                 });
+                self.min_pinned_touches >>= 1;
+                self.min_deep_pinned_touches >>= 1;
             }
             let e = self.touches.entry(acct).or_insert(0);
             *e = e.saturating_add(1);
@@ -2420,11 +2429,17 @@ impl HotContractPinTable {
         let mut evicted_pinned = None;
         let mut demoted_deep = None;
 
-        // Tier 1: Promote into `pinned` (`D = 0..=2`, up to `max_pinned = 256`).
+        // Tier 1: Promote into `pinned` (`D = 0..=2`, up to `max_pinned = 256..512`).
         if !self.pinned.contains(&acct) && count >= HOT_PINNED_PROMOTE_TOUCHES {
             if self.pinned.len() < self.max_pinned {
                 self.pinned.insert(acct);
-            } else {
+                self.min_pinned_touches = self.min_pinned_touches.min(count);
+            } else if count
+                >= self
+                    .min_pinned_touches
+                    .saturating_mul(2)
+                    .max(HOT_PINNED_PROMOTE_TOUCHES)
+            {
                 let mut coldest: Option<(AccountHash, u32)> = None;
                 for &p in &self.pinned {
                     let pt = self.touches.get(&p).copied().unwrap_or(0);
@@ -2432,18 +2447,23 @@ impl HotContractPinTable {
                         coldest = Some((p, pt));
                     }
                 }
-                if let Some((victim, victim_touches)) = coldest
-                    && count >= victim_touches.saturating_mul(2).max(HOT_PINNED_PROMOTE_TOUCHES)
-                {
-                    self.pinned.remove(&victim);
-                    self.deep_pinned.remove(&victim);
-                    self.pinned.insert(acct);
-                    evicted_pinned = Some(victim);
+                if let Some((victim, victim_touches)) = coldest {
+                    if count >= victim_touches.saturating_mul(2).max(HOT_PINNED_PROMOTE_TOUCHES) {
+                        self.pinned.remove(&victim);
+                        if self.deep_pinned.remove(&victim) {
+                            self.min_deep_pinned_touches = 0;
+                        }
+                        self.pinned.insert(acct);
+                        self.min_pinned_touches = 0;
+                        evicted_pinned = Some(victim);
+                    } else {
+                        self.min_pinned_touches = victim_touches;
+                    }
                 }
             }
         }
 
-        // Tier 2 (Milestone 19 #2): Promote top-32 hottest contracts into `deep_pinned` (`D = 0..=3`).
+        // Tier 2 (Milestone 19 #2): Promote top-32..64 hottest contracts into `deep_pinned` (`D = 0..=3`).
         if self.max_deep_pinned > 0
             && self.pinned.contains(&acct)
             && !self.deep_pinned.contains(&acct)
@@ -2451,7 +2471,13 @@ impl HotContractPinTable {
         {
             if self.deep_pinned.len() < self.max_deep_pinned {
                 self.deep_pinned.insert(acct);
-            } else {
+                self.min_deep_pinned_touches = self.min_deep_pinned_touches.min(count);
+            } else if count
+                >= self
+                    .min_deep_pinned_touches
+                    .saturating_mul(2)
+                    .max(HOT_PINNED_DEEP_PROMOTE_TOUCHES)
+            {
                 let mut coldest: Option<(AccountHash, u32)> = None;
                 for &p in &self.deep_pinned {
                     let pt = self.touches.get(&p).copied().unwrap_or(0);
@@ -2459,15 +2485,19 @@ impl HotContractPinTable {
                         coldest = Some((p, pt));
                     }
                 }
-                if let Some((victim, victim_touches)) = coldest
-                    && count
+                if let Some((victim, victim_touches)) = coldest {
+                    if count
                         >= victim_touches
                             .saturating_mul(2)
                             .max(HOT_PINNED_DEEP_PROMOTE_TOUCHES)
-                {
-                    self.deep_pinned.remove(&victim);
-                    self.deep_pinned.insert(acct);
-                    demoted_deep = Some(victim);
+                    {
+                        self.deep_pinned.remove(&victim);
+                        self.deep_pinned.insert(acct);
+                        self.min_deep_pinned_touches = 0;
+                        demoted_deep = Some(victim);
+                    } else {
+                        self.min_deep_pinned_touches = victim_touches;
+                    }
                 }
             }
         }
@@ -2928,7 +2958,28 @@ impl V2DeepAnchorCache {
         if let Some(ref hit) = res {
             self.core.storage_hits.inc();
             if active_seq == want && prefix.len() <= HOT_PINNED_DEEP_DEPTH {
-                self.maybe_promote_hot_contract(acct, prefix, hit.0, &hit.1);
+                // Milestone 35: When the pinned tier is already at `max_pinned_entries`, sample
+                // promotion via thread-local counter (1/64 hits, zero cross-core atomic traffic)
+                // instead of contending on global `pinned_table.write()` on every single read!
+                let should_promote = if self.core.pinned_entry_count.load(Ordering::Relaxed)
+                    >= self.core.max_pinned_entries
+                {
+                    std::thread_local! {
+                        static PROMO_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+                    }
+                    PROMO_TICK.with(|c| {
+                        let t = c.get().wrapping_add(1);
+                        c.set(t);
+                        let b = acct.0.as_bytes();
+                        let salt = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        ((t.wrapping_mul(0x9e37_79b9) ^ salt) & 63) == 0
+                    })
+                } else {
+                    true
+                };
+                if should_promote {
+                    self.maybe_promote_hot_contract(acct, prefix, hit.0, &hit.1);
+                }
             }
         } else {
             self.core.storage_misses.inc();
@@ -3222,6 +3273,8 @@ impl V2DeepAnchorCache {
                     ptable.deep_pinned.remove(wiped);
                     ptable.touches.remove(wiped);
                 }
+                ptable.min_pinned_touches = 0;
+                ptable.min_deep_pinned_touches = 0;
             }
 
             // P0 coherence invariant: every entry in `pinned_shards` MUST belong to a contract

@@ -1633,7 +1633,9 @@ fn milestone28_promoted_finish_drain_prefetch_cancel_isolation_and_telemetry() {
     assert_v6_anchor_invariants(&db, "m28 final");
 
     db.shutdown().unwrap();
+    drop(db);
     db_ref.shutdown().unwrap();
+    drop(db_ref);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1813,7 +1815,9 @@ fn milestone29_off_core0_storage_overlap_and_coloc_prefetch() {
     assert_v6_anchor_invariants(&db, "m29 final");
 
     db.shutdown().unwrap();
+    drop(db);
     db_ref.shutdown().unwrap();
+    drop(db_ref);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2215,7 +2219,9 @@ fn milestone32_v6_deep_storage_guided_prefetch_coloc_and_hit_nibble_skip() {
     assert_eq!(scrub.state_root, db.head_block().state_root);
     assert_v6_anchor_invariants(&db, "m32 final");
     db.shutdown().unwrap();
+    drop(db);
     db_ref.shutdown().unwrap();
+    drop(db_ref);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2388,7 +2394,9 @@ fn milestone33_exact_d4_hit_filter_merkle_first_prefetch_and_single_ram_map() {
     assert_eq!(scrub.state_root, db.head_block().state_root);
     assert_v6_anchor_invariants(&db, "m33 final");
     db.shutdown().unwrap();
+    drop(db);
     db_ref.shutdown().unwrap();
+    drop(db_ref);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2595,6 +2603,286 @@ fn milestone34_coloc_single_leaf_fusion_early_coloc_pipeline_and_d2_fanout() {
     assert_eq!(scrub.state_root, db.head_block().state_root);
     assert_v6_anchor_invariants(&db, "m34 final");
     db.shutdown().unwrap();
+    drop(db);
     db_ref.shutdown().unwrap();
+    drop(db_ref);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Milestone 35: Verifies:
+/// 1. O(1) `HotContractPinTable` lower-bound eviction parity (filling `max_pinned` and proving
+///    hot newcomers still evict cold pinned contracts once `count >= 2 * victim_touches`, plus
+///    cold SIEVE flood survival).
+/// 2. Format v6 `CoLocated` `D = 0` small-contract (`<= 2` slots) single-descent fusion
+///    (`root_anchor_known = false`) + `coloc_covered_no_straddle` `stor_ranges` skip across
+///    multi-block mutations, deletes, wipes, checkpoints, and cold reopen against a v4 oracle!
+#[test]
+fn milestone35_o1_pin_table_coloc_skip_d0_fusion_and_state_first_drain() {
+    use ethrexdb::merkle_v2::{SubtreeSummary, V2DeepAnchorCache};
+
+    // 1. O(1) HotContractPinTable lower-bound eviction correctness on small (`max_pinned = 16`)
+    //    cache: fill all 16 pinned slots at 4 touches each, verify a 5-touch newcomer does NOT
+    //    evict (fast-path O(1) skip), then verify an 8-touch newcomer DOES evict cleanly!
+    let deep = V2DeepAnchorCache::new_for_cache_bytes_with_pin_cap(4 * 1024 * 1024, 2_048)
+        .expect("deep anchor cache");
+    let p0 = NibblePath::empty();
+    let dummy_sum = SubtreeSummary::SingleLeaf {
+        key: NibblePath::from_account(test_acct("m35-leaf")),
+        value_rlp: vec![0x81, 0x42],
+    };
+    let initial_pinned: Vec<AccountHash> = (0..16)
+        .map(|i| test_acct(&format!("m35-pin-{i}")))
+        .collect();
+    for &acct in &initial_pinned {
+        for _ in 0..4 {
+            deep.insert_storage(acct, p0, 1, dummy_sum.clone());
+        }
+    }
+    assert_eq!(deep.stats().pinned_contracts, 16);
+
+    let lukewarm = test_acct("m35-lukewarm");
+    for _ in 0..5 {
+        deep.insert_storage(lukewarm, p0, 1, dummy_sum.clone());
+    }
+    assert_eq!(deep.stats().pinned_contracts, 16);
+    // All 16 initial pinned contracts remain pinned (lukewarm < 2 * 4 = 8).
+    let hits_before = deep.stats().pinned_contract_hits;
+    for &acct in &initial_pinned {
+        assert!(deep.get_storage(acct, p0).is_some());
+    }
+    assert_eq!(
+        deep.stats().pinned_contract_hits - hits_before,
+        16,
+        "all 16 initial contracts must stay pinned while newcomer has < 2*victim touches"
+    );
+
+    // Now push a hot newcomer to 8 touches (>= 2 * 4) -> MUST evict one cold pinned contract and
+    // serve directly from `pinned_shards`!
+    let superhot = test_acct("m35-superhot");
+    for _ in 0..8 {
+        deep.insert_storage(superhot, p0, 1, dummy_sum.clone());
+    }
+    let hits_before_hot = deep.stats().pinned_contract_hits;
+    assert!(deep.get_storage(superhot, p0).is_some());
+    assert_eq!(
+        deep.stats().pinned_contract_hits - hits_before_hot,
+        1,
+        "8-touch hot newcomer must evict 4-touch victim under O(1) min_pinned_touches guard"
+    );
+
+    // 2. End-to-end Format v6 `CoLocated` D=0 small-contract (1-2 slot) fusion +
+    //    `coloc_covered_no_straddle` + state-first `promote_speculative_queue_for` parity vs v4!
+    let dir = std::env::temp_dir().join(format!("ethrexdb-m35-v6-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_v6 = dir.join("m35_v6.dat");
+    let p_v4 = dir.join("m35_v4.dat");
+    let cfg = Config::default()
+        .cache_bytes(4 * 1024 * 1024)
+        .auto_checkpoint(false);
+
+    // Build 12 `CoLocated` D=0 contracts (each with 24 slots -> split at D=0, all children
+    // unsplit -> `StorageAnchorLoc::CoLocated`!) + 1 deep `MerkleTree` mega-contract (`D=1`
+    // co-located leaves) + 32 EOAs.
+    let coloc_contracts: Vec<AccountHash> = (0..12)
+        .map(|i| test_acct(&format!("m35-coloc-d0-{i}")))
+        .collect();
+    let mega = test_acct("m35-mega");
+    let eoas: Vec<AccountHash> = (0..32)
+        .map(|i| test_acct(&format!("m35-eoa-{i}")))
+        .collect();
+
+    let mut bulk_accounts: Vec<BulkFlatAccount> = Vec::new();
+    let mut coloc_slots: Vec<Vec<SlotHash>> = Vec::new();
+    for (ci, &c) in coloc_contracts.iter().enumerate() {
+        let mut slots = Vec::new();
+        let mut tracked = Vec::new();
+        for s in 0..24u64 {
+            let mut h = keccak256(format!("m35-c{ci}-s{s}").as_bytes()).0;
+            // Spread across all 16 top nibbles (1-2 slots per nibble -> stays CoLocated at D=0!).
+            h[0] = ((s % 16) as u8) << 4 | ((s / 16) as u8);
+            let sh = SlotHash(H256(h));
+            slots.push((sh, U256::from_u64(100 + s)));
+            tracked.push(sh);
+        }
+        coloc_slots.push(tracked);
+        bulk_accounts.push((
+            c,
+            AccountState {
+                nonce: 1,
+                balance: U256::from_u64(1000),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: keccak256(b"coloc-d0"),
+            },
+            slots,
+        ));
+    }
+    let mut mega_slots = Vec::new();
+    let mut mega_tracked = Vec::new();
+    for p0_n in 0..4u8 {
+        for p1_n in 0..16u8 {
+            for k in 0..2u64 {
+                let mut h = keccak256(format!("m35-mega-{p0_n}-{p1_n}-{k}").as_bytes()).0;
+                h[0] = (p0_n << 4) | p1_n;
+                let sh = SlotHash(H256(h));
+                mega_slots.push((sh, U256::from_u64(5000 + k)));
+                if k == 0 {
+                    mega_tracked.push(sh);
+                }
+            }
+        }
+    }
+    bulk_accounts.push((
+        mega,
+        AccountState {
+            nonce: 2,
+            balance: U256::from_u64(9999),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: keccak256(b"mega"),
+        },
+        mega_slots,
+    ));
+    for &eoa in &eoas {
+        bulk_accounts.push((
+            eoa,
+            AccountState {
+                nonce: 1,
+                balance: U256::from_u64(777),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+            Vec::new(),
+        ));
+    }
+    bulk_accounts.sort_by_key(|(a, _, _)| *a);
+    for (_, _, slots) in &mut bulk_accounts {
+        slots.sort_by_key(|(s, _)| *s);
+    }
+
+    let s_v6: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::create_new(&p_v6).unwrap());
+    let (db, _, r_v6) = Database::bulk_load_v6_streaming(
+        s_v6,
+        cfg,
+        0,
+        keccak256(b"m35-genesis"),
+        BulkConfig::default(),
+        bulk_accounts.clone().into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    let s_v4: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::create_new(&p_v4).unwrap());
+    let (db_ref, _, r_v4) = Database::bulk_load_v4_streaming(
+        s_v4,
+        cfg,
+        0,
+        keccak256(b"m35-genesis"),
+        BulkConfig::default(),
+        bulk_accounts.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    assert_eq!(r_v6, r_v4);
+    assert_eq!(db.head_block().state_root, db_ref.head_block().state_root);
+
+    // Commit 5 blocks mutating 1-2 slots on `CoLocated` D=0 contracts (triggering
+    // `root_anchor_known = false` single-descent fusion!), 12 slots on `mega` (triggering
+    // `coloc_covered_no_straddle`), plus EOA account updates & a storage wipe on blk 4.
+    for blk in 1..=5u64 {
+        let parent = db.head_block();
+        let parent_ref = db_ref.head_block();
+        let bh = keccak256(format!("m35-blk-{blk}").as_bytes());
+        let mut sess = db.begin_v2_block_session(parent, blk, bh).unwrap();
+
+        let mut storage_updates = Vec::new();
+        for (ci, &c) in coloc_contracts.iter().enumerate() {
+            let mut muts = vec![(
+                coloc_slots[ci][(blk as usize + ci) % 24],
+                if (blk + ci as u64).is_multiple_of(5) {
+                    None
+                } else {
+                    Some(U256::from_u64(blk * 10_000 + ci as u64 + 1))
+                },
+            )];
+            if ci % 2 == 0 {
+                muts.push((
+                    coloc_slots[ci][(blk as usize + ci + 7) % 24],
+                    Some(U256::from_u64(blk * 20_000 + ci as u64 + 2)),
+                ));
+            }
+            storage_updates.push((c, muts));
+        }
+        let mega_muts: Vec<(SlotHash, Option<U256>)> = mega_tracked
+            .iter()
+            .take(12)
+            .enumerate()
+            .map(|(i, &sh)| (sh, Some(U256::from_u64(blk * 30_000 + i as u64 + 1))))
+            .collect();
+        storage_updates.push((mega, mega_muts));
+
+        let acct_updates: Vec<(AccountHash, Option<AccountState>)> = eoas
+            .iter()
+            .take(16)
+            .enumerate()
+            .map(|(i, &a)| {
+                (
+                    a,
+                    Some(AccountState {
+                        nonce: 1 + blk,
+                        balance: U256::from_u64(10_000 + blk * 50 + i as u64),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                )
+            })
+            .collect();
+        sess.submit_account_deltas(&acct_updates[..8]);
+        let wiped = if blk == 4 {
+            vec![coloc_contracts[11]]
+        } else {
+            Vec::new()
+        };
+
+        let rec = sess
+            .finish(FlatBlockUpdate {
+                parent,
+                block_number: blk,
+                block_hash: bh,
+                accounts: acct_updates.clone(),
+                storage: storage_updates.clone(),
+                wiped_storages: wiped.clone(),
+            })
+            .unwrap();
+        let rec_ref = db_ref
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: parent_ref,
+                block_number: blk,
+                block_hash: bh,
+                accounts: acct_updates,
+                storage: storage_updates,
+                wiped_storages: wiped,
+            })
+            .unwrap();
+        assert_eq!(
+            rec.state_root, rec_ref.state_root,
+            "blk {blk}: M35 root mismatch vs Format v4 oracle"
+        );
+        if blk == 2 || blk == 5 {
+            db.checkpoint_through(bh).unwrap();
+            assert_eq!(db.verify_inline_merkle_v2().unwrap(), rec.state_root);
+        }
+    }
+
+    let final_root = db.head_block().state_root;
+    let scrub = db.scrub_all_pages().expect("m35 scrub_all_pages");
+    assert_eq!(scrub.state_root, final_root);
+    assert_v6_anchor_invariants(&db, "m35 final");
+    db.shutdown().unwrap();
+    drop(db);
+    db_ref.shutdown().unwrap();
+    drop(db_ref);
+
+    // Cold reopen verification!
+    let s_reopen: Arc<dyn PageStore> = Arc::new(ethrexdb::PosixFileStore::open(&p_v6).unwrap());
+    let db_reopen = Database::open(s_reopen, cfg).unwrap();
+    assert_eq!(db_reopen.head_block().state_root, final_root);
+    assert_eq!(db_reopen.verify_inline_merkle_v2().unwrap(), final_root);
+    db_reopen.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

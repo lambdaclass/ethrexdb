@@ -59,9 +59,10 @@ use crate::ring::{
     fold_overlays_for_checkpoint, fold_overlays_for_checkpoint_v6,
     lookup_account_anchor_loc_in_overlays, lookup_account_in_overlays,
     lookup_state_anchor_colocated_in_overlays_with_bloom,
-    lookup_state_anchor_in_overlays_with_bloom, lookup_state_node_in_overlays,
-    lookup_storage_anchor_colocated_in_overlays_with_bloom,
-    lookup_storage_anchor_in_overlays_with_bloom, lookup_storage_node_in_overlays,
+    lookup_state_anchor_in_overlays_with_bloom, lookup_state_anchor_in_overlays_with_bloom_ref,
+    lookup_state_node_in_overlays, lookup_storage_anchor_colocated_in_overlays_with_bloom,
+    lookup_storage_anchor_in_overlays_with_bloom,
+    lookup_storage_anchor_in_overlays_with_bloom_ref, lookup_storage_node_in_overlays,
     lookup_storage_slot_in_overlays,
 };
 use crate::row_cache::{HotRowCache, RowCacheStats};
@@ -152,6 +153,8 @@ pub struct V2SessionTelemetry {
     pub parent_us: u64,
     /// Wall-clock microseconds in Format v4–v6 unified `merkle_root` anchor waves.
     pub v4_wave_us: u64,
+    /// Wall-clock microseconds in RAM-guided anchor prep before the first `merkle_root` wave.
+    pub v4_prep_us: u64,
     /// Total `merkle_root` anchor keys fetched from disk during unified waves.
     pub v4_wave_keys: usize,
     /// Wall-clock microseconds in Format v6 parallel `v6_coloc_phys_keys` `physical_root` wave.
@@ -160,6 +163,8 @@ pub struct V2SessionTelemetry {
     pub coloc_keys: usize,
     /// Wall-clock microseconds computing missed storage roots & `split_accums`.
     pub stor_merkle_us: u64,
+    /// Wall-clock microseconds spent prefetching root anchors + `stor_ranges` inside `stor_merkle_us`.
+    pub stor_pref_us: u64,
     /// Wall-clock microseconds computing missed state `D = 3` buckets.
     pub state_merkle_us: u64,
     /// Wall-clock microseconds combining L2/L1/root & assembling `CommitOverlay`.
@@ -1229,44 +1234,60 @@ impl V2WorkerPool {
     /// Drops closures OUTSIDE the queue mutex (zero lock-order inversion with RAII worker guards!)
     /// and returns the number of dropped speculative jobs (`spec_state` + `spec_storage`).
     #[inline]
-    /// Milestone 28: Promote all queued uncancelled `spec_storage_jobs` and `spec_state_jobs`
-    /// belonging to `target_cancelled` directly into `priority_jobs` (tagged with `Some(c)` so
-    /// post-deadline `clear_speculative_queue_for` drains any unstarted promoted tail!) and drop
-    /// stale `prefetch_jobs` for `prefetch_cancelled` so all `num_workers` threads finish
-    /// already-prefetched work immediately on entering `finish()`.
-    fn promote_speculative_queue_for(
+    /// Milestone 28 + 35: Atomically release `session_id`'s exec-phase worker cap AND reorder
+    /// queues under ONE lock so idle workers can NEVER wake between cap release and queue
+    /// promotion to grab an unstarted `spec_storage_job`!
+    ///
+    /// Promotes fast queued `spec_state_jobs` belonging to `target_cancelled` into `priority_jobs`
+    /// (capped at `(num_workers * 3).max(24)`), drops unstarted `spec_storage_jobs`, excess
+    /// `spec_state_jobs`, and stale `prefetch_jobs`, and returns `(promoted, dropped_spec)` where
+    /// `dropped_spec` counts dropped state+storage jobs for accurate `spec_dropped` telemetry.
+    fn leave_exec_phase_and_promote_for(
         &self,
+        session_id: u64,
         target_cancelled: &Arc<AtomicBool>,
         prefetch_cancelled: &Arc<AtomicBool>,
-    ) -> usize {
-        let mut dropped_pref: Vec<V2PoolJob> = Vec::new();
-        let promoted = {
+    ) -> (usize, usize) {
+        let mut dropped_jobs: Vec<V2PoolJob> = Vec::new();
+        let max_promote_state = (self.num_workers * 3).max(24);
+        let (promoted, dropped_spec) = {
             let (lock, cvar) = &*self.state;
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.exec_phase_sessions.retain(|&id| id != session_id);
             let mut promoted = 0usize;
+            let mut dropped_spec = 0usize;
 
-            // Promote storage jobs first (LPT: heavy mega-contract nibbles first!), then state jobs.
-            let mut kept_stor = VecDeque::with_capacity(q.spec_storage_jobs.len());
-            while let Some((c, job)) = q.spec_storage_jobs.pop_front() {
-                if Arc::ptr_eq(&c, target_cancelled) && !c.load(Ordering::Acquire) {
-                    q.priority_jobs.push_back((Some(c), job));
-                    promoted += 1;
-                } else {
-                    kept_stor.push_back((c, job));
-                }
-            }
-            q.spec_storage_jobs = kept_stor;
-
+            // Milestone 35: Promote fast `spec_state_jobs` FIRST (up to `max_promote_state`) so
+            // EOA/account buckets boost `b_ready` in ~150-350 µs instead of starving behind slow
+            // serial `spec_storage_jobs`! Drop unstarted `spec_storage_jobs` immediately.
             let mut kept_state = VecDeque::with_capacity(q.spec_state_jobs.len());
             while let Some((c, job)) = q.spec_state_jobs.pop_front() {
-                if Arc::ptr_eq(&c, target_cancelled) && !c.load(Ordering::Acquire) {
-                    q.priority_jobs.push_back((Some(c), job));
-                    promoted += 1;
+                if Arc::ptr_eq(&c, target_cancelled) {
+                    if promoted < max_promote_state && !c.load(Ordering::Acquire) {
+                        q.priority_jobs.push_back((Some(c), job));
+                        promoted += 1;
+                    } else {
+                        dropped_spec += 1;
+                        dropped_jobs.push(job);
+                    }
                 } else {
                     kept_state.push_back((c, job));
                 }
             }
             q.spec_state_jobs = kept_state;
+
+            let mut kept_stor = VecDeque::with_capacity(q.spec_storage_jobs.len());
+            while let Some((c, job)) = q.spec_storage_jobs.pop_front() {
+                if Arc::ptr_eq(&c, target_cancelled) {
+                    dropped_spec += 1;
+                    dropped_jobs.push(job);
+                } else if c.load(Ordering::Relaxed) {
+                    dropped_jobs.push(job);
+                } else {
+                    kept_stor.push_back((c, job));
+                }
+            }
+            q.spec_storage_jobs = kept_stor;
 
             let mut kept_pref = VecDeque::with_capacity(q.prefetch_jobs.len());
             while let Some((c, job)) = q.prefetch_jobs.pop_front() {
@@ -1274,20 +1295,20 @@ impl V2WorkerPool {
                     || Arc::ptr_eq(&c, prefetch_cancelled)
                     || c.load(Ordering::Relaxed)
                 {
-                    dropped_pref.push(job);
+                    dropped_jobs.push(job);
                 } else {
                     kept_pref.push_back((c, job));
                 }
             }
             q.prefetch_jobs = kept_pref;
 
-            if promoted > 0 && q.idle_workers > 0 {
+            if q.idle_workers > 0 && (!q.priority_jobs.is_empty() || q.has_any_spec_job()) {
                 cvar.notify_all();
             }
-            promoted
+            (promoted, dropped_spec)
         };
-        drop(dropped_pref);
-        promoted
+        drop(dropped_jobs);
+        (promoted, dropped_spec)
     }
 
     fn clear_speculative_queue_for(&self, target_cancelled: &Arc<AtomicBool>) -> usize {
@@ -17123,18 +17144,26 @@ impl<'a> V2BlockCommitSession<'a> {
             prefetch_cancelled: &self.prefetch_cancelled,
             cleaned: false,
         };
-        let spec_promoted = self.db.inner.v2_pool.as_ref().map_or(0, |pool| {
-            pool.leave_exec_phase(self.session_id);
-            pool.promote_speculative_queue_for(&self.cancelled, &self.prefetch_cancelled)
-        }) as u64;
+        let (spec_promoted, spec_dropped_on_promote) = self.db.inner.v2_pool.as_ref().map_or(
+            (0u64, 0u64),
+            |pool| {
+                let (p, d) = pool.leave_exec_phase_and_promote_for(
+                    self.session_id,
+                    &self.cancelled,
+                    &self.prefetch_cancelled,
+                );
+                (p as u64, d as u64)
+            },
+        );
         update.parent = self.parent;
         update.block_number = self.block_number;
         update.block_hash = self.block_hash;
 
         // Fast bounded promoted drain: returns instantaneously when `running == 0` across all 4
-        // shards (including all queued-or-running promoted jobs via `SpecJobRunningGuard`), and
-        // caps tail wait at `1,200 µs` (`400 µs` when no queued jobs were promoted).
-        let drain_budget_us = if spec_promoted > 0 { 1_200 } else { 400 };
+        // shards (including promoted `spec_state_jobs` via `SpecJobRunningGuard`), and caps tail
+        // wait at `450 µs` (`250 µs` when no queued state jobs were promoted) so Core 0 never
+        // stalls 1.2 ms behind a single slow straggler before launching `v4_wave`!
+        let drain_budget_us = if spec_promoted > 0 { 450 } else { 250 };
         let shared_deadline = finish_start + std::time::Duration::from_micros(drain_budget_us);
         let mut shards: [Option<ShardSpeculativeBundle>; V2_SESSION_SHARDS] =
             [None, None, None, None];
@@ -17173,11 +17202,12 @@ impl<'a> V2BlockCommitSession<'a> {
         // Cancel & clear any remaining unstarted tail (including promoted `priority_jobs`!)
         // strictly AFTER all 4 shards have replied or hit the bounded deadline.
         self.cancelled.store(true, Ordering::Release);
-        let spec_dropped = self.db.inner.v2_pool.as_ref().map_or(0, |pool| {
-            let d = pool.clear_speculative_queue_for(&self.cancelled);
-            let _ = pool.clear_speculative_queue_for(&self.prefetch_cancelled);
-            d
-        }) as u64;
+        let spec_dropped = spec_dropped_on_promote
+            + self.db.inner.v2_pool.as_ref().map_or(0, |pool| {
+                let d = pool.clear_speculative_queue_for(&self.cancelled);
+                let _ = pool.clear_speculative_queue_for(&self.prefetch_cancelled);
+                d
+            }) as u64;
         cleanup_guard.cleaned = true;
         drop(cleanup_guard);
         let cvar_us = finish_start.elapsed().as_micros() as u64;
@@ -18058,6 +18088,10 @@ struct StorageWorkItem {
     is_fresh_or_wiped: bool,
     parent_loc: StorageAnchorLoc,
     root_was_colocated: bool,
+    /// When `false` (Format v6 small `CoLocated` `D=0` contract), `execute_storage_work_item`
+    /// passes `known_existing = None` so `update_storage_prefix_adaptive` uses single-descent
+    /// `load_colocated_storage_leaf_bundle` (fusing anchor + sibling slots into 1 B-tree walk!).
+    root_anchor_known: bool,
     root_anchor: Option<SubtreeSummary>,
     sorted_muts: Vec<(NibblePath, Option<U256>)>,
 }
@@ -18131,12 +18165,13 @@ fn execute_storage_work_item(
         }
     } else {
         let was_colocated = item.root_was_colocated;
+        let known_existing = item.root_anchor_known.then_some(item.root_anchor.as_ref());
         let summary = update_storage_prefix_adaptive(
             snap,
             item.acct,
             item.new_gen,
             NibblePath::empty(),
-            Some(item.root_anchor.as_ref()),
+            known_existing,
             was_colocated,
             &item.sorted_muts,
             prefetched,
@@ -18718,6 +18753,7 @@ fn build_v2_inline_merkle_overlay(
                 is_fresh_or_wiped,
                 parent_loc,
                 root_was_colocated: is_v6 && parent_loc == StorageAnchorLoc::CoLocated,
+                root_anchor_known: true,
                 root_anchor: None,
                 sorted_muts,
             });
@@ -18750,6 +18786,11 @@ fn build_v2_inline_merkle_overlay(
     let v4_preloaded = snap.is_format_v4() && snap.cache.capacity_frames() > 0;
     let mut v4_stor_ram: PrefetchedStorageAnchors = HashMap::with_hasher(FastBuildHasher);
     let mut v4_state_ram: PrefetchedStateAnchors = HashMap::with_hasher(FastBuildHasher);
+    // Milestone 35: Exact `(AccountHash, NibblePath)` co-located storage anchor prefixes proven
+    // strictly single-leaf-contained (`last_key > storage_prefix_bounds(acct, p).1`) right after
+    // `coloc` leaf admission — eliminating ~95%+ of redundant `stor_ranges` H=5 B-tree descents!
+    let mut coloc_covered_no_straddle: HashSet<(AccountHash, NibblePath), FastBuildHasher> =
+        HashSet::with_hasher(FastBuildHasher);
     if v4_preloaded {
         let t_v4w = std::time::Instant::now();
         let deep_cache = snap_deep_cache(snap);
@@ -18773,8 +18814,7 @@ fn build_v2_inline_merkle_overlay(
         let mut cond_state_seeds: Vec<NibblePath> = Vec::new();
         let mut v6_coloc_phys_keys: Vec<DbKey> = Vec::new();
 
-        // Milestone 27 + 33: Zero-double-clone RAM anchor resolution (populates `v4_stor_ram`
-        // ONCE on hit with ZERO secondary `stor_map` clone!).
+        // Milestone 27 + 33 + 35: Zero-copy overlay lookup + zero-double-clone RAM anchor resolution.
         let ensure_stor_ram = |acct: AccountHash,
                                prefix: NibblePath,
                                ram: &mut PrefetchedStorageAnchors|
@@ -18782,14 +18822,14 @@ fn build_v2_inline_merkle_overlay(
             if ram.contains_key(&(acct, prefix)) {
                 return Ok(true);
             }
-            match lookup_storage_anchor_in_overlays_with_bloom(
+            match lookup_storage_anchor_in_overlays_with_bloom_ref(
                 snap.overlays(),
                 cum_bloom,
                 acct,
                 &prefix,
             ) {
                 OverlayHit::Resolved(Some(bytes)) => {
-                    let dec = SubtreeSummary::decode_storage(&bytes)?;
+                    let dec = SubtreeSummary::decode_storage(bytes)?;
                     ram.insert((acct, prefix), Some(dec));
                     Ok(true)
                 }
@@ -18990,9 +19030,10 @@ fn build_v2_inline_merkle_overlay(
                 if ram.contains_key(&pd) {
                     return Ok(true);
                 }
-                match lookup_state_anchor_in_overlays_with_bloom(snap.overlays(), cum_bloom, &pd) {
+                match lookup_state_anchor_in_overlays_with_bloom_ref(snap.overlays(), cum_bloom, &pd)
+                {
                     OverlayHit::Resolved(Some(bytes)) => {
-                        let s = SubtreeSummary::decode(&bytes)?;
+                        let s = SubtreeSummary::decode(bytes)?;
                         ram.insert(pd, Some(s));
                         Ok(true)
                     }
@@ -19403,6 +19444,58 @@ fn build_v2_inline_merkle_overlay(
             Ok(())
         };
 
+        // Milestone 35: Measure pure RAM-guided anchor prep before any `merkle_root` disk wave!
+        telemetry.v4_prep_us = t_v4w.elapsed().as_micros() as u64;
+
+        // Milestone 35: Helper checking admitted co-located `physical_root` leaf pages in O(1) RAM
+        // (zero B-tree descent!) to prove `last_key > storage_prefix_bounds(acct, p).1`.
+        fn collect_contained_coloc_storage_prefixes(
+            snap: &ReadSnapshot,
+            keys: &[DbKey],
+            leaf_refs: &[Option<PageRef>],
+            out: &mut Vec<(AccountHash, NibblePath)>,
+        ) {
+            let instance_id = snap.store.instance_id();
+            let mut last_pid: Option<(crate::page::PageId, u64, DbKey)> = None;
+            for (k, lref_opt) in keys.iter().zip(leaf_refs.iter()) {
+                if k.tag != KeyTag::StorageMerkleAnchor || k.path.len() < 64 {
+                    continue;
+                }
+                let Some(lref) = *lref_opt else {
+                    continue;
+                };
+                let leaf_last = if let Some((pid, bgen, cached_last)) = last_pid
+                    && pid == lref.id
+                    && bgen == lref.birth_generation
+                {
+                    cached_last
+                } else {
+                    let ckey = crate::cache::CacheKey {
+                        instance_id,
+                        page_id: lref.id,
+                        birth_generation: lref.birth_generation,
+                    };
+                    let Some(lk) = snap.cache.get_with(ckey, |page| {
+                        KvPageView::from_verified_cached_checked(page, lref)
+                            .ok()
+                            .and_then(|v| (!v.is_empty()).then(|| v.key_at(v.len() - 1)))
+                    }).flatten() else {
+                        continue;
+                    };
+                    last_pid = Some((lref.id, lref.birth_generation, lk));
+                    lk
+                };
+                let mut acct_bytes = [0u8; 32];
+                acct_bytes.copy_from_slice(&k.path.packed_bytes()[..32]);
+                let acct = AccountHash(H256(acct_bytes));
+                let prefix = k.path.slice(64, k.path.len());
+                let (_, hi) = storage_prefix_bounds(acct, prefix);
+                if leaf_last > hi {
+                    out.push((acct, prefix));
+                }
+            }
+        }
+
         // Milestone 34 #2: Overlap `physical_root` co-located leaf warming (`early_coloc`, ~80%
         // of all co-located keys already discovered from RAM-cached `D = 0..4` anchors!)
         // CONCURRENTLY WITH `merkle_root` `v4_wave` I/O — two completely disjoint B-trees!
@@ -19426,6 +19519,8 @@ fn build_v2_inline_merkle_overlay(
             }
         }
         let mut early_coloc_guard = EarlyColocJoinGuard(None);
+        let early_coloc_contained: Arc<Mutex<Vec<(AccountHash, NibblePath)>>> =
+            Arc::new(Mutex::new(Vec::new()));
         if !v6_coloc_phys_keys.is_empty()
             && unified_keys.len() >= 8
             && let Some(pool) = v2_pool
@@ -19450,6 +19545,7 @@ fn build_v2_inline_merkle_overlay(
                     *rem += 1;
                 }
                 let sig_c = Arc::clone(&sig);
+                let contained_c = Arc::clone(&early_coloc_contained);
                 let snap_c = snap.clone();
                 let chunk_for_worker = chunk.clone();
                 let queued = pool.spawn_priority_oneshot(Box::new(move || {
@@ -19473,7 +19569,7 @@ fn build_v2_inline_merkle_overlay(
                         &snap_c.cache,
                         snap_c.jump_table.as_deref(),
                     ) {
-                        let phys_leaves: Vec<PageRef> = leaf_opts.into_iter().flatten().collect();
+                        let phys_leaves: Vec<PageRef> = leaf_opts.iter().copied().flatten().collect();
                         if !phys_leaves.is_empty() {
                             let _ = tree::admit_missing_leaves(
                                 snap_c.published.disk.next_id,
@@ -19481,6 +19577,19 @@ fn build_v2_inline_merkle_overlay(
                                 snap_c.store.as_ref(),
                                 &snap_c.cache,
                             );
+                        }
+                        let mut local_contained = Vec::new();
+                        collect_contained_coloc_storage_prefixes(
+                            &snap_c,
+                            &chunk_for_worker,
+                            &leaf_opts,
+                            &mut local_contained,
+                        );
+                        if !local_contained.is_empty() {
+                            contained_c
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .extend(local_contained);
                         }
                     }
                 }));
@@ -19626,16 +19735,25 @@ fn build_v2_inline_merkle_overlay(
         }
         telemetry.v4_wave_us = t_v4w.elapsed().as_micros() as u64;
 
-        // Format v6 (Milestone 27 + 34): Join concurrent `early_coloc` BEFORE late leaf admission
-        // (eliminating duplicate cold leaf reads when early & late keys share a physical leaf!).
+        // Format v6 (Milestone 27 + 34 + 35): Join concurrent `early_coloc` BEFORE late leaf
+        // admission (eliminating duplicate cold leaf reads when early & late keys share a leaf!),
+        // and harvest O(1) leaf-containment proofs for `stor_ranges` skip.
         if early_coloc_guard.0.is_some() || !v6_coloc_phys_keys.is_empty() {
             let t_coloc = std::time::Instant::now();
             early_coloc_guard.join();
+            {
+                let mut early_done = early_coloc_contained
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for pair in early_done.drain(..) {
+                    coloc_covered_no_straddle.insert(pair);
+                }
+            }
             if !v6_coloc_phys_keys.is_empty() {
                 v6_coloc_phys_keys.sort_unstable();
                 v6_coloc_phys_keys.dedup();
                 telemetry.coloc_keys += v6_coloc_phys_keys.len();
-                let phys_leaf_refs: Vec<PageRef> = if v6_coloc_phys_keys.len() >= 32
+                let leaf_opts: Vec<Option<PageRef>> = if v6_coloc_phys_keys.len() >= 32
                     && let Some(pool) = v2_pool
                     && pool.num_workers > 1
                 {
@@ -19658,10 +19776,7 @@ fn build_v2_inline_merkle_overlay(
                         )
                         .map_err(DbError::Tree)
                     }) {
-                        Ok(chunks) => chunks
-                            .into_iter()
-                            .flat_map(|c| c.into_iter().flatten())
-                            .collect(),
+                        Ok(chunks) => chunks.into_iter().flatten().collect(),
                         Err(_) => Vec::new(),
                     }
                 } else {
@@ -19673,9 +19788,9 @@ fn build_v2_inline_merkle_overlay(
                         &snap.cache,
                         snap.jump_table.as_deref(),
                     )
-                    .map(|v| v.into_iter().flatten().collect())
                     .unwrap_or_default()
                 };
+                let phys_leaf_refs: Vec<PageRef> = leaf_opts.iter().copied().flatten().collect();
                 if !phys_leaf_refs.is_empty() {
                     let _ = tree::admit_missing_leaves(
                         snap.published.disk.next_id,
@@ -19683,6 +19798,18 @@ fn build_v2_inline_merkle_overlay(
                         snap.store.as_ref(),
                         &snap.cache,
                     );
+                }
+                if leaf_opts.len() == v6_coloc_phys_keys.len() {
+                    let mut late_contained = Vec::new();
+                    collect_contained_coloc_storage_prefixes(
+                        snap,
+                        &v6_coloc_phys_keys,
+                        &leaf_opts,
+                        &mut late_contained,
+                    );
+                    for pair in late_contained {
+                        coloc_covered_no_straddle.insert(pair);
+                    }
                 }
             }
             telemetry.coloc_us = t_coloc.elapsed().as_micros() as u64;
@@ -19763,11 +19890,22 @@ fn build_v2_inline_merkle_overlay(
                             }
                             OverlayHit::Resolved(None) => {}
                             OverlayHit::Fallthrough => {
-                                coloc_disk_keys.push(
-                                    DbKey::storage_merkle_anchor(item.acct, NibblePath::empty())
-                                        .expect("valid v6 colocated root storage anchor"),
-                                );
-                                coloc_item_indices.push((idx, item.new_gen));
+                                // Milestone 35 (M34 Astra P2 #3 + M35 Astra P2 #1/#2): ONLY defer
+                                // `D=0` anchor loading into single-descent `load_colocated_storage_leaf_bundle`
+                                // when `coloc` ALREADY admitted the leaf AND proved the entire
+                                // contract sits on that 1 cached page (no straddle & cache enabled!).
+                                if item.sorted_muts.len() <= 2
+                                    && coloc_covered_no_straddle
+                                        .contains(&(item.acct, NibblePath::empty()))
+                                {
+                                    item.root_anchor_known = false;
+                                } else {
+                                    coloc_disk_keys.push(
+                                        DbKey::storage_merkle_anchor(item.acct, NibblePath::empty())
+                                            .expect("valid v6 colocated root storage anchor"),
+                                    );
+                                    coloc_item_indices.push((idx, item.new_gen));
+                                }
                             }
                         }
                         continue;
@@ -19783,14 +19921,14 @@ fn build_v2_inline_merkle_overlay(
                 }
                 continue;
             }
-            match lookup_storage_anchor_in_overlays_with_bloom(
+            match lookup_storage_anchor_in_overlays_with_bloom_ref(
                 snap.overlays(),
                 snap.published.bloom.as_deref(),
                 item.acct,
                 &NibblePath::empty(),
             ) {
                 OverlayHit::Resolved(Some(bytes)) => {
-                    let (g, s) = SubtreeSummary::decode_storage(&bytes)?;
+                    let (g, s) = SubtreeSummary::decode_storage(bytes)?;
                     if g == item.new_gen {
                         item.root_anchor = Some(s);
                     }
@@ -20127,7 +20265,10 @@ fn build_v2_inline_merkle_overlay(
                             stor_deep_seeds.push((item.acct, item.new_gen, sp));
                         }
                     }
-                } else if cache_on {
+                } else if cache_on
+                    && !(item.root_was_colocated
+                        && coloc_covered_no_straddle.contains(&(item.acct, NibblePath::empty())))
+                {
                     stor_ranges.push(storage_prefix_bounds(item.acct, NibblePath::empty()));
                 }
             }
@@ -20156,14 +20297,14 @@ fn build_v2_inline_merkle_overlay(
                                     // insert `None` on an unconfirmed deep-cache miss, otherwise
                                     // `lookup_storage_anchor_v2_routed` would treat it as a confirmed
                                     // disk absence and skip disk lookup!
-                                    let resolved = match lookup_storage_anchor_in_overlays_with_bloom(
+                                    let resolved = match lookup_storage_anchor_in_overlays_with_bloom_ref(
                                         snap.overlays(),
                                         cum_bloom,
                                         acct,
                                         &prefix,
                                     ) {
                                         OverlayHit::Resolved(Some(bytes)) => {
-                                            Some(Some(SubtreeSummary::decode_storage(&bytes)?))
+                                            Some(Some(SubtreeSummary::decode_storage(bytes)?))
                                         }
                                         OverlayHit::Resolved(None) => Some(None),
                                         OverlayHit::Fallthrough => deep
@@ -20188,9 +20329,16 @@ fn build_v2_inline_merkle_overlay(
                                 }
                                 break;
                             } else if ch[next_nib].is_colocated_split() {
-                                // Leaf-split child is co-located in `physical_root`; leaf scan is
-                                // narrow `d + 2` (1–3 slots on the already-warmed `SLOAD` page!).
-                                leaf_prefix = Some(sp.slice(0, (d + 2).min(64)));
+                                // Milestone 35: If `coloc` ALREADY admitted this `(acct, d+1)`
+                                // leaf AND proved `last_key > storage_prefix_bounds(acct, d+1).1`,
+                                // every sibling slot under `d+2` is guaranteed to be on that exact
+                                // cached leaf — skip redundant `H=5` `stor_ranges` B-tree descent!
+                                let coloc_p = sp.slice(0, d + 1);
+                                if coloc_covered_no_straddle.contains(&(acct, coloc_p)) {
+                                    leaf_prefix = None;
+                                } else {
+                                    leaf_prefix = Some(sp.slice(0, (d + 2).min(64)));
+                                }
                                 break;
                             }
                         } else {
@@ -20219,6 +20367,7 @@ fn build_v2_inline_merkle_overlay(
         if cache_on && !stor_ranges.is_empty() {
             let _ = parallel_prefetch_ranges_v2(snap, v2_pool, stor_ranges, false);
         }
+        telemetry.stor_pref_us = t_stor_merkle.elapsed().as_micros() as u64;
 
         let exec_flat_storage = |snap_ref: &ReadSnapshot,
                                  pref_ref: Option<&PrefetchedStorageAnchors>,

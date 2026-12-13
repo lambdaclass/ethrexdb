@@ -22,7 +22,8 @@ use crate::page::{
     FanOutPage, ORDINARY_HEADER_LEN, PAGE_REF_48_BYTES, PAGE_SIZE, PageError, PageId, PageRef,
     encode_branch_page_for_format, encode_data_page_for_format,
     encoded_branch_page_bytes_for_format, encoded_data_page_bytes_for_format,
-    fanout_bucket_for_key, v5_encoded_value_len,
+    extract_state_anchor_single_leaves, fanout_bucket_for_key, flat_account_rlp_matches,
+    v5_encoded_value_len,
 };
 
 /// Default target fill factor for bulk-loaded leaf `DataPage`s (leaving ~12% headroom for
@@ -290,6 +291,10 @@ struct LeafBuffer {
     v5_cur_run_len: usize,
     v5_cur_run_first_tag: u8,
     v5_cur_run_used_dict: bool,
+    // O(1) incremental DataV5 page-local singleton reference savings tracking.
+    v5_pending_singletons: Vec<([u8; 32], usize, [u8; 112], u8)>,
+    v5_pending_cursor: usize,
+    v5_pending_exact: bool,
 }
 
 impl LeafBuffer {
@@ -305,6 +310,9 @@ impl LeafBuffer {
             v5_cur_run_len: 0,
             v5_cur_run_first_tag: 0,
             v5_cur_run_used_dict: false,
+            v5_pending_singletons: Vec::new(),
+            v5_pending_cursor: 0,
+            v5_pending_exact: true,
         }
     }
 
@@ -366,6 +374,16 @@ impl LeafBuffer {
     /// BOTH Format v1–v4 and Format v5 `DataV5`, including mixed-account Owner Dictionary pages!).
     fn projected_bytes_with(&self, key: DbKey, val: &[u8]) -> usize {
         if self.compact_v5 {
+            if !self.v5_pending_exact && key.tag == KeyTag::FlatAccount {
+                let n = self.entries.len();
+                return encoded_data_page_bytes_for_format(true, n + 1, |i| {
+                    if i < n {
+                        (self.entries[i].0, self.entries[i].1.as_slice())
+                    } else {
+                        (key, val)
+                    }
+                });
+            }
             let vlen = v5_encoded_value_len(key.tag, val);
             if self.entries.is_empty() {
                 return ORDINARY_HEADER_LEN + key.path.packed_len() + 1 + DATA_V5_SLOT_BYTES + vlen;
@@ -373,16 +391,47 @@ impl LeafBuffer {
             let first_path = self.entries[0].0.path;
             let new_prefix_len = first_path.common_prefix_len(&key.path);
             if new_prefix_len == self.prefix_len {
+                // O(1) check if this `FlatAccount` matches a pending `SingleLeaf` in the active
+                // co-located `StateMerkleAnchor` (shaving ~78 B off the anchor via `ctag = 5`!).
+                let anchor_saving = if key.tag == KeyTag::FlatAccount
+                    && self.v5_pending_cursor < self.v5_pending_singletons.len()
+                {
+                    let acct: [u8; 32] = key.path.packed_bytes()[0..32].try_into().unwrap();
+                    let mut c = self.v5_pending_cursor;
+                    while c < self.v5_pending_singletons.len()
+                        && self.v5_pending_singletons[c].0 < acct
+                    {
+                        c += 1;
+                    }
+                    if c < self.v5_pending_singletons.len()
+                        && self.v5_pending_singletons[c].0 == acct
+                        && flat_account_rlp_matches(
+                            val,
+                            &self.v5_pending_singletons[c].2
+                                [..self.v5_pending_singletons[c].3 as usize],
+                        )
+                    {
+                        self.v5_pending_singletons[c].1
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
                 if new_prefix_len > 60 {
                     let suffix_nibbles = key.path.len() - new_prefix_len;
-                    return self.encoded_bytes + DATA_V5_SLOT_BYTES + suffix_nibbles.div_ceil(2) + vlen;
+                    return self.encoded_bytes + DATA_V5_SLOT_BYTES + suffix_nibbles.div_ceil(2)
+                        + vlen
+                        - anchor_saving;
                 }
                 if matches!(key.tag, KeyTag::FlatAccount | KeyTag::FlatStorage) {
                     let acct: [u8; 32] = key.path.packed_bytes()[0..32].try_into().unwrap();
                     if self.v5_cur_acct == Some(acct) {
                         let new_dict_kbytes = if key.tag == KeyTag::FlatAccount { 0 } else { 32 };
                         if self.v5_cur_run_used_dict {
-                            return self.encoded_bytes + DATA_V5_SLOT_BYTES + new_dict_kbytes + vlen;
+                            return self.encoded_bytes + DATA_V5_SLOT_BYTES + new_dict_kbytes
+                                + vlen
+                                - anchor_saving;
                         }
                         if self.v5_cur_run_len == 1
                             && self.v5_owner_count < 255
@@ -399,12 +448,14 @@ impl LeafBuffer {
                                 - old_prev_kbytes
                                 + DATA_V5_SLOT_BYTES
                                 + new_dict_kbytes
-                                + vlen;
+                                + vlen
+                                - anchor_saving;
                         }
                     }
                 }
                 let suffix_nibbles = key.path.len() - new_prefix_len;
-                return self.encoded_bytes + DATA_V5_SLOT_BYTES + suffix_nibbles.div_ceil(2) + vlen;
+                return self.encoded_bytes + DATA_V5_SLOT_BYTES + suffix_nibbles.div_ceil(2) + vlen
+                    - anchor_saving;
             }
             let n = self.entries.len();
             return encoded_data_page_bytes_for_format(true, n + 1, |i| {
@@ -447,6 +498,40 @@ impl LeafBuffer {
         self.entries.push((key, val));
         self.encoded_bytes = projected_bytes;
         if self.compact_v5 {
+            if key.tag == KeyTag::StateMerkleAnchor {
+                if self.v5_pending_exact {
+                    let prev_still_future = self.v5_pending_cursor
+                        < self.v5_pending_singletons.len()
+                        && self.v5_pending_singletons.last().is_some_and(|(k, ..)| {
+                            DbKey::flat_account(AccountHash(H256(*k))) > key
+                        });
+                    if prev_still_future {
+                        self.v5_pending_exact = false;
+                        self.v5_pending_singletons.clear();
+                        self.v5_pending_cursor = 0;
+                    } else {
+                        self.v5_pending_cursor = 0;
+                        let anchor_val = self.entries.last().unwrap().1.as_slice();
+                        if !extract_state_anchor_single_leaves(
+                            key,
+                            anchor_val,
+                            &mut self.v5_pending_singletons,
+                        ) {
+                            self.v5_pending_exact = false;
+                        }
+                    }
+                }
+            } else if key.tag == KeyTag::FlatAccount
+                && self.v5_pending_exact
+                && self.v5_pending_cursor < self.v5_pending_singletons.len()
+            {
+                let acct: [u8; 32] = key.path.packed_bytes()[0..32].try_into().unwrap();
+                while self.v5_pending_cursor < self.v5_pending_singletons.len()
+                    && self.v5_pending_singletons[self.v5_pending_cursor].0 <= acct
+                {
+                    self.v5_pending_cursor += 1;
+                }
+            }
             if was_empty || self.prefix_len != prev_prefix {
                 self.rebuild_v5_dict_state();
             } else if self.prefix_len <= 60 {
@@ -494,6 +579,9 @@ impl LeafBuffer {
         self.v5_cur_run_len = 0;
         self.v5_cur_run_first_tag = 0;
         self.v5_cur_run_used_dict = false;
+        self.v5_pending_singletons.clear();
+        self.v5_pending_cursor = 0;
+        self.v5_pending_exact = true;
         std::mem::take(&mut self.entries)
     }
 }
@@ -1659,11 +1747,20 @@ fn choose_balanced_leaf_split(
     compact_v5: bool,
     colocate_v6: bool,
 ) -> Result<usize, BulkError> {
+    let has_state_anchor = compact_v5
+        && entries
+            .iter()
+            .any(|(k, _)| k.tag == KeyTag::StateMerkleAnchor);
     let mut best_safe: Option<(usize, usize)> = None;
     let mut best_any: Option<(usize, usize)> = None;
     for split in 1..entries.len() {
         let left_bytes = data_entries_encoded_bytes(&entries[..split], compact_v5);
         if left_bytes > PAGE_SIZE {
+            // Appending a co-located FlatAccount can shrink a StateMerkleAnchor via 35B ctag=5,
+            // making `left_bytes` non-monotonic across split indices!
+            if has_state_anchor {
+                continue;
+            }
             break;
         }
         let right_bytes = data_entries_encoded_bytes(&entries[split..], compact_v5);

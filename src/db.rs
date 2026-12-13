@@ -58,9 +58,10 @@ use crate::merkle_v2::{
     bucket_index_from_path, build_mpt_proof_from_sorted_flat,
     build_mpt_proof_with_level3_and_split_chain, build_mpt_proof_with_split_chain,
     combine_auth_with_dirty_children, combine_bucket_summaries_to_root, combine_children,
-    combine_state_auth_with_dirty_children, compute_root_from_sorted_slots,
-    compute_state_bucket_auth, compute_storage_bucket_auth, compute_summary_from_sorted_accounts,
-    compute_summary_from_sorted_slots, prefix_from_bucket_index,
+    combine_children_v6_colocated, combine_state_auth_with_dirty_children,
+    compute_root_from_sorted_slots, compute_state_bucket_auth, compute_storage_bucket_auth,
+    compute_summary_from_sorted_accounts, compute_summary_from_sorted_slots,
+    prefix_from_bucket_index,
 };
 use crate::page::{
     AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FORMAT_MAJOR_V4, FORMAT_MAJOR_V5,
@@ -2479,7 +2480,7 @@ impl DbInner {
                 if self.cache.capacity_frames() > 0 {
                     if !flat_ops.is_empty() {
                         let op_keys: Vec<DbKey> = flat_ops.iter().map(|(k, _)| *k).collect();
-                        let _ = tree::multi_get(
+                        let _ = tree::prefetch_keys(
                             base_disk.physical_root,
                             base_disk.next_id,
                             &op_keys,
@@ -2502,7 +2503,7 @@ impl DbInner {
                     }
                 }
                 let flat_out = if !flat_ops.is_empty() || !wiped_owners.is_empty() {
-                    tree::apply_mutations_for_format(
+                    tree::apply_mutations_for_checkpoint(
                         base_disk.physical_root,
                         base_disk.next_id,
                         &wiped_owners,
@@ -2513,6 +2514,8 @@ impl DbInner {
                         new_gen,
                         safe_floor,
                         compact_v5,
+                        false,
+                        self.format_major >= FORMAT_MAJOR_V6,
                     )?
                 } else {
                     tree::TreeCommitOutput {
@@ -4825,7 +4828,7 @@ impl Database {
         }
 
         let batch = store.read_pages(&[0, 1])?;
-        let mut decoded_slots: [Option<(RootPage, u16)>; 2] = [None, None];
+        let mut decoded_slots: [Option<(RootPage, u16, Arc<AlignedPage>)>; 2] = [None, None];
         for (slot, outcome) in batch.outcomes.into_iter().enumerate() {
             // Propagate slot I/O errors immediately: never fall back to an older generation
             // because the newer root slot suffered a transient/permanent read error.
@@ -4834,7 +4837,7 @@ impl Database {
                 Ok((root, major)) => {
                     let req_bytes = root.next_id.saturating_mul(PAGE_SIZE as u64);
                     if file_len >= req_bytes {
-                        decoded_slots[slot] = Some((root, major));
+                        decoded_slots[slot] = Some((root, major, page));
                     }
                 }
                 Err(
@@ -4848,33 +4851,36 @@ impl Database {
             }
         }
 
-        let (winner, format_major, valid_slot_gens, valid_slot_next_ids) =
-            match (decoded_slots[0], decoded_slots[1]) {
-                (None, None) => return Err(DbError::NoValidRoot),
-                (Some((r0, m0)), None) => (
+        let (winner, format_major, winning_raw_page, valid_slot_gens, valid_slot_next_ids) =
+            match decoded_slots {
+                [None, None] => return Err(DbError::NoValidRoot),
+                [Some((r0, m0, p0)), None] => (
                     r0,
                     m0,
+                    p0,
                     [Some(r0.generation), None],
                     [Some(r0.next_id), None],
                 ),
-                (None, Some((r1, m1))) => (
+                [None, Some((r1, m1, p1))] => (
                     r1,
                     m1,
+                    p1,
                     [None, Some(r1.generation)],
                     [None, Some(r1.next_id)],
                 ),
-                (Some((r0, m0)), Some((r1, m1))) => {
+                [Some((r0, m0, p0)), Some((r1, m1, p1))] => {
                     if r0.db_uuid != r1.db_uuid {
                         return Err(DbError::UuidMismatch);
                     }
-                    let (win, maj) = if r1.generation > r0.generation {
-                        (r1, m1)
+                    let (win, maj, raw_p) = if r1.generation > r0.generation {
+                        (r1, m1, p1)
                     } else {
-                        (r0, m0)
+                        (r0, m0, p0)
                     };
                     (
                         win,
                         maj,
+                        raw_p,
                         [Some(r0.generation), Some(r1.generation)],
                         [Some(r0.next_id), Some(r1.next_id)],
                     )
@@ -4919,15 +4925,17 @@ impl Database {
         let allocator = EpochAllocator::load(store.as_ref(), &winner)?;
 
         // Establish recovery durability on media BEFORE advertising the winning root via
-        // `durable_head()` or the historical receipt cache: re-writing the identical winning
-        // root page into its OWN slot (`winner.generation % 2`, leaving the fallback slot
-        // untouched) re-dirties the page on buffered filesystems after any prior writeback
-        // failure before `sync_data()` commits it to stable storage.
+        // `durable_head()` or the historical receipt cache: re-writing the EXACT validated bytes
+        // of the winning root page into its OWN slot (`winner.generation % 2`, leaving the
+        // fallback slot untouched) re-dirties the page on buffered filesystems after any prior
+        // writeback failure before `sync_data()` commits it to stable storage.
+        //
+        // CRITICAL: Never re-encode here — legacy v6 roots (`required_features == 0`) MUST remain
+        // byte-identical on recovery so a torn write at any byte boundary cannot corrupt the CRC!
         let winning_slot = winner.generation % 2;
-        let encoded_winner = winner.encode_with_major(format_major)?;
         store.write_pages(&[WritePage {
             id: winning_slot,
-            data: &encoded_winner,
+            data: winning_raw_page.as_ref(),
         }])?;
         store.sync_data()?;
 
@@ -8293,6 +8301,8 @@ impl Database {
                     }
                     Some(PageKind::Data | PageKind::DataV5 | PageKind::Branch | PageKind::BranchV3) => {
                         let view = KvPageView::decode(&page, None, None, Some(next_id))
+                            .map_err(|e| DbError::Io(IoError::CorruptPage(e)))?;
+                        view.verify_local_singleton_hashes()
                             .map_err(|e| DbError::Io(IoError::CorruptPage(e)))?;
                         if view.header.own_ref.id != pid {
                             return Err(DbError::Io(IoError::Injected(format!(
@@ -11965,8 +11975,12 @@ fn emit_adaptive_state_anchors_deltas_v6(
                 );
             }
         }
-        let split16 =
-            combine_children(prefix, &child_summaries).into_split16_v6_owned(child_summaries);
+        let combined = if depth > DEFAULT_STATE_ANCHOR_DEPTH {
+            combine_children_v6_colocated(prefix, &mut child_summaries, u16::MAX)
+        } else {
+            combine_children(prefix, &child_summaries)
+        };
+        let split16 = combined.into_split16_v6_owned(child_summaries);
         let colocated = depth > DEFAULT_STATE_ANCHOR_DEPTH && split16.is_leaf_split();
         out.push(AnchorDelta {
             prefix: CompactAnchorPrefix::from_path_prefix(&prefix, depth),
@@ -12528,6 +12542,7 @@ fn load_colocated_state_leaf_bundle(
     snap: &ReadSnapshot,
     prefix: NibblePath,
     dirty_slices: &[(usize, NibblePath, usize, usize)],
+    sorted_muts: &[(NibblePath, Option<AccountState>)],
     page_hint: Option<PageRef>,
 ) -> Result<ColocStateBundle> {
     let anchor_key = DbKey::state_merkle_anchor(prefix).expect("valid v6 colocated state anchor");
@@ -12543,16 +12558,24 @@ fn load_colocated_state_leaf_bundle(
         if start_i >= len || view.key_at(start_i) != anchor_key {
             return Ok((None, 0u16, Vec::new()));
         }
-        let anchor: SubtreeSummary = view.with_value_at(start_i, |b| {
-            SubtreeSummary::decode_for_format(b, true).map_err(DbError::from)
-        })?;
+        let (anchor, local_slots) = view.decode_state_anchor_at(start_i).map_err(DbError::from)?;
         let mut contained_mask = 0u16;
         if let Some(inline) = anchor.inline_children() {
             let last_key = view.key_at(len - 1);
             let disk_gen = snap.published.disk.generation;
             let hot_state_on = snap.hot_state_cache.is_enabled();
-            for &(nib, child_prefix, _, _) in dirty_slices {
+            for &(nib, child_prefix, start, end) in dirty_slices {
                 let ch = &inline[nib];
+                if let SubtreeSummary::HashedSingleLeaf { key, .. } = ch {
+                    // Direct single-key overwrite/delete does not need old AccountState at all!
+                    if end - start == 1 && sorted_muts[start].0 == key.to_nibble_path() {
+                        continue;
+                    }
+                    if local_slots[nib].is_some() {
+                        contained_mask |= 1u16 << nib;
+                    }
+                    continue;
+                }
                 if !ch.is_split()
                     && !matches!(ch, SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. })
                 {
@@ -12582,6 +12605,21 @@ fn load_colocated_state_leaf_bundle(
         while rem_mask != 0 {
             let nib = rem_mask.trailing_zeros() as usize;
             rem_mask &= rem_mask - 1;
+            if let Some(slot_idx) = local_slots[nib] {
+                let i = slot_idx as usize;
+                let k = view.key_at(i);
+                view.with_value_at(i, |v| match FlatAccountRow::decode_for_format(v, true) {
+                    Ok((row, _)) => {
+                        base_accts.push((k.path, row.account));
+                    }
+                    Err(e) => decode_err = Some(DbError::from(e)),
+                });
+                if let Some(e) = decode_err {
+                    return Err(e);
+                }
+                scan_floor = scan_floor.max(i + 1);
+                continue;
+            }
             let child_prefix = push_nibble(prefix, nib as u8);
             let (child_lo, child_hi) = bucket_account_bounds(child_prefix);
             let lo_i = view.lower_bound(&child_lo).max(scan_floor);
@@ -17936,17 +17974,28 @@ fn update_state_prefix_adaptive(
                         {
                             let disk_gen = snap.published.disk.generation;
                             let hot_on = snap.hot_state_cache.is_enabled();
-                            let all_fast = slices[..slen].iter().all(|&(nib, child_prefix, _, _)| {
-                                matches!(
-                                    ch[nib],
-                                    SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
-                                ) || ch[nib].is_split()
-                                    || (hot_on
-                                        && CompactAnchorPrefix::from_nibble_path(&child_prefix)
-                                            .is_some_and(|ccp| {
-                                                snap.hot_state_cache.contains_auth(disk_gen, ccp)
-                                            }))
-                            });
+                            let all_fast =
+                                slices[..slen].iter().all(|&(nib, child_prefix, st, en)| {
+                                    match &ch[nib] {
+                                        SubtreeSummary::Empty
+                                        | SubtreeSummary::SingleLeaf { .. } => true,
+                                        SubtreeSummary::HashedSingleLeaf { key, .. } => {
+                                            en - st == 1
+                                                && sorted_muts[st].0 == key.to_nibble_path()
+                                        }
+                                        c if c.is_split() => true,
+                                        _ => {
+                                            hot_on
+                                                && CompactAnchorPrefix::from_nibble_path(
+                                                    &child_prefix,
+                                                )
+                                                .is_some_and(|ccp| {
+                                                    snap.hot_state_cache
+                                                        .contains_auth(disk_gen, ccp)
+                                                })
+                                        }
+                                    }
+                                });
                             if all_fast {
                                 owned_existing = Some(cached_anc);
                                 skipped_bundle = true;
@@ -17958,6 +18007,7 @@ fn update_state_prefix_adaptive(
                                 snap,
                                 prefix,
                                 &slices[..slen],
+                                sorted_muts,
                                 page_hint,
                             )?;
                             if let Some(deep) = deep_coloc
@@ -18083,7 +18133,57 @@ fn update_state_prefix_adaptive(
             }
         }
 
-        let combined = combine_children(prefix, &children);
+        let combined = if snap.is_format_v6() && depth > DEFAULT_STATE_ANCHOR_DEPTH {
+            // Before combining: if this anchor is collapsing to 1 surviving child OR promoting
+            // from a co-located leaf-split to an interior `merkle_root` anchor, materialize any
+            // `HashedSingleLeaf` children into full `SingleLeaf` (invariant: `merkle_root` and
+            // collapsed singletons NEVER carry `HashedSingleLeaf`!).
+            let mut non_empty_count = 0usize;
+            let mut any_child_split = false;
+            let mut any_hashed_leaf = false;
+            for ch in &children {
+                if !matches!(ch, SubtreeSummary::Empty) {
+                    non_empty_count += 1;
+                    if ch.is_split() {
+                        any_child_split = true;
+                    }
+                    if matches!(ch, SubtreeSummary::HashedSingleLeaf { .. }) {
+                        any_hashed_leaf = true;
+                    }
+                }
+            }
+            if any_hashed_leaf && (non_empty_count <= 1 || any_child_split) {
+                for ch in &mut children {
+                    if let SubtreeSummary::HashedSingleLeaf { key, .. } = ch {
+                        let acct_key = *key;
+                        let acct_hash = AccountHash(
+                            acct_key
+                                .to_nibble_path()
+                                .prefix_h256()
+                                .expect("64-nibble HashedSingleLeaf key"),
+                        );
+                        let row = snap.account_row(acct_hash)?.ok_or(DbError::Codec(
+                            CodecError::MalformedRlp(
+                                "missing FlatAccount for HashedSingleLeaf materialization",
+                            ),
+                        ))?;
+                        *ch = SubtreeSummary::SingleLeaf {
+                            key: acct_key,
+                            value_rlp: crate::merkle_v2::SmallRlp::from_vec(
+                                row.account.encode_rlp(),
+                            ),
+                        };
+                    }
+                }
+            }
+            let mut dirty_mask = 0u16;
+            for &(nib, _, _, _) in &dirty_slices[..dirty_len] {
+                dirty_mask |= 1u16 << nib;
+            }
+            combine_children_v6_colocated(prefix, &mut children, dirty_mask)
+        } else {
+            combine_children(prefix, &children)
+        };
         Ok(emit_split16_transition(
             snap,
             prefix,
@@ -18123,6 +18223,66 @@ fn update_state_prefix_adaptive(
                 });
             }
             return Ok(summary);
+        }
+        if snap.is_format_v6()
+            && let Some(SubtreeSummary::HashedSingleLeaf { key: base_key, .. }) = existing
+        {
+            let base_key_np = base_key.to_nibble_path();
+            if sorted_muts.len() == 1 && sorted_muts[0].0 == base_key_np {
+                let summary = match sorted_muts[0].1 {
+                    Some(acct) => SubtreeSummary::SingleLeaf {
+                        key: *base_key,
+                        value_rlp: crate::merkle_v2::SmallRlp::from_vec(acct.encode_rlp()),
+                    },
+                    None => SubtreeSummary::Empty,
+                };
+                if depth == DEFAULT_STATE_ANCHOR_DEPTH {
+                    out_anchors.push(AnchorDelta {
+                        prefix: cp,
+                        colocated: false,
+                        summary: (!matches!(summary, SubtreeSummary::Empty))
+                            .then(|| summary.clone()),
+                    });
+                }
+                return Ok(summary);
+            }
+            if sorted_muts.len() < thresh || depth >= max_d {
+                let acct_hash = AccountHash(
+                    base_key_np
+                        .prefix_h256()
+                        .expect("64-nibble HashedSingleLeaf key"),
+                );
+                if let Some(row) = snap.account_row(acct_hash)? {
+                    let mut merged: Vec<(NibblePath, AccountState)> =
+                        Vec::with_capacity(sorted_muts.len() + 1);
+                    let mut base_emitted = false;
+                    for &(mp, mv) in sorted_muts {
+                        if !base_emitted && base_key_np < mp {
+                            merged.push((base_key_np, row.account));
+                            base_emitted = true;
+                        }
+                        if !base_emitted && base_key_np == mp {
+                            base_emitted = true;
+                        }
+                        if let Some(acct) = mv {
+                            merged.push((mp, acct));
+                        }
+                    }
+                    if !base_emitted {
+                        merged.push((base_key_np, row.account));
+                    }
+                    let summary = compute_summary_from_sorted_accounts(&merged);
+                    if depth == DEFAULT_STATE_ANCHOR_DEPTH {
+                        out_anchors.push(AnchorDelta {
+                            prefix: cp,
+                            colocated: false,
+                            summary: (!matches!(summary, SubtreeSummary::Empty))
+                                .then(|| summary.clone()),
+                        });
+                    }
+                    return Ok(summary);
+                }
+            }
         }
         if snap.is_format_v6()
             && let Some(SubtreeSummary::SingleLeaf {
@@ -18244,6 +18404,7 @@ fn storage_anchor_loc_for_root(summary: &SubtreeSummary) -> StorageAnchorLoc {
             }
         }
         SubtreeSummary::SingleLeaf { .. }
+        | SubtreeSummary::HashedSingleLeaf { .. }
         | SubtreeSummary::BranchAt { .. }
         | SubtreeSummary::SplitBranchAt { .. }
         | SubtreeSummary::CoLocatedSplitBranchAt { .. } => StorageAnchorLoc::Inline,
@@ -18276,6 +18437,10 @@ fn emit_split16_transition(
             let now_colocated = is_v6
                 && split16.is_leaf_split()
                 && (!is_state || prefix.len() > DEFAULT_STATE_ANCHOR_DEPTH);
+            debug_assert!(
+                now_colocated || !split16.has_hashed_single_leaf(),
+                "HashedSingleLeaf MUST NEVER enter non-colocated merkle_root anchors"
+            );
             if let Some(prev_col) = was_colocated
                 && prev_col != now_colocated
             {
@@ -18292,7 +18457,9 @@ fn emit_split16_transition(
             });
             split16
         }
-        SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. } => {
+        SubtreeSummary::Empty
+        | SubtreeSummary::SingleLeaf { .. }
+        | SubtreeSummary::HashedSingleLeaf { .. } => {
             let del_col = was_colocated.unwrap_or(false);
             if is_state && prefix.len() == DEFAULT_STATE_ANCHOR_DEPTH {
                 out_anchors.push(AnchorDelta {

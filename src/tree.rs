@@ -9,13 +9,14 @@ use thiserror::Error;
 use crate::alloc::{EpochAllocator, PageLifetime};
 use crate::cache::{CacheKey, FastBuildHasher, S3FifoPageCache, UpperTreePinSnapshot};
 use crate::io::{IoError, PageStore};
-use crate::key::{AccountHash, DbKey, KeyTag};
+use crate::key::{AccountHash, DbKey, H256, KeyTag};
 use crate::leaf_dir::{DeltaLeafSpan, PublishedLeafDir};
 use crate::page::{
     AlignedPage, FanOutPage, FanOutPageView, KvPageView, PAGE_SIZE, PageError, PageId, PageKind,
-    PageRef, ParsedBranch, SingleAccountChild, encode_branch_page_for_format,
-    encode_data_page_for_format, encoded_branch_page_bytes_for_format,
-    encoded_data_page_bytes_for_format, fanout_bucket_bounds, fanout_bucket_for_key,
+    PageRef, ParsedBranch, SingleAccountChild, anchor_has_staging_refs,
+    encode_branch_page_for_format, encode_data_page_for_format, encode_data_page_for_format_cow,
+    encoded_branch_page_bytes_for_format, encoded_data_page_bytes_for_format,
+    fanout_bucket_bounds, fanout_bucket_for_key, materialize_offpage_staging_anchor,
     page_kind_fast,
 };
 
@@ -4377,6 +4378,16 @@ struct CowTx<'a> {
     compact_v3: bool,
     compact_v5: bool,
     pin_leaves: bool,
+    /// True ONLY for crate-internal trusted `Database` checkpoints where `FlatAccount` and
+    /// co-located `StateMerkleAnchor` updates are guaranteed synchronized and verified.
+    /// Public raw tree mutation APIs keep `allow_staging = false` (canonical expansion & strict
+    /// rejection of internal `ctag = 6` staging bytes).
+    allow_staging: bool,
+    /// Pre-batch committed subtree root & sorted ops slice for resolving rare off-page Format v6
+    /// staging `ctag = 6` (`HashedSingleLeaf`) references after a page split or redistribution.
+    staging_fallback_root: PageRef,
+    staging_ops: &'a [(DbKey, &'a TreeOp)],
+    has_staging_anchors: bool,
     scratch: Vec<Option<MutableNode>>,
     retired_pages: Vec<PageId>,
     metrics: MutationMetrics,
@@ -4399,6 +4410,7 @@ impl<'a> CowTx<'a> {
         compact_v3: bool,
         compact_v5: bool,
         pin_leaves: bool,
+        allow_staging: bool,
     ) -> Self {
         Self {
             store,
@@ -4407,10 +4419,81 @@ impl<'a> CowTx<'a> {
             compact_v3,
             compact_v5,
             pin_leaves,
+            allow_staging,
+            staging_fallback_root: PageRef::NULL,
+            staging_ops: &[],
+            has_staging_anchors: false,
             scratch: Vec::new(),
             retired_pages: Vec::new(),
             metrics: MutationMetrics::default(),
         }
+    }
+
+    /// Resolve a `FlatAccount` row for an off-page Format v6 staging `ctag = 6` singleton ref
+    /// (checks sorted `staging_ops` first with last-op-wins, falling back to `staging_fallback_root`).
+    fn resolve_staging_account(&self, key_bytes: &[u8; 32]) -> Result<Option<Vec<u8>>, TreeError> {
+        let target = DbKey::flat_account(AccountHash(H256(*key_bytes)));
+        if let Ok(mut idx) = self.staging_ops.binary_search_by_key(&target, |(k, _)| *k) {
+            while idx + 1 < self.staging_ops.len() && self.staging_ops[idx + 1].0 == target {
+                idx += 1;
+            }
+            return Ok(match self.staging_ops[idx].1 {
+                TreeOp::Put(bytes) => Some(bytes.clone()),
+                TreeOp::Delete => None,
+            });
+        }
+        if self.staging_fallback_root.is_null() {
+            return Ok(None);
+        }
+        point_get_with_jump_pinned(
+            self.staging_fallback_root,
+            self.max_next_id,
+            &target,
+            self.store,
+            self.cache,
+            None,
+            false,
+            |opt| opt.map(|b| b.to_vec()),
+        )
+    }
+
+    /// Materialize ONLY off-page Format v6 staging `ctag = 6` singleton refs inside `entries` to
+    /// canonical `ctag = 3`, keeping all on-page `ctag = 6` refs untouched so `encode_data_v5_page`
+    /// emits 35-byte `ctag = 5` refs with ZERO Keccak-256!
+    fn materialize_offpage_staging_anchors(
+        &self,
+        entries: &mut [(DbKey, Vec<u8>)],
+    ) -> Result<bool, TreeError> {
+        if !self.compact_v5 || !self.has_staging_anchors {
+            return Ok(false);
+        }
+        let mut changed = false;
+        let n = entries.len();
+        for i in 0..n {
+            if entries[i].0.tag != KeyTag::StateMerkleAnchor {
+                continue;
+            }
+            if !anchor_has_staging_refs(&entries[i].1) {
+                continue;
+            }
+            let rewritten = {
+                let (left_and_cur, right) = entries.split_at(i + 1);
+                let raw = left_and_cur[i].1.as_slice();
+                materialize_offpage_staging_anchor(
+                    raw,
+                    |key_bytes| {
+                        let target = DbKey::flat_account(AccountHash(H256(*key_bytes)));
+                        right.binary_search_by_key(&target, |(k, _)| *k).is_ok()
+                    },
+                    |key_bytes| self.resolve_staging_account(key_bytes),
+                )?
+            };
+            if let Some(new_val) = rewritten {
+                entries[i].1 = new_val;
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 
     fn alloc_scratch(&mut self, node: MutableNode) -> ScratchId {
@@ -4453,9 +4536,23 @@ impl<'a> CowTx<'a> {
                 let page = self.read_committed(page_ref)?;
                 let view = KvPageView::from_verified_cached_checked(&page, page_ref)?;
                 let node = match view.header.kind {
-                    PageKind::Data | PageKind::DataV5 => MutableNode::Data {
-                        entries: view.to_data_entries(),
-                    },
+                    PageKind::Data | PageKind::DataV5 => {
+                        if view.header.kind == PageKind::DataV5 {
+                            view.verify_local_singleton_hashes()?;
+                        }
+                        let (entries, has_staged) = if self.allow_staging
+                            && self.compact_v5
+                            && !self.staging_fallback_root.is_null()
+                        {
+                            view.to_data_entries_cow()
+                        } else {
+                            (view.to_data_entries(), false)
+                        };
+                        if has_staged {
+                            self.has_staging_anchors = true;
+                        }
+                        MutableNode::Data { entries }
+                    }
                     PageKind::Branch | PageKind::BranchV3 => {
                         if view.header.aux_ref.id >= self.max_next_id {
                             return Err(TreeError::Page(PageError::PageRefOutOfBounds {
@@ -4595,7 +4692,7 @@ impl<'a> CowTx<'a> {
                     let Some(MutableNode::Data { entries }) = self.scratch[sid].take() else {
                         unreachable!();
                     };
-                    let chunks = split_data_entries_to_fit(entries, compact_v5);
+                    let chunks = split_data_entries_to_fit(entries, compact_v5)?;
                     let split_count = chunks.len() - 1;
                     self.metrics.data_splits += split_count as u64;
 
@@ -4803,6 +4900,7 @@ impl<'a> CowTx<'a> {
                 }
             }
             merged.extend(old_iter);
+            self.materialize_offpage_staging_anchors(&mut merged)?;
 
             let needs_split = encoded_data_page_bytes_for_format(compact_v5, merged.len(), |i| {
                 (merged[i].0, merged[i].1.as_slice())
@@ -4813,7 +4911,24 @@ impl<'a> CowTx<'a> {
                 return Ok((NodeHandle::Dirty(sid), Vec::new(), any_deleted));
             }
 
-            let chunks = split_data_entries_to_fit(merged, compact_v5);
+            let mut chunks: Vec<Vec<(DbKey, Vec<u8>)>> = Vec::new();
+            let mut work = split_data_entries_to_fit(merged, compact_v5)?;
+            let mut w_idx = 0usize;
+            while w_idx < work.len() {
+                let mut chunk = std::mem::take(&mut work[w_idx]);
+                w_idx += 1;
+                let materialized = self.materialize_offpage_staging_anchors(&mut chunk)?;
+                if materialized
+                    && encoded_data_page_bytes_for_format(compact_v5, chunk.len(), |i| {
+                        (chunk[i].0, chunk[i].1.as_slice())
+                    }) > PAGE_SIZE
+                {
+                    let sub = split_data_entries_to_fit(chunk, compact_v5)?;
+                    work.splice(w_idx..w_idx, sub);
+                } else {
+                    chunks.push(chunk);
+                }
+            }
             let split_count = chunks.len() - 1;
             self.metrics.data_splits += split_count as u64;
 
@@ -5388,6 +5503,7 @@ impl<'a> CowTx<'a> {
             let Some(MutableNode::Data { entries: r_ent }) = self.scratch[right_sid].take() else {
                 unreachable!();
             };
+            let orig_left_len = l_ent.len();
             l_ent.extend(r_ent);
 
             let combined_size = encoded_data_page_bytes_for_format(
@@ -5402,7 +5518,9 @@ impl<'a> CowTx<'a> {
                 self.remove_branch_child(parent_sid, right_idx);
                 self.metrics.merges += 1;
             } else if let Some(split_at) = find_best_data_split(&l_ent, self.compact_v5) {
-                let right_entries = l_ent.split_off(split_at);
+                let mut right_entries = l_ent.split_off(split_at);
+                self.materialize_offpage_staging_anchors(&mut l_ent)?;
+                self.materialize_offpage_staging_anchors(&mut right_entries)?;
                 let new_fence =
                     DbKey::shortest_fence(&l_ent.last().unwrap().0, &right_entries[0].0);
                 self.scratch[left_sid] = Some(MutableNode::Data { entries: l_ent });
@@ -5415,9 +5533,10 @@ impl<'a> CowTx<'a> {
                 }
                 self.metrics.redistributions += 1;
             } else {
-                // Restore original split if impossible (should not happen for valid pages).
-                let mid = l_ent.len() / 2;
-                let right_entries = l_ent.split_off(mid);
+                // Restore original valid split if no better 2-page redistribution exists.
+                let mut right_entries = l_ent.split_off(orig_left_len);
+                self.materialize_offpage_staging_anchors(&mut l_ent)?;
+                self.materialize_offpage_staging_anchors(&mut right_entries)?;
                 let new_fence =
                     DbKey::shortest_fence(&l_ent.last().unwrap().0, &right_entries[0].0);
                 self.scratch[left_sid] = Some(MutableNode::Data { entries: l_ent });
@@ -5673,13 +5792,18 @@ impl<'a> CowTx<'a> {
 
         let compact_v3 = self.compact_v3;
         let compact_v5 = self.compact_v5;
+        let allow_staging = self.allow_staging;
         const PARALLEL_ENCODE_THRESHOLD: usize = 64;
         let encode_one = |item: &PendingEncode| -> Result<(PageId, AlignedPage), TreeError> {
             match item {
                 PendingEncode::Data { own_ref, entries } => {
                     let slice_entries: Vec<(DbKey, &[u8])> =
                         entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
-                    let page = encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?;
+                    let page = if allow_staging {
+                        encode_data_page_for_format_cow(compact_v5, *own_ref, &slice_entries)?
+                    } else {
+                        encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?
+                    };
                     Ok((own_ref.id, page))
                 }
                 PendingEncode::Branch {
@@ -5758,7 +5882,7 @@ pub fn build_initial_tree(
     allocator: &mut EpochAllocator,
     generation: u64,
 ) -> Result<TreeCommitOutput, TreeError> {
-    let mut tx = CowTx::new(store, cache, allocator.next_id(), false, false, false);
+    let mut tx = CowTx::new(store, cache, allocator.next_id(), false, false, false, false);
     let root_sid = tx.alloc_scratch(MutableNode::Data {
         entries: Vec::new(),
     });
@@ -5892,6 +6016,9 @@ pub fn apply_mutations_for_format(
 
 /// Milestone 31: Same as [`apply_mutations_for_format`], with `pin_leaves` so Format v6
 /// `merkle_root` CoW leaf reads are admitted into `S3FifoPageCache`'s `pinned_leaves` tier.
+///
+/// Public mutation entry points NEVER accept internal `ctag = 6` staging refs and always use
+/// canonical expansion for untouched co-located anchors.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_mutations_for_format_pinned(
     root: PageRef,
@@ -5905,6 +6032,71 @@ pub fn apply_mutations_for_format_pinned(
     safe_floor: u64,
     compact_v5: bool,
     pin_leaves: bool,
+) -> Result<TreeCommitOutput, TreeError> {
+    apply_mutations_for_format_inner(
+        root,
+        max_next_id,
+        wiped_owners,
+        ops,
+        store,
+        cache,
+        allocator,
+        new_gen,
+        safe_floor,
+        compact_v5,
+        pin_leaves,
+        false,
+    )
+}
+
+/// Crate-internal trusted `Database` checkpoint mutation entry point: allows verified internal
+/// Format v6 staging `ctag = 6` refs (`allow_staging = true`) where `Database` guarantees
+/// synchronized `FlatAccount` + co-located `StateMerkleAnchor` updates.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_mutations_for_checkpoint(
+    root: PageRef,
+    max_next_id: PageId,
+    wiped_owners: &[AccountHash],
+    ops: &[(DbKey, TreeOp)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    allocator: &mut EpochAllocator,
+    new_gen: u64,
+    safe_floor: u64,
+    compact_v5: bool,
+    pin_leaves: bool,
+    allow_staging: bool,
+) -> Result<TreeCommitOutput, TreeError> {
+    apply_mutations_for_format_inner(
+        root,
+        max_next_id,
+        wiped_owners,
+        ops,
+        store,
+        cache,
+        allocator,
+        new_gen,
+        safe_floor,
+        compact_v5,
+        pin_leaves,
+        allow_staging,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_mutations_for_format_inner(
+    root: PageRef,
+    max_next_id: PageId,
+    wiped_owners: &[AccountHash],
+    ops: &[(DbKey, TreeOp)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    allocator: &mut EpochAllocator,
+    new_gen: u64,
+    safe_floor: u64,
+    compact_v5: bool,
+    pin_leaves: bool,
+    allow_staging: bool,
 ) -> Result<TreeCommitOutput, TreeError> {
     // Peek root page kind to detect Format v3/v4/v5 `FanOutPage`.
     let root_ckey = CacheKey {
@@ -5933,10 +6125,32 @@ pub fn apply_mutations_for_format_pinned(
             safe_floor,
             compact_v5,
             pin_leaves,
+            allow_staging,
         );
     }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, false, compact_v5, pin_leaves);
+    let mut ops_refs: Vec<(DbKey, &TreeOp)> = ops.iter().map(|(k, op)| (*k, op)).collect();
+    if !ops_refs.is_sorted_by_key(|(k, _)| *k) {
+        ops_refs.sort_by_key(|(k, _)| *k);
+    }
+    let mut tx = CowTx::new(
+        store,
+        cache,
+        max_next_id,
+        false,
+        compact_v5,
+        pin_leaves,
+        allow_staging,
+    );
+    if allow_staging {
+        tx.staging_fallback_root = root;
+        tx.staging_ops = &ops_refs;
+        tx.has_staging_anchors = compact_v5
+            && ops_refs.iter().any(|(k, op)| {
+                k.tag == KeyTag::StateMerkleAnchor
+                    && matches!(op, TreeOp::Put(v) if anchor_has_staging_refs(v))
+            });
+    }
     let mut cur_root = NodeHandle::Committed(root);
 
     // 1. Erase old storage ranges for wiped owners first.
@@ -5947,11 +6161,7 @@ pub fn apply_mutations_for_format_pinned(
     }
 
     // 2. Apply sorted mutations (puts and deletes) via Milestone 30 range-partitioned batch descent.
-    if !ops.is_empty() {
-        let mut ops_refs: Vec<(DbKey, &TreeOp)> = ops.iter().map(|(k, op)| (*k, op)).collect();
-        if !ops_refs.is_sorted_by_key(|(k, _)| *k) {
-            ops_refs.sort_by_key(|(k, _)| *k);
-        }
+    if !ops_refs.is_empty() {
         cur_root = tx.apply_ops_batch_root(cur_root, &ops_refs)?;
     }
 
@@ -5996,6 +6206,7 @@ fn apply_mutations_fanout(
     safe_floor: u64,
     compact_v5: bool,
     pin_leaves: bool,
+    allow_staging: bool,
 ) -> Result<TreeCommitOutput, TreeError> {
     if wiped_owners.is_empty() && ops.is_empty() {
         // Still produce a clean no-op CommitOutput (identical to v1/v2 empty mutation tx).
@@ -6026,8 +6237,21 @@ fn apply_mutations_fanout(
         bucket_ops[b as usize].push((*key, op));
         touched[b as usize] = true;
     }
+    for ops_b in &mut bucket_ops {
+        if !ops_b.is_empty() && !ops_b.is_sorted_by_key(|(k, _)| *k) {
+            ops_b.sort_by_key(|(k, _)| *k);
+        }
+    }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, true, compact_v5, pin_leaves);
+    let mut tx = CowTx::new(
+        store,
+        cache,
+        max_next_id,
+        true,
+        compact_v5,
+        pin_leaves,
+        allow_staging,
+    );
     let mut dirty_roots: Vec<(usize, NodeHandle)> = Vec::new();
     let mut any_changed = false;
 
@@ -6036,6 +6260,15 @@ fn apply_mutations_fanout(
             continue;
         }
         let orig_ref = fanout.children[b];
+        if allow_staging {
+            tx.staging_fallback_root = orig_ref;
+            tx.staging_ops = &bucket_ops[b];
+            tx.has_staging_anchors = compact_v5
+                && bucket_ops[b].iter().any(|(k, op)| {
+                    k.tag == KeyTag::StateMerkleAnchor
+                        && matches!(op, TreeOp::Put(v) if anchor_has_staging_refs(v))
+                });
+        }
         let mut cur_handle: Option<NodeHandle> = if orig_ref.is_null() {
             None
         } else {
@@ -6054,9 +6287,6 @@ fn apply_mutations_fanout(
 
         // 2. Sorted ops in bucket `b` via Milestone 30 range-partitioned batch descent.
         if !bucket_ops[b].is_empty() {
-            if !bucket_ops[b].is_sorted_by_key(|(k, _)| *k) {
-                bucket_ops[b].sort_by_key(|(k, _)| *k);
-            }
             match cur_handle {
                 None => {
                     if bucket_ops[b].iter().any(|(_, op)| matches!(op, TreeOp::Put(_))) {
@@ -6160,7 +6390,11 @@ fn apply_mutations_fanout(
             PendingEncode::Data { own_ref, entries } => {
                 let slice_entries: Vec<(DbKey, &[u8])> =
                     entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
-                let page = encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?;
+                let page = if allow_staging {
+                    encode_data_page_for_format_cow(compact_v5, *own_ref, &slice_entries)?
+                } else {
+                    encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?
+                };
                 Ok((own_ref.id, page))
             }
             PendingEncode::Branch {
@@ -6230,6 +6464,14 @@ fn apply_mutations_fanout(
 fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Option<usize> {
     let n = entries.len();
     if n < 2 {
+        return None;
+    }
+    // Hard mathematical upper bound: every entry occupies >= 4 bytes in the slot directory plus
+    // a 56-byte `OrdinaryHeader`, so no single 4 KiB page can hold > 1010 entries and no 2-page
+    // split can exist when `n > 2020`. Rejecting impossible 2-page splits in O(1) avoids
+    // quadratic work on large merged mutation batches before recursive subdivision!
+    const MAX_PAGE_ENTRIES: usize = (PAGE_SIZE - 56) / 4;
+    if n > 2 * MAX_PAGE_ENTRIES {
         return None;
     }
     let eval_split = |split: usize| -> (usize, usize) {
@@ -6315,14 +6557,57 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
         }
     }
 
+    let has_state_anchor = compact_v5
+        && entries
+            .iter()
+            .any(|(k, _)| k.tag == KeyTag::StateMerkleAnchor);
+    let start_split = 1usize.max(n.saturating_sub(MAX_PAGE_ENTRIES));
+    let end_split = n.min(MAX_PAGE_ENTRIES + 1);
+    // Each unresolved staging `ctag = 6` child occupies 65 B in the raw anchor buffer but
+    // contributes 148 B to `encoded_data_page_bytes_for_format` (+83 B pad) before resolving
+    // to 35 B locally. Accounting for `16 * 83 = 1328 B` per anchor keeps the early-break upper
+    // bound mathematically sound for both canonical AND staged anchors!
+    const MAX_ANCHOR_STAGING_PAD: usize = 16 * (148 - 65);
+    let mut left_anchor_max_shrink: usize = if has_state_anchor {
+        entries[..start_split]
+            .iter()
+            .filter(|(k, _)| k.tag == KeyTag::StateMerkleAnchor)
+            .map(|(_, v)| v.len() + MAX_ANCHOR_STAGING_PAD)
+            .sum()
+    } else {
+        0
+    };
+    let mut right_flat_accounts: usize = if has_state_anchor {
+        entries[start_split..]
+            .iter()
+            .filter(|(k, _)| k.tag == KeyTag::FlatAccount)
+            .count()
+    } else {
+        0
+    };
     let mut best_safe: Option<(usize, usize)> = None; // (max_size, split_idx)
     let mut best_any: Option<(usize, usize)> = None;
-    for split in 1..n {
+    for split in start_split..end_split {
         let l_sz = encoded_data_page_bytes_for_format(compact_v5, split, |i| {
             (entries[i].0, entries[i].1.as_slice())
         });
         if l_sz > PAGE_SIZE {
-            break;
+            // Appending a co-located FlatAccount can shrink a StateMerkleAnchor via 35B ctag=5,
+            // making `l_sz` non-monotonic across split indices. However, non-anchor bytes + header
+            // + slot dir are strictly monotonically increasing, and all anchors in `0..split` can
+            // shrink by at most `left_anchor_max_shrink` (and by 0 if `right_flat_accounts == 0`)!
+            if !has_state_anchor
+                || right_flat_accounts == 0
+                || l_sz > PAGE_SIZE + left_anchor_max_shrink
+            {
+                break;
+            }
+            if entries[split].0.tag == KeyTag::StateMerkleAnchor {
+                left_anchor_max_shrink += entries[split].1.len() + MAX_ANCHOR_STAGING_PAD;
+            } else if entries[split].0.tag == KeyTag::FlatAccount {
+                right_flat_accounts -= 1;
+            }
+            continue;
         }
         let r_sz = encoded_data_page_bytes_for_format(compact_v5, n - split, |i| {
             (entries[split + i].0, entries[split + i].1.as_slice())
@@ -6336,25 +6621,38 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
                 best_safe = Some((max_sz, split));
             }
         }
+        if has_state_anchor && split < n {
+            if entries[split].0.tag == KeyTag::StateMerkleAnchor {
+                left_anchor_max_shrink += entries[split].1.len() + MAX_ANCHOR_STAGING_PAD;
+            } else if entries[split].0.tag == KeyTag::FlatAccount {
+                right_flat_accounts -= 1;
+            }
+        }
     }
     best_safe.or(best_any).map(|(_, idx)| idx)
 }
 
+type DataEntryChunk = Vec<(DbKey, Vec<u8>)>;
+
 /// Recursively partition an overflowing data entry slice until every piece fits in 4 KiB.
+/// Fails closed with [`TreeError::ValueTooLarge`] if a single entry exceeds `PAGE_SIZE`.
 fn split_data_entries_to_fit(
-    entries: Vec<(DbKey, Vec<u8>)>,
+    entries: DataEntryChunk,
     compact_v5: bool,
-) -> Vec<Vec<(DbKey, Vec<u8>)>> {
+) -> Result<Vec<DataEntryChunk>, TreeError> {
     let sz = encoded_data_page_bytes_for_format(compact_v5, entries.len(), |i| {
         (entries[i].0, entries[i].1.as_slice())
     });
     if sz <= PAGE_SIZE {
-        return vec![entries];
+        return Ok(vec![entries]);
+    }
+    if entries.len() <= 1 {
+        return Err(TreeError::ValueTooLarge(sz));
     }
     if let Some(split) = find_best_data_split(&entries, compact_v5) {
         let mut left = entries;
         let right = left.split_off(split);
-        return vec![left, right];
+        return Ok(vec![left, right]);
     }
     // Bulk overflow (>2x): split cleanly at midpoint while preserving Format v6 indivisible
     // `(FlatAccount, D=0 StorageMerkleAnchor)` co-location and shrinking excess left capacity!
@@ -6376,9 +6674,9 @@ fn split_data_entries_to_fit(
     let mut left = entries;
     let right = left.split_off(mid);
     left.shrink_to_fit();
-    let mut out = split_data_entries_to_fit(left, compact_v5);
-    out.extend(split_data_entries_to_fit(right, compact_v5));
-    out
+    let mut out = split_data_entries_to_fit(left, compact_v5)?;
+    out.extend(split_data_entries_to_fit(right, compact_v5)?);
+    Ok(out)
 }
 
 /// Evaluate feasible branch pivots `j` where left has `>= 2` children (`entries[..j]`, so `j >= 1`)
@@ -6774,7 +7072,7 @@ pub fn compact_underfilled_for_format(
     if page_kind_fast(&root_page) == Some(PageKind::FanOut) {
         let fview = FanOutPageView::decode(&root_page, Some(root), Some(max_next_id))?;
         let mut fanout = fview.to_owned_fanout();
-        let mut tx = CowTx::new(store, cache, max_next_id, true, compact_v5, false);
+        let mut tx = CowTx::new(store, cache, max_next_id, true, compact_v5, false, false);
         let mut pages_scanned = 1u64;
         let mut pages_merged = 0u64;
         let relocate_above = allocator.lowest_eligible_free_id(safe_floor);
@@ -6872,7 +7170,7 @@ pub fn compact_underfilled_for_format(
         ));
     }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, false, compact_v5, false);
+    let mut tx = CowTx::new(store, cache, max_next_id, false, compact_v5, false, false);
     let mut pages_scanned = 0u64;
     let mut pages_merged = 0u64;
     let relocate_above = allocator.lowest_eligible_free_id(safe_floor);
@@ -6946,6 +7244,7 @@ fn compact_recursive(
             && page_ref.id > lo
             && (*pages_merged as usize) < max_merges
         {
+            view.verify_local_singleton_hashes()?;
             tx.retired_pages.push(page_ref.id);
             let sid = tx.alloc_scratch(MutableNode::Data {
                 entries: view.to_data_entries(),
@@ -6998,6 +7297,7 @@ fn compact_recursive(
                 && (leaf_occupied[i] < underfill_bytes || leaf_occupied[i + 1] < underfill_bytes)
             {
                 let lv0 = KvPageView::from_verified_cached_checked(&leaf_pages[i], child_refs[i])?;
+                lv0.verify_local_singleton_hashes()?;
                 let mut combined = lv0.to_data_entries();
                 let mut merged_here = 0usize;
                 let mut j = i + 1;
@@ -7009,6 +7309,7 @@ fn compact_recursive(
                     }
                     let lv_next =
                         KvPageView::from_verified_cached_checked(&leaf_pages[j], child_refs[j])?;
+                    lv_next.verify_local_singleton_hashes()?;
                     let next_entries = lv_next.to_data_entries();
                     let cand_len = combined.len() + next_entries.len();
                     let est_bytes =
@@ -7056,6 +7357,7 @@ fn compact_recursive(
                 && (*pages_merged as usize) < max_merges
             {
                 let lv = KvPageView::from_verified_cached_checked(&leaf_pages[i], child_refs[i])?;
+                lv.verify_local_singleton_hashes()?;
                 tx.retired_pages.push(child_refs[i].id);
                 let sid = tx.alloc_scratch(MutableNode::Data {
                     entries: lv.to_data_entries(),

@@ -37,11 +37,11 @@ Measured end-to-end replaying **128 real Ethereum Mainnet blocks (`26539878..=26
 
 `ethrexdb` owns **live Ethereum state** (accounts, storage slots, inline MPT anchors, and contract bytecode via `CodeSlab`), leaving append-only historical/archival tables (`HEADERS`, `BODIES`, `RECEIPTS`, `TRANSACTION_LOCATIONS`) on cold storage.
 
-### On-Disk Format (Format v6)
+### On-Disk Format (Format v6 & Format v7 `DataV7`)
 - **Dual-Tree Atomic CoW `RootPage` (`src/page.rs`, `src/db.rs`):** Alternating CRC32C-checksummed superblocks (`Page 0` / `Page 1`, `generation % 2`, zero WAL) atomically committing two B+ trees:
   - `physical_root`: pure flat accounts (`SlimAccount`), storage slots (with 64-bit `SELFDESTRUCT`+recreate `storage_generation` tokens), and co-located leaf-level `SplitBranch16` anchors (`is_leaf_split()`).
   - `merkle_root`: compact upper-level adaptive MPT subtree summaries (`D = 0..=7`, only **`2.37 GiB`** for the entire 496 GiB Ethereum Mainnet!).
-- **Compressed 4 KiB `DataV5` Leaf Pages (`src/page.rs`):** Per-page Owner Dictionary deduplicating repeated 32-byte `AccountHash` prefixes across storage rows, 4-byte tightly packed directory slots, 0-byte `storage_generation == 1` elision + canonical LEB128 varints, and trailing-zero `U256` trimming with zero-allocation stack reads.
+- **Compressed 4 KiB `DataV5` / `DataV7` Leaf Pages (`src/page.rs`):** Per-page Owner Dictionary deduplicating repeated 32-byte `AccountHash` prefixes across storage rows, 4-byte tightly packed directory slots, 0-byte `storage_generation == 1` elision + canonical LEB128 varints, and trailing-zero `U256` trimming with zero-allocation stack reads. **Format v7 (`PageKind::DataV7`)** optionally embeds a sparse `BucketAuthRecord` (`[MptChildRef; 16]`) footer inside the tail of each 4 KiB leaf (`+6.8%` disk) so unsplit/co-located Merkle updates skip decoding & hashing clean siblings even with `0 B` hot cache (`1.21×–1.35×` faster `v7-vs-v6` microbench; 496 GiB Mainnet `AB/BA` pending).
 - **256-Way `FanOutPage` + Compact `BranchV3` (`src/page.rs`, `src/tree.rs`):** Shallow `H = 5` tree over `2.16B+` mainnet rows (`38.0M` leaf pages @ `~86%` fill, `253k` `L1` branches).
 
 ### Hot-Path Storage, Caching & Sidecars
@@ -68,8 +68,8 @@ Measured end-to-end replaying **128 real Ethereum Mainnet blocks (`26539878..=26
   - `FormatV4DualTreeCommit.tla` — atomic `physical_root` + `merkle_root` CoW root flips & post-crash quarantine.
   - `StorageFilterAndWipeCoherence.tla` — `.sflt` release-before-publish, `HotRowCache` seqlock, and `SELFDESTRUCT` incarnation monotonicity.
   - `CodeSlabCrashRecovery.tla` — torn-tail bytecode slab & atomic `.cidx` recovery.
-- **Deterministic Swarm VOPR (`ethrexdb-sim`, `src/sim.rs`):** Multi-format (`v1`–`v6`) randomized simulation injecting commits, sessions, aborts, multi-block reorgs, async checkpoints, online compaction, offline outages, `ENOSPC`/`EIO` faults, 512-byte sector-tear power-loss crashes, bitrot, live `.sflt`/`.lidx` checks, and full Yellow Paper `state_root` + `eth_getProof` verification.
-- **251+ Release Tests:** Including TLA+ BFS Rust model checkers, refinement trace validators, drift guards, `loom` concurrency checks, Jepsen-style crash loops, and real `SIGKILL` recovery tests.
+- **Deterministic Swarm VOPR (`ethrexdb-sim`, `src/sim.rs`):** Multi-format (`v1`–`v7`) randomized simulation injecting commits, sessions, aborts, multi-block reorgs, async checkpoints, online compaction, offline outages, `ENOSPC`/`EIO` faults, 512-byte sector-tear power-loss crashes, bitrot, live `.sflt`/`.lidx` checks, and full Yellow Paper `state_root` + `eth_getProof` verification.
+- **259+ Release Tests:** Including Format v1–v7, 1-hop `.lidx`, TLA+ BFS Rust model checkers, refinement trace validators, drift guards, `loom` concurrency checks, Jepsen-style crash loops, and real `SIGKILL` recovery tests.
 
 ---
 
@@ -79,22 +79,22 @@ Measured end-to-end replaying **128 real Ethereum Mainnet blocks (`26539878..=26
 # Lint across library, binaries, examples, and tests (0 warnings)
 cargo clippy --all-targets -- -D warnings
 
-# Run the full release test suite (251+ tests across all suites)
+# Run the full release test suite (259+ tests across all suites)
 cargo test --release
 
-# Run all-format deterministic async Swarm VOPR (v1..v6 + .lidx + .sflt)
+# Run all-format deterministic async Swarm VOPR (v1..v7 + .lidx + .sflt)
 cargo run --release --bin ethrexdb-sim -- \
   --format all --seeds 40 --steps 80 --async-ckpt --quiet
 
-# Benchmark Format v6 vs v5 vs v4 vs v3 on real disk
-cargo run --release --bin ethrexdb-bench -- --workload v5-vs-v4
+# Benchmark Format v7 vs v6 on real disk
+cargo run --release --bin ethrexdb-bench -- --workload v7-vs-v6
 ```
 
 ### CLI Tools
 
 | Binary | Purpose |
 |---|---|
-| `ethrexdb-sim` | Deterministic Swarm VOPR fault-injection & crash simulator (`--format v1..v6\|all`) |
+| `ethrexdb-sim` | Deterministic Swarm VOPR fault-injection & crash simulator (`--format v1..v7\|all`) |
 | `ethrexdb-bench` | Real-disk `io_uring` / POSIX micro & block-commit benchmark suite |
 | `ethrexdb-migrate` | Streaming zero-sort DB format conversion & bulk loader |
 | `ethrexdb-verify` | Parallel structural, CRC32C, allocator `[2, next_id)`, and Yellow Paper `state_root` verifier |

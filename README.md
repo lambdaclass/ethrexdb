@@ -23,11 +23,11 @@ Measured end-to-end replaying **128 real Ethereum Mainnet blocks (`26539878..=26
 | **Cold `6c` Merkle Drain** | `8.45 ms` | **`7.75 ms`** *(`5.67 ms` M55)* | **`-8%` to `-29%` faster on `12×` less cache** |
 | **Cold `6c` Steady Mean** | `35.18 ms` | `36.15 ms` (`r2 = 35.98 ms`, `p99 = 79.88 vs 82.78 ms`) | `+0.80–0.97 ms` *(winning steady p99!)* |
 | **Cold `6c` Peak RSS** | `10.29 GiB` | **`6.23 GiB`** *(`5.74 GiB` w/o `.lidx`)* | **`-40%` to `-44%` less RAM** |
-| **Warm `16c` `all128` Mean** *(4 GiB vs 12 GiB)* | `31.68–33.29 ms` | **`28.28–29.79 ms`** | **`-10.5%` faster** |
-| **Warm `16c` `all128` p99** | `269.46–282.34 ms` | **`42.97–43.31 ms`** | **`6.5×` lower tail** |
-| **Warm `16c` `exec`** | `8.81–9.47 ms` | **`8.97–9.45 ms`** *(`cap=6`: **`8.66 ms`**)* | **Parity / faster** |
-| **Warm `16c` Steady Mean** | `11.87–12.58 ms` | `12.71–13.81 ms` *(`p99 = 24.75 vs 25.55 ms`)* | `+0.84–1.23 ms` *(Format v7 targeting `< 11.5 ms`)* |
-| **Warm `16c` Peak RSS** | `10.50 GiB` | **`9.38–9.43 GiB`** | **`-1.1 GiB` less RAM** |
+| **Warm `16c` `all128` Mean** *(4 GiB vs 12 GiB)* | `34.05 ms` | **`28.88 ms`** | **`-15.2%` (`-5.17 ms`) faster** |
+| **Warm `16c` `all128` p99** | `269.54 ms` | **`47.07 ms`** | **`5.73×` lower tail** |
+| **Warm `16c` `exec`** | `9.53 ms` | **`8.95 ms`** *(`cap=6`: **`8.66 ms`**)* | **`-0.58 ms` (`-6.1%`) faster** |
+| **Warm `16c` Steady Mean / p99** | `13.52 / 32.67 ms` | **`13.20 / 29.88 ms`** | **`-0.32 ms` mean / `-2.79 ms` p99 WIN!** |
+| **Warm `16c` Peak RSS** | `10.18 GiB` | **`9.60 GiB`** | **`-0.58 GiB` less RAM** |
 
 > Full chronological benchmark history across all 57+ milestones is tracked in [`docs/logs/EXPERIMENT_LOG.md`](./docs/logs/EXPERIMENT_LOG.md) and [`CHANGELOG.md`](./CHANGELOG.md).
 
@@ -41,7 +41,7 @@ Measured end-to-end replaying **128 real Ethereum Mainnet blocks (`26539878..=26
 - **Dual-Tree Atomic CoW `RootPage` (`src/page.rs`, `src/db.rs`):** Alternating CRC32C-checksummed superblocks (`Page 0` / `Page 1`, `generation % 2`, zero WAL) atomically committing two B+ trees:
   - `physical_root`: pure flat accounts (`SlimAccount`), storage slots (with 64-bit `SELFDESTRUCT`+recreate `storage_generation` tokens), and co-located leaf-level `SplitBranch16` anchors (`is_leaf_split()`).
   - `merkle_root`: compact upper-level adaptive MPT subtree summaries (`D = 0..=7`, only **`2.37 GiB`** for the entire 496 GiB Ethereum Mainnet!).
-- **Compressed 4 KiB `DataV5` / `DataV7` Leaf Pages (`src/page.rs`):** Per-page Owner Dictionary deduplicating repeated 32-byte `AccountHash` prefixes across storage rows, 4-byte tightly packed directory slots, 0-byte `storage_generation == 1` elision + canonical LEB128 varints, and trailing-zero `U256` trimming with zero-allocation stack reads. **Format v7 (`PageKind::DataV7`)** optionally embeds a sparse `BucketAuthRecord` (`[MptChildRef; 16]`) footer inside the tail of each 4 KiB leaf (`+6.8%` disk) so unsplit/co-located Merkle updates skip decoding & hashing clean siblings even with `0 B` hot cache (`1.21×–1.35×` faster `v7-vs-v6` microbench; 496 GiB Mainnet `AB/BA` pending).
+- **Compressed 4 KiB `DataV5` / `DataV7` Leaf Pages (`src/page.rs`):** Per-page Owner Dictionary deduplicating repeated 32-byte `AccountHash` prefixes across storage rows, 4-byte tightly packed directory slots, 0-byte `storage_generation == 1` elision + canonical LEB128 varints, and trailing-zero `U256` trimming with zero-allocation stack reads. **Format v6 (`DataV5` + `.lidx` + `Hot{Storage,State}BucketCache`)** is the recommended Mainnet format (`148.29 GiB`, beating `12 GiB` RocksDB on warm steady `13.20 vs 13.52 ms`); experimental **Format v7 (`DataV7`)** adds optional embedded sparse Merkle footers (`158.82 GiB`, `+7.1%` disk, slight cold-drain edge `7.92 vs 8.02 ms` traded for `+0.6–1.2 ms` leaf-bloat/checkpoint `exec` tax on real Mainnet).
 - **256-Way `FanOutPage` + Compact `BranchV3` (`src/page.rs`, `src/tree.rs`):** Shallow `H = 5` tree over `2.16B+` mainnet rows (`38.0M` leaf pages @ `~86%` fill, `253k` `L1` branches).
 
 ### Hot-Path Storage, Caching & Sidecars

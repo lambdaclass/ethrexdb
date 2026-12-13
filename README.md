@@ -105,6 +105,7 @@ cargo run --release --bin ethrexdb-sim -- \
 - [`ARCHITECTURE.md`](./ARCHITECTURE.md) — Binary page formats, CoW tree/split algorithms, crash-safety proofs, and crate specification.
 - [`ROADMAP.md`](./ROADMAP.md) — Active milestones (Format v6 + `.lidx`, Phase 3 Soundness Fortress, Mainnet shadow burn-in).
 - [`CHANGELOG.md`](./CHANGELOG.md) — Detailed milestone-by-milestone engineering changelog.
+- [`docs/state-branches.md`](./docs/state-branches.md) — Experimental private in-memory state branches for candidate roots, proofs, and replay benchmarking.
 - [`docs/logs/EXPERIMENT_LOG.md`](./docs/logs/EXPERIMENT_LOG.md) — Full 496 GiB Mainnet benchmark & profiling ledger (including dead-ends and reverts).
 
 ---

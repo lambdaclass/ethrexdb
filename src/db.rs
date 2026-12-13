@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod branch;
+pub use branch::{BranchError, BranchLimits, StateBranch};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;

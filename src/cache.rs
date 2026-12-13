@@ -1436,6 +1436,73 @@ impl S3FifoPageCache {
         }
     }
 
+    /// Non-blocking zero-copy admission for progressive `read_pages_streaming` callbacks.
+    ///
+    /// Attempts `try_write()` on the target shard without blocking on concurrent readers (breaking
+    /// any potential cross-thread cycle between a reader holding a shard read lock and an
+    /// unresolved singleflight leader). Returns:
+    /// - `Ok(needs_upper_refresh)`: admitted (or cache disabled); caller should invoke
+    ///   `refresh_upper_pin_if_needed()` after the streaming wave completes if `true`.
+    /// - `Err(page)`: shard write lock was contended (`WouldBlock`); caller must defer admission
+    ///   until after `read_pages_streaming` returns.
+    pub(crate) fn try_insert_arc_nonblocking(
+        &self,
+        key: CacheKey,
+        page: Arc<AlignedPage>,
+        level: u8,
+        pinned_leaf: bool,
+    ) -> Result<bool, Arc<AlignedPage>> {
+        if self.shards.is_empty() {
+            return Ok(false);
+        }
+        let parsed_branch = if level >= 1 && !pinned_leaf {
+            KvPageView::from_verified_cached(&page)
+                .ok()
+                .and_then(|v| v.to_parsed_branch())
+                .map(Arc::new)
+        } else {
+            None
+        };
+        let evicted = match self.shards[self.shard_idx(key)].try_write() {
+            Ok(mut shard) => shard.insert(
+                key,
+                page,
+                parsed_branch,
+                level,
+                pinned_leaf,
+                &self.evictions,
+                &self.promotions,
+                &self.ghost_hits,
+            ),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(page),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().insert(
+                key,
+                page,
+                parsed_branch,
+                level,
+                pinned_leaf,
+                &self.evictions,
+                &self.promotions,
+                &self.ghost_hits,
+            ),
+        };
+        if let Some(evicted_page) = evicted {
+            self.frame_pool.push(evicted_page);
+        }
+        if !pinned_leaf && level >= 2 && self.pin_upper_branches {
+            let dirty = self.upper_pin_dirty.fetch_add(1, Ordering::Relaxed) + 1;
+            if dirty == 1 || dirty == 8 || dirty == 32 || dirty.is_multiple_of(128) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[inline]
+    pub(crate) fn refresh_upper_pin_if_needed(&self) {
+        self.maybe_refresh_upper_pin_snapshot();
+    }
+
     /// Admit a verified committed page with its tree level (`0` = data, `>=1` = branch).
     pub fn insert(&self, key: CacheKey, page: &AlignedPage, level: u8) {
         if self.shards.is_empty() {

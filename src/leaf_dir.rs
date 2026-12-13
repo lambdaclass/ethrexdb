@@ -541,7 +541,8 @@ impl LeafDirectory {
         self.lookup_account(acct)
     }
 
-    /// Dispatch a `DbKey` lookup (`FlatAccount` or `FlatStorage` only; returns `None` for non-flat keys).
+    /// Dispatch a `DbKey` lookup (`FlatAccount`, `FlatStorage`, and Format v6 co-located
+    /// `StateMerkleAnchor` / `StorageMerkleAnchor` keys; returns `None` for other keys).
     #[inline]
     pub fn lookup_key(&self, key: &DbKey) -> Option<PageRef> {
         match key.tag {
@@ -555,6 +556,24 @@ impl LeafDirectory {
                 let acct: &[u8; 32] = pb[..32].try_into().ok()?;
                 let slot: &[u8; 32] = pb[32..64].try_into().ok()?;
                 self.lookup_storage(acct, slot)
+            }
+            KeyTag::StateMerkleAnchor if (2..=63).contains(&key.path.len()) => {
+                let pb = key.path.packed_bytes();
+                let mut acct_lo = [0u8; 32];
+                let n = pb.len().min(32);
+                acct_lo[..n].copy_from_slice(&pb[..n]);
+                self.lookup_account(&acct_lo)
+            }
+            KeyTag::StorageMerkleAnchor if (64..=127).contains(&key.path.len()) => {
+                let pb = key.path.packed_bytes();
+                let acct: &[u8; 32] = pb[..32].try_into().ok()?;
+                let mut slot_lo = [0u8; 32];
+                if pb.len() > 32 {
+                    let tail = &pb[32..];
+                    let n = tail.len().min(32);
+                    slot_lo[..n].copy_from_slice(&tail[..n]);
+                }
+                self.lookup_storage(acct, &slot_lo)
             }
             _ => None,
         }

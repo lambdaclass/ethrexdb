@@ -1014,3 +1014,149 @@ fn lidx_deep_h4_tree_and_cli_env_overrides() {
     verify_snapshot_matches_baseline(&db2, &sample_accts, &sample_slots, &oracle_accts, &oracle_slots);
     db2.shutdown().unwrap();
 }
+
+#[test]
+fn lidx_m57b_v6_session_drain_and_prefetch_bit_identical() {
+    let (records, mega, _all_accts, _all_slots, _, _) = build_test_dataset();
+
+    let mk_cfg = || Config {
+        cache_bytes: 8 * 1024 * 1024,
+        row_cache_bytes: 0,
+        owner_gen_cache_bytes: 0,
+        hot_subtree_cache_bytes: 0,
+        auto_checkpoint: false,
+        async_checkpoint: false,
+        ..Default::default()
+    };
+
+    let store_base: Arc<dyn PageStore> = Arc::new(FaultInjectingMemoryStore::new());
+    let store_lidx: Arc<dyn PageStore> = Arc::new(FaultInjectingMemoryStore::new());
+    let b1_hash = h256_from_seed(123, 1);
+
+    let (db_base, _, root_base) = Database::bulk_load_v6(
+        Arc::clone(&store_base),
+        mk_cfg(),
+        1,
+        b1_hash,
+        BulkConfig {
+            target_leaf_fill: 0.5,
+            target_branch_fill: 0.5,
+            ..Default::default()
+        },
+        records.clone(),
+    )
+    .unwrap();
+    let (db_lidx, _, root_lidx) = Database::bulk_load_v6(
+        Arc::clone(&store_lidx),
+        mk_cfg(),
+        1,
+        b1_hash,
+        BulkConfig {
+            target_leaf_fill: 0.5,
+            target_branch_fill: 0.5,
+            ..Default::default()
+        },
+        records,
+    )
+    .unwrap();
+    assert_eq!(root_base, root_lidx);
+
+    // Attach `.lidx` ONLY to `db_lidx` (and keep it attached across checkpoints & sessions!).
+    db_lidx.build_leaf_directory().unwrap();
+
+    // Run 6 consecutive Format v6 `V2BlockCommitSession` blocks (exercising `V2PrefetchActor`,
+    // `early_coloc`, `v6_coloc_phys_keys`, `parallel_prefetch_mixed_ranges_v2`, `scan_range_*`,
+    // `load_colocated_*_leaf_bundle`, `parent_accounts_batch_with_pool`, and post-checkpoint
+    // retired leaves!).
+    let mut parent_base = db_base.durable_head().block;
+    let mut parent_lidx = db_lidx.durable_head().block;
+    for blk in 2..=7u64 {
+        let bhash = h256_from_seed(123, blk);
+        let mut acct_updates = Vec::new();
+        let mut stor_updates = Vec::new();
+        for k in 0..12u64 {
+            let a = acct(blk * 10 + k);
+            acct_updates.push((a, Some(acct_state(blk * 100 + k, blk * 500 + k))));
+        }
+        // New account + deleted account + small contract mutation + mega-contract mutations
+        let new_a = acct(600_000 + blk);
+        acct_updates.push((new_a, Some(acct_state(1, 777))));
+        let small_c = acct(((blk - 2) * 4) % 100);
+        stor_updates.push((
+            small_c,
+            vec![
+                (slot(90_000 + blk), Some(U256::from_u64(blk * 17))),
+                (slot(((blk - 2) * 4) % 100 * 100), None),
+            ],
+        ));
+        let mut mega_muts = Vec::new();
+        for k in 0..15u64 {
+            mega_muts.push((
+                slot(10_000_000 + blk * 30 + k),
+                Some(U256::from_u64(blk * 10_000 + k + 1)),
+            ));
+            mega_muts.push((slot(70_000_000 + blk * 30 + k), Some(U256::from_u64(k + 9))));
+        }
+        stor_updates.push((mega, mega_muts));
+
+        let update = FlatBlockUpdate {
+            parent: parent_base,
+            block_number: blk,
+            block_hash: bhash,
+            accounts: acct_updates.clone(),
+            storage: stor_updates.clone(),
+            wiped_storages: if blk == 5 { vec![acct(4)] } else { vec![] },
+        };
+        let mut update_lidx = update.clone();
+        update_lidx.parent = parent_lidx;
+
+        let mut sess_base = db_base
+            .begin_v2_block_session(parent_base, blk, bhash)
+            .unwrap();
+        let mut sess_lidx = db_lidx
+            .begin_v2_block_session(parent_lidx, blk, bhash)
+            .unwrap();
+
+        // Trigger speculative prefetching + contract updates on both sessions!
+        let touched: Vec<AccountHash> = acct_updates.iter().map(|(a, _)| *a).collect();
+        sess_base.prefetch_touched(&touched);
+        sess_lidx.prefetch_touched(&touched);
+        for (c, delta) in &stor_updates {
+            let pairs: Vec<(AccountHash, SlotHash)> = delta.iter().map(|(s, _)| (*c, *s)).collect();
+            sess_base.prefetch_mutated_storage_leaves(&pairs);
+            sess_lidx.prefetch_mutated_storage_leaves(&pairs);
+        }
+
+        let rec_base = sess_base.finish(update).unwrap();
+        let rec_lidx = sess_lidx.finish(update_lidx).unwrap();
+        assert_eq!(
+            rec_base.visible.block.state_root,
+            rec_lidx.visible.block.state_root,
+            "block {blk} state_root mismatch between baseline and .lidx session!"
+        );
+        parent_base = rec_base.visible.block;
+        parent_lidx = rec_lidx.visible.block;
+
+        // Checkpoint every 2 blocks so subsequent sessions exercise retired leaves in `drain`!
+        if blk % 2 == 1 {
+            db_base.checkpoint_through(parent_base.hash).unwrap();
+            db_lidx.checkpoint_through(parent_lidx.hash).unwrap();
+            let v_base = db_base.verify_inline_merkle_v2().unwrap();
+            let v_lidx = db_lidx.verify_inline_merkle_v2().unwrap();
+            assert_eq!(v_base, v_lidx);
+            assert_eq!(v_lidx, parent_lidx.state_root);
+        }
+    }
+
+    let lstats = db_lidx
+        .leaf_directory_stats()
+        .expect("lidx remains attached across sessions & checkpoints");
+    assert!(lstats.hits > 0, "lidx must record hits during sessions");
+    assert!(
+        lstats.retired_leaves > 0,
+        "lidx must track retired leaves across checkpoints"
+    );
+
+    db_base.shutdown().unwrap();
+    db_lidx.shutdown().unwrap();
+}

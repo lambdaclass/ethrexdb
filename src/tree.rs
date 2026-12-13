@@ -803,6 +803,116 @@ where
     )
 }
 
+/// Milestone 57b: 1-hop `.lidx`-accelerated leaf visitor (used by Format v6 co-located anchor
+/// bundle loaders on `physical_root`), falling back cleanly to [`visit_leaf_for_key_with_jump_pinned`]
+/// on retired, boundary, or mismatched leaves.
+///
+/// # Locking contract
+/// On a cache hit, `on_leaf` runs while holding the `S3FifoPageCache` shard read lock; callers
+/// MUST NOT perform nested `S3FifoPageCache` lookups, admissions, or clears inside `on_leaf`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn visit_leaf_for_key_with_jump_pinned_and_lidx<R, F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    key: &DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+    pin_leaf: bool,
+    on_leaf: F,
+) -> Result<R, TreeError>
+where
+    F: FnOnce(Option<&KvPageView<'_>>) -> R,
+{
+    let mut on_leaf = Some(on_leaf);
+    if let Some(pld) = lidx
+        && pld.bound_physical_root() == physical_root
+    {
+        if let Some(expected_ref) = pld.lookup_live_key(key).filter(|r| r.id < max_next_id) {
+            let instance_id = store.instance_id();
+            let ckey = CacheKey {
+                instance_id,
+                page_id: expected_ref.id,
+                birth_generation: expected_ref.birth_generation,
+            };
+            let snapshot_gen = pld.dir.snapshot_gen();
+            let cached = cache.get_with(ckey, |page| {
+                let Ok(view) = KvPageView::from_verified_cached_checked(page, expected_ref) else {
+                    return LidxLeafProbe::Fallback;
+                };
+                if view.is_leaf()
+                    && view.header.own_ref == expected_ref
+                    && view.header.own_ref.birth_generation <= snapshot_gen
+                    && !view.is_empty()
+                    && view.key_at(0) <= *key
+                    && *key <= view.key_at(view.len() - 1)
+                {
+                    let f = on_leaf.take().expect("lidx leaf visitor invoked once");
+                    LidxLeafProbe::Resolved(f(Some(&view)))
+                } else {
+                    LidxLeafProbe::Fallback
+                }
+            });
+            match cached {
+                Some(LidxLeafProbe::Resolved(val)) => {
+                    pld.dir.record_hit();
+                    return Ok(val);
+                }
+                Some(LidxLeafProbe::Fallback) => {
+                    pld.dir.record_fallback();
+                }
+                None => {
+                    pld.dir.record_disk_read();
+                    if let Ok(mut batch) = store.read_pages(&[expected_ref.id])
+                        && let Some(Ok(page)) = batch.outcomes.pop()
+                        && let Ok(view) =
+                            KvPageView::decode(&page, Some(expected_ref), None, Some(max_next_id))
+                    {
+                        let is_leaf = view.is_leaf();
+                        let authoritative = is_leaf
+                            && view.header.own_ref == expected_ref
+                            && view.header.own_ref.birth_generation <= snapshot_gen
+                            && !view.is_empty()
+                            && view.key_at(0) <= *key
+                            && *key <= view.key_at(view.len() - 1);
+                        let res = if authoritative {
+                            let f = on_leaf.take().expect("lidx leaf visitor invoked once");
+                            Some(f(Some(&view)))
+                        } else {
+                            None
+                        };
+                        if is_leaf {
+                            if pin_leaf {
+                                cache.insert_arc_pinned_leaf(ckey, page);
+                            } else {
+                                cache.insert_arc(ckey, page, 0);
+                            }
+                        }
+                        if let Some(val) = res {
+                            pld.dir.record_hit();
+                            return Ok(val);
+                        }
+                    }
+                    pld.dir.record_fallback();
+                }
+            }
+        } else {
+            pld.dir.record_fallback();
+        }
+    }
+    visit_leaf_for_key_with_jump_pinned(
+        physical_root,
+        max_next_id,
+        key,
+        store,
+        cache,
+        jump_table,
+        pin_leaf,
+        on_leaf.expect("visit_leaf_for_key_with_jump_pinned_and_lidx callback unused"),
+    )
+}
+
 /// Milestone 34: Descend ONCE to the verified leaf page containing `key` (using lock-free
 /// `UpperTreePinSnapshot` for `level >= 2`) and invoke `on_leaf(Some(&KvPageView))` while holding
 /// the cache shard read lock (or `on_leaf(None)` when `FanOutPage` has a null bucket).
@@ -2680,6 +2790,208 @@ pub fn prefetch_keys(
     cache: &S3FifoPageCache,
 ) -> TraversalStats {
     prefetch_keys_with_jump(physical_root, max_next_id, keys, store, cache, None)
+}
+
+/// Milestone 57b: 1-hop `.lidx`-accelerated zero-decoding page prefetcher warming `L0` leaves
+/// directly in bounded (`1,024`-page) coalesced ascending `read_pages` waves (zero `L1` reads!),
+/// falling back cleanly to [`prefetch_keys_with_jump`] strictly for retired/boundary keys.
+#[allow(clippy::too_many_arguments)]
+pub fn prefetch_keys_with_jump_and_lidx(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    keys: &[DbKey],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+) -> TraversalStats {
+    const LIDX_PREFETCH_CHUNK_PAGES: usize = 1_024;
+
+    if keys.is_empty() || cache.capacity_frames() == 0 {
+        return TraversalStats::default();
+    }
+    let Some(pld) = lidx.filter(|p| p.bound_physical_root() == physical_root) else {
+        return prefetch_keys_with_jump(physical_root, max_next_id, keys, store, cache, jump_table);
+    };
+
+    let instance_id = store.instance_id();
+    let snapshot_gen = pld.dir.snapshot_gen();
+    let mut stats = TraversalStats::default();
+    let mut candidates: Vec<(PageRef, usize)> = Vec::with_capacity(keys.len());
+    let mut fallback_positions: Vec<usize> = Vec::new();
+
+    for (pos, key) in keys.iter().enumerate() {
+        if let Some(pref) = pld.lookup_live_key(key).filter(|r| r.id < max_next_id) {
+            candidates.push((pref, pos));
+        } else {
+            fallback_positions.push(pos);
+        }
+    }
+
+    let mut lidx_hits = 0u64;
+    let mut lidx_fallbacks = fallback_positions.len() as u64;
+
+    if !candidates.is_empty() {
+        candidates.sort_unstable_by_key(|&(r, _)| (r.id, r.birth_generation));
+        let mut cold_groups: Vec<(PageRef, usize, usize)> = Vec::new();
+        let mut cold_pids: Vec<PageId> = Vec::new();
+
+        let mut i = 0usize;
+        while i < candidates.len() {
+            let expected_ref = candidates[i].0;
+            let g_start = i;
+            while i < candidates.len() && candidates[i].0 == expected_ref {
+                i += 1;
+            }
+            let g_end = i;
+
+            let ckey = CacheKey {
+                instance_id,
+                page_id: expected_ref.id,
+                birth_generation: expected_ref.birth_generation,
+            };
+            let hit = cache.get_with(ckey, |page| {
+                let Ok(view) = KvPageView::from_verified_cached_checked(page, expected_ref) else {
+                    for &(_, pos) in &candidates[g_start..g_end] {
+                        fallback_positions.push(pos);
+                        lidx_fallbacks += 1;
+                    }
+                    return;
+                };
+                if !view.is_leaf()
+                    || view.header.own_ref != expected_ref
+                    || view.header.own_ref.birth_generation > snapshot_gen
+                    || view.is_empty()
+                {
+                    for &(_, pos) in &candidates[g_start..g_end] {
+                        fallback_positions.push(pos);
+                        lidx_fallbacks += 1;
+                    }
+                    return;
+                }
+                let first = view.key_at(0);
+                let last = view.key_at(view.len() - 1);
+                for &(_, pos) in &candidates[g_start..g_end] {
+                    let k = &keys[pos];
+                    if first <= *k && *k <= last {
+                        lidx_hits += 1;
+                    } else {
+                        fallback_positions.push(pos);
+                        lidx_fallbacks += 1;
+                    }
+                }
+            });
+
+            if hit.is_some() {
+                stats.cache_hits += 1;
+                stats.level_hits[0] += 1;
+                stats.tree_height_observed = stats.tree_height_observed.max(1);
+            } else {
+                cold_groups.push((expected_ref, g_start, g_end));
+                cold_pids.push(expected_ref.id);
+            }
+        }
+
+        if !cold_pids.is_empty() {
+            for (group_chunk, pid_chunk) in cold_groups
+                .chunks(LIDX_PREFETCH_CHUNK_PAGES)
+                .zip(cold_pids.chunks(LIDX_PREFETCH_CHUNK_PAGES))
+            {
+                stats.dependent_rounds += 1;
+                stats.pages_fetched += pid_chunk.len() as u64;
+                stats.cache_misses += pid_chunk.len() as u64;
+                stats.level_misses[0] += pid_chunk.len() as u32;
+                stats.tree_height_observed = stats.tree_height_observed.max(1);
+                pld.dir.record_disk_reads(pid_chunk.len() as u64);
+
+                match store.read_pages(pid_chunk) {
+                    Err(_) => {
+                        for &(_, g_start, g_end) in group_chunk {
+                            for &(_, pos) in &candidates[g_start..g_end] {
+                                fallback_positions.push(pos);
+                                lidx_fallbacks += 1;
+                            }
+                        }
+                    }
+                    Ok(batch) => {
+                        for (&(expected_ref, g_start, g_end), outcome) in
+                            group_chunk.iter().zip(batch.outcomes)
+                        {
+                            let Ok(page) = outcome else {
+                                for &(_, pos) in &candidates[g_start..g_end] {
+                                    fallback_positions.push(pos);
+                                    lidx_fallbacks += 1;
+                                }
+                                continue;
+                            };
+                            let Ok(view) = KvPageView::decode(
+                                &page,
+                                Some(expected_ref),
+                                None,
+                                Some(max_next_id),
+                            ) else {
+                                for &(_, pos) in &candidates[g_start..g_end] {
+                                    fallback_positions.push(pos);
+                                    lidx_fallbacks += 1;
+                                }
+                                continue;
+                            };
+                            let valid_leaf = view.is_leaf()
+                                && view.header.own_ref == expected_ref
+                                && view.header.own_ref.birth_generation <= snapshot_gen
+                                && !view.is_empty();
+                            if valid_leaf {
+                                let first = view.key_at(0);
+                                let last = view.key_at(view.len() - 1);
+                                for &(_, pos) in &candidates[g_start..g_end] {
+                                    let k = &keys[pos];
+                                    if first <= *k && *k <= last {
+                                        lidx_hits += 1;
+                                    } else {
+                                        fallback_positions.push(pos);
+                                        lidx_fallbacks += 1;
+                                    }
+                                }
+                                let ckey = CacheKey {
+                                    instance_id,
+                                    page_id: expected_ref.id,
+                                    birth_generation: expected_ref.birth_generation,
+                                };
+                                cache.insert_arc(ckey, page, 0);
+                            } else {
+                                for &(_, pos) in &candidates[g_start..g_end] {
+                                    fallback_positions.push(pos);
+                                    lidx_fallbacks += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pld.dir.record_hits(lidx_hits);
+    pld.dir.record_fallbacks(lidx_fallbacks);
+
+    if !fallback_positions.is_empty() {
+        let fb_keys: Vec<DbKey> = fallback_positions.iter().map(|&p| keys[p]).collect();
+        let fb_stats =
+            prefetch_keys_with_jump(physical_root, max_next_id, &fb_keys, store, cache, jump_table);
+        stats.dependent_rounds += fb_stats.dependent_rounds;
+        stats.cache_hits += fb_stats.cache_hits;
+        stats.cache_misses += fb_stats.cache_misses;
+        stats.pages_fetched += fb_stats.pages_fetched;
+        stats.tree_height_observed = stats
+            .tree_height_observed
+            .max(fb_stats.tree_height_observed);
+        for lvl in 0..8 {
+            stats.level_hits[lvl] += fb_stats.level_hits[lvl];
+            stats.level_misses[lvl] += fb_stats.level_misses[lvl];
+        }
+    }
+
+    stats
 }
 
 /// Zero-decoding coalesced page prefetcher accelerated by an optional [`PrefixJumpTable`].
@@ -5789,6 +6101,36 @@ pub fn scan_range_with_jump<F>(
     store: &dyn PageStore,
     cache: &S3FifoPageCache,
     jump_table: Option<&PrefixJumpTable>,
+    on_entry: F,
+) -> Result<(), TreeError>
+where
+    F: FnMut(DbKey, &[u8]),
+{
+    scan_range_with_jump_and_lidx(
+        physical_root,
+        max_next_id,
+        lo,
+        hi,
+        store,
+        cache,
+        jump_table,
+        None,
+        on_entry,
+    )
+}
+
+/// Milestone 57b: 1-hop `.lidx`-accelerated inclusive range scan `[lo, hi]` with single-leaf
+/// strict-interior verification (`first_key < lo && hi < last_key`) and sound B+ tree fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_range_with_jump_and_lidx<F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    lo: DbKey,
+    hi: DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
     mut on_entry: F,
 ) -> Result<(), TreeError>
 where
@@ -5802,21 +6144,22 @@ where
         store,
         cache,
         jump_table,
+        lidx,
         false,
         |view| visit_leaf_view_range(view, &lo, &hi, false, &mut on_entry),
     )
 }
 
-/// Milestone 47: Ordered inclusive leaf-view range scan `[lo, hi]` passing each verified leaf
-/// [`KvPageView`] directly to `on_leaf` so callers can execute zero-staging-buffer `DataV5`
-/// storage/account decoders with `lower_bound` + `upper_bound_from`!
+/// Milestone 47 + 57b: Ordered inclusive leaf-view range scan `[lo, hi]` passing each verified
+/// leaf [`KvPageView`] directly to `on_leaf`, accelerated by `.lidx` single-leaf strict-interior
+/// verification (`first_key < lo && hi < last_key`) with sound B+ tree fallback!
 ///
 /// # Locking contract
 /// On cache hits, `on_leaf` executes while holding an `S3FifoPageCache` shard read lock.
 /// Callers MUST NOT re-enter `cache` (e.g., triggering cold reads or cache admission) from
 /// inside `on_leaf`, or they risk self-deadlock on the same shard lock.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn scan_range_leaf_views_with_jump<F>(
+pub(crate) fn scan_range_leaf_views_with_jump_and_lidx<F>(
     physical_root: PageRef,
     max_next_id: PageId,
     lo: DbKey,
@@ -5824,6 +6167,7 @@ pub(crate) fn scan_range_leaf_views_with_jump<F>(
     store: &dyn PageStore,
     cache: &S3FifoPageCache,
     jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
     on_leaf: F,
 ) -> Result<(), TreeError>
 where
@@ -5837,6 +6181,7 @@ where
         store,
         cache,
         jump_table,
+        lidx,
         false,
         on_leaf,
     )
@@ -5855,6 +6200,36 @@ pub fn scan_accounts_in_range<F>(
     store: &dyn PageStore,
     cache: &S3FifoPageCache,
     jump_table: Option<&PrefixJumpTable>,
+    on_account: F,
+) -> Result<(), TreeError>
+where
+    F: FnMut(DbKey, &[u8]),
+{
+    scan_accounts_in_range_with_lidx(
+        physical_root,
+        max_next_id,
+        lo,
+        hi,
+        store,
+        cache,
+        jump_table,
+        None,
+        on_account,
+    )
+}
+
+/// Milestone 57b: 1-hop `.lidx`-accelerated `FlatAccount`-only range scan `[lo, hi]` with
+/// single-leaf strict-interior fast path and full branch-level mega-contract pruning on fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_accounts_in_range_with_lidx<F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    lo: DbKey,
+    hi: DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
     mut on_account: F,
 ) -> Result<(), TreeError>
 where
@@ -5868,6 +6243,7 @@ where
         store,
         cache,
         jump_table,
+        lidx,
         true,
         |view| visit_leaf_view_range(view, &lo, &hi, true, &mut on_account),
     )
@@ -6176,6 +6552,127 @@ where
     }
 }
 
+/// Milestone 57b: Single-Leaf Range Fast Path (100% Soundness Proof):
+/// If both endpoints map to the SAME live unretired leaf `lref` AND `first_key < lo && hi < last_key`,
+/// strict B+ tree ordering guarantees 100% of `[lo, hi]` across the entire DB lives strictly
+/// inside `lref` — zero L2/L1 branch reads! Any boundary/multi-leaf/retired/error case returns
+/// `Ok(false)` without invoking `on_leaf`, letting the caller fall back cleanly to normal B+ tree
+/// range descent. Returns `Ok(true)` if handled (or empty under `account_only`).
+#[allow(clippy::too_many_arguments)]
+fn try_visit_single_leaf_range_lidx<F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    lo: DbKey,
+    hi: DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    lidx: Option<&PublishedLeafDir>,
+    account_only: bool,
+    cancel: Option<&AtomicBool>,
+    on_leaf: &mut F,
+) -> Result<bool, TreeError>
+where
+    F: FnMut(&KvPageView<'_>),
+{
+    if account_only && !crate::page::interval_can_contain_flat_account(Some(&lo), Some(&hi)) {
+        return Ok(true);
+    }
+    let Some(pld) = lidx.filter(|p| p.bound_physical_root() == physical_root) else {
+        return Ok(false);
+    };
+    let instance_id = store.instance_id();
+    if let (Some(lo_ref), Some(hi_ref)) = (
+        pld.lookup_live_key(&lo).filter(|r| r.id < max_next_id),
+        pld.lookup_live_key(&hi).filter(|r| r.id < max_next_id),
+    ) && lo_ref == hi_ref
+    {
+        let snapshot_gen = pld.dir.snapshot_gen();
+        let ckey = CacheKey {
+            instance_id,
+            page_id: lo_ref.id,
+            birth_generation: lo_ref.birth_generation,
+        };
+        let cached = cache.get_with(ckey, |page| {
+            let Ok(view) = KvPageView::from_verified_cached_checked(page, lo_ref) else {
+                return false;
+            };
+            if view.is_leaf()
+                && view.header.own_ref == lo_ref
+                && view.header.own_ref.birth_generation <= snapshot_gen
+                && view.len() >= 2
+            {
+                let first = view.key_at(0);
+                let last = view.key_at(view.len() - 1);
+                if first < lo && hi < last {
+                    if !account_only
+                        || crate::page::interval_can_contain_flat_account(
+                            Some(&first),
+                            Some(&last),
+                        )
+                    {
+                        on_leaf(&view);
+                    }
+                    return true;
+                }
+            }
+            false
+        });
+        match cached {
+            Some(true) => {
+                pld.dir.record_hit();
+                return Ok(true);
+            }
+            Some(false) => {
+                pld.dir.record_fallback();
+            }
+            None => {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Ok(false);
+                }
+                pld.dir.record_disk_read();
+                if let Ok(mut batch) = store.read_pages(&[lo_ref.id])
+                    && let Some(Ok(page)) = batch.outcomes.pop()
+                    && let Ok(view) =
+                        KvPageView::decode(&page, Some(lo_ref), None, Some(max_next_id))
+                {
+                    let is_leaf = view.is_leaf();
+                    let strict_interior = is_leaf
+                        && view.header.own_ref == lo_ref
+                        && view.header.own_ref.birth_generation <= snapshot_gen
+                        && view.len() >= 2;
+                    let mut handled = false;
+                    if strict_interior {
+                        let first = view.key_at(0);
+                        let last = view.key_at(view.len() - 1);
+                        if first < lo && hi < last {
+                            if !account_only
+                                || crate::page::interval_can_contain_flat_account(
+                                    Some(&first),
+                                    Some(&last),
+                                )
+                            {
+                                on_leaf(&view);
+                            }
+                            handled = true;
+                        }
+                    }
+                    if is_leaf && cache.capacity_frames() > 0 {
+                        cache.insert_arc(ckey, page, 0);
+                    }
+                    if handled {
+                        pld.dir.record_hit();
+                        return Ok(true);
+                    }
+                }
+                pld.dir.record_fallback();
+            }
+        }
+    } else {
+        pld.dir.record_fallback();
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_range_leaf_views_inner<F>(
     physical_root: PageRef,
@@ -6185,6 +6682,7 @@ fn scan_range_leaf_views_inner<F>(
     store: &dyn PageStore,
     cache: &S3FifoPageCache,
     jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
     account_only: bool,
     mut on_leaf: F,
 ) -> Result<(), TreeError>
@@ -6195,6 +6693,22 @@ where
         return Ok(());
     }
     let instance_id = store.instance_id();
+
+    if try_visit_single_leaf_range_lidx(
+        physical_root,
+        max_next_id,
+        lo,
+        hi,
+        store,
+        cache,
+        lidx,
+        account_only,
+        None,
+        &mut on_leaf,
+    )? {
+        return Ok(());
+    }
+
     let upper_guard = cache.load_upper_pin_snapshot();
     let upper_snap = upper_guard.as_deref();
     let (start_ref, start_lvl) = match jump_table.and_then(|jt| jt.lookup_range(&lo, &hi)) {
@@ -6356,12 +6870,66 @@ pub fn scan_range_leaf_views_bounded_with_jump<F>(
     jump_table: Option<&PrefixJumpTable>,
     max_leaves: usize,
     cancel: Option<&AtomicBool>,
+    on_leaf: F,
+) -> Result<bool, TreeError>
+where
+    F: FnMut(&KvPageView<'_>),
+{
+    scan_range_leaf_views_bounded_with_jump_and_lidx(
+        physical_root,
+        max_next_id,
+        lo,
+        hi,
+        store,
+        cache,
+        jump_table,
+        None,
+        max_leaves,
+        cancel,
+        on_leaf,
+    )
+}
+
+/// Milestone 57b: 1-hop `.lidx`-accelerated bounded, cooperatively cancellable leaf-range scanner
+/// (strictly honors `max_leaves` cap and `cancel` checks, skipping L2/L1 branch reads on verified
+/// single-leaf interior hits!).
+#[allow(clippy::too_many_arguments)]
+pub fn scan_range_leaf_views_bounded_with_jump_and_lidx<F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    lo: DbKey,
+    hi: DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+    max_leaves: usize,
+    cancel: Option<&AtomicBool>,
     mut on_leaf: F,
 ) -> Result<bool, TreeError>
 where
     F: FnMut(&KvPageView<'_>),
 {
     if lo > hi {
+        return Ok(true);
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Ok(false);
+    }
+    if max_leaves >= 1
+        && try_visit_single_leaf_range_lidx(
+            physical_root,
+            max_next_id,
+            lo,
+            hi,
+            store,
+            cache,
+            lidx,
+            false,
+            cancel,
+            &mut on_leaf,
+        )?
+    {
         return Ok(true);
     }
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -6794,6 +7362,528 @@ fn collect_single_range_leaves_ordered_from_level(
 /// coalesced `store.read_pages` `io_uring` wave!). When `account_only == true`, prunes interior
 /// mega-contract `FlatStorage` subtrees at the `BranchPage` level identically to
 /// `scan_accounts_in_range`.
+/// Milestone 57b: 1-hop `.lidx`-accelerated range leaf collector: resolves all single-leaf
+/// strict-interior ranges (`lo_ref == hi_ref`, `first_key < lo && hi < last_key`) in bounded
+/// coalesced ascending `L0` waves (admitting verified leaves straight into `cache`!), falling
+/// back to [`collect_range_leaves_frontier`] strictly for multi-leaf/boundary/retired ranges.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_range_leaves_frontier_with_lidx(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    ranges: &[(DbKey, DbKey)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+    account_only: bool,
+) -> Result<Vec<PageRef>, TreeError> {
+    collect_range_leaves_frontier_lidx_inner(
+        physical_root,
+        max_next_id,
+        ranges,
+        store,
+        cache,
+        jump_table,
+        lidx,
+        account_only,
+        None,
+    )
+}
+
+/// Milestone 57b: Cold single-leaf `.lidx` candidate group ready for batched `read_pages`.
+pub(crate) type LidxRangeColdGroup = (PageRef, Vec<(usize, DbKey, DbKey, bool)>);
+
+/// Milestone 57b: Fetched raw cold `.lidx` leaf page ready for parallel CRC32C + `KvPageView::decode`.
+pub(crate) type RawLidxRangeColdItem = (
+    PageRef,
+    Vec<(usize, DbKey, DbKey, bool)>,
+    Result<Arc<AlignedPage>, IoError>,
+);
+
+/// Milestone 57b: Result of probing `.lidx` + `S3FifoPageCache` for single-leaf range candidates.
+pub(crate) struct LidxRangeProbeOut {
+    pub lidx_leaves: Vec<PageRef>,
+    pub fallback_indices: Vec<usize>,
+    pub cold_groups: Vec<LidxRangeColdGroup>,
+    pub hits: u64,
+    pub fallbacks: u64,
+}
+
+/// Milestone 57b: Result of verifying & admitting a chunk of cold `.lidx` single-leaf range pages.
+pub(crate) struct LidxRangeVerifyOut {
+    pub lidx_leaves: Vec<PageRef>,
+    pub fallback_indices: Vec<usize>,
+    pub admitted: usize,
+    pub hits: u64,
+    pub fallbacks: u64,
+}
+
+/// Milestone 57b: Probe `.lidx` + `S3FifoPageCache` for single-leaf interior range candidates.
+/// Ranges at `idx >= account_only_from_idx` enforce `account_only = true` pruning (0 `FlatAccount`
+/// intervals are skipped immediately; verified pure-storage leaves are never admitted or pushed).
+pub(crate) fn probe_single_leaf_ranges_lidx(
+    max_next_id: PageId,
+    ranges: &[(DbKey, DbKey)],
+    account_only_from_idx: usize,
+    instance_id: u64,
+    cache: &S3FifoPageCache,
+    pld: &PublishedLeafDir,
+) -> LidxRangeProbeOut {
+    let snapshot_gen = pld.dir.snapshot_gen();
+    let mut lidx_leaves: Vec<PageRef> = Vec::with_capacity(ranges.len());
+    let mut candidates: Vec<(PageRef, usize)> = Vec::with_capacity(ranges.len());
+    let mut fallback_indices: Vec<usize> = Vec::new();
+    let mut hits = 0u64;
+
+    for (idx, &(lo, hi)) in ranges.iter().enumerate() {
+        if lo > hi {
+            continue;
+        }
+        let acct_only = idx >= account_only_from_idx;
+        if acct_only && !crate::page::interval_can_contain_flat_account(Some(&lo), Some(&hi)) {
+            continue;
+        }
+        if let (Some(lo_ref), Some(hi_ref)) = (
+            pld.lookup_live_key(&lo).filter(|r| r.id < max_next_id),
+            pld.lookup_live_key(&hi).filter(|r| r.id < max_next_id),
+        ) && lo_ref == hi_ref
+        {
+            candidates.push((lo_ref, idx));
+        } else {
+            fallback_indices.push(idx);
+        }
+    }
+
+    let mut fallbacks = fallback_indices.len() as u64;
+    let mut cold_groups: Vec<LidxRangeColdGroup> = Vec::new();
+
+    if !candidates.is_empty() {
+        candidates.sort_unstable_by_key(|&(r, _)| (r.id, r.birth_generation));
+        let mut i = 0usize;
+        while i < candidates.len() {
+            let lref = candidates[i].0;
+            let g_start = i;
+            while i < candidates.len() && candidates[i].0 == lref {
+                i += 1;
+            }
+            let g_end = i;
+
+            let ckey = CacheKey {
+                instance_id,
+                page_id: lref.id,
+                birth_generation: lref.birth_generation,
+            };
+            let hit = cache.get_with(ckey, |page| {
+                let Ok(view) = KvPageView::from_verified_cached_checked(page, lref) else {
+                    for &(_, idx) in &candidates[g_start..g_end] {
+                        fallback_indices.push(idx);
+                        fallbacks += 1;
+                    }
+                    return;
+                };
+                if !view.is_leaf()
+                    || view.header.own_ref != lref
+                    || view.header.own_ref.birth_generation > snapshot_gen
+                    || view.len() < 2
+                {
+                    for &(_, idx) in &candidates[g_start..g_end] {
+                        fallback_indices.push(idx);
+                        fallbacks += 1;
+                    }
+                    return;
+                }
+                let first = view.key_at(0);
+                let last = view.key_at(view.len() - 1);
+                let leaf_has_acct =
+                    crate::page::interval_can_contain_flat_account(Some(&first), Some(&last));
+                let mut pushed_leaf = false;
+                for &(_, idx) in &candidates[g_start..g_end] {
+                    let (lo, hi) = &ranges[idx];
+                    if first < *lo && *hi < last {
+                        let acct_only = idx >= account_only_from_idx;
+                        if (!acct_only || leaf_has_acct) && !pushed_leaf {
+                            lidx_leaves.push(lref);
+                            pushed_leaf = true;
+                        }
+                        hits += 1;
+                    } else {
+                        fallback_indices.push(idx);
+                        fallbacks += 1;
+                    }
+                }
+            });
+
+            if hit.is_none() {
+                let mut items = Vec::with_capacity(g_end - g_start);
+                for &(_, idx) in &candidates[g_start..g_end] {
+                    let (lo, hi) = ranges[idx];
+                    items.push((idx, lo, hi, idx >= account_only_from_idx));
+                }
+                cold_groups.push((lref, items));
+            }
+        }
+    }
+
+    LidxRangeProbeOut {
+        lidx_leaves,
+        fallback_indices,
+        cold_groups,
+        hits,
+        fallbacks,
+    }
+}
+
+/// Milestone 57b: Coalesced ascending `store.read_pages` fetch for a chunk of cold `.lidx` range groups.
+pub(crate) fn fetch_lidx_range_cold_chunk(
+    groups: Vec<LidxRangeColdGroup>,
+    store: &dyn PageStore,
+    pld: &PublishedLeafDir,
+) -> Result<Vec<RawLidxRangeColdItem>, Vec<usize>> {
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pids: Vec<PageId> = groups.iter().map(|(r, _)| r.id).collect();
+    pld.dir.record_disk_reads(pids.len() as u64);
+    match store.read_pages(&pids) {
+        Ok(batch) if batch.outcomes.len() == groups.len() => Ok(groups
+            .into_iter()
+            .zip(batch.outcomes)
+            .map(|((lref, items), outcome)| (lref, items, outcome))
+            .collect()),
+        _ => {
+            let mut fb = Vec::new();
+            for (_, items) in groups {
+                for (idx, _, _, _) in items {
+                    fb.push(idx);
+                }
+            }
+            Err(fb)
+        }
+    }
+}
+
+/// Milestone 57b: Thread-safe CRC32C + `KvPageView::decode` + strict-interior verification +
+/// sharded `S3FifoPageCache` admission for cold `.lidx` single-leaf range pages.
+pub(crate) fn verify_lidx_range_cold_chunk(
+    max_next_id: PageId,
+    instance_id: u64,
+    snapshot_gen: u64,
+    chunk: Vec<RawLidxRangeColdItem>,
+    cache: &S3FifoPageCache,
+    cancel: Option<&AtomicBool>,
+) -> LidxRangeVerifyOut {
+    let cache_enabled = cache.capacity_frames() > 0;
+    let mut out = LidxRangeVerifyOut {
+        lidx_leaves: Vec::with_capacity(chunk.len()),
+        fallback_indices: Vec::new(),
+        admitted: 0,
+        hits: 0,
+        fallbacks: 0,
+    };
+    for (lref, items, outcome) in chunk {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            break;
+        }
+        let Ok(page) = outcome else {
+            for (idx, _, _, _) in items {
+                out.fallback_indices.push(idx);
+                out.fallbacks += 1;
+            }
+            continue;
+        };
+        let Ok(view) = KvPageView::decode(&page, Some(lref), None, Some(max_next_id)) else {
+            for (idx, _, _, _) in items {
+                out.fallback_indices.push(idx);
+                out.fallbacks += 1;
+            }
+            continue;
+        };
+        let is_leaf = view.is_leaf();
+        let valid_leaf = is_leaf
+            && view.header.own_ref == lref
+            && view.header.own_ref.birth_generation <= snapshot_gen
+            && view.len() >= 2;
+        let mut want_admit = false;
+        if valid_leaf {
+            let first = view.key_at(0);
+            let last = view.key_at(view.len() - 1);
+            let leaf_has_acct =
+                crate::page::interval_can_contain_flat_account(Some(&first), Some(&last));
+            let mut pushed_leaf = false;
+            for (idx, lo, hi, acct_only) in items {
+                if first < lo && hi < last {
+                    if !acct_only || leaf_has_acct {
+                        want_admit = true;
+                        if !pushed_leaf {
+                            out.lidx_leaves.push(lref);
+                            pushed_leaf = true;
+                        }
+                    }
+                    out.hits += 1;
+                } else {
+                    out.fallback_indices.push(idx);
+                    out.fallbacks += 1;
+                    if !acct_only || leaf_has_acct {
+                        want_admit = true;
+                    }
+                }
+            }
+        } else {
+            for (idx, _, _, _) in items {
+                out.fallback_indices.push(idx);
+                out.fallbacks += 1;
+            }
+            want_admit = is_leaf;
+        }
+        if is_leaf && want_admit && cache_enabled {
+            let ckey = CacheKey {
+                instance_id,
+                page_id: lref.id,
+                birth_generation: lref.birth_generation,
+            };
+            cache.insert_arc(ckey, page, 0);
+            out.admitted += 1;
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_range_leaves_frontier_lidx_split(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    ranges: &[(DbKey, DbKey)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+    account_only: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<PageRef>, usize, Vec<PageRef>), TreeError> {
+    if ranges.is_empty() || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Ok((Vec::new(), 0, Vec::new()));
+    }
+    let Some(pld) = lidx.filter(|p| p.bound_physical_root() == physical_root) else {
+        let fb = collect_range_leaves_frontier_inner(
+            physical_root,
+            max_next_id,
+            ranges,
+            store,
+            cache,
+            jump_table,
+            account_only,
+            cancel,
+        )?;
+        return Ok((Vec::new(), 0, fb));
+    };
+
+    let account_only_from = if account_only { 0 } else { ranges.len() };
+    let (lidx_leaves, lidx_admitted, fb_indices) = resolve_single_leaf_ranges_lidx_indices(
+        max_next_id,
+        ranges,
+        account_only_from,
+        store,
+        cache,
+        pld,
+        cancel,
+    );
+    let fb_leaves = if !fb_indices.is_empty() && !cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        let fb_ranges: Vec<(DbKey, DbKey)> = fb_indices.into_iter().map(|i| ranges[i]).collect();
+        collect_range_leaves_frontier_inner(
+            physical_root,
+            max_next_id,
+            &fb_ranges,
+            store,
+            cache,
+            jump_table,
+            account_only,
+            cancel,
+        )?
+    } else {
+        Vec::new()
+    };
+    Ok((lidx_leaves, lidx_admitted, fb_leaves))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_range_leaves_frontier_lidx_inner(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    ranges: &[(DbKey, DbKey)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+    account_only: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<PageRef>, TreeError> {
+    let (mut lidx_leaves, _, fb_leaves) = collect_range_leaves_frontier_lidx_split(
+        physical_root,
+        max_next_id,
+        ranges,
+        store,
+        cache,
+        jump_table,
+        lidx,
+        account_only,
+        cancel,
+    )?;
+    lidx_leaves.extend(fb_leaves);
+    Ok(lidx_leaves)
+}
+
+/// Milestone 57b: Coalesced mixed (`stor_ranges` + `state_ranges`) 1-hop `.lidx` range resolver
+/// merging ALL single-leaf storage & state candidates into ONE single ascending `read_pages` wave!
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_mixed_range_leaves_frontier_with_lidx(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    stor_ranges: &[(DbKey, DbKey)],
+    state_ranges: &[(DbKey, DbKey)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+) -> Result<Vec<PageRef>, TreeError> {
+    let Some(pld) = lidx.filter(|p| p.bound_physical_root() == physical_root) else {
+        let mut out = collect_range_leaves_frontier(
+            physical_root,
+            max_next_id,
+            stor_ranges,
+            store,
+            cache,
+            jump_table,
+            false,
+        )?;
+        out.extend(collect_range_leaves_frontier(
+            physical_root,
+            max_next_id,
+            state_ranges,
+            store,
+            cache,
+            jump_table,
+            true,
+        )?);
+        return Ok(out);
+    };
+
+    let total = stor_ranges.len() + state_ranges.len();
+    let mut combined: Vec<(DbKey, DbKey)> = Vec::with_capacity(total);
+    combined.extend_from_slice(stor_ranges);
+    combined.extend_from_slice(state_ranges);
+    let stor_len = stor_ranges.len();
+
+    let (mut out_leaves, _, fb_indices) = resolve_single_leaf_ranges_lidx_indices(
+        max_next_id,
+        &combined,
+        stor_len,
+        store,
+        cache,
+        pld,
+        None,
+    );
+
+    if !fb_indices.is_empty() {
+        let mut fb_stor = Vec::new();
+        let mut fb_state = Vec::new();
+        for idx in fb_indices {
+            if idx < stor_len {
+                fb_stor.push(combined[idx]);
+            } else {
+                fb_state.push(combined[idx]);
+            }
+        }
+        if !fb_stor.is_empty() {
+            out_leaves.extend(collect_range_leaves_frontier(
+                physical_root,
+                max_next_id,
+                &fb_stor,
+                store,
+                cache,
+                jump_table,
+                false,
+            )?);
+        }
+        if !fb_state.is_empty() {
+            out_leaves.extend(collect_range_leaves_frontier(
+                physical_root,
+                max_next_id,
+                &fb_state,
+                store,
+                cache,
+                jump_table,
+                true,
+            )?);
+        }
+    }
+    Ok(out_leaves)
+}
+
+fn resolve_single_leaf_ranges_lidx_indices(
+    max_next_id: PageId,
+    ranges: &[(DbKey, DbKey)],
+    account_only_from_idx: usize,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    pld: &PublishedLeafDir,
+    cancel: Option<&AtomicBool>,
+) -> (Vec<PageRef>, usize, Vec<usize>) {
+    let chunk_pages = if cancel.is_some() { 64 } else { 1_024 };
+    let instance_id = store.instance_id();
+    let snapshot_gen = pld.dir.snapshot_gen();
+    let mut probe = probe_single_leaf_ranges_lidx(
+        max_next_id,
+        ranges,
+        account_only_from_idx,
+        instance_id,
+        cache,
+        pld,
+    );
+    let mut lidx_admitted = 0usize;
+    let mut hits = probe.hits;
+    let mut fallbacks = probe.fallbacks;
+
+    if !probe.cold_groups.is_empty() {
+        let mut iter = probe.cold_groups.into_iter();
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                break;
+            }
+            let chunk: Vec<LidxRangeColdGroup> = iter.by_ref().take(chunk_pages).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            match fetch_lidx_range_cold_chunk(chunk, store, pld) {
+                Err(fb) => {
+                    fallbacks += fb.len() as u64;
+                    probe.fallback_indices.extend(fb);
+                }
+                Ok(raw_items) => {
+                    let verified = verify_lidx_range_cold_chunk(
+                        max_next_id,
+                        instance_id,
+                        snapshot_gen,
+                        raw_items,
+                        cache,
+                        cancel,
+                    );
+                    probe.lidx_leaves.extend(verified.lidx_leaves);
+                    probe.fallback_indices.extend(verified.fallback_indices);
+                    lidx_admitted += verified.admitted;
+                    hits += verified.hits;
+                    fallbacks += verified.fallbacks;
+                }
+            }
+        }
+    }
+
+    pld.dir.record_hits(hits);
+    pld.dir.record_fallbacks(fallbacks);
+    (probe.lidx_leaves, lidx_admitted, probe.fallback_indices)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn collect_range_leaves_frontier(
     physical_root: PageRef,
@@ -6804,7 +7894,30 @@ pub fn collect_range_leaves_frontier(
     jump_table: Option<&PrefixJumpTable>,
     account_only: bool,
 ) -> Result<Vec<PageRef>, TreeError> {
-    if ranges.is_empty() {
+    collect_range_leaves_frontier_inner(
+        physical_root,
+        max_next_id,
+        ranges,
+        store,
+        cache,
+        jump_table,
+        account_only,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_range_leaves_frontier_inner(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    ranges: &[(DbKey, DbKey)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    account_only: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<PageRef>, TreeError> {
+    if ranges.is_empty() || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Ok(Vec::new());
     }
     let instance_id = store.instance_id();
@@ -6836,6 +7949,9 @@ pub fn collect_range_leaves_frontier(
     let mut next_frontier: Vec<FrontierItem> = Vec::with_capacity(ranges.len());
 
     while !frontier.is_empty() {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(Vec::new());
+        }
         next_frontier.clear();
         frontier.sort_unstable_by_key(|item| (item.0.id, item.0.birth_generation));
 
@@ -7163,6 +8279,363 @@ pub fn collect_range_leaves_frontier(
 /// bucket is empty!) WITHOUT reading any level-0 `DataPage`s yet — enabling callers to run 8-core
 /// parallel branch walks across shards followed by **ONE** coalesced `admit_missing_leaves`
 /// `io_uring` wave (eliminating multi-worker `IoUring` mutex fighting & duplicate page reads!).
+/// Milestone 57b: 1-hop `.lidx`-accelerated leaf `PageRef` resolver for `keys`: resolves live
+/// `.lidx` candidates directly in bounded coalesced ascending `L0` waves (verifying `first <= key
+/// <= last` and admitting verified leaves straight into `cache` so a subsequent
+/// `admit_missing_leaves` does zero duplicate reads!), falling back to
+/// [`collect_keys_leaves_frontier`] strictly for retired/boundary/non-flat keys.
+/// Milestone 57b: Cold key-lookup `.lidx` candidate group ready for batched `read_pages`.
+pub(crate) type LidxKeyColdGroup = (PageRef, Vec<(usize, DbKey)>);
+
+/// Milestone 57b: Fetched raw cold `.lidx` leaf page ready for parallel CRC32C + `KvPageView::decode`.
+pub(crate) type RawLidxKeyColdItem = (
+    PageRef,
+    Vec<(usize, DbKey)>,
+    Result<Arc<AlignedPage>, IoError>,
+);
+
+/// Milestone 57b: Result of probing `.lidx` + `S3FifoPageCache` for point-key leaf candidates.
+pub(crate) struct LidxKeyProbeOut {
+    pub out_leaves: Vec<Option<PageRef>>,
+    pub fallback_positions: Vec<usize>,
+    pub cold_groups: Vec<LidxKeyColdGroup>,
+    pub hits: u64,
+    pub fallbacks: u64,
+}
+
+/// Milestone 57b: Result of verifying & admitting a chunk of cold `.lidx` point-key leaf pages.
+pub(crate) struct LidxKeyVerifyOut {
+    pub resolved: Vec<(usize, PageRef)>,
+    pub fallback_positions: Vec<usize>,
+    pub admitted: usize,
+    pub hits: u64,
+    pub fallbacks: u64,
+}
+
+/// Milestone 57b: Probe `.lidx` + `S3FifoPageCache` for point-key leaf candidates.
+pub(crate) fn probe_keys_leaves_lidx(
+    max_next_id: PageId,
+    keys: &[DbKey],
+    instance_id: u64,
+    cache: &S3FifoPageCache,
+    pld: &PublishedLeafDir,
+) -> LidxKeyProbeOut {
+    let snapshot_gen = pld.dir.snapshot_gen();
+    let mut out_leaves: Vec<Option<PageRef>> = vec![None; keys.len()];
+    let mut candidates: Vec<(PageRef, usize)> = Vec::with_capacity(keys.len());
+    let mut fallback_positions: Vec<usize> = Vec::new();
+
+    for (pos, key) in keys.iter().enumerate() {
+        if let Some(pref) = pld.lookup_live_key(key).filter(|r| r.id < max_next_id) {
+            candidates.push((pref, pos));
+        } else {
+            fallback_positions.push(pos);
+        }
+    }
+
+    let mut hits = 0u64;
+    let mut fallbacks = fallback_positions.len() as u64;
+    let mut cold_groups: Vec<LidxKeyColdGroup> = Vec::new();
+
+    if !candidates.is_empty() {
+        candidates.sort_unstable_by_key(|&(r, _)| (r.id, r.birth_generation));
+        let mut i = 0usize;
+        while i < candidates.len() {
+            let expected_ref = candidates[i].0;
+            let g_start = i;
+            while i < candidates.len() && candidates[i].0 == expected_ref {
+                i += 1;
+            }
+            let g_end = i;
+
+            let ckey = CacheKey {
+                instance_id,
+                page_id: expected_ref.id,
+                birth_generation: expected_ref.birth_generation,
+            };
+            let hit = cache.get_with(ckey, |page| {
+                let Ok(view) = KvPageView::from_verified_cached_checked(page, expected_ref) else {
+                    for &(_, pos) in &candidates[g_start..g_end] {
+                        fallback_positions.push(pos);
+                        fallbacks += 1;
+                    }
+                    return;
+                };
+                if !view.is_leaf()
+                    || view.header.own_ref != expected_ref
+                    || view.header.own_ref.birth_generation > snapshot_gen
+                    || view.is_empty()
+                {
+                    for &(_, pos) in &candidates[g_start..g_end] {
+                        fallback_positions.push(pos);
+                        fallbacks += 1;
+                    }
+                    return;
+                }
+                let first = view.key_at(0);
+                let last = view.key_at(view.len() - 1);
+                for &(_, pos) in &candidates[g_start..g_end] {
+                    let k = &keys[pos];
+                    if first <= *k && *k <= last {
+                        out_leaves[pos] = Some(expected_ref);
+                        hits += 1;
+                    } else {
+                        fallback_positions.push(pos);
+                        fallbacks += 1;
+                    }
+                }
+            });
+
+            if hit.is_none() {
+                let mut items = Vec::with_capacity(g_end - g_start);
+                for &(_, pos) in &candidates[g_start..g_end] {
+                    items.push((pos, keys[pos]));
+                }
+                cold_groups.push((expected_ref, items));
+            }
+        }
+    }
+
+    LidxKeyProbeOut {
+        out_leaves,
+        fallback_positions,
+        cold_groups,
+        hits,
+        fallbacks,
+    }
+}
+
+/// Milestone 57b: Coalesced ascending `store.read_pages` fetch for a chunk of cold `.lidx` key groups.
+pub(crate) fn fetch_lidx_key_cold_chunk(
+    groups: Vec<LidxKeyColdGroup>,
+    store: &dyn PageStore,
+    pld: &PublishedLeafDir,
+) -> Result<Vec<RawLidxKeyColdItem>, Vec<usize>> {
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pids: Vec<PageId> = groups.iter().map(|(r, _)| r.id).collect();
+    pld.dir.record_disk_reads(pids.len() as u64);
+    match store.read_pages(&pids) {
+        Ok(batch) if batch.outcomes.len() == groups.len() => Ok(groups
+            .into_iter()
+            .zip(batch.outcomes)
+            .map(|((lref, items), outcome)| (lref, items, outcome))
+            .collect()),
+        _ => {
+            let mut fb = Vec::new();
+            for (_, items) in groups {
+                for (pos, _) in items {
+                    fb.push(pos);
+                }
+            }
+            Err(fb)
+        }
+    }
+}
+
+/// Milestone 57b: Thread-safe CRC32C + `KvPageView::decode` + `first <= key <= last` verification +
+/// sharded `S3FifoPageCache` admission for cold `.lidx` point-key leaf pages.
+pub(crate) fn verify_lidx_key_cold_chunk(
+    max_next_id: PageId,
+    instance_id: u64,
+    snapshot_gen: u64,
+    chunk: Vec<RawLidxKeyColdItem>,
+    cache: &S3FifoPageCache,
+    cancel: Option<&AtomicBool>,
+) -> LidxKeyVerifyOut {
+    let cache_enabled = cache.capacity_frames() > 0;
+    let mut out = LidxKeyVerifyOut {
+        resolved: Vec::with_capacity(chunk.len()),
+        fallback_positions: Vec::new(),
+        admitted: 0,
+        hits: 0,
+        fallbacks: 0,
+    };
+    for (expected_ref, items, outcome) in chunk {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            break;
+        }
+        let Ok(page) = outcome else {
+            for (pos, _) in items {
+                out.fallback_positions.push(pos);
+                out.fallbacks += 1;
+            }
+            continue;
+        };
+        let Ok(view) = KvPageView::decode(&page, Some(expected_ref), None, Some(max_next_id))
+        else {
+            for (pos, _) in items {
+                out.fallback_positions.push(pos);
+                out.fallbacks += 1;
+            }
+            continue;
+        };
+        let is_leaf = view.is_leaf();
+        let valid_leaf = is_leaf
+            && view.header.own_ref == expected_ref
+            && view.header.own_ref.birth_generation <= snapshot_gen
+            && !view.is_empty();
+        if valid_leaf {
+            let first = view.key_at(0);
+            let last = view.key_at(view.len() - 1);
+            for (pos, k) in items {
+                if first <= k && k <= last {
+                    out.resolved.push((pos, expected_ref));
+                    out.hits += 1;
+                } else {
+                    out.fallback_positions.push(pos);
+                    out.fallbacks += 1;
+                }
+            }
+        } else {
+            for (pos, _) in items {
+                out.fallback_positions.push(pos);
+                out.fallbacks += 1;
+            }
+        }
+        if is_leaf && cache_enabled {
+            let ckey = CacheKey {
+                instance_id,
+                page_id: expected_ref.id,
+                birth_generation: expected_ref.birth_generation,
+            };
+            cache.insert_arc(ckey, page, 0);
+            out.admitted += 1;
+        }
+    }
+    out
+}
+
+pub(crate) type LidxKeySplitOut = (Vec<Option<PageRef>>, usize, Vec<PageRef>);
+
+/// Milestone 57b: 1-hop `.lidx`-accelerated key-leaf resolver returning
+/// `(all_leaf_opts, lidx_admitted_count, fallback_leaves_needing_admission)` so prefetchers only
+/// pass fallback leaves to `admit_missing_leaves*` (never re-checking or re-reading already
+/// admitted `.lidx` leaves, and accurately counting `.lidx`-admitted pages!).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_keys_leaves_frontier_lidx_split(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    keys: &[DbKey],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+    cancel: Option<&AtomicBool>,
+) -> Result<LidxKeySplitOut, TreeError> {
+    if keys.is_empty() || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Ok((vec![None; keys.len()], 0, Vec::new()));
+    }
+    let Some(pld) = lidx.filter(|p| p.bound_physical_root() == physical_root) else {
+        let out = collect_keys_leaves_frontier_inner(
+            physical_root,
+            max_next_id,
+            keys,
+            store,
+            cache,
+            jump_table,
+            cancel,
+        )?;
+        let fb_leaves: Vec<PageRef> = out.iter().copied().flatten().collect();
+        return Ok((out, 0, fb_leaves));
+    };
+
+    let chunk_pages = if cancel.is_some() { 64 } else { 1_024 };
+    let instance_id = store.instance_id();
+    let snapshot_gen = pld.dir.snapshot_gen();
+    let mut probe = probe_keys_leaves_lidx(max_next_id, keys, instance_id, cache, pld);
+    let mut lidx_admitted = 0usize;
+    let mut hits = probe.hits;
+    let mut fallbacks = probe.fallbacks;
+
+    if !probe.cold_groups.is_empty() {
+        let mut iter = probe.cold_groups.into_iter();
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                break;
+            }
+            let chunk: Vec<LidxKeyColdGroup> = iter.by_ref().take(chunk_pages).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            match fetch_lidx_key_cold_chunk(chunk, store, pld) {
+                Err(fb) => {
+                    fallbacks += fb.len() as u64;
+                    probe.fallback_positions.extend(fb);
+                }
+                Ok(raw_items) => {
+                    let verified = verify_lidx_key_cold_chunk(
+                        max_next_id,
+                        instance_id,
+                        snapshot_gen,
+                        raw_items,
+                        cache,
+                        cancel,
+                    );
+                    for (pos, lref) in verified.resolved {
+                        probe.out_leaves[pos] = Some(lref);
+                    }
+                    probe
+                        .fallback_positions
+                        .extend(verified.fallback_positions);
+                    lidx_admitted += verified.admitted;
+                    hits += verified.hits;
+                    fallbacks += verified.fallbacks;
+                }
+            }
+        }
+    }
+
+    pld.dir.record_hits(hits);
+    pld.dir.record_fallbacks(fallbacks);
+
+    let mut fb_leaves_only: Vec<PageRef> = Vec::new();
+    if !probe.fallback_positions.is_empty() && !cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        let fb_keys: Vec<DbKey> = probe.fallback_positions.iter().map(|&p| keys[p]).collect();
+        let fb_leaves = collect_keys_leaves_frontier_inner(
+            physical_root,
+            max_next_id,
+            &fb_keys,
+            store,
+            cache,
+            jump_table,
+            cancel,
+        )?;
+        for (fb_idx, lref_opt) in fb_leaves.into_iter().enumerate() {
+            probe.out_leaves[probe.fallback_positions[fb_idx]] = lref_opt;
+            if let Some(lref) = lref_opt {
+                fb_leaves_only.push(lref);
+            }
+        }
+    }
+
+    Ok((probe.out_leaves, lidx_admitted, fb_leaves_only))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn collect_keys_leaves_frontier_with_lidx(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    keys: &[DbKey],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+) -> Result<Vec<Option<PageRef>>, TreeError> {
+    let (out, _, _) = collect_keys_leaves_frontier_lidx_split(
+        physical_root,
+        max_next_id,
+        keys,
+        store,
+        cache,
+        jump_table,
+        lidx,
+        None,
+    )?;
+    Ok(out)
+}
+
 pub fn collect_keys_leaves_frontier(
     physical_root: PageRef,
     max_next_id: PageId,
@@ -7171,8 +8644,28 @@ pub fn collect_keys_leaves_frontier(
     cache: &S3FifoPageCache,
     jump_table: Option<&PrefixJumpTable>,
 ) -> Result<Vec<Option<PageRef>>, TreeError> {
-    if keys.is_empty() {
-        return Ok(Vec::new());
+    collect_keys_leaves_frontier_inner(
+        physical_root,
+        max_next_id,
+        keys,
+        store,
+        cache,
+        jump_table,
+        None,
+    )
+}
+
+fn collect_keys_leaves_frontier_inner(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    keys: &[DbKey],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Option<PageRef>>, TreeError> {
+    if keys.is_empty() || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Ok(vec![None; keys.len()]);
     }
     let instance_id = store.instance_id();
     let upper_guard = cache.load_upper_pin_snapshot();
@@ -7195,6 +8688,9 @@ pub fn collect_keys_leaves_frontier(
     let mut next_frontier: Vec<(PageRef, Option<u8>, usize)> = Vec::with_capacity(keys.len());
 
     while !frontier.is_empty() {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(vec![None; keys.len()]);
+        }
         next_frontier.clear();
         frontier.sort_unstable_by_key(|&(r, _, _)| (r.id, r.birth_generation));
 
@@ -7646,19 +9142,44 @@ pub fn prefetch_account_ranges(
     cache: &S3FifoPageCache,
     jump_table: Option<&PrefixJumpTable>,
 ) -> Result<usize, TreeError> {
-    if ranges.is_empty() || cache.capacity_frames() == 0 {
-        return Ok(0);
-    }
-    let leaves = collect_range_leaves_frontier(
+    prefetch_account_ranges_with_lidx(
         physical_root,
         max_next_id,
         ranges,
         store,
         cache,
         jump_table,
+        None,
+    )
+}
+
+/// Milestone 57b: 1-hop `.lidx`-accelerated `FlatAccount`-only range prefetcher.
+#[allow(clippy::too_many_arguments)]
+pub fn prefetch_account_ranges_with_lidx(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    ranges: &[(DbKey, DbKey)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+) -> Result<usize, TreeError> {
+    if ranges.is_empty() || cache.capacity_frames() == 0 {
+        return Ok(0);
+    }
+    let (_, lidx_admitted, fb_leaves) = collect_range_leaves_frontier_lidx_split(
+        physical_root,
+        max_next_id,
+        ranges,
+        store,
+        cache,
+        jump_table,
+        lidx,
         true,
+        None,
     )?;
-    admit_missing_leaves(max_next_id, leaves, store, cache)
+    let fb_admitted = admit_missing_leaves(max_next_id, fb_leaves, store, cache)?;
+    Ok(lidx_admitted + fb_admitted)
 }
 
 /// Batch-prefetch all level-0 leaf pages overlapping ANY of `ranges` (`(lo, hi)` inclusive)
@@ -7672,19 +9193,44 @@ pub fn prefetch_ranges(
     cache: &S3FifoPageCache,
     jump_table: Option<&PrefixJumpTable>,
 ) -> Result<usize, TreeError> {
-    if ranges.is_empty() || cache.capacity_frames() == 0 {
-        return Ok(0);
-    }
-    let leaves = collect_range_leaves_frontier(
+    prefetch_ranges_with_lidx(
         physical_root,
         max_next_id,
         ranges,
         store,
         cache,
         jump_table,
+        None,
+    )
+}
+
+/// Milestone 57b: 1-hop `.lidx`-accelerated inclusive range prefetcher.
+#[allow(clippy::too_many_arguments)]
+pub fn prefetch_ranges_with_lidx(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    ranges: &[(DbKey, DbKey)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+) -> Result<usize, TreeError> {
+    if ranges.is_empty() || cache.capacity_frames() == 0 {
+        return Ok(0);
+    }
+    let (_, lidx_admitted, fb_leaves) = collect_range_leaves_frontier_lidx_split(
+        physical_root,
+        max_next_id,
+        ranges,
+        store,
+        cache,
+        jump_table,
+        lidx,
         false,
+        None,
     )?;
-    admit_missing_leaves(max_next_id, leaves, store, cache)
+    let fb_admitted = admit_missing_leaves(max_next_id, fb_leaves, store, cache)?;
+    Ok(lidx_admitted + fb_admitted)
 }
 
 /// Milestone 54: Serial, chunked, cooperatively cancellable leaf admission for Wave-1 / idle
@@ -7767,22 +9313,49 @@ pub fn prefetch_keys_cancellable_serial(
     jump_table: Option<&PrefixJumpTable>,
     cancel: Option<&AtomicBool>,
 ) -> Result<usize, TreeError> {
-    if sorted_keys.is_empty()
-        || cache.capacity_frames() == 0
-        || cancel.is_some_and(|c| c.load(Ordering::Acquire))
-    {
-        return Ok(0);
-    }
-    let leaf_opts = collect_keys_leaves_frontier(
+    prefetch_keys_cancellable_serial_with_lidx(
         physical_root,
         max_next_id,
         sorted_keys,
         store,
         cache,
         jump_table,
+        None,
+        cancel,
+    )
+}
+
+/// Milestone 57b: 1-hop `.lidx`-accelerated cancellable serial key prefetcher.
+#[allow(clippy::too_many_arguments)]
+pub fn prefetch_keys_cancellable_serial_with_lidx(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    sorted_keys: &[DbKey],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+    cancel: Option<&AtomicBool>,
+) -> Result<usize, TreeError> {
+    if sorted_keys.is_empty()
+        || cache.capacity_frames() == 0
+        || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        return Ok(0);
+    }
+    let (_, lidx_admitted, fb_leaves) = collect_keys_leaves_frontier_lidx_split(
+        physical_root,
+        max_next_id,
+        sorted_keys,
+        store,
+        cache,
+        jump_table,
+        lidx,
+        cancel,
     )?;
-    let leaves: Vec<PageRef> = leaf_opts.into_iter().flatten().collect();
-    admit_missing_leaves_cancellable_serial(max_next_id, leaves, store, cache, false, cancel)
+    let fb_admitted =
+        admit_missing_leaves_cancellable_serial(max_next_id, fb_leaves, store, cache, false, cancel)?;
+    Ok(lidx_admitted + fb_admitted)
 }
 
 /// Milestone 54: Cancellable single-thread-verified `prefetch_account_ranges` (honors exec cap).
@@ -7795,22 +9368,50 @@ pub fn prefetch_account_ranges_cancellable_serial(
     jump_table: Option<&PrefixJumpTable>,
     cancel: Option<&AtomicBool>,
 ) -> Result<usize, TreeError> {
-    if ranges.is_empty()
-        || cache.capacity_frames() == 0
-        || cancel.is_some_and(|c| c.load(Ordering::Acquire))
-    {
-        return Ok(0);
-    }
-    let leaves = collect_range_leaves_frontier(
+    prefetch_account_ranges_cancellable_serial_with_lidx(
         physical_root,
         max_next_id,
         ranges,
         store,
         cache,
         jump_table,
+        None,
+        cancel,
+    )
+}
+
+/// Milestone 57b: 1-hop `.lidx`-accelerated cancellable serial `FlatAccount` range prefetcher.
+#[allow(clippy::too_many_arguments)]
+pub fn prefetch_account_ranges_cancellable_serial_with_lidx(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    ranges: &[(DbKey, DbKey)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+    cancel: Option<&AtomicBool>,
+) -> Result<usize, TreeError> {
+    if ranges.is_empty()
+        || cache.capacity_frames() == 0
+        || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        return Ok(0);
+    }
+    let (_, lidx_admitted, fb_leaves) = collect_range_leaves_frontier_lidx_split(
+        physical_root,
+        max_next_id,
+        ranges,
+        store,
+        cache,
+        jump_table,
+        lidx,
         true,
+        cancel,
     )?;
-    admit_missing_leaves_cancellable_serial(max_next_id, leaves, store, cache, false, cancel)
+    let fb_admitted =
+        admit_missing_leaves_cancellable_serial(max_next_id, fb_leaves, store, cache, false, cancel)?;
+    Ok(lidx_admitted + fb_admitted)
 }
 
 /// Milestone 54: Cancellable single-thread-verified `prefetch_ranges` (honors exec cap).
@@ -7823,22 +9424,50 @@ pub fn prefetch_ranges_cancellable_serial(
     jump_table: Option<&PrefixJumpTable>,
     cancel: Option<&AtomicBool>,
 ) -> Result<usize, TreeError> {
-    if ranges.is_empty()
-        || cache.capacity_frames() == 0
-        || cancel.is_some_and(|c| c.load(Ordering::Acquire))
-    {
-        return Ok(0);
-    }
-    let leaves = collect_range_leaves_frontier(
+    prefetch_ranges_cancellable_serial_with_lidx(
         physical_root,
         max_next_id,
         ranges,
         store,
         cache,
         jump_table,
+        None,
+        cancel,
+    )
+}
+
+/// Milestone 57b: 1-hop `.lidx`-accelerated cancellable serial inclusive range prefetcher.
+#[allow(clippy::too_many_arguments)]
+pub fn prefetch_ranges_cancellable_serial_with_lidx(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    ranges: &[(DbKey, DbKey)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+    cancel: Option<&AtomicBool>,
+) -> Result<usize, TreeError> {
+    if ranges.is_empty()
+        || cache.capacity_frames() == 0
+        || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        return Ok(0);
+    }
+    let (_, lidx_admitted, fb_leaves) = collect_range_leaves_frontier_lidx_split(
+        physical_root,
+        max_next_id,
+        ranges,
+        store,
+        cache,
+        jump_table,
+        lidx,
         false,
+        cancel,
     )?;
-    admit_missing_leaves_cancellable_serial(max_next_id, leaves, store, cache, false, cancel)
+    let fb_admitted =
+        admit_missing_leaves_cancellable_serial(max_next_id, fb_leaves, store, cache, false, cancel)?;
+    Ok(lidx_admitted + fb_admitted)
 }
 
 /// Constant-RAM (`O(height)`) streaming in-order B+ tree leaf visitor with 64-page batched
@@ -8374,5 +10003,706 @@ mod jump_table_tests {
             .unwrap();
             assert_eq!(got_range, exp_range, "range scan mismatch for [{lo:?}, {hi:?}]");
         }
+    }
+
+    #[test]
+    fn m57b_lidx_walkers_anchors_ranges_and_retired_fallback() {
+        use crate::bulk::BulkConfig;
+        use crate::codec::AccountState;
+        use crate::db::{BulkFlatAccount, Config, Database, FlatBlockUpdate};
+        use crate::io::fault::FaultInjectingMemoryStore;
+        use crate::key::{
+            AccountHash, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, NibblePath, SlotHash, U256,
+            keccak256,
+        };
+        use crate::leaf_dir::{LeafDirIdentity, LeafDirectory, PublishedLeafDir};
+
+        let mk_h = |tag: u8, id: u64| -> H256 {
+            let mut b = [0u8; 9];
+            b[0] = tag;
+            b[1..9].copy_from_slice(&id.to_be_bytes());
+            keccak256(&b)
+        };
+        let mk_acct = |id: u64| AccountHash(mk_h(1, id));
+        let mk_slot = |id: u64| SlotHash(mk_h(2, id));
+        let mk_st = |n: u64| AccountState {
+            nonce: n,
+            balance: U256::from_u64(n * 10),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+
+        // Build a Format v6 DB with 400 accounts, 24 accounts sharing a 4-nibble prefix (triggering
+        // co-located StateMerkleAnchor creation!), small single-leaf contracts, and a 3,000-slot
+        // mega-contract (triggering co-located StorageMerkleAnchor creation!).
+        let mega = mk_acct(999_001);
+        let mut records: Vec<BulkFlatAccount> = Vec::new();
+        let mut small_contracts = Vec::new();
+        for i in 0..400u64 {
+            let a = mk_acct(i);
+            let mut slots = Vec::new();
+            if i % 5 == 0 {
+                small_contracts.push(a);
+                for s in 0..4u64 {
+                    slots.push((mk_slot(i * 100 + s), U256::from_u64(i * 100 + s + 1)));
+                }
+            }
+            records.push((a, mk_st(i + 1), slots));
+        }
+        // Dense 4-nibble prefix cluster (`0x55, 0x55, ...`) -> guarantees Format v6 co-located
+        // `StateMerkleAnchor` keys inside `physical_root`!
+        let mut dense_state_accts = Vec::new();
+        for i in 0..40u64 {
+            let mut raw = mk_h(7, i).0;
+            raw[0] = 0x55;
+            raw[1] = 0x55;
+            let a = AccountHash(H256(raw));
+            dense_state_accts.push(a);
+            records.push((a, mk_st(1_000 + i), Vec::new()));
+        }
+        let mut mega_slots = Vec::with_capacity(3_000);
+        for s in 0..3_000u64 {
+            mega_slots.push((mk_slot(50_000 + s), U256::from_u64(s + 1)));
+        }
+        records.push((mega, mk_st(99), mega_slots));
+
+        let store = Arc::new(FaultInjectingMemoryStore::new());
+        let cfg = Config {
+            cache_bytes: 0,
+            row_cache_bytes: 0,
+            owner_gen_cache_bytes: 0,
+            hot_subtree_cache_bytes: 0,
+            auto_checkpoint: false,
+            async_checkpoint: false,
+            ..Default::default()
+        };
+        let (db, _, _) = Database::bulk_load_v6(
+            Arc::clone(&store) as Arc<dyn PageStore>,
+            cfg,
+            1,
+            mk_h(9, 1),
+            BulkConfig {
+                target_leaf_fill: 0.30,
+                target_branch_fill: 0.30,
+                ..Default::default()
+            },
+            records,
+        )
+        .unwrap();
+
+        let dur = db.durable_head();
+        let (root_page, _) = crate::leaf_dir::read_winning_root_readonly(store.as_ref()).unwrap();
+        let identity = LeafDirIdentity::from_root_page(&root_page);
+        let root = identity.physical_root;
+        let next_id = identity.next_id;
+        assert_eq!(dur.generation, identity.snapshot_gen);
+
+        let dir = Arc::new(
+            LeafDirectory::build_from_physical_root(identity, store.as_ref(), None).unwrap(),
+        );
+        let pld = PublishedLeafDir::new(Arc::clone(&dir));
+
+        // Collect all keys in `physical_root` via streaming scan (including v6 co-located anchors!).
+        let mut all_phys_keys: Vec<DbKey> = Vec::new();
+        visit_all_entries_streaming::<TreeError, _>(root, next_id, store.as_ref(), |k, _| {
+            all_phys_keys.push(k);
+            Ok(())
+        })
+        .unwrap();
+
+        let state_anchors: Vec<DbKey> = all_phys_keys
+            .iter()
+            .copied()
+            .filter(|k| k.tag == KeyTag::StateMerkleAnchor)
+            .collect();
+        let stor_anchors: Vec<DbKey> = all_phys_keys
+            .iter()
+            .copied()
+            .filter(|k| k.tag == KeyTag::StorageMerkleAnchor)
+            .collect();
+        assert!(
+            !state_anchors.is_empty(),
+            "Format v6 physical_root must contain co-located StateMerkleAnchor keys"
+        );
+        assert!(
+            !stor_anchors.is_empty(),
+            "Format v6 physical_root must contain co-located StorageMerkleAnchor keys"
+        );
+
+        // Build present-only probe list (to verify strictly fewer page reads with zero L1/L2 hops)
+        // plus a mixed list with absent + boundary keys (to verify 100% exact equivalence!).
+        let mut present_keys: Vec<DbKey> = state_anchors.iter().take(32).copied().collect();
+        present_keys.extend(stor_anchors.iter().take(32).copied());
+        for i in 0..40u64 {
+            present_keys.push(DbKey::flat_account(mk_acct(i)));
+            present_keys.push(DbKey::flat_storage(mega, mk_slot(50_000 + i * 50)));
+        }
+        for &a in dense_state_accts.iter().take(8) {
+            present_keys.push(DbKey::flat_account(a));
+        }
+        let mut probe_keys = present_keys.clone();
+        for i in 0..40u64 {
+            probe_keys.push(DbKey::flat_account(mk_acct(900_000 + i)));
+            probe_keys.push(DbKey::flat_storage(mega, mk_slot(800_000 + i)));
+        }
+        probe_keys.push(DbKey::flat_account(AccountHash(H256([0x00; 32]))));
+        probe_keys.push(DbKey::flat_account(AccountHash(H256([0xff; 32]))));
+
+        // 1a. `collect_keys_leaves_frontier_with_lidx` on present keys: 0 L1/L2 reads!
+        let cache_p_base = S3FifoPageCache::new(4 * 1024 * 1024);
+        let cache_p_lidx = S3FifoPageCache::new(4 * 1024 * 1024);
+        store.reset_stats();
+        let exp_p_leaves = collect_keys_leaves_frontier(
+            root,
+            next_id,
+            &present_keys,
+            store.as_ref(),
+            &cache_p_base,
+            None,
+        )
+        .unwrap();
+        let _ = admit_missing_leaves(
+            next_id,
+            exp_p_leaves.iter().copied().flatten().collect(),
+            store.as_ref(),
+            &cache_p_base,
+        )
+        .unwrap();
+        let base_reads = store.stats().read_pages_completed;
+
+        store.reset_stats();
+        let got_p_leaves = collect_keys_leaves_frontier_with_lidx(
+            root,
+            next_id,
+            &present_keys,
+            store.as_ref(),
+            &cache_p_lidx,
+            None,
+            Some(&pld),
+        )
+        .unwrap();
+        let _ = admit_missing_leaves(
+            next_id,
+            got_p_leaves.iter().copied().flatten().collect(),
+            store.as_ref(),
+            &cache_p_lidx,
+        )
+        .unwrap();
+        let lidx_reads = store.stats().read_pages_completed;
+        assert_eq!(got_p_leaves, exp_p_leaves);
+        assert!(
+            lidx_reads < base_reads,
+            "collect_keys_leaves_frontier_with_lidx must cut total reads ({lidx_reads} < {base_reads})"
+        );
+
+        // 1b. Exact equivalence across FULL mixed list (present + absent + boundary keys)
+        let cache_base = S3FifoPageCache::new(4 * 1024 * 1024);
+        let cache_lidx = S3FifoPageCache::new(4 * 1024 * 1024);
+        let exp_leaves = collect_keys_leaves_frontier(
+            root,
+            next_id,
+            &probe_keys,
+            store.as_ref(),
+            &cache_base,
+            None,
+        )
+        .unwrap();
+        let got_leaves = collect_keys_leaves_frontier_with_lidx(
+            root,
+            next_id,
+            &probe_keys,
+            store.as_ref(),
+            &cache_lidx,
+            None,
+            Some(&pld),
+        )
+        .unwrap();
+        assert_eq!(got_leaves, exp_leaves);
+
+        // 2. `visit_leaf_for_key_with_jump_pinned_and_lidx` on co-located anchors & flat keys
+        let cache_v = S3FifoPageCache::new(4 * 1024 * 1024);
+        for k in &probe_keys {
+            let exp_val: Option<Vec<u8>> = visit_leaf_for_key_with_jump_pinned(
+                root,
+                next_id,
+                k,
+                store.as_ref(),
+                &cache_base,
+                None,
+                false,
+                |vopt| vopt.and_then(|v| v.get_with(k, |b| b.map(|s| s.to_vec()))),
+            )
+            .unwrap();
+            let got_val: Option<Vec<u8>> = visit_leaf_for_key_with_jump_pinned_and_lidx(
+                root,
+                next_id,
+                k,
+                store.as_ref(),
+                &cache_v,
+                None,
+                Some(&pld),
+                false,
+                |vopt| vopt.and_then(|v| v.get_with(k, |b| b.map(|s| s.to_vec()))),
+            )
+            .unwrap();
+            assert_eq!(got_val, exp_val, "visit_leaf mismatch for {k:?}");
+        }
+
+        // 3. `prefetch_keys_with_jump_and_lidx` warms every target leaf with strictly fewer reads!
+        let cache_pf_base = S3FifoPageCache::new(8 * 1024 * 1024);
+        let cache_pf_lidx = S3FifoPageCache::new(8 * 1024 * 1024);
+        store.reset_stats();
+        let _ = prefetch_keys_with_jump(
+            root,
+            next_id,
+            &present_keys,
+            store.as_ref(),
+            &cache_pf_base,
+            None,
+        );
+        let pf_base_reads = store.stats().read_pages_completed;
+
+        store.reset_stats();
+        let _ = prefetch_keys_with_jump_and_lidx(
+            root,
+            next_id,
+            &present_keys,
+            store.as_ref(),
+            &cache_pf_lidx,
+            None,
+            Some(&pld),
+        );
+        let pf_lidx_reads = store.stats().read_pages_completed;
+        assert!(
+            pf_lidx_reads < pf_base_reads,
+            "prefetch_keys_with_jump_and_lidx must cut reads ({pf_lidx_reads} < {pf_base_reads})"
+        );
+        // Every non-None leaf must now be resident in `cache_pf_lidx`!
+        let iid = store.instance_id();
+        for lref in exp_p_leaves.iter().copied().flatten() {
+            assert!(
+                cache_pf_lidx.contains(CacheKey {
+                    instance_id: iid,
+                    page_id: lref.id,
+                    birth_generation: lref.birth_generation,
+                }),
+                "prefetched leaf {lref:?} missing from cache"
+            );
+        }
+
+        // 4. Range walkers: single-leaf interior, boundary-straddling, multi-leaf, and account_only!
+        let mut stor_ranges: Vec<(DbKey, DbKey)> = Vec::new();
+        for &sc in &small_contracts[..20] {
+            stor_ranges.push((
+                DbKey::flat_storage(sc, SlotHash(H256([0x00; 32]))),
+                DbKey::flat_storage(sc, SlotHash(H256([0xff; 32]))),
+            ));
+        }
+        // Single-leaf sub-prefix inside mega-contract + full multi-leaf mega-contract range
+        for nib in 0u8..16 {
+            let mut lo_s = [0u8; 32];
+            let mut hi_s = [0xffu8; 32];
+            lo_s[0] = nib << 4;
+            hi_s[0] = (nib << 4) | 0x0f;
+            stor_ranges.push((
+                DbKey::flat_storage(mega, SlotHash(H256(lo_s))),
+                DbKey::flat_storage(mega, SlotHash(H256(hi_s))),
+            ));
+        }
+        stor_ranges.push((
+            DbKey::flat_storage(mega, SlotHash(H256([0x00; 32]))),
+            DbKey::flat_storage(mega, SlotHash(H256([0xff; 32]))),
+        ));
+        // Exact boundary-touching range using actual first/last keys
+        stor_ranges.push((all_phys_keys[0], all_phys_keys[all_phys_keys.len().min(5)]));
+
+        let mut state_ranges: Vec<(DbKey, DbKey)> = Vec::new();
+        for b in [0x00u8, 0x10, 0x42, 0x80, 0xf0] {
+            let mut lo_a = [0u8; 32];
+            let mut hi_a = [0xffu8; 32];
+            lo_a[0] = b;
+            hi_a[0] = b;
+            state_ranges.push((
+                DbKey::flat_account(AccountHash(H256(lo_a))),
+                DbKey::flat_account(AccountHash(H256(hi_a))),
+            ));
+        }
+        // Narrow 2-byte single-leaf account prefix ranges
+        for i in 0..16u64 {
+            let a = mk_acct(i);
+            let b0 = a.as_bytes()[0];
+            let b1 = a.as_bytes()[1];
+            let mut lo_a = [0u8; 32];
+            let mut hi_a = [0xffu8; 32];
+            lo_a[0] = b0;
+            lo_a[1] = b1;
+            hi_a[0] = b0;
+            hi_a[1] = b1;
+            state_ranges.push((
+                DbKey::flat_account(AccountHash(H256(lo_a))),
+                DbKey::flat_account(AccountHash(H256(hi_a))),
+            ));
+        }
+
+        // Verify `scan_range_with_jump_and_lidx` and `scan_range_leaf_views_with_jump_and_lidx`
+        let cache_scan = S3FifoPageCache::new(4 * 1024 * 1024);
+        for &(lo, hi) in &stor_ranges {
+            let mut exp = Vec::new();
+            scan_range_with_jump(root, next_id, lo, hi, store.as_ref(), &cache_base, None, |k, v| {
+                exp.push((k, v.to_vec()));
+            })
+            .unwrap();
+            let mut got = Vec::new();
+            scan_range_with_jump_and_lidx(
+                root,
+                next_id,
+                lo,
+                hi,
+                store.as_ref(),
+                &cache_scan,
+                None,
+                Some(&pld),
+                |k, v| got.push((k, v.to_vec())),
+            )
+            .unwrap();
+            assert_eq!(got, exp, "scan_range_with_jump_and_lidx mismatch");
+        }
+        // Verify `scan_accounts_in_range_with_lidx`
+        for &(lo, hi) in &state_ranges {
+            let mut exp = Vec::new();
+            scan_accounts_in_range(root, next_id, lo, hi, store.as_ref(), &cache_base, None, |k, v| {
+                exp.push((k, v.to_vec()));
+            })
+            .unwrap();
+            let mut got = Vec::new();
+            scan_accounts_in_range_with_lidx(
+                root,
+                next_id,
+                lo,
+                hi,
+                store.as_ref(),
+                &cache_scan,
+                None,
+                Some(&pld),
+                |k, v| got.push((k, v.to_vec())),
+            )
+            .unwrap();
+            assert_eq!(got, exp, "scan_accounts_in_range_with_lidx mismatch");
+        }
+
+        // Verify `collect_range_leaves_frontier_with_lidx` & `collect_mixed_range_leaves_frontier_with_lidx`
+        let cache_rng = S3FifoPageCache::new(8 * 1024 * 1024);
+        let mut exp_mixed = collect_range_leaves_frontier(
+            root,
+            next_id,
+            &stor_ranges,
+            store.as_ref(),
+            &cache_base,
+            None,
+            false,
+        )
+        .unwrap();
+        exp_mixed.extend(
+            collect_range_leaves_frontier(
+                root,
+                next_id,
+                &state_ranges,
+                store.as_ref(),
+                &cache_base,
+                None,
+                true,
+            )
+            .unwrap(),
+        );
+        exp_mixed.sort_unstable_by_key(|r| (r.id, r.birth_generation));
+        exp_mixed.dedup();
+
+        let mut got_mixed = collect_mixed_range_leaves_frontier_with_lidx(
+            root,
+            next_id,
+            &stor_ranges,
+            &state_ranges,
+            store.as_ref(),
+            &cache_rng,
+            None,
+            Some(&pld),
+        )
+        .unwrap();
+        got_mixed.sort_unstable_by_key(|r| (r.id, r.birth_generation));
+        got_mixed.dedup();
+        assert_eq!(got_mixed, exp_mixed);
+
+        // Verify `prefetch_*_with_lidx` reports accurate non-zero admission counts (P2 #4) and
+        // `account_only = true` prunes storage-only intervals directly (P2 #5).
+        let cache_cnt = S3FifoPageCache::new(8 * 1024 * 1024);
+        let admitted_ranges = prefetch_ranges_with_lidx(
+            root,
+            next_id,
+            &stor_ranges,
+            store.as_ref(),
+            &cache_cnt,
+            None,
+            Some(&pld),
+        )
+        .unwrap();
+        assert!(
+            admitted_ranges > 0,
+            "prefetch_ranges_with_lidx must count lidx-admitted leaves"
+        );
+        let cache_cnt_keys = S3FifoPageCache::new(8 * 1024 * 1024);
+        let mut sorted_present = present_keys.clone();
+        sorted_present.sort_unstable();
+        sorted_present.dedup();
+        let admitted_keys = prefetch_keys_cancellable_serial_with_lidx(
+            root,
+            next_id,
+            &sorted_present,
+            store.as_ref(),
+            &cache_cnt_keys,
+            None,
+            Some(&pld),
+            None,
+        )
+        .unwrap();
+        assert!(
+            admitted_keys > 0,
+            "prefetch_keys_cancellable_serial_with_lidx must count lidx-admitted leaves"
+        );
+        let storage_only_acct_leaves = collect_range_leaves_frontier_with_lidx(
+            root,
+            next_id,
+            &[(
+                DbKey::flat_storage(mega, SlotHash(H256([0x10; 32]))),
+                DbKey::flat_storage(mega, SlotHash(H256([0x1f; 32]))),
+            )],
+            store.as_ref(),
+            &cache_rng,
+            None,
+            Some(&pld),
+            true,
+        )
+        .unwrap();
+        assert!(
+            storage_only_acct_leaves.is_empty(),
+            "account_only=true must prune storage-only single-contract ranges"
+        );
+
+        // Verify `scan_range_leaf_views_bounded_with_jump_and_lidx` (single-leaf hit + max_leaves cap).
+        let cache_bnd = S3FifoPageCache::new(4 * 1024 * 1024);
+        for &(lo, hi) in &stor_ranges {
+            let mut exp_b = Vec::new();
+            let exp_ok = scan_range_leaf_views_bounded_with_jump(
+                root,
+                next_id,
+                lo,
+                hi,
+                store.as_ref(),
+                &cache_base,
+                None,
+                4,
+                None,
+                |view| {
+                    visit_leaf_view_range(view, &lo, &hi, false, &mut |k, v: &[u8]| {
+                        exp_b.push((k, v.to_vec()));
+                    });
+                },
+            )
+            .unwrap();
+            let mut got_b = Vec::new();
+            let got_ok = scan_range_leaf_views_bounded_with_jump_and_lidx(
+                root,
+                next_id,
+                lo,
+                hi,
+                store.as_ref(),
+                &cache_bnd,
+                None,
+                Some(&pld),
+                4,
+                None,
+                |view| {
+                    visit_leaf_view_range(view, &lo, &hi, false, &mut |k, v: &[u8]| {
+                        got_b.push((k, v.to_vec()));
+                    });
+                },
+            )
+            .unwrap();
+            assert_eq!(got_ok, exp_ok);
+            if exp_ok {
+                assert_eq!(got_b, exp_b);
+            }
+        }
+
+        // 5. Post-checkpoint retired-leaf soundness across ranges & keys with rebound `PublishedLeafDir`!
+        let old_leaves_all = collect_range_leaves_frontier(
+            root,
+            next_id,
+            &[(all_phys_keys[0], *all_phys_keys.last().unwrap())],
+            store.as_ref(),
+            &cache_base,
+            None,
+            false,
+        )
+        .unwrap();
+        let mut parent = db.durable_head().block;
+        let rec = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent,
+                block_number: 2,
+                block_hash: mk_h(9, 2),
+                accounts: vec![(small_contracts[0], Some(mk_st(555)))],
+                storage: vec![(
+                    small_contracts[0],
+                    vec![(mk_slot(999_999), Some(U256::from_u64(42)))],
+                )],
+                wiped_storages: vec![],
+            })
+            .unwrap();
+        parent = rec.visible.block;
+        db.checkpoint_through(parent.hash).unwrap();
+
+        let (root_after, _) = crate::leaf_dir::read_winning_root_readonly(store.as_ref()).unwrap();
+        let cache_after_base = S3FifoPageCache::new(4 * 1024 * 1024);
+        let new_leaves_all = collect_range_leaves_frontier(
+            root_after.physical_root,
+            root_after.next_id,
+            &[(all_phys_keys[0], *all_phys_keys.last().unwrap())],
+            store.as_ref(),
+            &cache_after_base,
+            None,
+            false,
+        )
+        .unwrap();
+        let new_live_ids: std::collections::HashSet<PageId> =
+            new_leaves_all.iter().map(|r| r.id).collect();
+        let retired_pids: Vec<PageId> = old_leaves_all
+            .iter()
+            .map(|r| r.id)
+            .filter(|id| !new_live_ids.contains(id))
+            .collect();
+        assert!(
+            !retired_pids.is_empty(),
+            "checkpoint mutation must retire at least one leaf"
+        );
+        let rebound_pld = pld
+            .advance_for_checkpoint(
+                root_after.generation,
+                root_after.physical_root,
+                &retired_pids,
+            )
+            .expect("rebound PublishedLeafDir must stay attached");
+
+        let mut post_keys = probe_keys.clone();
+        post_keys.push(DbKey::flat_account(small_contracts[0]));
+        post_keys.push(DbKey::flat_storage(small_contracts[0], mk_slot(999_999)));
+
+        let cache_after_lidx = S3FifoPageCache::new(4 * 1024 * 1024);
+        let exp_post_leaves = collect_keys_leaves_frontier(
+            root_after.physical_root,
+            root_after.next_id,
+            &post_keys,
+            store.as_ref(),
+            &cache_after_base,
+            None,
+        )
+        .unwrap();
+        let got_post_leaves = collect_keys_leaves_frontier_with_lidx(
+            root_after.physical_root,
+            root_after.next_id,
+            &post_keys,
+            store.as_ref(),
+            &cache_after_lidx,
+            None,
+            Some(&rebound_pld),
+        )
+        .unwrap();
+        assert_eq!(got_post_leaves, exp_post_leaves);
+
+        for k in &post_keys {
+            let exp_v: Option<Vec<u8>> = visit_leaf_for_key_with_jump_pinned(
+                root_after.physical_root,
+                root_after.next_id,
+                k,
+                store.as_ref(),
+                &cache_after_base,
+                None,
+                false,
+                |vopt| vopt.and_then(|v| v.get_with(k, |b| b.map(|s| s.to_vec()))),
+            )
+            .unwrap();
+            let got_v: Option<Vec<u8>> = visit_leaf_for_key_with_jump_pinned_and_lidx(
+                root_after.physical_root,
+                root_after.next_id,
+                k,
+                store.as_ref(),
+                &cache_after_lidx,
+                None,
+                Some(&rebound_pld),
+                false,
+                |vopt| vopt.and_then(|v| v.get_with(k, |b| b.map(|s| s.to_vec()))),
+            )
+            .unwrap();
+            assert_eq!(got_v, exp_v, "post-checkpoint visit_leaf mismatch for {k:?}");
+        }
+
+        let mut exp_post_rng = collect_range_leaves_frontier(
+            root_after.physical_root,
+            root_after.next_id,
+            &stor_ranges,
+            store.as_ref(),
+            &cache_after_base,
+            None,
+            false,
+        )
+        .unwrap();
+        exp_post_rng.sort_unstable_by_key(|r| (r.id, r.birth_generation));
+        exp_post_rng.dedup();
+        let mut got_post_rng = collect_range_leaves_frontier_with_lidx(
+            root_after.physical_root,
+            root_after.next_id,
+            &stor_ranges,
+            store.as_ref(),
+            &cache_after_lidx,
+            None,
+            Some(&rebound_pld),
+            false,
+        )
+        .unwrap();
+        got_post_rng.sort_unstable_by_key(|r| (r.id, r.birth_generation));
+        got_post_rng.dedup();
+        assert_eq!(got_post_rng, exp_post_rng);
+
+        for &(lo, hi) in &stor_ranges {
+            let mut exp_s = Vec::new();
+            scan_range_with_jump(
+                root_after.physical_root,
+                root_after.next_id,
+                lo,
+                hi,
+                store.as_ref(),
+                &cache_after_base,
+                None,
+                |k, v| exp_s.push((k, v.to_vec())),
+            )
+            .unwrap();
+            let mut got_s = Vec::new();
+            scan_range_with_jump_and_lidx(
+                root_after.physical_root,
+                root_after.next_id,
+                lo,
+                hi,
+                store.as_ref(),
+                &cache_after_lidx,
+                None,
+                Some(&rebound_pld),
+                |k, v| got_s.push((k, v.to_vec())),
+            )
+            .unwrap();
+            assert_eq!(got_s, exp_s, "post-checkpoint scan_range mismatch");
+        }
+
+        let _ = NibblePath::empty();
+        db.verify_inline_merkle_v2().unwrap();
+        db.shutdown().unwrap();
     }
 }

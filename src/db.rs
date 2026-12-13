@@ -10181,13 +10181,14 @@ impl ReadSnapshot {
             return TraversalStats::default();
         }
 
-        tree::prefetch_keys_with_jump(
+        tree::prefetch_keys_with_jump_and_lidx(
             self.published.disk.physical_root,
             self.published.disk.next_id,
             &disk_keys,
             self.store.as_ref(),
             &self.cache,
             self.jump_table.as_deref(),
+            self.published.lidx.as_deref(),
         )
     }
 
@@ -12428,13 +12429,14 @@ fn load_colocated_storage_leaf_bundle(
         }
     }
 
-    let res: Result<ColocStorageBundle> = tree::visit_leaf_for_key_with_jump_pinned(
+    let res: Result<ColocStorageBundle> = tree::visit_leaf_for_key_with_jump_pinned_and_lidx(
         snap.published.disk.physical_root,
         snap.published.disk.next_id,
         &anchor_key,
         snap.store.as_ref(),
         &snap.cache,
         snap.jump_table.as_deref(),
+        snap.published.lidx.as_deref(),
         false,
         process_view,
     )
@@ -12543,13 +12545,14 @@ fn load_colocated_state_leaf_bundle(
         }
     }
 
-    let res: Result<ColocStateBundle> = tree::visit_leaf_for_key_with_jump_pinned(
+    let res: Result<ColocStateBundle> = tree::visit_leaf_for_key_with_jump_pinned_and_lidx(
         snap.published.disk.physical_root,
         snap.published.disk.next_id,
         &anchor_key,
         snap.store.as_ref(),
         &snap.cache,
         snap.jump_table.as_deref(),
+        snap.published.lidx.as_deref(),
         false,
         process_view,
     )
@@ -13220,7 +13223,7 @@ fn update_unsplit_storage_bucket_adaptive(
         let (lo, hi) = storage_prefix_bounds(acct, prefix);
         let mut decode_err: Option<DbError> = None;
 
-        tree::scan_range_leaf_views_with_jump(
+        tree::scan_range_leaf_views_with_jump_and_lidx(
             snap.published.disk.physical_root,
             snap.published.disk.next_id,
             lo,
@@ -13228,6 +13231,7 @@ fn update_unsplit_storage_bucket_adaptive(
             snap.store.as_ref(),
             &snap.cache,
             snap.jump_table.as_deref(),
+            snap.published.lidx.as_deref(),
             |view| {
                 if decode_err.is_some() {
                     return;
@@ -13836,7 +13840,7 @@ fn update_unsplit_state_bucket_adaptive(
         sc.base_accts.clear();
         let (lo, hi) = bucket_account_bounds(prefix);
         let mut decode_err: Option<DbError> = None;
-        tree::scan_accounts_in_range(
+        tree::scan_accounts_in_range_with_lidx(
             snap.published.disk.physical_root,
             snap.published.disk.next_id,
             lo,
@@ -13844,6 +13848,7 @@ fn update_unsplit_state_bucket_adaptive(
             snap.store.as_ref(),
             &snap.cache,
             snap.jump_table.as_deref(),
+            snap.published.lidx.as_deref(),
             |key, val| {
                 if decode_err.is_some() {
                     return;
@@ -13944,7 +13949,7 @@ fn scan_account_storage_prefix_sorted_v2(
     let (lo, hi) = storage_prefix_bounds(acct, prefix);
     let mut decode_err: Option<DbError> = None;
 
-    tree::scan_range_with_jump(
+    tree::scan_range_with_jump_and_lidx(
         snap.published.disk.physical_root,
         snap.published.disk.next_id,
         lo,
@@ -13952,6 +13957,7 @@ fn scan_account_storage_prefix_sorted_v2(
         snap.store.as_ref(),
         &snap.cache,
         snap.jump_table.as_deref(),
+        snap.published.lidx.as_deref(),
         |key, val| {
             if decode_err.is_some() || key.tag != KeyTag::FlatStorage {
                 return;
@@ -14012,7 +14018,7 @@ fn scan_state_bucket_sorted_v2(
     let (lo, hi) = bucket_account_bounds(prefix);
     let mut decode_err: Option<DbError> = None;
 
-    tree::scan_accounts_in_range(
+    tree::scan_accounts_in_range_with_lidx(
         snap.published.disk.physical_root,
         snap.published.disk.next_id,
         lo,
@@ -14020,6 +14026,7 @@ fn scan_state_bucket_sorted_v2(
         snap.store.as_ref(),
         &snap.cache,
         snap.jump_table.as_deref(),
+        snap.published.lidx.as_deref(),
         |key, val| {
             if decode_err.is_some() {
                 return;
@@ -14133,35 +14140,42 @@ fn lookup_storage_anchor_v2_routed(
     }
     let key =
         DbKey::storage_merkle_anchor(acct, prefix).expect("valid v2 storage anchor prefix");
-    let (tree_root, jump_tbl, pin_leaf) = if colocated {
-        (
-            snap.published.disk.physical_root,
-            snap.jump_table.as_deref(),
-            false,
-        )
-    } else {
-        (
-            snap.merkle_root(),
-            snap.merkle_jump_table(),
-            snap.is_format_v6(),
-        )
-    };
-    let fetched: Option<(u64, SubtreeSummary)> = tree::point_get_with_jump_pinned(
-        tree_root,
-        snap.published.disk.next_id,
-        &key,
-        snap.store.as_ref(),
-        &snap.cache,
-        jump_tbl,
-        pin_leaf,
-        |opt| -> Result<Option<(u64, SubtreeSummary)>> {
-            match opt {
-                Some(bytes) => Ok(Some(SubtreeSummary::decode_storage(bytes)?)),
-                None => Ok(None),
-            }
-        },
-    )
-    .map_err(DbError::Tree)??;
+    let fetched: Option<(u64, SubtreeSummary)> =
+        if colocated || snap.merkle_root() == snap.published.disk.physical_root {
+            tree::point_get_with_jump_and_lidx(
+                snap.published.disk.physical_root,
+                snap.published.disk.next_id,
+                &key,
+                snap.store.as_ref(),
+                &snap.cache,
+                snap.jump_table.as_deref(),
+                snap.published.lidx.as_deref(),
+                |opt| -> Result<Option<(u64, SubtreeSummary)>> {
+                    match opt {
+                        Some(bytes) => Ok(Some(SubtreeSummary::decode_storage(bytes)?)),
+                        None => Ok(None),
+                    }
+                },
+            )
+            .map_err(DbError::Tree)??
+        } else {
+            tree::point_get_with_jump_pinned(
+                snap.merkle_root(),
+                snap.published.disk.next_id,
+                &key,
+                snap.store.as_ref(),
+                &snap.cache,
+                snap.merkle_jump_table(),
+                snap.is_format_v6(),
+                |opt| -> Result<Option<(u64, SubtreeSummary)>> {
+                    match opt {
+                        Some(bytes) => Ok(Some(SubtreeSummary::decode_storage(bytes)?)),
+                        None => Ok(None),
+                    }
+                },
+            )
+            .map_err(DbError::Tree)??
+        };
     // Milestone 10: NEVER insert `None` tombstones into `V2DeepAnchorCache`!
     if let Some(d) = deep
         && let Some((g, ref s)) = fetched
@@ -14775,9 +14789,299 @@ fn m48_telem_enabled() -> bool {
     })
 }
 
-/// Milestone 10: Parallel `V2WorkerPool`-sharded `tree::prefetch_ranges` /
-/// `tree::prefetch_account_ranges` using level-by-level frontier branch deduplication + ONE
-/// coalesced ascending `io_uring` leaf-read wave!
+/// Milestone 57b: Resolve single-leaf `.lidx` ranges in ONE coalesced ascending `read_pages` wave
+/// (chunked at 1,024 pages) and verify/admit cold pages in parallel across `V2WorkerPool` when
+/// `>= 16` cold pages are fetched — returning the exact indices needing normal B+ tree fallback.
+fn resolve_single_leaf_ranges_lidx_on_pool(
+    snap: &ReadSnapshot,
+    v2_pool: Option<&V2WorkerPool>,
+    ranges: &[(DbKey, DbKey)],
+    account_only_from_idx: usize,
+    pld: &crate::leaf_dir::PublishedLeafDir,
+) -> Result<Vec<usize>> {
+    let max_next_id = snap.published.disk.next_id;
+    let instance_id = snap.store.instance_id();
+    let snapshot_gen = pld.dir.snapshot_gen();
+    let mut probe = tree::probe_single_leaf_ranges_lidx(
+        max_next_id,
+        ranges,
+        account_only_from_idx,
+        instance_id,
+        &snap.cache,
+        pld,
+    );
+    let mut hits = probe.hits;
+    let mut fallbacks = probe.fallbacks;
+
+    if !probe.cold_groups.is_empty() {
+        let mut iter = probe.cold_groups.into_iter();
+        loop {
+            let chunk: Vec<tree::LidxRangeColdGroup> = iter.by_ref().take(1_024).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            match tree::fetch_lidx_range_cold_chunk(chunk, snap.store.as_ref(), pld) {
+                Err(fb) => {
+                    fallbacks += fb.len() as u64;
+                    probe.fallback_indices.extend(fb);
+                }
+                Ok(raw_items) => {
+                    let total = raw_items.len();
+                    if total >= 16
+                        && let Some(pool) = v2_pool
+                        && pool.num_workers > 0
+                    {
+                        let par = pool.total_parallelism();
+                        let shards = (total / 8).clamp(2, par);
+                        let chunk_size = total.div_ceil(shards);
+                        let mut chunks: Vec<Vec<tree::RawLidxRangeColdItem>> =
+                            Vec::with_capacity(shards);
+                        let mut r_iter = raw_items.into_iter();
+                        loop {
+                            let c: Vec<tree::RawLidxRangeColdItem> =
+                                r_iter.by_ref().take(chunk_size).collect();
+                            if c.is_empty() {
+                                break;
+                            }
+                            chunks.push(c);
+                        }
+                        let max_c = chunks.len().min(par);
+                        let snap_c = snap.clone();
+                        let parts = pool.map_batch(chunks, max_c, move |c| {
+                            Ok(tree::verify_lidx_range_cold_chunk(
+                                max_next_id,
+                                instance_id,
+                                snapshot_gen,
+                                c,
+                                &snap_c.cache,
+                                None,
+                            ))
+                        })?;
+                        for part in parts {
+                            probe.fallback_indices.extend(part.fallback_indices);
+                            hits += part.hits;
+                            fallbacks += part.fallbacks;
+                        }
+                    } else {
+                        let verified = tree::verify_lidx_range_cold_chunk(
+                            max_next_id,
+                            instance_id,
+                            snapshot_gen,
+                            raw_items,
+                            &snap.cache,
+                            None,
+                        );
+                        probe.fallback_indices.extend(verified.fallback_indices);
+                        hits += verified.hits;
+                        fallbacks += verified.fallbacks;
+                    }
+                }
+            }
+        }
+    }
+
+    pld.dir.record_hits(hits);
+    pld.dir.record_fallbacks(fallbacks);
+    Ok(probe.fallback_indices)
+}
+
+/// Milestone 57b: Resolve point keys on `physical_root` via 1-hop `.lidx` (with parallel
+/// `V2WorkerPool` CRC32C/decode/admission when `>= 16` cold pages) + parallel `V2WorkerPool`
+/// `collect_keys_leaves_frontier` fallback when `>= 32` fallback keys + `admit_missing_leaves_on_pool`
+/// ONLY for fallback leaves! Every non-`None` returned leaf is already admitted into `snap.cache`.
+fn collect_and_admit_keys_leaves_on_pool(
+    snap: &ReadSnapshot,
+    v2_pool: Option<&V2WorkerPool>,
+    keys: &[DbKey],
+) -> Result<Vec<Option<PageRef>>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let physical_root = snap.published.disk.physical_root;
+    let max_next_id = snap.published.disk.next_id;
+    let instance_id = snap.store.instance_id();
+
+    if let Some(pld) = snap
+        .published
+        .lidx
+        .as_deref()
+        .filter(|p| p.bound_physical_root() == physical_root)
+    {
+        let snapshot_gen = pld.dir.snapshot_gen();
+        let mut probe =
+            tree::probe_keys_leaves_lidx(max_next_id, keys, instance_id, &snap.cache, pld);
+        let mut hits = probe.hits;
+        let mut fallbacks = probe.fallbacks;
+
+        if !probe.cold_groups.is_empty() {
+            let mut iter = probe.cold_groups.into_iter();
+            loop {
+                let chunk: Vec<tree::LidxKeyColdGroup> = iter.by_ref().take(1_024).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                match tree::fetch_lidx_key_cold_chunk(chunk, snap.store.as_ref(), pld) {
+                    Err(fb) => {
+                        fallbacks += fb.len() as u64;
+                        probe.fallback_positions.extend(fb);
+                    }
+                    Ok(raw_items) => {
+                        let total = raw_items.len();
+                        if total >= 16
+                            && let Some(pool) = v2_pool
+                            && pool.num_workers > 0
+                        {
+                            let par = pool.total_parallelism();
+                            let shards = (total / 8).clamp(2, par);
+                            let chunk_size = total.div_ceil(shards);
+                            let mut chunks: Vec<Vec<tree::RawLidxKeyColdItem>> =
+                                Vec::with_capacity(shards);
+                            let mut r_iter = raw_items.into_iter();
+                            loop {
+                                let c: Vec<tree::RawLidxKeyColdItem> =
+                                    r_iter.by_ref().take(chunk_size).collect();
+                                if c.is_empty() {
+                                    break;
+                                }
+                                chunks.push(c);
+                            }
+                            let max_c = chunks.len().min(par);
+                            let snap_c = snap.clone();
+                            let parts = pool.map_batch(chunks, max_c, move |c| {
+                                Ok(tree::verify_lidx_key_cold_chunk(
+                                    max_next_id,
+                                    instance_id,
+                                    snapshot_gen,
+                                    c,
+                                    &snap_c.cache,
+                                    None,
+                                ))
+                            })?;
+                            for part in parts {
+                                for (pos, lref) in part.resolved {
+                                    probe.out_leaves[pos] = Some(lref);
+                                }
+                                probe.fallback_positions.extend(part.fallback_positions);
+                                hits += part.hits;
+                                fallbacks += part.fallbacks;
+                            }
+                        } else {
+                            let verified = tree::verify_lidx_key_cold_chunk(
+                                max_next_id,
+                                instance_id,
+                                snapshot_gen,
+                                raw_items,
+                                &snap.cache,
+                                None,
+                            );
+                            for (pos, lref) in verified.resolved {
+                                probe.out_leaves[pos] = Some(lref);
+                            }
+                            probe.fallback_positions.extend(verified.fallback_positions);
+                            hits += verified.hits;
+                            fallbacks += verified.fallbacks;
+                        }
+                    }
+                }
+            }
+        }
+
+        pld.dir.record_hits(hits);
+        pld.dir.record_fallbacks(fallbacks);
+
+        if !probe.fallback_positions.is_empty() {
+            let fb_keys: Vec<DbKey> = probe.fallback_positions.iter().map(|&p| keys[p]).collect();
+            let fb_leaf_opts: Vec<Option<PageRef>> = if fb_keys.len() >= 32
+                && let Some(pool) = v2_pool
+                && pool.total_parallelism() >= 2
+            {
+                let par = pool.total_parallelism();
+                let shards = (fb_keys.len() / 16).clamp(2, par);
+                let chunk_size = fb_keys.len().div_ceil(shards);
+                let tasks: Vec<Vec<DbKey>> =
+                    fb_keys.chunks(chunk_size).map(|c| c.to_vec()).collect();
+                let max_c = tasks.len().min(par);
+                let snap_c = snap.clone();
+                let chunks = pool.map_batch(tasks, max_c, move |kc| {
+                    tree::collect_keys_leaves_frontier(
+                        snap_c.published.disk.physical_root,
+                        snap_c.published.disk.next_id,
+                        &kc,
+                        snap_c.store.as_ref(),
+                        &snap_c.cache,
+                        snap_c.jump_table.as_deref(),
+                    )
+                    .map_err(DbError::Tree)
+                })?;
+                chunks.into_iter().flatten().collect()
+            } else {
+                tree::collect_keys_leaves_frontier(
+                    physical_root,
+                    max_next_id,
+                    &fb_keys,
+                    snap.store.as_ref(),
+                    &snap.cache,
+                    snap.jump_table.as_deref(),
+                )
+                .map_err(DbError::Tree)?
+            };
+            let mut fb_to_admit: Vec<PageRef> = Vec::with_capacity(fb_leaf_opts.len());
+            for (fb_idx, lref_opt) in fb_leaf_opts.into_iter().enumerate() {
+                probe.out_leaves[probe.fallback_positions[fb_idx]] = lref_opt;
+                if let Some(lref) = lref_opt {
+                    fb_to_admit.push(lref);
+                }
+            }
+            if !fb_to_admit.is_empty() {
+                let _ = admit_missing_leaves_on_pool(snap, v2_pool, fb_to_admit, false)?;
+            }
+        }
+        return Ok(probe.out_leaves);
+    }
+
+    let leaf_opts: Vec<Option<PageRef>> = if keys.len() >= 32
+        && let Some(pool) = v2_pool
+        && pool.total_parallelism() >= 2
+    {
+        let par = pool.total_parallelism();
+        let shards = (keys.len() / 16).clamp(2, par);
+        let chunk_size = keys.len().div_ceil(shards);
+        let tasks: Vec<Vec<DbKey>> = keys.chunks(chunk_size).map(|c| c.to_vec()).collect();
+        let max_c = tasks.len().min(par);
+        let snap_c = snap.clone();
+        let chunks = pool.map_batch(tasks, max_c, move |kc| {
+            tree::collect_keys_leaves_frontier(
+                snap_c.published.disk.physical_root,
+                snap_c.published.disk.next_id,
+                &kc,
+                snap_c.store.as_ref(),
+                &snap_c.cache,
+                snap_c.jump_table.as_deref(),
+            )
+            .map_err(DbError::Tree)
+        })?;
+        chunks.into_iter().flatten().collect()
+    } else {
+        tree::collect_keys_leaves_frontier(
+            physical_root,
+            max_next_id,
+            keys,
+            snap.store.as_ref(),
+            &snap.cache,
+            snap.jump_table.as_deref(),
+        )
+        .map_err(DbError::Tree)?
+    };
+    let to_admit: Vec<PageRef> = leaf_opts.iter().copied().flatten().collect();
+    if !to_admit.is_empty() {
+        let _ = admit_missing_leaves_on_pool(snap, v2_pool, to_admit, false)?;
+    }
+    Ok(leaf_opts)
+}
+
+/// Milestone 10 + 57b: Parallel `V2WorkerPool`-sharded range prefetcher with 1-hop `.lidx`
+/// single-leaf fast path + parallel CRC32C/decode + parallel fallback frontier + ONE coalesced
+/// ascending `io_uring` wave!
 fn parallel_prefetch_ranges_v2(
     snap: &ReadSnapshot,
     v2_pool: Option<&V2WorkerPool>,
@@ -14787,14 +15091,38 @@ fn parallel_prefetch_ranges_v2(
     if ranges.is_empty() || snap.cache.capacity_frames() == 0 {
         return Ok(());
     }
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranges.dedup();
+
+    // Milestone 57b: Resolve single-leaf `.lidx` candidates first in ONE coalesced ascending `L0`
+    // wave with parallel `V2WorkerPool` CRC32C/decode/admission (`>= 16` cold pages), leaving ONLY
+    // boundary/multi-leaf/retired ranges for normal B+ tree frontier traversal!
+    if let Some(pld) = snap
+        .published
+        .lidx
+        .as_deref()
+        .filter(|p| p.bound_physical_root() == snap.published.disk.physical_root)
+    {
+        let account_only_from = if account_only { 0 } else { ranges.len() };
+        let fb_indices = resolve_single_leaf_ranges_lidx_on_pool(
+            snap,
+            v2_pool,
+            &ranges,
+            account_only_from,
+            pld,
+        )?;
+        if fb_indices.is_empty() {
+            return Ok(());
+        }
+        ranges = fb_indices.into_iter().map(|i| ranges[i]).collect();
+        ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    }
+
     if ranges.len() >= 16
         && let Some(pool) = v2_pool
     {
-        // Sort ascending by `lo` so adjacent ranges in each shard share upper `BranchPage`s!
-        ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        ranges.dedup();
         let par = pool.total_parallelism();
-        if ranges.len() >= 16 && par > 1 {
+        if par > 1 {
             let shards = (ranges.len() / 8).clamp(2, par);
             let chunk_size = ranges.len().div_ceil(shards);
             let mut tasks: Vec<Vec<(DbKey, DbKey)>> = Vec::with_capacity(shards);
@@ -14808,19 +15136,18 @@ fn parallel_prefetch_ranges_v2(
             }
             let snap_c = snap.clone();
             let max_c = tasks.len().min(par);
-            let leaf_chunks = pool
-                .map_batch(tasks, max_c, move |chunk| {
-                    tree::collect_range_leaves_frontier(
-                        snap_c.published.disk.physical_root,
-                        snap_c.published.disk.next_id,
-                        &chunk,
-                        snap_c.store.as_ref(),
-                        &snap_c.cache,
-                        snap_c.jump_table.as_deref(),
-                        account_only,
-                    )
-                    .map_err(DbError::Tree)
-                })?;
+            let leaf_chunks = pool.map_batch(tasks, max_c, move |chunk| {
+                tree::collect_range_leaves_frontier(
+                    snap_c.published.disk.physical_root,
+                    snap_c.published.disk.next_id,
+                    &chunk,
+                    snap_c.store.as_ref(),
+                    &snap_c.cache,
+                    snap_c.jump_table.as_deref(),
+                    account_only,
+                )
+                .map_err(DbError::Tree)
+            })?;
             let total: usize = leaf_chunks.iter().map(Vec::len).sum();
             let mut all_leaves: Vec<PageRef> = Vec::with_capacity(total);
             for chunk in leaf_chunks {
@@ -14845,10 +15172,9 @@ fn parallel_prefetch_ranges_v2(
     Ok(())
 }
 
-/// Milestone 38: Coalesce `FlatStorage` (`account_only = false`) AND independent EOA `FlatAccount`
-/// (`account_only = true`) range frontiers across `V2WorkerPool` into ONE single `io_uring`
-/// `admit_missing_leaves` wave — eliminating an entire NVMe round-trip barrier between storage
-/// merkleization and state merkleization while strictly preserving `account_only = true` pruning!
+/// Milestone 38 + 57b: Coalesce `FlatStorage` (`account_only = false`) AND independent EOA
+/// `FlatAccount` (`account_only = true`) range frontiers across `V2WorkerPool` with 1-hop `.lidx`
+/// single-leaf resolution + parallel CRC32C/decode + parallel fallback frontier!
 fn parallel_prefetch_mixed_ranges_v2(
     snap: &ReadSnapshot,
     v2_pool: Option<&V2WorkerPool>,
@@ -14869,9 +15195,53 @@ fn parallel_prefetch_mixed_ranges_v2(
     state_ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     state_ranges.dedup();
 
+    // Milestone 57b: Merge ALL single-leaf storage & state `.lidx` candidates into ONE coalesced
+    // ascending `L0` wave with parallel `V2WorkerPool` CRC32C/decode/admission (`>= 16` cold pages),
+    // then run normal B+ tree frontier (also parallelized across `V2WorkerPool` when `>= 16`!) ONLY
+    // for the remaining multi-leaf/boundary/retired ranges!
+    if let Some(pld) = snap
+        .published
+        .lidx
+        .as_deref()
+        .filter(|p| p.bound_physical_root() == snap.published.disk.physical_root)
+    {
+        let stor_len = stor_ranges.len();
+        let mut combined: Vec<(DbKey, DbKey)> =
+            Vec::with_capacity(stor_len + state_ranges.len());
+        combined.extend_from_slice(&stor_ranges);
+        combined.extend_from_slice(&state_ranges);
+        let fb_indices = resolve_single_leaf_ranges_lidx_on_pool(
+            snap,
+            v2_pool,
+            &combined,
+            stor_len,
+            pld,
+        )?;
+        if fb_indices.is_empty() {
+            return Ok(());
+        }
+        let mut fb_stor = Vec::new();
+        let mut fb_state = Vec::new();
+        for idx in fb_indices {
+            if idx < stor_len {
+                fb_stor.push(combined[idx]);
+            } else {
+                fb_state.push(combined[idx]);
+            }
+        }
+        fb_stor.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        fb_state.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        stor_ranges = fb_stor;
+        state_ranges = fb_state;
+    }
+
     let total_ranges = stor_ranges.len() + state_ranges.len();
+    if total_ranges == 0 {
+        return Ok(());
+    }
     let all_leaves: Vec<PageRef> = if total_ranges >= 16
         && let Some(pool) = v2_pool
+        && pool.total_parallelism() > 1
     {
         let par = pool.total_parallelism();
         let mut tasks: Vec<(Vec<(DbKey, DbKey)>, bool)> = Vec::new();
@@ -14915,28 +15285,34 @@ fn parallel_prefetch_mixed_ranges_v2(
         }
         flat
     } else {
-        let mut flat = tree::collect_range_leaves_frontier(
-            snap.published.disk.physical_root,
-            snap.published.disk.next_id,
-            &stor_ranges,
-            snap.store.as_ref(),
-            &snap.cache,
-            snap.jump_table.as_deref(),
-            false,
-        )
-        .map_err(DbError::Tree)?;
-        flat.extend(
+        let mut flat = if stor_ranges.is_empty() {
+            Vec::new()
+        } else {
             tree::collect_range_leaves_frontier(
                 snap.published.disk.physical_root,
                 snap.published.disk.next_id,
-                &state_ranges,
+                &stor_ranges,
                 snap.store.as_ref(),
                 &snap.cache,
                 snap.jump_table.as_deref(),
-                true,
+                false,
             )
-            .map_err(DbError::Tree)?,
-        );
+            .map_err(DbError::Tree)?
+        };
+        if !state_ranges.is_empty() {
+            flat.extend(
+                tree::collect_range_leaves_frontier(
+                    snap.published.disk.physical_root,
+                    snap.published.disk.next_id,
+                    &state_ranges,
+                    snap.store.as_ref(),
+                    &snap.cache,
+                    snap.jump_table.as_deref(),
+                    true,
+                )
+                .map_err(DbError::Tree)?,
+            );
+        }
         flat
     };
 
@@ -15059,35 +15435,42 @@ fn lookup_state_anchor_v2_routed(
         }
     }
     let key = DbKey::state_merkle_anchor(prefix).expect("valid v2 state anchor prefix");
-    let (tree_root, jump_tbl, pin_leaf) = if colocated {
-        (
-            snap.published.disk.physical_root,
-            snap.jump_table.as_deref(),
-            false,
-        )
-    } else {
-        (
-            snap.merkle_root(),
-            snap.merkle_jump_table(),
-            snap.is_format_v6(),
-        )
-    };
-    let fetched: Option<SubtreeSummary> = tree::point_get_with_jump_pinned(
-        tree_root,
-        snap.published.disk.next_id,
-        &key,
-        snap.store.as_ref(),
-        &snap.cache,
-        jump_tbl,
-        pin_leaf,
-        |opt| -> Result<Option<SubtreeSummary>> {
-            match opt {
-                Some(bytes) => Ok(Some(SubtreeSummary::decode(bytes)?)),
-                None => Ok(None),
-            }
-        },
-    )
-    .map_err(DbError::Tree)??;
+    let fetched: Option<SubtreeSummary> =
+        if colocated || snap.merkle_root() == snap.published.disk.physical_root {
+            tree::point_get_with_jump_and_lidx(
+                snap.published.disk.physical_root,
+                snap.published.disk.next_id,
+                &key,
+                snap.store.as_ref(),
+                &snap.cache,
+                snap.jump_table.as_deref(),
+                snap.published.lidx.as_deref(),
+                |opt| -> Result<Option<SubtreeSummary>> {
+                    match opt {
+                        Some(bytes) => Ok(Some(SubtreeSummary::decode(bytes)?)),
+                        None => Ok(None),
+                    }
+                },
+            )
+            .map_err(DbError::Tree)??
+        } else {
+            tree::point_get_with_jump_pinned(
+                snap.merkle_root(),
+                snap.published.disk.next_id,
+                &key,
+                snap.store.as_ref(),
+                &snap.cache,
+                snap.merkle_jump_table(),
+                snap.is_format_v6(),
+                |opt| -> Result<Option<SubtreeSummary>> {
+                    match opt {
+                        Some(bytes) => Ok(Some(SubtreeSummary::decode(bytes)?)),
+                        None => Ok(None),
+                    }
+                },
+            )
+            .map_err(DbError::Tree)??
+        };
     // Milestone 10: NEVER insert `None` tombstones into `V2DeepAnchorCache`!
     if let Some(d) = deep
         && let Some(ref s) = fetched
@@ -16999,13 +17382,14 @@ impl ActorHandler<SessionPrefetch> for V2PrefetchActor {
                 if cancelled.load(Ordering::Acquire) || ranges.is_empty() {
                     return;
                 }
-                let _ = tree::prefetch_account_ranges(
+                let _ = tree::prefetch_account_ranges_with_lidx(
                     snap.published.disk.physical_root,
                     snap.published.disk.next_id,
                     &ranges,
                     snap.store.as_ref(),
                     &snap.cache,
                     snap.jump_table.as_deref(),
+                    snap.published.lidx.as_deref(),
                 );
             }));
         }
@@ -17371,27 +17755,33 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                     let next_id = snap.published.disk.next_id;
                     let store = snap.store.as_ref();
                     let instance_id = store.instance_id();
-                    if let Ok(leaf_opts) = tree::collect_keys_leaves_frontier(
-                        m_root,
-                        next_id,
-                        &merkle_keys,
-                        store,
-                        &snap.cache,
-                        snap.merkle_jump_table(),
-                    ) {
-                        let unique_leaves: Vec<PageRef> =
-                            leaf_opts.iter().flatten().copied().collect();
-                        if !cancelled.load(Ordering::Acquire)
-                            && tree::admit_missing_leaves_pinned(
-                                next_id,
-                                unique_leaves,
-                                store,
-                                &snap.cache,
-                                snap.is_format_v6(),
-                            )
-                            .is_ok()
-                            && let Some(dc) = snap_deep_cache(&snap)
-                        {
+                    let m_lidx = if m_root == snap.published.disk.physical_root {
+                        snap.published.lidx.as_deref()
+                    } else {
+                        None
+                    };
+                    if let Ok((leaf_opts, _, fb_leaves)) =
+                        tree::collect_keys_leaves_frontier_lidx_split(
+                            m_root,
+                            next_id,
+                            &merkle_keys,
+                            store,
+                            &snap.cache,
+                            snap.merkle_jump_table(),
+                            m_lidx,
+                            Some(&cancelled),
+                        )
+                        && !cancelled.load(Ordering::Acquire)
+                        && tree::admit_missing_leaves_pinned(
+                            next_id,
+                            fb_leaves,
+                            store,
+                            &snap.cache,
+                            snap.is_format_v6(),
+                        )
+                        .is_ok()
+                        && let Some(dc) = snap_deep_cache(&snap)
+                    {
                             for (idx, &lref_opt) in leaf_opts.iter().enumerate() {
                                 let Some(lref) = lref_opt else {
                                     continue;
@@ -17441,7 +17831,6 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                             }
                         }
                     }
-                }
 
                 if cancelled.load(Ordering::Acquire) {
                     return;
@@ -17536,36 +17925,42 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                 // so account-range branch pruning NEVER descends into a mega-contract's storage
                 // pages, and run `stor_leaf_ranges` separately via `prefetch_ranges`.
                 if !cancelled.load(Ordering::Acquire) && !account_ranges.is_empty() {
-                    let _ = tree::prefetch_account_ranges(
+                    let _ = tree::prefetch_account_ranges_cancellable_serial_with_lidx(
                         snap.published.disk.physical_root,
                         snap.published.disk.next_id,
                         &account_ranges,
                         snap.store.as_ref(),
                         &snap.cache,
                         snap.jump_table.as_deref(),
+                        snap.published.lidx.as_deref(),
+                        Some(&cancelled),
                     );
                 }
                 if !cancelled.load(Ordering::Acquire) && !stor_leaf_ranges.is_empty() {
-                    let _ = tree::prefetch_ranges(
+                    let _ = tree::prefetch_ranges_cancellable_serial_with_lidx(
                         snap.published.disk.physical_root,
                         snap.published.disk.next_id,
                         &stor_leaf_ranges,
                         snap.store.as_ref(),
                         &snap.cache,
                         snap.jump_table.as_deref(),
+                        snap.published.lidx.as_deref(),
+                        Some(&cancelled),
                     );
                 }
 
                 if !cancelled.load(Ordering::Acquire) && !direct_slot_keys.is_empty() {
                     direct_slot_keys.sort_unstable();
                     direct_slot_keys.dedup();
-                    let _ = tree::prefetch_keys_with_jump(
+                    let _ = tree::prefetch_keys_cancellable_serial_with_lidx(
                         snap.published.disk.physical_root,
                         snap.published.disk.next_id,
                         &direct_slot_keys,
                         snap.store.as_ref(),
                         &snap.cache,
                         snap.jump_table.as_deref(),
+                        snap.published.lidx.as_deref(),
+                        Some(&cancelled),
                     );
                 }
             }));
@@ -17714,25 +18109,29 @@ impl ActorHandler<SessionPrefetchStorage> for V2PrefetchActor {
                     return;
                 }
                 if !leaf_ranges.is_empty() {
-                    let _ = tree::prefetch_ranges(
+                    let _ = tree::prefetch_ranges_cancellable_serial_with_lidx(
                         snap.published.disk.physical_root,
                         snap.published.disk.next_id,
                         &leaf_ranges,
                         snap.store.as_ref(),
                         &snap.cache,
                         snap.jump_table.as_deref(),
+                        snap.published.lidx.as_deref(),
+                        Some(&cancelled),
                     );
                 }
                 if !cancelled.load(Ordering::Acquire) && !direct_slot_keys.is_empty() {
                     direct_slot_keys.sort_unstable();
                     direct_slot_keys.dedup();
-                    let _ = tree::prefetch_keys_with_jump(
+                    let _ = tree::prefetch_keys_cancellable_serial_with_lidx(
                         snap.published.disk.physical_root,
                         snap.published.disk.next_id,
                         &direct_slot_keys,
                         snap.store.as_ref(),
                         &snap.cache,
                         snap.jump_table.as_deref(),
+                        snap.published.lidx.as_deref(),
+                        Some(&cancelled),
                     );
                 }
             }));
@@ -17768,13 +18167,15 @@ impl ActorHandler<SessionPrefetchMutatedLeaves> for V2PrefetchActor {
         // where `clear_speculative_queue()` could drop it before `finish()`!
         keys.sort_unstable();
         keys.dedup();
-        let _ = tree::prefetch_keys_with_jump(
+        let _ = tree::prefetch_keys_cancellable_serial_with_lidx(
             sess.snap.published.disk.physical_root,
             sess.snap.published.disk.next_id,
             &keys,
             sess.snap.store.as_ref(),
             &sess.snap.cache,
             sess.snap.jump_table.as_deref(),
+            sess.snap.published.lidx.as_deref(),
+            Some(&sess.cancelled),
         );
     }
 }
@@ -17918,7 +18319,7 @@ fn prewarm_auth_bucket_chunk(
         base_slots.clear();
         let mut oversized = false;
         let mut decode_err = false;
-        let scan_res = tree::scan_range_leaf_views_bounded_with_jump(
+        let scan_res = tree::scan_range_leaf_views_bounded_with_jump_and_lidx(
             snap.published.disk.physical_root,
             snap.published.disk.next_id,
             lo,
@@ -17926,6 +18327,7 @@ fn prewarm_auth_bucket_chunk(
             snap.store.as_ref(),
             &snap.cache,
             snap.jump_table.as_deref(),
+            snap.published.lidx.as_deref(),
             MAX_PREWARM_AUTH_LEAVES,
             cancel,
             |view| {
@@ -18229,26 +18631,31 @@ fn prewarm_merkle_working_set_on_snap(
         let next_id = snap.published.disk.next_id;
         let store = snap.store.as_ref();
         let instance_id = store.instance_id();
-        if let Ok(leaf_opts) = tree::collect_keys_leaves_frontier(
+        let m_lidx = if m_root == snap.published.disk.physical_root {
+            snap.published.lidx.as_deref()
+        } else {
+            None
+        };
+        if let Ok((leaf_opts, _, fb_leaves)) = tree::collect_keys_leaves_frontier_lidx_split(
             m_root,
             next_id,
             &sorted_keys,
             store,
             &snap.cache,
             snap.merkle_jump_table(),
-        ) {
-            let unique_leaves: Vec<PageRef> = leaf_opts.iter().flatten().copied().collect();
-            if !is_cancelled()
-                && tree::admit_missing_leaves_cancellable_serial(
-                    next_id,
-                    unique_leaves,
-                    store,
-                    &snap.cache,
-                    is_v6,
-                    cancel,
-                )
-                .is_ok()
-            {
+            m_lidx,
+            cancel,
+        ) && !is_cancelled()
+            && tree::admit_missing_leaves_cancellable_serial(
+                next_id,
+                fb_leaves,
+                store,
+                &snap.cache,
+                is_v6,
+                cancel,
+            )
+            .is_ok()
+        {
                 for (sorted_pos, &orig_idx) in order.iter().enumerate() {
                     if (sorted_pos & 31) == 0 && is_cancelled() {
                         stats.cancelled = true;
@@ -18322,7 +18729,6 @@ fn prewarm_merkle_working_set_on_snap(
                         }
                     }
                 }
-            }
         }
     }
 
@@ -18522,13 +18928,14 @@ fn prewarm_merkle_working_set_on_snap(
     if cache_on && !coloc_phys_keys.is_empty() {
         coloc_phys_keys.sort_unstable();
         coloc_phys_keys.dedup();
-        let _ = tree::prefetch_keys_cancellable_serial(
+        let _ = tree::prefetch_keys_cancellable_serial_with_lidx(
             snap.published.disk.physical_root,
             snap.published.disk.next_id,
             &coloc_phys_keys,
             snap.store.as_ref(),
             &snap.cache,
             snap.jump_table.as_deref(),
+            snap.published.lidx.as_deref(),
             cancel,
         );
     }
@@ -18548,13 +18955,14 @@ fn prewarm_merkle_working_set_on_snap(
                 OverlayHit::Resolved(opt) => opt,
                 OverlayHit::Fallthrough => {
                     if let Ok(k) = DbKey::storage_merkle_anchor(acct, coloc_cp.to_nibble_path()) {
-                        tree::point_get_with_jump(
+                        tree::point_get_with_jump_and_lidx(
                             snap.published.disk.physical_root,
                             snap.published.disk.next_id,
                             &k,
                             snap.store.as_ref(),
                             &snap.cache,
                             snap.jump_table.as_deref(),
+                            snap.published.lidx.as_deref(),
                             |opt| match opt {
                                 Some(b) => SubtreeSummary::decode_storage_for_format(b, true).ok(),
                                 None => None,
@@ -18625,37 +19033,40 @@ fn prewarm_merkle_working_set_on_snap(
     }
 
     if cache_on && !is_cancelled() && !account_ranges.is_empty() {
-        let _ = tree::prefetch_account_ranges_cancellable_serial(
+        let _ = tree::prefetch_account_ranges_cancellable_serial_with_lidx(
             snap.published.disk.physical_root,
             snap.published.disk.next_id,
             &account_ranges,
             snap.store.as_ref(),
             &snap.cache,
             snap.jump_table.as_deref(),
+            snap.published.lidx.as_deref(),
             cancel,
         );
     }
     if cache_on && !is_cancelled() && !stor_leaf_ranges.is_empty() {
-        let _ = tree::prefetch_ranges_cancellable_serial(
+        let _ = tree::prefetch_ranges_cancellable_serial_with_lidx(
             snap.published.disk.physical_root,
             snap.published.disk.next_id,
             &stor_leaf_ranges,
             snap.store.as_ref(),
             &snap.cache,
             snap.jump_table.as_deref(),
+            snap.published.lidx.as_deref(),
             cancel,
         );
     }
     if cache_on && !is_cancelled() && !direct_slot_keys.is_empty() {
         direct_slot_keys.sort_unstable();
         direct_slot_keys.dedup();
-        let _ = tree::prefetch_keys_cancellable_serial(
+        let _ = tree::prefetch_keys_cancellable_serial_with_lidx(
             snap.published.disk.physical_root,
             snap.published.disk.next_id,
             &direct_slot_keys,
             snap.store.as_ref(),
             &snap.cache,
             snap.jump_table.as_deref(),
+            snap.published.lidx.as_deref(),
             cancel,
         );
     }
@@ -19897,23 +20308,25 @@ impl V2SessionActor {
                 if !cancelled.load(Ordering::Acquire) && !direct_slot_keys.is_empty() {
                     direct_slot_keys.sort_unstable();
                     direct_slot_keys.dedup();
-                    let _ = tree::prefetch_keys_with_jump(
+                    let _ = tree::prefetch_keys_with_jump_and_lidx(
                         snap.published.disk.physical_root,
                         snap.published.disk.next_id,
                         &direct_slot_keys,
                         snap.store.as_ref(),
                         &snap.cache,
                         snap.jump_table.as_deref(),
+                        snap.published.lidx.as_deref(),
                     );
                 }
                 if !cancelled.load(Ordering::Acquire) && !acct_ranges.is_empty() {
-                    let _ = tree::prefetch_account_ranges(
+                    let _ = tree::prefetch_account_ranges_with_lidx(
                         snap.published.disk.physical_root,
                         snap.published.disk.next_id,
                         &acct_ranges,
                         snap.store.as_ref(),
                         &snap.cache,
                         snap.jump_table.as_deref(),
+                        snap.published.lidx.as_deref(),
                     );
                 }
 
@@ -21327,23 +21740,25 @@ fn run_speculative_storage_job(
         if cache_on && !cancelled.load(Ordering::Acquire) && !coloc_keys.is_empty() {
             coloc_keys.sort_unstable();
             coloc_keys.dedup();
-            let _ = tree::prefetch_keys_with_jump(
+            let _ = tree::prefetch_keys_with_jump_and_lidx(
                 snap.published.disk.physical_root,
                 snap.published.disk.next_id,
                 &coloc_keys,
                 snap.store.as_ref(),
                 &snap.cache,
                 snap.jump_table.as_deref(),
+                snap.published.lidx.as_deref(),
             );
         }
         if cache_on && !cancelled.load(Ordering::Acquire) && !leaf_ranges.is_empty() {
-            let _ = tree::prefetch_ranges(
+            let _ = tree::prefetch_ranges_with_lidx(
                 snap.published.disk.physical_root,
                 snap.published.disk.next_id,
                 &leaf_ranges,
                 snap.store.as_ref(),
                 &snap.cache,
                 snap.jump_table.as_deref(),
+                snap.published.lidx.as_deref(),
             );
         }
 
@@ -21666,13 +22081,14 @@ fn compute_speculative_state_prefix(
             cache_on.then_some(&mut ranges),
         )?;
         if cache_on && !ranges.is_empty() {
-            let _ = tree::prefetch_account_ranges(
+            let _ = tree::prefetch_account_ranges_with_lidx(
                 snap.published.disk.physical_root,
                 snap.published.disk.next_id,
                 &ranges,
                 snap.store.as_ref(),
                 &snap.cache,
                 snap.jump_table.as_deref(),
+                snap.published.lidx.as_deref(),
             );
         }
         Some(map)
@@ -21842,7 +22258,8 @@ fn parent_accounts_batch_with_pool(
     if disk_keys.is_empty() {
         return Ok(out);
     }
-    if disk_keys.len() >= 32
+    if snap.cache.capacity_frames() > 0
+        && disk_keys.len() >= 32
         && let Some(pool) = v2_pool
     {
         let n = disk_keys.len();
@@ -21853,36 +22270,7 @@ fn parent_accounts_batch_with_pool(
         let par = pool.total_parallelism();
         let shards = (n / 24).clamp(1, par);
         let chunk_size = n.div_ceil(shards);
-        let tasks: Vec<Vec<DbKey>> = sorted_keys
-            .chunks(chunk_size)
-            .map(|c| c.to_vec())
-            .collect();
-        let max_c = tasks.len().min(par);
-        let snap_c = snap.clone();
-        let leaf_chunks = pool.map_batch(tasks, max_c, move |kc| {
-            tree::collect_keys_leaves_frontier(
-                snap_c.published.disk.physical_root,
-                snap_c.published.disk.next_id,
-                &kc,
-                snap_c.store.as_ref(),
-                &snap_c.cache,
-                snap_c.jump_table.as_deref(),
-            )
-            .map_err(DbError::Tree)
-        })?;
-        let mut leaf_refs: Vec<Option<PageRef>> = Vec::with_capacity(n);
-        for c in leaf_chunks {
-            leaf_refs.extend(c);
-        }
-
-        let to_admit: Vec<PageRef> = leaf_refs.iter().copied().flatten().collect();
-        let _ = tree::admit_missing_leaves(
-            snap.published.disk.next_id,
-            to_admit,
-            snap.store.as_ref(),
-            &snap.cache,
-        )
-        .map_err(DbError::Tree)?;
+        let leaf_refs = collect_and_admit_keys_leaves_on_pool(snap, Some(pool), &sorted_keys)?;
 
         // Parallel cache decode + HotRowCache admission across shards!
         type ParentDecodeItem = (usize, AccountHash, DbKey, Option<PageRef>);
@@ -21925,13 +22313,14 @@ fn parent_accounts_batch_with_pool(
                         })
                     }) {
                         Some(res) => res?,
-                        None => tree::point_get_with_jump(
+                        None => tree::point_get_with_jump_and_lidx(
                             snap_d.published.disk.physical_root,
                             snap_d.published.disk.next_id,
                             &key,
                             snap_d.store.as_ref(),
                             &snap_d.cache,
                             snap_d.jump_table.as_deref(),
+                            snap_d.published.lidx.as_deref(),
                             |opt| match opt {
                                 Some(bytes) => FlatAccountRow::decode_for_format(bytes, is_v6)
                                     .map(Some)
@@ -21967,13 +22356,14 @@ fn parent_accounts_batch_with_pool(
     }
 
     let mut first_err: Option<DbError> = None;
-    let _ = tree::multi_get_with_jump(
+    let _ = tree::multi_get_with_jump_and_lidx(
         snap.published.disk.physical_root,
         snap.published.disk.next_id,
         &disk_keys,
         snap.store.as_ref(),
         &snap.cache,
         snap.jump_table.as_deref(),
+        snap.published.lidx.as_deref(),
         |disk_idx, res| {
             if first_err.is_some() {
                 return;
@@ -23966,19 +24356,22 @@ fn build_v2_inline_merkle_overlay(
                         }
                     }
                     let _guard = SignalGuard(sig_c);
-                    if let Ok(leaf_opts) = tree::collect_keys_leaves_frontier(
-                        snap_c.published.disk.physical_root,
-                        snap_c.published.disk.next_id,
-                        &chunk_for_worker,
-                        snap_c.store.as_ref(),
-                        &snap_c.cache,
-                        snap_c.jump_table.as_deref(),
-                    ) {
-                        let phys_leaves: Vec<PageRef> = leaf_opts.iter().copied().flatten().collect();
-                        if !phys_leaves.is_empty() {
+                    if let Ok((leaf_opts, _, fb_leaves)) =
+                        tree::collect_keys_leaves_frontier_lidx_split(
+                            snap_c.published.disk.physical_root,
+                            snap_c.published.disk.next_id,
+                            &chunk_for_worker,
+                            snap_c.store.as_ref(),
+                            &snap_c.cache,
+                            snap_c.jump_table.as_deref(),
+                            snap_c.published.lidx.as_deref(),
+                            None,
+                        )
+                    {
+                        if !fb_leaves.is_empty() {
                             let _ = tree::admit_missing_leaves(
                                 snap_c.published.disk.next_id,
-                                phys_leaves,
+                                fb_leaves,
                                 snap_c.store.as_ref(),
                                 &snap_c.cache,
                             );
@@ -24180,48 +24573,9 @@ fn build_v2_inline_merkle_overlay(
                 v6_coloc_phys_keys.sort_unstable();
                 v6_coloc_phys_keys.dedup();
                 telemetry.coloc_keys += v6_coloc_phys_keys.len();
-                let leaf_opts: Vec<Option<PageRef>> = if v6_coloc_phys_keys.len() >= 32
-                    && let Some(pool) = v2_pool
-                    && pool.total_parallelism() >= 2
-                {
-                    let par = pool.total_parallelism();
-                    let shards = (v6_coloc_phys_keys.len() / 16).clamp(2, par);
-                    let chunk_size = v6_coloc_phys_keys.len().div_ceil(shards);
-                    let tasks: Vec<Vec<DbKey>> = v6_coloc_phys_keys
-                        .chunks(chunk_size)
-                        .map(|c| c.to_vec())
-                        .collect();
-                    let max_c = tasks.len().min(par);
-                    let snap_c = snap.clone();
-                    match pool.map_batch(tasks, max_c, move |kc| {
-                        tree::collect_keys_leaves_frontier(
-                            snap_c.published.disk.physical_root,
-                            snap_c.published.disk.next_id,
-                            &kc,
-                            snap_c.store.as_ref(),
-                            &snap_c.cache,
-                            snap_c.jump_table.as_deref(),
-                        )
-                        .map_err(DbError::Tree)
-                    }) {
-                        Ok(chunks) => chunks.into_iter().flatten().collect(),
-                        Err(_) => Vec::new(),
-                    }
-                } else {
-                    tree::collect_keys_leaves_frontier(
-                        snap.published.disk.physical_root,
-                        snap.published.disk.next_id,
-                        &v6_coloc_phys_keys,
-                        snap.store.as_ref(),
-                        &snap.cache,
-                        snap.jump_table.as_deref(),
-                    )
-                    .unwrap_or_default()
-                };
-                let phys_leaf_refs: Vec<PageRef> = leaf_opts.iter().copied().flatten().collect();
-                if !phys_leaf_refs.is_empty() {
-                    let _ = admit_missing_leaves_on_pool(snap, v2_pool, phys_leaf_refs, false);
-                }
+                let leaf_opts: Vec<Option<PageRef>> =
+                    collect_and_admit_keys_leaves_on_pool(snap, v2_pool, &v6_coloc_phys_keys)
+                        .unwrap_or_default();
                 if leaf_opts.len() == v6_coloc_phys_keys.len() {
                     let mut late_stor = Vec::new();
                     let mut late_state = Vec::new();
@@ -24522,6 +24876,91 @@ fn build_v2_inline_merkle_overlay(
             let coloc_item_indices = missed_coloc_indices;
             if coloc_disk_keys.is_empty() {
                 // All co-located root anchors resolved in O(1) directly from `coloc_stor_leaf_refs`!
+            } else if snap.cache.capacity_frames() > 0
+                && coloc_disk_keys.len() >= 16
+                && let Some(pool) = v2_pool
+                && pool.total_parallelism() >= 2
+            {
+                let leaf_opts =
+                    collect_and_admit_keys_leaves_on_pool(snap, Some(pool), &coloc_disk_keys)?;
+                let par = pool.total_parallelism();
+                let shards = (coloc_disk_keys.len() / 8).clamp(2, par);
+                let chunk_size = coloc_disk_keys.len().div_ceil(shards);
+                type ColocDecodeItem = (DbKey, usize, u64, Option<PageRef>);
+                let mut tasks: Vec<Vec<ColocDecodeItem>> = Vec::with_capacity(shards);
+                let mut iter = coloc_disk_keys
+                    .into_iter()
+                    .zip(coloc_item_indices)
+                    .zip(leaf_opts)
+                    .map(|((k, (item_idx, expected_gen)), lref)| (k, item_idx, expected_gen, lref));
+                loop {
+                    let chunk: Vec<ColocDecodeItem> = iter.by_ref().take(chunk_size).collect();
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    tasks.push(chunk);
+                }
+                let max_c = tasks.len().min(par);
+                let snap_c = snap.clone();
+                let parts = pool.map_batch(tasks, max_c, move |chunk| {
+                    let instance_id = snap_c.store.instance_id();
+                    let mut out: Vec<(usize, SubtreeSummary)> = Vec::new();
+                    for (k, item_idx, expected_gen, lref_opt) in chunk {
+                        let decoded_opt = if let Some(lref) = lref_opt {
+                            let ckey = CacheKey {
+                                instance_id,
+                                page_id: lref.id,
+                                birth_generation: lref.birth_generation,
+                            };
+                            match snap_c.cache.get_with(ckey, |page| {
+                                let view = KvPageView::from_verified_cached_checked(page, lref)
+                                    .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
+                                view.get_with(&k, |opt| match opt {
+                                    Some(bytes) => {
+                                        SubtreeSummary::decode_storage_for_format(bytes, true)
+                                            .map(Some)
+                                            .map_err(DbError::from)
+                                    }
+                                    None => Ok(None),
+                                })
+                            }) {
+                                Some(res) => res?,
+                                None => tree::point_get_with_jump_and_lidx(
+                                    snap_c.published.disk.physical_root,
+                                    snap_c.published.disk.next_id,
+                                    &k,
+                                    snap_c.store.as_ref(),
+                                    &snap_c.cache,
+                                    snap_c.jump_table.as_deref(),
+                                    snap_c.published.lidx.as_deref(),
+                                    |opt| match opt {
+                                        Some(bytes) => {
+                                            SubtreeSummary::decode_storage_for_format(bytes, true)
+                                                .map(Some)
+                                                .map_err(DbError::from)
+                                        }
+                                        None => Ok(None),
+                                    },
+                                )
+                                .map_err(DbError::Tree)??,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((g, s)) = decoded_opt
+                            && g == expected_gen
+                        {
+                            out.push((item_idx, s));
+                        }
+                    }
+                    Ok(out)
+                })?;
+                for part in parts {
+                    for (item_idx, s) in part {
+                        storage_work[item_idx].root_anchor = Some(s);
+                        storage_work[item_idx].root_was_colocated = true;
+                    }
+                }
             } else if coloc_disk_keys.len() >= 16
                 && let Some(pool) = v2_pool
                 && pool.total_parallelism() >= 2
@@ -24546,13 +24985,14 @@ fn build_v2_inline_merkle_overlay(
                 let parts = pool.map_batch(tasks, max_c, move |(ks, ms)| {
                     let mut first_err: Option<DbError> = None;
                     let mut out: Vec<(usize, SubtreeSummary)> = Vec::new();
-                    let _ = tree::multi_get_with_jump(
+                    let _ = tree::multi_get_with_jump_and_lidx(
                         snap_c.published.disk.physical_root,
                         snap_c.published.disk.next_id,
                         &ks,
                         snap_c.store.as_ref(),
                         &snap_c.cache,
                         snap_c.jump_table.as_deref(),
+                        snap_c.published.lidx.as_deref(),
                         |i, res| {
                             if first_err.is_some() {
                                 return;
@@ -24587,13 +25027,14 @@ fn build_v2_inline_merkle_overlay(
                 }
             } else {
                 let mut first_err: Option<DbError> = None;
-                let _ = tree::multi_get_with_jump(
+                let _ = tree::multi_get_with_jump_and_lidx(
                     snap.published.disk.physical_root,
                     snap.published.disk.next_id,
                     &coloc_disk_keys,
                     snap.store.as_ref(),
                     &snap.cache,
                     snap.jump_table.as_deref(),
+                    snap.published.lidx.as_deref(),
                     |i, res| {
                         if first_err.is_some() {
                             return;

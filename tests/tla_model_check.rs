@@ -1409,8 +1409,8 @@ impl FilterWipeState {
 
                     // CkptStep1UpdateFilter (release-before-publish!)
                     let mut ck = *self;
-                    for s in 0..2 {
-                        if self.ov_slots[s] > 0 {
+                    for (s, &slot_val) in self.ov_slots.iter().enumerate() {
+                        if slot_val > 0 {
                             ck.filter_bits |= 1u8 << s;
                         }
                     }

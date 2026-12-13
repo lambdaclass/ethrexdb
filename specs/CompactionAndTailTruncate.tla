@@ -1,5 +1,5 @@
 ------------------------ MODULE CompactionAndTailTruncate ------------------------
-EXTENDS Naturals, FiniteSets
+EXTENDS Integers, FiniteSets
 
 (*
  * Formal TLA+ specification of ethrexdb's crash-safe online sibling compaction,

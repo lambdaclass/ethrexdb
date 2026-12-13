@@ -1,5 +1,5 @@
 ------------------------ MODULE DoubleRootAndEpochAlloc ------------------------
-EXTENDS Naturals, FiniteSets, Sequences
+EXTENDS Integers, FiniteSets, Sequences
 
 (*
  * Formal TLA+ specification of ethrexdb's crash-safe 4-step double-buffered

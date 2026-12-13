@@ -26,13 +26,13 @@ Inspired by `lambdaclass/spawned` and FoundationDB/TigerBeetle formal verificati
    - Models the optional `ethrexdb.code` (`CodeSlab`) append-only data file and atomic `.cidx.tmp -> .cidx` sidecar index under arbitrary torn-tail power cuts and `.cidx` corruption/loss.
    - Verifies safety invariants: `SyncedCodesNeverLost`, `CidxBindingSoundness`, `RecoveryPrefixLinearizable`, plus **temporal liveness** (`AlwaysEventuallyRecovered`).
 
-7. **[`LeafDirAndV7FooterCoherence.tla`](LeafDirAndV7FooterCoherence.tla)** (`LeafDirAndV7FooterCoherence.cfg`)
-   - Models 1-hop `.lidx` `LeafDirectory` + MVCC 2-level CoW `RetiredLeafSet` bitmap (`MAX_RETIRED_LEAVES` auto-detach, compaction detach, and `LeafDirIdentity` sidecar crash recovery) together with Format v7 (`DataV7`) embedded sparse `BucketAuthRecord` footers and `Hot{Storage,State}BucketCache` epoch-seqlock + `PrevEpochDirtyBuckets` invalidation under `SELFDESTRUCT`+recreate wipes, live overlay wipes, reorg rollbacks, concurrent MVCC snapshots, async checkpoints, and sudden power cuts.
-   - Verifies safety invariants: `LiveLeafInteriorTheorem`, `NoStaleFooterOrCacheAuth`, `LidxIdentityBindingSoundness`, `CompactionDetachesLidxSafely`, plus **temporal liveness** (`AlwaysEventuallyQuiescent`).
+7. **[`LeafDirAndHotBucketCoherence.tla`](LeafDirAndHotBucketCoherence.tla)** (`LeafDirAndHotBucketCoherence.cfg`)
+   - Models 1-hop `.lidx` `LeafDirectory` + MVCC 2-level CoW `RetiredLeafSet` bitmap (`MAX_RETIRED_LEAVES` auto-detach, compaction detach, and `LeafDirIdentity` sidecar crash recovery) together with `Hot{Storage,State}BucketCache` epoch-seqlock + `PrevEpochDirtyBuckets` invalidation under `SELFDESTRUCT`+recreate wipes, live overlay wipes, reorg rollbacks, concurrent MVCC snapshots, async checkpoints, and sudden power cuts.
+   - Verifies safety invariants: `LiveLeafInteriorTheorem`, `NoStaleHotBucketCacheAuth`, `LidxIdentityBindingSoundness`, `CompactionDetachesLidxSafely`, plus **temporal liveness** (`AlwaysEventuallyQuiescent`).
 
 > All **7 specifications** are synchronized with production Rust via three automated gates on every push/PR (`.github/workflows/formal-verify.yml` & `./scripts/verify_tla.sh`):
 > 1. **Exhaustive Rust BFS Safety + Temporal-Liveness Model Checkers** ([`tests/tla_model_check.rs`](../tests/tla_model_check.rs)) verifying **100% of reachable states** on every `cargo test --release`.
-> 2. **Structural Spec-to-Code Drift Guard + 5 Live Production Refinement-Trace Validators** ([`tests/tla_refinement_trace.rs`](../tests/tla_refinement_trace.rs)) projecting real running `Database` / `CheckpointActor` / `StorageSlotFilter` / `CodeSlab` / `LeafDirectory` / `DataV7` / `Hot{Storage,State}BucketCache` disk & memory state onto all 7 TLA+ specs after every operation and crash.
+> 2. **Structural Spec-to-Code Drift Guard + 5 Live Production Refinement-Trace Validators** ([`tests/tla_refinement_trace.rs`](../tests/tla_refinement_trace.rs)) projecting real running `Database` / `CheckpointActor` / `StorageSlotFilter` / `CodeSlab` / `LeafDirectory` / `Hot{Storage,State}BucketCache` disk & memory state onto all 7 TLA+ specs after every operation and crash.
 > 3. **Real Java TLA+ TLC (`tla2tools.jar`)** running in CI across every `specs/*.tla` + `specs/*.cfg`.
 
 ## Running TLC Model Checking
@@ -47,7 +47,7 @@ for spec in \
   FormatV4DualTreeCommit \
   StorageFilterAndWipeCoherence \
   CodeSlabCrashRecovery \
-  LeafDirAndV7FooterCoherence; do
+  LeafDirAndHotBucketCoherence; do
   java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC \
     -workers auto -config "specs/${spec}.cfg" "specs/${spec}.tla"
 done

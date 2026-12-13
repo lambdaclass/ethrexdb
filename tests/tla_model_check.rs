@@ -1643,7 +1643,7 @@ fn tla_exhaustive_bfs_code_slab_crash_recovery() {
 }
 
 // ============================================================================
-// Model 7: specs/LeafDirAndV7FooterCoherence.tla (Safety + Liveness Proof)
+// Model 7: specs/LeafDirAndHotBucketCoherence.tla (Safety + Liveness Proof)
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1651,10 +1651,6 @@ struct PhysicalLeafPage {
     birth_gen: u8,
     row_gen: u8,
     val: u8,
-    has_footer: bool,
-    footer_gen: u8,
-    footer_val: u8,
-    spans_two_leaves: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1684,14 +1680,14 @@ struct PinnedReader {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum V7CkptPhase {
+enum HotBucketCkptPhase {
     Idle,
     SeqlockOdd,
     CacheAdvanced,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct LeafDirV7State {
+struct LeafDirHotBucketState {
     disk_gen: u8,
     disk_owner_gen: u8,
     disk_page: [PhysicalLeafPage; 4], // Reusable PagePool Pids = {1, 2, 3, 4} (0-indexed!)
@@ -1715,12 +1711,12 @@ struct LeafDirV7State {
     prev_epoch_valid_for: i8,
     prev_epoch_wiped: bool,
     prev_epoch_dirty_mask: u8,
-    ckpt_phase: V7CkptPhase,
+    ckpt_phase: HotBucketCkptPhase,
     reader: PinnedReader,
     crashed: bool,
 }
 
-impl LeafDirV7State {
+impl LeafDirHotBucketState {
     const MAX_GEN: u8 = 2;
     const MAX_RETIRED: u32 = 1;
 
@@ -1753,19 +1749,11 @@ impl LeafDirV7State {
             birth_gen: 0,
             row_gen: 1,
             val: 1,
-            has_footer: true,
-            footer_gen: 1,
-            footer_val: 1,
-            spans_two_leaves: false,
         };
         let free = PhysicalLeafPage {
             birth_gen: 0,
             row_gen: 1,
             val: 0,
-            has_footer: false,
-            footer_gen: 0,
-            footer_val: 0,
-            spans_two_leaves: false,
         };
         [live, live, free, free]
     }
@@ -1824,7 +1812,7 @@ impl LeafDirV7State {
             prev_epoch_valid_for: -1,
             prev_epoch_wiped: false,
             prev_epoch_dirty_mask: 0,
-            ckpt_phase: V7CkptPhase::Idle,
+            ckpt_phase: HotBucketCkptPhase::Idle,
             reader: Self::idle_reader(),
             crashed: false,
         }
@@ -1935,37 +1923,24 @@ impl LeafDirV7State {
             );
         }
 
-        // 2. NoStaleFooterOrCacheAuth (NON-TAUTOLOGICAL!)
+        // 2. NoStaleHotBucketCacheAuth (NON-TAUTOLOGICAL!)
         for b in 0..2 {
             let pg = self.page(self.live_pid[b]);
             assert!(
                 pg.row_gen <= self.disk_owner_gen,
-                "NoStaleFooterOrCacheAuth: row_gen > disk_owner_gen: {self:?}"
+                "NoStaleHotBucketCacheAuth: row_gen > disk_owner_gen: {self:?}"
             );
-            if pg.has_footer {
-                assert!(
-                    !pg.spans_two_leaves,
-                    "NoStaleFooterOrCacheAuth: multi-leaf bucket emitted DataV7 footer: {self:?}"
-                );
-            }
-            if pg.has_footer && pg.footer_gen == self.disk_owner_gen {
-                assert_eq!(
-                    pg.footer_val,
-                    self.canonical_val(self.live_pid[b], self.disk_owner_gen),
-                    "NoStaleFooterOrCacheAuth: footer_val != canonical_val: {self:?}"
-                );
-            }
             if self.ov_wiped {
                 assert!(
-                    pg.footer_gen < self.ov_owner_gen,
-                    "NoStaleFooterOrCacheAuth: overlay wipe failed to separate footer_gen: {self:?}"
+                    pg.row_gen < self.ov_owner_gen,
+                    "NoStaleHotBucketCacheAuth: overlay wipe failed to separate row_gen: {self:?}"
                 );
             }
             if self.cache_hit_accepted(self.disk_gen, self.disk_owner_gen, b) {
                 assert_eq!(
                     self.cache_entry[b].val,
                     self.canonical_val(self.live_pid[b], self.disk_owner_gen),
-                    "NoStaleFooterOrCacheAuth: stale head cache hit (phase={:?}): {self:?}",
+                    "NoStaleHotBucketCacheAuth: stale head cache hit (phase={:?}): {self:?}",
                     self.ckpt_phase
                 );
             }
@@ -1976,7 +1951,7 @@ impl LeafDirV7State {
                     assert_eq!(
                         self.cache_entry[b].val,
                         self.canonical_val(self.reader.snap_pid[b], self.reader.snap_owner_gen),
-                        "NoStaleFooterOrCacheAuth: stale reader cache hit: {self:?}"
+                        "NoStaleHotBucketCacheAuth: stale reader cache hit: {self:?}"
                     );
                 }
             }
@@ -2051,7 +2026,7 @@ impl LeafDirV7State {
         }
 
         // ReaderBegin / ReaderEnd
-        if self.ckpt_phase == V7CkptPhase::Idle && !self.reader.active {
+        if self.ckpt_phase == HotBucketCkptPhase::Idle && !self.reader.active {
             let mut n = *self;
             n.reader = PinnedReader {
                 active: true,
@@ -2073,7 +2048,7 @@ impl LeafDirV7State {
         }
 
         match self.ckpt_phase {
-            V7CkptPhase::Idle => {
+            HotBucketCkptPhase::Idle => {
                 // OverlayWrite & OverlayWipeAndRecreate
                 if self.disk_gen < Self::MAX_GEN {
                     for b in 0..2 {
@@ -2170,7 +2145,7 @@ impl LeafDirV7State {
                 {
                     let mut n = *self;
                     n.cache_seqlock = 2 * self.disk_gen + 1;
-                    n.ckpt_phase = V7CkptPhase::SeqlockOdd;
+                    n.ckpt_phase = HotBucketCkptPhase::SeqlockOdd;
                     out.push(n);
                 }
 
@@ -2205,7 +2180,7 @@ impl LeafDirV7State {
                     out.push(n);
                 }
             }
-            V7CkptPhase::SeqlockOdd => {
+            HotBucketCkptPhase::SeqlockOdd => {
                 // CkptAdvanceCache (advances cache BEFORE diskGen descriptor publishes!)
                 let mut n = *self;
                 n.prev_epoch_valid_for = self.disk_gen as i8;
@@ -2221,10 +2196,10 @@ impl LeafDirV7State {
                     }
                 }
                 n.cache_seqlock = 2 * (self.disk_gen + 1);
-                n.ckpt_phase = V7CkptPhase::CacheAdvanced;
+                n.ckpt_phase = HotBucketCkptPhase::CacheAdvanced;
                 out.push(n);
             }
-            V7CkptPhase::CacheAdvanced => {
+            HotBucketCkptPhase::CacheAdvanced => {
                 // CkptPublishDisk
                 let mut n = *self;
                 let new_gen = self.disk_gen + 1;
@@ -2244,16 +2219,11 @@ impl LeafDirV7State {
                         }
                         let new_pid = Self::min_free_pid(rem);
                         rem &= !(1u8 << new_pid);
-                        let spans = self.ov_vals[b] == 2;
                         n.live_pid[b] = new_pid;
                         n.disk_page[(new_pid - 1) as usize] = PhysicalLeafPage {
                             birth_gen: new_gen,
                             row_gen: new_owner,
                             val: self.ov_vals[b],
-                            has_footer: !spans,
-                            footer_gen: if !spans { new_owner } else { 0 },
-                            footer_val: if !spans { self.ov_vals[b] } else { 0 },
-                            spans_two_leaves: spans,
                         };
                     }
                 }
@@ -2276,7 +2246,7 @@ impl LeafDirV7State {
                 n.ov_owner_gen = 0;
                 n.ov_dirty_mask = 0;
                 n.ov_vals = [0, 0];
-                n.ckpt_phase = V7CkptPhase::Idle;
+                n.ckpt_phase = HotBucketCkptPhase::Idle;
                 out.push(n);
             }
         }
@@ -2309,7 +2279,7 @@ impl LeafDirV7State {
             n.prev_epoch_valid_for = -1;
             n.prev_epoch_wiped = false;
             n.prev_epoch_dirty_mask = 0;
-            n.ckpt_phase = V7CkptPhase::Idle;
+            n.ckpt_phase = HotBucketCkptPhase::Idle;
             n.reader = Self::idle_reader();
             out.push(n);
         }
@@ -2319,41 +2289,41 @@ impl LeafDirV7State {
 }
 
 #[test]
-fn tla_exhaustive_bfs_leaf_dir_and_v7_footer_coherence() {
-    let init = LeafDirV7State::init();
-    let mut visited: HashSet<LeafDirV7State> = HashSet::new();
-    let mut queue: VecDeque<LeafDirV7State> = VecDeque::new();
-    let mut edges: Vec<(LeafDirV7State, Vec<LeafDirV7State>)> = Vec::new();
+fn tla_exhaustive_bfs_leaf_dir_and_hot_bucket_coherence() {
+    let init = LeafDirHotBucketState::init();
+    let mut visited: HashSet<LeafDirHotBucketState> = HashSet::new();
+    let mut queue: VecDeque<LeafDirHotBucketState> = VecDeque::new();
+    let mut edges: Vec<(LeafDirHotBucketState, Vec<LeafDirHotBucketState>)> = Vec::new();
     visited.insert(init);
     queue.push_back(init);
 
     let mut retired_states = 0usize;
     let mut cache_advanced_window_states = 0usize;
     let mut recycled_page_states = 0usize;
-    let mut multi_leaf_no_footer_states = 0usize;
-    let mut wipe_footer_states = 0usize;
+    let mut value_two_overwrite_states = 0usize;
+    let mut wipe_gen_separated_states = 0usize;
 
     while let Some(st) = queue.pop_front() {
         st.check_invariants();
         if st.lidx_attached && st.retired_mask != 0 {
             retired_states += 1;
         }
-        if st.ckpt_phase == V7CkptPhase::CacheAdvanced {
+        if st.ckpt_phase == HotBucketCkptPhase::CacheAdvanced {
             cache_advanced_window_states += 1;
         }
         if st.disk_page.iter().any(|p| p.birth_gen >= 2) {
             recycled_page_states += 1;
         }
-        if st.disk_page.iter().any(|p| p.spans_two_leaves && !p.has_footer) {
-            multi_leaf_no_footer_states += 1;
+        if st.disk_page.iter().any(|p| p.val == 2) {
+            value_two_overwrite_states += 1;
         }
-        if st.page(st.live_pid[0]).footer_gen < st.disk_owner_gen
-            || st.page(st.live_pid[1]).footer_gen < st.disk_owner_gen
+        if st.page(st.live_pid[0]).row_gen < st.disk_owner_gen
+            || st.page(st.live_pid[1]).row_gen < st.disk_owner_gen
         {
-            wipe_footer_states += 1;
+            wipe_gen_separated_states += 1;
         }
         let nexts = st.successors();
-        assert!(!nexts.is_empty(), "deadlock in LeafDirV7State: {st:?}");
+        assert!(!nexts.is_empty(), "deadlock in LeafDirHotBucketState: {st:?}");
         for &nxt in &nexts {
             if visited.insert(nxt) {
                 queue.push_back(nxt);
@@ -2364,8 +2334,12 @@ fn tla_exhaustive_bfs_leaf_dir_and_v7_footer_coherence() {
 
     assert_always_eventually_good(
         &edges,
-        |s| !s.crashed && s.ckpt_phase == V7CkptPhase::Idle && s.cache_seqlock == 2 * s.disk_gen,
-        "LeafDirAndV7FooterCoherence (AlwaysEventuallyQuiescent)",
+        |s| {
+            !s.crashed
+                && s.ckpt_phase == HotBucketCkptPhase::Idle
+                && s.cache_seqlock == 2 * s.disk_gen
+        },
+        "LeafDirAndHotBucketCoherence (AlwaysEventuallyQuiescent)",
     );
     // Exact 1-to-1 state-space equivalence with TLC (`376,546` distinct states)!
     assert_eq!(
@@ -2383,11 +2357,11 @@ fn tla_exhaustive_bfs_leaf_dir_and_v7_footer_coherence() {
         "recycled_page_states={recycled_page_states}"
     );
     assert!(
-        multi_leaf_no_footer_states > 1_000,
-        "multi_leaf_no_footer_states={multi_leaf_no_footer_states}"
+        value_two_overwrite_states > 1_000,
+        "value_two_overwrite_states={value_two_overwrite_states}"
     );
     assert!(
-        wipe_footer_states > 1_000,
-        "wipe_footer_states={wipe_footer_states}"
+        wipe_gen_separated_states > 1_000,
+        "wipe_gen_separated_states={wipe_gen_separated_states}"
     );
 }

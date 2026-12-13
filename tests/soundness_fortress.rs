@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
 //! **Phase 3 Soundness Fortress** — Adversarial Fault-Injection, Multi-Process `SIGKILL`,
-//! Format v7 (`DataV7`) Footer + `.lidx` Sidecar Fail-Closed Corruption, and Concurrent MVCC
+//! Format v6 (`DataV5`) Leaf + `.lidx` Sidecar Fail-Closed Corruption, and Concurrent MVCC
 //! Snapshot Isolation Stress Suite.
 //!
 //! Covers four orthogonal soundness dimensions:
-//! 1. **Real OS `SIGKILL` (`kill -9`) on Format v7 + `.lidx` + `.sflt` + `CodeSlab`**:
+//! 1. **Real OS `SIGKILL` (`kill -9`) on Format v6 + `.lidx` + `.sflt` + `CodeSlab`**:
 //!    Spawns real child OS processes hammering commits, `SELFDESTRUCT`+recreate wipes,
 //!    async checkpoints, online compactions, `.lidx`/`.sflt` sidecars, and `CodeSlab` syncs;
 //!    kills the child mid-flight with `SIGKILL`, then verifies on every recovery:
@@ -14,16 +14,17 @@
 //!    - Cryptographic `eth_getProof` (`get_proof_v6` + `verify_mpt_proof`) for accounts & slots,
 //!    - `CodeSlab` bytecode durability & `.cidx` recovery,
 //!    - `.lidx` & `.sflt` fail-closed mismatch rejection and post-rebuild consistency.
-//! 2. **Adversarial `DataV7` Footer Corruption Fail-Closed Matrix**:
-//!    Raw bit-flips, unknown `footer_flags`, out-of-bounds `footer_off`, truncated headers/records,
-//!    non-zero reserved bytes, overlapping/unsorted records, empty `non_empty_mask`, invalid
-//!    `MptChildRef`, stale `storage_generation`, AND live on-disk `DataV7` page footer corruption.
+//! 2. **Adversarial `DataV5` Leaf Corruption Fail-Closed Matrix**:
+//!    Raw bit-flips, non-zero reserved header padding (`b[18..24]` & `b[56..64]`), invalid
+//!    `PageKind` / layout version / `PageRef`, corrupted directory bounds (`entry_count`, `lo`,
+//!    `hi`), out-of-bounds cell layouts, swapped/unsorted keys, AND live on-disk `DataV5` leaf
+//!    corruption (raw CRC bit-flip, non-zero padding, and forged-CRC silent payload tamper).
 //! 3. **Adversarial `.lidx` Sidecar Corruption & OOM-Bomb Fail-Closed Matrix**:
 //!    Truncations, trailing bytes, bad magic/version/flags, bit-flips across every section,
 //!    single-field `LeafDirIdentity` mismatches, sparse OOM-bomb headers, and stale sidecars.
-//! 4. **Concurrent Multi-Reader MVCC Isolation Stress across Format v7 + `.lidx` +
+//! 4. **Concurrent Multi-Reader MVCC Isolation Stress across Format v6 + `.lidx` +
 //!    `HotStorageBucketCache` + `HotStateBucketCache` + `.sflt` + `HotRowCache`**:
-//!    Concurrent readers pin `At::Head` and historical `At::Block` snapshots across active
+//!    Concurrent readers pin `At::Head` and historical `At::BlockHash` snapshots across active
 //!    writes, `SELFDESTRUCT`+recreate wipes, reorg rollbacks, async checkpoints, and compactions,
 //!    verifying exact account/slot values AND cryptographic `eth_getProof`s concurrently.
 
@@ -41,8 +42,8 @@ use ethrexdb::merkle_v2::{
     compute_summary_from_sorted_accounts, compute_summary_from_sorted_flat,
 };
 use ethrexdb::page::{
-    AlignedPage, FORMAT_MAJOR_V7, KvPageView, LeafBoundaryProof, ORDINARY_HEADER_LEN, PAGE_SIZE,
-    PageError, PageKind, PageRef, encode_data_v7_page, page_crc32c,
+    AlignedPage, DATA_V5_SLOT_BYTES, FORMAT_MAJOR_V6, KvPageView, ORDINARY_HEADER_LEN, PAGE_SIZE,
+    PageError, PageKind, PageRef, encode_data_v5_page, page_crc32c,
 };
 use ethrexdb::{
     AccountHash, AccountState, At, BlockId, CodeSlab, Config, Database, DbKey, EMPTY_KECCAK_HASH,
@@ -121,28 +122,28 @@ fn recompute_ordinary_crc(page: &mut AlignedPage) {
 }
 
 // ============================================================================
-// 1. Multi-Process Real `SIGKILL` Crash Recovery on Format v7 + .lidx + .sflt + CodeSlab
+// 1. Multi-Process Real `SIGKILL` Crash Recovery on Format v6 + .lidx + .sflt + CodeSlab
 // ============================================================================
 
-const SIGKILL_V7_CONTRACTS: u64 = 12;
-const SIGKILL_V7_EOAS: u64 = 16;
-const SIGKILL_V7_SLOTS: u64 = 8; // >= 4 slots per contract => DataV7 footers actively generated!
+const SIGKILL_V6_CONTRACTS: u64 = 12;
+const SIGKILL_V6_EOAS: u64 = 16;
+const SIGKILL_V6_SLOTS: u64 = 8;
 
-fn sigkill_v7_block_hash(num: u64) -> H256 {
-    keccak256(&format!("fortress-sigkill-v7-block-{num}").into_bytes())
+fn sigkill_v6_block_hash(num: u64) -> H256 {
+    keccak256(&format!("fortress-sigkill-v6-block-{num}").into_bytes())
 }
 
-fn sigkill_v7_genesis() -> BlockId {
+fn sigkill_v6_genesis() -> BlockId {
     BlockId {
         number: 0,
-        hash: sigkill_v7_block_hash(0),
+        hash: sigkill_v6_block_hash(0),
         state_root: EMPTY_TRIE_HASH,
     }
 }
 
 type StorageUpdateBatch = Vec<(AccountHash, Vec<(SlotHash, Option<U256>)>)>;
 
-struct DeterministicV7Block {
+struct DeterministicV6Block {
     accounts_update: Vec<(AccountHash, Option<AccountState>)>,
     storage_update: StorageUpdateBatch,
     wiped_storages: Vec<AccountHash>,
@@ -150,26 +151,26 @@ struct DeterministicV7Block {
 }
 
 /// Deterministic block transition at height `num >= 1`:
-/// - Updates EOAs and multi-slot contracts (8 slots each -> triggers DataV7 BucketAuthRecords)
+/// - Updates EOAs and multi-slot contracts (8 slots each -> exercises HotStorageBucketCache + .lidx)
 /// - Every 4th block performs a real `SELFDESTRUCT`+recreate wipe on a rotating contract
 /// - Produces fresh contract bytecode for `CodeSlab`
-fn build_sigkill_v7_block_delta(num: u64) -> DeterministicV7Block {
+fn build_sigkill_v6_block_delta(num: u64) -> DeterministicV6Block {
     let mut accounts_update = Vec::new();
     let mut storage_update = Vec::new();
     let mut wiped_storages = Vec::new();
     let mut codes = Vec::new();
 
     let wipe_target = if num > 1 && num.is_multiple_of(4) {
-        Some((num / 4) % SIGKILL_V7_CONTRACTS)
+        Some((num / 4) % SIGKILL_V6_CONTRACTS)
     } else {
         None
     };
 
-    for i in 0..SIGKILL_V7_CONTRACTS {
-        let a = det_acct("skv7-c", i);
+    for i in 0..SIGKILL_V6_CONTRACTS {
+        let a = det_acct("skv6-c", i);
         let code = det_bytecode(num, i);
         let ch = keccak256(&code);
-        if num == 1 || i == (num % SIGKILL_V7_CONTRACTS) || wipe_target == Some(i) {
+        if num == 1 || i == (num % SIGKILL_V6_CONTRACTS) || wipe_target == Some(i) {
             codes.push((ch, code));
         }
 
@@ -180,7 +181,7 @@ fn build_sigkill_v7_block_delta(num: u64) -> DeterministicV7Block {
 
         // Write all accounts on block 1, then update a rotating subset + wiped contract each block.
         if num == 1 || is_wiped || (i % 3 == num % 3) {
-            let effective_code_hash = if num == 1 || i == (num % SIGKILL_V7_CONTRACTS) || is_wiped {
+            let effective_code_hash = if num == 1 || i == (num % SIGKILL_V6_CONTRACTS) || is_wiped {
                 ch
             } else {
                 // Keep code hash deterministic based on last block that rotated this contract.
@@ -188,8 +189,8 @@ fn build_sigkill_v7_block_delta(num: u64) -> DeterministicV7Block {
                     .rev()
                     .find(|&b| {
                         b == 1
-                            || i == (b % SIGKILL_V7_CONTRACTS)
-                            || (b > 1 && b.is_multiple_of(4) && (b / 4) % SIGKILL_V7_CONTRACTS == i)
+                            || i == (b % SIGKILL_V6_CONTRACTS)
+                            || (b > 1 && b.is_multiple_of(4) && (b / 4) % SIGKILL_V6_CONTRACTS == i)
                     })
                     .unwrap_or(1);
                 keccak256(&det_bytecode(last_code_blk, i))
@@ -205,7 +206,7 @@ fn build_sigkill_v7_block_delta(num: u64) -> DeterministicV7Block {
             ));
 
             let mut slot_deltas = Vec::new();
-            for j in 0..SIGKILL_V7_SLOTS {
+            for j in 0..SIGKILL_V6_SLOTS {
                 if is_wiped {
                     // Recreate 5 of the 8 slots after wipe (leaving 3 wiped slots absent!).
                     if j < 5 {
@@ -227,9 +228,9 @@ fn build_sigkill_v7_block_delta(num: u64) -> DeterministicV7Block {
         }
     }
 
-    for i in 0..SIGKILL_V7_EOAS {
+    for i in 0..SIGKILL_V6_EOAS {
         if num == 1 || (i % 4 == num % 4) {
-            let e = det_acct("skv7-e", i);
+            let e = det_acct("skv6-e", i);
             accounts_update.push((
                 e,
                 Some(AccountState {
@@ -242,7 +243,7 @@ fn build_sigkill_v7_block_delta(num: u64) -> DeterministicV7Block {
         }
     }
 
-    DeterministicV7Block {
+    DeterministicV6Block {
         accounts_update,
         storage_update,
         wiped_storages,
@@ -253,7 +254,7 @@ fn build_sigkill_v7_block_delta(num: u64) -> DeterministicV7Block {
 /// Replay deterministic deltas `1..=target_block` in pure memory to build the exact Yellow Paper
 /// expected state, expected `state_root`, and synced bytecodes.
 #[allow(clippy::type_complexity)]
-fn expected_sigkill_v7_state(
+fn expected_sigkill_v6_state(
     target_block: u64,
 ) -> (
     H256,
@@ -266,7 +267,7 @@ fn expected_sigkill_v7_state(
     let mut codes: BTreeMap<H256, Vec<u8>> = BTreeMap::new();
 
     for num in 1..=target_block {
-        let delta = build_sigkill_v7_block_delta(num);
+        let delta = build_sigkill_v6_block_delta(num);
         for (h, code) in delta.codes {
             codes.insert(h, code);
         }
@@ -310,18 +311,18 @@ fn code_path_for(db_path: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(os)
 }
 
-fn run_sigkill_v7_child(db_path: &Path, progress_path: &Path) {
+fn run_sigkill_v6_child(db_path: &Path, progress_path: &Path) {
     let lidx_path = default_lidx_path(db_path);
     let sflt_path = sflt_path_for(db_path);
     let code_path = code_path_for(db_path);
 
-    let store = Arc::new(PosixFileStore::open(db_path).expect("child open posix v7"));
+    let store = Arc::new(PosixFileStore::open(db_path).expect("child open posix v6"));
     let cfg = Config::with_two_tier_cache(2 * 1024 * 1024, 512 * 1024)
         .hot_subtree_cache_bytes_strict(2 * 1024 * 1024)
         .async_checkpoint(true)
         .checkpoint_lag(0)
         .max_pending_sealed(4);
-    let db = Database::open(store, cfg).expect("child open v7 db");
+    let db = Database::open(store, cfg).expect("child open v6 db");
     let _ = db.load_leaf_directory(&lidx_path);
     let _ = db.load_storage_filter(&sflt_path);
     let slab = CodeSlab::open_or_create(&code_path, 64 * 1024).expect("child open code slab");
@@ -336,7 +337,7 @@ fn run_sigkill_v7_child(db_path: &Path, progress_path: &Path) {
     let start_num = head.number + 1;
 
     for num in start_num..start_num + 2_000 {
-        let delta = build_sigkill_v7_block_delta(num);
+        let delta = build_sigkill_v6_block_delta(num);
         // Write & sync bytecodes BEFORE checkpointing the block that references them (strict WAL order!).
         for (ch, code) in delta.codes {
             let _ = slab.put(ch, &code).expect("slab put");
@@ -349,7 +350,7 @@ fn run_sigkill_v7_child(db_path: &Path, progress_path: &Path) {
             .commit_flat_v2(FlatBlockUpdate {
                 parent: head,
                 block_number: num,
-                block_hash: sigkill_v7_block_hash(num),
+                block_hash: sigkill_v6_block_hash(num),
                 accounts: delta.accounts_update,
                 storage: delta.storage_update,
                 wiped_storages: delta.wiped_storages,
@@ -394,7 +395,7 @@ fn read_child_watermarks(progress_path: &Path) -> (u64, u64) {
     (max_ckpt, max_code)
 }
 
-fn verify_sigkill_v7_recovery(
+fn verify_sigkill_v6_recovery(
     db_path: &Path,
     prev_block: u64,
     acked_ckpt: u64,
@@ -404,19 +405,19 @@ fn verify_sigkill_v7_recovery(
     let sflt_path = sflt_path_for(db_path);
     let code_path = code_path_for(db_path);
 
-    let store = Arc::new(PosixFileStore::open(db_path).expect("parent reopen posix v7"));
+    let store = Arc::new(PosixFileStore::open(db_path).expect("parent reopen posix v6"));
     let cfg = Config::with_two_tier_cache(2 * 1024 * 1024, 512 * 1024)
         .hot_subtree_cache_bytes_strict(2 * 1024 * 1024)
         .async_checkpoint(false);
-    let db = Database::open(store, cfg).expect("Database::open v7 after SIGKILL must succeed");
-    assert_eq!(db.format_major(), FORMAT_MAJOR_V7);
+    let db = Database::open(store, cfg).expect("Database::open v6 after SIGKILL must succeed");
+    assert_eq!(db.format_major(), FORMAT_MAJOR_V6);
 
-    // 1. Allocator partition audit + deep scrub (verifies CRC32C, v6 anchors, AND DataV7 footers!).
+    // 1. Allocator partition audit + deep scrub (verifies CRC32C, DataV5 layout, and v6 anchors!).
     db.audit_allocator()
-        .expect("allocator audit after v7 SIGKILL must pass");
+        .expect("allocator audit after v6 SIGKILL must pass");
     let scrub = db
         .scrub_all_pages()
-        .expect("scrub_all_pages after v7 SIGKILL must pass");
+        .expect("scrub_all_pages after v6 SIGKILL must pass");
 
     // 2. Assert BEFORE parent writes that child actually made durable progress AND ZERO acknowledged
     //    checkpoints were lost across SIGKILL!
@@ -430,10 +431,10 @@ fn verify_sigkill_v7_recovery(
         rec_num >= acked_ckpt,
         "DURABILITY LOSS: acknowledged checkpoint {acked_ckpt} lost after SIGKILL (recovered={rec_num})!"
     );
-    assert_eq!(recovered.hash, sigkill_v7_block_hash(rec_num));
+    assert_eq!(recovered.hash, sigkill_v6_block_hash(rec_num));
 
     let (expected_root, expected_accts, expected_slots, expected_codes) =
-        expected_sigkill_v7_state(rec_num);
+        expected_sigkill_v6_state(rec_num);
     assert_eq!(
         recovered.state_root, expected_root,
         "recovered block {rec_num} state_root diverged from Yellow Paper reference!"
@@ -450,7 +451,7 @@ fn verify_sigkill_v7_recovery(
     let slab =
         CodeSlab::open_or_create(&code_path, 64 * 1024).expect("reopen CodeSlab after SIGKILL");
     let code_watermark = rec_num.max(acked_code);
-    let (_, _, _, all_synced_codes) = expected_sigkill_v7_state(code_watermark);
+    let (_, _, _, all_synced_codes) = expected_sigkill_v6_state(code_watermark);
     for (ch, expected_code) in &all_synced_codes {
         let got = slab
             .get(*ch)
@@ -505,9 +506,9 @@ fn verify_sigkill_v7_recovery(
         let got = snap.account(a).unwrap().expect("recovered account exists");
         assert_eq!(got, want_st, "account mismatch on {a:?} at block {rec_num}");
     }
-    for i in 0..SIGKILL_V7_CONTRACTS {
-        let a = det_acct("skv7-c", i);
-        for j in 0..SIGKILL_V7_SLOTS {
+    for i in 0..SIGKILL_V6_CONTRACTS {
+        let a = det_acct("skv6-c", i);
+        for j in 0..SIGKILL_V6_SLOTS {
             let s = det_slot(i, j);
             let want = expected_slots.get(&(a, s)).copied();
             assert_eq!(
@@ -525,16 +526,16 @@ fn verify_sigkill_v7_recovery(
 
     // 6. Cryptographic `eth_getProof` (`get_proof_v6` + `verify_mpt_proof`) against `expected_root`!
     let proof_targets = [
-        det_acct("skv7-c", 0),
-        det_acct("skv7-c", (rec_num / 4) % SIGKILL_V7_CONTRACTS),
-        det_acct("skv7-e", 0),
-        det_acct("skv7-absent", 999),
+        det_acct("skv6-c", 0),
+        det_acct("skv6-c", (rec_num / 4) % SIGKILL_V6_CONTRACTS),
+        det_acct("skv6-e", 0),
+        det_acct("skv6-absent", 999),
     ];
     for (idx, &target) in proof_targets.iter().enumerate() {
         let probe_slots: Vec<SlotHash> = if idx < 2 {
             vec![
-                det_slot(if idx == 0 { 0 } else { (rec_num / 4) % SIGKILL_V7_CONTRACTS }, 0),
-                det_slot(if idx == 0 { 0 } else { (rec_num / 4) % SIGKILL_V7_CONTRACTS }, 7),
+                det_slot(if idx == 0 { 0 } else { (rec_num / 4) % SIGKILL_V6_CONTRACTS }, 0),
+                det_slot(if idx == 0 { 0 } else { (rec_num / 4) % SIGKILL_V6_CONTRACTS }, 7),
             ]
         } else {
             Vec::new()
@@ -580,7 +581,7 @@ fn verify_sigkill_v7_recovery(
 
     // 7. Commit & checkpoint next deterministic block on top of recovered DB!
     let next_num = rec_num + 1;
-    let delta = build_sigkill_v7_block_delta(next_num);
+    let delta = build_sigkill_v6_block_delta(next_num);
     for (ch, code) in delta.codes {
         let _ = slab.put(ch, &code).unwrap();
     }
@@ -589,7 +590,7 @@ fn verify_sigkill_v7_recovery(
         .commit_flat_v2(FlatBlockUpdate {
             parent: recovered,
             block_number: next_num,
-            block_hash: sigkill_v7_block_hash(next_num),
+            block_hash: sigkill_v6_block_hash(next_num),
             accounts: delta.accounts_update,
             storage: delta.storage_update,
             wiped_storages: delta.wiped_storages,
@@ -597,7 +598,7 @@ fn verify_sigkill_v7_recovery(
         .expect("post-recovery commit_flat_v2");
     db.checkpoint_through(rec.visible.block.hash)
         .expect("post-recovery checkpoint");
-    let (next_expected_root, _, _, _) = expected_sigkill_v7_state(next_num);
+    let (next_expected_root, _, _, _) = expected_sigkill_v6_state(next_num);
     assert_eq!(rec.visible.block.state_root, next_expected_root);
     assert_eq!(db.verify_inline_merkle_v2().unwrap(), next_expected_root);
     db.audit_allocator().unwrap();
@@ -608,49 +609,49 @@ fn verify_sigkill_v7_recovery(
     drop(db);
 
     // Verify open-less readonly `.lidx` sidecar check passes against disk!
-    let ro_store = PosixFileStore::open_read_only(db_path).expect("open_read_only v7");
+    let ro_store = PosixFileStore::open_read_only(db_path).expect("open_read_only v6");
     let verified = LeafDirectory::verify_from_store_readonly(&lidx_path, &ro_store)
         .expect("verify_from_store_readonly")
         .expect("freshly saved .lidx must verify cleanly");
-    assert_eq!(verified.1, FORMAT_MAJOR_V7);
+    assert_eq!(verified.1, FORMAT_MAJOR_V6);
     assert_eq!(verified.2, next_num);
 
     next_num
 }
 
 #[test]
-fn sigkill_crash_recovery_format_v7_lidx_sflt_codeslab() {
-    if let Ok(child_db) = std::env::var("ETHREXDB_FORTRESS_SIGKILL_V7_DB") {
+fn sigkill_crash_recovery_format_v6_lidx_sflt_codeslab() {
+    if let Ok(child_db) = std::env::var("ETHREXDB_FORTRESS_SIGKILL_V6_DB") {
         let progress = std::env::var("ETHREXDB_FORTRESS_SIGKILL_PROGRESS")
             .expect("missing ETHREXDB_FORTRESS_SIGKILL_PROGRESS");
-        run_sigkill_v7_child(Path::new(&child_db), Path::new(&progress));
+        run_sigkill_v6_child(Path::new(&child_db), Path::new(&progress));
         return;
     }
 
     let dir = tempfile::tempdir_in("/tmp").expect("tempdir in /tmp");
-    let db_path = dir.path().join("fortress_v7_sigkill.db");
+    let db_path = dir.path().join("fortress_v6_sigkill.db");
     let lidx_path = default_lidx_path(&db_path);
     let sflt_path = sflt_path_for(&db_path);
     let code_path = code_path_for(&db_path);
 
-    // Initialize genesis Format v7 DB + block 1 + .lidx + .sflt + CodeSlab.
+    // Initialize genesis Format v6 DB + block 1 + .lidx + .sflt + CodeSlab.
     {
         let store = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
         let cfg = Config::with_two_tier_cache(2 * 1024 * 1024, 512 * 1024)
             .hot_subtree_cache_bytes_strict(2 * 1024 * 1024)
             .async_checkpoint(false);
-        let db = Database::create_v7(store, cfg, sigkill_v7_genesis()).unwrap();
+        let db = Database::create_v6(store, cfg, sigkill_v6_genesis()).unwrap();
         let slab = CodeSlab::open_or_create(&code_path, 64 * 1024).unwrap();
-        let d1 = build_sigkill_v7_block_delta(1);
+        let d1 = build_sigkill_v6_block_delta(1);
         for (ch, code) in d1.codes {
             let _ = slab.put(ch, &code).unwrap();
         }
         slab.sync_and_save_index().unwrap();
         let rec = db
             .commit_flat_v2(FlatBlockUpdate {
-                parent: sigkill_v7_genesis(),
+                parent: sigkill_v6_genesis(),
                 block_number: 1,
-                block_hash: sigkill_v7_block_hash(1),
+                block_hash: sigkill_v6_block_hash(1),
                 accounts: d1.accounts_update,
                 storage: d1.storage_update,
                 wiped_storages: d1.wiped_storages,
@@ -672,12 +673,12 @@ fn sigkill_crash_recovery_format_v7_lidx_sflt_codeslab() {
         let progress_path = dir.path().join(format!("progress_cycle_{cycle}.log"));
         let mut child = Command::new(&exe)
             .arg("--exact")
-            .arg("sigkill_crash_recovery_format_v7_lidx_sflt_codeslab")
+            .arg("sigkill_crash_recovery_format_v6_lidx_sflt_codeslab")
             .arg("--nocapture")
-            .env("ETHREXDB_FORTRESS_SIGKILL_V7_DB", &db_path)
+            .env("ETHREXDB_FORTRESS_SIGKILL_V6_DB", &db_path)
             .env("ETHREXDB_FORTRESS_SIGKILL_PROGRESS", &progress_path)
             .spawn()
-            .expect("spawn Format v7 SIGKILL child");
+            .expect("spawn Format v6 SIGKILL child");
 
         // Wait until the child has genuinely committed & checkpointed past `prev_block`,
         // then let it hammer commits/async checkpoints/compactions for `jitter_ms` before kill -9!
@@ -707,20 +708,19 @@ fn sigkill_crash_recovery_format_v7_lidx_sflt_codeslab() {
             "cycle {cycle}: child never acknowledged a checkpoint past {prev_block}!"
         );
 
-        prev_block = verify_sigkill_v7_recovery(&db_path, prev_block, acked_ckpt, acked_code);
+        prev_block = verify_sigkill_v6_recovery(&db_path, prev_block, acked_ckpt, acked_code);
     }
 }
 
 // ============================================================================
-// 2. Adversarial Corrupted / Truncated / Bit-Flipped DataV7 Footer Fail-Closed Suite
+// 2. Adversarial Corrupted / Truncated / Bit-Flipped DataV5 Leaf Fail-Closed Suite
 // ============================================================================
 
-fn build_valid_v7_footer_page() -> (AlignedPage, PageRef, AccountHash, u64) {
+fn build_valid_v5_leaf_page() -> (AlignedPage, PageRef) {
     let mut entries: Vec<(DbKey, Vec<u8>)> = Vec::new();
-    let acct = det_acct("corrupt-v7-c", 7);
+    let acct = det_acct("corrupt-v5-c", 7);
     let sgen = 5u64;
 
-    // Leading sentinel account so the contract's bucket is strictly interior.
     let pre = AccountHash(H256([0x00u8; 32]));
     entries.push((
         DbKey::flat_account(pre),
@@ -736,7 +736,6 @@ fn build_valid_v7_footer_page() -> (AlignedPage, PageRef, AccountHash, u64) {
         .encode_v6(StorageAnchorLoc::Unknown),
     ));
 
-    // Contract with 6 storage slots at generation `sgen = 5`.
     entries.push((
         DbKey::flat_account(acct),
         FlatAccountRow {
@@ -751,7 +750,7 @@ fn build_valid_v7_footer_page() -> (AlignedPage, PageRef, AccountHash, u64) {
         .encode_v6(StorageAnchorLoc::Inline),
     ));
     for j in 0..6u64 {
-        let mut h = keccak256(&format!("v7-corrupt-slot-{j}").into_bytes()).0;
+        let mut h = keccak256(&format!("v5-corrupt-slot-{j}").into_bytes()).0;
         h[0] = ((j as u8 * 2) << 4) | (h[0] & 0x0f);
         entries.push((
             DbKey::flat_storage(acct, SlotHash(H256(h))),
@@ -764,7 +763,6 @@ fn build_valid_v7_footer_page() -> (AlignedPage, PageRef, AccountHash, u64) {
         ));
     }
 
-    // Trailing sentinel account so the contract's bucket is strictly interior.
     let post = AccountHash(H256([0xffu8; 32]));
     entries.push((
         DbKey::flat_account(post),
@@ -783,53 +781,33 @@ fn build_valid_v7_footer_page() -> (AlignedPage, PageRef, AccountHash, u64) {
     entries.sort_by_key(|(k, _)| *k);
     let slices: Vec<(DbKey, &[u8])> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
     let own_ref = PageRef::new(99, 3);
-    let page = encode_data_v7_page(own_ref, &slices, LeafBoundaryProof::SINGLE_LEAF_TREE)
-        .expect("encode valid DataV7 page");
-    let view = KvPageView::decode(&page, Some(own_ref), Some(PageKind::DataV7), None)
-        .expect("decode valid DataV7 page");
-    assert!(view.has_footer(), "valid DataV7 page must contain a footer");
-    assert!(view.footer_record_count() >= 1);
-    let empty_pfx = NibblePath::default();
-    assert!(
-        view.lookup_storage_bucket_auth(acct, empty_pfx, sgen)
-            .is_some(),
-        "valid DataV7 footer must match exact (acct, EMPTY, sgen)"
-    );
-    // Stale/future storage_generation MUST NEVER hit!
-    assert!(
-        view.lookup_storage_bucket_auth(acct, empty_pfx, sgen + 1)
-            .is_none(),
-        "DataV7 footer MUST reject mismatched storage_generation"
-    );
-    assert!(
-        view.lookup_storage_bucket_auth(acct, empty_pfx, sgen - 1)
-            .is_none(),
-        "DataV7 footer MUST reject older storage_generation"
-    );
+    let page = encode_data_v5_page(own_ref, &slices).expect("encode valid DataV5 page");
+    let view = KvPageView::decode(&page, Some(own_ref), Some(PageKind::DataV5), None)
+        .expect("decode valid DataV5 page");
+    assert_eq!(view.len(), slices.len());
 
-    (page, own_ref, acct, sgen)
+    (page, own_ref)
 }
 
 #[test]
-fn adversarial_corrupt_data_v7_footer_fail_closed() {
-    let (valid_page, own_ref, _acct, _sgen) = build_valid_v7_footer_page();
-    let footer_off = u16::from_le_bytes([valid_page.0[18], valid_page.0[19]]) as usize;
-    assert!(footer_off < PAGE_SIZE);
+fn adversarial_corrupt_data_v5_leaf_fail_closed() {
+    let (valid_page, own_ref) = build_valid_v5_leaf_page();
+    let hi = u16::from_le_bytes([valid_page.0[16], valid_page.0[17]]) as usize;
+    assert!(hi < PAGE_SIZE);
 
-    // 1. Raw single-bit flips across magic, header, payload, footer header, footer records, and CRC -> fail closed!
+    // 1. Raw single-bit flips across magic, header, reserved bytes, slot directory, and cell payload -> fail closed!
     for &offset in &[
         0usize,
         18,
         20,
         ORDINARY_HEADER_LEN + 2,
-        footer_off,
-        footer_off + 2,
-        footer_off + 4,
+        hi,
+        hi + 4,
         PAGE_SIZE - 1,
     ] {
         let mut p = valid_page.clone();
         p.0[offset] ^= 0x01;
-        let err = KvPageView::decode(&p, Some(own_ref), Some(PageKind::DataV7), None).unwrap_err();
+        let err = KvPageView::decode(&p, Some(own_ref), Some(PageKind::DataV5), None).unwrap_err();
         if offset == 0 {
             assert!(
                 matches!(err, PageError::InvalidMagic),
@@ -843,146 +821,140 @@ fn adversarial_corrupt_data_v7_footer_fail_closed() {
         }
     }
 
-    // 2. Recomputed CRC + unknown footer_flags -> UnsupportedFooterFlags!
-    for bad_flags in [0x0001u16, 0x0080, 0x8000, 0xffff] {
+    // 2. Recomputed CRC + non-zero reserved OrdinaryHeader padding (`b[18..24]` & `b[56..64]`) -> NonZeroPadding!
+    for pad_off in [18usize, 19, 20, 21, 22, 23, 56, 63] {
         let mut p = valid_page.clone();
-        p.0[20..22].copy_from_slice(&bad_flags.to_le_bytes());
+        p.0[pad_off] = 0x01;
         recompute_ordinary_crc(&mut p);
-        let err = KvPageView::decode(&p, Some(own_ref), Some(PageKind::DataV7), None).unwrap_err();
-        assert!(
-            matches!(err, PageError::UnsupportedFooterFlags(f) if f == bad_flags),
-            "bad footer_flags {bad_flags:#x} must fail closed, got {err:?}"
-        );
-    }
-
-    // 3. Recomputed CRC + invalid footer_off bounds -> InvalidFooter or InvalidDirectoryBounds!
-    for bad_off in [
-        0u16,
-        (ORDINARY_HEADER_LEN - 1) as u16,
-        (ORDINARY_HEADER_LEN + 1) as u16, // overlaps slot directory / payload
-        (PAGE_SIZE - 3) as u16,           // < 4-byte footer header
-        (PAGE_SIZE + 1) as u16,           // > PAGE_SIZE
-    ] {
-        let mut p = valid_page.clone();
-        p.0[18..20].copy_from_slice(&bad_off.to_le_bytes());
-        recompute_ordinary_crc(&mut p);
-        let err = KvPageView::decode(&p, Some(own_ref), Some(PageKind::DataV7), None).unwrap_err();
         assert!(
             matches!(
-                err,
-                PageError::InvalidFooter(_)
-                    | PageError::InvalidDirectoryBounds { .. }
-                    | PageError::InvalidCellLayout { .. }
+                KvPageView::decode(&p, Some(own_ref), Some(PageKind::DataV5), None),
+                Err(PageError::NonZeroPadding)
             ),
-            "bad footer_off {bad_off} must fail closed, got {err:?}"
+            "non-zero reserved header byte at offset {pad_off} must fail with NonZeroPadding!"
         );
     }
 
-    // 4. Recomputed CRC + non-zero reserved footer header bytes -> NonZeroPadding!
+    // 3. Recomputed CRC + invalid PageKind / layout version / PageRef mismatch -> fail closed!
     {
         let mut p = valid_page.clone();
-        p.0[footer_off + 2] = 0x01;
+        p.0[4] = 99; // unknown PageKind
         recompute_ordinary_crc(&mut p);
         assert!(matches!(
-            KvPageView::decode(&p, Some(own_ref), Some(PageKind::DataV7), None),
-            Err(PageError::NonZeroPadding)
+            KvPageView::decode(&p, Some(own_ref), Some(PageKind::DataV5), None),
+            Err(PageError::InvalidKind(99))
+        ));
+
+        let mut p_ver = valid_page.clone();
+        p_ver.0[5] = 2; // unsupported layout version
+        recompute_ordinary_crc(&mut p_ver);
+        assert!(matches!(
+            KvPageView::decode(&p_ver, Some(own_ref), Some(PageKind::DataV5), None),
+            Err(PageError::InvalidLayoutVersion(2))
+        ));
+
+        let mut p_ref = valid_page.clone();
+        p_ref.0[24..32].copy_from_slice(&(own_ref.id + 1).to_le_bytes());
+        recompute_ordinary_crc(&mut p_ref);
+        assert!(matches!(
+            KvPageView::decode(&p_ref, Some(own_ref), Some(PageKind::DataV5), None),
+            Err(PageError::PageRefMismatch { .. })
         ));
     }
 
-    // 5. Recomputed CRC + record_count == 0 or record_count inflated -> InvalidFooter!
-    for bad_cnt in [0u16, 255u16] {
-        let mut p = valid_page.clone();
-        p.0[footer_off..footer_off + 2].copy_from_slice(&bad_cnt.to_le_bytes());
-        recompute_ordinary_crc(&mut p);
+    // 4. Recomputed CRC + corrupted directory bounds (`entry_count`, `lo`, `hi`) -> InvalidDirectoryBounds!
+    {
+        let mut p_cnt = valid_page.clone();
+        p_cnt.0[12..14].copy_from_slice(&500u16.to_le_bytes());
+        recompute_ordinary_crc(&mut p_cnt);
         assert!(matches!(
-            KvPageView::decode(&p, Some(own_ref), Some(PageKind::DataV7), None),
-            Err(PageError::InvalidFooter(_))
+            KvPageView::decode(&p_cnt, Some(own_ref), Some(PageKind::DataV5), None),
+            Err(PageError::InvalidDirectoryBounds { .. })
+        ));
+
+        let mut p_lo = valid_page.clone();
+        p_lo.0[14..16].copy_from_slice(&((ORDINARY_HEADER_LEN - 1) as u16).to_le_bytes());
+        recompute_ordinary_crc(&mut p_lo);
+        assert!(matches!(
+            KvPageView::decode(&p_lo, Some(own_ref), Some(PageKind::DataV5), None),
+            Err(PageError::InvalidDirectoryBounds { .. })
+        ));
+
+        let mut p_hi = valid_page.clone();
+        p_hi.0[16..18].copy_from_slice(&((PAGE_SIZE + 1) as u16).to_le_bytes());
+        recompute_ordinary_crc(&mut p_hi);
+        assert!(matches!(
+            KvPageView::decode(&p_hi, Some(own_ref), Some(PageKind::DataV5), None),
+            Err(PageError::InvalidDirectoryBounds { .. })
         ));
     }
 
-    // 6. Recomputed CRC + non-zero reserved record header byte -> NonZeroPadding!
+    // 5. Recomputed CRC + out-of-bounds cell offset in slot 0 -> InvalidCellLayout!
+    let entry_count = u16::from_le_bytes([valid_page.0[12], valid_page.0[13]]) as usize;
+    let lo = u16::from_le_bytes([valid_page.0[14], valid_page.0[15]]) as usize;
+    let dir_start = lo - entry_count * DATA_V5_SLOT_BYTES;
     {
         let mut p = valid_page.clone();
-        p.0[footer_off + 5] = 0xff;
+        p.0[dir_start..dir_start + 2].copy_from_slice(&(PAGE_SIZE as u16 - 1).to_le_bytes());
         recompute_ordinary_crc(&mut p);
         assert!(matches!(
-            KvPageView::decode(&p, Some(own_ref), Some(PageKind::DataV7), None),
-            Err(PageError::NonZeroPadding)
+            KvPageView::decode(&p, Some(own_ref), Some(PageKind::DataV5), None),
+            Err(PageError::InvalidCellLayout { .. })
         ));
     }
 
-    // 7. Recomputed CRC + slot range inverted (first_slot >= end_slot) & out-of-bounds end_slot -> InvalidFooter!
+    // 6. Recomputed CRC + swapped slot 0 and slot 1 descriptors -> KeysOutOfOrder or InvalidCellLayout!
     {
         let mut p = valid_page.clone();
-        let rec_off = footer_off + 4;
-        // Set first_slot = 5, end_slot = 5 (empty range).
-        p.0[rec_off + 2..rec_off + 4].copy_from_slice(&5u16.to_le_bytes());
-        p.0[rec_off + 4..rec_off + 6].copy_from_slice(&5u16.to_le_bytes());
+        let s0 = dir_start;
+        let s1 = dir_start + DATA_V5_SLOT_BYTES;
+        let mut tmp = [0u8; DATA_V5_SLOT_BYTES];
+        tmp.copy_from_slice(&p.0[s0..s1]);
+        let second: Vec<u8> = p.0[s1..s1 + DATA_V5_SLOT_BYTES].to_vec();
+        p.0[s0..s1].copy_from_slice(&second);
+        p.0[s1..s1 + DATA_V5_SLOT_BYTES].copy_from_slice(&tmp);
         recompute_ordinary_crc(&mut p);
         assert!(matches!(
-            KvPageView::decode(&p, Some(own_ref), Some(PageKind::DataV7), None),
-            Err(PageError::InvalidFooter(_))
-        ));
-
-        let mut p2 = valid_page.clone();
-        // Set end_slot = 999 (> entry_count).
-        p2.0[rec_off + 4..rec_off + 6].copy_from_slice(&999u16.to_le_bytes());
-        recompute_ordinary_crc(&mut p2);
-        assert!(matches!(
-            KvPageView::decode(&p2, Some(own_ref), Some(PageKind::DataV7), None),
-            Err(PageError::InvalidFooter(_))
+            KvPageView::decode(&p, Some(own_ref), Some(PageKind::DataV5), None),
+            Err(PageError::KeysOutOfOrder(_) | PageError::InvalidCellLayout { .. })
         ));
     }
 
-    // 8. Recomputed CRC + empty non_empty_mask == 0 -> InvalidFooter!
+    // 6b. Recomputed CRC + corrupted DataV5 Owner Dictionary count -> InvalidDirectoryBounds!
     {
         let mut p = valid_page.clone();
-        let rec_off = footer_off + 4;
-        p.0[rec_off + 6..rec_off + 8].copy_from_slice(&0u16.to_le_bytes());
+        let prefix_bytes_len = (valid_page.0[7] as usize).div_ceil(2);
+        let owner_count_off = ORDINARY_HEADER_LEN + prefix_bytes_len;
+        p.0[owner_count_off] = 250; // wildly exceeds `lo`!
         recompute_ordinary_crc(&mut p);
         assert!(matches!(
-            KvPageView::decode(&p, Some(own_ref), Some(PageKind::DataV7), None),
-            Err(PageError::InvalidFooter(_))
+            KvPageView::decode(&p, Some(own_ref), Some(PageKind::DataV5), None),
+            Err(PageError::InvalidDirectoryBounds { .. })
         ));
     }
 
-    // 9. Recomputed CRC + truncated footer (shift footer_off forward by 1 byte) -> fail closed!
-    {
-        let mut p = valid_page.clone();
-        let shifted = (footer_off + 1) as u16;
-        p.0[18..20].copy_from_slice(&shifted.to_le_bytes());
-        recompute_ordinary_crc(&mut p);
-        let err = KvPageView::decode(&p, Some(own_ref), Some(PageKind::DataV7), None).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                PageError::InvalidFooter(_)
-                    | PageError::NonZeroPadding
-                    | PageError::InvalidCellLayout { .. }
-            ),
-            "truncated shifted footer must fail closed, got {err:?}"
-        );
-    }
-
-    // 10. Live on-disk Format v7 database test:
-    //     (a) Raw bit-flip in an on-disk DataV7 leaf page footer -> scrub_all_pages & verify_inline_merkle_v2 FAIL CLOSED!
-    //     (b) Recomputed-CRC forged BucketAuthRecord hash inside an on-disk DataV7 footer -> scrub_all_pages FAILS CLOSED!
+    // 7. Live on-disk Format v6 (`DataV5`) database corruption test:
+    //    (a) Raw bit-flip in a live on-disk DataV5 leaf -> scrub_all_pages, verify_inline_merkle_v2,
+    //        AND ordinary commit_flat_v2 touching that contract ALL FAIL CLOSED!
+    //    (b) Recomputed-CRC non-zero header padding (`b[18]`) on disk -> ALL FAIL CLOSED!
+    //    (c) Recomputed-CRC silent payload tamper on a live storage slot -> scrub_all_pages &
+    //        verify_inline_merkle_v2 detect cryptographic state_root mismatch!
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("adversarial_v7_footer_disk.db");
+    let db_path = dir.path().join("adversarial_v5_leaf_disk.db");
     let genesis = BlockId {
         number: 0,
-        hash: keccak256(b"adv-v7-disk-genesis"),
+        hash: keccak256(b"adv-v5-disk-genesis"),
         state_root: EMPTY_TRIE_HASH,
     };
     let expected_root;
     {
         let store = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
-        let db = Database::create_v7(store, Config::default().async_checkpoint(false), genesis)
+        let db = Database::create_v6(store, Config::default().async_checkpoint(false), genesis)
             .unwrap();
         let mut accounts = Vec::new();
         let mut storage = Vec::new();
         for i in 0..8u64 {
-            let c = det_acct("disk-v7-c", i);
+            let c = det_acct("disk-v5-c", i);
             accounts.push((
                 c,
                 Some(AccountState {
@@ -1002,7 +974,7 @@ fn adversarial_corrupt_data_v7_footer_fail_closed() {
             .commit_flat_v2(FlatBlockUpdate {
                 parent: genesis,
                 block_number: 1,
-                block_hash: keccak256(b"adv-v7-disk-blk1"),
+                block_hash: keccak256(b"adv-v5-disk-blk1"),
                 accounts,
                 storage,
                 wiped_storages: Vec::new(),
@@ -1014,38 +986,35 @@ fn adversarial_corrupt_data_v7_footer_fail_closed() {
         db.shutdown().unwrap();
     }
 
-    // Locate a GUARANTEED LIVE DataV7 leaf page belonging to the winning `physical_root`
-    // (by resolving our contract via `LeafDirectory::build_from_store_readonly`, NOT physical scan!).
+    // Locate a GUARANTEED LIVE DataV5 leaf page belonging to the winning `physical_root`
+    // via `LeafDirectory::build_from_store_readonly`!
     let file_bytes = std::fs::read(&db_path).unwrap();
     let (live_dir, _, _) = {
         let ro = PosixFileStore::open_read_only(&db_path).unwrap();
         LeafDirectory::build_from_store_readonly(&ro).unwrap()
     };
-    let mut target_pid: Option<(usize, usize, u64)> = None;
+    let mut target_leaf: Option<(usize, u64)> = None;
     for i in 0..8u64 {
-        let c = det_acct("disk-v7-c", i);
+        let c = det_acct("disk-v5-c", i);
         let s0 = det_slot(i, 0);
         if let Some(pref) = live_dir.lookup_storage(&c.0.0, &s0.0.0) {
             let pid = pref.id as usize;
             let mut ap = AlignedPage::zeroed();
             ap.0.copy_from_slice(&file_bytes[pid * PAGE_SIZE..(pid + 1) * PAGE_SIZE]);
-            if let Ok(view) = KvPageView::decode(&ap, Some(pref), Some(PageKind::DataV7), None)
-                && view.has_footer()
-            {
-                target_pid = Some((pid, view.header.footer_off as usize, i));
+            if KvPageView::decode(&ap, Some(pref), Some(PageKind::DataV5), None).is_ok() {
+                target_leaf = Some((pid, i));
                 break;
             }
         }
     }
-    let (v7_pid, v7_footer_off, v7_contract_idx) =
-        target_pid.expect("winning physical_root must contain a live DataV7 leaf with embedded footer");
+    let (leaf_pid, contract_idx) =
+        target_leaf.expect("winning physical_root must contain a live DataV5 leaf");
 
-    // (a) Raw bit-flip inside the live on-disk footer (CRC mismatch) -> MUST fail closed on scrub,
-    //     verify_inline_merkle_v2, AND ordinary `commit_flat_v2` touching that contract!
-    let corrupt_crc_path = dir.path().join("corrupt_crc_v7.db");
+    // (a) Raw bit-flip inside the live on-disk DataV5 leaf -> MUST fail closed everywhere!
+    let corrupt_crc_path = dir.path().join("corrupt_crc_v5.db");
     {
         let mut bytes = file_bytes.clone();
-        bytes[v7_pid * PAGE_SIZE + v7_footer_off + 8] ^= 0x80;
+        bytes[leaf_pid * PAGE_SIZE + PAGE_SIZE - 1] ^= 0x80;
         std::fs::write(&corrupt_crc_path, &bytes).unwrap();
     }
     {
@@ -1053,54 +1022,78 @@ fn adversarial_corrupt_data_v7_footer_fail_closed() {
         let db = Database::open(store, Config::default().async_checkpoint(false)).unwrap();
         assert!(
             db.scrub_all_pages().is_err(),
-            "raw bit-flip in live on-disk DataV7 footer MUST fail scrub_all_pages!"
+            "raw bit-flip in live on-disk DataV5 leaf MUST fail scrub_all_pages!"
         );
         assert!(
             db.verify_inline_merkle_v2().is_err(),
-            "raw bit-flip in live on-disk DataV7 footer MUST fail verify_inline_merkle_v2!"
+            "raw bit-flip in live on-disk DataV5 leaf MUST fail verify_inline_merkle_v2!"
         );
         let head = db.durable_head().block;
-        let c = det_acct("disk-v7-c", v7_contract_idx);
+        let c = det_acct("disk-v5-c", contract_idx);
         let commit_res = db.commit_flat_v2(FlatBlockUpdate {
             parent: head,
             block_number: 2,
-            block_hash: keccak256(b"adv-v7-disk-blk2-corrupt"),
+            block_hash: keccak256(b"adv-v5-disk-blk2-corrupt"),
             accounts: Vec::new(),
-            storage: vec![(c, vec![(det_slot(v7_contract_idx, 0), Some(U256::from_u64(9999)))])],
+            storage: vec![(c, vec![(det_slot(contract_idx, 0), Some(U256::from_u64(9999)))])],
             wiped_storages: Vec::new(),
         });
         assert!(
             commit_res.is_err(),
-            "ordinary commit_flat_v2 touching CRC-corrupted DataV7 leaf MUST fail closed!"
+            "ordinary commit_flat_v2 touching CRC-corrupted DataV5 leaf MUST fail closed!"
         );
         db.shutdown().unwrap();
     }
 
-    // (b) Forged hash inside BucketAuthRecord WITH valid recomputed CRC -> scrub_all_pages MUST catch it!
-    let forged_footer_path = dir.path().join("forged_footer_v7.db");
+    // (b) Recomputed-CRC non-zero reserved header byte (`b[18]`) on disk -> MUST fail closed!
+    let corrupt_pad_path = dir.path().join("corrupt_pad_v5.db");
     {
-        let mut bytes = file_bytes;
+        let mut bytes = file_bytes.clone();
         let mut ap = AlignedPage::zeroed();
-        ap.0.copy_from_slice(&bytes[v7_pid * PAGE_SIZE..(v7_pid + 1) * PAGE_SIZE]);
-        // Flip the very last byte of the embedded footer (guaranteed inside a BucketAuthRecord child_ref hash/RLP!).
-        ap.0[PAGE_SIZE - 1] ^= 0x55;
+        ap.0.copy_from_slice(&bytes[leaf_pid * PAGE_SIZE..(leaf_pid + 1) * PAGE_SIZE]);
+        ap.0[18] = 0x42;
         recompute_ordinary_crc(&mut ap);
-        bytes[v7_pid * PAGE_SIZE..(v7_pid + 1) * PAGE_SIZE].copy_from_slice(&ap.0);
-        std::fs::write(&forged_footer_path, &bytes).unwrap();
+        bytes[leaf_pid * PAGE_SIZE..(leaf_pid + 1) * PAGE_SIZE].copy_from_slice(&ap.0);
+        std::fs::write(&corrupt_pad_path, &bytes).unwrap();
     }
     {
-        let store = Arc::new(PosixFileStore::open(&forged_footer_path).unwrap());
+        let store = Arc::new(PosixFileStore::open(&corrupt_pad_path).unwrap());
         let db = Database::open(store, Config::default().async_checkpoint(false)).unwrap();
         assert!(
             db.scrub_all_pages().is_err(),
-            "forged DataV7 BucketAuthRecord hash (even with valid CRC!) MUST fail scrub_all_pages!"
+            "non-zero DataV5 header padding (even with valid CRC!) MUST fail scrub_all_pages!"
         );
-        let merkle_err = db
-            .verify_inline_merkle_v2()
-            .expect_err("forged DataV7 BucketAuthRecord hash MUST also fail verify_inline_merkle_v2!");
         assert!(
-            merkle_err.to_string().contains("BucketAuthRecord hash mismatch"),
-            "unexpected error for forged DataV7 footer: {merkle_err}"
+            db.verify_inline_merkle_v2().is_err(),
+            "non-zero DataV5 header padding MUST fail verify_inline_merkle_v2!"
+        );
+        db.shutdown().unwrap();
+    }
+
+    // (c) Forged-CRC silent payload tamper on a live storage value byte -> cryptographic root mismatch!
+    let forged_val_path = dir.path().join("forged_val_v5.db");
+    {
+        let mut bytes = file_bytes;
+        let mut ap = AlignedPage::zeroed();
+        ap.0.copy_from_slice(&bytes[leaf_pid * PAGE_SIZE..(leaf_pid + 1) * PAGE_SIZE]);
+        // Flip the very last byte of the cell heap (inside a valid cell value payload!).
+        ap.0[PAGE_SIZE - 1] ^= 0x55;
+        recompute_ordinary_crc(&mut ap);
+        bytes[leaf_pid * PAGE_SIZE..(leaf_pid + 1) * PAGE_SIZE].copy_from_slice(&ap.0);
+        std::fs::write(&forged_val_path, &bytes).unwrap();
+    }
+    {
+        let store = Arc::new(PosixFileStore::open(&forged_val_path).unwrap());
+        let db = Database::open(store, Config::default().async_checkpoint(false)).unwrap();
+        let scrub_res = db.scrub_all_pages();
+        assert!(
+            scrub_res.is_err() || scrub_res.as_ref().unwrap().state_root != expected_root,
+            "forged-CRC silent payload tamper MUST fail scrub or produce mismatched state_root!"
+        );
+        let merkle_res = db.verify_inline_merkle_v2();
+        assert!(
+            merkle_res.is_err() || merkle_res.as_ref().unwrap() != &expected_root,
+            "forged-CRC silent payload tamper MUST fail verify_inline_merkle_v2 or diverge from committed state_root!"
         );
         db.shutdown().unwrap();
     }
@@ -1130,7 +1123,7 @@ fn adversarial_corrupt_lidx_sidecar_fail_closed() {
     let identity: LeafDirIdentity;
     {
         let store = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
-        let db = Database::create_v7(store, Config::default().async_checkpoint(false), genesis)
+        let db = Database::create_v6(store, Config::default().async_checkpoint(false), genesis)
             .unwrap();
         let mut accounts = Vec::new();
         let mut storage = Vec::new();
@@ -1438,7 +1431,7 @@ fn adversarial_corrupt_lidx_sidecar_fail_closed() {
 
 // ============================================================================
 // 4. Concurrent Multi-Reader MVCC Snapshot Isolation Stress across
-//    Format v7 + `.lidx` + HotStorageBucketCache + HotStateBucketCache
+//    Format v6 + `.lidx` + HotStorageBucketCache + HotStateBucketCache
 // ============================================================================
 
 #[derive(Clone)]
@@ -1467,20 +1460,20 @@ fn det_prefixed_slot(acct_idx: u64, slot_idx: u64, first_nib: u8) -> SlotHash {
 }
 
 #[test]
-fn concurrent_mvcc_v7_lidx_hot_bucket_cache_isolation_stress() {
+fn concurrent_mvcc_v6_lidx_hot_bucket_cache_isolation_stress() {
     const NUM_CONTRACTS: u64 = 10;
-    const NUM_EOAS: u64 = 11; // 8 EOAs in 0x2a5 (DataV7 state footer) + 3 EOAs in 0x7c1 (HotStateBucketCache)!
+    const NUM_EOAS: u64 = 11; // 8 EOAs in 0x2a5 + 3 EOAs in 0x7c1 (exercises HotStateBucketCache!)
     const SLOTS_PER_CONTRACT: u64 = 8;
-    const SMALL_BUCKET_SLOTS: u64 = 3; // 2..=3 slots => below DataV7 footer min (4), exercises HotStorageBucketCache!
-    const BIG_CONTRACT_SLOTS: u64 = 28; // > storage_split_threshold => exercises D=1 DataV7 storage footers!
+    const SMALL_BUCKET_SLOTS: u64 = 3; // 3-slot bucket -> exercises HotStorageBucketCache!
+    const BIG_CONTRACT_SLOTS: u64 = 28; // > storage_split_threshold => exercises D=1 storage split buckets!
     const WRITER_ROUNDS: u64 = 48;
     const NUM_READERS: usize = 4;
 
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("mvcc_v7_stress.db");
+    let db_path = dir.path().join("mvcc_v6_stress.db");
     let genesis = BlockId {
         number: 0,
-        hash: keccak256(b"mvcc-v7-stress-genesis"),
+        hash: keccak256(b"mvcc-v6-stress-genesis"),
         state_root: EMPTY_TRIE_HASH,
     };
 
@@ -1491,17 +1484,17 @@ fn concurrent_mvcc_v7_lidx_hot_bucket_cache_isolation_stress() {
         .async_checkpoint(true)
         .checkpoint_lag(2)
         .max_pending_sealed(8);
-    let db = Arc::new(Database::create_v7(store, cfg, genesis).unwrap());
+    let db = Arc::new(Database::create_v6(store, cfg, genesis).unwrap());
 
     let contracts: Vec<AccountHash> = (0..NUM_CONTRACTS)
-        .map(|i| det_acct("mvcc-v7-c", i))
+        .map(|i| det_acct("mvcc-v6-c", i))
         .collect();
-    // Cluster EOAs into two D=3 state buckets (0x2a5 and 0x7c1, 8 accounts each) so
-    // HotStateBucketCache AND DataV7 state footers are heavily exercised!
+    // Cluster EOAs into two D=3 state buckets (0x2a5 and 0x7c1) so HotStateBucketCache is
+    // heavily exercised across commits, wipes, and checkpoints!
     let eoas: Vec<AccountHash> = (0..NUM_EOAS)
         .map(|i| {
             let pfx: &[u8] = if i < 8 { &[0x2, 0xa, 0x5] } else { &[0x7, 0xc, 0x1] };
-            det_prefixed_acct("mvcc-v7-e", i, pfx)
+            det_prefixed_acct("mvcc-v6-e", i, pfx)
         })
         .collect();
     // Build slot list for contracts[0] (big split contract with 28 slots across nibbles 0..3).
@@ -1526,8 +1519,8 @@ fn concurrent_mvcc_v7_lidx_hot_bucket_cache_isolation_stress() {
             accounts.push((c, Some(st)));
             cur_accts.insert(c, st);
             let mut cs = Vec::new();
-            // contracts[1] holds 3 slots (2..=3) so HotStorageBucketCache inserts & hits directly,
-            // while contracts[0] (28+8 slots) & contracts[2..] (8 slots) exercise DataV7 footers!
+            // contracts[1] holds 3 slots while contracts[0] holds 28+8 split slots and contracts[2..] hold 8 slots,
+            // exercising both inline and split D=1 buckets in HotStorageBucketCache + `.lidx`!
             let n_slots = if i == 1 {
                 SMALL_BUCKET_SLOTS
             } else {
@@ -1562,7 +1555,7 @@ fn concurrent_mvcc_v7_lidx_hot_bucket_cache_isolation_stress() {
             .commit_flat_v2(FlatBlockUpdate {
                 parent: genesis,
                 block_number: 1,
-                block_hash: keccak256(b"mvcc-v7-blk-1"),
+                block_hash: keccak256(b"mvcc-v6-blk-1"),
                 accounts,
                 storage,
                 wiped_storages: Vec::new(),
@@ -1792,9 +1785,9 @@ fn concurrent_mvcc_v7_lidx_hot_bucket_cache_isolation_stress() {
 
         seq += 1;
         let next_num = head_block.number + 1;
-        let bhash = keccak256(&format!("mvcc-v7-round-{round}-seq-{seq}").into_bytes());
+        let bhash = keccak256(&format!("mvcc-v6-round-{round}-seq-{seq}").into_bytes());
         let is_wipe = round.is_multiple_of(4);
-        let target_c_idx = (2 + (round % (NUM_CONTRACTS - 2))) as usize; // wipe contracts[2..], keep [0] (DataV7) & [1] (HotStorageBucketCache) hot!
+        let target_c_idx = (2 + (round % (NUM_CONTRACTS - 2))) as usize; // wipe contracts[2..], keep [0] (split D=1) & [1] (HotStorageBucketCache) hot!
         let target_c = contracts[target_c_idx];
         let other_c_idx = (2 + ((round + 1) % (NUM_CONTRACTS - 2))) as usize;
         let other_c = contracts[other_c_idx];
@@ -1804,7 +1797,7 @@ fn concurrent_mvcc_v7_lidx_hot_bucket_cache_isolation_stress() {
         let mut storage_delta = Vec::new();
         let mut wiped = Vec::new();
 
-        // Always touch one slot in `contracts[0]` (DataV7 footer path) AND `contracts[1]`
+        // Always touch one slot in `contracts[0]` (split D=1 storage bucket) AND `contracts[1]`
         // (3-slot bucket -> HotStorageBucketCache insert/hit/invalidation path)!
         // At round 24 (after `HotStorageBucketCache` hits are witnessed on `contracts[1]`),
         // explicitly SELFDESTRUCT+recreate `contracts[1]` to stress hot-cache wipe invalidation!
@@ -1984,11 +1977,6 @@ fn concurrent_mvcc_v7_lidx_hot_bucket_cache_isolation_stress() {
     let lidx_stats = db.leaf_directory_stats();
     let hot_stor = db.hot_subtree_cache_stats();
     let hot_state = db.hot_state_cache_stats();
-    let v7_footers = db.v7_footer_stats();
-    assert!(
-        v7_footers.storage_auth_hits > 0 && v7_footers.state_auth_hits > 0,
-        "expected DataV7 embedded footer storage & state hits > 0: {v7_footers:?}"
-    );
     assert!(
         hot_stor.inserts > 0 && hot_stor.hits > 0,
         "expected HotStorageBucketCache inserts & hits > 0: stor={hot_stor:?}"

@@ -1,15 +1,15 @@
--------------------- MODULE LeafDirAndV7FooterCoherence --------------------
+-------------------- MODULE LeafDirAndHotBucketCoherence --------------------
 (*
- * Formal TLA+ specification of `ethrexdb` Format v7 (`DataV7`) embedded sparse
- * `BucketAuthRecord` footers, `Hot{Storage,State}BucketCache` epoch-seqlock
- * invalidation, and 1-hop `.lidx` `LeafDirectory` + MVCC 2-level CoW
- * `RetiredLeafSet` bitmap coherence.
+ * Formal TLA+ specification of `ethrexdb` Format v6 (`DataV5`) 1-hop `.lidx`
+ * `LeafDirectory` + MVCC 2-level CoW `RetiredLeafSet` bitmap coherence together
+ * with `Hot{Storage,State}BucketCache` epoch-seqlock + `PrevEpochDirtyBuckets`
+ * invalidation.
  *
  * Models concurrent:
  *   - Bounded reusable physical `PagePool` (`Pids`) with MVCC reader-pin safety
  *     (pages ARE recycled & overwritten once unreferenced by active tree & readers!)
- *   - Canonical durable leaf rows `(rowGen, val)` SEPARATE from optional embedded
- *     `DataV7` `BucketAuthRecord` footers `(hasFooter, footerGen, footerVal, spansTwoLeaves)`
+ *   - Canonical durable leaf rows `(birthGen, rowGen, val)` across multi-value
+ *     mutations (`0` = delete, `1`/`2` = distinct non-zero bucket values)
  *   - 1-hop `.lidx` `LeafDirectory` + monotonic `RetiredLeafSet` using the exact
  *     `pid <= maxPageId` cutoff + `MaxRetired` auto-detach cap + split build vs
  *     atomic sidecar save (`LeafDirIdentity`)
@@ -29,13 +29,14 @@
  *                                       pinned readers' physical pages are never
  *                                       overwritten; boundary/gap or retired
  *                                       lookups fall back to authoritative B+ tree.
- *   2. NoStaleFooterOrCacheAuth      -- Non-tautological check: every accepted
- *                                       `DataV7` footer matches canonical row
- *                                       state and is single-page contained; every
- *                                       accepted `HotBucketCache` hit (including
- *                                       during the `CacheAdvanced` window before
- *                                       descriptor publish!) matches the requesting
- *                                       snapshot's exact canonical value.
+ *   2. NoStaleHotBucketCacheAuth     -- Non-tautological check: overlay wipes
+ *                                       strictly separate `storage_generation`
+ *                                       (`ovOwnerGen > diskOwnerGen >= rowGen`);
+ *                                       every accepted `HotBucketCache` hit
+ *                                       (including during the `CacheAdvanced`
+ *                                       window before descriptor publish!) matches
+ *                                       the requesting snapshot's exact canonical
+ *                                       value for head AND all pinned MVCC readers.
  *   3. LidxIdentityBindingSoundness  -- Attached `.lidx` is strictly bound to
  *                                       `diskGen`, respects `MaxRetired`, and
  *                                       marks every replaced base leaf retired.
@@ -59,7 +60,7 @@ CONSTANTS
 VARIABLES
     diskGen,            \* Published durable checkpoint/compaction generation (0..MaxGen)
     diskOwnerGen,       \* Published durable owner storage_generation (strictly bumps on wipe)
-    diskPage,           \* [Pids -> physical page record: canonical row + separate DataV7 footer]
+    diskPage,           \* [Pids -> physical page record: canonical (birthGen, rowGen, val)]
     livePid,            \* [Buckets -> Pids] authoritative durable physical_root leaf pointers
     lidxAttached,       \* Whether PublishedLeafDir is currently attached
     lidxSnapGen,        \* LeafDirectory::snapshot_gen
@@ -74,7 +75,7 @@ VARIABLES
     ovWiped,            \* TRUE iff live overlay wiped owner storage
     ovOwnerGen,         \* Bumped owner storage_generation in live overlay (0 = unchanged)
     ovDirty,            \* SUBSET Buckets mutated in live overlay
-    ovVals,             \* [Buckets -> 0..2] (0 = delete, 1 = single-page with v7 footer, 2 = 2-leaf span without footer)
+    ovVals,             \* [Buckets -> 0..2] (0 = delete, 1 = value 1, 2 = value 2)
     cacheSeqlock,       \* Even 2*G = quiescent at G; odd 2*G+1 = advancing; 2*(G+1) during CacheAdvanced
     cacheEntry,         \* [Buckets -> [present, ownerGen, val]]
     prevEpochValidFor,  \* PrevEpochDirtyBuckets::valid_for_disk_gen (-1 = bypass)
@@ -96,11 +97,7 @@ EmptyCache == [b \in Buckets |-> [present |-> FALSE, ownerGen |-> 0, val |-> 0]]
 InitPages == [p \in Pids |->
     [birthGen |-> 0,
      rowGen |-> 1,
-     val |-> IF p \in Buckets THEN 1 ELSE 0,
-     hasFooter |-> (p \in Buckets),
-     footerGen |-> IF p \in Buckets THEN 1 ELSE 0,
-     footerVal |-> IF p \in Buckets THEN 1 ELSE 0,
-     spansTwoLeaves |-> FALSE]]
+     val |-> IF p \in Buckets THEN 1 ELSE 0]]
 
 InitLivePid == [b \in Buckets |-> b]
 
@@ -145,8 +142,7 @@ Init ==
     /\ readerState = [r \in Readers |-> IdleReader]
     /\ crashed = FALSE
 
-\* Canonical durable logical value of physical page `p` under `ownerGen`
-\* (computed STRICTLY from canonical row `(rowGen, val)`, independent of `DataV7` footer!).
+\* Canonical durable logical value of physical page `p` under `ownerGen`.
 CanonicalVal(p, ownerGen) ==
     IF diskPage[p].rowGen = ownerGen THEN diskPage[p].val ELSE 0
 
@@ -200,7 +196,7 @@ ReaderEnd(r) ==
                    ckptPhase, crashed>>
 
 \* Commit a bucket mutation into the live overlay:
-\*   v = 0 (delete), v = 1 (single-page bucket with DataV7 footer), v = 2 (2-leaf spanning bucket without footer).
+\*   v = 0 (delete), v = 1 (value 1), v = 2 (value 2).
 OverlayWrite(b, v) ==
     /\ ~crashed
     /\ ckptPhase = "Idle"
@@ -231,7 +227,7 @@ OverlayWipeAndRecreate(b, v) ==
                    cacheSeqlock, cacheEntry, prevEpochValidFor, prevEpochWiped, prevEpochDirty,
                    ckptPhase, readerState, crashed>>
 
-\* Reorg rollback pops live overlay; durable DataV7 footers, `.lidx`, and HotBucketCache remain sound.
+\* Reorg rollback pops live overlay; durable `.lidx` and HotBucketCache remain sound.
 RollbackOverlay ==
     /\ ~crashed
     /\ ckptPhase = "Idle"
@@ -316,7 +312,7 @@ CkptBegin ==
                    cacheEntry, prevEpochValidFor, prevEpochWiped, prevEpochDirty,
                    readerState, crashed>>
 
-\* Async Checkpoint Step 2 (CRITICAL PRODUCTION ORDER — matches `src/db.rs:3016`):
+\* Async Checkpoint Step 2 (CRITICAL PRODUCTION ORDER — matches `src/db.rs`):
 \* Advance HotBucketCache (evict dirty/wiped entries, record `PrevEpochDirtyBuckets`, flip seqlock
 \* to even `2 * (diskGen + 1)`) BEFORE publishing the new durable `diskGen` descriptor!
 CkptAdvanceCache ==
@@ -340,7 +336,6 @@ CkptAdvanceCache ==
 \* Async Checkpoint Step 3:
 \*   - Recycle free physical PageId(s) from `FreePids` for mutated buckets (overwriting old unpinned
 \*     pages with higher `birthGen = diskGen + 1`!)
-\*   - Emit `DataV7` footer ONLY when `ovVals[b] # 2` (single-page contained!)
 \*   - Advance `RetiredLeafSet` using the exact `oldPid <= lidxMaxPid` cutoff (detaching if `> MaxRetired`)
 \*   - Publish new `diskGen`, `diskOwnerGen`, `livePid`, and return to `Idle`.
 CkptPublishDisk ==
@@ -354,23 +349,13 @@ CkptPublishDisk ==
            newLivePid == [b \in Buckets |-> IF b = 1 THEN p1 ELSE p2]
            newDiskPage == [p \in Pids |->
                IF (1 \in ovDirty /\ p = p1)
-               THEN LET spans1 == (ovVals[1] = 2)
-                    IN [birthGen |-> newGen,
-                        rowGen |-> newOwner,
-                        val |-> ovVals[1],
-                        hasFooter |-> ~spans1,
-                        footerGen |-> IF ~spans1 THEN newOwner ELSE 0,
-                        footerVal |-> IF ~spans1 THEN ovVals[1] ELSE 0,
-                        spansTwoLeaves |-> spans1]
+               THEN [birthGen |-> newGen,
+                     rowGen |-> newOwner,
+                     val |-> ovVals[1]]
                ELSE IF (2 \in ovDirty /\ p = p2)
-               THEN LET spans2 == (ovVals[2] = 2)
-                    IN [birthGen |-> newGen,
-                        rowGen |-> newOwner,
-                        val |-> ovVals[2],
-                        hasFooter |-> ~spans2,
-                        footerGen |-> IF ~spans2 THEN newOwner ELSE 0,
-                        footerVal |-> IF ~spans2 THEN ovVals[2] ELSE 0,
-                        spansTwoLeaves |-> spans2]
+               THEN [birthGen |-> newGen,
+                     rowGen |-> newOwner,
+                     val |-> ovVals[2]]
                ELSE diskPage[p]]
            newlyRetired == { livePid[b] : b \in ovDirty }
            eligibleRetired == { p \in newlyRetired : p <= lidxMaxPid }
@@ -396,8 +381,7 @@ CkptPublishDisk ==
                    readerState, crashed>>
 
 \* Online compaction / tail relocation: relocates live leaves into recycled PageIds (preserving
-\* logical rows & footers), advances `diskGen`, clears/advances cache cleanly, and IMMEDIATELY
-\* detaches `.lidx`!
+\* logical rows), advances `diskGen`, advances cache cleanly, and IMMEDIATELY detaches `.lidx`!
 CompactAndTruncate ==
     /\ ~crashed
     /\ ckptPhase = "Idle"
@@ -565,23 +549,18 @@ CacheHitAccepted(snapGen, snapOwnerGen, b) ==
               /\ ~prevEpochWiped
               /\ b \notin prevEpochDirty)
 
-\* 2. NoStaleFooterOrCacheAuth (NON-TAUTOLOGICAL!):
-\*    - Every accepted `DataV7` embedded footer on a live leaf (matching `diskOwnerGen`) MUST be
-\*      single-page contained (`~spansTwoLeaves`) AND its `footerVal` MUST equal the independent
-\*      `CanonicalVal(livePid[b], diskOwnerGen)`!
-\*    - Overlay wipes strictly separate `ovOwnerGen > diskOwnerGen >= footerGen` so durable footers
-\*      are NEVER trusted for a wiped owner.
+\* 2. NoStaleHotBucketCacheAuth (NON-TAUTOLOGICAL!):
+\*    - Durable leaf rows always satisfy `rowGen <= diskOwnerGen`, and live overlay wipes strictly
+\*      separate `ovOwnerGen > diskOwnerGen >= rowGen` so pre-wipe rows are NEVER mixed with
+\*      recreated buckets.
 \*    - Every accepted `HotBucketCache` hit — for the head (including during the `CacheAdvanced`
 \*      window BEFORE `diskGen` flips!) AND for every pinned MVCC reader — MUST equal that
 \*      snapshot's exact `CanonicalVal`!
-NoStaleFooterOrCacheAuth ==
+NoStaleHotBucketCacheAuth ==
     /\ \A b \in Buckets :
          LET pg == diskPage[livePid[b]]
          IN /\ pg.rowGen <= diskOwnerGen
-            /\ (pg.hasFooter => ~pg.spansTwoLeaves)
-            /\ ((pg.hasFooter /\ pg.footerGen = diskOwnerGen) =>
-                  pg.footerVal = CanonicalVal(livePid[b], diskOwnerGen))
-            /\ (ovWiped => pg.footerGen < ovOwnerGen)
+            /\ (ovWiped => pg.rowGen < ovOwnerGen)
     /\ \A b \in Buckets :
          CacheHitAccepted(diskGen, diskOwnerGen, b) =>
            cacheEntry[b].val = CanonicalVal(livePid[b], diskOwnerGen)

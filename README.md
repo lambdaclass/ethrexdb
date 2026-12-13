@@ -37,11 +37,11 @@ Measured end-to-end replaying **128 real Ethereum Mainnet blocks (`26539878..=26
 
 `ethrexdb` owns **live Ethereum state** (accounts, storage slots, inline MPT anchors, and contract bytecode via `CodeSlab`), leaving append-only historical/archival tables (`HEADERS`, `BODIES`, `RECEIPTS`, `TRANSACTION_LOCATIONS`) on cold storage.
 
-### On-Disk Format (Format v6 & Format v7 `DataV7`)
+### On-Disk Format (Format v6)
 - **Dual-Tree Atomic CoW `RootPage` (`src/page.rs`, `src/db.rs`):** Alternating CRC32C-checksummed superblocks (`Page 0` / `Page 1`, `generation % 2`, zero WAL) atomically committing two B+ trees:
   - `physical_root`: pure flat accounts (`SlimAccount`), storage slots (with 64-bit `SELFDESTRUCT`+recreate `storage_generation` tokens), and co-located leaf-level `SplitBranch16` anchors (`is_leaf_split()`).
   - `merkle_root`: compact upper-level adaptive MPT subtree summaries (`D = 0..=7`, only **`2.37 GiB`** for the entire 496 GiB Ethereum Mainnet!).
-- **Compressed 4 KiB `DataV5` / `DataV7` Leaf Pages (`src/page.rs`):** Per-page Owner Dictionary deduplicating repeated 32-byte `AccountHash` prefixes across storage rows, 4-byte tightly packed directory slots, 0-byte `storage_generation == 1` elision + canonical LEB128 varints, and trailing-zero `U256` trimming with zero-allocation stack reads. **Format v6 (`DataV5` + `.lidx` + `Hot{Storage,State}BucketCache`)** is the recommended Mainnet format (`148.29 GiB`, beating `12 GiB` RocksDB on warm steady `13.20 vs 13.52 ms`); experimental **Format v7 (`DataV7`)** adds optional embedded sparse Merkle footers (`158.82 GiB`, `+7.1%` disk, slight cold-drain edge `7.92 vs 8.02 ms` traded for `+0.6–1.2 ms` leaf-bloat/checkpoint `exec` tax on real Mainnet).
+- **Compressed 4 KiB `DataV5` Leaf Pages (`src/page.rs`):** Per-page Owner Dictionary deduplicating repeated 32-byte `AccountHash` prefixes across storage rows, 4-byte tightly packed directory slots, 0-byte `storage_generation == 1` elision + canonical LEB128 varints, and trailing-zero `U256` trimming with zero-allocation stack reads (`148.29 GiB` for the entire 496 GiB Ethereum Mainnet live state, beating `12 GiB` RocksDB on warm steady `13.20 vs 13.52 ms`).
 - **256-Way `FanOutPage` + Compact `BranchV3` (`src/page.rs`, `src/tree.rs`):** Shallow `H = 5` tree over `2.16B+` mainnet rows (`38.0M` leaf pages @ `~86%` fill, `253k` `L1` branches).
 
 ### Hot-Path Storage, Caching & Sidecars
@@ -68,9 +68,9 @@ Measured end-to-end replaying **128 real Ethereum Mainnet blocks (`26539878..=26
   - `FormatV4DualTreeCommit.tla` — atomic `physical_root` + `merkle_root` CoW root flips & post-crash quarantine.
   - `StorageFilterAndWipeCoherence.tla` — `.sflt` release-before-publish, `HotRowCache` seqlock, and `SELFDESTRUCT` incarnation monotonicity.
   - `CodeSlabCrashRecovery.tla` — torn-tail bytecode slab & atomic `.cidx` recovery.
-  - `LeafDirAndV7FooterCoherence.tla` — 1-hop `.lidx` `LiveLeafInteriorTheorem`, MVCC `RetiredLeafSet`, `DataV7` embedded sparse Merkle footer & `Hot{Storage,State}BucketCache` epoch-seqlock coherence (`376,546` distinct states + temporal liveness `AlwaysEventuallyQuiescent`, exact bijection with Rust BFS).
-- **Deterministic Swarm VOPR (`ethrexdb-sim`, `src/sim.rs`):** Multi-format (`v1`–`v7`) randomized simulation injecting commits, sessions, aborts, multi-block reorgs, async checkpoints, online compaction, offline outages, `ENOSPC`/`EIO` faults, 512-byte sector-tear power-loss crashes, bitrot, live `.sflt`/`.lidx` checks, and full Yellow Paper `state_root` + `eth_getProof` verification (`2,000/2,000` deep async v6/v7 soak PASS: `83,086` commits, `22,550` crashes, `148,720` proofs).
-- **265+ Release Tests:** Including Format v1–v7, 1-hop `.lidx`, TLA+ BFS Rust model checkers, refinement trace validators, drift guards, `loom` concurrency checks, Jepsen-style crash loops, adversarial `DataV7`/`.lidx` corruption fail-closed tests, and multi-process real `SIGKILL` (`kill -9`) recovery tests.
+  - `LeafDirAndHotBucketCoherence.tla` — 1-hop `.lidx` `LiveLeafInteriorTheorem`, MVCC `RetiredLeafSet`, and `Hot{Storage,State}BucketCache` epoch-seqlock coherence (`376,546` distinct states + temporal liveness `AlwaysEventuallyQuiescent`, exact bijection with Rust BFS).
+- **Deterministic Swarm VOPR (`ethrexdb-sim`, `src/sim.rs`):** Multi-format (`v1`–`v6`) randomized simulation injecting commits, sessions, aborts, multi-block reorgs, async checkpoints, online compaction, offline outages, `ENOSPC`/`EIO` faults, 512-byte sector-tear power-loss crashes, bitrot, live `.sflt`/`.lidx` checks, and full Yellow Paper `state_root` + `eth_getProof` verification (`240/240` all-format + `100/100` deep async v6 soak PASS).
+- **257 Release Tests:** Including Format v1–v6, 1-hop `.lidx`, TLA+ BFS Rust model checkers, refinement trace validators, drift guards, `loom` concurrency checks, Jepsen-style crash loops, adversarial `DataV5`/`.lidx` corruption fail-closed tests, and multi-process real `SIGKILL` (`kill -9`) recovery tests.
 
 ---
 
@@ -80,22 +80,19 @@ Measured end-to-end replaying **128 real Ethereum Mainnet blocks (`26539878..=26
 # Lint across library, binaries, examples, and tests (0 warnings)
 cargo clippy --all-targets -- -D warnings
 
-# Run the full release test suite (265+ tests across all suites)
+# Run the full release test suite (257 tests across all suites)
 cargo test --release
 
-# Run all-format deterministic async Swarm VOPR (v1..v7 + .lidx + .sflt)
+# Run all-format deterministic async Swarm VOPR (v1..v6 + .lidx + .sflt)
 cargo run --release --bin ethrexdb-sim -- \
   --format all --seeds 40 --steps 80 --async-ckpt --quiet
-
-# Benchmark Format v7 vs v6 on real disk
-cargo run --release --bin ethrexdb-bench -- --workload v7-vs-v6
 ```
 
 ### CLI Tools
 
 | Binary | Purpose |
 |---|---|
-| `ethrexdb-sim` | Deterministic Swarm VOPR fault-injection & crash simulator (`--format v1..v7\|all`) |
+| `ethrexdb-sim` | Deterministic Swarm VOPR fault-injection & crash simulator (`--format v1..v6\|all`) |
 | `ethrexdb-bench` | Real-disk `io_uring` / POSIX micro & block-commit benchmark suite |
 | `ethrexdb-migrate` | Streaming zero-sort DB format conversion & bulk loader |
 | `ethrexdb-verify` | Parallel structural, CRC32C, allocator `[2, next_id)`, and Yellow Paper `state_root` verifier |
@@ -108,7 +105,7 @@ cargo run --release --bin ethrexdb-bench -- --workload v7-vs-v6
 ## Documentation
 
 - [`ARCHITECTURE.md`](./ARCHITECTURE.md) — Binary page formats, CoW tree/split algorithms, crash-safety proofs, and crate specification.
-- [`ROADMAP.md`](./ROADMAP.md) — Active milestones (Format v7 embedded Merkle footer, Phase 3 Soundness Fortress, Mainnet shadow burn-in).
+- [`ROADMAP.md`](./ROADMAP.md) — Active milestones (Format v6 + `.lidx`, Phase 3 Soundness Fortress, Mainnet shadow burn-in).
 - [`CHANGELOG.md`](./CHANGELOG.md) — Detailed milestone-by-milestone engineering changelog.
 - [`docs/logs/EXPERIMENT_LOG.md`](./docs/logs/EXPERIMENT_LOG.md) — Full 496 GiB Mainnet benchmark & profiling ledger (including dead-ends and reverts).
 

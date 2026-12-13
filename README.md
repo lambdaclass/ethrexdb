@@ -61,15 +61,16 @@ Measured end-to-end replaying **128 real Ethereum Mainnet blocks (`26539878..=26
 `ethrexdb` follows a **TigerBeetle / FoundationDB-inspired verification discipline**:
 
 - **Memory Safety:** `#![deny(unsafe_code)]` at crate root, `#![forbid(unsafe_code)]` across all core modules (`key`, `codec`, `page`, `tree`, `bulk`, `leaf_dir`, `hot_subtree_cache`, `keccak_simd`, `merkle_v2`, `storage_filter`, `code_slab`, `ethrex_adapter`, `alloc`, `cache`, `ring`, `diff`, `db`, `io/posix`, `io/fault`), with minimal audited `unsafe` confined strictly to `src/io/uring.rs` — **enforced in CI**.
-- **6 Formal TLA+ Specifications Verified by TLC in CI (`specs/*.tla`):**
+- **7 Formal TLA+ Specifications Verified by TLC in CI (`specs/*.tla` — `2.99M` generated / `480,633` distinct states, 26 safety invariants + temporal liveness):**
   - `DoubleRootAndEpochAlloc.tla` — 4-step double-buffered `RootPage` commit & epoch page reclamation under power loss.
   - `AsyncCheckpointAndReorg.tla` — background `CheckpointActor` rebasing, backpressure, and `O(1)` rollback safety.
   - `CompactionAndTailTruncate.tla` — online page relocation and MVCC-safe physical file tail truncation.
   - `FormatV4DualTreeCommit.tla` — atomic `physical_root` + `merkle_root` CoW root flips & post-crash quarantine.
   - `StorageFilterAndWipeCoherence.tla` — `.sflt` release-before-publish, `HotRowCache` seqlock, and `SELFDESTRUCT` incarnation monotonicity.
   - `CodeSlabCrashRecovery.tla` — torn-tail bytecode slab & atomic `.cidx` recovery.
-- **Deterministic Swarm VOPR (`ethrexdb-sim`, `src/sim.rs`):** Multi-format (`v1`–`v7`) randomized simulation injecting commits, sessions, aborts, multi-block reorgs, async checkpoints, online compaction, offline outages, `ENOSPC`/`EIO` faults, 512-byte sector-tear power-loss crashes, bitrot, live `.sflt`/`.lidx` checks, and full Yellow Paper `state_root` + `eth_getProof` verification.
-- **259+ Release Tests:** Including Format v1–v7, 1-hop `.lidx`, TLA+ BFS Rust model checkers, refinement trace validators, drift guards, `loom` concurrency checks, Jepsen-style crash loops, and real `SIGKILL` recovery tests.
+  - `LeafDirAndV7FooterCoherence.tla` — 1-hop `.lidx` `LiveLeafInteriorTheorem`, MVCC `RetiredLeafSet`, `DataV7` embedded sparse Merkle footer & `Hot{Storage,State}BucketCache` epoch-seqlock coherence (`376,546` distinct states + temporal liveness `AlwaysEventuallyQuiescent`, exact bijection with Rust BFS).
+- **Deterministic Swarm VOPR (`ethrexdb-sim`, `src/sim.rs`):** Multi-format (`v1`–`v7`) randomized simulation injecting commits, sessions, aborts, multi-block reorgs, async checkpoints, online compaction, offline outages, `ENOSPC`/`EIO` faults, 512-byte sector-tear power-loss crashes, bitrot, live `.sflt`/`.lidx` checks, and full Yellow Paper `state_root` + `eth_getProof` verification (`2,000/2,000` deep async v6/v7 soak PASS: `83,086` commits, `22,550` crashes, `148,720` proofs).
+- **265+ Release Tests:** Including Format v1–v7, 1-hop `.lidx`, TLA+ BFS Rust model checkers, refinement trace validators, drift guards, `loom` concurrency checks, Jepsen-style crash loops, adversarial `DataV7`/`.lidx` corruption fail-closed tests, and multi-process real `SIGKILL` (`kill -9`) recovery tests.
 
 ---
 
@@ -79,7 +80,7 @@ Measured end-to-end replaying **128 real Ethereum Mainnet blocks (`26539878..=26
 # Lint across library, binaries, examples, and tests (0 warnings)
 cargo clippy --all-targets -- -D warnings
 
-# Run the full release test suite (259+ tests across all suites)
+# Run the full release test suite (265+ tests across all suites)
 cargo test --release
 
 # Run all-format deterministic async Swarm VOPR (v1..v7 + .lidx + .sflt)

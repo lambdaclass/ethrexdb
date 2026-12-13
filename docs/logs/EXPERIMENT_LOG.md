@@ -118,3 +118,27 @@
 | `#7917` (`a44c747c`) + `#7918` (`c2c9b60e`) | Enable RocksDB `set_optimize_filters_for_hits(true)` on `ACCOUNT_TRIE_NODES` + `STORAGE_TRIE_NODES` (keeping L6 filters on `*_FLATKEYVALUE`), replace blind depth-prefix trie warmers (`SpeculativeTrieBatch`, `dispatch_trie_warm_job`) with positive-only parent-authenticated `prepare_decoded_trie_handoff` + `DropQueue` offload, omit trie CFs from `warm_start::SST_PROBE_TABLES` (+ `#7918` SST filter test update) | **MERGED (MASSIVE WIN ON SIGMA, UTILITY & RAM!)** — 2-pair `AB/BA` vs `64673790` (`128/128` bit-identical): **`mask6t` (`10G`)** `17.71 vs 18.81 ms` (**`-1.10 ms` / `-5.8%`**, `d=3.02 vs 3.82` `-20.9%`, `p99 -25.4%`, **`RSS -2.00 GiB`**); **`ccd16` (`12G`)** `12.62 vs 13.58 ms` (**`-0.96 ms` / `-7.1%`**, `d=1.97 vs 2.61` `-24.5%`, idle `r1 = 11.86 ms`!, **`RSS -3.00 GiB`**); **`cold_mask6t` (`10G`)** `all128=65.15 vs 69.04` (`-3.89 ms`), `exec -0.62 ms`, **`RSS -2.00 GiB`**. Codex `gpt-6.2-astra xhigh` audited (`0 P0 / 0 P1`); `336/336` `ethrex-storage` + `26/26` `ethrex-blockchain` tests PASS |
 | **SIGMA PR 6 / PR 6a (`in_place_scope` + `ExecWarmingFlushable`)** *(tested & deleted)* | Active `warmer-coord` in `recover_tx_slice_senders` + `in_place_scope` `outer_scope` + 2-worker `exec_warming` merkle cap on warm `<= 6c` | **REJECTED & DELETED** — Proved 6-core thread reallocation is zero-sum (`mask6t` `exec -0.49..-0.79 ms` canceled by `drain +0.48..+1.14 ms`; `cold_mask6t` regressed `+1.69..+3.47 ms`). Worktree, branch & binaries cleanly deleted |
 | **SIGMA PR 7 (`256 KiB FlatIndexBloom` + `key_arena`)** *(tested & deleted)* | Lock-free `256 KiB` single-word Bloom pre-filter in `FlatIndex::find_below_top` + contiguous `key_arena` in `apply_trie_phase1` | **REJECTED & DELETED** — `ccd16` drain `-0.17 ms` (`1.96 vs 2.13`) but `exec` regressed `+0.35 ms` (`9.34 vs 8.99`, L2 displacement) and `cold_mask6t` `+0.46 ms`. Worktree, branch & binary cleanly deleted |
+
+
+---
+
+## 2026-12-13 — `ethrexdb` Milestone 58 (Zero-Format-Change 9/9 Clean Sweep Over `12 GiB` RocksDB `a44c747c`)
+
+- **Commit / Branch:** `feat/m58-9of9-sweep` (rebased onto Drift Guard `f4efa72` and merged into `main`)
+- **Benchmark:** 496 GiB real Ethereum Mainnet (`26539878..=26540005`, `128/128` bit-identical block hashes & canonical `state_root`s), serialized 2-pair `AB/BA` (`Rocks, M57b, M58; M58, M57b, Rocks`) + `ETHREXDB_M28_TELEMETRY=1` on `concrete-ci2` (`ethrex@a44c747c`, `ETHREXDB_LIDX_PATH=.../ethrexdb.dat.lidx` asserted in every run).
+- **Results (9/9 Clean Sweep vs `12 GiB` RocksDB `a44c747c`):**
+
+| Metric (496 GiB Mainnet) | `12 GiB` RocksDB | `ethrexdb` M57b | **`ethrexdb` M58** | **M58 vs RocksDB** |
+|---|---:|---:|---:|---|
+| Warm `ccd16` steady (`4G` vs `12G`) | `13.79 ms` | `13.49 ms` | **`13.41 ms`** | **🟢 `-0.38 ms` (`-2.8%`)** |
+| Warm `ccd16` all128 | `34.20 ms` | `28.93 ms` | **`28.83 ms`** | **🟢 `-5.37 ms` (`-15.7%`)** |
+| Warm `ccd16` all128 p99 | `272.40 ms` | `63.99 ms` | **`42.18 ms`** | **🟢 `6.46×` lower** |
+| Warm `ccd16` RSS | `10.33 GiB` | `8.94 GiB` | **`9.10 GiB`** | **🟢 `-1.23 GiB`** |
+| Cold `mask6t` steady (`1G O_DIRECT` vs `12G`) | `35.53 ms` | `35.33 ms` | **`34.86 ms`** *(tel `33.75 ms`)* | **🟢 `-0.67 ms` (`-1.9%`)** |
+| Cold `mask6t` all128 | `66.46 ms` | `53.62 ms` | **`53.77 ms`** *(tel `52.70 ms`)* | **🟢 `-12.69 ms` (`-19.1%`)** |
+| Cold `mask6t` all128 p99 | `507.85 ms` | `106.46 ms` | **`136.97 ms`** *(r2 `106.81`)* | **🟢 `3.71×` lower** |
+| Cold `mask6t` RSS | `10.27 GiB` | `6.22 GiB` | **`6.42 GiB`** | **🟢 `-3.85 GiB`** |
+| Live State Disk Size | `470.11 GiB` | `148.29 GiB` | **`148.29 GiB`** | **🟢 `-321.82 GiB` (`-68.5%`)** |
+
+- **Cold `M28_TELEM` wins (`M58` vs `M57b`):** `parent_us 40.0 → 6.0 µs`, `v4w_us 1827.5 → 1672.0 µs`, `coloc_us 922.2 → 694.7 µs`, `stor_m_us 3886.2 → 3265.3 µs` (`stor_p_us 1496.7 → 1021.1 µs`), `state_m_us 691.2 → 586.8 µs`, `pub_us 193.4 → 164.1 µs`.
+- **Soundness:** `14/14` `soundness_drift_guard` (including new M58 `DeltaLeafSpan`/`DeltaLeafOverlay`/`apply_lidx_policy` locks), `7/7` TLA+ exhaustive BFS, `8/8` live refinement traces, `0` clippy warnings, `0` unsafe outside `src/io/uring.rs`, Codex `gpt-6.2-astra xhigh` `0 P0` (all `3 P1` + `7 P2` resolved), `340/340` async VOPR PASS.

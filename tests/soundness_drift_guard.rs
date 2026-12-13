@@ -41,15 +41,16 @@ use ethrexdb::page::{
 use ethrexdb::storage_filter::{RIBBON_SHARDS_256, RIBBON_SHARDS_4096, RIBBON_SHARDS_16384};
 use ethrexdb::{
     AccountHash, AccountState, At, AuditReport, BlockId, CodeSlab, CompactLeafEntry, CompactPath,
-    Config, DATA_V5_SLOT_BYTES, Database, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH,
-    FIRST_ORDINARY_PAGE_ID, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FORMAT_MAJOR_V4,
-    FORMAT_MAJOR_V5, FORMAT_MAJOR_V6, FaultInjectingMemoryStore, FlatBlockUpdate, FreeExtent, H256,
-    HotBucketEntry, HotStateBucketCache, HotStateBucketEntry, HotStorageBucketCache, KeyTag,
-    LIDX_MAGIC_V1, LIDX_VERSION_V1, LeafDirIdentity, MAX_FORMAT_MAJOR, MAX_RETIRED_LEAVES,
-    MAX_ROOT_SLOTS, MIN_EPOCH_QUARANTINE_DISTANCE, MultiOwnerSpan, NodeKind, PAGE_SIZE,
-    PageLifetime, PageKind, PageRef, ROOT_HEADER_LEN, ROOT_HEADER_LEN_V4, RetireUpdate,
-    RetiredLeafSet, RootPage, SUPPORTED_FORMAT_MAJORS, SlotHash, StorageAnchorLoc,
-    StorageSlotFilter, U256, V2SessionTelemetry, keccak256,
+    Config, DATA_V5_SLOT_BYTES, Database, DbKey, DeltaLeafOverlay, DeltaLeafSpan, EMPTY_KECCAK_HASH,
+    EMPTY_TRIE_HASH, FIRST_ORDINARY_PAGE_ID, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3,
+    FORMAT_MAJOR_V4, FORMAT_MAJOR_V5, FORMAT_MAJOR_V6, FaultInjectingMemoryStore, FlatBlockUpdate,
+    FreeExtent, H256, HotBucketEntry, HotStateBucketCache, HotStateBucketEntry,
+    HotStorageBucketCache, KeyTag, LIDX_MAGIC_V1, LIDX_VERSION_V1, LeafDirIdentity,
+    MAX_DELTA_LEAF_SPANS, MAX_FORMAT_MAJOR, MAX_RETIRED_LEAVES, MAX_ROOT_SLOTS,
+    MIN_EPOCH_QUARANTINE_DISTANCE, MultiOwnerSpan, NodeKind, PAGE_SIZE, PageKind, PageLifetime,
+    PageRef, ROOT_HEADER_LEN, ROOT_HEADER_LEN_V4, RetireUpdate, RetiredLeafSet, RootPage,
+    SUPPORTED_FORMAT_MAJORS, SlotHash, StorageAnchorLoc, StorageSlotFilter, U256,
+    V2SessionTelemetry, keccak256,
 };
 use tempfile::tempdir;
 
@@ -317,6 +318,17 @@ fn compile_time_exhaustive_struct_field_surface_lock() {
     };
     let MultiOwnerSpan { acct, start, len } = mos;
     assert_eq!((acct.len(), start, len), (32, 0, 0));
+    let dls = DeltaLeafSpan {
+        first_key: DbKey::flat_account(AccountHash(H256::ZERO)),
+        last_key: DbKey::flat_account(AccountHash(H256::ZERO)),
+        page_ref: PageRef::new(2, 1),
+    };
+    let DeltaLeafSpan {
+        first_key,
+        last_key,
+        page_ref: dls_ref,
+    } = dls;
+    assert_eq!((first_key, last_key, dls_ref), (DbKey::flat_account(AccountHash(H256::ZERO)), DbKey::flat_account(AccountHash(H256::ZERO)), PageRef::new(2, 1)));
 
     // 4. FlatAccountRow, FlatStorageRow, AccountState, AuditReport:
     let acct_state = AccountState::default();
@@ -520,6 +532,7 @@ fn compile_time_format_versions_constants_and_private_fingerprints_lock() {
     assert_eq!(LIDX_MAGIC_V1, b"EDBLIDX1");
     assert_eq!(LIDX_VERSION_V1, 1);
     assert_eq!(MAX_RETIRED_LEAVES, 2_000_000);
+    assert_eq!(MAX_DELTA_LEAF_SPANS, 250_000);
     assert_eq!(MIN_AUTH_BUCKET_SLOTS, 4);
     assert_eq!(MAX_AUTH_BUCKET_SLOTS, 64);
     assert_eq!(RIBBON_SHARDS_256, 256);
@@ -563,6 +576,11 @@ fn compile_time_format_versions_constants_and_private_fingerprints_lock() {
         CodeSlab::soundness_layout_fingerprint(),
         fnv1a_64(&[1, 64, 40, 1, 32, 44, 16 * 1024 * 1024, 16]),
         "DRIFT DETECTED: CodeSlab (.code/.cidx) format constants changed! Update CodeSlabCrashRecovery.tla."
+    );
+    assert_eq!(
+        DeltaLeafOverlay::soundness_layout_fingerprint(),
+        fnv1a_64(&[256, 250_000, std::mem::size_of::<DeltaLeafSpan>() as u64]),
+        "DRIFT DETECTED: M58 DeltaLeafOverlay layout/cap changed! Update LeafDirAndHotBucketCoherence.tla & tests/leaf_dir.rs."
     );
 }
 
@@ -1967,4 +1985,50 @@ fn sflt_v2_state_root_binding_and_legacy_backwards_compat() {
     );
 
     db.shutdown().unwrap();
+}
+
+#[test]
+fn protocol_anchor_m58_delta_leaf_overlay_and_lidx_policy_lock_ordering() {
+    let leaf_src = sanitize_rust_code(
+        &std::fs::read_to_string(workspace_root().join("src/leaf_dir.rs"))
+            .expect("read src/leaf_dir.rs"),
+    );
+    let db_src = sanitize_rust_code(
+        &std::fs::read_to_string(workspace_root().join("src/db.rs")).expect("read src/db.rs"),
+    );
+
+    // 1. PublishedLeafDir::lookup_live_key MUST enforce base <= dir.snapshot_gen() separately
+    //    from delta <= bound_disk_gen AND exclude retired base leaves!
+    let lookup_body = extract_fn_body(&leaf_src, "pub fn lookup_live_key(", "src/leaf_dir.rs");
+    assert_ordered(
+        &lookup_body,
+        "pref.birth_generation <= self.dir.snapshot_gen()",
+        "!self.retired.contains(pref.id as u32)",
+        "PublishedLeafDir::lookup_live_key",
+        "LeafDirAndHotBucketCoherence.tla (M58 base birth_gen vs retired check)",
+    );
+    assert_ordered(
+        &lookup_body,
+        "self.delta",
+        "pref.birth_generation <= self.bound_disk_gen",
+        "PublishedLeafDir::lookup_live_key",
+        "LeafDirAndHotBucketCoherence.tla (M58 DeltaLeafOverlay bound_disk_gen bound)",
+    );
+
+    // 2. Cache `.lidx` upper_pin_cap right-sizing MUST record desire under pub_lock via
+    //    `set_lidx_desired(...)` and apply shard eviction AFTER releasing pub_lock via
+    //    `apply_lidx_policy()` (preventing pub_lock -> cache shard lock-order inversion!).
+    for fn_sig in [
+        "fn run_durable_checkpoint_locked(",
+        "fn compact_underfilled_locked(",
+    ] {
+        let body = extract_fn_body(&db_src, fn_sig, "src/db.rs");
+        assert_ordered(
+            &body,
+            "self.cache.set_lidx_desired(",
+            "self.cache.apply_lidx_policy()",
+            fn_sig,
+            "M58-C3 lock-order invariant (set_lidx_desired under pub_lock, apply_lidx_policy after unlock)",
+        );
+    }
 }

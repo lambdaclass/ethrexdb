@@ -319,6 +319,24 @@ impl Default for DeltaLeafOverlay {
 }
 
 impl DeltaLeafOverlay {
+    /// Deterministic compile-time fingerprint of `DeltaLeafOverlay` protocol constants.
+    #[doc(hidden)]
+    pub const fn soundness_layout_fingerprint() -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let vals = [
+            256u64,
+            MAX_DELTA_LEAF_SPANS as u64,
+            std::mem::size_of::<DeltaLeafSpan>() as u64,
+        ];
+        let mut i = 0;
+        while i < vals.len() {
+            h ^= vals[i];
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            i += 1;
+        }
+        h
+    }
+
     pub fn empty() -> Self {
         Self {
             buckets: Box::new(std::array::from_fn(|_| None)),

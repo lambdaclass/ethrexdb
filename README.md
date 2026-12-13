@@ -15,21 +15,19 @@ An Ethereum-native, **4 KiB copy-on-write (CoW) + Linux `io_uring` `O_DIRECT`** 
 
 Measured end-to-end replaying **128 real Ethereum Mainnet blocks (`26539878..=26540005`, `128/128` bit-identical block hashes & canonical `state_root`s)** on identical `ethrex@a44c747c` (`concrete-ci2`, NVMe, serialized `AB/BA` pairs):
 
-| Metric (496 GiB Real Ethereum Mainnet) | `12 GiB` RocksDB (`io_uring`) | **`ethrexdb` Format v6 + M57b `.lidx`** | Delta |
+| Metric (496 GiB Real Ethereum Mainnet) | `12 GiB` RocksDB (`io_uring`) | **`ethrexdb` Format v6 + M58** | Delta |
 |---|---:|---:|---|
 | **Live State Disk Size** | `470.11 GiB` | **`148.29 GiB`** *(+`401 MiB` `.lidx`, `67 MiB` `.sflt`)* | **`3.17×` smaller (`-68.5%`)** |
-| **Cold `6c` `all128` Mean** *(1 GiB `O_DIRECT` vs 12 GiB buf)* | `65.65 ms` | **`54.66 ms`** (`r2 = 54.55 ms`) | **`-16.7%` (`-10.99 ms`) faster** |
-| **Cold `6c` `all128` p95 / p99** | `117.85 / 531.30 ms` | **`77.77 / 111.22 ms`** | **`-34%` p95 / `4.78×` lower p99** |
-| **Cold `6c` Merkle Drain** | `8.45 ms` | **`7.75 ms`** *(`5.67 ms` M55)* | **`-8%` to `-29%` faster on `12×` less cache** |
-| **Cold `6c` Steady Mean** | `35.18 ms` | `36.15 ms` (`r2 = 35.98 ms`, `p99 = 79.88 vs 82.78 ms`) | `+0.80–0.97 ms` *(winning steady p99!)* |
-| **Cold `6c` Peak RSS** | `10.29 GiB` | **`6.23 GiB`** *(`5.74 GiB` w/o `.lidx`)* | **`-40%` to `-44%` less RAM** |
-| **Warm `16c` `all128` Mean** *(4 GiB vs 12 GiB)* | `34.05 ms` | **`28.88 ms`** | **`-15.2%` (`-5.17 ms`) faster** |
-| **Warm `16c` `all128` p99** | `269.54 ms` | **`47.07 ms`** | **`5.73×` lower tail** |
-| **Warm `16c` `exec`** | `9.53 ms` | **`8.95 ms`** *(`cap=6`: **`8.66 ms`**)* | **`-0.58 ms` (`-6.1%`) faster** |
-| **Warm `16c` Steady Mean / p99** | `13.52 / 32.67 ms` | **`13.20 / 29.88 ms`** | **`-0.32 ms` mean / `-2.79 ms` p99 WIN!** |
-| **Warm `16c` Peak RSS** | `10.18 GiB` | **`9.60 GiB`** | **`-0.58 GiB` less RAM** |
+| **Warm `16c` Steady Mean** *(4 GiB vs 12 GiB)* | `13.79 ms` | **`13.41 ms`** (`e=9.40 vs 10.00 ms`) | **`-0.38 ms` (`-2.8%`) WIN!** |
+| **Warm `16c` `all128` Mean** | `34.20 ms` | **`28.83 ms`** | **`-5.37 ms` (`-15.7%`) WIN!** |
+| **Warm `16c` `all128` p99** | `272.40 ms` | **`42.18 ms`** | **`6.46×` lower tail!** |
+| **Warm `16c` Peak RSS** | `10.33 GiB` | **`9.10 GiB`** | **`-1.23 GiB` (`-11.9%`) less RAM** |
+| **Cold `6c` Steady Mean** *(1 GiB `O_DIRECT` vs 12 GiB buf)* | `35.53 ms` | **`34.86 ms`** *(tel `33.75 ms`, drain `7.00 vs 8.67 ms`)* | **`-0.67 ms` (`-1.9%`) WIN!** |
+| **Cold `6c` `all128` Mean** | `66.46 ms` | **`53.77 ms`** *(tel `52.70 ms`)* | **`-12.69 ms` (`-19.1%`) WIN!** |
+| **Cold `6c` `all128` p99** | `507.85 ms` | **`136.97 ms`** *(r2 `106.81 ms`)* | **`3.71×` lower tail!** |
+| **Cold `6c` Peak RSS** | `10.27 GiB` | **`6.42 GiB`** | **`-3.85 GiB` (`-37.5%`) less RAM** |
 
-> Full chronological benchmark history across all 57+ milestones is tracked in [`docs/logs/EXPERIMENT_LOG.md`](./docs/logs/EXPERIMENT_LOG.md) and [`CHANGELOG.md`](./CHANGELOG.md).
+> **9/9 clean sweep vs `12 GiB` RocksDB `a44c747c`** across warm steady, warm `all128`, warm `p99`, warm RSS, cold steady, cold `all128`, cold `p99`, cold RSS, and disk size — with zero disk-format changes. Full chronological benchmark history across all 58 milestones is tracked in [`docs/logs/EXPERIMENT_LOG.md`](./docs/logs/EXPERIMENT_LOG.md) and [`CHANGELOG.md`](./CHANGELOG.md).
 
 ---
 
@@ -70,7 +68,7 @@ Measured end-to-end replaying **128 real Ethereum Mainnet blocks (`26539878..=26
   - `CodeSlabCrashRecovery.tla` — torn-tail bytecode slab & atomic `.cidx` recovery.
   - `LeafDirAndHotBucketCoherence.tla` — 1-hop `.lidx` `LiveLeafInteriorTheorem`, MVCC `RetiredLeafSet`, and `Hot{Storage,State}BucketCache` epoch-seqlock coherence (`376,546` distinct states + temporal liveness `AlwaysEventuallyQuiescent`, exact bijection with Rust BFS).
 - **Deterministic Swarm VOPR (`ethrexdb-sim`, `src/sim.rs`):** Multi-format (`v1`–`v6`) randomized simulation injecting commits, sessions, aborts, multi-block reorgs, async checkpoints, online compaction, offline outages, `ENOSPC`/`EIO` faults, 512-byte sector-tear power-loss crashes, bitrot, live `.sflt`/`.lidx` checks, and full Yellow Paper `state_root` + `eth_getProof` verification (`240/240` all-format + `100/100` deep async v6 soak PASS).
-- **257 Release Tests:** Including Format v1–v6, 1-hop `.lidx`, TLA+ BFS Rust model checkers, refinement trace validators, drift guards, `loom` concurrency checks, Jepsen-style crash loops, adversarial `DataV5`/`.lidx` corruption fail-closed tests, and multi-process real `SIGKILL` (`kill -9`) recovery tests.
+- **283+ Release Tests + Un-Bypassable Model–Implementation Drift Guard:** Including `tests/soundness_drift_guard.rs` (compile-time exhaustive enum/struct/fingerprint locks, bidirectional TLA+ `.tla`/`.cfg`/BFS/refinement registry lock, and comment-stripped protocol-ordering anchors), Format v1–v6, 1-hop `.lidx` + M58 `DeltaLeafOverlay`, TLA+ BFS Rust model checkers, 7/7 live refinement trace validators, `loom` concurrency checks, Jepsen-style crash loops, adversarial `DataV5`/`.lidx` corruption fail-closed tests, and multi-process real `SIGKILL` (`kill -9`) recovery tests.
 
 ---
 

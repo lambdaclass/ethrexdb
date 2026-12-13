@@ -102,6 +102,8 @@ BeginDualTreeCommit ==
            avail  == freeSet \cup (IF nextId + 1 <= MaxPages THEN {nextId, nextId + 1} ELSE {})
        IN \E pNew \in avail, mNew \in avail :
             /\ pNew # mNew
+            \* Sequential bump allocation: `nextId + 1` is only allocated when `nextId` is also allocated.
+            /\ (pNew = nextId + 1 \/ mNew = nextId + 1) => (pNew = nextId \/ mNew = nextId)
             /\ LET usedFree == {pNew, mNew} \cap freeSet
                    maxAlloc == IF pNew > mNew THEN pNew ELSE mNew
                    newNext  == IF maxAlloc >= nextId THEN maxAlloc + 1 ELSE nextId

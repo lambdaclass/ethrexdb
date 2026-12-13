@@ -28,7 +28,7 @@
 //!   5. Otherwise (boundary/gap key, retired leaf, or mismatch/error) -> **fall back cleanly to
 //!      authoritative B+ tree descent** (which propagates any real I/O or CRC error on the true path!).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
@@ -42,7 +42,7 @@ use crate::io::{IoError, PageStore};
 use crate::key::{DbKey, H256, KeyTag, NibblePath};
 use crate::page::{
     AlignedPage, FanOutPageView, KvPageView, PAGE_SIZE, PageError, PageId, PageKind, PageRef,
-    RootPage, page_kind_fast,
+    RootPage, fanout_bucket_for_key, page_kind_fast,
 };
 
 /// On-disk magic for `.lidx` v1 sidecar files.
@@ -59,6 +59,11 @@ const LIDX_FLAG_HAS_FANOUT_MASK: u32 = 1;
 
 /// Maximum number of retired `physical_root` pages tracked before automatically detaching `.lidx`.
 pub const MAX_RETIRED_LEAVES: usize = 2_000_000;
+
+/// Milestone 58-C1: Maximum number of live newly-written leaf spans tracked in [`DeltaLeafOverlay`]
+/// (`250_000` spans ≈ `30–36 MiB` RAM cap). Once reached, retired spans continue to be pruned while
+/// additional new spans fall back cleanly to the authoritative B+ tree (zero soundness risk).
+pub const MAX_DELTA_LEAF_SPANS: usize = 250_000;
 
 /// Hard upper bound on `.lidx` table entry counts (~128M entries ~= 1 GiB) protecting against
 /// malformed/sparse sidecar files attempting OOM on load.
@@ -283,31 +288,293 @@ impl RetiredLeafSet {
     }
 }
 
-/// MVCC-consistent triple attached to each [`crate::ring::Published`] descriptor, binding a
-/// [`LeafDirectory`] and its [`RetiredLeafSet`] strictly to the exact `bound_physical_root`
-/// they describe.
+/// Milestone 58-C1: Live key-range span for a newly written `physical_root` `L0` leaf extracted
+/// directly from `CowTx`'s `PendingEncode::Data` on checkpoint (zero extra disk reads/decodes!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaLeafSpan {
+    pub first_key: DbKey,
+    pub last_key: DbKey,
+    pub page_ref: PageRef,
+}
+
+/// Persistent 256-bucket sorted overlay of newly written `physical_root` `L0` leaves since
+/// `LeafDirectory::snapshot_gen`.
+///
+/// - Each bucket `b` (`0..=255`) stores disjoint, strictly ascending `[first_key, last_key]` spans
+///   sharing `fanout_bucket_for_key == Some(b)`.
+/// - CoW per bucket across checkpoints: untouched buckets share their `Arc<Vec<DeltaLeafSpan>>` in
+///   O(1), while retired `page_ref.id`s are unconditionally pruned so no retired leaf is ever
+///   returned.
+/// - Strictly bounded by `MAX_DELTA_LEAF_SPANS` (`250_000` spans ≈ `30–36 MiB`).
+#[derive(Clone, Debug)]
+pub struct DeltaLeafOverlay {
+    buckets: Box<[Option<Arc<Vec<DeltaLeafSpan>>>; 256]>,
+    span_count: usize,
+}
+
+impl Default for DeltaLeafOverlay {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl DeltaLeafOverlay {
+    pub fn empty() -> Self {
+        Self {
+            buckets: Box::new(std::array::from_fn(|_| None)),
+            span_count: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.span_count
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.span_count == 0
+    }
+
+    /// Binary-search `buckets[first_byte]` for a live delta leaf covering `key`.
+    #[inline]
+    pub fn lookup_key(&self, key: &DbKey) -> Option<PageRef> {
+        if self.span_count == 0 {
+            return None;
+        }
+        let b = fanout_bucket_for_key(key)?;
+        let bucket = self.buckets[b as usize].as_deref()?;
+        let pos = bucket.partition_point(|s| s.first_key <= *key);
+        if pos == 0 {
+            return None;
+        }
+        let span = &bucket[pos - 1];
+        if *key <= span.last_key {
+            Some(span.page_ref)
+        } else {
+            None
+        }
+    }
+
+    /// Produce the next persistent [`DeltaLeafOverlay`] for a checkpoint by:
+    /// 1. Unconditionally pruning every existing span whose `page_ref.id` is in
+    ///    `retired_physical_pages` (regardless of `LeafDirectory::max_page_id`), AND
+    /// 2. Merging valid single-bucket `new_spans` up to `max_spans` while enforcing strict
+    ///    non-overlapping sorted order per bucket.
+    ///
+    /// Returns `None` if the overlay is unchanged (caller reuses its existing `Option<Arc<Self>>`).
+    pub fn advance(
+        prev: Option<&Arc<Self>>,
+        retired_physical_pages: &[PageId],
+        new_spans: &[DeltaLeafSpan],
+        max_spans: usize,
+    ) -> Option<Option<Arc<Self>>> {
+        let prev_empty = prev.is_none_or(|d| d.is_empty());
+        if prev_empty && new_spans.is_empty() {
+            return None;
+        }
+        if retired_physical_pages.is_empty() && new_spans.is_empty() {
+            return None;
+        }
+
+        let retired_set: HashSet<PageId, FastBuildHasher> =
+            if !prev_empty && !retired_physical_pages.is_empty() {
+                let mut set =
+                    HashSet::with_capacity_and_hasher(retired_physical_pages.len(), FastBuildHasher);
+                for &pid in retired_physical_pages {
+                    set.insert(pid);
+                }
+                set
+            } else {
+                HashSet::with_hasher(FastBuildHasher)
+            };
+
+        // Pass 1 (M58 P2-6 fix): Compute pruned count & remaining add budget BEFORE copying
+        // `new_spans` into per-bucket staging vectors so a full overlay (`remaining_add_budget == 0`)
+        // allocates ZERO staging memory while still unconditionally pruning every retired PageId!
+        let mut bucket_needs_prune = [false; 256];
+        let mut pruned_total = 0usize;
+        let mut any_pruned = false;
+        if let Some(prev_overlay) = prev {
+            for (existing_opt, needs_prune) in prev_overlay
+                .buckets
+                .iter()
+                .zip(bucket_needs_prune.iter_mut())
+            {
+                if let Some(existing) = existing_opt.as_deref() {
+                    if retired_set.is_empty() {
+                        pruned_total += existing.len();
+                    } else {
+                        let mut kept = 0usize;
+                        for s in existing {
+                            if !retired_set.contains(&s.page_ref.id) {
+                                kept += 1;
+                            }
+                        }
+                        if kept < existing.len() {
+                            *needs_prune = true;
+                            any_pruned = true;
+                        }
+                        pruned_total += kept;
+                    }
+                }
+            }
+        }
+
+        let remaining_add_budget = max_spans.saturating_sub(pruned_total);
+        let mut new_by_bucket: [Vec<DeltaLeafSpan>; 256] = std::array::from_fn(|_| Vec::new());
+        let mut new_valid_total = 0usize;
+        if remaining_add_budget > 0 {
+            for &span in new_spans {
+                if new_valid_total >= remaining_add_budget {
+                    break;
+                }
+                if span.first_key > span.last_key {
+                    continue;
+                }
+                if let (Some(b_lo), Some(b_hi)) = (
+                    fanout_bucket_for_key(&span.first_key),
+                    fanout_bucket_for_key(&span.last_key),
+                ) && b_lo == b_hi
+                {
+                    new_by_bucket[b_lo as usize].push(span);
+                    new_valid_total += 1;
+                }
+            }
+        }
+
+        if !any_pruned && new_valid_total == 0 {
+            return None;
+        }
+
+        let mut next_buckets: Box<[Option<Arc<Vec<DeltaLeafSpan>>>; 256]> = match prev {
+            Some(prev_overlay) => prev_overlay.buckets.clone(),
+            None => Box::new(std::array::from_fn(|_| None)),
+        };
+        let mut total_spans = 0usize;
+
+        for b in 0..256 {
+            let add_slice = &new_by_bucket[b];
+            let add_len = add_slice.len();
+
+            if !bucket_needs_prune[b] && add_len == 0 {
+                if let Some(existing) = next_buckets[b].as_deref() {
+                    total_spans += existing.len();
+                }
+                continue;
+            }
+
+            let mut merged = Vec::with_capacity(
+                next_buckets[b].as_deref().map_or(0, Vec::len) + add_len,
+            );
+            if let Some(existing) = next_buckets[b].as_deref() {
+                for &s in existing {
+                    if !retired_set.contains(&s.page_ref.id) {
+                        merged.push(s);
+                    }
+                }
+            }
+            merged.extend_from_slice(add_slice);
+
+            if merged.is_empty() {
+                next_buckets[b] = None;
+                continue;
+            }
+
+            merged.sort_unstable_by(|a, b| {
+                a.first_key
+                    .cmp(&b.first_key)
+                    .then_with(|| b.page_ref.birth_generation.cmp(&a.page_ref.birth_generation))
+            });
+
+            // Defensive non-overlap invariant guard: live B+ tree leaves are strictly disjoint.
+            // If two spans overlap, keep strictly the newer birth_generation (or drop both on
+            // equal birth_generation to fail closed).
+            let mut clean: Vec<DeltaLeafSpan> = Vec::with_capacity(merged.len());
+            for span in merged {
+                if let Some(last) = clean.last().copied()
+                    && span.first_key <= last.last_key
+                {
+                    if span.page_ref.birth_generation > last.page_ref.birth_generation {
+                        clean.pop();
+                        clean.push(span);
+                    } else if span.page_ref.birth_generation == last.page_ref.birth_generation {
+                        clean.pop();
+                    }
+                    continue;
+                }
+                clean.push(span);
+            }
+
+            if clean.is_empty() {
+                next_buckets[b] = None;
+            } else {
+                total_spans += clean.len();
+                next_buckets[b] = Some(Arc::new(clean));
+            }
+        }
+
+        if total_spans == 0 {
+            Some(None)
+        } else {
+            Some(Some(Arc::new(Self {
+                buckets: next_buckets,
+                span_count: total_spans,
+            })))
+        }
+    }
+}
+
+/// MVCC-consistent descriptor attached to each [`crate::ring::Published`] snapshot, binding a
+/// [`LeafDirectory`], its [`RetiredLeafSet`], and its Milestone 58-C1 [`DeltaLeafOverlay`]
+/// strictly to the exact `(bound_physical_root, bound_disk_gen)` they describe.
 #[derive(Clone, Debug)]
 pub struct PublishedLeafDir {
     pub dir: Arc<LeafDirectory>,
     pub retired: Arc<RetiredLeafSet>,
+    pub delta: Option<Arc<DeltaLeafOverlay>>,
     bound_physical_root: PageRef,
+    bound_disk_gen: u64,
 }
 
 impl PublishedLeafDir {
     #[inline]
     pub(crate) fn new(dir: Arc<LeafDirectory>) -> Self {
         let bound_physical_root = dir.base_physical_root();
+        let bound_disk_gen = dir.snapshot_gen();
         Self {
             dir,
             retired: Arc::new(RetiredLeafSet::empty()),
+            delta: None,
             bound_physical_root,
+            bound_disk_gen,
         }
     }
 
-    /// Exact `physical_root` `PageRef` to which `(dir, retired)` is mathematically bound.
+    /// Exact `physical_root` `PageRef` to which `(dir, retired, delta)` is mathematically bound.
     #[inline]
     pub fn bound_physical_root(&self) -> PageRef {
         self.bound_physical_root
+    }
+
+    /// Exact durable `disk.generation` to which `(dir, retired, delta)` is mathematically bound.
+    /// Every live leaf in `dir` (unretired) or `delta` satisfies `birth_generation <= bound_disk_gen`.
+    #[inline]
+    pub fn bound_disk_gen(&self) -> u64 {
+        self.bound_disk_gen
+    }
+
+    /// Number of newly-written live leaf spans currently indexed in [`DeltaLeafOverlay`].
+    #[inline]
+    pub fn delta_span_count(&self) -> usize {
+        self.delta.as_deref().map_or(0, DeltaLeafOverlay::len)
+    }
+
+    /// Snapshot telemetry including both retired leaves and active `DeltaLeafOverlay` spans.
+    #[inline]
+    pub fn stats(&self) -> LeafDirStats {
+        self.dir
+            .stats_with_delta(self.retired.len(), self.delta_span_count())
     }
 
     /// Compute the next MVCC [`PublishedLeafDir`] after a checkpoint (pure, lock-free so callers
@@ -317,40 +584,58 @@ impl PublishedLeafDir {
         new_disk_gen: u64,
         new_physical_root: PageRef,
         retired_physical_pages: &[PageId],
+        new_leaf_spans: &[DeltaLeafSpan],
     ) -> Option<Arc<Self>> {
-        if new_disk_gen < self.dir.snapshot_gen() {
+        if new_disk_gen < self.bound_disk_gen || new_disk_gen < self.dir.snapshot_gen() {
             return None;
         }
-        match self.retired.advance(
+        let next_retired = match self.retired.advance(
             retired_physical_pages,
             self.dir.max_page_id(),
             MAX_RETIRED_LEAVES,
         ) {
-            RetireUpdate::Unchanged => Some(Arc::new(Self {
-                dir: Arc::clone(&self.dir),
-                retired: Arc::clone(&self.retired),
-                bound_physical_root: new_physical_root,
-            })),
-            RetireUpdate::Updated(next_retired) => Some(Arc::new(Self {
-                dir: Arc::clone(&self.dir),
-                retired: next_retired,
-                bound_physical_root: new_physical_root,
-            })),
-            RetireUpdate::CapExceeded => None,
-        }
+            RetireUpdate::Unchanged => Arc::clone(&self.retired),
+            RetireUpdate::Updated(r) => r,
+            RetireUpdate::CapExceeded => return None,
+        };
+        let next_delta = match DeltaLeafOverlay::advance(
+            self.delta.as_ref(),
+            retired_physical_pages,
+            new_leaf_spans,
+            MAX_DELTA_LEAF_SPANS,
+        ) {
+            Some(updated) => updated,
+            None => self.delta.clone(),
+        };
+        Some(Arc::new(Self {
+            dir: Arc::clone(&self.dir),
+            retired: next_retired,
+            delta: next_delta,
+            bound_physical_root: new_physical_root,
+            bound_disk_gen: new_disk_gen,
+        }))
     }
 
-    /// Resolve a `FlatAccount` or `FlatStorage` key to its live, unretired `PageRef`.
+    /// Resolve a key to its live, unretired `PageRef`.
     ///
-    /// Returns `None` (caller falls back to B+ tree) if the key is not a flat key, does not map to
-    /// an indexed leaf, or its candidate leaf has been retired since `dir.snapshot_gen`.
+    /// Checks base `.lidx` first (strictly enforcing `birth_generation <= dir.snapshot_gen()` and
+    /// `!retired.contains(id)`); if absent or retired in base `.lidx`, binary-searches
+    /// `DeltaLeafOverlay::buckets[first_byte]`, strictly enforcing `birth_generation <= bound_disk_gen`.
+    ///
+    /// Returns `None` (caller falls back cleanly to authoritative B+ tree) on any miss.
     #[inline]
     pub fn lookup_live_key(&self, key: &DbKey) -> Option<PageRef> {
-        let pref = self.dir.lookup_key(key)?;
-        if pref.id > u32::MAX as u64 || self.retired.contains(pref.id as u32) {
-            return None;
+        if let Some(pref) = self.dir.lookup_key(key)
+            && pref.id <= u32::MAX as u64
+            && pref.birth_generation <= self.dir.snapshot_gen()
+            && !self.retired.contains(pref.id as u32)
+        {
+            return Some(pref);
         }
-        Some(pref)
+        self.delta
+            .as_deref()
+            .and_then(|d| d.lookup_key(key))
+            .filter(|pref| pref.birth_generation <= self.bound_disk_gen)
     }
 }
 
@@ -365,6 +650,7 @@ pub struct LeafDirStats {
     pub memory_bytes: usize,
     pub snapshot_gen: u64,
     pub retired_leaves: usize,
+    pub delta_spans: usize,
     pub hits: u64,
     pub fallbacks: u64,
     pub disk_reads: u64,
@@ -476,6 +762,11 @@ impl LeafDirectory {
 
     /// Snapshot current telemetry and table shape statistics.
     pub fn stats(&self, retired_leaves: usize) -> LeafDirStats {
+        self.stats_with_delta(retired_leaves, 0)
+    }
+
+    /// Snapshot current telemetry including active `DeltaLeafOverlay` span count.
+    pub fn stats_with_delta(&self, retired_leaves: usize, delta_spans: usize) -> LeafDirStats {
         LeafDirStats {
             leaf_count: self.total_leaf_count,
             base_entries: self.base_entries.len(),
@@ -485,6 +776,7 @@ impl LeafDirectory {
             memory_bytes: self.memory_bytes(),
             snapshot_gen: self.identity.snapshot_gen,
             retired_leaves,
+            delta_spans,
             hits: self.hits.load(),
             fallbacks: self.fallbacks.load(),
             disk_reads: self.disk_reads.load(),

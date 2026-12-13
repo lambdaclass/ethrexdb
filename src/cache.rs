@@ -401,6 +401,9 @@ struct Shard {
     /// Dedicated protected FIFO/Clock queue for pinned upper-tree `BranchPage`s (`level >= 1`).
     /// Cold `physical_root` leaf scans (`level == 0`) NEVER evict frames from `pinned_upper`.
     pinned_upper: VecDeque<usize>,
+    /// Exact count of `level == 1` frames currently resident in `pinned_upper` (distinct from
+    /// `level_counts[1]`, which also counts `level == 1` frames that fell through to S3-FIFO).
+    pinned_level1: usize,
     /// Milestone 31: Dedicated O(1) Clock-LRU queue for Format v6 pinned `merkle_root` leaves
     /// (`level == 0`). Shares `upper_pin_cap` with `pinned_upper`, guarantees a `25%` floor
     /// (`pinned_leaf_floor`) against retired CoW branch generations (reclaiming only `level == 1`
@@ -412,6 +415,30 @@ struct Shard {
     ghost_set: HashSet<CacheKey, FastBuildHasher>,
     ghost_cap: usize,
     level_counts: [u64; 8],
+}
+
+/// Upper cache-budget threshold (`2 GiB`) below which attaching `.lidx` lowers `upper_pin_cap`
+/// from `7/8` (`87.5%`) / `1/2` (`50%`) to `3/8` (`37.5%`) so hot `L0` flat leaves get `62.5%`
+/// of cache capacity without evicting `L2+` branches or Format v6 pinned `merkle_root` leaves.
+pub const LIDX_LOWER_PIN_THRESHOLD_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+#[inline]
+fn compute_upper_pin_cap(
+    cap: usize,
+    budget_bytes: usize,
+    pin_upper_branches: bool,
+    lidx_active: bool,
+) -> usize {
+    if !pin_upper_branches || cap < 2 {
+        return 0;
+    }
+    if lidx_active && budget_bytes < LIDX_LOWER_PIN_THRESHOLD_BYTES {
+        ((cap * 3) / 8).max(1)
+    } else if budget_bytes >= 512 * 1024 * 1024 {
+        ((cap * 7) / 8).max(1)
+    } else {
+        (cap / 2).max(1)
+    }
 }
 
 impl Shard {
@@ -445,6 +472,7 @@ impl Shard {
                 small: VecDeque::with_capacity(small_cap),
                 main: VecDeque::with_capacity(main_cap),
                 pinned_upper: VecDeque::with_capacity(upper_pin_cap),
+                pinned_level1: 0,
                 pinned_leaves: VecDeque::new(),
                 upper_pin_cap,
                 pinned_leaf_floor,
@@ -467,6 +495,7 @@ impl Shard {
             small: VecDeque::new(),
             main: VecDeque::new(),
             pinned_upper: VecDeque::new(),
+            pinned_level1: 0,
             pinned_leaves: VecDeque::new(),
             upper_pin_cap,
             pinned_leaf_floor,
@@ -503,6 +532,9 @@ impl Shard {
         self.index.remove(&old.key);
         let lvl = (old.level as usize).min(7);
         self.level_counts[lvl] = self.level_counts[lvl].saturating_sub(1);
+        if old.queue == QueueKind::PinnedUpper && old.level == 1 {
+            self.pinned_level1 = self.pinned_level1.saturating_sub(1);
+        }
         self.meta[slot].queue = QueueKind::Free;
         let evicted_page = self.frames[slot].take();
         self.branches[slot] = None;
@@ -548,14 +580,24 @@ impl Shard {
     fn evict_pinned_upper(
         &mut self,
         evictions: &AtomicU64,
+        allow_evict_l2_plus: bool,
     ) -> Option<(usize, Option<Arc<AlignedPage>>)> {
         // Protect top-level branches (`level >= 2`: `FanOutPage` + L2/L3 — tiny ~1–2k pages even
         // on 500 GB Mainnet!) from EVER being evicted by `level == 1` branch churn on tight `1 GiB`
-        // configs: whenever any `level == 1` frame exists in this shard (`level_counts[1] > 0`),
-        // strictly skip `level >= 2` frames (guaranteed to terminate in `<= 4 * len` steps because
-        // every `level == 1` frame strictly decrements `freq` from `<= 3` to `0` and is evicted!).
-        let has_level1 = self.level_counts[1] > 0;
-        while let Some(slot) = self.pinned_upper.pop_front() {
+        // configs:
+        // - If `level_counts[1] > 0`, strictly skip `level >= 2` frames (guaranteed to terminate
+        //   in `<= 4 * len` steps because every `level == 1` frame decrements `freq` to `0`).
+        // - If `level_counts[1] == 0` and `!allow_evict_l2_plus` (incoming `level == 1` or
+        //   `pinned_leaf` or cap trim), refuse to evict `level >= 2` and return `None`!
+        let has_level1 = self.pinned_level1 > 0;
+        if !has_level1 && !allow_evict_l2_plus {
+            return None;
+        }
+        let mut max_steps = self.pinned_upper.len().saturating_mul(4).saturating_add(1);
+        while max_steps > 0
+            && let Some(slot) = self.pinned_upper.pop_front()
+        {
+            max_steps -= 1;
             if has_level1 && self.meta[slot].level >= 2 {
                 self.pinned_upper.push_back(slot);
                 continue;
@@ -644,51 +686,75 @@ impl Shard {
 
         // Tier 2/3: Upper-tree `BranchPage` admission (`level >= 1`).
         // Reclaims excess `pinned_leaves` above `pinned_leaf_floor` first (O(1)), then rotates
-        // old/retired `level == 1` branches inside `pinned_upper` so retired CoW branch
-        // generations can never permanently starve Format v6's `pinned_leaf_floor`!
+        // old/retired `level == 1` branches inside `pinned_upper` (NEVER evicting `level >= 2`
+        // branches to admit a `level == 1` branch — if `pinned_upper` holds only `level >= 2`
+        // at or above `upper_pin_cap`, `level == 1` falls through cleanly to S3-FIFO!).
         if level >= 1 && self.upper_pin_cap > 0 {
-            let slot_and_evicted = if self.pinned_total() >= self.upper_pin_cap {
-                if self.pinned_leaves.len() > self.pinned_leaf_floor {
-                    self.evict_pinned_leaf(evictions)
-                        .or_else(|| self.evict_pinned_upper(evictions))
-                } else {
-                    self.evict_pinned_upper(evictions)
-                        .or_else(|| self.evict_pinned_leaf(evictions))
-                }
-                .or_else(|| self.alloc_slot().map(|s| (s, None)))
-                .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
-                .or_else(|| self.evict_main(evictions))
-            } else {
-                self.alloc_slot()
-                    .map(|s| (s, None))
+            let allow_evict_l2_plus = level >= 2;
+            let can_pin_upper = self.pinned_total() < self.upper_pin_cap
+                || allow_evict_l2_plus
+                || self.pinned_level1 > 0
+                || self.pinned_leaves.len() > self.pinned_leaf_floor;
+            if can_pin_upper {
+                let slot_and_evicted = if self.pinned_total() >= self.upper_pin_cap {
+                    if self.pinned_leaves.len() > self.pinned_leaf_floor {
+                        self.evict_pinned_leaf(evictions)
+                            .or_else(|| self.evict_pinned_upper(evictions, allow_evict_l2_plus))
+                    } else {
+                        self.evict_pinned_upper(evictions, allow_evict_l2_plus)
+                            .or_else(|| {
+                                if allow_evict_l2_plus {
+                                    self.evict_pinned_leaf(evictions)
+                                } else {
+                                    None
+                                }
+                            })
+                    }
+                    .or_else(|| self.alloc_slot().map(|s| (s, None)))
                     .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
                     .or_else(|| self.evict_main(evictions))
-                    .or_else(|| {
-                        if self.pinned_leaves.len() > self.pinned_leaf_floor {
-                            self.evict_pinned_leaf(evictions)
-                                .or_else(|| self.evict_pinned_upper(evictions))
-                        } else {
-                            self.evict_pinned_upper(evictions)
-                                .or_else(|| self.evict_pinned_leaf(evictions))
-                        }
-                    })
-            };
-            let Some((slot, evicted_page)) = slot_and_evicted else {
+                } else {
+                    self.alloc_slot()
+                        .map(|s| (s, None))
+                        .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
+                        .or_else(|| self.evict_main(evictions))
+                        .or_else(|| {
+                            if self.pinned_leaves.len() > self.pinned_leaf_floor {
+                                self.evict_pinned_leaf(evictions).or_else(|| {
+                                    self.evict_pinned_upper(evictions, allow_evict_l2_plus)
+                                })
+                            } else {
+                                self.evict_pinned_upper(evictions, allow_evict_l2_plus)
+                                    .or_else(|| {
+                                        if allow_evict_l2_plus {
+                                            self.evict_pinned_leaf(evictions)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                            }
+                        })
+                };
+                if let Some((slot, evicted_page)) = slot_and_evicted {
+                    self.frames[slot] = Some(page);
+                    self.branches[slot] = parsed_branch;
+                    self.freqs[slot].store(3, Ordering::Relaxed);
+                    self.meta[slot] = FrameMeta {
+                        key,
+                        level,
+                        queue: QueueKind::PinnedUpper,
+                    };
+                    self.pinned_upper.push_back(slot);
+                    if level == 1 {
+                        self.pinned_level1 += 1;
+                    }
+                    self.index.insert(key, slot);
+                    let lvl = (level as usize).min(7);
+                    self.level_counts[lvl] += 1;
+                    return evicted_page;
+                }
                 return Some(page);
-            };
-            self.frames[slot] = Some(page);
-            self.branches[slot] = parsed_branch;
-            self.freqs[slot].store(3, Ordering::Relaxed);
-            self.meta[slot] = FrameMeta {
-                key,
-                level,
-                queue: QueueKind::PinnedUpper,
-            };
-            self.pinned_upper.push_back(slot);
-            self.index.insert(key, slot);
-            let lvl = (level as usize).min(7);
-            self.level_counts[lvl] += 1;
-            return evicted_page;
+            }
         }
 
         // Tier 1: Format v6 pinned `merkle_root` leaf (`level == 0, pinned_leaf == true`).
@@ -697,14 +763,14 @@ impl Shard {
         // (NEVER evicting `level >= 2` branches!).
         if level == 0 && pinned_leaf && self.upper_pin_cap > 0 {
             let can_reclaim_l1 =
-                self.pinned_leaves.len() < self.pinned_leaf_floor && self.level_counts[1] > 0;
+                self.pinned_leaves.len() < self.pinned_leaf_floor && self.pinned_level1 > 0;
             let can_pin = self.pinned_total() < self.upper_pin_cap
                 || !self.pinned_leaves.is_empty()
                 || can_reclaim_l1;
             if can_pin {
                 let slot_and_evicted = if self.pinned_total() >= self.upper_pin_cap {
                     if can_reclaim_l1 {
-                        self.evict_pinned_upper(evictions)
+                        self.evict_pinned_upper(evictions, false)
                             .or_else(|| self.evict_pinned_leaf(evictions))
                     } else {
                         self.evict_pinned_leaf(evictions)
@@ -746,9 +812,11 @@ impl Shard {
 
         // S3-FIFO invariant (SOSP '23): NEVER evict a resident frame while free capacity remains!
         // Only once the shard reaches 100% occupancy (`alloc_slot()` returns `None`) do we evict
-        // from `small` (whenever `small.len() >= eff_small_cap`) or `main`.
+        // from excess `level == 1` pinned branches (if `upper_pin_cap` was lowered), `small`, or `main`.
         let slot_and_evicted = if let Some(free) = self.alloc_slot() {
             Some((free, None))
+        } else if self.pinned_total() > self.upper_pin_cap && self.pinned_level1 > 0 {
+            self.evict_pinned_upper(evictions, false)
         } else if target_main {
             if self.main.len() >= eff_main_cap {
                 self.evict_main(evictions)
@@ -787,11 +855,46 @@ impl Shard {
         evicted_page
     }
 
+    fn set_upper_pin_cap(
+        &mut self,
+        new_upper_pin_cap: usize,
+        evictions: &AtomicU64,
+        recycled: &mut Vec<Arc<AlignedPage>>,
+    ) {
+        self.upper_pin_cap = new_upper_pin_cap;
+        self.pinned_leaf_floor = new_upper_pin_cap / 4;
+        // When lowering `upper_pin_cap` (e.g. `.lidx` attached on `< 2 GiB` cache), immediately
+        // reclaim excess `level == 1` branches (and excess `pinned_leaves` above floor) while
+        // NEVER evicting `level >= 2` upper-tree branches.
+        while self.pinned_total() > self.upper_pin_cap {
+            if self.pinned_level1 > 0
+                && let Some((slot, evicted_page)) = self.evict_pinned_upper(evictions, false)
+            {
+                self.free_slots.push(slot);
+                if let Some(page) = evicted_page {
+                    recycled.push(page);
+                }
+                continue;
+            }
+            if self.pinned_leaves.len() > self.pinned_leaf_floor
+                && let Some((slot, evicted_page)) = self.evict_pinned_leaf(evictions)
+            {
+                self.free_slots.push(slot);
+                if let Some(page) = evicted_page {
+                    recycled.push(page);
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
     fn clear(&mut self, pool: &PageFramePool, preserve_slots: bool) {
         self.index.clear();
         self.small.clear();
         self.main.clear();
         self.pinned_upper.clear();
+        self.pinned_level1 = 0;
         self.pinned_leaves.clear();
         self.ghost_queue.clear();
         self.ghost_set.clear();
@@ -858,6 +961,7 @@ pub struct S3FifoPageCache {
     budget_bytes: usize,
     capacity_frames: usize,
     pin_upper_branches: bool,
+    lidx_active: AtomicBool,
     hits: StripedCounter,
     misses: StripedCounter,
     evictions: AtomicU64,
@@ -897,6 +1001,7 @@ impl S3FifoPageCache {
                 budget_bytes: cache_bytes,
                 capacity_frames: 0,
                 pin_upper_branches,
+                lidx_active: AtomicBool::new(false),
                 hits: StripedCounter::new(),
                 misses: StripedCounter::new(),
                 evictions: AtomicU64::new(0),
@@ -924,21 +1029,12 @@ impl S3FifoPageCache {
         // branch frames (`~877 MiB`, pinning virtually all touched Format v4 branches!) while
         // still protecting `12.5%` (`~125 MiB` = `30.6k` frames) for hot leaves — and unused pin
         // slots remain 100% available to leaf pages (zero wasted RAM). Caches `< 512 MiB` keep `50%`.
-        let high_pin_ratio = cache_bytes >= 512 * 1024 * 1024;
         let base = total_frames / shard_count;
         let rem = total_frames % shard_count;
         let mut shards = Vec::with_capacity(shard_count);
         for i in 0..shard_count {
             let cap = base + usize::from(i < rem);
-            let upper_pin_cap = if pin_upper_branches && cap >= 2 {
-                if high_pin_ratio {
-                    ((cap * 7) / 8).max(1)
-                } else {
-                    (cap / 2).max(1)
-                }
-            } else {
-                0
-            };
+            let upper_pin_cap = compute_upper_pin_cap(cap, cache_bytes, pin_upper_branches, false);
             shards.push(RwLock::new(Shard::new(
                 cap,
                 upper_pin_cap,
@@ -969,6 +1065,7 @@ impl S3FifoPageCache {
             budget_bytes: cache_bytes,
             capacity_frames: total_frames,
             pin_upper_branches,
+            lidx_active: AtomicBool::new(false),
             hits: StripedCounter::new(),
             misses: StripedCounter::new(),
             evictions: AtomicU64::new(0),
@@ -1008,6 +1105,57 @@ impl S3FifoPageCache {
     #[inline]
     pub fn pin_upper_branches(&self) -> bool {
         self.pin_upper_branches
+    }
+
+    /// Lock-free atomic update of the desired `.lidx` policy flag (safe to call while holding
+    /// `pub_lock` without taking any shard locks!). Returns `true` iff the state changed and
+    /// [`Self::apply_lidx_policy`] should be called after releasing `pub_lock`.
+    #[inline]
+    pub fn set_lidx_desired(&self, active: bool) -> bool {
+        self.lidx_active.swap(active, Ordering::AcqRel) != active
+    }
+
+    /// Apply the latest `lidx_active` policy across shards (MUST be called WITHOUT holding
+    /// `pub_lock` to avoid lock-order inversion with callbacks holding shard read locks!).
+    pub fn apply_lidx_policy(&self) {
+        if self.shards.is_empty()
+            || !self.pin_upper_branches
+            || self.budget_bytes >= LIDX_LOWER_PIN_THRESHOLD_BYTES
+        {
+            return;
+        }
+        let mut recycled = Vec::new();
+        for shard_lock in &self.shards {
+            let mut shard = shard_lock.write().unwrap();
+            let current_active = self.lidx_active.load(Ordering::Acquire);
+            let new_cap = compute_upper_pin_cap(
+                shard.cap,
+                self.budget_bytes,
+                self.pin_upper_branches,
+                current_active,
+            );
+            shard.set_upper_pin_cap(new_cap, &self.evictions, &mut recycled);
+        }
+        for page in recycled {
+            self.frame_pool.push(page);
+        }
+    }
+
+    /// Milestone 58-C3: Dynamically adjust `upper_pin_cap` when `.lidx` attaches or detaches.
+    ///
+    /// On `< 2 GiB` caches, attaching `.lidx` lowers `upper_pin_cap` from `7/8` (`87.5%`) / `1/2`
+    /// (`50%`) to `3/8` (`37.5%`), tripling hot `L0` flat-leaf cache capacity while keeping all
+    /// `L2+` branches and hot Format v6 `merkle_root` leaves pinned. Detaching `.lidx` (e.g. on
+    /// compaction or `clear_leaf_directory`) restores the full default `upper_pin_cap`.
+    pub fn set_lidx_active(&self, active: bool) {
+        if self.set_lidx_desired(active) {
+            self.apply_lidx_policy();
+        }
+    }
+
+    #[inline]
+    pub fn is_lidx_active(&self) -> bool {
+        self.lidx_active.load(Ordering::Acquire)
     }
 
     /// Aggregate maximum number of frames protected for upper-tree `BranchPage`s (`level >= 1`)

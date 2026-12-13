@@ -1383,7 +1383,7 @@ impl V2WorkerPool {
             (self.num_workers * 3).max(24)
         };
         let max_promote_storage = if promote_storage {
-            (self.num_workers * 2).max(24)
+            self.num_workers
         } else {
             0
         };
@@ -2300,7 +2300,18 @@ impl DbInner {
             Option<(u64, SubtreeSummary)>,
             FastBuildHasher,
         > = HashMap::with_hasher(FastBuildHasher);
+        let mut coloc_state_updates: HashMap<
+            CompactAnchorPrefix,
+            Option<SubtreeSummary>,
+            FastBuildHasher,
+        > = HashMap::with_hasher(FastBuildHasher);
+        let mut coloc_storage_updates: HashMap<
+            (AccountHash, CompactAnchorPrefix),
+            Option<(u64, SubtreeSummary)>,
+            FastBuildHasher,
+        > = HashMap::with_hasher(FastBuildHasher);
         let track_deep = base_cache.deep.is_some();
+        let track_coloc = base_cache.deep.as_ref().is_some_and(|d| d.coloc_enabled());
 
         for ov in sealed_overlays {
             if !ov.state_anchors_l3.is_empty() {
@@ -2322,16 +2333,43 @@ impl DbInner {
                     d5_updates.insert(b5, val_opt.clone());
                 }
             }
+            if track_coloc {
+                for (&prefix, val_opt) in &ov.state_anchors_colocated {
+                    coloc_state_updates.insert(prefix, val_opt.clone());
+                }
+            }
             if track_deep {
-                if !ov.wiped_owners.is_empty() {
+                let has_deleted_accts = ov.accounts.values().any(Option::is_none);
+                if !ov.wiped_owners.is_empty() || has_deleted_accts {
                     for &owner in ov.wiped_owners.keys() {
                         wiped_owners.insert(owner);
                     }
-                    storage_updates.retain(|(acct, _), _| !ov.wiped_owners.contains_key(acct));
+                    if has_deleted_accts {
+                        for (&acct, row) in &ov.accounts {
+                            if row.is_none() {
+                                wiped_owners.insert(acct);
+                            }
+                        }
+                    }
+                    storage_updates.retain(|(acct, _), _| {
+                        !ov.wiped_owners.contains_key(acct)
+                            && !matches!(ov.accounts.get(acct), Some(None))
+                    });
+                    if track_coloc {
+                        coloc_storage_updates.retain(|(acct, _), _| {
+                            !ov.wiped_owners.contains_key(acct)
+                                && !matches!(ov.accounts.get(acct), Some(None))
+                        });
+                    }
                 }
                 for (&(acct, prefix), val_opt) in &ov.storage_anchors {
                     if prefix.len() < MAX_ADAPTIVE_DEPTH {
                         storage_updates.insert((acct, prefix), val_opt.clone());
+                    }
+                }
+                if track_coloc {
+                    for (&(acct, prefix), val_opt) in &ov.storage_anchors_colocated {
+                        coloc_storage_updates.insert((acct, prefix), val_opt.clone());
                     }
                 }
             }
@@ -2341,13 +2379,19 @@ impl DbInner {
         let flat_d5: Vec<(u32, Option<SubtreeSummary>)> = d5_updates.into_iter().collect();
         let flat_stor: Vec<crate::merkle_v2::StorageAnchorUpdate> =
             storage_updates.into_iter().collect();
-        let new_arc = Arc::new(base_cache.with_checkpoint_updates(
+        let flat_coloc_state: Vec<(CompactAnchorPrefix, Option<SubtreeSummary>)> =
+            coloc_state_updates.into_iter().collect();
+        let flat_coloc_stor: Vec<crate::merkle_v2::StorageAnchorUpdate> =
+            coloc_storage_updates.into_iter().collect();
+        let new_arc = Arc::new(base_cache.with_checkpoint_updates_coloc(
             new_root,
             &flat_l3,
             &flat_d4,
             &flat_d5,
             &wiped_owners,
             &flat_stor,
+            &flat_coloc_state,
+            &flat_coloc_stor,
         ));
         {
             let _w = self
@@ -2403,7 +2447,17 @@ impl DbInner {
         // anchors + 2-bit `StorageAnchorLoc` `FlatAccount` hints into `physical_root` and strictly
         // upper anchors into `merkle_root` via `fold_overlays_for_checkpoint_v6`.
         let compact_v5 = self.format_major >= FORMAT_MAJOR_V5;
-        let (_wiped_owners, new_physical_root, new_merkle_root, mut all_dirty_pages, all_retired_pages, flat_retired_len, metrics, merkle_dirty_start) =
+        let (
+            _wiped_owners,
+            new_physical_root,
+            new_merkle_root,
+            mut all_dirty_pages,
+            all_retired_pages,
+            flat_retired_len,
+            flat_new_leaf_spans,
+            metrics,
+            merkle_dirty_start,
+        ) =
             if self.format_major >= FORMAT_MAJOR_V4 {
                 let (wiped_owners, flat_ops, merkle_ops) = if self.format_major >= FORMAT_MAJOR_V6 {
                     fold_overlays_for_checkpoint_v6(&sealed_overlays)
@@ -2463,6 +2517,7 @@ impl DbInner {
                         new_root: base_disk.physical_root,
                         dirty_pages: Vec::new(),
                         retired_pages: Vec::new(),
+                        new_leaf_spans: Vec::new(),
                         metrics: MutationMetrics::default(),
                     }
                 };
@@ -2485,6 +2540,7 @@ impl DbInner {
                         new_root: base_disk.merkle_root,
                         dirty_pages: Vec::new(),
                         retired_pages: Vec::new(),
+                        new_leaf_spans: Vec::new(),
                         metrics: MutationMetrics::default(),
                     }
                 };
@@ -2514,6 +2570,7 @@ impl DbInner {
                     dirty,
                     retired,
                     flat_retired_len,
+                    flat_out.new_leaf_spans,
                     combined_metrics,
                     merkle_start,
                 )
@@ -2552,6 +2609,7 @@ impl DbInner {
                     tree_out.dirty_pages,
                     tree_out.retired_pages,
                     flat_retired_len,
+                    tree_out.new_leaf_spans,
                     tree_out.metrics,
                     n_dirty,
                 )
@@ -2819,9 +2877,10 @@ impl DbInner {
                 new_disk.generation,
                 new_disk.physical_root,
                 &all_retired_pages[..flat_retired_len],
+                &flat_new_leaf_spans,
             )
         });
-        {
+        let lidx_changed = {
             let _pub_guard = self.lock_pub()?;
             let mut coord = self.lock_coord()?;
             for &h in &persisted {
@@ -2841,17 +2900,22 @@ impl DbInner {
             {
                 coord.pending_sync_auto_seal = None;
             }
-            self.ring.rebase_after_checkpoint(
+            let has_lidx = self.ring.rebase_after_checkpoint(
                 Arc::clone(&new_disk),
                 sealed_overlays.len(),
                 prev_lidx.as_ref(),
                 precomputed_lidx,
             );
+            let changed = self.cache.set_lidx_desired(has_lidx);
             if coord.pending_sync_auto_seal.is_none() {
                 coord.last_error = None;
             }
             coord.paused_on_error = None;
             self.caller_cvar.notify_all();
+            changed
+        };
+        if lidx_changed {
+            self.cache.apply_lidx_policy();
         }
 
         Ok(receipt)
@@ -3254,9 +3318,13 @@ impl DbInner {
             *lm = compact_metrics;
         }
 
-        {
+        let lidx_changed = {
             let _pub_guard = self.lock_pub()?;
             self.ring.replace_disk_version(Arc::clone(&new_disk));
+            self.cache.set_lidx_desired(false)
+        };
+        if lidx_changed {
+            self.cache.apply_lidx_policy();
         }
         let _ = self.store.truncate_len(safe_truncate);
 
@@ -4926,6 +4994,7 @@ impl Database {
                     let ram_mb = dir.memory_bytes() as f64 / (1024.0 * 1024.0);
                     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     ring.set_leaf_dir(Some(Arc::new(PublishedLeafDir::new(Arc::new(dir)))));
+                    cache.set_lidx_active(true);
                     eprintln!(
                         "[ethrexdb] lidx_loaded=true path={} leaves={} multi_owners={} ram_mb={:.2} load_ms={:.2}",
                         lidx_path.display(),
@@ -5044,6 +5113,7 @@ impl Database {
             jump_table,
             merkle_jump_table,
             v2_anchors,
+            v2_pool: self.inner.v2_pool.as_ref().map(Arc::downgrade),
             format_major: self.inner.format_major,
             _lease: Arc::clone(&self.inner.lease),
         })
@@ -5299,11 +5369,15 @@ impl Database {
         )?;
         let stats = dir.stats(0);
         let attached = Arc::new(PublishedLeafDir::new(Arc::new(dir)));
-        {
+        let lidx_changed = {
             let _pub_guard = self.inner.lock_pub()?;
             self.inner.ring.set_leaf_dir(Some(attached));
-        }
+            self.inner.cache.set_lidx_desired(true)
+        };
         drop(ckpt);
+        if lidx_changed {
+            self.inner.cache.apply_lidx_policy();
+        }
         Ok(stats)
     }
 
@@ -5348,11 +5422,15 @@ impl Database {
             Some(dir) => {
                 let stats = dir.stats(0);
                 let attached = Arc::new(PublishedLeafDir::new(Arc::new(dir)));
-                {
+                let lidx_changed = {
                     let _pub_guard = self.inner.lock_pub()?;
                     self.inner.ring.set_leaf_dir(Some(attached));
-                }
+                    self.inner.cache.set_lidx_desired(true)
+                };
                 drop(ckpt);
+                if lidx_changed {
+                    self.inner.cache.apply_lidx_policy();
+                }
                 Ok(Some(stats))
             }
             None => {
@@ -5364,8 +5442,14 @@ impl Database {
 
     /// Detach any active [`LeafDirectory`] (freeing its RAM once active snapshots drop).
     pub fn clear_leaf_directory(&self) {
-        if let Ok(_pub_guard) = self.inner.lock_pub() {
+        let lidx_changed = if let Ok(_pub_guard) = self.inner.lock_pub() {
             self.inner.ring.set_leaf_dir(None);
+            self.inner.cache.set_lidx_desired(false)
+        } else {
+            false
+        };
+        if lidx_changed {
+            self.inner.cache.apply_lidx_policy();
         }
     }
 
@@ -5376,7 +5460,7 @@ impl Database {
             .load()
             .lidx
             .as_ref()
-            .map(|pld| pld.dir.stats(pld.retired.len()))
+            .map(|pld| pld.stats())
     }
 
     /// Return the per-shard Ribbon row counts for the active `StorageSlotFilter` (`None` if
@@ -5887,6 +5971,7 @@ impl Database {
                         jump_table,
                         merkle_jump_table,
                         v2_anchors,
+                        v2_pool: self.inner.v2_pool.as_ref().map(Arc::downgrade),
                         format_major: self.inner.format_major,
                         _lease: Arc::clone(&self.inner.lease),
                     };
@@ -6215,6 +6300,7 @@ impl Database {
                         jump_table,
                         merkle_jump_table,
                         v2_anchors,
+                        v2_pool: self.inner.v2_pool.as_ref().map(Arc::downgrade),
                         format_major: self.inner.format_major,
                         _lease: Arc::clone(&self.inner.lease),
                     };
@@ -8274,6 +8360,11 @@ impl Database {
         self.inner.cache.stats()
     }
 
+    /// Aggregate upper-branch + Format v6 pinned-leaf capacity frames in `S3FifoPageCache`.
+    pub fn cache_upper_pin_capacity_frames(&self) -> usize {
+        self.inner.cache.upper_pin_capacity_frames()
+    }
+
     /// Current sharded pre-allocated / recycled `PageFramePool` statistics.
     pub fn page_frame_pool_stats(&self) -> PageFramePoolStats {
         self.inner.cache.frame_pool_stats()
@@ -8430,6 +8521,9 @@ pub struct ReadSnapshot {
     jump_table: Option<Arc<PrefixJumpTable>>,
     merkle_jump_table: Option<Arc<PrefixJumpTable>>,
     v2_anchors: Option<Arc<V2StateAnchorCache>>,
+    /// Weak reference to `V2WorkerPool` (prevents background prefetch jobs capturing a
+    /// `ReadSnapshot` from ever dropping the last `Arc<V2WorkerPool>` and self-joining!).
+    v2_pool: Option<Weak<V2WorkerPool>>,
     format_major: u16,
     _lease: Arc<StoreLease>,
 }
@@ -9569,119 +9663,123 @@ impl ReadSnapshot {
         let mut stats = TraversalStats::default();
         if !disk_keys.is_empty() {
             let mut fast_wave_ok = false;
-            if self.published.lidx.is_none()
-                && disk_keys.len() >= 32
-                && self.cache.capacity_frames() > 0
-            {
-                let phys_root = self.published.disk.physical_root;
-                let next_id = self.published.disk.next_id;
+            if disk_keys.len() >= 16 && self.cache.capacity_frames() > 0 {
                 let store = self.store.as_ref();
-                if let Ok(leaf_opts) = tree::collect_keys_leaves_frontier(
-                    phys_root,
-                    next_id,
+                let v2_pool_arc = self.v2_pool.as_ref().and_then(Weak::upgrade);
+                if let Ok((leaf_opts, fetched)) = collect_and_admit_keys_leaves_with_count_on_pool(
+                    self,
+                    v2_pool_arc.as_deref(),
                     &disk_keys,
-                    store,
-                    &self.cache,
-                    self.jump_table.as_deref(),
                 ) {
-                    let unique_leaves: Vec<PageRef> = leaf_opts.iter().flatten().copied().collect();
-                    if let Ok(fetched) =
-                        tree::admit_missing_leaves(next_id, unique_leaves, store, &self.cache)
-                    {
-                        stats.pages_fetched += fetched as u64;
-                        if fetched > 0 {
-                            stats.dependent_rounds += 1;
-                            stats.cache_misses += fetched as u64;
-                            stats.level_misses[0] += fetched as u32;
-                        }
-                        let instance_id = store.instance_id();
-                        let mut fallback_needed = false;
-                        for (disk_idx, &lref_opt) in leaf_opts.iter().enumerate() {
-                            let Some(lref) = lref_opt else {
-                                if is_acct_idx[disk_idx] {
-                                    let acct = acct_at_idx[disk_idx];
-                                    if row_cache_on {
-                                        self.row_cache.insert_owner_gen(disk_gen, acct, None);
-                                        self.row_cache.insert_account(disk_gen, acct, None);
-                                    }
-                                    decoded_disk[disk_idx] = DecodedDiskItem::Account(Ok(None));
-                                } else {
-                                    decoded_disk[disk_idx] = DecodedDiskItem::Slot(Ok(None));
-                                }
-                                continue;
-                            };
-                            let ckey = CacheKey {
-                                instance_id,
-                                page_id: lref.id,
-                                birth_generation: lref.birth_generation,
-                            };
-                            let key = &disk_keys[disk_idx];
+                    stats.pages_fetched += fetched as u64;
+                    if fetched > 0 {
+                        stats.dependent_rounds += 1;
+                        stats.cache_misses += fetched as u64;
+                        stats.level_misses[0] += fetched as u32;
+                    }
+                    let instance_id = store.instance_id();
+                    let mut fallback_needed = false;
+                    for (disk_idx, &lref_opt) in leaf_opts.iter().enumerate() {
+                        let Some(lref) = lref_opt else {
                             if is_acct_idx[disk_idx] {
                                 let acct = acct_at_idx[disk_idx];
-                                let hit = self.cache.get_with(ckey, |page| {
-                                    let view = KvPageView::from_verified_cached_checked(page, lref)
-                                        .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
-                                    view.get_with(key, |opt| match opt {
-                                        Some(bytes) => FlatAccountRow::decode_for_format(
-                                            bytes,
-                                            self.is_format_v6(),
-                                        )
-                                        .map(Some)
-                                        .map_err(DbError::from),
-                                        None => Ok(None),
-                                    })
-                                });
-                                let dec = match hit {
-                                    Some(res) => {
-                                        stats.cache_hits += 1;
-                                        stats.level_hits[0] += 1;
-                                        res
-                                    }
-                                    None => {
-                                        fallback_needed = true;
-                                        break;
-                                    }
-                                };
-                                if let Ok(row_loc_opt) = dec
-                                    && row_cache_on
-                                {
-                                    self.row_cache.insert_owner_gen(
-                                        disk_gen,
-                                        acct,
-                                        row_loc_opt.map(|(r, _)| r.storage_generation),
-                                    );
-                                    self.row_cache
-                                        .insert_account_with_loc(disk_gen, acct, row_loc_opt);
+                                if row_cache_on {
+                                    self.row_cache.insert_owner_gen(disk_gen, acct, None);
+                                    self.row_cache.insert_account(disk_gen, acct, None);
                                 }
-                                decoded_disk[disk_idx] =
-                                    DecodedDiskItem::Account(dec.map(|o| o.map(|(r, _)| r)));
+                                decoded_disk[disk_idx] = DecodedDiskItem::Account(Ok(None));
                             } else {
-                                let hit = self.cache.get_with(ckey, |page| {
-                                    let view = KvPageView::from_verified_cached_checked(page, lref)
-                                        .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
-                                    view.get_with(key, |opt| match opt {
-                                        Some(bytes) => {
-                                            FlatStorageRow::decode(bytes).map(Some).map_err(DbError::from)
-                                        }
-                                        None => Ok(None),
-                                    })
-                                });
-                                let dec = match hit {
-                                    Some(res) => {
-                                        stats.cache_hits += 1;
-                                        stats.level_hits[0] += 1;
-                                        res
-                                    }
-                                    None => {
-                                        fallback_needed = true;
-                                        break;
-                                    }
-                                };
-                                decoded_disk[disk_idx] = DecodedDiskItem::Slot(dec);
+                                decoded_disk[disk_idx] = DecodedDiskItem::Slot(Ok(None));
                             }
+                            continue;
+                        };
+                        let ckey = CacheKey {
+                            instance_id,
+                            page_id: lref.id,
+                            birth_generation: lref.birth_generation,
+                        };
+                        let key = &disk_keys[disk_idx];
+                        if is_acct_idx[disk_idx] {
+                            let acct = acct_at_idx[disk_idx];
+                            let hit = self.cache.get_with(ckey, |page| {
+                                let view = KvPageView::from_verified_cached_checked(page, lref)
+                                    .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
+                                if !view.is_leaf() {
+                                    return Err(DbError::Tree(TreeError::Page(
+                                        PageError::UnexpectedKind {
+                                            expected: PageKind::Data,
+                                            actual: view.header.kind,
+                                        },
+                                    )));
+                                }
+                                view.get_with(key, |opt| match opt {
+                                    Some(bytes) => FlatAccountRow::decode_for_format(
+                                        bytes,
+                                        self.is_format_v6(),
+                                    )
+                                    .map(Some)
+                                    .map_err(DbError::from),
+                                    None => Ok(None),
+                                })
+                            });
+                            let dec = match hit {
+                                Some(res) => {
+                                    stats.cache_hits += 1;
+                                    stats.level_hits[0] += 1;
+                                    res
+                                }
+                                None => {
+                                    fallback_needed = true;
+                                    break;
+                                }
+                            };
+                            if let Ok(row_loc_opt) = dec
+                                && row_cache_on
+                            {
+                                self.row_cache.insert_owner_gen(
+                                    disk_gen,
+                                    acct,
+                                    row_loc_opt.map(|(r, _)| r.storage_generation),
+                                );
+                                self.row_cache
+                                    .insert_account_with_loc(disk_gen, acct, row_loc_opt);
+                            }
+                            decoded_disk[disk_idx] =
+                                DecodedDiskItem::Account(dec.map(|o| o.map(|(r, _)| r)));
+                        } else {
+                            let hit = self.cache.get_with(ckey, |page| {
+                                let view = KvPageView::from_verified_cached_checked(page, lref)
+                                    .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
+                                if !view.is_leaf() {
+                                    return Err(DbError::Tree(TreeError::Page(
+                                        PageError::UnexpectedKind {
+                                            expected: PageKind::Data,
+                                            actual: view.header.kind,
+                                        },
+                                    )));
+                                }
+                                view.get_with(key, |opt| match opt {
+                                    Some(bytes) => {
+                                        FlatStorageRow::decode(bytes).map(Some).map_err(DbError::from)
+                                    }
+                                    None => Ok(None),
+                                })
+                            });
+                            let dec = match hit {
+                                Some(res) => {
+                                    stats.cache_hits += 1;
+                                    stats.level_hits[0] += 1;
+                                    res
+                                }
+                                None => {
+                                    fallback_needed = true;
+                                    break;
+                                }
+                            };
+                            decoded_disk[disk_idx] = DecodedDiskItem::Slot(dec);
                         }
-                        fast_wave_ok = !fallback_needed;
                     }
+                    fast_wave_ok = !fallback_needed;
                 }
             }
 
@@ -13276,8 +13374,64 @@ fn update_unsplit_storage_bucket_adaptive(
                 .iter()
                 .map(|&(p, v)| (CompactPath::from_mpt_path(p), v))
                 .collect();
-            snap.hot_subtree_cache
-                .insert(disk_gen, acct, cp, expected_gen, compact);
+            // Milestone 58-W3: Low-fill immediate `StorageBucketAuth` promotion (matching
+            // `update_unsplit_state_bucket_adaptive`) so warm blocks hit O(dirty) auth on touch 1!
+            let low_fill = snap.hot_subtree_cache.used_bytes_approx()
+                < snap.hot_subtree_cache.budget_bytes() / 2;
+            if low_fill
+                && sc.base_slots.len() >= MIN_AUTH_BUCKET_SLOTS
+                && sc.base_slots.len() <= MAX_AUTH_BUCKET_SLOTS
+                && depth < 64
+            {
+                let auth = Arc::new(compute_storage_bucket_auth(depth, &sc.base_slots));
+                if !snap.hot_subtree_cache.insert_entry(
+                    disk_gen,
+                    acct,
+                    cp,
+                    expected_gen,
+                    crate::hot_subtree_cache::HotBucketEntry {
+                        slots: Arc::clone(&compact),
+                        auth: Some(Arc::clone(&auth)),
+                    },
+                ) {
+                    snap.hot_subtree_cache.insert(
+                        disk_gen,
+                        acct,
+                        cp,
+                        expected_gen,
+                        Arc::clone(&compact),
+                    );
+                }
+                let has_ov =
+                    collect_eff_muts_no_wipe(snap, acct, expected_gen, &prefix, sorted_muts, sc);
+                let eff_muts: &[(NibblePath, Option<U256>)] = if has_ov {
+                    &sc.eff_slot_muts
+                } else {
+                    sorted_muts
+                };
+                if let Some(summary) = try_update_bucket_with_auth(
+                    prefix,
+                    &compact,
+                    &auth,
+                    eff_muts,
+                    thresh,
+                    max_d,
+                ) {
+                    snap.hot_subtree_cache.record_fast_hit();
+                    if depth == 0 && existing.is_some() {
+                        out_anchors.push(AnchorDelta {
+                            prefix: cp,
+                            colocated: was_colocated,
+                            summary: None,
+                        });
+                    }
+                    sc.maybe_shrink();
+                    return Ok(summary);
+                }
+            } else {
+                snap.hot_subtree_cache
+                    .insert(disk_gen, acct, cp, expected_gen, compact);
+            }
         }
 
         let overlays = snap.overlays();
@@ -14801,9 +14955,9 @@ fn m48_telem_enabled() -> bool {
     })
 }
 
-/// Milestone 57b: Resolve single-leaf `.lidx` ranges in ONE coalesced ascending `read_pages` wave
-/// (chunked at 1,024 pages) and verify/admit cold pages in parallel across `V2WorkerPool` when
-/// `>= 16` cold pages are fetched — returning the exact indices needing normal B+ tree fallback.
+/// Milestone 57b / 58-W1 / 58-C2: L1-cache-hit-first hybrid range resolver across `V2WorkerPool`
+/// with single-wave coalesced (`AuthLeaf` + `.lidx` `LidxLeaf` + `FallbackBranch`) ascending
+/// `read_pages` I/O and parallel `V2WorkerPool` CRC32C/decode/admission when `>= 16` cold pages!
 fn resolve_single_leaf_ranges_lidx_on_pool(
     snap: &ReadSnapshot,
     v2_pool: Option<&V2WorkerPool>,
@@ -14811,33 +14965,223 @@ fn resolve_single_leaf_ranges_lidx_on_pool(
     account_only_from_idx: usize,
     pld: &crate::leaf_dir::PublishedLeafDir,
 ) -> Result<Vec<usize>> {
+    let physical_root = snap.published.disk.physical_root;
     let max_next_id = snap.published.disk.next_id;
     let instance_id = snap.store.instance_id();
-    let snapshot_gen = pld.dir.snapshot_gen();
-    let mut probe = tree::probe_single_leaf_ranges_lidx(
-        max_next_id,
-        ranges,
-        account_only_from_idx,
-        instance_id,
-        &snap.cache,
-        pld,
-    );
-    let mut hits = probe.hits;
-    let mut fallbacks = probe.fallbacks;
+    let snapshot_gen = pld.bound_disk_gen();
 
-    if !probe.cold_groups.is_empty() {
-        let mut iter = probe.cold_groups.into_iter();
-        loop {
-            let chunk: Vec<tree::LidxRangeColdGroup> = iter.by_ref().take(1_024).collect();
-            if chunk.is_empty() {
-                break;
+    let (
+        mut auth_cold_leaves,
+        mut lidx_cold_items,
+        mut fallback_indices,
+        mut fallback_branches,
+        mut hits,
+        mut fallbacks,
+    ) = if ranges.len() >= 32
+        && let Some(pool) = v2_pool
+        && pool.total_parallelism() >= 2
+    {
+        let par = pool.total_parallelism();
+        let shards = (ranges.len() / 16).clamp(2, par);
+        let chunk_size = ranges.len().div_ceil(shards);
+        let mut tasks: Vec<(usize, Vec<(DbKey, DbKey)>)> = Vec::with_capacity(shards);
+        let mut offset = 0usize;
+        while offset < ranges.len() {
+            let end = (offset + chunk_size).min(ranges.len());
+            tasks.push((offset, ranges[offset..end].to_vec()));
+            offset = end;
+        }
+        let max_c = tasks.len().min(par);
+        let snap_c = snap.clone();
+        let parts = pool.map_batch(tasks, max_c, move |(base_idx, chunk)| {
+            let pld_c = snap_c
+                .published
+                .lidx
+                .as_deref()
+                .expect("pld attached on snapshot");
+            Ok(tree::probe_ranges_hybrid_lidx_slice(
+                snap_c.published.disk.physical_root,
+                snap_c.published.disk.next_id,
+                &chunk,
+                base_idx,
+                account_only_from_idx,
+                instance_id,
+                &snap_c.cache,
+                snap_c.jump_table.as_deref(),
+                pld_c,
+            ))
+        })?;
+        let mut auth = Vec::new();
+        let mut lidx = Vec::new();
+        let mut fb_idx = Vec::new();
+        let mut fb_br = Vec::new();
+        let mut h = 0u64;
+        let mut f = 0u64;
+        for part in parts {
+            auth.extend(part.auth_cold_leaves);
+            lidx.extend(part.lidx_cold_items);
+            fb_idx.extend(part.fallback_indices);
+            fb_br.extend(part.fallback_branches);
+            h += part.hits;
+            f += part.fallbacks;
+        }
+        (auth, lidx, fb_idx, fb_br, h, f)
+    } else {
+        let p = tree::probe_ranges_hybrid_lidx_slice(
+            physical_root,
+            max_next_id,
+            ranges,
+            0,
+            account_only_from_idx,
+            instance_id,
+            &snap.cache,
+            snap.jump_table.as_deref(),
+            pld,
+        );
+        (
+            p.auth_cold_leaves,
+            p.lidx_cold_items,
+            p.fallback_indices,
+            p.fallback_branches,
+            p.hits,
+            p.fallbacks,
+        )
+    };
+
+    enum RangeWaveEntry {
+        AuthLeaf(PageRef),
+        LidxLeaf(PageRef, Vec<(usize, DbKey, DbKey, bool)>),
+        FallbackBranch(PageRef),
+    }
+    impl RangeWaveEntry {
+        #[inline]
+        fn page_ref(&self) -> PageRef {
+            match self {
+                Self::AuthLeaf(r) | Self::LidxLeaf(r, _) | Self::FallbackBranch(r) => *r,
             }
-            match tree::fetch_lidx_range_cold_chunk(chunk, snap.store.as_ref(), pld) {
-                Err(fb) => {
-                    fallbacks += fb.len() as u64;
-                    probe.fallback_indices.extend(fb);
+        }
+    }
+
+    let mut wave: Vec<RangeWaveEntry> = Vec::new();
+    if !auth_cold_leaves.is_empty() {
+        auth_cold_leaves.sort_unstable_by_key(|r| (r.id, r.birth_generation));
+        auth_cold_leaves.dedup();
+        for lref in auth_cold_leaves {
+            wave.push(RangeWaveEntry::AuthLeaf(lref));
+        }
+    }
+    if !lidx_cold_items.is_empty() {
+        lidx_cold_items.sort_unstable_by_key(|c| (c.0.id, c.0.birth_generation));
+        let mut i = 0usize;
+        while i < lidx_cold_items.len() {
+            let lref = lidx_cold_items[i].0;
+            let g_start = i;
+            while i < lidx_cold_items.len() && lidx_cold_items[i].0 == lref {
+                i += 1;
+            }
+            let items: Vec<(usize, DbKey, DbKey, bool)> = lidx_cold_items[g_start..i]
+                .iter()
+                .map(|c| (c.1, c.2, c.3, c.4))
+                .collect();
+            wave.push(RangeWaveEntry::LidxLeaf(lref, items));
+        }
+    }
+    if !fallback_branches.is_empty() {
+        fallback_branches.sort_unstable_by_key(|r| (r.id, r.birth_generation));
+        fallback_branches.dedup();
+        for bref in fallback_branches {
+            let ckey = CacheKey {
+                instance_id,
+                page_id: bref.id,
+                birth_generation: bref.birth_generation,
+            };
+            if !snap.cache.contains(ckey) {
+                wave.push(RangeWaveEntry::FallbackBranch(bref));
+            }
+        }
+    }
+
+    if !wave.is_empty() {
+        wave.sort_unstable_by_key(|e| (e.page_ref().id, e.page_ref().birth_generation));
+        let mut unique_pids: Vec<PageId> = Vec::with_capacity(wave.len());
+        let mut entry_pid_idx: Vec<usize> = Vec::with_capacity(wave.len());
+        for e in &wave {
+            let pid = e.page_ref().id;
+            if unique_pids.last().copied() != Some(pid) {
+                unique_pids.push(pid);
+            }
+            entry_pid_idx.push(unique_pids.len() - 1);
+        }
+
+        let mut entry_iter = wave.into_iter().zip(entry_pid_idx).peekable();
+        let mut pid_base = 0usize;
+        while pid_base < unique_pids.len() {
+            let pid_end = (pid_base + 1_024).min(unique_pids.len());
+            let mut chunk_entries: Vec<(RangeWaveEntry, usize)> = Vec::new();
+            while let Some(&(_, pidx)) = entry_iter.peek() {
+                if pidx >= pid_end {
+                    break;
                 }
-                Ok(raw_items) => {
+                chunk_entries.push(entry_iter.next().unwrap());
+            }
+            let pid_chunk = &unique_pids[pid_base..pid_end];
+            let lidx_reads = chunk_entries
+                .iter()
+                .filter(|(e, _)| matches!(e, RangeWaveEntry::LidxLeaf(..)))
+                .count() as u64;
+            if lidx_reads > 0 {
+                pld.dir.record_disk_reads(lidx_reads);
+            }
+
+            match snap.store.read_pages(pid_chunk) {
+                Err(io_err) => {
+                    if chunk_entries
+                        .iter()
+                        .any(|(e, _)| matches!(e, RangeWaveEntry::AuthLeaf(_)))
+                    {
+                        return Err(DbError::Tree(TreeError::Io(io_err)));
+                    }
+                    for (e, _) in chunk_entries {
+                        if let RangeWaveEntry::LidxLeaf(_, items) = e {
+                            for (idx, _, _, _) in items {
+                                fallback_indices.push(idx);
+                                fallbacks += 1;
+                            }
+                        }
+                    }
+                }
+                Ok(batch) => {
+                    let mut outcomes: Vec<Option<std::result::Result<Arc<AlignedPage>, crate::io::IoError>>> =
+                        batch.outcomes.into_iter().map(Some).collect();
+                    let mut raw_items: Vec<tree::HybridRangeRawItem> =
+                        Vec::with_capacity(chunk_entries.len());
+                    for (e, pidx) in chunk_entries {
+                        let rel = pidx - pid_base;
+                        let page_res = match &outcomes[rel] {
+                            Some(Ok(p)) => Ok(Arc::clone(p)),
+                            Some(Err(_)) if matches!(e, RangeWaveEntry::AuthLeaf(_)) => {
+                                outcomes[rel].take().unwrap()
+                            }
+                            _ => Err(crate::io::IoError::UnexpectedEof {
+                                page_id: pid_chunk[rel],
+                                got: 0,
+                            }),
+                        };
+                        match e {
+                            RangeWaveEntry::AuthLeaf(lref) => {
+                                raw_items.push(tree::HybridRangeRawItem::AuthLeaf(lref, page_res));
+                            }
+                            RangeWaveEntry::LidxLeaf(lref, items) => {
+                                raw_items.push(tree::HybridRangeRawItem::LidxLeaf(
+                                    lref, items, page_res,
+                                ));
+                            }
+                            RangeWaveEntry::FallbackBranch(bref) => {
+                                raw_items
+                                    .push(tree::HybridRangeRawItem::FallbackBranch(bref, page_res));
+                            }
+                        }
+                    }
                     let total = raw_items.len();
                     if total >= 16
                         && let Some(pool) = v2_pool
@@ -14846,11 +15190,11 @@ fn resolve_single_leaf_ranges_lidx_on_pool(
                         let par = pool.total_parallelism();
                         let shards = (total / 8).clamp(2, par);
                         let chunk_size = total.div_ceil(shards);
-                        let mut chunks: Vec<Vec<tree::RawLidxRangeColdItem>> =
+                        let mut chunks: Vec<Vec<tree::HybridRangeRawItem>> =
                             Vec::with_capacity(shards);
                         let mut r_iter = raw_items.into_iter();
                         loop {
-                            let c: Vec<tree::RawLidxRangeColdItem> =
+                            let c: Vec<tree::HybridRangeRawItem> =
                                 r_iter.by_ref().take(chunk_size).collect();
                             if c.is_empty() {
                                 break;
@@ -14860,54 +15204,63 @@ fn resolve_single_leaf_ranges_lidx_on_pool(
                         let max_c = chunks.len().min(par);
                         let snap_c = snap.clone();
                         let parts = pool.map_batch(chunks, max_c, move |c| {
-                            Ok(tree::verify_lidx_range_cold_chunk(
+                            tree::verify_hybrid_range_cold_chunk(
                                 max_next_id,
                                 instance_id,
                                 snapshot_gen,
                                 c,
                                 &snap_c.cache,
-                                None,
-                            ))
+                            )
+                            .map_err(DbError::Tree)
                         })?;
                         for part in parts {
-                            probe.fallback_indices.extend(part.fallback_indices);
+                            fallback_indices.extend(part.fallback_indices);
                             hits += part.hits;
                             fallbacks += part.fallbacks;
                         }
                     } else {
-                        let verified = tree::verify_lidx_range_cold_chunk(
+                        let verified = tree::verify_hybrid_range_cold_chunk(
                             max_next_id,
                             instance_id,
                             snapshot_gen,
                             raw_items,
                             &snap.cache,
-                            None,
-                        );
-                        probe.fallback_indices.extend(verified.fallback_indices);
+                        )
+                        .map_err(DbError::Tree)?;
+                        fallback_indices.extend(verified.fallback_indices);
                         hits += verified.hits;
                         fallbacks += verified.fallbacks;
                     }
                 }
             }
+            pid_base = pid_end;
         }
     }
 
     pld.dir.record_hits(hits);
     pld.dir.record_fallbacks(fallbacks);
-    Ok(probe.fallback_indices)
+    Ok(fallback_indices)
 }
 
-/// Milestone 57b: Resolve point keys on `physical_root` via 1-hop `.lidx` (with parallel
-/// `V2WorkerPool` CRC32C/decode/admission when `>= 16` cold pages) + parallel `V2WorkerPool`
-/// `collect_keys_leaves_frontier` fallback when `>= 32` fallback keys + `admit_missing_leaves_on_pool`
-/// ONLY for fallback leaves! Every non-`None` returned leaf is already admitted into `snap.cache`.
+/// Milestone 57b / 58-W1 / 58-C2: L1-cache-hit-first hybrid point-key leaf resolver across
+/// `V2WorkerPool` with single-wave coalesced (`AuthLeaf` + `.lidx` `LidxLeaf` + `FallbackBranch`)
+/// ascending `read_pages` I/O and parallel CRC32C/decode/admission when `>= 16` cold pages!
+/// Every non-`None` returned leaf is already admitted into `snap.cache`.
 fn collect_and_admit_keys_leaves_on_pool(
     snap: &ReadSnapshot,
     v2_pool: Option<&V2WorkerPool>,
     keys: &[DbKey],
 ) -> Result<Vec<Option<PageRef>>> {
+    collect_and_admit_keys_leaves_with_count_on_pool(snap, v2_pool, keys).map(|(leaves, _)| leaves)
+}
+
+fn collect_and_admit_keys_leaves_with_count_on_pool(
+    snap: &ReadSnapshot,
+    v2_pool: Option<&V2WorkerPool>,
+    keys: &[DbKey],
+) -> Result<(Vec<Option<PageRef>>, usize)> {
     if keys.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let physical_root = snap.published.disk.physical_root;
     let max_next_id = snap.published.disk.next_id;
@@ -14919,25 +15272,229 @@ fn collect_and_admit_keys_leaves_on_pool(
         .as_deref()
         .filter(|p| p.bound_physical_root() == physical_root)
     {
-        let snapshot_gen = pld.dir.snapshot_gen();
-        let mut probe =
-            tree::probe_keys_leaves_lidx(max_next_id, keys, instance_id, &snap.cache, pld);
-        let mut hits = probe.hits;
-        let mut fallbacks = probe.fallbacks;
-
-        if !probe.cold_groups.is_empty() {
-            let mut iter = probe.cold_groups.into_iter();
-            loop {
-                let chunk: Vec<tree::LidxKeyColdGroup> = iter.by_ref().take(1_024).collect();
-                if chunk.is_empty() {
-                    break;
+        let snapshot_gen = pld.bound_disk_gen();
+        let mut out_leaves: Vec<Option<PageRef>> = vec![None; keys.len()];
+        let (
+            mut auth_cold_leaves,
+            mut lidx_cold_items,
+            mut fallback_positions,
+            mut fallback_branches,
+            mut hits,
+            mut fallbacks,
+        ) = if keys.len() >= 32
+            && let Some(pool) = v2_pool
+            && pool.total_parallelism() >= 2
+        {
+            let par = pool.total_parallelism();
+            let shards = (keys.len() / 16).clamp(2, par);
+            let chunk_size = keys.len().div_ceil(shards);
+            let mut tasks: Vec<(usize, Vec<DbKey>)> = Vec::with_capacity(shards);
+            let mut offset = 0usize;
+            while offset < keys.len() {
+                let end = (offset + chunk_size).min(keys.len());
+                tasks.push((offset, keys[offset..end].to_vec()));
+                offset = end;
+            }
+            let max_c = tasks.len().min(par);
+            let snap_c = snap.clone();
+            let parts = pool.map_batch(tasks, max_c, move |(base_pos, chunk)| {
+                let pld_c = snap_c
+                    .published
+                    .lidx
+                    .as_deref()
+                    .expect("pld attached on snapshot");
+                Ok(tree::probe_keys_hybrid_lidx_slice(
+                    snap_c.published.disk.physical_root,
+                    snap_c.published.disk.next_id,
+                    &chunk,
+                    base_pos,
+                    instance_id,
+                    &snap_c.cache,
+                    snap_c.jump_table.as_deref(),
+                    pld_c,
+                ))
+            })?;
+            let mut auth = Vec::new();
+            let mut lidx = Vec::new();
+            let mut fb_pos = Vec::new();
+            let mut fb_br = Vec::new();
+            let mut h = 0u64;
+            let mut f = 0u64;
+            for part in parts {
+                for (pos, lref_opt) in part.resolved {
+                    out_leaves[pos] = lref_opt;
                 }
-                match tree::fetch_lidx_key_cold_chunk(chunk, snap.store.as_ref(), pld) {
-                    Err(fb) => {
-                        fallbacks += fb.len() as u64;
-                        probe.fallback_positions.extend(fb);
+                auth.extend(part.auth_cold_leaves);
+                lidx.extend(part.lidx_cold_items);
+                fb_pos.extend(part.fallback_positions);
+                fb_br.extend(part.fallback_branches);
+                h += part.hits;
+                f += part.fallbacks;
+            }
+            (auth, lidx, fb_pos, fb_br, h, f)
+        } else {
+            let p = tree::probe_keys_hybrid_lidx_slice(
+                physical_root,
+                max_next_id,
+                keys,
+                0,
+                instance_id,
+                &snap.cache,
+                snap.jump_table.as_deref(),
+                pld,
+            );
+            for (pos, lref_opt) in p.resolved {
+                out_leaves[pos] = lref_opt;
+            }
+            (
+                p.auth_cold_leaves,
+                p.lidx_cold_items,
+                p.fallback_positions,
+                p.fallback_branches,
+                p.hits,
+                p.fallbacks,
+            )
+        };
+
+        enum KeyWaveEntry {
+            AuthLeaf(PageRef),
+            LidxLeaf(PageRef, Vec<(usize, DbKey)>),
+            FallbackBranch(PageRef),
+        }
+        impl KeyWaveEntry {
+            #[inline]
+            fn page_ref(&self) -> PageRef {
+                match self {
+                    Self::AuthLeaf(r) | Self::LidxLeaf(r, _) | Self::FallbackBranch(r) => *r,
+                }
+            }
+        }
+
+        let mut wave: Vec<KeyWaveEntry> = Vec::new();
+        if !auth_cold_leaves.is_empty() {
+            auth_cold_leaves.sort_unstable_by_key(|r| (r.id, r.birth_generation));
+            auth_cold_leaves.dedup();
+            for lref in auth_cold_leaves {
+                wave.push(KeyWaveEntry::AuthLeaf(lref));
+            }
+        }
+        if !lidx_cold_items.is_empty() {
+            lidx_cold_items.sort_unstable_by_key(|c| (c.0.id, c.0.birth_generation));
+            let mut i = 0usize;
+            while i < lidx_cold_items.len() {
+                let lref = lidx_cold_items[i].0;
+                let g_start = i;
+                while i < lidx_cold_items.len() && lidx_cold_items[i].0 == lref {
+                    i += 1;
+                }
+                let items: Vec<(usize, DbKey)> = lidx_cold_items[g_start..i]
+                    .iter()
+                    .map(|c| (c.1, c.2))
+                    .collect();
+                wave.push(KeyWaveEntry::LidxLeaf(lref, items));
+            }
+        }
+        if !fallback_branches.is_empty() {
+            fallback_branches.sort_unstable_by_key(|r| (r.id, r.birth_generation));
+            fallback_branches.dedup();
+            for bref in fallback_branches {
+                let ckey = CacheKey {
+                    instance_id,
+                    page_id: bref.id,
+                    birth_generation: bref.birth_generation,
+                };
+                if !snap.cache.contains(ckey) {
+                    wave.push(KeyWaveEntry::FallbackBranch(bref));
+                }
+            }
+        }
+
+        let mut total_fetched = 0usize;
+        if !wave.is_empty() {
+            wave.sort_unstable_by_key(|e| (e.page_ref().id, e.page_ref().birth_generation));
+            let mut unique_pids: Vec<PageId> = Vec::with_capacity(wave.len());
+            let mut entry_pid_idx: Vec<usize> = Vec::with_capacity(wave.len());
+            for e in &wave {
+                let pid = e.page_ref().id;
+                if unique_pids.last().copied() != Some(pid) {
+                    unique_pids.push(pid);
+                }
+                entry_pid_idx.push(unique_pids.len() - 1);
+            }
+
+            let mut entry_iter = wave.into_iter().zip(entry_pid_idx).peekable();
+            let mut pid_base = 0usize;
+            while pid_base < unique_pids.len() {
+                let pid_end = (pid_base + 1_024).min(unique_pids.len());
+                let mut chunk_entries: Vec<(KeyWaveEntry, usize)> = Vec::new();
+                while let Some(&(_, pidx)) = entry_iter.peek() {
+                    if pidx >= pid_end {
+                        break;
                     }
-                    Ok(raw_items) => {
+                    chunk_entries.push(entry_iter.next().unwrap());
+                }
+                let pid_chunk = &unique_pids[pid_base..pid_end];
+                let lidx_reads = chunk_entries
+                    .iter()
+                    .filter(|(e, _)| matches!(e, KeyWaveEntry::LidxLeaf(..)))
+                    .count() as u64;
+                if lidx_reads > 0 {
+                    pld.dir.record_disk_reads(lidx_reads);
+                }
+
+                match snap.store.read_pages(pid_chunk) {
+                    Err(io_err) => {
+                        if chunk_entries
+                            .iter()
+                            .any(|(e, _)| matches!(e, KeyWaveEntry::AuthLeaf(_)))
+                        {
+                            return Err(DbError::Tree(TreeError::Io(io_err)));
+                        }
+                        for (e, _) in chunk_entries {
+                            if let KeyWaveEntry::LidxLeaf(_, items) = e {
+                                for (pos, _) in items {
+                                    fallback_positions.push(pos);
+                                    fallbacks += 1;
+                                }
+                            }
+                        }
+                    }
+                    Ok(batch) => {
+                        total_fetched += pid_chunk.len();
+                        let mut outcomes: Vec<
+                            Option<std::result::Result<Arc<AlignedPage>, crate::io::IoError>>,
+                        > = batch.outcomes.into_iter().map(Some).collect();
+                        let mut raw_items: Vec<tree::HybridKeyRawItem> =
+                            Vec::with_capacity(chunk_entries.len());
+                        for (e, pidx) in chunk_entries {
+                            let rel = pidx - pid_base;
+                            let page_res = match &outcomes[rel] {
+                                Some(Ok(p)) => Ok(Arc::clone(p)),
+                                Some(Err(_)) if matches!(e, KeyWaveEntry::AuthLeaf(_)) => {
+                                    outcomes[rel].take().unwrap()
+                                }
+                                _ => Err(crate::io::IoError::UnexpectedEof {
+                                    page_id: pid_chunk[rel],
+                                    got: 0,
+                                }),
+                            };
+                            match e {
+                                KeyWaveEntry::AuthLeaf(lref) => {
+                                    raw_items
+                                        .push(tree::HybridKeyRawItem::AuthLeaf(lref, page_res));
+                                }
+                                KeyWaveEntry::LidxLeaf(lref, items) => {
+                                    raw_items.push(tree::HybridKeyRawItem::LidxLeaf(
+                                        lref, items, page_res,
+                                    ));
+                                }
+                                KeyWaveEntry::FallbackBranch(bref) => {
+                                    raw_items.push(tree::HybridKeyRawItem::FallbackBranch(
+                                        bref, page_res,
+                                    ));
+                                }
+                            }
+                        }
                         let total = raw_items.len();
                         if total >= 16
                             && let Some(pool) = v2_pool
@@ -14946,11 +15503,11 @@ fn collect_and_admit_keys_leaves_on_pool(
                             let par = pool.total_parallelism();
                             let shards = (total / 8).clamp(2, par);
                             let chunk_size = total.div_ceil(shards);
-                            let mut chunks: Vec<Vec<tree::RawLidxKeyColdItem>> =
+                            let mut chunks: Vec<Vec<tree::HybridKeyRawItem>> =
                                 Vec::with_capacity(shards);
                             let mut r_iter = raw_items.into_iter();
                             loop {
-                                let c: Vec<tree::RawLidxKeyColdItem> =
+                                let c: Vec<tree::HybridKeyRawItem> =
                                     r_iter.by_ref().take(chunk_size).collect();
                                 if c.is_empty() {
                                     break;
@@ -14960,49 +15517,50 @@ fn collect_and_admit_keys_leaves_on_pool(
                             let max_c = chunks.len().min(par);
                             let snap_c = snap.clone();
                             let parts = pool.map_batch(chunks, max_c, move |c| {
-                                Ok(tree::verify_lidx_key_cold_chunk(
+                                tree::verify_hybrid_key_cold_chunk(
                                     max_next_id,
                                     instance_id,
                                     snapshot_gen,
                                     c,
                                     &snap_c.cache,
-                                    None,
-                                ))
+                                )
+                                .map_err(DbError::Tree)
                             })?;
                             for part in parts {
                                 for (pos, lref) in part.resolved {
-                                    probe.out_leaves[pos] = Some(lref);
+                                    out_leaves[pos] = Some(lref);
                                 }
-                                probe.fallback_positions.extend(part.fallback_positions);
+                                fallback_positions.extend(part.fallback_positions);
                                 hits += part.hits;
                                 fallbacks += part.fallbacks;
                             }
                         } else {
-                            let verified = tree::verify_lidx_key_cold_chunk(
+                            let verified = tree::verify_hybrid_key_cold_chunk(
                                 max_next_id,
                                 instance_id,
                                 snapshot_gen,
                                 raw_items,
                                 &snap.cache,
-                                None,
-                            );
+                            )
+                            .map_err(DbError::Tree)?;
                             for (pos, lref) in verified.resolved {
-                                probe.out_leaves[pos] = Some(lref);
+                                out_leaves[pos] = Some(lref);
                             }
-                            probe.fallback_positions.extend(verified.fallback_positions);
+                            fallback_positions.extend(verified.fallback_positions);
                             hits += verified.hits;
                             fallbacks += verified.fallbacks;
                         }
                     }
                 }
+                pid_base = pid_end;
             }
         }
 
         pld.dir.record_hits(hits);
         pld.dir.record_fallbacks(fallbacks);
 
-        if !probe.fallback_positions.is_empty() {
-            let fb_keys: Vec<DbKey> = probe.fallback_positions.iter().map(|&p| keys[p]).collect();
+        if !fallback_positions.is_empty() {
+            let fb_keys: Vec<DbKey> = fallback_positions.iter().map(|&p| keys[p]).collect();
             let fb_leaf_opts: Vec<Option<PageRef>> = if fb_keys.len() >= 32
                 && let Some(pool) = v2_pool
                 && pool.total_parallelism() >= 2
@@ -15039,16 +15597,16 @@ fn collect_and_admit_keys_leaves_on_pool(
             };
             let mut fb_to_admit: Vec<PageRef> = Vec::with_capacity(fb_leaf_opts.len());
             for (fb_idx, lref_opt) in fb_leaf_opts.into_iter().enumerate() {
-                probe.out_leaves[probe.fallback_positions[fb_idx]] = lref_opt;
+                out_leaves[fallback_positions[fb_idx]] = lref_opt;
                 if let Some(lref) = lref_opt {
                     fb_to_admit.push(lref);
                 }
             }
             if !fb_to_admit.is_empty() {
-                let _ = admit_missing_leaves_on_pool(snap, v2_pool, fb_to_admit, false)?;
+                total_fetched += admit_missing_leaves_on_pool(snap, v2_pool, fb_to_admit, false)?;
             }
         }
-        return Ok(probe.out_leaves);
+        return Ok((out_leaves, total_fetched));
     }
 
     let leaf_opts: Vec<Option<PageRef>> = if keys.len() >= 32
@@ -15085,10 +15643,12 @@ fn collect_and_admit_keys_leaves_on_pool(
         .map_err(DbError::Tree)?
     };
     let to_admit: Vec<PageRef> = leaf_opts.iter().copied().flatten().collect();
-    if !to_admit.is_empty() {
-        let _ = admit_missing_leaves_on_pool(snap, v2_pool, to_admit, false)?;
-    }
-    Ok(leaf_opts)
+    let fetched = if !to_admit.is_empty() {
+        admit_missing_leaves_on_pool(snap, v2_pool, to_admit, false)?
+    } else {
+        0
+    };
+    Ok((leaf_opts, fetched))
 }
 
 /// Milestone 10 + 57b: Parallel `V2WorkerPool`-sharded range prefetcher with 1-hop `.lidx`
@@ -15982,18 +16542,65 @@ fn update_storage_prefix_adaptive(
                                 slen += 1;
                             }
                         }
-                        let page_hint = coloc_leaf_refs.and_then(|m| m.get(&(acct, cp)).copied());
-                        let (anc, cmask, bslots) = load_colocated_storage_leaf_bundle(
-                            snap,
-                            acct,
-                            expected_gen,
-                            prefix,
-                            &slices[..slen],
-                            page_hint,
-                        )?;
-                        owned_existing = anc;
-                        preloaded_contained_mask = cmask;
-                        preloaded_base_slots = bslots;
+                        // Milestone 58-W3: On `>= 2 GiB` caches, probe `V2DeepAnchorCache` for
+                        // cached durable Format v6 co-located `SplitBranch16` anchors (strictly
+                        // overlay-first & wipe-guarded!). When ALL dirty children are `Empty`,
+                        // `SingleLeaf`, `is_split()`, or already have `StorageBucketAuth` in
+                        // `HotStorageBucketCache`, skip `load_colocated_storage_leaf_bundle`!
+                        let deep_coloc = snap_deep_cache(snap).filter(|d| d.coloc_enabled());
+                        let wiped_in_ov = deep_coloc.is_some() && owner_wiped_in_overlays(snap, acct);
+                        let mut skipped_bundle = false;
+                        if let Some(deep) = deep_coloc
+                            && !wiped_in_ov
+                            && let Some((g, cached_anc)) = deep.get_coloc_storage(acct, cp)
+                            && g == expected_gen
+                            && let Some(ch) = cached_anc.inline_children()
+                        {
+                            let disk_gen = snap.published.disk.generation;
+                            let hot_on = snap.hot_subtree_cache.is_enabled();
+                            let all_fast = slices[..slen].iter().all(|&(nib, child_prefix, _, _)| {
+                                matches!(
+                                    ch[nib],
+                                    SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
+                                ) || ch[nib].is_split()
+                                    || (hot_on
+                                        && CompactAnchorPrefix::from_nibble_path(&child_prefix)
+                                            .is_some_and(|ccp| {
+                                                snap.hot_subtree_cache.contains_auth(
+                                                    disk_gen,
+                                                    acct,
+                                                    ccp,
+                                                    expected_gen,
+                                                )
+                                            }))
+                            });
+                            if all_fast {
+                                owned_existing = Some(cached_anc);
+                                skipped_bundle = true;
+                            }
+                        }
+                        if !skipped_bundle {
+                            let page_hint =
+                                coloc_leaf_refs.and_then(|m| m.get(&(acct, cp)).copied());
+                            let (anc, cmask, bslots) = load_colocated_storage_leaf_bundle(
+                                snap,
+                                acct,
+                                expected_gen,
+                                prefix,
+                                &slices[..slen],
+                                page_hint,
+                            )?;
+                            if let Some(deep) = deep_coloc
+                                && !wiped_in_ov
+                                && let Some(ref s) = anc
+                                && s.is_split()
+                            {
+                                deep.insert_coloc_storage(acct, cp, expected_gen, s.clone());
+                            }
+                            owned_existing = anc;
+                            preloaded_contained_mask = cmask;
+                            preloaded_base_slots = bslots;
+                        }
                     }
                 }
             } else {
@@ -16355,16 +16962,53 @@ fn update_state_prefix_adaptive(
                                 slen += 1;
                             }
                         }
-                        let page_hint = coloc_leaf_refs.and_then(|m| m.get(&cp).copied());
-                        let (anc, cmask, baccts) = load_colocated_state_leaf_bundle(
-                            snap,
-                            prefix,
-                            &slices[..slen],
-                            page_hint,
-                        )?;
-                        owned_existing = anc;
-                        preloaded_contained_mask = cmask;
-                        preloaded_base_accts = baccts;
+                        // Milestone 58-W3: On `>= 2 GiB` caches, probe `V2DeepAnchorCache` for
+                        // cached durable Format v6 co-located state `SplitBranch16` anchors
+                        // (strictly overlay-first!). When ALL dirty children are `Empty`,
+                        // `SingleLeaf`, `is_split()`, or already have `StateBucketAuth` in
+                        // `HotStateBucketCache`, skip `load_colocated_state_leaf_bundle`!
+                        let deep_coloc = snap_deep_cache(snap).filter(|d| d.coloc_enabled());
+                        let mut skipped_bundle = false;
+                        if let Some(deep) = deep_coloc
+                            && let Some(cached_anc) = deep.get_coloc_state(cp)
+                            && let Some(ch) = cached_anc.inline_children()
+                        {
+                            let disk_gen = snap.published.disk.generation;
+                            let hot_on = snap.hot_state_cache.is_enabled();
+                            let all_fast = slices[..slen].iter().all(|&(nib, child_prefix, _, _)| {
+                                matches!(
+                                    ch[nib],
+                                    SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
+                                ) || ch[nib].is_split()
+                                    || (hot_on
+                                        && CompactAnchorPrefix::from_nibble_path(&child_prefix)
+                                            .is_some_and(|ccp| {
+                                                snap.hot_state_cache.contains_auth(disk_gen, ccp)
+                                            }))
+                            });
+                            if all_fast {
+                                owned_existing = Some(cached_anc);
+                                skipped_bundle = true;
+                            }
+                        }
+                        if !skipped_bundle {
+                            let page_hint = coloc_leaf_refs.and_then(|m| m.get(&cp).copied());
+                            let (anc, cmask, baccts) = load_colocated_state_leaf_bundle(
+                                snap,
+                                prefix,
+                                &slices[..slen],
+                                page_hint,
+                            )?;
+                            if let Some(deep) = deep_coloc
+                                && let Some(ref s) = anc
+                                && s.is_split()
+                            {
+                                deep.insert_coloc_state(cp, s.clone());
+                            }
+                            owned_existing = anc;
+                            preloaded_contained_mask = cmask;
+                            preloaded_base_accts = baccts;
+                        }
                     }
                 }
             } else {
@@ -21224,10 +21868,14 @@ impl<'a> V2BlockCommitSession<'a> {
                 >= self.db.inner.config.max_pending_sealed;
         let total_slot_writes: usize = update.storage.iter().map(|(_, s)| s.len()).sum();
         let preindexed = if !backpressured
-            && update.accounts.len() <= EAGER_PREINDEX_MAX_ITEMS
+            && update.accounts.len().saturating_add(update.wiped_storages.len())
+                <= EAGER_PREINDEX_MAX_ITEMS
             && total_slot_writes <= EAGER_PREINDEX_MAX_ITEMS
         {
-            Some(PreIndexedBlockUpdate::build(&update))
+            Some(PreIndexedBlockUpdate::build_with_snap(
+                &update,
+                Some(&self.snap),
+            ))
         } else {
             None
         };
@@ -22456,21 +23104,30 @@ fn defer_drop_on_v2_pool<T: Send + 'static>(pool: Option<&V2WorkerPool>, value: 
     drop(value);
 }
 
-type PreSortedContractSlots = (Vec<(NibblePath, Option<U256>)>, Vec<SlotHash>);
+type PreSortedContractSlots = (Vec<(NibblePath, Option<U256>)>, Vec<SlotHash>, Vec<u64>, u16);
 
-/// Milestone 41: Pre-indexed, pre-sorted `FlatBlockUpdate` built on Core 0 DURING the
+/// Milestone 41 / 58-W4: Pre-indexed, pre-sorted `FlatBlockUpdate` + pre-populated `bloom`,
+/// `storage_by_account` prefix indexes, and RAM-only `parent_rows` built on Core 0 DURING the
 /// `V2BlockCommitSession::finish()` promoted-drain `cvar_us` window (`450–1,200 µs`), turning
-/// serial HashMap indexing & storage-slot sorting/deduplication into `0 µs` wall-clock!
+/// serial HashMap indexing, bloom bits, prefix sorting, and RAM parent lookups into `0 µs`!
 struct PreIndexedBlockUpdate {
     wiped_set: HashSet<AccountHash, FastBuildHasher>,
     acct_updates: HashMap<AccountHash, Option<AccountState>, FastBuildHasher>,
     sorted_storage: HashMap<AccountHash, PreSortedContractSlots, FastBuildHasher>,
     total_slot_hint: usize,
     all_touched_vec: Vec<AccountHash>,
+    bloom: Box<OverlayBloom>,
+    ram_parent_rows_snap: Option<(PageRef, H256, usize)>,
+    ram_parent_rows: Vec<Option<Option<(FlatAccountRow, StorageAnchorLoc)>>>,
 }
 
 impl PreIndexedBlockUpdate {
     fn build(update: &FlatBlockUpdate) -> Self {
+        Self::build_with_snap(update, None)
+    }
+
+    fn build_with_snap(update: &FlatBlockUpdate, snap_opt: Option<&ReadSnapshot>) -> Self {
+        let mut bloom = Box::<OverlayBloom>::default();
         let mut wiped_set: HashSet<AccountHash, FastBuildHasher> =
             HashSet::with_capacity_and_hasher(update.wiped_storages.len(), FastBuildHasher);
         wiped_set.extend(update.wiped_storages.iter().copied());
@@ -22479,6 +23136,12 @@ impl PreIndexedBlockUpdate {
             HashMap::with_capacity_and_hasher(update.accounts.len(), FastBuildHasher);
         for &(acct, st_opt) in &update.accounts {
             acct_updates.insert(acct, st_opt);
+        }
+        for (&acct, &st_opt) in &acct_updates {
+            bloom.insert_account(acct);
+            if st_opt.is_none() {
+                bloom.insert_wiped(acct);
+            }
         }
 
         enum SlotSliceRef {
@@ -22517,8 +23180,8 @@ impl PreIndexedBlockUpdate {
         all_touched.extend(wiped_set.iter().copied());
         let all_touched_vec: Vec<AccountHash> = all_touched.into_iter().collect();
 
-        // Pre-sort & deduplicate every non-deleted contract's storage slots in ONE pass (keeping
-        // last write per duplicate slot, matching exact `update.storage` order!).
+        // Pre-sort & deduplicate every non-deleted contract's storage slots + pre-compute
+        // `prefix_u64` / `nibble0_mask` and slot bloom bits in ONE pass!
         let mut sorted_storage: HashMap<AccountHash, PreSortedContractSlots, FastBuildHasher> =
             HashMap::with_capacity_and_hasher(slot_slice_refs.len(), FastBuildHasher);
         let mut raw_slot_scratch: Vec<(NibblePath, usize, SlotHash, Option<U256>)> = Vec::new();
@@ -22526,6 +23189,7 @@ impl PreIndexedBlockUpdate {
             if matches!(acct_updates.get(&acct), Some(None)) {
                 continue;
             }
+            bloom.insert_account(acct);
             raw_slot_scratch.clear();
             let mut seq = 0usize;
             match sref {
@@ -22557,6 +23221,8 @@ impl PreIndexedBlockUpdate {
             let raw_len = raw_slot_scratch.len();
             let mut sorted_muts: Vec<(NibblePath, Option<U256>)> = Vec::with_capacity(raw_len);
             let mut sorted_slots: Vec<SlotHash> = Vec::with_capacity(raw_len);
+            let mut prefix_u64: Vec<u64> = Vec::with_capacity(raw_len);
+            let mut nibble0_mask: u16 = 0;
             let mut i = 0usize;
             while i < raw_len {
                 let sp = raw_slot_scratch[i].0;
@@ -22565,12 +23231,109 @@ impl PreIndexedBlockUpdate {
                     last += 1;
                 }
                 let (_, _, slot, val_opt) = raw_slot_scratch[last];
+                bloom.insert_slot(acct, slot);
+                let top = crate::ring::nibble_path_top16_u64(&sp);
+                nibble0_mask |= 1u16 << ((top >> 60) as usize);
+                prefix_u64.push(top);
                 sorted_muts.push((sp, val_opt));
                 sorted_slots.push(slot);
                 i = last + 1;
             }
-            sorted_storage.insert(acct, (sorted_muts, sorted_slots));
+            sorted_storage.insert(acct, (sorted_muts, sorted_slots, prefix_u64, nibble0_mask));
         }
+
+        // Milestone 58-W4: Overlap pure-RAM `parent_rows` resolution (overlays -> `HotRowCache`
+        // -> RAM-resident `S3FifoPageCache`, ZERO disk I/O!) during the `cvar_us` wait!
+        let (ram_parent_rows_snap, ram_parent_rows) = if let Some(snap) = snap_opt {
+            let disk_gen = snap.published.disk.generation;
+            let row_cache_on = snap.row_cache.is_enabled();
+            let cache_on = snap.cache.capacity_frames() > 0;
+            let is_v6 = snap.is_format_v6();
+            let instance_id = snap.store.instance_id();
+            let phys_root = snap.published.disk.physical_root;
+            let upper_guard = if cache_on {
+                Some(snap.cache.load_upper_pin_snapshot())
+            } else {
+                None
+            };
+            let upper_snap = upper_guard.as_ref().and_then(|g| g.as_deref());
+            let jt = snap.jump_table.as_deref();
+            let mut rows: Vec<Option<Option<(FlatAccountRow, StorageAnchorLoc)>>> =
+                Vec::with_capacity(all_touched_vec.len());
+            for &acct in &all_touched_vec {
+                let resolved = match snap.lookup_account_fast(acct) {
+                    OverlayHit::Resolved(None) => Some(None),
+                    OverlayHit::Resolved(Some(row)) => {
+                        let loc = if is_v6 {
+                            match lookup_account_anchor_loc_in_overlays(
+                                snap.overlays(),
+                                snap.published.bloom.as_deref(),
+                                acct,
+                            ) {
+                                OverlayHit::Resolved(Some(l)) => l,
+                                _ => StorageAnchorLoc::Unknown,
+                            }
+                        } else {
+                            StorageAnchorLoc::Unknown
+                        };
+                        Some(Some((row, loc)))
+                    }
+                    OverlayHit::Fallthrough => {
+                        if row_cache_on
+                            && let Some(hit) = snap.row_cache.get_account_with_loc(disk_gen, acct)
+                        {
+                            Some(hit)
+                        } else if cache_on {
+                            let key = DbKey::flat_account(acct);
+                            match tree::descend_ram_until_leaf_or_miss(
+                                phys_root,
+                                &key,
+                                instance_id,
+                                &snap.cache,
+                                jt,
+                                upper_snap,
+                            ) {
+                                tree::RamDescentOutcome::Leaf(None) => Some(None),
+                                tree::RamDescentOutcome::Leaf(Some(lref)) => {
+                                    let ckey = CacheKey {
+                                        instance_id,
+                                        page_id: lref.id,
+                                        birth_generation: lref.birth_generation,
+                                    };
+                                    snap.cache
+                                        .get_with(ckey, |page| {
+                                            let view = KvPageView::from_verified_cached_checked(
+                                                page, lref,
+                                            )
+                                            .ok()?;
+                                            if !view.is_leaf() {
+                                                return None;
+                                            }
+                                            view.get_with(&key, |opt| match opt {
+                                                Some(bytes) => {
+                                                    FlatAccountRow::decode_for_format(bytes, is_v6)
+                                                        .ok()
+                                                        .map(Some)
+                                                }
+                                                None => Some(None),
+                                            })
+                                        })
+                                        .flatten()
+                                }
+                                tree::RamDescentOutcome::MissedBranch { .. }
+                                | tree::RamDescentOutcome::Error(_) => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                };
+                rows.push(resolved);
+            }
+            (Some((phys_root, snap.block().hash, snap.overlay_end)), rows)
+        } else {
+            (None, Vec::new())
+        };
 
         Self {
             wiped_set,
@@ -22578,6 +23341,9 @@ impl PreIndexedBlockUpdate {
             sorted_storage,
             total_slot_hint,
             all_touched_vec,
+            bloom,
+            ram_parent_rows_snap,
+            ram_parent_rows,
         }
     }
 }
@@ -22608,10 +23374,12 @@ fn build_v2_inline_merkle_overlay(
         mut sorted_storage,
         total_slot_hint,
         all_touched_vec,
+        mut bloom,
+        ram_parent_rows_snap,
+        ram_parent_rows,
     } = preindexed.unwrap_or_else(|| PreIndexedBlockUpdate::build(update));
 
     let stor_acct_hint = sorted_storage.len();
-    let mut bloom = Box::<OverlayBloom>::default();
     let mut wiped_owners: HashMap<AccountHash, u64, FastBuildHasher> =
         HashMap::with_capacity_and_hasher(update.wiped_storages.len(), FastBuildHasher);
     let mut overlay_accounts: HashMap<AccountHash, Option<FlatAccountRow>, FastBuildHasher> =
@@ -22673,35 +23441,51 @@ fn build_v2_inline_merkle_overlay(
         }
     }
 
-    // Reuse parent `FlatAccountRow`s already resolved by `V2SessionActor` during `exec`, calling
-    // parallel `parent_accounts_batch_with_pool` ONLY on the missed subset!
+    // Reuse parent `FlatAccountRow`s already resolved by `V2SessionActor` during `exec` OR
+    // purely in RAM during `V2BlockCommitSession::finish()` `cvar_us`, calling parallel
+    // `parent_accounts_batch_with_pool` ONLY on the missed subset!
     let t_parent = std::time::Instant::now();
-    let parent_rows: Vec<Option<(FlatAccountRow, StorageAnchorLoc)>> = if let Some(bundle) =
-        spec_bundle.as_deref()
-        && bundle.has_parent_accounts
-    {
-        let mut resolved: Vec<Option<(FlatAccountRow, StorageAnchorLoc)>> =
-            vec![None; all_touched_vec.len()];
-        let mut missed_indices: Vec<usize> = Vec::new();
-        let mut missed_accts: Vec<AccountHash> = Vec::new();
-        for (idx, &acct) in all_touched_vec.iter().enumerate() {
-            if let Some(&row_opt) = bundle.get_parent_account(&acct) {
-                resolved[idx] = row_opt;
-            } else {
-                missed_indices.push(idx);
-                missed_accts.push(acct);
+    let ram_rows_valid = ram_parent_rows_snap
+        == Some((
+            snap.published.disk.physical_root,
+            snap.block().hash,
+            snap.overlay_end,
+        ))
+        && ram_parent_rows.len() == all_touched_vec.len();
+    let has_spec_parents = spec_bundle
+        .as_deref()
+        .is_some_and(|b| b.has_parent_accounts);
+    let parent_rows: Vec<Option<(FlatAccountRow, StorageAnchorLoc)>> =
+        if ram_rows_valid || has_spec_parents {
+            let bundle_opt = spec_bundle.as_deref().filter(|b| b.has_parent_accounts);
+            let mut resolved: Vec<Option<(FlatAccountRow, StorageAnchorLoc)>> =
+                vec![None; all_touched_vec.len()];
+            let mut missed_indices: Vec<usize> = Vec::new();
+            let mut missed_accts: Vec<AccountHash> = Vec::new();
+            for (idx, &acct) in all_touched_vec.iter().enumerate() {
+                if ram_rows_valid
+                    && let Some(row_opt) = ram_parent_rows[idx]
+                {
+                    resolved[idx] = row_opt;
+                } else if let Some(bundle) = bundle_opt
+                    && let Some(&row_opt) = bundle.get_parent_account(&acct)
+                {
+                    resolved[idx] = row_opt;
+                } else {
+                    missed_indices.push(idx);
+                    missed_accts.push(acct);
+                }
             }
-        }
-        if !missed_accts.is_empty() {
-            let fetched = parent_accounts_batch_with_pool(snap, &missed_accts, v2_pool)?;
-            for (idx, row_opt) in missed_indices.into_iter().zip(fetched) {
-                resolved[idx] = row_opt;
+            if !missed_accts.is_empty() {
+                let fetched = parent_accounts_batch_with_pool(snap, &missed_accts, v2_pool)?;
+                for (idx, row_opt) in missed_indices.into_iter().zip(fetched) {
+                    resolved[idx] = row_opt;
+                }
             }
-        }
-        resolved
-    } else {
-        parent_accounts_batch_with_pool(snap, &all_touched_vec, v2_pool)?
-    };
+            resolved
+        } else {
+            parent_accounts_batch_with_pool(snap, &all_touched_vec, v2_pool)?
+        };
     telemetry.parent_us = t_parent.elapsed().as_micros() as u64;
 
     // Resolve touched accounts, reuse any exact speculative storage roots, and queue remaining work.
@@ -22771,21 +23555,16 @@ fn build_v2_inline_merkle_overlay(
         if is_wiped || has_slot_writes {
             telemetry.stor_total += 1;
             let sorted_muts: Vec<(NibblePath, Option<U256>)> =
-                if let Some((sorted_muts, sorted_slots)) = pre_sorted_opt {
+                if let Some((sorted_muts, sorted_slots, prefix_u64, nibble0_mask)) = pre_sorted_opt
+                {
                     let mut acct_sorted_rows: Vec<(NibblePath, Option<FlatStorageRow>)> =
                         Vec::with_capacity(sorted_muts.len());
-                    let mut prefix_u64: Vec<u64> = Vec::with_capacity(sorted_muts.len());
-                    let mut nibble0_mask: u16 = 0;
                     for (&(sp, val_opt), &slot) in sorted_muts.iter().zip(sorted_slots.iter()) {
                         let row_opt = val_opt.map(|v| FlatStorageRow {
                             storage_generation: new_gen,
                             value: v,
                         });
                         overlay_storage_slots.insert((acct, slot), row_opt);
-                        bloom.insert_slot(acct, slot);
-                        let top = crate::ring::nibble_path_top16_u64(&sp);
-                        nibble0_mask |= 1u16 << ((top >> 60) as usize);
-                        prefix_u64.push(top);
                         acct_sorted_rows.push((sp, row_opt));
                     }
                     if !acct_sorted_rows.is_empty() {
@@ -24328,7 +25107,9 @@ fn build_v2_inline_merkle_overlay(
         );
         let early_coloc_contained: Arc<Mutex<EarlyColocContained>> =
             Arc::new(Mutex::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())));
-        if !v6_coloc_phys_keys.is_empty()
+        // Milestone 58-W2: Skip `early_coloc` when `warm_pref_skip == true` (or `unified_keys.is_empty()`).
+        if !warm_pref_skip
+            && !v6_coloc_phys_keys.is_empty()
             && !unified_keys.is_empty()
             && let Some(pool) = v2_pool
             && pool.num_workers > 1
@@ -24558,10 +25339,10 @@ fn build_v2_inline_merkle_overlay(
         }
         telemetry.v4_wave_us = t_v4w.elapsed().as_micros() as u64;
 
-        // Format v6 (Milestone 27 + 34 + 35): Join concurrent `early_coloc` BEFORE late leaf
-        // admission (eliminating duplicate cold leaf reads when early & late keys share a leaf!),
-        // and harvest O(1) leaf-containment proofs for `stor_ranges` skip.
-        if early_coloc_guard.0.is_some() || !v6_coloc_phys_keys.is_empty() {
+        // Format v6 (Milestone 27 + 34 + 35 + 58-W2): Skip `v6_coloc_phys_keys` / `coloc_us`
+        // barrier completely when `warm_pref_skip == true` (warm blocks already have leaves
+        // resident in `S3FifoPageCache` & co-located anchors in `V2DeepAnchorCache`!).
+        if !warm_pref_skip && (early_coloc_guard.0.is_some() || !v6_coloc_phys_keys.is_empty()) {
             let t_coloc = std::time::Instant::now();
             early_coloc_guard.join();
             {
@@ -24893,20 +25674,20 @@ fn build_v2_inline_merkle_overlay(
                 && let Some(pool) = v2_pool
                 && pool.total_parallelism() >= 2
             {
-                let leaf_opts =
-                    collect_and_admit_keys_leaves_on_pool(snap, Some(pool), &coloc_disk_keys)?;
+                // Milestone 58-W1: Single-pass parallel RAM probe + immediate decode (eliminates
+                // double `S3FifoPageCache` probing on warm caches!); only cold misses enter the
+                // coalesced `.lidx` + fallback `io_uring` wave!
                 let par = pool.total_parallelism();
                 let shards = (coloc_disk_keys.len() / 8).clamp(2, par);
                 let chunk_size = coloc_disk_keys.len().div_ceil(shards);
-                type ColocDecodeItem = (DbKey, usize, u64, Option<PageRef>);
-                let mut tasks: Vec<Vec<ColocDecodeItem>> = Vec::with_capacity(shards);
+                type ColocProbeItem = (DbKey, usize, u64);
+                let mut tasks: Vec<Vec<ColocProbeItem>> = Vec::with_capacity(shards);
                 let mut iter = coloc_disk_keys
                     .into_iter()
                     .zip(coloc_item_indices)
-                    .zip(leaf_opts)
-                    .map(|((k, (item_idx, expected_gen)), lref)| (k, item_idx, expected_gen, lref));
+                    .map(|(k, (item_idx, expected_gen))| (k, item_idx, expected_gen));
                 loop {
-                    let chunk: Vec<ColocDecodeItem> = iter.by_ref().take(chunk_size).collect();
+                    let chunk: Vec<ColocProbeItem> = iter.by_ref().take(chunk_size).collect();
                     if chunk.is_empty() {
                         break;
                     }
@@ -24916,17 +25697,104 @@ fn build_v2_inline_merkle_overlay(
                 let snap_c = snap.clone();
                 let parts = pool.map_batch(tasks, max_c, move |chunk| {
                     let instance_id = snap_c.store.instance_id();
-                    let mut out: Vec<(usize, SubtreeSummary)> = Vec::new();
-                    for (k, item_idx, expected_gen, lref_opt) in chunk {
+                    let phys_root = snap_c.published.disk.physical_root;
+                    let upper_guard = snap_c.cache.load_upper_pin_snapshot();
+                    let upper_snap = upper_guard.as_deref();
+                    let jt = snap_c.jump_table.as_deref();
+                    let mut decoded: Vec<(usize, SubtreeSummary)> = Vec::new();
+                    let mut cold: Vec<ColocProbeItem> = Vec::new();
+                    for (k, item_idx, expected_gen) in chunk {
+                        match tree::descend_ram_until_leaf_or_miss(
+                            phys_root,
+                            &k,
+                            instance_id,
+                            &snap_c.cache,
+                            jt,
+                            upper_snap,
+                        ) {
+                            tree::RamDescentOutcome::Leaf(None) => {}
+                            tree::RamDescentOutcome::Leaf(Some(lref)) => {
+                                let ckey = CacheKey {
+                                    instance_id,
+                                    page_id: lref.id,
+                                    birth_generation: lref.birth_generation,
+                                };
+                                match snap_c.cache.get_with(ckey, |page| {
+                                    let view = KvPageView::from_verified_cached_checked(page, lref)
+                                        .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
+                                    if !view.is_leaf() {
+                                        return Err(DbError::Tree(TreeError::Page(
+                                            PageError::UnexpectedKind {
+                                                expected: PageKind::Data,
+                                                actual: view.header.kind,
+                                            },
+                                        )));
+                                    }
+                                    view.get_with(&k, |opt| match opt {
+                                        Some(bytes) => {
+                                            SubtreeSummary::decode_storage_for_format(bytes, true)
+                                                .map(Some)
+                                                .map_err(DbError::from)
+                                        }
+                                        None => Ok(None),
+                                    })
+                                }) {
+                                    Some(res) => {
+                                        if let Some((g, s)) = res?
+                                            && g == expected_gen
+                                        {
+                                            decoded.push((item_idx, s));
+                                        }
+                                    }
+                                    None => cold.push((k, item_idx, expected_gen)),
+                                }
+                            }
+                            tree::RamDescentOutcome::MissedBranch { .. }
+                            | tree::RamDescentOutcome::Error(_) => {
+                                cold.push((k, item_idx, expected_gen));
+                            }
+                        }
+                    }
+                    Ok((decoded, cold))
+                })?;
+
+                let mut cold_keys: Vec<DbKey> = Vec::new();
+                let mut cold_meta: Vec<(usize, u64)> = Vec::new();
+                for (decoded, cold) in parts {
+                    for (item_idx, s) in decoded {
+                        storage_work[item_idx].root_anchor = Some(s);
+                        storage_work[item_idx].root_was_colocated = true;
+                    }
+                    for (k, item_idx, expected_gen) in cold {
+                        cold_keys.push(k);
+                        cold_meta.push((item_idx, expected_gen));
+                    }
+                }
+
+                if !cold_keys.is_empty() {
+                    let leaf_opts =
+                        collect_and_admit_keys_leaves_on_pool(snap, Some(pool), &cold_keys)?;
+                    let instance_id = snap.store.instance_id();
+                    for ((k, (item_idx, expected_gen)), lref_opt) in
+                        cold_keys.into_iter().zip(cold_meta).zip(leaf_opts)
+                    {
                         let decoded_opt = if let Some(lref) = lref_opt {
                             let ckey = CacheKey {
                                 instance_id,
                                 page_id: lref.id,
                                 birth_generation: lref.birth_generation,
                             };
-                            match snap_c.cache.get_with(ckey, |page| {
+                            match snap.cache.get_with(ckey, |page| {
                                 let view = KvPageView::from_verified_cached_checked(page, lref)
                                     .map_err(|e| DbError::Tree(TreeError::Page(e)))?;
+                                if !view.is_leaf() {
+                                    return Err(DbError::Tree(TreeError::Page(
+                                        PageError::UnexpectedKind {
+                                            expected: PageKind::Data,
+                                            actual: view.header.kind,
+                                        },
+                                    )));
+                                }
                                 view.get_with(&k, |opt| match opt {
                                     Some(bytes) => {
                                         SubtreeSummary::decode_storage_for_format(bytes, true)
@@ -24938,13 +25806,13 @@ fn build_v2_inline_merkle_overlay(
                             }) {
                                 Some(res) => res?,
                                 None => tree::point_get_with_jump_and_lidx(
-                                    snap_c.published.disk.physical_root,
-                                    snap_c.published.disk.next_id,
+                                    snap.published.disk.physical_root,
+                                    snap.published.disk.next_id,
                                     &k,
-                                    snap_c.store.as_ref(),
-                                    &snap_c.cache,
-                                    snap_c.jump_table.as_deref(),
-                                    snap_c.published.lidx.as_deref(),
+                                    snap.store.as_ref(),
+                                    &snap.cache,
+                                    snap.jump_table.as_deref(),
+                                    snap.published.lidx.as_deref(),
                                     |opt| match opt {
                                         Some(bytes) => {
                                             SubtreeSummary::decode_storage_for_format(bytes, true)
@@ -24962,15 +25830,9 @@ fn build_v2_inline_merkle_overlay(
                         if let Some((g, s)) = decoded_opt
                             && g == expected_gen
                         {
-                            out.push((item_idx, s));
+                            storage_work[item_idx].root_anchor = Some(s);
+                            storage_work[item_idx].root_was_colocated = true;
                         }
-                    }
-                    Ok(out)
-                })?;
-                for part in parts {
-                    for (item_idx, s) in part {
-                        storage_work[item_idx].root_anchor = Some(s);
-                        storage_work[item_idx].root_was_colocated = true;
                     }
                 }
             } else if coloc_disk_keys.len() >= 16
@@ -26057,7 +26919,47 @@ fn build_v2_inline_merkle_overlay(
         HashMap<(AccountHash, CompactAnchorPrefix), Option<(u64, SubtreeSummary)>, FastBuildHasher>,
         usize,
     );
-    type StorAnchorMapsBundle = (StorAnchorMapsOnly, OverlayBloom);
+    type StorAnchorMapsBundle = (StorAnchorMapsOnly, crate::ring::StorageAnchorBloomBits);
+    let build_stor_anchor_maps_into_bits =
+        |batches: Vec<StorAnchorBatch>,
+         dst_bits: &mut crate::ring::StorageAnchorBloomBits|
+         -> StorAnchorMapsOnly {
+            let mut non_coloc_cnt = 0usize;
+            let mut coloc_cnt = 0usize;
+            for (_, _, anchors) in &batches {
+                for delta in anchors {
+                    if delta.colocated {
+                        coloc_cnt += 1;
+                    } else {
+                        non_coloc_cnt += 1;
+                    }
+                }
+            }
+            let mut ov_stor: HashMap<
+                (AccountHash, CompactAnchorPrefix),
+                Option<(u64, SubtreeSummary)>,
+                FastBuildHasher,
+            > = HashMap::with_capacity_and_hasher(non_coloc_cnt, FastBuildHasher);
+            let mut ov_stor_coloc: HashMap<
+                (AccountHash, CompactAnchorPrefix),
+                Option<(u64, SubtreeSummary)>,
+                FastBuildHasher,
+            > = HashMap::with_capacity_and_hasher(coloc_cnt, FastBuildHasher);
+            for (acct, new_gen, anchors) in batches {
+                for delta in anchors {
+                    dst_bits.insert(acct, delta.prefix);
+                    let val = delta.summary.map(|s| (new_gen, s));
+                    if delta.colocated {
+                        ov_stor_coloc.insert((acct, delta.prefix), val);
+                    } else {
+                        ov_stor.insert((acct, delta.prefix), val);
+                    }
+                }
+            }
+            let stor_bytes = estimate_storage_anchor_map_bytes(&ov_stor)
+                + estimate_storage_anchor_map_bytes(&ov_stor_coloc);
+            (ov_stor, ov_stor_coloc, stor_bytes)
+        };
     let build_stor_anchor_maps_into = |batches: Vec<StorAnchorBatch>,
                                        dst_bloom: &mut OverlayBloom|
      -> StorAnchorMapsOnly {
@@ -26162,9 +27064,9 @@ fn build_v2_inline_merkle_overlay(
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
                     .unwrap_or_default();
-                let mut stor_bloom = OverlayBloom::default();
-                let maps = build_stor_anchor_maps_into(batches, &mut stor_bloom);
-                (maps, stor_bloom)
+                let mut stor_bits = crate::ring::StorageAnchorBloomBits::default();
+                let maps = build_stor_anchor_maps_into_bits(batches, &mut stor_bits);
+                (maps, stor_bits)
             }));
             let (lock, _) = &*sig_c;
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -26422,7 +27324,46 @@ fn build_v2_inline_merkle_overlay(
         HashMap<CompactAnchorPrefix, Option<SubtreeSummary>, FastBuildHasher>,
         usize,
     );
-    type StateAnchorMapsBundle = (StateAnchorMapsOnly, OverlayBloom);
+    type StateAnchorMapsBundle = (StateAnchorMapsOnly, crate::ring::StateAnchorBloomBits);
+    let build_state_anchor_maps_into_bits =
+        |anchor_vecs: Vec<AnchorDeltaVec>,
+         dst_bits: &mut crate::ring::StateAnchorBloomBits|
+         -> StateAnchorMapsOnly {
+            let mut state_non_coloc_cnt = 0usize;
+            let mut state_coloc_cnt = 0usize;
+            for anchors in &anchor_vecs {
+                for delta in anchors {
+                    if delta.colocated {
+                        state_coloc_cnt += 1;
+                    } else {
+                        state_non_coloc_cnt += 1;
+                    }
+                }
+            }
+            let mut ov_state_anchors: HashMap<
+                CompactAnchorPrefix,
+                Option<SubtreeSummary>,
+                FastBuildHasher,
+            > = HashMap::with_capacity_and_hasher(state_non_coloc_cnt, FastBuildHasher);
+            let mut ov_state_anchors_colocated: HashMap<
+                CompactAnchorPrefix,
+                Option<SubtreeSummary>,
+                FastBuildHasher,
+            > = HashMap::with_capacity_and_hasher(state_coloc_cnt, FastBuildHasher);
+            for anchors in anchor_vecs {
+                for delta in anchors {
+                    dst_bits.insert(delta.prefix);
+                    if delta.colocated {
+                        ov_state_anchors_colocated.insert(delta.prefix, delta.summary);
+                    } else {
+                        ov_state_anchors.insert(delta.prefix, delta.summary);
+                    }
+                }
+            }
+            let state_bytes = estimate_state_anchor_map_bytes(&ov_state_anchors)
+                + estimate_state_anchor_map_bytes(&ov_state_anchors_colocated);
+            (ov_state_anchors, ov_state_anchors_colocated, state_bytes)
+        };
     let build_state_anchor_maps_into =
         |anchor_vecs: Vec<AnchorDeltaVec>, dst_bloom: &mut OverlayBloom| -> StateAnchorMapsOnly {
             let mut state_non_coloc_cnt = 0usize;
@@ -26537,9 +27478,9 @@ fn build_v2_inline_merkle_overlay(
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
                     .unwrap_or_default();
-                let mut state_bloom = OverlayBloom::default();
-                let maps = build_state_anchor_maps_into(vecs, &mut state_bloom);
-                (maps, state_bloom)
+                let mut state_bits = crate::ring::StateAnchorBloomBits::default();
+                let maps = build_state_anchor_maps_into_bits(vecs, &mut state_bits);
+                (maps, state_bits)
             }));
             let (lock, _) = &*sig_c;
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -26563,15 +27504,15 @@ fn build_v2_inline_merkle_overlay(
         parent_l2,
     );
     let (overlay_state_anchors, overlay_state_anchors_colocated, state_anchor_bytes) =
-        if let Some((maps, state_bloom)) = pub_maps_guard.join_bundle() {
-            bloom.or_state_anchors_from(&state_bloom);
+        if let Some((maps, state_bits)) = pub_maps_guard.join_bundle() {
+            bloom.or_state_anchor_bits(&state_bits);
             maps
         } else {
             build_state_anchor_maps_into(inline_anchor_vecs.unwrap_or_default(), &mut bloom)
         };
     let (overlay_storage_anchors, overlay_storage_anchors_colocated, stor_anchor_bytes) =
-        if let Some((maps, stor_bloom)) = stor_maps_guard.join_bundle() {
-            bloom.or_storage_anchors_from(&stor_bloom);
+        if let Some((maps, stor_bits)) = stor_maps_guard.join_bundle() {
+            bloom.or_storage_anchor_bits(&stor_bits);
             maps
         } else {
             build_stor_anchor_maps_into(inline_stor_batches.unwrap_or_default(), &mut bloom)

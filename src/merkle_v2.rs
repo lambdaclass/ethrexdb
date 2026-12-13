@@ -3452,6 +3452,11 @@ impl HotContractPinTable {
 /// handle to keep serving **`~99.5%+` hits** directly from live shards across a mid-block async
 /// checkpoint flip while returning `None` for the `~0.5%` of keys mutated or wiped by that
 /// checkpoint (100% MVCC-isolated, zero `SubtreeSummary` cloning, zero mid-block `0%` cliffs!).
+/// Milestone 58-W3: Minimum cache budget (`2 GiB`) to enable Format v6 co-located
+/// `SplitBranch16` anchor caching inside `V2DeepAnchorCache`.
+pub const COLOC_DEEP_CACHE_MIN_BYTES: usize = 2 * 1024 * 1024 * 1024;
+type ColocStateShardVec = Vec<RwLock<SieveAnchorShard<CompactAnchorPrefix, SubtreeSummary>>>;
+
 #[derive(Debug, Default)]
 struct PrevEpochDirtySet {
     valid_for_epoch: u64,
@@ -3459,6 +3464,11 @@ struct PrevEpochDirtySet {
     d5_dirty: HashSet<u32, FastBuildHasher>,
     wiped_owners: HashSet<AccountHash, FastBuildHasher>,
     storage_dirty: HashSet<StorageAnchorKey, FastBuildHasher>,
+    coloc_state_dirty: HashSet<CompactAnchorPrefix, FastBuildHasher>,
+    coloc_storage_dirty: HashSet<StorageAnchorKey, FastBuildHasher>,
+    /// Set to `true` if a legacy checkpoint call advanced without explicit co-located updates,
+    /// forcing 1-epoch-behind readers to bypass `coloc_*_shards` (fail closed!).
+    coloc_bypass: bool,
 }
 
 #[derive(Debug)]
@@ -3471,6 +3481,13 @@ struct V2DeepAnchorCore {
     d5_capacity: usize,
     storage_shards: StorageShardVec,
     storage_capacity: usize,
+    /// Milestone 58-W3: Separate Format v6 co-located `SplitBranch16` caches (`>= 2 GiB` caches),
+    /// strictly isolated from `merkle_root` `d4`/`d5`/`storage` namespaces and epoch-invalidated
+    /// on checkpoints & `SELFDESTRUCT` wipes.
+    coloc_state_shards: ColocStateShardVec,
+    coloc_state_capacity: usize,
+    coloc_storage_shards: StorageShardVec,
+    coloc_storage_capacity: usize,
     max_pinned_contracts: usize,
     max_deep_pinned_contracts: usize,
     max_pinned_entries: usize,
@@ -3578,6 +3595,20 @@ impl V2DeepAnchorCache {
 
         let (d5_shards, d5_capacity) = make_d5(d5_total);
         let (storage_shards, storage_capacity) = make_stor(stor_total);
+        let (coloc_state_shards, coloc_state_capacity, coloc_storage_shards, coloc_storage_capacity) =
+            if cache_bytes >= COLOC_DEEP_CACHE_MIN_BYTES {
+                let coloc_total = 65_536usize;
+                let base = coloc_total / DEEP_CLOCK_SHARDS;
+                let rem = coloc_total % DEEP_CLOCK_SHARDS;
+                let s_shards: ColocStateShardVec = (0..DEEP_CLOCK_SHARDS)
+                    .map(|i| RwLock::new(SieveAnchorShard::new((base + usize::from(i < rem)).max(1))))
+                    .collect();
+                let s_cap = s_shards.iter().map(|s| s.read().unwrap().cap).sum();
+                let (st_shards, st_cap) = make_stor(coloc_total);
+                (s_shards, s_cap, st_shards, st_cap)
+            } else {
+                (Vec::new(), 0, Vec::new(), 0)
+            };
         let (max_pinned_contracts, max_deep_pinned_contracts, default_max_pinned_entries) =
             if cache_bytes >= 3_500 * 1024 * 1024 {
                 (512, 64, 65_536)
@@ -3606,6 +3637,10 @@ impl V2DeepAnchorCache {
                 d5_capacity,
                 storage_shards,
                 storage_capacity,
+                coloc_state_shards,
+                coloc_state_capacity,
+                coloc_storage_shards,
+                coloc_storage_capacity,
                 max_pinned_contracts,
                 max_deep_pinned_contracts,
                 max_pinned_entries,
@@ -3653,6 +3688,136 @@ impl V2DeepAnchorCache {
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ p0.wrapping_mul(0xbf58_476d_1ce4_e5b9);
         ((h ^ (h >> 32)) as usize) & (DEEP_CLOCK_SHARDS - 1)
+    }
+
+    #[inline]
+    fn coloc_state_shard_idx(prefix: CompactAnchorPrefix) -> usize {
+        let h = (prefix.raw_u32() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((h ^ (h >> 32)) as usize) & (DEEP_CLOCK_SHARDS - 1)
+    }
+
+    /// Milestone 58-W3: Whether Format v6 co-located `SplitBranch16` anchor caching is active
+    /// (enabled automatically on `>= 2 GiB` caches).
+    #[inline]
+    pub fn coloc_enabled(&self) -> bool {
+        !self.core.coloc_state_shards.is_empty()
+    }
+
+    /// Lookup a durable Format v6 co-located state `SplitBranch16` anchor (`physical_root`).
+    #[inline]
+    pub fn get_coloc_state(&self, prefix: CompactAnchorPrefix) -> Option<SubtreeSummary> {
+        if self.core.coloc_state_shards.is_empty() {
+            return None;
+        }
+        let want = self.expected_seq();
+        let seq = self.core.epoch_seq.load(Ordering::Acquire);
+        let active_seq = if seq == want {
+            want
+        } else if seq == want + 2 {
+            let dirty = self.core.prev_epoch_dirty.read().unwrap();
+            if dirty.valid_for_epoch != self.epoch
+                || dirty.coloc_bypass
+                || dirty.coloc_state_dirty.contains(&prefix)
+            {
+                return None;
+            }
+            seq
+        } else {
+            return None;
+        };
+        let sh = self.core.coloc_state_shards[Self::coloc_state_shard_idx(prefix)]
+            .read()
+            .unwrap();
+        let val = sh.get(&prefix);
+        drop(sh);
+        if self.core.epoch_seq.load(Ordering::Acquire) != active_seq {
+            return None;
+        }
+        val
+    }
+
+    /// Admit a verified durable Format v6 co-located state `SplitBranch16` anchor (`physical_root`).
+    #[inline]
+    pub fn insert_coloc_state(&self, prefix: CompactAnchorPrefix, val: SubtreeSummary) {
+        if self.core.coloc_state_shards.is_empty() || !val.is_split() {
+            return;
+        }
+        let want = self.expected_seq();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            return;
+        }
+        let _gate = self.core.epoch_gate.read().unwrap();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            return;
+        }
+        let mut sh = self.core.coloc_state_shards[Self::coloc_state_shard_idx(prefix)]
+            .write()
+            .unwrap();
+        sh.insert(prefix, val);
+    }
+
+    /// Lookup a durable Format v6 co-located storage `SplitBranch16` anchor (`physical_root`).
+    #[inline]
+    pub fn get_coloc_storage(
+        &self,
+        acct: AccountHash,
+        prefix: CompactAnchorPrefix,
+    ) -> Option<(u64, SubtreeSummary)> {
+        if self.core.coloc_storage_shards.is_empty() {
+            return None;
+        }
+        let want = self.expected_seq();
+        let seq = self.core.epoch_seq.load(Ordering::Acquire);
+        let active_seq = if seq == want {
+            want
+        } else if seq == want + 2 {
+            let dirty = self.core.prev_epoch_dirty.read().unwrap();
+            if dirty.valid_for_epoch != self.epoch
+                || dirty.coloc_bypass
+                || dirty.wiped_owners.contains(&acct)
+                || dirty.coloc_storage_dirty.contains(&(acct, prefix))
+            {
+                return None;
+            }
+            seq
+        } else {
+            return None;
+        };
+        let sh = self.core.coloc_storage_shards[Self::storage_shard_idx(acct, prefix)]
+            .read()
+            .unwrap();
+        let val = sh.get(&(acct, prefix));
+        drop(sh);
+        if self.core.epoch_seq.load(Ordering::Acquire) != active_seq {
+            return None;
+        }
+        val
+    }
+
+    /// Admit a verified durable Format v6 co-located storage `SplitBranch16` anchor (`physical_root`).
+    #[inline]
+    pub fn insert_coloc_storage(
+        &self,
+        acct: AccountHash,
+        prefix: CompactAnchorPrefix,
+        storage_gen: u64,
+        val: SubtreeSummary,
+    ) {
+        if self.core.coloc_storage_shards.is_empty() || !val.is_split() {
+            return;
+        }
+        let want = self.expected_seq();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            return;
+        }
+        let _gate = self.core.epoch_gate.read().unwrap();
+        if self.core.epoch_seq.load(Ordering::Acquire) != want {
+            return;
+        }
+        let mut sh = self.core.coloc_storage_shards[Self::storage_shard_idx(acct, prefix)]
+            .write()
+            .unwrap();
+        sh.insert((acct, prefix), (storage_gen, val));
     }
 
     /// Lookup a durable `D = 4` `Tag 4` anchor (`b4 in 0..65536`).
@@ -4165,6 +4330,45 @@ impl V2DeepAnchorCache {
         wiped_owners: &HashSet<AccountHash, S>,
         storage_updates: &[StorageAnchorUpdate],
     ) -> Self {
+        self.clone_with_checkpoint_updates_inner(
+            d4_updates,
+            d5_updates,
+            wiped_owners,
+            storage_updates,
+            None,
+        )
+    }
+
+    pub fn clone_with_checkpoint_updates_coloc<S: std::hash::BuildHasher>(
+        &self,
+        d4_updates: &[(usize, Option<SubtreeSummary>)],
+        d5_updates: &[(u32, Option<SubtreeSummary>)],
+        wiped_owners: &HashSet<AccountHash, S>,
+        storage_updates: &[StorageAnchorUpdate],
+        coloc_state_updates: &[(CompactAnchorPrefix, Option<SubtreeSummary>)],
+        coloc_storage_updates: &[StorageAnchorUpdate],
+    ) -> Self {
+        self.clone_with_checkpoint_updates_inner(
+            d4_updates,
+            d5_updates,
+            wiped_owners,
+            storage_updates,
+            Some((coloc_state_updates, coloc_storage_updates)),
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn clone_with_checkpoint_updates_inner<S: std::hash::BuildHasher>(
+        &self,
+        d4_updates: &[(usize, Option<SubtreeSummary>)],
+        d5_updates: &[(u32, Option<SubtreeSummary>)],
+        wiped_owners: &HashSet<AccountHash, S>,
+        storage_updates: &[StorageAnchorUpdate],
+        coloc_updates: Option<(
+            &[(CompactAnchorPrefix, Option<SubtreeSummary>)],
+            &[StorageAnchorUpdate],
+        )>,
+    ) -> Self {
         let expected_seq = self.expected_seq();
         let next_epoch = self.epoch + 1;
 
@@ -4315,6 +4519,54 @@ impl V2DeepAnchorCache {
             }
             drop(ptable);
 
+            // 4b. Milestone 58-W3: Purge wiped owners + apply dirty Format v6 co-located
+            //     `SplitBranch16` anchor updates under `epoch_gate.write()`. If called via the
+            //     legacy 4-arg wrapper (`coloc_updates == None`), clear all co-located shards and
+            //     set `coloc_bypass = true` so neither old nor new epochs ever see stale entries!
+            let coloc_bypass = coloc_updates.is_none();
+            if let Some((coloc_state_updates, coloc_storage_updates)) = coloc_updates {
+                if !self.core.coloc_storage_shards.is_empty() {
+                    if !wiped_owners.is_empty() {
+                        for sh in &self.core.coloc_storage_shards {
+                            sh.write()
+                                .unwrap()
+                                .remove_matching(|(acct, _)| wiped_owners.contains(acct));
+                        }
+                    }
+                    for ((acct, prefix), val) in coloc_storage_updates {
+                        let mut csh = self.core.coloc_storage_shards
+                            [Self::storage_shard_idx(*acct, *prefix)]
+                        .write()
+                        .unwrap();
+                        match val {
+                            Some((g, s)) if s.is_split() => {
+                                csh.insert((*acct, *prefix), (*g, s.clone()));
+                            }
+                            _ => csh.remove(&(*acct, *prefix)),
+                        }
+                    }
+                }
+                if !self.core.coloc_state_shards.is_empty() {
+                    for (prefix, val) in coloc_state_updates {
+                        let mut csh = self.core.coloc_state_shards
+                            [Self::coloc_state_shard_idx(*prefix)]
+                        .write()
+                        .unwrap();
+                        match val {
+                            Some(s) if s.is_split() => csh.insert(*prefix, s.clone()),
+                            _ => csh.remove(prefix),
+                        }
+                    }
+                }
+            } else {
+                for sh in &self.core.coloc_storage_shards {
+                    sh.write().unwrap().remove_matching(|_| true);
+                }
+                for sh in &self.core.coloc_state_shards {
+                    sh.write().unwrap().remove_matching(|_| true);
+                }
+            }
+
             // Record the exact dirty keys mutated by `self.epoch -> next_epoch` BEFORE publishing
             // `next_epoch * 2`, so any in-flight `self.epoch` session handle keeps serving ~99.5%
             // hits for untouched keys while returning `None` for mutated/wiped keys!
@@ -4330,6 +4582,15 @@ impl V2DeepAnchorCache {
                 prev.storage_dirty.clear();
                 prev.storage_dirty
                     .extend(storage_updates.iter().map(|&(k, _)| k));
+                prev.coloc_state_dirty.clear();
+                prev.coloc_storage_dirty.clear();
+                prev.coloc_bypass = coloc_bypass;
+                if let Some((coloc_state_updates, coloc_storage_updates)) = coloc_updates {
+                    prev.coloc_state_dirty
+                        .extend(coloc_state_updates.iter().map(|&(k, _)| k));
+                    prev.coloc_storage_dirty
+                        .extend(coloc_storage_updates.iter().map(|&(k, _)| k));
+                }
             }
 
             self.core
@@ -4387,6 +4648,19 @@ impl V2DeepAnchorCache {
         };
         let (d5_shards, d5_capacity) = make_empty_d5(self.core.d5_capacity);
         let (storage_shards, storage_capacity) = make_empty_stor(self.core.storage_capacity);
+        let (coloc_state_shards, coloc_state_capacity, coloc_storage_shards, coloc_storage_capacity) =
+            if self.core.coloc_state_capacity > 0 {
+                let base = self.core.coloc_state_capacity / DEEP_CLOCK_SHARDS;
+                let rem = self.core.coloc_state_capacity % DEEP_CLOCK_SHARDS;
+                let s_shards: ColocStateShardVec = (0..DEEP_CLOCK_SHARDS)
+                    .map(|i| RwLock::new(SieveAnchorShard::new((base + usize::from(i < rem)).max(1))))
+                    .collect();
+                let s_cap = s_shards.iter().map(|s| s.read().unwrap().cap).sum();
+                let (st_shards, st_cap) = make_empty_stor(self.core.coloc_storage_capacity);
+                (s_shards, s_cap, st_shards, st_cap)
+            } else {
+                (Vec::new(), 0, Vec::new(), 0)
+            };
         let pinned_shards =
             std::array::from_fn(|_| RwLock::new(HashMap::with_hasher(FastBuildHasher)));
 
@@ -4400,6 +4674,10 @@ impl V2DeepAnchorCache {
                 d5_capacity,
                 storage_shards,
                 storage_capacity,
+                coloc_state_shards,
+                coloc_state_capacity,
+                coloc_storage_shards,
+                coloc_storage_capacity,
                 max_pinned_contracts: self.core.max_pinned_contracts,
                 max_deep_pinned_contracts: self.core.max_deep_pinned_contracts,
                 max_pinned_entries: self.core.max_pinned_entries,
@@ -4555,6 +4833,39 @@ impl V2StateAnchorCache {
                     d5_updates,
                     wiped_owners,
                     storage_updates,
+                ))
+            }),
+        };
+        next.apply_committed_updates(new_root, l3_updates);
+        next
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_checkpoint_updates_coloc<S: std::hash::BuildHasher>(
+        &self,
+        new_root: PageRef,
+        l3_updates: &[(usize, SubtreeSummary)],
+        d4_updates: &[(usize, Option<SubtreeSummary>)],
+        d5_updates: &[(u32, Option<SubtreeSummary>)],
+        wiped_owners: &HashSet<AccountHash, S>,
+        storage_updates: &[StorageAnchorUpdate],
+        coloc_state_updates: &[(CompactAnchorPrefix, Option<SubtreeSummary>)],
+        coloc_storage_updates: &[StorageAnchorUpdate],
+    ) -> Self {
+        let mut next = Self {
+            physical_root: self.physical_root,
+            level3: self.level3.clone(),
+            level2: self.level2.clone(),
+            level1: self.level1.clone(),
+            root: self.root.clone(),
+            deep: self.deep.as_ref().map(|d| {
+                Arc::new(d.clone_with_checkpoint_updates_coloc(
+                    d4_updates,
+                    d5_updates,
+                    wiped_owners,
+                    storage_updates,
+                    coloc_state_updates,
+                    coloc_storage_updates,
                 ))
             }),
         };

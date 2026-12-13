@@ -809,6 +809,7 @@ struct IoRun {
     count: usize,
     start_offset: u64,
     done_bytes: usize,
+    unaligned_retries: u8,
 }
 
 #[inline]
@@ -894,6 +895,131 @@ impl PageStore for IoUringDirectStore {
             });
         }
 
+        // Milestone 58-C4: Zero-intermediate-`Vec`-alloc single-page `O_DIRECT` fast path!
+        // Uses slot 0 of the worker's registered DMA slab directly without allocating
+        // `chunk_outcomes`, `all_outcomes`, or populating `runs`/`resubs`/`split_runs`.
+        if self.direct_io && ids.len() == 1 {
+            let pid = ids[0];
+            let start_offset = match page_offset(pid) {
+                Ok(off) => off,
+                Err(e) => {
+                    return Ok(ReadBatch {
+                        outcomes: vec![Err(e)],
+                    });
+                }
+            };
+            let raw_fd = self.file.as_raw_fd();
+            let mut lease = self.acquire_worker()?;
+            let worker = lease.get_mut();
+            let dio_align = self.dio_align;
+            let use_fixed_fd = worker.use_fixed_fd;
+            let use_fixed_buf = worker.use_fixed_buf;
+
+            let mut done_bytes = 0usize;
+            let mut unaligned_retries = 0u8;
+            let mut first_submit = true;
+            let outcome: Result<Arc<AlignedPage>, IoError> = loop {
+                {
+                    let UringWorker { ring, pool, .. } = worker;
+                    let pool_slice = pool.as_mut().expect("active worker owns pool");
+                    assert!(
+                        !pool_slice.is_empty() && done_bytes < PAGE_SIZE,
+                        "io_uring 1-page direct read out of fixed pool bounds"
+                    );
+                    // SAFETY: pointer is derived from slot 0 of `pool_slice` (within registered
+                    // buffer 0) with `done_bytes < PAGE_SIZE` and remaining length
+                    // `PAGE_SIZE - done_bytes`, staying pinned until its CQE is reaped or leaked
+                    // via `worker.retire_and_drain` on fatal error.
+                    let ptr = unsafe { pool_slice.as_mut_ptr().cast::<u8>().add(done_bytes) };
+                    let sqe = build_read_sqe(
+                        use_fixed_fd,
+                        use_fixed_buf,
+                        raw_fd,
+                        ptr,
+                        (PAGE_SIZE - done_bytes) as u32,
+                        start_offset + done_bytes as u64,
+                        0,
+                    );
+                    let mut sq = ring.submission();
+                    unsafe {
+                        sq.push(&sqe).expect("SQ capacity >= 1");
+                    }
+                }
+                self.telemetry
+                    .uring_sqes_submitted
+                    .fetch_add(1, Ordering::Relaxed);
+                if use_fixed_buf {
+                    self.telemetry
+                        .uring_fixed_sqes
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+
+                let mut queued_sqes = 1usize;
+                let mut accepted_in_flight = 0usize;
+                let mut cqe_res: Option<i32> = None;
+                while queued_sqes + accepted_in_flight > 0 {
+                    match submit_and_wait_retry(
+                        &mut worker.ring,
+                        1,
+                        &self.telemetry,
+                        !first_submit,
+                    ) {
+                        Ok(submitted) => {
+                            let newly_accepted = submitted.min(queued_sqes);
+                            queued_sqes -= newly_accepted;
+                            accepted_in_flight += newly_accepted;
+                        }
+                        Err(e) => {
+                            worker.retire_and_drain(accepted_in_flight);
+                            return Err(e);
+                        }
+                    }
+                    first_submit = false;
+                    let mut cq = worker.ring.completion();
+                    if let Some(cqe) = cq.next() {
+                        accepted_in_flight = accepted_in_flight.saturating_sub(1);
+                        cqe_res = Some(cqe.result());
+                    }
+                }
+
+                let res = cqe_res.expect("1-page io_uring submission produced 1 CQE");
+                if res < 0 {
+                    let errno = -res;
+                    if errno == 4 || errno == 11 {
+                        continue;
+                    }
+                    break Err(IoError::Os(io::Error::from_raw_os_error(errno)));
+                } else if res == 0 {
+                    break Err(IoError::UnexpectedEof {
+                        page_id: pid,
+                        got: done_bytes,
+                    });
+                } else {
+                    done_bytes += res as usize;
+                    if done_bytes >= PAGE_SIZE {
+                        let pool_slice = worker.pool.as_ref().expect("active worker owns pool");
+                        let page = materialize_page_from_slab(&pool_slice[0], frame_pool);
+                        self.telemetry.read_pages_completed.inc();
+                        self.telemetry.read_bytes.add(PAGE_SIZE as u64);
+                        break Ok(page);
+                    }
+                    if !done_bytes.is_multiple_of(dio_align) {
+                        if unaligned_retries >= 1 {
+                            break Err(IoError::UnexpectedEof {
+                                page_id: pid,
+                                got: done_bytes,
+                            });
+                        }
+                        unaligned_retries += 1;
+                        done_bytes = 0;
+                    }
+                }
+            };
+            return Ok(ReadBatch {
+                outcomes: vec![outcome],
+            });
+        }
+
         let raw_fd = self.file.as_raw_fd();
         let mut lease = self.acquire_worker()?;
         let worker = lease.get_mut();
@@ -940,6 +1066,7 @@ impl PageStore for IoUringDirectStore {
                             count,
                             start_offset,
                             done_bytes: 0,
+                            unaligned_retries: 0,
                         });
                         slot += count;
                     }
@@ -1054,6 +1181,7 @@ impl PageStore for IoUringDirectStore {
                                                 start_offset: run.start_offset
                                                     + (k * PAGE_SIZE) as u64,
                                                 done_bytes: 0,
+                                                unaligned_retries: 0,
                                             });
                                         }
                                     }
@@ -1117,10 +1245,43 @@ impl PageStore for IoUringDirectStore {
                                         .read_pages_completed
                                         .add(run.count as u64);
                                     self.telemetry.read_bytes.add(target_bytes as u64);
-                                } else {
-                                    if !run.done_bytes.is_multiple_of(dio_align) {
+                                } else if !run.done_bytes.is_multiple_of(dio_align) {
+                                    if run.unaligned_retries >= 1 {
+                                        let full_pages = run.done_bytes / PAGE_SIZE;
+                                        for k in 0..full_pages {
+                                            let s = run.start_slot + k;
+                                            if chunk_outcomes[s].is_none() {
+                                                chunk_outcomes[s] = Some(Ok(
+                                                    materialize_page_from_slab(
+                                                        &pool_slice[s],
+                                                        frame_pool,
+                                                    ),
+                                                ));
+                                                self.telemetry.read_pages_completed.inc();
+                                                self.telemetry.read_bytes.add(PAGE_SIZE as u64);
+                                            }
+                                        }
+                                        for k in full_pages..run.count {
+                                            let s = run.start_slot + k;
+                                            if chunk_outcomes[s].is_none() {
+                                                let got = if k == full_pages {
+                                                    run.done_bytes % PAGE_SIZE
+                                                } else {
+                                                    0
+                                                };
+                                                chunk_outcomes[s] =
+                                                    Some(Err(IoError::UnexpectedEof {
+                                                        page_id: chunk[s],
+                                                        got,
+                                                    }));
+                                            }
+                                        }
+                                    } else {
+                                        run.unaligned_retries += 1;
                                         run.done_bytes = 0;
+                                        resubs.push(run_idx);
                                     }
+                                } else {
                                     resubs.push(run_idx);
                                 }
                             }
@@ -1303,6 +1464,7 @@ impl PageStore for IoUringDirectStore {
                     count,
                     start_offset,
                     done_bytes: 0,
+                    unaligned_retries: 0,
                 });
                 slot += count;
             }

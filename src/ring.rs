@@ -532,10 +532,64 @@ const SLOT_BLOOM_WORDS: usize = 2048; // 131,072 bits = 16 KiB
 const SLOT_BLOOM_MASK: usize = (SLOT_BLOOM_WORDS * 64) - 1;
 const WIPED_BLOOM_WORDS: usize = 16; // 1,024 bits = 128 B
 const WIPED_BLOOM_MASK: usize = (WIPED_BLOOM_WORDS * 64) - 1;
-const STATE_ANCHOR_BLOOM_WORDS: usize = 256; // 16,384 bits = 2 KiB
+pub const STATE_ANCHOR_BLOOM_WORDS: usize = 256; // 16,384 bits = 2 KiB
 const STATE_ANCHOR_BLOOM_MASK: usize = (STATE_ANCHOR_BLOOM_WORDS * 64) - 1;
-const STOR_ANCHOR_BLOOM_WORDS: usize = 512; // 32,768 bits = 4 KiB
+pub const STOR_ANCHOR_BLOOM_WORDS: usize = 512; // 32,768 bits = 4 KiB
 const STOR_ANCHOR_BLOOM_MASK: usize = (STOR_ANCHOR_BLOOM_WORDS * 64) - 1;
+
+/// Milestone 58-W4: Lean 2 KiB state-anchor-only bloom slice returned from background
+/// `pub_maps_guard` workers (avoiding allocating & moving a full `26.9 KiB` `OverlayBloom`!).
+#[derive(Clone, Debug)]
+pub struct StateAnchorBloomBits {
+    pub bits: Box<[u64; STATE_ANCHOR_BLOOM_WORDS]>,
+    pub has_any: bool,
+}
+
+impl Default for StateAnchorBloomBits {
+    fn default() -> Self {
+        Self {
+            bits: Box::new([0u64; STATE_ANCHOR_BLOOM_WORDS]),
+            has_any: false,
+        }
+    }
+}
+
+impl StateAnchorBloomBits {
+    #[inline]
+    pub fn insert(&mut self, prefix: CompactAnchorPrefix) {
+        self.has_any = true;
+        let (h1, h2) = OverlayBloom::state_anchor_positions(prefix);
+        self.bits[h1 >> 6] |= 1u64 << (h1 & 63);
+        self.bits[h2 >> 6] |= 1u64 << (h2 & 63);
+    }
+}
+
+/// Milestone 58-W4: Lean 4 KiB storage-anchor-only bloom slice returned from background
+/// `stor_maps_guard` workers (avoiding allocating & moving a full `26.9 KiB` `OverlayBloom`!).
+#[derive(Clone, Debug)]
+pub struct StorageAnchorBloomBits {
+    pub bits: Box<[u64; STOR_ANCHOR_BLOOM_WORDS]>,
+    pub has_any: bool,
+}
+
+impl Default for StorageAnchorBloomBits {
+    fn default() -> Self {
+        Self {
+            bits: Box::new([0u64; STOR_ANCHOR_BLOOM_WORDS]),
+            has_any: false,
+        }
+    }
+}
+
+impl StorageAnchorBloomBits {
+    #[inline]
+    pub fn insert(&mut self, a: AccountHash, prefix: CompactAnchorPrefix) {
+        self.has_any = true;
+        let (h1, h2) = OverlayBloom::storage_anchor_positions(a, prefix);
+        self.bits[h1 >> 6] |= 1u64 << (h1 & 63);
+        self.bits[h2 >> 6] |= 1u64 << (h2 & 63);
+    }
+}
 const STOR_OWNER_BLOOM_WORDS: usize = 32; // 2,048 bits = 256 B
 const STOR_OWNER_BLOOM_MASK: usize = (STOR_OWNER_BLOOM_WORDS * 64) - 1;
 const DIRTY_B3_WORDS: usize = 64; // 4,096 bits = 512 B (exact D=3 state bucket bitmap!)
@@ -771,6 +825,21 @@ impl OverlayBloom {
         }
     }
 
+    /// Milestone 58-W4: Merge lean 2 KiB [`StateAnchorBloomBits`] into this `OverlayBloom`.
+    #[inline]
+    pub fn or_state_anchor_bits(&mut self, other: &StateAnchorBloomBits) {
+        if other.has_any {
+            self.has_state_anchors = true;
+            for (dst, &src) in self
+                .state_anchor_bits
+                .iter_mut()
+                .zip(other.bits.iter())
+            {
+                *dst |= src;
+            }
+        }
+    }
+
     /// Merge only storage-anchor bloom bits (4 KiB) from a parallel storage-anchor builder.
     #[inline]
     pub fn or_storage_anchors_from(&mut self, other: &Self) {
@@ -780,6 +849,21 @@ impl OverlayBloom {
                 .stor_anchor_bits
                 .iter_mut()
                 .zip(other.stor_anchor_bits.iter())
+            {
+                *dst |= src;
+            }
+        }
+    }
+
+    /// Milestone 58-W4: Merge lean 4 KiB [`StorageAnchorBloomBits`] into this `OverlayBloom`.
+    #[inline]
+    pub fn or_storage_anchor_bits(&mut self, other: &StorageAnchorBloomBits) {
+        if other.has_any {
+            self.has_stor_anchors = true;
+            for (dst, &src) in self
+                .stor_anchor_bits
+                .iter_mut()
+                .zip(other.bits.iter())
             {
                 *dst |= src;
             }
@@ -1141,7 +1225,7 @@ impl ReorgRing {
         sealed_count: usize,
         expected_prev_lidx: Option<&Arc<PublishedLeafDir>>,
         precomputed_lidx: Option<Arc<PublishedLeafDir>>,
-    ) {
+    ) -> bool {
         let cur = self.published.load_full();
         debug_assert!(sealed_count <= cur.rollback_floor);
         debug_assert!(sealed_count <= cur.tip);
@@ -1157,6 +1241,7 @@ impl ReorgRing {
             // `pub_lock`, never install stale state against `new_disk`.
             _ => None,
         };
+        let has_lidx = next_lidx.is_some();
 
         let next = Published {
             disk: new_disk,
@@ -1167,6 +1252,7 @@ impl ReorgRing {
             lidx: next_lidx,
         };
         self.published.store(Arc::new(next));
+        has_lidx
     }
 
     /// Atomically swap the durable `DiskVersion` after an online compaction pass (which is a

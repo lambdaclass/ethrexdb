@@ -66,9 +66,10 @@ pub use key::{
     KeyError, KeyTag, NibblePath, SlotHash, U256, hash_address, hash_slot, keccak256,
 };
 pub use leaf_dir::{
-    CompactLeafEntry, LIDX_MAGIC_V1, LIDX_VERSION_V1, LeafDirError, LeafDirIdentity, LeafDirStats,
-    LeafDirectory, MAX_RETIRED_LEAVES, MultiOwnerSpan, PublishedLeafDir, RetireUpdate,
-    RetiredLeafSet, default_lidx_path,
+    CompactLeafEntry, DeltaLeafOverlay, DeltaLeafSpan, LIDX_MAGIC_V1, LIDX_VERSION_V1,
+    LeafDirError, LeafDirIdentity, LeafDirStats, LeafDirectory, MAX_DELTA_LEAF_SPANS,
+    MAX_RETIRED_LEAVES, MultiOwnerSpan, PublishedLeafDir, RetireUpdate, RetiredLeafSet,
+    default_lidx_path,
 };
 pub use merkle_v2::{
     AccountProofV2, ProofError, StorageProofV2, V2DeepAnchorStats, verify_mpt_proof,

@@ -7157,12 +7157,16 @@ fn milestone53_bftree_auth_subtrees_parity_all_edge_cases() {
         st_b2.inserts >= 5,
         "expected HotStorageBucketCache inserts for all 5 buckets (including coloc child E), got {st_b2:?}"
     );
+    assert!(
+        st_b2.fast_hits >= 4,
+        "M58-W3 low-fill immediate StorageBucketAuth promotion must produce fast_hits on 1st touch, got {st_b2:?}"
+    );
     let used_before_b3 = st_b2.used_bytes;
 
-    // Block 3 (2nd-touch lazy auth promotion + fast hits WITH overlay-dirty siblings!):
-    // - A: 4 dirty nibbles (<= 8 -> promotes auth & fast_hit!) while nibble 0 is overlay-dirty
-    // - B: 20-slot bucket receiving overwrite + delete+insert (exact count = 20 -> promotes auth & fast_hit!)
-    // - E: co-located D=1 child nibble 0x0 warm hit -> promotes auth & fast_hit!
+    // Block 3 (warm auth fast hits WITH overlay-dirty siblings!):
+    // - A: 4 dirty nibbles (<= 8 -> fast_hit!) while nibble 0 is overlay-dirty
+    // - B: 20-slot bucket receiving overwrite + delete+insert (exact count = 20 -> fast_hit!)
+    // - E: co-located D=1 child nibble 0x0 warm hit -> fast_hit!
     let fast_before_b3 = st_b2.fast_hits;
     let (_, rec_b3) = commit_both(
         3,
@@ -7194,8 +7198,8 @@ fn milestone53_bftree_auth_subtrees_parity_all_edge_cases() {
     );
     let st_b3 = db_hot.hot_subtree_cache_stats();
     assert!(
-        st_b3.used_bytes > used_before_b3,
-        "expected 2nd-touch lazy StorageBucketAuth promotion to charge auth bytes: before={used_before_b3}, after={}",
+        st_b3.used_bytes >= used_before_b3 && st_b3.used_bytes > 0,
+        "expected StorageBucketAuth bytes to remain charged across warm hits: before={used_before_b3}, after={}",
         st_b3.used_bytes
     );
     assert!(

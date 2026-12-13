@@ -1364,6 +1364,7 @@ fn adversarial_corrupt_lidx_sidecar_fail_closed() {
 
         let store = Arc::new(PosixFileStore::open(&db_path).unwrap());
         let cfg = Config::default()
+            .cache_bytes(0)
             .row_cache_bytes(0)
             .async_checkpoint(false);
         let db = Database::open(store, cfg).unwrap();
@@ -1565,6 +1566,9 @@ fn concurrent_mvcc_v6_lidx_hot_bucket_cache_isolation_stress() {
         db.checkpoint_through(head_block.hash).unwrap();
         db.build_leaf_directory().unwrap();
         db.build_storage_filter(64 * 1024, 1).unwrap();
+        // Flush page cache so M58-W1 L1-first hybrid `.lidx` genuinely exercises cold `.lidx` +
+        // `DeltaLeafOverlay` lookups concurrently with MVCC reads/commits/wipes/reorgs/compactions.
+        db.clear_cache();
     }
 
     let (init_root, init_sroots) = compute_yellow_paper_state_root(&cur_accts, &cur_slots);
@@ -1934,6 +1938,7 @@ fn concurrent_mvcc_v6_lidx_hot_bucket_cache_isolation_stress() {
         if round.is_multiple_of(5) {
             db.checkpoint_through(head_block.hash)
                 .expect("concurrent checkpoint_through");
+            db.clear_cache();
         }
         if round.is_multiple_of(12) && round < WRITER_ROUNDS {
             if let Some(ls) = db.leaf_directory_stats() {

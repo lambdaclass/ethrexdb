@@ -10,7 +10,7 @@ use crate::alloc::{EpochAllocator, PageLifetime};
 use crate::cache::{CacheKey, FastBuildHasher, S3FifoPageCache, UpperTreePinSnapshot};
 use crate::io::{IoError, PageStore};
 use crate::key::{AccountHash, DbKey, KeyTag};
-use crate::leaf_dir::PublishedLeafDir;
+use crate::leaf_dir::{DeltaLeafSpan, PublishedLeafDir};
 use crate::page::{
     AlignedPage, FanOutPage, FanOutPageView, KvPageView, PAGE_SIZE, PageError, PageId, PageKind,
     PageRef, ParsedBranch, SingleAccountChild, encode_branch_page_for_format,
@@ -56,6 +56,7 @@ pub struct TreeCommitOutput {
     pub new_root: PageRef,
     pub dirty_pages: Vec<(PageId, AlignedPage)>,
     pub retired_pages: Vec<PageId>,
+    pub new_leaf_spans: Vec<DeltaLeafSpan>,
     pub metrics: MutationMetrics,
 }
 
@@ -680,8 +681,206 @@ fn probe_lidx_leaf_view<R, F: FnOnce(Option<&[u8]>) -> R>(
     LidxLeafProbe::Fallback
 }
 
-/// Milestone 57: 1-hop `.lidx`-accelerated single-key point lookup with mathematically sound
-/// fallback to [`point_get_with_jump`] on retired, boundary, or non-flat keys.
+/// Milestone 58-W1 / C2: Outcome of a zero-I/O pure-RAM descent (`PrefixJumpTable` ->
+/// `UpperTreePinSnapshot` -> `S3FifoPageCache` `L1` branch).
+pub(crate) enum RamDescentOutcome {
+    /// Descended purely in RAM to the exact authoritative `L0` leaf (or `None` on null FanOut).
+    Leaf(Option<PageRef>),
+    /// Hit an internal branch/root cache miss (`missing_ref`, `expected_level`).
+    MissedBranch {
+        missing_ref: PageRef,
+        expected_level: Option<u8>,
+    },
+    /// Cached page failed verification; caller falls back to authoritative descent.
+    Error(TreeError),
+}
+
+/// Pure-RAM upper-tree descent (`0` disk I/O): walks `PrefixJumpTable` -> `UpperTreePinSnapshot`
+/// -> `S3FifoPageCache` until reaching `level == 0` (`Leaf`) or the first missing internal branch
+/// (`MissedBranch`). On cold caches (`capacity_frames == 0`), returns `MissedBranch` immediately.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn descend_ram_until_leaf_or_miss(
+    physical_root: PageRef,
+    key: &DbKey,
+    instance_id: u64,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    upper_snap: Option<&UpperTreePinSnapshot>,
+) -> RamDescentOutcome {
+    if cache.capacity_frames() == 0 {
+        return RamDescentOutcome::MissedBranch {
+            missing_ref: physical_root,
+            expected_level: None,
+        };
+    }
+
+    enum Step {
+        Branch(PageRef, u8),
+        Leaf(Option<PageRef>),
+    }
+
+    #[inline]
+    fn step_cached(
+        page: &AlignedPage,
+        parsed_branch: Option<&ParsedBranch>,
+        cur_ref: PageRef,
+        expected_level: Option<u8>,
+        key: &DbKey,
+    ) -> Result<Step, TreeError> {
+        if let Some(branch) = parsed_branch {
+            if branch.own_ref != cur_ref {
+                return Err(TreeError::Page(PageError::PageRefMismatch {
+                    expected: cur_ref,
+                    actual: branch.own_ref,
+                }));
+            }
+            if let Some(exp) = expected_level
+                && branch.tree_level != exp
+            {
+                return Err(TreeError::LevelMismatch {
+                    expected: exp,
+                    actual: branch.tree_level,
+                });
+            }
+            return Ok(Step::Branch(
+                branch.child_for(page, key),
+                branch.tree_level - 1,
+            ));
+        }
+
+        if page_kind_fast(page) == Some(PageKind::FanOut) {
+            let fview = FanOutPageView::from_verified_cached_checked(page, cur_ref)?;
+            if let Some(exp) = expected_level
+                && fview.header.tree_level != exp
+            {
+                return Err(TreeError::LevelMismatch {
+                    expected: exp,
+                    actual: fview.header.tree_level,
+                });
+            }
+            if let Some(b) = fanout_bucket_for_key(key)
+                && let Some((child_ref, child_lvl)) = fview.child(b)
+            {
+                return Ok(Step::Branch(child_ref, child_lvl));
+            }
+            return Ok(Step::Leaf(None));
+        }
+
+        let view = KvPageView::from_verified_cached_checked(page, cur_ref)?;
+        if let Some(exp) = expected_level
+            && view.header.tree_level != exp
+        {
+            return Err(TreeError::LevelMismatch {
+                expected: exp,
+                actual: view.header.tree_level,
+            });
+        }
+        match view.header.kind {
+            PageKind::Branch | PageKind::BranchV3 => Ok(Step::Branch(
+                view.child_for(key),
+                view.header.tree_level - 1,
+            )),
+            PageKind::Data | PageKind::DataV5 => Ok(Step::Leaf(Some(cur_ref))),
+            _ => Err(TreeError::Page(PageError::UnexpectedKind {
+                expected: PageKind::Data,
+                actual: view.header.kind,
+            })),
+        }
+    }
+
+    let (mut cur_ref, mut expected_level) = match jump_table.and_then(|jt| jt.lookup(key)) {
+        Some((r, lvl)) => (r, Some(lvl)),
+        None => (physical_root, None),
+    };
+
+    loop {
+        if expected_level == Some(0) {
+            return RamDescentOutcome::Leaf(Some(cur_ref));
+        }
+        let ckey = CacheKey {
+            instance_id,
+            page_id: cur_ref.id,
+            birth_generation: cur_ref.birth_generation,
+        };
+        let cached = if expected_level.is_none_or(|l| l >= 2)
+            && let Some(snap) = upper_snap
+            && let Some((page, parsed_branch)) = snap.get(&ckey)
+        {
+            cache.record_hit();
+            Some(step_cached(
+                page,
+                parsed_branch.as_deref(),
+                cur_ref,
+                expected_level,
+                key,
+            ))
+        } else {
+            cache.get_with_branch(ckey, |page, parsed_branch| {
+                step_cached(page, parsed_branch, cur_ref, expected_level, key)
+            })
+        };
+
+        match cached {
+            Some(Ok(Step::Branch(next_ref, next_lvl))) => {
+                cur_ref = next_ref;
+                expected_level = Some(next_lvl);
+            }
+            Some(Ok(Step::Leaf(lref_opt))) => return RamDescentOutcome::Leaf(lref_opt),
+            Some(Err(err)) => return RamDescentOutcome::Error(err),
+            None => {
+                return RamDescentOutcome::MissedBranch {
+                    missing_ref: cur_ref,
+                    expected_level,
+                };
+            }
+        }
+    }
+}
+
+/// Milestone 58-C2: Verify and admit a speculative authoritative missing upper/branch page
+/// fetched in the same coalesced ascending `io_uring` wave as `.lidx` cold `L0` leaves.
+/// Any decode/I/O error is silently ignored here because the caller still descends authoritatively
+/// for the fallback keys (which will propagate any real error on the true path!).
+#[inline]
+pub(crate) fn admit_speculative_branch_page(
+    expected_ref: PageRef,
+    max_next_id: PageId,
+    instance_id: u64,
+    page: Arc<AlignedPage>,
+    cache: &S3FifoPageCache,
+) -> bool {
+    if cache.capacity_frames() == 0 {
+        return false;
+    }
+    let ckey = CacheKey {
+        instance_id,
+        page_id: expected_ref.id,
+        birth_generation: expected_ref.birth_generation,
+    };
+    if page_kind_fast(&page) == Some(PageKind::FanOut) {
+        if let Ok(fview) = FanOutPageView::decode(&page, Some(expected_ref), Some(max_next_id)) {
+            let lvl = fview.header.tree_level;
+            cache.insert_arc(ckey, page, lvl);
+            return true;
+        }
+        return false;
+    }
+    if let Ok(view) = KvPageView::decode(&page, Some(expected_ref), None, Some(max_next_id)) {
+        let lvl = view.header.tree_level;
+        cache.insert_arc(ckey, page, lvl);
+        return true;
+    }
+    false
+}
+
+/// Milestone 57 / 58-W1: L1-cache-hit-first hybrid `.lidx` single-key point lookup ("Lazy `.lidx`
+/// on `L1` Miss").
+///
+/// - When `L1` is RAM-resident (`S3FifoPageCache`), descends lock-free `PrefixJumpTable` ->
+///   `UpperTreePinSnapshot` -> `L1` FIRST with **ZERO `.lidx` / `RetiredLeafSet` touch**!
+/// - **ONLY** when an `L1`/upper branch misses `S3FifoPageCache` (or `cache_bytes == 0`), consults
+///   `.lidx` (base + `DeltaLeafOverlay`) to jump straight to `L0` with zero `L1` NVMe read,
+///   falling back cleanly from the exact `missing_ref` on retired/boundary keys!
 ///
 /// # Locking contract
 /// On a cache hit, `on_leaf` runs while holding the `S3FifoPageCache` shard read lock; callers
@@ -701,17 +900,63 @@ where
     F: FnOnce(Option<&[u8]>) -> R,
 {
     let mut on_leaf = Some(on_leaf);
+    let instance_id = store.instance_id();
+
+    // Fast path (M58-W1): when cache is enabled, probe RAM-resident upper levels (`L2` -> `L1`)
+    // FIRST so warm caches incur zero `.lidx` / `RetiredLeafSet` overhead.
+    let (resume_ref, resume_lvl) = if cache.capacity_frames() > 0 {
+        let upper_guard = cache.load_upper_pin_snapshot();
+        match descend_ram_until_leaf_or_miss(
+            physical_root,
+            key,
+            instance_id,
+            cache,
+            jump_table,
+            upper_guard.as_deref(),
+        ) {
+            RamDescentOutcome::Leaf(None) => {
+                let f = on_leaf.take().expect("point_get callback unused");
+                return Ok(f(None));
+            }
+            RamDescentOutcome::Leaf(Some(lref)) => {
+                return visit_leaf_for_key_from(
+                    lref,
+                    Some(0),
+                    max_next_id,
+                    key,
+                    store,
+                    cache,
+                    false,
+                    |view_opt| {
+                        let f = on_leaf.take().expect("point_get callback unused");
+                        match view_opt {
+                            Some(view) => view.get_with(key, f),
+                            None => f(None),
+                        }
+                    },
+                );
+            }
+            RamDescentOutcome::Error(err) => return Err(err),
+            RamDescentOutcome::MissedBranch {
+                missing_ref,
+                expected_level,
+            } => (missing_ref, expected_level),
+        }
+    } else {
+        (physical_root, None)
+    };
+
+    // Lazy `.lidx` on `L1`/upper miss (or cold `cache_bytes == 0`): 1-hop straight to `L0`!
     if let Some(pld) = lidx
         && pld.bound_physical_root() == physical_root
     {
         if let Some(expected_ref) = pld.lookup_live_key(key).filter(|r| r.id < max_next_id) {
-            let instance_id = store.instance_id();
             let ckey = CacheKey {
                 instance_id,
                 page_id: expected_ref.id,
                 birth_generation: expected_ref.birth_generation,
             };
-            let snapshot_gen = pld.dir.snapshot_gen();
+            let snapshot_gen = pld.bound_disk_gen();
             let cached = cache.get_with(ckey, |page| {
                 match KvPageView::from_verified_cached_checked(page, expected_ref) {
                     Ok(view) => {
@@ -730,9 +975,6 @@ where
                 }
                 None => {
                     pld.dir.record_disk_read();
-                    // On any speculative I/O or decode error, fall back to authoritative B+ tree
-                    // descent so real errors on the authoritative path are propagated while errors
-                    // on a non-authoritative prefix-collision candidate never fail a healthy key.
                     if let Ok(mut batch) = store.read_pages(&[expected_ref.id])
                         && let Some(Ok(page)) = batch.outcomes.pop()
                         && let Ok(view) =
@@ -761,15 +1003,35 @@ where
             pld.dir.record_fallback();
         }
     }
-    point_get_with_jump(
-        physical_root,
-        max_next_id,
-        key,
-        store,
-        cache,
-        jump_table,
-        on_leaf.expect("point_get_with_jump_and_lidx callback unused"),
-    )
+
+    if cache.capacity_frames() > 0 {
+        visit_leaf_for_key_from(
+            resume_ref,
+            resume_lvl,
+            max_next_id,
+            key,
+            store,
+            cache,
+            false,
+            |view_opt| {
+                let f = on_leaf.take().expect("point_get callback unused");
+                match view_opt {
+                    Some(view) => view.get_with(key, f),
+                    None => f(None),
+                }
+            },
+        )
+    } else {
+        point_get_with_jump(
+            physical_root,
+            max_next_id,
+            key,
+            store,
+            cache,
+            jump_table,
+            on_leaf.expect("point_get_with_jump_and_lidx callback unused"),
+        )
+    }
 }
 
 /// Milestone 31: Same as [`point_get_with_jump`], with optional `pin_leaf` so Format v6
@@ -803,9 +1065,10 @@ where
     )
 }
 
-/// Milestone 57b: 1-hop `.lidx`-accelerated leaf visitor (used by Format v6 co-located anchor
-/// bundle loaders on `physical_root`), falling back cleanly to [`visit_leaf_for_key_with_jump_pinned`]
-/// on retired, boundary, or mismatched leaves.
+/// Milestone 57b / 58-W1: L1-cache-hit-first hybrid `.lidx` leaf visitor (used by Format v6
+/// co-located anchor bundle loaders on `physical_root`): probes RAM `PrefixJumpTable` ->
+/// `UpperTreePinSnapshot` -> `L1` FIRST, consulting `.lidx` ONLY on `L1`/upper miss (or
+/// `cache_bytes == 0`), and resuming from the exact `missing_ref` on fallback!
 ///
 /// # Locking contract
 /// On a cache hit, `on_leaf` runs while holding the `S3FifoPageCache` shard read lock; callers
@@ -826,17 +1089,54 @@ where
     F: FnOnce(Option<&KvPageView<'_>>) -> R,
 {
     let mut on_leaf = Some(on_leaf);
+    let instance_id = store.instance_id();
+
+    let (resume_ref, resume_lvl) = if cache.capacity_frames() > 0 {
+        let upper_guard = cache.load_upper_pin_snapshot();
+        match descend_ram_until_leaf_or_miss(
+            physical_root,
+            key,
+            instance_id,
+            cache,
+            jump_table,
+            upper_guard.as_deref(),
+        ) {
+            RamDescentOutcome::Leaf(None) => {
+                let f = on_leaf.take().expect("visit_leaf callback unused");
+                return Ok(f(None));
+            }
+            RamDescentOutcome::Leaf(Some(lref)) => {
+                return visit_leaf_for_key_from(
+                    lref,
+                    Some(0),
+                    max_next_id,
+                    key,
+                    store,
+                    cache,
+                    pin_leaf,
+                    on_leaf.take().expect("visit_leaf callback unused"),
+                );
+            }
+            RamDescentOutcome::Error(err) => return Err(err),
+            RamDescentOutcome::MissedBranch {
+                missing_ref,
+                expected_level,
+            } => (missing_ref, expected_level),
+        }
+    } else {
+        (physical_root, None)
+    };
+
     if let Some(pld) = lidx
         && pld.bound_physical_root() == physical_root
     {
         if let Some(expected_ref) = pld.lookup_live_key(key).filter(|r| r.id < max_next_id) {
-            let instance_id = store.instance_id();
             let ckey = CacheKey {
                 instance_id,
                 page_id: expected_ref.id,
                 birth_generation: expected_ref.birth_generation,
             };
-            let snapshot_gen = pld.dir.snapshot_gen();
+            let snapshot_gen = pld.bound_disk_gen();
             let cached = cache.get_with(ckey, |page| {
                 let Ok(view) = KvPageView::from_verified_cached_checked(page, expected_ref) else {
                     return LidxLeafProbe::Fallback;
@@ -901,16 +1201,30 @@ where
             pld.dir.record_fallback();
         }
     }
-    visit_leaf_for_key_with_jump_pinned(
-        physical_root,
-        max_next_id,
-        key,
-        store,
-        cache,
-        jump_table,
-        pin_leaf,
-        on_leaf.expect("visit_leaf_for_key_with_jump_pinned_and_lidx callback unused"),
-    )
+
+    if cache.capacity_frames() > 0 {
+        visit_leaf_for_key_from(
+            resume_ref,
+            resume_lvl,
+            max_next_id,
+            key,
+            store,
+            cache,
+            pin_leaf,
+            on_leaf.expect("visit_leaf_for_key_with_jump_pinned_and_lidx callback unused"),
+        )
+    } else {
+        visit_leaf_for_key_with_jump_pinned(
+            physical_root,
+            max_next_id,
+            key,
+            store,
+            cache,
+            jump_table,
+            pin_leaf,
+            on_leaf.expect("visit_leaf_for_key_with_jump_pinned_and_lidx callback unused"),
+        )
+    }
 }
 
 /// Milestone 34: Descend ONCE to the verified leaf page containing `key` (using lock-free
@@ -935,16 +1249,44 @@ pub(crate) fn visit_leaf_for_key_with_jump_pinned<R, F>(
 where
     F: FnOnce(Option<&KvPageView<'_>>) -> R,
 {
+    let (start_ref, start_level) = match jump_table.and_then(|jt| jt.lookup(key)) {
+        Some((r, lvl)) => (r, Some(lvl)),
+        None => (physical_root, None),
+    };
+    visit_leaf_for_key_from(
+        start_ref,
+        start_level,
+        max_next_id,
+        key,
+        store,
+        cache,
+        pin_leaf,
+        on_leaf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_leaf_for_key_from<R, F>(
+    start_ref: PageRef,
+    start_level: Option<u8>,
+    max_next_id: PageId,
+    key: &DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    pin_leaf: bool,
+    on_leaf: F,
+) -> Result<R, TreeError>
+where
+    F: FnOnce(Option<&KvPageView<'_>>) -> R,
+{
     enum PointStep<R> {
         Branch(PageRef, u8),
         Leaf(R),
     }
 
     let instance_id = store.instance_id();
-    let (mut cur_ref, mut expected_level) = match jump_table.and_then(|jt| jt.lookup(key)) {
-        Some((r, lvl)) => (r, Some(lvl)),
-        None => (physical_root, None),
-    };
+    let mut cur_ref = start_ref;
+    let mut expected_level = start_level;
     let mut on_leaf = Some(on_leaf);
     let upper_guard = cache.load_upper_pin_snapshot();
     let upper_snap = upper_guard.as_deref();
@@ -1174,11 +1516,256 @@ where
     };
 
     let instance_id = store.instance_id();
-    let snapshot_gen = pld.dir.snapshot_gen();
-    let ref0 = pld.lookup_live_key(key0).filter(|r| r.id < max_next_id);
-    let ref1 = pld.lookup_live_key(key1).filter(|r| r.id < max_next_id);
+    let snapshot_gen = pld.bound_disk_gen();
     let mut on0 = Some(on_key0);
     let mut on1 = Some(on_key1);
+
+    let cache_enabled = cache.capacity_frames() > 0;
+    let upper_guard = if cache_enabled {
+        Some(cache.load_upper_pin_snapshot())
+    } else {
+        None
+    };
+    let upper_snap = upper_guard.as_ref().and_then(|g| g.as_deref());
+
+    // Milestone 58-W1 / P2-7: When `S3FifoPageCache` is enabled, attempt pure-RAM L1 descent for
+    // both keys BEFORE touching `.lidx` so warm caches incur zero `.lidx` / `RetiredLeafSet` work!
+    if cache_enabled {
+        let d0 = descend_ram_until_leaf_or_miss(
+            physical_root,
+            key0,
+            instance_id,
+            cache,
+            jump_table,
+            upper_snap,
+        );
+        let d1 = descend_ram_until_leaf_or_miss(
+            physical_root,
+            key1,
+            instance_id,
+            cache,
+            jump_table,
+            upper_snap,
+        );
+        if let (RamDescentOutcome::Leaf(l0_opt), RamDescentOutcome::Leaf(l1_opt)) = (&d0, &d1) {
+            let mut out0: Option<Result<R0, TreeError>> = None;
+            let mut out1: Option<Result<R1, TreeError>> = None;
+            let mut need0 = false;
+            let mut need1 = false;
+
+            if let Some(p0) = *l0_opt {
+                let ckey0 = CacheKey {
+                    instance_id,
+                    page_id: p0.id,
+                    birth_generation: p0.birth_generation,
+                };
+                if *l1_opt == Some(p0) {
+                    if let Some((r0, r1)) = cache.get_with(ckey0, |page| {
+                        let view = match KvPageView::from_verified_cached_checked(page, p0) {
+                            Ok(v) if v.is_leaf() => v,
+                            Ok(v) => {
+                                let actual = v.header.kind;
+                                return (
+                                    Err(TreeError::Page(PageError::UnexpectedKind {
+                                        expected: PageKind::Data,
+                                        actual,
+                                    })),
+                                    Err(TreeError::Page(PageError::UnexpectedKind {
+                                        expected: PageKind::Data,
+                                        actual,
+                                    })),
+                                );
+                            }
+                            Err(e) => {
+                                return (
+                                    Err(TreeError::Page(e.clone())),
+                                    Err(TreeError::Page(e)),
+                                );
+                            }
+                        };
+                        let f0 = on0.take().expect("key0 callback unused");
+                        let f1 = on1.take().expect("key1 callback unused");
+                        (Ok(view.get_with(key0, f0)), Ok(view.get_with(key1, f1)))
+                    }) {
+                        return (r0, r1);
+                    }
+                    need0 = true;
+                    need1 = true;
+                } else if let Some(r0) = cache.get_with(ckey0, |page| {
+                    let view = KvPageView::from_verified_cached_checked(page, p0)
+                        .map_err(TreeError::Page)?;
+                    if !view.is_leaf() {
+                        return Err(TreeError::Page(PageError::UnexpectedKind {
+                            expected: PageKind::Data,
+                            actual: view.header.kind,
+                        }));
+                    }
+                    let f0 = on0.take().expect("key0 callback unused");
+                    Ok(view.get_with(key0, f0))
+                }) {
+                    out0 = Some(r0);
+                } else {
+                    need0 = true;
+                }
+            } else {
+                let f0 = on0.take().expect("key0 callback unused");
+                out0 = Some(Ok(f0(None)));
+            }
+
+            if out1.is_none() && !need1 {
+                if let Some(p1) = *l1_opt {
+                    let ckey1 = CacheKey {
+                        instance_id,
+                        page_id: p1.id,
+                        birth_generation: p1.birth_generation,
+                    };
+                    if let Some(r1) = cache.get_with(ckey1, |page| {
+                        let view = KvPageView::from_verified_cached_checked(page, p1)
+                            .map_err(TreeError::Page)?;
+                        if !view.is_leaf() {
+                            return Err(TreeError::Page(PageError::UnexpectedKind {
+                                expected: PageKind::Data,
+                                actual: view.header.kind,
+                            }));
+                        }
+                        let f1 = on1.take().expect("key1 callback unused");
+                        Ok(view.get_with(key1, f1))
+                    }) {
+                        out1 = Some(r1);
+                    } else {
+                        need1 = true;
+                    }
+                } else {
+                    let f1 = on1.take().expect("key1 callback unused");
+                    out1 = Some(Ok(f1(None)));
+                }
+            }
+
+            if !need0 && !need1 {
+                return (out0.unwrap(), out1.unwrap());
+            }
+            // One or both authoritative `L0` leaves are cold: coalesce into 1 ascending read!
+            if need0 && need1 {
+                let p0 = l0_opt.unwrap();
+                let p1 = l1_opt.unwrap();
+                let same = p0.id == p1.id;
+                let pids_buf = if p0.id <= p1.id {
+                    [p0.id, p1.id]
+                } else {
+                    [p1.id, p0.id]
+                };
+                let pids: &[PageId] = if same { &pids_buf[..1] } else { &pids_buf };
+                if let Ok(mut batch) = store.read_pages(pids) {
+                    if same {
+                        if let Some(Ok(page)) = batch.outcomes.pop()
+                            && let Ok(view) =
+                                KvPageView::decode(&page, Some(p0), None, Some(max_next_id))
+                            && view.is_leaf()
+                        {
+                            let f0 = on0.take().expect("key0 callback unused");
+                            let f1 = on1.take().expect("key1 callback unused");
+                            let v0 = view.get_with(key0, f0);
+                            let v1 = view.get_with(key1, f1);
+                            cache.insert_arc(
+                                CacheKey {
+                                    instance_id,
+                                    page_id: p0.id,
+                                    birth_generation: p0.birth_generation,
+                                },
+                                page,
+                                0,
+                            );
+                            return (Ok(v0), Ok(v1));
+                        }
+                    } else {
+                        let second = batch.outcomes.pop().unwrap();
+                        let first = batch.outcomes.pop().unwrap();
+                        let (o0, o1) = if p0.id <= p1.id {
+                            (first, second)
+                        } else {
+                            (second, first)
+                        };
+                        if let Ok(page0) = o0
+                            && let Ok(view0) =
+                                KvPageView::decode(&page0, Some(p0), None, Some(max_next_id))
+                            && view0.is_leaf()
+                        {
+                            let f0 = on0.take().expect("key0 callback unused");
+                            out0 = Some(Ok(view0.get_with(key0, f0)));
+                            cache.insert_arc(
+                                CacheKey {
+                                    instance_id,
+                                    page_id: p0.id,
+                                    birth_generation: p0.birth_generation,
+                                },
+                                page0,
+                                0,
+                            );
+                        }
+                        if let Ok(page1) = o1
+                            && let Ok(view1) =
+                                KvPageView::decode(&page1, Some(p1), None, Some(max_next_id))
+                            && view1.is_leaf()
+                        {
+                            let f1 = on1.take().expect("key1 callback unused");
+                            out1 = Some(Ok(view1.get_with(key1, f1)));
+                            cache.insert_arc(
+                                CacheKey {
+                                    instance_id,
+                                    page_id: p1.id,
+                                    birth_generation: p1.birth_generation,
+                                },
+                                page1,
+                                0,
+                            );
+                        }
+                    }
+                }
+            }
+            let final0 = match out0 {
+                Some(r) => r,
+                None => visit_leaf_for_key_from(
+                    l0_opt.unwrap(),
+                    Some(0),
+                    max_next_id,
+                    key0,
+                    store,
+                    cache,
+                    false,
+                    |view_opt| {
+                        let f0 = on0.take().expect("key0 callback unused");
+                        match view_opt {
+                            Some(view) => view.get_with(key0, f0),
+                            None => f0(None),
+                        }
+                    },
+                ),
+            };
+            let final1 = match out1 {
+                Some(r) => r,
+                None => visit_leaf_for_key_from(
+                    l1_opt.unwrap(),
+                    Some(0),
+                    max_next_id,
+                    key1,
+                    store,
+                    cache,
+                    false,
+                    |view_opt| {
+                        let f1 = on1.take().expect("key1 callback unused");
+                        match view_opt {
+                            Some(view) => view.get_with(key1, f1),
+                            None => f1(None),
+                        }
+                    },
+                ),
+            };
+            return (final0, final1);
+        }
+    }
+
+    let ref0 = pld.lookup_live_key(key0).filter(|r| r.id < max_next_id);
+    let ref1 = pld.lookup_live_key(key1).filter(|r| r.id < max_next_id);
 
     let (r0, r1) = match (ref0, ref1) {
         (Some(r0), Some(r1)) => (r0, r1),
@@ -1209,6 +1796,388 @@ where
                         on1.expect("key1 callback unused"),
                     ),
                 );
+            }
+            // Milestone 58-C4: Asymmetric-retired pair coalescing! Walk `key1` purely in RAM to
+            // find its first missing page and coalesce `[min(r0, p1), max(r0, p1)]` into ONE
+            // ascending `store.read_pages` call instead of discarding the live `.lidx` leaf `r0`!
+            if cache_enabled {
+                match descend_ram_until_leaf_or_miss(
+                    physical_root,
+                    key1,
+                    instance_id,
+                    cache,
+                    jump_table,
+                    upper_snap,
+                ) {
+                    RamDescentOutcome::Leaf(None) => {
+                        pld.dir.record_fallback();
+                        let res0 = point_get_with_jump_and_lidx(
+                            physical_root,
+                            max_next_id,
+                            key0,
+                            store,
+                            cache,
+                            jump_table,
+                            lidx,
+                            on0.expect("key0 callback unused"),
+                        );
+                        let f1 = on1.take().expect("key1 callback unused");
+                        return (res0, Ok(f1(None)));
+                    }
+                    RamDescentOutcome::Leaf(Some(p1)) => {
+                        let ckey1 = CacheKey {
+                            instance_id,
+                            page_id: p1.id,
+                            birth_generation: p1.birth_generation,
+                        };
+                        if let Some(res1) = cache.get_with(ckey1, |page| {
+                            let view = KvPageView::from_verified_cached_checked(page, p1)
+                                .map_err(TreeError::Page)?;
+                            if !view.is_leaf() {
+                                return Err(TreeError::Page(PageError::UnexpectedKind {
+                                    expected: PageKind::Data,
+                                    actual: view.header.kind,
+                                }));
+                            }
+                            let f1 = on1.take().expect("key1 callback unused");
+                            Ok(view.get_with(key1, f1))
+                        }) {
+                            pld.dir.record_fallback();
+                            let res0 = point_get_with_jump_and_lidx(
+                                physical_root,
+                                max_next_id,
+                                key0,
+                                store,
+                                cache,
+                                jump_table,
+                                lidx,
+                                on0.expect("key0 callback unused"),
+                            );
+                            return (res0, res1);
+                        }
+                        // Both `r0` (live `.lidx` leaf) and `p1` (authoritative `L0` leaf) are cold!
+                        let mut out0: Option<Result<R0, TreeError>> = None;
+                        let mut out1: Option<Result<R1, TreeError>> = None;
+                        pld.dir.record_disk_read();
+                        let same = r0.id == p1.id;
+                        let pids_buf = if r0.id <= p1.id {
+                            [r0.id, p1.id]
+                        } else {
+                            [p1.id, r0.id]
+                        };
+                        let pids: &[PageId] = if same { &pids_buf[..1] } else { &pids_buf };
+                        if let Ok(mut batch) = store.read_pages(pids) {
+                            let (o0, o1) = if same {
+                                let p = batch.outcomes.pop().unwrap();
+                                match p {
+                                    Ok(pg) => (Ok(Arc::clone(&pg)), Ok(pg)),
+                                    Err(e) => (
+                                        Err(crate::io::IoError::UnexpectedEof {
+                                            page_id: r0.id,
+                                            got: 0,
+                                        }),
+                                        Err(e),
+                                    ),
+                                }
+                            } else {
+                                let second = batch.outcomes.pop().unwrap();
+                                let first = batch.outcomes.pop().unwrap();
+                                if r0.id <= p1.id {
+                                    (first, second)
+                                } else {
+                                    (second, first)
+                                }
+                            };
+                            if let Ok(page0) = o0
+                                && let Ok(view0) =
+                                    KvPageView::decode(&page0, Some(r0), None, Some(max_next_id))
+                            {
+                                let probe0 = probe_lidx_leaf_view(
+                                    &view0,
+                                    r0,
+                                    snapshot_gen,
+                                    key0,
+                                    &mut on0,
+                                );
+                                if view0.is_leaf() {
+                                    cache.insert_arc(ckey0, page0, 0);
+                                }
+                                if let LidxLeafProbe::Resolved(v0) = probe0 {
+                                    out0 = Some(Ok(v0));
+                                    pld.dir.record_hit();
+                                }
+                            }
+                            if let Ok(page1) = o1
+                                && let Ok(view1) =
+                                    KvPageView::decode(&page1, Some(p1), None, Some(max_next_id))
+                                && view1.is_leaf()
+                            {
+                                let f1 = on1.take().expect("key1 callback unused");
+                                out1 = Some(Ok(view1.get_with(key1, f1)));
+                                cache.insert_arc(ckey1, page1, 0);
+                            }
+                        }
+                        if out0.is_none() {
+                            pld.dir.record_fallback();
+                        }
+                        pld.dir.record_fallback();
+                        let final0 = match out0 {
+                            Some(r) => r,
+                            None => point_get_with_jump(
+                                physical_root,
+                                max_next_id,
+                                key0,
+                                store,
+                                cache,
+                                jump_table,
+                                on0.expect("key0 callback unused"),
+                            ),
+                        };
+                        let final1 = match out1 {
+                            Some(r) => r,
+                            None => visit_leaf_for_key_from(
+                                p1,
+                                Some(0),
+                                max_next_id,
+                                key1,
+                                store,
+                                cache,
+                                false,
+                                |view_opt| {
+                                    let f1 = on1.take().expect("key1 callback unused");
+                                    match view_opt {
+                                        Some(view) => view.get_with(key1, f1),
+                                        None => f1(None),
+                                    }
+                                },
+                            ),
+                        };
+                        return (final0, final1);
+                    }
+                    RamDescentOutcome::MissedBranch {
+                        missing_ref: b1,
+                        expected_level: b1_lvl,
+                    } if b1.id < max_next_id => {
+                        // Coalesce live `.lidx` leaf `r0` + peer's first missing branch `b1` into
+                        // ONE ascending `store.read_pages` call!
+                        let mut out0: Option<Result<R0, TreeError>> = None;
+                        pld.dir.record_disk_read();
+                        let same = r0.id == b1.id;
+                        let pids_buf = if r0.id <= b1.id {
+                            [r0.id, b1.id]
+                        } else {
+                            [b1.id, r0.id]
+                        };
+                        let pids: &[PageId] = if same { &pids_buf[..1] } else { &pids_buf };
+                        if let Ok(mut batch) = store.read_pages(pids) {
+                            let (o0, o1) = if same {
+                                let p = batch.outcomes.pop().unwrap();
+                                match p {
+                                    Ok(pg) => (Ok(Arc::clone(&pg)), Ok(pg)),
+                                    Err(e) => (
+                                        Err(crate::io::IoError::UnexpectedEof {
+                                            page_id: r0.id,
+                                            got: 0,
+                                        }),
+                                        Err(e),
+                                    ),
+                                }
+                            } else {
+                                let second = batch.outcomes.pop().unwrap();
+                                let first = batch.outcomes.pop().unwrap();
+                                if r0.id <= b1.id {
+                                    (first, second)
+                                } else {
+                                    (second, first)
+                                }
+                            };
+                            if let Ok(page0) = o0
+                                && let Ok(view0) =
+                                    KvPageView::decode(&page0, Some(r0), None, Some(max_next_id))
+                            {
+                                let probe0 = probe_lidx_leaf_view(
+                                    &view0,
+                                    r0,
+                                    snapshot_gen,
+                                    key0,
+                                    &mut on0,
+                                );
+                                if view0.is_leaf() {
+                                    cache.insert_arc(ckey0, page0, 0);
+                                }
+                                if let LidxLeafProbe::Resolved(v0) = probe0 {
+                                    out0 = Some(Ok(v0));
+                                    pld.dir.record_hit();
+                                }
+                            }
+                            if let Ok(page1) = o1 {
+                                admit_speculative_branch_page(
+                                    b1,
+                                    max_next_id,
+                                    instance_id,
+                                    page1,
+                                    cache,
+                                );
+                            }
+                        }
+                        if out0.is_none() {
+                            pld.dir.record_fallback();
+                        }
+                        pld.dir.record_fallback();
+                        let final0 = match out0 {
+                            Some(r) => r,
+                            None => point_get_with_jump(
+                                physical_root,
+                                max_next_id,
+                                key0,
+                                store,
+                                cache,
+                                jump_table,
+                                on0.expect("key0 callback unused"),
+                            ),
+                        };
+                        let final1 = visit_leaf_for_key_from(
+                            b1,
+                            b1_lvl,
+                            max_next_id,
+                            key1,
+                            store,
+                            cache,
+                            false,
+                            |view_opt| {
+                                let f1 = on1.take().expect("key1 callback unused");
+                                match view_opt {
+                                    Some(view) => view.get_with(key1, f1),
+                                    None => f1(None),
+                                }
+                            },
+                        );
+                        return (final0, final1);
+                    }
+                    _ => {}
+                }
+            } else {
+                // Milestone 58 P2-7 fix (`cache_bytes == 0`): preserve the live 1-hop `.lidx`
+                // candidate `r0` by coalescing it with `key1`'s root/jump page in ONE ascending
+                // `store.read_pages` call instead of discarding `r0`!
+                let (peer_ref, peer_lvl) = match jump_table.and_then(|jt| jt.lookup(key1)) {
+                    Some((r, lvl)) => (r, Some(lvl)),
+                    None => (physical_root, None),
+                };
+                let mut out0: Option<Result<R0, TreeError>> = None;
+                let mut out1: Option<Result<R1, TreeError>> = None;
+                let mut next_peer: Option<(PageRef, Option<u8>)> = None;
+                pld.dir.record_disk_read();
+                let same = r0.id == peer_ref.id;
+                let pids_buf = if r0.id <= peer_ref.id {
+                    [r0.id, peer_ref.id]
+                } else {
+                    [peer_ref.id, r0.id]
+                };
+                let pids: &[PageId] = if same { &pids_buf[..1] } else { &pids_buf };
+                if let Ok(mut batch) = store.read_pages(pids) {
+                    let (o0, o1) = if same {
+                        let p = batch.outcomes.pop().unwrap();
+                        match p {
+                            Ok(pg) => (Ok(Arc::clone(&pg)), Ok(pg)),
+                            Err(e) => (
+                                Err(crate::io::IoError::UnexpectedEof {
+                                    page_id: r0.id,
+                                    got: 0,
+                                }),
+                                Err(e),
+                            ),
+                        }
+                    } else {
+                        let second = batch.outcomes.pop().unwrap();
+                        let first = batch.outcomes.pop().unwrap();
+                        if r0.id <= peer_ref.id {
+                            (first, second)
+                        } else {
+                            (second, first)
+                        }
+                    };
+                    if let Ok(page0) = o0
+                        && let Ok(view0) =
+                            KvPageView::decode(&page0, Some(r0), None, Some(max_next_id))
+                        && let LidxLeafProbe::Resolved(v0) =
+                            probe_lidx_leaf_view(&view0, r0, snapshot_gen, key0, &mut on0)
+                    {
+                        out0 = Some(Ok(v0));
+                        pld.dir.record_hit();
+                    }
+                    if let Ok(page1) = o1 {
+                        if page_kind_fast(&page1) == Some(PageKind::FanOut) {
+                            if let Ok(fview) =
+                                FanOutPageView::decode(&page1, Some(peer_ref), Some(max_next_id))
+                                && peer_lvl.is_none_or(|exp| fview.header.tree_level == exp)
+                            {
+                                if let Some((cref, clvl)) =
+                                    fanout_bucket_for_key(key1).and_then(|b| fview.child(b))
+                                {
+                                    next_peer = Some((cref, Some(clvl)));
+                                } else {
+                                    let f1 = on1.take().expect("key1 callback unused");
+                                    out1 = Some(Ok(f1(None)));
+                                }
+                            }
+                        } else if let Ok(v1) =
+                            KvPageView::decode(&page1, Some(peer_ref), None, Some(max_next_id))
+                            && peer_lvl.is_none_or(|exp| v1.header.tree_level == exp)
+                        {
+                            match v1.header.kind {
+                                PageKind::Branch | PageKind::BranchV3 => {
+                                    next_peer =
+                                        Some((v1.child_for(key1), Some(v1.header.tree_level - 1)));
+                                }
+                                PageKind::Data | PageKind::DataV5 => {
+                                    let f1 = on1.take().expect("key1 callback unused");
+                                    out1 = Some(Ok(v1.get_with(key1, f1)));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if out0.is_none() {
+                    pld.dir.record_fallback();
+                }
+                pld.dir.record_fallback();
+                let final0 = match out0 {
+                    Some(r) => r,
+                    None => point_get_with_jump(
+                        physical_root,
+                        max_next_id,
+                        key0,
+                        store,
+                        cache,
+                        jump_table,
+                        on0.expect("key0 callback unused"),
+                    ),
+                };
+                let final1 = match out1 {
+                    Some(r) => r,
+                    None => {
+                        let (sr, sl) = next_peer.unwrap_or((peer_ref, peer_lvl));
+                        visit_leaf_for_key_from(
+                            sr,
+                            sl,
+                            max_next_id,
+                            key1,
+                            store,
+                            cache,
+                            false,
+                            |view_opt| {
+                                let f1 = on1.take().expect("key1 callback unused");
+                                match view_opt {
+                                    Some(view) => view.get_with(key1, f1),
+                                    None => f1(None),
+                                }
+                            },
+                        )
+                    }
+                };
+                return (final0, final1);
             }
             pld.dir.record_fallbacks(2);
             return point_get_pair_with_jump(
@@ -1249,6 +2218,383 @@ where
                     ),
                     Ok(v1),
                 );
+            }
+            // Milestone 58-C4: Symmetric asymmetric-retired pair coalescing (`key0` retired, `key1`
+            // live cold in `.lidx`).
+            if cache_enabled {
+                match descend_ram_until_leaf_or_miss(
+                    physical_root,
+                    key0,
+                    instance_id,
+                    cache,
+                    jump_table,
+                    upper_snap,
+                ) {
+                    RamDescentOutcome::Leaf(None) => {
+                        pld.dir.record_fallback();
+                        let f0 = on0.take().expect("key0 callback unused");
+                        let res1 = point_get_with_jump_and_lidx(
+                            physical_root,
+                            max_next_id,
+                            key1,
+                            store,
+                            cache,
+                            jump_table,
+                            lidx,
+                            on1.expect("key1 callback unused"),
+                        );
+                        return (Ok(f0(None)), res1);
+                    }
+                    RamDescentOutcome::Leaf(Some(p0)) => {
+                        let ckey0 = CacheKey {
+                            instance_id,
+                            page_id: p0.id,
+                            birth_generation: p0.birth_generation,
+                        };
+                        if let Some(res0) = cache.get_with(ckey0, |page| {
+                            let view = KvPageView::from_verified_cached_checked(page, p0)
+                                .map_err(TreeError::Page)?;
+                            if !view.is_leaf() {
+                                return Err(TreeError::Page(PageError::UnexpectedKind {
+                                    expected: PageKind::Data,
+                                    actual: view.header.kind,
+                                }));
+                            }
+                            let f0 = on0.take().expect("key0 callback unused");
+                            Ok(view.get_with(key0, f0))
+                        }) {
+                            pld.dir.record_fallback();
+                            let res1 = point_get_with_jump_and_lidx(
+                                physical_root,
+                                max_next_id,
+                                key1,
+                                store,
+                                cache,
+                                jump_table,
+                                lidx,
+                                on1.expect("key1 callback unused"),
+                            );
+                            return (res0, res1);
+                        }
+                        let mut out0: Option<Result<R0, TreeError>> = None;
+                        let mut out1: Option<Result<R1, TreeError>> = None;
+                        pld.dir.record_disk_read();
+                        let same = p0.id == r1.id;
+                        let pids_buf = if p0.id <= r1.id {
+                            [p0.id, r1.id]
+                        } else {
+                            [r1.id, p0.id]
+                        };
+                        let pids: &[PageId] = if same { &pids_buf[..1] } else { &pids_buf };
+                        if let Ok(mut batch) = store.read_pages(pids) {
+                            let (o0, o1) = if same {
+                                let p = batch.outcomes.pop().unwrap();
+                                match p {
+                                    Ok(pg) => (Ok(Arc::clone(&pg)), Ok(pg)),
+                                    Err(e) => (
+                                        Err(e),
+                                        Err(crate::io::IoError::UnexpectedEof {
+                                            page_id: r1.id,
+                                            got: 0,
+                                        }),
+                                    ),
+                                }
+                            } else {
+                                let second = batch.outcomes.pop().unwrap();
+                                let first = batch.outcomes.pop().unwrap();
+                                if p0.id <= r1.id {
+                                    (first, second)
+                                } else {
+                                    (second, first)
+                                }
+                            };
+                            if let Ok(page0) = o0
+                                && let Ok(view0) =
+                                    KvPageView::decode(&page0, Some(p0), None, Some(max_next_id))
+                                && view0.is_leaf()
+                            {
+                                let f0 = on0.take().expect("key0 callback unused");
+                                out0 = Some(Ok(view0.get_with(key0, f0)));
+                                cache.insert_arc(ckey0, page0, 0);
+                            }
+                            if let Ok(page1) = o1
+                                && let Ok(view1) =
+                                    KvPageView::decode(&page1, Some(r1), None, Some(max_next_id))
+                            {
+                                let probe1 = probe_lidx_leaf_view(
+                                    &view1,
+                                    r1,
+                                    snapshot_gen,
+                                    key1,
+                                    &mut on1,
+                                );
+                                if view1.is_leaf() {
+                                    cache.insert_arc(ckey1, page1, 0);
+                                }
+                                if let LidxLeafProbe::Resolved(v1) = probe1 {
+                                    out1 = Some(Ok(v1));
+                                    pld.dir.record_hit();
+                                }
+                            }
+                        }
+                        pld.dir.record_fallback();
+                        if out1.is_none() {
+                            pld.dir.record_fallback();
+                        }
+                        let final0 = match out0 {
+                            Some(r) => r,
+                            None => visit_leaf_for_key_from(
+                                p0,
+                                Some(0),
+                                max_next_id,
+                                key0,
+                                store,
+                                cache,
+                                false,
+                                |view_opt| {
+                                    let f0 = on0.take().expect("key0 callback unused");
+                                    match view_opt {
+                                        Some(view) => view.get_with(key0, f0),
+                                        None => f0(None),
+                                    }
+                                },
+                            ),
+                        };
+                        let final1 = match out1 {
+                            Some(r) => r,
+                            None => point_get_with_jump(
+                                physical_root,
+                                max_next_id,
+                                key1,
+                                store,
+                                cache,
+                                jump_table,
+                                on1.expect("key1 callback unused"),
+                            ),
+                        };
+                        return (final0, final1);
+                    }
+                    RamDescentOutcome::MissedBranch {
+                        missing_ref: b0,
+                        expected_level: b0_lvl,
+                    } if b0.id < max_next_id => {
+                        let mut out1: Option<Result<R1, TreeError>> = None;
+                        pld.dir.record_disk_read();
+                        let same = b0.id == r1.id;
+                        let pids_buf = if b0.id <= r1.id {
+                            [b0.id, r1.id]
+                        } else {
+                            [r1.id, b0.id]
+                        };
+                        let pids: &[PageId] = if same { &pids_buf[..1] } else { &pids_buf };
+                        if let Ok(mut batch) = store.read_pages(pids) {
+                            let (o0, o1) = if same {
+                                let p = batch.outcomes.pop().unwrap();
+                                match p {
+                                    Ok(pg) => (Ok(Arc::clone(&pg)), Ok(pg)),
+                                    Err(e) => (
+                                        Err(e),
+                                        Err(crate::io::IoError::UnexpectedEof {
+                                            page_id: r1.id,
+                                            got: 0,
+                                        }),
+                                    ),
+                                }
+                            } else {
+                                let second = batch.outcomes.pop().unwrap();
+                                let first = batch.outcomes.pop().unwrap();
+                                if b0.id <= r1.id {
+                                    (first, second)
+                                } else {
+                                    (second, first)
+                                }
+                            };
+                            if let Ok(page0) = o0 {
+                                admit_speculative_branch_page(
+                                    b0,
+                                    max_next_id,
+                                    instance_id,
+                                    page0,
+                                    cache,
+                                );
+                            }
+                            if let Ok(page1) = o1
+                                && let Ok(view1) =
+                                    KvPageView::decode(&page1, Some(r1), None, Some(max_next_id))
+                            {
+                                let probe1 = probe_lidx_leaf_view(
+                                    &view1,
+                                    r1,
+                                    snapshot_gen,
+                                    key1,
+                                    &mut on1,
+                                );
+                                if view1.is_leaf() {
+                                    cache.insert_arc(ckey1, page1, 0);
+                                }
+                                if let LidxLeafProbe::Resolved(v1) = probe1 {
+                                    out1 = Some(Ok(v1));
+                                    pld.dir.record_hit();
+                                }
+                            }
+                        }
+                        pld.dir.record_fallback();
+                        if out1.is_none() {
+                            pld.dir.record_fallback();
+                        }
+                        let final0 = visit_leaf_for_key_from(
+                            b0,
+                            b0_lvl,
+                            max_next_id,
+                            key0,
+                            store,
+                            cache,
+                            false,
+                            |view_opt| {
+                                let f0 = on0.take().expect("key0 callback unused");
+                                match view_opt {
+                                    Some(view) => view.get_with(key0, f0),
+                                    None => f0(None),
+                                }
+                            },
+                        );
+                        let final1 = match out1 {
+                            Some(r) => r,
+                            None => point_get_with_jump(
+                                physical_root,
+                                max_next_id,
+                                key1,
+                                store,
+                                cache,
+                                jump_table,
+                                on1.expect("key1 callback unused"),
+                            ),
+                        };
+                        return (final0, final1);
+                    }
+                    _ => {}
+                }
+            } else {
+                // Milestone 58 P2-7 fix (`cache_bytes == 0`): symmetric coalescing of `key0`'s
+                // root/jump page with live 1-hop `.lidx` candidate `r1` in ONE ascending read!
+                let (peer_ref, peer_lvl) = match jump_table.and_then(|jt| jt.lookup(key0)) {
+                    Some((r, lvl)) => (r, Some(lvl)),
+                    None => (physical_root, None),
+                };
+                let mut out0: Option<Result<R0, TreeError>> = None;
+                let mut out1: Option<Result<R1, TreeError>> = None;
+                let mut next_peer: Option<(PageRef, Option<u8>)> = None;
+                pld.dir.record_disk_read();
+                let same = peer_ref.id == r1.id;
+                let pids_buf = if peer_ref.id <= r1.id {
+                    [peer_ref.id, r1.id]
+                } else {
+                    [r1.id, peer_ref.id]
+                };
+                let pids: &[PageId] = if same { &pids_buf[..1] } else { &pids_buf };
+                if let Ok(mut batch) = store.read_pages(pids) {
+                    let (o0, o1) = if same {
+                        let p = batch.outcomes.pop().unwrap();
+                        match p {
+                            Ok(pg) => (Ok(Arc::clone(&pg)), Ok(pg)),
+                            Err(e) => (
+                                Err(e),
+                                Err(crate::io::IoError::UnexpectedEof {
+                                    page_id: r1.id,
+                                    got: 0,
+                                }),
+                            ),
+                        }
+                    } else {
+                        let second = batch.outcomes.pop().unwrap();
+                        let first = batch.outcomes.pop().unwrap();
+                        if peer_ref.id <= r1.id {
+                            (first, second)
+                        } else {
+                            (second, first)
+                        }
+                    };
+                    if let Ok(page0) = o0 {
+                        if page_kind_fast(&page0) == Some(PageKind::FanOut) {
+                            if let Ok(fview) =
+                                FanOutPageView::decode(&page0, Some(peer_ref), Some(max_next_id))
+                                && peer_lvl.is_none_or(|exp| fview.header.tree_level == exp)
+                            {
+                                if let Some((cref, clvl)) =
+                                    fanout_bucket_for_key(key0).and_then(|b| fview.child(b))
+                                {
+                                    next_peer = Some((cref, Some(clvl)));
+                                } else {
+                                    let f0 = on0.take().expect("key0 callback unused");
+                                    out0 = Some(Ok(f0(None)));
+                                }
+                            }
+                        } else if let Ok(v0) =
+                            KvPageView::decode(&page0, Some(peer_ref), None, Some(max_next_id))
+                            && peer_lvl.is_none_or(|exp| v0.header.tree_level == exp)
+                        {
+                            match v0.header.kind {
+                                PageKind::Branch | PageKind::BranchV3 => {
+                                    next_peer =
+                                        Some((v0.child_for(key0), Some(v0.header.tree_level - 1)));
+                                }
+                                PageKind::Data | PageKind::DataV5 => {
+                                    let f0 = on0.take().expect("key0 callback unused");
+                                    out0 = Some(Ok(v0.get_with(key0, f0)));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Ok(page1) = o1
+                        && let Ok(view1) =
+                            KvPageView::decode(&page1, Some(r1), None, Some(max_next_id))
+                        && let LidxLeafProbe::Resolved(v1) =
+                            probe_lidx_leaf_view(&view1, r1, snapshot_gen, key1, &mut on1)
+                    {
+                        out1 = Some(Ok(v1));
+                        pld.dir.record_hit();
+                    }
+                }
+                pld.dir.record_fallback();
+                if out1.is_none() {
+                    pld.dir.record_fallback();
+                }
+                let final0 = match out0 {
+                    Some(r) => r,
+                    None => {
+                        let (sr, sl) = next_peer.unwrap_or((peer_ref, peer_lvl));
+                        visit_leaf_for_key_from(
+                            sr,
+                            sl,
+                            max_next_id,
+                            key0,
+                            store,
+                            cache,
+                            false,
+                            |view_opt| {
+                                let f0 = on0.take().expect("key0 callback unused");
+                                match view_opt {
+                                    Some(view) => view.get_with(key0, f0),
+                                    None => f0(None),
+                                }
+                            },
+                        )
+                    }
+                };
+                let final1 = match out1 {
+                    Some(r) => r,
+                    None => point_get_with_jump(
+                        physical_root,
+                        max_next_id,
+                        key1,
+                        store,
+                        cache,
+                        jump_table,
+                        on1.expect("key1 callback unused"),
+                    ),
+                };
+                return (final0, final1);
             }
             pld.dir.record_fallbacks(2);
             return point_get_pair_with_jump(
@@ -2091,6 +3437,15 @@ where
 /// Milestone 57: 1-hop `.lidx`-accelerated batched multi-get resolving all live `.lidx` keys in
 /// bounded (`<= 1,024`-page / `4 MiB`) coalesced ascending `L0` `read_pages` waves, falling back
 /// to [`multi_get_with_jump`] strictly for retired, boundary, error, or non-flat keys.
+/// Milestone 57 / 58-W1 / 58-C2: L1-cache-hit-first hybrid `.lidx` batched multi-get with
+/// single-wave coalesced `.lidx` + fallback missing-branch `io_uring` I/O!
+///
+/// - When `L1` is RAM-resident (`S3FifoPageCache`), walks `PrefixJumpTable` ->
+///   `UpperTreePinSnapshot` -> `L1` FIRST with zero `.lidx` / `RetiredLeafSet` touch.
+/// - On `L1` miss (or `cache_bytes == 0`), lazily consults `.lidx` (base + `DeltaLeafOverlay`)
+///   for live keys AND collects the first missing `L1`/`L2` `PageRef` for known fallback keys,
+///   coalescing authoritative cold `L0`, `.lidx` cold `L0`, and fallback missing `L1`/`L2` into
+///   ONE ascending deduplicated `store.read_pages` wave!
 ///
 /// # Locking contract
 /// On a cache hit, `on_leaf` runs while holding the `S3FifoPageCache` shard read lock; callers
@@ -2127,32 +3482,131 @@ where
     }
 
     let instance_id = store.instance_id();
-    let snapshot_gen = pld.dir.snapshot_gen();
+    let snapshot_gen = pld.bound_disk_gen();
+    let cache_enabled = cache.capacity_frames() > 0;
+    let upper_guard = if cache_enabled {
+        Some(cache.load_upper_pin_snapshot())
+    } else {
+        None
+    };
+    let upper_snap = upper_guard.as_ref().and_then(|g| g.as_deref());
+
     let mut stats = TraversalStats::default();
-    let mut candidates: Vec<(PageRef, usize)> = Vec::with_capacity(keys.len());
+    let mut auth_candidates: Vec<(PageRef, usize)> = Vec::new();
+    let mut lidx_candidates: Vec<(PageRef, usize)> = Vec::new();
     let mut fallback_positions: Vec<usize> = Vec::new();
+    let mut fallback_branches: Vec<PageRef> = Vec::new();
+    let mut lidx_fallbacks = 0u64;
 
     for (pos, key) in keys.iter().enumerate() {
+        if cache_enabled {
+            match descend_ram_until_leaf_or_miss(
+                physical_root,
+                key,
+                instance_id,
+                cache,
+                jump_table,
+                upper_snap,
+            ) {
+                RamDescentOutcome::Leaf(None) => {
+                    on_leaf(pos, Ok(None));
+                    continue;
+                }
+                RamDescentOutcome::Leaf(Some(lref)) => {
+                    auth_candidates.push((lref, pos));
+                    continue;
+                }
+                RamDescentOutcome::Error(_) => {
+                    fallback_positions.push(pos);
+                    continue;
+                }
+                RamDescentOutcome::MissedBranch { missing_ref, .. } => {
+                    if let Some(pref) = pld.lookup_live_key(key).filter(|r| r.id < max_next_id) {
+                        lidx_candidates.push((pref, pos));
+                    } else {
+                        fallback_positions.push(pos);
+                        lidx_fallbacks += 1;
+                        if missing_ref.id < max_next_id {
+                            fallback_branches.push(missing_ref);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
         if let Some(pref) = pld.lookup_live_key(key).filter(|r| r.id < max_next_id) {
-            candidates.push((pref, pos));
+            lidx_candidates.push((pref, pos));
         } else {
             fallback_positions.push(pos);
+            lidx_fallbacks += 1;
         }
     }
 
+    enum WaveKind {
+        AuthLeaf(usize, usize),
+        LidxLeaf(usize, usize),
+        FallbackBranch,
+    }
+    struct WaveItem {
+        page_ref: PageRef,
+        kind: WaveKind,
+    }
+
+    let mut wave_items: Vec<WaveItem> = Vec::new();
     let mut lidx_hits = 0u64;
-    let mut lidx_fallbacks = fallback_positions.len() as u64;
 
-    if !candidates.is_empty() {
-        candidates.sort_unstable_by_key(|&(r, _)| (r.id, r.birth_generation));
-        let mut cold_groups: Vec<(PageRef, usize, usize)> = Vec::new();
-        let mut cold_pids: Vec<PageId> = Vec::new();
-
+    if !auth_candidates.is_empty() {
+        auth_candidates.sort_unstable_by_key(|&(r, _)| (r.id, r.birth_generation));
         let mut i = 0usize;
-        while i < candidates.len() {
-            let expected_ref = candidates[i].0;
+        while i < auth_candidates.len() {
+            let lref = auth_candidates[i].0;
             let g_start = i;
-            while i < candidates.len() && candidates[i].0 == expected_ref {
+            while i < auth_candidates.len() && auth_candidates[i].0 == lref {
+                i += 1;
+            }
+            let g_end = i;
+            let ckey = CacheKey {
+                instance_id,
+                page_id: lref.id,
+                birth_generation: lref.birth_generation,
+            };
+            let hit = cache.get_with(ckey, |page| {
+                let Ok(view) = KvPageView::from_verified_cached_checked(page, lref) else {
+                    for &(_, pos) in &auth_candidates[g_start..g_end] {
+                        fallback_positions.push(pos);
+                    }
+                    return;
+                };
+                if !view.is_leaf() {
+                    for &(_, pos) in &auth_candidates[g_start..g_end] {
+                        fallback_positions.push(pos);
+                    }
+                    return;
+                }
+                for &(_, pos) in &auth_candidates[g_start..g_end] {
+                    view.get_with(&keys[pos], |opt| on_leaf(pos, Ok(opt)));
+                }
+            });
+            if hit.is_some() {
+                stats.cache_hits += 1;
+                stats.level_hits[0] += 1;
+                stats.tree_height_observed = stats.tree_height_observed.max(1);
+            } else {
+                wave_items.push(WaveItem {
+                    page_ref: lref,
+                    kind: WaveKind::AuthLeaf(g_start, g_end),
+                });
+            }
+        }
+    }
+
+    if !lidx_candidates.is_empty() {
+        lidx_candidates.sort_unstable_by_key(|&(r, _)| (r.id, r.birth_generation));
+        let mut i = 0usize;
+        while i < lidx_candidates.len() {
+            let expected_ref = lidx_candidates[i].0;
+            let g_start = i;
+            while i < lidx_candidates.len() && lidx_candidates[i].0 == expected_ref {
                 i += 1;
             }
             let g_end = i;
@@ -2164,7 +3618,7 @@ where
             };
             let hit = cache.get_with(ckey, |page| {
                 let Ok(view) = KvPageView::from_verified_cached_checked(page, expected_ref) else {
-                    for &(_, pos) in &candidates[g_start..g_end] {
+                    for &(_, pos) in &lidx_candidates[g_start..g_end] {
                         fallback_positions.push(pos);
                         lidx_fallbacks += 1;
                     }
@@ -2175,7 +3629,7 @@ where
                     || view.header.own_ref.birth_generation > snapshot_gen
                     || view.is_empty()
                 {
-                    for &(_, pos) in &candidates[g_start..g_end] {
+                    for &(_, pos) in &lidx_candidates[g_start..g_end] {
                         fallback_positions.push(pos);
                         lidx_fallbacks += 1;
                     }
@@ -2183,7 +3637,7 @@ where
                 }
                 let n = view.len();
                 let mut bounds: Option<(DbKey, DbKey)> = None;
-                for &(_, pos) in &candidates[g_start..g_end] {
+                for &(_, pos) in &lidx_candidates[g_start..g_end] {
                     let key = &keys[pos];
                     let found = view.get_with(key, |opt| {
                         if let Some(bytes) = opt {
@@ -2217,113 +3671,218 @@ where
                 stats.level_hits[0] += 1;
                 stats.tree_height_observed = stats.tree_height_observed.max(1);
             } else {
-                cold_groups.push((expected_ref, g_start, g_end));
-                cold_pids.push(expected_ref.id);
+                wave_items.push(WaveItem {
+                    page_ref: expected_ref,
+                    kind: WaveKind::LidxLeaf(g_start, g_end),
+                });
             }
         }
+    }
 
-        if !cold_pids.is_empty() {
-            for (group_chunk, pid_chunk) in cold_groups
-                .chunks(LIDX_MULTI_GET_CHUNK_PAGES)
-                .zip(cold_pids.chunks(LIDX_MULTI_GET_CHUNK_PAGES))
-            {
-                stats.dependent_rounds += 1;
-                stats.pages_fetched += pid_chunk.len() as u64;
-                stats.cache_misses += pid_chunk.len() as u64;
-                stats.level_misses[0] += pid_chunk.len() as u32;
-                stats.tree_height_observed = stats.tree_height_observed.max(1);
-                pld.dir.record_disk_reads(pid_chunk.len() as u64);
+    if cache_enabled && !fallback_branches.is_empty() {
+        fallback_branches.sort_unstable_by_key(|r| (r.id, r.birth_generation));
+        fallback_branches.dedup();
+        for bref in fallback_branches {
+            let ckey = CacheKey {
+                instance_id,
+                page_id: bref.id,
+                birth_generation: bref.birth_generation,
+            };
+            if !cache.contains(ckey) {
+                wave_items.push(WaveItem {
+                    page_ref: bref,
+                    kind: WaveKind::FallbackBranch,
+                });
+            }
+        }
+    }
 
-                match store.read_pages(pid_chunk) {
-                    Err(_) => {
-                        // Fall back to authoritative B+ tree so real errors on the authoritative
-                        // path propagate while errors on speculative collisions never fail healthy keys.
-                        for &(_, g_start, g_end) in group_chunk {
-                            for &(_, pos) in &candidates[g_start..g_end] {
-                                fallback_positions.push(pos);
-                                lidx_fallbacks += 1;
+    if !wave_items.is_empty() {
+        wave_items.sort_unstable_by_key(|w| (w.page_ref.id, w.page_ref.birth_generation));
+        // Deduplicate `PageId`s across AuthLeaf / LidxLeaf / FallbackBranch into ONE ascending wave!
+        let mut unique_pids: Vec<PageId> = Vec::with_capacity(wave_items.len());
+        let mut item_pid_idx: Vec<usize> = Vec::with_capacity(wave_items.len());
+        for w in &wave_items {
+            if unique_pids.last().copied() != Some(w.page_ref.id) {
+                unique_pids.push(w.page_ref.id);
+            }
+            item_pid_idx.push(unique_pids.len() - 1);
+        }
+
+        let mut wi = 0usize;
+        let mut pid_base = 0usize;
+        while pid_base < unique_pids.len() {
+            let pid_end = (pid_base + LIDX_MULTI_GET_CHUNK_PAGES).min(unique_pids.len());
+            let wi_start = wi;
+            while wi < wave_items.len() && item_pid_idx[wi] < pid_end {
+                wi += 1;
+            }
+            let pid_chunk = &unique_pids[pid_base..pid_end];
+            let lidx_reads_in_chunk = wave_items[wi_start..wi]
+                .iter()
+                .filter(|w| matches!(w.kind, WaveKind::LidxLeaf(..)))
+                .count() as u64;
+            stats.dependent_rounds += 1;
+            stats.pages_fetched += pid_chunk.len() as u64;
+            stats.cache_misses += pid_chunk.len() as u64;
+            stats.level_misses[0] += pid_chunk.len() as u32;
+            stats.tree_height_observed = stats.tree_height_observed.max(1);
+            if lidx_reads_in_chunk > 0 {
+                pld.dir.record_disk_reads(lidx_reads_in_chunk);
+            }
+
+            match store.read_pages(pid_chunk) {
+                Err(_) => {
+                    for w in &wave_items[wi_start..wi] {
+                        match w.kind {
+                            WaveKind::AuthLeaf(g_start, g_end) => {
+                                for &(_, pos) in &auth_candidates[g_start..g_end] {
+                                    fallback_positions.push(pos);
+                                }
                             }
+                            WaveKind::LidxLeaf(g_start, g_end) => {
+                                for &(_, pos) in &lidx_candidates[g_start..g_end] {
+                                    fallback_positions.push(pos);
+                                    lidx_fallbacks += 1;
+                                }
+                            }
+                            WaveKind::FallbackBranch => {}
                         }
                     }
-                    Ok(batch) => {
-                        for (&(expected_ref, g_start, g_end), outcome) in
-                            group_chunk.iter().zip(batch.outcomes)
-                        {
-                            match outcome {
-                                Err(_) => {
-                                    for &(_, pos) in &candidates[g_start..g_end] {
+                }
+                Ok(batch) => {
+                    let outcomes = batch.outcomes;
+                    for (local_idx, w) in wave_items[wi_start..wi].iter().enumerate() {
+                        let rel = item_pid_idx[wi_start + local_idx] - pid_base;
+                        let Ok(ref page) = outcomes[rel] else {
+                            match w.kind {
+                                WaveKind::AuthLeaf(g_start, g_end) => {
+                                    for &(_, pos) in &auth_candidates[g_start..g_end] {
+                                        fallback_positions.push(pos);
+                                    }
+                                }
+                                WaveKind::LidxLeaf(g_start, g_end) => {
+                                    for &(_, pos) in &lidx_candidates[g_start..g_end] {
                                         fallback_positions.push(pos);
                                         lidx_fallbacks += 1;
                                     }
                                 }
-                                Ok(page) => {
-                                    let Ok(view) = KvPageView::decode(
-                                        &page,
-                                        Some(expected_ref),
-                                        None,
-                                        Some(max_next_id),
-                                    ) else {
-                                        for &(_, pos) in &candidates[g_start..g_end] {
-                                            fallback_positions.push(pos);
-                                            lidx_fallbacks += 1;
-                                        }
-                                        continue;
+                                WaveKind::FallbackBranch => {}
+                            }
+                            continue;
+                        };
+                        match w.kind {
+                            WaveKind::AuthLeaf(g_start, g_end) => {
+                                let expected_ref = w.page_ref;
+                                let Ok(view) = KvPageView::decode(
+                                    page,
+                                    Some(expected_ref),
+                                    None,
+                                    Some(max_next_id),
+                                ) else {
+                                    for &(_, pos) in &auth_candidates[g_start..g_end] {
+                                        fallback_positions.push(pos);
+                                    }
+                                    continue;
+                                };
+                                if !view.is_leaf() {
+                                    for &(_, pos) in &auth_candidates[g_start..g_end] {
+                                        fallback_positions.push(pos);
+                                    }
+                                    continue;
+                                }
+                                for &(_, pos) in &auth_candidates[g_start..g_end] {
+                                    view.get_with(&keys[pos], |opt| on_leaf(pos, Ok(opt)));
+                                }
+                                if cache_enabled {
+                                    let ckey = CacheKey {
+                                        instance_id,
+                                        page_id: expected_ref.id,
+                                        birth_generation: expected_ref.birth_generation,
                                     };
-                                    let valid_leaf = matches!(
-                                        view.header.kind,
-                                        PageKind::Data | PageKind::DataV5
-                                    ) && view.header.own_ref == expected_ref
-                                        && view.header.own_ref.birth_generation <= snapshot_gen
-                                        && !view.is_empty();
-                                    if valid_leaf {
-                                        let n = view.len();
-                                        let mut bounds: Option<(DbKey, DbKey)> = None;
-                                        for &(_, pos) in &candidates[g_start..g_end] {
-                                            let key = &keys[pos];
-                                            let found = view.get_with(key, |opt| {
-                                                if let Some(bytes) = opt {
-                                                    on_leaf(pos, Ok(Some(bytes)));
-                                                    true
-                                                } else {
-                                                    false
-                                                }
+                                    cache.insert_arc(ckey, Arc::clone(page), 0);
+                                }
+                            }
+                            WaveKind::LidxLeaf(g_start, g_end) => {
+                                let expected_ref = w.page_ref;
+                                let Ok(view) = KvPageView::decode(
+                                    page,
+                                    Some(expected_ref),
+                                    None,
+                                    Some(max_next_id),
+                                ) else {
+                                    for &(_, pos) in &lidx_candidates[g_start..g_end] {
+                                        fallback_positions.push(pos);
+                                        lidx_fallbacks += 1;
+                                    }
+                                    continue;
+                                };
+                                let valid_leaf = matches!(
+                                    view.header.kind,
+                                    PageKind::Data | PageKind::DataV5
+                                ) && view.header.own_ref == expected_ref
+                                    && view.header.own_ref.birth_generation <= snapshot_gen
+                                    && !view.is_empty();
+                                if valid_leaf {
+                                    let n = view.len();
+                                    let mut bounds: Option<(DbKey, DbKey)> = None;
+                                    for &(_, pos) in &lidx_candidates[g_start..g_end] {
+                                        let key = &keys[pos];
+                                        let found = view.get_with(key, |opt| {
+                                            if let Some(bytes) = opt {
+                                                on_leaf(pos, Ok(Some(bytes)));
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        });
+                                        if found {
+                                            lidx_hits += 1;
+                                        } else if n >= 2 {
+                                            let (lo, hi) = bounds.get_or_insert_with(|| {
+                                                (view.key_at(0), view.key_at(n - 1))
                                             });
-                                            if found {
+                                            if *lo < *key && *key < *hi {
+                                                on_leaf(pos, Ok(None));
                                                 lidx_hits += 1;
-                                            } else if n >= 2 {
-                                                let (lo, hi) = bounds.get_or_insert_with(|| {
-                                                    (view.key_at(0), view.key_at(n - 1))
-                                                });
-                                                if *lo < *key && *key < *hi {
-                                                    on_leaf(pos, Ok(None));
-                                                    lidx_hits += 1;
-                                                } else {
-                                                    fallback_positions.push(pos);
-                                                    lidx_fallbacks += 1;
-                                                }
                                             } else {
                                                 fallback_positions.push(pos);
                                                 lidx_fallbacks += 1;
                                             }
+                                        } else {
+                                            fallback_positions.push(pos);
+                                            lidx_fallbacks += 1;
                                         }
+                                    }
+                                    if cache_enabled {
                                         let ckey = CacheKey {
                                             instance_id,
                                             page_id: expected_ref.id,
                                             birth_generation: expected_ref.birth_generation,
                                         };
-                                        cache.insert_arc(ckey, page, 0);
-                                    } else {
-                                        for &(_, pos) in &candidates[g_start..g_end] {
-                                            fallback_positions.push(pos);
-                                            lidx_fallbacks += 1;
-                                        }
+                                        cache.insert_arc(ckey, Arc::clone(page), 0);
+                                    }
+                                } else {
+                                    for &(_, pos) in &lidx_candidates[g_start..g_end] {
+                                        fallback_positions.push(pos);
+                                        lidx_fallbacks += 1;
                                     }
                                 }
+                            }
+                            WaveKind::FallbackBranch => {
+                                admit_speculative_branch_page(
+                                    w.page_ref,
+                                    max_next_id,
+                                    instance_id,
+                                    Arc::clone(page),
+                                    cache,
+                                );
                             }
                         }
                     }
                 }
             }
+            pid_base = pid_end;
         }
     }
 
@@ -2792,9 +4351,8 @@ pub fn prefetch_keys(
     prefetch_keys_with_jump(physical_root, max_next_id, keys, store, cache, None)
 }
 
-/// Milestone 57b: 1-hop `.lidx`-accelerated zero-decoding page prefetcher warming `L0` leaves
-/// directly in bounded (`1,024`-page) coalesced ascending `read_pages` waves (zero `L1` reads!),
-/// falling back cleanly to [`prefetch_keys_with_jump`] strictly for retired/boundary keys.
+/// Milestone 57b / 58-W1 / 58-C2: L1-cache-hit-first hybrid `.lidx` page prefetcher with
+/// single-wave coalesced `.lidx` + authoritative cold `L0` + fallback missing `L1`/`L2` `io_uring`!
 #[allow(clippy::too_many_arguments)]
 pub fn prefetch_keys_with_jump_and_lidx(
     physical_root: PageRef,
@@ -2815,32 +4373,88 @@ pub fn prefetch_keys_with_jump_and_lidx(
     };
 
     let instance_id = store.instance_id();
-    let snapshot_gen = pld.dir.snapshot_gen();
+    let snapshot_gen = pld.bound_disk_gen();
+    let upper_guard = cache.load_upper_pin_snapshot();
+    let upper_snap = upper_guard.as_deref();
     let mut stats = TraversalStats::default();
-    let mut candidates: Vec<(PageRef, usize)> = Vec::with_capacity(keys.len());
+    let mut auth_cold_leaves: Vec<PageRef> = Vec::new();
+    let mut lidx_candidates: Vec<(PageRef, usize)> = Vec::new();
     let mut fallback_positions: Vec<usize> = Vec::new();
+    let mut fallback_branches: Vec<PageRef> = Vec::new();
+    let mut lidx_fallbacks = 0u64;
 
     for (pos, key) in keys.iter().enumerate() {
-        if let Some(pref) = pld.lookup_live_key(key).filter(|r| r.id < max_next_id) {
-            candidates.push((pref, pos));
-        } else {
-            fallback_positions.push(pos);
+        match descend_ram_until_leaf_or_miss(
+            physical_root,
+            key,
+            instance_id,
+            cache,
+            jump_table,
+            upper_snap,
+        ) {
+            RamDescentOutcome::Leaf(None) => {}
+            RamDescentOutcome::Leaf(Some(lref)) => {
+                let ckey = CacheKey {
+                    instance_id,
+                    page_id: lref.id,
+                    birth_generation: lref.birth_generation,
+                };
+                if cache.contains(ckey) {
+                    stats.cache_hits += 1;
+                    stats.level_hits[0] += 1;
+                    stats.tree_height_observed = stats.tree_height_observed.max(1);
+                } else {
+                    auth_cold_leaves.push(lref);
+                }
+            }
+            RamDescentOutcome::Error(_) => {
+                fallback_positions.push(pos);
+            }
+            RamDescentOutcome::MissedBranch { missing_ref, .. } => {
+                if let Some(pref) = pld.lookup_live_key(key).filter(|r| r.id < max_next_id) {
+                    lidx_candidates.push((pref, pos));
+                } else {
+                    fallback_positions.push(pos);
+                    lidx_fallbacks += 1;
+                    if missing_ref.id < max_next_id {
+                        fallback_branches.push(missing_ref);
+                    }
+                }
+            }
         }
     }
 
+    enum WaveKind {
+        AuthLeaf,
+        LidxLeaf(usize, usize),
+        FallbackBranch,
+    }
+    struct WaveItem {
+        page_ref: PageRef,
+        kind: WaveKind,
+    }
+
+    let mut wave_items: Vec<WaveItem> = Vec::new();
     let mut lidx_hits = 0u64;
-    let mut lidx_fallbacks = fallback_positions.len() as u64;
 
-    if !candidates.is_empty() {
-        candidates.sort_unstable_by_key(|&(r, _)| (r.id, r.birth_generation));
-        let mut cold_groups: Vec<(PageRef, usize, usize)> = Vec::new();
-        let mut cold_pids: Vec<PageId> = Vec::new();
+    if !auth_cold_leaves.is_empty() {
+        auth_cold_leaves.sort_unstable_by_key(|r| (r.id, r.birth_generation));
+        auth_cold_leaves.dedup();
+        for lref in auth_cold_leaves {
+            wave_items.push(WaveItem {
+                page_ref: lref,
+                kind: WaveKind::AuthLeaf,
+            });
+        }
+    }
 
+    if !lidx_candidates.is_empty() {
+        lidx_candidates.sort_unstable_by_key(|&(r, _)| (r.id, r.birth_generation));
         let mut i = 0usize;
-        while i < candidates.len() {
-            let expected_ref = candidates[i].0;
+        while i < lidx_candidates.len() {
+            let expected_ref = lidx_candidates[i].0;
             let g_start = i;
-            while i < candidates.len() && candidates[i].0 == expected_ref {
+            while i < lidx_candidates.len() && lidx_candidates[i].0 == expected_ref {
                 i += 1;
             }
             let g_end = i;
@@ -2852,7 +4466,7 @@ pub fn prefetch_keys_with_jump_and_lidx(
             };
             let hit = cache.get_with(ckey, |page| {
                 let Ok(view) = KvPageView::from_verified_cached_checked(page, expected_ref) else {
-                    for &(_, pos) in &candidates[g_start..g_end] {
+                    for &(_, pos) in &lidx_candidates[g_start..g_end] {
                         fallback_positions.push(pos);
                         lidx_fallbacks += 1;
                     }
@@ -2863,7 +4477,7 @@ pub fn prefetch_keys_with_jump_and_lidx(
                     || view.header.own_ref.birth_generation > snapshot_gen
                     || view.is_empty()
                 {
-                    for &(_, pos) in &candidates[g_start..g_end] {
+                    for &(_, pos) in &lidx_candidates[g_start..g_end] {
                         fallback_positions.push(pos);
                         lidx_fallbacks += 1;
                     }
@@ -2871,7 +4485,7 @@ pub fn prefetch_keys_with_jump_and_lidx(
                 }
                 let first = view.key_at(0);
                 let last = view.key_at(view.len() - 1);
-                for &(_, pos) in &candidates[g_start..g_end] {
+                for &(_, pos) in &lidx_candidates[g_start..g_end] {
                     let k = &keys[pos];
                     if first <= *k && *k <= last {
                         lidx_hits += 1;
@@ -2887,87 +4501,164 @@ pub fn prefetch_keys_with_jump_and_lidx(
                 stats.level_hits[0] += 1;
                 stats.tree_height_observed = stats.tree_height_observed.max(1);
             } else {
-                cold_groups.push((expected_ref, g_start, g_end));
-                cold_pids.push(expected_ref.id);
+                wave_items.push(WaveItem {
+                    page_ref: expected_ref,
+                    kind: WaveKind::LidxLeaf(g_start, g_end),
+                });
             }
         }
+    }
 
-        if !cold_pids.is_empty() {
-            for (group_chunk, pid_chunk) in cold_groups
-                .chunks(LIDX_PREFETCH_CHUNK_PAGES)
-                .zip(cold_pids.chunks(LIDX_PREFETCH_CHUNK_PAGES))
-            {
-                stats.dependent_rounds += 1;
-                stats.pages_fetched += pid_chunk.len() as u64;
-                stats.cache_misses += pid_chunk.len() as u64;
-                stats.level_misses[0] += pid_chunk.len() as u32;
-                stats.tree_height_observed = stats.tree_height_observed.max(1);
-                pld.dir.record_disk_reads(pid_chunk.len() as u64);
+    if !fallback_branches.is_empty() {
+        fallback_branches.sort_unstable_by_key(|r| (r.id, r.birth_generation));
+        fallback_branches.dedup();
+        for bref in fallback_branches {
+            let ckey = CacheKey {
+                instance_id,
+                page_id: bref.id,
+                birth_generation: bref.birth_generation,
+            };
+            if !cache.contains(ckey) {
+                wave_items.push(WaveItem {
+                    page_ref: bref,
+                    kind: WaveKind::FallbackBranch,
+                });
+            }
+        }
+    }
 
-                match store.read_pages(pid_chunk) {
-                    Err(_) => {
-                        for &(_, g_start, g_end) in group_chunk {
-                            for &(_, pos) in &candidates[g_start..g_end] {
+    if !wave_items.is_empty() {
+        wave_items.sort_unstable_by_key(|w| (w.page_ref.id, w.page_ref.birth_generation));
+        let mut unique_pids: Vec<PageId> = Vec::with_capacity(wave_items.len());
+        let mut item_pid_idx: Vec<usize> = Vec::with_capacity(wave_items.len());
+        for w in &wave_items {
+            if unique_pids.last().copied() != Some(w.page_ref.id) {
+                unique_pids.push(w.page_ref.id);
+            }
+            item_pid_idx.push(unique_pids.len() - 1);
+        }
+
+        let mut wi = 0usize;
+        let mut pid_base = 0usize;
+        while pid_base < unique_pids.len() {
+            let pid_end = (pid_base + LIDX_PREFETCH_CHUNK_PAGES).min(unique_pids.len());
+            let wi_start = wi;
+            while wi < wave_items.len() && item_pid_idx[wi] < pid_end {
+                wi += 1;
+            }
+            let pid_chunk = &unique_pids[pid_base..pid_end];
+            let lidx_reads_in_chunk = wave_items[wi_start..wi]
+                .iter()
+                .filter(|w| matches!(w.kind, WaveKind::LidxLeaf(..)))
+                .count() as u64;
+            stats.dependent_rounds += 1;
+            stats.pages_fetched += pid_chunk.len() as u64;
+            stats.cache_misses += pid_chunk.len() as u64;
+            stats.level_misses[0] += pid_chunk.len() as u32;
+            stats.tree_height_observed = stats.tree_height_observed.max(1);
+            if lidx_reads_in_chunk > 0 {
+                pld.dir.record_disk_reads(lidx_reads_in_chunk);
+            }
+
+            match store.read_pages(pid_chunk) {
+                Err(_) => {
+                    for w in &wave_items[wi_start..wi] {
+                        if let WaveKind::LidxLeaf(g_start, g_end) = w.kind {
+                            for &(_, pos) in &lidx_candidates[g_start..g_end] {
                                 fallback_positions.push(pos);
                                 lidx_fallbacks += 1;
                             }
                         }
                     }
-                    Ok(batch) => {
-                        for (&(expected_ref, g_start, g_end), outcome) in
-                            group_chunk.iter().zip(batch.outcomes)
-                        {
-                            let Ok(page) = outcome else {
-                                for &(_, pos) in &candidates[g_start..g_end] {
+                }
+                Ok(batch) => {
+                    let outcomes = batch.outcomes;
+                    for (local_idx, w) in wave_items[wi_start..wi].iter().enumerate() {
+                        let rel = item_pid_idx[wi_start + local_idx] - pid_base;
+                        let Ok(ref page) = outcomes[rel] else {
+                            if let WaveKind::LidxLeaf(g_start, g_end) = w.kind {
+                                for &(_, pos) in &lidx_candidates[g_start..g_end] {
                                     fallback_positions.push(pos);
                                     lidx_fallbacks += 1;
                                 }
-                                continue;
-                            };
-                            let Ok(view) = KvPageView::decode(
-                                &page,
-                                Some(expected_ref),
-                                None,
-                                Some(max_next_id),
-                            ) else {
-                                for &(_, pos) in &candidates[g_start..g_end] {
-                                    fallback_positions.push(pos);
-                                    lidx_fallbacks += 1;
+                            }
+                            continue;
+                        };
+                        match w.kind {
+                            WaveKind::AuthLeaf => {
+                                let expected_ref = w.page_ref;
+                                if let Ok(view) = KvPageView::decode(
+                                    page,
+                                    Some(expected_ref),
+                                    None,
+                                    Some(max_next_id),
+                                ) && view.is_leaf()
+                                {
+                                    let ckey = CacheKey {
+                                        instance_id,
+                                        page_id: expected_ref.id,
+                                        birth_generation: expected_ref.birth_generation,
+                                    };
+                                    cache.insert_arc(ckey, Arc::clone(page), 0);
                                 }
-                                continue;
-                            };
-                            let valid_leaf = view.is_leaf()
-                                && view.header.own_ref == expected_ref
-                                && view.header.own_ref.birth_generation <= snapshot_gen
-                                && !view.is_empty();
-                            if valid_leaf {
-                                let first = view.key_at(0);
-                                let last = view.key_at(view.len() - 1);
-                                for &(_, pos) in &candidates[g_start..g_end] {
-                                    let k = &keys[pos];
-                                    if first <= *k && *k <= last {
-                                        lidx_hits += 1;
-                                    } else {
+                            }
+                            WaveKind::LidxLeaf(g_start, g_end) => {
+                                let expected_ref = w.page_ref;
+                                let Ok(view) = KvPageView::decode(
+                                    page,
+                                    Some(expected_ref),
+                                    None,
+                                    Some(max_next_id),
+                                ) else {
+                                    for &(_, pos) in &lidx_candidates[g_start..g_end] {
+                                        fallback_positions.push(pos);
+                                        lidx_fallbacks += 1;
+                                    }
+                                    continue;
+                                };
+                                let valid_leaf = view.is_leaf()
+                                    && view.header.own_ref == expected_ref
+                                    && view.header.own_ref.birth_generation <= snapshot_gen
+                                    && !view.is_empty();
+                                if valid_leaf {
+                                    let first = view.key_at(0);
+                                    let last = view.key_at(view.len() - 1);
+                                    for &(_, pos) in &lidx_candidates[g_start..g_end] {
+                                        let k = &keys[pos];
+                                        if first <= *k && *k <= last {
+                                            lidx_hits += 1;
+                                        } else {
+                                            fallback_positions.push(pos);
+                                            lidx_fallbacks += 1;
+                                        }
+                                    }
+                                    let ckey = CacheKey {
+                                        instance_id,
+                                        page_id: expected_ref.id,
+                                        birth_generation: expected_ref.birth_generation,
+                                    };
+                                    cache.insert_arc(ckey, Arc::clone(page), 0);
+                                } else {
+                                    for &(_, pos) in &lidx_candidates[g_start..g_end] {
                                         fallback_positions.push(pos);
                                         lidx_fallbacks += 1;
                                     }
                                 }
-                                let ckey = CacheKey {
+                            }
+                            WaveKind::FallbackBranch => {
+                                admit_speculative_branch_page(
+                                    w.page_ref,
+                                    max_next_id,
                                     instance_id,
-                                    page_id: expected_ref.id,
-                                    birth_generation: expected_ref.birth_generation,
-                                };
-                                cache.insert_arc(ckey, page, 0);
-                            } else {
-                                for &(_, pos) in &candidates[g_start..g_end] {
-                                    fallback_positions.push(pos);
-                                    lidx_fallbacks += 1;
-                                }
+                                    Arc::clone(page),
+                                    cache,
+                                );
                             }
                         }
                     }
                 }
             }
+            pid_base = pid_end;
         }
     }
 
@@ -4610,6 +6301,7 @@ impl<'a> CowTx<'a> {
 
     /// Finalize every reachable dirty node bottom-up, allocating PageIds deterministically and
     /// encoding 4 KiB pages + CRC32C checksums in parallel for large checkpoints.
+    #[allow(clippy::too_many_arguments)]
     fn finalize(
         &mut self,
         handle: NodeHandle,
@@ -4617,6 +6309,7 @@ impl<'a> CowTx<'a> {
         new_gen: u64,
         safe_floor: u64,
         dirty_pages: &mut Vec<(PageId, AlignedPage)>,
+        new_leaf_spans: &mut Vec<DeltaLeafSpan>,
         lifetime_partition: bool,
     ) -> Result<PageRef, TreeError> {
         let mut pending = Vec::new();
@@ -4630,6 +6323,24 @@ impl<'a> CowTx<'a> {
         );
         if pending.is_empty() {
             return Ok(root_ref);
+        }
+
+        if !self.pin_leaves {
+            for item in &pending {
+                if new_leaf_spans.len() >= crate::leaf_dir::MAX_DELTA_LEAF_SPANS {
+                    break;
+                }
+                if let PendingEncode::Data { own_ref, entries } = item
+                    && let (Some((first_key, _)), Some((last_key, _))) =
+                        (entries.first(), entries.last())
+                {
+                    new_leaf_spans.push(DeltaLeafSpan {
+                        first_key: *first_key,
+                        last_key: *last_key,
+                        page_ref: *own_ref,
+                    });
+                }
+            }
         }
 
         let compact_v3 = self.compact_v3;
@@ -4748,12 +6459,22 @@ pub fn build_initial_tree(
     }
 
     let mut dirty_pages = Vec::new();
-    let new_root = tx.finalize(cur_root, allocator, generation, 0, &mut dirty_pages, true)?;
+    let mut new_leaf_spans = Vec::new();
+    let new_root = tx.finalize(
+        cur_root,
+        allocator,
+        generation,
+        0,
+        &mut dirty_pages,
+        &mut new_leaf_spans,
+        true,
+    )?;
     tx.metrics.dirty_pages = dirty_pages.len() as u64;
     Ok(TreeCommitOutput {
         new_root,
         dirty_pages,
         retired_pages: Vec::new(),
+        new_leaf_spans,
         metrics: tx.metrics,
     })
 }
@@ -4776,6 +6497,7 @@ pub fn build_initial_fanout_tree(
         new_root: own_ref,
         dirty_pages: vec![(pid, encoded)],
         retired_pages: Vec::new(),
+        new_leaf_spans: Vec::new(),
         metrics,
     })
 }
@@ -4907,12 +6629,14 @@ pub fn apply_mutations_for_format_pinned(
 
     // 3. Finalize surviving dirty pages bottom-up.
     let mut dirty_pages = Vec::new();
+    let mut new_leaf_spans = Vec::new();
     let new_root = tx.finalize(
         cur_root,
         allocator,
         new_gen,
         safe_floor,
         &mut dirty_pages,
+        &mut new_leaf_spans,
         true,
     )?;
     tx.metrics.dirty_pages = dirty_pages.len() as u64;
@@ -4922,6 +6646,7 @@ pub fn apply_mutations_for_format_pinned(
         new_root,
         dirty_pages,
         retired_pages: tx.retired_pages,
+        new_leaf_spans,
         metrics: tx.metrics,
     })
 }
@@ -4950,6 +6675,7 @@ fn apply_mutations_fanout(
             new_root: fanout.own_ref,
             dirty_pages: Vec::new(),
             retired_pages: Vec::new(),
+            new_leaf_spans: Vec::new(),
             metrics: MutationMetrics::default(),
         });
     }
@@ -5062,6 +6788,7 @@ fn apply_mutations_fanout(
             new_root: fanout.own_ref,
             dirty_pages: Vec::new(),
             retired_pages: Vec::new(),
+            new_leaf_spans: Vec::new(),
             metrics: MutationMetrics::default(),
         });
     }
@@ -5079,6 +6806,25 @@ fn apply_mutations_fanout(
     let new_fanout_ref = PageRef::new(new_fanout_pid, new_gen);
     fanout.own_ref = new_fanout_ref;
     let encoded_fanout = fanout.encode()?;
+
+    let mut new_leaf_spans = Vec::new();
+    if !pin_leaves {
+        for item in &pending {
+            if new_leaf_spans.len() >= crate::leaf_dir::MAX_DELTA_LEAF_SPANS {
+                break;
+            }
+            if let PendingEncode::Data { own_ref, entries } = item
+                && let (Some((first_key, _)), Some((last_key, _))) =
+                    (entries.first(), entries.last())
+            {
+                new_leaf_spans.push(DeltaLeafSpan {
+                    first_key: *first_key,
+                    last_key: *last_key,
+                    page_ref: *own_ref,
+                });
+            }
+        }
+    }
 
     let mut dirty_pages = Vec::with_capacity(pending.len() + 1);
     let encode_one = |item: &PendingEncode| -> Result<(PageId, AlignedPage), TreeError> {
@@ -5142,6 +6888,7 @@ fn apply_mutations_fanout(
         new_root: new_fanout_ref,
         dirty_pages,
         retired_pages: tx.retired_pages,
+        new_leaf_spans,
         metrics: tx.metrics,
     })
 }
@@ -5789,6 +7536,7 @@ pub fn compact_underfilled_for_format(
                 new_root: new_fanout_ref,
                 dirty_pages,
                 retired_pages: tx.retired_pages,
+                new_leaf_spans: Vec::new(),
                 metrics: tx.metrics,
             }),
             pages_scanned,
@@ -5819,12 +7567,14 @@ pub fn compact_underfilled_for_format(
 
     let collapsed = tx.collapse_root(new_handle)?;
     let mut dirty_pages = Vec::new();
+    let mut new_leaf_spans = Vec::new();
     let new_root = tx.finalize(
         collapsed,
         allocator,
         new_gen,
         safe_floor,
         &mut dirty_pages,
+        &mut new_leaf_spans,
         false,
     )?;
     tx.metrics.dirty_pages = dirty_pages.len() as u64;
@@ -5836,6 +7586,7 @@ pub fn compact_underfilled_for_format(
             new_root,
             dirty_pages,
             retired_pages: tx.retired_pages,
+            new_leaf_spans,
             metrics: tx.metrics,
         }),
         pages_scanned,
@@ -6586,7 +8337,7 @@ where
         pld.lookup_live_key(&hi).filter(|r| r.id < max_next_id),
     ) && lo_ref == hi_ref
     {
-        let snapshot_gen = pld.dir.snapshot_gen();
+        let snapshot_gen = pld.bound_disk_gen();
         let ckey = CacheKey {
             instance_id,
             page_id: lo_ref.id,
@@ -6694,18 +8445,24 @@ where
     }
     let instance_id = store.instance_id();
 
-    if try_visit_single_leaf_range_lidx(
-        physical_root,
-        max_next_id,
-        lo,
-        hi,
-        store,
-        cache,
-        lidx,
-        account_only,
-        None,
-        &mut on_leaf,
-    )? {
+    // Milestone 58-W1: On cold caches (`cache_bytes == 0`), consult `.lidx` immediately.
+    // On warm caches (`cache_bytes > 0`), descend RAM-resident `PrefixJumpTable` ->
+    // `UpperTreePinSnapshot` -> `L1` FIRST and invoke `.lidx` ONLY when an `L1`/upper branch
+    // misses `S3FifoPageCache` (`FastRangeResult::Cold`)!
+    if cache.capacity_frames() == 0
+        && try_visit_single_leaf_range_lidx(
+            physical_root,
+            max_next_id,
+            lo,
+            hi,
+            store,
+            cache,
+            lidx,
+            account_only,
+            None,
+            &mut on_leaf,
+        )?
+    {
         return Ok(());
     }
 
@@ -6748,16 +8505,34 @@ where
             upper_snap,
             account_only,
         )?,
-        FastRangeResult::Cold(item) => collect_single_range_leaves_ordered_from_level(
-            vec![item],
-            max_next_id,
-            &lo,
-            &hi,
-            store,
-            cache,
-            upper_snap,
-            account_only,
-        )?,
+        FastRangeResult::Cold(item) => {
+            if cache.capacity_frames() > 0
+                && try_visit_single_leaf_range_lidx(
+                    physical_root,
+                    max_next_id,
+                    lo,
+                    hi,
+                    store,
+                    cache,
+                    lidx,
+                    account_only,
+                    None,
+                    &mut on_leaf,
+                )?
+            {
+                return Ok(());
+            }
+            collect_single_range_leaves_ordered_from_level(
+                vec![item],
+                max_next_id,
+                &lo,
+                &hi,
+                store,
+                cache,
+                upper_snap,
+                account_only,
+            )?
+        }
     };
 
     if leaf_refs.is_empty() {
@@ -7409,6 +9184,508 @@ pub(crate) struct LidxRangeProbeOut {
     pub fallbacks: u64,
 }
 
+/// Milestone 58-W1: Outcome of a zero-I/O pure-RAM range descent (`PrefixJumpTable` ->
+/// `UpperTreePinSnapshot` -> `S3FifoPageCache` `L1`).
+enum RamRangeOutcome {
+    Empty,
+    Leaves(Vec<PageRef>),
+    MissedBranch(PageRef),
+    Fallback,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn descend_ram_single_range_leaves(
+    physical_root: PageRef,
+    lo: &DbKey,
+    hi: &DbKey,
+    account_only: bool,
+    upper_snap: Option<&UpperTreePinSnapshot>,
+    instance_id: u64,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+) -> RamRangeOutcome {
+    if cache.capacity_frames() == 0 {
+        return RamRangeOutcome::MissedBranch(physical_root);
+    }
+    let (mut cur_ref, mut cur_lvl) = match jump_table.and_then(|jt| jt.lookup_range(lo, hi)) {
+        Some((r, lvl)) => (r, Some(lvl)),
+        None => (physical_root, None),
+    };
+    let mut p_lo: Option<DbKey> = None;
+    let mut p_hi: Option<DbKey> = None;
+
+    enum Step {
+        Next(PageRef, u8, Option<DbKey>, Option<DbKey>),
+        Empty,
+        Leaves(Vec<PageRef>),
+        MultiUpper,
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn step_range_page(
+        page: &AlignedPage,
+        parsed_branch: Option<&ParsedBranch>,
+        cur_ref: PageRef,
+        cur_lvl: Option<u8>,
+        lo: &DbKey,
+        hi: &DbKey,
+        account_only: bool,
+        p_lo: Option<&DbKey>,
+        p_hi: Option<&DbKey>,
+    ) -> Result<Step, ()> {
+        if let Some(branch) = parsed_branch {
+            if branch.own_ref != cur_ref || cur_lvl.is_some_and(|exp| branch.tree_level != exp) {
+                return Err(());
+            }
+            let child_lvl = branch.tree_level - 1;
+            if account_only {
+                let mut children =
+                    branch.overlapping_account_children(page, lo, hi, p_lo, p_hi);
+                if children.is_empty() {
+                    return Ok(Step::Empty);
+                }
+                if children.len() == 1 {
+                    let (r, c_lo, c_hi) = children.pop().unwrap();
+                    return Ok(Step::Next(r, child_lvl, c_lo, c_hi));
+                }
+                if child_lvl == 0 {
+                    return Ok(Step::Leaves(children.into_iter().map(|(r, _, _)| r).collect()));
+                }
+                return Ok(Step::MultiUpper);
+            }
+            let mut children = branch.overlapping_children(page, lo, hi);
+            if children.is_empty() {
+                return Ok(Step::Empty);
+            }
+            if children.len() == 1 {
+                return Ok(Step::Next(children.pop().unwrap(), child_lvl, None, None));
+            }
+            if child_lvl == 0 {
+                return Ok(Step::Leaves(children));
+            }
+            return Ok(Step::MultiUpper);
+        }
+
+        if page_kind_fast(page) == Some(PageKind::FanOut) {
+            let fview = FanOutPageView::from_verified_cached_checked(page, cur_ref).map_err(|_| ())?;
+            if cur_lvl.is_some_and(|exp| fview.header.tree_level != exp) {
+                return Err(());
+            }
+            let (b_lo, b_hi) = fanout_bucket_bounds(lo, hi);
+            let mut single: Option<(PageRef, u8)> = None;
+            let mut leaves: Option<Vec<PageRef>> = None;
+            for b in b_lo..=b_hi {
+                if let Some((cref, clvl)) = fview.child(b) {
+                    if let Some(ref mut ls) = leaves {
+                        if clvl != 0 {
+                            return Ok(Step::MultiUpper);
+                        }
+                        ls.push(cref);
+                    } else if let Some((first_r, first_l)) = single {
+                        if first_l != 0 || clvl != 0 {
+                            return Ok(Step::MultiUpper);
+                        }
+                        leaves = Some(vec![first_r, cref]);
+                    } else {
+                        single = Some((cref, clvl));
+                    }
+                }
+            }
+            if let Some(ls) = leaves {
+                return Ok(Step::Leaves(ls));
+            }
+            return match single {
+                None => Ok(Step::Empty),
+                Some((r, l)) => Ok(Step::Next(r, l, None, None)),
+            };
+        }
+
+        let view = KvPageView::from_verified_cached_checked(page, cur_ref).map_err(|_| ())?;
+        if cur_lvl.is_some_and(|exp| view.header.tree_level != exp) {
+            return Err(());
+        }
+        match view.header.kind {
+            PageKind::Data | PageKind::DataV5 => Ok(Step::Leaves(vec![cur_ref])),
+            PageKind::Branch | PageKind::BranchV3 => {
+                let child_lvl = view.header.tree_level - 1;
+                if account_only {
+                    let mut children = view.overlapping_account_children(lo, hi, p_lo, p_hi);
+                    if children.is_empty() {
+                        return Ok(Step::Empty);
+                    }
+                    if children.len() == 1 {
+                        let (r, c_lo, c_hi) = children.pop().unwrap();
+                        return Ok(Step::Next(r, child_lvl, c_lo, c_hi));
+                    }
+                    if child_lvl == 0 {
+                        return Ok(Step::Leaves(children.into_iter().map(|(r, _, _)| r).collect()));
+                    }
+                    return Ok(Step::MultiUpper);
+                }
+                let mut children = view.overlapping_children(lo, hi);
+                if children.is_empty() {
+                    return Ok(Step::Empty);
+                }
+                if children.len() == 1 {
+                    return Ok(Step::Next(children.pop().unwrap(), child_lvl, None, None));
+                }
+                if child_lvl == 0 {
+                    return Ok(Step::Leaves(children));
+                }
+                Ok(Step::MultiUpper)
+            }
+            _ => Err(()),
+        }
+    }
+
+    loop {
+        if cur_lvl == Some(0) {
+            return RamRangeOutcome::Leaves(vec![cur_ref]);
+        }
+        let ckey = CacheKey {
+            instance_id,
+            page_id: cur_ref.id,
+            birth_generation: cur_ref.birth_generation,
+        };
+        let cached = if cur_lvl.is_none_or(|l| l >= 2)
+            && let Some(snap) = upper_snap
+            && let Some((page, parsed_branch)) = snap.get(&ckey)
+        {
+            cache.record_hit();
+            Some(step_range_page(
+                page,
+                parsed_branch.as_deref(),
+                cur_ref,
+                cur_lvl,
+                lo,
+                hi,
+                account_only,
+                p_lo.as_ref(),
+                p_hi.as_ref(),
+            ))
+        } else {
+            cache.get_with_branch(ckey, |page, parsed_branch| {
+                step_range_page(
+                    page,
+                    parsed_branch,
+                    cur_ref,
+                    cur_lvl,
+                    lo,
+                    hi,
+                    account_only,
+                    p_lo.as_ref(),
+                    p_hi.as_ref(),
+                )
+            })
+        };
+        match cached {
+            Some(Ok(Step::Next(r, l, c_lo, c_hi))) => {
+                cur_ref = r;
+                cur_lvl = Some(l);
+                p_lo = c_lo;
+                p_hi = c_hi;
+            }
+            Some(Ok(Step::Empty)) => return RamRangeOutcome::Empty,
+            Some(Ok(Step::Leaves(ls))) => return RamRangeOutcome::Leaves(ls),
+            Some(Ok(Step::MultiUpper)) | Some(Err(())) => return RamRangeOutcome::Fallback,
+            None => return RamRangeOutcome::MissedBranch(cur_ref),
+        }
+    }
+}
+
+/// Milestone 58-W1/C2: Per-shard output of parallel hybrid L1-first + lazy `.lidx` range probing.
+pub(crate) struct HybridRangeProbeOut {
+    pub auth_cold_leaves: Vec<PageRef>,
+    pub lidx_cold_items: Vec<(PageRef, usize, DbKey, DbKey, bool)>,
+    pub fallback_indices: Vec<usize>,
+    pub fallback_branches: Vec<PageRef>,
+    pub hits: u64,
+    pub fallbacks: u64,
+}
+
+/// Milestone 58-W1/C2: Probe a slice of `(orig_idx, lo, hi, acct_only)` ranges with L1-first
+/// RAM descent and lazy `.lidx` fallback strictly on `L1`/upper cache miss.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn probe_ranges_hybrid_lidx_slice(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    ranges: &[(DbKey, DbKey)],
+    base_idx: usize,
+    account_only_from_idx: usize,
+    instance_id: u64,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    pld: &PublishedLeafDir,
+) -> HybridRangeProbeOut {
+    let snapshot_gen = pld.bound_disk_gen();
+    let cache_enabled = cache.capacity_frames() > 0;
+    let upper_guard = if cache_enabled {
+        Some(cache.load_upper_pin_snapshot())
+    } else {
+        None
+    };
+    let upper_snap = upper_guard.as_ref().and_then(|g| g.as_deref());
+
+    let mut auth_cold_leaves: Vec<PageRef> = Vec::new();
+    let mut lidx_candidates: Vec<(PageRef, usize, DbKey, DbKey, bool)> = Vec::new();
+    let mut fallback_indices: Vec<usize> = Vec::new();
+    let mut fallback_branches: Vec<PageRef> = Vec::new();
+    let mut hits = 0u64;
+    let mut fallbacks = 0u64;
+
+    for (rel, &(lo, hi)) in ranges.iter().enumerate() {
+        if lo > hi {
+            continue;
+        }
+        let orig_idx = base_idx + rel;
+        let acct_only = orig_idx >= account_only_from_idx;
+        if acct_only && !crate::page::interval_can_contain_flat_account(Some(&lo), Some(&hi)) {
+            continue;
+        }
+        if cache_enabled {
+            match descend_ram_single_range_leaves(
+                physical_root,
+                &lo,
+                &hi,
+                acct_only,
+                upper_snap,
+                instance_id,
+                cache,
+                jump_table,
+            ) {
+                RamRangeOutcome::Empty => continue,
+                RamRangeOutcome::Leaves(lrefs) => {
+                    for lref in lrefs {
+                        let ckey = CacheKey {
+                            instance_id,
+                            page_id: lref.id,
+                            birth_generation: lref.birth_generation,
+                        };
+                        if !cache.contains(ckey) {
+                            auth_cold_leaves.push(lref);
+                        }
+                    }
+                    continue;
+                }
+                RamRangeOutcome::Fallback => {
+                    fallback_indices.push(orig_idx);
+                    continue;
+                }
+                RamRangeOutcome::MissedBranch(missing_ref) => {
+                    if let (Some(lo_ref), Some(hi_ref)) = (
+                        pld.lookup_live_key(&lo).filter(|r| r.id < max_next_id),
+                        pld.lookup_live_key(&hi).filter(|r| r.id < max_next_id),
+                    ) && lo_ref == hi_ref
+                    {
+                        lidx_candidates.push((lo_ref, orig_idx, lo, hi, acct_only));
+                    } else {
+                        fallback_indices.push(orig_idx);
+                        fallbacks += 1;
+                        if missing_ref.id < max_next_id {
+                            fallback_branches.push(missing_ref);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        if let (Some(lo_ref), Some(hi_ref)) = (
+            pld.lookup_live_key(&lo).filter(|r| r.id < max_next_id),
+            pld.lookup_live_key(&hi).filter(|r| r.id < max_next_id),
+        ) && lo_ref == hi_ref
+        {
+            lidx_candidates.push((lo_ref, orig_idx, lo, hi, acct_only));
+        } else {
+            fallback_indices.push(orig_idx);
+            fallbacks += 1;
+        }
+    }
+
+    let mut lidx_cold_items: Vec<(PageRef, usize, DbKey, DbKey, bool)> = Vec::new();
+    if !lidx_candidates.is_empty() {
+        lidx_candidates.sort_unstable_by_key(|c| (c.0.id, c.0.birth_generation));
+        let mut i = 0usize;
+        while i < lidx_candidates.len() {
+            let lref = lidx_candidates[i].0;
+            let g_start = i;
+            while i < lidx_candidates.len() && lidx_candidates[i].0 == lref {
+                i += 1;
+            }
+            let g_end = i;
+            let ckey = CacheKey {
+                instance_id,
+                page_id: lref.id,
+                birth_generation: lref.birth_generation,
+            };
+            let hit = cache.get_with(ckey, |page| {
+                let Ok(view) = KvPageView::from_verified_cached_checked(page, lref) else {
+                    for item in &lidx_candidates[g_start..g_end] {
+                        fallback_indices.push(item.1);
+                        fallbacks += 1;
+                    }
+                    return;
+                };
+                if !view.is_leaf()
+                    || view.header.own_ref != lref
+                    || view.header.own_ref.birth_generation > snapshot_gen
+                    || view.len() < 2
+                {
+                    for item in &lidx_candidates[g_start..g_end] {
+                        fallback_indices.push(item.1);
+                        fallbacks += 1;
+                    }
+                    return;
+                }
+                let first = view.key_at(0);
+                let last = view.key_at(view.len() - 1);
+                for item in &lidx_candidates[g_start..g_end] {
+                    if first < item.2 && item.3 < last {
+                        hits += 1;
+                    } else {
+                        fallback_indices.push(item.1);
+                        fallbacks += 1;
+                    }
+                }
+            });
+            if hit.is_none() {
+                lidx_cold_items.extend_from_slice(&lidx_candidates[g_start..g_end]);
+            }
+        }
+    }
+
+    HybridRangeProbeOut {
+        auth_cold_leaves,
+        lidx_cold_items,
+        fallback_indices,
+        fallback_branches,
+        hits,
+        fallbacks,
+    }
+}
+
+/// Milestone 58-C2: Single coalesced wave item for hybrid range prefetching (`AuthLeaf` +
+/// `.lidx` `LidxLeaf` + `FallbackBranch` verified in parallel across `V2WorkerPool`).
+pub(crate) enum HybridRangeRawItem {
+    AuthLeaf(PageRef, Result<Arc<AlignedPage>, IoError>),
+    LidxLeaf(
+        PageRef,
+        Vec<(usize, DbKey, DbKey, bool)>,
+        Result<Arc<AlignedPage>, IoError>,
+    ),
+    FallbackBranch(PageRef, Result<Arc<AlignedPage>, IoError>),
+}
+
+/// Milestone 58-C2: Thread-safe CRC32C + decode + cache admission for a coalesced hybrid range wave.
+/// Authoritative `AuthLeaf` I/O or decode errors propagate as `Err(TreeError)` while speculative
+/// `.lidx` / `FallbackBranch` items fall back cleanly to authoritative B+ tree descent.
+pub(crate) fn verify_hybrid_range_cold_chunk(
+    max_next_id: PageId,
+    instance_id: u64,
+    snapshot_gen: u64,
+    chunk: Vec<HybridRangeRawItem>,
+    cache: &S3FifoPageCache,
+) -> Result<LidxRangeVerifyOut, TreeError> {
+    let cache_enabled = cache.capacity_frames() > 0;
+    let mut out = LidxRangeVerifyOut {
+        lidx_leaves: Vec::new(),
+        fallback_indices: Vec::new(),
+        admitted: 0,
+        hits: 0,
+        fallbacks: 0,
+    };
+    for item in chunk {
+        match item {
+            HybridRangeRawItem::AuthLeaf(lref, outcome) => {
+                let page = outcome.map_err(TreeError::Io)?;
+                let view = KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
+                    .map_err(TreeError::Page)?;
+                if !view.is_leaf() {
+                    return Err(TreeError::Page(PageError::UnexpectedKind {
+                        expected: PageKind::Data,
+                        actual: view.header.kind,
+                    }));
+                }
+                if cache_enabled {
+                    let ckey = CacheKey {
+                        instance_id,
+                        page_id: lref.id,
+                        birth_generation: lref.birth_generation,
+                    };
+                    cache.insert_arc(ckey, page, 0);
+                    out.admitted += 1;
+                }
+            }
+            HybridRangeRawItem::FallbackBranch(bref, outcome) => {
+                if let Ok(page) = outcome
+                    && admit_speculative_branch_page(bref, max_next_id, instance_id, page, cache)
+                {
+                    out.admitted += 1;
+                }
+            }
+            HybridRangeRawItem::LidxLeaf(lref, items, outcome) => {
+                let Ok(page) = outcome else {
+                    for (idx, _, _, _) in items {
+                        out.fallback_indices.push(idx);
+                        out.fallbacks += 1;
+                    }
+                    continue;
+                };
+                let Ok(view) = KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
+                else {
+                    for (idx, _, _, _) in items {
+                        out.fallback_indices.push(idx);
+                        out.fallbacks += 1;
+                    }
+                    continue;
+                };
+                let is_leaf = view.is_leaf();
+                let valid_leaf = is_leaf
+                    && view.header.own_ref == lref
+                    && view.header.own_ref.birth_generation <= snapshot_gen
+                    && view.len() >= 2;
+                let mut want_admit = false;
+                if valid_leaf {
+                    let first = view.key_at(0);
+                    let last = view.key_at(view.len() - 1);
+                    let leaf_has_acct =
+                        crate::page::interval_can_contain_flat_account(Some(&first), Some(&last));
+                    for (idx, lo, hi, acct_only) in items {
+                        if first < lo && hi < last {
+                            if !acct_only || leaf_has_acct {
+                                want_admit = true;
+                            }
+                            out.hits += 1;
+                        } else {
+                            out.fallback_indices.push(idx);
+                            out.fallbacks += 1;
+                            if !acct_only || leaf_has_acct {
+                                want_admit = true;
+                            }
+                        }
+                    }
+                } else {
+                    for (idx, _, _, _) in items {
+                        out.fallback_indices.push(idx);
+                        out.fallbacks += 1;
+                    }
+                    want_admit = is_leaf;
+                }
+                if is_leaf && want_admit && cache_enabled {
+                    let ckey = CacheKey {
+                        instance_id,
+                        page_id: lref.id,
+                        birth_generation: lref.birth_generation,
+                    };
+                    cache.insert_arc(ckey, page, 0);
+                    out.admitted += 1;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Milestone 57b: Result of verifying & admitting a chunk of cold `.lidx` single-leaf range pages.
 pub(crate) struct LidxRangeVerifyOut {
     pub lidx_leaves: Vec<PageRef>,
@@ -7429,7 +9706,7 @@ pub(crate) fn probe_single_leaf_ranges_lidx(
     cache: &S3FifoPageCache,
     pld: &PublishedLeafDir,
 ) -> LidxRangeProbeOut {
-    let snapshot_gen = pld.dir.snapshot_gen();
+    let snapshot_gen = pld.bound_disk_gen();
     let mut lidx_leaves: Vec<PageRef> = Vec::with_capacity(ranges.len());
     let mut candidates: Vec<(PageRef, usize)> = Vec::with_capacity(ranges.len());
     let mut fallback_indices: Vec<usize> = Vec::new();
@@ -7832,7 +10109,7 @@ fn resolve_single_leaf_ranges_lidx_indices(
 ) -> (Vec<PageRef>, usize, Vec<usize>) {
     let chunk_pages = if cancel.is_some() { 64 } else { 1_024 };
     let instance_id = store.instance_id();
-    let snapshot_gen = pld.dir.snapshot_gen();
+    let snapshot_gen = pld.bound_disk_gen();
     let mut probe = probe_single_leaf_ranges_lidx(
         max_next_id,
         ranges,
@@ -8303,6 +10580,278 @@ pub(crate) struct LidxKeyProbeOut {
     pub fallbacks: u64,
 }
 
+/// Milestone 58-W1/C2: Per-shard output of parallel hybrid L1-first + lazy `.lidx` point-key probing.
+pub(crate) struct HybridKeyProbeOut {
+    pub resolved: Vec<(usize, Option<PageRef>)>,
+    pub auth_cold_leaves: Vec<PageRef>,
+    pub lidx_cold_items: Vec<(PageRef, usize, DbKey)>,
+    pub fallback_positions: Vec<usize>,
+    pub fallback_branches: Vec<PageRef>,
+    pub hits: u64,
+    pub fallbacks: u64,
+}
+
+/// Milestone 58-W1/C2: Probe a slice of point keys with L1-first RAM descent and lazy `.lidx`
+/// fallback strictly on `L1`/upper cache miss.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn probe_keys_hybrid_lidx_slice(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    keys: &[DbKey],
+    base_pos: usize,
+    instance_id: u64,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    pld: &PublishedLeafDir,
+) -> HybridKeyProbeOut {
+    let snapshot_gen = pld.bound_disk_gen();
+    let cache_enabled = cache.capacity_frames() > 0;
+    let upper_guard = if cache_enabled {
+        Some(cache.load_upper_pin_snapshot())
+    } else {
+        None
+    };
+    let upper_snap = upper_guard.as_ref().and_then(|g| g.as_deref());
+
+    let mut resolved: Vec<(usize, Option<PageRef>)> = Vec::with_capacity(keys.len());
+    let mut auth_cold_leaves: Vec<PageRef> = Vec::new();
+    let mut lidx_candidates: Vec<(PageRef, usize, DbKey)> = Vec::new();
+    let mut fallback_positions: Vec<usize> = Vec::new();
+    let mut fallback_branches: Vec<PageRef> = Vec::new();
+    let mut hits = 0u64;
+    let mut fallbacks = 0u64;
+
+    for (rel, key) in keys.iter().enumerate() {
+        let orig_pos = base_pos + rel;
+        if cache_enabled {
+            match descend_ram_until_leaf_or_miss(
+                physical_root,
+                key,
+                instance_id,
+                cache,
+                jump_table,
+                upper_snap,
+            ) {
+                RamDescentOutcome::Leaf(None) => {
+                    resolved.push((orig_pos, None));
+                    continue;
+                }
+                RamDescentOutcome::Leaf(Some(lref)) => {
+                    resolved.push((orig_pos, Some(lref)));
+                    let ckey = CacheKey {
+                        instance_id,
+                        page_id: lref.id,
+                        birth_generation: lref.birth_generation,
+                    };
+                    if !cache.contains(ckey) {
+                        auth_cold_leaves.push(lref);
+                    }
+                    continue;
+                }
+                RamDescentOutcome::Error(_) => {
+                    fallback_positions.push(orig_pos);
+                    continue;
+                }
+                RamDescentOutcome::MissedBranch { missing_ref, .. } => {
+                    if let Some(pref) = pld.lookup_live_key(key).filter(|r| r.id < max_next_id) {
+                        lidx_candidates.push((pref, orig_pos, *key));
+                    } else {
+                        fallback_positions.push(orig_pos);
+                        fallbacks += 1;
+                        if missing_ref.id < max_next_id {
+                            fallback_branches.push(missing_ref);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Some(pref) = pld.lookup_live_key(key).filter(|r| r.id < max_next_id) {
+            lidx_candidates.push((pref, orig_pos, *key));
+        } else {
+            fallback_positions.push(orig_pos);
+            fallbacks += 1;
+        }
+    }
+
+    let mut lidx_cold_items: Vec<(PageRef, usize, DbKey)> = Vec::new();
+    if !lidx_candidates.is_empty() {
+        lidx_candidates.sort_unstable_by_key(|c| (c.0.id, c.0.birth_generation));
+        let mut i = 0usize;
+        while i < lidx_candidates.len() {
+            let expected_ref = lidx_candidates[i].0;
+            let g_start = i;
+            while i < lidx_candidates.len() && lidx_candidates[i].0 == expected_ref {
+                i += 1;
+            }
+            let g_end = i;
+            let ckey = CacheKey {
+                instance_id,
+                page_id: expected_ref.id,
+                birth_generation: expected_ref.birth_generation,
+            };
+            let hit = cache.get_with(ckey, |page| {
+                let Ok(view) = KvPageView::from_verified_cached_checked(page, expected_ref) else {
+                    for item in &lidx_candidates[g_start..g_end] {
+                        fallback_positions.push(item.1);
+                        fallbacks += 1;
+                    }
+                    return;
+                };
+                if !view.is_leaf()
+                    || view.header.own_ref != expected_ref
+                    || view.header.own_ref.birth_generation > snapshot_gen
+                    || view.is_empty()
+                {
+                    for item in &lidx_candidates[g_start..g_end] {
+                        fallback_positions.push(item.1);
+                        fallbacks += 1;
+                    }
+                    return;
+                }
+                let first = view.key_at(0);
+                let last = view.key_at(view.len() - 1);
+                for item in &lidx_candidates[g_start..g_end] {
+                    if first <= item.2 && item.2 <= last {
+                        resolved.push((item.1, Some(expected_ref)));
+                        hits += 1;
+                    } else {
+                        fallback_positions.push(item.1);
+                        fallbacks += 1;
+                    }
+                }
+            });
+            if hit.is_none() {
+                lidx_cold_items.extend_from_slice(&lidx_candidates[g_start..g_end]);
+            }
+        }
+    }
+
+    HybridKeyProbeOut {
+        resolved,
+        auth_cold_leaves,
+        lidx_cold_items,
+        fallback_positions,
+        fallback_branches,
+        hits,
+        fallbacks,
+    }
+}
+
+/// Milestone 58-C2: Single coalesced wave item for hybrid point-key leaf resolution (`AuthLeaf` +
+/// `.lidx` `LidxLeaf` + `FallbackBranch` verified in parallel across `V2WorkerPool`).
+pub(crate) enum HybridKeyRawItem {
+    AuthLeaf(PageRef, Result<Arc<AlignedPage>, IoError>),
+    LidxLeaf(
+        PageRef,
+        Vec<(usize, DbKey)>,
+        Result<Arc<AlignedPage>, IoError>,
+    ),
+    FallbackBranch(PageRef, Result<Arc<AlignedPage>, IoError>),
+}
+
+/// Milestone 58-C2: Thread-safe CRC32C + decode + cache admission for a coalesced hybrid key wave.
+/// Authoritative `AuthLeaf` I/O or decode errors propagate as `Err(TreeError)` while speculative
+/// `.lidx` / `FallbackBranch` items fall back cleanly to authoritative B+ tree descent.
+pub(crate) fn verify_hybrid_key_cold_chunk(
+    max_next_id: PageId,
+    instance_id: u64,
+    snapshot_gen: u64,
+    chunk: Vec<HybridKeyRawItem>,
+    cache: &S3FifoPageCache,
+) -> Result<LidxKeyVerifyOut, TreeError> {
+    let cache_enabled = cache.capacity_frames() > 0;
+    let mut out = LidxKeyVerifyOut {
+        resolved: Vec::new(),
+        fallback_positions: Vec::new(),
+        admitted: 0,
+        hits: 0,
+        fallbacks: 0,
+    };
+    for item in chunk {
+        match item {
+            HybridKeyRawItem::AuthLeaf(lref, outcome) => {
+                let page = outcome.map_err(TreeError::Io)?;
+                let view = KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
+                    .map_err(TreeError::Page)?;
+                if !view.is_leaf() {
+                    return Err(TreeError::Page(PageError::UnexpectedKind {
+                        expected: PageKind::Data,
+                        actual: view.header.kind,
+                    }));
+                }
+                if cache_enabled {
+                    let ckey = CacheKey {
+                        instance_id,
+                        page_id: lref.id,
+                        birth_generation: lref.birth_generation,
+                    };
+                    cache.insert_arc(ckey, page, 0);
+                    out.admitted += 1;
+                }
+            }
+            HybridKeyRawItem::FallbackBranch(bref, outcome) => {
+                if let Ok(page) = outcome
+                    && admit_speculative_branch_page(bref, max_next_id, instance_id, page, cache)
+                {
+                    out.admitted += 1;
+                }
+            }
+            HybridKeyRawItem::LidxLeaf(expected_ref, items, outcome) => {
+                let Ok(page) = outcome else {
+                    for (pos, _) in items {
+                        out.fallback_positions.push(pos);
+                        out.fallbacks += 1;
+                    }
+                    continue;
+                };
+                let Ok(view) =
+                    KvPageView::decode(&page, Some(expected_ref), None, Some(max_next_id))
+                else {
+                    for (pos, _) in items {
+                        out.fallback_positions.push(pos);
+                        out.fallbacks += 1;
+                    }
+                    continue;
+                };
+                let is_leaf = view.is_leaf();
+                let valid_leaf = is_leaf
+                    && view.header.own_ref == expected_ref
+                    && view.header.own_ref.birth_generation <= snapshot_gen
+                    && !view.is_empty();
+                if valid_leaf {
+                    let first = view.key_at(0);
+                    let last = view.key_at(view.len() - 1);
+                    for (pos, k) in items {
+                        if first <= k && k <= last {
+                            out.resolved.push((pos, expected_ref));
+                            out.hits += 1;
+                        } else {
+                            out.fallback_positions.push(pos);
+                            out.fallbacks += 1;
+                        }
+                    }
+                } else {
+                    for (pos, _) in items {
+                        out.fallback_positions.push(pos);
+                        out.fallbacks += 1;
+                    }
+                }
+                if is_leaf && cache_enabled {
+                    let ckey = CacheKey {
+                        instance_id,
+                        page_id: expected_ref.id,
+                        birth_generation: expected_ref.birth_generation,
+                    };
+                    cache.insert_arc(ckey, page, 0);
+                    out.admitted += 1;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Milestone 57b: Result of verifying & admitting a chunk of cold `.lidx` point-key leaf pages.
 pub(crate) struct LidxKeyVerifyOut {
     pub resolved: Vec<(usize, PageRef)>,
@@ -8320,7 +10869,7 @@ pub(crate) fn probe_keys_leaves_lidx(
     cache: &S3FifoPageCache,
     pld: &PublishedLeafDir,
 ) -> LidxKeyProbeOut {
-    let snapshot_gen = pld.dir.snapshot_gen();
+    let snapshot_gen = pld.bound_disk_gen();
     let mut out_leaves: Vec<Option<PageRef>> = vec![None; keys.len()];
     let mut candidates: Vec<(PageRef, usize)> = Vec::with_capacity(keys.len());
     let mut fallback_positions: Vec<usize> = Vec::new();
@@ -8543,7 +11092,7 @@ pub(crate) fn collect_keys_leaves_frontier_lidx_split(
 
     let chunk_pages = if cancel.is_some() { 64 } else { 1_024 };
     let instance_id = store.instance_id();
-    let snapshot_gen = pld.dir.snapshot_gen();
+    let snapshot_gen = pld.bound_disk_gen();
     let mut probe = probe_keys_leaves_lidx(max_next_id, keys, instance_id, cache, pld);
     let mut lidx_admitted = 0usize;
     let mut hits = probe.hits;
@@ -10589,6 +13138,7 @@ mod jump_table_tests {
                 root_after.generation,
                 root_after.physical_root,
                 &retired_pids,
+                &[],
             )
             .expect("rebound PublishedLeafDir must stay attached");
 

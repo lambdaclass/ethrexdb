@@ -3,11 +3,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ethrexdb::leaf_dir::{RetireUpdate, RetiredLeafSet, default_lidx_path};
+use ethrexdb::leaf_dir::{
+    DeltaLeafOverlay, DeltaLeafSpan, RetireUpdate, RetiredLeafSet, default_lidx_path,
+};
 use ethrexdb::{
-    AccountHash, AccountState, At, BlockId, BulkConfig, BulkFlatAccount, Config, Database,
+    AccountHash, AccountState, At, BlockId, BulkConfig, BulkFlatAccount, Config, Database, DbKey,
     EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, FaultInjectingMemoryStore, FlatBlockUpdate, H256,
-    LeafDirIdentity, LeafDirectory, PageRef, PageStore, PosixFileStore, SlotHash, U256, keccak256,
+    LeafDirIdentity, LeafDirectory, PageRef, PageStore, PosixFileStore, S3FifoPageCache, SlotHash,
+    U256, keccak256,
 };
 
 fn h256_from_seed(tag: u8, id: u64) -> H256 {
@@ -1159,4 +1162,636 @@ fn lidx_m57b_v6_session_drain_and_prefetch_bit_identical() {
 
     db_base.shutdown().unwrap();
     db_lidx.shutdown().unwrap();
+}
+
+#[test]
+fn m58_c1_delta_leaf_overlay_unit_checkpoint_reorg_and_compaction() {
+    // 1. Unit test DeltaLeafOverlay pruning, 256-bucket binary search, and max_spans cap.
+    let k1 = DbKey::flat_account(AccountHash(H256([0x10; 32])));
+    let mut k2_bytes = [0x10; 32];
+    k2_bytes[31] = 0x20;
+    let k2 = DbKey::flat_account(AccountHash(H256(k2_bytes)));
+    let mut k_mid_bytes = [0x10; 32];
+    k_mid_bytes[31] = 0x15;
+    let k_mid = DbKey::flat_account(AccountHash(H256(k_mid_bytes)));
+
+    let span1 = DeltaLeafSpan {
+        first_key: k1,
+        last_key: k2,
+        page_ref: PageRef::new(500, 2),
+    };
+    let d1 = DeltaLeafOverlay::advance(None, &[], &[span1], 2)
+        .unwrap()
+        .expect("non-empty delta overlay");
+    assert_eq!(d1.len(), 1);
+    assert_eq!(d1.lookup_key(&k_mid), Some(PageRef::new(500, 2)));
+    assert_eq!(d1.lookup_key(&k1), Some(PageRef::new(500, 2)));
+    assert_eq!(d1.lookup_key(&k2), Some(PageRef::new(500, 2)));
+
+    // Cap enforcement: max_spans = 1 keeps existing 1 span with ZERO reallocation (`None`).
+    let k3 = DbKey::flat_account(AccountHash(H256([0x20; 32])));
+    let span2 = DeltaLeafSpan {
+        first_key: k3,
+        last_key: k3,
+        page_ref: PageRef::new(501, 3),
+    };
+    assert!(
+        DeltaLeafOverlay::advance(Some(&d1), &[], &[span2], 1).is_none(),
+        "full DeltaLeafOverlay with no retired spans must return None (zero staging/reallocation)"
+    );
+    assert_eq!(d1.len(), 1);
+    assert_eq!(d1.lookup_key(&k_mid), Some(PageRef::new(500, 2)));
+    assert_eq!(d1.lookup_key(&k3), None);
+
+    // Pruning retired page_ref.id (> max_page_id) unconditionally removes it even at cap!
+    let d_pruned = DeltaLeafOverlay::advance(Some(&d1), &[500], &[span2], 1)
+        .unwrap()
+        .expect("span1 pruned, span2 admitted");
+    assert_eq!(d_pruned.len(), 1);
+    assert_eq!(d_pruned.lookup_key(&k_mid), None);
+    assert_eq!(d_pruned.lookup_key(&k3), Some(PageRef::new(501, 3)));
+
+    // 2. Full DB lifecycle: build .lidx -> checkpoint mutations -> verify DeltaLeafOverlay 1-hop
+    //    hits on cold cache -> reorg rollback -> MVCC pinned pre-checkpoint reader -> compaction!
+    let (records, mega, mut all_accts, mut all_slots, mut oracle_accts, mut oracle_slots) =
+        build_test_dataset();
+    let store: Arc<dyn PageStore> = Arc::new(FaultInjectingMemoryStore::new());
+    let (db, _, _) = Database::bulk_load_v6(
+        Arc::clone(&store),
+        make_cold_config(),
+        1,
+        h256_from_seed(77, 1),
+        BulkConfig::default(),
+        records,
+    )
+    .unwrap();
+    db.build_leaf_directory().unwrap();
+    assert_eq!(db.leaf_directory_stats().unwrap().delta_spans, 0);
+
+    let pre_ckpt_snap = db.begin_read(At::Head).unwrap();
+    let pre_oracle_accts = oracle_accts.clone();
+
+    // Commit + checkpoint mutations retiring base leaves and creating new post-checkpoint leaves!
+    let mut parent = db.durable_head().block;
+    let mut mutated_accts = Vec::new();
+    for step in 2..=5u64 {
+        let mut acct_muts = Vec::new();
+        for k in 0..20u64 {
+            let a = acct(10 + k);
+            let st = acct_state(step * 100 + k, step * 1000 + k);
+            acct_muts.push((a, Some(st)));
+            oracle_accts.insert(a, st);
+            if step == 2 {
+                mutated_accts.push(a);
+            }
+        }
+        for k in 0..10u64 {
+            let new_a = acct(900_000 + step * 100 + k);
+            let st = acct_state(step, k + 1);
+            acct_muts.push((new_a, Some(st)));
+            oracle_accts.insert(new_a, st);
+            all_accts.push(new_a);
+        }
+        let rec = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent,
+                block_number: step,
+                block_hash: h256_from_seed(77, step),
+                accounts: acct_muts,
+                storage: vec![(
+                    mega,
+                    vec![(slot(10_000_000 + step), Some(U256::from_u64(step * 999)))],
+                )],
+                wiped_storages: vec![],
+            })
+            .unwrap();
+        oracle_slots.insert((mega, slot(10_000_000 + step)), U256::from_u64(step * 999));
+        all_slots.push((mega, slot(10_000_000 + step)));
+        parent = rec.visible.block;
+        db.checkpoint_through(parent.hash).unwrap();
+    }
+
+    let stats_after = db.leaf_directory_stats().unwrap();
+    assert!(
+        stats_after.delta_spans > 0,
+        "DeltaLeafOverlay must track newly written post-checkpoint leaves"
+    );
+    assert!(stats_after.retired_leaves > 0);
+
+    // Cold single-key lookup on a mutated (retired-in-base) account must hit DeltaLeafOverlay in 1 hop!
+    let hits_before = db.leaf_directory_stats().unwrap().hits;
+    store.reset_stats();
+    let head_snap = db.begin_read(At::Head).unwrap();
+    for &a in &mutated_accts {
+        let got = head_snap.account(a).unwrap().expect("mutated account");
+        assert_eq!(got.nonce, oracle_accts[&a].nonce);
+        assert_eq!(got.balance, oracle_accts[&a].balance);
+    }
+    let hits_after = db.leaf_directory_stats().unwrap().hits;
+    assert!(
+        hits_after > hits_before,
+        "mutated post-checkpoint leaves must hit DeltaLeafOverlay (before={hits_before}, after={hits_after})"
+    );
+    drop(head_snap);
+
+    // Uncheckpointed block + reorg rollback must preserve DeltaLeafOverlay soundness!
+    let reorg_blk = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent,
+            block_number: 6,
+            block_hash: h256_from_seed(77, 6),
+            accounts: vec![(acct(10), Some(acct_state(999_999, 999_999)))],
+            storage: vec![],
+            wiped_storages: vec![mega],
+        })
+        .unwrap();
+    assert_eq!(
+        db.begin_read(At::Head)
+            .unwrap()
+            .account(acct(10))
+            .unwrap()
+            .unwrap()
+            .nonce,
+        999_999
+    );
+    db.rollback(1).unwrap();
+    let _ = reorg_blk;
+    verify_snapshot_matches_baseline(&db, &all_accts, &all_slots, &oracle_accts, &oracle_slots);
+
+    // Pre-checkpoint pinned MVCC snapshot still sees its exact original values!
+    for &a in &mutated_accts {
+        assert_eq!(
+            pre_ckpt_snap.account(a).unwrap().unwrap().nonce,
+            pre_oracle_accts[&a].nonce
+        );
+    }
+    drop(pre_ckpt_snap);
+
+    // Delete a few accounts so compaction has underfilled pages to merge, then compact ->
+    // compaction detaches .lidx + DeltaLeafOverlay cleanly and preserves exact state!
+    let mut dels = Vec::new();
+    for k in 0..40u64 {
+        let a = acct(100 + k);
+        dels.push((a, None));
+        oracle_accts.remove(&a);
+        oracle_slots.retain(|&(oa, _), _| oa != a);
+    }
+    let del_rec = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent,
+            block_number: 6,
+            block_hash: h256_from_seed(77, 60),
+            accounts: dels,
+            storage: vec![],
+            wiped_storages: vec![],
+        })
+        .unwrap();
+    db.checkpoint_through(del_rec.visible.block.hash).unwrap();
+    let rep = db.compact_underfilled_pages(99, 64).unwrap();
+    assert!(rep.pages_merged > 0, "expected compaction to merge pages");
+    assert!(
+        db.leaf_directory_stats().is_none(),
+        "online compaction must detach .lidx and DeltaLeafOverlay"
+    );
+    verify_snapshot_matches_baseline(&db, &all_accts, &all_slots, &oracle_accts, &oracle_slots);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn m58_w1_c2_c4_l1_first_hybrid_coalesced_and_asymmetric_pair() {
+    let (records, mega, all_accts, all_slots, oracle_accts, oracle_slots) = build_test_dataset();
+    let store: Arc<dyn PageStore> = Arc::new(FaultInjectingMemoryStore::new());
+    let (db, _, _) = Database::bulk_load_v6(
+        Arc::clone(&store),
+        make_warm_config(),
+        1,
+        h256_from_seed(88, 1),
+        BulkConfig::default(),
+        records,
+    )
+    .unwrap();
+    db.build_leaf_directory().unwrap();
+
+    // 1. Warm the S3FifoPageCache (`L1` + `L0`) via one full pass.
+    verify_snapshot_matches_baseline(&db, &all_accts, &all_slots, &oracle_accts, &oracle_slots);
+
+    // 2. On a warm L1 cache, M58-W1 L1-first hybrid must resolve point gets, multi_get, and
+    //    mixed_direct with ZERO disk reads AND ZERO .lidx lookups!
+    let lidx_before = db.leaf_directory_stats().unwrap();
+    store.reset_stats();
+    let snap = db.begin_read(At::Head).unwrap();
+    for &a in &all_accts[..64] {
+        assert_eq!(snap.account(a).unwrap().is_some(), oracle_accts.contains_key(&a));
+    }
+    let (mixed_a, mixed_s) = snap.multi_get_mixed_direct(&all_accts[..64], &all_slots[..64]);
+    assert_eq!(mixed_a.len(), 64);
+    assert_eq!(mixed_s.len(), 64);
+    for (i, r) in mixed_a.into_iter().enumerate() {
+        assert_eq!(r.unwrap().is_some(), oracle_accts.contains_key(&all_accts[i]));
+    }
+    for (i, r) in mixed_s.into_iter().enumerate() {
+        assert_eq!(r.unwrap(), oracle_slots.get(&all_slots[i]).map(|v| v.0));
+    }
+    assert_eq!(store.stats().read_pages_completed, 0);
+    let lidx_after = db.leaf_directory_stats().unwrap();
+    assert_eq!(
+        lidx_after.hits, lidx_before.hits,
+        "warm L1 hits must NOT consult .lidx"
+    );
+    assert_eq!(
+        lidx_after.fallbacks, lidx_before.fallbacks,
+        "warm L1 hits must NOT incur .lidx fallbacks"
+    );
+    drop(snap);
+
+    // 3. Exercise M58-C2 (coalesced .lidx + fallback) and M58-C4 (asymmetric-retired pair):
+    //    Retire ONLY one leaf via checkpoint (leaving peer leaves live in base .lidx!), clear
+    //    the page cache so L1 misses, and verify exact results across both point_get_pair and
+    //    multi_get_mixed_direct!
+    let parent = db.durable_head().block;
+    let updated_val = U256::from_u64(1_234_567);
+    let target_slot = slot(10_000_000);
+    let rec = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent,
+            block_number: 2,
+            block_hash: h256_from_seed(88, 2),
+            accounts: vec![],
+            storage: vec![(mega, vec![(target_slot, Some(updated_val))])],
+            wiped_storages: vec![],
+        })
+        .unwrap();
+    db.checkpoint_through(rec.visible.block.hash).unwrap();
+    db.clear_cache();
+
+    let snap_cold = db.begin_read(At::Head).unwrap();
+    assert_eq!(
+        snap_cold.storage(mega, target_slot).unwrap(),
+        Some(updated_val)
+    );
+    assert_eq!(
+        snap_cold.storage(mega, slot(10_000_500)).unwrap(),
+        oracle_slots.get(&(mega, slot(10_000_500))).copied()
+    );
+    // Mixed batch (`>= 16` keys) exercises `collect_and_admit_keys_leaves_with_count_on_pool`
+    // with `v2_pool` attached on `ReadSnapshot` even when `.lidx` is active!
+    let (ma, ms) = snap_cold.multi_get_mixed_direct(&all_accts[..48], &all_slots[..48]);
+    for (i, r) in ma.into_iter().enumerate() {
+        assert_eq!(r.unwrap().is_some(), oracle_accts.contains_key(&all_accts[i]));
+    }
+    for (i, r) in ms.into_iter().enumerate() {
+        let exp = if all_slots[i] == (mega, target_slot) {
+            Some(updated_val.0)
+        } else {
+            oracle_slots.get(&all_slots[i]).map(|v| v.0)
+        };
+        assert_eq!(r.unwrap(), exp);
+    }
+    drop(snap_cold);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn m58_c3_lidx_aware_upper_pin_cap_right_sizing() {
+    // 1. Direct S3FifoPageCache verification on 1 GiB (< 2 GiB) vs 2 GiB (>= 2 GiB).
+    let cache_1g = S3FifoPageCache::new(1024 * 1024 * 1024);
+    let cap_1g = cache_1g.capacity_frames();
+    let default_pin_1g = cache_1g.upper_pin_capacity_frames();
+    let default_ratio_1g = default_pin_1g as f64 / cap_1g as f64;
+    assert!(
+        (default_ratio_1g - 0.875).abs() < 0.02,
+        "1 GiB default upper_pin_cap should be ~87.5%, got {default_ratio_1g:.3}"
+    );
+
+    cache_1g.set_lidx_active(true);
+    let lidx_pin_1g = cache_1g.upper_pin_capacity_frames();
+    let lidx_ratio_1g = lidx_pin_1g as f64 / cap_1g as f64;
+    assert!(
+        (lidx_ratio_1g - 0.375).abs() < 0.02,
+        "1 GiB .lidx upper_pin_cap should lower to ~37.5%, got {lidx_ratio_1g:.3}"
+    );
+    assert!(lidx_pin_1g < default_pin_1g / 2);
+
+    cache_1g.set_lidx_active(false);
+    assert_eq!(
+        cache_1g.upper_pin_capacity_frames(),
+        default_pin_1g,
+        "detaching .lidx must restore 1 GiB upper_pin_cap to 87.5%"
+    );
+
+    // 2 GiB cache keeps 87.5% unchanged even with .lidx active!
+    let cache_2g = S3FifoPageCache::new(2 * 1024 * 1024 * 1024);
+    let default_pin_2g = cache_2g.upper_pin_capacity_frames();
+    cache_2g.set_lidx_active(true);
+    assert_eq!(
+        cache_2g.upper_pin_capacity_frames(),
+        default_pin_2g,
+        ">= 2 GiB cache must keep full 87.5% upper_pin_cap when .lidx is active"
+    );
+
+    // 2. Live DB verification: build_leaf_directory lowers cap on < 2 GiB, clear / compaction restores!
+    let (records, _, _, _, _, _) = build_test_dataset();
+    let store: Arc<dyn PageStore> = Arc::new(FaultInjectingMemoryStore::new());
+    let (db, _, _) = Database::bulk_load_v6(
+        Arc::clone(&store),
+        make_warm_config(),
+        1,
+        h256_from_seed(91, 1),
+        BulkConfig::default(),
+        records,
+    )
+    .unwrap();
+    let before_cap = db.cache_upper_pin_capacity_frames();
+    db.build_leaf_directory().unwrap();
+    let active_cap = db.cache_upper_pin_capacity_frames();
+    assert!(
+        active_cap < before_cap,
+        "attaching .lidx on < 2 GiB DB must lower upper_pin_cap ({active_cap} < {before_cap})"
+    );
+    db.clear_leaf_directory();
+    assert_eq!(
+        db.cache_upper_pin_capacity_frames(),
+        before_cap,
+        "detaching .lidx must restore upper_pin_cap"
+    );
+    db.shutdown().unwrap();
+
+    // 3. P2-5 regression: shrinking upper_pin_cap on a populated shard MUST NOT evict L2+
+    //    branches during shrink OR during subsequent L1 branch admissions!
+    let small_cache = S3FifoPageCache::new(16 * (4096 + 256)); // 16 frames, single shard
+    let zero_page = Arc::new(ethrexdb::AlignedPage::zeroed());
+    // Fill upper_pin_cap (8 frames) with 6 L2 branches + 2 L1 branches.
+    for pid in 1..=6u64 {
+        small_cache.insert_arc(
+            ethrexdb::cache::CacheKey {
+                instance_id: 1,
+                page_id: pid,
+                birth_generation: 1,
+            },
+            Arc::clone(&zero_page),
+            2,
+        );
+    }
+    for pid in 7..=8u64 {
+        small_cache.insert_arc(
+            ethrexdb::cache::CacheKey {
+                instance_id: 1,
+                page_id: pid,
+                birth_generation: 1,
+            },
+            Arc::clone(&zero_page),
+            1,
+        );
+    }
+    // Lower upper_pin_cap from 8 (1/2) to 6 (3/8) -> reclaims L1 (7, 8), preserves ALL L2 (1..=6)!
+    small_cache.set_lidx_active(true);
+    for pid in 1..=6u64 {
+        assert!(
+            small_cache.contains(ethrexdb::cache::CacheKey {
+                instance_id: 1,
+                page_id: pid,
+                birth_generation: 1,
+            }),
+            "L2 page {pid} must survive upper_pin_cap shrink"
+        );
+    }
+    // Admit 20 new L1 branches -> ALL 6 L2 branches MUST STILL remain resident!
+    for pid in 100..120u64 {
+        small_cache.insert_arc(
+            ethrexdb::cache::CacheKey {
+                instance_id: 1,
+                page_id: pid,
+                birth_generation: 1,
+            },
+            Arc::clone(&zero_page),
+            1,
+        );
+    }
+    for pid in 1..=6u64 {
+        assert!(
+            small_cache.contains(ethrexdb::cache::CacheKey {
+                instance_id: 1,
+                page_id: pid,
+                birth_generation: 1,
+            }),
+            "L2 page {pid} must NEVER be evicted by subsequent L1 branch admissions"
+        );
+    }
+}
+
+#[test]
+fn m58_w3_coloc_deep_anchor_cache_wipe_reorg_and_checkpoint_isolation() {
+    let (records, mega, _, _, _, _) = build_test_dataset();
+    // Demand-grown `2 GiB` cache (`preallocate_page_cache: false`) commits ~0 unused RSS while
+    // activating M58-W3 `V2DeepAnchorCache` Format v6 co-located `SplitBranch16` caching!
+    let cfg_2g = Config {
+        cache_bytes: 2 * 1024 * 1024 * 1024,
+        preallocate_page_frames: false,
+        row_cache_bytes: 4 * 1024 * 1024,
+        owner_gen_cache_bytes: 4 * 1024 * 1024,
+        hot_subtree_cache_bytes: 8 * 1024 * 1024,
+        auto_checkpoint: false,
+        async_checkpoint: false,
+        ..Default::default()
+    };
+    let cfg_small = Config {
+        cache_bytes: 8 * 1024 * 1024,
+        preallocate_page_frames: false,
+        row_cache_bytes: 0,
+        owner_gen_cache_bytes: 0,
+        hot_subtree_cache_bytes: 0,
+        auto_checkpoint: false,
+        async_checkpoint: false,
+        ..Default::default()
+    };
+
+    let store_ref: Arc<dyn PageStore> = Arc::new(FaultInjectingMemoryStore::new());
+    let store_w3: Arc<dyn PageStore> = Arc::new(FaultInjectingMemoryStore::new());
+    let b1_hash = h256_from_seed(144, 1);
+
+    let (db_ref, _, root_ref) = Database::bulk_load_v6(
+        Arc::clone(&store_ref),
+        cfg_small,
+        1,
+        b1_hash,
+        BulkConfig::default(),
+        records.clone(),
+    )
+    .unwrap();
+    let (db_w3, _, root_w3) = Database::bulk_load_v6(
+        Arc::clone(&store_w3),
+        cfg_2g,
+        1,
+        b1_hash,
+        BulkConfig::default(),
+        records,
+    )
+    .unwrap();
+    assert_eq!(root_ref, root_w3);
+    db_w3.build_leaf_directory().unwrap();
+
+    let mut parent_ref = db_ref.durable_head().block;
+    let mut parent_w3 = db_w3.durable_head().block;
+
+    // Run 8 blocks exercising:
+    // - Warm repeated mutations on mega-contract & state buckets (warming co-located SplitBranch16!)
+    // - Uncheckpointed SELFDESTRUCT + recreate (block 4)
+    // - Reorg rollback across SELFDESTRUCT + mutations (after block 4 -> back to block 3!)
+    // - Checkpointed SELFDESTRUCT + recreate + post-checkpoint mutations (blocks 5..=8)
+    // - Pinned pre-checkpoint MVCC reader verifying isolation!
+    let mut pinned_snap = None;
+    for blk in 2..=8u64 {
+        let bhash = h256_from_seed(144, blk);
+        let is_wipe = blk == 4 || blk == 6;
+        let mut mega_muts = Vec::new();
+        if is_wipe {
+            mega_muts.push((slot(88_000_000 + blk), Some(U256::from_u64(blk * 31337))));
+            mega_muts.push((slot(88_000_100 + blk), Some(U256::from_u64(blk * 42424))));
+        } else {
+            for k in 0..20u64 {
+                mega_muts.push((
+                    slot(10_000_000 + (blk * 7 + k) % 1_200),
+                    Some(U256::from_u64(blk * 100_000 + k + 1)),
+                ));
+            }
+        }
+        let mut acct_muts = vec![(mega, Some(acct_state(blk * 10, blk * 500)))];
+        if blk == 7 {
+            // Exercise full account deletion (`Some -> None`) followed by recreation on blk 8!
+            acct_muts.push((acct(0), None));
+        } else if blk == 8 {
+            acct_muts.push((acct(0), Some(acct_state(888, 999))));
+        }
+        for k in 0..10u64 {
+            acct_muts.push((acct(k + blk), Some(acct_state(blk * 20 + k, blk * 777 + k))));
+        }
+        let update_ref = FlatBlockUpdate {
+            parent: parent_ref,
+            block_number: blk,
+            block_hash: bhash,
+            accounts: acct_muts.clone(),
+            storage: vec![(mega, mega_muts.clone())],
+            wiped_storages: if is_wipe { vec![mega] } else { vec![] },
+        };
+        let mut update_w3 = update_ref.clone();
+        update_w3.parent = parent_w3;
+
+        let sess_ref = db_ref
+            .begin_v2_block_session(parent_ref, blk, bhash)
+            .unwrap();
+        let sess_w3 = db_w3
+            .begin_v2_block_session(parent_w3, blk, bhash)
+            .unwrap();
+        let rec_ref = sess_ref.finish(update_ref).unwrap();
+        let rec_w3 = sess_w3.finish(update_w3).unwrap();
+        assert_eq!(
+            rec_ref.visible.block.state_root,
+            rec_w3.visible.block.state_root,
+            "blk={blk} state_root mismatch under M58-W3 coloc V2DeepAnchorCache!"
+        );
+
+        if blk == 4 {
+            // Reorg rollback of the uncheckpointed SELFDESTRUCT block back to blk=3!
+            db_ref.rollback(1).unwrap();
+            db_w3.rollback(1).unwrap();
+            // Verify mega-contract's pre-wipe slot is still intact after rollback!
+            let s_ref = db_ref
+                .begin_read(At::Head)
+                .unwrap()
+                .storage(mega, slot(10_000_000))
+                .unwrap();
+            let s_w3 = db_w3
+                .begin_read(At::Head)
+                .unwrap()
+                .storage(mega, slot(10_000_000))
+                .unwrap();
+            assert_eq!(s_ref, s_w3);
+            assert!(s_w3.is_some());
+            continue;
+        }
+
+        parent_ref = rec_ref.visible.block;
+        parent_w3 = rec_w3.visible.block;
+
+        if blk == 5 {
+            pinned_snap = Some(db_w3.begin_read(At::Head).unwrap());
+        }
+        if blk == 3 || blk == 6 || blk == 8 {
+            db_ref.checkpoint_through(parent_ref.hash).unwrap();
+            db_w3.checkpoint_through(parent_w3.hash).unwrap();
+            let v_ref = db_ref.verify_inline_merkle_v2().unwrap();
+            let v_w3 = db_w3.verify_inline_merkle_v2().unwrap();
+            assert_eq!(v_ref, v_w3);
+            assert_eq!(v_w3, parent_w3.state_root);
+        }
+    }
+
+    if let Some(ps) = pinned_snap {
+        assert!(
+            ps.storage(mega, slot(10_000_000)).unwrap().is_some(),
+            "pinned pre-wipe MVCC snapshot must still see pre-wipe slot"
+        );
+    }
+
+    db_ref.shutdown().unwrap();
+    db_w3.shutdown().unwrap();
+
+    // P3-3: Direct V2DeepAnchorCache unit verification of old- and new-epoch co-located getters
+    // for changed, wiped, untouched prefixes, late cache insertions, and legacy wrapper safety!
+    let deep_e1 = ethrexdb::merkle_v2::V2DeepAnchorCache::new_for_cache_bytes(
+        2 * 1024 * 1024 * 1024,
+    )
+    .expect("2 GiB deep cache");
+    assert!(deep_e1.coloc_enabled());
+    let mk_split = |tag: u8| {
+        let mut kids: [ethrexdb::merkle_v2::SubtreeSummary; 16] =
+            std::array::from_fn(|_| ethrexdb::merkle_v2::SubtreeSummary::Empty);
+        kids[0] = ethrexdb::merkle_v2::SubtreeSummary::BranchAt {
+            branch_path: ethrexdb::key::CompactPath::empty(),
+            branch_ref: ethrexdb::merkle_v2::MptChildRef::Hash(H256([tag; 32])),
+        };
+        ethrexdb::merkle_v2::SubtreeSummary::SplitBranch16 {
+            branch_path: ethrexdb::key::CompactPath::empty(),
+            branch_ref: ethrexdb::merkle_v2::MptChildRef::Hash(H256([tag; 32])),
+            children: Arc::new(kids),
+            child_heap_bytes: 0,
+        }
+    };
+    let p_state_changed = ethrexdb::CompactAnchorPrefix::from_bucket_index(0x1234, 4);
+    let p_state_clean = ethrexdb::CompactAnchorPrefix::from_bucket_index(0x1235, 4);
+    let p_stor = ethrexdb::CompactAnchorPrefix::from_bucket_index(0, 1);
+    let a_wiped = acct(1);
+    let a_clean = acct(2);
+    deep_e1.insert_coloc_state(p_state_changed, mk_split(1));
+    deep_e1.insert_coloc_state(p_state_clean, mk_split(2));
+    deep_e1.insert_coloc_storage(a_wiped, p_stor, 1, mk_split(3));
+    deep_e1.insert_coloc_storage(a_clean, p_stor, 1, mk_split(4));
+
+    let mut wiped = std::collections::HashSet::new();
+    wiped.insert(a_wiped);
+    let deep_e2 = deep_e1.clone_with_checkpoint_updates_coloc(
+        &[],
+        &[],
+        &wiped,
+        &[],
+        &[(p_state_changed, Some(mk_split(9)))],
+        &[],
+    );
+    // New epoch sees updated state, clean state, clean storage, and purged wiped storage!
+    assert_eq!(deep_e2.get_coloc_state(p_state_changed), Some(mk_split(9)));
+    assert_eq!(deep_e2.get_coloc_state(p_state_clean), Some(mk_split(2)));
+    assert_eq!(deep_e2.get_coloc_storage(a_wiped, p_stor), None);
+    assert_eq!(deep_e2.get_coloc_storage(a_clean, p_stor), Some((1, mk_split(4))));
+    // Old epoch (1-behind) fails closed on changed/wiped prefixes, still serves untouched prefixes!
+    assert_eq!(deep_e1.get_coloc_state(p_state_changed), None);
+    assert_eq!(deep_e1.get_coloc_state(p_state_clean), Some(mk_split(2)));
+    assert_eq!(deep_e1.get_coloc_storage(a_wiped, p_stor), None);
+    assert_eq!(deep_e1.get_coloc_storage(a_clean, p_stor), Some((1, mk_split(4))));
+    // Late stale insert on old epoch MUST be rejected!
+    deep_e1.insert_coloc_state(p_state_changed, mk_split(77));
+    assert_eq!(deep_e2.get_coloc_state(p_state_changed), Some(mk_split(9)));
+    // Legacy 4-arg checkpoint wrapper clears co-located shards and fails closed for old epoch!
+    let deep_e3 = deep_e2.clone_with_checkpoint_updates(&[], &[], &std::collections::HashSet::new(), &[]);
+    assert_eq!(deep_e3.get_coloc_state(p_state_clean), None);
+    assert_eq!(deep_e2.get_coloc_state(p_state_clean), None);
 }

@@ -1795,3 +1795,899 @@ fn m58_w3_coloc_deep_anchor_cache_wipe_reorg_and_checkpoint_isolation() {
     assert_eq!(deep_e3.get_coloc_state(p_state_clean), None);
     assert_eq!(deep_e2.get_coloc_state(p_state_clean), None);
 }
+
+/// Regression test proving verified leaves are decoded BEFORE `S3FifoPageCache` admission can
+/// evict them, bounding fallback strictly to genuinely unresolved keys (never reissuing the full
+/// batch!) under tiny cache capacity that forces immediate eviction after every admission.
+#[test]
+fn decode_before_admit_tiny_cache_eviction_no_full_batch_reissue() {
+    let (records, mega, all_accts, all_slots, oracle_accts, oracle_slots) = build_test_dataset();
+    let store: Arc<dyn PageStore> = Arc::new(FaultInjectingMemoryStore::new());
+    // Tiny cache (6 frames total in 1 shard): enabled (`capacity_frames() > 0`), so mixed batch
+    // reads enter the decode-before-admit fast path while GUARANTEED to evict almost every
+    // admitted leaf immediately during a 64+ leaf batch!
+    let tiny_cfg = Config {
+        cache_bytes: 32 * 1024,
+        row_cache_bytes: 0,
+        owner_gen_cache_bytes: 0,
+        hot_subtree_cache_bytes: 0,
+        auto_checkpoint: false,
+        async_checkpoint: false,
+        ..Default::default()
+    };
+    let (db, _, _) = Database::bulk_load_v6(
+        Arc::clone(&store),
+        tiny_cfg,
+        1,
+        h256_from_seed(94, 1),
+        BulkConfig::default(),
+        records,
+    )
+    .unwrap();
+    let cstats_init = db.cache_stats();
+    assert!(
+        cstats_init.capacity_frames > 0 && cstats_init.capacity_frames <= 8,
+        "expected tiny positive frame capacity to force eviction, got {}",
+        cstats_init.capacity_frames
+    );
+
+    // Attach .lidx and construct a batch of 64 live accounts + 64 live slots spanning many leaves.
+    let lidx_stats = db.build_leaf_directory().unwrap();
+    assert!(
+        lidx_stats.leaf_count >= 24,
+        "dataset must span >= 24 leaves to trigger heavy eviction, got {}",
+        lidx_stats.leaf_count
+    );
+
+    let live_accts: Vec<AccountHash> = all_accts
+        .iter()
+        .copied()
+        .filter(|a| oracle_accts.contains_key(a))
+        .take(64)
+        .collect();
+    let live_slots: Vec<(AccountHash, SlotHash)> = all_slots
+        .iter()
+        .copied()
+        .filter(|k| oracle_slots.contains_key(k))
+        .take(64)
+        .collect();
+    assert!(live_accts.len() >= 48 && live_slots.len() >= 48);
+
+    // Part A: 100% live `.lidx` keys under tiny 6-frame cache -> forced eviction MUST occur, yet
+    // ZERO keys fall back or reissue (`dependent_rounds == 1`, exact single-pass leaf reads)!
+    db.clear_cache();
+    let evictions_before = db.cache_stats().evictions;
+    store.reset_stats();
+    let snap = db.begin_read(At::Head).unwrap();
+    let (ma, ms, tstats) = snap.multi_get_mixed_direct_with_stats(&live_accts, &live_slots);
+    let reads_live_only = store.stats().read_pages_completed;
+    let evictions_after = db.cache_stats().evictions;
+    assert!(
+        evictions_after > evictions_before,
+        "tiny cache MUST evict leaves during the batch (before={evictions_before}, after={evictions_after})"
+    );
+    assert_eq!(
+        tstats.dependent_rounds, 1,
+        "100% live .lidx batch under eviction MUST finish in 1 wave without fallback reissue (rounds={})",
+        tstats.dependent_rounds
+    );
+    assert_eq!(
+        reads_live_only, tstats.pages_fetched,
+        "no hidden fallback reads allowed on 100% live .lidx batch (disk={reads_live_only}, stats={})",
+        tstats.pages_fetched
+    );
+    for (i, r) in ma.into_iter().enumerate() {
+        let got = r.unwrap();
+        assert_eq!(got, snap.account(live_accts[i]).unwrap());
+        let exp = oracle_accts.get(&live_accts[i]).copied();
+        assert_eq!(got.map(|a| (a.nonce, a.balance)), exp.map(|a| (a.nonce, a.balance)));
+    }
+    for (i, r) in ms.into_iter().enumerate() {
+        assert_eq!(
+            r.unwrap(),
+            oracle_slots.get(&live_slots[i]).map(|v| v.0)
+        );
+    }
+    drop(snap);
+
+    // Part B: Same batch PLUS 2 genuinely unresolved keys (extreme boundary absent account
+    // outside all leaf key ranges + a newly written key on a retired leaf) under the SAME tiny
+    // cache. Already-verified live leaves MUST NOT be re-read!
+    let parent = db.durable_head().block;
+    let updated_slot = slot(10_000_000);
+    let updated_val = U256::from_u64(77_777_777);
+    let rec = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent,
+            block_number: 2,
+            block_hash: h256_from_seed(94, 2),
+            accounts: vec![],
+            storage: vec![(mega, vec![(updated_slot, Some(updated_val))])],
+            wiped_storages: vec![],
+        })
+        .unwrap();
+    db.checkpoint_through(rec.visible.block.hash).unwrap();
+
+    let mut mixed_accts = live_accts.clone();
+    let boundary_lo_acct = AccountHash(H256([0x00; 32]));
+    let boundary_hi_acct = AccountHash(H256([0xff; 32]));
+    mixed_accts.push(boundary_lo_acct);
+    mixed_accts.push(boundary_hi_acct);
+    let mut mixed_slots = live_slots.clone();
+    mixed_slots.push((mega, updated_slot));
+
+    db.clear_cache();
+    let lidx_b_before = db.leaf_directory_stats().unwrap();
+    let evictions_b_before = db.cache_stats().evictions;
+    store.reset_stats();
+    let snap2 = db.begin_read(At::Head).unwrap();
+    let (ma2, ms2, stats2) = snap2.multi_get_mixed_direct_with_stats(&mixed_accts, &mixed_slots);
+    let reads_with_2_fb = store.stats().read_pages_completed;
+    let evictions_b_after = db.cache_stats().evictions;
+    let lidx_b_after = db.leaf_directory_stats().unwrap();
+    assert!(
+        evictions_b_after > evictions_b_before,
+        "tiny cache MUST evict during Part B batch"
+    );
+    assert!(
+        lidx_b_after.fallbacks > lidx_b_before.fallbacks,
+        "Part B boundary keys MUST exercise genuine .lidx fallbacks (before={}, after={})",
+        lidx_b_before.fallbacks,
+        lidx_b_after.fallbacks
+    );
+    assert!(
+        stats2.tree_height_observed >= 1,
+        "Part B must record tree_height_observed >= 1"
+    );
+    // Tight bounded fallback proof: adding 2 boundary fallback keys + 1 updated slot may read at
+    // most a few upper/leaf pages for THOSE unresolved keys — NEVER reissuing the 48+ live leaves!
+    assert!(
+        reads_with_2_fb <= reads_live_only + 10,
+        "ONLY unresolved keys may hit fallback (reads_with_2_fb={reads_with_2_fb}, reads_live_only={reads_live_only})"
+    );
+    for (i, &a) in mixed_accts.iter().enumerate() {
+        assert_eq!(ma2[i].as_ref().unwrap(), &snap2.account(a).unwrap());
+    }
+    for (i, &(a, s)) in mixed_slots.iter().enumerate() {
+        assert_eq!(
+            ms2[i].as_ref().unwrap(),
+            &snap2.storage(a, s).unwrap().map(|v| v.0)
+        );
+    }
+    drop(snap2);
+
+    // Part C: Detach `.lidx` and verify the non-`.lidx` frontier path ALSO decodes before admit
+    // under tiny cache eviction without full-batch fallback reissue, with full branch + leaf stats!
+    db.clear_leaf_directory();
+    db.clear_cache();
+    let evictions_c_before = db.cache_stats().evictions;
+    store.reset_stats();
+    let snap3 = db.begin_read(At::Head).unwrap();
+    let (ma3, ms3, stats3) = snap3.multi_get_mixed_direct_with_stats(&mixed_accts, &mixed_slots);
+    let reads_no_lidx = store.stats().read_pages_completed;
+    let evictions_c_after = db.cache_stats().evictions;
+    assert!(
+        evictions_c_after > evictions_c_before,
+        "tiny cache MUST evict during non-.lidx batch"
+    );
+    assert!(
+        stats3.tree_height_observed >= 2,
+        "cold non-.lidx traversal must report full tree height >= 2, got {}",
+        stats3.tree_height_observed
+    );
+    assert!(
+        stats3.level_misses[0] as u64 <= reads_live_only + 6,
+        "non-.lidx leaf wave must read each unique leaf once without fallback reissue (level_misses[0]={}, reads_live_only={reads_live_only})",
+        stats3.level_misses[0]
+    );
+    assert!(
+        reads_no_lidx < reads_live_only * 2,
+        "non-.lidx batch under eviction must not reissue all leaves (reads_no_lidx={reads_no_lidx}, reads_live_only={reads_live_only})"
+    );
+    for (i, &a) in mixed_accts.iter().enumerate() {
+        assert_eq!(ma3[i].as_ref().unwrap(), &snap3.account(a).unwrap());
+    }
+    for (i, &(a, s)) in mixed_slots.iter().enumerate() {
+        assert_eq!(
+            ms3[i].as_ref().unwrap(),
+            &snap3.storage(a, s).unwrap().map(|v| v.0)
+        );
+    }
+    drop(snap3);
+    db.shutdown().unwrap();
+}
+
+/// Exact equivalence regression test across duplicate keys, absent keys (interior + boundary),
+/// storage wipes/generations, and pinned older MVCC snapshots — exercising BOTH true non-`.lidx`
+/// and `.lidx`-attached snapshots independently under forced tiny-cache eviction and parallel
+/// `V2WorkerPool` execution.
+#[test]
+fn decode_before_admit_equivalence_duplicates_absent_wipes_and_pinned_snapshots() {
+    let (records, mega, all_accts, all_slots, _, _) = build_test_dataset();
+    let store: Arc<dyn PageStore> = Arc::new(FaultInjectingMemoryStore::new());
+    let tiny_cfg = Config {
+        cache_bytes: 32 * 1024,
+        row_cache_bytes: 0,
+        owner_gen_cache_bytes: 0,
+        hot_subtree_cache_bytes: 0,
+        auto_checkpoint: false,
+        async_checkpoint: false,
+        ..Default::default()
+    };
+    let (db, _, _) = Database::bulk_load_v6(
+        Arc::clone(&store),
+        tiny_cfg,
+        1,
+        h256_from_seed(95, 1),
+        BulkConfig::default(),
+        records,
+    )
+    .unwrap();
+
+    // Pin a true non-`.lidx` generation-1 snapshot BEFORE attaching `.lidx`!
+    db.clear_cache();
+    let pinned_snap_v1_no_lidx = db.begin_read(At::Head).unwrap();
+
+    // Attach `.lidx`, clear cache BEFORE acquiring the `.lidx` snapshot so cold directory routing
+    // is genuinely exercised (not bypassed by a warm jump table!), and pin generation-1 `.lidx`!
+    db.build_leaf_directory().unwrap();
+    db.clear_cache();
+    let pinned_snap_v1_with_lidx = db.begin_read(At::Head).unwrap();
+
+    // Wipe `mega` (incrementing its storage_generation so old pre-wipe slots become stale!),
+    // re-create ONE post-wipe slot, update one EOA, and delete another account.
+    let parent1 = db.durable_head().block;
+    let wiped_acct = acct(4);
+    let post_wipe_slot = slot(10_000_000);
+    let stale_pre_wipe_slot = slot(10_000_005);
+    let deleted_acct = acct(8);
+    let rec2 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: parent1,
+            block_number: 2,
+            block_hash: h256_from_seed(95, 2),
+            accounts: vec![
+                (mega, Some(acct_state(99, 99_999))),
+                (wiped_acct, Some(acct_state(44, 44_444))),
+                (deleted_acct, None),
+            ],
+            storage: vec![(mega, vec![(post_wipe_slot, Some(U256::from_u64(555_555)))])],
+            wiped_storages: vec![mega, wiped_acct],
+        })
+        .unwrap();
+    db.checkpoint_through(rec2.visible.block.hash).unwrap();
+
+    // Build an adversarial interleaved mixed query with:
+    // - duplicate accounts (non-contiguous)
+    // - duplicate storage slots (non-contiguous, hitting duplicate DbKeys in `disk_keys`)
+    // - absent accounts (both boundary 0x00/0xff and random interior hashes)
+    // - absent slots on live owners & slots on deleted/nonexistent owners
+    // - wiped owners with both post-wipe live slots and stale pre-wipe slots
+    let missing_acct_a = acct(999_991);
+    let missing_acct_b = AccountHash(H256([0x00; 32]));
+    let missing_acct_c = AccountHash(H256([0xff; 32]));
+    let mut q_accts: Vec<AccountHash> = Vec::new();
+    q_accts.extend_from_slice(&all_accts[..24]);
+    q_accts.extend_from_slice(&[
+        mega,
+        missing_acct_a,
+        all_accts[3],
+        wiped_acct,
+        deleted_acct,
+        missing_acct_b,
+        mega,
+        all_accts[0],
+        missing_acct_c,
+        all_accts[3],
+        deleted_acct,
+    ]);
+
+    let mut q_slots: Vec<(AccountHash, SlotHash)> = Vec::new();
+    q_slots.extend_from_slice(&all_slots[..24]);
+    q_slots.extend_from_slice(&[
+        (mega, post_wipe_slot),
+        (mega, stale_pre_wipe_slot),
+        (mega, post_wipe_slot), // duplicate slot on wiped owner
+        (mega, stale_pre_wipe_slot), // duplicate stale slot
+        (all_slots[5].0, all_slots[5].1), // duplicate live slot
+        (all_slots[5].0, slot(888_888_881)), // absent slot on live owner
+        (wiped_acct, slot(400)), // stale pre-wipe slot on wiped contract
+        (deleted_acct, slot(800)), // slot on deleted owner
+        (missing_acct_a, slot(1)), // slot on nonexistent owner
+        (all_accts[12], SlotHash(H256([0x00; 32]))), // boundary absent slot
+        (all_accts[12], SlotHash(H256([0xff; 32]))), // boundary absent slot
+    ]);
+
+    let check_snap_equivalence = |label: &str, snap: &ethrexdb::ReadSnapshot| {
+        db.clear_cache();
+        let (got_accts, got_slots) = snap.multi_get_mixed_direct(&q_accts, &q_slots);
+        assert_eq!(got_accts.len(), q_accts.len(), "{label}: acct len");
+        assert_eq!(got_slots.len(), q_slots.len(), "{label}: slot len");
+        for (i, &a) in q_accts.iter().enumerate() {
+            let exp = snap.account(a).unwrap();
+            assert_eq!(
+                got_accts[i].as_ref().unwrap(),
+                &exp,
+                "{label}: account mismatch at idx={i}"
+            );
+        }
+        for (i, &(a, s)) in q_slots.iter().enumerate() {
+            let exp = snap.storage(a, s).unwrap().map(|v| v.0);
+            assert_eq!(
+                got_slots[i].as_ref().unwrap(),
+                &exp,
+                "{label}: storage mismatch at idx={i}"
+            );
+        }
+    };
+
+    // 1. Check pinned older `.lidx` snapshot AND current head `.lidx` snapshot!
+    db.clear_cache();
+    let head_snap_with_lidx = db.begin_read(At::Head).unwrap();
+    check_snap_equivalence("pinned_v1_with_lidx", &pinned_snap_v1_with_lidx);
+    check_snap_equivalence("head_v2_with_lidx", &head_snap_with_lidx);
+
+    // Explicitly verify pre-wipe vs post-wipe visibility on pinned vs head snapshots!
+    let (_, pinned_slots) =
+        pinned_snap_v1_with_lidx.multi_get_mixed_direct(&[], &[(mega, stale_pre_wipe_slot)]);
+    let (_, head_slots) =
+        head_snap_with_lidx.multi_get_mixed_direct(&[], &[(mega, stale_pre_wipe_slot)]);
+    assert!(
+        pinned_slots[0].as_ref().unwrap().is_some(),
+        "pinned pre-wipe snapshot must still see pre-wipe slot"
+    );
+    assert!(
+        head_slots[0].as_ref().unwrap().is_none(),
+        "post-wipe head snapshot must hide stale pre-wipe slot via storage_generation join"
+    );
+    drop(head_snap_with_lidx);
+
+    // 2. Detach `.lidx`, clear cache BEFORE acquiring head snapshot, and test BOTH true
+    //    non-`.lidx` snapshots (gen-1 acquired before `.lidx` + gen-2 acquired after detach)!
+    db.clear_leaf_directory();
+    db.clear_cache();
+    let head_snap_no_lidx = db.begin_read(At::Head).unwrap();
+    check_snap_equivalence("pinned_v1_no_lidx", &pinned_snap_v1_no_lidx);
+    check_snap_equivalence("head_v2_no_lidx", &head_snap_no_lidx);
+
+    drop(head_snap_no_lidx);
+    drop(pinned_snap_v1_with_lidx);
+    drop(pinned_snap_v1_no_lidx);
+    db.shutdown().unwrap();
+}
+
+/// Comprehensive fault-injection, short-outcome, CRC/speculative-error, enabled `HotRowCache` /
+/// `OwnerGen`, pinned-generation isolation, and v6 commit-path regression test for
+/// `resolve_keys_decode_before_admit_on_pool`.
+#[test]
+fn decode_before_admit_faults_short_batches_row_cache_and_commit_paths() {
+    use ethrexdb::{AlignedPage, InjectedFault, IoError, IoStatsSnapshot, PageId, ReadBatch, WritePage};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct WrapperFaults {
+        /// One-shot batch-level `Err` returned when `ids.len() >= min_len`.
+        fail_next_batch_min_len: Option<usize>,
+        /// One-shot outcome truncation to `cap` entries when `ids.len() >= min_len`.
+        truncate_next_batch: Option<(usize, usize)>,
+        /// One-shot byte corruption (CRC mismatch) for a specific `PageId`.
+        corrupt_page_once: Option<PageId>,
+        /// Count of batch calls intercepted by `fail_next_batch_min_len`.
+        batch_faults_fired: usize,
+        /// Count of batches seen when `ids.len() >= 8`.
+        large_batches_seen: usize,
+    }
+
+    struct FaultWrapStore {
+        inner: Arc<FaultInjectingMemoryStore>,
+        faults: Mutex<WrapperFaults>,
+    }
+
+    impl FaultWrapStore {
+        fn new(inner: Arc<FaultInjectingMemoryStore>) -> Self {
+            Self {
+                inner,
+                faults: Mutex::new(WrapperFaults::default()),
+            }
+        }
+    }
+
+    impl PageStore for FaultWrapStore {
+        fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
+            {
+                let mut f = self.faults.lock().unwrap();
+                if ids.len() >= 8 {
+                    f.large_batches_seen += 1;
+                }
+                if let Some(min_len) = f.fail_next_batch_min_len
+                    && ids.len() >= min_len
+                {
+                    f.fail_next_batch_min_len = None;
+                    f.batch_faults_fired += 1;
+                    return Err(IoError::Injected("one-shot batch I/O failure".to_string()));
+                }
+            }
+            let mut batch = self.inner.read_pages(ids)?;
+            let mut f = self.faults.lock().unwrap();
+            if let Some(bad_pid) = f.corrupt_page_once
+                && let Some(pos) = ids.iter().position(|&pid| pid == bad_pid)
+                && let Some(Ok(orig)) = batch.outcomes.get(pos)
+            {
+                let mut corrupted = AlignedPage::zeroed();
+                corrupted.as_mut_slice().copy_from_slice(orig.as_slice());
+                corrupted.as_mut_slice()[64] ^= 0xff;
+                batch.outcomes[pos] = Ok(Arc::new(corrupted));
+                f.corrupt_page_once = None;
+            }
+            if let Some((min_len, cap)) = f.truncate_next_batch
+                && ids.len() >= min_len
+            {
+                f.truncate_next_batch = None;
+                batch.outcomes.truncate(cap);
+            }
+            Ok(batch)
+        }
+
+        fn write_pages(&self, pages: &[WritePage<'_>]) -> Result<(), IoError> {
+            self.inner.write_pages(pages)
+        }
+        fn sync_data(&self) -> Result<(), IoError> {
+            self.inner.sync_data()
+        }
+        fn ensure_len(&self, pages: u64) -> Result<(), IoError> {
+            self.inner.ensure_len(pages)
+        }
+        fn len_bytes(&self) -> Result<u64, IoError> {
+            self.inner.len_bytes()
+        }
+        fn truncate_len(&self, pages: u64) -> Result<(), IoError> {
+            self.inner.truncate_len(pages)
+        }
+        fn instance_id(&self) -> u64 {
+            self.inner.instance_id()
+        }
+        fn stats(&self) -> IoStatsSnapshot {
+            self.inner.stats()
+        }
+        fn reset_stats(&self) {
+            self.inner.reset_stats();
+        }
+    }
+
+    let (records, _, all_accts, all_slots, _, _) = build_test_dataset();
+    let mem = Arc::new(FaultInjectingMemoryStore::new());
+    let wrap = Arc::new(FaultWrapStore::new(Arc::clone(&mem)));
+    let store: Arc<dyn PageStore> = Arc::clone(&wrap) as Arc<dyn PageStore>;
+
+    // Enable BOTH HotRowCache and OwnerGen alongside tiny page cache!
+    let cfg = Config {
+        cache_bytes: 32 * 1024,
+        row_cache_bytes: 2 * 1024 * 1024,
+        owner_gen_cache_bytes: 1024 * 1024,
+        hot_subtree_cache_bytes: 0,
+        auto_checkpoint: false,
+        async_checkpoint: false,
+        ..Default::default()
+    };
+    let (db, _, _) = Database::bulk_load_v6(
+        Arc::clone(&store),
+        cfg,
+        1,
+        h256_from_seed(96, 1),
+        BulkConfig::default(),
+        records.clone(),
+    )
+    .unwrap();
+
+    // Find a concrete live leaf PageId via `.lidx` so we can target exact page faults.
+    db.build_leaf_directory().unwrap();
+    let (lidx_dir, _, _) = LeafDirectory::build_from_store_readonly(store.as_ref()).unwrap();
+    let query_accts: Vec<AccountHash> = all_accts.iter().copied().take(48).collect();
+    let query_slots: Vec<(AccountHash, SlotHash)> = all_slots.iter().copied().take(48).collect();
+    let bad_acct = query_accts[10];
+    let bad_leaf_pid = lidx_dir
+        .lookup_key(&DbKey::flat_account(bad_acct))
+        .expect("bad_acct leaf in .lidx")
+        .id;
+
+    // Ground truth from clean read.
+    let clean_snap = db.begin_read(At::Head).unwrap();
+    let exp_accts: Vec<Option<AccountState>> = query_accts
+        .iter()
+        .map(|&a| clean_snap.account(a).unwrap())
+        .collect();
+    let exp_slots: Vec<Option<[u8; 32]>> = query_slots
+        .iter()
+        .map(|&(a, s)| clean_snap.storage(a, s).unwrap().map(|v| v.0))
+        .collect();
+    drop(clean_snap);
+
+    // 1. Authoritative batch-level I/O error on non-`.lidx` cold leaf wave MUST propagate as
+    //    `Err` without silently retrying (one-shot batch fault)!
+    db.clear_leaf_directory();
+    db.clear_cache();
+    {
+        let mut f = wrap.faults.lock().unwrap();
+        f.fail_next_batch_min_len = Some(8);
+        f.batch_faults_fired = 0;
+        f.large_batches_seen = 0;
+    }
+    let snap_no_lidx = db.begin_read(At::Head).unwrap();
+    let (res_a, res_s) = snap_no_lidx.multi_get_mixed_direct(&query_accts, &query_slots);
+    assert_eq!(wrap.faults.lock().unwrap().batch_faults_fired, 1);
+    assert!(
+        res_a.iter().any(Result::is_err) || res_s.iter().any(Result::is_err),
+        "one-shot authoritative batch I/O error MUST propagate (never silently retry)"
+    );
+    drop(snap_no_lidx);
+
+    // 2. Individual page I/O error + enabled HotRowCache/OwnerGen:
+    //    Keys on `bad_leaf_pid` return `Err`, independent keys succeed AND populate row_cache,
+    //    and failed keys do NOT poison row_cache with negative entries!
+    db.clear_cache();
+    mem.set_read_fault(
+        bad_leaf_pid,
+        Some(InjectedFault::IoError("single-page read fault".to_string())),
+    );
+    let snap_ind = db.begin_read(At::Head).unwrap();
+    let (ind_a, ind_s) = snap_ind.multi_get_mixed_direct(&query_accts, &query_slots);
+    assert!(
+        ind_a[10].is_err(),
+        "account on faulted leaf MUST return Err"
+    );
+    let ok_accts_count = ind_a.iter().filter(|r| r.is_ok()).count();
+    assert!(
+        ok_accts_count >= 24,
+        "independent accounts must survive single-page I/O fault (ok={ok_accts_count})"
+    );
+    for (i, r) in ind_a.iter().enumerate() {
+        if let Ok(got) = r {
+            assert_eq!(got, &exp_accts[i]);
+        }
+    }
+    for (i, r) in ind_s.iter().enumerate() {
+        if let Ok(got) = r {
+            assert_eq!(got, &exp_slots[i]);
+        }
+    }
+    // Clear fault: previously failed `bad_acct` MUST NOT have been cached as negative `None`!
+    mem.set_read_fault(bad_leaf_pid, None);
+    assert_eq!(
+        snap_ind.account(bad_acct).unwrap(),
+        exp_accts[10],
+        "failed account must not poison HotRowCache with negative entry"
+    );
+    // Warm re-read of a previously succeeded batch MUST hit HotRowCache with 0 disk reads!
+    let ok_subset: Vec<AccountHash> = query_accts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| ind_a[*i].is_ok())
+        .map(|(_, &a)| a)
+        .collect();
+    store.reset_stats();
+    let (warm_a, _) = snap_ind.multi_get_mixed_direct(&ok_subset, &[]);
+    assert_eq!(
+        store.stats().read_pages_completed,
+        0,
+        "previously succeeded accounts must be served from HotRowCache with 0 disk reads"
+    );
+    for (k, &a) in ok_subset.iter().enumerate() {
+        let orig_idx = query_accts.iter().position(|&x| x == a).unwrap();
+        assert_eq!(warm_a[k].as_ref().unwrap(), &exp_accts[orig_idx]);
+    }
+    drop(snap_ind);
+
+    // 3. Short outcome vector from malformed PageStore MUST fail closed as `Err` (NEVER `Ok(None)`)!
+    db.clear_cache();
+    {
+        let mut f = wrap.faults.lock().unwrap();
+        f.truncate_next_batch = Some((8, 2));
+    }
+    let snap_short = db.begin_read(At::Head).unwrap();
+    let (short_a, short_s) = snap_short.multi_get_mixed_direct(&query_accts, &query_slots);
+    assert!(
+        short_a.iter().any(Result::is_err) || short_s.iter().any(Result::is_err),
+        "short outcome vector MUST produce Err for missing trailing outcomes (never silent Ok(None))"
+    );
+    for (i, r) in short_a.iter().enumerate() {
+        if let Ok(got) = r {
+            assert_eq!(got, &exp_accts[i], "non-error account must still match ground truth");
+        }
+    }
+    drop(snap_short);
+
+    // 4. Authoritative CRC mismatch (one-shot corrupt page on non-`.lidx` path):
+    //    MUST propagate as Err and NOT admit negative cache entry!
+    db.clear_cache();
+    wrap.faults.lock().unwrap().corrupt_page_once = Some(bad_leaf_pid);
+    let snap_crc = db.begin_read(At::Head).unwrap();
+    let (crc_a, _) = snap_crc.multi_get_mixed_direct(&query_accts, &query_slots);
+    assert!(
+        crc_a[10].is_err(),
+        "authoritative CRC mismatch MUST return Err without negative admission"
+    );
+    assert_eq!(
+        snap_crc.account(bad_acct).unwrap(),
+        exp_accts[10],
+        "after one-shot CRC fault clears, account must read cleanly (no negative cache entry)"
+    );
+    drop(snap_crc);
+
+    // 5. Speculative `.lidx` invalid leaf (one-shot corrupt page on `.lidx` path):
+    //    ONLY keys on the invalid speculative leaf fall back; all other live `.lidx` keys resolve
+    //    without re-reading!
+    db.build_leaf_directory().unwrap();
+    db.clear_cache();
+    let lidx_spec_before = db.leaf_directory_stats().unwrap();
+    wrap.faults.lock().unwrap().corrupt_page_once = Some(bad_leaf_pid);
+    store.reset_stats();
+    let snap_spec = db.begin_read(At::Head).unwrap();
+    let (spec_a, spec_s) = snap_spec.multi_get_mixed_direct(&query_accts, &query_slots);
+    let lidx_spec_after = db.leaf_directory_stats().unwrap();
+    assert!(
+        lidx_spec_after.fallbacks > lidx_spec_before.fallbacks,
+        "invalid speculative .lidx leaf MUST record fallback"
+    );
+    for (i, r) in spec_a.into_iter().enumerate() {
+        assert_eq!(r.unwrap(), exp_accts[i]);
+    }
+    for (i, r) in spec_s.into_iter().enumerate() {
+        assert_eq!(r.unwrap(), exp_slots[i]);
+    }
+    drop(snap_spec);
+
+    // 5b. Small-batch (`< 16` keys) warm-branch + cold authoritative leaf one-shot CRC fault with
+    //     `.lidx` active MUST propagate as Err directly without retrying (verifies `hybrid_lidx_keys_core`
+    //     consistency with the large-batch resolver!) AND warm multilevel hybrid read MUST report
+    //     branch-level hits (`level_hits[1..] > 0`, `tree_height_observed >= 2`)!
+    {
+        let warm_mem = Arc::new(FaultInjectingMemoryStore::new());
+        let warm_wrap = Arc::new(FaultWrapStore::new(Arc::clone(&warm_mem)));
+        let warm_store: Arc<dyn PageStore> = Arc::clone(&warm_wrap) as Arc<dyn PageStore>;
+        let (db_warm, _, _) = Database::bulk_load_v6(
+            Arc::clone(&warm_store),
+            make_warm_config(),
+            1,
+            h256_from_seed(96, 11),
+            BulkConfig::default(),
+            records.clone(),
+        )
+        .unwrap();
+        let (warm_dir, _, _) =
+            LeafDirectory::build_from_store_readonly(warm_store.as_ref()).unwrap();
+
+        // Pick an account whose leaf is distinct from the warming keys so its L1 branch is warm
+        // while its L0 leaf remains cold!
+        let target_acct = all_accts[399];
+        let target_pid = warm_dir
+            .lookup_key(&DbKey::flat_account(target_acct))
+            .expect("target_acct leaf")
+            .id;
+        let warm_others: Vec<AccountHash> = all_accts
+            .iter()
+            .copied()
+            .filter(|&a| {
+                warm_dir
+                    .lookup_key(&DbKey::flat_account(a))
+                    .is_some_and(|r| r.id != target_pid)
+            })
+            .take(64)
+            .collect();
+        // Warm upper branches + other leaves BEFORE attaching `.lidx` (so L1/FanOut branches are
+        // genuinely cached in RAM while `target_pid` remains cold!), then attach `.lidx` and
+        // acquire a fresh snapshot!
+        db_warm.clear_cache();
+        let snap_pre_lidx = db_warm.begin_read(At::Head).unwrap();
+        let _ = snap_pre_lidx.multi_get_mixed_direct(&warm_others, &[]);
+        drop(snap_pre_lidx);
+        db_warm.build_leaf_directory().unwrap();
+        let snap_w = db_warm.begin_read(At::Head).unwrap();
+        // Verify warm multilevel branch-hit telemetry on a >= 16-key mixed batch with `.lidx`!
+        let (_, _, warm_stats) = snap_w.multi_get_mixed_direct_with_stats(&warm_others[..32], &[]);
+        assert!(
+            warm_stats.level_hits[1..].iter().any(|&h| h > 0),
+            "warm multilevel hybrid read must report branch-level hits, got {:?}",
+            warm_stats.level_hits
+        );
+        assert!(
+            warm_stats.tree_height_observed >= 2,
+            "warm multilevel hybrid read must report tree_height_observed >= 2, got {}",
+            warm_stats.tree_height_observed
+        );
+        // Verify warm small-batch (`< 16` keys, hitting `hybrid_lidx_keys_core`) ALSO reports
+        // branch-level hits and full tree height!
+        let (_, _, warm_small_stats) =
+            snap_w.multi_get_mixed_direct_with_stats(&warm_others[..4], &[]);
+        assert!(
+            warm_small_stats.level_hits[1..].iter().any(|&h| h > 0),
+            "warm small-batch (< 16) hybrid read must report branch-level hits, got {:?}",
+            warm_small_stats.level_hits
+        );
+        assert!(
+            warm_small_stats.tree_height_observed >= 2,
+            "warm small-batch (< 16) hybrid read must report tree_height_observed >= 2, got {}",
+            warm_small_stats.tree_height_observed
+        );
+
+        // Now inject a ONE-SHOT CRC corruption on cold `target_pid` and issue a 1-key (`< 16`)
+        // mixed lookup -> MUST hit warm L1 -> cold AuthLeaf -> propagate Err WITHOUT retrying!
+        warm_wrap.faults.lock().unwrap().corrupt_page_once = Some(target_pid);
+        let (small_res, _) = snap_w.multi_get_mixed_direct(&[target_acct], &[]);
+        assert!(
+            small_res[0].is_err(),
+            "small-batch (< 16) authoritative leaf one-shot CRC fault MUST propagate without retry"
+        );
+        drop(snap_w);
+        db_warm.shutdown().unwrap();
+    }
+
+    // 6. Pinned older snapshot with enabled HotRowCache/OwnerGen after checkpoint MUST NOT
+    //    contaminate current-generation caches!
+    let pinned_gen1 = db.begin_read(At::Head).unwrap();
+    let parent1 = db.durable_head().block;
+    let updated_acct = query_accts[0];
+    let updated_state = acct_state(555, 555_555);
+    let rec2 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: parent1,
+            block_number: 2,
+            block_hash: h256_from_seed(96, 2),
+            accounts: vec![(updated_acct, Some(updated_state))],
+            storage: vec![],
+            wiped_storages: vec![],
+        })
+        .unwrap();
+    db.checkpoint_through(rec2.visible.block.hash).unwrap();
+    db.clear_cache();
+    // Read old pinned snapshot first (populates gen-1 row cache entries)
+    let (old_a, _) = pinned_gen1.multi_get_mixed_direct(&query_accts, &[]);
+    assert_eq!(old_a[0].as_ref().unwrap().unwrap().nonce, exp_accts[0].unwrap().nonce);
+    // Read new gen-2 head snapshot -> MUST see updated gen-2 state, NEVER gen-1!
+    let head_gen2 = db.begin_read(At::Head).unwrap();
+    let (new_a, _) = head_gen2.multi_get_mixed_direct(&query_accts, &[]);
+    assert_eq!(
+        new_a[0].as_ref().unwrap().unwrap().nonce,
+        555,
+        "gen-1 pinned snapshot read must NEVER contaminate gen-2 HotRowCache"
+    );
+    drop(head_gen2);
+    drop(pinned_gen1);
+    db.shutdown().unwrap();
+
+    // 7. Genuine co-located v6 commit parity & targeted fault propagation covering BOTH
+    //    `parent_accounts_batch_with_pool` (`>= 32` cold accounts) AND `coloc_disk_keys`
+    //    (`>= 16` cold genuinely `StorageAnchorLoc::CoLocated` contracts with `>= 28` slots each,
+    //    mutating 3 slots each so none take the `<= 2` single-leaf deferral)!
+    let mut coloc_records: Vec<BulkFlatAccount> = Vec::new();
+    let mut coloc_contracts: Vec<AccountHash> = Vec::new();
+    let mut coloc_eoas: Vec<AccountHash> = Vec::new();
+    for i in 0..24u64 {
+        let c = acct(50_000 + i);
+        let slots: Vec<(SlotHash, U256)> = (0..28u64)
+            .map(|s| (slot(500_000 + i * 100 + s), U256::from_u64(i * 1000 + s + 1)))
+            .collect();
+        coloc_contracts.push(c);
+        coloc_records.push((c, acct_state(10 + i, 50_000 + i), slots));
+    }
+    for i in 0..32u64 {
+        let e = acct(60_000 + i);
+        coloc_eoas.push(e);
+        coloc_records.push((e, acct_state(1 + i, 10_000 + i), vec![]));
+    }
+    coloc_records.sort_unstable_by_key(|r| r.0);
+
+    let c_mem = Arc::new(FaultInjectingMemoryStore::new());
+    let c_wrap = Arc::new(FaultWrapStore::new(Arc::clone(&c_mem)));
+    let c_store: Arc<dyn PageStore> = Arc::clone(&c_wrap) as Arc<dyn PageStore>;
+    let c_tiny_cfg = Config {
+        cache_bytes: 32 * 1024,
+        row_cache_bytes: 0,
+        owner_gen_cache_bytes: 0,
+        hot_subtree_cache_bytes: 0,
+        auto_checkpoint: false,
+        async_checkpoint: false,
+        ..Default::default()
+    };
+    let (db_coloc, _, _) = Database::bulk_load_v6(
+        Arc::clone(&c_store),
+        c_tiny_cfg,
+        1,
+        h256_from_seed(97, 1),
+        BulkConfig::default(),
+        coloc_records.clone(),
+    )
+    .unwrap();
+    let c_ref_store: Arc<dyn PageStore> = Arc::new(FaultInjectingMemoryStore::new());
+    let (db_coloc_ref, _, _) = Database::bulk_load_v6(
+        Arc::clone(&c_ref_store),
+        make_warm_config(),
+        1,
+        h256_from_seed(97, 1),
+        BulkConfig::default(),
+        coloc_records,
+    )
+    .unwrap();
+
+    // Mutate all 24 co-located contracts (3 slots each -> bypasses `<= 2` deferral and puts 24
+    // >= 16 cold anchors into `coloc_disk_keys`!) plus all 32 EOAs (56 >= 32 cold parent accounts)!
+    let mut blk2_accts = Vec::new();
+    let mut blk2_slots = Vec::new();
+    for (i, &c) in coloc_contracts.iter().enumerate() {
+        blk2_accts.push((c, Some(acct_state(200 + i as u64, 90_000 + i as u64))));
+        blk2_slots.push((
+            c,
+            vec![
+                (slot(500_000 + (i as u64) * 100), Some(U256::from_u64(8_001 + i as u64))),
+                (slot(500_000 + (i as u64) * 100 + 1), Some(U256::from_u64(8_002 + i as u64))),
+                (slot(500_000 + (i as u64) * 100 + 2), Some(U256::from_u64(8_003 + i as u64))),
+            ],
+        ));
+    }
+    for (i, &e) in coloc_eoas.iter().enumerate() {
+        blk2_accts.push((e, Some(acct_state(50 + i as u64, 25_000 + i as u64))));
+    }
+
+    let b2_hash = h256_from_seed(97, 2);
+    db_coloc.clear_cache();
+    let evict_commit_before = db_coloc.cache_stats().evictions;
+    let rec2_tiny = db_coloc
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_coloc.durable_head().block,
+            block_number: 2,
+            block_hash: b2_hash,
+            accounts: blk2_accts.clone(),
+            storage: blk2_slots.clone(),
+            wiped_storages: vec![],
+        })
+        .unwrap();
+    let evict_commit_after = db_coloc.cache_stats().evictions;
+    assert!(
+        evict_commit_after > evict_commit_before,
+        "tiny-cache v6 commit must trigger real eviction across parent_accounts + coloc_disk_keys"
+    );
+    let rec2_ref = db_coloc_ref
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: db_coloc_ref.durable_head().block,
+            block_number: 2,
+            block_hash: b2_hash,
+            accounts: blk2_accts.clone(),
+            storage: blk2_slots.clone(),
+            wiped_storages: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        rec2_tiny.visible.block.state_root,
+        rec2_ref.visible.block.state_root,
+        "v6 commit state_root across parent_accounts + coloc_disk_keys under tiny-cache eviction MUST match warm reference DB"
+    );
+
+    // Targeted page-specific fault on ONE EOA's physical account leaf (never touched by merkle_root
+    // anchor preloading!) proves `parent_accounts_batch_with_pool` propagates leaf I/O faults!
+    db_coloc.rollback(1).unwrap();
+    let (c_dir, _, _) = LeafDirectory::build_from_store_readonly(c_store.as_ref()).unwrap();
+    let target_eoa_pid = c_dir
+        .lookup_key(&DbKey::flat_account(coloc_eoas[5]))
+        .expect("EOA leaf in physical_root")
+        .id;
+    db_coloc.clear_cache();
+    c_mem.set_read_fault(
+        target_eoa_pid,
+        Some(InjectedFault::IoError("parent-account leaf fault".to_string())),
+    );
+    let faulted_commit = db_coloc.commit_flat_v2(FlatBlockUpdate {
+        parent: db_coloc.durable_head().block,
+        block_number: 2,
+        block_hash: b2_hash,
+        accounts: blk2_accts,
+        storage: blk2_slots,
+        wiped_storages: vec![],
+    });
+    assert!(
+        faulted_commit.is_err(),
+        "targeted physical account leaf fault MUST fail commit in parent_accounts_batch_with_pool"
+    );
+    c_mem.set_read_fault(target_eoa_pid, None);
+
+    db_coloc_ref.shutdown().unwrap();
+    db_coloc.shutdown().unwrap();
+}

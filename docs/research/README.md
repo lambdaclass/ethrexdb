@@ -1,32 +1,22 @@
-# Performance Research & Idea Triage (`ethrex` + `ethrexdb`)
+# `ethrexdb` Research Index
 
-> Organized evaluation of proposed optimization ideas across both `ethrexdb` and `lambdaclass/ethrex` (`SIGMA` 32 GiB / `UTILITY` 64 GiB), separating real measured bottlenecks from low-ROI microbenchmarks.
+Organized index of active architecture, performance, and soundness research for `ethrexdb`.
 
-## Folder Structure
-- [`docs/logs/EXPERIMENT_LOG.md`](../logs/EXPERIMENT_LOG.md): Chronological record of all shipped optimizations, exact 496 GiB Mainnet & Eth Labs A/B numbers, flamegraph findings, and dead-ends/reverts.
-- [`docs/research/README.md`](./README.md): Architecture notes and ROI/soundness triage for candidate performance ideas.
-- Root repo docs (`README.md`, `ARCHITECTURE.md`, `CHANGELOG.md`, `ROADMAP.md`): Core specification, release changelog, and roadmap.
-
----
-
-## Triage of Proposed `ethrex` Ideas (Dec 2026)
-
-| Idea | Soundness | Real-World ROI | Priority | Assessment |
-|---|---|---|---|---|
-| **1. Deletion-aware trie prefetching** (anticipate untouched sibling read when deleting a 2-child branch) | **Sound** | `~0.1–0.3 ms` SIGMA, `~0.02 ms` UTILITY | **Medium-Low (After SIGMA PR A+B+C)** | Valid MPT collapse case, but only ~10–15% of Mainnet SSTOREs are `X → 0` deletions and only a fraction hit a cold 2-child branch. Cross-contract level-batched `STORAGE_TRIE_NODES` BFS (PR B) hits *every* 1–7 slot contract on *every* block first (`-0.4 to -0.9 ms`). |
-| **2. Event-driven Wave-2 speculation** (64 KiB reverse dependency bitmap instead of scanning `<= 128` upcoming txs) | **Watch staleness/locking** | Low unless `pprof` proves Wave-2 scan `> 0.2 ms` | **Low (Defer)** | `ethrex` already ships `SpeculativeSlotIndex` bloom (`#7894`), so scanning `<= 128` txs in L1 is only `~5–15 µs`. On 6-core SIGMA the real Wave-2 bottleneck is that concurrent Wave-2 is disabled until 100% of Wave-1 finishes (`fast_cpus >= 8`) — dynamic Wave-2 pivot (PR C) fixes the real stall directly. |
-| **3. Direct encoded RLP branch mutation** (`127 ns → 56 ns` in-place RLP splicing) | **High consensus-bug surface** | `~0.03–0.05 ms` wall time (`80 ns × 2,000 / 4–8 threads`) | **Very Low (Skip)** | Variable-length RLP list prefixes (`0xf8`/`0xf9`) + `< 32 B` inline vs `0xa0 || 32 B` hash splicing add high consensus risk for negligible wall-time gain. `ethrexdb` Format v6 already bypasses RocksDB trie nodes entirely, and RocksDB wall time is dominated by NVMe I/O + Keccak-256. |
+## Documents
+- [`soundness_roadmap.md`](./soundness_roadmap.md) — Institutional staker soundness & hardware chaos roadmap (live 48h+ Mainnet burn-in, `dm-flakey` / `SIGKILL` chaos rig, strict cgroup OOM & `ENOSPC` soaks, Multi-CL parity, public Soundness Dashboard feed).
+- [`../state-branches.md`](../state-branches.md) — Isolated copy-on-write snapshot branches (`Database::branch()`, PR #1) for MEV candidate block roots & proofs.
+- [`../logs/EXPERIMENT_LOG.md`](../logs/EXPERIMENT_LOG.md) — Complete chronological record of all 58 milestones, real 496 GiB Mainnet `AB/BA` results, and honestly recorded dead-ends (including Format v7 `DataV7`).
+- [`../../ARCHITECTURE.md`](../../ARCHITECTURE.md) — Current Format v6 / M58 architecture specification.
+- [`../../ROADMAP.md`](../../ROADMAP.md) — Shipped milestones (M1–M58) and M59+ roadmap.
 
 ---
 
-## Active Top-Priority Queue (Highest Measured Millisecond ROI)
+## Active Research Tracks (Post-M58 9/9 Sweep)
 
-### Track A — `ethrexdb` (Beat `12 GiB` RocksDB on Steady Mean Too)
-1. **Milestone 27 (`cd0ac6d`, benchmarking now on 496 GiB Mainnet):** Zero-copy `KvPageView::decode`, `CowTx` verified cached views (`-506 ms` CheckpointActor CPU), zero-merge sharded `SpeculativeBundle`, parallel `v6_coloc_phys_keys`, `4×` L1 anchor `OverlayBloom` + zero-clone RAM probes, AVX-512 pure-leaf child branch batching.
-2. **Next (Guided by M27 `pprof` flamegraph):** Eliminate remaining `exec` cold I/O waits (pre-block batched `io_uring` `multi_get_mixed_direct` warmer + zero-RLP direct LEVM reads) and push `v4_wave`/`finish()` drain under `5 ms`.
-
-### Track B — `lambdaclass/ethrex` (`SIGMA` 32 GiB vs Nethermind, Closing `+1.41 ms`)
-1. **PR A (In Progress):** Constrained `<= 32 GiB` `use_direct_reads = true` + `14 GiB` `HyperClockCache` (`-0.8 to -1.8 ms` SIGMA, `0` UTILITY change).
-2. **PR B (In Progress):** Cross-contract level-batched `STORAGE_TRIE_NODES` BFS for local 1–7 slot storage tries (`-0.4 to -0.9 ms` SIGMA).
-3. **PR C (Next):** `account_trie_cold_streak`-gated `SpeculativeTrieBatch` + dynamic Wave-2 worker pivot on 6-core SIGMA (`-0.5 to -1.1 ms` live SIGMA).
-4. **PR D (Optional):** `verify_checksums = false` on Keccak-authenticated trie CFs + `prewarm_pool_threads(6) = 3` + deletion-aware sibling prefetch.
+| Track | Target | Key Ideas | Status |
+|---|---|---|---|
+| **S1–S5 Soundness & Live Burn-In** | Institutional staker readiness | Live 48h+ Mainnet soak on `concrete-ci2` (`PIN_BASE_SNAPSHOT=0`), `dm-flakey` power-cut chaos rig, strict `16/32/64 GiB` cgroup swap-off soaks | **In Progress (S1 running)** |
+| **M59 Warm Drain `< 2.0 ms`** | `~12.0 ms` warm steady (`-1.8 ms` vs `12 GiB` RocksDB) | Attack remaining `stor_m_us` (`1.24 ms`), `v4w_us` (`0.63 ms`), and `cvar_us` (`0.61 ms`) via incremental subtree retention, straggler splitting, and pipelined state hashing | **Next** |
+| **EIP-7928 BAL Physical Execution Planner** | `3–5×` speedup on 100M+ gas blocks | Single-wave deterministic `.lidx` + `io_uring` physical page prefetch driven directly by BALs (zero speculative waste) | **Planned** |
+| **AdCache (`EDBT '26`) & Zone-Aligned TRIM (`VLDB '26`)** | Dynamic RAM efficiency + `~1.0×` NVMe WA | Marginal `µs/MiB` cache auto-tuner across page/row/bucket/anchor tiers + lifetime-grouped append zones | **Planned** |
+| **Modular Split (`M60`)** | Faster builds & easier audits | Split `src/db.rs` (`28.5k` LOC) & `src/tree.rs` (`13.2k` LOC) into submodules guarded by `soundness_drift_guard.rs` | **Planned** |

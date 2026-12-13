@@ -1,11 +1,11 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
@@ -16,8 +16,8 @@ use rustix::fs::{AtFlags, OFlags, StatxFlags, statx};
 use crate::cache::PageFramePool;
 use crate::io::posix::{ensure_file_len_preallocated, lock_exclusive, sync_parent_dir};
 use crate::io::{
-    IoError, IoStatsSnapshot, IoTelemetry, PageStore, ReadBatch, WritePage, next_instance_id,
-    page_offset,
+    InFlightPageTable, IoError, IoStatsSnapshot, IoTelemetry, PageStore, ReadBatch,
+    SingleFlightAcquire, WritePage, next_instance_id, page_offset,
 };
 use crate::page::{AlignedPage, PAGE_SIZE, PageId};
 
@@ -94,11 +94,33 @@ impl Drop for ThreadSlot {
 
 thread_local! {
     static CURRENT_THREAD_SLOT: RefCell<ThreadSlot> = RefCell::new(ThreadSlot::acquire());
+    static STREAMING_CALLBACK_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
 #[inline]
 fn current_thread_slot() -> Option<usize> {
     CURRENT_THREAD_SLOT.with(|cell| cell.borrow().0)
+}
+
+#[inline]
+fn in_streaming_callback() -> bool {
+    STREAMING_CALLBACK_DEPTH.with(|depth| depth.get() > 0)
+}
+
+struct CallbackDepthGuard;
+
+impl CallbackDepthGuard {
+    #[inline]
+    fn enter() -> Self {
+        STREAMING_CALLBACK_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+
+impl Drop for CallbackDepthGuard {
+    fn drop(&mut self) {
+        STREAMING_CALLBACK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
 }
 
 // ============================================================================
@@ -287,15 +309,20 @@ impl UringWorker {
         self.pool.as_mut().expect("active worker owns pool")
     }
 
-    /// Retire this worker on a fatal `io_uring_enter` error, draining ONLY ops already accepted
-    /// by the kernel (`accepted_in_flight`). Never spins infinitely on unaccepted SQEs.
+    /// Retire this worker on a fatal `io_uring_enter` error or streaming callback unwind.
+    ///
+    /// Tracks BOTH already-accepted in-flight ops (`accepted_in_flight`) AND any still-queued
+    /// data SQEs (`queued_data_sqes`) that `submit_and_wait` submits ahead of `AsyncCancel2`!
+    /// If `accepted_in_flight == 0`, returns immediately without submitting queued data SQEs.
+    /// If quiescence cannot be proven within `MAX_DRAIN_ATTEMPTS`, intentionally leaks `pool`
+    /// so kernel DMA can never write into freed memory.
     #[allow(unsafe_code)]
-    fn retire_and_drain(&mut self, mut accepted_in_flight: usize) {
+    fn retire_and_drain(&mut self, mut accepted_in_flight: usize, mut queued_data_sqes: usize) {
         self.retired = true;
         if accepted_in_flight == 0 {
             return;
         }
-        // Best-effort cancel-all + bounded reap of accepted requests.
+        // Best-effort cancel-all + bounded reap of ALL accepted and newly-submitted data SQEs.
         {
             let cancel_sqe = opcode::AsyncCancel2::new(types::CancelBuilder::any())
                 .build()
@@ -305,10 +332,16 @@ impl UringWorker {
             let _ = unsafe { sq.push(&cancel_sqe) };
         }
         let mut attempts = 0usize;
-        while accepted_in_flight > 0 && attempts < MAX_DRAIN_ATTEMPTS {
+        while (accepted_in_flight + queued_data_sqes) > 0 && attempts < MAX_DRAIN_ATTEMPTS {
             attempts += 1;
             match self.ring.submit_and_wait(1) {
-                Ok(_) => {
+                Ok(submitted) => {
+                    // Any previously queued data SQEs preceded `cancel_sqe` in the FIFO SQ, so
+                    // `submitted.min(queued_data_sqes)` upper-bounds newly accepted data ops.
+                    let newly_accepted_data = submitted.min(queued_data_sqes);
+                    queued_data_sqes -= newly_accepted_data;
+                    accepted_in_flight += newly_accepted_data;
+
                     let mut cq = self.ring.completion();
                     let mut reaped_any = false;
                     for cqe in &mut cq {
@@ -325,7 +358,7 @@ impl UringWorker {
                 Err(_) => break,
             }
         }
-        self.unreaped_inflight = accepted_in_flight;
+        self.unreaped_inflight = accepted_in_flight + queued_data_sqes;
         if self.unreaped_inflight > 0 {
             // Retain DMA buffers forever rather than freeing memory that the kernel might still
             // write into asynchronously.
@@ -416,10 +449,12 @@ fn build_write_sqe(
     }
 }
 
-/// Guard abstracting over dedicated per-thread fast slots vs overflow workers.
+/// Guard abstracting over dedicated per-thread fast slots, overflow workers, or an ephemeral
+/// fallback worker for re-entrant nested reads invoked from a streaming callback.
 enum WorkerLease<'a> {
     Fast(MutexGuard<'a, Option<UringWorker>>),
     Overflow(MutexGuard<'a, UringWorker>),
+    Ephemeral(Box<UringWorker>),
 }
 
 impl WorkerLease<'_> {
@@ -428,6 +463,7 @@ impl WorkerLease<'_> {
         match self {
             Self::Fast(g) => g.as_mut().expect("initialized fast worker"),
             Self::Overflow(g) => g,
+            Self::Ephemeral(w) => w,
         }
     }
 }
@@ -456,6 +492,7 @@ pub struct IoUringDirectStore {
     instance_id: u64,
     telemetry: IoTelemetry,
     frame_pool: ArcSwapOption<PageFramePool>,
+    inflight: InFlightPageTable,
 }
 
 impl IoUringDirectStore {
@@ -643,26 +680,67 @@ impl IoUringDirectStore {
             instance_id: next_instance_id(),
             telemetry: IoTelemetry::default(),
             frame_pool: ArcSwapOption::empty(),
+            inflight: InFlightPageTable::new(),
         })
     }
 
     fn acquire_worker(&self) -> Result<WorkerLease<'_>, IoError> {
         let raw_fd = self.file.as_raw_fd();
+        let reentrant = in_streaming_callback();
         if let Some(slot) = current_thread_slot() {
             let tid = thread::current().id();
-            let mut guard = self.fast_slots[slot].lock().unwrap();
-            let needs_init = match guard.as_ref() {
-                Some(w) => w.retired || w.owner != Some(tid),
-                None => true,
+            let maybe_guard = if reentrant {
+                match self.fast_slots[slot].try_lock() {
+                    Ok(g) => Some(g),
+                    Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                    Err(TryLockError::WouldBlock) => None,
+                }
+            } else {
+                Some(
+                    self.fast_slots[slot]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                )
             };
-            if needs_init {
-                *guard = Some(UringWorker::new(self.queue_depth, raw_fd, Some(tid))?);
+            if let Some(mut guard) = maybe_guard {
+                let needs_init = match guard.as_ref() {
+                    Some(w) => w.retired || w.owner != Some(tid),
+                    None => true,
+                };
+                if needs_init {
+                    *guard = Some(UringWorker::new(self.queue_depth, raw_fd, Some(tid))?);
+                }
+                return Ok(WorkerLease::Fast(guard));
             }
-            return Ok(WorkerLease::Fast(guard));
+        }
+
+        if reentrant {
+            for overflow in &self.overflow_workers {
+                let maybe_guard = match overflow.try_lock() {
+                    Ok(g) => Some(g),
+                    Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                    Err(TryLockError::WouldBlock) => None,
+                };
+                if let Some(mut guard) = maybe_guard {
+                    if guard.retired {
+                        *guard = UringWorker::new(self.queue_depth, raw_fd, None)?;
+                    }
+                    return Ok(WorkerLease::Overflow(guard));
+                }
+            }
+            // All pooled workers are currently held by outer frames on this thread (or peers);
+            // spawn an ephemeral worker so nested reads from public callbacks NEVER deadlock!
+            return Ok(WorkerLease::Ephemeral(Box::new(UringWorker::new(
+                self.queue_depth.min(64),
+                raw_fd,
+                None,
+            )?)));
         }
 
         let idx = self.next_overflow.fetch_add(1, Ordering::Relaxed) % self.overflow_workers.len();
-        let mut guard = self.overflow_workers[idx].lock().unwrap();
+        let mut guard = self.overflow_workers[idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if guard.retired {
             *guard = UringWorker::new(self.queue_depth, raw_fd, None)?;
         }
@@ -829,16 +907,262 @@ fn materialize_page_from_slab(
     clone_page_from_slab(src)
 }
 
-impl PageStore for IoUringDirectStore {
+/// RAII guard ensuring any kernel-accepted in-flight DMA ops or unsubmitted SQEs on `worker`
+/// are retired/drained (or the DMA slab intentionally leaked) if a streaming `on_page` callback
+/// panics.
+struct ReapGuard<'a> {
+    worker: &'a mut UringWorker,
+    queued_sqes: usize,
+    accepted_in_flight: usize,
+}
+
+impl ReapGuard<'_> {
+    #[inline]
+    fn retire_now(&mut self) {
+        let inflight = self.accepted_in_flight;
+        let queued = self.queued_sqes;
+        self.queued_sqes = 0;
+        self.accepted_in_flight = 0;
+        self.worker.retire_and_drain(inflight, queued);
+    }
+}
+
+impl Drop for ReapGuard<'_> {
+    fn drop(&mut self) {
+        if self.accepted_in_flight > 0 || self.queued_sqes > 0 {
+            let inflight = self.accepted_in_flight;
+            let queued = self.queued_sqes;
+            self.queued_sqes = 0;
+            self.accepted_in_flight = 0;
+            self.worker.retire_and_drain(inflight, queued);
+        }
+    }
+}
+
+#[inline]
+fn deliver_leader_outcome(
+    leader_idx: usize,
+    orig_idx: usize,
+    base_idx: usize,
+    outcome: Result<Arc<AlignedPage>, IoError>,
+    intra_dups: &[(usize, usize)],
+    on_page: &mut impl FnMut(usize, Result<Arc<AlignedPage>, IoError>),
+) {
+    if !intra_dups.is_empty() {
+        let start = intra_dups.partition_point(|&(l, _)| l < leader_idx);
+        let mut i = start;
+        while i < intra_dups.len() && intra_dups[i].0 == leader_idx {
+            let dup_orig_idx = intra_dups[i].1;
+            let cloned = match &outcome {
+                Ok(p) => Ok(Arc::clone(p)),
+                Err(e) => Err(e.clone_kind()),
+            };
+            on_page(base_idx + dup_orig_idx, cloned);
+            i += 1;
+        }
+    }
+    on_page(base_idx + orig_idx, outcome);
+}
+
+impl IoUringDirectStore {
+    fn read_single_buffered_page(
+        &self,
+        pid: PageId,
+        frame_pool: Option<&PageFramePool>,
+    ) -> Result<Arc<AlignedPage>, IoError> {
+        let off = page_offset(pid)?;
+        let mut buf = frame_pool
+            .and_then(|p| p.pop())
+            .unwrap_or_else(|| Arc::new(AlignedPage::zeroed()));
+        let slice = Arc::get_mut(&mut buf).expect("unique page buffer");
+        let mut done = 0usize;
+        let mut err_out: Option<IoError> = None;
+        while done < PAGE_SIZE {
+            match self.file.read_at(&mut slice.0[done..], off + done as u64) {
+                Ok(0) => {
+                    err_out = Some(IoError::UnexpectedEof {
+                        page_id: pid,
+                        got: done,
+                    });
+                    break;
+                }
+                Ok(n) => done += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    err_out = Some(IoError::Os(e));
+                    break;
+                }
+            }
+        }
+        match err_out {
+            Some(e) => {
+                if let Some(pool) = frame_pool {
+                    pool.push(buf);
+                }
+                Err(e)
+            }
+            None => {
+                self.telemetry.read_pages_completed.inc();
+                self.telemetry.read_bytes.add(PAGE_SIZE as u64);
+                Ok(buf)
+            }
+        }
+    }
+
     #[allow(unsafe_code)]
-    fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
+    fn read_single_direct_page(
+        &self,
+        pid: PageId,
+        frame_pool: Option<&PageFramePool>,
+    ) -> Result<Result<Arc<AlignedPage>, IoError>, IoError> {
+        let start_offset = match page_offset(pid) {
+            Ok(off) => off,
+            Err(e) => return Ok(Err(e)),
+        };
+
+        let mut flight_guard = if in_streaming_callback() {
+            None
+        } else {
+            match self.inflight.acquire_single(pid) {
+                SingleFlightAcquire::Wait(slot) => {
+                    self.telemetry.singleflight_coalesced_reads.inc();
+                    return Ok(slot.wait());
+                }
+                SingleFlightAcquire::Lead(guard) => Some(guard),
+                SingleFlightAcquire::Bypass => None,
+            }
+        };
+
+        let raw_fd = self.file.as_raw_fd();
+        let mut lease = self.acquire_worker()?;
+        let worker = lease.get_mut();
+        let dio_align = self.dio_align;
+        let use_fixed_fd = worker.use_fixed_fd;
+        let use_fixed_buf = worker.use_fixed_buf;
+        let (pool_base, pool_len): (*mut DmaPage, usize) = {
+            let pool_box = worker.pool.as_mut().expect("active worker owns pool");
+            (pool_box.as_mut_ptr(), pool_box.len())
+        };
+        assert!(pool_len >= 1, "io_uring 1-page direct read needs >= 1 DMA slot");
+
+        let mut done_bytes = 0usize;
+        let mut unaligned_retries = 0u8;
+        let mut first_submit = true;
+        let outcome: Result<Arc<AlignedPage>, IoError> = loop {
+            {
+                assert!(
+                    done_bytes < PAGE_SIZE,
+                    "io_uring 1-page direct read out of fixed pool bounds"
+                );
+                // SAFETY: `pool_base` was derived from the heap-allocated `Box<[DmaPage]>` slab
+                // (within registered buffer 0) before any DMA was submitted; `done_bytes < PAGE_SIZE`
+                // and length `PAGE_SIZE - done_bytes` stay strictly within slot 0 until its CQE is
+                // reaped or leaked via `worker.retire_and_drain` on fatal error.
+                let ptr = unsafe { pool_base.cast::<u8>().add(done_bytes) };
+                let sqe = build_read_sqe(
+                    use_fixed_fd,
+                    use_fixed_buf,
+                    raw_fd,
+                    ptr,
+                    (PAGE_SIZE - done_bytes) as u32,
+                    start_offset + done_bytes as u64,
+                    0,
+                );
+                let mut sq = worker.ring.submission();
+                unsafe {
+                    sq.push(&sqe).expect("SQ capacity >= 1");
+                }
+            }
+            self.telemetry
+                .uring_sqes_submitted
+                .fetch_add(1, Ordering::Relaxed);
+            if use_fixed_buf {
+                self.telemetry
+                    .uring_fixed_sqes
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+
+            let mut queued_sqes = 1usize;
+            let mut accepted_in_flight = 0usize;
+            let mut cqe_res: Option<i32> = None;
+            while queued_sqes + accepted_in_flight > 0 {
+                match submit_and_wait_retry(
+                    &mut worker.ring,
+                    1,
+                    &self.telemetry,
+                    !first_submit,
+                ) {
+                    Ok(submitted) => {
+                        let newly_accepted = submitted.min(queued_sqes);
+                        queued_sqes -= newly_accepted;
+                        accepted_in_flight += newly_accepted;
+                    }
+                    Err(e) => {
+                        worker.retire_and_drain(accepted_in_flight, queued_sqes);
+                        return Err(e);
+                    }
+                }
+                first_submit = false;
+                let mut cq = worker.ring.completion();
+                if let Some(cqe) = cq.next() {
+                    accepted_in_flight = accepted_in_flight.saturating_sub(1);
+                    cqe_res = Some(cqe.result());
+                }
+            }
+
+            let res = cqe_res.expect("1-page io_uring submission produced 1 CQE");
+            if res < 0 {
+                let errno = -res;
+                if errno == 4 || errno == 11 {
+                    continue;
+                }
+                break Err(IoError::Os(io::Error::from_raw_os_error(errno)));
+            } else if res == 0 {
+                break Err(IoError::UnexpectedEof {
+                    page_id: pid,
+                    got: done_bytes,
+                });
+            } else {
+                done_bytes += res as usize;
+                if done_bytes >= PAGE_SIZE {
+                    // SAFETY: The single-page CQE has been reaped (`accepted_in_flight == 0`) so
+                    // kernel DMA into slot 0 has completed; `pool_base` points to valid slot 0.
+                    let slot0 = unsafe { &*pool_base };
+                    let page = materialize_page_from_slab(slot0, frame_pool);
+                    self.telemetry.read_pages_completed.inc();
+                    self.telemetry.read_bytes.add(PAGE_SIZE as u64);
+                    break Ok(page);
+                }
+                if !done_bytes.is_multiple_of(dio_align) {
+                    if unaligned_retries >= 1 {
+                        break Err(IoError::UnexpectedEof {
+                            page_id: pid,
+                            got: done_bytes,
+                        });
+                    }
+                    unaligned_retries += 1;
+                    done_bytes = 0;
+                }
+            }
+        };
+
+        if let Some(ref mut guard) = flight_guard {
+            guard.resolve(&outcome);
+        }
+        Ok(outcome)
+    }
+
+    #[allow(unsafe_code)]
+    fn read_pages_impl<const PROGRESSIVE: bool>(
+        &self,
+        ids: &[PageId],
+        mut on_page: impl FnMut(usize, Result<Arc<AlignedPage>, IoError>),
+    ) -> Result<(), IoError> {
         self.telemetry.read_calls.inc();
         self.telemetry.read_pages_requested.add(ids.len() as u64);
 
         if ids.is_empty() {
-            return Ok(ReadBatch {
-                outcomes: Vec::new(),
-            });
+            return Ok(());
         }
 
         let frame_pool_guard = self.frame_pool.load();
@@ -848,414 +1172,282 @@ impl PageStore for IoUringDirectStore {
         // memcpy, and lazy per-thread ring setup while keeping batched `io_uring` `ReadFixed`
         // for all multi-page (`len >= 2`) and `O_DIRECT` reads.
         if !self.direct_io && ids.len() == 1 {
-            let pid = ids[0];
-            let outcome = match page_offset(pid) {
-                Err(e) => Err(e),
-                Ok(off) => {
-                    let mut buf = frame_pool
-                        .and_then(|p| p.pop())
-                        .unwrap_or_else(|| Arc::new(AlignedPage::zeroed()));
-                    let slice = Arc::get_mut(&mut buf).expect("unique page buffer");
-                    let mut done = 0usize;
-                    let mut err_out: Option<IoError> = None;
-                    while done < PAGE_SIZE {
-                        match self.file.read_at(&mut slice.0[done..], off + done as u64) {
-                            Ok(0) => {
-                                err_out = Some(IoError::UnexpectedEof {
-                                    page_id: pid,
-                                    got: done,
-                                });
-                                break;
-                            }
-                            Ok(n) => done += n,
-                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                            Err(e) => {
-                                err_out = Some(IoError::Os(e));
-                                break;
-                            }
-                        }
-                    }
-                    match err_out {
-                        Some(e) => {
-                            if let Some(pool) = frame_pool {
-                                pool.push(buf);
-                            }
-                            Err(e)
-                        }
-                        None => {
-                            self.telemetry.read_pages_completed.inc();
-                            self.telemetry.read_bytes.add(PAGE_SIZE as u64);
-                            Ok(buf)
-                        }
-                    }
-                }
-            };
-            return Ok(ReadBatch {
-                outcomes: vec![outcome],
-            });
+            let outcome = self.read_single_buffered_page(ids[0], frame_pool);
+            on_page(0, outcome);
+            return Ok(());
         }
 
-        // Milestone 58-C4: Zero-intermediate-`Vec`-alloc single-page `O_DIRECT` fast path!
-        // Uses slot 0 of the worker's registered DMA slab directly without allocating
-        // `chunk_outcomes`, `all_outcomes`, or populating `runs`/`resubs`/`split_runs`.
+        // Milestone 58-C4: Zero-intermediate-`Vec`-alloc single-page `O_DIRECT` fast path with
+        // zero-alloc uncontended singleflight coalescing!
         if self.direct_io && ids.len() == 1 {
-            let pid = ids[0];
-            let start_offset = match page_offset(pid) {
-                Ok(off) => off,
-                Err(e) => {
-                    return Ok(ReadBatch {
-                        outcomes: vec![Err(e)],
-                    });
-                }
-            };
+            let outcome = self.read_single_direct_page(ids[0], frame_pool)?;
+            on_page(0, outcome);
+            return Ok(());
+        }
+
+        // Partition into ring-capacity-bounded chunks so multi-chunk streaming batches NEVER
+        // register chunk `k+1` leaders in `InFlightPageTable` before chunk `k`'s callbacks finish.
+        let max_chunk = self.queue_depth.max(64).next_power_of_two().min(4096);
+        let mut base_idx = 0usize;
+        for id_chunk in ids.chunks(max_chunk) {
+            self.read_pages_chunk::<PROGRESSIVE>(id_chunk, base_idx, frame_pool, &mut on_page)?;
+            base_idx += id_chunk.len();
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn read_pages_chunk<const PROGRESSIVE: bool>(
+        &self,
+        ids: &[PageId],
+        base_idx: usize,
+        frame_pool: Option<&PageFramePool>,
+        on_page: &mut impl FnMut(usize, Result<Arc<AlignedPage>, IoError>),
+    ) -> Result<(), IoError> {
+        // Phase 1: Partition `ids` via sharded singleflight table (zero `WaiterSlot` alloc on
+        // uncontended reads; deduplicates intra-batch duplicates and coalesces cross-caller
+        // in-flight reads while respecting `write_epoch`). If invoked re-entrantly from inside a
+        // streaming `on_page` callback on the same thread, bypass singleflight to avoid self-wait.
+        let fast_wakeup = PROGRESSIVE || ids.len() <= 8;
+        let mut plan = if in_streaming_callback() {
+            self.inflight.acquire_batch_bypass(ids)
+        } else {
+            self.inflight.acquire_batch(ids, fast_wakeup)
+        };
+        if !plan.waiters.is_empty() {
+            self.telemetry
+                .singleflight_coalesced_reads
+                .add(plan.waiters.len() as u64);
+        }
+        if !plan.intra_dups.is_empty() {
+            plan.intra_dups.sort_unstable_by_key(|&(l, _)| l);
+        }
+
+        // Phase 2: Execute ALL owned leader pages BEFORE dropping `WorkerLease` and BEFORE
+        // awaiting any external `waiters` (strict deadlock-freedom invariant!).
+        if !plan.leaders.is_empty() {
             let raw_fd = self.file.as_raw_fd();
             let mut lease = self.acquire_worker()?;
             let worker = lease.get_mut();
+            let cap = worker.capacity();
             let dio_align = self.dio_align;
             let use_fixed_fd = worker.use_fixed_fd;
             let use_fixed_buf = worker.use_fixed_buf;
+            let chunk_cap = plan.leaders.len().min(cap);
+            let mut ready: Vec<(usize, Result<Arc<AlignedPage>, IoError>)> =
+                Vec::with_capacity(chunk_cap);
+            let mut chunk_resolved: Vec<bool> = Vec::with_capacity(chunk_cap);
 
-            let mut done_bytes = 0usize;
-            let mut unaligned_retries = 0u8;
-            let mut first_submit = true;
-            let outcome: Result<Arc<AlignedPage>, IoError> = loop {
-                {
-                    let UringWorker { ring, pool, .. } = worker;
-                    let pool_slice = pool.as_mut().expect("active worker owns pool");
-                    assert!(
-                        !pool_slice.is_empty() && done_bytes < PAGE_SIZE,
-                        "io_uring 1-page direct read out of fixed pool bounds"
-                    );
-                    // SAFETY: pointer is derived from slot 0 of `pool_slice` (within registered
-                    // buffer 0) with `done_bytes < PAGE_SIZE` and remaining length
-                    // `PAGE_SIZE - done_bytes`, staying pinned until its CQE is reaped or leaked
-                    // via `worker.retire_and_drain` on fatal error.
-                    let ptr = unsafe { pool_slice.as_mut_ptr().cast::<u8>().add(done_bytes) };
-                    let sqe = build_read_sqe(
-                        use_fixed_fd,
-                        use_fixed_buf,
-                        raw_fd,
-                        ptr,
-                        (PAGE_SIZE - done_bytes) as u32,
-                        start_offset + done_bytes as u64,
-                        0,
-                    );
-                    let mut sq = ring.submission();
-                    unsafe {
-                        sq.push(&sqe).expect("SQ capacity >= 1");
-                    }
-                }
-                self.telemetry
-                    .uring_sqes_submitted
-                    .fetch_add(1, Ordering::Relaxed);
-                if use_fixed_buf {
-                    self.telemetry
-                        .uring_fixed_sqes
-                        .fetch_add(1, Ordering::Relaxed);
-                }
+            let mut leader_base = 0usize;
+            'chunks: while leader_base < plan.leaders.len() {
+                let leader_end = (leader_base + cap).min(plan.leaders.len());
+                let chunk = &plan.leaders[leader_base..leader_end];
+                let n = chunk.len();
+                chunk_resolved.clear();
+                chunk_resolved.resize(n, false);
 
-                let mut queued_sqes = 1usize;
-                let mut accepted_in_flight = 0usize;
-                let mut cqe_res: Option<i32> = None;
-                while queued_sqes + accepted_in_flight > 0 {
-                    match submit_and_wait_retry(
-                        &mut worker.ring,
-                        1,
-                        &self.telemetry,
-                        !first_submit,
-                    ) {
-                        Ok(submitted) => {
-                            let newly_accepted = submitted.min(queued_sqes);
-                            queued_sqes -= newly_accepted;
-                            accepted_in_flight += newly_accepted;
-                        }
-                        Err(e) => {
-                            worker.retire_and_drain(accepted_in_flight);
-                            return Err(e);
-                        }
-                    }
-                    first_submit = false;
-                    let mut cq = worker.ring.completion();
-                    if let Some(cqe) = cq.next() {
-                        accepted_in_flight = accepted_in_flight.saturating_sub(1);
-                        cqe_res = Some(cqe.result());
-                    }
-                }
-
-                let res = cqe_res.expect("1-page io_uring submission produced 1 CQE");
-                if res < 0 {
-                    let errno = -res;
-                    if errno == 4 || errno == 11 {
-                        continue;
-                    }
-                    break Err(IoError::Os(io::Error::from_raw_os_error(errno)));
-                } else if res == 0 {
-                    break Err(IoError::UnexpectedEof {
-                        page_id: pid,
-                        got: done_bytes,
-                    });
-                } else {
-                    done_bytes += res as usize;
-                    if done_bytes >= PAGE_SIZE {
-                        let pool_slice = worker.pool.as_ref().expect("active worker owns pool");
-                        let page = materialize_page_from_slab(&pool_slice[0], frame_pool);
-                        self.telemetry.read_pages_completed.inc();
-                        self.telemetry.read_bytes.add(PAGE_SIZE as u64);
-                        break Ok(page);
-                    }
-                    if !done_bytes.is_multiple_of(dio_align) {
-                        if unaligned_retries >= 1 {
-                            break Err(IoError::UnexpectedEof {
-                                page_id: pid,
-                                got: done_bytes,
-                            });
-                        }
-                        unaligned_retries += 1;
-                        done_bytes = 0;
-                    }
-                }
-            };
-            return Ok(ReadBatch {
-                outcomes: vec![outcome],
-            });
-        }
-
-        let raw_fd = self.file.as_raw_fd();
-        let mut lease = self.acquire_worker()?;
-        let worker = lease.get_mut();
-        let cap = worker.capacity();
-        let dio_align = self.dio_align;
-        let use_fixed_fd = worker.use_fixed_fd;
-        let use_fixed_buf = worker.use_fixed_buf;
-        let mut all_outcomes: Vec<Result<Arc<AlignedPage>, IoError>> =
-            Vec::with_capacity(ids.len());
-
-        for chunk in ids.chunks(cap) {
-            let n = chunk.len();
-            let mut chunk_outcomes: Vec<Option<Result<Arc<AlignedPage>, IoError>>> =
-                (0..n).map(|_| None).collect();
-
-            // Coalesce strictly ascending contiguous page runs (up to 128 KiB) into single SQEs.
-            // Reverse or scattered runs remain 1 page per SQE, preserving exact per-page order.
-            worker.runs.clear();
-            let mut slot = 0usize;
-            while slot < n {
-                match page_offset(chunk[slot]) {
-                    Err(e) => {
-                        chunk_outcomes[slot] = Some(Err(e));
-                        slot += 1;
-                    }
-                    Ok(start_offset) => {
-                        let mut count = 1usize;
-                        while slot + count < n && count < MAX_COALESCE_PAGES {
-                            let prev = chunk[slot + count - 1];
-                            let next = chunk[slot + count];
-                            if next == prev.wrapping_add(1) && page_offset(next).is_ok() {
-                                count += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        if count > 1 {
-                            self.telemetry
-                                .uring_coalesced_pages
-                                .fetch_add((count - 1) as u64, Ordering::Relaxed);
-                        }
-                        worker.runs.push(IoRun {
-                            start_slot: slot,
-                            count,
-                            start_offset,
-                            done_bytes: 0,
-                            unaligned_retries: 0,
-                        });
-                        slot += count;
-                    }
-                }
-            }
-
-            let mut queued_sqes = 0usize;
-            let mut accepted_in_flight = 0usize;
-
-            // 1. Enqueue all READ / ReadFixed SQEs for this chunk.
-            if !worker.runs.is_empty() {
-                let UringWorker {
-                    ring, pool, runs, ..
-                } = worker;
-                let pool_slice = pool.as_mut().expect("active worker owns pool");
-                let mut sq = ring.submission();
-                for (run_idx, run) in runs.iter().enumerate() {
-                    let byte_off = run.start_slot * PAGE_SIZE;
-                    let len = run.count * PAGE_SIZE;
-                    assert!(
-                        byte_off + len <= pool_slice.len() * PAGE_SIZE,
-                        "io_uring read run out of fixed pool bounds"
-                    );
-                    // SAFETY: pointer is derived from the full contiguous `pool_slice` allocation
-                    // (preserving full-pool provenance across coalesced multi-page runs!) and stays
-                    // pinned within registered buffer 0 until its CQE is reaped or leaked.
-                    let ptr = unsafe { pool_slice.as_mut_ptr().cast::<u8>().add(byte_off) };
-                    let sqe = build_read_sqe(
-                        use_fixed_fd,
-                        use_fixed_buf,
-                        raw_fd,
-                        ptr,
-                        len as u32,
-                        run.start_offset,
-                        run_idx as u64,
-                    );
-                    unsafe {
-                        sq.push(&sqe).expect("SQ capacity >= runs len");
-                    }
-                    queued_sqes += 1;
-                }
-            }
-
-            if queued_sqes > 0 {
-                self.telemetry
-                    .uring_sqes_submitted
-                    .fetch_add(queued_sqes as u64, Ordering::Relaxed);
-                if use_fixed_buf {
-                    self.telemetry
-                        .uring_fixed_sqes
-                        .fetch_add(queued_sqes as u64, Ordering::Relaxed);
-                }
-
-                // 2. Single `io_uring_enter` to submit and wait for all pending reads.
-                let mut first_submit = true;
-                let mut fatal_err: Option<IoError> = None;
-                while queued_sqes + accepted_in_flight > 0 {
-                    let want = queued_sqes + accepted_in_flight;
-                    match submit_and_wait_retry(
-                        &mut worker.ring,
-                        want,
-                        &self.telemetry,
-                        !first_submit,
-                    ) {
-                        Ok(submitted) => {
-                            let newly_accepted = submitted.min(queued_sqes);
-                            queued_sqes -= newly_accepted;
-                            accepted_in_flight += newly_accepted;
-                        }
-                        Err(e) => {
-                            worker.retire_and_drain(accepted_in_flight);
-                            fatal_err = Some(e);
+                // Coalesce strictly ascending contiguous page runs (up to 128 KiB) into single
+                // SQEs. Reverse or scattered runs remain 1 page per SQE, preserving exact order.
+                worker.runs.clear();
+                let mut slot = 0usize;
+                while slot < n {
+                    let start_offset =
+                        page_offset(chunk[slot].0).expect("validated during acquire_batch");
+                    let mut count = 1usize;
+                    while slot + count < n && count < MAX_COALESCE_PAGES {
+                        let prev = chunk[slot + count - 1].0;
+                        let next = chunk[slot + count].0;
+                        if next == prev.wrapping_add(1) {
+                            count += 1;
+                        } else {
                             break;
                         }
                     }
-                    first_submit = false;
+                    if count > 1 {
+                        self.telemetry
+                            .uring_coalesced_pages
+                            .fetch_add((count - 1) as u64, Ordering::Relaxed);
+                    }
+                    worker.runs.push(IoRun {
+                        start_slot: slot,
+                        count,
+                        start_offset,
+                        done_bytes: 0,
+                        unaligned_retries: 0,
+                    });
+                    slot += count;
+                }
 
-                    worker.resubs.clear();
-                    worker.split_runs.clear();
-                    {
-                        let UringWorker {
-                            ring,
-                            pool,
-                            runs,
-                            resubs,
-                            split_runs,
-                            ..
-                        } = worker;
-                        let pool_slice = pool.as_mut().expect("active worker owns pool");
-                        let mut cq = ring.completion();
-                        for cqe in &mut cq {
-                            let run_idx = cqe.user_data() as usize;
-                            let res = cqe.result();
-                            accepted_in_flight = accepted_in_flight.saturating_sub(1);
+                let mut queued_sqes = 0usize;
 
-                            let run = &mut runs[run_idx];
-                            let target_bytes = run.count * PAGE_SIZE;
+                // Derive ONE raw base pointer to the worker's heap-allocated DMA slab BEFORE
+                // submitting any SQEs so subsequent CQE reads and progressive retry submissions
+                // NEVER construct a whole-slice `&[DmaPage]`/`&mut [DmaPage]` borrow overlapping
+                // still-in-flight kernel DMA slots!
+                let (pool_base, pool_len): (*mut DmaPage, usize) = {
+                    let pool_box = worker.pool.as_mut().expect("active worker owns pool");
+                    (pool_box.as_mut_ptr(), pool_box.len())
+                };
+                let pool_bytes = pool_len * PAGE_SIZE;
 
-                            if res < 0 {
-                                let errno = -res;
-                                if errno == 4 || errno == 11 {
-                                    resubs.push(run_idx);
-                                } else if run.count > 1 {
-                                    // Split failed multi-page run into 1-page runs for exact
-                                    // per-page error isolation.
-                                    for k in 0..run.count {
-                                        let s = run.start_slot + k;
-                                        if chunk_outcomes[s].is_none() {
-                                            split_runs.push(IoRun {
-                                                start_slot: s,
-                                                count: 1,
-                                                start_offset: run.start_offset
-                                                    + (k * PAGE_SIZE) as u64,
-                                                done_bytes: 0,
-                                                unaligned_retries: 0,
-                                            });
-                                        }
-                                    }
-                                } else {
-                                    chunk_outcomes[run.start_slot] =
-                                        Some(Err(IoError::Os(io::Error::from_raw_os_error(errno))));
+                // 1. Enqueue all READ / ReadFixed SQEs for this chunk.
+                if !worker.runs.is_empty() {
+                    let UringWorker { ring, runs, .. } = worker;
+                    let mut sq = ring.submission();
+                    for (run_idx, run) in runs.iter().enumerate() {
+                        let byte_off = run.start_slot * PAGE_SIZE;
+                        let len = run.count * PAGE_SIZE;
+                        assert!(
+                            byte_off + len <= pool_bytes,
+                            "io_uring read run out of fixed pool bounds"
+                        );
+                        // SAFETY: `pool_base` is derived from the full contiguous `Box<[DmaPage]>`
+                        // slab before any DMA starts (`byte_off + len <= pool_bytes`), and stays
+                        // pinned in registered buffer 0 until all CQEs are reaped or leaked via
+                        // `ReapGuard` / `retire_and_drain`.
+                        let ptr = unsafe { pool_base.cast::<u8>().add(byte_off) };
+                        let sqe = build_read_sqe(
+                            use_fixed_fd,
+                            use_fixed_buf,
+                            raw_fd,
+                            ptr,
+                            len as u32,
+                            run.start_offset,
+                            run_idx as u64,
+                        );
+                        unsafe {
+                            sq.push(&sqe).expect("SQ capacity >= runs len");
+                        }
+                        queued_sqes += 1;
+                    }
+                }
+
+                if queued_sqes > 0 {
+                    self.telemetry
+                        .uring_sqes_submitted
+                        .fetch_add(queued_sqes as u64, Ordering::Relaxed);
+                    if use_fixed_buf {
+                        self.telemetry
+                            .uring_fixed_sqes
+                            .fetch_add(queued_sqes as u64, Ordering::Relaxed);
+                    }
+
+                    let mut reap_guard = ReapGuard {
+                        worker,
+                        queued_sqes,
+                        accepted_in_flight: 0,
+                    };
+                    let initial_runs = reap_guard.queued_sqes;
+                    // Progressive reaping pays off when a chunk has enough concurrent runs to
+                    // overlap CPU verification/decoding with NVMe tail latency AND wake
+                    // singleflight waiters immediately; tiny batches (< 4 runs) complete in 1
+                    // `io_uring_enter` with zero extra syscalls.
+                    let progressive_chunk = PROGRESSIVE && initial_runs >= 4;
+                    let mut first_submit = true;
+                    let mut fatal_err: Option<IoError> = None;
+
+                    // 2. Submit & reap:
+                    // - `progressive_chunk = false`: 1 `io_uring_enter` waiting for all runs.
+                    // - `progressive_chunk = true`: submit all SQEs and wake as soon as `>= 1`
+                    //   CQE completes, draining ALL ready CQEs to immediately wake singleflight
+                    //   waiters and overlap CPU CRC32C/decode/admission with NVMe tail latency!
+                    while reap_guard.queued_sqes + reap_guard.accepted_in_flight > 0 {
+                        let remaining = reap_guard.queued_sqes + reap_guard.accepted_in_flight;
+                        let need_enter = if reap_guard.queued_sqes > 0 || !progressive_chunk {
+                            true
+                        } else {
+                            let mut cq = reap_guard.worker.ring.completion();
+                            cq.sync();
+                            cq.is_empty()
+                        };
+                        if need_enter {
+                            let want = if progressive_chunk { 1 } else { remaining };
+                            match submit_and_wait_retry(
+                                &mut reap_guard.worker.ring,
+                                want,
+                                &self.telemetry,
+                                !first_submit,
+                            ) {
+                                Ok(submitted) => {
+                                    let newly_accepted = submitted.min(reap_guard.queued_sqes);
+                                    reap_guard.queued_sqes -= newly_accepted;
+                                    reap_guard.accepted_in_flight += newly_accepted;
                                 }
-                            } else if res == 0 {
-                                if run.count > 1 {
-                                    let full_pages = run.done_bytes / PAGE_SIZE;
-                                    for k in 0..full_pages {
-                                        let s = run.start_slot + k;
-                                        if chunk_outcomes[s].is_none() {
-                                            chunk_outcomes[s] = Some(Ok(
-                                                materialize_page_from_slab(
-                                                    &pool_slice[s],
-                                                    frame_pool,
-                                                ),
-                                            ));
-                                            self.telemetry.read_pages_completed.inc();
-                                            self.telemetry.read_bytes.add(PAGE_SIZE as u64);
-                                        }
-                                    }
-                                    for k in full_pages..run.count {
-                                        let s = run.start_slot + k;
-                                        if chunk_outcomes[s].is_none() {
-                                            let got = if k == full_pages {
-                                                run.done_bytes % PAGE_SIZE
-                                            } else {
-                                                0
-                                            };
-                                            chunk_outcomes[s] =
-                                                Some(Err(IoError::UnexpectedEof {
-                                                    page_id: chunk[s],
-                                                    got,
-                                                }));
-                                        }
-                                    }
-                                } else {
-                                    chunk_outcomes[run.start_slot] =
-                                        Some(Err(IoError::UnexpectedEof {
-                                            page_id: chunk[run.start_slot],
-                                            got: run.done_bytes,
-                                        }));
+                                Err(e) => {
+                                    reap_guard.retire_now();
+                                    fatal_err = Some(e);
+                                    break;
                                 }
-                            } else {
-                                run.done_bytes += res as usize;
-                                if run.done_bytes >= target_bytes {
-                                    for k in 0..run.count {
-                                        let s = run.start_slot + k;
-                                        if chunk_outcomes[s].is_none() {
-                                            chunk_outcomes[s] = Some(Ok(
-                                                materialize_page_from_slab(
-                                                    &pool_slice[s],
-                                                    frame_pool,
-                                                ),
-                                            ));
+                            }
+                            first_submit = false;
+                        }
+
+                        ready.clear();
+                        reap_guard.worker.resubs.clear();
+                        reap_guard.worker.split_runs.clear();
+                        {
+                            let UringWorker {
+                                ring,
+                                runs,
+                                resubs,
+                                split_runs,
+                                ..
+                            } = reap_guard.worker;
+                            let mut cq = ring.completion();
+                            for cqe in &mut cq {
+                                let run_idx = cqe.user_data() as usize;
+                                let res = cqe.result();
+                                reap_guard.accepted_in_flight =
+                                    reap_guard.accepted_in_flight.saturating_sub(1);
+
+                                let run = &mut runs[run_idx];
+                                let target_bytes = run.count * PAGE_SIZE;
+
+                                if res < 0 {
+                                    let errno = -res;
+                                    if errno == 4 || errno == 11 {
+                                        resubs.push(run_idx);
+                                    } else if run.count > 1 {
+                                        // Split failed multi-page run into 1-page runs for exact
+                                        // per-page error isolation.
+                                        for k in 0..run.count {
+                                            let s = run.start_slot + k;
+                                            if !chunk_resolved[s] {
+                                                split_runs.push(IoRun {
+                                                    start_slot: s,
+                                                    count: 1,
+                                                    start_offset: run.start_offset
+                                                        + (k * PAGE_SIZE) as u64,
+                                                    done_bytes: 0,
+                                                    unaligned_retries: 0,
+                                                });
+                                            }
                                         }
+                                    } else if !chunk_resolved[run.start_slot] {
+                                        chunk_resolved[run.start_slot] = true;
+                                        ready.push((
+                                            run.start_slot,
+                                            Err(IoError::Os(io::Error::from_raw_os_error(errno))),
+                                        ));
                                     }
-                                    self.telemetry
-                                        .read_pages_completed
-                                        .add(run.count as u64);
-                                    self.telemetry.read_bytes.add(target_bytes as u64);
-                                } else if !run.done_bytes.is_multiple_of(dio_align) {
-                                    if run.unaligned_retries >= 1 {
+                                } else if res == 0 {
+                                    if run.count > 1 {
                                         let full_pages = run.done_bytes / PAGE_SIZE;
                                         for k in 0..full_pages {
                                             let s = run.start_slot + k;
-                                            if chunk_outcomes[s].is_none() {
-                                                chunk_outcomes[s] = Some(Ok(
-                                                    materialize_page_from_slab(
-                                                        &pool_slice[s],
-                                                        frame_pool,
-                                                    ),
+                                            if !chunk_resolved[s] {
+                                                chunk_resolved[s] = true;
+                                                debug_assert!(s < pool_len);
+                                                // SAFETY: CQE for this run has been reaped so slot
+                                                // `s` is quiescent and disjoint from all remaining
+                                                // in-flight DMA slots; accessing via `pool_base`
+                                                // avoids constructing a whole-slab reference.
+                                                let slot_ref = unsafe { &*pool_base.add(s) };
+                                                ready.push((
+                                                    s,
+                                                    Ok(materialize_page_from_slab(
+                                                        slot_ref, frame_pool,
+                                                    )),
                                                 ));
                                                 self.telemetry.read_pages_completed.inc();
                                                 self.telemetry.read_bytes.add(PAGE_SIZE as u64);
@@ -1263,150 +1455,338 @@ impl PageStore for IoUringDirectStore {
                                         }
                                         for k in full_pages..run.count {
                                             let s = run.start_slot + k;
-                                            if chunk_outcomes[s].is_none() {
+                                            if !chunk_resolved[s] {
                                                 let got = if k == full_pages {
                                                     run.done_bytes % PAGE_SIZE
                                                 } else {
                                                     0
                                                 };
-                                                chunk_outcomes[s] =
-                                                    Some(Err(IoError::UnexpectedEof {
-                                                        page_id: chunk[s],
+                                                chunk_resolved[s] = true;
+                                                ready.push((
+                                                    s,
+                                                    Err(IoError::UnexpectedEof {
+                                                        page_id: chunk[s].0,
                                                         got,
-                                                    }));
+                                                    }),
+                                                ));
                                             }
                                         }
-                                    } else {
-                                        run.unaligned_retries += 1;
-                                        run.done_bytes = 0;
-                                        resubs.push(run_idx);
+                                    } else if !chunk_resolved[run.start_slot] {
+                                        chunk_resolved[run.start_slot] = true;
+                                        ready.push((
+                                            run.start_slot,
+                                            Err(IoError::UnexpectedEof {
+                                                page_id: chunk[run.start_slot].0,
+                                                got: run.done_bytes,
+                                            }),
+                                        ));
                                     }
                                 } else {
-                                    resubs.push(run_idx);
+                                    run.done_bytes += res as usize;
+                                    if run.done_bytes >= target_bytes {
+                                        let mut newly_completed = 0u64;
+                                        for k in 0..run.count {
+                                            let s = run.start_slot + k;
+                                            if !chunk_resolved[s] {
+                                                chunk_resolved[s] = true;
+                                                debug_assert!(s < pool_len);
+                                                // SAFETY: CQE for this run has been reaped so slot
+                                                // `s` is quiescent and disjoint from all remaining
+                                                // in-flight DMA slots.
+                                                let slot_ref = unsafe { &*pool_base.add(s) };
+                                                ready.push((
+                                                    s,
+                                                    Ok(materialize_page_from_slab(
+                                                        slot_ref, frame_pool,
+                                                    )),
+                                                ));
+                                                newly_completed += 1;
+                                            }
+                                        }
+                                        if newly_completed > 0 {
+                                            self.telemetry
+                                                .read_pages_completed
+                                                .add(newly_completed);
+                                            self.telemetry
+                                                .read_bytes
+                                                .add(newly_completed * PAGE_SIZE as u64);
+                                        }
+                                    } else if !run.done_bytes.is_multiple_of(dio_align) {
+                                        if run.unaligned_retries >= 1 {
+                                            let full_pages = run.done_bytes / PAGE_SIZE;
+                                            for k in 0..full_pages {
+                                                let s = run.start_slot + k;
+                                                if !chunk_resolved[s] {
+                                                    chunk_resolved[s] = true;
+                                                    debug_assert!(s < pool_len);
+                                                    // SAFETY: CQE for this run has been reaped so
+                                                    // slot `s` is quiescent and disjoint from all
+                                                    // remaining in-flight DMA slots.
+                                                    let slot_ref = unsafe { &*pool_base.add(s) };
+                                                    ready.push((
+                                                        s,
+                                                        Ok(materialize_page_from_slab(
+                                                            slot_ref, frame_pool,
+                                                        )),
+                                                    ));
+                                                    self.telemetry.read_pages_completed.inc();
+                                                    self.telemetry.read_bytes.add(PAGE_SIZE as u64);
+                                                }
+                                            }
+                                            for k in full_pages..run.count {
+                                                let s = run.start_slot + k;
+                                                if !chunk_resolved[s] {
+                                                    let got = if k == full_pages {
+                                                        run.done_bytes % PAGE_SIZE
+                                                    } else {
+                                                        0
+                                                    };
+                                                    chunk_resolved[s] = true;
+                                                    ready.push((
+                                                        s,
+                                                        Err(IoError::UnexpectedEof {
+                                                            page_id: chunk[s].0,
+                                                            got,
+                                                        }),
+                                                    ));
+                                                }
+                                            }
+                                        } else {
+                                            run.unaligned_retries += 1;
+                                            run.done_bytes = 0;
+                                            resubs.push(run_idx);
+                                        }
+                                    } else {
+                                        resubs.push(run_idx);
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    // Append any split runs to `worker.runs` and enqueue them alongside `resubs`.
-                    if !worker.split_runs.is_empty() {
-                        let UringWorker {
-                            runs,
-                            resubs,
-                            split_runs,
-                            ..
-                        } = worker;
-                        for sr in split_runs.drain(..) {
-                            let idx = runs.len();
-                            runs.push(sr);
-                            resubs.push(idx);
+                        // Append any split runs to `worker.runs` and enqueue alongside `resubs`.
+                        if !reap_guard.worker.split_runs.is_empty() {
+                            let UringWorker {
+                                runs,
+                                resubs,
+                                split_runs,
+                                ..
+                            } = reap_guard.worker;
+                            for sr in split_runs.drain(..) {
+                                let idx = runs.len();
+                                runs.push(sr);
+                                resubs.push(idx);
+                            }
                         }
-                    }
 
-                    if !worker.resubs.is_empty() {
-                        let added = worker.resubs.len();
-                        let mut resub_pos = 0usize;
-                        while resub_pos < added {
-                            let pushed_now = {
-                                let UringWorker {
-                                    ring,
-                                    pool,
-                                    runs,
-                                    resubs,
-                                    ..
-                                } = worker;
-                                let pool_slice = pool.as_mut().expect("active worker owns pool");
-                                let mut sq = ring.submission();
-                                let mut count = 0usize;
-                                while resub_pos < added && !sq.is_full() {
-                                    let run_idx = resubs[resub_pos];
-                                    resub_pos += 1;
-                                    let run = &runs[run_idx];
-                                    let done = run.done_bytes;
-                                    let rem = run.count * PAGE_SIZE - done;
-                                    let byte_off = run.start_slot * PAGE_SIZE + done;
-                                    assert!(
-                                        byte_off + rem <= pool_slice.len() * PAGE_SIZE,
-                                        "io_uring read resubmission out of fixed pool bounds"
-                                    );
-                                    // SAFETY: pointer is derived from the full contiguous
-                                    // `pool_slice` allocation (`byte_off + rem <= pool bytes`),
-                                    // aligned to `dio_align`, and stays pinned in buffer 0.
-                                    let ptr =
-                                        unsafe { pool_slice.as_mut_ptr().cast::<u8>().add(byte_off) };
-                                    let sqe = build_read_sqe(
-                                        use_fixed_fd,
-                                        use_fixed_buf,
-                                        raw_fd,
-                                        ptr,
-                                        rem as u32,
-                                        run.start_offset + done as u64,
-                                        run_idx as u64,
-                                    );
-                                    unsafe {
-                                        sq.push(&sqe).expect("SQ not full");
+                        if !reap_guard.worker.resubs.is_empty() {
+                            let added = reap_guard.worker.resubs.len();
+                            let mut resub_pos = 0usize;
+                            while resub_pos < added {
+                                let pushed_now = {
+                                    let UringWorker {
+                                        ring,
+                                        runs,
+                                        resubs,
+                                        ..
+                                    } = reap_guard.worker;
+                                    let mut sq = ring.submission();
+                                    let mut count = 0usize;
+                                    while resub_pos < added && !sq.is_full() {
+                                        let run_idx = resubs[resub_pos];
+                                        resub_pos += 1;
+                                        let run = &runs[run_idx];
+                                        let done = run.done_bytes;
+                                        let rem = run.count * PAGE_SIZE - done;
+                                        let byte_off = run.start_slot * PAGE_SIZE + done;
+                                        assert!(
+                                            byte_off + rem <= pool_bytes,
+                                            "io_uring read resubmission out of fixed pool bounds"
+                                        );
+                                        // SAFETY: derived from the single pre-submission
+                                        // `pool_base` raw pointer (`byte_off + rem <= pool_bytes`),
+                                        // aligned to `dio_align`, disjoint from all other in-flight
+                                        // slots, and never reborrowing the whole slab!
+                                        let ptr = unsafe { pool_base.cast::<u8>().add(byte_off) };
+                                        let sqe = build_read_sqe(
+                                            use_fixed_fd,
+                                            use_fixed_buf,
+                                            raw_fd,
+                                            ptr,
+                                            rem as u32,
+                                            run.start_offset + done as u64,
+                                            run_idx as u64,
+                                        );
+                                        unsafe {
+                                            sq.push(&sqe).expect("SQ not full");
+                                        }
+                                        count += 1;
                                     }
-                                    count += 1;
+                                    count
+                                };
+                                reap_guard.queued_sqes += pushed_now;
+                                if resub_pos < added {
+                                    // Flush full SQ cleanly before enqueueing remaining split runs.
+                                    match submit_and_wait_retry(
+                                        &mut reap_guard.worker.ring,
+                                        0,
+                                        &self.telemetry,
+                                        true,
+                                    ) {
+                                        Ok(submitted) => {
+                                            let newly_accepted =
+                                                submitted.min(reap_guard.queued_sqes);
+                                            reap_guard.queued_sqes -= newly_accepted;
+                                            reap_guard.accepted_in_flight += newly_accepted;
+                                        }
+                                        Err(e) => {
+                                            reap_guard.retire_now();
+                                            fatal_err = Some(e);
+                                            break;
+                                        }
+                                    }
                                 }
-                                count
-                            };
-                            queued_sqes += pushed_now;
-                            if resub_pos < added {
-                                // Flush full SQ cleanly before enqueueing remaining split runs.
+                            }
+                            self.telemetry
+                                .uring_sqes_submitted
+                                .fetch_add(added as u64, Ordering::Relaxed);
+                            if use_fixed_buf {
+                                self.telemetry
+                                    .uring_fixed_sqes
+                                    .fetch_add(added as u64, Ordering::Relaxed);
+                            }
+                            // In streaming mode, kick any queued retries to NVMe immediately
+                            // BEFORE running CPU-side `on_page` work so retries overlap too!
+                            if PROGRESSIVE
+                                && fatal_err.is_none()
+                                && reap_guard.queued_sqes > 0
+                                && !ready.is_empty()
+                            {
                                 match submit_and_wait_retry(
-                                    &mut worker.ring,
+                                    &mut reap_guard.worker.ring,
                                     0,
                                     &self.telemetry,
                                     true,
                                 ) {
                                     Ok(submitted) => {
-                                        let newly_accepted = submitted.min(queued_sqes);
-                                        queued_sqes -= newly_accepted;
-                                        accepted_in_flight += newly_accepted;
+                                        let newly_accepted = submitted.min(reap_guard.queued_sqes);
+                                        reap_guard.queued_sqes -= newly_accepted;
+                                        reap_guard.accepted_in_flight += newly_accepted;
                                     }
                                     Err(e) => {
-                                        worker.retire_and_drain(accepted_in_flight);
+                                        reap_guard.retire_now();
                                         fatal_err = Some(e);
-                                        break;
                                     }
                                 }
                             }
                         }
+
+                        // Wake any external singleflight waiters IMMEDIATELY for completed pages
+                        // BEFORE running our own `on_page` verification/decoding!
+                        for &(s, ref outcome) in &ready {
+                            plan.leader_guard.resolve(leader_base + s, outcome);
+                        }
+
+                        // Deliver ready pages to caller's `on_page` while remaining NVMe I/Os
+                        // remain in-flight! (`ReapGuard` + `BatchLeaderGuard` guarantee safety
+                        // even if `on_page` panics mid-batch; `CallbackDepthGuard` ensures any
+                        // re-entrant store read invoked by a public callback never deadlocks.)
+                        {
+                            let _cb_depth = CallbackDepthGuard::enter();
+                            for (s, outcome) in ready.drain(..) {
+                                let leader_idx = leader_base + s;
+                                let orig_idx = chunk[s].1;
+                                deliver_leader_outcome(
+                                    leader_idx,
+                                    orig_idx,
+                                    base_idx,
+                                    outcome,
+                                    &plan.intra_dups,
+                                    on_page,
+                                );
+                            }
+                        }
+
                         if fatal_err.is_some() {
                             break;
                         }
-                        self.telemetry
-                            .uring_sqes_submitted
-                            .fetch_add(added as u64, Ordering::Relaxed);
-                        if use_fixed_buf {
-                            self.telemetry
-                                .uring_fixed_sqes
-                                .fetch_add(added as u64, Ordering::Relaxed);
+                    }
+                    drop(reap_guard);
+
+                    if let Some(err) = fatal_err {
+                        let _cb_depth = CallbackDepthGuard::enter();
+                        for k in leader_base..plan.leaders.len() {
+                            if !plan.leader_guard.is_delivered(k) {
+                                let res: Result<Arc<AlignedPage>, IoError> = Err(err.clone_kind());
+                                plan.leader_guard.resolve(k, &res);
+                                let orig_idx = plan.leaders[k].1;
+                                deliver_leader_outcome(
+                                    k,
+                                    orig_idx,
+                                    base_idx,
+                                    res,
+                                    &plan.intra_dups,
+                                    on_page,
+                                );
+                            }
                         }
+                        break 'chunks;
                     }
                 }
 
-                if let Some(err) = fatal_err {
-                    for out in chunk_outcomes {
-                        all_outcomes.push(out.unwrap_or_else(|| Err(err.clone_kind())));
-                    }
-                    while all_outcomes.len() < ids.len() {
-                        all_outcomes.push(Err(err.clone_kind()));
-                    }
-                    return Ok(ReadBatch {
-                        outcomes: all_outcomes,
-                    });
-                }
+                leader_base = leader_end;
             }
+        } // `WorkerLease` dropped here; ALL owned leaders resolved & removed from `inflight`.
 
-            for out in chunk_outcomes {
-                all_outcomes.push(out.expect("every slot resolved"));
-            }
+        // Phase 3: Deliver immediate offset-overflow errors and await coalesced external waiters
+        // while holding NO `WorkerLease` and NO unresolved leader registrations!
+        for (orig_idx, err) in plan.immediate_errs {
+            on_page(base_idx + orig_idx, Err(err));
+        }
+        for (orig_idx, slot) in plan.waiters {
+            let outcome = slot.wait();
+            on_page(base_idx + orig_idx, outcome);
         }
 
+        Ok(())
+    }
+}
+
+impl PageStore for IoUringDirectStore {
+    fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
+        if ids.is_empty() {
+            self.telemetry.read_calls.inc();
+            return Ok(ReadBatch {
+                outcomes: Vec::new(),
+            });
+        }
+        if ids.len() == 1 {
+            let mut single: Option<Result<Arc<AlignedPage>, IoError>> = None;
+            self.read_pages_impl::<false>(ids, |_, res| {
+                single = Some(res);
+            })?;
+            return Ok(ReadBatch {
+                outcomes: vec![single.expect("single-page read resolved")],
+            });
+        }
+        let mut slots: Vec<Option<Result<Arc<AlignedPage>, IoError>>> =
+            (0..ids.len()).map(|_| None).collect();
+        self.read_pages_impl::<false>(ids, |idx, res| {
+            slots[idx] = Some(res);
+        })?;
         Ok(ReadBatch {
-            outcomes: all_outcomes,
+            outcomes: slots
+                .into_iter()
+                .map(|o| o.expect("every slot resolved"))
+                .collect(),
         })
+    }
+
+    fn read_pages_streaming(
+        &self,
+        ids: &[PageId],
+        on_page: &mut dyn FnMut(usize, Result<Arc<AlignedPage>, IoError>),
+    ) -> Result<(), IoError> {
+        self.read_pages_impl::<true>(ids, on_page)
     }
 
     #[allow(unsafe_code)]
@@ -1414,6 +1794,7 @@ impl PageStore for IoUringDirectStore {
         if pages.is_empty() {
             return Ok(());
         }
+        let _mut_guard = self.inflight.begin_mutation();
         self.telemetry.write_calls.fetch_add(1, Ordering::Relaxed);
 
         let raw_fd = self.file.as_raw_fd();
@@ -1469,23 +1850,26 @@ impl PageStore for IoUringDirectStore {
                 slot += count;
             }
 
+            let (pool_base, pool_len): (*const DmaPage, usize) = {
+                let pool_box = worker.pool.as_ref().expect("active worker owns pool");
+                (pool_box.as_ptr(), pool_box.len())
+            };
+            let pool_bytes = pool_len * PAGE_SIZE;
+
             {
-                let UringWorker {
-                    ring, pool, runs, ..
-                } = worker;
-                let pool_slice = pool.as_mut().expect("active worker owns pool");
+                let UringWorker { ring, runs, .. } = worker;
                 let mut sq = ring.submission();
                 for (run_idx, run) in runs.iter().enumerate() {
                     let byte_off = run.start_slot * PAGE_SIZE;
                     let len = run.count * PAGE_SIZE;
                     assert!(
-                        byte_off + len <= pool_slice.len() * PAGE_SIZE,
+                        byte_off + len <= pool_bytes,
                         "io_uring write run out of fixed pool bounds"
                     );
-                    // SAFETY: pointer is derived from the full contiguous `pool_slice` allocation
-                    // (preserving full-pool provenance across coalesced multi-page runs!) and stays
+                    // SAFETY: `pool_base` is derived from the full contiguous `Box<[DmaPage]>`
+                    // slab before any write DMA starts (`byte_off + len <= pool_bytes`) and stays
                     // pinned within registered buffer 0 until reaped or leaked.
-                    let ptr = unsafe { pool_slice.as_ptr().cast::<u8>().add(byte_off) };
+                    let ptr = unsafe { pool_base.cast::<u8>().add(byte_off) };
                     let sqe = build_write_sqe(
                         use_fixed_fd,
                         use_fixed_buf,
@@ -1526,7 +1910,7 @@ impl PageStore for IoUringDirectStore {
                         accepted_in_flight += newly_accepted;
                     }
                     Err(e) => {
-                        worker.retire_and_drain(accepted_in_flight);
+                        worker.retire_and_drain(accepted_in_flight, queued_sqes);
                         return Err(e);
                     }
                 }
@@ -1592,13 +1976,8 @@ impl PageStore for IoUringDirectStore {
                     while resub_pos < added {
                         let pushed_now = {
                             let UringWorker {
-                                ring,
-                                pool,
-                                runs,
-                                resubs,
-                                ..
+                                ring, runs, resubs, ..
                             } = worker;
-                            let pool_slice = pool.as_mut().expect("active worker owns pool");
                             let mut sq = ring.submission();
                             let mut count = 0usize;
                             while resub_pos < added && !sq.is_full() {
@@ -1609,13 +1988,13 @@ impl PageStore for IoUringDirectStore {
                                 let rem = run.count * PAGE_SIZE - done;
                                 let byte_off = run.start_slot * PAGE_SIZE + done;
                                 assert!(
-                                    byte_off + rem <= pool_slice.len() * PAGE_SIZE,
+                                    byte_off + rem <= pool_bytes,
                                     "io_uring write resubmission out of fixed pool bounds"
                                 );
-                                // SAFETY: pointer is derived from full contiguous `pool_slice`
-                                // (`byte_off + rem <= pool bytes`), aligned to `dio_align`, pinned.
-                                let ptr =
-                                    unsafe { pool_slice.as_ptr().cast::<u8>().add(byte_off) };
+                                // SAFETY: derived from the single pre-submission `pool_base` raw
+                                // pointer (`byte_off + rem <= pool_bytes`), aligned to `dio_align`,
+                                // without reborrowing `worker.pool` while writes are in flight.
+                                let ptr = unsafe { pool_base.cast::<u8>().add(byte_off) };
                                 let sqe = build_write_sqe(
                                     use_fixed_fd,
                                     use_fixed_buf,
@@ -1646,7 +2025,7 @@ impl PageStore for IoUringDirectStore {
                                     accepted_in_flight += newly_accepted;
                                 }
                                 Err(e) => {
-                                    worker.retire_and_drain(accepted_in_flight);
+                                    worker.retire_and_drain(accepted_in_flight, queued_sqes);
                                     return Err(e);
                                 }
                             }
@@ -1690,6 +2069,7 @@ impl PageStore for IoUringDirectStore {
 
     fn ensure_len(&self, pages: u64) -> Result<(), IoError> {
         let target = page_offset(pages)?;
+        let _mut_guard = self.inflight.begin_mutation();
         let prev = self.logical_len.load(Ordering::Acquire);
         ensure_file_len_preallocated(&self.file, target, &self.logical_len, &self.prealloc_len)?;
         if target > prev {
@@ -1702,6 +2082,7 @@ impl PageStore for IoUringDirectStore {
         let target = page_offset(pages)?;
         let cur = self.file.metadata()?.len();
         if cur > target {
+            let _mut_guard = self.inflight.begin_mutation();
             self.file.set_len(target)?;
             self.logical_len.store(target, Ordering::Release);
             self.prealloc_len.store(target, Ordering::Relaxed);
@@ -1865,5 +2246,98 @@ mod priority_tests {
             }
         });
         handle.join().unwrap();
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn retire_and_drain_accounts_for_both_accepted_and_queued_data_sqes() {
+        use super::{UringWorker, build_read_sqe};
+        use crate::page::PAGE_SIZE;
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retire_drain.dat");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.set_len((4 * PAGE_SIZE) as u64).unwrap();
+        let raw_fd = file.as_raw_fd();
+
+        // 1. accepted == 0, queued == 1: must mark retired without submitting the queued SQE.
+        {
+            let mut w = UringWorker::new(64, raw_fd, None).unwrap();
+            let base = w.pool.as_mut().unwrap().as_mut_ptr();
+            let sqe = build_read_sqe(
+                w.use_fixed_fd,
+                w.use_fixed_buf,
+                raw_fd,
+                base.cast::<u8>(),
+                PAGE_SIZE as u32,
+                0,
+                0,
+            );
+            unsafe {
+                w.ring.submission().push(&sqe).unwrap();
+            }
+            w.retire_and_drain(0, 1);
+            assert!(w.retired);
+            assert_eq!(w.unreaped_inflight, 0);
+            assert!(w.pool.is_some());
+            assert_eq!(
+                w.ring.submission().len(),
+                1,
+                "queued SQE must remain unsubmitted when accepted_in_flight == 0"
+            );
+        }
+
+        // 2. accepted == 1, queued == 1: submit 1 SQE without waiting, push a 2nd unsubmitted
+        //    SQE, then call `retire_and_drain(1, 1)` — BOTH must be accounted for and reaped!
+        {
+            let mut w = UringWorker::new(64, raw_fd, None).unwrap();
+            let base = w.pool.as_mut().unwrap().as_mut_ptr();
+            let sqe0 = build_read_sqe(
+                w.use_fixed_fd,
+                w.use_fixed_buf,
+                raw_fd,
+                base.cast::<u8>(),
+                PAGE_SIZE as u32,
+                0,
+                0,
+            );
+            unsafe {
+                w.ring.submission().push(&sqe0).unwrap();
+            }
+            let submitted = w.ring.submit().unwrap();
+            assert_eq!(submitted, 1);
+
+            let sqe1 = build_read_sqe(
+                w.use_fixed_fd,
+                w.use_fixed_buf,
+                raw_fd,
+                unsafe { base.cast::<u8>().add(PAGE_SIZE) },
+                PAGE_SIZE as u32,
+                PAGE_SIZE as u64,
+                1,
+            );
+            unsafe {
+                w.ring.submission().push(&sqe1).unwrap();
+            }
+
+            w.retire_and_drain(1, 1);
+            assert!(w.retired);
+            assert_eq!(
+                w.unreaped_inflight, 0,
+                "both accepted and newly-submitted queued data SQEs must be drained"
+            );
+            assert!(w.pool.is_some());
+            // Verify zero unconsumed data CQEs remain on the ring.
+            let mut cq = w.ring.completion();
+            cq.sync();
+            let leftover_data = cq.filter(|cqe| cqe.user_data() != u64::MAX).count();
+            assert_eq!(leftover_data, 0, "no unreaped data CQEs may remain");
+        }
     }
 }

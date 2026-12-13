@@ -52,7 +52,7 @@ use crate::leaf_dir::{
 };
 use crate::merkle_v2::{
     ADAPTIVE_STATE_SPLIT_THRESHOLD, ADAPTIVE_STORAGE_SPLIT_THRESHOLD, AccountProofV2,
-    DEFAULT_STATE_ANCHOR_DEPTH, MAX_ADAPTIVE_DEPTH, StorageBucketAuth, StorageProofV2,
+    DEFAULT_STATE_ANCHOR_DEPTH, MAX_ADAPTIVE_DEPTH, SmallRlp, StorageBucketAuth, StorageProofV2,
     SubtreeSummary, V2DeepAnchorStats, V2StateAnchorCache, V6_STATE_MAX_ADAPTIVE_DEPTH,
     V6_STATE_SPLIT_THRESHOLD, V6_STORAGE_MAX_ADAPTIVE_DEPTH, V6_STORAGE_SPLIT_THRESHOLD,
     bucket_index_from_path, build_mpt_proof_from_sorted_flat,
@@ -4171,6 +4171,83 @@ impl Database {
         )
     }
 
+    /// Bounded-memory streaming bulk loader for Format v6 (`FORMAT_MAJOR_V6 = 6`).
+    ///
+    /// Unlike [`Self::bulk_load_v6_streaming`], which requires callers to materialize every slot
+    /// of a contract in a `Vec<(SlotHash, U256)>`, this loader accepts a streaming sorted account
+    /// iterator and a slot-iterator opener `open_slots(account)`. Small contracts (up to 4,096
+    /// slots, capped at 65,536 cached slots per 3-nibble state bucket) are read in a single pass;
+    /// large contracts (e.g. WETH/USDT/Uniswap with millions of slots) are hashed with a constant
+    /// `O(64)`-frame streaming MPT + adaptive anchor builder and merge-streamed one slot at a time
+    /// without buffering their slots in RAM.
+    ///
+    /// If `expected_state_root` is `Some(expected)` and the reconstructed root differs, fails
+    /// with [`BulkError::StateRootMismatch`] BEFORE writing `RootPage` slot 0 so an invalid
+    /// staging file can never be mistaken for an initialized database.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bulk_load_v6_streaming_bounded<I, F, S, E>(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        expected_state_root: Option<H256>,
+        bulk_config: BulkConfig,
+        sorted_accounts: I,
+        open_slots: F,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        I: IntoIterator<Item = std::result::Result<(AccountHash, AccountState), E>>,
+        F: FnMut(AccountHash) -> std::result::Result<S, E>,
+        S: Iterator<Item = std::result::Result<(SlotHash, U256), E>>,
+        BulkError: From<E>,
+    {
+        let lease = StoreLease::try_acquire(store.instance_id())?;
+        if store.len_bytes()? > 0 {
+            return Err(DbError::AlreadyInitialized);
+        }
+
+        let num_buckets = 1usize << (DEFAULT_STATE_ANCHOR_DEPTH * 4);
+        let shared_level3 = std::rc::Rc::new(std::cell::RefCell::new(vec![
+            SubtreeSummary::Empty;
+            num_buckets
+        ]));
+        let stream = V6BoundedBulkRecordStream::new(
+            sorted_accounts.into_iter(),
+            open_slots,
+            std::rc::Rc::clone(&shared_level3),
+        );
+        let built = bulk_load_v6_dual_into_store::<_, BulkError>(
+            store.as_ref(),
+            0,
+            EMPTY_TRIE_HASH,
+            bulk_config,
+            stream,
+        )?;
+
+        let level3 = std::mem::take(&mut *shared_level3.borrow_mut());
+        let state_root = combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &level3);
+        if let Some(expected) = expected_state_root
+            && state_root != expected
+        {
+            return Err(DbError::Bulk(BulkError::StateRootMismatch {
+                expected,
+                actual: state_root,
+            }));
+        }
+
+        Self::finalize_dual_bulk_load(
+            store,
+            config,
+            lease,
+            block_number,
+            block_hash,
+            state_root,
+            built,
+            level3,
+            FORMAT_MAJOR_V6,
+        )
+    }
+
     fn bulk_load_dual_streaming_with_major<I, E>(
         store: Arc<dyn PageStore>,
         config: Config,
@@ -4233,6 +4310,31 @@ impl Database {
 
         let level3 = std::mem::take(&mut *shared_level3.borrow_mut());
         let state_root = combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &level3);
+        Self::finalize_dual_bulk_load(
+            store,
+            config,
+            lease,
+            block_number,
+            block_hash,
+            state_root,
+            built,
+            level3,
+            format_major,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_dual_bulk_load(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        lease: Arc<StoreLease>,
+        block_number: u64,
+        block_hash: H256,
+        state_root: H256,
+        built: crate::bulk::BulkBuildOutputV4,
+        level3: Vec<SubtreeSummary>,
+        format_major: u16,
+    ) -> Result<(Self, BulkLoadStats, H256)> {
         let preseeded_anchors = Arc::new(V2StateAnchorCache::from_level3_with_budget(
             built.physical_root,
             level3,
@@ -6040,24 +6142,54 @@ impl Database {
         block_number: u64,
         block_hash: H256,
     ) -> Result<V2BlockCommitSession<'_>> {
+        Self::begin_v2_block_session_with_handle(
+            DbHandle::Borrowed(self),
+            parent,
+            block_number,
+            block_hash,
+        )
+    }
+
+    /// Owned-handle variant of [`Self::begin_v2_block_session`] returning a `'static` session so
+    /// hot-swappable `Arc<Database>` holders do not require self-referential borrows.
+    pub fn begin_v2_block_session_owned(
+        self: &Arc<Self>,
+        parent: BlockId,
+        block_number: u64,
+        block_hash: H256,
+    ) -> Result<V2BlockCommitSession<'static>> {
+        Self::begin_v2_block_session_with_handle(
+            DbHandle::Owned(Arc::clone(self)),
+            parent,
+            block_number,
+            block_hash,
+        )
+    }
+
+    fn begin_v2_block_session_with_handle<'a>(
+        db: DbHandle<'a>,
+        parent: BlockId,
+        block_number: u64,
+        block_hash: H256,
+    ) -> Result<V2BlockCommitSession<'a>> {
         let (Some(shards), Some(shard_ingress), Some(prefetch_actor)) = (
-            self.inner.v2_session_shards.as_ref(),
-            self.inner.v2_session_ingress.as_ref(),
-            self.inner.v2_prefetch_actor.as_ref(),
+            db.inner.v2_session_shards.as_ref(),
+            db.inner.v2_session_ingress.as_ref(),
+            db.inner.v2_prefetch_actor.as_ref(),
         ) else {
             return Err(DbError::Io(IoError::Injected(
                 "V2BlockCommitSession requires a Format v2+ database".into(),
             )));
         };
-        let mut snap = self.begin_read(At::BlockHash(parent.hash))?;
-        let anchor_cache = self
+        let mut snap = db.begin_read(At::BlockHash(parent.hash))?;
+        let anchor_cache = db
             .inner
             .get_or_load_v2_anchors(&snap.published.disk, snap.jump_table.as_deref())?;
         if snap.v2_anchors.is_none() {
             snap.v2_anchors = Some(Arc::clone(&anchor_cache));
         }
         let l3_overrides = Arc::new(collect_l3_overrides(&snap)?);
-        let session_id = self
+        let session_id = db
             .inner
             .next_v2_session_id
             .fetch_add(1, Ordering::Relaxed);
@@ -6088,11 +6220,14 @@ impl Database {
                 })
                 .map_err(|_| DbError::Shutdown)?;
         }
-        if let Some(ref pool) = self.inner.v2_pool {
+        if let Some(ref pool) = db.inner.v2_pool {
             pool.enter_exec_phase(session_id);
         }
+        let shards = shards.clone();
+        let shard_ingress = shard_ingress.clone();
+        let prefetch_actor = prefetch_actor.clone();
         Ok(V2BlockCommitSession {
-            db: self,
+            db,
             parent,
             block_number,
             block_hash,
@@ -6100,9 +6235,9 @@ impl Database {
             cancelled,
             prefetch_cancelled,
             spec_superseded,
-            shards: shards.clone(),
-            shard_ingress: shard_ingress.clone(),
-            prefetch_actor: prefetch_actor.clone(),
+            shards,
+            shard_ingress,
+            prefetch_actor,
             snap,
             anchor_cache,
             l3_overrides,
@@ -6961,6 +7096,126 @@ impl Database {
             self.inner.caller_cvar.notify_all();
         }
         Ok(head)
+    }
+
+    /// Atomically ensure the active head equals `expected_parent` (matching `number`, `hash`, AND
+    /// `state_root`), rolling back in `O(1)` if `expected_parent` lies within the unsealed reorg
+    /// window (`overlays[rollback_floor..tip]` or `disk.block` when `rollback_floor == 0`).
+    ///
+    /// Returns [`DbError::Ring(RingError::BeyondRollbackFloor)`] if `expected_parent` is present
+    /// in the ring but already sealed for checkpointing, or [`DbError::ParentMismatch`] if it is
+    /// not in the active window.
+    pub fn rollback_to_block(&self, expected_parent: BlockId) -> Result<BlockId> {
+        let _pub_guard = self.inner.lock_pub()?;
+        let mut coord = self.inner.lock_coord()?;
+        if coord.is_closing() {
+            return Err(DbError::Shutdown);
+        }
+        let cur = self.inner.ring.load();
+        let current_head = cur.head_block();
+        if current_head == expected_parent {
+            return Ok(current_head);
+        }
+
+        let target_tip = if let Some(pos) = cur.overlays[..cur.tip]
+            .iter()
+            .rposition(|o| o.block == expected_parent)
+        {
+            Some(pos + 1)
+        } else if cur.disk.block == expected_parent {
+            Some(0)
+        } else {
+            None
+        };
+
+        let Some(target_tip) = target_tip else {
+            return Err(DbError::ParentMismatch {
+                expected: Box::new(current_head),
+                got: Box::new(expected_parent),
+            });
+        };
+
+        let depth = cur.tip.saturating_sub(target_tip);
+        if target_tip < cur.rollback_floor {
+            return Err(DbError::Ring(RingError::BeyondRollbackFloor {
+                depth,
+                available: cur.tip.saturating_sub(cur.rollback_floor),
+            }));
+        }
+
+        let head = self.inner.ring.rollback(depth)?;
+        if depth > 0 {
+            self.inner.tip_l2_cache.store(None);
+            self.inner.reset_warm_streak();
+            let updated = self.inner.ring.load();
+            coord.last_committed = if updated.tip > 0 {
+                let ov = &updated.overlays[updated.tip - 1];
+                Some((ov.parent, ov.block))
+            } else {
+                coord.durable_tip_parent
+            };
+            self.inner.caller_cvar.notify_all();
+        }
+        Ok(head)
+    }
+
+    /// Atomically roll back 1 block iff the current active head matches `expected_head` and is
+    /// still unsealed (`tip > rollback_floor`). Used to unwind a speculatively committed block
+    /// whose computed state root failed header validation.
+    pub fn rollback_if_head(&self, expected_head: BlockId) -> Result<bool> {
+        let _pub_guard = self.inner.lock_pub()?;
+        let mut coord = self.inner.lock_coord()?;
+        if coord.is_closing() {
+            return Err(DbError::Shutdown);
+        }
+        let cur = self.inner.ring.load();
+        if cur.tip == 0 || cur.head_block() != expected_head {
+            return Ok(false);
+        }
+        if cur.tip <= cur.rollback_floor {
+            return Err(DbError::Ring(RingError::BeyondRollbackFloor {
+                depth: 1,
+                available: 0,
+            }));
+        }
+        self.inner.ring.rollback(1)?;
+        self.inner.tip_l2_cache.store(None);
+        self.inner.reset_warm_streak();
+        let updated = self.inner.ring.load();
+        coord.last_committed = if updated.tip > 0 {
+            let ov = &updated.overlays[updated.tip - 1];
+            Some((ov.parent, ov.block))
+        } else {
+            coord.durable_tip_parent
+        };
+        self.inner.caller_cvar.notify_all();
+        Ok(true)
+    }
+
+    /// Returns `true` iff `state_root` is readable in the active reorg window (either the durable
+    /// disk base or any active overlay in `overlays[..tip]`).
+    pub fn has_state_root(&self, state_root: H256) -> bool {
+        let cur = self.inner.ring.load();
+        cur.disk.block.state_root == state_root
+            || cur.overlays[..cur.tip]
+                .iter()
+                .any(|o| o.block.state_root == state_root)
+    }
+
+    /// Returns `true` iff `state_root` is either the current active head OR a rollbackable
+    /// ancestor within `overlays[rollback_floor..tip]` (or `disk.block` when `rollback_floor == 0`).
+    pub fn can_extend_state_root(&self, state_root: H256) -> bool {
+        let cur = self.inner.ring.load();
+        if cur.head_block().state_root == state_root {
+            return true;
+        }
+        if cur.overlays[cur.rollback_floor..cur.tip]
+            .iter()
+            .any(|o| o.block.state_root == state_root)
+        {
+            return true;
+        }
+        cur.rollback_floor == 0 && cur.disk.block.state_root == state_root
     }
 
     /// Current head Ethereum state root.
@@ -11723,6 +11978,632 @@ where
                 Ok(true) => continue,
                 Ok(false) => return None,
                 Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+}
+
+/// Threshold above which a single contract's storage slots are streamed in two bounded-memory
+/// passes instead of buffered in RAM during Format v6 bulk loading.
+const V6_BOUNDED_LARGE_CONTRACT_SLOTS: usize = 4_096;
+
+/// Maximum total cached slots held across all small contracts in one 3-nibble state bucket (~4 MiB).
+const V6_BOUNDED_BUCKET_CACHED_SLOTS: usize = 65_536;
+
+struct StreamingStorageFrame {
+    prefix: NibblePath,
+    count: u64,
+    children: [SubtreeSummary; 16],
+}
+
+/// Constant-RAM (`<= 64` stack frames, ~85 KiB) streaming bottom-up Ethereum MPT + Format v6
+/// adaptive `SplitBranch16` storage anchor builder over a strictly sorted `(SlotHash, U256)` stream.
+struct StreamingStorageAdaptiveBuilder {
+    account: AccountHash,
+    storage_gen: u64,
+    emit_anchors: bool,
+    levels: Vec<Option<StreamingStorageFrame>>,
+    max_open_depth: usize,
+    pending: Option<(NibblePath, U256)>,
+    left_lcp: usize,
+    prev_slot: Option<SlotHash>,
+    total_count: u64,
+    anchors: Vec<(NibblePath, Vec<u8>, bool)>,
+}
+
+impl StreamingStorageAdaptiveBuilder {
+    fn new(account: AccountHash, storage_gen: u64, emit_anchors: bool) -> Self {
+        Self {
+            account,
+            storage_gen,
+            emit_anchors,
+            levels: (0..64).map(|_| None).collect(),
+            max_open_depth: 0,
+            pending: None,
+            left_lcp: 0,
+            prev_slot: None,
+            total_count: 0,
+            anchors: Vec::new(),
+        }
+    }
+
+    fn push_slot(&mut self, slot: SlotHash, value: U256) -> std::result::Result<(), BulkError> {
+        if let Some(prev) = self.prev_slot
+            && slot <= prev
+        {
+            return Err(BulkError::KeysNotStrictlyIncreasing {
+                prev: Box::new(DbKey::flat_storage(self.account, prev)),
+                got: Box::new(DbKey::flat_storage(self.account, slot)),
+            });
+        }
+        self.prev_slot = Some(slot);
+        if value.is_zero() {
+            return Ok(());
+        }
+        let key = NibblePath::from_h256(&slot.0);
+        self.total_count += 1;
+        if let Some((prev_key, prev_val)) = self.pending.replace((key, value)) {
+            let right_lcp = prev_key.common_prefix_len(&key);
+            let attach_depth = self.left_lcp.max(right_lcp);
+            self.insert_leaf(attach_depth, prev_key, prev_val);
+            self.close_down_to(right_lcp + 1);
+            self.left_lcp = right_lcp;
+        }
+        Ok(())
+    }
+
+    fn insert_leaf(&mut self, depth: usize, key: NibblePath, val: U256) {
+        debug_assert!(depth < 64);
+        let mut buf = [0u8; 33];
+        let rlp = rlp_encode_u256_stack(&val, &mut buf);
+        let leaf = SubtreeSummary::SingleLeaf {
+            key: CompactPath::from_mpt_path(key),
+            value_rlp: SmallRlp::from_slice(rlp),
+        };
+        let frame = self.levels[depth].get_or_insert_with(|| StreamingStorageFrame {
+            prefix: key.slice(0, depth),
+            count: 0,
+            children: std::array::from_fn(|_| SubtreeSummary::Empty),
+        });
+        let nib = key.get(depth) as usize;
+        frame.children[nib] = leaf;
+        frame.count += 1;
+        if depth > self.max_open_depth {
+            self.max_open_depth = depth;
+        }
+    }
+
+    fn close_down_to(&mut self, min_depth: usize) -> Option<SubtreeSummary> {
+        let top = self.max_open_depth;
+        if top < min_depth {
+            return None;
+        }
+        let mut root_out = None;
+        for d in (min_depth..=top).rev() {
+            let Some(frame) = self.levels[d].take() else {
+                continue;
+            };
+            let combined = combine_children(frame.prefix, &frame.children);
+            let summary = if d < V6_STORAGE_MAX_ADAPTIVE_DEPTH
+                && frame.count > V6_STORAGE_SPLIT_THRESHOLD as u64
+            {
+                let split16 = combined.into_split16_v6_owned(frame.children);
+                if self.emit_anchors {
+                    let colocated = split16.is_leaf_split();
+                    self.anchors.push((
+                        frame.prefix,
+                        split16.encode_storage_v4(self.storage_gen),
+                        colocated,
+                    ));
+                }
+                split16
+            } else {
+                combined
+            };
+            if d == 0 {
+                root_out = Some(summary);
+            } else {
+                let parent_depth = d - 1;
+                let parent_nib = frame.prefix.get(parent_depth) as usize;
+                let parent =
+                    self.levels[parent_depth].get_or_insert_with(|| StreamingStorageFrame {
+                        prefix: frame.prefix.slice(0, parent_depth),
+                        count: 0,
+                        children: std::array::from_fn(|_| SubtreeSummary::Empty),
+                    });
+                parent.children[parent_nib] = summary;
+                parent.count += frame.count;
+            }
+        }
+        self.max_open_depth = min_depth.saturating_sub(1);
+        root_out
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn finish(mut self) -> (SubtreeSummary, u64, Vec<(NibblePath, Vec<u8>, bool)>) {
+        let Some((last_key, last_val)) = self.pending.take() else {
+            return (SubtreeSummary::Empty, 0, Vec::new());
+        };
+        if self.total_count == 1 {
+            let mut buf = [0u8; 33];
+            let rlp = rlp_encode_u256_stack(&last_val, &mut buf);
+            return (
+                SubtreeSummary::SingleLeaf {
+                    key: CompactPath::from_mpt_path(last_key),
+                    value_rlp: SmallRlp::from_slice(rlp),
+                },
+                1,
+                Vec::new(),
+            );
+        }
+        self.insert_leaf(self.left_lcp, last_key, last_val);
+        let root = self.close_down_to(0).expect("non-empty root summary");
+        self.anchors.sort_unstable_by_key(|(p, _, _)| *p);
+        (root, self.total_count, self.anchors)
+    }
+}
+
+struct BoundedBucketAccount {
+    account: AccountHash,
+    state: AccountState,
+    anchor_loc: StorageAnchorLoc,
+    /// `Some(slots)` for small contracts retained from Pass 1; `None` for large/uncached
+    /// contracts streamed directly from `open_slots(account)` in Pass 2.
+    cached_slots: Option<Vec<(SlotHash, U256)>>,
+    has_storage: bool,
+}
+
+enum ActiveSlotIter<S> {
+    Cached(std::vec::IntoIter<(SlotHash, U256)>),
+    Streaming(S),
+}
+
+struct ActiveContractStorage<S> {
+    account: AccountHash,
+    anchors: std::iter::Peekable<std::vec::IntoIter<(DbKey, Vec<u8>, bool)>>,
+    slots: ActiveSlotIter<S>,
+    peeked_slot: Option<(SlotHash, U256)>,
+    prev_slot: Option<SlotHash>,
+    emitted_non_zero: u64,
+    expected_non_zero: Option<u64>,
+    expected_storage_root: H256,
+}
+
+impl<S, E> ActiveContractStorage<S>
+where
+    S: Iterator<Item = std::result::Result<(SlotHash, U256), E>>,
+    BulkError: From<E>,
+{
+    fn fill_next_slot(&mut self) -> std::result::Result<(), BulkError> {
+        if self.peeked_slot.is_some() {
+            return Ok(());
+        }
+        loop {
+            let next_item = match &mut self.slots {
+                ActiveSlotIter::Cached(it) => it.next().map(Ok),
+                ActiveSlotIter::Streaming(it) => it.next().map(|r| r.map_err(BulkError::from)),
+            };
+            let Some(res) = next_item else {
+                if let Some(expected) = self.expected_non_zero
+                    && self.emitted_non_zero != expected
+                {
+                    return Err(BulkError::StorageRootMismatch {
+                        account: self.account,
+                        expected: self.expected_storage_root,
+                        actual: EMPTY_TRIE_HASH,
+                    });
+                }
+                return Ok(());
+            };
+            let (slot, val) = res?;
+            if let Some(prev) = self.prev_slot
+                && slot <= prev
+            {
+                return Err(BulkError::KeysNotStrictlyIncreasing {
+                    prev: Box::new(DbKey::flat_storage(self.account, prev)),
+                    got: Box::new(DbKey::flat_storage(self.account, slot)),
+                });
+            }
+            self.prev_slot = Some(slot);
+            if val.is_zero() {
+                continue;
+            }
+            self.emitted_non_zero += 1;
+            self.peeked_slot = Some((slot, val));
+            return Ok(());
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn next_record(&mut self) -> Option<std::result::Result<(DbKey, Vec<u8>, bool), BulkError>> {
+        if let Err(e) = self.fill_next_slot() {
+            return Some(Err(e));
+        }
+        let next_anchor_key = self.anchors.peek().map(|(k, _, _)| *k);
+        let next_slot_key = self
+            .peeked_slot
+            .map(|(s, _)| DbKey::flat_storage(self.account, s));
+        match (next_anchor_key, next_slot_key) {
+            (Some(ak), Some(sk)) if ak <= sk => self.anchors.next().map(Ok),
+            (Some(_), None) => self.anchors.next().map(Ok),
+            (_, Some(sk)) => {
+                let (_, val) = self.peeked_slot.take().expect("peeked slot");
+                let srow = FlatStorageRow {
+                    storage_generation: 1,
+                    value: val,
+                };
+                match srow.encode() {
+                    Ok(encoded) => Some(Ok((sk, encoded, true))),
+                    Err(e) => Some(Err(BulkError::Codec(e))),
+                }
+            }
+            (None, None) => None,
+        }
+    }
+}
+
+/// Bounded-memory Format v6 bulk record stream emitting `StateMerkleAnchor`, `FlatAccount`,
+/// `StorageMerkleAnchor`, and `FlatStorage` directly in global `DbKey` ascending order without
+/// buffering large contracts' storage slots or a bucket-wide `records` `Vec`.
+struct V6BoundedBulkRecordStream<I, F, S, E>
+where
+    I: Iterator<Item = std::result::Result<(AccountHash, AccountState), E>>,
+    F: FnMut(AccountHash) -> std::result::Result<S, E>,
+    S: Iterator<Item = std::result::Result<(SlotHash, U256), E>>,
+{
+    source: std::iter::Peekable<I>,
+    open_slots: F,
+    shared_level3: std::rc::Rc<std::cell::RefCell<Vec<SubtreeSummary>>>,
+    prev_acct: Option<AccountHash>,
+    state_anchors: std::iter::Peekable<std::vec::IntoIter<(DbKey, Vec<u8>, bool)>>,
+    bucket_accts: std::vec::IntoIter<BoundedBucketAccount>,
+    pending_account: Option<BoundedBucketAccount>,
+    active_storage: Option<ActiveContractStorage<S>>,
+    done: bool,
+}
+
+impl<I, F, S, E> V6BoundedBulkRecordStream<I, F, S, E>
+where
+    I: Iterator<Item = std::result::Result<(AccountHash, AccountState), E>>,
+    F: FnMut(AccountHash) -> std::result::Result<S, E>,
+    S: Iterator<Item = std::result::Result<(SlotHash, U256), E>>,
+    BulkError: From<E>,
+{
+    fn new(
+        source: I,
+        open_slots: F,
+        shared_level3: std::rc::Rc<std::cell::RefCell<Vec<SubtreeSummary>>>,
+    ) -> Self {
+        Self {
+            source: source.peekable(),
+            open_slots,
+            shared_level3,
+            prev_acct: None,
+            state_anchors: Vec::new().into_iter().peekable(),
+            bucket_accts: Vec::new().into_iter(),
+            pending_account: None,
+            active_storage: None,
+            done: false,
+        }
+    }
+
+    fn process_account_pass1(
+        &mut self,
+        acct: AccountHash,
+        mut state: AccountState,
+        bucket_cached_slots: &mut usize,
+    ) -> std::result::Result<BoundedBucketAccount, BulkError> {
+        let mut slot_iter = (self.open_slots)(acct).map_err(BulkError::from)?;
+        let cache_room = V6_BOUNDED_BUCKET_CACHED_SLOTS.saturating_sub(*bucket_cached_slots);
+        let small_cap = V6_BOUNDED_LARGE_CONTRACT_SLOTS.min(cache_room);
+
+        let mut small_slots: Vec<(SlotHash, U256)> = Vec::new();
+        let mut prev_slot: Option<SlotHash> = None;
+        let mut switched_to_streaming: Option<StreamingStorageAdaptiveBuilder> = None;
+
+        for item in &mut slot_iter {
+            let (slot, val) = item.map_err(BulkError::from)?;
+            if let Some(ref mut builder) = switched_to_streaming {
+                builder.push_slot(slot, val)?;
+                continue;
+            }
+            if let Some(prev) = prev_slot
+                && slot <= prev
+            {
+                return Err(BulkError::KeysNotStrictlyIncreasing {
+                    prev: Box::new(DbKey::flat_storage(acct, prev)),
+                    got: Box::new(DbKey::flat_storage(acct, slot)),
+                });
+            }
+            prev_slot = Some(slot);
+            if val.is_zero() {
+                continue;
+            }
+            if small_slots.len() < small_cap {
+                small_slots.push((slot, val));
+            } else {
+                let mut builder = StreamingStorageAdaptiveBuilder::new(acct, 1, false);
+                for (s, v) in small_slots.drain(..) {
+                    builder.push_slot(s, v)?;
+                }
+                builder.push_slot(slot, val)?;
+                switched_to_streaming = Some(builder);
+            }
+        }
+
+        if let Some(builder) = switched_to_streaming {
+            let (root_summary, count, _) = builder.finish();
+            let anchor_loc = if count == 0 {
+                state.storage_root = EMPTY_TRIE_HASH;
+                StorageAnchorLoc::Unknown
+            } else if count > V6_STORAGE_SPLIT_THRESHOLD as u64 {
+                state.storage_root = root_summary.to_root_hash();
+                storage_anchor_loc_for_root(&root_summary)
+            } else {
+                state.storage_root = root_summary.to_root_hash();
+                StorageAnchorLoc::Inline
+            };
+            Ok(BoundedBucketAccount {
+                account: acct,
+                state,
+                anchor_loc,
+                cached_slots: None,
+                has_storage: count > 0,
+            })
+        } else {
+            let has_storage = !small_slots.is_empty();
+            let anchor_loc = if small_slots.is_empty() {
+                state.storage_root = EMPTY_TRIE_HASH;
+                StorageAnchorLoc::Unknown
+            } else if small_slots.len() > V6_STORAGE_SPLIT_THRESHOLD {
+                let mut builder = StreamingStorageAdaptiveBuilder::new(acct, 1, false);
+                for &(s, v) in &small_slots {
+                    builder.push_slot(s, v)?;
+                }
+                let (root_summary, _, _) = builder.finish();
+                state.storage_root = root_summary.to_root_hash();
+                storage_anchor_loc_for_root(&root_summary)
+            } else {
+                let sorted_slots: Vec<(NibblePath, U256)> = small_slots
+                    .iter()
+                    .map(|&(s, v)| (NibblePath::from_h256(&s.0), v))
+                    .collect();
+                state.storage_root = compute_root_from_sorted_slots(&sorted_slots);
+                StorageAnchorLoc::Inline
+            };
+            *bucket_cached_slots += small_slots.len();
+            Ok(BoundedBucketAccount {
+                account: acct,
+                state,
+                anchor_loc,
+                cached_slots: has_storage.then_some(small_slots),
+                has_storage,
+            })
+        }
+    }
+
+    fn refill_next_bucket(&mut self) -> std::result::Result<bool, BulkError> {
+        let Some(first_res) = self.source.next() else {
+            self.done = true;
+            return Ok(false);
+        };
+        let (first_acct, first_state) = first_res.map_err(BulkError::from)?;
+        if let Some(prev) = self.prev_acct
+            && first_acct <= prev
+        {
+            self.done = true;
+            return Err(BulkError::KeysNotStrictlyIncreasing {
+                prev: Box::new(DbKey::flat_account(prev)),
+                got: Box::new(DbKey::flat_account(first_acct)),
+            });
+        }
+        self.prev_acct = Some(first_acct);
+
+        let cur_bucket = bucket_index_from_path(
+            &NibblePath::from_account(first_acct),
+            DEFAULT_STATE_ANCHOR_DEPTH,
+        );
+        let mut bucket_cached_slots = 0usize;
+        let first_processed =
+            self.process_account_pass1(first_acct, first_state, &mut bucket_cached_slots)?;
+        let mut accts = vec![first_processed];
+
+        while let Some(peek_res) = self.source.peek() {
+            let Ok((next_acct, _)) = peek_res else {
+                break;
+            };
+            let next_bucket = bucket_index_from_path(
+                &NibblePath::from_account(*next_acct),
+                DEFAULT_STATE_ANCHOR_DEPTH,
+            );
+            if next_bucket != cur_bucket {
+                break;
+            }
+            let (acct, state) = self.source.next().unwrap().map_err(BulkError::from)?;
+            if let Some(prev) = self.prev_acct
+                && acct <= prev
+            {
+                self.done = true;
+                return Err(BulkError::KeysNotStrictlyIncreasing {
+                    prev: Box::new(DbKey::flat_account(prev)),
+                    got: Box::new(DbKey::flat_account(acct)),
+                });
+            }
+            self.prev_acct = Some(acct);
+            let processed =
+                self.process_account_pass1(acct, state, &mut bucket_cached_slots)?;
+            accts.push(processed);
+        }
+
+        let sorted_acct_states: Vec<(NibblePath, AccountState)> = accts
+            .iter()
+            .map(|a| (NibblePath::from_account(a.account), a.state))
+            .collect();
+        let b3_prefix = prefix_from_bucket_index(cur_bucket, DEFAULT_STATE_ANCHOR_DEPTH);
+        let mut raw_state_anchors: Vec<(NibblePath, Vec<u8>, bool)> = Vec::new();
+        let b3_summary = emit_adaptive_state_anchors_bulk_v6(
+            b3_prefix,
+            &sorted_acct_states,
+            &mut raw_state_anchors,
+        );
+        self.shared_level3.borrow_mut()[cur_bucket] = b3_summary;
+        let mut state_anchor_records: Vec<(DbKey, Vec<u8>, bool)> = raw_state_anchors
+            .into_iter()
+            .map(|(prefix, encoded, colocated)| {
+                (
+                    DbKey::state_merkle_anchor(prefix).expect("valid v6 state anchor key"),
+                    encoded,
+                    colocated,
+                )
+            })
+            .collect();
+        state_anchor_records.sort_unstable_by_key(|(k, _, _)| *k);
+        self.state_anchors = state_anchor_records.into_iter().peekable();
+        self.bucket_accts = accts.into_iter();
+        self.pending_account = self.bucket_accts.next();
+        Ok(true)
+    }
+
+    fn start_contract_storage(
+        &mut self,
+        acct: AccountHash,
+        expected_storage_root: H256,
+        cached_slots: Option<Vec<(SlotHash, U256)>>,
+    ) -> std::result::Result<ActiveContractStorage<S>, BulkError> {
+        let mut anchor_records: Vec<(DbKey, Vec<u8>, bool)> = Vec::new();
+        let (slot_source, expected_non_zero) = if let Some(slots) = cached_slots {
+            if slots.len() > V6_STORAGE_SPLIT_THRESHOLD {
+                let mut builder = StreamingStorageAdaptiveBuilder::new(acct, 1, true);
+                for &(s, v) in &slots {
+                    builder.push_slot(s, v)?;
+                }
+                let (_, _, raw_anchors) = builder.finish();
+                anchor_records.reserve(raw_anchors.len());
+                for (prefix, encoded, colocated) in raw_anchors {
+                    anchor_records.push((
+                        DbKey::storage_merkle_anchor(acct, prefix)
+                            .expect("valid v6 storage anchor key"),
+                        encoded,
+                        colocated,
+                    ));
+                }
+            }
+            let expected_len = slots.len() as u64;
+            (ActiveSlotIter::Cached(slots.into_iter()), Some(expected_len))
+        } else {
+            let mut builder = StreamingStorageAdaptiveBuilder::new(acct, 1, true);
+            for item in (self.open_slots)(acct).map_err(BulkError::from)? {
+                let (slot, val) = item.map_err(BulkError::from)?;
+                builder.push_slot(slot, val)?;
+            }
+            let (root_summary, count, raw_anchors) = builder.finish();
+            let actual_root = if count == 0 {
+                EMPTY_TRIE_HASH
+            } else {
+                root_summary.to_root_hash()
+            };
+            if actual_root != expected_storage_root {
+                return Err(BulkError::StorageRootMismatch {
+                    account: acct,
+                    expected: expected_storage_root,
+                    actual: actual_root,
+                });
+            }
+            anchor_records.reserve(raw_anchors.len());
+            for (prefix, encoded, colocated) in raw_anchors {
+                anchor_records.push((
+                    DbKey::storage_merkle_anchor(acct, prefix)
+                        .expect("valid v6 storage anchor key"),
+                    encoded,
+                    colocated,
+                ));
+            }
+            let stream_iter = (self.open_slots)(acct).map_err(BulkError::from)?;
+            (ActiveSlotIter::Streaming(stream_iter), Some(count))
+        };
+
+        Ok(ActiveContractStorage {
+            account: acct,
+            anchors: anchor_records.into_iter().peekable(),
+            slots: slot_source,
+            peeked_slot: None,
+            prev_slot: None,
+            emitted_non_zero: 0,
+            expected_non_zero,
+            expected_storage_root,
+        })
+    }
+}
+
+impl<I, F, S, E> Iterator for V6BoundedBulkRecordStream<I, F, S, E>
+where
+    I: Iterator<Item = std::result::Result<(AccountHash, AccountState), E>>,
+    F: FnMut(AccountHash) -> std::result::Result<S, E>,
+    S: Iterator<Item = std::result::Result<(SlotHash, U256), E>>,
+    BulkError: From<E>,
+{
+    type Item = std::result::Result<(DbKey, Vec<u8>, bool), BulkError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(ref mut active) = self.active_storage {
+                if let Some(item) = active.next_record() {
+                    if item.is_err() {
+                        self.done = true;
+                        self.active_storage = None;
+                    }
+                    return Some(item);
+                }
+                self.active_storage = None;
+            }
+
+            if let Some(ref acct) = self.pending_account {
+                let acct_key = DbKey::flat_account(acct.account);
+                if let Some((anchor_key, _, _)) = self.state_anchors.peek()
+                    && *anchor_key < acct_key
+                {
+                    return self.state_anchors.next().map(Ok);
+                }
+                let next_acct = self.pending_account.take().unwrap();
+                self.pending_account = self.bucket_accts.next();
+                if next_acct.has_storage {
+                    match self.start_contract_storage(
+                        next_acct.account,
+                        next_acct.state.storage_root,
+                        next_acct.cached_slots,
+                    ) {
+                        Ok(active) => self.active_storage = Some(active),
+                        Err(e) => {
+                            self.done = true;
+                            return Some(Err(e));
+                        }
+                    }
+                }
+                let acct_row = FlatAccountRow {
+                    storage_generation: 1,
+                    account: next_acct.state,
+                };
+                return Some(Ok((
+                    DbKey::flat_account(next_acct.account),
+                    acct_row.encode_v6(next_acct.anchor_loc),
+                    true,
+                )));
+            }
+
+            if let Some(anchor) = self.state_anchors.next() {
+                return Some(Ok(anchor));
+            }
+
+            if self.done {
+                return None;
+            }
+            match self.refill_next_bucket() {
+                Ok(true) => continue,
+                Ok(false) => return None,
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
             }
         }
     }
@@ -22103,8 +22984,25 @@ fn target_speculative_state_prefix(
 /// - Call [`Self::finish`] post-exec to drain the FIFO mailbox, reuse every exact matching
 ///   `storage_root` AND `D = 4` / `D = 3` state sub-bucket summary in O(1), and publish the
 ///   canonical Yellow Paper `state_root` atomically!
+enum DbHandle<'a> {
+    Borrowed(&'a Database),
+    Owned(Arc<Database>),
+}
+
+impl std::ops::Deref for DbHandle<'_> {
+    type Target = Database;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(db) => db,
+            Self::Owned(db) => db,
+        }
+    }
+}
+
 pub struct V2BlockCommitSession<'a> {
-    db: &'a Database,
+    db: DbHandle<'a>,
     parent: BlockId,
     block_number: u64,
     block_hash: H256,

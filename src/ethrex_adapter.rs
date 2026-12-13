@@ -660,9 +660,24 @@ impl EthrexStateStore {
         }
     }
 
+    /// Construct a store facade sharing an existing attached [`CodeSlab`] (e.g. across atomic
+    /// database activation after snap sync).
+    #[inline]
+    pub fn with_shared_code_slab(db: Arc<Database>, code_slab: Option<Arc<CodeSlab>>) -> Self {
+        Self {
+            db,
+            code_slab: Arc::new(ArcSwapOption::new(code_slab)),
+        }
+    }
+
     #[inline]
     pub fn database(&self) -> &Database {
         &self.db
+    }
+
+    #[inline]
+    pub fn database_arc(&self) -> Arc<Database> {
+        Arc::clone(&self.db)
     }
 
     /// Attach (or create) an optional content-addressed `ethrexdb.code` bytecode sidecar so
@@ -1078,6 +1093,26 @@ impl EthrexStateStore {
     }
 
     #[inline]
+    pub fn rollback_to_block(&self, expected_parent: BlockId) -> Result<BlockId> {
+        self.db.rollback_to_block(expected_parent)
+    }
+
+    #[inline]
+    pub fn rollback_if_head(&self, expected_head: BlockId) -> Result<bool> {
+        self.db.rollback_if_head(expected_head)
+    }
+
+    #[inline]
+    pub fn has_state_root(&self, state_root: H256) -> bool {
+        self.db.has_state_root(state_root)
+    }
+
+    #[inline]
+    pub fn can_extend_state_root(&self, state_root: H256) -> bool {
+        self.db.can_extend_state_root(state_root)
+    }
+
+    #[inline]
     pub fn wait_idle(&self) -> Result<()> {
         self.db.wait_idle()
     }
@@ -1417,6 +1452,47 @@ impl EthrexStateStore {
         Ok(Self::new(Arc::new(Database::create_v6(
             store, config, genesis,
         )?)))
+    }
+
+    /// Stream a sorted mainnet/testnet flat-state iterator directly into a new Format v6 co-located
+    /// leaf-Merkle database at `path` in strictly bounded RAM (streaming large contracts' storage
+    /// slots without buffering them in memory) using buffered Linux `io_uring`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bulk_load_v6_streaming_bounded_path<I, F, S, E>(
+        path: &Path,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        expected_state_root: Option<H256>,
+        bulk_config: BulkConfig,
+        sorted_accounts: I,
+        open_slots: F,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        I: IntoIterator<Item = std::result::Result<(AccountHash, AccountState), E>>,
+        F: FnMut(AccountHash) -> std::result::Result<S, E>,
+        S: Iterator<Item = std::result::Result<(SlotHash, U256), E>>,
+        BulkError: From<E>,
+    {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new_buffered(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
+        let (db, stats, root) = Database::bulk_load_v6_streaming_bounded(
+            store,
+            config,
+            block_number,
+            block_hash,
+            expected_state_root,
+            bulk_config,
+            sorted_accounts,
+            open_slots,
+        )?;
+        Ok((Self::new(Arc::new(db)), stats, root))
     }
 
     /// Stream a sorted mainnet/testnet flat-state iterator directly into a new Format v6 co-located

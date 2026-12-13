@@ -2659,10 +2659,23 @@ impl DbInner {
             }
         }
 
-        // Advance the hot-row & OwnerGen cache generation atomically, invalidating dirty keys
-        // AND writing-through the final net accounts, `OwnerGen`s, and surviving storage slots
-        // from `sealed_overlays` directly at `new_gen` BEFORE publishing `new_disk` — keeping
-        // freshly mutated hot state warm in `HotRowCache` across checkpoint flips (zero misses!).
+        // CkptStep1UpdateFilter (`StorageFilterAndWipeCoherence.tla`): monotonically insert all
+        // newly-written durable slots and release-publish `new_gen` BEFORE advancing `HotRowCache`
+        // seqlock, hot mini-bucket caches, or publishing `new_disk`.
+        if let Some(ref filter) = **self.storage_filter.load() {
+            let written_slots = sealed_overlays.iter().flat_map(|ov| {
+                ov.storage_slots
+                    .iter()
+                    .filter_map(|(&(acct, slot), v)| v.is_some().then_some((acct, slot)))
+            });
+            filter.insert_batch_and_advance(new_gen, written_slots);
+        }
+
+        // CkptStep2BeginSeqlock (`StorageFilterAndWipeCoherence.tla`): advance the hot-row &
+        // OwnerGen cache generation atomically, invalidating dirty keys AND writing-through the
+        // final net accounts, `OwnerGen`s, and surviving storage slots from `sealed_overlays`
+        // directly at `new_gen` BEFORE publishing `new_disk` — keeping freshly mutated hot state
+        // warm in `HotRowCache` across checkpoint flips (zero misses!).
         if self.row_cache.is_enabled() {
             let dirty_accounts = sealed_overlays.iter().flat_map(|ov| {
                 ov.accounts
@@ -2753,15 +2766,6 @@ impl DbInner {
             self.hot_state_cache.advance_epoch(new_gen, dirty_accts);
         }
         self.reset_warm_streak();
-
-        if let Some(ref filter) = **self.storage_filter.load() {
-            let written_slots = sealed_overlays.iter().flat_map(|ov| {
-                ov.storage_slots
-                    .iter()
-                    .filter_map(|(&(acct, slot), v)| v.is_some().then_some((acct, slot)))
-            });
-            filter.insert_batch_and_advance(new_gen, written_slots);
-        }
 
         // Publish durable version and rebase current active suffix atomically with waiter &
         // durable_blocks completion under strict lock order: checkpoint_lock -> pub_lock -> coord_lock.
@@ -3204,7 +3208,12 @@ impl DbInner {
             }
         }
 
-        // Compaction is a logical identity transform: bump HotRowCache generation with zero invalidations.
+        // Compaction is a logical identity transform: advance `.sflt` first (`CkptStep1UpdateFilter`),
+        // then bump `HotRowCache` & hot mini-bucket caches (`CkptStep2BeginSeqlock`), strictly
+        // BEFORE publishing `new_disk` (`CkptStep3Publish`).
+        if let Some(ref filter) = **self.storage_filter.load() {
+            filter.insert_batch_and_advance(new_gen, std::iter::empty());
+        }
         if self.row_cache.is_enabled() {
             self.row_cache
                 .advance_generation(new_gen, std::iter::empty(), std::iter::empty());
@@ -3217,10 +3226,6 @@ impl DbInner {
             self.hot_state_cache.clear_and_advance_epoch(new_gen);
         }
         self.reset_warm_streak();
-
-        if let Some(ref filter) = **self.storage_filter.load() {
-            filter.insert_batch_and_advance(new_gen, std::iter::empty());
-        }
 
         let new_disk = Arc::new(DiskVersion {
             generation: new_gen,
@@ -5217,14 +5222,20 @@ impl Database {
         let Some(ref filter) = **guard else {
             return Ok(false);
         };
-        filter.save_to_file(path, disk.generation, disk.physical_root)?;
+        filter.save_to_file_bound(
+            path,
+            disk.generation,
+            disk.physical_root,
+            Some(disk.block.state_root),
+        )?;
         drop(ckpt);
         Ok(true)
     }
 
     /// Load and strictly verify a sidecar `.sflt` file against the database's exact durable head
-    /// `(db_uuid, durable_head.generation, physical_root, crc32c)`.
+    /// `(db_uuid, durable_head.generation, physical_root, state_root_tag, crc32c)`.
     ///
+    /// Legacy `EDBSFLT2` sidecars with `header[88..92] == 0` remain 100% backwards-compatible.
     /// Fails closed (returns `Ok(None)` without attaching!) if the sidecar is missing, corrupt,
     /// or stale after a crash — guaranteeing **0% false negatives** on reopen!
     pub fn load_storage_filter(
@@ -5233,11 +5244,12 @@ impl Database {
     ) -> Result<Option<StorageFilterStats>> {
         let ckpt = self.inner.checkpoint_lock.lock().unwrap();
         let disk = Arc::clone(&self.inner.ring.load().disk);
-        let loaded = StorageSlotFilter::load_from_file(
+        let loaded = StorageSlotFilter::load_from_file_bound(
             path,
             ckpt.db_uuid,
             disk.generation,
             disk.physical_root,
+            Some(disk.block.state_root),
         )?;
         match loaded {
             Some(filter) => {

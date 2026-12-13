@@ -468,6 +468,27 @@ pub struct HotStorageBucketCache {
 }
 
 impl HotStorageBucketCache {
+    /// Deterministic compile-time fingerprint of `HotStorageBucketCache` seqlock/layout constants.
+    #[doc(hidden)]
+    pub const fn soundness_layout_fingerprint() -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let vals = [
+            HOT_BUCKET_MAX_SHARDS as u64,
+            MIN_AUTH_BUCKET_SLOTS as u64,
+            MAX_AUTH_BUCKET_SLOTS as u64,
+            BYTES_PER_SLOT as u64,
+            MAX_VALID_DISK_GEN,
+            GEN_SEQ_OVERFLOW,
+        ];
+        let mut i = 0;
+        while i < vals.len() {
+            h ^= vals[i];
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            i += 1;
+        }
+        h
+    }
+
     /// Conservative memory charge (in bytes) for caching an unsplit mini-bucket of `slot_count`
     /// durable storage slots without precomputed [`StorageBucketAuth`].
     #[inline]
@@ -1454,6 +1475,27 @@ pub struct HotStateBucketCache {
 }
 
 impl HotStateBucketCache {
+    /// Deterministic compile-time fingerprint of `HotStateBucketCache` seqlock/layout constants.
+    #[doc(hidden)]
+    pub const fn soundness_layout_fingerprint() -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let vals = [
+            HOT_BUCKET_MAX_SHARDS as u64,
+            MIN_AUTH_BUCKET_SLOTS as u64,
+            MAX_AUTH_BUCKET_SLOTS as u64,
+            BYTES_PER_ACCOUNT as u64,
+            MAX_VALID_DISK_GEN,
+            GEN_SEQ_OVERFLOW,
+        ];
+        let mut i = 0;
+        while i < vals.len() {
+            h ^= vals[i];
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            i += 1;
+        }
+        h
+    }
+
     #[inline]
     pub const fn entry_bytes(account_count: usize) -> usize {
         ENTRY_FIXED_OVERHEAD_BYTES.saturating_add(account_count.saturating_mul(BYTES_PER_ACCOUNT))

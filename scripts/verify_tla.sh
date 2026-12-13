@@ -2,16 +2,16 @@
 set -euo pipefail
 
 # Verify 100% TLA+ <-> Rust synchronization:
-# 1. Run structural Spec-to-Code Drift Guard + Live Refinement Trace Validators + all 6 Rust BFS
-#    Safety & Temporal-Liveness model checkers.
+# 1. Run Un-Bypassable Model-Implementation Drift Guard + 7 Live Refinement Trace Validators +
+#    all 7 Rust BFS Safety & Temporal-Liveness model checkers.
 # 2. If Java + tla2tools.jar are available (or TLA2TOOLS_JAR is set), run real TLA+ TLC across
 #    all specs/*.tla + specs/*.cfg!
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "=== [1/2] Running Rust TLA+ BFS Model Checkers + Live Refinement Trace + Drift Guard ==="
-cargo test --release --test tla_model_check --test tla_refinement_trace
+echo "=== [1/2] Running Drift Guard + 7 Live Refinement Traces + 7 Rust TLA+ BFS Model Checkers ==="
+cargo test --release --test soundness_drift_guard --test tla_refinement_trace --test tla_model_check
 
 TLA_JAR="${TLA2TOOLS_JAR:-/tmp/tla2tools.jar}"
 if command -v java >/dev/null 2>&1 && [[ -f "$TLA_JAR" ]]; then

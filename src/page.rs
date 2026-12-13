@@ -11,6 +11,8 @@ use crate::key::{DbKey, H256, KeyError, KeyTag, MAX_NIBBLES, NibblePath, U256};
 
 pub const PAGE_SIZE: usize = 4096;
 pub const PAGE_SHIFT: u8 = 12;
+/// Number of alternating double-buffered superblock root slots (`Page 0` and `Page 1`).
+pub const MAX_ROOT_SLOTS: u64 = 2;
 pub const ROOT_MAGIC: &[u8; 8] = b"ETHRXDB\0";
 pub const PAGE_MAGIC: &[u8; 4] = b"EDP1";
 pub const FORMAT_MAJOR: u16 = 1;
@@ -30,6 +32,17 @@ pub const FORMAT_MAJOR_V5: u16 = 5;
 /// alongside their flat rows via nibble-boundary-aware splits + 2-bit `StorageAnchorLoc` hints
 /// on `FlatAccountRow` (zero negative `merkle_root` probes on small contracts!).
 pub const FORMAT_MAJOR_V6: u16 = 6;
+/// Highest on-disk format major version supported by this build.
+pub const MAX_FORMAT_MAJOR: u16 = FORMAT_MAJOR_V6;
+/// Exhaustive canonical list of supported on-disk format major versions.
+pub const SUPPORTED_FORMAT_MAJORS: &[u16] = &[
+    FORMAT_MAJOR,
+    FORMAT_MAJOR_V2,
+    FORMAT_MAJOR_V3,
+    FORMAT_MAJOR_V4,
+    FORMAT_MAJOR_V5,
+    FORMAT_MAJOR_V6,
+];
 pub const FORMAT_MINOR: u16 = 0;
 pub const ROOT_HEADER_LEN: u16 = 192;
 /// Format v4/v5 superblock header length: adds `merkle_root: PageRef` (`16 B`) at bytes `192..208`
@@ -335,13 +348,7 @@ impl RootPage {
     /// `FORMAT_MAJOR_V2` = v2 unified inline-Merkle, `FORMAT_MAJOR_V3` = v3 Paprika `FanOut` +
     /// compact `BranchV3`, `FORMAT_MAJOR_V4` = v4 dual-tree pure flat + pure compact Merkle).
     pub fn encode_with_major(&self, format_major: u16) -> Result<AlignedPage, PageError> {
-        if format_major != FORMAT_MAJOR
-            && format_major != FORMAT_MAJOR_V2
-            && format_major != FORMAT_MAJOR_V3
-            && format_major != FORMAT_MAJOR_V4
-            && format_major != FORMAT_MAJOR_V5
-            && format_major != FORMAT_MAJOR_V6
-        {
+        if !SUPPORTED_FORMAT_MAJORS.contains(&format_major) {
             return Err(PageError::UnsupportedVersion {
                 major: format_major,
                 minor: FORMAT_MINOR,
@@ -419,14 +426,7 @@ impl RootPage {
         }
         let major = u16::from_le_bytes([b[8], b[9]]);
         let minor = u16::from_le_bytes([b[10], b[11]]);
-        if (major != FORMAT_MAJOR
-            && major != FORMAT_MAJOR_V2
-            && major != FORMAT_MAJOR_V3
-            && major != FORMAT_MAJOR_V4
-            && major != FORMAT_MAJOR_V5
-            && major != FORMAT_MAJOR_V6)
-            || minor != FORMAT_MINOR
-        {
+        if !SUPPORTED_FORMAT_MAJORS.contains(&major) || minor != FORMAT_MINOR {
             return Err(PageError::UnsupportedVersion { major, minor });
         }
         // Check required features immediately after CRC and version so a future feature that

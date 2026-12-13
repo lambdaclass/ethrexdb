@@ -9,9 +9,17 @@ use thiserror::Error;
 use crate::io::{IoError, PageStore};
 use crate::page::{
     AlignedPage, FanOutPageView, FreeExtent, FreeListPage, KvPageView, MAX_EXTENTS_PER_PAGE,
-    PAGE_SIZE, PageError, PageId, PageKind, PageRef, RootPage, page_kind_fast,
+    MAX_ROOT_SLOTS, PAGE_SIZE, PageError, PageId, PageKind, PageRef, RootPage, page_kind_fast,
 };
 use crate::tree::TreeStats;
+
+/// First ordinary (non-root) page ID immediately following the double-buffered root slots `[0, 2)`.
+pub const FIRST_ORDINARY_PAGE_ID: PageId = MAX_ROOT_SLOTS;
+
+/// Minimum generation distance between `cur_gen` and a retired extent's `death_generation`
+/// guaranteed by the two-slot `safe_floor = min(valid_slot_gens, live_reader_gens)` rule
+/// (`death_generation <= safe_floor <= cur_gen - 1`).
+pub const MIN_EPOCH_QUARANTINE_DISTANCE: u64 = 1;
 
 #[derive(Debug, Error)]
 pub enum AllocError {
@@ -100,6 +108,25 @@ pub struct EpochAllocator {
 }
 
 impl EpochAllocator {
+    /// Deterministic compile-time fingerprint of allocator protocol constants (0 runtime cost).
+    #[doc(hidden)]
+    pub const fn soundness_layout_fingerprint() -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let vals = [
+            FIRST_ORDINARY_PAGE_ID,
+            MIN_EPOCH_QUARANTINE_DISTANCE,
+            MAX_EXTENTS_PER_PAGE as u64,
+            PAGE_SIZE as u64,
+        ];
+        let mut i = 0;
+        while i < vals.len() {
+            h ^= vals[i];
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            i += 1;
+        }
+        h
+    }
+
     /// Fresh allocator starting after root slots (`next_id = 2`).
     pub fn new(next_id: PageId) -> Self {
         Self {

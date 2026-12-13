@@ -30,10 +30,11 @@ Inspired by `lambdaclass/spawned` and FoundationDB/TigerBeetle formal verificati
    - Models 1-hop `.lidx` `LeafDirectory` + MVCC 2-level CoW `RetiredLeafSet` bitmap (`MAX_RETIRED_LEAVES` auto-detach, compaction detach, and `LeafDirIdentity` sidecar crash recovery) together with `Hot{Storage,State}BucketCache` epoch-seqlock + `PrevEpochDirtyBuckets` invalidation under `SELFDESTRUCT`+recreate wipes, live overlay wipes, reorg rollbacks, concurrent MVCC snapshots, async checkpoints, and sudden power cuts.
    - Verifies safety invariants: `LiveLeafInteriorTheorem`, `NoStaleHotBucketCacheAuth`, `LidxIdentityBindingSoundness`, `CompactionDetachesLidxSafely`, plus **temporal liveness** (`AlwaysEventuallyQuiescent`).
 
-> All **7 specifications** are synchronized with production Rust via three automated gates on every push/PR (`.github/workflows/formal-verify.yml` & `./scripts/verify_tla.sh`):
-> 1. **Exhaustive Rust BFS Safety + Temporal-Liveness Model Checkers** ([`tests/tla_model_check.rs`](../tests/tla_model_check.rs)) verifying **100% of reachable states** on every `cargo test --release`.
-> 2. **Structural Spec-to-Code Drift Guard + 5 Live Production Refinement-Trace Validators** ([`tests/tla_refinement_trace.rs`](../tests/tla_refinement_trace.rs)) projecting real running `Database` / `CheckpointActor` / `StorageSlotFilter` / `CodeSlab` / `LeafDirectory` / `Hot{Storage,State}BucketCache` disk & memory state onto all 7 TLA+ specs after every operation and crash.
-> 3. **Real Java TLA+ TLC (`tla2tools.jar`)** running in CI across every `specs/*.tla` + `specs/*.cfg`.
+> All **7 specifications** are synchronized with production Rust via four automated gates on every push/PR (`.github/workflows/formal-verify.yml` & `./scripts/verify_tla.sh`):
+> 1. **Un-Bypassable Model–Implementation Drift Guard** ([`tests/soundness_drift_guard.rs`](../tests/soundness_drift_guard.rs)) locking exhaustive enum/struct protocol surfaces (zero `_ =>` wildcards), bidirectional `.tla`/`.cfg`/`Next`/BFS/refinement registries, and critical-section protocol ordering anchors with zero hot-path runtime cost.
+> 2. **Exhaustive Rust BFS Safety + Temporal-Liveness Model Checkers** ([`tests/tla_model_check.rs`](../tests/tla_model_check.rs)) verifying **100% of reachable states** on every `cargo test --release`.
+> 3. **7 Dedicated Live Production Refinement-Trace Validators** ([`tests/tla_refinement_trace.rs`](../tests/tla_refinement_trace.rs)) projecting real running `Database` / `CheckpointActor` / `StorageSlotFilter` / `CodeSlab` / `LeafDirectory` / `Hot{Storage,State}BucketCache` disk & memory state onto all 7 TLA+ specs after every operation and crash.
+> 4. **Real Java TLA+ TLC (`tla2tools.jar`)** running in CI across every `specs/*.tla` + `specs/*.cfg`.
 
 ## Running TLC Model Checking
 

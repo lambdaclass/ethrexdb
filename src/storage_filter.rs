@@ -617,6 +617,35 @@ pub struct StorageSlotFilter {
 }
 
 impl StorageSlotFilter {
+    /// Deterministic compile-time fingerprint of `.sflt` sidecar & Ribbon protocol constants.
+    #[doc(hidden)]
+    pub const fn soundness_layout_fingerprint() -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let vals = [
+            SIDECAR_HEADER_LEN_V1 as u64,
+            SIDECAR_HEADER_LEN_V2 as u64,
+            WORDS_PER_BLOCK as u64,
+            RIBBON_SHARDS_256 as u64,
+            RIBBON_SHARDS_4096 as u64,
+            RIBBON_SHARDS_16384 as u64,
+        ];
+        let mut i = 0;
+        while i < vals.len() {
+            h ^= vals[i];
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            i += 1;
+        }
+        h
+    }
+
+    /// Compute a non-zero 32-bit `state_root` binding tag stored in `EDBSFLT2` header bytes
+    /// `88..92` (`0` remains reserved for legacy v2 sidecars on disk for 100% backwards compat).
+    #[inline]
+    fn state_root_tag(state_root: H256) -> u32 {
+        let tag = crc32c::crc32c(state_root.as_bytes());
+        if tag == 0 { 1 } else { tag }
+    }
+
     /// Create a fresh empty cache-line-blocked Bloom filter sized to `budget_bytes` (minimum 4 KiB).
     pub(crate) fn new(
         db_uuid: [u8; 16],
@@ -997,6 +1026,19 @@ impl StorageSlotFilter {
         durable_gen: u64,
         physical_root: PageRef,
     ) -> Result<(), IoError> {
+        self.save_to_file_bound(path, durable_gen, physical_root, None)
+    }
+
+    /// Backwards-compatible extension of [`Self::save_to_file`] that also writes a non-zero 32-bit
+    /// `state_root` binding tag into `EDBSFLT2` header bytes `88..92` (leaving `0` for legacy
+    /// callers/files on disk).
+    pub fn save_to_file_bound(
+        &self,
+        path: &Path,
+        durable_gen: u64,
+        physical_root: PageRef,
+        state_root: Option<H256>,
+    ) -> Result<(), IoError> {
         let tmp_path = path.with_extension("sflt.tmp");
         let file = File::create(&tmp_path).map_err(IoError::from)?;
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
@@ -1057,7 +1099,8 @@ impl StorageSlotFilter {
                 header[77] = base.scheme as u8;
                 header[78..80].copy_from_slice(&(base.shards.len() as u16).to_le_bytes());
                 header[80..88].copy_from_slice(&live_inserts.to_le_bytes());
-                header[88..92].copy_from_slice(&0u32.to_le_bytes());
+                let sr_tag = state_root.map_or(0u32, Self::state_root_tag);
+                header[88..92].copy_from_slice(&sr_tag.to_le_bytes());
 
                 let mut crc = crc32c::crc32c(&header[0..92]);
                 for a in &owners_sorted {
@@ -1119,6 +1162,19 @@ impl StorageSlotFilter {
         expected_gen: u64,
         expected_root: PageRef,
     ) -> Result<Option<Self>, IoError> {
+        Self::load_from_file_bound(path, expected_uuid, expected_gen, expected_root, None)
+    }
+
+    /// Backwards-compatible extension of [`Self::load_from_file`] that additionally enforces the
+    /// `EDBSFLT2` `state_root` binding tag (`header[88..92]`) whenever non-zero (`0` = legacy
+    /// `EDBSFLT2` sidecar on disk, accepted cleanly for 100% backwards compatibility).
+    pub fn load_from_file_bound(
+        path: &Path,
+        expected_uuid: [u8; 16],
+        expected_gen: u64,
+        expected_root: PageRef,
+        expected_state_root: Option<H256>,
+    ) -> Result<Option<Self>, IoError> {
         let file = match File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1133,7 +1189,14 @@ impl StorageSlotFilter {
         if &magic == SIDECAR_MAGIC_V1 {
             Self::load_v1(&mut reader, magic, expected_uuid, expected_gen, expected_root)
         } else if &magic == SIDECAR_MAGIC_V2 {
-            Self::load_v2(&mut reader, magic, expected_uuid, expected_gen, expected_root)
+            Self::load_v2(
+                &mut reader,
+                magic,
+                expected_uuid,
+                expected_gen,
+                expected_root,
+                expected_state_root,
+            )
         } else {
             Ok(None)
         }
@@ -1214,6 +1277,7 @@ impl StorageSlotFilter {
         expected_uuid: [u8; 16],
         expected_gen: u64,
         expected_root: PageRef,
+        expected_state_root: Option<H256>,
     ) -> Result<Option<Self>, IoError> {
         let mut header = [0u8; SIDECAR_HEADER_LEN_V2];
         header[0..8].copy_from_slice(&magic);
@@ -1235,7 +1299,11 @@ impl StorageSlotFilter {
         };
         let shard_count = u16::from_le_bytes(header[78..80].try_into().unwrap()) as usize;
         let live_inserts = u64::from_le_bytes(header[80..88].try_into().unwrap());
+        let stored_state_root_tag = u32::from_le_bytes(header[88..92].try_into().unwrap());
         let stored_crc = u32::from_le_bytes(header[92..96].try_into().unwrap());
+        let state_root_mismatch = stored_state_root_tag != 0
+            && expected_state_root
+                .is_some_and(|sr| stored_state_root_tag != Self::state_root_tag(sr));
 
         let valid_shard_layout = match shard_scheme {
             RibbonShardScheme::LegacyOwnerPrefix => {
@@ -1252,6 +1320,7 @@ impl StorageSlotFilter {
             || disk_gen != expected_gen
             || root_id != expected_root.id
             || root_gen != expected_root.birth_generation
+            || state_root_mismatch
             || delta_num_blocks == 0
             || mode_flag > 1
             || (mode_flag == 0 && owner_count != 0)

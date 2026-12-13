@@ -254,6 +254,29 @@ pub struct CodeSlab {
 }
 
 impl CodeSlab {
+    /// Deterministic compile-time fingerprint of `CodeSlab` & `.cidx` format constants.
+    #[doc(hidden)]
+    pub const fn soundness_layout_fingerprint() -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let vals = [
+            DATA_VERSION as u64,
+            DATA_HEADER_LEN as u64,
+            RECORD_HEADER_LEN as u64,
+            IDX_VERSION as u64,
+            IDX_HEADER_LEN as u64,
+            IDX_ENTRY_LEN as u64,
+            MAX_BYTECODE_LEN as u64,
+            CACHE_SHARDS as u64,
+        ];
+        let mut i = 0;
+        while i < vals.len() {
+            h ^= vals[i];
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            i += 1;
+        }
+        h
+    }
+
     /// Default `.cidx` sidecar index path for `data_path` (e.g. `ethrexdb.code` -> `ethrexdb.code.cidx`).
     pub fn index_path_for(data_path: &Path) -> PathBuf {
         let mut os = data_path.as_os_str().to_os_string();

@@ -23,7 +23,9 @@ pub mod sim;
 pub mod storage_filter;
 pub mod tree;
 
-pub use alloc::{AllocError, AuditReport, PageLifetime};
+pub use alloc::{
+    AllocError, AuditReport, FIRST_ORDINARY_PAGE_ID, MIN_EPOCH_QUARANTINE_DISTANCE, PageLifetime,
+};
 pub use bulk::{
     BulkConfig, BulkError, BulkLoadStats, BulkRecord, DEFAULT_BULK_BRANCH_FILL,
     DEFAULT_BULK_LEAF_FILL, DEFAULT_BULK_WRITE_BATCH_PAGES,
@@ -65,8 +67,8 @@ pub use key::{
 };
 pub use leaf_dir::{
     CompactLeafEntry, LIDX_MAGIC_V1, LIDX_VERSION_V1, LeafDirError, LeafDirIdentity, LeafDirStats,
-    LeafDirectory, MAX_RETIRED_LEAVES, MultiOwnerSpan, PublishedLeafDir, RetiredLeafSet,
-    default_lidx_path,
+    LeafDirectory, MAX_RETIRED_LEAVES, MultiOwnerSpan, PublishedLeafDir, RetireUpdate,
+    RetiredLeafSet, default_lidx_path,
 };
 pub use merkle_v2::{
     AccountProofV2, ProofError, StorageProofV2, V2DeepAnchorStats, verify_mpt_proof,
@@ -74,8 +76,8 @@ pub use merkle_v2::{
 pub use page::{
     AlignedPage, DATA_V5_SLOT_BYTES, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3,
     FORMAT_MAJOR_V4, FORMAT_MAJOR_V5, FORMAT_MAJOR_V6, FanOutPage, FanOutPageView, FreeExtent,
-    PAGE_SIZE, PageError, PageId, PageKind, PageRef, ParsedBranch, ROOT_HEADER_LEN,
-    ROOT_HEADER_LEN_V4, RootPage,
+    MAX_FORMAT_MAJOR, MAX_ROOT_SLOTS, PAGE_SIZE, PageError, PageId, PageKind, PageRef,
+    ParsedBranch, ROOT_HEADER_LEN, ROOT_HEADER_LEN_V4, RootPage, SUPPORTED_FORMAT_MAJORS,
 };
 pub use ring::{BlockId, RingError};
 pub use row_cache::{HotRowCache, RowCacheStats};

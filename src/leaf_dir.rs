@@ -171,6 +171,31 @@ pub enum RetireUpdate {
 }
 
 impl RetiredLeafSet {
+    /// Deterministic compile-time fingerprint of `.lidx` & `RetiredLeafSet` protocol constants.
+    #[doc(hidden)]
+    pub const fn soundness_layout_fingerprint() -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let vals = [
+            LIDX_VERSION_V1 as u64,
+            LIDX_HEADER_LEN as u64,
+            LIDX_FANOUT_MASK_LEN as u64,
+            LIDX_TRAILER_LEN as u64,
+            LIDX_BUCKETS as u64,
+            LIDX_FLAG_HAS_FANOUT_MASK as u64,
+            MAX_RETIRED_LEAVES as u64,
+            RETIRED_CHUNK_WORDS as u64,
+            RETIRED_CHUNK_SHIFT as u64,
+            RETIRED_CHUNK_MASK as u64,
+        ];
+        let mut i = 0;
+        while i < vals.len() {
+            h ^= vals[i];
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            i += 1;
+        }
+        h
+    }
+
     #[inline]
     pub fn empty() -> Self {
         Self {

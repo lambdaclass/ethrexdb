@@ -34,6 +34,12 @@ jobs:
           fi
           echo "PASS: 0 unsafe outside src/io/uring.rs"
 
+      - name: Un-Bypassable Model-Implementation Drift Guard (Exhaustive Locks, Spec Registry & Protocol Anchors)
+        run: cargo test --release --test soundness_drift_guard
+
+      - name: Live Code-to-TLA+ Refinement Trace Suite (All 7 TLA+ Specs)
+        run: cargo test --release --test tla_refinement_trace
+
       - name: Full Release Test Suite (Unit, Format v1–v6, .lidx, TLA+ BFS, Refinement Traces, Drift Guard, Loom, Jepsen, SIGKILL)
         run: cargo test --release
 

@@ -12,9 +12,9 @@ use crate::io::{IoError, PageStore};
 use crate::key::{AccountHash, DbKey, KeyTag};
 use crate::leaf_dir::PublishedLeafDir;
 use crate::page::{
-    AlignedPage, FanOutPage, FanOutPageView, KvPageView, PAGE_SIZE, PageError, PageId, PageKind,
-    PageRef, ParsedBranch, SingleAccountChild, encode_branch_page_for_format,
-    encode_data_page_for_format, encoded_branch_page_bytes_for_format,
+    AlignedPage, FanOutPage, FanOutPageView, KvPageView, LeafBoundaryProof, PAGE_SIZE, PageError,
+    PageId, PageKind, PageRef, ParsedBranch, SingleAccountChild, encode_branch_page_for_format,
+    encode_data_page_for_format_v7, encoded_branch_page_bytes_for_format,
     encoded_data_page_bytes_for_format, fanout_bucket_bounds, fanout_bucket_for_key,
     page_kind_fast,
 };
@@ -656,7 +656,7 @@ fn probe_lidx_leaf_view<R, F: FnOnce(Option<&[u8]>) -> R>(
     key: &DbKey,
     on_leaf: &mut Option<F>,
 ) -> LidxLeafProbe<R> {
-    if !matches!(view.header.kind, PageKind::Data | PageKind::DataV5)
+    if !matches!(view.header.kind, PageKind::Data | PageKind::DataV5 | PageKind::DataV7)
         || view.header.own_ref != expected_ref
         || view.header.own_ref.birth_generation > snapshot_gen
         || view.is_empty()
@@ -1010,7 +1010,7 @@ where
                 view.child_for(key),
                 view.header.tree_level - 1,
             )),
-            PageKind::Data | PageKind::DataV5 => {
+            PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
                 let f = on_leaf.take().expect("point_get_with leaf invoked once");
                 Ok(PointStep::Leaf(f(Some(&view))))
             }
@@ -1114,7 +1114,7 @@ where
                 cur_ref = next_ref;
                 expected_level = Some(level - 1);
             }
-            PageKind::Data | PageKind::DataV5 => {
+            PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
                 let f = on_leaf.take().expect("point_get_with leaf invoked once");
                 let out = f(Some(&view));
                 if pin_leaf {
@@ -1634,7 +1634,7 @@ where
                 view.child_for(key),
                 view.header.tree_level - 1,
             )),
-            PageKind::Data | PageKind::DataV5 => {
+            PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
                 let f = on_leaf.take().expect("leaf callback invoked once");
                 Ok(Step::Leaf(view.get_with(key, f)))
             }
@@ -1721,7 +1721,7 @@ where
             PageKind::Branch | PageKind::BranchV3 => {
                 Ok((Step::Branch(view.child_for(key), lvl - 1), lvl))
             }
-            PageKind::Data | PageKind::DataV5 => {
+            PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
                 let f = on_leaf.take().expect("leaf callback invoked once");
                 Ok((Step::Leaf(view.get_with(key, f)), 0))
             }
@@ -2170,7 +2170,7 @@ where
                     }
                     return;
                 };
-                if !matches!(view.header.kind, PageKind::Data | PageKind::DataV5)
+                if !matches!(view.header.kind, PageKind::Data | PageKind::DataV5 | PageKind::DataV7)
                     || view.header.own_ref != expected_ref
                     || view.header.own_ref.birth_generation > snapshot_gen
                     || view.is_empty()
@@ -2271,7 +2271,7 @@ where
                                     };
                                     let valid_leaf = matches!(
                                         view.header.kind,
-                                        PageKind::Data | PageKind::DataV5
+                                        PageKind::Data | PageKind::DataV5 | PageKind::DataV7
                                     ) && view.header.own_ref == expected_ref
                                         && view.header.own_ref.birth_generation <= snapshot_gen
                                         && !view.is_empty();
@@ -2489,7 +2489,7 @@ where
                 }
                 Ok(Some(level))
             }
-            PageKind::Data | PageKind::DataV5 => {
+            PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
                 for &pos in positions {
                     view.get_with(&keys[pos], |v| on_leaf(pos, Ok(v)));
                 }
@@ -2716,7 +2716,7 @@ where
                                                     level,
                                                 );
                                             }
-                                            PageKind::Data | PageKind::DataV5 => {
+                                            PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
                                                 stats.level_misses[0] += 1;
                                                 if stats.tree_height_observed == 0 {
                                                     stats.tree_height_observed = 1;
@@ -3286,7 +3286,7 @@ fn route_cached_branch_only(
             }
             Ok(Some((view.header.tree_level, children)))
         }
-        PageKind::Data | PageKind::DataV5 => Ok(None),
+        PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => Ok(None),
         _ => Err(TreeError::Page(PageError::UnexpectedKind {
             expected: PageKind::Data,
             actual: view.header.kind,
@@ -3357,6 +3357,7 @@ struct CowTx<'a> {
     max_next_id: PageId,
     compact_v3: bool,
     compact_v5: bool,
+    embed_v7: bool,
     pin_leaves: bool,
     scratch: Vec<Option<MutableNode>>,
     retired_pages: Vec<PageId>,
@@ -3379,6 +3380,7 @@ impl<'a> CowTx<'a> {
         max_next_id: PageId,
         compact_v3: bool,
         compact_v5: bool,
+        embed_v7: bool,
         pin_leaves: bool,
     ) -> Self {
         Self {
@@ -3387,6 +3389,7 @@ impl<'a> CowTx<'a> {
             max_next_id,
             compact_v3,
             compact_v5,
+            embed_v7,
             pin_leaves,
             scratch: Vec::new(),
             retired_pages: Vec::new(),
@@ -3434,7 +3437,7 @@ impl<'a> CowTx<'a> {
                 let page = self.read_committed(page_ref)?;
                 let view = KvPageView::from_verified_cached_checked(&page, page_ref)?;
                 let node = match view.header.kind {
-                    PageKind::Data | PageKind::DataV5 => MutableNode::Data {
+                    PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => MutableNode::Data {
                         entries: view.to_data_entries(),
                     },
                     PageKind::Branch | PageKind::BranchV3 => {
@@ -4526,6 +4529,7 @@ impl<'a> CowTx<'a> {
     /// from `PageLifetime::Hot`, while pure `FlatAccount`/`FlatStorage` leaves draw from
     /// `PageLifetime::Cold`. Online compaction sets `lifetime_partition = false` to maximize
     /// low-hole tail packing and physical file truncation.
+    #[allow(clippy::too_many_arguments)]
     fn plan_finalize(
         &mut self,
         handle: NodeHandle,
@@ -4534,6 +4538,7 @@ impl<'a> CowTx<'a> {
         safe_floor: u64,
         pending: &mut Vec<PendingEncode>,
         lifetime_partition: bool,
+        is_single_leaf_root: bool,
     ) -> PageRef {
         match handle {
             NodeHandle::Committed(r) => r,
@@ -4561,7 +4566,11 @@ impl<'a> CowTx<'a> {
                             allocator.alloc_one(safe_floor)
                         };
                         let own_ref = PageRef::new(pid, new_gen);
-                        pending.push(PendingEncode::Data { own_ref, entries });
+                        pending.push(PendingEncode::Data {
+                            own_ref,
+                            entries,
+                            single_leaf_root: is_single_leaf_root,
+                        });
                         own_ref
                     }
                     MutableNode::Branch {
@@ -4576,6 +4585,7 @@ impl<'a> CowTx<'a> {
                             safe_floor,
                             pending,
                             lifetime_partition,
+                            false,
                         );
                         let mut new_entries = Vec::with_capacity(entries.len());
                         for (k, child) in entries {
@@ -4586,6 +4596,7 @@ impl<'a> CowTx<'a> {
                                 safe_floor,
                                 pending,
                                 lifetime_partition,
+                                false,
                             );
                             new_entries.push((k, cr));
                         }
@@ -4627,6 +4638,7 @@ impl<'a> CowTx<'a> {
             safe_floor,
             &mut pending,
             lifetime_partition,
+            true,
         );
         if pending.is_empty() {
             return Ok(root_ref);
@@ -4634,13 +4646,29 @@ impl<'a> CowTx<'a> {
 
         let compact_v3 = self.compact_v3;
         let compact_v5 = self.compact_v5;
+        let embed_v7 = self.embed_v7;
         const PARALLEL_ENCODE_THRESHOLD: usize = 64;
         let encode_one = |item: &PendingEncode| -> Result<(PageId, AlignedPage), TreeError> {
             match item {
-                PendingEncode::Data { own_ref, entries } => {
+                PendingEncode::Data {
+                    own_ref,
+                    entries,
+                    single_leaf_root,
+                } => {
                     let slice_entries: Vec<(DbKey, &[u8])> =
                         entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
-                    let page = encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?;
+                    let boundary = if *single_leaf_root {
+                        LeafBoundaryProof::SINGLE_LEAF_TREE
+                    } else {
+                        LeafBoundaryProof::INTERIOR_ONLY
+                    };
+                    let page = encode_data_page_for_format_v7(
+                        compact_v5,
+                        embed_v7,
+                        *own_ref,
+                        &slice_entries,
+                        boundary,
+                    )?;
                     Ok((own_ref.id, page))
                 }
                 PendingEncode::Branch {
@@ -4701,6 +4729,7 @@ enum PendingEncode {
     Data {
         own_ref: PageRef,
         entries: Vec<(DbKey, Vec<u8>)>,
+        single_leaf_root: bool,
     },
     Branch {
         level: u8,
@@ -4719,7 +4748,7 @@ pub fn build_initial_tree(
     allocator: &mut EpochAllocator,
     generation: u64,
 ) -> Result<TreeCommitOutput, TreeError> {
-    let mut tx = CowTx::new(store, cache, allocator.next_id(), false, false, false);
+    let mut tx = CowTx::new(store, cache, allocator.next_id(), false, false, false, false);
     let root_sid = tx.alloc_scratch(MutableNode::Data {
         entries: Vec::new(),
     });
@@ -4856,7 +4885,41 @@ pub fn apply_mutations_for_format_pinned(
     compact_v5: bool,
     pin_leaves: bool,
 ) -> Result<TreeCommitOutput, TreeError> {
-    // Peek root page kind to detect Format v3/v4/v5 `FanOutPage`.
+    apply_mutations_for_format_v7(
+        root,
+        max_next_id,
+        wiped_owners,
+        ops,
+        store,
+        cache,
+        allocator,
+        new_gen,
+        safe_floor,
+        compact_v5,
+        false,
+        pin_leaves,
+    )
+}
+
+/// Format v7 CoW mutation transaction: when `embed_v7 == true`, encodes rewritten leaf pages as
+/// `PageKind::DataV7` with strictly-contained sparse Merkle `BucketAuthRecord` footers packed into
+/// free space `[lo..hi)`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_mutations_for_format_v7(
+    root: PageRef,
+    max_next_id: PageId,
+    wiped_owners: &[AccountHash],
+    ops: &[(DbKey, TreeOp)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    allocator: &mut EpochAllocator,
+    new_gen: u64,
+    safe_floor: u64,
+    compact_v5: bool,
+    embed_v7: bool,
+    pin_leaves: bool,
+) -> Result<TreeCommitOutput, TreeError> {
+    // Peek root page kind to detect Format v3/v4/v5/v6/v7 `FanOutPage`.
     let root_ckey = CacheKey {
         instance_id: store.instance_id(),
         page_id: root.id,
@@ -4882,11 +4945,20 @@ pub fn apply_mutations_for_format_pinned(
             new_gen,
             safe_floor,
             compact_v5,
+            embed_v7,
             pin_leaves,
         );
     }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, false, compact_v5, pin_leaves);
+    let mut tx = CowTx::new(
+        store,
+        cache,
+        max_next_id,
+        false,
+        compact_v5,
+        embed_v7,
+        pin_leaves,
+    );
     let mut cur_root = NodeHandle::Committed(root);
 
     // 1. Erase old storage ranges for wiped owners first.
@@ -4942,6 +5014,7 @@ fn apply_mutations_fanout(
     new_gen: u64,
     safe_floor: u64,
     compact_v5: bool,
+    embed_v7: bool,
     pin_leaves: bool,
 ) -> Result<TreeCommitOutput, TreeError> {
     if wiped_owners.is_empty() && ops.is_empty() {
@@ -4973,7 +5046,15 @@ fn apply_mutations_fanout(
         touched[b as usize] = true;
     }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, true, compact_v5, pin_leaves);
+    let mut tx = CowTx::new(
+        store,
+        cache,
+        max_next_id,
+        true,
+        compact_v5,
+        embed_v7,
+        pin_leaves,
+    );
     let mut dirty_roots: Vec<(usize, NodeHandle)> = Vec::new();
     let mut any_changed = false;
 
@@ -5069,7 +5150,8 @@ fn apply_mutations_fanout(
     // Finalize all dirty subtrees in one batch + emit new FanOutPage root (PageLifetime::Hot)!
     let mut pending = Vec::new();
     for (b, h) in dirty_roots {
-        let new_sub_ref = tx.plan_finalize(h, allocator, new_gen, safe_floor, &mut pending, true);
+        let new_sub_ref =
+            tx.plan_finalize(h, allocator, new_gen, safe_floor, &mut pending, true, true);
         fanout.children[b] = new_sub_ref;
     }
 
@@ -5083,10 +5165,25 @@ fn apply_mutations_fanout(
     let mut dirty_pages = Vec::with_capacity(pending.len() + 1);
     let encode_one = |item: &PendingEncode| -> Result<(PageId, AlignedPage), TreeError> {
         match item {
-            PendingEncode::Data { own_ref, entries } => {
+            PendingEncode::Data {
+                own_ref,
+                entries,
+                single_leaf_root,
+            } => {
                 let slice_entries: Vec<(DbKey, &[u8])> =
                     entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
-                let page = encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?;
+                let boundary = if *single_leaf_root {
+                    LeafBoundaryProof::SINGLE_LEAF_TREE
+                } else {
+                    LeafBoundaryProof::INTERIOR_ONLY
+                };
+                let page = encode_data_page_for_format_v7(
+                    compact_v5,
+                    embed_v7,
+                    *own_ref,
+                    &slice_entries,
+                    boundary,
+                )?;
                 Ok((own_ref.id, page))
             }
             PendingEncode::Branch {
@@ -5396,7 +5493,7 @@ pub fn collect_tree_stats(
         total_occupied += view.occupied_bytes() as u64;
         stats.physical_bytes += PAGE_SIZE as u64;
         match view.header.kind {
-            PageKind::Data | PageKind::DataV5 => {
+            PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
                 stats.leaf_pages += 1;
                 stats.total_entries += view.len() as u64;
                 for i in 0..view.len() {
@@ -5567,7 +5664,7 @@ pub fn collect_tree_stats(
                                                 }
                                             }
                                         }
-                                        PageKind::Data | PageKind::DataV5 => {
+                                        PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
                                             local.leaf_pages += 1;
                                             local.total_entries += view.len() as u64;
                                             for i in 0..view.len() {
@@ -5678,13 +5775,44 @@ pub fn compact_underfilled_for_format(
     safe_floor: u64,
     compact_v5: bool,
 ) -> Result<(Option<TreeCommitOutput>, u64, u64), TreeError> {
+    compact_underfilled_for_format_v7(
+        root,
+        max_next_id,
+        target_fill_pct,
+        max_merges,
+        store,
+        cache,
+        allocator,
+        new_gen,
+        safe_floor,
+        compact_v5,
+        false,
+    )
+}
+
+/// Format v7 online sibling compaction: encodes compacted leaves as `PageKind::DataV7` with fresh
+/// strictly-contained sparse Merkle footers when `embed_v7 == true`.
+#[allow(clippy::too_many_arguments)]
+pub fn compact_underfilled_for_format_v7(
+    root: PageRef,
+    max_next_id: PageId,
+    target_fill_pct: u8,
+    max_merges: usize,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    allocator: &mut EpochAllocator,
+    new_gen: u64,
+    safe_floor: u64,
+    compact_v5: bool,
+    embed_v7: bool,
+) -> Result<(Option<TreeCommitOutput>, u64, u64), TreeError> {
     if max_merges == 0 {
         return Ok((None, 0, 0));
     }
     let target_max_bytes = (PAGE_SIZE * target_fill_pct.clamp(50, 95) as usize) / 100;
     let underfill_bytes = (PAGE_SIZE * 60) / 100;
 
-    // Detect Format v3/v4/v5 `FanOutPage` root and compact non-null subtrees seamlessly!
+    // Detect Format v3/v4/v5/v6/v7 `FanOutPage` root and compact non-null subtrees seamlessly!
     let root_ckey = CacheKey {
         instance_id: store.instance_id(),
         page_id: root.id,
@@ -5699,7 +5827,15 @@ pub fn compact_underfilled_for_format(
     if page_kind_fast(&root_page) == Some(PageKind::FanOut) {
         let fview = FanOutPageView::decode(&root_page, Some(root), Some(max_next_id))?;
         let mut fanout = fview.to_owned_fanout();
-        let mut tx = CowTx::new(store, cache, max_next_id, true, compact_v5, false);
+        let mut tx = CowTx::new(
+            store,
+            cache,
+            max_next_id,
+            true,
+            compact_v5,
+            embed_v7,
+            false,
+        );
         let mut pages_scanned = 1u64;
         let mut pages_merged = 0u64;
         let relocate_above = allocator.lowest_eligible_free_id(safe_floor);
@@ -5745,7 +5881,7 @@ pub fn compact_underfilled_for_format(
         let mut pending = Vec::new();
         for (b, h) in dirty_roots {
             let new_sub_ref =
-                tx.plan_finalize(h, allocator, new_gen, safe_floor, &mut pending, false);
+                tx.plan_finalize(h, allocator, new_gen, safe_floor, &mut pending, false, true);
             fanout.children[b] = new_sub_ref;
         }
         tx.retired_pages.push(fanout.own_ref.id);
@@ -5757,12 +5893,27 @@ pub fn compact_underfilled_for_format(
         let mut dirty_pages = Vec::with_capacity(pending.len() + 1);
         for item in &pending {
             match item {
-                PendingEncode::Data { own_ref, entries } => {
+                PendingEncode::Data {
+                    own_ref,
+                    entries,
+                    single_leaf_root,
+                } => {
                     let slice_entries: Vec<(DbKey, &[u8])> =
                         entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+                    let boundary = if *single_leaf_root {
+                        LeafBoundaryProof::SINGLE_LEAF_TREE
+                    } else {
+                        LeafBoundaryProof::INTERIOR_ONLY
+                    };
                     dirty_pages.push((
                         own_ref.id,
-                        encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?,
+                        encode_data_page_for_format_v7(
+                            compact_v5,
+                            embed_v7,
+                            *own_ref,
+                            &slice_entries,
+                            boundary,
+                        )?,
                     ));
                 }
                 PendingEncode::Branch {
@@ -5796,7 +5947,15 @@ pub fn compact_underfilled_for_format(
         ));
     }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, false, compact_v5, false);
+    let mut tx = CowTx::new(
+        store,
+        cache,
+        max_next_id,
+        false,
+        compact_v5,
+        embed_v7,
+        false,
+    );
     let mut pages_scanned = 0u64;
     let mut pages_merged = 0u64;
     let relocate_above = allocator.lowest_eligible_free_id(safe_floor);
@@ -6411,7 +6570,7 @@ where
                 });
             }
             match view.header.kind {
-                PageKind::Data | PageKind::DataV5 => {
+                PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
                     on_leaf(&view);
                     Ok(FastStep::Visited)
                 }
@@ -7203,7 +7362,7 @@ fn collect_single_range_leaves_ordered_from_level(
                     });
                 }
                 match view.header.kind {
-                    PageKind::Data | PageKind::DataV5 => Ok(ResolvedNode::Leaf(page_ref)),
+                    PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => Ok(ResolvedNode::Leaf(page_ref)),
                     PageKind::Branch | PageKind::BranchV3 => {
                         let child_lvl = view.header.tree_level - 1;
                         let children = if account_only {
@@ -7292,7 +7451,7 @@ fn collect_single_range_leaves_ordered_from_level(
                 }
                 let lvl = view.header.tree_level;
                 let node = match view.header.kind {
-                    PageKind::Data | PageKind::DataV5 => ResolvedNode::Leaf(page_ref),
+                    PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => ResolvedNode::Leaf(page_ref),
                     PageKind::Branch | PageKind::BranchV3 => {
                         let child_lvl = lvl - 1;
                         let children = if account_only {
@@ -8075,7 +8234,7 @@ fn collect_range_leaves_frontier_inner(
                     });
                 }
                 match view.header.kind {
-                    PageKind::Data | PageKind::DataV5 => {
+                    PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
                         out_leaves.push(page_ref);
                         Ok(())
                     }
@@ -8201,7 +8360,7 @@ fn collect_range_leaves_frontier_inner(
                 }
                 let lvl = view.header.tree_level;
                 match view.header.kind {
-                    PageKind::Data | PageKind::DataV5 => {
+                    PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
                         out_leaves.push(page_ref);
                     }
                     PageKind::Branch | PageKind::BranchV3 => {
@@ -8782,7 +8941,7 @@ fn collect_keys_leaves_frontier_inner(
                     });
                 }
                 match view.header.kind {
-                    PageKind::Data | PageKind::DataV5 => {
+                    PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
                         for &(_, _, pos) in &frontier[run_start..run_end] {
                             out_leaves[pos] = Some(page_ref);
                         }
@@ -8877,7 +9036,7 @@ fn collect_keys_leaves_frontier_inner(
                 }
                 let lvl = view.header.tree_level;
                 match view.header.kind {
-                    PageKind::Data | PageKind::DataV5 => {
+                    PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
                         for &(_, _, pos) in &frontier[run_start..run_end] {
                             out_leaves[pos] = Some(page_ref);
                         }
@@ -9485,9 +9644,29 @@ where
     E: From<TreeError>,
     F: FnMut(DbKey, &[u8]) -> Result<(), E>,
 {
+    visit_all_leaf_views_streaming(physical_root, max_next_id, store, |view| {
+        for i in 0..view.len() {
+            let k = view.key_at(i);
+            view.with_value_at(i, |v| on_entry(k, v))?;
+        }
+        Ok(())
+    })
+}
+
+/// Streaming O(height)-RAM ordered leaf-view visitor over all data leaves in `physical_root`.
+pub fn visit_all_leaf_views_streaming<E, F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    store: &dyn PageStore,
+    mut on_leaf: F,
+) -> Result<(), E>
+where
+    E: From<TreeError>,
+    F: FnMut(&KvPageView<'_>) -> Result<(), E>,
+{
     const LEAF_READAHEAD_BATCH: usize = 64;
 
-    let flush_leaves = |leaf_batch: &mut Vec<PageRef>, on_entry: &mut F| -> Result<(), E> {
+    let flush_leaves = |leaf_batch: &mut Vec<PageRef>, on_leaf: &mut F| -> Result<(), E> {
         if leaf_batch.is_empty() {
             return Ok(());
         }
@@ -9507,10 +9686,7 @@ where
                     actual: view.header.kind,
                 })));
             }
-            for i in 0..view.len() {
-                let k = view.key_at(i);
-                view.with_value_at(i, |v| on_entry(k, v))?;
-            }
+            on_leaf(&view)?;
         }
         Ok(())
     };
@@ -9546,11 +9722,8 @@ where
             .map_err(TreeError::Page)
             .map_err(E::from)?;
         match root_view.header.kind {
-            PageKind::Data | PageKind::DataV5 => {
-                for i in 0..root_view.len() {
-                    let k = root_view.key_at(i);
-                    root_view.with_value_at(i, |v| on_entry(k, v))?;
-                }
+            PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
+                on_leaf(&root_view)?;
                 return Ok(());
             }
             PageKind::Branch | PageKind::BranchV3 => {
@@ -9582,7 +9755,7 @@ where
         if exp_lvl == 0 {
             leaf_batch.push(next_ref);
             if leaf_batch.len() >= LEAF_READAHEAD_BATCH {
-                flush_leaves(&mut leaf_batch, &mut on_entry)?;
+                flush_leaves(&mut leaf_batch, &mut on_leaf)?;
             }
         } else {
             let page = store
@@ -9619,7 +9792,7 @@ where
         }
     }
 
-    flush_leaves(&mut leaf_batch, &mut on_entry)?;
+    flush_leaves(&mut leaf_batch, &mut on_leaf)?;
     Ok(())
 }
 
@@ -9651,7 +9824,7 @@ pub fn collect_root_subtrees(
     }
     let root_view = KvPageView::decode(&root_page, Some(physical_root), None, Some(max_next_id))?;
     match root_view.header.kind {
-        PageKind::Data | PageKind::DataV5 => Ok((vec![(physical_root, 0)], false)),
+        PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => Ok((vec![(physical_root, 0)], false)),
         PageKind::Branch | PageKind::BranchV3 => {
             let child_lvl = root_view.header.tree_level - 1;
             let mut children = Vec::with_capacity(root_view.len() + 1);
@@ -9685,9 +9858,30 @@ where
     E: From<TreeError>,
     F: FnMut(DbKey, &[u8]) -> Result<(), E>,
 {
+    visit_subtree_leaf_views_streaming(subtree_root, subtree_level, max_next_id, store, |view| {
+        for i in 0..view.len() {
+            let k = view.key_at(i);
+            view.with_value_at(i, |v| on_entry(k, v))?;
+        }
+        Ok(())
+    })
+}
+
+/// Streaming ordered leaf-view visitor over ONE root subtree `(subtree_root, subtree_level)`.
+pub fn visit_subtree_leaf_views_streaming<E, F>(
+    subtree_root: PageRef,
+    subtree_level: u8,
+    max_next_id: PageId,
+    store: &dyn PageStore,
+    mut on_leaf: F,
+) -> Result<(), E>
+where
+    E: From<TreeError>,
+    F: FnMut(&KvPageView<'_>) -> Result<(), E>,
+{
     const LEAF_READAHEAD_BATCH: usize = 256;
 
-    let flush_leaves = |leaf_batch: &mut Vec<PageRef>, on_entry: &mut F| -> Result<(), E> {
+    let flush_leaves = |leaf_batch: &mut Vec<PageRef>, on_leaf: &mut F| -> Result<(), E> {
         if leaf_batch.is_empty() {
             return Ok(());
         }
@@ -9707,17 +9901,14 @@ where
                     actual: view.header.kind,
                 })));
             }
-            for i in 0..view.len() {
-                let k = view.key_at(i);
-                view.with_value_at(i, |v| on_entry(k, v))?;
-            }
+            on_leaf(&view)?;
         }
         Ok(())
     };
 
     if subtree_level == 0 {
         let mut one = vec![subtree_root];
-        return flush_leaves(&mut one, &mut on_entry);
+        return flush_leaves(&mut one, &mut on_leaf);
     }
 
     let mut leaf_batch: Vec<PageRef> = Vec::with_capacity(LEAF_READAHEAD_BATCH);
@@ -9735,7 +9926,7 @@ where
         if exp_lvl == 0 {
             leaf_batch.push(next_ref);
             if leaf_batch.len() >= LEAF_READAHEAD_BATCH {
-                flush_leaves(&mut leaf_batch, &mut on_entry)?;
+                flush_leaves(&mut leaf_batch, &mut on_leaf)?;
             }
         } else {
             let page = store
@@ -9772,7 +9963,7 @@ where
         }
     }
 
-    flush_leaves(&mut leaf_batch, &mut on_entry)?;
+    flush_leaves(&mut leaf_batch, &mut on_leaf)?;
     Ok(())
 }
 
@@ -9804,7 +9995,7 @@ fn dump_recursive(
     }
     let view = KvPageView::decode(&page, Some(page_ref), None, Some(max_next_id))?;
     match view.header.kind {
-        PageKind::Data | PageKind::DataV5 => {
+        PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
             for i in 0..view.len() {
                 let k = view.key_at(i);
                 view.with_value_at(i, |v| out.push((k, v.to_vec())));

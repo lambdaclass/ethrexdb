@@ -37,7 +37,7 @@ pub use db::{
     AccountStorageDelta, At, Batch, BulkFlatAccount, Config, Database, DbError, Durable,
     FlatBlockUpdate, MigrateReport, PrewarmStats, ReadSnapshot, Result, ScrubRangeReport,
     ScrubReport, SnapshotReport, V2BlockCommitSession, V2CommitReceipt, V2SessionPrefetchHandle,
-    V2SessionTelemetry, Visible, WarmBatchReport,
+    V2SessionTelemetry, V7FooterStats, Visible, WarmBatchReport,
 };
 pub use diff::{DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key};
 pub use ethrex_adapter::{
@@ -72,10 +72,10 @@ pub use merkle_v2::{
     AccountProofV2, ProofError, StorageProofV2, V2DeepAnchorStats, verify_mpt_proof,
 };
 pub use page::{
-    AlignedPage, DATA_V5_SLOT_BYTES, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3,
-    FORMAT_MAJOR_V4, FORMAT_MAJOR_V5, FORMAT_MAJOR_V6, FanOutPage, FanOutPageView, FreeExtent,
-    PAGE_SIZE, PageError, PageId, PageKind, PageRef, ParsedBranch, ROOT_HEADER_LEN,
-    ROOT_HEADER_LEN_V4, RootPage,
+    AlignedPage, BucketAuthRecord, DATA_V5_SLOT_BYTES, FORMAT_MAJOR, FORMAT_MAJOR_V2,
+    FORMAT_MAJOR_V3, FORMAT_MAJOR_V4, FORMAT_MAJOR_V5, FORMAT_MAJOR_V6, FORMAT_MAJOR_V7,
+    FanOutPage, FanOutPageView, FreeExtent, LeafBoundaryProof, PAGE_SIZE, PageError, PageId,
+    PageKind, PageRef, ParsedBranch, ROOT_HEADER_LEN, ROOT_HEADER_LEN_V4, RootPage,
 };
 pub use ring::{BlockId, RingError};
 pub use row_cache::{HotRowCache, RowCacheStats};

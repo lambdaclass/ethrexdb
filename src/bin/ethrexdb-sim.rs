@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use ethrexdb::sim::{
     VoprConfig, VoprStats, run_vopr_seed_v1, run_vopr_seed_v2, run_vopr_seed_v3, run_vopr_seed_v4,
-    run_vopr_seed_v5, run_vopr_seed_v6,
+    run_vopr_seed_v5, run_vopr_seed_v6, run_vopr_seed_v7,
 };
 
 fn parse_u64_hex_or_dec(s: &str) -> Result<u64, String> {
@@ -106,7 +106,7 @@ fn main() -> ExitCode {
                        --base-seed <U64>   Starting seed (hex 0x... or decimal)\n\
                        --seed <U64>        Run one exact seed (overrides --seeds)\n\
                        --steps <N>         Chaos operations per seed (default: 60)\n\
-                       --format <v6|v5|v4|v3|v2|v1|both|all> Format mode to simulate (default: v2)\n\
+                       --format <v7|v6|v5|v4|v3|v2|v1|both|all> Format mode to simulate (default: v2)\n\
                        --async-ckpt        Enable concurrent spawned CheckpointActor during chaos\n\
                        --quiet             Print only final summary"
                 );
@@ -152,12 +152,53 @@ fn main() -> ExitCode {
         };
         seed_idx += 1;
 
+        let do_v7 = format == "v7" || format == "all";
         let do_v6 = format == "v6" || format == "all";
         let do_v5 = format == "v5" || format == "all";
         let do_v4 = format == "v4" || format == "all";
         let do_v3 = format == "v3" || format == "all";
         let do_v2 = format == "v2" || format == "both" || format == "all";
         let do_v1 = format == "v1" || format == "both" || format == "all";
+        if do_v7 {
+            match run_vopr_seed_v7(seed, vcfg) {
+                Ok(st) => {
+                    runs += 1;
+                    totals.commits += st.commits;
+                    totals.session_commits += st.session_commits;
+                    totals.session_aborts += st.session_aborts;
+                    totals.rollbacks += st.rollbacks;
+                    totals.checkpoints += st.checkpoints;
+                    totals.compactions += st.compactions;
+                    totals.offline_outages += st.offline_outages;
+                    totals.io_faults += st.io_faults;
+                    totals.power_loss_crashes += st.power_loss_crashes;
+                    totals.bitrot_checks += st.bitrot_checks;
+                    totals.proofs_verified += st.proofs_verified;
+                    totals.storage_checker_passes += st.storage_checker_passes;
+                    totals.sflt_checks += st.sflt_checks;
+                    if !quiet {
+                        println!(
+                            "PASS [v7] SEED=0x{seed:016x} commits={} sess={} aborts={} reorgs={} ckpts={} compact={} offline={} faults={} crashes={} bitrot={} proofs={}",
+                            st.commits,
+                            st.session_commits,
+                            st.session_aborts,
+                            st.rollbacks,
+                            st.checkpoints,
+                            st.compactions,
+                            st.offline_outages,
+                            st.io_faults,
+                            st.power_loss_crashes,
+                            st.bitrot_checks,
+                            st.proofs_verified
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!("FAIL [v7] {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         if do_v6 {
             match run_vopr_seed_v6(seed, vcfg) {
                 Ok(st) => {

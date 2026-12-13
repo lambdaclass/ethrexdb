@@ -954,6 +954,18 @@ impl EthrexStateStore {
         self.db.hot_state_cache_stats()
     }
 
+    /// Current Format v7 (`DataV7`) embedded sparse Merkle footer auth lookup & hit telemetry.
+    #[inline]
+    pub fn v7_footer_stats(&self) -> crate::db::V7FooterStats {
+        self.db.v7_footer_stats()
+    }
+
+    /// Reset Format v7 (`DataV7`) embedded sparse Merkle footer telemetry counters.
+    #[inline]
+    pub fn reset_v7_footer_stats(&self) {
+        self.db.reset_v7_footer_stats();
+    }
+
     #[inline]
     pub fn build_storage_filter(
         &self,
@@ -1117,6 +1129,13 @@ impl EthrexStateStore {
     #[inline]
     pub fn is_format_v6(&self) -> bool {
         self.db.is_format_v6()
+    }
+
+    /// Return `true` if the backing database uses Format v7 (`FORMAT_MAJOR_V7 = 7`, embedded
+    /// sparse Merkle `BucketAuthRecord` footers inside 4 KiB `DataV7` leaf pages).
+    #[inline]
+    pub fn is_format_v7(&self) -> bool {
+        self.db.is_format_v7()
     }
 
     /// Configure automatic idle background sibling compaction on the backing database.
@@ -1442,6 +1461,73 @@ impl EthrexStateStore {
         #[cfg(not(target_os = "linux"))]
         let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
         let (db, stats, root) = Database::bulk_load_v6_streaming(
+            store,
+            config,
+            block_number,
+            block_hash,
+            bulk_config,
+            sorted_accounts,
+        )?;
+        Ok((Self::new(Arc::new(db)), stats, root))
+    }
+
+    /// Create a brand-new Format v7 (`FORMAT_MAJOR_V7 = 7`, embedded sparse Merkle
+    /// `BucketAuthRecord` footers inside 4 KiB `DataV7` leaf pages) database at `path` using
+    /// buffered Linux `io_uring`.
+    pub fn create_v7_buffered_path(path: &Path, config: Config, genesis: BlockId) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new_buffered(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
+        Ok(Self::new(Arc::new(Database::create_v7(
+            store, config, genesis,
+        )?)))
+    }
+
+    /// Create a brand-new Format v7 (`FORMAT_MAJOR_V7 = 7`) database at `path` using strict
+    /// `O_DIRECT` Linux `io_uring` (`64 / 4`).
+    pub fn create_v7_direct_path(path: &Path, config: Config, genesis: BlockId) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
+        Ok(Self::new(Arc::new(Database::create_v7(
+            store, config, genesis,
+        )?)))
+    }
+
+    /// Stream a sorted mainnet/testnet flat-state iterator directly into a new Format v7 database
+    /// (`DataV7` leaves with embedded sparse Merkle footers) at `path` in constant `O(1/4096)` RAM
+    /// using buffered Linux `io_uring`.
+    pub fn bulk_load_v7_streaming_path<I, E>(
+        path: &Path,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        bulk_config: BulkConfig,
+        sorted_accounts: I,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        I: IntoIterator<Item = std::result::Result<BulkFlatAccount, E>>,
+        BulkError: From<E>,
+    {
+        #[cfg(target_os = "linux")]
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new_buffered(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
+        let (db, stats, root) = Database::bulk_load_v7_streaming(
             store,
             config,
             block_number,

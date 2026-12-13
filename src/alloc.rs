@@ -631,7 +631,7 @@ fn audit_partition_inner(
                 }
             }
             match view.header.kind {
-                PageKind::Data | PageKind::DataV5 => {
+                PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
                     total_accum.total_entries += view.len() as u64;
                     if is_physical && compute_stats {
                         total_accum.phys_leaf_pages += 1;
@@ -888,7 +888,7 @@ fn audit_partition_inner(
                                                 }
                                             }
                                         }
-                                        PageKind::Data | PageKind::DataV5 => {
+                                        PageKind::Data | PageKind::DataV5 | PageKind::DataV7 => {
                                             return Err(AllocError::InvalidChildLevel {
                                                 parent: exp_lvl + 1,
                                                 child: lvl,

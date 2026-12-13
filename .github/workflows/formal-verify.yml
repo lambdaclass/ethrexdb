@@ -34,13 +34,13 @@ jobs:
           fi
           echo "PASS: 0 unsafe outside src/io/uring.rs"
 
-      - name: Full Release Test Suite (Unit, Format v1–v6, .lidx, TLA+ BFS, Refinement Traces, Drift Guard, Loom, Jepsen, SIGKILL)
+      - name: Full Release Test Suite (Unit, Format v1–v7, .lidx, TLA+ BFS, Refinement Traces, Drift Guard, Loom, Jepsen, SIGKILL)
         run: cargo test --release
 
       - name: Build All CLI Binaries (sim, bench, migrate, filter, lidx, verify)
         run: cargo build --release --bins
 
-      - name: All-Format Async Swarm VOPR Soak (v6/v5/v4/v3/v2/v1 + .lidx + .sflt)
+      - name: All-Format Async Swarm VOPR Soak (v7/v6/v5/v4/v3/v2/v1 + .lidx + .sflt)
         run: ./target/release/ethrexdb-sim --seeds 40 --steps 80 --async-ckpt --format all --quiet
 
   tla-tlc-model-check:

@@ -2165,19 +2165,15 @@ pub fn compute_storage_bucket_auth(
     }
 }
 
-/// Milestone 53: Combine precomputed [`StorageBucketAuth`] with ONLY the newly computed
-/// [`SubtreeSummary`] values of dirty nibbles (`dirty_updates`), producing a [`SubtreeSummary`]
-/// 100% bit-identical to `compute_summary_from_sorted_slots(&all_merged)` across 0-slot collapse
-/// (`Empty`), 1-slot/single-nibble collapse (`SingleLeaf` / deep `BranchAt`), and multi-nibble
-/// branches — with ZERO RLP encoding or Keccak-256 hashing for all clean nibbles!
-pub fn combine_auth_with_dirty_children(
+/// Format v7: Zero-clean-nibble-decoding storage auth combiner. Invokes `load_clean_nibble(start, end)`
+/// ONLY in the rare single-clean-nibble collapse case (`live_mask.count_ones() == 1` and clean).
+pub fn combine_storage_auth_with_dirty_children_lazy<E>(
     prefix: NibblePath,
     auth: &StorageBucketAuth,
-    base_slots: &[(CompactPath, U256)],
     dirty_updates: &[(usize, SubtreeSummary)],
-) -> SubtreeSummary {
+    load_clean_nibble: impl FnOnce(usize, usize) -> std::result::Result<SubtreeSummary, E>,
+) -> std::result::Result<SubtreeSummary, E> {
     debug_assert!(prefix.len() < 64);
-    debug_assert_eq!(auth.child_offsets[16] as usize, base_slots.len());
     debug_assert!(dirty_updates.len() <= 16);
 
     let mut live_mask = auth.non_empty_mask;
@@ -2195,26 +2191,20 @@ pub fn combine_auth_with_dirty_children(
     }
 
     match live_mask.count_ones() {
-        0 => SubtreeSummary::Empty,
+        0 => Ok(SubtreeSummary::Empty),
         1 => {
             let only_nib = live_mask.trailing_zeros() as usize;
             if (dirty_mask & (1u16 << only_nib)) != 0 {
                 for (nib, summary) in dirty_updates {
                     if *nib == only_nib {
-                        return summary.compact_child();
+                        return Ok(summary.compact_child());
                     }
                 }
                 unreachable!("dirty_mask bit set without matching dirty_updates entry");
             }
             let start = auth.child_offsets[only_nib] as usize;
             let end = auth.child_offsets[only_nib + 1] as usize;
-            let cnt = end - start;
-            debug_assert!(cnt > 0 && cnt <= 64);
-            let mut stack = [(NibblePath::empty(), U256::ZERO); 64];
-            for (dst, &(cpath, val)) in stack[..cnt].iter_mut().zip(&base_slots[start..end]) {
-                *dst = (cpath.to_nibble_path(), val);
-            }
-            compute_summary_from_sorted_slots(&stack[..cnt])
+            load_clean_nibble(start, end)
         }
         _ => {
             let mut branch = InlineBranchNode {
@@ -2315,12 +2305,41 @@ pub fn combine_auth_with_dirty_children(
                 }
             }
 
-            SubtreeSummary::BranchAt {
+            Ok(SubtreeSummary::BranchAt {
                 branch_path: CompactPath::from_mpt_path(prefix),
                 branch_ref: branch.compute_mpt_ref(),
-            }
+            })
         }
     }
+}
+
+/// Milestone 53: Combine precomputed [`StorageBucketAuth`] with ONLY the newly computed
+/// [`SubtreeSummary`] values of dirty nibbles (`dirty_updates`), producing a [`SubtreeSummary`]
+/// 100% bit-identical to `compute_summary_from_sorted_slots(&all_merged)` across 0-slot collapse
+/// (`Empty`), 1-slot/single-nibble collapse (`SingleLeaf` / deep `BranchAt`), and multi-nibble
+/// branches — with ZERO RLP encoding or Keccak-256 hashing for all clean nibbles!
+pub fn combine_auth_with_dirty_children(
+    prefix: NibblePath,
+    auth: &StorageBucketAuth,
+    base_slots: &[(CompactPath, U256)],
+    dirty_updates: &[(usize, SubtreeSummary)],
+) -> SubtreeSummary {
+    debug_assert_eq!(auth.child_offsets[16] as usize, base_slots.len());
+    combine_storage_auth_with_dirty_children_lazy::<std::convert::Infallible>(
+        prefix,
+        auth,
+        dirty_updates,
+        |start, end| {
+            let cnt = end - start;
+            debug_assert!(cnt > 0 && cnt <= 64);
+            let mut stack = [(NibblePath::empty(), U256::ZERO); 64];
+            for (dst, &(cpath, val)) in stack[..cnt].iter_mut().zip(&base_slots[start..end]) {
+                *dst = (cpath.to_nibble_path(), val);
+            }
+            Ok(compute_summary_from_sorted_slots(&stack[..cnt]))
+        },
+    )
+    .unwrap()
 }
 
 /// Milestone 56: Compute [`StorageBucketAuth`] strictly from sorted durable base
@@ -2382,19 +2401,15 @@ pub fn compute_state_bucket_auth(
     }
 }
 
-/// Milestone 56: Combine precomputed state [`StorageBucketAuth`] with ONLY the newly computed
-/// [`SubtreeSummary`] values of dirty nibbles (`dirty_updates`), producing a [`SubtreeSummary`]
-/// 100% bit-identical to `compute_summary_from_sorted_accounts(&all_merged)` across 0-account
-/// collapse (`Empty`), 1-account/single-nibble collapse (`SingleLeaf` / deep `BranchAt`), and
-/// multi-nibble branches — with ZERO RLP encoding or Keccak-256 hashing for all clean nibbles!
-pub fn combine_state_auth_with_dirty_children(
+/// Format v7: Zero-clean-nibble-decoding state auth combiner. Invokes `load_clean_nibble(start, end)`
+/// ONLY in the rare single-clean-nibble collapse case (`live_mask.count_ones() == 1` and clean).
+pub fn combine_state_auth_with_dirty_children_lazy<E>(
     prefix: NibblePath,
     auth: &StorageBucketAuth,
-    base_accounts: &[(CompactPath, AccountState)],
     dirty_updates: &[(usize, SubtreeSummary)],
-) -> SubtreeSummary {
+    load_clean_nibble: impl FnOnce(usize, usize) -> std::result::Result<SubtreeSummary, E>,
+) -> std::result::Result<SubtreeSummary, E> {
     debug_assert!(prefix.len() < 64);
-    debug_assert_eq!(auth.child_offsets[16] as usize, base_accounts.len());
     debug_assert!(dirty_updates.len() <= 16);
 
     let mut live_mask = auth.non_empty_mask;
@@ -2412,26 +2427,20 @@ pub fn combine_state_auth_with_dirty_children(
     }
 
     match live_mask.count_ones() {
-        0 => SubtreeSummary::Empty,
+        0 => Ok(SubtreeSummary::Empty),
         1 => {
             let only_nib = live_mask.trailing_zeros() as usize;
             if (dirty_mask & (1u16 << only_nib)) != 0 {
                 for (nib, summary) in dirty_updates {
                     if *nib == only_nib {
-                        return summary.compact_child();
+                        return Ok(summary.compact_child());
                     }
                 }
                 unreachable!("dirty_mask bit set without matching dirty_updates entry");
             }
             let start = auth.child_offsets[only_nib] as usize;
             let end = auth.child_offsets[only_nib + 1] as usize;
-            let cnt = end - start;
-            debug_assert!(cnt > 0 && cnt <= 64);
-            let mut stack = [(NibblePath::empty(), AccountState::default()); 64];
-            for (dst, &(cpath, acct)) in stack[..cnt].iter_mut().zip(&base_accounts[start..end]) {
-                *dst = (cpath.to_nibble_path(), acct);
-            }
-            compute_summary_from_sorted_accounts(&stack[..cnt])
+            load_clean_nibble(start, end)
         }
         _ => {
             let mut branch = InlineBranchNode {
@@ -2534,12 +2543,41 @@ pub fn combine_state_auth_with_dirty_children(
                 }
             }
 
-            SubtreeSummary::BranchAt {
+            Ok(SubtreeSummary::BranchAt {
                 branch_path: CompactPath::from_mpt_path(prefix),
                 branch_ref: branch.compute_mpt_ref(),
-            }
+            })
         }
     }
+}
+
+/// Milestone 56: Combine precomputed state [`StorageBucketAuth`] with ONLY the newly computed
+/// [`SubtreeSummary`] values of dirty nibbles (`dirty_updates`), producing a [`SubtreeSummary`]
+/// 100% bit-identical to `compute_summary_from_sorted_accounts(&all_merged)` across 0-account
+/// collapse (`Empty`), 1-account/single-nibble collapse (`SingleLeaf` / deep `BranchAt`), and
+/// multi-nibble branches — with ZERO RLP encoding or Keccak-256 hashing for all clean nibbles!
+pub fn combine_state_auth_with_dirty_children(
+    prefix: NibblePath,
+    auth: &StorageBucketAuth,
+    base_accounts: &[(CompactPath, AccountState)],
+    dirty_updates: &[(usize, SubtreeSummary)],
+) -> SubtreeSummary {
+    debug_assert_eq!(auth.child_offsets[16] as usize, base_accounts.len());
+    combine_state_auth_with_dirty_children_lazy::<std::convert::Infallible>(
+        prefix,
+        auth,
+        dirty_updates,
+        |start, end| {
+            let cnt = end - start;
+            debug_assert!(cnt > 0 && cnt <= 64);
+            let mut stack = [(NibblePath::empty(), AccountState::default()); 64];
+            for (dst, &(cpath, acct)) in stack[..cnt].iter_mut().zip(&base_accounts[start..end]) {
+                *dst = (cpath.to_nibble_path(), acct);
+            }
+            Ok(compute_summary_from_sorted_accounts(&stack[..cnt]))
+        },
+    )
+    .unwrap()
 }
 
 /// Compute the exact Ethereum MPT root hash directly from a sorted slice of `(key, rlp)` entries.

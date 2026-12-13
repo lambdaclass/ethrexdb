@@ -549,7 +549,7 @@ fn verify_durable_invariants_v2(
     // and assert 100% 1-to-1 equivalence with the independent model (ZERO zombie accounts, ZERO
     // zombie live-incarnation storage slots, ZERO silent payload drift!).
     if let Some(world) = durable_world {
-        let is_v6 = db.is_format_v6();
+        let is_v6 = db.is_format_v6() || db.is_format_v7();
         let mut disk_accts: HashMap<AccountHash, (FlatAccountRow, crate::codec::StorageAnchorLoc)> =
             HashMap::new();
         let mut disk_slots: Vec<(AccountHash, SlotHash, FlatStorageRow)> = Vec::new();
@@ -942,6 +942,13 @@ pub fn run_vopr_seed_v6(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String
     run_vopr_seed_inline_merkle(seed, vcfg, 6)
 }
 
+/// Run one deterministic VOPR simulation seed against **Format v7** (embedded sparse Merkle
+/// `BucketAuthRecord` footers inside 4 KiB `DataV7` leaf pages + co-located leaf-Merkle +
+/// `CheckpointActor`).
+pub fn run_vopr_seed_v7(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String> {
+    run_vopr_seed_inline_merkle(seed, vcfg, 7)
+}
+
 fn run_vopr_seed_inline_merkle(
     seed: u64,
     vcfg: VoprConfig,
@@ -960,6 +967,7 @@ fn run_vopr_seed_inline_merkle(
 
     let init_cfg = build_vopr_db_cfg(vcfg, &mut rng, false);
     let mut db = match format_major {
+        7 => Database::create_v7(store.clone(), init_cfg, genesis.block),
         6 => Database::create_v6(store.clone(), init_cfg, genesis.block),
         5 => Database::create_v5(store.clone(), init_cfg, genesis.block),
         4 => Database::create_v4(store.clone(), init_cfg, genesis.block),

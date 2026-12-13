@@ -24,7 +24,7 @@ use crate::alloc::{
 use crate::bulk::{
     BulkConfig, BulkError, BulkLoadStats, BulkRecord, bulk_load_into_store,
     bulk_load_v3_into_store, bulk_load_v4_dual_into_store, bulk_load_v5_dual_into_store,
-    bulk_load_v6_dual_into_store,
+    bulk_load_v6_dual_into_store, bulk_load_v7_dual_into_store,
 };
 use crate::cache::{CacheKey, CacheStats, FastBuildHasher, PageFramePoolStats, S3FifoPageCache};
 use crate::codec::{
@@ -56,14 +56,15 @@ use crate::merkle_v2::{
     bucket_index_from_path, build_mpt_proof_from_sorted_flat,
     build_mpt_proof_with_level3_and_split_chain, build_mpt_proof_with_split_chain,
     combine_auth_with_dirty_children, combine_bucket_summaries_to_root, combine_children,
-    combine_state_auth_with_dirty_children, compute_root_from_sorted_slots,
+    combine_state_auth_with_dirty_children, combine_state_auth_with_dirty_children_lazy,
+    combine_storage_auth_with_dirty_children_lazy, compute_root_from_sorted_slots,
     compute_state_bucket_auth, compute_storage_bucket_auth, compute_summary_from_sorted_accounts,
     compute_summary_from_sorted_slots, prefix_from_bucket_index,
 };
 use crate::page::{
     AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FORMAT_MAJOR_V4, FORMAT_MAJOR_V5,
-    FORMAT_MAJOR_V6, FanOutPageView, FreeExtent, FreeListPage, KvPageView, PAGE_SIZE, PageError,
-    PageId, PageKind, PageRef, RootPage, page_kind_fast,
+    FORMAT_MAJOR_V6, FORMAT_MAJOR_V7, FanOutPageView, FreeExtent, FreeListPage, KvPageView,
+    PAGE_SIZE, PageError, PageId, PageKind, PageRef, RootPage, page_kind_fast,
 };
 use crate::ring::{
     BlockId, CommitOverlay, DiskVersion, OverlayBloom, OverlayHit, Published, ReorgRing, RingError,
@@ -1829,12 +1830,181 @@ impl Drop for V2WorkerPool {
 type JumpTableSlots = (Option<Arc<PrefixJumpTable>>, Option<Arc<PrefixJumpTable>>);
 type V2AnchorCacheSlots = (Option<Arc<V2StateAnchorCache>>, Option<Arc<V2StateAnchorCache>>);
 
+/// Format v7 (`DataV7`) embedded sparse Merkle footer telemetry counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct V7FooterStats {
+    /// Unsplit storage buckets updated O(dirty) directly from `DataV7` leaf footers
+    /// (zero clean-nibble decoding, RLP encoding, or Keccak-256 hashing).
+    pub storage_auth_hits: u64,
+    /// Unsplit state buckets updated O(dirty) directly from `DataV7` leaf footers
+    /// (zero clean-nibble decoding, RLP encoding, or Keccak-256 hashing).
+    pub state_auth_hits: u64,
+    /// Total `DataV7` footer auth lookup attempts.
+    pub footer_lookups: u64,
+    /// `DataV7` footer lookups that fell back to normal entry scanning.
+    pub footer_misses: u64,
+}
+
+#[derive(Default)]
+struct V7FooterCounters {
+    storage_auth_hits: AtomicU64,
+    state_auth_hits: AtomicU64,
+    footer_lookups: AtomicU64,
+    footer_misses: AtomicU64,
+}
+
+impl V7FooterCounters {
+    #[inline]
+    fn record_storage_hit(&self) {
+        self.footer_lookups.fetch_add(1, Ordering::Relaxed);
+        self.storage_auth_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_state_hit(&self) {
+        self.footer_lookups.fetch_add(1, Ordering::Relaxed);
+        self.state_auth_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_miss(&self) {
+        self.footer_lookups.fetch_add(1, Ordering::Relaxed);
+        self.footer_misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> V7FooterStats {
+        V7FooterStats {
+            storage_auth_hits: self.storage_auth_hits.load(Ordering::Relaxed),
+            state_auth_hits: self.state_auth_hits.load(Ordering::Relaxed),
+            footer_lookups: self.footer_lookups.load(Ordering::Relaxed),
+            footer_misses: self.footer_misses.load(Ordering::Relaxed),
+        }
+    }
+
+    fn reset(&self) {
+        self.storage_auth_hits.store(0, Ordering::Relaxed);
+        self.state_auth_hits.store(0, Ordering::Relaxed);
+        self.footer_lookups.store(0, Ordering::Relaxed);
+        self.footer_misses.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Stateful per-shard cryptographic verifier for Format v7 `DataV7` embedded Merkle footers,
+/// fused directly into `verify_inline_merkle_v2_on_disk`'s single parallel leaf scan!
+#[derive(Default)]
+struct V7FooterVerifier {
+    prev_leaf_max: Option<DbKey>,
+    pending_right_checks: Vec<(PageId, DbKey)>,
+    slot_buf: Vec<(NibblePath, U256)>,
+    acct_buf: Vec<(NibblePath, AccountState)>,
+}
+
+impl V7FooterVerifier {
+    fn verify_leaf(&mut self, view: &KvPageView<'_>) -> Result<()> {
+        let page_id = view.header.own_ref.id;
+        let n = view.len();
+        if n > 0 {
+            let first_key = view.key_at(0);
+            for (prev_pid, req_hi) in self.pending_right_checks.drain(..) {
+                if first_key <= req_hi {
+                    return Err(DbError::Io(IoError::Injected(format!(
+                        "verify_v7_footers: page {prev_pid} footer record violates right single-page containment (next leaf min {first_key:?} <= {req_hi:?})"
+                    ))));
+                }
+            }
+        }
+
+        if view.has_footer() {
+            let records = view.decode_footer_records();
+            for rec in records {
+                let first = rec.first_slot_idx as usize;
+                let end = rec.end_slot_idx as usize;
+                let depth = rec.prefix_depth as usize;
+                let k0 = view.key_at(first);
+                let (lo_key, hi_key) = if rec.is_storage {
+                    let acct = AccountHash(k0.path.prefix_h256().expect("storage acct"));
+                    let pfx = k0.path.slice(64, 64 + depth);
+                    storage_prefix_bounds(acct, pfx)
+                } else {
+                    let pfx = k0.path.slice(0, depth);
+                    bucket_account_bounds(pfx)
+                };
+
+                if first > 0 {
+                    let prev_k = view.key_at(first - 1);
+                    if prev_k >= lo_key {
+                        return Err(DbError::Io(IoError::Injected(format!(
+                            "verify_v7_footers: page {page_id} footer record violates intra-page left containment"
+                        ))));
+                    }
+                } else if let Some(prev_max) = self.prev_leaf_max
+                    && prev_max >= lo_key
+                {
+                    return Err(DbError::Io(IoError::Injected(format!(
+                        "verify_v7_footers: page {page_id} footer record violates cross-leaf left containment"
+                    ))));
+                }
+
+                if end < n {
+                    let next_k = view.key_at(end);
+                    if next_k <= hi_key {
+                        return Err(DbError::Io(IoError::Injected(format!(
+                            "verify_v7_footers: page {page_id} footer record violates intra-page right containment"
+                        ))));
+                    }
+                } else {
+                    self.pending_right_checks.push((page_id, hi_key));
+                }
+
+                let expected_auth = if rec.is_storage {
+                    self.slot_buf.clear();
+                    for idx in first..end {
+                        let Some(pair) = view.decode_flat_storage_at(idx, rec.storage_gen)? else {
+                            return Err(DbError::Io(IoError::Injected(format!(
+                                "verify_v7_footers: page {page_id} slot {idx} storage_gen mismatch (expected {})",
+                                rec.storage_gen
+                            ))));
+                        };
+                        self.slot_buf.push(pair);
+                    }
+                    compute_storage_bucket_auth(depth, &self.slot_buf)
+                } else {
+                    self.acct_buf.clear();
+                    for idx in first..end {
+                        let k = view.key_at(idx);
+                        let row: Result<FlatAccountRow> = view.with_value_at(idx, |v| {
+                            FlatAccountRow::decode_for_format(v, true)
+                                .map(|(r, _)| r)
+                                .map_err(DbError::from)
+                        });
+                        self.acct_buf.push((k.path, row?.account));
+                    }
+                    compute_state_bucket_auth(depth, &self.acct_buf)
+                };
+
+                if expected_auth != rec.auth {
+                    return Err(DbError::Io(IoError::Injected(format!(
+                        "verify_v7_footers: page {page_id} BucketAuthRecord hash mismatch for slots [{first}..{end}) depth={depth} is_storage={}",
+                        rec.is_storage
+                    ))));
+                }
+            }
+        }
+
+        if n > 0 {
+            self.prev_leaf_max = Some(view.key_at(n - 1));
+        }
+        Ok(())
+    }
+}
+
 struct DbInner {
     store: Arc<dyn PageStore>,
     cache: Arc<S3FifoPageCache>,
     row_cache: Arc<HotRowCache>,
     hot_subtree_cache: Arc<HotStorageBucketCache>,
     hot_state_cache: Arc<HotStateBucketCache>,
+    v7_footer_counters: Arc<V7FooterCounters>,
     /// Milestone 53: Packed `(epoch: u48 << 16) | (streak: u16)` atomic tracking consecutive
     /// committed blocks whose leaf-prefetch + leaf-scan I/O (`parallel_prefetch_mixed_ranges_v2` +
     /// `stor_exec` + `state_merkle`) incurred `<= 12` cold page reads/misses. Once `streak >= 4`
@@ -2403,6 +2573,7 @@ impl DbInner {
         // anchors + 2-bit `StorageAnchorLoc` `FlatAccount` hints into `physical_root` and strictly
         // upper anchors into `merkle_root` via `fold_overlays_for_checkpoint_v6`.
         let compact_v5 = self.format_major >= FORMAT_MAJOR_V5;
+        let embed_v7 = self.format_major >= FORMAT_MAJOR_V7;
         let (_wiped_owners, new_physical_root, new_merkle_root, mut all_dirty_pages, all_retired_pages, flat_retired_len, metrics, merkle_dirty_start) =
             if self.format_major >= FORMAT_MAJOR_V4 {
                 let (wiped_owners, flat_ops, merkle_ops) = if self.format_major >= FORMAT_MAJOR_V6 {
@@ -2446,7 +2617,7 @@ impl DbInner {
                     }
                 }
                 let flat_out = if !flat_ops.is_empty() || !wiped_owners.is_empty() {
-                    tree::apply_mutations_for_format(
+                    tree::apply_mutations_for_format_v7(
                         base_disk.physical_root,
                         base_disk.next_id,
                         &wiped_owners,
@@ -2457,6 +2628,8 @@ impl DbInner {
                         new_gen,
                         safe_floor,
                         compact_v5,
+                        embed_v7,
+                        false,
                     )?
                 } else {
                     tree::TreeCommitOutput {
@@ -2628,7 +2801,10 @@ impl DbInner {
                         Arc::new(page),
                         level,
                     );
-                } else if kind == PageKind::Data as u8 || kind == PageKind::DataV5 as u8 {
+                } else if kind == PageKind::Data as u8
+                    || kind == PageKind::DataV5 as u8
+                    || kind == PageKind::DataV7 as u8
+                {
                     let is_merkle_leaf = idx >= merkle_dirty_start;
                     let admit = if is_merkle_leaf {
                         if merkle_leaves_admitted < merkle_leaf_cap {
@@ -3048,7 +3224,8 @@ impl DbInner {
         let mut next_alloc = ckpt.allocator.clone();
 
         let compact_v5 = self.format_major >= FORMAT_MAJOR_V5;
-        let (flat_out_opt, flat_scanned, flat_merged) = tree::compact_underfilled_for_format(
+        let embed_v7 = self.format_major >= FORMAT_MAJOR_V7;
+        let (flat_out_opt, flat_scanned, flat_merged) = tree::compact_underfilled_for_format_v7(
             base_disk.physical_root,
             base_disk.next_id,
             target_fill_pct,
@@ -3059,6 +3236,7 @@ impl DbInner {
             new_gen,
             safe_floor,
             compact_v5,
+            embed_v7,
         )?;
         let merkle_budget = max_merges.saturating_sub(flat_merged as usize);
         let (merkle_out_opt, merkle_scanned, merkle_merged) =
@@ -3401,6 +3579,7 @@ impl Database {
             row_cache,
             hot_subtree_cache,
             hot_state_cache,
+            v7_footer_counters: Arc::new(V7FooterCounters::default()),
             warm_streak_state: AtomicU64::new(0),
             storage_filter: ArcSwap::from_pointee(None),
             empty_sload_tracker: Arc::new(EmptySloadTracker::new()),
@@ -3923,6 +4102,18 @@ impl Database {
         Self::create_dual_tree_with_major(store, config, genesis, FORMAT_MAJOR_V6)
     }
 
+    /// Create an empty Format v7 (`FORMAT_MAJOR_V7 = 7`) database: combines Format v6's true
+    /// co-located leaf-Merkle architecture with embedded sparse Merkle `BucketAuthRecord` footers
+    /// packed into `[footer_off..4096)` of `PageKind::DataV7` leaf pages (delivering O(dirty)
+    /// authenticated sibling hashes in the exact same 4 KiB NVMe read with 0 extra RAM!).
+    pub fn create_v7(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        genesis: BlockId,
+    ) -> Result<Self> {
+        Self::create_dual_tree_with_major(store, config, genesis, FORMAT_MAJOR_V7)
+    }
+
     fn create_dual_tree_with_major(
         store: Arc<dyn PageStore>,
         config: Config,
@@ -4096,11 +4287,65 @@ impl Database {
         )
     }
 
+    /// True single-pass `O(1/4096)` streaming bulk loader for Format v7 (`FORMAT_MAJOR_V7 = 7`):
+    /// writes `PageKind::DataV7` leaves with strictly-contained embedded sparse Merkle
+    /// `BucketAuthRecord` footers packed into `[footer_off..4096)` on `physical_root` and
+    /// `DataV5` upper anchors on `merkle_root`.
+    pub fn bulk_load_v7_streaming<I, E>(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        bulk_config: BulkConfig,
+        sorted_accounts: I,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        I: IntoIterator<Item = std::result::Result<BulkFlatAccount, E>>,
+        BulkError: From<E>,
+    {
+        Self::bulk_load_dual_streaming_with_major(
+            store,
+            config,
+            block_number,
+            block_hash,
+            bulk_config,
+            sorted_accounts,
+            FORMAT_MAJOR_V7,
+        )
+    }
+
     fn bulk_load_dual_streaming_with_major<I, E>(
         store: Arc<dyn PageStore>,
         config: Config,
         block_number: u64,
         block_hash: H256,
+        bulk_config: BulkConfig,
+        sorted_accounts: I,
+        format_major: u16,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        I: IntoIterator<Item = std::result::Result<BulkFlatAccount, E>>,
+        BulkError: From<E>,
+    {
+        Self::bulk_load_dual_streaming_with_major_and_genesis(
+            store,
+            config,
+            block_number,
+            block_hash,
+            block_hash,
+            bulk_config,
+            sorted_accounts,
+            format_major,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bulk_load_dual_streaming_with_major_and_genesis<I, E>(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        genesis_hash: H256,
         bulk_config: BulkConfig,
         sorted_accounts: I,
         format_major: u16,
@@ -4119,7 +4364,19 @@ impl Database {
             SubtreeSummary::Empty;
             num_buckets
         ]));
-        let built = if format_major >= FORMAT_MAJOR_V6 {
+        let built = if format_major >= FORMAT_MAJOR_V7 {
+            let stream = V6BulkRecordStream::new(
+                sorted_accounts.into_iter(),
+                std::rc::Rc::clone(&shared_level3),
+            );
+            bulk_load_v7_dual_into_store::<_, BulkError>(
+                store.as_ref(),
+                0,
+                EMPTY_TRIE_HASH,
+                bulk_config,
+                stream,
+            )?
+        } else if format_major >= FORMAT_MAJOR_V6 {
             let stream = V6BulkRecordStream::new(
                 sorted_accounts.into_iter(),
                 std::rc::Rc::clone(&shared_level3),
@@ -4183,7 +4440,7 @@ impl Database {
         let root_page = RootPage {
             generation: 0,
             db_uuid,
-            genesis_hash: genesis.hash,
+            genesis_hash,
             block_number: genesis.number,
             block_hash: genesis.hash,
             state_root: genesis.state_root,
@@ -4222,7 +4479,7 @@ impl Database {
         );
         let ckpt = CheckpointState {
             db_uuid,
-            genesis_hash: genesis.hash,
+            genesis_hash,
             allocator,
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
@@ -4247,6 +4504,26 @@ impl Database {
                 .store(Arc::new((Some(preseeded_anchors), None)));
         }
         Ok((db, built.stats, state_root))
+    }
+
+    /// Convenience bulk loader for Format v7 accepting an unsorted `Vec<BulkFlatAccount>`.
+    pub fn bulk_load_v7(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        bulk_config: BulkConfig,
+        mut flat_accounts: Vec<BulkFlatAccount>,
+    ) -> Result<(Self, BulkLoadStats, H256)> {
+        flat_accounts.sort_unstable_by_key(|(a, _, _)| *a);
+        Self::bulk_load_v7_streaming(
+            store,
+            config,
+            block_number,
+            block_hash,
+            bulk_config,
+            flat_accounts.into_iter().map(Ok::<_, BulkError>),
+        )
     }
 
     /// Convenience bulk loader for Format v6 accepting an unsorted `Vec<BulkFlatAccount>`.
@@ -4988,6 +5265,12 @@ impl Database {
         self.inner.format_major == FORMAT_MAJOR_V6
     }
 
+    /// Return `true` if this database uses Format v7 (`FORMAT_MAJOR_V7 = 7`, embedded sparse
+    /// Merkle `BucketAuthRecord` footers inside 4 KiB `DataV7` leaf pages).
+    pub fn is_format_v7(&self) -> bool {
+        self.inner.format_major == FORMAT_MAJOR_V7
+    }
+
     /// Lock-free read snapshot acquisition.
     pub fn begin_read(&self, at: At) -> Result<ReadSnapshot> {
         let published = self.inner.ring.load();
@@ -5034,6 +5317,7 @@ impl Database {
             row_cache: Arc::clone(&self.inner.row_cache),
             hot_subtree_cache: Arc::clone(&self.inner.hot_subtree_cache),
             hot_state_cache: Arc::clone(&self.inner.hot_state_cache),
+            v7_footer_counters: Arc::clone(&self.inner.v7_footer_counters),
             storage_filter,
             empty_sload_tracker: Arc::clone(&self.inner.empty_sload_tracker),
             jump_table,
@@ -5870,6 +6154,7 @@ impl Database {
                         row_cache: Arc::clone(&self.inner.row_cache),
                         hot_subtree_cache: Arc::clone(&self.inner.hot_subtree_cache),
                         hot_state_cache: Arc::clone(&self.inner.hot_state_cache),
+                        v7_footer_counters: Arc::clone(&self.inner.v7_footer_counters),
                         storage_filter,
                         empty_sload_tracker: Arc::clone(&self.inner.empty_sload_tracker),
                         jump_table,
@@ -6198,6 +6483,7 @@ impl Database {
                         row_cache: Arc::clone(&self.inner.row_cache),
                         hot_subtree_cache: Arc::clone(&self.inner.hot_subtree_cache),
                         hot_state_cache: Arc::clone(&self.inner.hot_state_cache),
+                        v7_footer_counters: Arc::clone(&self.inner.v7_footer_counters),
                         storage_filter,
                         empty_sload_tracker: Arc::clone(&self.inner.empty_sload_tracker),
                         jump_table,
@@ -6350,7 +6636,8 @@ impl Database {
         let num_buckets = 1usize << (DEFAULT_STATE_ANCHOR_DEPTH * 4);
         let mut level3: Vec<SubtreeSummary> = vec![SubtreeSummary::Empty; num_buckets];
 
-        let is_v6 = self.is_format_v6();
+        let is_v6 = self.inner.format_major >= FORMAT_MAJOR_V6;
+        let is_v7 = self.inner.format_major >= FORMAT_MAJOR_V7;
         let (subtrees, is_fanout_root) = tree::collect_root_subtrees(
             disk.physical_root,
             disk.next_id,
@@ -6416,62 +6703,79 @@ impl Database {
                                 cur_bucket_accts.clear();
                                 cur_acct_slots.clear();
 
-                                tree::visit_subtree_streaming(
+                                let mut v7_verifier =
+                                    is_v7.then(V7FooterVerifier::default);
+
+                                tree::visit_subtree_leaf_views_streaming(
                                     sub_ref,
                                     sub_lvl,
                                     disk.next_id,
                                     store,
-                                    |key, val| -> Result<()> {
+                                    |view| -> Result<()> {
                                         if abort.load(Ordering::Relaxed) {
                                             return Ok(());
                                         }
-                                        match key.tag {
-                                            KeyTag::FlatAccount => {
-                                                flush_acct(
-                                                    &mut cur_acct,
-                                                    &mut cur_acct_slots,
-                                                    &mut cur_bucket_accts,
-                                                )?;
-                                                let (row, _) =
-                                                    FlatAccountRow::decode_for_format(val, is_v6)?;
-                                                let acct = AccountHash(
-                                                    key.path
-                                                        .prefix_h256()
-                                                        .expect("64-nibble account"),
-                                                );
-                                                let b_idx = bucket_index_from_path(
-                                                    &key.path,
-                                                    DEFAULT_STATE_ANCHOR_DEPTH,
-                                                );
-                                                if let Some(prev_b) = cur_bucket
-                                                    && prev_b != b_idx
-                                                {
-                                                    local_l3.push((
-                                                        prev_b,
-                                                        compute_summary_from_sorted_accounts(
-                                                            &cur_bucket_accts,
-                                                        ),
-                                                    ));
-                                                    cur_bucket_accts.clear();
-                                                }
-                                                cur_bucket = Some(b_idx);
-                                                cur_acct = Some((key.path, acct, row));
-                                            }
-                                            KeyTag::FlatStorage => {
-                                                if let Some((_, owner_acct, owner_row)) = cur_acct {
-                                                    let row = FlatStorageRow::decode(val)?;
-                                                    if key.path.prefix_h256() == Some(owner_acct.0)
-                                                        && row.storage_generation
-                                                            == owner_row.storage_generation
-                                                    {
-                                                        cur_acct_slots.push((
-                                                            key.path.slice(64, 128),
-                                                            row.value,
-                                                        ));
+                                        if let Some(ref mut ver) = v7_verifier {
+                                            ver.verify_leaf(view)?;
+                                        }
+                                        for i in 0..view.len() {
+                                            let key = view.key_at(i);
+                                            view.with_value_at(i, |val| -> Result<()> {
+                                                match key.tag {
+                                                    KeyTag::FlatAccount => {
+                                                        flush_acct(
+                                                            &mut cur_acct,
+                                                            &mut cur_acct_slots,
+                                                            &mut cur_bucket_accts,
+                                                        )?;
+                                                        let (row, _) =
+                                                            FlatAccountRow::decode_for_format(
+                                                                val, is_v6,
+                                                            )?;
+                                                        let acct = AccountHash(
+                                                            key.path
+                                                                .prefix_h256()
+                                                                .expect("64-nibble account"),
+                                                        );
+                                                        let b_idx = bucket_index_from_path(
+                                                            &key.path,
+                                                            DEFAULT_STATE_ANCHOR_DEPTH,
+                                                        );
+                                                        if let Some(prev_b) = cur_bucket
+                                                            && prev_b != b_idx
+                                                        {
+                                                            local_l3.push((
+                                                                prev_b,
+                                                                compute_summary_from_sorted_accounts(
+                                                                    &cur_bucket_accts,
+                                                                ),
+                                                            ));
+                                                            cur_bucket_accts.clear();
+                                                        }
+                                                        cur_bucket = Some(b_idx);
+                                                        cur_acct = Some((key.path, acct, row));
                                                     }
+                                                    KeyTag::FlatStorage => {
+                                                        if let Some((_, owner_acct, owner_row)) =
+                                                            cur_acct
+                                                        {
+                                                            let row = FlatStorageRow::decode(val)?;
+                                                            if key.path.prefix_h256()
+                                                                == Some(owner_acct.0)
+                                                                && row.storage_generation
+                                                                    == owner_row.storage_generation
+                                                            {
+                                                                cur_acct_slots.push((
+                                                                    key.path.slice(64, 128),
+                                                                    row.value,
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                    _ => {}
                                                 }
-                                            }
-                                            _ => {}
+                                                Ok(())
+                                            })?;
                                         }
                                         Ok(())
                                     },
@@ -6543,40 +6847,58 @@ impl Database {
                 Ok(())
             };
 
-            tree::visit_all_entries_streaming(
+            let mut v7_verifier = is_v7.then(V7FooterVerifier::default);
+            tree::visit_all_leaf_views_streaming(
                 disk.physical_root,
                 disk.next_id,
                 self.inner.store.as_ref(),
-                |key, val| -> Result<()> {
-                    match key.tag {
-                        KeyTag::FlatAccount => {
-                            flush_acct(&mut cur_acct, &mut cur_acct_slots, &mut cur_bucket_accts)?;
-                            let (row, _) = FlatAccountRow::decode_for_format(val, is_v6)?;
-                            let acct =
-                                AccountHash(key.path.prefix_h256().expect("64-nibble account"));
-                            let b_idx =
-                                bucket_index_from_path(&key.path, DEFAULT_STATE_ANCHOR_DEPTH);
-                            if let Some(prev_b) = cur_bucket
-                                && prev_b != b_idx
-                            {
-                                level3[prev_b] =
-                                    compute_summary_from_sorted_accounts(&cur_bucket_accts);
-                                cur_bucket_accts.clear();
-                            }
-                            cur_bucket = Some(b_idx);
-                            cur_acct = Some((key.path, acct, row));
-                        }
-                        KeyTag::FlatStorage => {
-                            if let Some((_, owner_acct, owner_row)) = cur_acct {
-                                let row = FlatStorageRow::decode(val)?;
-                                if key.path.prefix_h256() == Some(owner_acct.0)
-                                    && row.storage_generation == owner_row.storage_generation
-                                {
-                                    cur_acct_slots.push((key.path.slice(64, 128), row.value));
+                |view| -> Result<()> {
+                    if let Some(ref mut ver) = v7_verifier {
+                        ver.verify_leaf(view)?;
+                    }
+                    for i in 0..view.len() {
+                        let key = view.key_at(i);
+                        view.with_value_at(i, |val| -> Result<()> {
+                            match key.tag {
+                                KeyTag::FlatAccount => {
+                                    flush_acct(
+                                        &mut cur_acct,
+                                        &mut cur_acct_slots,
+                                        &mut cur_bucket_accts,
+                                    )?;
+                                    let (row, _) = FlatAccountRow::decode_for_format(val, is_v6)?;
+                                    let acct = AccountHash(
+                                        key.path.prefix_h256().expect("64-nibble account"),
+                                    );
+                                    let b_idx = bucket_index_from_path(
+                                        &key.path,
+                                        DEFAULT_STATE_ANCHOR_DEPTH,
+                                    );
+                                    if let Some(prev_b) = cur_bucket
+                                        && prev_b != b_idx
+                                    {
+                                        level3[prev_b] =
+                                            compute_summary_from_sorted_accounts(&cur_bucket_accts);
+                                        cur_bucket_accts.clear();
+                                    }
+                                    cur_bucket = Some(b_idx);
+                                    cur_acct = Some((key.path, acct, row));
                                 }
+                                KeyTag::FlatStorage => {
+                                    if let Some((_, owner_acct, owner_row)) = cur_acct {
+                                        let row = FlatStorageRow::decode(val)?;
+                                        if key.path.prefix_h256() == Some(owner_acct.0)
+                                            && row.storage_generation
+                                                == owner_row.storage_generation
+                                        {
+                                            cur_acct_slots.push((key.path.slice(64, 128), row.value));
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
-                        }
-                        _ => {}
+                            Ok(())
+                        })?;
                     }
                     Ok(())
                 },
@@ -6979,7 +7301,7 @@ impl Database {
         //    on Format v6 ALSO verify every physical_root anchor (`is_leaf_split()`), zero
         //    cross-tree duplicate anchor keys, and `StorageAnchorLoc` consistency against ONE
         //    single pinned `Arc<DiskVersion>` (Codex Astra P2 #4 & #5)!
-        let is_v6 = self.is_format_v6();
+        let is_v6 = self.inner.format_major >= FORMAT_MAJOR_V6;
         let merkle_d0_gens: Mutex<HashMap<AccountHash, u64, FastBuildHasher>> =
             Mutex::new(HashMap::with_hasher(FastBuildHasher));
         let merkle_v6_keys: Mutex<HashSet<DbKey, FastBuildHasher>> =
@@ -7900,6 +8222,17 @@ impl Database {
         self.migrate_to_format(dst_path, bulk_config, FORMAT_MAJOR_V6)
     }
 
+    /// Streaming `O(height + largest D=3 bucket)`-RAM migration from any Format v2–v7 database to
+    /// Format v7 (`DataV7` with embedded sparse Merkle `BucketAuthRecord` footers), verifying
+    /// bit-identical Yellow Paper `state_root`, preserving `genesis_hash`, and atomic publication.
+    pub fn migrate_to_v7(
+        &self,
+        dst_path: impl AsRef<Path>,
+        bulk_config: BulkConfig,
+    ) -> Result<MigrateReport> {
+        self.migrate_to_format(dst_path, bulk_config, FORMAT_MAJOR_V7)
+    }
+
     fn migrate_to_format(
         &self,
         dst_path: impl AsRef<Path>,
@@ -7908,7 +8241,7 @@ impl Database {
     ) -> Result<MigrateReport> {
         if self.inner.format_major < FORMAT_MAJOR_V2 {
             return Err(DbError::Io(IoError::Injected(format!(
-                "migrate_to_v{target_major} requires Format v2..=v6 source (got v{})",
+                "migrate_to_v{target_major} requires Format v2..=v7 source (got v{})",
                 self.inner.format_major
             ))));
         }
@@ -7955,7 +8288,7 @@ impl Database {
             let src_store = Arc::clone(&self.inner.store);
             let phys_root = pinned_disk.physical_root;
             let next_id = pinned_disk.next_id;
-            let source_is_v6 = self.is_format_v6();
+            let source_is_v6 = self.inner.format_major >= FORMAT_MAJOR_V6;
 
             let (db_v5, bulk_stats, computed_root) = std::thread::scope(|s| {
                 let producer = s.spawn(move || {
@@ -8013,25 +8346,16 @@ impl Database {
                     let _ = flush(&mut cur_acct, &mut cur_slots);
                 });
 
-                let load_res = if target_major >= FORMAT_MAJOR_V6 {
-                    Database::bulk_load_v6_streaming(
-                        dst_store,
-                        dst_cfg,
-                        pinned_disk.block.number,
-                        pinned_disk.block.hash,
-                        bulk_config,
-                        rx,
-                    )
-                } else {
-                    Database::bulk_load_v5_streaming(
-                        dst_store,
-                        dst_cfg,
-                        pinned_disk.block.number,
-                        pinned_disk.block.hash,
-                        bulk_config,
-                        rx,
-                    )
-                };
+                let load_res = Database::bulk_load_dual_streaming_with_major_and_genesis(
+                    dst_store,
+                    dst_cfg,
+                    pinned_disk.block.number,
+                    pinned_disk.block.hash,
+                    self.inner.genesis_hash,
+                    bulk_config,
+                    rx,
+                    target_major,
+                );
                 let _ = producer.join();
                 load_res
             })?;
@@ -8191,7 +8515,13 @@ impl Database {
                             ))));
                         }
                     }
-                    Some(PageKind::Data | PageKind::DataV5 | PageKind::Branch | PageKind::BranchV3) => {
+                    Some(
+                        PageKind::Data
+                        | PageKind::DataV5
+                        | PageKind::DataV7
+                        | PageKind::Branch
+                        | PageKind::BranchV3,
+                    ) => {
                         let view = KvPageView::decode(&page, None, None, Some(next_id))
                             .map_err(|e| DbError::Io(IoError::CorruptPage(e)))?;
                         if view.header.own_ref.id != pid {
@@ -8280,6 +8610,16 @@ impl Database {
     /// Current Bf-Tree compact authenticated state mini-bucket (`HotStateBucketCache`) statistics.
     pub fn hot_state_cache_stats(&self) -> HotStateBucketStats {
         self.inner.hot_state_cache.stats()
+    }
+
+    /// Current Format v7 (`DataV7`) embedded sparse Merkle footer auth lookup & hit telemetry.
+    pub fn v7_footer_stats(&self) -> V7FooterStats {
+        self.inner.v7_footer_counters.snapshot()
+    }
+
+    /// Reset Format v7 (`DataV7`) embedded sparse Merkle footer telemetry counters to zero.
+    pub fn reset_v7_footer_stats(&self) {
+        self.inner.v7_footer_counters.reset();
     }
 
     /// Current consecutive low-miss block streak for adaptive warm leaf-prefetch skip.
@@ -8413,6 +8753,7 @@ pub struct ReadSnapshot {
     row_cache: Arc<HotRowCache>,
     hot_subtree_cache: Arc<HotStorageBucketCache>,
     hot_state_cache: Arc<HotStateBucketCache>,
+    v7_footer_counters: Arc<V7FooterCounters>,
     storage_filter: Option<Arc<StorageSlotFilter>>,
     empty_sload_tracker: Arc<EmptySloadTracker>,
     jump_table: Option<Arc<PrefixJumpTable>>,
@@ -8436,6 +8777,11 @@ impl ReadSnapshot {
     #[inline]
     fn is_format_v6(&self) -> bool {
         self.format_major >= FORMAT_MAJOR_V6
+    }
+
+    #[inline]
+    fn is_format_v7(&self) -> bool {
+        self.format_major >= FORMAT_MAJOR_V7
     }
 
     #[inline]
@@ -12161,6 +12507,92 @@ fn merge_sorted_kv_into<V: Copy>(
     }
 }
 
+#[inline]
+fn count_merged_sorted_kv<V>(
+    base: &[(NibblePath, V)],
+    muts: &[(NibblePath, Option<V>)],
+) -> usize {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut cnt = 0usize;
+    while i < base.len() && j < muts.len() {
+        match base[i].0.cmp(&muts[j].0) {
+            std::cmp::Ordering::Less => {
+                cnt += 1;
+                i += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                if muts[j].1.is_some() {
+                    cnt += 1;
+                }
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                if muts[j].1.is_some() {
+                    cnt += 1;
+                }
+                j += 1;
+            }
+        }
+    }
+    cnt += base.len() - i;
+    while j < muts.len() {
+        if muts[j].1.is_some() {
+            cnt += 1;
+        }
+        j += 1;
+    }
+    cnt
+}
+
+fn merge_sorted_kv_into_slice<V: Copy>(
+    base: &[(NibblePath, V)],
+    muts: &[(NibblePath, Option<V>)],
+    dst: &mut [(NibblePath, V)],
+) -> usize {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut out = 0usize;
+    while i < base.len() && j < muts.len() {
+        match base[i].0.cmp(&muts[j].0) {
+            std::cmp::Ordering::Less => {
+                dst[out] = base[i];
+                out += 1;
+                i += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                if let Some(v) = muts[j].1 {
+                    dst[out] = (muts[j].0, v);
+                    out += 1;
+                }
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                if let Some(v) = muts[j].1 {
+                    dst[out] = (muts[j].0, v);
+                    out += 1;
+                }
+                j += 1;
+            }
+        }
+    }
+    while i < base.len() {
+        dst[out] = base[i];
+        out += 1;
+        i += 1;
+    }
+    while j < muts.len() {
+        if let Some(v) = muts[j].1 {
+            dst[out] = (muts[j].0, v);
+            out += 1;
+        }
+        j += 1;
+    }
+    out
+}
+
 fn merge_sorted_kv<V: Copy>(
     base: Vec<(NibblePath, V)>,
     muts: &[(NibblePath, Option<V>)],
@@ -12313,33 +12745,45 @@ fn merge_preloaded_state_prefix_with_scratch<R>(
 /// Descends `physical_root` ONCE to the leaf page holding `anchor_key = storage_merkle_anchor(acct, prefix)`.
 /// Whenever `anchor_key` is present on that leaf AND the leaf's last key is strictly greater than
 /// a dirty unsplit child's `child_hi`, 100% of disk rows for that child are mathematically
-/// guaranteed to reside on the exact same 4 KiB `DataV5` leaf page — eliminating the second
-/// `H = 5` B-tree walk, `S3FifoPageCache` lock, and binary search!
-type ColocStorageBundle = (Option<SubtreeSummary>, u16, Vec<(NibblePath, U256)>);
+/// guaranteed to reside on the exact same 4 KiB `DataV5`/`DataV7` leaf page — eliminating the
+/// second `H = 5` B-tree walk, `S3FifoPageCache` lock, and binary search!
+/// On Format v7 (`DataV7`), unsplit children whose embedded footer `BucketAuthRecord` hits are
+/// updated O(dirty) directly in-place and returned in the 4th tuple element with ZERO clean-slot
+/// decoding or Keccak-256 hashing!
+type ColocStorageBundle = (
+    Option<SubtreeSummary>,
+    u16,
+    Vec<(NibblePath, U256)>,
+    Vec<(usize, SubtreeSummary)>,
+);
 type ColocStorLeafRefs = HashMap<(AccountHash, CompactAnchorPrefix), PageRef, FastBuildHasher>;
 type ColocStateLeafRefs = HashMap<CompactAnchorPrefix, PageRef, FastBuildHasher>;
 
+#[allow(clippy::too_many_arguments)]
 fn load_colocated_storage_leaf_bundle(
     snap: &ReadSnapshot,
     acct: AccountHash,
     expected_gen: u64,
     prefix: NibblePath,
     dirty_slices: &[(usize, NibblePath, usize, usize)],
+    sorted_muts: &[(NibblePath, Option<U256>)],
+    thresh: usize,
+    max_d: usize,
     page_hint: Option<PageRef>,
 ) -> Result<ColocStorageBundle> {
     let anchor_key =
         DbKey::storage_merkle_anchor(acct, prefix).expect("valid v6 colocated storage anchor");
     let process_view = |view_opt: Option<&KvPageView<'_>>| -> Result<ColocStorageBundle> {
         let Some(view) = view_opt else {
-            return Ok((None, 0u16, Vec::new()));
+            return Ok((None, 0u16, Vec::new(), Vec::new()));
         };
         let len = view.len();
         if len == 0 {
-            return Ok((None, 0u16, Vec::new()));
+            return Ok((None, 0u16, Vec::new(), Vec::new()));
         }
         let start_i = view.lower_bound(&anchor_key);
         if start_i >= len || view.key_at(start_i) != anchor_key {
-            return Ok((None, 0u16, Vec::new()));
+            return Ok((None, 0u16, Vec::new(), Vec::new()));
         }
         let decoded: Result<Option<(u64, SubtreeSummary)>> = view.with_value_at(start_i, |b| {
             SubtreeSummary::decode_storage_for_format(b, true)
@@ -12347,18 +12791,20 @@ fn load_colocated_storage_leaf_bundle(
                 .map_err(DbError::from)
         });
         let Some((g, anchor)) = decoded? else {
-            return Ok((None, 0u16, Vec::new()));
+            return Ok((None, 0u16, Vec::new(), Vec::new()));
         };
         if g != expected_gen {
-            return Ok((None, 0u16, Vec::new()));
+            return Ok((None, 0u16, Vec::new(), Vec::new()));
         }
         let mut contained_mask = 0u16;
+        let mut v7_precomputed: Vec<(usize, SubtreeSummary)> = Vec::new();
         if let Some(inline) = anchor.inline_children() {
             let last_key = view.key_at(len - 1);
             let disk_gen = snap.published.disk.generation;
-            let hot_check = snap.hot_subtree_cache.is_enabled()
-                && !owner_wiped_in_overlays(snap, acct);
-            for &(nib, child_prefix, _, _) in dirty_slices {
+            let wiped_in_overlays = owner_wiped_in_overlays(snap, acct);
+            let hot_check = snap.hot_subtree_cache.is_enabled() && !wiped_in_overlays;
+            let v7_check = snap.is_format_v7() && view.has_footer() && !wiped_in_overlays;
+            for &(nib, child_prefix, m_start, m_end) in dirty_slices {
                 let ch = &inline[nib];
                 if !ch.is_split()
                     && !matches!(ch, SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. })
@@ -12377,6 +12823,55 @@ fn load_colocated_storage_leaf_bundle(
                         // decoding `DataV5` sibling slots and take the O(dirty) auth fast path!
                         continue;
                     }
+                    if v7_check
+                        && let Some((f_idx, e_idx, auth)) =
+                            view.lookup_storage_bucket_auth(acct, child_prefix, expected_gen)
+                    {
+                        let fast_res = V2_WORKER_SCRATCH.with(|cell| {
+                            if let Ok(mut guard) = cell.try_borrow_mut() {
+                                let r = try_update_storage_bucket_from_v7_view(
+                                    snap,
+                                    view,
+                                    acct,
+                                    expected_gen,
+                                    child_prefix,
+                                    f_idx,
+                                    e_idx,
+                                    &auth,
+                                    &sorted_muts[m_start..m_end],
+                                    thresh,
+                                    max_d,
+                                    &mut guard,
+                                );
+                                guard.maybe_shrink();
+                                r
+                            } else {
+                                let mut local = V2WorkerScratch::default();
+                                try_update_storage_bucket_from_v7_view(
+                                    snap,
+                                    view,
+                                    acct,
+                                    expected_gen,
+                                    child_prefix,
+                                    f_idx,
+                                    e_idx,
+                                    &auth,
+                                    &sorted_muts[m_start..m_end],
+                                    thresh,
+                                    max_d,
+                                    &mut local,
+                                )
+                            }
+                        })?;
+                        if let Some(summary) = fast_res {
+                            snap.v7_footer_counters.record_storage_hit();
+                            v7_precomputed.push((nib, summary));
+                            continue;
+                        }
+                        snap.v7_footer_counters.record_miss();
+                    } else if v7_check {
+                        snap.v7_footer_counters.record_miss();
+                    }
                     let (_, child_hi) = storage_prefix_bounds(acct, child_prefix);
                     if last_key > child_hi {
                         contained_mask |= 1u16 << nib;
@@ -12385,7 +12880,7 @@ fn load_colocated_storage_leaf_bundle(
             }
         }
         if contained_mask == 0 {
-            return Ok((Some(anchor), 0u16, Vec::new()));
+            return Ok((Some(anchor), 0u16, Vec::new(), v7_precomputed));
         }
         // Milestone 43: Jump straight to each dirty nibble via `view.lower_bound(&child_lo)`
         // instead of linearly decoding `DataV5` keys across untouched sibling nibbles!
@@ -12408,7 +12903,7 @@ fn load_colocated_storage_leaf_bundle(
             }
             scan_floor = hi_i;
         }
-        Ok((Some(anchor), contained_mask, base_slots))
+        Ok((Some(anchor), contained_mask, base_slots, v7_precomputed))
     };
 
     // Milestone 56: O(1) direct `S3FifoPageCache` probe via admitted `PageRef` hint (0 B-tree
@@ -12444,38 +12939,50 @@ fn load_colocated_storage_leaf_bundle(
     res
 }
 
-/// Milestone 34 + 56: Single-descent / O(1)-hint Format v6 co-located state anchor + sibling
-/// flat-account bundle (skipping clean `DataV5` decoding when `HotStateBucketCache` holds auth!).
-type ColocStateBundle = (Option<SubtreeSummary>, u16, Vec<(NibblePath, AccountState)>);
+/// Milestone 34 + 56 + Format v7: Single-descent / O(1)-hint co-located state anchor + sibling
+/// flat-account bundle (skipping clean `DataV5`/`DataV7` decoding via `HotStateBucketCache` OR
+/// embedded `DataV7` footer `BucketAuthRecord`!).
+type ColocStateBundle = (
+    Option<SubtreeSummary>,
+    u16,
+    Vec<(NibblePath, AccountState)>,
+    Vec<(usize, SubtreeSummary)>,
+);
 
+#[allow(clippy::too_many_arguments)]
 fn load_colocated_state_leaf_bundle(
     snap: &ReadSnapshot,
     prefix: NibblePath,
     dirty_slices: &[(usize, NibblePath, usize, usize)],
+    sorted_muts: &[(NibblePath, Option<AccountState>)],
+    thresh: usize,
+    max_d: usize,
     page_hint: Option<PageRef>,
 ) -> Result<ColocStateBundle> {
     let anchor_key = DbKey::state_merkle_anchor(prefix).expect("valid v6 colocated state anchor");
     let process_view = |view_opt: Option<&KvPageView<'_>>| -> Result<ColocStateBundle> {
         let Some(view) = view_opt else {
-            return Ok((None, 0u16, Vec::new()));
+            return Ok((None, 0u16, Vec::new(), Vec::new()));
         };
         let len = view.len();
         if len == 0 {
-            return Ok((None, 0u16, Vec::new()));
+            return Ok((None, 0u16, Vec::new(), Vec::new()));
         }
         let start_i = view.lower_bound(&anchor_key);
         if start_i >= len || view.key_at(start_i) != anchor_key {
-            return Ok((None, 0u16, Vec::new()));
+            return Ok((None, 0u16, Vec::new(), Vec::new()));
         }
         let anchor: SubtreeSummary = view.with_value_at(start_i, |b| {
             SubtreeSummary::decode_for_format(b, true).map_err(DbError::from)
         })?;
         let mut contained_mask = 0u16;
+        let mut v7_precomputed: Vec<(usize, SubtreeSummary)> = Vec::new();
         if let Some(inline) = anchor.inline_children() {
             let last_key = view.key_at(len - 1);
             let disk_gen = snap.published.disk.generation;
             let hot_state_on = snap.hot_state_cache.is_enabled();
-            for &(nib, child_prefix, _, _) in dirty_slices {
+            let v7_check = snap.is_format_v7() && view.has_footer();
+            for &(nib, child_prefix, m_start, m_end) in dirty_slices {
                 let ch = &inline[nib];
                 if !ch.is_split()
                     && !matches!(ch, SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. })
@@ -12489,6 +12996,51 @@ fn load_colocated_state_leaf_bundle(
                         // decoding `DataV5` clean neighbor accounts and take the O(dirty) path!
                         continue;
                     }
+                    if v7_check
+                        && let Some((f_idx, e_idx, auth)) =
+                            view.lookup_state_bucket_auth(child_prefix)
+                    {
+                        let fast_res = V2_WORKER_SCRATCH.with(|cell| {
+                            if let Ok(mut guard) = cell.try_borrow_mut() {
+                                let r = try_update_state_bucket_from_v7_view(
+                                    snap,
+                                    view,
+                                    child_prefix,
+                                    f_idx,
+                                    e_idx,
+                                    &auth,
+                                    &sorted_muts[m_start..m_end],
+                                    thresh,
+                                    max_d,
+                                    &mut guard,
+                                );
+                                guard.maybe_shrink();
+                                r
+                            } else {
+                                let mut local = V2WorkerScratch::default();
+                                try_update_state_bucket_from_v7_view(
+                                    snap,
+                                    view,
+                                    child_prefix,
+                                    f_idx,
+                                    e_idx,
+                                    &auth,
+                                    &sorted_muts[m_start..m_end],
+                                    thresh,
+                                    max_d,
+                                    &mut local,
+                                )
+                            }
+                        })?;
+                        if let Some(summary) = fast_res {
+                            snap.v7_footer_counters.record_state_hit();
+                            v7_precomputed.push((nib, summary));
+                            continue;
+                        }
+                        snap.v7_footer_counters.record_miss();
+                    } else if v7_check {
+                        snap.v7_footer_counters.record_miss();
+                    }
                     let (_, child_hi) = bucket_account_bounds(child_prefix);
                     if last_key > child_hi {
                         contained_mask |= 1u16 << nib;
@@ -12497,7 +13049,7 @@ fn load_colocated_state_leaf_bundle(
             }
         }
         if contained_mask == 0 {
-            return Ok((Some(anchor), 0u16, Vec::new()));
+            return Ok((Some(anchor), 0u16, Vec::new(), v7_precomputed));
         }
         let mut base_accts: Vec<(NibblePath, AccountState)> = Vec::new();
         let mut decode_err: Option<DbError> = None;
@@ -12526,7 +13078,7 @@ fn load_colocated_state_leaf_bundle(
             }
             scan_floor = hi_i;
         }
-        Ok((Some(anchor), contained_mask, base_accts))
+        Ok((Some(anchor), contained_mask, base_accts, v7_precomputed))
     };
 
     if let Some(lref) = page_hint {
@@ -12843,6 +13395,295 @@ fn collect_eff_muts_no_wipe(
     true
 }
 
+/// Format v7: Zero-clean-nibble-decoding O(dirty) storage bucket update directly from a verified
+/// `DataV7` leaf `KvPageView` + embedded `StorageBucketAuth` footer record!
+#[allow(clippy::too_many_arguments)]
+fn try_update_storage_bucket_from_v7_view(
+    snap: &ReadSnapshot,
+    view: &KvPageView<'_>,
+    acct: AccountHash,
+    expected_gen: u64,
+    prefix: NibblePath,
+    first_slot_idx: usize,
+    end_slot_idx: usize,
+    auth: &StorageBucketAuth,
+    sorted_muts: &[(NibblePath, Option<U256>)],
+    thresh: usize,
+    max_d: usize,
+    sc: &mut V2WorkerScratch,
+) -> Result<Option<SubtreeSummary>> {
+    let depth = prefix.len();
+    if depth >= 64 {
+        return Ok(None);
+    }
+    let has_ov = collect_eff_muts_no_wipe(snap, acct, expected_gen, &prefix, sorted_muts, sc);
+    let eff_muts: &[(NibblePath, Option<U256>)] = if has_ov {
+        &sc.eff_slot_muts
+    } else {
+        sorted_muts
+    };
+
+    let mut dirty_slices = [(0usize, 0usize, 0usize); 16];
+    let mut dirty_len = 0usize;
+    let mut cur = 0usize;
+    let mlen = eff_muts.len();
+    let mut added_upper = 0usize;
+    for &(sp, mv) in eff_muts {
+        if mv.is_some() {
+            added_upper += 1;
+        }
+        debug_assert_eq!(sp.slice(0, depth), prefix);
+    }
+    for nib in 0..16usize {
+        let st = cur;
+        while cur < mlen && eff_muts[cur].0.get(depth) as usize == nib {
+            cur += 1;
+        }
+        if cur > st {
+            dirty_slices[dirty_len] = (nib, st, cur);
+            dirty_len += 1;
+        }
+    }
+    debug_assert_eq!(cur, mlen);
+
+    if dirty_len > HOT_AUTH_MAX_DIRTY_NIBBLES {
+        return Ok(None);
+    }
+
+    let base_len = end_slot_idx - first_slot_idx;
+    let check_split = base_len + added_upper > thresh && depth < max_d;
+
+    let mut base_nib_buf = [(NibblePath::empty(), U256::ZERO); 64];
+    if check_split {
+        // Pre-check exact merged cardinality BEFORE computing any dirty-nibble hashes so split
+        // transitions bail out immediately with zero wasted hashing or allocation.
+        let mut live_total = base_len as isize;
+        for &(nib, m_start, m_end) in &dirty_slices[..dirty_len] {
+            let b_start = auth.child_offsets[nib] as usize;
+            let b_end = auth.child_offsets[nib + 1] as usize;
+            let mut decoded_cnt = 0usize;
+            for slot_idx in (first_slot_idx + b_start)..(first_slot_idx + b_end) {
+                if let Some(pair) = view.decode_flat_storage_at(slot_idx, expected_gen)? {
+                    base_nib_buf[decoded_cnt] = pair;
+                    decoded_cnt += 1;
+                } else {
+                    return Ok(None);
+                }
+            }
+            let merged_nib_len =
+                count_merged_sorted_kv(&base_nib_buf[..decoded_cnt], &eff_muts[m_start..m_end]);
+            live_total += merged_nib_len as isize - decoded_cnt as isize;
+        }
+        if (live_total as usize) > thresh {
+            return Ok(None);
+        }
+    }
+
+    let mut dirty_updates: [(usize, SubtreeSummary); HOT_AUTH_MAX_DIRTY_NIBBLES] =
+        std::array::from_fn(|_| (0usize, SubtreeSummary::Empty));
+    let mut merged_stack = [(NibblePath::empty(), U256::ZERO); 64];
+    let mut merged_heap: Vec<(NibblePath, U256)> = Vec::new();
+
+    for (idx, &(nib, m_start, m_end)) in dirty_slices[..dirty_len].iter().enumerate() {
+        let b_start = auth.child_offsets[nib] as usize;
+        let b_end = auth.child_offsets[nib + 1] as usize;
+        let b_cnt = b_end - b_start;
+        debug_assert!(b_cnt <= 64);
+        let mut decoded_cnt = 0usize;
+        for slot_idx in (first_slot_idx + b_start)..(first_slot_idx + b_end) {
+            if let Some(pair) = view.decode_flat_storage_at(slot_idx, expected_gen)? {
+                base_nib_buf[decoded_cnt] = pair;
+                decoded_cnt += 1;
+            } else {
+                return Ok(None);
+            }
+        }
+        let base_nib = &base_nib_buf[..decoded_cnt];
+        let muts_nib = &eff_muts[m_start..m_end];
+        let max_nib_len = base_nib.len() + muts_nib.len();
+        let summary = if max_nib_len <= merged_stack.len() {
+            let n = merge_sorted_kv_into_slice(base_nib, muts_nib, &mut merged_stack);
+            compute_summary_from_sorted_slots(&merged_stack[..n])
+        } else {
+            merged_heap.clear();
+            merged_heap.reserve(max_nib_len);
+            merge_sorted_kv_into(base_nib, muts_nib, &mut merged_heap);
+            compute_summary_from_sorted_slots(&merged_heap)
+        };
+        dirty_updates[idx] = (nib, summary);
+    }
+
+    let mut clean_mismatch = false;
+    let summary = combine_storage_auth_with_dirty_children_lazy(
+        prefix,
+        auth,
+        &dirty_updates[..dirty_len],
+        |c_start, c_end| -> Result<SubtreeSummary> {
+            let cnt = c_end - c_start;
+            debug_assert!(cnt > 0 && cnt <= 64);
+            let mut clean_buf = [(NibblePath::empty(), U256::ZERO); 64];
+            let mut out_len = 0usize;
+            for slot_idx in (first_slot_idx + c_start)..(first_slot_idx + c_end) {
+                if let Some(pair) = view.decode_flat_storage_at(slot_idx, expected_gen)? {
+                    clean_buf[out_len] = pair;
+                    out_len += 1;
+                } else {
+                    clean_mismatch = true;
+                    return Ok(SubtreeSummary::Empty);
+                }
+            }
+            Ok(compute_summary_from_sorted_slots(&clean_buf[..out_len]))
+        },
+    )?;
+    if clean_mismatch {
+        return Ok(None);
+    }
+    Ok(Some(summary))
+}
+
+/// Format v7: Zero-clean-nibble-decoding O(dirty) state bucket update directly from a verified
+/// `DataV7` leaf `KvPageView` + embedded `StorageBucketAuth` footer record!
+#[allow(clippy::too_many_arguments)]
+fn try_update_state_bucket_from_v7_view(
+    snap: &ReadSnapshot,
+    view: &KvPageView<'_>,
+    prefix: NibblePath,
+    first_slot_idx: usize,
+    end_slot_idx: usize,
+    auth: &StorageBucketAuth,
+    sorted_muts: &[(NibblePath, Option<AccountState>)],
+    thresh: usize,
+    max_d: usize,
+    sc: &mut V2WorkerScratch,
+) -> Result<Option<SubtreeSummary>> {
+    let depth = prefix.len();
+    if depth >= 64 {
+        return Ok(None);
+    }
+    let has_ov = collect_eff_acct_muts(snap, &prefix, sorted_muts, sc);
+    let eff_muts: &[(NibblePath, Option<AccountState>)] = if has_ov {
+        &sc.eff_acct_muts
+    } else {
+        sorted_muts
+    };
+
+    let mut dirty_slices = [(0usize, 0usize, 0usize); 16];
+    let mut dirty_len = 0usize;
+    let mut cur = 0usize;
+    let mlen = eff_muts.len();
+    let mut added_upper = 0usize;
+    for &(ap, mv) in eff_muts {
+        if mv.is_some() {
+            added_upper += 1;
+        }
+        debug_assert_eq!(ap.slice(0, depth), prefix);
+    }
+    for nib in 0..16usize {
+        let st = cur;
+        while cur < mlen && eff_muts[cur].0.get(depth) as usize == nib {
+            cur += 1;
+        }
+        if cur > st {
+            dirty_slices[dirty_len] = (nib, st, cur);
+            dirty_len += 1;
+        }
+    }
+    debug_assert_eq!(cur, mlen);
+
+    if dirty_len > HOT_AUTH_MAX_DIRTY_NIBBLES {
+        return Ok(None);
+    }
+
+    let base_len = end_slot_idx - first_slot_idx;
+    let check_split = base_len + added_upper > thresh && depth < max_d;
+
+    let mut base_nib_buf = [(NibblePath::empty(), AccountState::default()); 64];
+    if check_split {
+        let mut live_total = base_len as isize;
+        for &(nib, m_start, m_end) in &dirty_slices[..dirty_len] {
+            let b_start = auth.child_offsets[nib] as usize;
+            let b_end = auth.child_offsets[nib + 1] as usize;
+            let mut decoded_cnt = 0usize;
+            for slot_idx in (first_slot_idx + b_start)..(first_slot_idx + b_end) {
+                if view.entry_tag(slot_idx) != KeyTag::FlatAccount {
+                    return Ok(None);
+                }
+                base_nib_buf[decoded_cnt].0 = view.key_at(slot_idx).path;
+                decoded_cnt += 1;
+            }
+            let merged_nib_len =
+                count_merged_sorted_kv(&base_nib_buf[..decoded_cnt], &eff_muts[m_start..m_end]);
+            live_total += merged_nib_len as isize - decoded_cnt as isize;
+        }
+        if (live_total as usize) > thresh {
+            return Ok(None);
+        }
+    }
+
+    let mut dirty_updates: [(usize, SubtreeSummary); HOT_AUTH_MAX_DIRTY_NIBBLES] =
+        std::array::from_fn(|_| (0usize, SubtreeSummary::Empty));
+    let mut merged_stack = [(NibblePath::empty(), AccountState::default()); 64];
+    let mut merged_heap: Vec<(NibblePath, AccountState)> = Vec::new();
+
+    for (idx, &(nib, m_start, m_end)) in dirty_slices[..dirty_len].iter().enumerate() {
+        let b_start = auth.child_offsets[nib] as usize;
+        let b_end = auth.child_offsets[nib + 1] as usize;
+        let b_cnt = b_end - b_start;
+        debug_assert!(b_cnt <= 64);
+        let mut decoded_cnt = 0usize;
+        for slot_idx in (first_slot_idx + b_start)..(first_slot_idx + b_end) {
+            if view.entry_tag(slot_idx) != KeyTag::FlatAccount {
+                return Ok(None);
+            }
+            let k = view.key_at(slot_idx);
+            let row: Result<FlatAccountRow> = view.with_value_at(slot_idx, |v| {
+                FlatAccountRow::decode_for_format(v, true)
+                    .map(|(r, _)| r)
+                    .map_err(DbError::from)
+            });
+            base_nib_buf[decoded_cnt] = (k.path, row?.account);
+            decoded_cnt += 1;
+        }
+        let base_nib = &base_nib_buf[..decoded_cnt];
+        let muts_nib = &eff_muts[m_start..m_end];
+        let max_nib_len = base_nib.len() + muts_nib.len();
+        let summary = if max_nib_len <= merged_stack.len() {
+            let n = merge_sorted_kv_into_slice(base_nib, muts_nib, &mut merged_stack);
+            compute_summary_from_sorted_accounts(&merged_stack[..n])
+        } else {
+            merged_heap.clear();
+            merged_heap.reserve(max_nib_len);
+            merge_sorted_kv_into(base_nib, muts_nib, &mut merged_heap);
+            compute_summary_from_sorted_accounts(&merged_heap)
+        };
+        dirty_updates[idx] = (nib, summary);
+    }
+
+    let summary = combine_state_auth_with_dirty_children_lazy(
+        prefix,
+        auth,
+        &dirty_updates[..dirty_len],
+        |c_start, c_end| -> Result<SubtreeSummary> {
+            let cnt = c_end - c_start;
+            debug_assert!(cnt > 0 && cnt <= 64);
+            let mut clean_buf = [(NibblePath::empty(), AccountState::default()); 64];
+            let mut out_len = 0usize;
+            for slot_idx in (first_slot_idx + c_start)..(first_slot_idx + c_end) {
+                let k = view.key_at(slot_idx);
+                let row: Result<FlatAccountRow> = view.with_value_at(slot_idx, |v| {
+                    FlatAccountRow::decode_for_format(v, true)
+                        .map(|(r, _)| r)
+                        .map_err(DbError::from)
+                });
+                clean_buf[out_len] = (k.path, row?.account);
+                out_len += 1;
+            }
+            Ok(compute_summary_from_sorted_accounts(&clean_buf[..out_len]))
+        },
+    )?;
+    Ok(Some(summary))
+}
+
 /// Milestone 53: O(dirty) authenticated mini-bucket update using precomputed [`StorageBucketAuth`].
 ///
 /// Recomputes ONLY the nibbles touched by `eff_muts` (live overlays + `sorted_muts`), preserving
@@ -13120,7 +13961,8 @@ fn update_unsplit_storage_bucket_adaptive(
     let mut run = |sc: &mut V2WorkerScratch| -> Result<SubtreeSummary> {
         let disk_gen = snap.published.disk.generation;
         let cache_enabled = snap.hot_subtree_cache.is_enabled();
-        let wiped_in_overlays = cache_enabled && owner_wiped_in_overlays(snap, acct);
+        let wiped_in_overlays =
+            (cache_enabled || snap.is_format_v7()) && owner_wiped_in_overlays(snap, acct);
 
         // 1. HotStorageBucketCache HIT path
         if cache_enabled
@@ -13217,11 +14059,14 @@ fn update_unsplit_storage_bucket_adaptive(
         }
 
         // 2. Cache MISS / disabled / owner-wiped path: scan durable `physical_root` base slots.
-        //    First-touch miss admits ONLY compact `(slots, auth: None)` — zero extra hashing tax
-        //    on 1-touch buckets; 2nd touch lazily promotes `StorageBucketAuth`!
+        //    Format v7 (`DataV7`): check embedded sparse Merkle footer on leaf 0 BEFORE decoding
+        //    any clean sibling slots — O(dirty) even with 0 B hot cache or right after checkpoint!
         sc.base_slots.clear();
         let (lo, hi) = storage_prefix_bounds(acct, prefix);
         let mut decode_err: Option<DbError> = None;
+        let try_v7_footer = snap.is_format_v7() && !wiped_in_overlays && depth < 64;
+        let mut visited_leaves = 0usize;
+        let mut v7_fast_summary: Option<SubtreeSummary> = None;
 
         tree::scan_range_leaf_views_with_jump_and_lidx(
             snap.published.disk.physical_root,
@@ -13233,9 +14078,47 @@ fn update_unsplit_storage_bucket_adaptive(
             snap.jump_table.as_deref(),
             snap.published.lidx.as_deref(),
             |view| {
-                if decode_err.is_some() {
+                if decode_err.is_some() || v7_fast_summary.is_some() {
                     return;
                 }
+                if visited_leaves == 0 && try_v7_footer {
+                    if view.has_footer()
+                        && let Some((f_idx, e_idx, auth)) =
+                            view.lookup_storage_bucket_auth(acct, prefix, expected_gen)
+                    {
+                        match try_update_storage_bucket_from_v7_view(
+                            snap,
+                            view,
+                            acct,
+                            expected_gen,
+                            prefix,
+                            f_idx,
+                            e_idx,
+                            &auth,
+                            sorted_muts,
+                            thresh,
+                            max_d,
+                            sc,
+                        ) {
+                            Ok(Some(summary)) => {
+                                snap.v7_footer_counters.record_storage_hit();
+                                v7_fast_summary = Some(summary);
+                                visited_leaves += 1;
+                                return;
+                            }
+                            Ok(None) => {
+                                snap.v7_footer_counters.record_miss();
+                            }
+                            Err(e) => {
+                                decode_err = Some(e);
+                                return;
+                            }
+                        }
+                    } else {
+                        snap.v7_footer_counters.record_miss();
+                    }
+                }
+                visited_leaves += 1;
                 let start_i = view.lower_bound(&lo);
                 let end_i = view.upper_bound_from(start_i, &hi);
                 for i in start_i..end_i {
@@ -13252,6 +14135,17 @@ fn update_unsplit_storage_bucket_adaptive(
         )?;
         if let Some(e) = decode_err {
             return Err(e);
+        }
+        if let Some(summary) = v7_fast_summary {
+            if depth == 0 && existing.is_some() {
+                out_anchors.push(AnchorDelta {
+                    prefix: cp,
+                    colocated: was_colocated,
+                    summary: None,
+                });
+            }
+            sc.maybe_shrink();
+            return Ok(summary);
         }
 
         if cache_enabled
@@ -13836,33 +14730,110 @@ fn update_unsplit_state_bucket_adaptive(
             return Ok(res);
         }
 
-        // Cache MISS / disabled: scan durable `physical_root` base accounts.
-        sc.base_accts.clear();
+        // Cache MISS / disabled: Format v7 (`DataV7`) first checks the leaf page's embedded sparse
+        // Merkle footer BEFORE decoding clean neighbor accounts (O(dirty) even with 0 B hot cache!).
+        // If the footer misses AND the entire bucket is contained on that same single leaf
+        // (`last_key > hi`), decode directly in-place with ZERO second B-tree walk!
         let (lo, hi) = bucket_account_bounds(prefix);
-        let mut decode_err: Option<DbError> = None;
-        tree::scan_accounts_in_range_with_lidx(
-            snap.published.disk.physical_root,
-            snap.published.disk.next_id,
-            lo,
-            hi,
-            snap.store.as_ref(),
-            &snap.cache,
-            snap.jump_table.as_deref(),
-            snap.published.lidx.as_deref(),
-            |key, val| {
-                if decode_err.is_some() {
-                    return;
-                }
-                match FlatAccountRow::decode_for_format(val, snap.is_format_v6()) {
-                    Ok((row, _)) => {
-                        sc.base_accts.push((key.path, row.account));
+        sc.base_accts.clear();
+        let mut single_leaf_decoded = false;
+        if snap.is_format_v7() && depth < 64 {
+            let v7_res: Result<Option<SubtreeSummary>> =
+                tree::visit_leaf_for_key_with_jump_pinned_and_lidx(
+                    snap.published.disk.physical_root,
+                    snap.published.disk.next_id,
+                    &lo,
+                    snap.store.as_ref(),
+                    &snap.cache,
+                    snap.jump_table.as_deref(),
+                    snap.published.lidx.as_deref(),
+                    false,
+                    |view_opt| -> Result<Option<SubtreeSummary>> {
+                        let Some(view) = view_opt else {
+                            // A `None` leaf from FanOut routing means the entire 1-byte shard for
+                            // `lo` is empty; since `depth >= 2`, `lo` and `hi` share that exact byte.
+                            if depth >= 2 {
+                                single_leaf_decoded = true;
+                            }
+                            return Ok(None);
+                        };
+                        if view.has_footer()
+                            && let Some((f_idx, e_idx, auth)) =
+                                view.lookup_state_bucket_auth(prefix)
+                            && let Some(summary) = try_update_state_bucket_from_v7_view(
+                                snap,
+                                view,
+                                prefix,
+                                f_idx,
+                                e_idx,
+                                &auth,
+                                sorted_muts,
+                                thresh,
+                                max_d,
+                                sc,
+                            )?
+                        {
+                            return Ok(Some(summary));
+                        }
+                        // Single-leaf miss fast path: ONLY when `vlen > 0 && view.key_at(vlen - 1) > hi`
+                        // do we have a concrete proof that no accounts in `[lo, hi]` exist on any later
+                        // leaf (an empty left leaf `vlen == 0` gives NO upper bound!).
+                        let vlen = view.len();
+                        if vlen > 0 && view.key_at(vlen - 1) > hi {
+                            let lo_i = view.lower_bound(&lo);
+                            let hi_i = view.upper_bound_from(lo_i, &hi);
+                            for idx in lo_i..hi_i {
+                                if view.entry_tag(idx) == KeyTag::FlatAccount {
+                                    let k = view.key_at(idx);
+                                    let row: Result<FlatAccountRow> = view.with_value_at(idx, |v| {
+                                        FlatAccountRow::decode_for_format(v, true)
+                                            .map(|(r, _)| r)
+                                            .map_err(DbError::from)
+                                    });
+                                    sc.base_accts.push((k.path, row?.account));
+                                }
+                            }
+                            single_leaf_decoded = true;
+                        }
+                        Ok(None)
+                    },
+                )
+                .map_err(DbError::Tree)?;
+            if let Some(summary) = v7_res? {
+                snap.v7_footer_counters.record_state_hit();
+                emit_l3(&summary, out_anchors);
+                sc.maybe_shrink();
+                return Ok(summary);
+            }
+            snap.v7_footer_counters.record_miss();
+        }
+
+        if !single_leaf_decoded {
+            let mut decode_err: Option<DbError> = None;
+            tree::scan_accounts_in_range_with_lidx(
+                snap.published.disk.physical_root,
+                snap.published.disk.next_id,
+                lo,
+                hi,
+                snap.store.as_ref(),
+                &snap.cache,
+                snap.jump_table.as_deref(),
+                snap.published.lidx.as_deref(),
+                |key, val| {
+                    if decode_err.is_some() {
+                        return;
                     }
-                    Err(e) => decode_err = Some(DbError::from(e)),
-                }
-            },
-        )?;
-        if let Some(e) = decode_err {
-            return Err(e);
+                    match FlatAccountRow::decode_for_format(val, snap.is_format_v6()) {
+                        Ok((row, _)) => {
+                            sc.base_accts.push((key.path, row.account));
+                        }
+                        Err(e) => decode_err = Some(DbError::from(e)),
+                    }
+                },
+            )?;
+            if let Some(e) = decode_err {
+                return Err(e);
+            }
         }
 
         if cache_enabled && sc.base_accts.len() >= 2 && sc.base_accts.len() <= thresh {
@@ -15940,6 +16911,7 @@ fn update_storage_prefix_adaptive(
     ))?;
     let mut preloaded_contained_mask = 0u16;
     let mut preloaded_base_slots: Vec<(NibblePath, U256)> = Vec::new();
+    let mut preloaded_v7_children: Vec<(usize, SubtreeSummary)> = Vec::new();
     let mut owned_existing: Option<SubtreeSummary> = None;
     let is_split = match known_existing {
         Some(opt) => opt.is_some_and(SubtreeSummary::is_split),
@@ -15971,17 +16943,21 @@ fn update_storage_prefix_adaptive(
                             }
                         }
                         let page_hint = coloc_leaf_refs.and_then(|m| m.get(&(acct, cp)).copied());
-                        let (anc, cmask, bslots) = load_colocated_storage_leaf_bundle(
+                        let (anc, cmask, bslots, v7_ch) = load_colocated_storage_leaf_bundle(
                             snap,
                             acct,
                             expected_gen,
                             prefix,
                             &slices[..slen],
+                            sorted_muts,
+                            snap.storage_split_threshold(),
+                            snap.storage_max_adaptive_depth(),
                             page_hint,
                         )?;
                         owned_existing = anc;
                         preloaded_contained_mask = cmask;
                         preloaded_base_slots = bslots;
+                        preloaded_v7_children = v7_ch;
                     }
                 }
             } else {
@@ -16052,9 +17028,21 @@ fn update_storage_prefix_adaptive(
             };
 
         let mut pre_cursor = 0usize;
+        let mut v7_cursor = 0usize;
         let thresh = snap.storage_split_threshold();
         let max_d = snap.storage_max_adaptive_depth();
         for &(nib, child_prefix, start, end) in &dirty_slices[..dirty_len] {
+            if !upgraded_from_legacy
+                && v7_cursor < preloaded_v7_children.len()
+                && preloaded_v7_children[v7_cursor].0 == nib
+            {
+                children[nib] = std::mem::replace(
+                    &mut preloaded_v7_children[v7_cursor].1,
+                    SubtreeSummary::Empty,
+                );
+                v7_cursor += 1;
+                continue;
+            }
             if !upgraded_from_legacy && (preloaded_contained_mask & (1u16 << nib)) != 0 {
                 while pre_cursor < preloaded_base_slots.len()
                     && (preloaded_base_slots[pre_cursor].0.get(depth) as usize) < nib
@@ -16315,6 +17303,7 @@ fn update_state_prefix_adaptive(
     ))?;
     let mut preloaded_contained_mask = 0u16;
     let mut preloaded_base_accts: Vec<(NibblePath, AccountState)> = Vec::new();
+    let mut preloaded_v7_children: Vec<(usize, SubtreeSummary)> = Vec::new();
     let mut owned_existing: Option<SubtreeSummary> = None;
     let is_split = match known_summary {
         Some(s) => s.is_split(),
@@ -16344,15 +17333,19 @@ fn update_state_prefix_adaptive(
                             }
                         }
                         let page_hint = coloc_leaf_refs.and_then(|m| m.get(&cp).copied());
-                        let (anc, cmask, baccts) = load_colocated_state_leaf_bundle(
+                        let (anc, cmask, baccts, v7_ch) = load_colocated_state_leaf_bundle(
                             snap,
                             prefix,
                             &slices[..slen],
+                            sorted_muts,
+                            snap.state_split_threshold(),
+                            snap.state_max_adaptive_depth(),
                             page_hint,
                         )?;
                         owned_existing = anc;
                         preloaded_contained_mask = cmask;
                         preloaded_base_accts = baccts;
+                        preloaded_v7_children = v7_ch;
                     }
                 }
             } else {
@@ -16408,9 +17401,21 @@ fn update_state_prefix_adaptive(
             };
 
         let mut pre_cursor = 0usize;
+        let mut v7_cursor = 0usize;
         let thresh = snap.state_split_threshold();
         let max_d = snap.state_max_adaptive_depth();
         for &(nib, child_prefix, start, end) in &dirty_slices[..dirty_len] {
+            if !upgraded_from_legacy
+                && v7_cursor < preloaded_v7_children.len()
+                && preloaded_v7_children[v7_cursor].0 == nib
+            {
+                children[nib] = std::mem::replace(
+                    &mut preloaded_v7_children[v7_cursor].1,
+                    SubtreeSummary::Empty,
+                );
+                v7_cursor += 1;
+                continue;
+            }
             if !upgraded_from_legacy && (preloaded_contained_mask & (1u16 << nib)) != 0 {
                 while pre_cursor < preloaded_base_accts.len()
                     && (preloaded_base_accts[pre_cursor].0.get(depth) as usize) < nib

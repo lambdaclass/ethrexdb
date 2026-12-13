@@ -19,10 +19,10 @@ use crate::io::{IoError, PageStore, WritePage};
 use crate::key::{AccountHash, DbKey, EMPTY_TRIE_HASH, H256, KeyError, KeyTag, NibblePath, SlotHash, U256};
 use crate::page::{
     AlignedPage, BRANCH_V3_SLOT_BYTES, DATA_V5_SLOT_BYTES, DIR_SLOT_BYTES, FANOUT_USED_BYTES,
-    FanOutPage, ORDINARY_HEADER_LEN, PAGE_REF_48_BYTES, PAGE_SIZE, PageError, PageId, PageRef,
-    encode_branch_page_for_format, encode_data_page_for_format,
-    encoded_branch_page_bytes_for_format, encoded_data_page_bytes_for_format,
-    fanout_bucket_for_key, v5_encoded_value_len,
+    FanOutPage, LeafBoundaryProof, ORDINARY_HEADER_LEN, PAGE_REF_48_BYTES, PAGE_SIZE, PageError,
+    PageId, PageRef, encode_branch_page_for_format, encode_data_page_for_format,
+    encode_data_page_for_format_v7, encoded_branch_page_bytes_for_format,
+    encoded_data_page_bytes_for_format, fanout_bucket_for_key, v5_encoded_value_len,
 };
 
 /// Default target fill factor for bulk-loaded leaf `DataPage`s (leaving ~12% headroom for
@@ -594,6 +594,7 @@ struct StreamingTreeBuilder<'a> {
     compact_v3: bool,
     compact_v5: bool,
     colocate_v6: bool,
+    embed_v7: bool,
     allow_v6_markers: bool,
     skip_storage_owner_check: bool,
 
@@ -664,6 +665,7 @@ impl<'a> StreamingTreeBuilder<'a> {
             compact_v3,
             compact_v5,
             colocate_v6: false,
+            embed_v7: false,
             allow_v6_markers: false,
             skip_storage_owner_check,
             next_id,
@@ -775,9 +777,12 @@ impl<'a> StreamingTreeBuilder<'a> {
                 None
             };
             // Seal `leaf_current`. If we already had a `leaf_pending_prev`, emit it now!
+            // Multi-leaf shards MUST use `LeafBoundaryProof::INTERIOR_ONLY` (strict `first > 0 &&
+            // end < n`) so future CoW inserts routed by `shortest_fence` into an adjacent leaf can
+            // NEVER silently invalidate an untouched leaf's boundary `BucketAuthRecord`!
             let sealed = self.leaf_current.take();
             if let Some(prev) = self.leaf_pending_prev.replace(sealed) {
-                let summary = self.emit_leaf_page(&prev)?;
+                let summary = self.emit_leaf_page(&prev, LeafBoundaryProof::INTERIOR_ONLY)?;
                 self.leaf_emitted_any = true;
                 self.push_to_branch(0, summary)?;
             }
@@ -883,10 +888,20 @@ impl<'a> StreamingTreeBuilder<'a> {
         Ok(())
     }
 
-    fn emit_leaf_page(&mut self, entries: &[(DbKey, Vec<u8>)]) -> Result<ChildSummary, BulkError> {
+    fn emit_leaf_page(
+        &mut self,
+        entries: &[(DbKey, Vec<u8>)],
+        boundary: LeafBoundaryProof,
+    ) -> Result<ChildSummary, BulkError> {
         let own_ref = self.alloc_ref();
         let slices: Vec<(DbKey, &[u8])> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
-        let page = encode_data_page_for_format(self.compact_v5, own_ref, &slices)?;
+        let page = encode_data_page_for_format_v7(
+            self.compact_v5,
+            self.embed_v7,
+            own_ref,
+            &slices,
+            boundary,
+        )?;
         let used = used_bytes_of_page(&page);
         self.leaf_pages += 1;
         self.leaf_used_bytes += used as u64;
@@ -970,7 +985,7 @@ impl<'a> StreamingTreeBuilder<'a> {
         self.leaf_emitted_any = false;
         let maybe_root = match (emitted_any, self.leaf_pending_prev.take()) {
             (false, None) => {
-                let summary = self.emit_leaf_page(&cur_leaf)?;
+                let summary = self.emit_leaf_page(&cur_leaf, LeafBoundaryProof::SINGLE_LEAF_TREE)?;
                 Some((summary.page_ref, 0u8))
             }
             (emitted_any, Some(prev_leaf)) => {
@@ -978,7 +993,12 @@ impl<'a> StreamingTreeBuilder<'a> {
                 combined.extend(cur_leaf);
                 let combined_bytes = data_entries_encoded_bytes(&combined, self.compact_v5);
                 if combined_bytes <= PAGE_SIZE {
-                    let summary = self.emit_leaf_page(&combined)?;
+                    let boundary = if !emitted_any {
+                        LeafBoundaryProof::SINGLE_LEAF_TREE
+                    } else {
+                        LeafBoundaryProof::INTERIOR_ONLY
+                    };
+                    let summary = self.emit_leaf_page(&combined, boundary)?;
                     if !emitted_any {
                         Some((summary.page_ref, 0u8))
                     } else {
@@ -987,15 +1007,17 @@ impl<'a> StreamingTreeBuilder<'a> {
                     }
                 } else {
                     let split = choose_balanced_leaf_split(&combined, self.compact_v5, self.colocate_v6)?;
-                    let left_summary = self.emit_leaf_page(&combined[..split])?;
-                    let right_summary = self.emit_leaf_page(&combined[split..])?;
+                    let left_summary =
+                        self.emit_leaf_page(&combined[..split], LeafBoundaryProof::INTERIOR_ONLY)?;
+                    let right_summary =
+                        self.emit_leaf_page(&combined[split..], LeafBoundaryProof::INTERIOR_ONLY)?;
                     self.push_to_branch(0, left_summary)?;
                     self.push_to_branch(0, right_summary)?;
                     None
                 }
             }
             (true, None) => {
-                let summary = self.emit_leaf_page(&cur_leaf)?;
+                let summary = self.emit_leaf_page(&cur_leaf, LeafBoundaryProof::INTERIOR_ONLY)?;
                 self.push_to_branch(0, summary)?;
                 None
             }
@@ -1278,6 +1300,38 @@ where
     I: IntoIterator<Item = Result<(DbKey, Vec<u8>, bool), E>>,
     BulkError: From<E>,
 {
+    bulk_load_v6_or_v7_dual_into_store(store, generation, expected_state_root, config, false, iter)
+}
+
+/// Format v7 (`FORMAT_MAJOR_V7 = 7`) dual-tree streaming bulk loader (`PageKind::DataV7` leaves
+/// with embedded sparse Merkle `BucketAuthRecord` footers on `physical_root`, `DataV5` on
+/// `merkle_root`).
+pub(crate) fn bulk_load_v7_dual_into_store<I, E>(
+    store: &dyn PageStore,
+    generation: u64,
+    expected_state_root: H256,
+    config: BulkConfig,
+    iter: I,
+) -> Result<BulkBuildOutputV4, BulkError>
+where
+    I: IntoIterator<Item = Result<(DbKey, Vec<u8>, bool), E>>,
+    BulkError: From<E>,
+{
+    bulk_load_v6_or_v7_dual_into_store(store, generation, expected_state_root, config, true, iter)
+}
+
+fn bulk_load_v6_or_v7_dual_into_store<I, E>(
+    store: &dyn PageStore,
+    generation: u64,
+    expected_state_root: H256,
+    config: BulkConfig,
+    embed_v7: bool,
+    iter: I,
+) -> Result<BulkBuildOutputV4, BulkError>
+where
+    I: IntoIterator<Item = Result<(DbKey, Vec<u8>, bool), E>>,
+    BulkError: From<E>,
+{
     let start = Instant::now();
     let shared_next_id = Rc::new(Cell::new(2));
     let mut flat_builder = StreamingTreeBuilder::new_with_shared_id(
@@ -1291,6 +1345,12 @@ where
         false,
     )?;
     flat_builder.colocate_v6 = true;
+    flat_builder.embed_v7 = embed_v7;
+    if embed_v7 {
+        // Reserve ~716 B on DataV7 bulk leaves so 2-3 sparse BucketAuthRecords (~250 B each) pack
+        // cleanly into the free tail `[footer_off..4096)` at ~6% disk overhead (~95% total fill).
+        flat_builder.leaf_target_bytes = flat_builder.leaf_target_bytes.min(3380);
+    }
     flat_builder.allow_v6_markers = true;
     let mut merkle_builder = StreamingTreeBuilder::new_with_shared_id(
         store,

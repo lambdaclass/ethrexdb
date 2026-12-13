@@ -9048,12 +9048,13 @@ fn page_local_35b_singleton_refs_corrupt_adversarial_fail_closed() {
         ));
     }
 
-    // 1c. Format v6 RootPage required_features negotiation (`ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS`):
-    //     v6 encodes bit 0, accepts both 0 (legacy v6 DBs!) and bit 0, rejects unknown bit 1;
-    //     v1..=v5 reject bit 0!
+    // 1c. Format v6 RootPage required_features negotiation (`ROOT_FEATURES_V6_ALL`):
+    //     v6 encodes bit 0 | bit 1 (0x03), accepts 0..=3, rejects unknown bit 2 (4);
+    //     v1..=v5 reject bit 0 and bit 1!
     {
         use ethrexdb::page::{
-            FORMAT_MAJOR_V5, FORMAT_MAJOR_V6, ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS, RootPage,
+            FORMAT_MAJOR_V5, FORMAT_MAJOR_V6, ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF,
+            ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS, ROOT_FEATURES_V6_ALL, RootPage,
         };
         let rp = RootPage {
             generation: 0,
@@ -9070,37 +9071,48 @@ fn page_local_35b_singleton_refs_corrupt_adversarial_fail_closed() {
         let mut p_v6 = rp.encode_with_major(FORMAT_MAJOR_V6).unwrap();
         assert_eq!(
             u32::from_le_bytes(p_v6.0[20..24].try_into().unwrap()),
-            ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS
+            ROOT_FEATURES_V6_ALL
         );
         assert_eq!(RootPage::decode_with_major(&p_v6, 0).unwrap(), (rp, FORMAT_MAJOR_V6));
-        // Legacy v6 (`required_features == 0`) MUST still decode cleanly!
-        let mut p_v6_legacy = p_v6.clone();
-        p_v6_legacy.0[20..24].copy_from_slice(&0u32.to_le_bytes());
-        let crc_leg = page_crc32c(&p_v6_legacy.0, 16);
-        p_v6_legacy.0[16..20].copy_from_slice(&crc_leg.to_le_bytes());
-        assert_eq!(
-            RootPage::decode_with_major(&p_v6_legacy, 0).unwrap(),
-            (rp, FORMAT_MAJOR_V6)
-        );
-        // Unknown feature bit on v6 MUST fail closed!
-        p_v6.0[20..24].copy_from_slice(&2u32.to_le_bytes());
+        // Legacy v6 (`0`), bit-0 (`1`), bit-1 (`2`), and bit-0|1 (`3`) MUST all decode cleanly!
+        for feat in [
+            0u32,
+            ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS,
+            ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF,
+            ROOT_FEATURES_V6_ALL,
+        ] {
+            let mut p_ok = p_v6.clone();
+            p_ok.0[20..24].copy_from_slice(&feat.to_le_bytes());
+            let crc_ok = page_crc32c(&p_ok.0, 16);
+            p_ok.0[16..20].copy_from_slice(&crc_ok.to_le_bytes());
+            assert_eq!(
+                RootPage::decode_with_major(&p_ok, 0).unwrap(),
+                (rp, FORMAT_MAJOR_V6)
+            );
+        }
+        // Unknown feature bit 2 (`4`) on v6 MUST fail closed!
+        p_v6.0[20..24].copy_from_slice(&4u32.to_le_bytes());
         let crc_bad = page_crc32c(&p_v6.0, 16);
         p_v6.0[16..20].copy_from_slice(&crc_bad.to_le_bytes());
         assert_eq!(
             RootPage::decode_with_major(&p_v6, 0),
-            Err(PageError::UnsupportedFeatures(2))
+            Err(PageError::UnsupportedFeatures(4))
         );
-        // Bit 0 on Format v5 MUST fail closed!
-        let mut p_v5 = rp.encode_with_major(FORMAT_MAJOR_V5).unwrap();
-        p_v5.0[20..24].copy_from_slice(&ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS.to_le_bytes());
-        let crc_v5 = page_crc32c(&p_v5.0, 16);
-        p_v5.0[16..20].copy_from_slice(&crc_v5.to_le_bytes());
-        assert_eq!(
-            RootPage::decode_with_major(&p_v5, 0),
-            Err(PageError::UnsupportedFeatures(
-                ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS
-            ))
-        );
+        // Feature bits on Format v5 MUST fail closed!
+        for bad_v5_feat in [
+            ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS,
+            ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF,
+            ROOT_FEATURES_V6_ALL,
+        ] {
+            let mut p_v5 = rp.encode_with_major(FORMAT_MAJOR_V5).unwrap();
+            p_v5.0[20..24].copy_from_slice(&bad_v5_feat.to_le_bytes());
+            let crc_v5 = page_crc32c(&p_v5.0, 16);
+            p_v5.0[16..20].copy_from_slice(&crc_v5.to_le_bytes());
+            assert_eq!(
+                RootPage::decode_with_major(&p_v5, 0),
+                Err(PageError::UnsupportedFeatures(bad_v5_feat))
+            );
+        }
     }
 
     // 2. Setting 0x40 flag on FlatAccount without GEN_* -> KvPageView::decode MUST reject!
@@ -9566,7 +9578,7 @@ fn page_local_35b_singleton_refs_codex_regression_suite() {
     use ethrexdb::merkle_v2::{MptChildRef, SmallRlp, SubtreeSummary, combine_children};
     use ethrexdb::page::{
         AlignedPage, KvPageView, ORDINARY_HEADER_LEN, PAGE_SIZE, PageError, PageKind, PageRef,
-        ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS, RootPage, encode_data_v5_page, page_crc32c,
+        ROOT_FEATURES_V6_ALL, RootPage, encode_data_v5_page, page_crc32c,
     };
     use ethrexdb::tree::{self, TreeOp};
     use ethrexdb::{BlockId, FlatBlockUpdate, PageStore, WritePage};
@@ -9706,7 +9718,7 @@ fn page_local_35b_singleton_refs_codex_regression_suite() {
             .clone();
         assert_eq!(
             u32::from_le_bytes(p_new.0[20..24].try_into().unwrap()),
-            ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS
+            ROOT_FEATURES_V6_ALL
         );
         assert_eq!(db2.state_root(), r2);
         db2.shutdown().unwrap();

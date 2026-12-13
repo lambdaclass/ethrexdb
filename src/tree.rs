@@ -14,9 +14,9 @@ use crate::leaf_dir::{DeltaLeafSpan, PublishedLeafDir};
 use crate::page::{
     AlignedPage, FanOutPage, FanOutPageView, KvPageView, PAGE_SIZE, PageError, PageId, PageKind,
     PageRef, ParsedBranch, SingleAccountChild, anchor_has_staging_refs,
-    encode_branch_page_for_format, encode_data_page_for_format, encode_data_page_for_format_cow,
-    encoded_branch_page_bytes_for_format, encoded_data_page_bytes_for_format,
-    fanout_bucket_bounds, fanout_bucket_for_key, materialize_offpage_staging_anchor,
+    encode_branch_page_for_format, encode_data_page_for_format_cow, encode_data_page_with_flags,
+    encoded_branch_page_bytes_for_format, encoded_data_page_bytes_with_flags, fanout_bucket_bounds,
+    fanout_bucket_for_key, is_columnar_storage_eligible, materialize_offpage_staging_anchor,
     page_kind_fast,
 };
 
@@ -4145,10 +4145,11 @@ enum MutableNode {
 }
 
 impl MutableNode {
-    fn encoded_bytes(&self, compact_v3: bool, compact_v5: bool) -> usize {
+    fn encoded_bytes(&self, compact_v3: bool, compact_v5: bool, columnar_v6: bool) -> usize {
         match self {
-            MutableNode::Data { entries } => encoded_data_page_bytes_for_format(
+            MutableNode::Data { entries } => encoded_data_page_bytes_with_flags(
                 compact_v5,
+                columnar_v6,
                 entries.len(),
                 |i| (entries[i].0, entries[i].1.as_slice()),
             ),
@@ -4158,8 +4159,8 @@ impl MutableNode {
         }
     }
 
-    fn is_underfull(&self, compact_v3: bool, compact_v5: bool) -> bool {
-        self.encoded_bytes(compact_v3, compact_v5) < UNDERFLOW_THRESHOLD
+    fn is_underfull(&self, compact_v3: bool, compact_v5: bool, columnar_v6: bool) -> bool {
+        self.encoded_bytes(compact_v3, compact_v5, columnar_v6) < UNDERFLOW_THRESHOLD
     }
 }
 
@@ -4169,6 +4170,7 @@ struct CowTx<'a> {
     max_next_id: PageId,
     compact_v3: bool,
     compact_v5: bool,
+    columnar_v6: bool,
     pin_leaves: bool,
     /// True ONLY for crate-internal trusted `Database` checkpoints where `FlatAccount` and
     /// co-located `StateMerkleAnchor` updates are guaranteed synchronized and verified.
@@ -4195,12 +4197,14 @@ struct ChildBatchResult {
 }
 
 impl<'a> CowTx<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         store: &'a dyn PageStore,
         cache: &'a S3FifoPageCache,
         max_next_id: PageId,
         compact_v3: bool,
         compact_v5: bool,
+        columnar_v6: bool,
         pin_leaves: bool,
         allow_staging: bool,
     ) -> Self {
@@ -4210,6 +4214,7 @@ impl<'a> CowTx<'a> {
             max_next_id,
             compact_v3,
             compact_v5,
+            columnar_v6,
             pin_leaves,
             allow_staging,
             staging_fallback_root: PageRef::NULL,
@@ -4456,8 +4461,9 @@ impl<'a> CowTx<'a> {
                     Ok((NodeHandle::Dirty(sid), Vec::new()))
                 }
                 TreeOp::Put(val) => {
-                    let single_size = encoded_data_page_bytes_for_format(
+                    let single_size = encoded_data_page_bytes_with_flags(
                         self.compact_v5,
+                        self.columnar_v6,
                         1,
                         |_| (*key, val.as_slice()),
                     );
@@ -4466,6 +4472,7 @@ impl<'a> CowTx<'a> {
                     }
                     let sid = self.ensure_dirty(handle)?;
                     let compact_v5 = self.compact_v5;
+                    let columnar_v6 = self.columnar_v6;
                     let needs_split = {
                         let Some(MutableNode::Data { entries }) = self.scratch[sid].as_mut() else {
                             unreachable!();
@@ -4474,9 +4481,12 @@ impl<'a> CowTx<'a> {
                             Ok(idx) => entries[idx].1 = val.clone(),
                             Err(idx) => entries.insert(idx, (*key, val.clone())),
                         }
-                        encoded_data_page_bytes_for_format(compact_v5, entries.len(), |i| {
-                            (entries[i].0, entries[i].1.as_slice())
-                        }) > PAGE_SIZE
+                        encoded_data_page_bytes_with_flags(
+                            compact_v5,
+                            columnar_v6,
+                            entries.len(),
+                            |i| (entries[i].0, entries[i].1.as_slice()),
+                        ) > PAGE_SIZE
                     };
                     if !needs_split {
                         return Ok((NodeHandle::Dirty(sid), Vec::new()));
@@ -4484,7 +4494,7 @@ impl<'a> CowTx<'a> {
                     let Some(MutableNode::Data { entries }) = self.scratch[sid].take() else {
                         unreachable!();
                     };
-                    let chunks = split_data_entries_to_fit(entries, compact_v5)?;
+                    let chunks = split_data_entries_to_fit(entries, compact_v5, columnar_v6)?;
                     let split_count = chunks.len() - 1;
                     self.metrics.data_splits += split_count as u64;
 
@@ -4547,7 +4557,7 @@ impl<'a> CowTx<'a> {
             let overflows = self.scratch[sid]
                 .as_ref()
                 .unwrap()
-                .encoded_bytes(self.compact_v3, self.compact_v5)
+                .encoded_bytes(self.compact_v3, self.compact_v5, self.columnar_v6)
                 > PAGE_SIZE;
             if !overflows {
                 return Ok((NodeHandle::Dirty(sid), Vec::new()));
@@ -4612,12 +4622,17 @@ impl<'a> CowTx<'a> {
 
         if !is_branch {
             let compact_v5 = self.compact_v5;
+            let columnar_v6 = self.columnar_v6;
             let mut all_deletes = true;
             for &(k, op) in ops {
                 if let TreeOp::Put(val) = op {
                     all_deletes = false;
-                    let single_size =
-                        encoded_data_page_bytes_for_format(compact_v5, 1, |_| (k, val.as_slice()));
+                    let single_size = encoded_data_page_bytes_with_flags(
+                        compact_v5,
+                        columnar_v6,
+                        1,
+                        |_| (k, val.as_slice()),
+                    );
                     if single_size > PAGE_SIZE {
                         return Err(TreeError::ValueTooLarge(val.len()));
                     }
@@ -4694,9 +4709,12 @@ impl<'a> CowTx<'a> {
             merged.extend(old_iter);
             self.materialize_offpage_staging_anchors(&mut merged)?;
 
-            let needs_split = encoded_data_page_bytes_for_format(compact_v5, merged.len(), |i| {
-                (merged[i].0, merged[i].1.as_slice())
-            }) > PAGE_SIZE;
+            let needs_split = encoded_data_page_bytes_with_flags(
+                compact_v5,
+                columnar_v6,
+                merged.len(),
+                |i| (merged[i].0, merged[i].1.as_slice()),
+            ) > PAGE_SIZE;
 
             if !needs_split {
                 self.scratch[sid] = Some(MutableNode::Data { entries: merged });
@@ -4704,18 +4722,21 @@ impl<'a> CowTx<'a> {
             }
 
             let mut chunks: Vec<Vec<(DbKey, Vec<u8>)>> = Vec::new();
-            let mut work = split_data_entries_to_fit(merged, compact_v5)?;
+            let mut work = split_data_entries_to_fit(merged, compact_v5, columnar_v6)?;
             let mut w_idx = 0usize;
             while w_idx < work.len() {
                 let mut chunk = std::mem::take(&mut work[w_idx]);
                 w_idx += 1;
                 let materialized = self.materialize_offpage_staging_anchors(&mut chunk)?;
                 if materialized
-                    && encoded_data_page_bytes_for_format(compact_v5, chunk.len(), |i| {
-                        (chunk[i].0, chunk[i].1.as_slice())
-                    }) > PAGE_SIZE
+                    && encoded_data_page_bytes_with_flags(
+                        compact_v5,
+                        columnar_v6,
+                        chunk.len(),
+                        |i| (chunk[i].0, chunk[i].1.as_slice()),
+                    ) > PAGE_SIZE
                 {
-                    let sub = split_data_entries_to_fit(chunk, compact_v5)?;
+                    let sub = split_data_entries_to_fit(chunk, compact_v5, columnar_v6)?;
                     work.splice(w_idx..w_idx, sub);
                 } else {
                     chunks.push(chunk);
@@ -4889,7 +4910,7 @@ impl<'a> CowTx<'a> {
         let overflows = self.scratch[sid]
             .as_ref()
             .unwrap()
-            .encoded_bytes(self.compact_v3, self.compact_v5)
+            .encoded_bytes(self.compact_v3, self.compact_v5, self.columnar_v6)
             > PAGE_SIZE;
         if !overflows {
             return Ok((NodeHandle::Dirty(sid), Vec::new(), branch_any_deleted));
@@ -4951,7 +4972,7 @@ impl<'a> CowTx<'a> {
                 leftmost: cur,
                 entries: promoted,
             };
-            if new_branch.encoded_bytes(self.compact_v3, self.compact_v5) <= PAGE_SIZE {
+            if new_branch.encoded_bytes(self.compact_v3, self.compact_v5, self.columnar_v6) <= PAGE_SIZE {
                 let new_sid = self.alloc_scratch(new_branch);
                 cur = NodeHandle::Dirty(new_sid);
                 promoted = Vec::new();
@@ -5242,7 +5263,7 @@ impl<'a> CowTx<'a> {
             NodeHandle::Dirty(sid) => Ok(self.scratch[sid]
                 .as_ref()
                 .unwrap()
-                .is_underfull(self.compact_v3, self.compact_v5)),
+                .is_underfull(self.compact_v3, self.compact_v5, self.columnar_v6)),
             NodeHandle::Committed(r) => {
                 let page = self.read_committed(r)?;
                 let view = KvPageView::from_verified_cached_checked(&page, r)?;
@@ -5298,8 +5319,9 @@ impl<'a> CowTx<'a> {
             let orig_left_len = l_ent.len();
             l_ent.extend(r_ent);
 
-            let combined_size = encoded_data_page_bytes_for_format(
+            let combined_size = encoded_data_page_bytes_with_flags(
                 self.compact_v5,
+                self.columnar_v6,
                 l_ent.len(),
                 |i| (l_ent[i].0, l_ent[i].1.as_slice()),
             );
@@ -5309,7 +5331,9 @@ impl<'a> CowTx<'a> {
                 self.free_scratch(right_sid);
                 self.remove_branch_child(parent_sid, right_idx);
                 self.metrics.merges += 1;
-            } else if let Some(split_at) = find_best_data_split(&l_ent, self.compact_v5) {
+            } else if let Some(split_at) =
+                find_best_data_split(&l_ent, self.compact_v5, self.columnar_v6)
+            {
                 let mut right_entries = l_ent.split_off(split_at);
                 self.materialize_offpage_staging_anchors(&mut l_ent)?;
                 self.materialize_offpage_staging_anchors(&mut right_entries)?;
@@ -5584,6 +5608,7 @@ impl<'a> CowTx<'a> {
 
         let compact_v3 = self.compact_v3;
         let compact_v5 = self.compact_v5;
+        let columnar_v6 = self.columnar_v6;
         let allow_staging = self.allow_staging;
         const PARALLEL_ENCODE_THRESHOLD: usize = 64;
         let encode_one = |item: &PendingEncode| -> Result<(PageId, AlignedPage), TreeError> {
@@ -5592,9 +5617,20 @@ impl<'a> CowTx<'a> {
                     let slice_entries: Vec<(DbKey, &[u8])> =
                         entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
                     let page = if allow_staging {
-                        encode_data_page_for_format_cow(compact_v5, *own_ref, &slice_entries)?
+                        encode_data_page_for_format_cow(
+                            compact_v5,
+                            columnar_v6,
+                            *own_ref,
+                            &slice_entries,
+                        )?
                     } else {
-                        encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?
+                        encode_data_page_with_flags(
+                            compact_v5,
+                            columnar_v6,
+                            false,
+                            *own_ref,
+                            &slice_entries,
+                        )?
                     };
                     Ok((own_ref.id, page))
                 }
@@ -5674,7 +5710,16 @@ pub fn build_initial_tree(
     allocator: &mut EpochAllocator,
     generation: u64,
 ) -> Result<TreeCommitOutput, TreeError> {
-    let mut tx = CowTx::new(store, cache, allocator.next_id(), false, false, false, false);
+    let mut tx = CowTx::new(
+        store,
+        cache,
+        allocator.next_id(),
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
     let root_sid = tx.alloc_scratch(MutableNode::Data {
         entries: Vec::new(),
     });
@@ -5836,14 +5881,16 @@ pub fn apply_mutations_for_format_pinned(
         new_gen,
         safe_floor,
         compact_v5,
+        false,
         pin_leaves,
         false,
     )
 }
 
 /// Crate-internal trusted `Database` checkpoint mutation entry point: allows verified internal
-/// Format v6 staging `ctag = 6` refs (`allow_staging = true`) where `Database` guarantees
-/// synchronized `FlatAccount` + co-located `StateMerkleAnchor` updates.
+/// Format v6 staging `ctag = 6` refs (`allow_staging = true`) and Format v6 columnar single-owner
+/// storage leaves (`columnar_v6 = true`) where `Database` guarantees synchronized `FlatAccount` +
+/// co-located `StateMerkleAnchor` updates and Format v6 `required_features`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_mutations_for_checkpoint(
     root: PageRef,
@@ -5856,6 +5903,7 @@ pub(crate) fn apply_mutations_for_checkpoint(
     new_gen: u64,
     safe_floor: u64,
     compact_v5: bool,
+    columnar_v6: bool,
     pin_leaves: bool,
     allow_staging: bool,
 ) -> Result<TreeCommitOutput, TreeError> {
@@ -5870,6 +5918,7 @@ pub(crate) fn apply_mutations_for_checkpoint(
         new_gen,
         safe_floor,
         compact_v5,
+        columnar_v6,
         pin_leaves,
         allow_staging,
     )
@@ -5887,6 +5936,7 @@ fn apply_mutations_for_format_inner(
     new_gen: u64,
     safe_floor: u64,
     compact_v5: bool,
+    columnar_v6: bool,
     pin_leaves: bool,
     allow_staging: bool,
 ) -> Result<TreeCommitOutput, TreeError> {
@@ -5916,6 +5966,7 @@ fn apply_mutations_for_format_inner(
             new_gen,
             safe_floor,
             compact_v5,
+            columnar_v6,
             pin_leaves,
             allow_staging,
         );
@@ -5931,6 +5982,7 @@ fn apply_mutations_for_format_inner(
         max_next_id,
         false,
         compact_v5,
+        columnar_v6,
         pin_leaves,
         allow_staging,
     );
@@ -5997,6 +6049,7 @@ fn apply_mutations_fanout(
     new_gen: u64,
     safe_floor: u64,
     compact_v5: bool,
+    columnar_v6: bool,
     pin_leaves: bool,
     allow_staging: bool,
 ) -> Result<TreeCommitOutput, TreeError> {
@@ -6041,6 +6094,7 @@ fn apply_mutations_fanout(
         max_next_id,
         true,
         compact_v5,
+        columnar_v6,
         pin_leaves,
         allow_staging,
     );
@@ -6183,9 +6237,20 @@ fn apply_mutations_fanout(
                 let slice_entries: Vec<(DbKey, &[u8])> =
                     entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
                 let page = if allow_staging {
-                    encode_data_page_for_format_cow(compact_v5, *own_ref, &slice_entries)?
+                    encode_data_page_for_format_cow(
+                        compact_v5,
+                        columnar_v6,
+                        *own_ref,
+                        &slice_entries,
+                    )?
                 } else {
-                    encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?
+                    encode_data_page_with_flags(
+                        compact_v5,
+                        columnar_v6,
+                        false,
+                        *own_ref,
+                        &slice_entries,
+                    )?
                 };
                 Ok((own_ref.id, page))
             }
@@ -6253,24 +6318,34 @@ fn apply_mutations_fanout(
 /// For `DataV5` (`compact_v5 == true`) with `> 12` entries, uses `O(log n)` binary search to
 /// locate the `l_sz >= r_sz` crossover point + a local refinement window (`~10×` faster leaf
 /// splits on 90-entry `DataV5` pages while finding the exact optimal balanced split!).
-fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Option<usize> {
+fn find_best_data_split(
+    entries: &[(DbKey, Vec<u8>)],
+    compact_v5: bool,
+    columnar_v6: bool,
+) -> Option<usize> {
     let n = entries.len();
     if n < 2 {
         return None;
     }
-    // Hard mathematical upper bound: every entry occupies >= 4 bytes in the slot directory plus
-    // a 56-byte `OrdinaryHeader`, so no single 4 KiB page can hold > 1010 entries and no 2-page
-    // split can exist when `n > 2020`. Rejecting impossible 2-page splits in O(1) avoids
-    // quadratic work on large merged mutation batches before recursive subdivision!
-    const MAX_PAGE_ENTRIES: usize = (PAGE_SIZE - 56) / 4;
-    if n > 2 * MAX_PAGE_ENTRIES {
+    // Hard mathematical upper bound:
+    // - Standard Data/DataV5: every entry takes >= 4 B slot dir + 64 B header -> <= 1010 entries.
+    // - Columnar v6 Mode 0 (`FixedVal`): `key_stride == 1` caps at 256 distinct keys, while
+    //   `key_stride >= 2` + `val_stride >= 1` takes >= 3 B/entry after `>= 98 B` header/prefix ->
+    //   at most `(4096 - 98) / 3 = 1332` entries per 4 KiB page!
+    let all_columnar = compact_v5 && columnar_v6 && is_columnar_storage_eligible(entries);
+    let max_page_entries: usize = if columnar_v6 {
+        (PAGE_SIZE - 98) / 3
+    } else {
+        (PAGE_SIZE - 56) / 4
+    };
+    if n > 2 * max_page_entries {
         return None;
     }
     let eval_split = |split: usize| -> (usize, usize) {
-        let l_sz = encoded_data_page_bytes_for_format(compact_v5, split, |i| {
+        let l_sz = encoded_data_page_bytes_with_flags(compact_v5, columnar_v6, split, |i| {
             (entries[i].0, entries[i].1.as_slice())
         });
-        let r_sz = encoded_data_page_bytes_for_format(compact_v5, n - split, |i| {
+        let r_sz = encoded_data_page_bytes_with_flags(compact_v5, columnar_v6, n - split, |i| {
             (entries[split + i].0, entries[split + i].1.as_slice())
         });
         (l_sz, r_sz)
@@ -6284,6 +6359,11 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
             && entries[pos - 1].0.tag == KeyTag::FlatAccount
             && entries[pos - 1].0.path == entries[pos].0.path
     };
+
+    let has_state_anchor = compact_v5
+        && entries
+            .iter()
+            .any(|(k, _)| k.tag == KeyTag::StateMerkleAnchor);
 
     if compact_v5 && n > 12 {
         let mut lo = 1usize;
@@ -6301,8 +6381,16 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
         let win_hi = (lo + 3).min(n - 1);
         let mut best_safe: Option<(usize, usize)> = None;
         let mut best_any: Option<(usize, usize)> = None;
+        let mut lo_l_sz = 0usize;
+        let mut prev_r_sz = 0usize;
         for split in win_lo..=win_hi {
             let (l_sz, r_sz) = eval_split(split);
+            if split == lo {
+                lo_l_sz = l_sz;
+            }
+            if split + 1 == lo {
+                prev_r_sz = r_sz;
+            }
             if l_sz <= PAGE_SIZE && r_sz <= PAGE_SIZE {
                 let max_sz = l_sz.max(r_sz);
                 if best_any.is_none_or(|(b_sz, _)| max_sz < b_sz) {
@@ -6347,14 +6435,19 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
             }
             return Some(idx);
         }
+        // On homogeneous columnar storage sequences, `l_sz(s)` is strictly increasing for `s >= 2`
+        // and `r_sz(s)` is strictly decreasing for `s <= n - 2` (zero owner-dict / anchor
+        // non-monotonicity!). Thus if `lo >= 2` and BOTH `l_sz(lo) > PAGE_SIZE` and
+        // `r_sz(lo - 1) > PAGE_SIZE`, mathematically NO feasible 2-page split exists anywhere in
+        // `1..n` -> reject immediately in O(n log n) without an exhaustive fallback scan!
+        if all_columnar && lo >= 2 && lo_l_sz > PAGE_SIZE && prev_r_sz > PAGE_SIZE {
+            return None;
+        }
     }
-
-    let has_state_anchor = compact_v5
-        && entries
-            .iter()
-            .any(|(k, _)| k.tag == KeyTag::StateMerkleAnchor);
-    let start_split = 1usize.max(n.saturating_sub(MAX_PAGE_ENTRIES));
-    let end_split = n.min(MAX_PAGE_ENTRIES + 1);
+    let start_split = 1usize.max(n.saturating_sub(max_page_entries));
+    let end_split = n.min(max_page_entries + 1);
+    let whole_prefix_allows_dict =
+        compact_v5 && entries[0].0.path.common_prefix_len(&entries[n - 1].0.path) <= 60;
     // Each unresolved staging `ctag = 6` child occupies 65 B in the raw anchor buffer but
     // contributes 148 B to `encoded_data_page_bytes_for_format` (+83 B pad) before resolving
     // to 35 B locally. Accounting for `16 * 83 = 1328 B` per anchor keeps the early-break upper
@@ -6380,28 +6473,37 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
     let mut best_safe: Option<(usize, usize)> = None; // (max_size, split_idx)
     let mut best_any: Option<(usize, usize)> = None;
     for split in start_split..end_split {
-        let l_sz = encoded_data_page_bytes_for_format(compact_v5, split, |i| {
+        let l_sz = encoded_data_page_bytes_with_flags(compact_v5, columnar_v6, split, |i| {
             (entries[i].0, entries[i].1.as_slice())
         });
         if l_sz > PAGE_SIZE {
             // Appending a co-located FlatAccount can shrink a StateMerkleAnchor via 35B ctag=5,
-            // making `l_sz` non-monotonic across split indices. However, non-anchor bytes + header
-            // + slot dir are strictly monotonically increasing, and all anchors in `0..split` can
-            // shrink by at most `left_anchor_max_shrink` (and by 0 if `right_flat_accounts == 0`)!
-            if !has_state_anchor
-                || right_flat_accounts == 0
-                || l_sz > PAGE_SIZE + left_anchor_max_shrink
+            // and under `compact_v5`, dropping the left page's common prefix from `> 60` to `<= 60`
+            // nibbles can activate the 32B owner dictionary and shrink `l_sz`. Only break once
+            // neither non-monotonic shrinkage mechanism can fire for any future `split' > split`.
+            let can_activate_owner_dict_later = whole_prefix_allows_dict
+                && entries[0]
+                    .0
+                    .path
+                    .common_prefix_len(&entries[split - 1].0.path)
+                    > 60;
+            if !can_activate_owner_dict_later
+                && (!has_state_anchor
+                    || right_flat_accounts == 0
+                    || l_sz > PAGE_SIZE + left_anchor_max_shrink)
             {
                 break;
             }
-            if entries[split].0.tag == KeyTag::StateMerkleAnchor {
-                left_anchor_max_shrink += entries[split].1.len() + MAX_ANCHOR_STAGING_PAD;
-            } else if entries[split].0.tag == KeyTag::FlatAccount {
-                right_flat_accounts -= 1;
+            if has_state_anchor {
+                if entries[split].0.tag == KeyTag::StateMerkleAnchor {
+                    left_anchor_max_shrink += entries[split].1.len() + MAX_ANCHOR_STAGING_PAD;
+                } else if entries[split].0.tag == KeyTag::FlatAccount {
+                    right_flat_accounts -= 1;
+                }
             }
             continue;
         }
-        let r_sz = encoded_data_page_bytes_for_format(compact_v5, n - split, |i| {
+        let r_sz = encoded_data_page_bytes_with_flags(compact_v5, columnar_v6, n - split, |i| {
             (entries[split + i].0, entries[split + i].1.as_slice())
         });
         if r_sz <= PAGE_SIZE {
@@ -6431,8 +6533,9 @@ type DataEntryChunk = Vec<(DbKey, Vec<u8>)>;
 fn split_data_entries_to_fit(
     entries: DataEntryChunk,
     compact_v5: bool,
+    columnar_v6: bool,
 ) -> Result<Vec<DataEntryChunk>, TreeError> {
-    let sz = encoded_data_page_bytes_for_format(compact_v5, entries.len(), |i| {
+    let sz = encoded_data_page_bytes_with_flags(compact_v5, columnar_v6, entries.len(), |i| {
         (entries[i].0, entries[i].1.as_slice())
     });
     if sz <= PAGE_SIZE {
@@ -6441,7 +6544,7 @@ fn split_data_entries_to_fit(
     if entries.len() <= 1 {
         return Err(TreeError::ValueTooLarge(sz));
     }
-    if let Some(split) = find_best_data_split(&entries, compact_v5) {
+    if let Some(split) = find_best_data_split(&entries, compact_v5, columnar_v6) {
         let mut left = entries;
         let right = left.split_off(split);
         return Ok(vec![left, right]);
@@ -6466,8 +6569,8 @@ fn split_data_entries_to_fit(
     let mut left = entries;
     let right = left.split_off(mid);
     left.shrink_to_fit();
-    let mut out = split_data_entries_to_fit(left, compact_v5)?;
-    out.extend(split_data_entries_to_fit(right, compact_v5)?);
+    let mut out = split_data_entries_to_fit(left, compact_v5, columnar_v6)?;
+    out.extend(split_data_entries_to_fit(right, compact_v5, columnar_v6)?);
     Ok(out)
 }
 
@@ -6843,6 +6946,36 @@ pub fn compact_underfilled_for_format(
     safe_floor: u64,
     compact_v5: bool,
 ) -> Result<(Option<TreeCommitOutput>, u64, u64), TreeError> {
+    compact_underfilled_for_format_v6(
+        root,
+        max_next_id,
+        target_fill_pct,
+        max_merges,
+        store,
+        cache,
+        allocator,
+        new_gen,
+        safe_floor,
+        compact_v5,
+        false,
+    )
+}
+
+/// Crate-internal Format v6 online sibling compaction supporting columnar single-owner storage leaves.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compact_underfilled_for_format_v6(
+    root: PageRef,
+    max_next_id: PageId,
+    target_fill_pct: u8,
+    max_merges: usize,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    allocator: &mut EpochAllocator,
+    new_gen: u64,
+    safe_floor: u64,
+    compact_v5: bool,
+    columnar_v6: bool,
+) -> Result<(Option<TreeCommitOutput>, u64, u64), TreeError> {
     if max_merges == 0 {
         return Ok((None, 0, 0));
     }
@@ -6864,7 +6997,16 @@ pub fn compact_underfilled_for_format(
     if page_kind_fast(&root_page) == Some(PageKind::FanOut) {
         let fview = FanOutPageView::decode(&root_page, Some(root), Some(max_next_id))?;
         let mut fanout = fview.to_owned_fanout();
-        let mut tx = CowTx::new(store, cache, max_next_id, true, compact_v5, false, false);
+        let mut tx = CowTx::new(
+            store,
+            cache,
+            max_next_id,
+            true,
+            compact_v5,
+            columnar_v6,
+            false,
+            false,
+        );
         let mut pages_scanned = 1u64;
         let mut pages_merged = 0u64;
         let relocate_above = allocator.lowest_eligible_free_id(safe_floor);
@@ -6927,7 +7069,13 @@ pub fn compact_underfilled_for_format(
                         entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
                     dirty_pages.push((
                         own_ref.id,
-                        encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?,
+                        encode_data_page_with_flags(
+                            compact_v5,
+                            columnar_v6,
+                            false,
+                            *own_ref,
+                            &slice_entries,
+                        )?,
                     ));
                 }
                 PendingEncode::Branch {
@@ -6962,7 +7110,16 @@ pub fn compact_underfilled_for_format(
         ));
     }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, false, compact_v5, false, false);
+    let mut tx = CowTx::new(
+        store,
+        cache,
+        max_next_id,
+        false,
+        compact_v5,
+        columnar_v6,
+        false,
+        false,
+    );
     let mut pages_scanned = 0u64;
     let mut pages_merged = 0u64;
     let relocate_above = allocator.lowest_eligible_free_id(safe_floor);
@@ -7104,15 +7261,19 @@ fn compact_recursive(
                     lv_next.verify_local_singleton_hashes()?;
                     let next_entries = lv_next.to_data_entries();
                     let cand_len = combined.len() + next_entries.len();
-                    let est_bytes =
-                        encoded_data_page_bytes_for_format(tx.compact_v5, cand_len, |idx| {
+                    let est_bytes = encoded_data_page_bytes_with_flags(
+                        tx.compact_v5,
+                        tx.columnar_v6,
+                        cand_len,
+                        |idx| {
                             if idx < combined.len() {
                                 (combined[idx].0, combined[idx].1.as_slice())
                             } else {
                                 let e = &next_entries[idx - combined.len()];
                                 (e.0, e.1.as_slice())
                             }
-                        });
+                        },
+                    );
                     if est_bytes <= target_max_bytes {
                         combined.extend(next_entries);
                         merged_here += 1;
@@ -13102,5 +13263,124 @@ mod jump_table_tests {
         );
         assert_eq!(b0.unwrap(), (0, true));
         assert_eq!(b1.unwrap(), (1, true));
+    }
+
+    #[test]
+    fn find_best_data_split_columnar_monotonic_and_mixed_owner_dict_counterexample() {
+        use crate::codec::{AccountState, FlatAccountRow, FlatStorageRow};
+        use crate::key::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, SlotHash, U256, keccak256};
+
+        let mut prefix30 = [0x44u8; 30];
+        prefix30[0] = 0x12;
+        let mk_owner = |tail: u16| -> AccountHash {
+            let mut b = [0u8; 32];
+            b[..30].copy_from_slice(&prefix30);
+            b[30..32].copy_from_slice(&tail.to_be_bytes());
+            AccountHash(H256(b))
+        };
+        let o_first = mk_owner(0x0000);
+        let o_last = mk_owner(0x2F00);
+        let v_slot = FlatStorageRow {
+            storage_generation: 1,
+            value: U256::from_u64(1),
+        }
+        .encode()
+        .unwrap();
+        let acct_empty = FlatAccountRow {
+            storage_generation: 1,
+            account: AccountState {
+                nonce: 1,
+                balance: U256::ZERO,
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+        }
+        .encode();
+        let acct_nonempty = FlatAccountRow {
+            storage_generation: 1,
+            account: AccountState {
+                nonce: 1,
+                balance: U256::ZERO,
+                storage_root: keccak256(b"nonempty-root"),
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+        }
+        .encode();
+
+        let mut entries: Vec<(DbKey, Vec<u8>)> = Vec::with_capacity(225);
+        for i in 0u16..107 {
+            let mut sb = [0u8; 32];
+            sb[0..2].copy_from_slice(&(i * 500).to_be_bytes());
+            entries.push((DbKey::flat_storage(o_first, SlotHash(H256(sb))), v_slot.clone()));
+        }
+        entries.push((DbKey::flat_account(mk_owner(0x1000)), acct_empty.clone()));
+        for t in 0x2000u16..=0x200Cu16 {
+            entries.push((DbKey::flat_account(mk_owner(t)), acct_empty.clone()));
+        }
+        entries.push((DbKey::flat_account(o_last), acct_nonempty.clone()));
+        for i in 0u16..103 {
+            let mut sb = [0u8; 32];
+            sb[0..2].copy_from_slice(&(i * 500).to_be_bytes());
+            entries.push((DbKey::flat_storage(o_last, SlotHash(H256(sb))), v_slot.clone()));
+        }
+        entries.sort_by_key(|(k, _)| *k);
+        assert_eq!(entries.len(), 225);
+
+        // Both DataV5 (columnar_v6=false) and Format v6 (columnar_v6=true) MUST find the exact
+        // feasible 2-page split at 107 instead of discarding it via an unsound early reject!
+        for &col_v6 in &[false, true] {
+            let got = find_best_data_split(&entries, true, col_v6);
+            assert_eq!(
+                got,
+                Some(107),
+                "columnar_v6={col_v6}: must find exact feasible 2-page split 107"
+            );
+        }
+
+        // Mirrored 226-entry counterexample where owner-dictionary activation shrinks the LEFT
+        // page as `prefix_nibbles` transitions 61 -> 60 at split 117 (while the right half fits
+        // cleanly via columnar storage!). The exhaustive fallback MUST NOT break early on left
+        // overflow before the 61 -> 60 transition.
+        let o_mid = mk_owner(0x1000);
+        let mut mirrored: Vec<(DbKey, Vec<u8>)> = Vec::with_capacity(226);
+        mirrored.push((DbKey::flat_account(o_first), acct_nonempty.clone()));
+        for i in 0u16..102 {
+            let mut sb = [0u8; 32];
+            sb[0..2].copy_from_slice(&(i * 500).to_be_bytes());
+            mirrored.push((DbKey::flat_storage(o_first, SlotHash(H256(sb))), v_slot.clone()));
+        }
+        for t in 0x0F00u16..=0x0F0Cu16 {
+            mirrored.push((DbKey::flat_account(mk_owner(t)), acct_empty.clone()));
+        }
+        mirrored.push((DbKey::flat_account(o_mid), acct_nonempty));
+        for i in 0u16..109 {
+            let mut sb = [0u8; 32];
+            sb[0..2].copy_from_slice(&(i * 500).to_be_bytes());
+            mirrored.push((DbKey::flat_storage(o_mid, SlotHash(H256(sb))), v_slot.clone()));
+        }
+        mirrored.sort_by_key(|(k, _)| *k);
+        assert_eq!(mirrored.len(), 226);
+        assert_eq!(
+            find_best_data_split(&mirrored, true, true),
+            Some(117),
+            "mirrored 226-entry 61->60 left-shrink counterexample must find exact split 117"
+        );
+        let left_117 = encoded_data_page_bytes_with_flags(true, true, 117, |i| {
+            (mirrored[i].0, mirrored[i].1.as_slice())
+        });
+        let right_117 = encoded_data_page_bytes_with_flags(true, true, 226 - 117, |i| {
+            (mirrored[117 + i].0, mirrored[117 + i].1.as_slice())
+        });
+        assert!(left_117 <= PAGE_SIZE && right_117 <= PAGE_SIZE);
+
+        // Homogeneous 1,200-entry columnar batch that cannot fit in 2 pages MUST reject cleanly.
+        let mut unsplittable: Vec<(DbKey, Vec<u8>)> = Vec::with_capacity(1200);
+        for i in 0u16..1200 {
+            let mut sb = [0u8; 32];
+            sb[0..2].copy_from_slice(&(i * 50).to_be_bytes());
+            unsplittable.push((DbKey::flat_storage(o_first, SlotHash(H256(sb))), v_slot.clone()));
+        }
+        unsplittable.sort_by_key(|(k, _)| *k);
+        assert_eq!(find_best_data_split(&unsplittable, true, true), None);
     }
 }

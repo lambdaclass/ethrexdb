@@ -41,12 +41,22 @@ pub const FORMAT_MAJOR_V5: u16 = 5;
 pub const FORMAT_MAJOR_V6: u16 = 6;
 /// Highest on-disk format major version supported by this build.
 pub const MAX_FORMAT_MAJOR: u16 = FORMAT_MAJOR_V6;
-/// Format v6 `RootPage` `required_features` bit indicating `DataV5` leaves may contain 35-byte
+/// Format v6 `RootPage` `required_features` bit 0 indicating `DataV5` leaves may contain 35-byte
 /// page-local singleton references (`DATA_V5_FLAG_ANCHOR_LOCAL_REFS = 0x40` + `ctag = 5`).
 /// Older Format v6 binaries (which require `required_features == 0`) fail closed at `Database::open`
 /// with `PageError::UnsupportedFeatures(1)` instead of failing mid-read on compressed leaves, while
 /// new binaries seamlessly accept both legacy v6 (`required_features == 0`) and feature-flagged v6!
 pub const ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS: u32 = 1 << 0;
+/// Format v6 `RootPage` `required_features` bit 1 indicating `DataV5` leaves may use the
+/// **Columnar Fixed-Stride Single-Owner Storage Leaf** sub-layout (`owner_count == 0xFF`) for
+/// homogeneous single-owner uniform-generation `FlatStorage` leaves (`>= 2` entries): stores the
+/// 32-byte `owner_hash`, byte-aligned common slot prefix, and `storage_generation` ONCE in the
+/// header, followed by a contiguous fixed-stride sorted key-suffix array and compact value column
+/// (fixed-stride `0 B/entry` metadata or variable-stride `1 B/entry` + 32-entry `u16` checkpoints).
+pub const ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF: u32 = 1 << 1;
+/// All Format v6 `RootPage` `required_features` bits supported and emitted by this build.
+pub const ROOT_FEATURES_V6_ALL: u32 =
+    ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS | ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF;
 /// Exhaustive canonical list of supported on-disk format major versions.
 pub const SUPPORTED_FORMAT_MAJORS: &[u16] = &[
     FORMAT_MAJOR,
@@ -79,6 +89,20 @@ const DATA_V5_FLAG_VAL_TZ: u8 = 0x40;
 /// `GEN_*` or `OWNER_DICT`).
 const DATA_V5_FLAG_ANCHOR_LOCAL_REFS: u8 = 0x40;
 const DATA_V5_RESERVED_MASK: u8 = 0x80;
+/// Format v6 sentinel in `DataV5`'s `owner_count` byte (`[prefix_end]`) identifying a
+/// Columnar Fixed-Stride Single-Owner Storage Leaf (disjoint from standard `DataV5`, where
+/// `owner_count` is always `0..=254` and strictly `0` whenever `prefix_nibbles > 60`).
+const DATA_V5_OWNER_COUNT_COLUMNAR: u8 = 0xFF;
+/// Columnar `col_flags` bit 6: uniform `storage_generation != 1` follows as a canonical LEB128 varint.
+const COL_FLAG_GEN_VARINT: u8 = 0x40;
+/// Columnar `col_flags` bit 7: reserved (MUST be `0`).
+const COL_FLAG_RESERVED: u8 = 0x80;
+/// Columnar variable-width value offset checkpoint stride (`1 << 5 == 32` entries per `u16` checkpoint).
+const COL_VAL_CKPT_SHIFT: usize = 5;
+/// Columnar `val_meta` bit 7: trailing-zero trimmed payload (`[tz: u8][body: body_len B]`).
+const COL_VAL_META_TZ_FLAG: u8 = 0x80;
+/// Columnar `val_meta` bit 6: reserved (MUST be `0`).
+const COL_VAL_META_RESERVED: u8 = 0x40;
 /// Format v3 compact 48-bit `(id, birth_generation)` `PageRef` (`1.0 Exabyte` address space,
 /// `2.8e14` checkpoints — full TigerBeetle misdirected & phantom write protection in 12 bytes!).
 pub const PAGE_REF_48_BYTES: usize = 12;
@@ -399,11 +423,11 @@ impl RootPage {
         b[13] = PAGE_SHIFT;
         b[14..16].copy_from_slice(&header_len.to_le_bytes());
         // 16..20 CRC filled below
-        // 20..24 required_features: Format v6 sets `ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS` so older
-        // v6 binaries fail closed cleanly at open with `UnsupportedFeatures(1)` rather than failing
-        // mid-read on `DataV5` pages using 35-byte page-local singleton references (`0x40` + ctag=5).
+        // 20..24 required_features: Format v6 sets `ROOT_FEATURES_V6_ALL` so older v6 binaries
+        // fail closed cleanly at open with `UnsupportedFeatures` rather than failing mid-read on
+        // page-local singleton refs (`bit 0`) or columnar single-owner storage leaves (`bit 1`).
         let req_features: u32 = if format_major >= FORMAT_MAJOR_V6 {
-            ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS
+            ROOT_FEATURES_V6_ALL
         } else {
             0
         };
@@ -461,7 +485,7 @@ impl RootPage {
         // looking like a corrupt fallback slot.
         let req_features = u32::from_le_bytes(b[20..24].try_into().unwrap());
         let supported_features = if major >= FORMAT_MAJOR_V6 {
-            ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS
+            ROOT_FEATURES_V6_ALL
         } else {
             0
         };
@@ -1315,8 +1339,32 @@ pub fn encode_data_page_for_format(
     own_ref: PageRef,
     entries: &[(DbKey, &[u8])],
 ) -> Result<AlignedPage, PageError> {
+    encode_data_page_with_flags(compact_v5, false, false, own_ref, entries)
+}
+
+/// Encode a sorted Format v6 `DataV5` leaf page (`level 0`), automatically selecting the
+/// **Columnar Fixed-Stride Single-Owner Storage Leaf** sub-layout (`owner_count == 0xFF`) for
+/// homogeneous single-owner uniform-generation `FlatStorage` leaves (`>= 2` entries), and falling
+/// back seamlessly to standard `DataV5` for all mixed-owner / account / anchor / mixed-gen pages.
+pub fn encode_data_v6_page(
+    own_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+) -> Result<AlignedPage, PageError> {
+    encode_data_page_with_flags(true, true, false, own_ref, entries)
+}
+
+/// Internal `CowTx` / `bulk.rs` leaf encoder with explicit Format v5 / Format v6 columnar /
+/// internal staging flags. Public `encode_data_v5_page`, `encode_data_v6_page`, and
+/// `encode_data_page_for_format` strictly reject untrusted `ctag = 6` staging inputs!
+pub(crate) fn encode_data_page_with_flags(
+    compact_v5: bool,
+    columnar_v6: bool,
+    allow_staging: bool,
+    own_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+) -> Result<AlignedPage, PageError> {
     if compact_v5 {
-        encode_data_v5_page_inner(own_ref, entries, false)
+        encode_data_v5_page_inner(own_ref, entries, columnar_v6, allow_staging)
     } else {
         encode_data_page(own_ref, entries)
     }
@@ -1328,20 +1376,53 @@ pub fn encode_data_page_for_format(
 /// strictly reject untrusted `ctag = 6` inputs!
 pub(crate) fn encode_data_page_for_format_cow(
     compact_v5: bool,
+    columnar_v6: bool,
     own_ref: PageRef,
     entries: &[(DbKey, &[u8])],
 ) -> Result<AlignedPage, PageError> {
-    if compact_v5 {
-        encode_data_v5_page_inner(own_ref, entries, true)
-    } else {
-        encode_data_page(own_ref, entries)
+    encode_data_page_with_flags(compact_v5, columnar_v6, true, own_ref, entries)
+}
+
+/// Checked exact encoded byte size for a Format v6 leaf page (`columnar_v6 = true`).
+/// Validates strict ascending key ordering and canonical `DbKey` path lengths before sizing;
+/// guaranteed 100% byte-identical to [`encode_data_v6_page`] on valid inputs!
+pub fn encoded_data_v6_page_bytes<'a, F>(count: usize, get_entry: F) -> Result<usize, PageError>
+where
+    F: Fn(usize) -> (DbKey, &'a [u8]),
+{
+    let mut prev: Option<DbKey> = None;
+    for i in 0..count {
+        let (k, _) = get_entry(i);
+        k.validate_data_key()?;
+        if let Some(p) = prev
+            && p >= k
+        {
+            return Err(PageError::KeysOutOfOrder(i));
+        }
+        prev = Some(k);
     }
+    Ok(encoded_data_page_bytes_with_flags(true, true, count, get_entry))
 }
 
 /// Exact encoded byte size for a `DataPage` (`compact_v5 = false`) or Format v5 prefix-compressed
 /// `DataV5` page (`compact_v5 = true`). Guaranteed 100% byte-identical to `encode_data_page_for_format`!
 pub fn encoded_data_page_bytes_for_format<'a, F>(
     compact_v5: bool,
+    count: usize,
+    get_entry: F,
+) -> usize
+where
+    F: Fn(usize) -> (DbKey, &'a [u8]),
+{
+    encoded_data_page_bytes_with_flags(compact_v5, false, count, get_entry)
+}
+
+/// Exact encoded byte size for Format v1–v4 (`Data`), Format v5 (`DataV5`), or Format v6
+/// (`DataV5` + columnar single-owner storage leaves). Guaranteed 100% byte-identical to
+/// [`encode_data_page_with_flags`]!
+pub(crate) fn encoded_data_page_bytes_with_flags<'a, F>(
+    compact_v5: bool,
+    columnar_v6: bool,
     count: usize,
     get_entry: F,
 ) -> usize
@@ -1357,6 +1438,11 @@ where
     if count == 0 {
         // Header + 1-byte `owner_count = 0`.
         return ORDINARY_HEADER_LEN + 1;
+    }
+    if columnar_v6
+        && let Some(plan) = columnar_storage_plan(count, &get_entry)
+    {
+        return plan.total_bytes;
     }
     let first = get_entry(0).0;
     let last = get_entry(count - 1).0;
@@ -1439,7 +1525,7 @@ where
 }
 
 #[inline]
-fn varint_u64_len(mut v: u64) -> usize {
+pub(crate) fn varint_u64_len(mut v: u64) -> usize {
     let mut len = 1usize;
     while v >= 0x80 {
         v >>= 7;
@@ -2534,6 +2620,253 @@ fn decode_v5_value_into(tag: KeyTag, meta: u8, raw: &[u8], buf: &mut [u8; 96]) -
     }
 }
 
+/// Compute `(val_meta_byte, tz_count, encoded_val_col_bytes)` for a canonical `FlatStorageRow`
+/// big-endian U256 payload (`1..=32` bytes, `payload[0] != 0`) inside a Format v6 Columnar
+/// Single-Owner Storage Leaf (`Mode 1: VarVal`).
+#[inline]
+pub(crate) fn columnar_var_val_meta_and_len(payload: &[u8]) -> (u8, usize, usize) {
+    let plen = payload.len();
+    let mut tz = 0usize;
+    while tz + 1 < plen && payload[plen - 1 - tz] == 0 {
+        tz += 1;
+    }
+    if tz >= 2 && payload[plen - 1 - tz] != 0 {
+        let body_len = plen - tz;
+        (COL_VAL_META_TZ_FLAG | (body_len as u8), tz, 1 + body_len)
+    } else {
+        (plen as u8, 0, plen)
+    }
+}
+
+/// Exact columnar variable-width value column byte count for a canonical `FlatStorageRow` payload
+/// (used by `bulk.rs::LeafBuffer` O(1) incremental sizing).
+#[inline]
+pub(crate) fn columnar_var_val_encoded_len(payload: &[u8]) -> usize {
+    columnar_var_val_meta_and_len(payload).2
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ColumnarPlan {
+    prefix_bytes: usize,
+    key_stride: usize,
+    storage_gen: u64,
+    gen_hdr_bytes: usize,
+    val_stride: u8,
+    keys_start: usize,
+    lo: usize,
+    val_bytes: usize,
+    total_bytes: usize,
+}
+
+/// Returns `true` iff `entries` qualifies for Format v6's Columnar Fixed-Stride Single-Owner
+/// Storage Leaf encoding (guarantees strict monotonicity of `l_sz(split)` for `split >= 2` and
+/// `r_sz(split)` for `split <= n - 2` in `tree.rs::find_best_data_split`).
+#[inline]
+pub(crate) fn is_columnar_storage_eligible(entries: &[(DbKey, Vec<u8>)]) -> bool {
+    let get_entry = |i: usize| (entries[i].0, entries[i].1.as_slice());
+    columnar_storage_plan(entries.len(), &get_entry).is_some()
+}
+
+/// Analyze whether a sorted leaf entry sequence qualifies for Format v6's **Columnar Fixed-Stride
+/// Single-Owner Storage Leaf** sub-layout (`n >= 2`, all `KeyTag::FlatStorage`, identical 32-byte
+/// `owner_hash`, uniform `storage_generation`, all canonical `FlatStorageRow` payloads), choosing
+/// the strictly tighter of Mode 0 (`FixedVal`, `0 B/entry` meta) vs Mode 1 (`VarVal`, `1 B/entry`
+/// meta + 32-entry `u16` checkpoints).
+///
+/// Rejects non-storage / mixed-owner / `n < 2` pages in O(1) (~3 instructions).
+fn columnar_storage_plan<'a, F>(count: usize, get_entry: &F) -> Option<ColumnarPlan>
+where
+    F: Fn(usize) -> (DbKey, &'a [u8]),
+{
+    if count < 2 {
+        return None;
+    }
+    let (first_k, first_v) = get_entry(0);
+    if first_k.tag != KeyTag::FlatStorage
+        || first_k.path.len() != 128
+        || !(9..=40).contains(&first_v.len())
+        || first_v[8] == 0
+    {
+        return None;
+    }
+    let (last_k, _) = get_entry(count - 1);
+    if last_k.tag != KeyTag::FlatStorage || last_k.path.len() != 128 {
+        return None;
+    }
+    let first_bytes = first_k.path.packed_bytes();
+    let last_bytes = last_k.path.packed_bytes();
+    if first_bytes[0..32] != last_bytes[0..32] {
+        return None;
+    }
+    let mut prefix_bytes = 32usize;
+    while prefix_bytes < 64 && first_bytes[prefix_bytes] == last_bytes[prefix_bytes] {
+        prefix_bytes += 1;
+    }
+    if prefix_bytes == 64 {
+        return None;
+    }
+    let key_stride = 64 - prefix_bytes;
+    let storage_gen = u64::from_le_bytes(first_v[0..8].try_into().unwrap());
+    let mut fixed_len: Option<u8> = Some((first_v.len() - 8) as u8);
+    let mut raw_val_total = 0usize;
+    let mut var_val_total = 0usize;
+
+    for i in 0..count {
+        let (k, v) = get_entry(i);
+        if k.tag != KeyTag::FlatStorage
+            || k.path.len() != 128
+            || !(9..=40).contains(&v.len())
+            || v[8] == 0
+        {
+            return None;
+        }
+        if i > 0 && k.path.packed_bytes()[0..32] != first_bytes[0..32] {
+            return None;
+        }
+        let sgen = u64::from_le_bytes(v[0..8].try_into().unwrap());
+        if sgen != storage_gen {
+            return None;
+        }
+        let payload = &v[8..];
+        let plen = payload.len();
+        raw_val_total += plen;
+        if fixed_len != Some(plen as u8) {
+            fixed_len = None;
+        }
+        var_val_total += columnar_var_val_encoded_len(payload);
+    }
+
+    let gen_hdr_bytes = if storage_gen == 1 {
+        0
+    } else {
+        varint_u64_len(storage_gen)
+    };
+    let keys_start = ORDINARY_HEADER_LEN + prefix_bytes + 2 + gen_hdr_bytes;
+    let keys_end = keys_start + count * key_stride;
+    let mode0_total = if fixed_len.is_some() {
+        keys_end + raw_val_total
+    } else {
+        usize::MAX
+    };
+    let num_ckpts = (count - 1) >> COL_VAL_CKPT_SHIFT;
+    let mode1_lo = keys_end + count + num_ckpts * 2;
+    let mode1_total = mode1_lo + var_val_total;
+
+    let (val_stride, lo, val_bytes, total_bytes) = if let Some(fl) = fixed_len
+        && mode0_total <= mode1_total
+    {
+        (fl, keys_end, raw_val_total, mode0_total)
+    } else {
+        (0u8, mode1_lo, var_val_total, mode1_total)
+    };
+
+    Some(ColumnarPlan {
+        prefix_bytes,
+        key_stride,
+        storage_gen,
+        gen_hdr_bytes,
+        val_stride,
+        keys_start,
+        lo,
+        val_bytes,
+        total_bytes,
+    })
+}
+
+/// Zero-allocation encoder for a Format v6 Columnar Fixed-Stride Single-Owner Storage Leaf.
+///
+/// Layout (`PageKind::DataV5`, `layout_version == 1`, `owner_count == 0xFF`):
+/// - `[0..64)`: `OrdinaryHeader` (`prefix_nibbles` even in `64..=126`, `entry_count >= 2`)
+/// - `[64..prefix_end)`: byte-aligned `[owner_hash: 32B][common_slot_prefix: 0..=31B]`
+/// - `[prefix_end]`: `0xFF` (`DATA_V5_OWNER_COUNT_COLUMNAR`)
+/// - `[prefix_end + 1]`: `col_flags` (`bits 0..=5`: `val_stride` `0`=VarVal / `1..=32`=FixedVal; `bit 6`: `gen_varint`; `bit 7`: `0`)
+/// - `[prefix_end + 2..keys_start)`: optional canonical LEB128 `storage_generation` (`!= 1`)
+/// - `[keys_start..keys_end)`: `n * key_stride` contiguous sorted slot suffixes
+/// - `[keys_end..lo)`: empty (`Mode 0`), or `[val_meta: n B][val_ckpts: ((n-1)/32) * 2 B]` (`Mode 1`)
+/// - `[lo..hi)`: zero-padded free space
+/// - `[hi..4096)`: contiguous value column (`Mode 0`: `n * val_stride` B; `Mode 1`: packed values)
+fn encode_columnar_storage_page(
+    own_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+    plan: ColumnarPlan,
+) -> Result<AlignedPage, PageError> {
+    if plan.total_bytes > PAGE_SIZE {
+        return Err(PageError::PageOverflow {
+            needed: plan.total_bytes,
+        });
+    }
+    let n = entries.len();
+    let mut page = AlignedPage::zeroed();
+    let b = &mut page.0;
+    let prefix_end = ORDINARY_HEADER_LEN + plan.prefix_bytes;
+    b[ORDINARY_HEADER_LEN..prefix_end]
+        .copy_from_slice(&entries[0].0.path.packed_bytes()[..plan.prefix_bytes]);
+    b[prefix_end] = DATA_V5_OWNER_COUNT_COLUMNAR;
+    let mut col_flags = plan.val_stride;
+    if plan.storage_gen != 1 {
+        col_flags |= COL_FLAG_GEN_VARINT;
+    }
+    b[prefix_end + 1] = col_flags;
+    if plan.storage_gen != 1 {
+        let written = encode_varint_u64(plan.storage_gen, &mut b[prefix_end + 2..]);
+        debug_assert_eq!(written, plan.gen_hdr_bytes);
+    }
+
+    let mut k_pos = plan.keys_start;
+    for (k, _) in entries {
+        b[k_pos..k_pos + plan.key_stride]
+            .copy_from_slice(&k.path.packed_bytes()[plan.prefix_bytes..64]);
+        k_pos += plan.key_stride;
+    }
+    let keys_end = k_pos;
+
+    let hi = PAGE_SIZE - plan.val_bytes;
+    let mut v_pos = hi;
+    if plan.val_stride > 0 {
+        let vs = plan.val_stride as usize;
+        for (_, v) in entries {
+            b[v_pos..v_pos + vs].copy_from_slice(&v[8..]);
+            v_pos += vs;
+        }
+    } else {
+        let meta_start = keys_end;
+        let ckpt_start = meta_start + n;
+        for (i, (_, v)) in entries.iter().enumerate() {
+            if i > 0 && (i & ((1usize << COL_VAL_CKPT_SHIFT) - 1)) == 0 {
+                let ckpt_idx = (i >> COL_VAL_CKPT_SHIFT) - 1;
+                let rel_off = (v_pos - hi) as u16;
+                let co = ckpt_start + ckpt_idx * 2;
+                b[co..co + 2].copy_from_slice(&rel_off.to_le_bytes());
+            }
+            let payload = &v[8..];
+            let (meta_byte, tz, enc_len) = columnar_var_val_meta_and_len(payload);
+            b[meta_start + i] = meta_byte;
+            if tz > 0 {
+                let body_len = payload.len() - tz;
+                b[v_pos] = tz as u8;
+                b[v_pos + 1..v_pos + 1 + body_len].copy_from_slice(&payload[..body_len]);
+            } else {
+                b[v_pos..v_pos + enc_len].copy_from_slice(payload);
+            }
+            v_pos += enc_len;
+        }
+    }
+    debug_assert_eq!(v_pos, PAGE_SIZE);
+
+    let header = OrdinaryHeader {
+        kind: PageKind::DataV5,
+        tree_level: 0,
+        prefix_nibbles: (plan.prefix_bytes * 2) as u8,
+        entry_count: n as u16,
+        lo: plan.lo as u16,
+        hi: hi as u16,
+        own_ref,
+        aux_ref: PageRef::NULL,
+    };
+    header.write_to(&mut page);
+    Ok(page)
+}
+
 /// Encode a sorted Format v5 prefix-compressed `DataV5` leaf page (`level 0`).
 ///
 /// Layout:
@@ -2548,12 +2881,13 @@ pub fn encode_data_v5_page(
     own_ref: PageRef,
     entries: &[(DbKey, &[u8])],
 ) -> Result<AlignedPage, PageError> {
-    encode_data_v5_page_inner(own_ref, entries, false)
+    encode_data_v5_page_inner(own_ref, entries, false, false)
 }
 
 fn encode_data_v5_page_inner(
     own_ref: PageRef,
     entries: &[(DbKey, &[u8])],
+    columnar_v6: bool,
     allow_staging: bool,
 ) -> Result<AlignedPage, PageError> {
     if own_ref.id < 2 {
@@ -2566,6 +2900,13 @@ fn encode_data_v5_page_inner(
     }
     for (k, _) in entries {
         k.validate_data_key()?;
+    }
+
+    if columnar_v6 {
+        let get_entry = |idx: usize| entries[idx];
+        if let Some(plan) = columnar_storage_plan(entries.len(), &get_entry) {
+            return encode_columnar_storage_page(own_ref, entries, plan);
+        }
     }
 
     let n = entries.len();
@@ -2862,7 +3203,18 @@ fn encode_kv_page(
     Ok(page)
 }
 
-/// Verified borrowed view over a `DataPage`, `DataV5`, `BranchPage`, or `BranchV3`.
+/// Compact metadata cached in [`KvPageView`] for Format v6 Columnar Fixed-Stride Single-Owner
+/// Storage Leaves (`PageKind::DataV5` with `owner_count == 0xFF`).
+#[derive(Clone, Copy, Debug)]
+struct ColumnarMeta {
+    keys_start: u16,
+    key_stride: u8,
+    val_stride: u8,
+    storage_gen: u64,
+}
+
+/// Verified borrowed view over a `DataPage`, `DataV5` (standard or v6 columnar storage),
+/// `BranchPage`, or `BranchV3`.
 #[derive(Clone, Debug)]
 pub struct KvPageView<'a> {
     pub header: OrdinaryHeader,
@@ -2872,6 +3224,16 @@ pub struct KvPageView<'a> {
     owner_count: u8,
     owner_dict_start: usize,
     owner_suffix_bytes: usize,
+    columnar: Option<ColumnarMeta>,
+}
+
+struct V5Layout {
+    prefix: NibblePath,
+    dir_start: usize,
+    owner_count: u8,
+    owner_dict_start: usize,
+    owner_suffix_bytes: usize,
+    columnar: Option<ColumnarMeta>,
 }
 
 impl<'a> KvPageView<'a> {
@@ -2879,13 +3241,46 @@ impl<'a> KvPageView<'a> {
     fn compute_v5_layout(
         page: &'a AlignedPage,
         header: &OrdinaryHeader,
-    ) -> Result<(NibblePath, usize, u8, usize, usize), PageError> {
+    ) -> Result<V5Layout, PageError> {
         let prefix_len = header.prefix_nibbles as usize;
         let prefix_bytes_len = prefix_len.div_ceil(2);
         let prefix_end = ORDINARY_HEADER_LEN + prefix_bytes_len;
         let prefix = NibblePath::from_packed_checked(&page.0[ORDINARY_HEADER_LEN..prefix_end], prefix_len)?;
         if header.kind == PageKind::DataV5 {
             let owner_count = page.0[prefix_end];
+            if owner_count == DATA_V5_OWNER_COUNT_COLUMNAR && prefix_len > 60 {
+                if !(64..=126).contains(&prefix_len) || (prefix_len & 1) != 0 {
+                    return Err(PageError::InvalidPrefixLen(header.prefix_nibbles));
+                }
+                let col_flags = page.0[prefix_end + 1];
+                let val_stride = col_flags & 0x3f;
+                let (storage_gen, keys_start) = if (col_flags & COL_FLAG_GEN_VARINT) == 0 {
+                    (1u64, prefix_end + 2)
+                } else {
+                    let (g, consumed) = decode_varint_u64(&page.0[prefix_end + 2..]).ok_or(
+                        PageError::InvalidCellLayout {
+                            index: 0,
+                            offset: (prefix_end + 2) as u16,
+                            len: 0,
+                        },
+                    )?;
+                    (g, prefix_end + 2 + consumed)
+                };
+                let col = ColumnarMeta {
+                    keys_start: keys_start as u16,
+                    key_stride: (64 - prefix_bytes_len) as u8,
+                    val_stride,
+                    storage_gen,
+                };
+                return Ok(V5Layout {
+                    prefix,
+                    dir_start: keys_start,
+                    owner_count: 0,
+                    owner_dict_start: 0,
+                    owner_suffix_bytes: 0,
+                    columnar: Some(col),
+                });
+            }
             let owner_dict_start = prefix_end + 1;
             let owner_suffix_bytes = if owner_count > 0 {
                 (64 - prefix_len).div_ceil(2)
@@ -2893,9 +3288,23 @@ impl<'a> KvPageView<'a> {
                 0
             };
             let dir_start = owner_dict_start + (owner_count as usize) * owner_suffix_bytes;
-            Ok((prefix, dir_start, owner_count, owner_dict_start, owner_suffix_bytes))
+            Ok(V5Layout {
+                prefix,
+                dir_start,
+                owner_count,
+                owner_dict_start,
+                owner_suffix_bytes,
+                columnar: None,
+            })
         } else {
-            Ok((prefix, prefix_end, 0, 0, 0))
+            Ok(V5Layout {
+                prefix,
+                dir_start: prefix_end,
+                owner_count: 0,
+                owner_dict_start: 0,
+                owner_suffix_bytes: 0,
+                columnar: None,
+            })
         }
     }
 
@@ -2904,16 +3313,262 @@ impl<'a> KvPageView<'a> {
     /// Avoids recomputing CRC32C and rescanning all `n` directory cells on every cache hit!
     pub fn from_verified_cached(page: &'a AlignedPage) -> Result<Self, PageError> {
         let header = OrdinaryHeader::decode_cached(page)?;
-        let (prefix, dir_start, owner_count, owner_dict_start, owner_suffix_bytes) =
-            Self::compute_v5_layout(page, &header)?;
+        let layout = Self::compute_v5_layout(page, &header)?;
+        Ok(Self {
+            header,
+            prefix: layout.prefix,
+            page,
+            dir_start: layout.dir_start,
+            owner_count: layout.owner_count,
+            owner_dict_start: layout.owner_dict_start,
+            owner_suffix_bytes: layout.owner_suffix_bytes,
+            columnar: layout.columnar,
+        })
+    }
+
+    /// Strict fail-closed validator & decoder for a Format v6 Columnar Fixed-Stride Single-Owner
+    /// Storage Leaf (`PageKind::DataV5`, `owner_count == 0xFF`).
+    fn decode_columnar_v6(
+        page: &'a AlignedPage,
+        header: OrdinaryHeader,
+        prefix: NibblePath,
+        prefix_len: usize,
+        prefix_end: usize,
+    ) -> Result<Self, PageError> {
+        let n = header.entry_count as usize;
+        if n < 2 {
+            return Err(PageError::InvalidDirectoryBounds {
+                lo: header.lo,
+                hi: header.hi,
+                expected_lo: prefix_end + 2,
+            });
+        }
+        if !(64..=126).contains(&prefix_len) || (prefix_len & 1) != 0 {
+            return Err(PageError::InvalidPrefixLen(header.prefix_nibbles));
+        }
+        let prefix_bytes = prefix_len >> 1; // 32..=63
+        let key_stride = 64 - prefix_bytes; // 1..=32
+        let b = &page.0;
+        let col_flags = b[prefix_end + 1];
+        if (col_flags & COL_FLAG_RESERVED) != 0 {
+            return Err(PageError::NonZeroPadding);
+        }
+        let val_stride = col_flags & 0x3f;
+        if val_stride > 32 {
+            return Err(PageError::InvalidCellLayout {
+                index: 0,
+                offset: (prefix_end + 1) as u16,
+                len: 1,
+            });
+        }
+        let (storage_gen, keys_start) = if (col_flags & COL_FLAG_GEN_VARINT) == 0 {
+            (1u64, prefix_end + 2)
+        } else {
+            let Some((g, consumed)) = decode_varint_u64(&b[prefix_end + 2..]) else {
+                return Err(PageError::InvalidCellLayout {
+                    index: 0,
+                    offset: (prefix_end + 2) as u16,
+                    len: 0,
+                });
+            };
+            if g == 1 {
+                return Err(PageError::InvalidCellLayout {
+                    index: 0,
+                    offset: (prefix_end + 2) as u16,
+                    len: consumed as u16,
+                });
+            }
+            (g, prefix_end + 2 + consumed)
+        };
+
+        let Some(keys_bytes) = n.checked_mul(key_stride) else {
+            return Err(PageError::InvalidDirectoryBounds {
+                lo: header.lo,
+                hi: header.hi,
+                expected_lo: PAGE_SIZE + 1,
+            });
+        };
+        let Some(keys_end) = keys_start.checked_add(keys_bytes) else {
+            return Err(PageError::InvalidDirectoryBounds {
+                lo: header.lo,
+                hi: header.hi,
+                expected_lo: PAGE_SIZE + 1,
+            });
+        };
+        let expected_lo = if val_stride > 0 {
+            keys_end
+        } else {
+            let num_ckpts = (n - 1) >> COL_VAL_CKPT_SHIFT;
+            let Some(lo_val) = keys_end
+                .checked_add(n)
+                .and_then(|x| x.checked_add(num_ckpts.saturating_mul(2)))
+            else {
+                return Err(PageError::InvalidDirectoryBounds {
+                    lo: header.lo,
+                    hi: header.hi,
+                    expected_lo: PAGE_SIZE + 1,
+                });
+            };
+            lo_val
+        };
+        if expected_lo > PAGE_SIZE
+            || header.lo as usize != expected_lo
+            || header.hi < header.lo
+            || header.hi as usize > PAGE_SIZE
+        {
+            return Err(PageError::InvalidDirectoryBounds {
+                lo: header.lo,
+                hi: header.hi,
+                expected_lo,
+            });
+        }
+        if b[header.lo as usize..header.hi as usize]
+            .iter()
+            .any(|&x| x != 0)
+        {
+            return Err(PageError::NonZeroPadding);
+        }
+
+        if key_stride >= 8 {
+            let mut prev_off = keys_start;
+            let mut prev_w0 = u64::from_be_bytes(b[prev_off..prev_off + 8].try_into().unwrap());
+            for i in 1..n {
+                let cur_off = prev_off + key_stride;
+                let cur_w0 = u64::from_be_bytes(b[cur_off..cur_off + 8].try_into().unwrap());
+                if prev_w0 > cur_w0
+                    || (prev_w0 == cur_w0
+                        && b[prev_off + 8..prev_off + key_stride]
+                            >= b[cur_off + 8..cur_off + key_stride])
+                {
+                    return Err(PageError::KeysOutOfOrder(i));
+                }
+                prev_off = cur_off;
+                prev_w0 = cur_w0;
+            }
+        } else {
+            let mut prev_off = keys_start;
+            for i in 1..n {
+                let cur_off = prev_off + key_stride;
+                if b[prev_off..prev_off + key_stride] >= b[cur_off..cur_off + key_stride] {
+                    return Err(PageError::KeysOutOfOrder(i));
+                }
+                prev_off = cur_off;
+            }
+        }
+        // Canonical maximal even byte prefix: first and last key suffixes MUST differ at byte 0.
+        if b[keys_start] == b[keys_start + (n - 1) * key_stride] {
+            return Err(PageError::InvalidPrefixLen(header.prefix_nibbles));
+        }
+
+        let hi = header.hi as usize;
+        let val_total = PAGE_SIZE - hi;
+        if val_stride > 0 {
+            let vs = val_stride as usize;
+            if n.checked_mul(vs) != Some(val_total) {
+                return Err(PageError::InvalidDirectoryBounds {
+                    lo: header.lo,
+                    hi: header.hi,
+                    expected_lo,
+                });
+            }
+            for i in 0..n {
+                let v_off = hi + i * vs;
+                if b[v_off] == 0 {
+                    return Err(PageError::InvalidCellLayout {
+                        index: i,
+                        offset: v_off as u16,
+                        len: vs as u16,
+                    });
+                }
+            }
+        } else {
+            let meta_start = keys_end;
+            let ckpt_start = meta_start + n;
+            let mut rel_off = 0usize;
+            for i in 0..n {
+                if i > 0 && (i & ((1usize << COL_VAL_CKPT_SHIFT) - 1)) == 0 {
+                    let ckpt_idx = (i >> COL_VAL_CKPT_SHIFT) - 1;
+                    let co = ckpt_start + ckpt_idx * 2;
+                    let stored = u16::from_le_bytes([b[co], b[co + 1]]) as usize;
+                    if stored != rel_off {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: co as u16,
+                            len: 2,
+                        });
+                    }
+                }
+                let m = b[meta_start + i];
+                if (m & COL_VAL_META_RESERVED) != 0 {
+                    return Err(PageError::NonZeroPadding);
+                }
+                let v_off = hi + rel_off;
+                if (m & COL_VAL_META_TZ_FLAG) == 0 {
+                    let vlen = m as usize;
+                    if vlen == 0
+                        || vlen > 32
+                        || rel_off + vlen > val_total
+                        || b[v_off] == 0
+                        || (vlen >= 3
+                            && b[v_off + vlen - 1] == 0
+                            && b[v_off + vlen - 2] == 0)
+                    {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: v_off as u16,
+                            len: vlen as u16,
+                        });
+                    }
+                    rel_off += vlen;
+                } else {
+                    let body_len = (m & 0x3f) as usize;
+                    let enc_len = 1 + body_len;
+                    if body_len == 0 || body_len > 30 || rel_off + enc_len > val_total {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: v_off as u16,
+                            len: enc_len as u16,
+                        });
+                    }
+                    let tz = b[v_off] as usize;
+                    let body_start = v_off + 1;
+                    if tz < 2
+                        || body_len + tz > 32
+                        || b[body_start] == 0
+                        || b[body_start + body_len - 1] == 0
+                    {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: v_off as u16,
+                            len: enc_len as u16,
+                        });
+                    }
+                    rel_off += enc_len;
+                }
+            }
+            if rel_off != val_total {
+                return Err(PageError::InvalidDirectoryBounds {
+                    lo: header.lo,
+                    hi: header.hi,
+                    expected_lo,
+                });
+            }
+        }
+
         Ok(Self {
             header,
             prefix,
             page,
-            dir_start,
-            owner_count,
-            owner_dict_start,
-            owner_suffix_bytes,
+            dir_start: keys_start,
+            owner_count: 0,
+            owner_dict_start: 0,
+            owner_suffix_bytes: 0,
+            columnar: Some(ColumnarMeta {
+                keys_start: keys_start as u16,
+                key_stride: key_stride as u8,
+                val_stride,
+                storage_gen,
+            }),
         })
     }
 
@@ -3001,6 +3656,9 @@ impl<'a> KvPageView<'a> {
                 });
             }
             let oc = b[prefix_end];
+            if oc == DATA_V5_OWNER_COUNT_COLUMNAR && prefix_len > 60 {
+                return Self::decode_columnar_v6(page, header, prefix, prefix_len, prefix_end);
+            }
             if oc > 0 && (n == 0 || prefix_len > 60) {
                 return Err(PageError::InvalidPrefixLen(header.prefix_nibbles));
             }
@@ -3620,6 +4278,7 @@ impl<'a> KvPageView<'a> {
             owner_count,
             owner_dict_start,
             owner_suffix_bytes,
+            columnar: None,
         };
         if local_anchor_stack_len > 0 {
             for &anchor_idx_u16 in local_anchor_stack[..local_anchor_stack_len]
@@ -3659,16 +4318,16 @@ impl<'a> KvPageView<'a> {
                 actual: header.kind,
             });
         }
-        let (prefix, dir_start, owner_count, owner_dict_start, owner_suffix_bytes) =
-            Self::compute_v5_layout(page, &header)?;
+        let layout = Self::compute_v5_layout(page, &header)?;
         Ok(Self {
             header,
-            prefix,
+            prefix: layout.prefix,
             page,
-            dir_start,
-            owner_count,
-            owner_dict_start,
-            owner_suffix_bytes,
+            dir_start: layout.dir_start,
+            owner_count: layout.owner_count,
+            owner_dict_start: layout.owner_dict_start,
+            owner_suffix_bytes: layout.owner_suffix_bytes,
+            columnar: layout.columnar,
         })
     }
 
@@ -3691,6 +4350,69 @@ impl<'a> KvPageView<'a> {
     #[inline]
     pub fn owner_dict_len(&self) -> usize {
         self.owner_count as usize
+    }
+
+    /// Returns `true` iff this `DataV5` leaf uses Format v6's Columnar Fixed-Stride Single-Owner
+    /// Storage Leaf sub-layout (`owner_count == 0xFF`).
+    #[inline]
+    pub fn is_columnar_storage(&self) -> bool {
+        self.columnar.is_some()
+    }
+
+    #[inline]
+    fn col_var_val_offset_and_meta(&self, col: ColumnarMeta, idx: usize) -> (usize, u8) {
+        let b = &self.page.0;
+        let n = self.header.entry_count as usize;
+        let meta_start = col.keys_start as usize + n * (col.key_stride as usize);
+        let chunk = idx >> COL_VAL_CKPT_SHIFT;
+        let mut rel = if chunk == 0 {
+            0usize
+        } else {
+            let co = meta_start + n + (chunk - 1) * 2;
+            u16::from_le_bytes([b[co], b[co + 1]]) as usize
+        };
+        for &m in &b[meta_start + (chunk << COL_VAL_CKPT_SHIFT)..meta_start + idx] {
+            rel += ((m & 0x3f) + (m >> 7)) as usize;
+        }
+        (self.header.hi as usize + rel, b[meta_start + idx])
+    }
+
+    #[inline]
+    fn decode_col_value_into(&self, col: ColumnarMeta, idx: usize, buf: &mut [u8; 40]) -> usize {
+        let b = &self.page.0;
+        buf[0..8].copy_from_slice(&col.storage_gen.to_le_bytes());
+        if col.val_stride > 0 {
+            let vs = col.val_stride as usize;
+            let v_off = self.header.hi as usize + idx * vs;
+            buf[8..8 + vs].copy_from_slice(&b[v_off..v_off + vs]);
+            return 8 + vs;
+        }
+        let (v_off, m) = self.col_var_val_offset_and_meta(col, idx);
+        if (m & COL_VAL_META_TZ_FLAG) == 0 {
+            let vlen = m as usize;
+            buf[8..8 + vlen].copy_from_slice(&b[v_off..v_off + vlen]);
+            8 + vlen
+        } else {
+            let body_len = (m & 0x3f) as usize;
+            let tz = b[v_off] as usize;
+            buf[8..8 + body_len].copy_from_slice(&b[v_off + 1..v_off + 1 + body_len]);
+            buf[8 + body_len..8 + body_len + tz].fill(0);
+            8 + body_len + tz
+        }
+    }
+
+    #[inline]
+    fn col_key_at(&self, col: ColumnarMeta, idx: usize) -> DbKey {
+        let b = &self.page.0;
+        let p_bytes = (self.header.prefix_nibbles as usize) >> 1;
+        let k_off = col.keys_start as usize + idx * (col.key_stride as usize);
+        let mut full_bytes = [0u8; 64];
+        full_bytes[..p_bytes].copy_from_slice(&b[ORDINARY_HEADER_LEN..ORDINARY_HEADER_LEN + p_bytes]);
+        full_bytes[p_bytes..64].copy_from_slice(&b[k_off..k_off + col.key_stride as usize]);
+        DbKey {
+            path: NibblePath::from_bytes_64(full_bytes),
+            tag: KeyTag::FlatStorage,
+        }
     }
 
     #[inline]
@@ -3777,6 +4499,10 @@ impl<'a> KvPageView<'a> {
     /// Reconstruct key at directory index `idx` (supports `Data`, `DataV5`, `Branch`, `BranchV3`).
     #[inline]
     pub fn key_at(&self, idx: usize) -> DbKey {
+        if let Some(col) = self.columnar {
+            debug_assert!(idx < self.len());
+            return self.col_key_at(col, idx);
+        }
         if self.header.kind != PageKind::DataV5 {
             return self.entry(idx).0;
         }
@@ -3871,6 +4597,12 @@ impl<'a> KvPageView<'a> {
     /// buffer (~3 ns, 0 heap allocs!) and passes `&[u8]` straight to `f`.
     #[inline]
     pub fn with_value_at<R>(&self, idx: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+        if let Some(col) = self.columnar {
+            debug_assert!(idx < self.len());
+            let mut buf = [0u8; 40];
+            let len = self.decode_col_value_into(col, idx, &mut buf);
+            return f(&buf[..len]);
+        }
         if self.header.kind != PageKind::DataV5 {
             return f(self.value_at(idx));
         }
@@ -3905,6 +4637,12 @@ impl<'a> KvPageView<'a> {
     /// Read canonical value bytes at directory index `idx` as `Cow<'a, [u8]>` (supports `Data` & `DataV5`).
     #[inline]
     pub fn value_cow(&self, idx: usize) -> Cow<'a, [u8]> {
+        if let Some(col) = self.columnar {
+            debug_assert!(idx < self.len());
+            let mut buf = [0u8; 40];
+            let len = self.decode_col_value_into(col, idx, &mut buf);
+            return Cow::Owned(buf[..len].to_vec());
+        }
         if self.header.kind != PageKind::DataV5 {
             return Cow::Borrowed(self.value_at(idx));
         }
@@ -4222,7 +4960,7 @@ impl<'a> KvPageView<'a> {
     /// MPT leaf hash computed from its co-located `FlatAccountRow` at `slot_idx` (fail closed on
     /// ANY hash mismatch or malformed `FlatAccountRow`, even on a CRC-valid page!).
     pub fn verify_local_singleton_hashes(&self) -> Result<(), PageError> {
-        if self.header.kind != PageKind::DataV5 {
+        if self.header.kind != PageKind::DataV5 || self.columnar.is_some() {
             return Ok(());
         }
         let b = &self.page.0;
@@ -4255,7 +4993,7 @@ impl<'a> KvPageView<'a> {
         &self,
         idx: usize,
     ) -> Result<(SubtreeSummary, [Option<u16>; 16]), CodecError> {
-        if self.header.kind == PageKind::DataV5 {
+        if self.header.kind == PageKind::DataV5 && self.columnar.is_none() {
             let b = &self.page.0;
             let (cell_offset, cell_bytes, aux_byte, meta) = self.slot_v5_raw(idx);
             let has_gen_flag =
@@ -4424,12 +5162,68 @@ impl<'a> KvPageView<'a> {
         }
     }
 
-    /// Zero-allocation binary search for exact key in BOTH `Data` and `DataV5` leaf pages!
+    /// Zero-allocation binary search for exact key in BOTH `Data` and `DataV5` (standard & v6
+    /// columnar) leaf pages!
     /// Hoists `PageKind` & `owner_count` dispatch outside the binary-search loop so single-contract
-    /// `DataV5` pages execute a tight register loop with zero per-step kind/dict checks!
+    /// pages execute a tight register loop with zero per-step kind/dict checks!
     #[inline]
     pub fn get_with<R>(&self, target: &DbKey, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
         debug_assert!(self.is_data());
+        if let Some(col) = self.columnar {
+            if target.tag != KeyTag::FlatStorage || target.path.len() != 128 {
+                return f(None);
+            }
+            let p_bytes = (self.header.prefix_nibbles as usize) >> 1;
+            let b = &self.page.0;
+            let target_bytes = target.path.packed_bytes();
+            if b[ORDINARY_HEADER_LEN..ORDINARY_HEADER_LEN + p_bytes] != target_bytes[..p_bytes] {
+                return f(None);
+            }
+            let target_suffix = &target_bytes[p_bytes..64];
+            let ks = col.keys_start as usize;
+            let stride = col.key_stride as usize;
+            let mut lo = 0usize;
+            let mut hi = self.header.entry_count as usize;
+            if stride >= 8 {
+                let target_w0 = u64::from_be_bytes(target_suffix[0..8].try_into().unwrap());
+                let target_tail = &target_suffix[8..];
+                while lo < hi {
+                    let mid = lo + ((hi - lo) >> 1);
+                    let k_off = ks + mid * stride;
+                    let kw0 = u64::from_be_bytes(b[k_off..k_off + 8].try_into().unwrap());
+                    if kw0 < target_w0 {
+                        lo = mid + 1;
+                    } else if kw0 > target_w0 {
+                        hi = mid;
+                    } else {
+                        match b[k_off + 8..k_off + stride].cmp(target_tail) {
+                            Ordering::Less => lo = mid + 1,
+                            Ordering::Greater => hi = mid,
+                            Ordering::Equal => {
+                                let mut buf = [0u8; 40];
+                                let len = self.decode_col_value_into(col, mid, &mut buf);
+                                return f(Some(&buf[..len]));
+                            }
+                        }
+                    }
+                }
+            } else {
+                while lo < hi {
+                    let mid = lo + ((hi - lo) >> 1);
+                    let k_off = ks + mid * stride;
+                    match b[k_off..k_off + stride].cmp(target_suffix) {
+                        Ordering::Less => lo = mid + 1,
+                        Ordering::Greater => hi = mid,
+                        Ordering::Equal => {
+                            let mut buf = [0u8; 40];
+                            let len = self.decode_col_value_into(col, mid, &mut buf);
+                            return f(Some(&buf[..len]));
+                        }
+                    }
+                }
+            }
+            return f(None);
+        }
         let n = self.len();
         if n == 0 || self.cmp_prefix_against_target(target) != Ordering::Equal {
             return f(None);
@@ -4536,9 +5330,95 @@ impl<'a> KvPageView<'a> {
         None
     }
 
+    /// Contiguous fixed-stride binary search on a Format v6 Columnar Single-Owner Storage Leaf
+    /// over `[start, n)` for `lower_bound` (`is_upper = false`) or `upper_bound_from` (`is_upper = true`).
+    #[inline]
+    fn col_bound_from(&self, col: ColumnarMeta, start: usize, target: &DbKey, is_upper: bool) -> usize {
+        let n = self.header.entry_count as usize;
+        let start = start.min(n);
+        if start >= n {
+            return n;
+        }
+        match self.cmp_prefix_against_target(target) {
+            Ordering::Greater => return start,
+            Ordering::Less => return n,
+            Ordering::Equal => {}
+        }
+        let p_nibbles = self.header.prefix_nibbles as usize;
+        let p_bytes = p_nibbles >> 1;
+        let ks = col.keys_start as usize;
+        let stride = col.key_stride as usize;
+        let b = &self.page.0;
+        let mut lo = start;
+        let mut hi = n;
+
+        if target.path.len() == 128 {
+            let target_suffix = &target.path.packed_bytes()[p_bytes..64];
+            let advance_on_eq = if is_upper {
+                (target.tag as u8) >= (KeyTag::FlatStorage as u8)
+            } else {
+                (target.tag as u8) > (KeyTag::FlatStorage as u8)
+            };
+            if stride >= 8 {
+                let target_w0 = u64::from_be_bytes(target_suffix[0..8].try_into().unwrap());
+                let target_tail = &target_suffix[8..];
+                while lo < hi {
+                    let mid = lo + ((hi - lo) >> 1);
+                    let k_off = ks + mid * stride;
+                    let kw0 = u64::from_be_bytes(b[k_off..k_off + 8].try_into().unwrap());
+                    let ord = if kw0 != target_w0 {
+                        kw0.cmp(&target_w0)
+                    } else {
+                        b[k_off + 8..k_off + stride].cmp(target_tail)
+                    };
+                    if ord == Ordering::Less || (advance_on_eq && ord == Ordering::Equal) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            } else {
+                while lo < hi {
+                    let mid = lo + ((hi - lo) >> 1);
+                    let k_off = ks + mid * stride;
+                    let ord = b[k_off..k_off + stride].cmp(target_suffix);
+                    if ord == Ordering::Less || (advance_on_eq && ord == Ordering::Equal) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            }
+            return lo;
+        }
+
+        // `target.path.len() < 128`: every entry has 128 nibbles, so equal common prefix implies
+        // `entry > target` for BOTH `lower_bound` and `upper_bound_from`.
+        let rem_nibbles = target.path.len() - p_nibbles;
+        if rem_nibbles == 0 {
+            return start;
+        }
+        let target_suffix = &target.path.packed_bytes()[p_bytes..];
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            let k_off = ks + mid * stride;
+            if cmp_packed_nibbles_common(&b[k_off..k_off + stride], target_suffix, rem_nibbles)
+                == Ordering::Less
+            {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
     /// Raw packed-byte binary search returning the smallest directory index `0..=len()` whose
     /// key is `>= target` (zero `NibblePath` allocations during range scans; supports `Data` & `DataV5`!).
     pub fn lower_bound(&self, target: &DbKey) -> usize {
+        if let Some(col) = self.columnar {
+            return self.col_bound_from(col, 0, target, false);
+        }
         let n = self.len();
         if n == 0 {
             return 0;
@@ -4617,6 +5497,9 @@ impl<'a> KvPageView<'a> {
     /// whose key is strictly `> target` (exclusive upper bound for inclusive `[lo, hi]` scans).
     /// Eliminates per-row `key_at(i)` + `k > hi` comparisons across range scans!
     pub fn upper_bound_from(&self, start: usize, target: &DbKey) -> usize {
+        if let Some(col) = self.columnar {
+            return self.col_bound_from(col, start, target, true);
+        }
         let n = self.len();
         let start = start.min(n);
         if start >= n {
@@ -4708,6 +5591,39 @@ impl<'a> KvPageView<'a> {
         expected_gen: u64,
     ) -> Result<Option<(NibblePath, U256)>, CodecError> {
         debug_assert!(idx < self.len());
+        if let Some(col) = self.columnar {
+            if col.storage_gen != expected_gen {
+                return Ok(None);
+            }
+            let b = &self.page.0;
+            let mut u = [0u8; 32];
+            if col.val_stride > 0 {
+                let vs = col.val_stride as usize;
+                let v_off = self.header.hi as usize + idx * vs;
+                u[32 - vs..].copy_from_slice(&b[v_off..v_off + vs]);
+            } else {
+                let (v_off, m) = self.col_var_val_offset_and_meta(col, idx);
+                if (m & COL_VAL_META_TZ_FLAG) == 0 {
+                    let vlen = m as usize;
+                    u[32 - vlen..].copy_from_slice(&b[v_off..v_off + vlen]);
+                } else {
+                    let body_len = (m & 0x3f) as usize;
+                    let tz = b[v_off] as usize;
+                    let total = body_len + tz;
+                    u[32 - total..32 - tz].copy_from_slice(&b[v_off + 1..v_off + 1 + body_len]);
+                }
+            }
+            let slot_p_bytes = ((self.header.prefix_nibbles as usize) >> 1) - 32;
+            let k_off = col.keys_start as usize + idx * (col.key_stride as usize);
+            let mut slot_bytes = [0u8; 32];
+            if slot_p_bytes > 0 {
+                slot_bytes[..slot_p_bytes].copy_from_slice(
+                    &b[ORDINARY_HEADER_LEN + 32..ORDINARY_HEADER_LEN + 32 + slot_p_bytes],
+                );
+            }
+            slot_bytes[slot_p_bytes..].copy_from_slice(&b[k_off..k_off + col.key_stride as usize]);
+            return Ok(Some((NibblePath::from_h256(&H256(slot_bytes)), U256(u))));
+        }
         if self.header.kind == PageKind::Data {
             if self.entry_tag(idx) != KeyTag::FlatStorage {
                 return Ok(None);
@@ -4854,6 +5770,90 @@ impl<'a> KvPageView<'a> {
         Ok(Some((slot_path, val_u256)))
     }
 
+    /// Zero-staging sequential `FlatStorage` range decoder over `[start_idx, end_idx)` matching
+    /// `expected_gen`. On Format v6 columnar variable-width leaves, initializes the value offset
+    /// ONCE at `start_idx` and advances sequentially in O(1)/entry (eliminating repeated checkpoint
+    /// rescans across sequential bucket scans and prewarming!). Return `false` from `on_slot` to
+    /// stop early.
+    #[inline]
+    pub fn for_each_flat_storage_in_range(
+        &self,
+        start_idx: usize,
+        end_idx: usize,
+        expected_gen: u64,
+        mut on_slot: impl FnMut(NibblePath, U256) -> bool,
+    ) -> Result<(), CodecError> {
+        let end = end_idx.min(self.len());
+        if start_idx >= end {
+            return Ok(());
+        }
+        if let Some(col) = self.columnar {
+            if col.storage_gen != expected_gen {
+                return Ok(());
+            }
+            let b = &self.page.0;
+            let n = self.header.entry_count as usize;
+            let ks = col.keys_start as usize;
+            let stride = col.key_stride as usize;
+            let slot_p_bytes = ((self.header.prefix_nibbles as usize) >> 1) - 32;
+            let mut slot_bytes = [0u8; 32];
+            if slot_p_bytes > 0 {
+                slot_bytes[..slot_p_bytes].copy_from_slice(
+                    &b[ORDINARY_HEADER_LEN + 32..ORDINARY_HEADER_LEN + 32 + slot_p_bytes],
+                );
+            }
+            if col.val_stride > 0 {
+                let vs = col.val_stride as usize;
+                let mut v_off = self.header.hi as usize + start_idx * vs;
+                let mut k_off = ks + start_idx * stride;
+                for _ in start_idx..end {
+                    let mut u = [0u8; 32];
+                    u[32 - vs..].copy_from_slice(&b[v_off..v_off + vs]);
+                    slot_bytes[slot_p_bytes..].copy_from_slice(&b[k_off..k_off + stride]);
+                    v_off += vs;
+                    k_off += stride;
+                    if !on_slot(NibblePath::from_h256(&H256(slot_bytes)), U256(u)) {
+                        break;
+                    }
+                }
+            } else {
+                let meta_start = ks + n * stride;
+                let (mut v_off, _) = self.col_var_val_offset_and_meta(col, start_idx);
+                let mut k_off = ks + start_idx * stride;
+                for i in start_idx..end {
+                    let m = b[meta_start + i];
+                    let mut u = [0u8; 32];
+                    if (m & COL_VAL_META_TZ_FLAG) == 0 {
+                        let vlen = m as usize;
+                        u[32 - vlen..].copy_from_slice(&b[v_off..v_off + vlen]);
+                        v_off += vlen;
+                    } else {
+                        let body_len = (m & 0x3f) as usize;
+                        let tz = b[v_off] as usize;
+                        let total = body_len + tz;
+                        u[32 - total..32 - tz]
+                            .copy_from_slice(&b[v_off + 1..v_off + 1 + body_len]);
+                        v_off += 1 + body_len;
+                    }
+                    slot_bytes[slot_p_bytes..].copy_from_slice(&b[k_off..k_off + stride]);
+                    k_off += stride;
+                    if !on_slot(NibblePath::from_h256(&H256(slot_bytes)), U256(u)) {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        for i in start_idx..end {
+            if let Some((slot_path, val)) = self.decode_flat_storage_at(i, expected_gen)?
+                && !on_slot(slot_path, val)
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Route a key through a `BranchPage` / `BranchV3`, returning child slot index `0..=len()`.
     pub fn child_index(&self, target: &DbKey) -> usize {
         debug_assert!(self.is_branch());
@@ -4895,6 +5895,9 @@ impl<'a> KvPageView<'a> {
     /// Fast 1-byte `KeyTag` lookup for directory slot `idx` without decoding `NibblePath`.
     #[inline]
     pub fn entry_tag(&self, idx: usize) -> KeyTag {
+        if self.columnar.is_some() {
+            return KeyTag::FlatStorage;
+        }
         if self.header.kind == PageKind::DataV5 {
             let meta = self.page.0[self.dir_start + idx * DATA_V5_SLOT_BYTES + 3];
             return KeyTag::try_from(meta & 0x07).expect("validated DataV5 tag");
@@ -5099,10 +6102,10 @@ impl<'a> KvPageView<'a> {
     /// ZERO RLP encode, and ZERO Keccak-256!). Returns `(entries, has_staging_refs)`.
     pub(crate) fn to_data_entries_cow(&self) -> (Vec<(DbKey, Vec<u8>)>, bool) {
         debug_assert!(self.is_data());
-        let n = self.len();
-        if self.header.kind != PageKind::DataV5 {
+        if self.columnar.is_some() || self.header.kind != PageKind::DataV5 {
             return (self.to_data_entries(), false);
         }
+        let n = self.len();
         let b = &self.page.0;
         let mut out = Vec::with_capacity(n);
         let mut any_staged = false;
@@ -5125,6 +6128,69 @@ impl<'a> KvPageView<'a> {
     /// Return all `(DbKey, Vec<u8>)` entries (for CoW scratch loading; supports `Data` & `DataV5`).
     pub fn to_data_entries(&self) -> Vec<(DbKey, Vec<u8>)> {
         debug_assert!(self.is_data());
+        if let Some(col) = self.columnar {
+            // Single sequential forward pass over keys + values (zero per-entry checkpoint scans!).
+            let n = self.header.entry_count as usize;
+            let b = &self.page.0;
+            let p_bytes = (self.header.prefix_nibbles as usize) >> 1;
+            let stride = col.key_stride as usize;
+            let ks = col.keys_start as usize;
+            let sgen_bytes = col.storage_gen.to_le_bytes();
+            let mut key_buf = [0u8; 64];
+            key_buf[..p_bytes].copy_from_slice(&b[ORDINARY_HEADER_LEN..ORDINARY_HEADER_LEN + p_bytes]);
+            let mut out = Vec::with_capacity(n);
+            let mut v_pos = self.header.hi as usize;
+            if col.val_stride > 0 {
+                let vs = col.val_stride as usize;
+                for i in 0..n {
+                    let k_off = ks + i * stride;
+                    key_buf[p_bytes..64].copy_from_slice(&b[k_off..k_off + stride]);
+                    let mut val = Vec::with_capacity(8 + vs);
+                    val.extend_from_slice(&sgen_bytes);
+                    val.extend_from_slice(&b[v_pos..v_pos + vs]);
+                    v_pos += vs;
+                    out.push((
+                        DbKey {
+                            path: NibblePath::from_bytes_64(key_buf),
+                            tag: KeyTag::FlatStorage,
+                        },
+                        val,
+                    ));
+                }
+            } else {
+                let meta_start = ks + n * stride;
+                for i in 0..n {
+                    let k_off = ks + i * stride;
+                    key_buf[p_bytes..64].copy_from_slice(&b[k_off..k_off + stride]);
+                    let m = b[meta_start + i];
+                    let val = if (m & COL_VAL_META_TZ_FLAG) == 0 {
+                        let vlen = m as usize;
+                        let mut v = Vec::with_capacity(8 + vlen);
+                        v.extend_from_slice(&sgen_bytes);
+                        v.extend_from_slice(&b[v_pos..v_pos + vlen]);
+                        v_pos += vlen;
+                        v
+                    } else {
+                        let body_len = (m & 0x3f) as usize;
+                        let tz = b[v_pos] as usize;
+                        let mut v = Vec::with_capacity(8 + body_len + tz);
+                        v.extend_from_slice(&sgen_bytes);
+                        v.extend_from_slice(&b[v_pos + 1..v_pos + 1 + body_len]);
+                        v.resize(8 + body_len + tz, 0);
+                        v_pos += 1 + body_len;
+                        v
+                    };
+                    out.push((
+                        DbKey {
+                            path: NibblePath::from_bytes_64(key_buf),
+                            tag: KeyTag::FlatStorage,
+                        },
+                        val,
+                    ));
+                }
+            }
+            return out;
+        }
         (0..self.len())
             .map(|i| (self.key_at(i), self.value_cow(i).into_owned()))
             .collect()

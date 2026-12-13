@@ -2503,6 +2503,7 @@ impl DbInner {
                     }
                 }
                 let flat_out = if !flat_ops.is_empty() || !wiped_owners.is_empty() {
+                    let is_v6 = self.format_major >= FORMAT_MAJOR_V6;
                     tree::apply_mutations_for_checkpoint(
                         base_disk.physical_root,
                         base_disk.next_id,
@@ -2514,8 +2515,9 @@ impl DbInner {
                         new_gen,
                         safe_floor,
                         compact_v5,
+                        is_v6,
                         false,
-                        self.format_major >= FORMAT_MAJOR_V6,
+                        is_v6,
                     )?
                 } else {
                     tree::TreeCommitOutput {
@@ -3121,7 +3123,8 @@ impl DbInner {
         let mut next_alloc = ckpt.allocator.clone();
 
         let compact_v5 = self.format_major >= FORMAT_MAJOR_V5;
-        let (flat_out_opt, flat_scanned, flat_merged) = tree::compact_underfilled_for_format(
+        let columnar_v6 = self.format_major >= FORMAT_MAJOR_V6;
+        let (flat_out_opt, flat_scanned, flat_merged) = tree::compact_underfilled_for_format_v6(
             base_disk.physical_root,
             base_disk.next_id,
             target_fill_pct,
@@ -3132,6 +3135,7 @@ impl DbInner {
             new_gen,
             safe_floor,
             compact_v5,
+            columnar_v6,
         )?;
         let merkle_budget = max_merges.saturating_sub(flat_merged as usize);
         let (merkle_out_opt, merkle_scanned, merkle_merged) =
@@ -12491,11 +12495,10 @@ fn load_colocated_storage_leaf_bundle(
             let (child_lo, child_hi) = storage_prefix_bounds(acct, child_prefix);
             let lo_i = view.lower_bound(&child_lo).max(scan_floor);
             let hi_i = view.upper_bound_from(lo_i, &child_hi);
-            for i in lo_i..hi_i {
-                if let Some(pair) = view.decode_flat_storage_at(i, expected_gen)? {
-                    base_slots.push(pair);
-                }
-            }
+            view.for_each_flat_storage_in_range(lo_i, hi_i, expected_gen, |sp, v| {
+                base_slots.push((sp, v));
+                true
+            })?;
             scan_floor = hi_i;
         }
         Ok((Some(anchor), contained_mask, base_slots))
@@ -13352,15 +13355,13 @@ fn update_unsplit_storage_bucket_adaptive(
                 }
                 let start_i = view.lower_bound(&lo);
                 let end_i = view.upper_bound_from(start_i, &hi);
-                for i in start_i..end_i {
-                    match view.decode_flat_storage_at(i, expected_gen) {
-                        Ok(Some(pair)) => sc.base_slots.push(pair),
-                        Ok(None) => {}
-                        Err(e) => {
-                            decode_err = Some(DbError::from(e));
-                            return;
-                        }
-                    }
+                if let Err(e) =
+                    view.for_each_flat_storage_in_range(start_i, end_i, expected_gen, |sp, v| {
+                        sc.base_slots.push((sp, v));
+                        true
+                    })
+                {
+                    decode_err = Some(DbError::from(e));
                 }
             },
         )?;
@@ -19928,21 +19929,19 @@ fn prewarm_auth_bucket_chunk(
                 }
                 let start_i = view.lower_bound(&lo);
                 let end_i = view.upper_bound_from(start_i, &hi);
-                for i in start_i..end_i {
-                    match view.decode_flat_storage_at(i, expected_gen) {
-                        Ok(Some(pair)) => {
-                            base_slots.push(pair);
-                            if base_slots.len() > bucket_slot_limit {
-                                oversized = true;
-                                return;
-                            }
+                if view
+                    .for_each_flat_storage_in_range(start_i, end_i, expected_gen, |sp, v| {
+                        base_slots.push((sp, v));
+                        if base_slots.len() > bucket_slot_limit {
+                            oversized = true;
+                            false
+                        } else {
+                            true
                         }
-                        Ok(None) => {}
-                        Err(_) => {
-                            decode_err = true;
-                            return;
-                        }
-                    }
+                    })
+                    .is_err()
+                {
+                    decode_err = true;
                 }
             },
         );

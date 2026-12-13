@@ -94,8 +94,8 @@ fn tla_spec_to_code_structural_drift_guard() {
     }
 
     assert!(
-        tla_modules.len() >= 6,
-        "expected >= 6 TLA+ specs in specs/, found {:?}",
+        tla_modules.len() >= 7,
+        "expected >= 7 TLA+ specs in specs/, found {:?}",
         tla_modules
     );
     assert_eq!(
@@ -142,8 +142,8 @@ fn tla_spec_to_code_structural_drift_guard() {
         }
     }
     assert!(
-        total_invariants >= 20,
-        "expected >= 20 verified TLA+ invariants across 6 specs, got {total_invariants}"
+        total_invariants >= 26,
+        "expected >= 26 verified TLA+ invariants across 7 specs, got {total_invariants}"
     );
 }
 
@@ -680,4 +680,272 @@ fn refinement_trace_code_slab_crash_recovery_matches_tla_spec() {
             );
         }
     }
+}
+
+/// Live Refinement Trace Validator #5:
+/// Projects a REAL Format v7 (`DataV7`) `Database` + `.lidx` `LeafDirectory` +
+/// `HotStorageBucketCache` + `HotStateBucketCache` + pinned MVCC readers directly onto
+/// `LeafDirAndV7FooterCoherence.tla` (`LiveLeafInteriorTheorem`, `NoStaleFooterOrCacheAuth`,
+/// `LidxIdentityBindingSoundness`, `CompactionDetachesLidxSafely`) across commits,
+/// `SELFDESTRUCT`+recreate wipes, rollbacks, checkpoints, online compaction, and crash recovery!
+#[test]
+fn refinement_trace_leaf_dir_and_v7_footer_coherence_matches_tla_spec() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("tla_refine_v7_lidx.db");
+    let lidx_path = ethrexdb::default_lidx_path(&db_path);
+
+    let genesis = BlockId {
+        number: 0,
+        hash: keccak256(b"tla-v7-lidx-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+
+    // Build 12 accounts (6 contracts with 6 slots each so DataV7 footers & HotBucketCaches fire!).
+    let contracts: Vec<AccountHash> = (0..6u64)
+        .map(|i| AccountHash(keccak256(&format!("v7-tla-contract-{i}").into_bytes())))
+        .collect();
+    let eoas: Vec<AccountHash> = (0..6u64)
+        .map(|i| AccountHash(keccak256(&format!("v7-tla-eoa-{i}").into_bytes())))
+        .collect();
+    let slot_keys: Vec<SlotHash> = (0..8u64)
+        .map(|j| SlotHash(keccak256(&format!("v7-tla-slot-{j}").into_bytes())))
+        .collect();
+
+    let mut oracle_accts: BTreeMap<AccountHash, AccountState> = BTreeMap::new();
+    let mut oracle_slots: BTreeMap<(AccountHash, SlotHash), U256> = BTreeMap::new();
+
+    let open_cfg = || {
+        Config::with_two_tier_cache(2 * 1024 * 1024, 512 * 1024)
+            .hot_subtree_cache_bytes_strict(2 * 1024 * 1024)
+            .async_checkpoint(false)
+    };
+
+    let store = Arc::new(ethrexdb::PosixFileStore::create_new(&db_path).unwrap());
+    let db = Database::create_v7(store, open_cfg(), genesis).unwrap();
+    let mut head_block = genesis;
+
+    // Step 1: Seed initial state & checkpoint so DataV7 footers + `.lidx` sidecar are built.
+    {
+        let mut accounts = Vec::new();
+        let mut storage = Vec::new();
+        for (i, &c) in contracts.iter().enumerate() {
+            let st = AccountState {
+                nonce: 1 + i as u64,
+                balance: U256::from_u64(10_000 + i as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            accounts.push((c, Some(st)));
+            oracle_accts.insert(c, st);
+            let mut cs = Vec::new();
+            for (j, &s) in slot_keys.iter().take(6).enumerate() {
+                let v = U256::from_u64(100 + (i as u64) * 16 + j as u64);
+                cs.push((s, Some(v)));
+                oracle_slots.insert((c, s), v);
+            }
+            storage.push((c, cs));
+        }
+        for (i, &e) in eoas.iter().enumerate() {
+            let st = AccountState {
+                nonce: 1,
+                balance: U256::from_u64(5_000 + i as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            accounts.push((e, Some(st)));
+            oracle_accts.insert(e, st);
+        }
+        let rec = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: head_block,
+                block_number: 1,
+                block_hash: keccak256(b"tla-v7-blk-1"),
+                accounts,
+                storage,
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        head_block = rec.visible.block;
+        db.checkpoint_through(head_block.hash).unwrap();
+    }
+
+    // Build & save `.lidx` sidecar bound strictly to block 1.
+    let initial_lidx = db.build_leaf_directory().unwrap();
+    assert!(initial_lidx.leaf_count >= 1);
+    assert!(db.save_leaf_directory(&lidx_path).unwrap());
+
+    // Pin an MVCC snapshot at block 1 BEFORE subsequent wipes/checkpoints/compaction!
+    let snap_b1 = db.begin_read(At::Head).unwrap();
+    let b1_slots_snapshot = oracle_slots.clone();
+    let b1_root = head_block.state_root;
+
+    // Warm HotStorageBucketCache + HotStateBucketCache + `.lidx` on block 1!
+    for &c in &contracts {
+        for &s in slot_keys.iter().take(6) {
+            assert_eq!(
+                snap_b1.get_storage_direct(c, s).unwrap(),
+                b1_slots_snapshot.get(&(c, s)).map(|u| u.0)
+            );
+        }
+    }
+
+    // Step 2: Live overlay SELFDESTRUCT+recreate wipe on contracts[0] + rollback!
+    {
+        let c0 = contracts[0];
+        let new_st = AccountState {
+            nonce: 99,
+            balance: U256::from_u64(777),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let rec = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: head_block,
+                block_number: 2,
+                block_hash: keccak256(b"tla-v7-blk-2-rolled-back"),
+                accounts: vec![(c0, Some(new_st))],
+                storage: vec![(c0, vec![(slot_keys[0], Some(U256::from_u64(9999)))])],
+                wiped_storages: vec![c0],
+            })
+            .unwrap();
+        // NoStaleFooterOrCacheAuth: overlay wipe MUST hide pre-wipe slots & show recreated slot!
+        let snap_ov = db.begin_read(At::Head).unwrap();
+        assert_eq!(
+            snap_ov.get_storage_direct(c0, slot_keys[0]).unwrap(),
+            Some(U256::from_u64(9999).0)
+        );
+        assert_eq!(snap_ov.get_storage_direct(c0, slot_keys[1]).unwrap(), None);
+        drop(snap_ov);
+        assert_ne!(rec.visible.block.state_root, b1_root);
+
+        // RollbackOverlay: durable DataV7 footers, `.lidx`, and HotBucketCache remain 100% sound!
+        let rolled = db.rollback(1).unwrap();
+        assert_eq!(rolled.hash, head_block.hash);
+        assert_eq!(rolled.state_root, b1_root);
+        let snap_after_rb = db.begin_read(At::Head).unwrap();
+        for &s in slot_keys.iter().take(6) {
+            assert_eq!(
+                snap_after_rb.get_storage_direct(c0, s).unwrap(),
+                oracle_slots.get(&(c0, s)).map(|u| u.0)
+            );
+        }
+    }
+
+    // Step 3: Commit REAL SELFDESTRUCT+recreate on contracts[0] + updates on contracts[1], checkpoint!
+    // Verifies RetiredLeafSet advancement + HotBucketCache prevEpochDirty isolation for `snap_b1`!
+    {
+        let c0 = contracts[0];
+        let c1 = contracts[1];
+        for &s in &slot_keys {
+            oracle_slots.remove(&(c0, s));
+        }
+        oracle_slots.insert((c0, slot_keys[0]), U256::from_u64(42_000));
+        oracle_slots.insert((c0, slot_keys[6]), U256::from_u64(42_006));
+        oracle_slots.insert((c1, slot_keys[2]), U256::from_u64(88_002));
+        let st0 = AccountState {
+            nonce: 50,
+            balance: U256::from_u64(12_345),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        oracle_accts.insert(c0, st0);
+        let rec = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: head_block,
+                block_number: 2,
+                block_hash: keccak256(b"tla-v7-blk-2-wipe"),
+                accounts: vec![(c0, Some(st0))],
+                storage: vec![
+                    (
+                        c0,
+                        vec![
+                            (slot_keys[0], Some(U256::from_u64(42_000))),
+                            (slot_keys[6], Some(U256::from_u64(42_006))),
+                        ],
+                    ),
+                    (c1, vec![(slot_keys[2], Some(U256::from_u64(88_002)))]),
+                ],
+                wiped_storages: vec![c0],
+            })
+            .unwrap();
+        head_block = rec.visible.block;
+        db.checkpoint_through(head_block.hash).unwrap();
+
+        // LidxIdentityBindingSoundness: `.lidx` tracks retired leaves across checkpoint!
+        let st = db
+            .leaf_directory_stats()
+            .expect("lidx remains attached with retired leaves tracked");
+        assert!(
+            st.retired_leaves >= 1,
+            "expected >= 1 retired leaf tracked after checkpoint"
+        );
+
+        // NoStaleFooterOrCacheAuth + LiveLeafInteriorTheorem on BOTH head AND pinned `snap_b1`!
+        let snap_b2 = db.begin_read(At::Head).unwrap();
+        for (&a, want_acct) in &oracle_accts {
+            let got = snap_b2.account(a).unwrap().expect("head account must exist");
+            assert_eq!(got.nonce, want_acct.nonce);
+            assert_eq!(got.balance, want_acct.balance);
+        }
+        for &c in &contracts {
+            for &s in &slot_keys {
+                assert_eq!(
+                    snap_b2.get_storage_direct(c, s).unwrap(),
+                    oracle_slots.get(&(c, s)).map(|u| u.0),
+                    "head mismatch after wipe checkpoint"
+                );
+                assert_eq!(
+                    snap_b1.get_storage_direct(c, s).unwrap(),
+                    b1_slots_snapshot.get(&(c, s)).map(|u| u.0),
+                    "pinned prev-epoch MVCC snapshot contaminated after wipe checkpoint!"
+                );
+            }
+        }
+        assert_eq!(db.verify_inline_merkle_v2().unwrap(), head_block.state_root);
+        assert!(
+            db.v7_footer_stats().storage_auth_hits > 0,
+            "expected DataV7 embedded footer storage auth hits during refinement trace"
+        );
+    }
+
+    // Release pinned snapshot, run online compaction, and verify CompactionDetachesLidxSafely!
+    drop(snap_b1);
+    let compact_report = db.compact_underfilled_pages(95, 64).unwrap();
+    if compact_report.pages_merged > 0 || compact_report.tail_pages_reclaimed > 0 {
+        assert!(
+            db.leaf_directory_stats().is_none(),
+            "CompactionDetachesLidxSafely: live compaction merges MUST detach .lidx immediately!"
+        );
+    }
+    // Stale block-1 `.lidx` sidecar on disk MUST be rejected on reload (LidxIdentityBindingSoundness)!
+    db.shutdown().unwrap();
+    drop(db);
+
+    let reopened_store = Arc::new(ethrexdb::PosixFileStore::open(&db_path).unwrap());
+    let db = Database::open(reopened_store, open_cfg()).unwrap();
+    assert!(
+        db.load_leaf_directory(&lidx_path).unwrap().is_none(),
+        "stale pre-checkpoint `.lidx` sidecar MUST fail closed on identity mismatch!"
+    );
+    assert!(
+        db.leaf_directory_stats().is_none(),
+        "CompactionDetachesLidxSafely: `.lidx` must stay detached after rejected sidecar"
+    );
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), head_block.state_root);
+
+    // Rebuild fresh `.lidx`, verify exact state + proofs!
+    let rebuilt = db.build_leaf_directory().unwrap();
+    assert_eq!(rebuilt.retired_leaves, 0);
+    assert!(db.save_leaf_directory(&lidx_path).unwrap());
+    let snap_final = db.begin_read(At::Head).unwrap();
+    for &c in &contracts {
+        for &s in &slot_keys {
+            assert_eq!(
+                snap_final.get_storage_direct(c, s).unwrap(),
+                oracle_slots.get(&(c, s)).map(|u| u.0)
+            );
+        }
+    }
+    db.audit_allocator().unwrap();
+    db.shutdown().unwrap();
 }

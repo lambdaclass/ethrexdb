@@ -1641,3 +1641,753 @@ fn tla_exhaustive_bfs_code_slab_crash_recovery() {
     assert!(visited.len() >= 100, "explored {} states", visited.len());
     assert!(torn_recoveries >= 20);
 }
+
+// ============================================================================
+// Model 7: specs/LeafDirAndV7FooterCoherence.tla (Safety + Liveness Proof)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PhysicalLeafPage {
+    birth_gen: u8,
+    row_gen: u8,
+    val: u8,
+    has_footer: bool,
+    footer_gen: u8,
+    footer_val: u8,
+    spans_two_leaves: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DirEntry {
+    pid: u8,
+    birth_gen: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CachedBucket {
+    present: bool,
+    owner_gen: u8,
+    val: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PinnedReader {
+    active: bool,
+    snap_gen: u8,
+    snap_owner_gen: u8,
+    snap_pid: [u8; 2], // PageId references ONLY (1..=4), NOT copied contents!
+    snap_lidx_attached: bool,
+    snap_lidx_snap_gen: u8,
+    snap_lidx_bound_root: u8,
+    snap_lidx_dir: [DirEntry; 2],
+    snap_retired_mask: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum V7CkptPhase {
+    Idle,
+    SeqlockOdd,
+    CacheAdvanced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct LeafDirV7State {
+    disk_gen: u8,
+    disk_owner_gen: u8,
+    disk_page: [PhysicalLeafPage; 4], // Reusable PagePool Pids = {1, 2, 3, 4} (0-indexed!)
+    live_pid: [u8; 2],
+    lidx_attached: bool,
+    lidx_snap_gen: u8,
+    lidx_bound_root: u8,
+    lidx_max_pid: u8,
+    lidx_dir: [DirEntry; 2],
+    retired_mask: u8,
+    sidecar_valid: bool,
+    sidecar_snap_gen: u8,
+    sidecar_root: u8,
+    sidecar_dir: [DirEntry; 2],
+    ov_wiped: bool,
+    ov_owner_gen: u8,
+    ov_dirty_mask: u8,
+    ov_vals: [u8; 2],
+    cache_seqlock: u8,
+    cache_entry: [CachedBucket; 2],
+    prev_epoch_valid_for: i8,
+    prev_epoch_wiped: bool,
+    prev_epoch_dirty_mask: u8,
+    ckpt_phase: V7CkptPhase,
+    reader: PinnedReader,
+    crashed: bool,
+}
+
+impl LeafDirV7State {
+    const MAX_GEN: u8 = 2;
+    const MAX_RETIRED: u32 = 1;
+
+    #[inline]
+    fn page(&self, pid: u8) -> PhysicalLeafPage {
+        self.disk_page[(pid - 1) as usize]
+    }
+
+    #[inline]
+    fn canonical_val(&self, pid: u8, owner_gen: u8) -> u8 {
+        let pg = self.page(pid);
+        if pg.row_gen == owner_gen { pg.val } else { 0 }
+    }
+
+    #[inline]
+    fn empty_cache() -> [CachedBucket; 2] {
+        [
+            CachedBucket {
+                present: false,
+                owner_gen: 0,
+                val: 0,
+            };
+            2
+        ]
+    }
+
+    #[inline]
+    fn init_pages() -> [PhysicalLeafPage; 4] {
+        let live = PhysicalLeafPage {
+            birth_gen: 0,
+            row_gen: 1,
+            val: 1,
+            has_footer: true,
+            footer_gen: 1,
+            footer_val: 1,
+            spans_two_leaves: false,
+        };
+        let free = PhysicalLeafPage {
+            birth_gen: 0,
+            row_gen: 1,
+            val: 0,
+            has_footer: false,
+            footer_gen: 0,
+            footer_val: 0,
+            spans_two_leaves: false,
+        };
+        [live, live, free, free]
+    }
+
+    #[inline]
+    fn init_dir() -> [DirEntry; 2] {
+        [
+            DirEntry {
+                pid: 1,
+                birth_gen: 0,
+            },
+            DirEntry {
+                pid: 2,
+                birth_gen: 0,
+            },
+        ]
+    }
+
+    #[inline]
+    fn idle_reader() -> PinnedReader {
+        PinnedReader {
+            active: false,
+            snap_gen: 0,
+            snap_owner_gen: 1,
+            snap_pid: [1, 2],
+            snap_lidx_attached: false,
+            snap_lidx_snap_gen: 0,
+            snap_lidx_bound_root: 0,
+            snap_lidx_dir: Self::init_dir(),
+            snap_retired_mask: 0,
+        }
+    }
+
+    fn init() -> Self {
+        Self {
+            disk_gen: 0,
+            disk_owner_gen: 1,
+            disk_page: Self::init_pages(),
+            live_pid: [1, 2],
+            lidx_attached: true,
+            lidx_snap_gen: 0,
+            lidx_bound_root: 0,
+            lidx_max_pid: 2,
+            lidx_dir: Self::init_dir(),
+            retired_mask: 0,
+            sidecar_valid: true,
+            sidecar_snap_gen: 0,
+            sidecar_root: 0,
+            sidecar_dir: Self::init_dir(),
+            ov_wiped: false,
+            ov_owner_gen: 0,
+            ov_dirty_mask: 0,
+            ov_vals: [0, 0],
+            cache_seqlock: 0,
+            cache_entry: Self::empty_cache(),
+            prev_epoch_valid_for: -1,
+            prev_epoch_wiped: false,
+            prev_epoch_dirty_mask: 0,
+            ckpt_phase: V7CkptPhase::Idle,
+            reader: Self::idle_reader(),
+            crashed: false,
+        }
+    }
+
+    #[inline]
+    fn free_pid_mask(&self) -> u8 {
+        let mut pinned = (1u8 << self.live_pid[0]) | (1u8 << self.live_pid[1]);
+        if self.reader.active {
+            pinned |= (1u8 << self.reader.snap_pid[0]) | (1u8 << self.reader.snap_pid[1]);
+        }
+        0b11110u8 & !pinned // bits 1..=4 represent Pids {1, 2, 3, 4}
+    }
+
+    #[inline]
+    fn min_free_pid(mask: u8) -> u8 {
+        debug_assert!(mask != 0);
+        mask.trailing_zeros() as u8
+    }
+
+    #[inline]
+    fn max_live_pid(&self) -> u8 {
+        self.live_pid[0].max(self.live_pid[1])
+    }
+
+    #[inline]
+    fn cache_hit_accepted(&self, snap_gen: u8, snap_owner_gen: u8, b: usize) -> bool {
+        if !self.cache_seqlock.is_multiple_of(2)
+            || !self.cache_entry[b].present
+            || self.cache_entry[b].owner_gen != snap_owner_gen
+        {
+            return false;
+        }
+        let cache_gen = self.cache_seqlock / 2;
+        if snap_gen == cache_gen {
+            return true;
+        }
+        snap_gen + 1 == cache_gen
+            && self.prev_epoch_valid_for == snap_gen as i8
+            && !self.prev_epoch_wiped
+            && (self.prev_epoch_dirty_mask & (1u8 << b)) == 0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assert_snapshot_lidx_safe(
+        &self,
+        attached: bool,
+        l_snap_gen: u8,
+        bound_root: u8,
+        dir: [DirEntry; 2],
+        ret_mask: u8,
+        snap_gen: u8,
+        pids: [u8; 2],
+        ctx: &str,
+    ) {
+        if attached {
+            assert_eq!(
+                bound_root, snap_gen,
+                "LiveLeafInteriorTheorem ({ctx}): boundRoot != snapGen"
+            );
+        }
+        for b in 0..2 {
+            assert!(
+                self.page(pids[b]).birth_gen <= snap_gen,
+                "LiveLeafInteriorTheorem ({ctx}): pinned page overwritten with future birth_gen"
+            );
+            let retired = (ret_mask & (1u8 << dir[b].pid)) != 0;
+            if attached && bound_root == snap_gen && !retired {
+                assert_eq!(
+                    pids[b], dir[b].pid,
+                    "LiveLeafInteriorTheorem ({ctx}): stale/recycled pid on bucket {b}"
+                );
+                assert_eq!(
+                    self.page(dir[b].pid).birth_gen,
+                    dir[b].birth_gen,
+                    "LiveLeafInteriorTheorem ({ctx}): recycled birth_gen mismatch on bucket {b}"
+                );
+                assert!(
+                    dir[b].birth_gen <= l_snap_gen,
+                    "LiveLeafInteriorTheorem ({ctx}): birth_gen > lidxSnapGen on bucket {b}"
+                );
+            }
+        }
+    }
+
+    fn check_invariants(&self) {
+        // 1. LiveLeafInteriorTheorem
+        self.assert_snapshot_lidx_safe(
+            self.lidx_attached,
+            self.lidx_snap_gen,
+            self.lidx_bound_root,
+            self.lidx_dir,
+            self.retired_mask,
+            self.disk_gen,
+            self.live_pid,
+            "head",
+        );
+        if self.reader.active {
+            self.assert_snapshot_lidx_safe(
+                self.reader.snap_lidx_attached,
+                self.reader.snap_lidx_snap_gen,
+                self.reader.snap_lidx_bound_root,
+                self.reader.snap_lidx_dir,
+                self.reader.snap_retired_mask,
+                self.reader.snap_gen,
+                self.reader.snap_pid,
+                "reader",
+            );
+        }
+
+        // 2. NoStaleFooterOrCacheAuth (NON-TAUTOLOGICAL!)
+        for b in 0..2 {
+            let pg = self.page(self.live_pid[b]);
+            assert!(
+                pg.row_gen <= self.disk_owner_gen,
+                "NoStaleFooterOrCacheAuth: row_gen > disk_owner_gen: {self:?}"
+            );
+            if pg.has_footer {
+                assert!(
+                    !pg.spans_two_leaves,
+                    "NoStaleFooterOrCacheAuth: multi-leaf bucket emitted DataV7 footer: {self:?}"
+                );
+            }
+            if pg.has_footer && pg.footer_gen == self.disk_owner_gen {
+                assert_eq!(
+                    pg.footer_val,
+                    self.canonical_val(self.live_pid[b], self.disk_owner_gen),
+                    "NoStaleFooterOrCacheAuth: footer_val != canonical_val: {self:?}"
+                );
+            }
+            if self.ov_wiped {
+                assert!(
+                    pg.footer_gen < self.ov_owner_gen,
+                    "NoStaleFooterOrCacheAuth: overlay wipe failed to separate footer_gen: {self:?}"
+                );
+            }
+            if self.cache_hit_accepted(self.disk_gen, self.disk_owner_gen, b) {
+                assert_eq!(
+                    self.cache_entry[b].val,
+                    self.canonical_val(self.live_pid[b], self.disk_owner_gen),
+                    "NoStaleFooterOrCacheAuth: stale head cache hit (phase={:?}): {self:?}",
+                    self.ckpt_phase
+                );
+            }
+        }
+        if self.reader.active {
+            for b in 0..2 {
+                if self.cache_hit_accepted(self.reader.snap_gen, self.reader.snap_owner_gen, b) {
+                    assert_eq!(
+                        self.cache_entry[b].val,
+                        self.canonical_val(self.reader.snap_pid[b], self.reader.snap_owner_gen),
+                        "NoStaleFooterOrCacheAuth: stale reader cache hit: {self:?}"
+                    );
+                }
+            }
+        }
+
+        // 3. LidxIdentityBindingSoundness
+        if self.lidx_attached {
+            assert_eq!(
+                self.lidx_bound_root, self.disk_gen,
+                "LidxIdentityBindingSoundness: bound_root != disk_gen: {self:?}"
+            );
+            assert!(
+                self.lidx_snap_gen <= self.disk_gen,
+                "LidxIdentityBindingSoundness: snap_gen > disk_gen: {self:?}"
+            );
+            assert!(
+                self.retired_mask.count_ones() <= Self::MAX_RETIRED,
+                "LidxIdentityBindingSoundness: retired cap exceeded: {self:?}"
+            );
+            for b in 0..2 {
+                if self.lidx_dir[b].pid != self.live_pid[b]
+                    || self.page(self.lidx_dir[b].pid).birth_gen != self.lidx_dir[b].birth_gen
+                {
+                    assert!(
+                        (self.retired_mask & (1u8 << self.lidx_dir[b].pid)) != 0,
+                        "LidxIdentityBindingSoundness: replaced/recycled leaf not in retired bitmap: {self:?}"
+                    );
+                }
+            }
+        }
+
+        // 4. CompactionDetachesLidxSafely
+        for b in 0..2 {
+            assert!(
+                self.page(self.live_pid[b]).birth_gen <= self.disk_gen,
+                "CompactionDetachesLidxSafely: leaf birth_gen > disk_gen: {self:?}"
+            );
+            if self.lidx_attached && self.page(self.live_pid[b]).birth_gen > self.lidx_snap_gen {
+                assert!(
+                    (self.retired_mask & (1u8 << self.lidx_dir[b].pid)) != 0,
+                    "CompactionDetachesLidxSafely: unretired leaf modified after lidxSnapGen: {self:?}"
+                );
+            }
+        }
+        if self.crashed {
+            assert!(
+                !self.lidx_attached,
+                "CompactionDetachesLidxSafely: lidx still attached during crash: {self:?}"
+            );
+        }
+    }
+
+    fn successors(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        if self.crashed {
+            // Recover
+            let mut n = *self;
+            let can_attach = self.sidecar_valid
+                && self.sidecar_snap_gen == self.disk_gen
+                && self.sidecar_root == self.disk_gen;
+            n.lidx_attached = can_attach;
+            if can_attach {
+                n.lidx_snap_gen = self.sidecar_snap_gen;
+                n.lidx_bound_root = self.disk_gen;
+                n.lidx_max_pid = self.max_live_pid();
+                n.lidx_dir = self.sidecar_dir;
+            }
+            n.retired_mask = 0;
+            n.crashed = false;
+            out.push(n);
+            return out;
+        }
+
+        // ReaderBegin / ReaderEnd
+        if self.ckpt_phase == V7CkptPhase::Idle && !self.reader.active {
+            let mut n = *self;
+            n.reader = PinnedReader {
+                active: true,
+                snap_gen: self.disk_gen,
+                snap_owner_gen: self.disk_owner_gen,
+                snap_pid: self.live_pid,
+                snap_lidx_attached: self.lidx_attached,
+                snap_lidx_snap_gen: self.lidx_snap_gen,
+                snap_lidx_bound_root: self.lidx_bound_root,
+                snap_lidx_dir: self.lidx_dir,
+                snap_retired_mask: self.retired_mask,
+            };
+            out.push(n);
+        }
+        if self.reader.active {
+            let mut n = *self;
+            n.reader = Self::idle_reader();
+            out.push(n);
+        }
+
+        match self.ckpt_phase {
+            V7CkptPhase::Idle => {
+                // OverlayWrite & OverlayWipeAndRecreate
+                if self.disk_gen < Self::MAX_GEN {
+                    for b in 0..2 {
+                        if (self.ov_dirty_mask & (1u8 << b)) == 0 {
+                            for v in 0..=2u8 {
+                                let mut n = *self;
+                                n.ov_dirty_mask |= 1u8 << b;
+                                n.ov_vals[b] = v;
+                                out.push(n);
+                            }
+                        }
+                        if !self.ov_wiped {
+                            for v in 0..=1u8 {
+                                let mut n = *self;
+                                n.ov_wiped = true;
+                                n.ov_owner_gen = self.disk_owner_gen + 1;
+                                n.ov_dirty_mask = 1u8 << b;
+                                n.ov_vals = [0, 0];
+                                n.ov_vals[b] = v;
+                                out.push(n);
+                            }
+                        }
+                    }
+                }
+
+                // RollbackOverlay
+                if self.ov_wiped || self.ov_dirty_mask != 0 {
+                    let mut n = *self;
+                    n.ov_wiped = false;
+                    n.ov_owner_gen = 0;
+                    n.ov_dirty_mask = 0;
+                    n.ov_vals = [0, 0];
+                    out.push(n);
+                }
+
+                // CachePopulate
+                if self.cache_seqlock == 2 * self.disk_gen {
+                    for b in 0..2 {
+                        if !self.cache_entry[b].present
+                            || self.cache_entry[b].owner_gen != self.disk_owner_gen
+                        {
+                            let mut n = *self;
+                            n.cache_entry[b] = CachedBucket {
+                                present: true,
+                                owner_gen: self.disk_owner_gen,
+                                val: self.canonical_val(self.live_pid[b], self.disk_owner_gen),
+                            };
+                            out.push(n);
+                        }
+                    }
+                }
+
+                // RebuildAndAttachLidx (in-memory only!)
+                if !self.lidx_attached {
+                    let mut n = *self;
+                    n.lidx_attached = true;
+                    n.lidx_snap_gen = self.disk_gen;
+                    n.lidx_bound_root = self.disk_gen;
+                    n.lidx_max_pid = self.max_live_pid();
+                    n.lidx_dir = [
+                        DirEntry {
+                            pid: self.live_pid[0],
+                            birth_gen: self.page(self.live_pid[0]).birth_gen,
+                        },
+                        DirEntry {
+                            pid: self.live_pid[1],
+                            birth_gen: self.page(self.live_pid[1]).birth_gen,
+                        },
+                    ];
+                    n.retired_mask = 0;
+                    out.push(n);
+                }
+
+                // SaveLidxSidecar (separate atomic persistence!)
+                if self.lidx_attached
+                    && self.retired_mask == 0
+                    && (!self.sidecar_valid
+                        || self.sidecar_snap_gen != self.lidx_snap_gen
+                        || self.sidecar_root != self.lidx_bound_root)
+                {
+                    let mut n = *self;
+                    n.sidecar_valid = true;
+                    n.sidecar_snap_gen = self.lidx_snap_gen;
+                    n.sidecar_root = self.lidx_bound_root;
+                    n.sidecar_dir = self.lidx_dir;
+                    out.push(n);
+                }
+
+                // CkptBegin
+                let free_mask = self.free_pid_mask();
+                if self.disk_gen < Self::MAX_GEN
+                    && (self.ov_wiped || self.ov_dirty_mask != 0)
+                    && self.ov_dirty_mask.count_ones() <= free_mask.count_ones()
+                {
+                    let mut n = *self;
+                    n.cache_seqlock = 2 * self.disk_gen + 1;
+                    n.ckpt_phase = V7CkptPhase::SeqlockOdd;
+                    out.push(n);
+                }
+
+                // CompactAndTruncate
+                if self.disk_gen < Self::MAX_GEN
+                    && !self.ov_wiped
+                    && self.ov_dirty_mask == 0
+                    && free_mask.count_ones() >= 2
+                {
+                    let mut n = *self;
+                    let new_gen = self.disk_gen + 1;
+                    let p1 = Self::min_free_pid(free_mask);
+                    let p2 = Self::min_free_pid(free_mask & !(1u8 << p1));
+                    let mut pg1 = self.page(self.live_pid[0]);
+                    pg1.birth_gen = new_gen;
+                    let mut pg2 = self.page(self.live_pid[1]);
+                    pg2.birth_gen = new_gen;
+                    n.disk_page[(p1 - 1) as usize] = pg1;
+                    n.disk_page[(p2 - 1) as usize] = pg2;
+                    n.disk_gen = new_gen;
+                    n.live_pid = [p1, p2];
+                    n.lidx_attached = false;
+                    n.lidx_snap_gen = 0;
+                    n.lidx_bound_root = 0;
+                    n.lidx_max_pid = 0;
+                    n.lidx_dir = Self::init_dir();
+                    n.retired_mask = 0;
+                    n.prev_epoch_valid_for = self.disk_gen as i8;
+                    n.prev_epoch_wiped = false;
+                    n.prev_epoch_dirty_mask = 0;
+                    n.cache_seqlock = 2 * new_gen;
+                    out.push(n);
+                }
+            }
+            V7CkptPhase::SeqlockOdd => {
+                // CkptAdvanceCache (advances cache BEFORE diskGen descriptor publishes!)
+                let mut n = *self;
+                n.prev_epoch_valid_for = self.disk_gen as i8;
+                n.prev_epoch_wiped = self.ov_wiped;
+                n.prev_epoch_dirty_mask = self.ov_dirty_mask;
+                for b in 0..2 {
+                    if self.ov_wiped || (self.ov_dirty_mask & (1u8 << b)) != 0 {
+                        n.cache_entry[b] = CachedBucket {
+                            present: false,
+                            owner_gen: 0,
+                            val: 0,
+                        };
+                    }
+                }
+                n.cache_seqlock = 2 * (self.disk_gen + 1);
+                n.ckpt_phase = V7CkptPhase::CacheAdvanced;
+                out.push(n);
+            }
+            V7CkptPhase::CacheAdvanced => {
+                // CkptPublishDisk
+                let mut n = *self;
+                let new_gen = self.disk_gen + 1;
+                let new_owner = if self.ov_wiped {
+                    self.ov_owner_gen
+                } else {
+                    self.disk_owner_gen
+                };
+                let free_mask = self.free_pid_mask();
+                let mut rem = free_mask;
+                let mut next_retired = self.retired_mask;
+                for b in 0..2 {
+                    if (self.ov_dirty_mask & (1u8 << b)) != 0 {
+                        let old_pid = self.live_pid[b];
+                        if old_pid <= self.lidx_max_pid {
+                            next_retired |= 1u8 << old_pid;
+                        }
+                        let new_pid = Self::min_free_pid(rem);
+                        rem &= !(1u8 << new_pid);
+                        let spans = self.ov_vals[b] == 2;
+                        n.live_pid[b] = new_pid;
+                        n.disk_page[(new_pid - 1) as usize] = PhysicalLeafPage {
+                            birth_gen: new_gen,
+                            row_gen: new_owner,
+                            val: self.ov_vals[b],
+                            has_footer: !spans,
+                            footer_gen: if !spans { new_owner } else { 0 },
+                            footer_val: if !spans { self.ov_vals[b] } else { 0 },
+                            spans_two_leaves: spans,
+                        };
+                    }
+                }
+                let keep_lidx =
+                    self.lidx_attached && next_retired.count_ones() <= Self::MAX_RETIRED;
+                n.disk_gen = new_gen;
+                n.disk_owner_gen = new_owner;
+                n.lidx_attached = keep_lidx;
+                if keep_lidx {
+                    n.lidx_bound_root = new_gen;
+                    n.retired_mask = next_retired;
+                } else {
+                    n.lidx_snap_gen = 0;
+                    n.lidx_bound_root = 0;
+                    n.lidx_max_pid = 0;
+                    n.lidx_dir = Self::init_dir();
+                    n.retired_mask = 0;
+                }
+                n.ov_wiped = false;
+                n.ov_owner_gen = 0;
+                n.ov_dirty_mask = 0;
+                n.ov_vals = [0, 0];
+                n.ckpt_phase = V7CkptPhase::Idle;
+                out.push(n);
+            }
+        }
+
+        // PowerCut(corruptSidecar)
+        for corrupt in [false, true] {
+            if corrupt && !self.sidecar_valid {
+                continue;
+            }
+            let mut n = *self;
+            n.crashed = true;
+            n.lidx_attached = false;
+            n.lidx_snap_gen = 0;
+            n.lidx_bound_root = 0;
+            n.lidx_max_pid = 0;
+            n.lidx_dir = Self::init_dir();
+            n.retired_mask = 0;
+            if corrupt {
+                n.sidecar_valid = false;
+                n.sidecar_snap_gen = 0;
+                n.sidecar_root = 0;
+                n.sidecar_dir = Self::init_dir();
+            }
+            n.ov_wiped = false;
+            n.ov_owner_gen = 0;
+            n.ov_dirty_mask = 0;
+            n.ov_vals = [0, 0];
+            n.cache_seqlock = 2 * self.disk_gen;
+            n.cache_entry = Self::empty_cache();
+            n.prev_epoch_valid_for = -1;
+            n.prev_epoch_wiped = false;
+            n.prev_epoch_dirty_mask = 0;
+            n.ckpt_phase = V7CkptPhase::Idle;
+            n.reader = Self::idle_reader();
+            out.push(n);
+        }
+
+        out
+    }
+}
+
+#[test]
+fn tla_exhaustive_bfs_leaf_dir_and_v7_footer_coherence() {
+    let init = LeafDirV7State::init();
+    let mut visited: HashSet<LeafDirV7State> = HashSet::new();
+    let mut queue: VecDeque<LeafDirV7State> = VecDeque::new();
+    let mut edges: Vec<(LeafDirV7State, Vec<LeafDirV7State>)> = Vec::new();
+    visited.insert(init);
+    queue.push_back(init);
+
+    let mut retired_states = 0usize;
+    let mut cache_advanced_window_states = 0usize;
+    let mut recycled_page_states = 0usize;
+    let mut multi_leaf_no_footer_states = 0usize;
+    let mut wipe_footer_states = 0usize;
+
+    while let Some(st) = queue.pop_front() {
+        st.check_invariants();
+        if st.lidx_attached && st.retired_mask != 0 {
+            retired_states += 1;
+        }
+        if st.ckpt_phase == V7CkptPhase::CacheAdvanced {
+            cache_advanced_window_states += 1;
+        }
+        if st.disk_page.iter().any(|p| p.birth_gen >= 2) {
+            recycled_page_states += 1;
+        }
+        if st.disk_page.iter().any(|p| p.spans_two_leaves && !p.has_footer) {
+            multi_leaf_no_footer_states += 1;
+        }
+        if st.page(st.live_pid[0]).footer_gen < st.disk_owner_gen
+            || st.page(st.live_pid[1]).footer_gen < st.disk_owner_gen
+        {
+            wipe_footer_states += 1;
+        }
+        let nexts = st.successors();
+        assert!(!nexts.is_empty(), "deadlock in LeafDirV7State: {st:?}");
+        for &nxt in &nexts {
+            if visited.insert(nxt) {
+                queue.push_back(nxt);
+            }
+        }
+        edges.push((st, nexts));
+    }
+
+    assert_always_eventually_good(
+        &edges,
+        |s| !s.crashed && s.ckpt_phase == V7CkptPhase::Idle && s.cache_seqlock == 2 * s.disk_gen,
+        "LeafDirAndV7FooterCoherence (AlwaysEventuallyQuiescent)",
+    );
+    // Exact 1-to-1 state-space equivalence with TLC (`376,546` distinct states)!
+    assert_eq!(
+        visited.len(),
+        376_546,
+        "Rust BFS state count diverged from TLC (expected 376,546)"
+    );
+    assert!(retired_states > 1_000, "retired_states={retired_states}");
+    assert!(
+        cache_advanced_window_states > 1_000,
+        "cache_advanced_window_states={cache_advanced_window_states}"
+    );
+    assert!(
+        recycled_page_states > 1_000,
+        "recycled_page_states={recycled_page_states}"
+    );
+    assert!(
+        multi_leaf_no_footer_states > 1_000,
+        "multi_leaf_no_footer_states={multi_leaf_no_footer_states}"
+    );
+    assert!(
+        wipe_footer_states > 1_000,
+        "wipe_footer_states={wipe_footer_states}"
+    );
+}

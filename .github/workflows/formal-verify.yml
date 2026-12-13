@@ -44,7 +44,7 @@ jobs:
         run: ./target/release/ethrexdb-sim --seeds 40 --steps 80 --async-ckpt --format all --quiet
 
   tla-tlc-model-check:
-    name: TLA+ TLC Formal Model Checking (All 6 Specs)
+    name: TLA+ TLC Formal Model Checking (All 7 Specs)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -2211,9 +2211,9 @@ impl LeafDirV7State {
                 n.prev_epoch_valid_for = self.disk_gen as i8;
                 n.prev_epoch_wiped = self.ov_wiped;
                 n.prev_epoch_dirty_mask = self.ov_dirty_mask;
-                for b in 0..2 {
+                for (b, entry) in n.cache_entry.iter_mut().enumerate() {
                     if self.ov_wiped || (self.ov_dirty_mask & (1u8 << b)) != 0 {
-                        n.cache_entry[b] = CachedBucket {
+                        *entry = CachedBucket {
                             present: false,
                             owner_gen: 0,
                             val: 0,

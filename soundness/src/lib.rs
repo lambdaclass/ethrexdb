@@ -1911,12 +1911,44 @@ pub mod drift_guard_core {
         let sess_body = extract_fn_body(&db_src, "pub fn begin_v2_block_session(", "src/db.rs")?;
         find_anchor(
             &sess_body,
-            "self.begin_read_inner(At::BlockHash(parent.hash), false)",
+            "Self::begin_v2_block_session_with_handle(",
             "Database::begin_v2_block_session",
         )?;
-        if sess_body.contains("self.begin_read(") {
+        if sess_body.contains(".begin_read(") {
             return Err(
-                "Database::begin_v2_block_session must NOT call externally counted self.begin_read("
+                "Database::begin_v2_block_session must NOT call externally counted begin_read("
+                    .into(),
+            );
+        }
+        let owned_body = extract_fn_body(
+            &db_src,
+            "pub fn begin_v2_block_session_owned(",
+            "src/db.rs",
+        )?;
+        find_anchor(
+            &owned_body,
+            "Self::begin_v2_block_session_with_handle(",
+            "Database::begin_v2_block_session_owned",
+        )?;
+        if owned_body.contains(".begin_read(") {
+            return Err(
+                "Database::begin_v2_block_session_owned must NOT call externally counted begin_read("
+                    .into(),
+            );
+        }
+        let helper_body = extract_fn_body(
+            &db_src,
+            "fn begin_v2_block_session_with_handle<",
+            "src/db.rs",
+        )?;
+        find_anchor(
+            &helper_body,
+            "db.begin_read_inner(At::BlockHash(parent.hash), false)",
+            "Database::begin_v2_block_session_with_handle",
+        )?;
+        if helper_body.contains("db.begin_read(") {
+            return Err(
+                "Database::begin_v2_block_session_with_handle must NOT call externally counted db.begin_read("
                     .into(),
             );
         }

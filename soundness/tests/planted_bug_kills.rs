@@ -1263,8 +1263,8 @@ const MAIN_CFG: M58Config = M58Config {
         "PLANTED BUG 1J (adapter begin_read regression) SURVIVED!"
     );
     let mut_1j_sess = db_src.replace(
-        "self.begin_read_inner(At::BlockHash(parent.hash), false)",
-        "self.begin_read(At::BlockHash(parent.hash))",
+        "db.begin_read_inner(At::BlockHash(parent.hash), false)",
+        "db.begin_read(At::BlockHash(parent.hash))",
     );
     assert!(
         check_internal_uncounted_reads(&mut_1j_sess, &adapter_src).is_err(),

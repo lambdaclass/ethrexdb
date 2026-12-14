@@ -1911,6 +1911,15 @@ struct DbInner {
     total_checkpoints: AtomicU64,
     allocator_reused_pages: AtomicU64,
     last_metrics: Mutex<MutationMetrics>,
+    #[cfg(feature = "soundness-test-hooks")]
+    soundness_ckpt_in_flight_len: AtomicUsize,
+    #[cfg(feature = "soundness-test-hooks")]
+    soundness_active_readers: Arc<AtomicUsize>,
+    #[cfg(feature = "soundness-test-hooks")]
+    soundness_pre_ckpt_capture_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(feature = "soundness-test-hooks")]
+    soundness_post_precompute_lidx_hook:
+        Mutex<Option<Arc<dyn Fn((u64, u64, PageRef, u64, usize, usize)) + Send + Sync>>>,
 }
 
 /// Fire-and-forget message waking the `spawned` background checkpoint & compaction actor.
@@ -2887,6 +2896,24 @@ impl DbInner {
                 &flat_new_leaf_spans,
             )
         });
+        #[cfg(feature = "soundness-test-hooks")]
+        if let Some(ref pld) = precomputed_lidx {
+            let hook = self
+                .soundness_post_precompute_lidx_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(h) = hook {
+                h((
+                    pld.dir.snapshot_gen(),
+                    pld.bound_disk_gen(),
+                    pld.bound_physical_root(),
+                    pld.dir.max_page_id(),
+                    pld.retired.len(),
+                    pld.delta_span_count(),
+                ));
+            }
+        }
         let lidx_changed = {
             let _pub_guard = self.lock_pub()?;
             let mut coord = self.lock_coord()?;
@@ -2913,6 +2940,9 @@ impl DbInner {
                 prev_lidx.as_ref(),
                 precomputed_lidx,
             );
+            #[cfg(feature = "soundness-test-hooks")]
+            self.soundness_ckpt_in_flight_len
+                .store(0, Ordering::Release);
             let changed = self.cache.set_lidx_desired(has_lidx);
             if coord.pending_sync_auto_seal.is_none() {
                 coord.last_error = None;
@@ -2990,6 +3020,17 @@ impl DbInner {
 
             // Execute checkpoint under checkpoint_lock, capturing sealed prefix through the
             // newest requested target under brief pub_lock -> coord_lock.
+            #[cfg(feature = "soundness-test-hooks")]
+            {
+                let hook = self
+                    .soundness_pre_ckpt_capture_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(h) = hook {
+                    h();
+                }
+            }
             let attempt_res: Option<(Result<Durable>, bool, HashSet<H256>)> = {
                 match self.lock_ckpt() {
                     Err(e) => Some((Err(e), true, HashSet::new())),
@@ -3010,6 +3051,9 @@ impl DbInner {
                                 self.ring.snapshot_sealed_through(latest_target)
                             };
                             sealed_opt.map(|(base_disk, sealed_overlays)| {
+                                #[cfg(feature = "soundness-test-hooks")]
+                                self.soundness_ckpt_in_flight_len
+                                    .store(sealed_overlays.len(), Ordering::Release);
                                 let captured: HashSet<H256> =
                                     sealed_overlays.iter().map(|o| o.block.hash).collect();
                                 let res = self.run_durable_checkpoint_locked(
@@ -3030,6 +3074,9 @@ impl DbInner {
             {
                 let mut coord = self.coord_lock.lock().unwrap_or_else(|e| e.into_inner());
                 coord.in_flight = false;
+                #[cfg(feature = "soundness-test-hooks")]
+                self.soundness_ckpt_in_flight_len
+                    .store(0, Ordering::Release);
                 match attempt_res {
                     None => {
                         if coord.requested_sealed_hash == Some(target_hash) {
@@ -3512,6 +3559,14 @@ impl Database {
             total_checkpoints: AtomicU64::new(0),
             allocator_reused_pages: AtomicU64::new(initial_reused),
             last_metrics: Mutex::new(initial_metrics),
+            #[cfg(feature = "soundness-test-hooks")]
+            soundness_ckpt_in_flight_len: AtomicUsize::new(0),
+            #[cfg(feature = "soundness-test-hooks")]
+            soundness_active_readers: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "soundness-test-hooks")]
+            soundness_pre_ckpt_capture_hook: Mutex::new(None),
+            #[cfg(feature = "soundness-test-hooks")]
+            soundness_post_precompute_lidx_hook: Mutex::new(None),
         });
 
         let ckpt_actor = if config.async_checkpoint {
@@ -5221,7 +5276,42 @@ impl Database {
     }
 
     /// Lock-free read snapshot acquisition.
+    #[cfg(not(feature = "soundness-test-hooks"))]
     pub fn begin_read(&self, at: At) -> Result<ReadSnapshot> {
+        self.begin_read_core(at)
+    }
+
+    /// Lock-free read snapshot acquisition.
+    #[cfg(feature = "soundness-test-hooks")]
+    pub fn begin_read(&self, at: At) -> Result<ReadSnapshot> {
+        self.begin_read_inner(at, true)
+    }
+
+    #[cfg(not(feature = "soundness-test-hooks"))]
+    #[inline(always)]
+    pub(crate) fn begin_read_inner(
+        &self,
+        at: At,
+        _count_external_reader: bool,
+    ) -> Result<ReadSnapshot> {
+        self.begin_read(at)
+    }
+
+    #[cfg(feature = "soundness-test-hooks")]
+    pub(crate) fn begin_read_inner(
+        &self,
+        at: At,
+        count_external_reader: bool,
+    ) -> Result<ReadSnapshot> {
+        self.begin_read_core(at, count_external_reader)
+    }
+
+    #[inline(always)]
+    fn begin_read_core(
+        &self,
+        at: At,
+        #[cfg(feature = "soundness-test-hooks")] count_external_reader: bool,
+    ) -> Result<ReadSnapshot> {
         let published = self.inner.ring.load();
         let overlay_end = match at {
             At::Head => published.tip,
@@ -5274,6 +5364,14 @@ impl Database {
             v2_pool: self.inner.v2_pool.as_ref().map(Arc::downgrade),
             format_major: self.inner.format_major,
             _lease: Arc::clone(&self.inner.lease),
+            #[cfg(feature = "soundness-test-hooks")]
+            _soundness_reader_guard: if count_external_reader {
+                Some(SoundnessReaderGuard::new(
+                    &self.inner.soundness_active_readers,
+                ))
+            } else {
+                None
+            },
         })
     }
 
@@ -6132,6 +6230,8 @@ impl Database {
                         v2_pool: self.inner.v2_pool.as_ref().map(Arc::downgrade),
                         format_major: self.inner.format_major,
                         _lease: Arc::clone(&self.inner.lease),
+                        #[cfg(feature = "soundness-test-hooks")]
+                        _soundness_reader_guard: None,
                     };
                     (Some((head, snap)), None)
                 }
@@ -6235,7 +6335,7 @@ impl Database {
                 "V2BlockCommitSession requires a Format v2+ database".into(),
             )));
         };
-        let mut snap = db.begin_read(At::BlockHash(parent.hash))?;
+        let mut snap = db.begin_read_inner(At::BlockHash(parent.hash), false)?;
         if snap.block() != parent {
             return Err(DbError::ParentMismatch {
                 expected: Box::new(snap.block()),
@@ -6516,6 +6616,8 @@ impl Database {
                         v2_pool: self.inner.v2_pool.as_ref().map(Arc::downgrade),
                         format_major: self.inner.format_major,
                         _lease: Arc::clone(&self.inner.lease),
+                        #[cfg(feature = "soundness-test-hooks")]
+                        _soundness_reader_guard: None,
                     };
                     (Some((head, snap)), None)
                 }
@@ -7960,7 +8062,7 @@ impl Database {
 
         let io_before = self.inner.store.stats().read_pages_completed;
 
-        let mut snap = self.begin_read(At::Head)?;
+        let mut snap = self.begin_read_inner(At::Head, false)?;
 
         // Ensure `v2_anchor_cache` (and `V2DeepAnchorCache`) is initialized on Format v2–v5 so
         // pre-warming populates `V2DeepAnchorCache` even before the first `begin_v2_block_session`!
@@ -8271,7 +8373,7 @@ impl Database {
         }
 
         let io_before = self.inner.store.stats().read_pages_completed;
-        let Ok(mut snap) = self.begin_read(At::Head) else {
+        let Ok(mut snap) = self.begin_read_inner(At::Head, false) else {
             return PrewarmStats::default();
         };
         let anchor_cache = match snap.v2_anchors.clone() {
@@ -8859,6 +8961,104 @@ impl Database {
     pub fn active_overlay_count(&self) -> usize {
         self.inner.ring.load().tip
     }
+
+    /// Observe live `(ckpt_in_flight_overlay_count, active_external_reader_snapshots)` directly
+    /// from runtime state (compiled ONLY under opt-in `soundness-test-hooks` feature).
+    #[cfg(feature = "soundness-test-hooks")]
+    pub fn soundness_runtime_counters(&self) -> (usize, usize) {
+        (
+            self.inner
+                .soundness_ckpt_in_flight_len
+                .load(Ordering::Acquire),
+            self.inner.soundness_active_readers.load(Ordering::Acquire),
+        )
+    }
+
+    /// Install an optional deterministic rendezvous hook invoked in `CheckpointActor` immediately
+    /// before capturing the sealed prefix (compiled ONLY under `soundness-test-hooks`).
+    #[cfg(feature = "soundness-test-hooks")]
+    pub fn set_soundness_pre_ckpt_capture_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .inner
+            .soundness_pre_ckpt_capture_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// Install an optional deterministic rendezvous hook invoked in `CheckpointActor` immediately
+    /// after `precomputed_lidx` is built and BEFORE acquiring `pub_lock`, receiving the real
+    /// `(snap_gen, bound_gen, bound_root, max_page_id, retired_leaves, delta_spans)` metadata (`soundness-test-hooks`).
+    #[cfg(feature = "soundness-test-hooks")]
+    pub fn set_soundness_post_precompute_lidx_hook(
+        &self,
+        hook: Option<Arc<dyn Fn((u64, u64, PageRef, u64, usize, usize)) + Send + Sync>>,
+    ) {
+        *self
+            .inner
+            .soundness_post_precompute_lidx_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// Clone and republish the currently attached `PublishedLeafDir` into a distinct `Arc` with
+    /// identical `(bound_disk_gen, bound_physical_root, snap_gen)` under `pub_lock`
+    /// (`soundness-test-hooks` only; exercises the `(Some(cur_pld), Some(exp_pld))` `Arc::ptr_eq`
+    /// guard in `ReorgRing::rebase_after_checkpoint`).
+    #[cfg(feature = "soundness-test-hooks")]
+    pub fn soundness_republish_cloned_lidx(&self) -> bool {
+        let Ok(_pub_guard) = self.inner.lock_pub() else {
+            return false;
+        };
+        let cur = self.inner.ring.load();
+        let Some(pld) = cur.lidx.as_ref() else {
+            return false;
+        };
+        let cloned = Arc::new((**pld).clone());
+        self.inner.ring.set_leaf_dir(Some(cloned));
+        true
+    }
+
+    /// Return all `(block_hash, durable_receipt_block)` entries currently retained in
+    /// `WorkerCoord::durable_blocks` (`soundness-test-hooks` only; keyed by each promoted block's
+    /// actual `H256` — including intermediate batch-promoted blocks whose `Durable` value carries
+    /// the batch tip's `BlockId`!).
+    #[cfg(feature = "soundness-test-hooks")]
+    pub fn soundness_durable_history(&self) -> Vec<(H256, BlockId)> {
+        let Ok(coord) = self.inner.lock_coord() else {
+            return Vec::new();
+        };
+        coord
+            .durable_blocks
+            .iter()
+            .map(|(&h, d)| (h, d.block))
+            .collect()
+    }
+}
+
+#[cfg(feature = "soundness-test-hooks")]
+struct SoundnessReaderGuard(Arc<AtomicUsize>);
+
+#[cfg(feature = "soundness-test-hooks")]
+impl SoundnessReaderGuard {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+#[cfg(feature = "soundness-test-hooks")]
+impl Clone for SoundnessReaderGuard {
+    fn clone(&self) -> Self {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(&self.0))
+    }
+}
+
+#[cfg(feature = "soundness-test-hooks")]
+impl Drop for SoundnessReaderGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Immutable point-in-time read snapshot owning its `DiskVersion`, overlay slice, and store lease.
@@ -8881,6 +9081,8 @@ pub struct ReadSnapshot {
     v2_pool: Option<Weak<V2WorkerPool>>,
     format_major: u16,
     _lease: Arc<StoreLease>,
+    #[cfg(feature = "soundness-test-hooks")]
+    _soundness_reader_guard: Option<SoundnessReaderGuard>,
 }
 
 impl ReadSnapshot {
@@ -9039,6 +9241,87 @@ impl ReadSnapshot {
     #[inline]
     pub fn disk_generation(&self) -> u64 {
         self.published.disk.generation
+    }
+
+    /// Borrow the MVCC-consistent `PublishedLeafDir` (Base `.lidx` + `RetiredLeafSet` + M58
+    /// `DeltaLeafOverlay`) attached to this pinned snapshot, if any.
+    #[inline]
+    pub fn published_lidx(&self) -> Option<&Arc<PublishedLeafDir>> {
+        self.published.lidx.as_ref()
+    }
+
+    /// Snapshot the durable head `(disk_gen, durable_block, physical_root, merkle_root, next_id)`,
+    /// active pinned overlay `(parent, block)` chain, and `rollback_floor` from ONE MVCC boundary.
+    #[allow(clippy::type_complexity)]
+    pub fn ring_snapshot_info(
+        &self,
+    ) -> (u64, BlockId, PageRef, PageRef, u64, Vec<(BlockId, BlockId)>, usize) {
+        let disk = &self.published.disk;
+        let chain = self
+            .overlays()
+            .iter()
+            .map(|o| (o.parent, o.block))
+            .collect();
+        let floor = if self.overlay_end == self.published.tip {
+            self.published.rollback_floor
+        } else {
+            self.published.rollback_floor.min(self.overlay_end)
+        };
+        (
+            disk.generation,
+            disk.block,
+            disk.physical_root,
+            disk.merkle_root,
+            disk.next_id,
+            chain,
+            floor,
+        )
+    }
+
+    /// Exhaustively visit every live reachable `(AccountHash, AccountState)` visible at this
+    /// pinned MVCC snapshot (merging durable disk pages and pinned overlays coherently in
+    /// `O(overlay_accounts)` memory, resolving overlay replacements and `SELFDESTRUCT` deletions).
+    pub fn visit_live_accounts<F>(&self, mut on_account: F) -> Result<()>
+    where
+        F: FnMut(AccountHash, AccountState) -> Result<()>,
+    {
+        let mut overlay_accounts: HashMap<AccountHash, Option<AccountState>, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher);
+        for layer in self.overlays() {
+            for (&acct, row_opt) in &layer.accounts {
+                overlay_accounts.insert(acct, row_opt.map(|r| r.account));
+            }
+        }
+        let disk = &self.published.disk;
+        let is_v6 = self.is_format_v6();
+        tree::visit_all_entries_streaming(
+            disk.physical_root,
+            disk.next_id,
+            self.store.as_ref(),
+            |key, val| -> Result<()> {
+                if key.tag == KeyTag::FlatAccount {
+                    let acct = AccountHash(
+                        key.path
+                            .prefix_h256()
+                            .expect("64-nibble flat account hash"),
+                    );
+                    if !overlay_accounts.contains_key(&acct) {
+                        let (row, _) = FlatAccountRow::decode_for_format(val, is_v6)?;
+                        on_account(acct, row.account)?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let mut live_overlay: Vec<(AccountHash, AccountState)> = overlay_accounts
+            .into_iter()
+            .filter_map(|(acct, st_opt)| st_opt.map(|st| (acct, st)))
+            .collect();
+        live_overlay.sort_unstable_by_key(|(acct, _)| *acct);
+        for (acct, st) in live_overlay {
+            on_account(acct, st)?;
+        }
+        Ok(())
     }
 
     /// Lookup a single flat account state.

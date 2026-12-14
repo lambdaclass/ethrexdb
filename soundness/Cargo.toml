@@ -1,0 +1,13 @@
+[package]
+name = "ethrexdb-soundness"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Standalone S0 aerospace verification suite for ethrexdb (zero production binary overhead)"
+
+[dependencies]
+crc32c = "0.6"
+ethrexdb = { path = "..", features = ["soundness-test-hooks"] }
+spawned-concurrency = { version = "=0.9.1", default-features = false, features = ["threads"] }
+tempfile = "3"
+tiny-keccak = { version = "2", features = ["keccak"] }

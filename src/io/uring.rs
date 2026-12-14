@@ -488,6 +488,7 @@ pub struct IoUringDirectStore {
     queue_depth: usize,
     logical_len: AtomicU64,
     prealloc_len: AtomicU64,
+    len_lock: Mutex<()>,
     metadata_dirty: AtomicBool,
     instance_id: u64,
     telemetry: IoTelemetry,
@@ -718,6 +719,7 @@ impl IoUringDirectStore {
             queue_depth: depth,
             logical_len: AtomicU64::new(cur_len),
             prealloc_len: AtomicU64::new(cur_len),
+            len_lock: Mutex::new(()),
             metadata_dirty: AtomicBool::new(true),
             instance_id: next_instance_id(),
             telemetry: IoTelemetry::default(),
@@ -2111,9 +2113,18 @@ impl PageStore for IoUringDirectStore {
 
     fn ensure_len(&self, pages: u64) -> Result<(), IoError> {
         let target = page_offset(pages)?;
+        if target <= self.logical_len.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let _mut_guard = self.inflight.begin_mutation();
         let prev = self.logical_len.load(Ordering::Acquire);
-        ensure_file_len_preallocated(&self.file, target, &self.logical_len, &self.prealloc_len)?;
+        ensure_file_len_preallocated(
+            &self.file,
+            target,
+            &self.logical_len,
+            &self.prealloc_len,
+            &self.len_lock,
+        )?;
         if target > prev {
             self.metadata_dirty.store(true, Ordering::Release);
         }
@@ -2122,6 +2133,7 @@ impl PageStore for IoUringDirectStore {
 
     fn truncate_len(&self, pages: u64) -> Result<(), IoError> {
         let target = page_offset(pages)?;
+        let _guard = self.len_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cur = self.file.metadata()?.len();
         if cur > target {
             let _mut_guard = self.inflight.begin_mutation();

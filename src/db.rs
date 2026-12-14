@@ -24,9 +24,10 @@ use crate::alloc::{
     AllocError, AuditReport, EpochAllocator, audit_partition, audit_partition_with_stats,
 };
 use crate::bulk::{
-    BulkConfig, BulkError, BulkLoadStats, BulkRecord, bulk_load_into_store,
+    BulkConfig, BulkError, BulkLoadStats, BulkRecord, BulkShardOutputV6, bulk_load_into_store,
     bulk_load_v3_into_store, bulk_load_v4_dual_into_store, bulk_load_v5_dual_into_store,
-    bulk_load_v6_dual_into_store,
+    bulk_load_v6_dual_into_store, bulk_load_v6_shard_into_store, stitch_v6_sharded_fanouts,
+    validate_shard_ranges,
 };
 use crate::cache::{CacheKey, CacheStats, FastBuildHasher, PageFramePoolStats, S3FifoPageCache};
 use crate::codec::{
@@ -4341,6 +4342,263 @@ impl Database {
                 actual: state_root,
             }));
         }
+
+        Self::finalize_dual_bulk_load(
+            store,
+            config,
+            lease,
+            block_number,
+            block_hash,
+            state_root,
+            built,
+            level3,
+            FORMAT_MAJOR_V6,
+        )
+    }
+
+    /// Sharded parallel bounded-memory streaming bulk loader for Format v6 (`FORMAT_MAJOR_V6 = 6`).
+    ///
+    /// Partitions the 256 first-byte `FanOutPage` buckets into disjoint contiguous ranges
+    /// `shard_ranges` (typically [`crate::bulk::SHARD_RANGES_16`], `16` shards of `16` buckets
+    /// each) and builds every shard in parallel inside `std::thread::scope` using up to
+    /// `bulk_config.workers.clamp(1, 16)` worker threads.
+    ///
+    /// Each worker invokes `open_shard(shard_idx, bucket_lo, bucket_hi)` locally (so per-shard
+    /// account iterators and slot openers need NOT be `Send` or `Sync`), builds identical Format v6
+    /// `DataV5` / columnar storage / co-located anchor / `BranchV3` pages directly into the shared
+    /// `PageStore` using lock-free batched contiguous `PageId` reservation (zero wasted pages,
+    /// zero free pages, zero second file copy), and returns its `D = 3` state anchors and per-bucket
+    /// subtree roots.
+    ///
+    /// The main thread combines all `4,096` `D = 3` summaries into the canonical Yellow Paper
+    /// `state_root`, fails closed with [`BulkError::StateRootMismatch`] BEFORE writing the root
+    /// `FanOutPage`s or `RootPage` slot 0 if `expected_state_root` does not match, then writes the
+    /// two root `FanOutPage`s and installs `RootPage` slot 0 atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bulk_load_v6_sharded_parallel<F, I, O, S, E>(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        expected_state_root: Option<H256>,
+        bulk_config: BulkConfig,
+        shard_ranges: &[(u8, u8)],
+        open_shard: F,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        F: Fn(usize, u8, u8) -> std::result::Result<(I, O), E> + Sync,
+        I: IntoIterator<Item = std::result::Result<(AccountHash, AccountState), E>>,
+        O: FnMut(AccountHash) -> std::result::Result<S, E>,
+        S: Iterator<Item = std::result::Result<(SlotHash, U256), E>>,
+        BulkError: From<E>,
+    {
+        Self::bulk_load_v6_sharded_parallel_with_budgets(
+            store,
+            config,
+            block_number,
+            block_hash,
+            expected_state_root,
+            bulk_config,
+            shard_ranges,
+            open_shard,
+            DEFAULT_STORAGE_ANCHOR_MEM_BUDGET,
+            DEFAULT_BUCKET_ACCT_MEM_BUDGET,
+        )
+    }
+
+    /// Like [`Self::bulk_load_v6_sharded_parallel`], with explicit per-worker anchor and bucket
+    /// account scratch budgets (further capped so total aggregate scratch across all active
+    /// parallel workers stays strictly bounded).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bulk_load_v6_sharded_parallel_with_budgets<F, I, O, S, E>(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        expected_state_root: Option<H256>,
+        bulk_config: BulkConfig,
+        shard_ranges: &[(u8, u8)],
+        open_shard: F,
+        anchor_mem_budget: usize,
+        bucket_acct_mem_budget: usize,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        F: Fn(usize, u8, u8) -> std::result::Result<(I, O), E> + Sync,
+        I: IntoIterator<Item = std::result::Result<(AccountHash, AccountState), E>>,
+        O: FnMut(AccountHash) -> std::result::Result<S, E>,
+        S: Iterator<Item = std::result::Result<(SlotHash, U256), E>>,
+        BulkError: From<E>,
+    {
+        let lease = StoreLease::try_acquire(store.instance_id())?;
+        if store.len_bytes()? > 0 {
+            return Err(DbError::AlreadyInitialized);
+        }
+
+        bulk_config.validate()?;
+        validate_shard_ranges(shard_ranges)?;
+
+        let start = std::time::Instant::now();
+        let num_shards = shard_ranges.len();
+        let num_workers = bulk_config.workers.clamp(1, 16).min(num_shards);
+
+        // Keep aggregate scratch RAM strictly bounded across all concurrent workers
+        // (<= 256 MiB anchors + <= 256 MiB bucket accounts + <= 256 pre-encoded 4 KiB pages/worker
+        // in flat_builder and <= 64 in merkle_builder), while honoring tighter caller budgets.
+        const MAX_AGGREGATE_ANCHOR_BUDGET: usize = 256 * 1024 * 1024;
+        const MAX_AGGREGATE_BUCKET_ACCT_BUDGET: usize = 256 * 1024 * 1024;
+        let per_worker_anchor_budget = (MAX_AGGREGATE_ANCHOR_BUDGET / num_workers)
+            .min(anchor_mem_budget)
+            .max(1);
+        let per_worker_bucket_acct_budget = (MAX_AGGREGATE_BUCKET_ACCT_BUDGET / num_workers)
+            .min(bucket_acct_mem_budget)
+            .max(1);
+        let mut worker_bulk_config = bulk_config;
+        worker_bulk_config.write_batch_pages = worker_bulk_config.write_batch_pages.clamp(1, 256);
+
+        let shared_next_id = AtomicU64::new(2);
+        let next_shard_idx = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let first_err: Mutex<Option<BulkError>> = Mutex::new(None);
+        type ShardOutcome = (BulkShardOutputV6, Vec<SubtreeSummary>);
+        let shard_results: Mutex<Vec<Option<ShardOutcome>>> =
+            Mutex::new((0..num_shards).map(|_| None).collect());
+
+        struct PanicAbortGuard<'a> {
+            abort: &'a AtomicBool,
+            armed: bool,
+        }
+        impl Drop for PanicAbortGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.abort.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let store_ref = store.as_ref();
+        let open_shard_ref = &open_shard;
+
+        std::thread::scope(|scope| {
+            for _ in 0..num_workers {
+                scope.spawn(|| {
+                    let mut panic_guard = PanicAbortGuard {
+                        abort: &abort,
+                        armed: true,
+                    };
+                    while !abort.load(Ordering::Acquire) {
+                        let s = next_shard_idx.fetch_add(1, Ordering::Relaxed);
+                        if s >= num_shards {
+                            break;
+                        }
+                        let (b_lo, b_hi) = shard_ranges[s];
+                        let res = (|| -> std::result::Result<
+                            Option<(BulkShardOutputV6, Vec<SubtreeSummary>)>,
+                            BulkError,
+                        > {
+                            let (accounts_iter, open_slots) =
+                                open_shard_ref(s, b_lo, b_hi).map_err(BulkError::from)?;
+                            if abort.load(Ordering::Acquire) {
+                                return Ok(None);
+                            }
+                            let l3_len = (((b_hi as usize) - (b_lo as usize)) + 1) << 4;
+                            let local_l3 = std::rc::Rc::new(std::cell::RefCell::new(vec![
+                                SubtreeSummary::Empty;
+                                l3_len
+                            ]));
+                            let stream = V6BoundedBulkRecordStream::new_for_shard(
+                                accounts_iter.into_iter(),
+                                open_slots,
+                                std::rc::Rc::clone(&local_l3),
+                                per_worker_anchor_budget,
+                                per_worker_bucket_acct_budget,
+                                b_lo,
+                                b_hi,
+                                Some(&abort),
+                            );
+                            let Some(out) = bulk_load_v6_shard_into_store::<_, BulkError>(
+                                store_ref,
+                                0,
+                                &shared_next_id,
+                                worker_bulk_config,
+                                b_lo,
+                                b_hi,
+                                &abort,
+                                stream,
+                            )?
+                            else {
+                                return Ok(None);
+                            };
+                            let l3 = std::mem::take(&mut *local_l3.borrow_mut());
+                            Ok(Some((out, l3)))
+                        })();
+
+                        match res {
+                            Ok(Some(pair)) => {
+                                shard_results.lock().unwrap_or_else(|e| e.into_inner())[s] =
+                                    Some(pair);
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                {
+                                    let mut guard =
+                                        first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                    if guard.is_none() {
+                                        *guard = Some(err);
+                                    }
+                                }
+                                abort.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                    panic_guard.armed = false;
+                });
+            }
+        });
+
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(DbError::Bulk(err));
+        }
+
+        let completed = shard_results
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let num_buckets = 1usize << (DEFAULT_STATE_ANCHOR_DEPTH * 4);
+        let mut level3 = vec![SubtreeSummary::Empty; num_buckets];
+        let mut shard_outputs = Vec::with_capacity(num_shards);
+
+        for (s, item) in completed.into_iter().enumerate() {
+            let (out, local_l3) = item.ok_or_else(|| {
+                DbError::Bulk(BulkError::InvalidShardLayout(format!(
+                    "shard {s} did not produce a completed output"
+                )))
+            })?;
+            let l3_lo = (out.bucket_lo as usize) << 4;
+            let expected_len = (((out.bucket_hi as usize) - (out.bucket_lo as usize)) + 1) << 4;
+            debug_assert_eq!(local_l3.len(), expected_len);
+            for (offset, summary) in local_l3.into_iter().enumerate() {
+                level3[l3_lo + offset] = summary;
+            }
+            shard_outputs.push(out);
+        }
+
+        let state_root = combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &level3);
+        if let Some(expected) = expected_state_root
+            && state_root != expected
+        {
+            return Err(DbError::Bulk(BulkError::StateRootMismatch {
+                expected,
+                actual: state_root,
+            }));
+        }
+
+        let built = stitch_v6_sharded_fanouts(
+            store.as_ref(),
+            0,
+            &shared_next_id,
+            &shard_outputs,
+            start,
+        )?;
 
         Self::finalize_dual_bulk_load(
             store,
@@ -13688,11 +13946,21 @@ where
         Ok(())
     }
 
-    fn fill_next_slot(&mut self) -> std::result::Result<(), BulkError> {
+    fn fill_next_slot(
+        &mut self,
+        abort: Option<&AtomicBool>,
+    ) -> std::result::Result<bool, BulkError> {
         if self.peeked_slot.is_some() || self.slots_eof {
-            return Ok(());
+            return Ok(false);
         }
+        let mut scanned: u64 = 0;
         loop {
+            scanned += 1;
+            if scanned.is_multiple_of(1024)
+                && abort.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                return Ok(true);
+            }
             let next_item = match &mut self.slots {
                 ActiveSlotIter::Cached(it) => it.next().map(Ok),
                 ActiveSlotIter::Streaming(it) => it.next().map(|r| r.map_err(BulkError::from)),
@@ -13724,7 +13992,7 @@ where
                         actual: EMPTY_TRIE_HASH,
                     });
                 }
-                return Ok(());
+                return Ok(false);
             };
             let (slot, val) = res?;
             if let Some(prev) = self.prev_slot
@@ -13744,17 +14012,22 @@ where
             }
             self.emitted_non_zero += 1;
             self.peeked_slot = Some((slot, val));
-            return Ok(());
+            return Ok(false);
         }
     }
 
     #[allow(clippy::type_complexity)]
-    fn next_record(&mut self) -> Option<std::result::Result<(DbKey, Vec<u8>, bool), BulkError>> {
+    fn next_record(
+        &mut self,
+        abort: Option<&AtomicBool>,
+    ) -> Option<std::result::Result<(DbKey, Vec<u8>, bool), BulkError>> {
         if let Err(e) = self.fill_next_anchor() {
             return Some(Err(e));
         }
-        if let Err(e) = self.fill_next_slot() {
-            return Some(Err(e));
+        match self.fill_next_slot(abort) {
+            Ok(true) => return None,
+            Ok(false) => {}
+            Err(e) => return Some(Err(e)),
         }
         let next_anchor_key = self.peeked_anchor.as_ref().map(|(k, _, _)| *k);
         let next_slot_key = self
@@ -13782,7 +14055,7 @@ where
 /// Bounded-memory Format v6 bulk record stream emitting `StateMerkleAnchor`, `FlatAccount`,
 /// `StorageMerkleAnchor`, and `FlatStorage` directly in global `DbKey` ascending order without
 /// unbounded buffering of contract slots, storage/state anchors, or per-bucket account metadata.
-struct V6BoundedBulkRecordStream<I, F, S, E>
+struct V6BoundedBulkRecordStream<'a, I, F, S, E>
 where
     I: Iterator<Item = std::result::Result<(AccountHash, AccountState), E>>,
     F: FnMut(AccountHash) -> std::result::Result<S, E>,
@@ -13793,6 +14066,10 @@ where
     shared_level3: std::rc::Rc<std::cell::RefCell<Vec<SubtreeSummary>>>,
     anchor_mem_budget: usize,
     bucket_acct_mem_budget: usize,
+    bucket_lo: u8,
+    bucket_hi: u8,
+    l3_offset: usize,
+    abort: Option<&'a AtomicBool>,
     prev_acct: Option<AccountHash>,
     state_anchors: AnchorStream,
     peeked_state_anchor: Option<(DbKey, Vec<u8>, bool)>,
@@ -13803,7 +14080,7 @@ where
     done: bool,
 }
 
-impl<I, F, S, E> V6BoundedBulkRecordStream<I, F, S, E>
+impl<'a, I, F, S, E> V6BoundedBulkRecordStream<'a, I, F, S, E>
 where
     I: Iterator<Item = std::result::Result<(AccountHash, AccountState), E>>,
     F: FnMut(AccountHash) -> std::result::Result<S, E>,
@@ -13817,12 +14094,39 @@ where
         anchor_mem_budget: usize,
         bucket_acct_mem_budget: usize,
     ) -> Self {
+        Self::new_for_shard(
+            source,
+            open_slots,
+            shared_level3,
+            anchor_mem_budget,
+            bucket_acct_mem_budget,
+            0x00,
+            0xff,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_for_shard(
+        source: I,
+        open_slots: F,
+        shared_level3: std::rc::Rc<std::cell::RefCell<Vec<SubtreeSummary>>>,
+        anchor_mem_budget: usize,
+        bucket_acct_mem_budget: usize,
+        bucket_lo: u8,
+        bucket_hi: u8,
+        abort: Option<&'a AtomicBool>,
+    ) -> Self {
         Self {
             source: source.peekable(),
             open_slots,
             shared_level3,
             anchor_mem_budget,
             bucket_acct_mem_budget,
+            bucket_lo,
+            bucket_hi,
+            l3_offset: (bucket_lo as usize) << 4,
+            abort,
             prev_acct: None,
             state_anchors: AnchorStream::empty(),
             peeked_state_anchor: None,
@@ -13832,6 +14136,25 @@ where
             active_storage: None,
             done: false,
         }
+    }
+
+    #[inline]
+    fn is_aborted(&self) -> bool {
+        self.abort.is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn validate_account_shard_range(&self, acct: AccountHash) -> std::result::Result<(), BulkError> {
+        let bucket = acct.0.0[0];
+        if bucket < self.bucket_lo || bucket > self.bucket_hi {
+            return Err(BulkError::AccountOutOfShardRange {
+                account: acct,
+                bucket,
+                bucket_lo: self.bucket_lo,
+                bucket_hi: self.bucket_hi,
+            });
+        }
+        Ok(())
     }
 
     fn fill_next_state_anchor(&mut self) -> std::result::Result<(), BulkError> {
@@ -13850,7 +14173,11 @@ where
         acct: AccountHash,
         mut state: AccountState,
         bucket_cached_slots: &mut usize,
-    ) -> std::result::Result<BoundedBucketAccount, BulkError> {
+    ) -> std::result::Result<Option<BoundedBucketAccount>, BulkError> {
+        if self.is_aborted() {
+            self.done = true;
+            return Ok(None);
+        }
         let mut slot_iter = (self.open_slots)(acct).map_err(BulkError::from)?;
         let cache_room = V6_BOUNDED_BUCKET_CACHED_SLOTS.saturating_sub(*bucket_cached_slots);
         let small_cap = V6_BOUNDED_LARGE_CONTRACT_SLOTS.min(cache_room);
@@ -13858,8 +14185,14 @@ where
         let mut small_slots: Vec<(SlotHash, U256)> = Vec::new();
         let mut prev_slot: Option<SlotHash> = None;
         let mut switched_to_streaming: Option<StreamingStorageAdaptiveBuilder> = None;
+        let mut seen_slots: u64 = 0;
 
         for item in &mut slot_iter {
+            seen_slots += 1;
+            if seen_slots.is_multiple_of(1024) && self.is_aborted() {
+                self.done = true;
+                return Ok(None);
+            }
             let (slot, val) = item.map_err(BulkError::from)?;
             if let Some(ref mut builder) = switched_to_streaming {
                 builder.push_slot(slot, val)?;
@@ -13901,13 +14234,13 @@ where
                 state.storage_root = root_summary.to_root_hash();
                 StorageAnchorLoc::Inline
             };
-            Ok(BoundedBucketAccount {
+            Ok(Some(BoundedBucketAccount {
                 account: acct,
                 state,
                 anchor_loc,
                 cached_slots: None,
                 has_storage: count > 0,
-            })
+            }))
         } else {
             let has_storage = !small_slots.is_empty();
             let anchor_loc = if small_slots.is_empty() {
@@ -13930,22 +14263,30 @@ where
                 StorageAnchorLoc::Inline
             };
             *bucket_cached_slots += small_slots.len();
-            Ok(BoundedBucketAccount {
+            Ok(Some(BoundedBucketAccount {
                 account: acct,
                 state,
                 anchor_loc,
                 cached_slots: has_storage.then_some(small_slots),
                 has_storage,
-            })
+            }))
         }
     }
 
     fn refill_next_bucket(&mut self) -> std::result::Result<bool, BulkError> {
+        if self.is_aborted() {
+            self.done = true;
+            return Ok(false);
+        }
         let Some(first_res) = self.source.next() else {
             self.done = true;
             return Ok(false);
         };
         let (first_acct, first_state) = first_res.map_err(BulkError::from)?;
+        if let Err(e) = self.validate_account_shard_range(first_acct) {
+            self.done = true;
+            return Err(e);
+        }
         if let Some(prev) = self.prev_acct
             && first_acct <= prev
         {
@@ -13967,8 +14308,11 @@ where
         let mut acct_buf = BucketAccountBuffer::new(self.bucket_acct_mem_budget);
         let mut bucket_cached_slots = 0usize;
 
-        let first_processed =
-            self.process_account_pass1(first_acct, first_state, &mut bucket_cached_slots)?;
+        let Some(first_processed) =
+            self.process_account_pass1(first_acct, first_state, &mut bucket_cached_slots)?
+        else {
+            return Ok(false);
+        };
         state_builder.push_account(first_processed.account, first_processed.state)?;
         acct_buf.push(first_processed)?;
         if acct_buf.is_spilled() {
@@ -13986,7 +14330,15 @@ where
             if next_bucket != cur_bucket {
                 break;
             }
+            if self.is_aborted() {
+                self.done = true;
+                return Ok(false);
+            }
             let (acct, state) = self.source.next().unwrap().map_err(BulkError::from)?;
+            if let Err(e) = self.validate_account_shard_range(acct) {
+                self.done = true;
+                return Err(e);
+            }
             if let Some(prev) = self.prev_acct
                 && acct <= prev
             {
@@ -13997,7 +14349,11 @@ where
                 });
             }
             self.prev_acct = Some(acct);
-            let processed = self.process_account_pass1(acct, state, &mut bucket_cached_slots)?;
+            let Some(processed) =
+                self.process_account_pass1(acct, state, &mut bucket_cached_slots)?
+            else {
+                return Ok(false);
+            };
             state_builder.push_account(processed.account, processed.state)?;
             acct_buf.push(processed)?;
             if acct_buf.is_spilled() {
@@ -14006,7 +14362,7 @@ where
         }
 
         let (b3_summary, state_anchor_stream) = state_builder.finish()?;
-        self.shared_level3.borrow_mut()[cur_bucket] = b3_summary;
+        self.shared_level3.borrow_mut()[cur_bucket - self.l3_offset] = b3_summary;
         self.state_anchors = state_anchor_stream;
         self.peeked_state_anchor = None;
         self.state_anchors_eof = false;
@@ -14020,7 +14376,11 @@ where
         acct: AccountHash,
         expected_storage_root: H256,
         cached_slots: Option<Vec<(SlotHash, U256)>>,
-    ) -> std::result::Result<ActiveContractStorage<S>, BulkError> {
+    ) -> std::result::Result<Option<ActiveContractStorage<S>>, BulkError> {
+        if self.is_aborted() {
+            self.done = true;
+            return Ok(None);
+        }
         let (anchors, slot_source, expected_non_zero, pass2b_verifier) =
             if let Some(slots) = cached_slots {
                 let anchor_stream = if slots.len() > V6_STORAGE_SPLIT_THRESHOLD {
@@ -14052,7 +14412,13 @@ where
                     true,
                     self.anchor_mem_budget,
                 );
+                let mut seen_slots: u64 = 0;
                 for item in (self.open_slots)(acct).map_err(BulkError::from)? {
+                    seen_slots += 1;
+                    if seen_slots.is_multiple_of(1024) && self.is_aborted() {
+                        self.done = true;
+                        return Ok(None);
+                    }
                     let (slot, val) = item.map_err(BulkError::from)?;
                     builder.push_slot(slot, val)?;
                 }
@@ -14078,7 +14444,7 @@ where
                 )
             };
 
-        Ok(ActiveContractStorage {
+        Ok(Some(ActiveContractStorage {
             account: acct,
             anchors,
             peeked_anchor: None,
@@ -14091,11 +14457,11 @@ where
             expected_non_zero,
             expected_storage_root,
             pass2b_verifier,
-        })
+        }))
     }
 }
 
-impl<I, F, S, E> Iterator for V6BoundedBulkRecordStream<I, F, S, E>
+impl<I, F, S, E> Iterator for V6BoundedBulkRecordStream<'_, I, F, S, E>
 where
     I: Iterator<Item = std::result::Result<(AccountHash, AccountState), E>>,
     F: FnMut(AccountHash) -> std::result::Result<S, E>,
@@ -14106,8 +14472,13 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
+            if self.is_aborted() {
+                self.done = true;
+                self.active_storage = None;
+                return None;
+            }
             if let Some(ref mut active) = self.active_storage {
-                if let Some(item) = active.next_record() {
+                if let Some(item) = active.next_record(self.abort) {
                     if item.is_err() {
                         self.done = true;
                         self.active_storage = None;
@@ -14115,6 +14486,10 @@ where
                     return Some(item);
                 }
                 self.active_storage = None;
+                if self.is_aborted() {
+                    self.done = true;
+                    return None;
+                }
             }
 
             if let Err(e) = self.fill_next_state_anchor() {
@@ -14143,7 +14518,8 @@ where
                         next_acct.state.storage_root,
                         next_acct.cached_slots,
                     ) {
-                        Ok(active) => self.active_storage = Some(active),
+                        Ok(Some(active)) => self.active_storage = Some(active),
+                        Ok(None) => return None,
                         Err(e) => {
                             self.done = true;
                             return Some(Err(e));

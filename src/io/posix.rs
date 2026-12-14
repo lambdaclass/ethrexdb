@@ -4,7 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -28,6 +28,7 @@ pub struct PosixFileStore {
     instance_id: u64,
     logical_len: AtomicU64,
     prealloc_len: AtomicU64,
+    len_lock: Mutex<()>,
     telemetry: IoTelemetry,
     frame_pool: ArcSwapOption<PageFramePool>,
 }
@@ -50,6 +51,7 @@ impl PosixFileStore {
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(0),
             prealloc_len: AtomicU64::new(0),
+            len_lock: Mutex::new(()),
             telemetry: IoTelemetry::default(),
             frame_pool: ArcSwapOption::empty(),
         })
@@ -81,6 +83,7 @@ impl PosixFileStore {
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(0),
             prealloc_len: AtomicU64::new(0),
+            len_lock: Mutex::new(()),
             telemetry: IoTelemetry::default(),
             frame_pool: ArcSwapOption::empty(),
         })
@@ -112,6 +115,7 @@ impl PosixFileStore {
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(0),
             prealloc_len: AtomicU64::new(0),
+            len_lock: Mutex::new(()),
             telemetry: IoTelemetry::default(),
             frame_pool: ArcSwapOption::empty(),
         };
@@ -137,6 +141,7 @@ impl PosixFileStore {
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(cur_len),
             prealloc_len: AtomicU64::new(cur_len),
+            len_lock: Mutex::new(()),
             telemetry: IoTelemetry::default(),
             frame_pool: ArcSwapOption::empty(),
         })
@@ -154,6 +159,7 @@ impl PosixFileStore {
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(cur_len),
             prealloc_len: AtomicU64::new(cur_len),
+            len_lock: Mutex::new(()),
             telemetry: IoTelemetry::default(),
             frame_pool: ArcSwapOption::empty(),
         })
@@ -168,7 +174,12 @@ pub(crate) fn ensure_file_len_preallocated(
     target: u64,
     logical_len: &AtomicU64,
     prealloc_len: &AtomicU64,
+    len_lock: &Mutex<()>,
 ) -> Result<(), IoError> {
+    if target <= logical_len.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let _guard = len_lock.lock().unwrap_or_else(|e| e.into_inner());
     if target <= logical_len.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -351,11 +362,18 @@ impl PageStore for PosixFileStore {
 
     fn ensure_len(&self, pages: u64) -> Result<(), IoError> {
         let target = page_offset(pages)?;
-        ensure_file_len_preallocated(&self.file, target, &self.logical_len, &self.prealloc_len)
+        ensure_file_len_preallocated(
+            &self.file,
+            target,
+            &self.logical_len,
+            &self.prealloc_len,
+            &self.len_lock,
+        )
     }
 
     fn truncate_len(&self, pages: u64) -> Result<(), IoError> {
         let target = page_offset(pages)?;
+        let _guard = self.len_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cur = self.file.metadata()?.len();
         if cur > target {
             self.file.set_len(target)?;

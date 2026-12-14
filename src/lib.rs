@@ -28,7 +28,7 @@ pub use alloc::{
 };
 pub use bulk::{
     BulkConfig, BulkError, BulkLoadStats, BulkRecord, DEFAULT_BULK_BRANCH_FILL,
-    DEFAULT_BULK_LEAF_FILL, DEFAULT_BULK_WRITE_BATCH_PAGES,
+    DEFAULT_BULK_LEAF_FILL, DEFAULT_BULK_WORKERS, DEFAULT_BULK_WRITE_BATCH_PAGES, SHARD_RANGES_16,
 };
 pub use cache::{
     CacheStats, PageFramePool, PageFramePoolStats, S3FifoPageCache, UpperTreePinSnapshot,

@@ -10,6 +10,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use thiserror::Error;
@@ -24,7 +25,7 @@ use crate::page::{
     encode_data_page_with_flags, encoded_branch_page_bytes_for_format,
     encoded_data_page_bytes_for_format, encoded_data_page_bytes_with_flags,
     extract_state_anchor_single_leaves, fanout_bucket_for_key, flat_account_rlp_matches,
-    v5_encoded_value_len, varint_u64_len,
+    patch_ordinary_page_ref, v5_encoded_value_len, varint_u64_len,
 };
 
 /// Default target fill factor for bulk-loaded leaf `DataPage`s (leaving ~12% headroom for
@@ -37,6 +38,30 @@ pub const DEFAULT_BULK_BRANCH_FILL: f64 = 0.90;
 /// Default number of 4 KiB pages buffered before flushing a single batched `PageStore::write_pages`
 /// call (512 pages = 2 MiB, matching `DEFAULT_URING_QUEUE_DEPTH`).
 pub const DEFAULT_BULK_WRITE_BATCH_PAGES: usize = 512;
+
+/// Default maximum number of parallel shard worker threads for sharded Format v6 bulk loading.
+pub const DEFAULT_BULK_WORKERS: usize = 16;
+
+/// Canonical 16-shard contiguous first-byte bucket partition (`0x00..=0x0f` through `0xf0..=0xff`),
+/// matching `snap1_flat_staging`'s 16 disjoint account/storage shards (`account_hash[0] >> 4`).
+pub const SHARD_RANGES_16: [(u8, u8); 16] = [
+    (0x00, 0x0f),
+    (0x10, 0x1f),
+    (0x20, 0x2f),
+    (0x30, 0x3f),
+    (0x40, 0x4f),
+    (0x50, 0x5f),
+    (0x60, 0x6f),
+    (0x70, 0x7f),
+    (0x80, 0x8f),
+    (0x90, 0x9f),
+    (0xa0, 0xaf),
+    (0xb0, 0xbf),
+    (0xc0, 0xcf),
+    (0xd0, 0xdf),
+    (0xe0, 0xef),
+    (0xf0, 0xff),
+];
 
 #[derive(Debug, Error)]
 pub enum BulkError {
@@ -74,6 +99,22 @@ pub enum BulkError {
     Io(#[from] IoError),
     #[error("maximum tree height exceeded")]
     MaxHeightExceeded,
+    #[error("invalid bulk shard layout: {0}")]
+    InvalidShardLayout(String),
+    #[error("account {account:?} (bucket 0x{bucket:02x}) outside assigned shard range [0x{bucket_lo:02x}..=0x{bucket_hi:02x}]")]
+    AccountOutOfShardRange {
+        account: AccountHash,
+        bucket: u8,
+        bucket_lo: u8,
+        bucket_hi: u8,
+    },
+    #[error("key {key:?} (bucket 0x{bucket:02x}) outside assigned shard range [0x{bucket_lo:02x}..=0x{bucket_hi:02x}]")]
+    KeyOutOfShardRange {
+        key: Box<DbKey>,
+        bucket: u8,
+        bucket_lo: u8,
+        bucket_hi: u8,
+    },
 }
 
 /// Configuration for streaming bottom-up bulk loading.
@@ -85,6 +126,8 @@ pub struct BulkConfig {
     pub target_branch_fill: f64,
     /// Number of 4 KiB pages accumulated before each batched `PageStore::write_pages` flush.
     pub write_batch_pages: usize,
+    /// Maximum worker threads for sharded parallel bulk loading (clamped to `1..=16`, default `16`).
+    pub workers: usize,
 }
 
 impl Default for BulkConfig {
@@ -93,6 +136,7 @@ impl Default for BulkConfig {
             target_leaf_fill: DEFAULT_BULK_LEAF_FILL,
             target_branch_fill: DEFAULT_BULK_BRANCH_FILL,
             write_batch_pages: DEFAULT_BULK_WRITE_BATCH_PAGES,
+            workers: DEFAULT_BULK_WORKERS,
         }
     }
 }
@@ -108,7 +152,13 @@ impl BulkConfig {
             target_leaf_fill: fill,
             target_branch_fill: branch_fill,
             write_batch_pages: DEFAULT_BULK_WRITE_BATCH_PAGES,
+            workers: DEFAULT_BULK_WORKERS,
         }
+    }
+
+    pub fn with_workers(mut self, workers: usize) -> Self {
+        self.workers = workers;
+        self
     }
 
     pub fn validate(&self) -> Result<(usize, usize, usize), BulkError> {
@@ -268,6 +318,48 @@ pub(crate) struct BulkBuildOutputV4 {
     pub merkle_root: PageRef,
     pub next_id: PageId,
     pub stats: BulkLoadStats,
+}
+
+/// Output of a single disjoint first-byte shard worker in Format v6 parallel bulk loading.
+#[derive(Debug)]
+pub(crate) struct BulkShardOutputV6 {
+    pub bucket_lo: u8,
+    pub bucket_hi: u8,
+    pub flat_subtrees: Vec<(u8, PageRef, u8)>,
+    pub merkle_subtrees: Vec<(u8, PageRef, u8)>,
+    pub entries: u64,
+    pub leaf_pages: u64,
+    pub branch_pages: u64,
+    pub leaf_used_bytes: u64,
+    pub branch_used_bytes: u64,
+    pub logical_bytes: u64,
+}
+
+/// Validate that `shard_ranges` is non-empty, each `(lo, hi)` has `lo <= hi`, and ranges are
+/// strictly ascending and pairwise disjoint.
+pub(crate) fn validate_shard_ranges(shard_ranges: &[(u8, u8)]) -> Result<(), BulkError> {
+    if shard_ranges.is_empty() {
+        return Err(BulkError::InvalidShardLayout(
+            "shard_ranges must not be empty".to_string(),
+        ));
+    }
+    let mut prev_hi: Option<u8> = None;
+    for (idx, &(lo, hi)) in shard_ranges.iter().enumerate() {
+        if lo > hi {
+            return Err(BulkError::InvalidShardLayout(format!(
+                "shard {idx} has inverted bucket range [0x{lo:02x}..=0x{hi:02x}]"
+            )));
+        }
+        if let Some(p_hi) = prev_hi
+            && lo <= p_hi
+        {
+            return Err(BulkError::InvalidShardLayout(format!(
+                "shard {idx} bucket range [0x{lo:02x}..=0x{hi:02x}] overlaps or is out of order after 0x{p_hi:02x}"
+            )));
+        }
+        prev_hi = Some(hi);
+    }
+    Ok(())
 }
 
 /// Metadata propagated upward to a parent branch when a child page is emitted.
@@ -782,6 +874,39 @@ impl BranchLevel {
     }
 }
 
+/// PageId allocator shared either within one thread (`Local`) or across parallel shard workers (`Atomic`).
+enum PageIdAllocator<'a> {
+    Local(Rc<Cell<PageId>>),
+    Atomic(&'a AtomicU64),
+}
+
+impl PageIdAllocator<'_> {
+    #[inline]
+    fn alloc_range(&self, count: u64) -> PageId {
+        match self {
+            Self::Local(cell) => {
+                let base = cell.get();
+                cell.set(base + count);
+                base
+            }
+            Self::Atomic(atom) => atom.fetch_add(count, Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    fn alloc_one(&self) -> PageId {
+        self.alloc_range(1)
+    }
+
+    #[inline]
+    fn current(&self) -> PageId {
+        match self {
+            Self::Local(cell) => cell.get(),
+            Self::Atomic(atom) => atom.load(Ordering::Acquire),
+        }
+    }
+}
+
 /// Streaming bottom-up B+ tree builder writing batched 4 KiB pages directly to a `PageStore`.
 struct StreamingTreeBuilder<'a> {
     store: &'a dyn PageStore,
@@ -796,9 +921,13 @@ struct StreamingTreeBuilder<'a> {
     colocate_v6: bool,
     allow_v6_markers: bool,
     skip_storage_owner_check: bool,
+    batch_leaves: bool,
 
-    next_id: Rc<Cell<PageId>>,
+    next_id: PageIdAllocator<'a>,
     write_buf: Vec<(PageId, AlignedPage)>,
+    /// Fixed-size pre-encoded 4 KiB leaves awaiting contiguous PageId reservation & patch
+    /// (`(encoded_page, min_key, max_key)`), strictly bounding RAM to 4 KiB per buffered leaf.
+    pending_leaves: Vec<(AlignedPage, DbKey, DbKey)>,
 
     last_key: Option<DbKey>,
     /// Most recent `FlatAccount` owner seen in sorted `(path, tag)` order:
@@ -853,6 +982,31 @@ impl<'a> StreamingTreeBuilder<'a> {
         next_id: Rc<Cell<PageId>>,
         skip_storage_owner_check: bool,
     ) -> Result<Self, BulkError> {
+        Self::new_with_allocator(
+            store,
+            generation,
+            expected_state_root,
+            config,
+            compact_v3,
+            compact_v5,
+            PageIdAllocator::Local(next_id),
+            skip_storage_owner_check,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_allocator(
+        store: &'a dyn PageStore,
+        generation: u64,
+        expected_state_root: H256,
+        config: BulkConfig,
+        compact_v3: bool,
+        compact_v5: bool,
+        next_id: PageIdAllocator<'a>,
+        skip_storage_owner_check: bool,
+        batch_leaves: bool,
+    ) -> Result<Self, BulkError> {
         let (leaf_target_bytes, branch_target_bytes, write_batch_pages) = config.validate()?;
         Ok(Self {
             store,
@@ -867,8 +1021,14 @@ impl<'a> StreamingTreeBuilder<'a> {
             colocate_v6: false,
             allow_v6_markers: false,
             skip_storage_owner_check,
+            batch_leaves,
             next_id,
             write_buf: Vec::with_capacity(write_batch_pages),
+            pending_leaves: if batch_leaves {
+                Vec::with_capacity(write_batch_pages)
+            } else {
+                Vec::new()
+            },
             last_key: None,
             current_owner: None,
             leaf_pending_prev: None,
@@ -885,8 +1045,7 @@ impl<'a> StreamingTreeBuilder<'a> {
     }
 
     fn alloc_ref(&mut self) -> PageRef {
-        let id = self.next_id.get();
-        self.next_id.set(id + 1);
+        let id = self.next_id.alloc_one();
         PageRef::new(id, self.generation)
     }
 
@@ -902,7 +1061,13 @@ impl<'a> StreamingTreeBuilder<'a> {
         if self.write_buf.is_empty() {
             return Ok(());
         }
-        self.store.ensure_len(self.next_id.get())?;
+        let max_end = self
+            .write_buf
+            .iter()
+            .map(|(id, _)| id.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        self.store.ensure_len(max_end)?;
         let batch: Vec<WritePage<'_>> = self
             .write_buf
             .iter()
@@ -910,6 +1075,82 @@ impl<'a> StreamingTreeBuilder<'a> {
             .collect();
         self.store.write_pages(&batch)?;
         self.write_buf.clear();
+        Ok(())
+    }
+
+    /// Encode a finalized leaf immediately into a fixed 4 KiB `AlignedPage` (dropping the decoded
+    /// entry vectors so buffered RAM stays strictly `4 KiB / page`), and flush once `pending_leaves`
+    /// reaches `write_batch_pages`.
+    fn buffer_finalized_leaf(&mut self, entries: &[(DbKey, Vec<u8>)]) -> Result<(), BulkError> {
+        let placeholder = PageRef::new(crate::alloc::FIRST_ORDINARY_PAGE_ID, self.generation);
+        let slices: Vec<(DbKey, &[u8])> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        let page = encode_data_page_with_flags(
+            self.compact_v5,
+            self.columnar_v6,
+            false,
+            placeholder,
+            &slices,
+        )?;
+        let used = used_bytes_of_page(&page);
+        self.leaf_pages += 1;
+        self.leaf_used_bytes += used as u64;
+        let min_key = entries.first().expect("non-empty leaf").0;
+        let max_key = entries.last().expect("non-empty leaf").0;
+        self.pending_leaves.push((page, min_key, max_key));
+        if self.pending_leaves.len() >= self.write_batch_pages {
+            self.flush_pending_leaves()?;
+        }
+        Ok(())
+    }
+
+    /// Atomically reserve one exact contiguous `[base_id, base_id + n)` PageId range for all
+    /// pre-encoded leaves in `pending_leaves`, patch their `own_ref` + CRC32C in place,
+    /// write/coalesce them to `store`, and push their `ChildSummary` descriptors upward into
+    /// `branches[0]`.
+    fn flush_pending_leaves(&mut self) -> Result<(), BulkError> {
+        if self.pending_leaves.is_empty() {
+            return Ok(());
+        }
+        let mut leaves = std::mem::take(&mut self.pending_leaves);
+        let count = leaves.len() as u64;
+        let base_id = self.next_id.alloc_range(count);
+        let mut summaries = Vec::with_capacity(leaves.len());
+        for (i, (page, min_key, max_key)) in leaves.iter_mut().enumerate() {
+            let own_ref = PageRef::new(base_id + i as u64, self.generation);
+            patch_ordinary_page_ref(page, own_ref);
+            summaries.push(ChildSummary {
+                page_ref: own_ref,
+                min_key: *min_key,
+                max_key: *max_key,
+            });
+        }
+
+        if leaves.len() >= self.write_batch_pages {
+            self.store.ensure_len(base_id + count)?;
+            let batch: Vec<WritePage<'_>> = leaves
+                .iter()
+                .enumerate()
+                .map(|(i, (page, _, _))| WritePage {
+                    id: base_id + i as u64,
+                    data: page,
+                })
+                .collect();
+            self.store.write_pages(&batch)?;
+        } else {
+            if self.write_buf.len() + leaves.len() > self.write_batch_pages {
+                self.flush_writes()?;
+            }
+            for (i, (page, _, _)) in leaves.into_iter().enumerate() {
+                self.write_buf.push((base_id + i as u64, page));
+            }
+            if self.write_buf.len() >= self.write_batch_pages {
+                self.flush_writes()?;
+            }
+        }
+
+        for summary in summaries {
+            self.push_to_branch(0, summary)?;
+        }
         Ok(())
     }
 
@@ -981,12 +1222,16 @@ impl<'a> StreamingTreeBuilder<'a> {
             } else {
                 None
             };
-            // Seal `leaf_current`. If we already had a `leaf_pending_prev`, emit it now!
+            // Seal `leaf_current`. If we already had a `leaf_pending_prev`, emit or batch it now!
             let sealed = self.leaf_current.take();
             if let Some(prev) = self.leaf_pending_prev.replace(sealed) {
-                let summary = self.emit_leaf_page(&prev)?;
                 self.leaf_emitted_any = true;
-                self.push_to_branch(0, summary)?;
+                if self.batch_leaves {
+                    self.buffer_finalized_leaf(&prev)?;
+                } else {
+                    let summary = self.emit_leaf_page(&prev)?;
+                    self.push_to_branch(0, summary)?;
+                }
             }
             if let Some((ok, ov)) = carried_owner {
                 let owner_proj = self.leaf_current.projected_bytes_with(ok, &ov);
@@ -1183,6 +1428,7 @@ impl<'a> StreamingTreeBuilder<'a> {
         self.leaf_emitted_any = false;
         let maybe_root = match (emitted_any, self.leaf_pending_prev.take()) {
             (false, None) => {
+                debug_assert!(self.pending_leaves.is_empty());
                 let summary = self.emit_leaf_page(&cur_leaf)?;
                 Some((summary.page_ref, 0u8))
             }
@@ -1192,10 +1438,16 @@ impl<'a> StreamingTreeBuilder<'a> {
                 let combined_bytes =
                     data_entries_encoded_bytes(&combined, self.compact_v5, self.columnar_v6);
                 if combined_bytes <= PAGE_SIZE {
-                    let summary = self.emit_leaf_page(&combined)?;
                     if !emitted_any {
+                        debug_assert!(self.pending_leaves.is_empty());
+                        let summary = self.emit_leaf_page(&combined)?;
                         Some((summary.page_ref, 0u8))
+                    } else if self.batch_leaves {
+                        self.buffer_finalized_leaf(&combined)?;
+                        self.flush_pending_leaves()?;
+                        None
                     } else {
+                        let summary = self.emit_leaf_page(&combined)?;
                         self.push_to_branch(0, summary)?;
                         None
                     }
@@ -1206,16 +1458,27 @@ impl<'a> StreamingTreeBuilder<'a> {
                         self.columnar_v6,
                         self.colocate_v6,
                     )?;
-                    let left_summary = self.emit_leaf_page(&combined[..split])?;
-                    let right_summary = self.emit_leaf_page(&combined[split..])?;
-                    self.push_to_branch(0, left_summary)?;
-                    self.push_to_branch(0, right_summary)?;
+                    if self.batch_leaves {
+                        self.buffer_finalized_leaf(&combined[..split])?;
+                        self.buffer_finalized_leaf(&combined[split..])?;
+                        self.flush_pending_leaves()?;
+                    } else {
+                        let left_summary = self.emit_leaf_page(&combined[..split])?;
+                        let right_summary = self.emit_leaf_page(&combined[split..])?;
+                        self.push_to_branch(0, left_summary)?;
+                        self.push_to_branch(0, right_summary)?;
+                    }
                     None
                 }
             }
             (true, None) => {
-                let summary = self.emit_leaf_page(&cur_leaf)?;
-                self.push_to_branch(0, summary)?;
+                if self.batch_leaves {
+                    self.buffer_finalized_leaf(&cur_leaf)?;
+                    self.flush_pending_leaves()?;
+                } else {
+                    let summary = self.emit_leaf_page(&cur_leaf)?;
+                    self.push_to_branch(0, summary)?;
+                }
                 None
             }
         };
@@ -1283,7 +1546,7 @@ impl<'a> StreamingTreeBuilder<'a> {
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
             return Ok(BulkBuildOutput {
                 physical_root: own_ref,
-                next_id: self.next_id.get(),
+                next_id: self.next_id.current(),
                 stats: BulkLoadStats {
                     entries: 0,
                     leaf_pages: 1,
@@ -1342,7 +1605,7 @@ impl<'a> StreamingTreeBuilder<'a> {
 
         Ok(BulkBuildOutput {
             physical_root,
-            next_id: self.next_id.get(),
+            next_id: self.next_id.current(),
             stats: BulkLoadStats {
                 entries: self.entries,
                 leaf_pages: self.leaf_pages,
@@ -1651,6 +1914,275 @@ where
             total_pages,
             tree_height: flat_height.max(merkle_height),
             logical_bytes: flat_builder.logical_bytes + merkle_builder.logical_bytes,
+            physical_bytes: total_pages * PAGE_SIZE as u64,
+            leaf_fill_factor,
+            branch_fill_factor,
+            avg_fill_factor,
+            elapsed_ms: elapsed_s * 1000.0,
+            rows_per_sec: if elapsed_s > 0.0 {
+                entries as f64 / elapsed_s
+            } else {
+                0.0
+            },
+        },
+    })
+}
+
+/// Build one disjoint first-byte bucket shard `[bucket_lo..=bucket_hi]` of a Format v6 dual-tree
+/// database directly into `store`, reserving contiguous leaf PageId batches atomically from
+/// `shared_next_id` with zero wasted pages and zero cross-shard locking.
+///
+/// Returns `Ok(None)` immediately (without finalizing partial subtrees or flushing remaining
+/// buffered pages) if `abort` is set by a sibling worker error or panic.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bulk_load_v6_shard_into_store<I, E>(
+    store: &dyn PageStore,
+    generation: u64,
+    shared_next_id: &AtomicU64,
+    config: BulkConfig,
+    bucket_lo: u8,
+    bucket_hi: u8,
+    abort: &AtomicBool,
+    iter: I,
+) -> Result<Option<BulkShardOutputV6>, BulkError>
+where
+    I: IntoIterator<Item = Result<(DbKey, Vec<u8>, bool), E>>,
+    BulkError: From<E>,
+{
+    let mut flat_builder = StreamingTreeBuilder::new_with_allocator(
+        store,
+        generation,
+        EMPTY_TRIE_HASH,
+        config,
+        true,
+        true,
+        PageIdAllocator::Atomic(shared_next_id),
+        false,
+        true,
+    )?;
+    flat_builder.colocate_v6 = true;
+    flat_builder.columnar_v6 = true;
+    flat_builder.leaf_current.enable_columnar_v6();
+    flat_builder.allow_v6_markers = true;
+
+    let mut merkle_config = config;
+    merkle_config.write_batch_pages = merkle_config.write_batch_pages.clamp(1, 64);
+    let mut merkle_builder = StreamingTreeBuilder::new_with_allocator(
+        store,
+        generation,
+        EMPTY_TRIE_HASH,
+        merkle_config,
+        true,
+        true,
+        PageIdAllocator::Atomic(shared_next_id),
+        true,
+        true,
+    )?;
+    merkle_builder.allow_v6_markers = true;
+
+    let cap = (bucket_hi as usize) - (bucket_lo as usize) + 1;
+    let mut flat_subtrees: Vec<(u8, PageRef, u8)> = Vec::with_capacity(cap);
+    let mut merkle_subtrees: Vec<(u8, PageRef, u8)> = Vec::with_capacity(cap);
+    let mut flat_bucket: Option<u8> = None;
+    let mut merkle_bucket: Option<u8> = None;
+
+    for item in iter {
+        if abort.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let (k, v, colocated) = item?;
+        let Some(b) = fanout_bucket_for_key(&k) else {
+            return Err(BulkError::Page(PageError::InvalidPrefixLen(
+                k.path.len() as u8,
+            )));
+        };
+        if b < bucket_lo || b > bucket_hi {
+            return Err(BulkError::KeyOutOfShardRange {
+                key: Box::new(k),
+                bucket: b,
+                bucket_lo,
+                bucket_hi,
+            });
+        }
+        let to_merkle =
+            matches!(k.tag, KeyTag::StateMerkleAnchor | KeyTag::StorageMerkleAnchor) && !colocated;
+        if to_merkle {
+            if k.tag == KeyTag::StorageMerkleAnchor {
+                let (row_gen, _) = crate::merkle_v2::SubtreeSummary::decode_storage(&v)?;
+                let acct = AccountHash(
+                    k.path
+                        .prefix_h256()
+                        .expect("validated storage anchor owner"),
+                );
+                match flat_builder.current_owner {
+                    Some((owner, owner_gen, _)) if owner == acct => {
+                        if row_gen != owner_gen {
+                            return Err(BulkError::StorageGenerationMismatch {
+                                account: acct,
+                                owner_gen,
+                                row_gen,
+                            });
+                        }
+                    }
+                    _ => return Err(BulkError::OrphanStorageRow { account: acct }),
+                }
+            }
+            if let Some(prev_b) = merkle_bucket
+                && prev_b != b
+                && let Some((sub_root, sub_lvl)) = merkle_builder.finish_subtree()?
+            {
+                merkle_subtrees.push((prev_b, sub_root, sub_lvl));
+            }
+            merkle_bucket = Some(b);
+            merkle_builder.push(k, v)?;
+        } else {
+            if let Some(prev_b) = flat_bucket
+                && prev_b != b
+                && let Some((sub_root, sub_lvl)) = flat_builder.finish_subtree()?
+            {
+                flat_subtrees.push((prev_b, sub_root, sub_lvl));
+            }
+            flat_bucket = Some(b);
+            flat_builder.push(k, v)?;
+        }
+    }
+
+    if abort.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+
+    if let Some(last_b) = flat_bucket
+        && let Some((sub_root, sub_lvl)) = flat_builder.finish_subtree()?
+    {
+        flat_subtrees.push((last_b, sub_root, sub_lvl));
+    }
+    if let Some(last_b) = merkle_bucket
+        && let Some((sub_root, sub_lvl)) = merkle_builder.finish_subtree()?
+    {
+        merkle_subtrees.push((last_b, sub_root, sub_lvl));
+    }
+
+    flat_builder.flush_writes()?;
+    merkle_builder.flush_writes()?;
+
+    Ok(Some(BulkShardOutputV6 {
+        bucket_lo,
+        bucket_hi,
+        flat_subtrees,
+        merkle_subtrees,
+        entries: flat_builder.entries + merkle_builder.entries,
+        leaf_pages: flat_builder.leaf_pages + merkle_builder.leaf_pages,
+        branch_pages: flat_builder.branch_pages + merkle_builder.branch_pages,
+        leaf_used_bytes: flat_builder.leaf_used_bytes + merkle_builder.leaf_used_bytes,
+        branch_used_bytes: flat_builder.branch_used_bytes + merkle_builder.branch_used_bytes,
+        logical_bytes: flat_builder.logical_bytes + merkle_builder.logical_bytes,
+    }))
+}
+
+/// Stitch completed shard outputs into the final 256-way `physical_root` and `merkle_root`
+/// `FanOutPage`s, allocating their 2 PageIds from `shared_next_id` and writing them directly.
+pub(crate) fn stitch_v6_sharded_fanouts(
+    store: &dyn PageStore,
+    generation: u64,
+    shared_next_id: &AtomicU64,
+    shard_outputs: &[BulkShardOutputV6],
+    start: Instant,
+) -> Result<BulkBuildOutputV4, BulkError> {
+    let mut flat_fanout = FanOutPage::empty(PageRef::NULL);
+    let mut merkle_fanout = FanOutPage::empty(PageRef::NULL);
+
+    let mut entries = 0u64;
+    let mut leaf_pages = 0u64;
+    let mut branch_pages = 0u64;
+    let mut leaf_used = 0u64;
+    let mut branch_used = 0u64;
+    let mut logical_bytes = 0u64;
+
+    for out in shard_outputs {
+        entries += out.entries;
+        leaf_pages += out.leaf_pages;
+        branch_pages += out.branch_pages;
+        leaf_used += out.leaf_used_bytes;
+        branch_used += out.branch_used_bytes;
+        logical_bytes += out.logical_bytes;
+
+        for &(b, sub_root, sub_lvl) in &out.flat_subtrees {
+            if flat_fanout.children[b as usize] != PageRef::NULL {
+                return Err(BulkError::InvalidShardLayout(format!(
+                    "duplicate physical fanout bucket 0x{b:02x} across shards"
+                )));
+            }
+            flat_fanout.children[b as usize] = sub_root;
+            flat_fanout.child_levels[b as usize] = sub_lvl;
+        }
+        for &(b, sub_root, sub_lvl) in &out.merkle_subtrees {
+            if merkle_fanout.children[b as usize] != PageRef::NULL {
+                return Err(BulkError::InvalidShardLayout(format!(
+                    "duplicate merkle fanout bucket 0x{b:02x} across shards"
+                )));
+            }
+            merkle_fanout.children[b as usize] = sub_root;
+            merkle_fanout.child_levels[b as usize] = sub_lvl;
+        }
+    }
+
+    let root_base = shared_next_id.fetch_add(2, Ordering::AcqRel);
+    let flat_root_ref = PageRef::new(root_base, generation);
+    let merkle_root_ref = PageRef::new(root_base + 1, generation);
+
+    flat_fanout.own_ref = flat_root_ref;
+    let flat_height = flat_fanout.tree_level() + 1;
+    let encoded_flat = flat_fanout.encode()?;
+
+    merkle_fanout.own_ref = merkle_root_ref;
+    let merkle_height = merkle_fanout.tree_level() + 1;
+    let encoded_merkle = merkle_fanout.encode()?;
+
+    branch_pages += 2;
+    branch_used += 2 * FANOUT_USED_BYTES as u64;
+
+    let next_id = shared_next_id.load(Ordering::Acquire);
+    store.ensure_len(next_id)?;
+    store.write_pages(&[
+        WritePage {
+            id: flat_root_ref.id,
+            data: &encoded_flat,
+        },
+        WritePage {
+            id: merkle_root_ref.id,
+            data: &encoded_merkle,
+        },
+    ])?;
+
+    let elapsed_s = start.elapsed().as_secs_f64();
+    let total_pages = leaf_pages + branch_pages;
+    let leaf_fill_factor = if leaf_pages == 0 {
+        0.0
+    } else {
+        leaf_used as f64 / (leaf_pages as f64 * PAGE_SIZE as f64)
+    };
+    let branch_fill_factor = if branch_pages == 0 {
+        0.0
+    } else {
+        branch_used as f64 / (branch_pages as f64 * PAGE_SIZE as f64)
+    };
+    let avg_fill_factor = if total_pages == 0 {
+        0.0
+    } else {
+        (leaf_used + branch_used) as f64 / (total_pages as f64 * PAGE_SIZE as f64)
+    };
+
+    Ok(BulkBuildOutputV4 {
+        physical_root: flat_root_ref,
+        merkle_root: merkle_root_ref,
+        next_id,
+        stats: BulkLoadStats {
+            entries,
+            leaf_pages,
+            branch_pages,
+            total_pages,
+            tree_height: flat_height.max(merkle_height),
+            logical_bytes,
             physical_bytes: total_pages * PAGE_SIZE as u64,
             leaf_fill_factor,
             branch_fill_factor,

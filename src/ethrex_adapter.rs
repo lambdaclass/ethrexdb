@@ -1497,6 +1497,63 @@ impl EthrexStateStore {
         S: Iterator<Item = std::result::Result<(SlotHash, U256), E>>,
         BulkError: From<E>,
     {
+        Self::bulk_load_v6_staged_path_with(path, |store| {
+            Database::bulk_load_v6_streaming_bounded(
+                store,
+                config,
+                block_number,
+                block_hash,
+                expected_state_root,
+                bulk_config,
+                sorted_accounts,
+                open_slots,
+            )
+        })
+    }
+
+    /// Sharded parallel bounded-memory streaming Format v6 bulk loader writing into a new database
+    /// at `path` with the exact same atomic sibling-staging, exclusive-`flock`, fail-closed
+    /// `StateRootMismatch`, and non-clobbering publication guarantees as
+    /// [`Self::bulk_load_v6_streaming_bounded_path`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn bulk_load_v6_sharded_parallel_path<F, I, O, S, E>(
+        path: &Path,
+        config: Config,
+        block_number: u64,
+        block_hash: H256,
+        expected_state_root: Option<H256>,
+        bulk_config: BulkConfig,
+        shard_ranges: &[(u8, u8)],
+        open_shard: F,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        F: Fn(usize, u8, u8) -> std::result::Result<(I, O), E> + Sync,
+        I: IntoIterator<Item = std::result::Result<(AccountHash, AccountState), E>>,
+        O: FnMut(AccountHash) -> std::result::Result<S, E>,
+        S: Iterator<Item = std::result::Result<(SlotHash, U256), E>>,
+        BulkError: From<E>,
+    {
+        Self::bulk_load_v6_staged_path_with(path, |store| {
+            Database::bulk_load_v6_sharded_parallel(
+                store,
+                config,
+                block_number,
+                block_hash,
+                expected_state_root,
+                bulk_config,
+                shard_ranges,
+                open_shard,
+            )
+        })
+    }
+
+    fn bulk_load_v6_staged_path_with<B>(
+        path: &Path,
+        build: B,
+    ) -> Result<(Self, BulkLoadStats, H256)>
+    where
+        B: FnOnce(Arc<dyn PageStore>) -> Result<(Database, BulkLoadStats, H256)>,
+    {
         struct StagingFileGuard {
             path: Option<PathBuf>,
         }
@@ -1570,16 +1627,7 @@ impl EthrexStateStore {
         // Arm cleanup guard ONLY after exclusive creation succeeded.
         staging_guard.arm(staging_path.clone());
 
-        let (db, stats, root) = match Database::bulk_load_v6_streaming_bounded(
-            store,
-            config,
-            block_number,
-            block_hash,
-            expected_state_root,
-            bulk_config,
-            sorted_accounts,
-            open_slots,
-        ) {
+        let (db, stats, root) = match build(store) {
             Ok(ok) => ok,
             Err(err) => {
                 if let Err(cleanup_err) = staging_guard.remove_now() {

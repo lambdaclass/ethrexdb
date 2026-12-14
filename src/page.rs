@@ -736,6 +736,17 @@ impl OrdinaryHeader {
     }
 }
 
+/// Update `own_ref` (`id` and `birth_generation`) and recompute the CRC32C checksum on an
+/// already-encoded ordinary page (`Data`, `DataV5`, `Branch`, `BranchV3`, etc.).
+#[inline]
+pub(crate) fn patch_ordinary_page_ref(page: &mut AlignedPage, own_ref: PageRef) {
+    let b = &mut page.0;
+    b[24..32].copy_from_slice(&own_ref.id.to_le_bytes());
+    b[32..40].copy_from_slice(&own_ref.birth_generation.to_le_bytes());
+    let crc = page_crc32c(b, 8);
+    b[8..12].copy_from_slice(&crc.to_le_bytes());
+}
+
 /// Pack up to the first 8 bytes of a packed high-nibble-first slice into a big-endian `u64`
 /// (right-padded with zeroes).
 ///

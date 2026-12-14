@@ -5,6 +5,10 @@ edition = "2024"
 description = "Ethereum-native 4 KiB CoW + Linux io_uring O_DIRECT live-state database for ethrex"
 license = "MIT OR Apache-2.0"
 
+[features]
+# Opt-in zero-production-overhead deterministic rendezvous hooks for `soundness/` tests only.
+soundness-test-hooks = []
+
 [dependencies]
 arc-swap = "1"
 bytes = "1"

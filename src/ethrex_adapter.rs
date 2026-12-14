@@ -172,6 +172,15 @@ impl EthrexStateView {
         self.snapshot.get_account_direct(hashed_addr)
     }
 
+    /// Exhaustively visit every live reachable `(AccountHash, AccountState)` visible at this
+    /// pinned MVCC snapshot (durable pages + live overlays in one coherent snapshot boundary).
+    pub fn visit_live_accounts<F>(&self, on_account: F) -> Result<()>
+    where
+        F: FnMut(AccountHash, AccountState) -> Result<()>,
+    {
+        self.snapshot.visit_live_accounts(on_account)
+    }
+
     /// Read contract bytecode by `code_hash` from the attached `ethrexdb.code` sidecar (returns
     /// `Ok(Some(Bytes::new()))` for `EMPTY_KECCAK_HASH`, `Ok(None)` if not attached or missing).
     #[inline]
@@ -1539,7 +1548,9 @@ impl EthrexStateStore {
         updates: &[EthrexAccountUpdate],
         trie_batch: Option<EthrexTrieBatch>,
     ) -> Result<Visible> {
-        let parent_snap = self.db.begin_read(At::BlockHash(parent.hash))?;
+        let parent_snap = self
+            .db
+            .begin_read_inner(At::BlockHash(parent.hash), false)?;
         let diff = build_state_diff_from_account_updates_with_parent(
             parent,
             block,

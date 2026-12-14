@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use arc_swap::ArcSwapOption;
 
@@ -271,56 +271,85 @@ impl PageFramePool {
     }
 }
 
-/// Fast non-cryptographic hasher for internal fixed-size integer cache keys
-/// (`(instance_id, page_id, birth_generation)`), avoiding SipHash overhead on hot hits.
+/// Fast keyed non-cryptographic hasher for internal cache and update maps (`folded_mul` / wyhash
+/// style 128-bit folded multiply keyed with a per-process OS-CSPRNG 128-bit seed, avoiding SipHash
+/// overhead while preventing seed-independent multiword collisions).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FastBuildHasher;
 
-pub struct FastHasher(u64);
+pub struct FastHasher {
+    state: u64,
+    key: u64,
+}
+
+#[inline(always)]
+fn folded_mul(a: u64, b: u64) -> u64 {
+    let r = u128::from(a).wrapping_mul(u128::from(b));
+    (r as u64) ^ ((r >> 64) as u64)
+}
+
+impl FastHasher {
+    #[inline(always)]
+    fn mix_word(&mut self, v: u64) {
+        self.state = folded_mul(self.state ^ v, self.key);
+    }
+}
 
 impl Hasher for FastHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        folded_mul(self.state, self.key ^ 0xbf58_476d_1ce4_e5b9)
     }
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
         let (chunks, rem) = bytes.as_chunks::<8>();
         for &chunk in chunks {
-            let v = u64::from_le_bytes(chunk);
-            self.0 = (self.0 ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.mix_word(u64::from_le_bytes(chunk));
         }
         if !rem.is_empty() {
             let mut buf = [0u8; 8];
             buf[..rem.len()].copy_from_slice(rem);
-            let v = u64::from_le_bytes(buf);
-            self.0 = (self.0 ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.mix_word(u64::from_le_bytes(buf));
         }
+        // Mix byte length so distinct trailing-zero slices cannot collide.
+        self.mix_word(bytes.len() as u64);
     }
 
     #[inline]
     fn write_u8(&mut self, i: u8) {
-        self.write_u64(i as u64);
+        self.mix_word(i as u64);
     }
 
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0 ^ i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.mix_word(i);
     }
 
     #[inline]
     fn write_u32(&mut self, i: u32) {
-        self.write_u64(i as u64);
+        self.mix_word(i as u64);
     }
 
     #[inline]
     fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
+        self.mix_word(i as u64);
     }
+}
+
+/// Per-process OS-CSPRNG 128-bit `(state, key)` seed pair for [`FastBuildHasher`].
+static FAST_HASHER_SEEDS: OnceLock<[u64; 2]> = OnceLock::new();
+
+#[inline]
+pub(crate) fn fast_hasher_seeds() -> [u64; 2] {
+    *FAST_HASHER_SEEDS.get_or_init(|| {
+        let [k0, k1] = crate::storage_filter::os_random_seed_pair();
+        let s0 = k0 ^ 0x517c_c1b7_2722_0a95;
+        // Odd non-zero multiplier preserves full bijectivity in low bits while 128-bit folding
+        // spreads high-bit differences across all 64 bits.
+        let s1 = (k1 ^ 0x9e37_79b9_7f4a_7c15) | 1;
+        [if s0 == 0 { 0x517c_c1b7_2722_0a95 } else { s0 }, s1]
+    })
 }
 
 impl BuildHasher for FastBuildHasher {
@@ -328,7 +357,8 @@ impl BuildHasher for FastBuildHasher {
 
     #[inline]
     fn build_hasher(&self) -> Self::Hasher {
-        FastHasher(0x517c_c1b7_2722_0a95)
+        let [state, key] = fast_hasher_seeds();
+        FastHasher { state, key }
     }
 }
 

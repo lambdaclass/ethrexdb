@@ -84,7 +84,7 @@ use crate::row_cache::{HotRowCache, RowCacheStats};
 use crate::storage_filter::{
     EmptySloadTracker, RIBBON_SHARDS_256, RIBBON_SHARDS_4096, RIBBON_SHARDS_16384, RibbonBase,
     RibbonShard, RibbonShardScheme, RibbonSolverScratch, StorageFilterStats, StorageSlotFilter,
-    choose_ribbon_shard_count, hash_storage_pair, ribbon_shard_idx,
+    choose_ribbon_shard_count, hash_storage_pair, ribbon_shard_idx, try_os_random_seed_pair,
 };
 use crate::tree::{
     self, CompactionReport, MutationMetrics, PrefixJumpTable, TraversalStats, TreeError, TreeStats,
@@ -110,6 +110,8 @@ pub enum DbError {
     Bulk(#[from] BulkError),
     #[error("leaf directory error: {0}")]
     LeafDir(#[from] LeafDirError),
+    #[error("storage filter build error: {0}")]
+    StorageFilter(String),
     #[error("database file already initialized")]
     AlreadyInitialized,
     #[error("no valid root page found on open")]
@@ -5663,7 +5665,8 @@ impl Database {
             tree::collect_root_subtrees(disk.physical_root, disk.next_id, store)?;
 
         let filter = if min_contract_slots == 0 {
-            let f = StorageSlotFilter::new(db_uuid, disk.generation, max_budget_bytes, None);
+            let f = StorageSlotFilter::new(db_uuid, disk.generation, max_budget_bytes, None)
+                .map_err(|e| DbError::StorageFilter(format!("OS RNG failed: {e}")))?;
             populate_storage_filter_parallel(&f, &subtrees, disk.next_id, store)?;
             f
         } else {
@@ -5683,7 +5686,8 @@ impl Database {
                 disk.generation,
                 budget,
                 Some(covered_owners),
-            );
+            )
+            .map_err(|e| DbError::StorageFilter(format!("OS RNG failed: {e}")))?;
             populate_storage_filter_parallel(&f, &subtrees, disk.next_id, store)?;
             f
         };
@@ -5738,7 +5742,8 @@ impl Database {
         let filter = if total_slots <= max_slots {
             let budget =
                 StorageSlotFilter::recommended_bytes_for_slots_bpk(total_slots, bpk, cap_bytes);
-            let f = StorageSlotFilter::new(db_uuid, disk.generation, budget, None);
+            let f = StorageSlotFilter::new(db_uuid, disk.generation, budget, None)
+                .map_err(|e| DbError::StorageFilter(format!("OS RNG failed: {e}")))?;
             populate_storage_filter_parallel(&f, &subtrees, disk.next_id, store)?;
             f
         } else {
@@ -5781,7 +5786,8 @@ impl Database {
                 disk.generation,
                 budget,
                 Some(covered_owners),
-            );
+            )
+            .map_err(|e| DbError::StorageFilter(format!("OS RNG failed: {e}")))?;
             if selected_slots > 0 {
                 populate_storage_filter_parallel(&f, &subtrees, disk.next_id, store)?;
             } else {
@@ -6080,7 +6086,7 @@ impl Database {
             };
 
         let shard_count = choose_ribbon_shard_count(expected_slots, max_contract_slots);
-        let (base, covered_slots) = build_ribbon_filter_parallel(
+        let (base, covered_slots) = match build_ribbon_filter_parallel(
             &subtrees,
             is_fanout,
             disk.next_id,
@@ -6088,7 +6094,19 @@ impl Database {
             r,
             shard_count,
             covered_owners.as_ref(),
-        )?;
+        ) {
+            Ok(ok) => ok,
+            Err(DbError::StorageFilter(_)) => build_ribbon_filter_parallel(
+                &subtrees,
+                is_fanout,
+                disk.next_id,
+                store,
+                r,
+                shard_count,
+                covered_owners.as_ref(),
+            )?,
+            Err(e) => return Err(e),
+        };
         let delta_bytes = StorageSlotFilter::recommended_ribbon_delta_bytes(covered_slots);
         let filter = StorageSlotFilter::from_ribbon(
             db_uuid,
@@ -6223,7 +6241,7 @@ impl Database {
             };
 
         let shard_count = choose_ribbon_shard_count(expected_slots, max_contract_slots);
-        let (base, covered_slots) = build_ribbon_filter_parallel(
+        let (base, covered_slots) = match build_ribbon_filter_parallel(
             &subtrees,
             is_fanout,
             disk.next_id,
@@ -6231,7 +6249,19 @@ impl Database {
             r,
             shard_count,
             covered_owners.as_ref(),
-        )?;
+        ) {
+            Ok(ok) => ok,
+            Err(DbError::StorageFilter(_)) => build_ribbon_filter_parallel(
+                &subtrees,
+                is_fanout,
+                disk.next_id,
+                store,
+                r,
+                shard_count,
+                covered_owners.as_ref(),
+            )?,
+            Err(e) => return Err(e),
+        };
         let delta_bytes = StorageSlotFilter::recommended_ribbon_delta_bytes(covered_slots);
         let filter = StorageSlotFilter::from_ribbon(
             db_uuid,
@@ -31990,6 +32020,8 @@ fn build_ribbon_filter_parallel(
             || shard_count == RIBBON_SHARDS_16384
     );
     let scheme = RibbonShardScheme::AccountAndSlot;
+    let hash_seed = try_os_random_seed_pair()
+        .map_err(|e| DbError::StorageFilter(format!("OS RNG failed: {e}")))?;
     let subs_per_fanout = shard_count / 256; // 1, 16, or 64
     let slot_shift: u32 = match subs_per_fanout {
         64 => 2,
@@ -32046,7 +32078,7 @@ fn build_ribbon_filter_parallel(
                                     } else {
                                         (pb[32] >> slot_shift) as usize
                                     };
-                                    local_buckets[sub].push(hash_storage_pair(acct, slot));
+                                    local_buckets[sub].push(hash_storage_pair(acct, slot, hash_seed));
                                 }
                                 Ok(())
                             },
@@ -32062,11 +32094,23 @@ fn build_ribbon_filter_parallel(
                         for (sub, bucket) in local_buckets.iter_mut().enumerate() {
                             if !bucket.is_empty() {
                                 local_slots = local_slots.saturating_add(bucket.len() as u64);
-                                let sh = RibbonShard::build_from_hashes_with_scratch(
+                                let sh = match RibbonShard::build_from_hashes_with_scratch(
                                     bucket,
                                     fingerprint_bits,
+                                    hash_seed,
                                     &mut scratch,
-                                );
+                                ) {
+                                    Ok(sh) => sh,
+                                    Err(e) => {
+                                        abort.store(true, Ordering::Relaxed);
+                                        let mut g =
+                                            first_err.lock().unwrap_or_else(|p| p.into_inner());
+                                        if g.is_none() {
+                                            *g = Some(DbError::StorageFilter(e.to_string()));
+                                        }
+                                        break;
+                                    }
+                                };
                                 local_solved.push((idx * subs_per_fanout + sub, sh));
                                 // Release oversized mega-contract sub-bucket memory immediately!
                                 if bucket.capacity() > 262_144 {
@@ -32075,6 +32119,9 @@ fn build_ribbon_filter_parallel(
                                     bucket.clear();
                                 }
                             }
+                        }
+                        if abort.load(Ordering::Relaxed) {
+                            break;
                         }
                     }
                     total_slots.fetch_add(local_slots, Ordering::Relaxed);
@@ -32100,7 +32147,7 @@ fn build_ribbon_filter_parallel(
             .map(|opt| opt.unwrap_or_else(RibbonShard::empty))
             .collect();
         return Ok((
-            RibbonBase::from_shards_with_scheme(fingerprint_bits, scheme, shards_vec),
+            RibbonBase::from_shards_with_scheme(fingerprint_bits, scheme, hash_seed, shards_vec),
             total_slots.load(Ordering::Relaxed),
         ));
     }
@@ -32121,7 +32168,7 @@ fn build_ribbon_filter_parallel(
                 }
                 let slot = SlotHash(H256(pb[32..64].try_into().unwrap()));
                 buckets[ribbon_shard_idx(scheme, shard_count, acct, slot)]
-                    .push(hash_storage_pair(acct, slot));
+                    .push(hash_storage_pair(acct, slot, hash_seed));
                 total_slots += 1;
             }
             Ok(())
@@ -32135,6 +32182,8 @@ fn build_ribbon_filter_parallel(
         .collect();
     let workers = sflt_parallel_workers(non_empty.len().max(1));
     let next_idx = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
+    let first_err: Mutex<Option<DbError>> = Mutex::new(None);
     let solved: Mutex<Vec<(usize, RibbonShard)>> = Mutex::new(Vec::with_capacity(non_empty.len()));
     std::thread::scope(|s| {
         for _ in 0..workers {
@@ -32142,16 +32191,30 @@ fn build_ribbon_filter_parallel(
                 let mut scratch = RibbonSolverScratch::default();
                 let mut local: Vec<(usize, RibbonShard)> = Vec::new();
                 loop {
+                    if abort.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let pos = next_idx.fetch_add(1, Ordering::Relaxed);
                     if pos >= non_empty.len() {
                         break;
                     }
                     let shard_id = non_empty[pos];
-                    let sh = RibbonShard::build_from_hashes_with_scratch(
+                    let sh = match RibbonShard::build_from_hashes_with_scratch(
                         &buckets[shard_id],
                         fingerprint_bits,
+                        hash_seed,
                         &mut scratch,
-                    );
+                    ) {
+                        Ok(sh) => sh,
+                        Err(e) => {
+                            abort.store(true, Ordering::Relaxed);
+                            let mut g = first_err.lock().unwrap_or_else(|p| p.into_inner());
+                            if g.is_none() {
+                                *g = Some(DbError::StorageFilter(e.to_string()));
+                            }
+                            break;
+                        }
+                    };
                     local.push((shard_id, sh));
                 }
                 if !local.is_empty() {
@@ -32163,6 +32226,9 @@ fn build_ribbon_filter_parallel(
             });
         }
     });
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        return Err(err);
+    }
     let mut shards: Vec<Option<RibbonShard>> = (0..shard_count).map(|_| None).collect();
     for (shard_id, sh) in solved.into_inner().unwrap_or_else(|p| p.into_inner()) {
         shards[shard_id] = Some(sh);
@@ -32172,7 +32238,7 @@ fn build_ribbon_filter_parallel(
         .map(|opt| opt.unwrap_or_else(RibbonShard::empty))
         .collect();
     Ok((
-        RibbonBase::from_shards_with_scheme(fingerprint_bits, scheme, shards_vec),
+        RibbonBase::from_shards_with_scheme(fingerprint_bits, scheme, hash_seed, shards_vec),
         total_slots,
     ))
 }

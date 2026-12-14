@@ -40,8 +40,99 @@ const SIDECAR_MAGIC_V1: &[u8; 8] = b"EDBSFLT1";
 const SIDECAR_MAGIC_V2: &[u8; 8] = b"EDBSFLT2";
 const SIDECAR_HEADER_LEN_V1: usize = 80;
 const SIDECAR_HEADER_LEN_V2: usize = 96;
+/// Bit flag in `mode_flag` (`header[72..76]`) marking sidecars that carry a per-filter 128-bit
+/// OS-CSPRNG hash seed immediately after the fixed header (covered by CRC32C). Legacy unkeyed
+/// sidecars (`mode_flag & MODE_FLAG_KEYED_SEED == 0`) fail closed (`Ok(None)`) on load.
+const MODE_FLAG_KEYED_SEED: u32 = 1 << 1;
+/// Hard cumulative sidecar load ceiling (4 GiB) preventing sparse/corrupt files from exhausting
+/// memory under Linux overcommit before CRC validation rejects them.
+const MAX_SIDECAR_LOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const WORDS_PER_BLOCK: usize = 8; // 8 * 8 B = 64 B = 1 L1 cache line (512 bits)
 const BYTES_PER_BLOCK: usize = WORDS_PER_BLOCK * 8;
+
+/// Fallibly acquire a full-entropy non-zero 128-bit (`[u64; 2]`) OS-CSPRNG seed without ever
+/// panicking (reads `/dev/urandom` on Unix; returns `Err` instead of unwinding if OS entropy is
+/// unavailable so callers holding locks never poison them).
+pub(crate) fn try_os_random_seed_pair() -> Result<[u64; 2], std::io::Error> {
+    #[cfg(unix)]
+    {
+        let mut f = File::open("/dev/urandom")?;
+        let mut buf = [0u8; 16];
+        f.read_exact(&mut buf)?;
+        let k0 = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let k1 = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        Ok(if k0 == 0 && k1 == 0 {
+            [0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9]
+        } else {
+            [k0, k1]
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+
+        let mut h0 = RandomState::new().build_hasher();
+        h0.write_u64(0x9e37_79b9_7f4a_7c15);
+        let k0 = h0.finish();
+        let mut h1 = RandomState::new().build_hasher();
+        h1.write_u64(0xbf58_476d_1ce4_e5b9);
+        let k1 = h1.finish();
+        Ok(if k0 == 0 && k1 == 0 {
+            [0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9]
+        } else {
+            [k0, k1]
+        })
+    }
+}
+
+/// Non-panicking OS-CSPRNG seed helper for process-wide [`FastBuildHasher`] initialization.
+/// Uses `/dev/urandom` via [`try_os_random_seed_pair`] and falls back to non-panicking
+/// process-local entropy only if `/dev/urandom` is unavailable.
+pub(crate) fn os_random_seed_pair() -> [u64; 2] {
+    if let Ok(pair) = try_os_random_seed_pair() {
+        return pair;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x243f_6a88_85a3_08d3u64, |d| d.as_nanos() as u64);
+    let pid = u64::from(std::process::id());
+    let stack_ent = (&nanos as *const u64) as usize as u64;
+    let k0 = splitmix64(nanos ^ pid.rotate_left(17) ^ stack_ent);
+    let k1 = splitmix64(stack_ent.rotate_left(29) ^ nanos.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    if k0 == 0 && k1 == 0 {
+        [0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9]
+    } else {
+        [k0, k1]
+    }
+}
+
+/// Recoverable failure returned when Ribbon GF(2) linear solving exhausts its explicit row-op
+/// budget or all overhead/salt attempts (never panics or hangs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RibbonSolveError {
+    BudgetExhausted { row_ops: u64, budget: u64 },
+    Unsolvable { keys: usize },
+}
+
+impl std::fmt::Display for RibbonSolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BudgetExhausted { row_ops, budget } => {
+                write!(
+                    f,
+                    "ribbon GF(2) solver row-op budget exhausted ({row_ops} > {budget})"
+                )
+            }
+            Self::Unsolvable { keys } => {
+                write!(
+                    f,
+                    "ribbon GF(2) solver failed across all overhead tiers for {keys} keys"
+                )
+            }
+        }
+    }
+}
 /// Ribbon shard counts aligned with Format v3–v5's `256`-way `FanOutPage` (`256 * 2^k` shards):
 /// - `256`: `1` shard per `FanOutPage` subtree (compact small/medium & L3-hot filters).
 /// - `4,096`: `16` sub-shards per `FanOutPage` subtree.
@@ -307,15 +398,29 @@ impl RibbonShard {
     }
 
     /// Solve a `w = 64`, `r`-bit (`r in 7..=8`) Standard Ribbon Filter over pre-hashed `(h1, h2)`
-    /// pairs using on-the-fly GF(2) Gaussian elimination + sliding-window back-substitution.
+    /// pairs using on-the-fly GF(2) Gaussian elimination + sliding-window back-substitution,
+    /// bounded by both the 80-attempt cap (5 overhead tiers × 16 salts) and an explicit row-op
+    /// budget so solver construction can never hang or panic.
     pub(crate) fn build_from_hashes_with_scratch(
         hashes: &[(u64, u64)],
         r: u8,
+        seed: [u64; 2],
         scratch: &mut RibbonSolverScratch,
-    ) -> Self {
+    ) -> Result<Self, RibbonSolveError> {
+        let default_budget = (hashes.len() as u64).saturating_mul(512).max(131_072);
+        Self::build_from_hashes_with_scratch_budget(hashes, r, seed, default_budget, scratch)
+    }
+
+    pub(crate) fn build_from_hashes_with_scratch_budget(
+        hashes: &[(u64, u64)],
+        r: u8,
+        seed: [u64; 2],
+        max_row_ops: u64,
+        scratch: &mut RibbonSolverScratch,
+    ) -> Result<Self, RibbonSolveError> {
         debug_assert!(r == 7 || r == 8);
         if hashes.is_empty() {
-            return Self::empty();
+            return Ok(Self::empty());
         }
         let r_usize = r as usize;
         let fp_mask: u8 = ((1u16 << r) - 1) as u8;
@@ -331,6 +436,7 @@ impl RibbonShard {
             &[1.10, 1.16, 1.25, 1.45, 1.85]
         };
 
+        let mut row_ops: u64 = 0;
         for (tier_idx, &overhead) in overheads.iter().enumerate() {
             let num_rows = if tier_idx == 0 && n <= 16 {
                 64usize
@@ -356,8 +462,15 @@ impl RibbonShard {
                 let mut ok = true;
                 for &(h1, h2) in hashes {
                     let (mut start, mut coeff, mut rhs) =
-                        ribbon_row_params(h1, h2, salt, num_starts, fp_mask);
+                        ribbon_row_params(h1, h2, seed, salt, num_starts, fp_mask);
                     while coeff != 0 {
+                        row_ops = row_ops.saturating_add(1);
+                        if row_ops > max_row_ops {
+                            return Err(RibbonSolveError::BudgetExhausted {
+                                row_ops,
+                                budget: max_row_ops,
+                            });
+                        }
                         let tz = coeff.trailing_zeros() as usize;
                         start += tz;
                         coeff >>= tz;
@@ -401,10 +514,10 @@ impl RibbonShard {
                                 state[j] = ((state[j] & !1u64) | u64::from(sol_bit)) << 1;
                             }
                         } else {
-                            // Fill free variables with deterministic pseudo-random bits so boundary
+                            // Fill free variables with keyed pseudo-random bits so boundary
                             // rows remain uniformly 50/50 random (exact theoretical 2^-r FPR!).
                             let free_bits = splitmix64(
-                                (row as u64) ^ salt.wrapping_mul(0x517c_c1b7_2722_0a95),
+                                (row as u64) ^ seed[0] ^ salt.wrapping_mul(0x517c_c1b7_2722_0a95),
                             );
                             for (j, st) in state.iter_mut().take(r_usize).enumerate() {
                                 let sol_bit = ((free_bits >> j) & 1) as u8;
@@ -416,21 +529,21 @@ impl RibbonShard {
                         }
                     }
 
-                    return Self {
+                    return Ok(Self {
                         num_rows,
                         salt,
                         sol_words: sol_words.into_boxed_slice(),
-                    };
+                    });
                 }
             }
         }
 
-        unreachable!("Ribbon GF(2) solver failed across all overhead tiers")
+        Err(RibbonSolveError::Unsolvable { keys: n })
     }
 
     /// ~4–6 ns bit-transposed L3 query (`r` `POPCNT` instructions, zero loops over bits!).
     #[inline]
-    fn may_contain(&self, h1: u64, h2: u64, r: u8) -> bool {
+    fn may_contain(&self, h1: u64, h2: u64, seed: [u64; 2], r: u8) -> bool {
         if self.num_rows == 0 {
             return false;
         }
@@ -438,7 +551,7 @@ impl RibbonShard {
         let fp_mask: u8 = ((1u16 << r) - 1) as u8;
         let num_starts = self.num_rows - 63;
         let (start_row, coeff, expected_fp) =
-            ribbon_row_params(h1, h2, self.salt, num_starts, fp_mask);
+            ribbon_row_params(h1, h2, seed, self.salt, num_starts, fp_mask);
         let blk = start_row >> 6;
         let off = start_row & 63;
         let base0 = blk * r_usize;
@@ -461,28 +574,59 @@ impl RibbonShard {
     }
 }
 
+#[inline(always)]
+fn wymix(a: u64, b: u64) -> u64 {
+    let r = u128::from(a).wrapping_mul(u128::from(b));
+    (r as u64) ^ ((r >> 64) as u64)
+}
+
 #[inline]
-fn ribbon_row_params(h1: u64, h2: u64, salt: u64, num_starts: usize, fp_mask: u8) -> (usize, u64, u8) {
-    let m1 = splitmix64(h1 ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    let m2 = splitmix64(h2 ^ salt.wrapping_mul(0xbf58_476d_1ce4_e5b9));
-    let m3 = splitmix64(m1 ^ m2.rotate_left(31));
+fn ribbon_row_params(
+    h1: u64,
+    h2: u64,
+    seed: [u64; 2],
+    salt: u64,
+    num_starts: usize,
+    fp_mask: u8,
+) -> (usize, u64, u8) {
+    let s1 = salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let s2 = salt.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let m1 = wymix(h1 ^ seed[0] ^ s1, 0x9e37_79b9_7f4a_7c15 ^ seed[1] ^ s2);
+    let m2 = wymix(h2 ^ seed[1] ^ s2, 0xbf58_476d_1ce4_e5b9 ^ seed[0] ^ s1);
+    let m3 = wymix(m1 ^ seed[0], m2 ^ 0x94d0_49bb_1331_11eb);
     let start = ((u128::from(m1) * (num_starts as u128)) >> 64) as usize;
     let coeff = m2 | 1u64;
     let rhs = (m3 as u8) & fp_mask;
     (start, coeff, rhs)
 }
 
+/// Keyed wyhash/foldhash-style 128-bit folded-multiply mixer over the complete 64-byte canonical
+/// `(AccountHash, SlotHash)` pair and per-filter 128-bit OS-CSPRNG `seed`.
+///
+/// Every input word enters a keyed 128-bit non-linear `wymix` step and both output lanes (`h1`,
+/// `h2`) depend non-linearly on all 8 canonical words and both seed halves, eliminating
+/// seed-independent linear cancellations and fixed-account clustering.
 #[inline]
-pub(crate) fn hash_storage_pair(acct: AccountHash, slot: SlotHash) -> (u64, u64) {
+pub(crate) fn hash_storage_pair(acct: AccountHash, slot: SlotHash, seed: [u64; 2]) -> (u64, u64) {
     let ab = acct.as_bytes();
     let sb = slot.as_bytes();
     let a0 = u64::from_le_bytes(ab[0..8].try_into().unwrap());
     let a1 = u64::from_le_bytes(ab[8..16].try_into().unwrap());
+    let a2 = u64::from_le_bytes(ab[16..24].try_into().unwrap());
+    let a3 = u64::from_le_bytes(ab[24..32].try_into().unwrap());
     let s0 = u64::from_le_bytes(sb[0..8].try_into().unwrap());
     let s1 = u64::from_le_bytes(sb[8..16].try_into().unwrap());
+    let s2 = u64::from_le_bytes(sb[16..24].try_into().unwrap());
+    let s3 = u64::from_le_bytes(sb[24..32].try_into().unwrap());
 
-    let h1 = splitmix64(a0 ^ s0.rotate_left(17) ^ a1.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    let h2 = splitmix64(s1 ^ a1.rotate_left(29) ^ s0.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    let k0 = seed[0];
+    let k1 = seed[1];
+    let acc0 = wymix(a0 ^ k0, s0 ^ k1);
+    let acc1 = wymix(a1 ^ k1, s1 ^ k0);
+    let acc0 = wymix(acc0 ^ a2 ^ k0.wrapping_add(0x9e37_79b9_7f4a_7c15), s2 ^ k1);
+    let acc1 = wymix(acc1 ^ a3 ^ k1.wrapping_add(0xbf58_476d_1ce4_e5b9), s3 ^ k0);
+    let h1 = wymix(acc0 ^ k0, acc1 ^ 0x94d0_49bb_1331_11eb);
+    let h2 = wymix(acc1 ^ k1, acc0 ^ 0xd6e8_feb8_6659_fd93);
     (h1, h2)
 }
 
@@ -501,6 +645,7 @@ pub(crate) struct RibbonBase {
     fingerprint_bits: u8,
     scheme: RibbonShardScheme,
     routing: RibbonRouting,
+    hash_seed: [u64; 2],
     total_rows: usize,
     shards: Box<[RibbonShard]>,
 }
@@ -509,6 +654,7 @@ impl RibbonBase {
     pub(crate) fn from_shards_with_scheme(
         fingerprint_bits: u8,
         scheme: RibbonShardScheme,
+        hash_seed: [u64; 2],
         shards: Vec<RibbonShard>,
     ) -> Self {
         let routing = match (scheme, shards.len()) {
@@ -531,6 +677,7 @@ impl RibbonBase {
             fingerprint_bits,
             scheme,
             routing,
+            hash_seed,
             total_rows,
             shards: shards.into_boxed_slice(),
         }
@@ -558,8 +705,8 @@ impl RibbonBase {
         if shard.num_rows == 0 {
             return false;
         }
-        let (h1, h2) = hash_storage_pair(acct, slot);
-        shard.may_contain(h1, h2, self.fingerprint_bits)
+        let (h1, h2) = hash_storage_pair(acct, slot, self.hash_seed);
+        shard.may_contain(h1, h2, self.hash_seed, self.fingerprint_bits)
     }
 
     pub(crate) fn shard_row_counts(&self) -> Vec<usize> {
@@ -599,6 +746,9 @@ enum FilterBackend {
 ///    suffer false negatives even as they gain new slots.
 pub struct StorageSlotFilter {
     db_uuid: [u8; 16],
+    /// Per-filter 128-bit OS-CSPRNG hash seed mixed into every Bloom/Ribbon lookup and persisted
+    /// inside `.sflt` sidecars so external adversaries cannot precompute filter collisions.
+    hash_seed: [u64; 2],
     /// Immutable durable disk generation at which this filter was originally built/loaded.
     /// Monotonic checkpoint updates guarantee zero false negatives for every snapshot at
     /// `disk_gen >= base_disk_generation`, while older pinned snapshots (`disk_gen <
@@ -652,13 +802,15 @@ impl StorageSlotFilter {
         initial_disk_generation: u64,
         budget_bytes: usize,
         covered_owners: Option<HashSet<AccountHash, FastBuildHasher>>,
-    ) -> Self {
+    ) -> Result<Self, std::io::Error> {
+        let hash_seed = try_os_random_seed_pair()?;
         let num_blocks = (budget_bytes / BYTES_PER_BLOCK).max(64);
         let words: Vec<AtomicU64> = (0..num_blocks * WORDS_PER_BLOCK)
             .map(|_| AtomicU64::new(0))
             .collect();
-        Self {
+        Ok(Self {
             db_uuid,
+            hash_seed,
             base_disk_generation: initial_disk_generation,
             disk_generation: AtomicU64::new(initial_disk_generation),
             covered_owners,
@@ -671,7 +823,7 @@ impl StorageSlotFilter {
             rejects: StripedCounter::new(),
             passes: StripedCounter::new(),
             live_inserts: AtomicU64::new(0),
-        }
+        })
     }
 
     /// Construct a Milestone 18 Standard Ribbon Filter + tiny lock-free Live Delta from solved
@@ -688,9 +840,11 @@ impl StorageSlotFilter {
         let delta_words: Vec<AtomicU64> = (0..delta_num_blocks * WORDS_PER_BLOCK)
             .map(|_| AtomicU64::new(0))
             .collect();
+        let hash_seed = base.hash_seed;
         fence(Ordering::Release);
         Self {
             db_uuid,
+            hash_seed,
             base_disk_generation: initial_disk_generation,
             disk_generation: AtomicU64::new(initial_disk_generation),
             covered_owners,
@@ -791,15 +945,26 @@ impl StorageSlotFilter {
     }
 
     #[inline]
-    fn bloom_block_and_bits(acct: AccountHash, slot: SlotHash, num_blocks: usize) -> (usize, u64) {
-        let (h1, h2) = hash_storage_pair(acct, slot);
+    fn bloom_block_and_bits(
+        acct: AccountHash,
+        slot: SlotHash,
+        num_blocks: usize,
+        hash_seed: [u64; 2],
+    ) -> (usize, u64) {
+        let (h1, h2) = hash_storage_pair(acct, slot, hash_seed);
         let block = ((u128::from(h1) * (num_blocks as u128)) >> 64) as usize;
         (block, h2)
     }
 
     #[inline]
-    fn bloom_set(words: &[AtomicU64], num_blocks: usize, acct: AccountHash, slot: SlotHash) {
-        let (block, bits) = Self::bloom_block_and_bits(acct, slot, num_blocks);
+    fn bloom_set(
+        words: &[AtomicU64],
+        num_blocks: usize,
+        acct: AccountHash,
+        slot: SlotHash,
+        hash_seed: [u64; 2],
+    ) {
+        let (block, bits) = Self::bloom_block_and_bits(acct, slot, num_blocks, hash_seed);
         let base = block * WORDS_PER_BLOCK;
         for w in 0..WORDS_PER_BLOCK {
             let mask = 1u64 << ((bits >> (w * 6)) & 63);
@@ -811,8 +976,14 @@ impl StorageSlotFilter {
     }
 
     #[inline]
-    fn bloom_test(words: &[AtomicU64], num_blocks: usize, acct: AccountHash, slot: SlotHash) -> bool {
-        let (block, bits) = Self::bloom_block_and_bits(acct, slot, num_blocks);
+    fn bloom_test(
+        words: &[AtomicU64],
+        num_blocks: usize,
+        acct: AccountHash,
+        slot: SlotHash,
+        hash_seed: [u64; 2],
+    ) -> bool {
+        let (block, bits) = Self::bloom_block_and_bits(acct, slot, num_blocks, hash_seed);
         let base = block * WORDS_PER_BLOCK;
         for w in 0..WORDS_PER_BLOCK {
             let mask = 1u64 << ((bits >> (w * 6)) & 63);
@@ -834,14 +1005,15 @@ impl StorageSlotFilter {
         }
         match &self.backend {
             FilterBackend::Bloom { num_blocks, words } => {
-                Self::bloom_set(words, *num_blocks, acct, slot);
+                Self::bloom_set(words, *num_blocks, acct, slot, self.hash_seed);
             }
             FilterBackend::Ribbon {
                 delta_num_blocks,
                 delta_words,
                 ..
             } => {
-                Self::bloom_set(delta_words, *delta_num_blocks, acct, slot);
+                Self::bloom_set(delta_words, *delta_num_blocks, acct, slot, self.hash_seed);
+                self.live_inserts.fetch_add(1, Ordering::Release);
             }
         }
         true
@@ -880,14 +1052,14 @@ impl StorageSlotFilter {
             }
             match &self.backend {
                 FilterBackend::Bloom { num_blocks, words } => {
-                    Self::bloom_set(words, *num_blocks, acct, slot);
+                    Self::bloom_set(words, *num_blocks, acct, slot, self.hash_seed);
                 }
                 FilterBackend::Ribbon {
                     delta_num_blocks,
                     delta_words,
                     ..
                 } => {
-                    Self::bloom_set(delta_words, *delta_num_blocks, acct, slot);
+                    Self::bloom_set(delta_words, *delta_num_blocks, acct, slot, self.hash_seed);
                 }
             }
             inserted += 1;
@@ -910,7 +1082,7 @@ impl StorageSlotFilter {
     fn backend_may_contain(&self, acct: AccountHash, slot: SlotHash) -> bool {
         match &self.backend {
             FilterBackend::Bloom { num_blocks, words } => {
-                Self::bloom_test(words, *num_blocks, acct, slot)
+                Self::bloom_test(words, *num_blocks, acct, slot, self.hash_seed)
             }
             FilterBackend::Ribbon {
                 base,
@@ -924,7 +1096,7 @@ impl StorageSlotFilter {
                 if self.live_inserts.load(Ordering::Acquire) == 0 {
                     return false;
                 }
-                Self::bloom_test(delta_words, *delta_num_blocks, acct, slot)
+                Self::bloom_test(delta_words, *delta_num_blocks, acct, slot, self.hash_seed)
             }
         }
     }
@@ -1049,7 +1221,11 @@ impl StorageSlotFilter {
             .map(|s| s.iter().copied().collect())
             .unwrap_or_default();
         owners_sorted.sort_unstable();
-        let mode_flag: u32 = if self.covered_owners.is_none() { 0 } else { 1 };
+        let mode_flag: u32 =
+            (if self.covered_owners.is_none() { 0 } else { 1 }) | MODE_FLAG_KEYED_SEED;
+        let mut seed_bytes = [0u8; 16];
+        seed_bytes[0..8].copy_from_slice(&self.hash_seed[0].to_le_bytes());
+        seed_bytes[8..16].copy_from_slice(&self.hash_seed[1].to_le_bytes());
 
         match &self.backend {
             FilterBackend::Bloom { num_blocks, words } => {
@@ -1065,7 +1241,15 @@ impl StorageSlotFilter {
                     .copy_from_slice(&self.covered_slots.load(Ordering::Relaxed).to_le_bytes());
                 header[72..76].copy_from_slice(&mode_flag.to_le_bytes());
 
+                let mut sr_ext = [0u8; 33];
+                if let Some(sr) = state_root {
+                    sr_ext[0] = 1;
+                    sr_ext[1..33].copy_from_slice(sr.as_bytes());
+                }
+
                 let mut crc = crc32c::crc32c(&header[0..76]);
+                crc = crc32c::crc32c_append(crc, &seed_bytes);
+                crc = crc32c::crc32c_append(crc, &sr_ext);
                 for a in &owners_sorted {
                     crc = crc32c::crc32c_append(crc, a.as_bytes());
                 }
@@ -1073,6 +1257,8 @@ impl StorageSlotFilter {
                 header[76..80].copy_from_slice(&crc.to_le_bytes());
 
                 writer.write_all(&header).map_err(IoError::from)?;
+                writer.write_all(&seed_bytes).map_err(IoError::from)?;
+                writer.write_all(&sr_ext).map_err(IoError::from)?;
                 for a in &owners_sorted {
                     writer.write_all(a.as_bytes()).map_err(IoError::from)?;
                 }
@@ -1101,8 +1287,15 @@ impl StorageSlotFilter {
                 header[80..88].copy_from_slice(&live_inserts.to_le_bytes());
                 let sr_tag = state_root.map_or(0u32, Self::state_root_tag);
                 header[88..92].copy_from_slice(&sr_tag.to_le_bytes());
+                let mut sr_ext = [0u8; 33];
+                if let Some(sr) = state_root {
+                    sr_ext[0] = 1;
+                    sr_ext[1..33].copy_from_slice(sr.as_bytes());
+                }
 
                 let mut crc = crc32c::crc32c(&header[0..92]);
+                crc = crc32c::crc32c_append(crc, &seed_bytes);
+                crc = crc32c::crc32c_append(crc, &sr_ext);
                 for a in &owners_sorted {
                     crc = crc32c::crc32c_append(crc, a.as_bytes());
                 }
@@ -1117,6 +1310,8 @@ impl StorageSlotFilter {
                 header[92..96].copy_from_slice(&crc.to_le_bytes());
 
                 writer.write_all(&header).map_err(IoError::from)?;
+                writer.write_all(&seed_bytes).map_err(IoError::from)?;
+                writer.write_all(&sr_ext).map_err(IoError::from)?;
                 for a in &owners_sorted {
                     writer.write_all(a.as_bytes()).map_err(IoError::from)?;
                 }
@@ -1180,6 +1375,10 @@ impl StorageSlotFilter {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(IoError::from(e)),
         };
+        let file_len = file.metadata().map_err(IoError::from)?.len();
+        if file_len > MAX_SIDECAR_LOAD_BYTES {
+            return Ok(None);
+        }
         let mut reader = BufReader::with_capacity(256 * 1024, file);
         let mut magic = [0u8; 8];
         if reader.read_exact(&mut magic).is_err() {
@@ -1187,10 +1386,19 @@ impl StorageSlotFilter {
         }
 
         if &magic == SIDECAR_MAGIC_V1 {
-            Self::load_v1(&mut reader, magic, expected_uuid, expected_gen, expected_root)
+            Self::load_v1(
+                &mut reader,
+                file_len,
+                magic,
+                expected_uuid,
+                expected_gen,
+                expected_root,
+                expected_state_root,
+            )
         } else if &magic == SIDECAR_MAGIC_V2 {
             Self::load_v2(
                 &mut reader,
+                file_len,
                 magic,
                 expected_uuid,
                 expected_gen,
@@ -1204,10 +1412,12 @@ impl StorageSlotFilter {
 
     fn load_v1(
         reader: &mut BufReader<File>,
+        file_len: u64,
         magic: [u8; 8],
         expected_uuid: [u8; 16],
         expected_gen: u64,
         expected_root: PageRef,
+        expected_state_root: Option<H256>,
     ) -> Result<Option<Self>, IoError> {
         let mut header = [0u8; SIDECAR_HEADER_LEN_V1];
         header[0..8].copy_from_slice(&magic);
@@ -1219,31 +1429,83 @@ impl StorageSlotFilter {
         let disk_gen = u64::from_le_bytes(header[24..32].try_into().unwrap());
         let root_id = u64::from_le_bytes(header[32..40].try_into().unwrap());
         let root_gen = u64::from_le_bytes(header[40..48].try_into().unwrap());
-        let num_blocks = u64::from_le_bytes(header[48..56].try_into().unwrap()) as usize;
-        let owner_count = u64::from_le_bytes(header[56..64].try_into().unwrap()) as usize;
+        let num_blocks_u64 = u64::from_le_bytes(header[48..56].try_into().unwrap());
+        let owner_count_u64 = u64::from_le_bytes(header[56..64].try_into().unwrap());
         let covered_slots = u64::from_le_bytes(header[64..72].try_into().unwrap());
         let mode_flag = u32::from_le_bytes(header[72..76].try_into().unwrap());
         let stored_crc = u32::from_le_bytes(header[76..80].try_into().unwrap());
 
+        let selective_mode = mode_flag & 1;
+        let Ok(num_blocks) = usize::try_from(num_blocks_u64) else {
+            return Ok(None);
+        };
+        let Ok(owner_count) = usize::try_from(owner_count_u64) else {
+            return Ok(None);
+        };
         if db_uuid != expected_uuid
             || disk_gen != expected_gen
             || root_id != expected_root.id
             || root_gen != expected_root.birth_generation
             || num_blocks == 0
-            || mode_flag > 1
-            || (mode_flag == 0 && owner_count != 0)
+            || (mode_flag & MODE_FLAG_KEYED_SEED) == 0
+            || (mode_flag & !(1 | MODE_FLAG_KEYED_SEED)) != 0
+            || (selective_mode == 0 && owner_count != 0)
         {
             return Ok(None);
         }
 
-        let mut crc = crc32c::crc32c(&header[0..76]);
-        let Some(covered_owners) = read_owners(reader, mode_flag, owner_count, &mut crc) else {
+        let mut seed_bytes = [0u8; 16];
+        if reader.read_exact(&mut seed_bytes).is_err() {
+            return Ok(None);
+        }
+        let hash_seed = [
+            u64::from_le_bytes(seed_bytes[0..8].try_into().unwrap()),
+            u64::from_le_bytes(seed_bytes[8..16].try_into().unwrap()),
+        ];
+        if hash_seed == [0, 0] {
+            return Ok(None);
+        }
+        let mut sr_ext = [0u8; 33];
+        if reader.read_exact(&mut sr_ext).is_err() {
+            return Ok(None);
+        }
+        if sr_ext[0] > 1 {
+            return Ok(None);
+        }
+        if let Some(exp_sr) = expected_state_root
+            && (sr_ext[0] != 1 || &sr_ext[1..33] != exp_sr.as_bytes())
+        {
+            return Ok(None);
+        }
+
+        let Some(mut remaining_bytes) =
+            file_len.checked_sub((SIDECAR_HEADER_LEN_V1 + 16 + 33) as u64)
+        else {
+            return Ok(None);
+        };
+        let Some(owner_bytes) = owner_count_u64.checked_mul(32) else {
             return Ok(None);
         };
         let Some(total_words) = num_blocks.checked_mul(WORDS_PER_BLOCK) else {
             return Ok(None);
         };
-        let Some(words) = read_atomic_words(reader, total_words, &mut crc) else {
+        let Some(word_bytes) = (total_words as u64).checked_mul(8) else {
+            return Ok(None);
+        };
+        if owner_bytes.checked_add(word_bytes) != Some(remaining_bytes) {
+            return Ok(None);
+        }
+
+        let mut crc = crc32c::crc32c(&header[0..76]);
+        crc = crc32c::crc32c_append(crc, &seed_bytes);
+        crc = crc32c::crc32c_append(crc, &sr_ext);
+        let Some(covered_owners) =
+            read_owners(reader, selective_mode, owner_count, &mut remaining_bytes, &mut crc)
+        else {
+            return Ok(None);
+        };
+        let Some(words) = read_atomic_words(reader, total_words, &mut remaining_bytes, &mut crc)
+        else {
             return Ok(None);
         };
         let mut extra = [0u8; 1];
@@ -1256,6 +1518,7 @@ impl StorageSlotFilter {
 
         Ok(Some(Self {
             db_uuid,
+            hash_seed,
             base_disk_generation: disk_gen,
             disk_generation: AtomicU64::new(disk_gen),
             covered_owners,
@@ -1273,6 +1536,7 @@ impl StorageSlotFilter {
 
     fn load_v2(
         reader: &mut BufReader<File>,
+        file_len: u64,
         magic: [u8; 8],
         expected_uuid: [u8; 16],
         expected_gen: u64,
@@ -1289,8 +1553,8 @@ impl StorageSlotFilter {
         let disk_gen = u64::from_le_bytes(header[24..32].try_into().unwrap());
         let root_id = u64::from_le_bytes(header[32..40].try_into().unwrap());
         let root_gen = u64::from_le_bytes(header[40..48].try_into().unwrap());
-        let delta_num_blocks = u64::from_le_bytes(header[48..56].try_into().unwrap()) as usize;
-        let owner_count = u64::from_le_bytes(header[56..64].try_into().unwrap()) as usize;
+        let delta_num_blocks_u64 = u64::from_le_bytes(header[48..56].try_into().unwrap());
+        let owner_count_u64 = u64::from_le_bytes(header[56..64].try_into().unwrap());
         let covered_slots = u64::from_le_bytes(header[64..72].try_into().unwrap());
         let mode_flag = u32::from_le_bytes(header[72..76].try_into().unwrap());
         let fingerprint_bits = header[76];
@@ -1316,43 +1580,114 @@ impl StorageSlotFilter {
             }
         };
 
+        let selective_mode = mode_flag & 1;
+        let Ok(delta_num_blocks) = usize::try_from(delta_num_blocks_u64) else {
+            return Ok(None);
+        };
+        let Ok(owner_count) = usize::try_from(owner_count_u64) else {
+            return Ok(None);
+        };
         if db_uuid != expected_uuid
             || disk_gen != expected_gen
             || root_id != expected_root.id
             || root_gen != expected_root.birth_generation
             || state_root_mismatch
             || delta_num_blocks == 0
-            || mode_flag > 1
-            || (mode_flag == 0 && owner_count != 0)
+            || (mode_flag & MODE_FLAG_KEYED_SEED) == 0
+            || (mode_flag & !(1 | MODE_FLAG_KEYED_SEED)) != 0
+            || (selective_mode == 0 && owner_count != 0)
             || (fingerprint_bits != 7 && fingerprint_bits != 8)
             || !valid_shard_layout
         {
             return Ok(None);
         }
 
+        let mut seed_bytes = [0u8; 16];
+        if reader.read_exact(&mut seed_bytes).is_err() {
+            return Ok(None);
+        }
+        let hash_seed = [
+            u64::from_le_bytes(seed_bytes[0..8].try_into().unwrap()),
+            u64::from_le_bytes(seed_bytes[8..16].try_into().unwrap()),
+        ];
+        if hash_seed == [0, 0] {
+            return Ok(None);
+        }
+        let mut sr_ext = [0u8; 33];
+        if reader.read_exact(&mut sr_ext).is_err() {
+            return Ok(None);
+        }
+        if sr_ext[0] > 1 {
+            return Ok(None);
+        }
+        if let Some(exp_sr) = expected_state_root
+            && (sr_ext[0] != 1 || &sr_ext[1..33] != exp_sr.as_bytes())
+        {
+            return Ok(None);
+        }
+
+        let Some(mut remaining_bytes) =
+            file_len.checked_sub((SIDECAR_HEADER_LEN_V2 + 16 + 33) as u64)
+        else {
+            return Ok(None);
+        };
+        let Some(delta_total_words) = delta_num_blocks.checked_mul(WORDS_PER_BLOCK) else {
+            return Ok(None);
+        };
+        let Some(delta_bytes) = (delta_total_words as u64).checked_mul(8) else {
+            return Ok(None);
+        };
+        let Some(min_shard_hdr_bytes) = (shard_count as u64).checked_mul(16) else {
+            return Ok(None);
+        };
+        let Some(owner_bytes) = owner_count_u64.checked_mul(32) else {
+            return Ok(None);
+        };
+        let Some(min_needed) = owner_bytes
+            .checked_add(min_shard_hdr_bytes)
+            .and_then(|v| v.checked_add(delta_bytes))
+        else {
+            return Ok(None);
+        };
+        if min_needed > remaining_bytes {
+            return Ok(None);
+        }
+
         let mut crc = crc32c::crc32c(&header[0..92]);
-        let Some(covered_owners) = read_owners(reader, mode_flag, owner_count, &mut crc) else {
+        crc = crc32c::crc32c_append(crc, &seed_bytes);
+        crc = crc32c::crc32c_append(crc, &sr_ext);
+        let Some(covered_owners) =
+            read_owners(reader, selective_mode, owner_count, &mut remaining_bytes, &mut crc)
+        else {
             return Ok(None);
         };
 
         let r_usize = fingerprint_bits as usize;
         let mut shards = Vec::with_capacity(shard_count);
         for _ in 0..shard_count {
+            if remaining_bytes < 16 {
+                return Ok(None);
+            }
             let mut sh_hdr = [0u8; 16];
             if reader.read_exact(&mut sh_hdr).is_err() {
                 return Ok(None);
             }
+            remaining_bytes -= 16;
             crc = crc32c::crc32c_append(crc, &sh_hdr);
-            let num_rows = u64::from_le_bytes(sh_hdr[0..8].try_into().unwrap()) as usize;
+            let Ok(num_rows) = usize::try_from(u64::from_le_bytes(sh_hdr[0..8].try_into().unwrap()))
+            else {
+                return Ok(None);
+            };
             let salt = u64::from_le_bytes(sh_hdr[8..16].try_into().unwrap());
             if num_rows != 0 && (num_rows < 64 || !num_rows.is_multiple_of(64)) {
                 return Ok(None);
             }
-            let word_count = (num_rows / 64).checked_mul(r_usize);
-            let Some(word_count) = word_count else {
+            let Some(word_count) = (num_rows / 64).checked_mul(r_usize) else {
                 return Ok(None);
             };
-            let Some(sol_words) = read_u64_vec(reader, word_count, &mut crc) else {
+            let Some(sol_words) =
+                read_u64_vec(reader, word_count, &mut remaining_bytes, &mut crc)
+            else {
                 return Ok(None);
             };
             shards.push(RibbonShard {
@@ -1362,10 +1697,12 @@ impl StorageSlotFilter {
             });
         }
 
-        let Some(delta_total_words) = delta_num_blocks.checked_mul(WORDS_PER_BLOCK) else {
+        if delta_bytes != remaining_bytes {
             return Ok(None);
-        };
-        let Some(delta_words) = read_atomic_words(reader, delta_total_words, &mut crc) else {
+        }
+        let Some(delta_words) =
+            read_atomic_words(reader, delta_total_words, &mut remaining_bytes, &mut crc)
+        else {
             return Ok(None);
         };
 
@@ -1377,9 +1714,11 @@ impl StorageSlotFilter {
             return Ok(None);
         }
 
-        let base = RibbonBase::from_shards_with_scheme(fingerprint_bits, shard_scheme, shards);
+        let base =
+            RibbonBase::from_shards_with_scheme(fingerprint_bits, shard_scheme, hash_seed, shards);
         Ok(Some(Self {
             db_uuid,
+            hash_seed,
             base_disk_generation: disk_gen,
             disk_generation: AtomicU64::new(disk_gen),
             covered_owners,
@@ -1401,10 +1740,16 @@ fn read_owners(
     reader: &mut BufReader<File>,
     mode_flag: u32,
     owner_count: usize,
+    remaining_bytes: &mut u64,
     crc: &mut u32,
 ) -> Option<Option<HashSet<AccountHash, FastBuildHasher>>> {
     if mode_flag == 1 {
-        let mut set = HashSet::with_capacity_and_hasher(owner_count, FastBuildHasher);
+        let needed = (owner_count as u64).checked_mul(32)?;
+        if needed > *remaining_bytes {
+            return None;
+        }
+        let mut set = HashSet::with_hasher(FastBuildHasher);
+        set.try_reserve(owner_count).ok()?;
         let mut abuf = [0u8; 32];
         for _ in 0..owner_count {
             if reader.read_exact(&mut abuf).is_err() {
@@ -1413,6 +1758,7 @@ fn read_owners(
             *crc = crc32c::crc32c_append(*crc, &abuf);
             set.insert(AccountHash(H256(abuf)));
         }
+        *remaining_bytes -= needed;
         Some(Some(set))
     } else {
         Some(None)
@@ -1498,13 +1844,19 @@ fn write_u64_slice(writer: &mut BufWriter<File>, words: &[u64]) -> Result<(), Io
 fn read_atomic_words(
     reader: &mut BufReader<File>,
     total_words: usize,
+    remaining_bytes: &mut u64,
     crc: &mut u32,
 ) -> Option<Vec<AtomicU64>> {
-    let mut words = Vec::with_capacity(total_words);
+    let needed_u64 = (total_words as u64).checked_mul(8)?;
+    if needed_u64 > *remaining_bytes {
+        return None;
+    }
+    let mut words = Vec::new();
+    words.try_reserve_exact(total_words).ok()?;
     let mut buf = [0u8; 4096];
-    let mut remaining_bytes = total_words.checked_mul(8)?;
-    while remaining_bytes > 0 {
-        let take = remaining_bytes.min(buf.len());
+    let mut left = total_words.checked_mul(8)?;
+    while left > 0 {
+        let take = left.min(buf.len());
         if reader.read_exact(&mut buf[..take]).is_err() {
             return None;
         }
@@ -1512,21 +1864,28 @@ fn read_atomic_words(
         for chunk in buf[..take].as_chunks::<8>().0 {
             words.push(AtomicU64::new(u64::from_le_bytes(*chunk)));
         }
-        remaining_bytes -= take;
+        left -= take;
     }
+    *remaining_bytes -= needed_u64;
     Some(words)
 }
 
 fn read_u64_vec(
     reader: &mut BufReader<File>,
     total_words: usize,
+    remaining_bytes: &mut u64,
     crc: &mut u32,
 ) -> Option<Vec<u64>> {
-    let mut words = Vec::with_capacity(total_words);
+    let needed_u64 = (total_words as u64).checked_mul(8)?;
+    if needed_u64 > *remaining_bytes {
+        return None;
+    }
+    let mut words = Vec::new();
+    words.try_reserve_exact(total_words).ok()?;
     let mut buf = [0u8; 4096];
-    let mut remaining_bytes = total_words.checked_mul(8)?;
-    while remaining_bytes > 0 {
-        let take = remaining_bytes.min(buf.len());
+    let mut left = total_words.checked_mul(8)?;
+    while left > 0 {
+        let take = left.min(buf.len());
         if reader.read_exact(&mut buf[..take]).is_err() {
             return None;
         }
@@ -1534,8 +1893,9 @@ fn read_u64_vec(
         for chunk in buf[..take].as_chunks::<8>().0 {
             words.push(u64::from_le_bytes(*chunk));
         }
-        remaining_bytes -= take;
+        left -= take;
     }
+    *remaining_bytes -= needed_u64;
     Some(words)
 }
 
@@ -1545,4 +1905,323 @@ fn splitmix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::{BuildHasher, Hasher};
+
+    #[test]
+    fn fast_build_hasher_uses_os_seeded_consistent_within_process() {
+        let [s0, s1] = crate::cache::fast_hasher_seeds();
+        assert_ne!(s0, 0);
+        assert_ne!(s1, 0);
+        let mut h1 = FastBuildHasher.build_hasher();
+        let mut h2 = FastBuildHasher.build_hasher();
+        h1.write_u64(0x1234_5678_9abc_def0);
+        h2.write_u64(0x1234_5678_9abc_def0);
+        assert_eq!(h1.finish(), h2.finish());
+
+        // High-bit multiword cancellation attack MUST NOT collide under 128-bit folded_mul!
+        let mut ha = FastBuildHasher.build_hasher();
+        ha.write_u64(0x1111_2222_3333_4444);
+        ha.write_u64(0x5555_6666_7777_8888);
+        let mut hb = FastBuildHasher.build_hasher();
+        hb.write_u64(0x1111_2222_3333_4444 ^ (1u64 << 63));
+        hb.write_u64(0x5555_6666_7777_8888 ^ (1u64 << 63));
+        assert_ne!(ha.finish(), hb.finish());
+    }
+
+    #[test]
+    fn hash_storage_pair_mixes_full_canonical_key_and_seed() {
+        let s1 = os_random_seed_pair();
+        let s2 = os_random_seed_pair();
+        assert_ne!(s1, [0, 0]);
+        assert_ne!(s2, [0, 0]);
+        assert_ne!(s1, s2);
+
+        let base_acct = AccountHash(H256([0x11; 32]));
+        let base_slot = SlotHash(H256([0x22; 32]));
+        let base_h = hash_storage_pair(base_acct, base_slot, s1);
+
+        // Changing seed changes BOTH lanes.
+        let diff_seed_h = hash_storage_pair(base_acct, base_slot, s2);
+        assert_ne!(base_h.0, diff_seed_h.0);
+        assert_ne!(base_h.1, diff_seed_h.1);
+
+        // Changing ANY of the 8 words (including s1 and s3 with fixed account!) changes BOTH h1 and h2!
+        for word_idx in 0..4 {
+            let mut a_mod = [0x11u8; 32];
+            a_mod[word_idx * 8] ^= 0x01;
+            let ha = hash_storage_pair(AccountHash(H256(a_mod)), base_slot, s1);
+            assert_ne!(base_h.0, ha.0, "acct word {word_idx} must affect h1");
+            assert_ne!(base_h.1, ha.1, "acct word {word_idx} must affect h2");
+
+            let mut s_mod = [0x22u8; 32];
+            s_mod[word_idx * 8] ^= 0x01;
+            let hs = hash_storage_pair(base_acct, SlotHash(H256(s_mod)), s1);
+            assert_ne!(base_h.0, hs.0, "slot word {word_idx} must affect h1");
+            assert_ne!(base_h.1, hs.1, "slot word {word_idx} must affect h2");
+        }
+    }
+
+    #[test]
+    fn ribbon_solver_enforces_row_op_budget_and_never_panics() {
+        let seed = os_random_seed_pair();
+        let mut scratch = RibbonSolverScratch::default();
+        let hashes: Vec<(u64, u64)> = (0u64..128)
+            .map(|i| (splitmix64(i ^ seed[0]), splitmix64(i ^ seed[1])))
+            .collect();
+
+        // Exhausting the explicit row-op budget returns a clean recoverable error.
+        let err =
+            RibbonShard::build_from_hashes_with_scratch_budget(&hashes, 7, seed, 10, &mut scratch)
+                .err()
+                .expect("tiny row-op budget must return BudgetExhausted");
+        assert!(matches!(err, RibbonSolveError::BudgetExhausted { .. }));
+
+        // Normal budget solves cleanly and has zero false negatives.
+        let shard = RibbonShard::build_from_hashes_with_scratch(&hashes, 7, seed, &mut scratch)
+            .expect("normal hashes must solve");
+        for &(h1, h2) in &hashes {
+            assert!(shard.may_contain(h1, h2, seed, 7));
+        }
+
+        // Provably unsolvable system (identical row parameters can't conflict with themselves,
+        // so construct 3 linear-dependent rows with odd-parity RHS? Instead test budget on many
+        // repeated collisions and verify generous budget either solves or returns recoverable Err).
+        let many_dups: Vec<(u64, u64)> = (0..200).map(|i| (i & 3, i & 3)).collect();
+        let _ = RibbonShard::build_from_hashes_with_scratch(&many_dups, 7, seed, &mut scratch);
+    }
+
+    #[test]
+    fn sflt_sidecar_persists_seed_and_rejects_legacy_unkeyed_or_corrupt_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let uuid = [0x42u8; 16];
+        let root = PageRef {
+            id: 7,
+            birth_generation: 3,
+        };
+        let state_root = H256([0xAB; 32]);
+
+        let acct = AccountHash(H256([0x10; 32]));
+        let slots: Vec<SlotHash> = (0u8..32)
+            .map(|i| {
+                let mut b = [0u8; 32];
+                b[0] = i;
+                b[31] = i.wrapping_mul(7);
+                SlotHash(H256(b))
+            })
+            .collect();
+
+        // 1. Bloom (EDBSFLT1) round-trip + legacy/corrupt rejection
+        let bloom = StorageSlotFilter::new(uuid, 3, 4096, None).unwrap();
+        for &s in &slots {
+            bloom.insert_build(acct, s);
+        }
+        bloom.finalize_build();
+        let bloom_path = dir.path().join("bloom.sflt");
+        bloom
+            .save_to_file_bound(&bloom_path, 3, root, Some(state_root))
+            .unwrap();
+        let loaded =
+            StorageSlotFilter::load_from_file_bound(&bloom_path, uuid, 3, root, Some(state_root))
+                .unwrap()
+                .expect("keyed EDBSFLT1 must load cleanly");
+        assert_eq!(loaded.hash_seed, bloom.hash_seed);
+        for &s in &slots {
+            assert!(loaded.may_contain_quiet(acct, s));
+        }
+
+        // Keyed EDBSFLT1 with wrong state_root MUST fail closed (divergent DB copy protection)!
+        assert!(
+            StorageSlotFilter::load_from_file_bound(
+                &bloom_path,
+                uuid,
+                3,
+                root,
+                Some(H256([0xCD; 32])),
+            )
+            .unwrap()
+            .is_none(),
+            "keyed EDBSFLT1 with mismatched state_root must fail closed!"
+        );
+
+        // Corrupt huge num_blocks / owner_count MUST fail closed without OOM/panic!
+        let mut huge = fs::read(&bloom_path).unwrap();
+        huge[48..56].copy_from_slice(&(u64::MAX / 16).to_le_bytes());
+        let huge_path = dir.path().join("bloom_huge_count.sflt");
+        fs::write(&huge_path, &huge).unwrap();
+        assert!(
+            StorageSlotFilter::load_from_file_bound(&huge_path, uuid, 3, root, Some(state_root))
+                .unwrap()
+                .is_none(),
+            "oversized num_blocks in corrupt EDBSFLT1 must fail closed without OOM!"
+        );
+
+        // Flip seed byte -> CRC mismatch -> Ok(None)
+        let mut raw = fs::read(&bloom_path).unwrap();
+        raw[SIDECAR_HEADER_LEN_V1] ^= 0x01;
+        let bad_seed_path = dir.path().join("bloom_bad_seed.sflt");
+        fs::write(&bad_seed_path, &raw).unwrap();
+        assert!(
+            StorageSlotFilter::load_from_file_bound(
+                &bad_seed_path,
+                uuid,
+                3,
+                root,
+                Some(state_root),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Legacy unkeyed sidecar (clear MODE_FLAG_KEYED_SEED bit & recompute CRC) -> Ok(None)
+        let mut legacy = fs::read(&bloom_path).unwrap();
+        let legacy_mode = 0u32;
+        legacy[72..76].copy_from_slice(&legacy_mode.to_le_bytes());
+        let mut legacy_no_seed = Vec::with_capacity(legacy.len() - 16);
+        legacy_no_seed.extend_from_slice(&legacy[..SIDECAR_HEADER_LEN_V1]);
+        legacy_no_seed.extend_from_slice(&legacy[SIDECAR_HEADER_LEN_V1 + 16..]);
+        let mut crc = crc32c::crc32c(&legacy_no_seed[0..76]);
+        crc = crc32c::crc32c_append(crc, &legacy_no_seed[SIDECAR_HEADER_LEN_V1..]);
+        legacy_no_seed[76..80].copy_from_slice(&crc.to_le_bytes());
+        let legacy_path = dir.path().join("bloom_legacy.sflt");
+        fs::write(&legacy_path, &legacy_no_seed).unwrap();
+        assert!(
+            StorageSlotFilter::load_from_file_bound(
+                &legacy_path,
+                uuid,
+                3,
+                root,
+                Some(state_root),
+            )
+            .unwrap()
+            .is_none(),
+            "legacy unkeyed EDBSFLT1 sidecar must fail closed!"
+        );
+
+        // Zeroed seed [0, 0] with recomputed CRC -> Ok(None)
+        let mut zero_seed = fs::read(&bloom_path).unwrap();
+        zero_seed[SIDECAR_HEADER_LEN_V1..SIDECAR_HEADER_LEN_V1 + 16].fill(0);
+        let mut zcrc = crc32c::crc32c(&zero_seed[0..76]);
+        zcrc = crc32c::crc32c_append(zcrc, &zero_seed[SIDECAR_HEADER_LEN_V1..]);
+        zero_seed[76..80].copy_from_slice(&zcrc.to_le_bytes());
+        let zero_seed_path = dir.path().join("bloom_zero_seed.sflt");
+        fs::write(&zero_seed_path, &zero_seed).unwrap();
+        assert!(
+            StorageSlotFilter::load_from_file_bound(
+                &zero_seed_path,
+                uuid,
+                3,
+                root,
+                Some(state_root),
+            )
+            .unwrap()
+            .is_none(),
+            "zero-seed EDBSFLT1 sidecar must fail closed!"
+        );
+
+        // 2. Ribbon (EDBSFLT2) round-trip + legacy/zero-seed rejection
+        let seed = os_random_seed_pair();
+        let mut scratch = RibbonSolverScratch::default();
+        let mut shards: Vec<RibbonShard> = (0..RIBBON_SHARDS_256)
+            .map(|_| RibbonShard::empty())
+            .collect();
+        let hashes: Vec<(u64, u64)> = slots
+            .iter()
+            .map(|&s| hash_storage_pair(acct, s, seed))
+            .collect();
+        shards[acct.as_bytes()[0] as usize] =
+            RibbonShard::build_from_hashes_with_scratch(&hashes, 7, seed, &mut scratch).unwrap();
+        let base = RibbonBase::from_shards_with_scheme(
+            7,
+            RibbonShardScheme::AccountAndSlot,
+            seed,
+            shards,
+        );
+        let ribbon = StorageSlotFilter::from_ribbon(
+            uuid,
+            3,
+            base,
+            slots.len() as u64,
+            None,
+            4096,
+        );
+        let ribbon_path = dir.path().join("ribbon.sflt");
+        ribbon
+            .save_to_file_bound(&ribbon_path, 3, root, Some(state_root))
+            .unwrap();
+        let loaded_r =
+            StorageSlotFilter::load_from_file_bound(&ribbon_path, uuid, 3, root, Some(state_root))
+                .unwrap()
+                .expect("keyed EDBSFLT2 must load cleanly");
+        assert_eq!(loaded_r.hash_seed, seed);
+        for &s in &slots {
+            assert!(loaded_r.may_contain_quiet(acct, s));
+        }
+
+        // Unbound EDBSFLT2 saved via `save_to_file` (state_root = None) MUST fail closed when
+        // loaded with `expected_state_root = Some(...)`!
+        let unbound_r_path = dir.path().join("ribbon_unbound.sflt");
+        ribbon.save_to_file(&unbound_r_path, 3, root).unwrap();
+        assert!(
+            StorageSlotFilter::load_from_file_bound(
+                &unbound_r_path,
+                uuid,
+                3,
+                root,
+                Some(state_root),
+            )
+            .unwrap()
+            .is_none(),
+            "unbound EDBSFLT2 must fail closed when expected_state_root is supplied!"
+        );
+        // Divergent 256-bit state_root MUST fail closed even if header tag is zeroed!
+        let mut wrong_sr_r = fs::read(&ribbon_path).unwrap();
+        wrong_sr_r[88..92].copy_from_slice(&0u32.to_le_bytes());
+        wrong_sr_r[SIDECAR_HEADER_LEN_V2 + 17] ^= 0x01;
+        let mut wcrc = crc32c::crc32c(&wrong_sr_r[0..92]);
+        wcrc = crc32c::crc32c_append(wcrc, &wrong_sr_r[SIDECAR_HEADER_LEN_V2..]);
+        wrong_sr_r[92..96].copy_from_slice(&wcrc.to_le_bytes());
+        let wrong_sr_r_path = dir.path().join("ribbon_wrong_sr.sflt");
+        fs::write(&wrong_sr_r_path, &wrong_sr_r).unwrap();
+        assert!(
+            StorageSlotFilter::load_from_file_bound(
+                &wrong_sr_r_path,
+                uuid,
+                3,
+                root,
+                Some(state_root),
+            )
+            .unwrap()
+            .is_none(),
+            "EDBSFLT2 with mismatched 32-byte state_root must fail closed even if tag == 0!"
+        );
+
+        // Legacy unkeyed EDBSFLT2 (clear MODE_FLAG_KEYED_SEED bit) -> Ok(None)
+        let mut legacy_r = fs::read(&ribbon_path).unwrap();
+        legacy_r[72..76].copy_from_slice(&0u32.to_le_bytes());
+        let mut legacy_r_no_seed = Vec::with_capacity(legacy_r.len() - 16);
+        legacy_r_no_seed.extend_from_slice(&legacy_r[..SIDECAR_HEADER_LEN_V2]);
+        legacy_r_no_seed.extend_from_slice(&legacy_r[SIDECAR_HEADER_LEN_V2 + 16..]);
+        let mut rcrc = crc32c::crc32c(&legacy_r_no_seed[0..92]);
+        rcrc = crc32c::crc32c_append(rcrc, &legacy_r_no_seed[SIDECAR_HEADER_LEN_V2..]);
+        legacy_r_no_seed[92..96].copy_from_slice(&rcrc.to_le_bytes());
+        let legacy_r_path = dir.path().join("ribbon_legacy.sflt");
+        fs::write(&legacy_r_path, &legacy_r_no_seed).unwrap();
+        assert!(
+            StorageSlotFilter::load_from_file_bound(
+                &legacy_r_path,
+                uuid,
+                3,
+                root,
+                Some(state_root),
+            )
+            .unwrap()
+            .is_none(),
+            "legacy unkeyed EDBSFLT2 sidecar must fail closed!"
+        );
+    }
 }

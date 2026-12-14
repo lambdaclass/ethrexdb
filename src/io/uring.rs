@@ -544,8 +544,9 @@ impl IoUringDirectStore {
         worker_count: usize,
     ) -> Result<Self, IoError> {
         let file = open_uring_file(staging_path, true, false)?;
+        // Never unlink before acquiring the exclusive lock.
+        lock_exclusive(&file)?;
         let res = (|| -> Result<usize, IoError> {
-            lock_exclusive(&file)?;
             let dio_align = verify_buffered_alignment(&file)?;
             sync_parent_dir(staging_path)?;
             Ok(dio_align)

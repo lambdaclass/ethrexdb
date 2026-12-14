@@ -12709,7 +12709,9 @@ impl SpillTempFile {
             .map_err(IoError::from)?;
         #[cfg(unix)]
         {
-            let _ = std::fs::remove_file(&path);
+            // Propagate unlink failure immediately before any data is spilled so we never grow a
+            // persistent orphaned temp file on Unix.
+            std::fs::remove_file(&path).map_err(IoError::from)?;
             Ok(Self { file })
         }
         #[cfg(not(unix))]

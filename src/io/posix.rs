@@ -58,6 +58,7 @@ impl PosixFileStore {
     /// Create a brand-new database file at a private `staging_path` under exclusive `flock`,
     /// recording `final_path` as its logical backing path so the caller can atomically publish
     /// `staging_path -> final_path` without ever releasing the exclusive file lock.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub(crate) fn create_new_staged(
         staging_path: &Path,
         final_path: PathBuf,

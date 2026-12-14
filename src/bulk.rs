@@ -20,9 +20,11 @@ use crate::key::{AccountHash, DbKey, EMPTY_TRIE_HASH, H256, KeyError, KeyTag, Ni
 use crate::page::{
     AlignedPage, BRANCH_V3_SLOT_BYTES, DATA_V5_SLOT_BYTES, DIR_SLOT_BYTES, FANOUT_USED_BYTES,
     FanOutPage, ORDINARY_HEADER_LEN, PAGE_REF_48_BYTES, PAGE_SIZE, PageError, PageId, PageRef,
-    encode_branch_page_for_format, encode_data_page_for_format,
-    encoded_branch_page_bytes_for_format, encoded_data_page_bytes_for_format,
-    fanout_bucket_for_key, v5_encoded_value_len,
+    columnar_var_val_encoded_len, encode_branch_page_for_format, encode_data_page_for_format,
+    encode_data_page_with_flags, encoded_branch_page_bytes_for_format,
+    encoded_data_page_bytes_for_format, encoded_data_page_bytes_with_flags,
+    extract_state_anchor_single_leaves, fanout_bucket_for_key, flat_account_rlp_matches,
+    v5_encoded_value_len, varint_u64_len,
 };
 
 /// Default target fill factor for bulk-loaded leaf `DataPage`s (leaving ~12% headroom for
@@ -283,6 +285,14 @@ struct LeafBuffer {
     prefix_len: usize,
     encoded_bytes: usize,
     compact_v5: bool,
+    columnar_v6: bool,
+    // O(1) incremental Format v6 columnar single-owner storage leaf tracking:
+    col_eligible: bool,
+    col_owner: [u8; 32],
+    col_sgen: u64,
+    col_fixed_val_len: Option<u8>,
+    col_raw_val_total: usize,
+    col_var_val_total: usize,
     // O(1) incremental DataV5 owner-dictionary tracking when `prefix_len` is unchanged.
     v5_owner_count: usize,
     v5_last_dict_acct: Option<[u8; 32]>,
@@ -290,6 +300,10 @@ struct LeafBuffer {
     v5_cur_run_len: usize,
     v5_cur_run_first_tag: u8,
     v5_cur_run_used_dict: bool,
+    // O(1) incremental DataV5 page-local singleton reference savings tracking.
+    v5_pending_singletons: Vec<([u8; 32], usize, [u8; 112], u8)>,
+    v5_pending_cursor: usize,
+    v5_pending_exact: bool,
 }
 
 impl LeafBuffer {
@@ -299,12 +313,29 @@ impl LeafBuffer {
             prefix_len: 0,
             encoded_bytes: ORDINARY_HEADER_LEN,
             compact_v5,
+            columnar_v6: false,
+            col_eligible: false,
+            col_owner: [0u8; 32],
+            col_sgen: 0,
+            col_fixed_val_len: None,
+            col_raw_val_total: 0,
+            col_var_val_total: 0,
             v5_owner_count: 0,
             v5_last_dict_acct: None,
             v5_cur_acct: None,
             v5_cur_run_len: 0,
             v5_cur_run_first_tag: 0,
             v5_cur_run_used_dict: false,
+            v5_pending_singletons: Vec::new(),
+            v5_pending_cursor: 0,
+            v5_pending_exact: true,
+        }
+    }
+
+    fn enable_columnar_v6(&mut self) {
+        self.columnar_v6 = true;
+        if self.entries.is_empty() {
+            self.col_eligible = true;
         }
     }
 
@@ -366,6 +397,64 @@ impl LeafBuffer {
     /// BOTH Format v1–v4 and Format v5 `DataV5`, including mixed-account Owner Dictionary pages!).
     fn projected_bytes_with(&self, key: DbKey, val: &[u8]) -> usize {
         if self.compact_v5 {
+            if self.col_eligible && !self.entries.is_empty() {
+                let n = self.entries.len();
+                let new_n = n + 1;
+                let entry_col_ok = key.tag == KeyTag::FlatStorage
+                    && key.path.len() == 128
+                    && (9..=40).contains(&val.len())
+                    && val[8] != 0
+                    && key.path.packed_bytes()[0..32] == self.col_owner
+                    && u64::from_le_bytes(val[0..8].try_into().unwrap()) == self.col_sgen;
+                if entry_col_ok {
+                    let first_path = self.entries[0].0.path;
+                    let new_prefix_len = first_path.common_prefix_len(&key.path);
+                    let prefix_bytes = (new_prefix_len & !1) >> 1;
+                    let key_stride = 64 - prefix_bytes;
+                    let payload = &val[8..];
+                    let plen = payload.len();
+                    let new_fixed = if self.col_fixed_val_len == Some(plen as u8) {
+                        Some(plen as u8)
+                    } else {
+                        None
+                    };
+                    let new_raw_total = self.col_raw_val_total + plen;
+                    let new_var_total = self.col_var_val_total + columnar_var_val_encoded_len(payload);
+                    let gen_hdr_bytes = if self.col_sgen == 1 {
+                        0
+                    } else {
+                        varint_u64_len(self.col_sgen)
+                    };
+                    let keys_end =
+                        ORDINARY_HEADER_LEN + prefix_bytes + 2 + gen_hdr_bytes + new_n * key_stride;
+                    let mode0 = if new_fixed.is_some() {
+                        keys_end + new_raw_total
+                    } else {
+                        usize::MAX
+                    };
+                    let mode1 = keys_end + new_n + ((new_n - 1) >> 5) * 2 + new_var_total;
+                    return mode0.min(mode1);
+                }
+                if n >= 2 {
+                    return encoded_data_page_bytes_with_flags(true, false, new_n, |i| {
+                        if i < n {
+                            (self.entries[i].0, self.entries[i].1.as_slice())
+                        } else {
+                            (key, val)
+                        }
+                    });
+                }
+            }
+            if !self.v5_pending_exact && key.tag == KeyTag::FlatAccount {
+                let n = self.entries.len();
+                return encoded_data_page_bytes_for_format(true, n + 1, |i| {
+                    if i < n {
+                        (self.entries[i].0, self.entries[i].1.as_slice())
+                    } else {
+                        (key, val)
+                    }
+                });
+            }
             let vlen = v5_encoded_value_len(key.tag, val);
             if self.entries.is_empty() {
                 return ORDINARY_HEADER_LEN + key.path.packed_len() + 1 + DATA_V5_SLOT_BYTES + vlen;
@@ -373,16 +462,47 @@ impl LeafBuffer {
             let first_path = self.entries[0].0.path;
             let new_prefix_len = first_path.common_prefix_len(&key.path);
             if new_prefix_len == self.prefix_len {
+                // O(1) check if this `FlatAccount` matches a pending `SingleLeaf` in the active
+                // co-located `StateMerkleAnchor` (shaving ~78 B off the anchor via `ctag = 5`!).
+                let anchor_saving = if key.tag == KeyTag::FlatAccount
+                    && self.v5_pending_cursor < self.v5_pending_singletons.len()
+                {
+                    let acct: [u8; 32] = key.path.packed_bytes()[0..32].try_into().unwrap();
+                    let mut c = self.v5_pending_cursor;
+                    while c < self.v5_pending_singletons.len()
+                        && self.v5_pending_singletons[c].0 < acct
+                    {
+                        c += 1;
+                    }
+                    if c < self.v5_pending_singletons.len()
+                        && self.v5_pending_singletons[c].0 == acct
+                        && flat_account_rlp_matches(
+                            val,
+                            &self.v5_pending_singletons[c].2
+                                [..self.v5_pending_singletons[c].3 as usize],
+                        )
+                    {
+                        self.v5_pending_singletons[c].1
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
                 if new_prefix_len > 60 {
                     let suffix_nibbles = key.path.len() - new_prefix_len;
-                    return self.encoded_bytes + DATA_V5_SLOT_BYTES + suffix_nibbles.div_ceil(2) + vlen;
+                    return self.encoded_bytes + DATA_V5_SLOT_BYTES + suffix_nibbles.div_ceil(2)
+                        + vlen
+                        - anchor_saving;
                 }
                 if matches!(key.tag, KeyTag::FlatAccount | KeyTag::FlatStorage) {
                     let acct: [u8; 32] = key.path.packed_bytes()[0..32].try_into().unwrap();
                     if self.v5_cur_acct == Some(acct) {
                         let new_dict_kbytes = if key.tag == KeyTag::FlatAccount { 0 } else { 32 };
                         if self.v5_cur_run_used_dict {
-                            return self.encoded_bytes + DATA_V5_SLOT_BYTES + new_dict_kbytes + vlen;
+                            return self.encoded_bytes + DATA_V5_SLOT_BYTES + new_dict_kbytes
+                                + vlen
+                                - anchor_saving;
                         }
                         if self.v5_cur_run_len == 1
                             && self.v5_owner_count < 255
@@ -399,12 +519,14 @@ impl LeafBuffer {
                                 - old_prev_kbytes
                                 + DATA_V5_SLOT_BYTES
                                 + new_dict_kbytes
-                                + vlen;
+                                + vlen
+                                - anchor_saving;
                         }
                     }
                 }
                 let suffix_nibbles = key.path.len() - new_prefix_len;
-                return self.encoded_bytes + DATA_V5_SLOT_BYTES + suffix_nibbles.div_ceil(2) + vlen;
+                return self.encoded_bytes + DATA_V5_SLOT_BYTES + suffix_nibbles.div_ceil(2) + vlen
+                    - anchor_saving;
             }
             let n = self.entries.len();
             return encoded_data_page_bytes_for_format(true, n + 1, |i| {
@@ -439,48 +561,116 @@ impl LeafBuffer {
     fn push(&mut self, key: DbKey, val: Vec<u8>, projected_bytes: usize) {
         let prev_prefix = self.prefix_len;
         let was_empty = self.entries.is_empty();
+        let was_columnar_active = self.col_eligible && self.entries.len() >= 2;
         if was_empty {
             self.prefix_len = key.path.len();
         } else {
             self.prefix_len = self.entries[0].0.path.common_prefix_len(&key.path);
         }
+        if self.col_eligible {
+            let valid_row = key.tag == KeyTag::FlatStorage
+                && key.path.len() == 128
+                && (9..=40).contains(&val.len())
+                && val[8] != 0;
+            if !valid_row {
+                self.col_eligible = false;
+            } else {
+                let owner: [u8; 32] = key.path.packed_bytes()[0..32].try_into().unwrap();
+                let sgen = u64::from_le_bytes(val[0..8].try_into().unwrap());
+                let payload = &val[8..];
+                let plen = payload.len();
+                if was_empty {
+                    self.col_owner = owner;
+                    self.col_sgen = sgen;
+                    self.col_fixed_val_len = Some(plen as u8);
+                    self.col_raw_val_total = plen;
+                    self.col_var_val_total = columnar_var_val_encoded_len(payload);
+                } else if owner == self.col_owner && sgen == self.col_sgen {
+                    if self.col_fixed_val_len != Some(plen as u8) {
+                        self.col_fixed_val_len = None;
+                    }
+                    self.col_raw_val_total += plen;
+                    self.col_var_val_total += columnar_var_val_encoded_len(payload);
+                } else {
+                    self.col_eligible = false;
+                }
+            }
+        }
         self.entries.push((key, val));
         self.encoded_bytes = projected_bytes;
         if self.compact_v5 {
-            if was_empty || self.prefix_len != prev_prefix {
-                self.rebuild_v5_dict_state();
-            } else if self.prefix_len <= 60 {
-                if matches!(key.tag, KeyTag::FlatAccount | KeyTag::FlatStorage) {
-                    let acct: [u8; 32] = key.path.packed_bytes()[0..32].try_into().unwrap();
-                    if self.v5_cur_acct == Some(acct) {
-                        self.v5_cur_run_len += 1;
-                        if !self.v5_cur_run_used_dict
-                            && self.v5_cur_run_len == 2
-                            && self.v5_owner_count < 255
-                            && self.v5_last_dict_acct != Some(acct)
-                        {
-                            self.v5_owner_count += 1;
-                            self.v5_last_dict_acct = Some(acct);
-                            self.v5_cur_run_used_dict = true;
+            if key.tag == KeyTag::StateMerkleAnchor {
+                if self.v5_pending_exact {
+                    let prev_still_future = self.v5_pending_cursor
+                        < self.v5_pending_singletons.len()
+                        && self.v5_pending_singletons.last().is_some_and(|(k, ..)| {
+                            DbKey::flat_account(AccountHash(H256(*k))) > key
+                        });
+                    if prev_still_future {
+                        self.v5_pending_exact = false;
+                        self.v5_pending_singletons.clear();
+                        self.v5_pending_cursor = 0;
+                    } else {
+                        self.v5_pending_cursor = 0;
+                        let anchor_val = self.entries.last().unwrap().1.as_slice();
+                        if !extract_state_anchor_single_leaves(
+                            key,
+                            anchor_val,
+                            &mut self.v5_pending_singletons,
+                        ) {
+                            self.v5_pending_exact = false;
+                        }
+                    }
+                }
+            } else if key.tag == KeyTag::FlatAccount
+                && self.v5_pending_exact
+                && self.v5_pending_cursor < self.v5_pending_singletons.len()
+            {
+                let acct: [u8; 32] = key.path.packed_bytes()[0..32].try_into().unwrap();
+                while self.v5_pending_cursor < self.v5_pending_singletons.len()
+                    && self.v5_pending_singletons[self.v5_pending_cursor].0 <= acct
+                {
+                    self.v5_pending_cursor += 1;
+                }
+            }
+            if !self.col_eligible {
+                if was_empty || was_columnar_active || self.prefix_len != prev_prefix {
+                    self.rebuild_v5_dict_state();
+                } else if self.prefix_len <= 60 {
+                    if matches!(key.tag, KeyTag::FlatAccount | KeyTag::FlatStorage) {
+                        let acct: [u8; 32] = key.path.packed_bytes()[0..32].try_into().unwrap();
+                        if self.v5_cur_acct == Some(acct) {
+                            self.v5_cur_run_len += 1;
+                            if !self.v5_cur_run_used_dict
+                                && self.v5_cur_run_len == 2
+                                && self.v5_owner_count < 255
+                                && self.v5_last_dict_acct != Some(acct)
+                            {
+                                self.v5_owner_count += 1;
+                                self.v5_last_dict_acct = Some(acct);
+                                self.v5_cur_run_used_dict = true;
+                            }
+                        } else {
+                            self.v5_cur_acct = Some(acct);
+                            self.v5_cur_run_len = 1;
+                            self.v5_cur_run_first_tag = key.tag as u8;
+                            self.v5_cur_run_used_dict = false;
                         }
                     } else {
-                        self.v5_cur_acct = Some(acct);
-                        self.v5_cur_run_len = 1;
-                        self.v5_cur_run_first_tag = key.tag as u8;
+                        self.v5_cur_acct = None;
+                        self.v5_cur_run_len = 0;
                         self.v5_cur_run_used_dict = false;
                     }
-                } else {
-                    self.v5_cur_acct = None;
-                    self.v5_cur_run_len = 0;
-                    self.v5_cur_run_used_dict = false;
                 }
             }
             debug_assert_eq!(
                 self.encoded_bytes,
-                encoded_data_page_bytes_for_format(true, self.entries.len(), |i| (
-                    self.entries[i].0,
-                    self.entries[i].1.as_slice()
-                ))
+                encoded_data_page_bytes_with_flags(
+                    true,
+                    self.columnar_v6,
+                    self.entries.len(),
+                    |i| (self.entries[i].0, self.entries[i].1.as_slice()),
+                )
             );
         }
     }
@@ -488,12 +678,21 @@ impl LeafBuffer {
     fn take(&mut self) -> Vec<(DbKey, Vec<u8>)> {
         self.prefix_len = 0;
         self.encoded_bytes = ORDINARY_HEADER_LEN;
+        self.col_eligible = self.columnar_v6;
+        self.col_owner = [0u8; 32];
+        self.col_sgen = 0;
+        self.col_fixed_val_len = None;
+        self.col_raw_val_total = 0;
+        self.col_var_val_total = 0;
         self.v5_owner_count = 0;
         self.v5_last_dict_acct = None;
         self.v5_cur_acct = None;
         self.v5_cur_run_len = 0;
         self.v5_cur_run_first_tag = 0;
         self.v5_cur_run_used_dict = false;
+        self.v5_pending_singletons.clear();
+        self.v5_pending_cursor = 0;
+        self.v5_pending_exact = true;
         std::mem::take(&mut self.entries)
     }
 }
@@ -593,6 +792,7 @@ struct StreamingTreeBuilder<'a> {
     write_batch_pages: usize,
     compact_v3: bool,
     compact_v5: bool,
+    columnar_v6: bool,
     colocate_v6: bool,
     allow_v6_markers: bool,
     skip_storage_owner_check: bool,
@@ -663,6 +863,7 @@ impl<'a> StreamingTreeBuilder<'a> {
             write_batch_pages,
             compact_v3,
             compact_v5,
+            columnar_v6: false,
             colocate_v6: false,
             allow_v6_markers: false,
             skip_storage_owner_check,
@@ -737,13 +938,18 @@ impl<'a> StreamingTreeBuilder<'a> {
 
         let projected = self.leaf_current.projected_bytes_with(key, &value);
         // Format v6 nibble-boundary-aware bulk flush: before inserting a co-located leaf-split
-        // anchor into a >=84%-full `DataV5` leaf page, seal the previous page so the anchor and
-        // its flat rows start together on the exact same 4 KiB page while keeping ~90% fill!
+        // anchor into a >=84%-full `DataV5` leaf page (or stranding a `StorageMerkleAnchor` at the
+        // tail of a pure columnar storage leaf with < 1 storage row of room remaining), seal the
+        // previous page so the anchor and its flat rows start together on the same 4 KiB page!
         let v6_anchor_flush = self.colocate_v6
             && !self.leaf_current.is_empty()
-            && self.leaf_current.encoded_bytes >= 3450
-            && (key.tag == KeyTag::StateMerkleAnchor
-                || (key.tag == KeyTag::StorageMerkleAnchor && key.path.len() > 64));
+            && ((self.leaf_current.encoded_bytes >= 3450
+                && (key.tag == KeyTag::StateMerkleAnchor
+                    || (key.tag == KeyTag::StorageMerkleAnchor && key.path.len() > 64)))
+                || (self.leaf_current.col_eligible
+                    && key.tag == KeyTag::StorageMerkleAnchor
+                    && key.path.len() > 64
+                    && projected.saturating_add(48) > self.leaf_target_bytes));
         let keep_sole_owner_pair = self.colocate_v6
             && self.leaf_current.entries.len() == 1
             && is_colocated_owner_anchor_pair(&self.leaf_current.entries[0].0, &key)
@@ -765,6 +971,7 @@ impl<'a> StreamingTreeBuilder<'a> {
                 let pair_bytes = data_entries_encoded_bytes(
                     &[(*pk, pv.clone()), (key, value.clone())],
                     self.compact_v5,
+                    self.columnar_v6,
                 );
                 if pair_bytes <= PAGE_SIZE {
                     self.leaf_current.entries.pop()
@@ -886,7 +1093,13 @@ impl<'a> StreamingTreeBuilder<'a> {
     fn emit_leaf_page(&mut self, entries: &[(DbKey, Vec<u8>)]) -> Result<ChildSummary, BulkError> {
         let own_ref = self.alloc_ref();
         let slices: Vec<(DbKey, &[u8])> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
-        let page = encode_data_page_for_format(self.compact_v5, own_ref, &slices)?;
+        let page = encode_data_page_with_flags(
+            self.compact_v5,
+            self.columnar_v6,
+            false,
+            own_ref,
+            &slices,
+        )?;
         let used = used_bytes_of_page(&page);
         self.leaf_pages += 1;
         self.leaf_used_bytes += used as u64;
@@ -976,7 +1189,8 @@ impl<'a> StreamingTreeBuilder<'a> {
             (emitted_any, Some(prev_leaf)) => {
                 let mut combined = prev_leaf;
                 combined.extend(cur_leaf);
-                let combined_bytes = data_entries_encoded_bytes(&combined, self.compact_v5);
+                let combined_bytes =
+                    data_entries_encoded_bytes(&combined, self.compact_v5, self.columnar_v6);
                 if combined_bytes <= PAGE_SIZE {
                     let summary = self.emit_leaf_page(&combined)?;
                     if !emitted_any {
@@ -986,7 +1200,12 @@ impl<'a> StreamingTreeBuilder<'a> {
                         None
                     }
                 } else {
-                    let split = choose_balanced_leaf_split(&combined, self.compact_v5, self.colocate_v6)?;
+                    let split = choose_balanced_leaf_split(
+                        &combined,
+                        self.compact_v5,
+                        self.columnar_v6,
+                        self.colocate_v6,
+                    )?;
                     let left_summary = self.emit_leaf_page(&combined[..split])?;
                     let right_summary = self.emit_leaf_page(&combined[split..])?;
                     self.push_to_branch(0, left_summary)?;
@@ -1291,6 +1510,8 @@ where
         false,
     )?;
     flat_builder.colocate_v6 = true;
+    flat_builder.columnar_v6 = true;
+    flat_builder.leaf_current.enable_columnar_v6();
     flat_builder.allow_v6_markers = true;
     let mut merkle_builder = StreamingTreeBuilder::new_with_shared_id(
         store,
@@ -1630,8 +1851,12 @@ fn used_bytes_of_page(page: &AlignedPage) -> usize {
     PAGE_SIZE - (hi - lo)
 }
 
-fn data_entries_encoded_bytes(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> usize {
-    encoded_data_page_bytes_for_format(compact_v5, entries.len(), |i| {
+fn data_entries_encoded_bytes(
+    entries: &[(DbKey, Vec<u8>)],
+    compact_v5: bool,
+    columnar_v6: bool,
+) -> usize {
+    encoded_data_page_bytes_with_flags(compact_v5, columnar_v6, entries.len(), |i| {
         (entries[i].0, entries[i].1.as_slice())
     })
 }
@@ -1657,16 +1882,26 @@ fn is_colocated_owner_anchor_pair(prev: &DbKey, cur: &DbKey) -> bool {
 fn choose_balanced_leaf_split(
     entries: &[(DbKey, Vec<u8>)],
     compact_v5: bool,
+    columnar_v6: bool,
     colocate_v6: bool,
 ) -> Result<usize, BulkError> {
+    let has_state_anchor = compact_v5
+        && entries
+            .iter()
+            .any(|(k, _)| k.tag == KeyTag::StateMerkleAnchor);
     let mut best_safe: Option<(usize, usize)> = None;
     let mut best_any: Option<(usize, usize)> = None;
     for split in 1..entries.len() {
-        let left_bytes = data_entries_encoded_bytes(&entries[..split], compact_v5);
+        let left_bytes = data_entries_encoded_bytes(&entries[..split], compact_v5, columnar_v6);
         if left_bytes > PAGE_SIZE {
+            // Appending a co-located FlatAccount can shrink a StateMerkleAnchor via 35B ctag=5,
+            // making `left_bytes` non-monotonic across split indices!
+            if has_state_anchor {
+                continue;
+            }
             break;
         }
-        let right_bytes = data_entries_encoded_bytes(&entries[split..], compact_v5);
+        let right_bytes = data_entries_encoded_bytes(&entries[split..], compact_v5, columnar_v6);
         if right_bytes <= PAGE_SIZE {
             let max_side = left_bytes.max(right_bytes);
             if best_any.is_none_or(|(best_max, _)| max_side < best_max) {
@@ -1683,7 +1918,7 @@ fn choose_balanced_leaf_split(
         .or(best_any)
         .map(|(_, s)| s)
         .ok_or(BulkError::Page(PageError::PageOverflow {
-            needed: data_entries_encoded_bytes(entries, compact_v5),
+            needed: data_entries_encoded_bytes(entries, compact_v5, columnar_v6),
         }))
 }
 

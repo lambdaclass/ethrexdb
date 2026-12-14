@@ -8806,3 +8806,1544 @@ fn milestone56_coloc_storage_auth_promotion_and_hot_state_bucket_cache_end_to_en
     db_ref.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn page_local_35b_singleton_refs_wire_encoding_savings_and_backwards_compat() {
+    use ethrexdb::codec::{AccountState, FlatAccountRow, StorageAnchorLoc};
+    use ethrexdb::merkle_v2::{SmallRlp, SubtreeSummary, combine_children};
+    use ethrexdb::page::{
+        KvPageView, PAGE_SIZE, PageRef, encode_data_v5_page, encoded_data_page_bytes_for_format,
+    };
+
+    // Build a D=6 co-located StateMerkleAnchor (`prefix = 0xabcdef`) with 10 singleton accounts
+    // and 6 empty children, co-located on the same DataV5 page as all 10 FlatAccount rows.
+    let prefix = NibblePath::from_nibbles(&[0xa, 0xb, 0xc, 0xd, 0xe, 0xf]).unwrap();
+    let mut children: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+    let mut entries: Vec<(DbKey, Vec<u8>)> = Vec::new();
+    let mut acct_states: Vec<(AccountHash, AccountState)> = Vec::new();
+    for nib in 0..10u8 {
+        let mut h = keccak256(&format!("local-ref-acct-{nib}").into_bytes()).0;
+        h[0] = 0xab;
+        h[1] = 0xcd;
+        h[2] = 0xef;
+        h[3] = (nib << 4) | (h[3] & 0x0f);
+        let acct = AccountHash(H256(h));
+        let st = AccountState {
+            nonce: 10 + u64::from(nib),
+            balance: U256::from_u64(1_000_000 + u64::from(nib) * 777),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let cpath = ethrexdb::CompactPath::from_packed_checked(&h, 64).unwrap();
+        children[nib as usize] = SubtreeSummary::SingleLeaf {
+            key: cpath,
+            value_rlp: SmallRlp::from_vec(st.encode_rlp()),
+        };
+        let row = FlatAccountRow {
+            storage_generation: 1,
+            account: st,
+        };
+        entries.push((DbKey::flat_account(acct), row.encode_v6(StorageAnchorLoc::Inline)));
+        acct_states.push((acct, st));
+    }
+    let split16 = combine_children(prefix, &children).into_split16_v6_owned(children);
+    let canonical_anchor_bytes = split16.encode_v4();
+    let anchor_key = DbKey::state_merkle_anchor(prefix).unwrap();
+    entries.push((anchor_key, canonical_anchor_bytes.clone()));
+    entries.sort_by_key(|(k, _)| *k);
+
+    let slice_refs: Vec<(DbKey, &[u8])> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+    let est_bytes = encoded_data_page_bytes_for_format(true, slice_refs.len(), |i| slice_refs[i]);
+    let pref = PageRef::new(42, 1);
+    let page = encode_data_v5_page(pref, &slice_refs).expect("encode DataV5 with local refs");
+    let view = KvPageView::decode(&page, Some(pref), None, Some(100)).expect("decode DataV5");
+
+    // 1. Exact byte-identical sizing parity!
+    assert_eq!(
+        est_bytes,
+        view.occupied_bytes(),
+        "encoded_data_page_bytes_for_format MUST match encode_data_v5_page byte-for-byte"
+    );
+
+    // 2. Verify ~78 B saved per singleton (10 singletons => >= 650 B saved on this single page!).
+    let legacy_anchor_len = canonical_anchor_bytes.len();
+    let page_without_compression_lower_bound =
+        64 + 3 + 1 + (11 * 4) + legacy_anchor_len + (10 * 40);
+    assert!(
+        view.occupied_bytes() + 650 < page_without_compression_lower_bound,
+        "expected >= 650 B saved across 10 singletons: occupied={} vs uncompressed_lb={}",
+        view.occupied_bytes(),
+        page_without_compression_lower_bound
+    );
+
+    // 3. Generic API (`with_value_at`, `value_cow`, `to_data_entries`) returns 100% canonical bytes!
+    assert_eq!(view.key_at(0), anchor_key);
+    view.with_value_at(0, |b| {
+        assert_eq!(
+            b,
+            canonical_anchor_bytes.as_slice(),
+            "with_value_at MUST transparently expand ctag=5 back to canonical encode_v4 bytes"
+        );
+    });
+    assert_eq!(view.value_cow(0).as_ref(), canonical_anchor_bytes.as_slice());
+    let roundtrip_entries = view.to_data_entries();
+    assert_eq!(roundtrip_entries, entries);
+
+    // 4. Verify `verify_local_singleton_hashes()` passes and `DATA_V5_FLAG_ANCHOR_LOCAL_REFS` is set!
+    view.verify_local_singleton_hashes()
+        .expect("all 10 ctag=5 singleton hashes must verify cleanly");
+    let slot0_meta = page.0[64 + 3 + 1 + 3]; // ORDINARY_HEADER_LEN=64, prefix_bytes=3, owner_count=1, slot0.meta
+    assert_ne!(
+        slot0_meta & 0x40,
+        0,
+        "anchor slot must have DATA_V5_FLAG_ANCHOR_LOCAL_REFS set"
+    );
+
+    // 5. Backwards compatibility: a legacy DataV5 page with ONLY the anchor (no FlatAccounts ->
+    //    no 0x40 flag, pure ctag=3) decodes cleanly and preserves exact canonical bytes!
+    let legacy_only = [(anchor_key, canonical_anchor_bytes.as_slice())];
+    let legacy_page = encode_data_v5_page(pref, &legacy_only).unwrap();
+    let legacy_view = KvPageView::decode(&legacy_page, Some(pref), None, Some(100)).unwrap();
+    legacy_view.verify_local_singleton_hashes().unwrap();
+    assert_eq!(legacy_view.value_cow(0).as_ref(), canonical_anchor_bytes.as_slice());
+    let decoded_legacy =
+        SubtreeSummary::decode_for_format(legacy_view.value_cow(0).as_ref(), true).unwrap();
+    assert_eq!(decoded_legacy, split16);
+    assert_eq!(decoded_legacy.try_encode_v4().unwrap(), canonical_anchor_bytes);
+
+    // 6. Synthetic mismatch safety: if a FlatAccount on the page has a DIFFERENT AccountState
+    //    than the anchor's SingleLeaf.value_rlp, encode_data_v5_page MUST NOT compress it!
+    let mut mismatched = entries.clone();
+    let bad_row = FlatAccountRow {
+        storage_generation: 1,
+        account: AccountState {
+            nonce: 999_999,
+            balance: U256::from_u64(42),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        },
+    };
+    mismatched[1].1 = bad_row.encode_v6(StorageAnchorLoc::Inline);
+    let mis_refs: Vec<(DbKey, &[u8])> = mismatched.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+    let mis_est = encoded_data_page_bytes_for_format(true, mis_refs.len(), |i| mis_refs[i]);
+    let mis_page = encode_data_v5_page(pref, &mis_refs).unwrap();
+    let mis_view = KvPageView::decode(&mis_page, Some(pref), None, Some(100)).unwrap();
+    assert_eq!(mis_est, mis_view.occupied_bytes());
+    assert_eq!(mis_view.to_data_entries(), mismatched);
+    mis_view.verify_local_singleton_hashes().unwrap();
+    // 1 child stayed embedded ctag=3 (~113 B) while 9 stayed compressed ctag=5 (35 B), so
+    // `mis_view.occupied_bytes()` is ~78 B larger than `view.occupied_bytes()`!
+    assert!(
+        mis_view.occupied_bytes() > view.occupied_bytes() + 50,
+        "mismatched child must remain embedded ctag=3: mis={} vs all_local={}",
+        mis_view.occupied_bytes(),
+        view.occupied_bytes()
+    );
+    let _ = PAGE_SIZE;
+}
+
+#[test]
+fn page_local_35b_singleton_refs_corrupt_adversarial_fail_closed() {
+    use ethrexdb::codec::{AccountState, FlatAccountRow, FlatStorageRow, StorageAnchorLoc};
+    use ethrexdb::merkle_v2::{SmallRlp, SubtreeSummary, combine_children};
+    use ethrexdb::page::{AlignedPage, KvPageView, PageError, PageRef, encode_data_v5_page, page_crc32c};
+
+    let resign_crc = |page: &mut AlignedPage| {
+        let crc = page_crc32c(&page.0, 8);
+        page.0[8..12].copy_from_slice(&crc.to_le_bytes());
+    };
+
+    // Build a valid page containing 1 anchor (slot 0), 2 FlatAccounts (slots 1, 2), and 1 FlatStorage (slot 3).
+    let prefix = NibblePath::from_nibbles(&[0x1, 0x2, 0x3, 0x4, 0x5, 0x6]).unwrap();
+    let mut h0 = [0x11u8; 32];
+    h0[0] = 0x12;
+    h0[1] = 0x34;
+    h0[2] = 0x56;
+    h0[3] = 0x05; // child nibble 0
+    let mut h1 = [0x22u8; 32];
+    h1[0] = 0x12;
+    h1[1] = 0x34;
+    h1[2] = 0x56;
+    h1[3] = 0x7a; // child nibble 7
+    let a0 = AccountHash(H256(h0));
+    let a1 = AccountHash(H256(h1));
+    let st = AccountState {
+        nonce: 5,
+        balance: U256::from_u64(55_555),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: EMPTY_KECCAK_HASH,
+    };
+    let mut children: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+    children[0] = SubtreeSummary::SingleLeaf {
+        key: ethrexdb::CompactPath::from_packed_checked(&h0, 64).unwrap(),
+        value_rlp: SmallRlp::from_vec(st.encode_rlp()),
+    };
+    children[7] = SubtreeSummary::SingleLeaf {
+        key: ethrexdb::CompactPath::from_packed_checked(&h1, 64).unwrap(),
+        value_rlp: SmallRlp::from_vec(st.encode_rlp()),
+    };
+    let split16 = combine_children(prefix, &children).into_split16_v6_owned(children);
+    let anchor_bytes = split16.encode_v4();
+    let row_bytes = FlatAccountRow {
+        storage_generation: 1,
+        account: st,
+    }
+    .encode_v6(StorageAnchorLoc::Inline);
+    let stor_bytes = FlatStorageRow {
+        storage_generation: 1,
+        value: U256::from_u64(999),
+    }
+    .encode()
+    .unwrap();
+    let mut entries = [
+        (DbKey::state_merkle_anchor(prefix).unwrap(), anchor_bytes.clone()),
+        (DbKey::flat_account(a0), row_bytes.clone()),
+        (DbKey::flat_account(a1), row_bytes.clone()),
+        (DbKey::flat_storage(a1, SlotHash(H256([0xaa; 32]))), stor_bytes),
+    ];
+    entries.sort_by_key(|(k, _)| *k);
+    let refs: Vec<(DbKey, &[u8])> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+    let pref = PageRef::new(9, 1);
+    let valid_page = encode_data_v5_page(pref, &refs).expect("valid DataV5 page");
+    let view = KvPageView::decode(&valid_page, Some(pref), None, Some(100)).unwrap();
+
+    // Locate slot 0 directory metadata and anchor cell value inside `valid_page`.
+    let prefix_bytes = view.prefix.packed_len();
+    let owner_bytes = view.owner_dict_len() * (64 - view.prefix.len()).div_ceil(2);
+    let dir_start = 64 + prefix_bytes + 1 + owner_bytes;
+    let slot0_meta_off = dir_start + 3;
+    assert_ne!(
+        valid_page.0[slot0_meta_off] & 0x40,
+        0,
+        "slot 0 must have DATA_V5_FLAG_ANCHOR_LOCAL_REFS set"
+    );
+    let slot0_cell_off =
+        u16::from_le_bytes([valid_page.0[dir_start], valid_page.0[dir_start + 1]]) as usize;
+    let slot0_key_bytes = (valid_page.0[dir_start + 2] as usize).div_ceil(2);
+    let val_off = slot0_cell_off + slot0_key_bytes;
+    let child0_ctag_off = val_off + 38;
+    assert_eq!(valid_page.0[child0_ctag_off], 5, "child 0 must be ctag=5");
+
+    // 1. Clearing 0x40 flag while leaving ctag=5 in cell -> KvPageView::decode MUST reject immediately!
+    {
+        let mut bad = valid_page.clone();
+        bad.0[slot0_meta_off] &= !0x40;
+        resign_crc(&mut bad);
+        assert!(matches!(
+            KvPageView::decode(&bad, Some(pref), None, Some(100)),
+            Err(PageError::InvalidCellLayout { .. })
+        ));
+    }
+
+    // 1b. Tampering stored 32-byte `leaf_hash` inside `ctag = 5` (valid CRC32C!) ->
+    //     `KvPageView::verify_local_singleton_hashes` MUST fail closed!
+    {
+        let mut bad = valid_page.clone();
+        bad.0[child0_ctag_off + 3] ^= 0xff;
+        resign_crc(&mut bad);
+        let v = KvPageView::decode(&bad, Some(pref), None, Some(100)).unwrap();
+        assert!(matches!(
+            v.verify_local_singleton_hashes(),
+            Err(PageError::InvalidCellLayout { .. })
+        ));
+    }
+
+    // 1c. Format v6 RootPage required_features negotiation (`ROOT_FEATURES_V6_ALL`):
+    //     v6 encodes bit 0 | bit 1 (0x03), accepts 0..=3, rejects unknown bit 2 (4);
+    //     v1..=v5 reject bit 0 and bit 1!
+    {
+        use ethrexdb::page::{
+            FORMAT_MAJOR_V5, FORMAT_MAJOR_V6, ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF,
+            ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS, ROOT_FEATURES_V6_ALL, RootPage,
+        };
+        let rp = RootPage {
+            generation: 0,
+            db_uuid: [0x55; 16],
+            genesis_hash: keccak256(b"feat-test"),
+            block_number: 0,
+            block_hash: keccak256(b"feat-test"),
+            state_root: EMPTY_TRIE_HASH,
+            physical_root: PageRef::new(2, 0),
+            free_list_head: PageRef::NULL,
+            next_id: 4,
+            merkle_root: PageRef::new(3, 0),
+        };
+        let mut p_v6 = rp.encode_with_major(FORMAT_MAJOR_V6).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(p_v6.0[20..24].try_into().unwrap()),
+            ROOT_FEATURES_V6_ALL
+        );
+        assert_eq!(RootPage::decode_with_major(&p_v6, 0).unwrap(), (rp, FORMAT_MAJOR_V6));
+        // Legacy v6 (`0`), bit-0 (`1`), bit-1 (`2`), and bit-0|1 (`3`) MUST all decode cleanly!
+        for feat in [
+            0u32,
+            ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS,
+            ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF,
+            ROOT_FEATURES_V6_ALL,
+        ] {
+            let mut p_ok = p_v6.clone();
+            p_ok.0[20..24].copy_from_slice(&feat.to_le_bytes());
+            let crc_ok = page_crc32c(&p_ok.0, 16);
+            p_ok.0[16..20].copy_from_slice(&crc_ok.to_le_bytes());
+            assert_eq!(
+                RootPage::decode_with_major(&p_ok, 0).unwrap(),
+                (rp, FORMAT_MAJOR_V6)
+            );
+        }
+        // Unknown feature bit 2 (`4`) on v6 MUST fail closed!
+        p_v6.0[20..24].copy_from_slice(&4u32.to_le_bytes());
+        let crc_bad = page_crc32c(&p_v6.0, 16);
+        p_v6.0[16..20].copy_from_slice(&crc_bad.to_le_bytes());
+        assert_eq!(
+            RootPage::decode_with_major(&p_v6, 0),
+            Err(PageError::UnsupportedFeatures(4))
+        );
+        // Feature bits on Format v5 MUST fail closed!
+        for bad_v5_feat in [
+            ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS,
+            ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF,
+            ROOT_FEATURES_V6_ALL,
+        ] {
+            let mut p_v5 = rp.encode_with_major(FORMAT_MAJOR_V5).unwrap();
+            p_v5.0[20..24].copy_from_slice(&bad_v5_feat.to_le_bytes());
+            let crc_v5 = page_crc32c(&p_v5.0, 16);
+            p_v5.0[16..20].copy_from_slice(&crc_v5.to_le_bytes());
+            assert_eq!(
+                RootPage::decode_with_major(&p_v5, 0),
+                Err(PageError::UnsupportedFeatures(bad_v5_feat))
+            );
+        }
+    }
+
+    // 2. Setting 0x40 flag on FlatAccount without GEN_* -> KvPageView::decode MUST reject!
+    {
+        let mut bad = valid_page.clone();
+        let slot1_meta_off = dir_start + 4 + 3;
+        bad.0[slot1_meta_off] = (ethrexdb::KeyTag::FlatAccount as u8) | 0x40;
+        resign_crc(&mut bad);
+        assert!(matches!(
+            KvPageView::decode(&bad, Some(pref), None, Some(100)),
+            Err(PageError::InvalidCellLayout { .. })
+        ));
+    }
+
+    // 3. Self-reference (`slot_idx == 0 == anchor_idx`) -> KvPageView::decode MUST reject!
+    {
+        let mut bad = valid_page.clone();
+        bad.0[child0_ctag_off + 1..child0_ctag_off + 3].copy_from_slice(&0u16.to_le_bytes());
+        resign_crc(&mut bad);
+        assert!(matches!(
+            KvPageView::decode(&bad, Some(pref), None, Some(100)),
+            Err(PageError::InvalidCellLayout { .. })
+        ));
+    }
+
+    // 4. Out-of-bounds `slot_idx == 4 == entry_count` and `u16::MAX` -> MUST reject!
+    for oob in [4u16, 100u16, u16::MAX] {
+        let mut bad = valid_page.clone();
+        bad.0[child0_ctag_off + 1..child0_ctag_off + 3].copy_from_slice(&oob.to_le_bytes());
+        resign_crc(&mut bad);
+        assert!(matches!(
+            KvPageView::decode(&bad, Some(pref), None, Some(100)),
+            Err(PageError::InvalidCellLayout { .. })
+        ));
+    }
+
+    // 5. Wrong target tag (`slot_idx == 3`, which is FlatStorage, NOT FlatAccount!) -> MUST reject!
+    {
+        let mut bad = valid_page.clone();
+        bad.0[child0_ctag_off + 1..child0_ctag_off + 3].copy_from_slice(&3u16.to_le_bytes());
+        resign_crc(&mut bad);
+        assert!(matches!(
+            KvPageView::decode(&bad, Some(pref), None, Some(100)),
+            Err(PageError::InvalidCellLayout { .. })
+        ));
+    }
+
+    // 6. Prefix / child-nibble mismatch (`child 0` pointing to slot 2 which is in nibble 7!) -> MUST reject!
+    {
+        let mut bad = valid_page.clone();
+        bad.0[child0_ctag_off + 1..child0_ctag_off + 3].copy_from_slice(&2u16.to_le_bytes());
+        resign_crc(&mut bad);
+        assert!(matches!(
+            KvPageView::decode(&bad, Some(pref), None, Some(100)),
+            Err(PageError::InvalidCellLayout { .. })
+        ));
+    }
+
+    // 7. Internal staging `ctag = 6` on disk -> MUST be rejected by KvPageView::decode!
+    {
+        let mut bad = valid_page.clone();
+        bad.0[child0_ctag_off] = 6;
+        resign_crc(&mut bad);
+        assert!(matches!(
+            KvPageView::decode(&bad, Some(pref), None, Some(100)),
+            Err(PageError::InvalidCellLayout { .. })
+        ));
+    }
+
+    // 8. Vacuous `0x40` flag on a legacy anchor with 0 `ctag = 5` children -> MUST reject!
+    {
+        let legacy_only = [(DbKey::state_merkle_anchor(prefix).unwrap(), anchor_bytes.as_slice())];
+        let mut bad = encode_data_v5_page(pref, &legacy_only).unwrap();
+        let lview = KvPageView::decode(&bad, Some(pref), None, Some(100)).unwrap();
+        let ldir = 64 + lview.prefix.packed_len() + 1;
+        bad.0[ldir + 3] |= 0x40;
+        resign_crc(&mut bad);
+        assert!(matches!(
+            KvPageView::decode(&bad, Some(pref), None, Some(100)),
+            Err(PageError::InvalidCellLayout { .. })
+        ));
+    }
+
+    // 9. Standalone `SubtreeSummary::decode_for_format` MUST reject both `ctag = 5` and `ctag = 6`!
+    for bad_ctag in [5u8, 6u8] {
+        let mut crafted = vec![5u8, 6u8, 0x12, 0x34, 0x56, 0u8];
+        crafted.extend_from_slice(&[0xaa; 32]); // branch_ref
+        crafted.push(bad_ctag);
+        crafted.extend_from_slice(&[0x01; 34]);
+        crafted.extend(std::iter::repeat_n(0u8, 15));
+        assert!(SubtreeSummary::decode_for_format(&crafted, true).is_err());
+        assert!(SubtreeSummary::decode_for_format(&crafted, false).is_err());
+    }
+}
+
+#[test]
+fn page_local_35b_singleton_refs_mainnet_d6_full_lifecycle() {
+    use ethrexdb::{BulkConfig, BulkFlatAccount, FlatBlockUpdate};
+
+    let dir = std::env::temp_dir().join(format!("ethrexdb-local-ref-d6-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Generate 64 Mainnet-density D=6 buckets under 1 D=3 prefix (`0xabc`), 26 accounts/bucket
+    // (= 1.625 accounts/D=7 child -> ~32% singletons per D=6 co-located anchor!).
+    let mut bulk: Vec<BulkFlatAccount> = Vec::with_capacity(64 * 26);
+    let mut by_bucket: Vec<Vec<AccountHash>> = vec![Vec::new(); 64];
+    for (b, bucket) in by_bucket.iter_mut().enumerate() {
+        let b4 = (b >> 4) as u8;
+        let b5 = (b & 0x0f) as u8;
+        for i in 0..26usize {
+            let mut h = keccak256(&format!("d6-life-{b}-{i}").into_bytes()).0;
+            h[0] = 0xab;
+            h[1] = 0xc0 | (b4 & 0x0f);
+            h[2] = (b5 << 4) | (b4 & 0x0f);
+            let a = AccountHash(H256(h));
+            bucket.push(a);
+            bulk.push((
+                a,
+                AccountState {
+                    nonce: 1,
+                    balance: U256::from_u64(10_000 + (b * 100 + i) as u64),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                },
+                Vec::new(),
+            ));
+        }
+    }
+    bulk.sort_unstable_by_key(|(a, _, _)| *a);
+    bulk.dedup_by_key(|(a, _, _)| *a);
+
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .row_cache_bytes(4 * 1024 * 1024)
+        .auto_checkpoint(false)
+        .async_checkpoint(true)
+        .checkpoint_lag(16);
+    let bhash0 = keccak256(b"d6-life-genesis");
+
+    let (db_v6, _s6, r6_0) = Database::bulk_load_v6_streaming(
+        Arc::new(ethrexdb::PosixFileStore::create_new(dir.join("v6.dat")).unwrap()),
+        cfg,
+        0,
+        bhash0,
+        BulkConfig::default(),
+        bulk.iter().cloned().map(Ok::<_, ethrexdb::BulkError>),
+    )
+    .unwrap();
+    let (db_v4, _s4, r4_0) = Database::bulk_load_v4_streaming(
+        Arc::new(ethrexdb::PosixFileStore::create_new(dir.join("v4.dat")).unwrap()),
+        cfg,
+        0,
+        bhash0,
+        BulkConfig::default(),
+        bulk.iter().cloned().map(Ok::<_, ethrexdb::BulkError>),
+    )
+    .unwrap();
+    assert_eq!(r6_0, r4_0, "bulk_load v6 and v4 genesis roots must match");
+    assert_eq!(db_v6.verify_inline_merkle_v2().unwrap(), r6_0);
+    assert_v6_anchor_invariants(&db_v6, "d6-life genesis");
+
+    // Verify eth_getProof cryptographically (`verify_mpt_proof`) on disk right after bulk load!
+    let snap0 = db_v6.begin_read(At::Head).unwrap();
+    for &probe in by_bucket[0].iter().take(6) {
+        let proof = snap0.get_proof_v2(probe, &[]).unwrap();
+        let expected_rlp = proof.state.unwrap().encode_rlp();
+        assert_eq!(
+            verify_mpt_proof(r6_0, &NibblePath::from_account(probe), &proof.account_proof).unwrap(),
+            Some(expected_rlp),
+            "on-disk eth_getProof MUST cryptographically verify against state_root"
+        );
+        assert_eq!(proof.state.unwrap().nonce, 1);
+    }
+    drop(snap0);
+
+    type StorUpdateVec = Vec<(AccountHash, Vec<(SlotHash, Option<U256>)>)>;
+    let commit_both = |num: u64,
+                       tag: &str,
+                       accts: Vec<(AccountHash, Option<AccountState>)>,
+                       stor: StorUpdateVec|
+     -> (H256, H256) {
+        let bh = keccak256(tag.as_bytes());
+        let u6 = FlatBlockUpdate {
+            parent: db_v6.head_block(),
+            block_number: num,
+            block_hash: bh,
+            accounts: accts.clone(),
+            storage: stor.clone(),
+            wiped_storages: Vec::new(),
+        };
+        let u4 = FlatBlockUpdate {
+            parent: db_v4.head_block(),
+            block_number: num,
+            block_hash: bh,
+            accounts: accts,
+            storage: stor,
+            wiped_storages: Vec::new(),
+        };
+        let rec6 = db_v6.commit_flat_v2(u6).unwrap();
+        let rec4 = db_v4.commit_flat_v2(u4).unwrap();
+        assert_eq!(
+            rec6.state_root, rec4.state_root,
+            "v6 vs v4 state_root mismatch at block {num} ({tag})"
+        );
+        (bh, rec6.state_root)
+    };
+
+    // Block 1: Direct overwrite of accounts across buckets 0..8 + delete 1 account in bucket 1!
+    let mut b1_accts = Vec::new();
+    for (b, bucket) in by_bucket.iter().enumerate().take(8) {
+        b1_accts.push((
+            bucket[0],
+            Some(AccountState {
+                nonce: 2,
+                balance: U256::from_u64(50_000 + b as u64),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+    }
+    b1_accts.push((by_bucket[1][1], None));
+    let (bh1, r1) = commit_both(1, "d6-life-b1", b1_accts, Vec::new());
+
+    // Verify eth_getProof cryptographically (`verify_mpt_proof`) against uncheckpointed
+    // CommitOverlay containing HashedSingleLeaf (both inclusion AND non-inclusion of deleted acct)!
+    let snap1 = db_v6.begin_read(At::Head).unwrap();
+    for &probe in [by_bucket[0][0], by_bucket[0][1], by_bucket[1][1]].iter() {
+        let proof = snap1.get_proof_v2(probe, &[]).unwrap();
+        let expected_rlp = proof.state.map(|s| s.encode_rlp());
+        assert_eq!(
+            verify_mpt_proof(r1, &NibblePath::from_account(probe), &proof.account_proof).unwrap(),
+            expected_rlp,
+            "overlay eth_getProof MUST cryptographically verify against state_root"
+        );
+    }
+    drop(snap1);
+
+    // Block 2 (uncheckpointed on top of Block 1!): Insert a 2nd account into bucket 0's existing
+    // nibbles (exercises HashedSingleLeaf -> BranchAt from CommitOverlay!) AND insert 64 storage
+    // slots into bucket 0's first account (forcing physical_root page splits separating the D=6
+    // anchor from its FlatAccounts during checkpoint!).
+    let mut b2_accts = Vec::new();
+    for extra in 0..4u8 {
+        let mut h = by_bucket[0][extra as usize].0.0;
+        h[31] ^= 0xff;
+        b2_accts.push((
+            AccountHash(H256(h)),
+            Some(AccountState {
+                nonce: 7,
+                balance: U256::from_u64(77_000 + u64::from(extra)),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+    }
+    let heavy_slots: Vec<(SlotHash, Option<U256>)> = (0..64u64)
+        .map(|s| {
+            (
+                SlotHash(keccak256(&format!("split-slot-{s}").into_bytes())),
+                Some(U256::from_u64(1000 + s)),
+            )
+        })
+        .collect();
+    let (bh2, _) = commit_both(2, "d6-life-b2", b2_accts, vec![(by_bucket[0][0], heavy_slots)]);
+
+    // Block 3 (STILL uncheckpointed!): Update another account in bucket 0, THEN checkpoint ONLY
+    // bh1 (gen 0->1), THEN checkpoint bh2 (triggering page splits across gen 1->2!), THEN
+    // checkpoint bh3 (async-checkpoint staging resolution against the ALREADY-SPLIT page!!).
+    let (bh3, _) = commit_both(
+        3,
+        "d6-life-b3",
+        vec![(
+            by_bucket[0][5],
+            Some(AccountState {
+                nonce: 33,
+                balance: U256::from_u64(333_333),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        )],
+        Vec::new(),
+    );
+    db_v6.checkpoint_through(bh1).unwrap();
+    db_v4.checkpoint_through(bh1).unwrap();
+    db_v6.checkpoint_through(bh2).unwrap();
+    db_v4.checkpoint_through(bh2).unwrap();
+    db_v6.checkpoint_through(bh3).unwrap();
+    db_v4.checkpoint_through(bh3).unwrap();
+    assert_eq!(db_v6.verify_inline_merkle_v2().unwrap(), db_v4.state_root());
+    assert_v6_anchor_invariants(&db_v6, "d6-life post-split-checkpoints");
+
+    // Block 4: True branch collapse (`non_empty_count == 1`) onto an UNTOUCHED `HashedSingleLeaf`:
+    // pick an account in bucket 2 that is the SOLE occupant of its D=7 nibble, and delete all
+    // other 25 accounts in bucket 2 so the D=6 anchor collapses onto that untouched singleton!
+    let mut d7_counts = [0usize; 16];
+    for &a in &by_bucket[2] {
+        d7_counts[(a.0.0[3] >> 4) as usize] += 1;
+    }
+    let solo_acct = by_bucket[2]
+        .iter()
+        .copied()
+        .find(|a| d7_counts[(a.0.0[3] >> 4) as usize] == 1)
+        .expect("bucket 2 must have at least one true singleton D=7 nibble");
+    let collapse_deletes: Vec<(AccountHash, Option<AccountState>)> = by_bucket[2]
+        .iter()
+        .copied()
+        .filter(|&a| a != solo_acct)
+        .map(|a| (a, None))
+        .collect();
+    let (bh4, _) = commit_both(4, "d6-life-b4-collapse", collapse_deletes, Vec::new());
+
+    // Block 5 + 6: True co-located leaf-split (`physical_root`) -> interior (`merkle_root`)
+    // promotion at D=5! First seed 20 accounts in a fresh D=5 prefix `0xdef12` (creating a
+    // co-located D=5 anchor with singleton D=6 children) and checkpoint it so its singletons are
+    // stored on disk as 35B `ctag = 5`. Then insert 18 accounts into ONE D=6 nibble (`0xdef125`),
+    // promoting D=5 from `physical_root` -> `merkle_root` and spawning a co-located D=6 child!
+    let mut d5_seed = Vec::new();
+    for nib6 in 0..10u8 {
+        for k in 0..2u8 {
+            let mut h = keccak256(&format!("d5-promo-seed-{nib6}-{k}").into_bytes()).0;
+            h[0] = 0xde;
+            h[1] = 0xf1;
+            h[2] = 0x20 | nib6;
+            // Make nib6 in 0..6 true singletons (only emit k==0 for nib6 < 6)!
+            if nib6 < 6 && k > 0 {
+                continue;
+            }
+            d5_seed.push((
+                AccountHash(H256(h)),
+                Some(AccountState {
+                    nonce: 1,
+                    balance: U256::from_u64(3_000 + u64::from(nib6) * 10 + u64::from(k)),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            ));
+        }
+    }
+    // Add 8 more accounts in nib6 = 0xf so total under 0xdef12 is > 16 (forces D=5 split!).
+    for k in 0..8u8 {
+        let mut h = keccak256(&format!("d5-promo-fill-{k}").into_bytes()).0;
+        h[0] = 0xde;
+        h[1] = 0xf1;
+        h[2] = 0x2f;
+        d5_seed.push((
+            AccountHash(H256(h)),
+            Some(AccountState {
+                nonce: 1,
+                balance: U256::from_u64(4_000 + u64::from(k)),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+    }
+    let (bh5_seed, _) = commit_both(5, "d6-life-b5-d5seed", d5_seed, Vec::new());
+    db_v6.checkpoint_through(bh5_seed).unwrap();
+    db_v4.checkpoint_through(bh5_seed).unwrap();
+    assert_v6_anchor_invariants(&db_v6, "d6-life d5 colocated seed");
+
+    let mut promo_accts = Vec::new();
+    for j in 0..18u8 {
+        let mut h = keccak256(&format!("promo-d5-to-d6-{j}").into_bytes()).0;
+        h[0] = 0xde;
+        h[1] = 0xf1;
+        h[2] = 0x2a; // 18 accounts in D=6 nibble `a` -> promotes D=5 anchor to merkle_root!
+        promo_accts.push((
+            AccountHash(H256(h)),
+            Some(AccountState {
+                nonce: 1,
+                balance: U256::from_u64(5_000 + u64::from(j)),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+    }
+    let (bh6_promo, _) = commit_both(6, "d6-life-b6-d5promo", promo_accts.clone(), Vec::new());
+    db_v6.checkpoint_through(bh6_promo).unwrap();
+    db_v4.checkpoint_through(bh6_promo).unwrap();
+    assert_eq!(db_v6.verify_inline_merkle_v2().unwrap(), db_v4.state_root());
+    assert_v6_anchor_invariants(&db_v6, "d6-life d5 promoted to merkle_root");
+
+    // Block 7 + Rollback (reorg) test back to Block 6, then commit alternate Block 7'!
+    let _ = bh4;
+    let (_bh7, _r7) = commit_both(
+        7,
+        "d6-life-b7-rollback-me",
+        vec![(
+            by_bucket[4][1],
+            Some(AccountState {
+                nonce: 77,
+                balance: U256::from_u64(777_777),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        )],
+        Vec::new(),
+    );
+    db_v6.rollback(1).unwrap();
+    db_v4.rollback(1).unwrap();
+    assert_eq!(db_v6.head_block().hash, bh6_promo);
+    assert_eq!(db_v6.state_root(), db_v4.state_root());
+    let (bh7_alt, r7_alt) = commit_both(
+        7,
+        "d6-life-b7-alt",
+        vec![(
+            by_bucket[4][2],
+            Some(AccountState {
+                nonce: 88,
+                balance: U256::from_u64(888_888),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        )],
+        Vec::new(),
+    );
+    db_v6.checkpoint_through(bh7_alt).unwrap();
+    db_v4.checkpoint_through(bh7_alt).unwrap();
+
+    // Run compaction + verify + scrub + reopen!
+    let _ = db_v6.compact_underfilled_pages(95, 128).unwrap();
+    assert_eq!(db_v6.verify_inline_merkle_v2().unwrap(), r7_alt);
+    assert_eq!(db_v6.scrub_all_pages().unwrap().state_root, r7_alt);
+    assert_v6_anchor_invariants(&db_v6, "d6-life final");
+    db_v6.shutdown().unwrap();
+    db_v4.shutdown().unwrap();
+    drop(db_v6);
+    drop(db_v4);
+
+    // Cold reopen + verify!
+    let reopened = Database::open(
+        Arc::new(ethrexdb::PosixFileStore::open(dir.join("v6.dat")).unwrap()),
+        cfg,
+    )
+    .unwrap();
+    assert_eq!(reopened.state_root(), r7_alt);
+    assert_eq!(reopened.verify_inline_merkle_v2().unwrap(), r7_alt);
+    assert_v6_anchor_invariants(&reopened, "d6-life reopened");
+    reopened.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression tests covering all Codex 0.177.4 findings:
+/// 1. P0 #1: Legacy v6 recovery with a single valid `required_features == 0` root torn at EVERY
+///    header byte boundary `1..=64` via `FaultInjectingMemoryStore`.
+/// 2. P1 #2: CRC-valid corrupted `ctag = 5` `leaf_hash` MUST fail closed on an unrelated sibling
+///    commit instead of contaminating the next MPT root.
+/// 3. P1 #3 + P2 #5: Malformed compact branch children (`BranchAt` with `branch_path.len() == 0`,
+///    wrong child nibble), raw `ctag = 5` encoder input, and truncated/trailing unflagged wire-tag-5
+///    anchors MUST fail closed across encode, decode, AND MPT recombination.
+/// 4. P2 #4: Public `tree::apply_mutations_for_format` MUST reject `ctag = 6` staging refs and
+///    NEVER emit mismatched `ctag = 5` when a `FlatAccount` is mutated without its anchor.
+/// 5. P2 #6: Non-monotonic split crossing 4 KiB + large 10,000-entry batch scaling (no O(n^2)).
+#[test]
+fn page_local_35b_singleton_refs_codex_regression_suite() {
+    use ethrexdb::alloc::EpochAllocator;
+    use ethrexdb::cache::S3FifoPageCache;
+    use ethrexdb::codec::{AccountState, FlatAccountRow, StorageAnchorLoc};
+    use ethrexdb::io::fault::FaultInjectingMemoryStore;
+    use ethrexdb::key::{
+        AccountHash, CompactPath, DbKey, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, NibblePath,
+        U256, keccak256,
+    };
+    use ethrexdb::merkle_v2::{MptChildRef, SmallRlp, SubtreeSummary, combine_children};
+    use ethrexdb::page::{
+        AlignedPage, KvPageView, ORDINARY_HEADER_LEN, PAGE_SIZE, PageError, PageKind, PageRef,
+        ROOT_FEATURES_V6_ALL, RootPage, encode_data_v5_page, page_crc32c,
+    };
+    use ethrexdb::tree::{self, TreeOp};
+    use ethrexdb::{BlockId, FlatBlockUpdate, PageStore, WritePage};
+
+    // ── 1. P0 #1: Legacy v6 single-root recovery torn at every byte boundary 1..=64 ─────────
+    {
+        let mem = Arc::new(FaultInjectingMemoryStore::new());
+        let cfg = Config::default();
+        let gen0 = BlockId {
+            number: 0,
+            hash: keccak256(b"legacy-v6-gen0"),
+            state_root: EMPTY_TRIE_HASH,
+        };
+        let db = Database::create_v6(mem.clone(), cfg, gen0).unwrap();
+        let mut a1 = [0u8; 32];
+        a1[0] = 0x11;
+        a1[31] = 0x01;
+        let bh1 = keccak256(b"legacy-v6-b1");
+        let rec1 = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: db.head_block(),
+                block_number: 1,
+                block_hash: bh1,
+                accounts: vec![(
+                    AccountHash(H256(a1)),
+                    Some(AccountState {
+                        nonce: 5,
+                        balance: U256::from_u64(500),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                )],
+                storage: Vec::new(),
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        let r1 = rec1.state_root;
+        db.checkpoint_through(bh1).unwrap();
+        let orig_gen = db.durable_head().generation;
+        db.shutdown().unwrap();
+        drop(db);
+
+        // Rewrite winning slot as a LEGACY v6 root (`required_features == 0`) and zero the
+        // fallback slot (simulating a single-valid-root legacy v6 snapshot!).
+        let win_slot = orig_gen % 2;
+        let lose_slot = 1 - win_slot;
+        let mut p_win = (**mem.read_pages(&[win_slot]).unwrap().outcomes[0]
+            .as_ref()
+            .unwrap())
+        .clone();
+        p_win.0[20..24].copy_from_slice(&0u32.to_le_bytes());
+        let crc_leg = page_crc32c(&p_win.0, 16);
+        p_win.0[16..20].copy_from_slice(&crc_leg.to_le_bytes());
+        let zero_page = AlignedPage::zeroed();
+        mem.write_pages(&[
+            WritePage {
+                id: win_slot,
+                data: &p_win,
+            },
+            WritePage {
+                id: lose_slot,
+                data: &zero_page,
+            },
+        ])
+        .unwrap();
+        mem.sync_data().unwrap();
+
+        // Now record history while opening the legacy v6 DB with the new binary, then crash with
+        // a torn active-root header at EVERY byte boundary `1..=64`!
+        mem.set_record_history(true);
+        let h_start = mem.history_len();
+        let opened = Database::open(mem.clone(), cfg).unwrap();
+        assert_eq!(opened.state_root(), r1);
+        assert_eq!(opened.durable_head().generation, orig_gen);
+        // Merely opening MUST preserve legacy `required_features == 0` byte-for-byte!
+        let after_open = mem.read_pages(&[win_slot]).unwrap().outcomes[0]
+            .as_ref()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            u32::from_le_bytes(after_open.0[20..24].try_into().unwrap()),
+            0,
+            "opening legacy v6 DB must keep winning root byte-identical (required_features == 0)"
+        );
+        let h_end = mem.history_len();
+        opened.shutdown().unwrap();
+        drop(opened);
+
+        for h_idx in h_start..h_end {
+            for tear_bytes in 1..=64usize {
+                let crashed = Arc::new(mem.crash_at_history_with_header_tear(
+                    h_idx,
+                    0x55aa + tear_bytes as u64,
+                    None,
+                    Some(tear_bytes),
+                ));
+                let rec = Database::open(crashed, cfg).unwrap_or_else(|e| {
+                    panic!(
+                        "legacy v6 recovery MUST survive torn rewrite at history={h_idx}, tear={tear_bytes}: {e:?}"
+                    )
+                });
+                assert_eq!(rec.durable_head().generation, orig_gen);
+                assert_eq!(rec.state_root(), r1);
+                rec.shutdown().unwrap();
+            }
+        }
+
+        // Publishing a NEW checkpoint introduces `ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS` on the
+        // alternate slot cleanly!
+        let db2 = Database::open(mem.clone(), cfg).unwrap();
+        let bh2 = keccak256(b"legacy-v6-b2");
+        let rec2 = db2
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: db2.head_block(),
+                block_number: 2,
+                block_hash: bh2,
+                accounts: vec![(
+                    AccountHash(H256(a1)),
+                    Some(AccountState {
+                        nonce: 6,
+                        balance: U256::from_u64(600),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                )],
+                storage: Vec::new(),
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        let r2 = rec2.state_root;
+        db2.checkpoint_through(bh2).unwrap();
+        let new_slot = db2.durable_head().generation % 2;
+        assert_ne!(new_slot, win_slot);
+        let p_new = mem.read_pages(&[new_slot]).unwrap().outcomes[0]
+            .as_ref()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            u32::from_le_bytes(p_new.0[20..24].try_into().unwrap()),
+            ROOT_FEATURES_V6_ALL
+        );
+        assert_eq!(db2.state_root(), r2);
+        db2.shutdown().unwrap();
+    }
+
+    // ── 2. P1 #2: CRC-valid corrupted ctag=5 leaf_hash blocks unrelated sibling commit ──────
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "ethrexdb_codex_p1_2_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("p1_2.dat");
+        let cfg = Config::default();
+        let db = Database::create_v6(
+            Arc::new(ethrexdb::PosixFileStore::create_new(&db_path).unwrap()),
+            cfg,
+            BlockId {
+                number: 0,
+                hash: keccak256(b"p1-2-gen0"),
+                state_root: EMPTY_TRIE_HASH,
+            },
+        )
+        .unwrap();
+        // Populate a single D6 bucket (`0xabcdef`) with > V2_ADAPTIVE_SPLIT_THRESHOLD accounts
+        // so it splits into a co-located D6 `StateMerkleAnchor` with ctag=5 singletons!
+        let bh1 = keccak256(b"p1-2-b1");
+        let mut accts = Vec::new();
+        let mut keys_in_bucket = Vec::new();
+        for nib in 0..10u8 {
+            let mut kb = [0u8; 32];
+            kb[0] = 0xab;
+            kb[1] = 0xcd;
+            kb[2] = 0xef;
+            kb[3] = (nib << 4) | 0x03;
+            kb[31] = nib + 1;
+            let ah = AccountHash(H256(kb));
+            keys_in_bucket.push(ah);
+            accts.push((
+                ah,
+                Some(AccountState {
+                    nonce: 10 + nib as u64,
+                    balance: U256::from_u64(10_000 + nib as u64),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            ));
+        }
+        // Add extra accounts in nibble 0x0f so bucket triggers D6 adaptive split (>= 16 accts).
+        for j in 0..20u8 {
+            let mut kb = [0u8; 32];
+            kb[0] = 0xab;
+            kb[1] = 0xcd;
+            kb[2] = 0xef;
+            kb[3] = 0xf0 | (j & 0x0f);
+            kb[30] = j;
+            kb[31] = 0xee;
+            accts.push((
+                AccountHash(H256(kb)),
+                Some(AccountState {
+                    nonce: 50 + j as u64,
+                    balance: U256::from_u64(50_000 + j as u64),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            ));
+        }
+        // Also add 60 accounts under `0xabff..` so bucket `0xab` splits into >= 2 leaves, then
+        // delete 50 of them in block 2 so the live D6 anchor leaf is eligible for compaction merge!
+        let mut extra_keys = Vec::new();
+        for j in 0..60u8 {
+            let mut kb = [0u8; 32];
+            kb[0] = 0xab;
+            kb[1] = 0xff;
+            kb[2] = j;
+            kb[31] = 0x77;
+            let ah = AccountHash(H256(kb));
+            extra_keys.push(ah);
+            accts.push((
+                ah,
+                Some(AccountState {
+                    nonce: 1,
+                    balance: U256::from_u64(1000 + j as u64),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            ));
+        }
+        db.commit_flat_v2(FlatBlockUpdate {
+            parent: db.head_block(),
+            block_number: 1,
+            block_hash: bh1,
+            accounts: accts,
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+        db.checkpoint_through(bh1).unwrap();
+        let bh1b = keccak256(b"p1-2-b1b-underfill");
+        db.commit_flat_v2(FlatBlockUpdate {
+            parent: db.head_block(),
+            block_number: 2,
+            block_hash: bh1b,
+            accounts: extra_keys[..50].iter().map(|&k| (k, None)).collect(),
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap();
+        db.checkpoint_through(bh1b).unwrap();
+        db.shutdown().unwrap();
+        drop(db);
+
+        // Locate EVERY DataV5 page containing a flagged (`0x40`) D6 StateMerkleAnchor on disk,
+        // flip 1 bit in a `ctag = 5` `leaf_hash`, and recompute a VALID CRC32C!
+        let store = ethrexdb::PosixFileStore::open(&db_path).unwrap();
+        let next_id = store.len_bytes().unwrap() / PAGE_SIZE as u64;
+        let mut corrupted_count = 0usize;
+        for pid in 2..next_id {
+            let page_arc = store.read_pages(&[pid]).unwrap().outcomes[0]
+                .as_ref()
+                .unwrap()
+                .clone();
+            let Ok(view) = KvPageView::decode(&page_arc, None, None, Some(next_id)) else {
+                continue;
+            };
+            if view.header.kind != PageKind::DataV5 {
+                continue;
+            }
+            let pfx_bytes = (view.header.prefix_nibbles as usize).div_ceil(2);
+            let owner_count = page_arc.0[ORDINARY_HEADER_LEN + pfx_bytes] as usize;
+            let owner_suffix_bytes = 32usize.saturating_sub(view.header.prefix_nibbles as usize / 2);
+            let dir_start = ORDINARY_HEADER_LEN + pfx_bytes + 1 + owner_count * owner_suffix_bytes;
+            for idx in 0..view.len() {
+                let slot_off = dir_start + idx * 4;
+                let meta = page_arc.0[slot_off + 3];
+                let has_gen = (meta & 0x30) != 0;
+                if !has_gen && (meta & 0x40) != 0 {
+                    let cell_off =
+                        u16::from_le_bytes([page_arc.0[slot_off], page_arc.0[slot_off + 1]]) as usize;
+                    let cell_end = if idx == 0 {
+                        PAGE_SIZE
+                    } else {
+                        let prev_slot = dir_start + (idx - 1) * 4;
+                        u16::from_le_bytes([page_arc.0[prev_slot], page_arc.0[prev_slot + 1]]) as usize
+                    };
+                    let mut bad = (*page_arc).clone();
+                    let aux = page_arc.0[slot_off + 2] as usize;
+                    let key_bytes = aux.div_ceil(2);
+                    let val_start = cell_off + key_bytes;
+                    let raw = &bad.0[val_start..cell_end];
+                    assert_eq!(raw[0], 5);
+                    let plen = raw[1] as usize;
+                    let ref_off = 2 + plen.div_ceil(2);
+                    let mut p = if raw[ref_off] == 0 {
+                        ref_off + 33
+                    } else {
+                        ref_off + 1 + raw[ref_off] as usize
+                    };
+                    let mut flipped = false;
+                    for _ in 0..16 {
+                        match raw[p] {
+                            0 => p += 1,
+                            1 | 2 | 4 => p += 33,
+                            3 => {
+                                let cl = u16::from_le_bytes([raw[p + 1], raw[p + 2]]) as usize;
+                                p += 3 + cl;
+                            }
+                            5 => {
+                                bad.0[val_start + p + 3] ^= 0x80;
+                                flipped = true;
+                                break;
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    assert!(flipped);
+                    let crc = page_crc32c(&bad.0, 8);
+                    bad.0[8..12].copy_from_slice(&crc.to_le_bytes());
+                    store
+                        .write_pages(&[WritePage {
+                            id: pid,
+                            data: &bad,
+                        }])
+                        .unwrap();
+                    store.sync_data().unwrap();
+                    corrupted_count += 1;
+                    break;
+                }
+            }
+        }
+        assert!(
+            corrupted_count > 0,
+            "must find flagged DataV5 StateMerkleAnchor page on disk"
+        );
+        drop(store);
+
+        // Cold reopen & attempt to mutate an UNRELATED sibling (`keys_in_bucket[5]`) in the same
+        // D6 bucket -> MUST FAIL CLOSED with `Err` instead of producing a contaminated state root!
+        let reopened = Database::open(
+            Arc::new(ethrexdb::PosixFileStore::open(&db_path).unwrap()),
+            cfg,
+        )
+        .unwrap();
+        let bh2 = keccak256(b"p1-2-b2-must-fail");
+        let res = reopened.commit_flat_v2(FlatBlockUpdate {
+            parent: reopened.head_block(),
+            block_number: 3,
+            block_hash: bh2,
+            accounts: vec![(
+                keys_in_bucket[5],
+                Some(AccountState {
+                    nonce: 999,
+                    balance: U256::from_u64(999_999),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            )],
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        });
+        assert!(
+            res.is_err(),
+            "CRC-valid corrupted ctag=5 leaf_hash MUST fail closed during unrelated sibling commit!"
+        );
+        // Compaction MUST ALSO fail closed instead of silently rewriting & healing the corrupted hash!
+        assert!(
+            reopened.compact_underfilled_pages(99, 128).is_err(),
+            "compaction MUST fail closed on CRC-valid corrupted ctag=5 singleton page!"
+        );
+        assert!(
+            reopened.scrub_all_pages().is_err(),
+            "scrub_all_pages MUST fail closed on CRC-valid corrupted ctag=5 singleton page!"
+        );
+        reopened.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── 3. P1 #3 + P2 #5: Malformed compact branch children, raw ctag=5, truncated wire tag 5 ─
+    {
+        let prefix = NibblePath::from_nibbles(&[0xa, 0xb, 0xc, 0xd, 0xe, 0xf]).unwrap();
+        let anchor_key = DbKey::state_merkle_anchor(prefix).unwrap();
+        let pref = PageRef::new(50, 1);
+
+        // 3a. Malformed `ctag = 3` child with `BranchAt { branch_path.len() == 0 }` under D=6:
+        // Previously passed wire validation and panicked in `CompactPath::slice(7, 0)`!
+        let mut bad_branch_child = vec![5u8, 6u8, 0xab, 0xcd, 0xef, 0u8];
+        bad_branch_child.extend_from_slice(&[0x11u8; 32]); // branch_ref
+        // Child 0: ctag=3 wrapping BranchAt(len=0, hash=[0x22; 32]) = 35 bytes
+        let mut inner_ba0 = vec![2u8, 0u8, 0u8];
+        inner_ba0.extend_from_slice(&[0x22u8; 32]);
+        bad_branch_child.push(3u8);
+        bad_branch_child.extend_from_slice(&(inner_ba0.len() as u16).to_le_bytes());
+        bad_branch_child.extend_from_slice(&inner_ba0);
+        bad_branch_child.extend(std::iter::repeat_n(0u8, 15));
+        assert!(
+            encode_data_v5_page(pref, &[(anchor_key, bad_branch_child.as_slice())]).is_err(),
+            "encode_data_v5_page MUST reject malformed wire-tag-5 child BranchAt(len=0)"
+        );
+        // Also craft a raw DataV5 page with that malformed BranchAt(len=0) child -> KvPageView::decode rejects!
+        let mut raw_bad_page = encode_data_v5_page(pref, &[(anchor_key, &[0u8][..])]).unwrap();
+        let slot_off = ORDINARY_HEADER_LEN + 3 + 1;
+        let new_off = (PAGE_SIZE - bad_branch_child.len()) as u16;
+        raw_bad_page.0[slot_off..slot_off + 2].copy_from_slice(&new_off.to_le_bytes());
+        raw_bad_page.0[16..18].copy_from_slice(&new_off.to_le_bytes()); // OrdinaryHeader.hi
+        raw_bad_page.0[new_off as usize..PAGE_SIZE].copy_from_slice(&bad_branch_child);
+        let crc_b = page_crc32c(&raw_bad_page.0, 8);
+        raw_bad_page.0[8..12].copy_from_slice(&crc_b.to_le_bytes());
+        assert!(
+            matches!(
+                KvPageView::decode(&raw_bad_page, Some(pref), None, Some(100)),
+                Err(PageError::InvalidCellLayout { index: 0, .. })
+            ),
+            "KvPageView::decode MUST reject malformed BranchAt(len=0) child with InvalidCellLayout(0)"
+        );
+
+        // 3b. Malformed `ctag = 3` child with `SingleLeaf` belonging to WRONG child nibble (nib 1 in slot 0):
+        let mut bad_leaf_nib = vec![5u8, 6u8, 0xab, 0xcd, 0xef, 0u8];
+        bad_leaf_nib.extend_from_slice(&[0x11u8; 32]);
+        let mut wrong_key = [0u8; 32];
+        wrong_key[0] = 0xab;
+        wrong_key[1] = 0xcd;
+        wrong_key[2] = 0xef;
+        wrong_key[3] = 0x10; // nibble 1, NOT nibble 0!
+        let inner_leaf = SubtreeSummary::SingleLeaf {
+            key: CompactPath::from_packed_checked(&wrong_key, 64).unwrap(),
+            value_rlp: SmallRlp::from_slice(&[0xc1, 0x80]),
+        }
+        .encode();
+        bad_leaf_nib.push(3u8);
+        bad_leaf_nib.extend_from_slice(&(inner_leaf.len() as u16).to_le_bytes());
+        bad_leaf_nib.extend_from_slice(&inner_leaf);
+        bad_leaf_nib.extend(std::iter::repeat_n(0u8, 15));
+        assert!(encode_data_v5_page(pref, &[(anchor_key, bad_leaf_nib.as_slice())]).is_err());
+
+        // 3b2. Malformed `ctag = 3` child with `BranchAt` belonging to WRONG child nibble (nib 1 in slot 0):
+        let mut bad_branch_nib = vec![5u8, 6u8, 0xab, 0xcd, 0xef, 0u8];
+        bad_branch_nib.extend_from_slice(&[0x11u8; 32]);
+        let wrong_bp = CompactPath::from_packed_checked(&[0xab, 0xcd, 0xef, 0x10], 7).unwrap();
+        let inner_wrong_b = SubtreeSummary::BranchAt {
+            branch_path: wrong_bp,
+            branch_ref: MptChildRef::Hash(H256([0x44; 32])),
+        }
+        .encode();
+        bad_branch_nib.push(3u8);
+        bad_branch_nib.extend_from_slice(&(inner_wrong_b.len() as u16).to_le_bytes());
+        bad_branch_nib.extend_from_slice(&inner_wrong_b);
+        bad_branch_nib.extend(std::iter::repeat_n(0u8, 15));
+        assert!(encode_data_v5_page(pref, &[(anchor_key, bad_branch_nib.as_slice())]).is_err());
+
+        // 3c. Raw `ctag = 5` input to public `encode_data_v5_page` MUST be rejected!
+        let mut raw_ctag5 = vec![5u8, 6u8, 0xab, 0xcd, 0xef, 0u8];
+        raw_ctag5.extend_from_slice(&[0x11u8; 32]);
+        raw_ctag5.push(5u8);
+        raw_ctag5.extend_from_slice(&1u16.to_le_bytes());
+        raw_ctag5.extend_from_slice(&[0x33u8; 32]);
+        raw_ctag5.extend(std::iter::repeat_n(0u8, 15));
+        assert!(
+            matches!(
+                encode_data_v5_page(pref, &[(anchor_key, raw_ctag5.as_slice())]),
+                Err(PageError::InvalidCellLayout { .. })
+            ),
+            "encode_data_v5_page MUST reject raw ctag=5 input"
+        );
+
+        // 3d. Truncated & trailing-byte unflagged `wire tag 5` anchors MUST be rejected by BOTH
+        //     `encode_data_v5_page` AND `KvPageView::decode`!
+        let mut truncated_w5 = vec![5u8, 6u8, 0xab, 0xcd, 0xef, 0u8];
+        truncated_w5.extend_from_slice(&[0x11u8; 32]);
+        truncated_w5.extend_from_slice(&[0u8; 8]); // only 8 of 16 children!
+        assert!(encode_data_v5_page(pref, &[(anchor_key, truncated_w5.as_slice())]).is_err());
+
+        let mut valid_empty_w5 = vec![5u8, 6u8, 0xab, 0xcd, 0xef, 0u8];
+        valid_empty_w5.extend_from_slice(&[0x11u8; 32]);
+        valid_empty_w5.extend_from_slice(&[0u8; 16]);
+        let mut trailing_w5 = valid_empty_w5.clone();
+        trailing_w5.push(0x99);
+        assert!(encode_data_v5_page(pref, &[(anchor_key, trailing_w5.as_slice())]).is_err());
+
+        // Craft a raw unflagged DataV5 page with truncated wire-tag-5 -> KvPageView::decode rejects!
+        let mut valid_page =
+            encode_data_v5_page(pref, &[(anchor_key, valid_empty_w5.as_slice())]).unwrap();
+        let slot_off = ORDINARY_HEADER_LEN + 3 + 1; // prefix=3B, owner_count=1B
+        let cell_off = u16::from_le_bytes([valid_page.0[slot_off], valid_page.0[slot_off + 1]]) as usize;
+        // Shorten cell by shifting offset +4 (truncates 4 children of wire tag 5) and recompute CRC!
+        let new_off = (cell_off + 4) as u16;
+        valid_page.0[slot_off..slot_off + 2].copy_from_slice(&new_off.to_le_bytes());
+        valid_page.0[16..18].copy_from_slice(&new_off.to_le_bytes()); // OrdinaryHeader.hi
+        valid_page.0.copy_within(cell_off..PAGE_SIZE - 4, cell_off + 4);
+        valid_page.0[cell_off..cell_off + 4].fill(0); // keep free space [lo..hi) canonical zero!
+        let crc = page_crc32c(&valid_page.0, 8);
+        valid_page.0[8..12].copy_from_slice(&crc.to_le_bytes());
+        assert!(
+            matches!(
+                KvPageView::decode(&valid_page, Some(pref), None, Some(100)),
+                Err(PageError::InvalidCellLayout { index: 0, .. })
+            ),
+            "KvPageView::decode MUST reject truncated unflagged wire-tag-5 anchor with InvalidCellLayout(0)"
+        );
+    }
+
+    // ── 4. P2 #4: Public CoW `apply_mutations_for_format` staging boundary & account update ──
+    {
+        let store = FaultInjectingMemoryStore::new();
+        let cache = S3FifoPageCache::new(4 * 1024 * 1024);
+        let prefix = NibblePath::from_nibbles(&[0x2, 0x2, 0x3, 0x3, 0x4, 0x4]).unwrap();
+        let anchor_key = DbKey::state_merkle_anchor(prefix).unwrap();
+        let mut key0 = [0u8; 32];
+        key0[0] = 0x22;
+        key0[1] = 0x33;
+        key0[2] = 0x44;
+        key0[3] = 0x05;
+        let ah0 = AccountHash(H256(key0));
+        let acct0 = AccountState {
+            nonce: 1,
+            balance: U256::from_u64(1000),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let row0 = FlatAccountRow {
+            storage_generation: 1,
+            account: acct0,
+        };
+        let mut children: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+        children[0] = SubtreeSummary::SingleLeaf {
+            key: CompactPath::from_packed_checked(&key0, 64).unwrap(),
+            value_rlp: SmallRlp::from_slice(&acct0.encode_rlp()),
+        };
+        let mut key1 = key0;
+        key1[3] = 0x15;
+        let ah1 = AccountHash(H256(key1));
+        let acct1 = AccountState {
+            nonce: 2,
+            balance: U256::from_u64(2000),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let row1 = FlatAccountRow {
+            storage_generation: 1,
+            account: acct1,
+        };
+        children[1] = SubtreeSummary::SingleLeaf {
+            key: CompactPath::from_packed_checked(&key1, 64).unwrap(),
+            value_rlp: SmallRlp::from_slice(&acct1.encode_rlp()),
+        };
+        let split16 = combine_children(prefix, &children).into_split16_v6_owned(children);
+        let init_entries = [
+            (anchor_key, split16.encode_v4()),
+            (DbKey::flat_account(ah0), row0.encode_v6(StorageAnchorLoc::Inline)),
+            (DbKey::flat_account(ah1), row1.encode_v6(StorageAnchorLoc::Inline)),
+        ];
+        let root_ref = PageRef::new(2, 1);
+        let init_refs: Vec<(DbKey, &[u8])> = init_entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        let init_page = encode_data_v5_page(root_ref, &init_refs).unwrap();
+        store
+            .write_pages(&[WritePage {
+                id: 2,
+                data: &init_page,
+            }])
+            .unwrap();
+        store.sync_data().unwrap();
+
+        let mut alloc = EpochAllocator::new(3);
+        // 4a. Public `apply_mutations_for_format` MUST REJECT `ctag = 6` staging bytes (even with wrong hash)!
+        let mut bad_staged = vec![5u8, 6u8, 0x22, 0x33, 0x44, 0u8];
+        bad_staged.extend_from_slice(&[0xaa; 32]);
+        bad_staged.push(6u8);
+        bad_staged.extend_from_slice(&key0);
+        bad_staged.extend_from_slice(&[0xde; 32]); // forged wrong hash!
+        bad_staged.extend(std::iter::repeat_n(0u8, 15));
+        let res_staged = tree::apply_mutations_for_format(
+            root_ref,
+            alloc.next_id(),
+            &[],
+            &[(anchor_key, TreeOp::Put(bad_staged))],
+            &store,
+            &cache,
+            &mut alloc,
+            2,
+            0,
+            true,
+        );
+        assert!(
+            res_staged.is_err(),
+            "public apply_mutations_for_format MUST reject internal ctag=6 staging bytes!"
+        );
+
+        // 4b. Public `apply_mutations_for_format` updating ONLY `FlatAccount(ah0)` WITHOUT updating
+        //     its anchor MUST expand canonically and NEVER leave a mismatched ctag=5 hash on disk!
+        let mut alloc2 = EpochAllocator::new(3);
+        let new_row0 = FlatAccountRow {
+            storage_generation: 1,
+            account: AccountState {
+                nonce: 999,
+                balance: U256::from_u64(999_999),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+        };
+        let out = tree::apply_mutations_for_format(
+            root_ref,
+            alloc2.next_id(),
+            &[],
+            &[(
+                DbKey::flat_account(ah0),
+                TreeOp::Put(new_row0.encode_v6(StorageAnchorLoc::Inline)),
+            )],
+            &store,
+            &cache,
+            &mut alloc2,
+            2,
+            0,
+            true,
+        )
+        .unwrap();
+        let (_, new_page) = out.dirty_pages.last().unwrap();
+        let new_view = KvPageView::decode(new_page, Some(out.new_root), None, Some(alloc2.next_id())).unwrap();
+        new_view
+            .verify_local_singleton_hashes()
+            .expect("public FlatAccount mutation without anchor update must never create mismatched ctag=5");
+    }
+
+    // ── 5. P2 #6: Large-batch scaling (10,000 mutations sharing a state-anchor leaf, O(n)!) ─
+    {
+        let store = FaultInjectingMemoryStore::new();
+        let cache = S3FifoPageCache::new(16 * 1024 * 1024);
+        let prefix = NibblePath::from_nibbles(&[0x5, 0x5, 0x5, 0x5, 0x5, 0x5]).unwrap();
+        let anchor_key = DbKey::state_merkle_anchor(prefix).unwrap();
+        let empty_split = SubtreeSummary::SplitBranch16 {
+            branch_path: CompactPath::from_nibble_path(&prefix).unwrap(),
+            branch_ref: MptChildRef::Hash(keccak256(b"empty-split")),
+            children: Arc::new(std::array::from_fn(|_| SubtreeSummary::Empty)),
+            child_heap_bytes: 0,
+        };
+        let root_ref = PageRef::new(2, 1);
+        let anc_bytes = empty_split.encode_v4();
+        let init_page = encode_data_v5_page(root_ref, &[(anchor_key, anc_bytes.as_slice())]).unwrap();
+        store
+            .write_pages(&[WritePage {
+                id: 2,
+                data: &init_page,
+            }])
+            .unwrap();
+        store.sync_data().unwrap();
+
+        let mut ops: Vec<(DbKey, TreeOp)> = Vec::with_capacity(10_000);
+        let acct = AccountState {
+            nonce: 1,
+            balance: U256::from_u64(42),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let row = FlatAccountRow {
+            storage_generation: 1,
+            account: acct,
+        }
+        .encode_v6(StorageAnchorLoc::Inline);
+        for i in 0..10_000u32 {
+            let mut kb = [0u8; 32];
+            kb[0] = 0x55;
+            kb[1] = 0x55;
+            kb[2] = 0x55;
+            kb[3] = 0x60;
+            kb[28..32].copy_from_slice(&i.to_be_bytes());
+            ops.push((DbKey::flat_account(AccountHash(H256(kb))), TreeOp::Put(row.clone())));
+        }
+        let mut alloc = EpochAllocator::new(3);
+        let t0 = std::time::Instant::now();
+        let out = tree::apply_mutations_for_format(
+            root_ref,
+            alloc.next_id(),
+            &[],
+            &ops,
+            &store,
+            &cache,
+            &mut alloc,
+            2,
+            0,
+            true,
+        )
+        .unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(!out.dirty_pages.is_empty());
+        assert!(
+            elapsed_ms < 5_000,
+            "10,000-entry batch with state anchor took {elapsed_ms}ms (must not be O(n^2)!)"
+        );
+    }
+
+    // ── 6. Oversized synthetic anchor expanding > 4 KiB on account delete fails closed (no stack overflow!) ─
+    {
+        let store = FaultInjectingMemoryStore::new();
+        let cache = S3FifoPageCache::new(4 * 1024 * 1024);
+        let prefix = NibblePath::from_nibbles(&[0x7, 0x7, 0x7, 0x7, 0x7, 0x7]).unwrap();
+        let anchor_key = DbKey::state_merkle_anchor(prefix).unwrap();
+        let mut k0 = [0u8; 32];
+        k0[0] = 0x77;
+        k0[1] = 0x77;
+        k0[2] = 0x77;
+        k0[3] = 0x05;
+        let mut k1 = k0;
+        k1[3] = 0x15;
+        let ah1 = AccountHash(H256(k1));
+        let acct1 = AccountState {
+            nonce: 100,
+            balance: U256::from_u64(1_000_000),
+            storage_root: keccak256(b"oversized-stor"),
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let row1 = FlatAccountRow {
+            storage_generation: 1,
+            account: acct1,
+        }
+        .encode_v6(StorageAnchorLoc::Inline);
+        let mut children: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+        children[0] = SubtreeSummary::SingleLeaf {
+            key: CompactPath::from_packed_checked(&k0, 64).unwrap(),
+            value_rlp: SmallRlp::from_vec(vec![0xaa; 3_825]),
+        };
+        children[1] = SubtreeSummary::SingleLeaf {
+            key: CompactPath::from_packed_checked(&k1, 64).unwrap(),
+            value_rlp: SmallRlp::from_slice(&acct1.encode_rlp()),
+        };
+        let split16 = SubtreeSummary::SplitBranch16 {
+            branch_path: CompactPath::from_nibble_path(&prefix).unwrap(),
+            branch_ref: MptChildRef::Hash(keccak256(b"oversized-branch")),
+            children: Arc::new(children),
+            child_heap_bytes: 3_825,
+        };
+        let anc_bytes = split16.encode_v4();
+        let root_ref = PageRef::new(2, 1);
+        // Fits on 1 page ONLY when k1 compresses from ~113 B -> 35 B!
+        let init_page = encode_data_v5_page(
+            root_ref,
+            &[
+                (anchor_key, anc_bytes.as_slice()),
+                (DbKey::flat_account(ah1), row1.as_slice()),
+            ],
+        )
+        .unwrap();
+        store
+            .write_pages(&[WritePage {
+                id: 2,
+                data: &init_page,
+            }])
+            .unwrap();
+        store.sync_data().unwrap();
+
+        let mut alloc = EpochAllocator::new(3);
+        let res = tree::apply_mutations_for_format(
+            root_ref,
+            alloc.next_id(),
+            &[],
+            &[(DbKey::flat_account(ah1), TreeOp::Delete)],
+            &store,
+            &cache,
+            &mut alloc,
+            2,
+            0,
+            true,
+        );
+        assert!(
+            matches!(res, Err(ethrexdb::tree::TreeError::ValueTooLarge(_))),
+            "deleting compressed account from oversized synthetic anchor MUST fail cleanly with ValueTooLarge, got {res:?}"
+        );
+    }
+    let _ = RootPage::decode_with_major;
+}

@@ -9,13 +9,14 @@ use thiserror::Error;
 use crate::alloc::{EpochAllocator, PageLifetime};
 use crate::cache::{CacheKey, FastBuildHasher, S3FifoPageCache, UpperTreePinSnapshot};
 use crate::io::{IoError, PageStore};
-use crate::key::{AccountHash, DbKey, KeyTag};
+use crate::key::{AccountHash, DbKey, H256, KeyTag};
 use crate::leaf_dir::{DeltaLeafSpan, PublishedLeafDir};
 use crate::page::{
     AlignedPage, FanOutPage, FanOutPageView, KvPageView, PAGE_SIZE, PageError, PageId, PageKind,
-    PageRef, ParsedBranch, SingleAccountChild, encode_branch_page_for_format,
-    encode_data_page_for_format, encoded_branch_page_bytes_for_format,
-    encoded_data_page_bytes_for_format, fanout_bucket_bounds, fanout_bucket_for_key,
+    PageRef, ParsedBranch, SingleAccountChild, anchor_has_staging_refs,
+    encode_branch_page_for_format, encode_data_page_for_format_cow, encode_data_page_with_flags,
+    encoded_branch_page_bytes_for_format, encoded_data_page_bytes_with_flags, fanout_bucket_bounds,
+    fanout_bucket_for_key, is_columnar_storage_eligible, materialize_offpage_staging_anchor,
     page_kind_fast,
 };
 
@@ -1186,6 +1187,59 @@ fn descend_ram_until_leaf_or_miss_with_stats(
     }
 }
 
+/// Non-blocking cache admission queue used inside `read_pages_streaming` callbacks so a
+/// contended `S3FifoPageCache` shard write lock NEVER blocks an active singleflight leader.
+///
+/// On the uncontended fast path (`try_write` succeeds), `pending` never allocates; any contended
+/// pages are flushed via blocking `insert_arc` immediately after `read_pages_streaming` returns.
+pub(crate) struct DeferredCacheAdmits {
+    pending: Vec<(CacheKey, Arc<AlignedPage>, u8, bool)>,
+    needs_upper_refresh: bool,
+}
+
+impl DeferredCacheAdmits {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            needs_upper_refresh: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn admit(
+        &mut self,
+        cache: &S3FifoPageCache,
+        key: CacheKey,
+        page: Arc<AlignedPage>,
+        level: u8,
+        pinned_leaf: bool,
+    ) {
+        match cache.try_insert_arc_nonblocking(key, page, level, pinned_leaf) {
+            Ok(needs_refresh) => {
+                if needs_refresh {
+                    self.needs_upper_refresh = true;
+                }
+            }
+            Err(page) => self.pending.push((key, page, level, pinned_leaf)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn flush(self, cache: &S3FifoPageCache) {
+        for (key, page, level, pinned_leaf) in self.pending {
+            if pinned_leaf {
+                cache.insert_arc_pinned_leaf(key, page);
+            } else {
+                cache.insert_arc(key, page, level);
+            }
+        }
+        if self.needs_upper_refresh {
+            cache.refresh_upper_pin_if_needed();
+        }
+    }
+}
+
 /// Milestone 58-C2: Verify and admit a speculative authoritative missing upper/branch page
 /// fetched in the same coalesced ascending `io_uring` wave as `.lidx` cold `L0` leaves,
 /// returning `Some(tree_level)` on admission so callers can attribute branch-level stats accurately.
@@ -1197,24 +1251,45 @@ pub(crate) fn admit_speculative_branch_page_with_level(
     page: Arc<AlignedPage>,
     cache: &S3FifoPageCache,
 ) -> Option<u8> {
+    admit_speculative_branch_page_with_level_nonblocking(
+        expected_ref,
+        max_next_id,
+        instance_id,
+        page,
+        cache,
+        None,
+    )
+}
+
+fn admit_speculative_branch_page_with_level_nonblocking(
+    expected_ref: PageRef,
+    max_next_id: PageId,
+    instance_id: u64,
+    page: Arc<AlignedPage>,
+    cache: &S3FifoPageCache,
+    deferred: Option<&mut DeferredCacheAdmits>,
+) -> Option<u8> {
     if cache.capacity_frames() == 0 {
         return None;
     }
     let ckey = cache_key(instance_id, expected_ref);
-    if page_kind_fast(&page) == Some(PageKind::FanOut) {
-        if let Ok(fview) = FanOutPageView::decode(&page, Some(expected_ref), Some(max_next_id)) {
-            let lvl = fview.header.tree_level;
-            cache.insert_arc(ckey, page, lvl);
-            return Some(lvl);
-        }
-        return None;
-    }
-    if let Ok(view) = KvPageView::decode(&page, Some(expected_ref), None, Some(max_next_id)) {
-        let lvl = view.header.tree_level;
+    let lvl = if page_kind_fast(&page) == Some(PageKind::FanOut) {
+        FanOutPageView::decode(&page, Some(expected_ref), Some(max_next_id))
+            .ok()?
+            .header
+            .tree_level
+    } else {
+        KvPageView::decode(&page, Some(expected_ref), None, Some(max_next_id))
+            .ok()?
+            .header
+            .tree_level
+    };
+    if let Some(def) = deferred {
+        def.admit(cache, ckey, page, lvl, false);
+    } else {
         cache.insert_arc(ckey, page, lvl);
-        return Some(lvl);
     }
-    None
+    Some(lvl)
 }
 
 /// Milestone 58-C2: Verify and admit a speculative authoritative missing upper/branch page
@@ -2873,8 +2948,12 @@ where
     (out0.expect("key0 resolved"), out1.expect("key1 resolved"))
 }
 
-/// Zero-allocation level-by-level frontier traversal calling `on_leaf(pos, Result<Option<&[u8]>, TreeError>)`
-/// directly on borrowed 4 KiB page slices without allocating per-row `Vec<u8>`s or per-page `HashMap`s.
+/// Level-by-level frontier traversal calling `on_leaf(pos, Result<Option<&[u8]>, TreeError>)`.
+///
+/// Cache hits borrow directly from the resident 4 KiB page slice without per-row allocation; cold
+/// streaming waves verify and admit pages progressively and defer external `on_leaf` invocations
+/// until after the streaming wave releases all singleflight leaders (preventing cross-thread
+/// callback lock cycles).
 #[inline(always)]
 pub fn multi_get_with<F>(
     physical_root: PageRef,
@@ -2890,7 +2969,7 @@ where
     multi_get_with_jump(physical_root, max_next_id, keys, store, cache, None, on_leaf)
 }
 
-/// Zero-allocation level-by-level frontier traversal accelerated by an optional [`PrefixJumpTable`].
+/// Level-by-level frontier traversal accelerated by an optional [`PrefixJumpTable`].
 #[inline(always)]
 pub fn multi_get_with_jump<F>(
     physical_root: PageRef,
@@ -2908,7 +2987,27 @@ where
         return TraversalStats::default();
     }
     let ctx = &TreeReadCtx::new(physical_root, max_next_id, store, cache, jump_table, None);
-    frontier_walk_keys_core::<false, false, _>(ctx, keys, on_leaf)
+    frontier_walk_keys_core::<false, false, true, _>(ctx, keys, on_leaf)
+}
+
+#[inline(always)]
+pub(crate) fn multi_get_with_jump_streaming<F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    keys: &[DbKey],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    on_leaf: F,
+) -> TraversalStats
+where
+    F: FnMut(usize, Result<Option<&[u8]>, TreeError>),
+{
+    if keys.is_empty() {
+        return TraversalStats::default();
+    }
+    let ctx = &TreeReadCtx::new(physical_root, max_next_id, store, cache, jump_table, None);
+    frontier_walk_keys_core::<false, false, false, _>(ctx, keys, on_leaf)
 }
 
 /// Milestone 57 / 58-W1 / 58-C2: L1-cache-hit-first hybrid `.lidx` batched multi-get with
@@ -2958,7 +3057,44 @@ where
         jump_table,
         Some(pld),
     );
-    hybrid_lidx_keys_core::<false, _>(ctx, pld, keys, on_leaf)
+    hybrid_lidx_keys_core::<false, true, _>(ctx, pld, keys, on_leaf)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn multi_get_with_jump_and_lidx_streaming<F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    keys: &[DbKey],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    lidx: Option<&PublishedLeafDir>,
+    on_leaf: F,
+) -> TraversalStats
+where
+    F: FnMut(usize, Result<Option<&[u8]>, TreeError>),
+{
+    let Some(pld) = lidx.filter(|p| p.bound_physical_root() == physical_root) else {
+        return multi_get_with_jump_streaming(
+            physical_root,
+            max_next_id,
+            keys,
+            store,
+            cache,
+            jump_table,
+            on_leaf,
+        );
+    };
+    let ctx = &TreeReadCtx::new(
+        physical_root,
+        max_next_id,
+        store,
+        cache,
+        jump_table,
+        Some(pld),
+    );
+    hybrid_lidx_keys_core::<false, false, _>(ctx, pld, keys, on_leaf)
 }
 
 /// Milestone 31: Same as [`multi_get_with_jump`], with optional `pin_leaf` so Format v6
@@ -2983,9 +3119,35 @@ where
     }
     let ctx = &TreeReadCtx::new(physical_root, max_next_id, store, cache, jump_table, None);
     if pin_leaf {
-        frontier_walk_keys_core::<true, false, _>(ctx, keys, on_leaf)
+        frontier_walk_keys_core::<true, false, true, _>(ctx, keys, on_leaf)
     } else {
-        frontier_walk_keys_core::<false, false, _>(ctx, keys, on_leaf)
+        frontier_walk_keys_core::<false, false, true, _>(ctx, keys, on_leaf)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn multi_get_with_jump_pinned_streaming<F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    keys: &[DbKey],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    pin_leaf: bool,
+    on_leaf: F,
+) -> TraversalStats
+where
+    F: FnMut(usize, Result<Option<&[u8]>, TreeError>),
+{
+    if keys.is_empty() {
+        return TraversalStats::default();
+    }
+    let ctx = &TreeReadCtx::new(physical_root, max_next_id, store, cache, jump_table, None);
+    if pin_leaf {
+        frontier_walk_keys_core::<true, false, false, _>(ctx, keys, on_leaf)
+    } else {
+        frontier_walk_keys_core::<false, false, false, _>(ctx, keys, on_leaf)
     }
 }
 
@@ -3033,7 +3195,7 @@ pub fn prefetch_keys_with_jump_and_lidx(
         jump_table,
         Some(pld),
     );
-    hybrid_lidx_keys_core::<true, _>(ctx, pld, keys, |_, _| {})
+    hybrid_lidx_keys_core::<true, false, _>(ctx, pld, keys, |_, _| {})
 }
 
 /// Zero-decoding coalesced page prefetcher accelerated by an optional [`PrefixJumpTable`].
@@ -3050,7 +3212,7 @@ pub fn prefetch_keys_with_jump(
         return TraversalStats::default();
     }
     let ctx = &TreeReadCtx::new(physical_root, max_next_id, store, cache, jump_table, None);
-    frontier_walk_keys_core::<false, true, _>(ctx, keys, |_, _| {})
+    frontier_walk_keys_core::<false, true, false, _>(ctx, keys, |_, _| {})
 }
 
 /// Evaluate a verified `.lidx` leaf page against a grouped slice of `(PageRef, pos)` candidates
@@ -3115,7 +3277,7 @@ fn eval_lidx_key_group<const PREFETCH_ONLY: bool, F>(
 /// Unified M58-W1 + M58-C2 L1-cache-hit-first hybrid `.lidx` batched key engine shared by
 /// `multi_get_with_jump_and_lidx` (`PREFETCH_ONLY = false`) and `prefetch_keys_with_jump_and_lidx`
 /// (`PREFETCH_ONLY = true`).
-fn hybrid_lidx_keys_core<const PREFETCH_ONLY: bool, F>(
+fn hybrid_lidx_keys_core<const PREFETCH_ONLY: bool, const DEFER_CALLBACKS: bool, F>(
     ctx: &TreeReadCtx<'_>,
     pld: &PublishedLeafDir,
     keys: &[DbKey],
@@ -3411,21 +3573,164 @@ where
             }
 
             let mut pid_lvl: Vec<Option<u8>> = vec![None; pid_chunk.len()];
-            match store.read_pages(pid_chunk) {
-                Err(io_err) => {
-                    for (local_idx, w) in wave_items[wi_start..wi].iter().enumerate() {
-                        let rel = item_pid_idx[wi_start + local_idx] - pid_base;
-                        match w.kind {
-                            WaveKind::AuthLeaf(g_start, g_end) => {
-                                pid_lvl[rel].get_or_insert(0);
-                                if !PREFETCH_ONLY {
-                                    for &(_, pos) in &auth_candidates[g_start..g_end] {
-                                        on_leaf(pos, Err(TreeError::Io(io_err.clone_kind())));
+            let mut rel_ranges: Vec<(usize, usize)> = vec![(0, 0); pid_chunk.len()];
+            let mut scan = wi_start;
+            while scan < wi {
+                let rel = item_pid_idx[scan] - pid_base;
+                let r_start = scan;
+                while scan < wi && item_pid_idx[scan] - pid_base == rel {
+                    scan += 1;
+                }
+                rel_ranges[rel] = (r_start, scan);
+            }
+            let mut delivered: Vec<bool> = vec![false; pid_chunk.len()];
+            type DeferredLeafOutcome = (usize, Result<Option<Vec<u8>>, TreeError>);
+            let mut deferred_leaves: Vec<DeferredLeafOutcome> = Vec::new();
+            let mut deferred_admits = DeferredCacheAdmits::new();
+
+            let stream_res = store.read_pages_streaming(pid_chunk, &mut |rel, outcome| {
+                if rel >= pid_chunk.len() || delivered[rel] {
+                    return;
+                }
+                delivered[rel] = true;
+                let (r_start, r_end) = rel_ranges[rel];
+                let slice = &wave_items[r_start..r_end];
+                if slice.is_empty() {
+                    return;
+                }
+                let mut emit_leaf = |pos: usize, res: Result<Option<&[u8]>, TreeError>| {
+                    if DEFER_CALLBACKS {
+                        deferred_leaves.push((pos, res.map(|opt| opt.map(|b| b.to_vec()))));
+                    } else {
+                        on_leaf(pos, res);
+                    }
+                };
+                let page = match outcome {
+                    Ok(p) => p,
+                    Err(io_err) => {
+                        for w in slice {
+                            match w.kind {
+                                WaveKind::AuthLeaf(g_start, g_end) => {
+                                    pid_lvl[rel].get_or_insert(0);
+                                    if !PREFETCH_ONLY {
+                                        for &(_, pos) in &auth_candidates[g_start..g_end] {
+                                            emit_leaf(pos, Err(TreeError::Io(io_err.clone_kind())));
+                                        }
+                                    }
+                                }
+                                WaveKind::LidxLeaf(..) => {
+                                    pid_lvl[rel].get_or_insert(0);
+                                    push_speculative_fallback(
+                                        &w.kind,
+                                        &lidx_candidates,
+                                        &mut fallback_positions,
+                                        &mut lidx_fallbacks,
+                                    );
+                                }
+                                WaveKind::FallbackBranch(expected_lvl) => {
+                                    if let Some(lvl) = expected_lvl {
+                                        pid_lvl[rel] =
+                                            Some(pid_lvl[rel].map_or(lvl, |p| p.max(lvl)));
                                     }
                                 }
                             }
-                            WaveKind::LidxLeaf(..) => {
-                                pid_lvl[rel].get_or_insert(0);
+                        }
+                        return;
+                    }
+                };
+                let last_idx = slice.len() - 1;
+                let mut page_opt = Some(page);
+                for (sub_idx, w) in slice.iter().enumerate() {
+                    let page = if sub_idx == last_idx {
+                        page_opt.take().unwrap()
+                    } else {
+                        Arc::clone(page_opt.as_ref().unwrap())
+                    };
+                    match w.kind {
+                        WaveKind::AuthLeaf(g_start, g_end) => {
+                            pid_lvl[rel].get_or_insert(0);
+                            let expected_ref = w.page_ref;
+                            let view = match KvPageView::decode(
+                                &page,
+                                Some(expected_ref),
+                                None,
+                                Some(ctx.max_next_id),
+                            ) {
+                                Ok(v) => v,
+                                Err(pe) => {
+                                    if !PREFETCH_ONLY {
+                                        let err = TreeError::Page(pe);
+                                        for &(_, pos) in &auth_candidates[g_start..g_end] {
+                                            emit_leaf(pos, Err(clone_tree_error(&err)));
+                                        }
+                                    }
+                                    continue;
+                                }
+                            };
+                            if !view.is_leaf() {
+                                if !PREFETCH_ONLY {
+                                    let err = TreeError::Page(PageError::UnexpectedKind {
+                                        expected: PageKind::Data,
+                                        actual: view.header.kind,
+                                    });
+                                    for &(_, pos) in &auth_candidates[g_start..g_end] {
+                                        emit_leaf(pos, Err(clone_tree_error(&err)));
+                                    }
+                                }
+                                continue;
+                            }
+                            if !PREFETCH_ONLY {
+                                for &(_, pos) in &auth_candidates[g_start..g_end] {
+                                    view.get_with(&keys[pos], |opt| emit_leaf(pos, Ok(opt)));
+                                }
+                            }
+                            if cache_enabled {
+                                deferred_admits.admit(
+                                    ctx.cache,
+                                    ctx.ckey(expected_ref),
+                                    page,
+                                    0,
+                                    false,
+                                );
+                            }
+                        }
+                        WaveKind::LidxLeaf(g_start, g_end) => {
+                            pid_lvl[rel].get_or_insert(0);
+                            let expected_ref = w.page_ref;
+                            let Ok(view) = KvPageView::decode(
+                                &page,
+                                Some(expected_ref),
+                                None,
+                                Some(ctx.max_next_id),
+                            ) else {
+                                push_speculative_fallback(
+                                    &w.kind,
+                                    &lidx_candidates,
+                                    &mut fallback_positions,
+                                    &mut lidx_fallbacks,
+                                );
+                                continue;
+                            };
+                            if is_valid_lidx_leaf_view(&view, expected_ref, snapshot_gen, 1) {
+                                eval_lidx_key_group::<PREFETCH_ONLY, _>(
+                                    &view,
+                                    &lidx_candidates[g_start..g_end],
+                                    keys,
+                                    &mut fallback_positions,
+                                    &mut lidx_hits,
+                                    &mut lidx_fallbacks,
+                                    &mut emit_leaf,
+                                );
+                                if cache_enabled {
+                                    deferred_admits.admit(
+                                        ctx.cache,
+                                        ctx.ckey(expected_ref),
+                                        page,
+                                        0,
+                                        false,
+                                    );
+                                }
+                            } else {
                                 push_speculative_fallback(
                                     &w.kind,
                                     &lidx_candidates,
@@ -3433,183 +3738,72 @@ where
                                     &mut lidx_fallbacks,
                                 );
                             }
-                            WaveKind::FallbackBranch(expected_lvl) => {
-                                if let Some(lvl) = expected_lvl {
-                                    pid_lvl[rel] = Some(pid_lvl[rel].map_or(lvl, |p| p.max(lvl)));
-                                }
+                        }
+                        WaveKind::FallbackBranch(expected_lvl) => {
+                            if let Some(lvl) = admit_speculative_branch_page_with_level_nonblocking(
+                                w.page_ref,
+                                ctx.max_next_id,
+                                ctx.instance_id,
+                                page,
+                                ctx.cache,
+                                Some(&mut deferred_admits),
+                            ) {
+                                pid_lvl[rel] = Some(pid_lvl[rel].map_or(lvl, |p| p.max(lvl)));
+                            } else if let Some(lvl) = expected_lvl {
+                                pid_lvl[rel] = Some(pid_lvl[rel].map_or(lvl, |p| p.max(lvl)));
                             }
                         }
                     }
                 }
-                Ok(batch) => {
-                    let outcomes = batch.outcomes;
-                    for (local_idx, w) in wave_items[wi_start..wi].iter().enumerate() {
-                        let rel = item_pid_idx[wi_start + local_idx] - pid_base;
-                        let page = match outcomes.get(rel) {
-                            Some(Ok(page)) => page,
-                            Some(Err(io_err)) => {
-                                match w.kind {
-                                    WaveKind::AuthLeaf(g_start, g_end) => {
-                                        pid_lvl[rel].get_or_insert(0);
-                                        if !PREFETCH_ONLY {
-                                            for &(_, pos) in &auth_candidates[g_start..g_end] {
-                                                on_leaf(
-                                                    pos,
-                                                    Err(TreeError::Io(io_err.clone_kind())),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    WaveKind::LidxLeaf(..) => {
-                                        pid_lvl[rel].get_or_insert(0);
-                                        push_speculative_fallback(
-                                            &w.kind,
-                                            &lidx_candidates,
-                                            &mut fallback_positions,
-                                            &mut lidx_fallbacks,
-                                        );
-                                    }
-                                    WaveKind::FallbackBranch(expected_lvl) => {
-                                        if let Some(lvl) = expected_lvl {
-                                            pid_lvl[rel] =
-                                                Some(pid_lvl[rel].map_or(lvl, |p| p.max(lvl)));
-                                        }
-                                    }
-                                }
-                                continue;
-                            }
-                            None => {
-                                match w.kind {
-                                    WaveKind::AuthLeaf(g_start, g_end) => {
-                                        pid_lvl[rel].get_or_insert(0);
-                                        if !PREFETCH_ONLY {
-                                            for &(_, pos) in &auth_candidates[g_start..g_end] {
-                                                on_leaf(
-                                                    pos,
-                                                    Err(TreeError::Io(IoError::UnexpectedEof {
-                                                        page_id: w.page_ref.id,
-                                                        got: 0,
-                                                    })),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    WaveKind::LidxLeaf(..) => {
-                                        pid_lvl[rel].get_or_insert(0);
-                                        push_speculative_fallback(
-                                            &w.kind,
-                                            &lidx_candidates,
-                                            &mut fallback_positions,
-                                            &mut lidx_fallbacks,
-                                        );
-                                    }
-                                    WaveKind::FallbackBranch(expected_lvl) => {
-                                        if let Some(lvl) = expected_lvl {
-                                            pid_lvl[rel] =
-                                                Some(pid_lvl[rel].map_or(lvl, |p| p.max(lvl)));
-                                        }
-                                    }
-                                }
-                                continue;
-                            }
-                        };
-                        match w.kind {
-                            WaveKind::AuthLeaf(g_start, g_end) => {
-                                pid_lvl[rel].get_or_insert(0);
-                                let expected_ref = w.page_ref;
-                                let view = match KvPageView::decode(
-                                    page,
-                                    Some(expected_ref),
-                                    None,
-                                    Some(ctx.max_next_id),
-                                ) {
-                                    Ok(v) => v,
-                                    Err(pe) => {
-                                        if !PREFETCH_ONLY {
-                                            let err = TreeError::Page(pe);
-                                            for &(_, pos) in &auth_candidates[g_start..g_end] {
-                                                on_leaf(pos, Err(clone_tree_error(&err)));
-                                            }
-                                        }
-                                        continue;
-                                    }
-                                };
-                                if !view.is_leaf() {
-                                    if !PREFETCH_ONLY {
-                                        let err = TreeError::Page(PageError::UnexpectedKind {
-                                            expected: PageKind::Data,
-                                            actual: view.header.kind,
-                                        });
-                                        for &(_, pos) in &auth_candidates[g_start..g_end] {
-                                            on_leaf(pos, Err(clone_tree_error(&err)));
-                                        }
-                                    }
-                                    continue;
-                                }
-                                if !PREFETCH_ONLY {
-                                    for &(_, pos) in &auth_candidates[g_start..g_end] {
-                                        view.get_with(&keys[pos], |opt| on_leaf(pos, Ok(opt)));
-                                    }
-                                }
-                                if cache_enabled {
-                                    ctx.cache.insert_arc(ctx.ckey(expected_ref), Arc::clone(page), 0);
+            });
+            deferred_admits.flush(ctx.cache);
+
+            if DEFER_CALLBACKS {
+                for (pos, res) in deferred_leaves.drain(..) {
+                    match res {
+                        Ok(Some(bytes)) => on_leaf(pos, Ok(Some(&bytes))),
+                        Ok(None) => on_leaf(pos, Ok(None)),
+                        Err(err) => on_leaf(pos, Err(err)),
+                    }
+                }
+            }
+
+            // Fail closed for any undelivered indices (batch-level I/O error or short custom store).
+            let missing_err_opt = stream_res.err();
+            for (rel, &was_delivered) in delivered.iter().enumerate() {
+                if was_delivered {
+                    continue;
+                }
+                let (r_start, r_end) = rel_ranges[rel];
+                for w in &wave_items[r_start..r_end] {
+                    match w.kind {
+                        WaveKind::AuthLeaf(g_start, g_end) => {
+                            pid_lvl[rel].get_or_insert(0);
+                            if !PREFETCH_ONLY {
+                                for &(_, pos) in &auth_candidates[g_start..g_end] {
+                                    let io_err = match &missing_err_opt {
+                                        Some(e) => e.clone_kind(),
+                                        None => IoError::UnexpectedEof {
+                                            page_id: w.page_ref.id,
+                                            got: 0,
+                                        },
+                                    };
+                                    on_leaf(pos, Err(TreeError::Io(io_err)));
                                 }
                             }
-                            WaveKind::LidxLeaf(g_start, g_end) => {
-                                pid_lvl[rel].get_or_insert(0);
-                                let expected_ref = w.page_ref;
-                                let Ok(view) = KvPageView::decode(
-                                    page,
-                                    Some(expected_ref),
-                                    None,
-                                    Some(ctx.max_next_id),
-                                ) else {
-                                    push_speculative_fallback(
-                                        &w.kind,
-                                        &lidx_candidates,
-                                        &mut fallback_positions,
-                                        &mut lidx_fallbacks,
-                                    );
-                                    continue;
-                                };
-                                if is_valid_lidx_leaf_view(&view, expected_ref, snapshot_gen, 1) {
-                                    eval_lidx_key_group::<PREFETCH_ONLY, _>(
-                                        &view,
-                                        &lidx_candidates[g_start..g_end],
-                                        keys,
-                                        &mut fallback_positions,
-                                        &mut lidx_hits,
-                                        &mut lidx_fallbacks,
-                                        &mut on_leaf,
-                                    );
-                                    if cache_enabled {
-                                        ctx.cache.insert_arc(
-                                            ctx.ckey(expected_ref),
-                                            Arc::clone(page),
-                                            0,
-                                        );
-                                    }
-                                } else {
-                                    push_speculative_fallback(
-                                        &w.kind,
-                                        &lidx_candidates,
-                                        &mut fallback_positions,
-                                        &mut lidx_fallbacks,
-                                    );
-                                }
-                            }
-                            WaveKind::FallbackBranch(expected_lvl) => {
-                                if let Some(lvl) = admit_speculative_branch_page_with_level(
-                                    w.page_ref,
-                                    ctx.max_next_id,
-                                    ctx.instance_id,
-                                    Arc::clone(page),
-                                    ctx.cache,
-                                ) {
-                                    pid_lvl[rel] = Some(pid_lvl[rel].map_or(lvl, |p| p.max(lvl)));
-                                } else if let Some(lvl) = expected_lvl {
-                                    pid_lvl[rel] = Some(pid_lvl[rel].map_or(lvl, |p| p.max(lvl)));
-                                }
+                        }
+                        WaveKind::LidxLeaf(..) => {
+                            pid_lvl[rel].get_or_insert(0);
+                            push_speculative_fallback(
+                                &w.kind,
+                                &lidx_candidates,
+                                &mut fallback_positions,
+                                &mut lidx_fallbacks,
+                            );
+                        }
+                        WaveKind::FallbackBranch(expected_lvl) => {
+                            if let Some(lvl) = expected_lvl {
+                                pid_lvl[rel] = Some(pid_lvl[rel].map_or(lvl, |p| p.max(lvl)));
                             }
                         }
                     }
@@ -3629,7 +3823,7 @@ where
 
     if !fallback_positions.is_empty() {
         let fb_keys: Vec<DbKey> = fallback_positions.iter().map(|&p| keys[p]).collect();
-        let fb_stats = frontier_walk_keys_core::<false, PREFETCH_ONLY, _>(
+        let fb_stats = frontier_walk_keys_core::<false, PREFETCH_ONLY, DEFER_CALLBACKS, _>(
             ctx,
             &fb_keys,
             |fb_idx, res| {
@@ -3647,7 +3841,12 @@ where
 /// Unified zero-HashMap level-by-level frontier walker shared by `multi_get_with*`
 /// (`PREFETCH_ONLY = false`, `PIN_LEAVES = false | true`) and `prefetch_keys_with_jump`
 /// (`PREFETCH_ONLY = true`, `PIN_LEAVES = false`).
-fn frontier_walk_keys_core<const PIN_LEAVES: bool, const PREFETCH_ONLY: bool, F>(
+fn frontier_walk_keys_core<
+    const PIN_LEAVES: bool,
+    const PREFETCH_ONLY: bool,
+    const DEFER_CALLBACKS: bool,
+    F,
+>(
     ctx: &TreeReadCtx<'_>,
     keys: &[DbKey],
     mut on_leaf: F,
@@ -3701,6 +3900,8 @@ where
 
     let mut cold_work: Vec<(PageRef, Option<u8>, usize, usize)> = Vec::new();
     let mut page_ids: Vec<PageId> = Vec::new();
+    let mut pid_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut delivered: Vec<bool> = Vec::new();
     let upper_guard = cache.load_upper_pin_snapshot();
     let upper_snap = upper_guard.as_deref();
 
@@ -3906,175 +4107,183 @@ where
             }
         }
 
-        // 2. Issue ONE batched `read_pages` call for all cold misses at this level (deduplicating
-        // adjacent identical physical `PageId`s so mixed `(root, None)` / `(root, Some(lvl))`
-        // groups still issue only one disk read while validating each `expected_level` independently).
+        // 2. Issue ONE batched streaming `read_pages_streaming` wave for all cold misses at this
+        // level (deduplicating adjacent identical physical `PageId`s so mixed `(root, None)` /
+        // `(root, Some(lvl))` groups still issue only one disk read while validating each
+        // `expected_level` independently) and progressively overlap CRC32C/decode/routing/admission
+        // with in-flight NVMe tail latency!
         if !cold_work.is_empty() {
             stats.dependent_rounds += 1;
             page_ids.clear();
-            for &(r, _, _, _) in &cold_work {
-                if page_ids.last().copied() != Some(r.id) {
-                    page_ids.push(r.id);
+            pid_ranges.clear();
+            let mut cw_scan = 0usize;
+            while cw_scan < cold_work.len() {
+                let pid = cold_work[cw_scan].0.id;
+                let cw_start = cw_scan;
+                while cw_scan < cold_work.len() && cold_work[cw_scan].0.id == pid {
+                    cw_scan += 1;
                 }
+                page_ids.push(pid);
+                pid_ranges.push((cw_start, cw_scan));
             }
             stats.pages_fetched += page_ids.len() as u64;
+            delivered.clear();
+            delivered.resize(page_ids.len(), false);
 
-            match store.read_pages(&page_ids) {
-                Err(batch_err) => {
-                    let mut wi = 0usize;
-                    while wi < cold_work.len() {
-                        let pid = cold_work[wi].0.id;
-                        let start = wi;
-                        while wi < cold_work.len() && cold_work[wi].0.id == pid {
-                            wi += 1;
-                        }
-                        if let Some(lvl) = cold_work[start..wi].iter().find_map(|c| c.1) {
-                            stats.level_misses[(lvl as usize).min(7)] =
-                                stats.level_misses[(lvl as usize).min(7)].saturating_add(1);
+            type DeferredLeafOutcome = (usize, Result<Option<Vec<u8>>, TreeError>);
+            let mut deferred_leaves: Vec<DeferredLeafOutcome> = Vec::new();
+            let mut deferred_admits = DeferredCacheAdmits::new();
+            let stream_res = store.read_pages_streaming(&page_ids, &mut |pid_idx, outcome| {
+                if pid_idx >= page_ids.len() || delivered[pid_idx] {
+                    return;
+                }
+                delivered[pid_idx] = true;
+                let (cw_start, cw_end) = pid_ranges[pid_idx];
+                let slice = &cold_work[cw_start..cw_end];
+                let mut emit_leaf = |pos: usize, res: Result<Option<&[u8]>, TreeError>| {
+                    if DEFER_CALLBACKS {
+                        deferred_leaves.push((pos, res.map(|opt| opt.map(|b| b.to_vec()))));
+                    } else {
+                        on_leaf(pos, res);
+                    }
+                };
+                let page = match outcome {
+                    Ok(p) => p,
+                    Err(io_err) => {
+                        if let Some(lvl) = slice.iter().find_map(|c| c.1) {
+                            stats.level_misses[(lvl as usize).min(7)] = stats.level_misses
+                                [(lvl as usize).min(7)]
+                            .saturating_add(1);
                             stats.tree_height_observed =
                                 stats.tree_height_observed.max(lvl.saturating_add(1));
                         }
                         if !PREFETCH_ONLY {
-                            for &(_, _, pos_start, pos_end) in &cold_work[start..wi] {
+                            for &(_, _, pos_start, pos_end) in slice {
                                 for &pos in &frontier_positions[pos_start..pos_end] {
-                                    on_leaf(pos, Err(TreeError::Io(batch_err.clone_kind())));
+                                    emit_leaf(pos, Err(TreeError::Io(io_err.clone_kind())));
+                                }
+                            }
+                        }
+                        return;
+                    }
+                };
+                let last_idx = slice.len() - 1;
+                let mut page_opt = Some(page);
+                let mut pid_obs_lvl: Option<u8> = None;
+                for (rel_idx, &(page_ref, expected_level, pos_start, pos_end)) in
+                    slice.iter().enumerate()
+                {
+                    let positions = &frontier_positions[pos_start..pos_end];
+                    let page = if rel_idx == last_idx {
+                        page_opt.take().unwrap()
+                    } else {
+                        Arc::clone(page_opt.as_ref().unwrap())
+                    };
+                    let routed = with_decoded_page::<false, _, _, _, _>(
+                        &page,
+                        page_ref,
+                        expected_level,
+                        max_next_id,
+                        (&mut next_routes, &mut emit_leaf),
+                        |fview, page_lvl, (next_routes, emit_leaf)| {
+                            route_fanout_frontier::<PREFETCH_ONLY, _>(
+                                fview,
+                                page_lvl,
+                                positions,
+                                keys,
+                                next_routes,
+                                emit_leaf,
+                            )
+                        },
+                        |view, page_lvl, (next_routes, emit_leaf)| {
+                            route_kv_frontier::<PREFETCH_ONLY, _>(
+                                view,
+                                page_lvl,
+                                positions,
+                                keys,
+                                next_routes,
+                                emit_leaf,
+                            )
+                        },
+                    )
+                    .map(|(r, _)| r);
+                    match routed {
+                        Ok(Some(level)) => {
+                            pid_obs_lvl = Some(pid_obs_lvl.map_or(level, |p| p.max(level)));
+                            deferred_admits.admit(
+                                cache,
+                                cache_key(instance_id, page_ref),
+                                page,
+                                level,
+                                false,
+                            );
+                        }
+                        Ok(None) => {
+                            pid_obs_lvl.get_or_insert(0);
+                            deferred_admits.admit(
+                                cache,
+                                cache_key(instance_id, page_ref),
+                                page,
+                                0,
+                                PIN_LEAVES,
+                            );
+                        }
+                        Err(err) => {
+                            if let Some(lvl) = expected_level {
+                                pid_obs_lvl = Some(pid_obs_lvl.map_or(lvl, |p| p.max(lvl)));
+                            }
+                            if !PREFETCH_ONLY {
+                                for &pos in positions {
+                                    emit_leaf(pos, Err(clone_tree_error(&err)));
                                 }
                             }
                         }
                     }
                 }
-                Ok(batch) => {
-                    let mut cw_i = 0usize;
-                    for (pid_idx, outcome) in
-                        batch.outcomes.into_iter().take(page_ids.len()).enumerate()
-                    {
-                        let pid = page_ids[pid_idx];
-                        let cw_start = cw_i;
-                        while cw_i < cold_work.len() && cold_work[cw_i].0.id == pid {
-                            cw_i += 1;
-                        }
-                        let page = match outcome {
-                            Ok(p) => p,
-                            Err(io_err) => {
-                                if let Some(lvl) =
-                                    cold_work[cw_start..cw_i].iter().find_map(|c| c.1)
-                                {
-                                    stats.level_misses[(lvl as usize).min(7)] = stats
-                                        .level_misses[(lvl as usize).min(7)]
-                                        .saturating_add(1);
-                                    stats.tree_height_observed =
-                                        stats.tree_height_observed.max(lvl.saturating_add(1));
-                                }
-                                if !PREFETCH_ONLY {
-                                    for &(_, _, pos_start, pos_end) in &cold_work[cw_start..cw_i] {
-                                        for &pos in &frontier_positions[pos_start..pos_end] {
-                                            on_leaf(pos, Err(TreeError::Io(io_err.clone_kind())));
-                                        }
-                                    }
-                                }
-                                continue;
-                            }
-                        };
-                        let slice = &cold_work[cw_start..cw_i];
-                        let last_idx = slice.len() - 1;
-                        let mut page_opt = Some(page);
-                        let mut pid_obs_lvl: Option<u8> = None;
-                        for (rel_idx, &(page_ref, expected_level, pos_start, pos_end)) in
-                            slice.iter().enumerate()
-                        {
-                            let positions = &frontier_positions[pos_start..pos_end];
-                            let page = if rel_idx == last_idx {
-                                page_opt.take().unwrap()
-                            } else {
-                                Arc::clone(page_opt.as_ref().unwrap())
-                            };
-                            let routed = with_decoded_page::<false, _, _, _, _>(
-                                &page,
-                                page_ref,
-                                expected_level,
-                                max_next_id,
-                                (&mut next_routes, &mut on_leaf),
-                                |fview, page_lvl, (next_routes, on_leaf)| {
-                                    route_fanout_frontier::<PREFETCH_ONLY, _>(
-                                        fview,
-                                        page_lvl,
-                                        positions,
-                                        keys,
-                                        next_routes,
-                                        on_leaf,
-                                    )
-                                },
-                                |view, page_lvl, (next_routes, on_leaf)| {
-                                    route_kv_frontier::<PREFETCH_ONLY, _>(
-                                        view,
-                                        page_lvl,
-                                        positions,
-                                        keys,
-                                        next_routes,
-                                        on_leaf,
-                                    )
-                                },
-                            )
-                            .map(|(r, _)| r);
-                            match routed {
-                                Ok(Some(level)) => {
-                                    pid_obs_lvl =
-                                        Some(pid_obs_lvl.map_or(level, |p| p.max(level)));
-                                    cache.insert_arc(cache_key(instance_id, page_ref), page, level);
-                                }
-                                Ok(None) => {
-                                    pid_obs_lvl.get_or_insert(0);
-                                    admit_leaf::<PIN_LEAVES>(
-                                        cache,
-                                        cache_key(instance_id, page_ref),
-                                        page,
-                                    );
-                                }
-                                Err(err) => {
-                                    if let Some(lvl) = expected_level {
-                                        pid_obs_lvl =
-                                            Some(pid_obs_lvl.map_or(lvl, |p| p.max(lvl)));
-                                    }
-                                    if !PREFETCH_ONLY {
-                                        for &pos in positions {
-                                            on_leaf(pos, Err(clone_tree_error(&err)));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(lvl) = pid_obs_lvl {
-                            stats.level_misses[(lvl as usize).min(7)] =
-                                stats.level_misses[(lvl as usize).min(7)].saturating_add(1);
-                            stats.tree_height_observed =
-                                stats.tree_height_observed.max(lvl.saturating_add(1));
-                        }
+                if let Some(lvl) = pid_obs_lvl {
+                    stats.level_misses[(lvl as usize).min(7)] =
+                        stats.level_misses[(lvl as usize).min(7)].saturating_add(1);
+                    stats.tree_height_observed =
+                        stats.tree_height_observed.max(lvl.saturating_add(1));
+                }
+            });
+            deferred_admits.flush(cache);
+
+            if DEFER_CALLBACKS {
+                for (pos, res) in deferred_leaves.drain(..) {
+                    match res {
+                        Ok(Some(bytes)) => on_leaf(pos, Ok(Some(&bytes))),
+                        Ok(None) => on_leaf(pos, Ok(None)),
+                        Err(err) => on_leaf(pos, Err(err)),
                     }
-                    // Fail closed if a malformed/short PageStore response omitted trailing outcomes.
-                    while cw_i < cold_work.len() {
-                        let pid = cold_work[cw_i].0.id;
-                        let start = cw_i;
-                        while cw_i < cold_work.len() && cold_work[cw_i].0.id == pid {
-                            cw_i += 1;
-                        }
-                        if let Some(lvl) = cold_work[start..cw_i].iter().find_map(|c| c.1) {
-                            stats.level_misses[(lvl as usize).min(7)] =
-                                stats.level_misses[(lvl as usize).min(7)].saturating_add(1);
-                            stats.tree_height_observed =
-                                stats.tree_height_observed.max(lvl.saturating_add(1));
-                        }
-                        if !PREFETCH_ONLY {
-                            for &(page_ref, _, pos_start, pos_end) in &cold_work[start..cw_i] {
-                                for &pos in &frontier_positions[pos_start..pos_end] {
-                                    on_leaf(
-                                        pos,
-                                        Err(TreeError::Io(IoError::UnexpectedEof {
-                                            page_id: page_ref.id,
-                                            got: 0,
-                                        })),
-                                    );
-                                }
-                            }
+                }
+            }
+
+            // Fail closed for any undelivered indices (batch-level I/O error or short custom store).
+            let batch_err = stream_res.err();
+            for (pid_idx, &was_delivered) in delivered.iter().enumerate() {
+                if was_delivered {
+                    continue;
+                }
+                let (cw_start, cw_end) = pid_ranges[pid_idx];
+                let slice = &cold_work[cw_start..cw_end];
+                if let Some(lvl) = slice.iter().find_map(|c| c.1) {
+                    stats.level_misses[(lvl as usize).min(7)] =
+                        stats.level_misses[(lvl as usize).min(7)].saturating_add(1);
+                    stats.tree_height_observed =
+                        stats.tree_height_observed.max(lvl.saturating_add(1));
+                }
+                if !PREFETCH_ONLY {
+                    for &(page_ref, _, pos_start, pos_end) in slice {
+                        for &pos in &frontier_positions[pos_start..pos_end] {
+                            let io_err = match &batch_err {
+                                Some(e) => e.clone_kind(),
+                                None => IoError::UnexpectedEof {
+                                    page_id: page_ref.id,
+                                    got: 0,
+                                },
+                            };
+                            on_leaf(pos, Err(TreeError::Io(io_err)));
                         }
                     }
                 }
@@ -4144,10 +4353,11 @@ enum MutableNode {
 }
 
 impl MutableNode {
-    fn encoded_bytes(&self, compact_v3: bool, compact_v5: bool) -> usize {
+    fn encoded_bytes(&self, compact_v3: bool, compact_v5: bool, columnar_v6: bool) -> usize {
         match self {
-            MutableNode::Data { entries } => encoded_data_page_bytes_for_format(
+            MutableNode::Data { entries } => encoded_data_page_bytes_with_flags(
                 compact_v5,
+                columnar_v6,
                 entries.len(),
                 |i| (entries[i].0, entries[i].1.as_slice()),
             ),
@@ -4157,8 +4367,8 @@ impl MutableNode {
         }
     }
 
-    fn is_underfull(&self, compact_v3: bool, compact_v5: bool) -> bool {
-        self.encoded_bytes(compact_v3, compact_v5) < UNDERFLOW_THRESHOLD
+    fn is_underfull(&self, compact_v3: bool, compact_v5: bool, columnar_v6: bool) -> bool {
+        self.encoded_bytes(compact_v3, compact_v5, columnar_v6) < UNDERFLOW_THRESHOLD
     }
 }
 
@@ -4168,7 +4378,18 @@ struct CowTx<'a> {
     max_next_id: PageId,
     compact_v3: bool,
     compact_v5: bool,
+    columnar_v6: bool,
     pin_leaves: bool,
+    /// True ONLY for crate-internal trusted `Database` checkpoints where `FlatAccount` and
+    /// co-located `StateMerkleAnchor` updates are guaranteed synchronized and verified.
+    /// Public raw tree mutation APIs keep `allow_staging = false` (canonical expansion & strict
+    /// rejection of internal `ctag = 6` staging bytes).
+    allow_staging: bool,
+    /// Pre-batch committed subtree root & sorted ops slice for resolving rare off-page Format v6
+    /// staging `ctag = 6` (`HashedSingleLeaf`) references after a page split or redistribution.
+    staging_fallback_root: PageRef,
+    staging_ops: &'a [(DbKey, &'a TreeOp)],
+    has_staging_anchors: bool,
     scratch: Vec<Option<MutableNode>>,
     retired_pages: Vec<PageId>,
     metrics: MutationMetrics,
@@ -4184,13 +4405,16 @@ struct ChildBatchResult {
 }
 
 impl<'a> CowTx<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         store: &'a dyn PageStore,
         cache: &'a S3FifoPageCache,
         max_next_id: PageId,
         compact_v3: bool,
         compact_v5: bool,
+        columnar_v6: bool,
         pin_leaves: bool,
+        allow_staging: bool,
     ) -> Self {
         Self {
             store,
@@ -4198,11 +4422,83 @@ impl<'a> CowTx<'a> {
             max_next_id,
             compact_v3,
             compact_v5,
+            columnar_v6,
             pin_leaves,
+            allow_staging,
+            staging_fallback_root: PageRef::NULL,
+            staging_ops: &[],
+            has_staging_anchors: false,
             scratch: Vec::new(),
             retired_pages: Vec::new(),
             metrics: MutationMetrics::default(),
         }
+    }
+
+    /// Resolve a `FlatAccount` row for an off-page Format v6 staging `ctag = 6` singleton ref
+    /// (checks sorted `staging_ops` first with last-op-wins, falling back to `staging_fallback_root`).
+    fn resolve_staging_account(&self, key_bytes: &[u8; 32]) -> Result<Option<Vec<u8>>, TreeError> {
+        let target = DbKey::flat_account(AccountHash(H256(*key_bytes)));
+        if let Ok(mut idx) = self.staging_ops.binary_search_by_key(&target, |(k, _)| *k) {
+            while idx + 1 < self.staging_ops.len() && self.staging_ops[idx + 1].0 == target {
+                idx += 1;
+            }
+            return Ok(match self.staging_ops[idx].1 {
+                TreeOp::Put(bytes) => Some(bytes.clone()),
+                TreeOp::Delete => None,
+            });
+        }
+        if self.staging_fallback_root.is_null() {
+            return Ok(None);
+        }
+        point_get_with_jump_pinned(
+            self.staging_fallback_root,
+            self.max_next_id,
+            &target,
+            self.store,
+            self.cache,
+            None,
+            false,
+            |opt| opt.map(|b| b.to_vec()),
+        )
+    }
+
+    /// Materialize ONLY off-page Format v6 staging `ctag = 6` singleton refs inside `entries` to
+    /// canonical `ctag = 3`, keeping all on-page `ctag = 6` refs untouched so `encode_data_v5_page`
+    /// emits 35-byte `ctag = 5` refs with ZERO Keccak-256!
+    fn materialize_offpage_staging_anchors(
+        &self,
+        entries: &mut [(DbKey, Vec<u8>)],
+    ) -> Result<bool, TreeError> {
+        if !self.compact_v5 || !self.has_staging_anchors {
+            return Ok(false);
+        }
+        let mut changed = false;
+        let n = entries.len();
+        for i in 0..n {
+            if entries[i].0.tag != KeyTag::StateMerkleAnchor {
+                continue;
+            }
+            if !anchor_has_staging_refs(&entries[i].1) {
+                continue;
+            }
+            let rewritten = {
+                let (left_and_cur, right) = entries.split_at(i + 1);
+                let raw = left_and_cur[i].1.as_slice();
+                materialize_offpage_staging_anchor(
+                    raw,
+                    |key_bytes| {
+                        let target = DbKey::flat_account(AccountHash(H256(*key_bytes)));
+                        right.binary_search_by_key(&target, |(k, _)| *k).is_ok()
+                    },
+                    |key_bytes| self.resolve_staging_account(key_bytes),
+                )?
+            };
+            if let Some(new_val) = rewritten {
+                entries[i].1 = new_val;
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 
     fn alloc_scratch(&mut self, node: MutableNode) -> ScratchId {
@@ -4245,9 +4541,23 @@ impl<'a> CowTx<'a> {
                 let page = self.read_committed(page_ref)?;
                 let view = KvPageView::from_verified_cached_checked(&page, page_ref)?;
                 let node = match view.header.kind {
-                    PageKind::Data | PageKind::DataV5 => MutableNode::Data {
-                        entries: view.to_data_entries(),
-                    },
+                    PageKind::Data | PageKind::DataV5 => {
+                        if view.header.kind == PageKind::DataV5 {
+                            view.verify_local_singleton_hashes()?;
+                        }
+                        let (entries, has_staged) = if self.allow_staging
+                            && self.compact_v5
+                            && !self.staging_fallback_root.is_null()
+                        {
+                            view.to_data_entries_cow()
+                        } else {
+                            (view.to_data_entries(), false)
+                        };
+                        if has_staged {
+                            self.has_staging_anchors = true;
+                        }
+                        MutableNode::Data { entries }
+                    }
                     PageKind::Branch | PageKind::BranchV3 => {
                         if view.header.aux_ref.id >= self.max_next_id {
                             return Err(TreeError::Page(PageError::PageRefOutOfBounds {
@@ -4359,8 +4669,9 @@ impl<'a> CowTx<'a> {
                     Ok((NodeHandle::Dirty(sid), Vec::new()))
                 }
                 TreeOp::Put(val) => {
-                    let single_size = encoded_data_page_bytes_for_format(
+                    let single_size = encoded_data_page_bytes_with_flags(
                         self.compact_v5,
+                        self.columnar_v6,
                         1,
                         |_| (*key, val.as_slice()),
                     );
@@ -4369,6 +4680,7 @@ impl<'a> CowTx<'a> {
                     }
                     let sid = self.ensure_dirty(handle)?;
                     let compact_v5 = self.compact_v5;
+                    let columnar_v6 = self.columnar_v6;
                     let needs_split = {
                         let Some(MutableNode::Data { entries }) = self.scratch[sid].as_mut() else {
                             unreachable!();
@@ -4377,9 +4689,12 @@ impl<'a> CowTx<'a> {
                             Ok(idx) => entries[idx].1 = val.clone(),
                             Err(idx) => entries.insert(idx, (*key, val.clone())),
                         }
-                        encoded_data_page_bytes_for_format(compact_v5, entries.len(), |i| {
-                            (entries[i].0, entries[i].1.as_slice())
-                        }) > PAGE_SIZE
+                        encoded_data_page_bytes_with_flags(
+                            compact_v5,
+                            columnar_v6,
+                            entries.len(),
+                            |i| (entries[i].0, entries[i].1.as_slice()),
+                        ) > PAGE_SIZE
                     };
                     if !needs_split {
                         return Ok((NodeHandle::Dirty(sid), Vec::new()));
@@ -4387,7 +4702,7 @@ impl<'a> CowTx<'a> {
                     let Some(MutableNode::Data { entries }) = self.scratch[sid].take() else {
                         unreachable!();
                     };
-                    let chunks = split_data_entries_to_fit(entries, compact_v5);
+                    let chunks = split_data_entries_to_fit(entries, compact_v5, columnar_v6)?;
                     let split_count = chunks.len() - 1;
                     self.metrics.data_splits += split_count as u64;
 
@@ -4450,7 +4765,7 @@ impl<'a> CowTx<'a> {
             let overflows = self.scratch[sid]
                 .as_ref()
                 .unwrap()
-                .encoded_bytes(self.compact_v3, self.compact_v5)
+                .encoded_bytes(self.compact_v3, self.compact_v5, self.columnar_v6)
                 > PAGE_SIZE;
             if !overflows {
                 return Ok((NodeHandle::Dirty(sid), Vec::new()));
@@ -4515,12 +4830,17 @@ impl<'a> CowTx<'a> {
 
         if !is_branch {
             let compact_v5 = self.compact_v5;
+            let columnar_v6 = self.columnar_v6;
             let mut all_deletes = true;
             for &(k, op) in ops {
                 if let TreeOp::Put(val) = op {
                     all_deletes = false;
-                    let single_size =
-                        encoded_data_page_bytes_for_format(compact_v5, 1, |_| (k, val.as_slice()));
+                    let single_size = encoded_data_page_bytes_with_flags(
+                        compact_v5,
+                        columnar_v6,
+                        1,
+                        |_| (k, val.as_slice()),
+                    );
                     if single_size > PAGE_SIZE {
                         return Err(TreeError::ValueTooLarge(val.len()));
                     }
@@ -4595,17 +4915,41 @@ impl<'a> CowTx<'a> {
                 }
             }
             merged.extend(old_iter);
+            self.materialize_offpage_staging_anchors(&mut merged)?;
 
-            let needs_split = encoded_data_page_bytes_for_format(compact_v5, merged.len(), |i| {
-                (merged[i].0, merged[i].1.as_slice())
-            }) > PAGE_SIZE;
+            let needs_split = encoded_data_page_bytes_with_flags(
+                compact_v5,
+                columnar_v6,
+                merged.len(),
+                |i| (merged[i].0, merged[i].1.as_slice()),
+            ) > PAGE_SIZE;
 
             if !needs_split {
                 self.scratch[sid] = Some(MutableNode::Data { entries: merged });
                 return Ok((NodeHandle::Dirty(sid), Vec::new(), any_deleted));
             }
 
-            let chunks = split_data_entries_to_fit(merged, compact_v5);
+            let mut chunks: Vec<Vec<(DbKey, Vec<u8>)>> = Vec::new();
+            let mut work = split_data_entries_to_fit(merged, compact_v5, columnar_v6)?;
+            let mut w_idx = 0usize;
+            while w_idx < work.len() {
+                let mut chunk = std::mem::take(&mut work[w_idx]);
+                w_idx += 1;
+                let materialized = self.materialize_offpage_staging_anchors(&mut chunk)?;
+                if materialized
+                    && encoded_data_page_bytes_with_flags(
+                        compact_v5,
+                        columnar_v6,
+                        chunk.len(),
+                        |i| (chunk[i].0, chunk[i].1.as_slice()),
+                    ) > PAGE_SIZE
+                {
+                    let sub = split_data_entries_to_fit(chunk, compact_v5, columnar_v6)?;
+                    work.splice(w_idx..w_idx, sub);
+                } else {
+                    chunks.push(chunk);
+                }
+            }
             let split_count = chunks.len() - 1;
             self.metrics.data_splits += split_count as u64;
 
@@ -4774,7 +5118,7 @@ impl<'a> CowTx<'a> {
         let overflows = self.scratch[sid]
             .as_ref()
             .unwrap()
-            .encoded_bytes(self.compact_v3, self.compact_v5)
+            .encoded_bytes(self.compact_v3, self.compact_v5, self.columnar_v6)
             > PAGE_SIZE;
         if !overflows {
             return Ok((NodeHandle::Dirty(sid), Vec::new(), branch_any_deleted));
@@ -4836,7 +5180,7 @@ impl<'a> CowTx<'a> {
                 leftmost: cur,
                 entries: promoted,
             };
-            if new_branch.encoded_bytes(self.compact_v3, self.compact_v5) <= PAGE_SIZE {
+            if new_branch.encoded_bytes(self.compact_v3, self.compact_v5, self.columnar_v6) <= PAGE_SIZE {
                 let new_sid = self.alloc_scratch(new_branch);
                 cur = NodeHandle::Dirty(new_sid);
                 promoted = Vec::new();
@@ -5127,7 +5471,7 @@ impl<'a> CowTx<'a> {
             NodeHandle::Dirty(sid) => Ok(self.scratch[sid]
                 .as_ref()
                 .unwrap()
-                .is_underfull(self.compact_v3, self.compact_v5)),
+                .is_underfull(self.compact_v3, self.compact_v5, self.columnar_v6)),
             NodeHandle::Committed(r) => {
                 let page = self.read_committed(r)?;
                 let view = KvPageView::from_verified_cached_checked(&page, r)?;
@@ -5180,10 +5524,12 @@ impl<'a> CowTx<'a> {
             let Some(MutableNode::Data { entries: r_ent }) = self.scratch[right_sid].take() else {
                 unreachable!();
             };
+            let orig_left_len = l_ent.len();
             l_ent.extend(r_ent);
 
-            let combined_size = encoded_data_page_bytes_for_format(
+            let combined_size = encoded_data_page_bytes_with_flags(
                 self.compact_v5,
+                self.columnar_v6,
                 l_ent.len(),
                 |i| (l_ent[i].0, l_ent[i].1.as_slice()),
             );
@@ -5193,8 +5539,12 @@ impl<'a> CowTx<'a> {
                 self.free_scratch(right_sid);
                 self.remove_branch_child(parent_sid, right_idx);
                 self.metrics.merges += 1;
-            } else if let Some(split_at) = find_best_data_split(&l_ent, self.compact_v5) {
-                let right_entries = l_ent.split_off(split_at);
+            } else if let Some(split_at) =
+                find_best_data_split(&l_ent, self.compact_v5, self.columnar_v6)
+            {
+                let mut right_entries = l_ent.split_off(split_at);
+                self.materialize_offpage_staging_anchors(&mut l_ent)?;
+                self.materialize_offpage_staging_anchors(&mut right_entries)?;
                 let new_fence =
                     DbKey::shortest_fence(&l_ent.last().unwrap().0, &right_entries[0].0);
                 self.scratch[left_sid] = Some(MutableNode::Data { entries: l_ent });
@@ -5207,9 +5557,10 @@ impl<'a> CowTx<'a> {
                 }
                 self.metrics.redistributions += 1;
             } else {
-                // Restore original split if impossible (should not happen for valid pages).
-                let mid = l_ent.len() / 2;
-                let right_entries = l_ent.split_off(mid);
+                // Restore original valid split if no better 2-page redistribution exists.
+                let mut right_entries = l_ent.split_off(orig_left_len);
+                self.materialize_offpage_staging_anchors(&mut l_ent)?;
+                self.materialize_offpage_staging_anchors(&mut right_entries)?;
                 let new_fence =
                     DbKey::shortest_fence(&l_ent.last().unwrap().0, &right_entries[0].0);
                 self.scratch[left_sid] = Some(MutableNode::Data { entries: l_ent });
@@ -5465,13 +5816,30 @@ impl<'a> CowTx<'a> {
 
         let compact_v3 = self.compact_v3;
         let compact_v5 = self.compact_v5;
+        let columnar_v6 = self.columnar_v6;
+        let allow_staging = self.allow_staging;
         const PARALLEL_ENCODE_THRESHOLD: usize = 64;
         let encode_one = |item: &PendingEncode| -> Result<(PageId, AlignedPage), TreeError> {
             match item {
                 PendingEncode::Data { own_ref, entries } => {
                     let slice_entries: Vec<(DbKey, &[u8])> =
                         entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
-                    let page = encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?;
+                    let page = if allow_staging {
+                        encode_data_page_for_format_cow(
+                            compact_v5,
+                            columnar_v6,
+                            *own_ref,
+                            &slice_entries,
+                        )?
+                    } else {
+                        encode_data_page_with_flags(
+                            compact_v5,
+                            columnar_v6,
+                            false,
+                            *own_ref,
+                            &slice_entries,
+                        )?
+                    };
                     Ok((own_ref.id, page))
                 }
                 PendingEncode::Branch {
@@ -5550,7 +5918,16 @@ pub fn build_initial_tree(
     allocator: &mut EpochAllocator,
     generation: u64,
 ) -> Result<TreeCommitOutput, TreeError> {
-    let mut tx = CowTx::new(store, cache, allocator.next_id(), false, false, false);
+    let mut tx = CowTx::new(
+        store,
+        cache,
+        allocator.next_id(),
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
     let root_sid = tx.alloc_scratch(MutableNode::Data {
         entries: Vec::new(),
     });
@@ -5684,6 +6061,9 @@ pub fn apply_mutations_for_format(
 
 /// Milestone 31: Same as [`apply_mutations_for_format`], with `pin_leaves` so Format v6
 /// `merkle_root` CoW leaf reads are admitted into `S3FifoPageCache`'s `pinned_leaves` tier.
+///
+/// Public mutation entry points NEVER accept internal `ctag = 6` staging refs and always use
+/// canonical expansion for untouched co-located anchors.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_mutations_for_format_pinned(
     root: PageRef,
@@ -5697,6 +6077,76 @@ pub fn apply_mutations_for_format_pinned(
     safe_floor: u64,
     compact_v5: bool,
     pin_leaves: bool,
+) -> Result<TreeCommitOutput, TreeError> {
+    apply_mutations_for_format_inner(
+        root,
+        max_next_id,
+        wiped_owners,
+        ops,
+        store,
+        cache,
+        allocator,
+        new_gen,
+        safe_floor,
+        compact_v5,
+        false,
+        pin_leaves,
+        false,
+    )
+}
+
+/// Crate-internal trusted `Database` checkpoint mutation entry point: allows verified internal
+/// Format v6 staging `ctag = 6` refs (`allow_staging = true`) and Format v6 columnar single-owner
+/// storage leaves (`columnar_v6 = true`) where `Database` guarantees synchronized `FlatAccount` +
+/// co-located `StateMerkleAnchor` updates and Format v6 `required_features`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_mutations_for_checkpoint(
+    root: PageRef,
+    max_next_id: PageId,
+    wiped_owners: &[AccountHash],
+    ops: &[(DbKey, TreeOp)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    allocator: &mut EpochAllocator,
+    new_gen: u64,
+    safe_floor: u64,
+    compact_v5: bool,
+    columnar_v6: bool,
+    pin_leaves: bool,
+    allow_staging: bool,
+) -> Result<TreeCommitOutput, TreeError> {
+    apply_mutations_for_format_inner(
+        root,
+        max_next_id,
+        wiped_owners,
+        ops,
+        store,
+        cache,
+        allocator,
+        new_gen,
+        safe_floor,
+        compact_v5,
+        columnar_v6,
+        pin_leaves,
+        allow_staging,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_mutations_for_format_inner(
+    root: PageRef,
+    max_next_id: PageId,
+    wiped_owners: &[AccountHash],
+    ops: &[(DbKey, TreeOp)],
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    allocator: &mut EpochAllocator,
+    new_gen: u64,
+    safe_floor: u64,
+    compact_v5: bool,
+    columnar_v6: bool,
+    pin_leaves: bool,
+    allow_staging: bool,
 ) -> Result<TreeCommitOutput, TreeError> {
     // Peek root page kind to detect Format v3/v4/v5 `FanOutPage`.
     let root_ckey = CacheKey {
@@ -5724,11 +6174,35 @@ pub fn apply_mutations_for_format_pinned(
             new_gen,
             safe_floor,
             compact_v5,
+            columnar_v6,
             pin_leaves,
+            allow_staging,
         );
     }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, false, compact_v5, pin_leaves);
+    let mut ops_refs: Vec<(DbKey, &TreeOp)> = ops.iter().map(|(k, op)| (*k, op)).collect();
+    if !ops_refs.is_sorted_by_key(|(k, _)| *k) {
+        ops_refs.sort_by_key(|(k, _)| *k);
+    }
+    let mut tx = CowTx::new(
+        store,
+        cache,
+        max_next_id,
+        false,
+        compact_v5,
+        columnar_v6,
+        pin_leaves,
+        allow_staging,
+    );
+    if allow_staging {
+        tx.staging_fallback_root = root;
+        tx.staging_ops = &ops_refs;
+        tx.has_staging_anchors = compact_v5
+            && ops_refs.iter().any(|(k, op)| {
+                k.tag == KeyTag::StateMerkleAnchor
+                    && matches!(op, TreeOp::Put(v) if anchor_has_staging_refs(v))
+            });
+    }
     let mut cur_root = NodeHandle::Committed(root);
 
     // 1. Erase old storage ranges for wiped owners first.
@@ -5739,11 +6213,7 @@ pub fn apply_mutations_for_format_pinned(
     }
 
     // 2. Apply sorted mutations (puts and deletes) via Milestone 30 range-partitioned batch descent.
-    if !ops.is_empty() {
-        let mut ops_refs: Vec<(DbKey, &TreeOp)> = ops.iter().map(|(k, op)| (*k, op)).collect();
-        if !ops_refs.is_sorted_by_key(|(k, _)| *k) {
-            ops_refs.sort_by_key(|(k, _)| *k);
-        }
+    if !ops_refs.is_empty() {
         cur_root = tx.apply_ops_batch_root(cur_root, &ops_refs)?;
     }
 
@@ -5787,7 +6257,9 @@ fn apply_mutations_fanout(
     new_gen: u64,
     safe_floor: u64,
     compact_v5: bool,
+    columnar_v6: bool,
     pin_leaves: bool,
+    allow_staging: bool,
 ) -> Result<TreeCommitOutput, TreeError> {
     if wiped_owners.is_empty() && ops.is_empty() {
         // Still produce a clean no-op CommitOutput (identical to v1/v2 empty mutation tx).
@@ -5818,8 +6290,22 @@ fn apply_mutations_fanout(
         bucket_ops[b as usize].push((*key, op));
         touched[b as usize] = true;
     }
+    for ops_b in &mut bucket_ops {
+        if !ops_b.is_empty() && !ops_b.is_sorted_by_key(|(k, _)| *k) {
+            ops_b.sort_by_key(|(k, _)| *k);
+        }
+    }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, true, compact_v5, pin_leaves);
+    let mut tx = CowTx::new(
+        store,
+        cache,
+        max_next_id,
+        true,
+        compact_v5,
+        columnar_v6,
+        pin_leaves,
+        allow_staging,
+    );
     let mut dirty_roots: Vec<(usize, NodeHandle)> = Vec::new();
     let mut any_changed = false;
 
@@ -5828,6 +6314,15 @@ fn apply_mutations_fanout(
             continue;
         }
         let orig_ref = fanout.children[b];
+        if allow_staging {
+            tx.staging_fallback_root = orig_ref;
+            tx.staging_ops = &bucket_ops[b];
+            tx.has_staging_anchors = compact_v5
+                && bucket_ops[b].iter().any(|(k, op)| {
+                    k.tag == KeyTag::StateMerkleAnchor
+                        && matches!(op, TreeOp::Put(v) if anchor_has_staging_refs(v))
+                });
+        }
         let mut cur_handle: Option<NodeHandle> = if orig_ref.is_null() {
             None
         } else {
@@ -5846,9 +6341,6 @@ fn apply_mutations_fanout(
 
         // 2. Sorted ops in bucket `b` via Milestone 30 range-partitioned batch descent.
         if !bucket_ops[b].is_empty() {
-            if !bucket_ops[b].is_sorted_by_key(|(k, _)| *k) {
-                bucket_ops[b].sort_by_key(|(k, _)| *k);
-            }
             match cur_handle {
                 None => {
                     if bucket_ops[b].iter().any(|(_, op)| matches!(op, TreeOp::Put(_))) {
@@ -5952,7 +6444,22 @@ fn apply_mutations_fanout(
             PendingEncode::Data { own_ref, entries } => {
                 let slice_entries: Vec<(DbKey, &[u8])> =
                     entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
-                let page = encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?;
+                let page = if allow_staging {
+                    encode_data_page_for_format_cow(
+                        compact_v5,
+                        columnar_v6,
+                        *own_ref,
+                        &slice_entries,
+                    )?
+                } else {
+                    encode_data_page_with_flags(
+                        compact_v5,
+                        columnar_v6,
+                        false,
+                        *own_ref,
+                        &slice_entries,
+                    )?
+                };
                 Ok((own_ref.id, page))
             }
             PendingEncode::Branch {
@@ -6019,16 +6526,34 @@ fn apply_mutations_fanout(
 /// For `DataV5` (`compact_v5 == true`) with `> 12` entries, uses `O(log n)` binary search to
 /// locate the `l_sz >= r_sz` crossover point + a local refinement window (`~10×` faster leaf
 /// splits on 90-entry `DataV5` pages while finding the exact optimal balanced split!).
-fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Option<usize> {
+fn find_best_data_split(
+    entries: &[(DbKey, Vec<u8>)],
+    compact_v5: bool,
+    columnar_v6: bool,
+) -> Option<usize> {
     let n = entries.len();
     if n < 2 {
         return None;
     }
+    // Hard mathematical upper bound:
+    // - Standard Data/DataV5: every entry takes >= 4 B slot dir + 64 B header -> <= 1010 entries.
+    // - Columnar v6 Mode 0 (`FixedVal`): `key_stride == 1` caps at 256 distinct keys, while
+    //   `key_stride >= 2` + `val_stride >= 1` takes >= 3 B/entry after `>= 98 B` header/prefix ->
+    //   at most `(4096 - 98) / 3 = 1332` entries per 4 KiB page!
+    let all_columnar = compact_v5 && columnar_v6 && is_columnar_storage_eligible(entries);
+    let max_page_entries: usize = if columnar_v6 {
+        (PAGE_SIZE - 98) / 3
+    } else {
+        (PAGE_SIZE - 56) / 4
+    };
+    if n > 2 * max_page_entries {
+        return None;
+    }
     let eval_split = |split: usize| -> (usize, usize) {
-        let l_sz = encoded_data_page_bytes_for_format(compact_v5, split, |i| {
+        let l_sz = encoded_data_page_bytes_with_flags(compact_v5, columnar_v6, split, |i| {
             (entries[i].0, entries[i].1.as_slice())
         });
-        let r_sz = encoded_data_page_bytes_for_format(compact_v5, n - split, |i| {
+        let r_sz = encoded_data_page_bytes_with_flags(compact_v5, columnar_v6, n - split, |i| {
             (entries[split + i].0, entries[split + i].1.as_slice())
         });
         (l_sz, r_sz)
@@ -6042,6 +6567,11 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
             && entries[pos - 1].0.tag == KeyTag::FlatAccount
             && entries[pos - 1].0.path == entries[pos].0.path
     };
+
+    let has_state_anchor = compact_v5
+        && entries
+            .iter()
+            .any(|(k, _)| k.tag == KeyTag::StateMerkleAnchor);
 
     if compact_v5 && n > 12 {
         let mut lo = 1usize;
@@ -6059,8 +6589,16 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
         let win_hi = (lo + 3).min(n - 1);
         let mut best_safe: Option<(usize, usize)> = None;
         let mut best_any: Option<(usize, usize)> = None;
+        let mut lo_l_sz = 0usize;
+        let mut prev_r_sz = 0usize;
         for split in win_lo..=win_hi {
             let (l_sz, r_sz) = eval_split(split);
+            if split == lo {
+                lo_l_sz = l_sz;
+            }
+            if split + 1 == lo {
+                prev_r_sz = r_sz;
+            }
             if l_sz <= PAGE_SIZE && r_sz <= PAGE_SIZE {
                 let max_sz = l_sz.max(r_sz);
                 if best_any.is_none_or(|(b_sz, _)| max_sz < b_sz) {
@@ -6105,18 +6643,75 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
             }
             return Some(idx);
         }
+        // On homogeneous columnar storage sequences, `l_sz(s)` is strictly increasing for `s >= 2`
+        // and `r_sz(s)` is strictly decreasing for `s <= n - 2` (zero owner-dict / anchor
+        // non-monotonicity!). Thus if `lo >= 2` and BOTH `l_sz(lo) > PAGE_SIZE` and
+        // `r_sz(lo - 1) > PAGE_SIZE`, mathematically NO feasible 2-page split exists anywhere in
+        // `1..n` -> reject immediately in O(n log n) without an exhaustive fallback scan!
+        if all_columnar && lo >= 2 && lo_l_sz > PAGE_SIZE && prev_r_sz > PAGE_SIZE {
+            return None;
+        }
     }
-
+    let start_split = 1usize.max(n.saturating_sub(max_page_entries));
+    let end_split = n.min(max_page_entries + 1);
+    let whole_prefix_allows_dict =
+        compact_v5 && entries[0].0.path.common_prefix_len(&entries[n - 1].0.path) <= 60;
+    // Each unresolved staging `ctag = 6` child occupies 65 B in the raw anchor buffer but
+    // contributes 148 B to `encoded_data_page_bytes_for_format` (+83 B pad) before resolving
+    // to 35 B locally. Accounting for `16 * 83 = 1328 B` per anchor keeps the early-break upper
+    // bound mathematically sound for both canonical AND staged anchors!
+    const MAX_ANCHOR_STAGING_PAD: usize = 16 * (148 - 65);
+    let mut left_anchor_max_shrink: usize = if has_state_anchor {
+        entries[..start_split]
+            .iter()
+            .filter(|(k, _)| k.tag == KeyTag::StateMerkleAnchor)
+            .map(|(_, v)| v.len() + MAX_ANCHOR_STAGING_PAD)
+            .sum()
+    } else {
+        0
+    };
+    let mut right_flat_accounts: usize = if has_state_anchor {
+        entries[start_split..]
+            .iter()
+            .filter(|(k, _)| k.tag == KeyTag::FlatAccount)
+            .count()
+    } else {
+        0
+    };
     let mut best_safe: Option<(usize, usize)> = None; // (max_size, split_idx)
     let mut best_any: Option<(usize, usize)> = None;
-    for split in 1..n {
-        let l_sz = encoded_data_page_bytes_for_format(compact_v5, split, |i| {
+    for split in start_split..end_split {
+        let l_sz = encoded_data_page_bytes_with_flags(compact_v5, columnar_v6, split, |i| {
             (entries[i].0, entries[i].1.as_slice())
         });
         if l_sz > PAGE_SIZE {
-            break;
+            // Appending a co-located FlatAccount can shrink a StateMerkleAnchor via 35B ctag=5,
+            // and under `compact_v5`, dropping the left page's common prefix from `> 60` to `<= 60`
+            // nibbles can activate the 32B owner dictionary and shrink `l_sz`. Only break once
+            // neither non-monotonic shrinkage mechanism can fire for any future `split' > split`.
+            let can_activate_owner_dict_later = whole_prefix_allows_dict
+                && entries[0]
+                    .0
+                    .path
+                    .common_prefix_len(&entries[split - 1].0.path)
+                    > 60;
+            if !can_activate_owner_dict_later
+                && (!has_state_anchor
+                    || right_flat_accounts == 0
+                    || l_sz > PAGE_SIZE + left_anchor_max_shrink)
+            {
+                break;
+            }
+            if has_state_anchor {
+                if entries[split].0.tag == KeyTag::StateMerkleAnchor {
+                    left_anchor_max_shrink += entries[split].1.len() + MAX_ANCHOR_STAGING_PAD;
+                } else if entries[split].0.tag == KeyTag::FlatAccount {
+                    right_flat_accounts -= 1;
+                }
+            }
+            continue;
         }
-        let r_sz = encoded_data_page_bytes_for_format(compact_v5, n - split, |i| {
+        let r_sz = encoded_data_page_bytes_with_flags(compact_v5, columnar_v6, n - split, |i| {
             (entries[split + i].0, entries[split + i].1.as_slice())
         });
         if r_sz <= PAGE_SIZE {
@@ -6128,25 +6723,39 @@ fn find_best_data_split(entries: &[(DbKey, Vec<u8>)], compact_v5: bool) -> Optio
                 best_safe = Some((max_sz, split));
             }
         }
+        if has_state_anchor && split < n {
+            if entries[split].0.tag == KeyTag::StateMerkleAnchor {
+                left_anchor_max_shrink += entries[split].1.len() + MAX_ANCHOR_STAGING_PAD;
+            } else if entries[split].0.tag == KeyTag::FlatAccount {
+                right_flat_accounts -= 1;
+            }
+        }
     }
     best_safe.or(best_any).map(|(_, idx)| idx)
 }
 
+type DataEntryChunk = Vec<(DbKey, Vec<u8>)>;
+
 /// Recursively partition an overflowing data entry slice until every piece fits in 4 KiB.
+/// Fails closed with [`TreeError::ValueTooLarge`] if a single entry exceeds `PAGE_SIZE`.
 fn split_data_entries_to_fit(
-    entries: Vec<(DbKey, Vec<u8>)>,
+    entries: DataEntryChunk,
     compact_v5: bool,
-) -> Vec<Vec<(DbKey, Vec<u8>)>> {
-    let sz = encoded_data_page_bytes_for_format(compact_v5, entries.len(), |i| {
+    columnar_v6: bool,
+) -> Result<Vec<DataEntryChunk>, TreeError> {
+    let sz = encoded_data_page_bytes_with_flags(compact_v5, columnar_v6, entries.len(), |i| {
         (entries[i].0, entries[i].1.as_slice())
     });
     if sz <= PAGE_SIZE {
-        return vec![entries];
+        return Ok(vec![entries]);
     }
-    if let Some(split) = find_best_data_split(&entries, compact_v5) {
+    if entries.len() <= 1 {
+        return Err(TreeError::ValueTooLarge(sz));
+    }
+    if let Some(split) = find_best_data_split(&entries, compact_v5, columnar_v6) {
         let mut left = entries;
         let right = left.split_off(split);
-        return vec![left, right];
+        return Ok(vec![left, right]);
     }
     // Bulk overflow (>2x): split cleanly at midpoint while preserving Format v6 indivisible
     // `(FlatAccount, D=0 StorageMerkleAnchor)` co-location and shrinking excess left capacity!
@@ -6168,9 +6777,9 @@ fn split_data_entries_to_fit(
     let mut left = entries;
     let right = left.split_off(mid);
     left.shrink_to_fit();
-    let mut out = split_data_entries_to_fit(left, compact_v5);
-    out.extend(split_data_entries_to_fit(right, compact_v5));
-    out
+    let mut out = split_data_entries_to_fit(left, compact_v5, columnar_v6)?;
+    out.extend(split_data_entries_to_fit(right, compact_v5, columnar_v6)?);
+    Ok(out)
 }
 
 /// Evaluate feasible branch pivots `j` where left has `>= 2` children (`entries[..j]`, so `j >= 1`)
@@ -6545,6 +7154,36 @@ pub fn compact_underfilled_for_format(
     safe_floor: u64,
     compact_v5: bool,
 ) -> Result<(Option<TreeCommitOutput>, u64, u64), TreeError> {
+    compact_underfilled_for_format_v6(
+        root,
+        max_next_id,
+        target_fill_pct,
+        max_merges,
+        store,
+        cache,
+        allocator,
+        new_gen,
+        safe_floor,
+        compact_v5,
+        false,
+    )
+}
+
+/// Crate-internal Format v6 online sibling compaction supporting columnar single-owner storage leaves.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compact_underfilled_for_format_v6(
+    root: PageRef,
+    max_next_id: PageId,
+    target_fill_pct: u8,
+    max_merges: usize,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    allocator: &mut EpochAllocator,
+    new_gen: u64,
+    safe_floor: u64,
+    compact_v5: bool,
+    columnar_v6: bool,
+) -> Result<(Option<TreeCommitOutput>, u64, u64), TreeError> {
     if max_merges == 0 {
         return Ok((None, 0, 0));
     }
@@ -6566,7 +7205,16 @@ pub fn compact_underfilled_for_format(
     if page_kind_fast(&root_page) == Some(PageKind::FanOut) {
         let fview = FanOutPageView::decode(&root_page, Some(root), Some(max_next_id))?;
         let mut fanout = fview.to_owned_fanout();
-        let mut tx = CowTx::new(store, cache, max_next_id, true, compact_v5, false);
+        let mut tx = CowTx::new(
+            store,
+            cache,
+            max_next_id,
+            true,
+            compact_v5,
+            columnar_v6,
+            false,
+            false,
+        );
         let mut pages_scanned = 1u64;
         let mut pages_merged = 0u64;
         let relocate_above = allocator.lowest_eligible_free_id(safe_floor);
@@ -6629,7 +7277,13 @@ pub fn compact_underfilled_for_format(
                         entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
                     dirty_pages.push((
                         own_ref.id,
-                        encode_data_page_for_format(compact_v5, *own_ref, &slice_entries)?,
+                        encode_data_page_with_flags(
+                            compact_v5,
+                            columnar_v6,
+                            false,
+                            *own_ref,
+                            &slice_entries,
+                        )?,
                     ));
                 }
                 PendingEncode::Branch {
@@ -6664,7 +7318,16 @@ pub fn compact_underfilled_for_format(
         ));
     }
 
-    let mut tx = CowTx::new(store, cache, max_next_id, false, compact_v5, false);
+    let mut tx = CowTx::new(
+        store,
+        cache,
+        max_next_id,
+        false,
+        compact_v5,
+        columnar_v6,
+        false,
+        false,
+    );
     let mut pages_scanned = 0u64;
     let mut pages_merged = 0u64;
     let relocate_above = allocator.lowest_eligible_free_id(safe_floor);
@@ -6738,6 +7401,7 @@ fn compact_recursive(
             && page_ref.id > lo
             && (*pages_merged as usize) < max_merges
         {
+            view.verify_local_singleton_hashes()?;
             tx.retired_pages.push(page_ref.id);
             let sid = tx.alloc_scratch(MutableNode::Data {
                 entries: view.to_data_entries(),
@@ -6790,6 +7454,7 @@ fn compact_recursive(
                 && (leaf_occupied[i] < underfill_bytes || leaf_occupied[i + 1] < underfill_bytes)
             {
                 let lv0 = KvPageView::from_verified_cached_checked(&leaf_pages[i], child_refs[i])?;
+                lv0.verify_local_singleton_hashes()?;
                 let mut combined = lv0.to_data_entries();
                 let mut merged_here = 0usize;
                 let mut j = i + 1;
@@ -6801,17 +7466,22 @@ fn compact_recursive(
                     }
                     let lv_next =
                         KvPageView::from_verified_cached_checked(&leaf_pages[j], child_refs[j])?;
+                    lv_next.verify_local_singleton_hashes()?;
                     let next_entries = lv_next.to_data_entries();
                     let cand_len = combined.len() + next_entries.len();
-                    let est_bytes =
-                        encoded_data_page_bytes_for_format(tx.compact_v5, cand_len, |idx| {
+                    let est_bytes = encoded_data_page_bytes_with_flags(
+                        tx.compact_v5,
+                        tx.columnar_v6,
+                        cand_len,
+                        |idx| {
                             if idx < combined.len() {
                                 (combined[idx].0, combined[idx].1.as_slice())
                             } else {
                                 let e = &next_entries[idx - combined.len()];
                                 (e.0, e.1.as_slice())
                             }
-                        });
+                        },
+                    );
                     if est_bytes <= target_max_bytes {
                         combined.extend(next_entries);
                         merged_here += 1;
@@ -6848,6 +7518,7 @@ fn compact_recursive(
                 && (*pages_merged as usize) < max_merges
             {
                 let lv = KvPageView::from_verified_cached_checked(&leaf_pages[i], child_refs[i])?;
+                lv.verify_local_singleton_hashes()?;
                 tx.retired_pages.push(child_refs[i].id);
                 let sid = tx.alloc_scratch(MutableNode::Data {
                     entries: lv.to_data_entries(),
@@ -9642,13 +10313,14 @@ pub(crate) struct HybridKeyDecodeVerifyOut<T, E> {
 }
 
 #[inline]
-fn decode_auth_leaf_items<T, E, F>(
+fn decode_auth_leaf_items<T, E, F, R>(
     view: &KvPageView<'_>,
     items: &[(usize, DbKey)],
     decode: &F,
-    out: &mut Vec<(usize, KeyLeafResolution<T, E>)>,
+    on_resolved: &mut R,
 ) where
     F: Fn(usize, &DbKey, &[u8]) -> Result<T, E>,
+    R: FnMut(usize, KeyLeafResolution<T, E>),
 {
     for &(pos, key) in items {
         let res = view.get_with(&key, |opt| match opt {
@@ -9658,20 +10330,21 @@ fn decode_auth_leaf_items<T, E, F>(
             },
             None => KeyLeafResolution::Resolved(None),
         });
-        out.push((pos, res));
+        on_resolved(pos, res);
     }
 }
 
 #[inline]
-fn decode_lidx_leaf_items<T, E, F>(
+fn decode_lidx_leaf_items<T, E, F, R>(
     view: &KvPageView<'_>,
     items: &[(usize, DbKey)],
     decode: &F,
-    resolved: &mut Vec<(usize, KeyLeafResolution<T, E>)>,
+    on_resolved: &mut R,
     hits: &mut u64,
     fallbacks: &mut u64,
 ) where
     F: Fn(usize, &DbKey, &[u8]) -> Result<T, E>,
+    R: FnMut(usize, KeyLeafResolution<T, E>),
 {
     let n = view.len();
     let mut bounds: Option<(DbKey, DbKey)> = None;
@@ -9682,7 +10355,7 @@ fn decode_lidx_leaf_items<T, E, F>(
                     Ok(val) => KeyLeafResolution::Resolved(Some(val)),
                     Err(err) => KeyLeafResolution::Failed(err),
                 };
-                resolved.push((pos, res));
+                on_resolved(pos, res);
                 true
             } else {
                 false
@@ -9693,7 +10366,7 @@ fn decode_lidx_leaf_items<T, E, F>(
         } else if n >= 2 {
             let (lo, hi) = bounds.get_or_insert_with(|| (view.key_at(0), view.key_at(n - 1)));
             if *lo < key && key < *hi {
-                resolved.push((pos, KeyLeafResolution::Resolved(None)));
+                on_resolved(pos, KeyLeafResolution::Resolved(None));
                 *hits += 1;
             } else {
                 *fallbacks += 1;
@@ -9949,6 +10622,133 @@ where
     }
 }
 
+/// Verify, decode requested rows directly from each verified `Arc<AlignedPage>` BEFORE cache
+/// admission, and admit ONE cold page item into caller sinks (zero intermediate `Vec` allocation
+/// for progressive `read_pages_streaming` pipelines).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_and_decode_hybrid_key_cold_item_into<T, E, F, M, R, L>(
+    max_next_id: PageId,
+    instance_id: u64,
+    snapshot_gen: u64,
+    cache_enabled: bool,
+    item: HybridKeyDecodeRawItem,
+    cache: &S3FifoPageCache,
+    deferred_admits: Option<&mut DeferredCacheAdmits>,
+    decode: &F,
+    map_tree_err: &M,
+    mut on_resolved: R,
+    mut on_level: L,
+    hits: &mut u64,
+    fallbacks: &mut u64,
+) where
+    F: Fn(usize, &DbKey, &[u8]) -> Result<T, E>,
+    M: Fn(TreeError) -> E,
+    R: FnMut(usize, KeyLeafResolution<T, E>),
+    L: FnMut(usize, u8),
+{
+    match item {
+        HybridKeyDecodeRawItem::AuthLeaf(rel, lref, items, outcome) => {
+            on_level(rel, 0);
+            let page = match outcome {
+                Ok(p) => p,
+                Err(io_err) => {
+                    for (pos, _) in items {
+                        on_resolved(
+                            pos,
+                            KeyLeafResolution::Failed(map_tree_err(TreeError::Io(
+                                io_err.clone_kind(),
+                            ))),
+                        );
+                    }
+                    return;
+                }
+            };
+            let view = match KvPageView::decode(&page, Some(lref), None, Some(max_next_id)) {
+                Ok(v) => v,
+                Err(pe) => {
+                    let tree_err = TreeError::Page(pe);
+                    for (pos, _) in items {
+                        on_resolved(
+                            pos,
+                            KeyLeafResolution::Failed(map_tree_err(clone_tree_error(&tree_err))),
+                        );
+                    }
+                    return;
+                }
+            };
+            if !view.is_leaf() {
+                let tree_err = TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Data,
+                    actual: view.header.kind,
+                });
+                for (pos, _) in items {
+                    on_resolved(
+                        pos,
+                        KeyLeafResolution::Failed(map_tree_err(clone_tree_error(&tree_err))),
+                    );
+                }
+                return;
+            }
+            decode_auth_leaf_items(&view, &items, decode, &mut on_resolved);
+            if cache_enabled {
+                if let Some(def) = deferred_admits {
+                    def.admit(cache, cache_key(instance_id, lref), page, 0, false);
+                } else {
+                    cache.insert_arc(cache_key(instance_id, lref), page, 0);
+                }
+            }
+        }
+        HybridKeyDecodeRawItem::FallbackBranch(rel, bref, expected_lvl, outcome) => {
+            if let Ok(page) = outcome
+                && let Some(lvl) = admit_speculative_branch_page_with_level_nonblocking(
+                    bref,
+                    max_next_id,
+                    instance_id,
+                    page,
+                    cache,
+                    deferred_admits,
+                )
+            {
+                on_level(rel, lvl);
+            } else if let Some(lvl) = expected_lvl {
+                on_level(rel, lvl);
+            }
+        }
+        HybridKeyDecodeRawItem::LidxLeaf(rel, expected_ref, items, outcome) => {
+            on_level(rel, 0);
+            let Ok(page) = outcome else {
+                *fallbacks += items.len() as u64;
+                return;
+            };
+            let Ok(view) = KvPageView::decode(&page, Some(expected_ref), None, Some(max_next_id))
+            else {
+                *fallbacks += items.len() as u64;
+                return;
+            };
+            let is_leaf = view.is_leaf();
+            if is_valid_lidx_leaf_view(&view, expected_ref, snapshot_gen, 1) {
+                decode_lidx_leaf_items(
+                    &view,
+                    &items,
+                    decode,
+                    &mut on_resolved,
+                    hits,
+                    fallbacks,
+                );
+            } else {
+                *fallbacks += items.len() as u64;
+            }
+            if is_leaf && cache_enabled {
+                if let Some(def) = deferred_admits {
+                    def.admit(cache, cache_key(instance_id, expected_ref), page, 0, false);
+                } else {
+                    cache.insert_arc(cache_key(instance_id, expected_ref), page, 0);
+                }
+            }
+        }
+    }
+}
+
 /// Thread-safe `verify -> decode -> admit` worker for cold hybrid/authoritative leaf pages.
 ///
 /// Requested rows are decoded directly from each verified `Arc<AlignedPage>` BEFORE cache
@@ -9978,101 +10778,21 @@ where
         fallbacks: 0,
     };
     for item in chunk {
-        match item {
-            HybridKeyDecodeRawItem::AuthLeaf(rel, lref, items, outcome) => {
-                out.observed_levels.push((rel, 0));
-                let page = match outcome {
-                    Ok(p) => p,
-                    Err(io_err) => {
-                        for (pos, _) in items {
-                            out.resolved.push((
-                                pos,
-                                KeyLeafResolution::Failed(map_tree_err(TreeError::Io(
-                                    io_err.clone_kind(),
-                                ))),
-                            ));
-                        }
-                        continue;
-                    }
-                };
-                let view = match KvPageView::decode(&page, Some(lref), None, Some(max_next_id)) {
-                    Ok(v) => v,
-                    Err(pe) => {
-                        let tree_err = TreeError::Page(pe);
-                        for (pos, _) in items {
-                            out.resolved.push((
-                                pos,
-                                KeyLeafResolution::Failed(map_tree_err(clone_tree_error(
-                                    &tree_err,
-                                ))),
-                            ));
-                        }
-                        continue;
-                    }
-                };
-                if !view.is_leaf() {
-                    let tree_err = TreeError::Page(PageError::UnexpectedKind {
-                        expected: PageKind::Data,
-                        actual: view.header.kind,
-                    });
-                    for (pos, _) in items {
-                        out.resolved.push((
-                            pos,
-                            KeyLeafResolution::Failed(map_tree_err(clone_tree_error(&tree_err))),
-                        ));
-                    }
-                    continue;
-                }
-                decode_auth_leaf_items(&view, &items, &decode, &mut out.resolved);
-                if cache_enabled {
-                    cache.insert_arc(cache_key(instance_id, lref), page, 0);
-                }
-            }
-            HybridKeyDecodeRawItem::FallbackBranch(rel, bref, expected_lvl, outcome) => {
-                if let Ok(page) = outcome
-                    && let Some(lvl) = admit_speculative_branch_page_with_level(
-                        bref,
-                        max_next_id,
-                        instance_id,
-                        page,
-                        cache,
-                    )
-                {
-                    out.observed_levels.push((rel, lvl));
-                } else if let Some(lvl) = expected_lvl {
-                    out.observed_levels.push((rel, lvl));
-                }
-            }
-            HybridKeyDecodeRawItem::LidxLeaf(rel, expected_ref, items, outcome) => {
-                out.observed_levels.push((rel, 0));
-                let Ok(page) = outcome else {
-                    out.fallbacks += items.len() as u64;
-                    continue;
-                };
-                let Ok(view) =
-                    KvPageView::decode(&page, Some(expected_ref), None, Some(max_next_id))
-                else {
-                    out.fallbacks += items.len() as u64;
-                    continue;
-                };
-                let is_leaf = view.is_leaf();
-                if is_valid_lidx_leaf_view(&view, expected_ref, snapshot_gen, 1) {
-                    decode_lidx_leaf_items(
-                        &view,
-                        &items,
-                        &decode,
-                        &mut out.resolved,
-                        &mut out.hits,
-                        &mut out.fallbacks,
-                    );
-                } else {
-                    out.fallbacks += items.len() as u64;
-                }
-                if is_leaf && cache_enabled {
-                    cache.insert_arc(cache_key(instance_id, expected_ref), page, 0);
-                }
-            }
-        }
+        verify_and_decode_hybrid_key_cold_item_into(
+            max_next_id,
+            instance_id,
+            snapshot_gen,
+            cache_enabled,
+            item,
+            cache,
+            None,
+            &decode,
+            &map_tree_err,
+            |pos, res| out.resolved.push((pos, res)),
+            |rel, lvl| out.observed_levels.push((rel, lvl)),
+            &mut out.hits,
+            &mut out.fallbacks,
+        );
     }
     out
 }
@@ -10505,19 +11225,23 @@ fn collect_keys_leaves_frontier_core(
 
         if !cold_runs.is_empty() {
             let pids: Vec<PageId> = cold_runs.iter().map(|&(r, _, _, _)| r.id).collect();
-            let batch = store.read_pages(&pids).map_err(TreeError::Io)?;
-            if batch.outcomes.len() != pids.len() {
-                let missing_pid = pids[batch.outcomes.len().min(pids.len() - 1)];
-                return Err(TreeError::Io(IoError::UnexpectedEof {
-                    page_id: missing_pid,
-                    got: batch.outcomes.len(),
-                }));
-            }
-            for ((page_ref, expected_level, run_start, run_end), outcome) in
-                cold_runs.into_iter().zip(batch.outcomes)
-            {
-                let page = outcome.map_err(TreeError::Io)?;
-                let ((), lvl) = with_decoded_page::<false, _, _, _, _>(
+            let mut delivered = vec![false; pids.len()];
+            let mut first_err: Option<TreeError> = None;
+            let mut deferred_admits = DeferredCacheAdmits::new();
+            let stream_res = store.read_pages_streaming(&pids, &mut |idx, outcome| {
+                if first_err.is_some() || idx >= pids.len() || delivered[idx] {
+                    return;
+                }
+                delivered[idx] = true;
+                let (page_ref, expected_level, run_start, run_end) = cold_runs[idx];
+                let page = match outcome {
+                    Ok(p) => p,
+                    Err(e) => {
+                        first_err = Some(TreeError::Io(e));
+                        return;
+                    }
+                };
+                match with_decoded_page::<false, _, _, _, _>(
                     &page,
                     page_ref,
                     expected_level,
@@ -10543,8 +11267,29 @@ fn collect_keys_leaves_frontier_core(
                             next_frontier,
                         )
                     },
-                )?;
-                cache.insert_arc(cache_key(instance_id, page_ref), page, lvl);
+                ) {
+                    Ok(((), lvl)) => {
+                        deferred_admits.admit(
+                            cache,
+                            cache_key(instance_id, page_ref),
+                            page,
+                            lvl,
+                            false,
+                        );
+                    }
+                    Err(e) => first_err = Some(e),
+                }
+            });
+            deferred_admits.flush(cache);
+            stream_res.map_err(TreeError::Io)?;
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            if let Some(missing_idx) = delivered.iter().position(|&d| !d) {
+                return Err(TreeError::Io(IoError::UnexpectedEof {
+                    page_id: pids[missing_idx],
+                    got: 0,
+                }));
             }
         }
 
@@ -10785,127 +11530,135 @@ where
 
         if !cold_runs.is_empty() {
             let mut pids: Vec<PageId> = Vec::with_capacity(cold_runs.len());
-            let mut run_pid_idx: Vec<usize> = Vec::with_capacity(cold_runs.len());
-            for &(r, _, _, _) in &cold_runs {
-                if pids.last().copied() != Some(r.id) {
-                    pids.push(r.id);
+            let mut pid_ranges: Vec<(usize, usize)> = Vec::with_capacity(cold_runs.len());
+            let mut scan = 0usize;
+            while scan < cold_runs.len() {
+                let pid = cold_runs[scan].0.id;
+                let r_start = scan;
+                while scan < cold_runs.len() && cold_runs[scan].0.id == pid {
+                    scan += 1;
                 }
-                run_pid_idx.push(pids.len() - 1);
+                pids.push(pid);
+                pid_ranges.push((r_start, scan));
             }
             stats.dependent_rounds += 1;
             stats.pages_fetched += pids.len() as u64;
 
             let mut pid_lvl: Vec<Option<u8>> = vec![None; pids.len()];
-            match store.read_pages(&pids) {
-                Err(io_err) => {
-                    for (&(_, expected_level, run_start, run_end), &pidx) in
-                        cold_runs.iter().zip(&run_pid_idx)
-                    {
-                        if let Some(lvl) = expected_level {
-                            pid_lvl[pidx] = Some(pid_lvl[pidx].map_or(lvl, |p| p.max(lvl)));
+            let mut delivered: Vec<bool> = vec![false; pids.len()];
+            let mut deferred_admits = DeferredCacheAdmits::new();
+
+            let stream_res = store.read_pages_streaming(&pids, &mut |pidx, outcome| {
+                if pidx >= pids.len() || delivered[pidx] {
+                    return;
+                }
+                delivered[pidx] = true;
+                let (r_start, r_end) = pid_ranges[pidx];
+                let slice = &cold_runs[r_start..r_end];
+                let page = match outcome {
+                    Ok(p) => p,
+                    Err(io_err) => {
+                        for &(_, expected_level, run_start, run_end) in slice {
+                            if let Some(lvl) = expected_level {
+                                pid_lvl[pidx] = Some(pid_lvl[pidx].map_or(lvl, |p| p.max(lvl)));
+                            }
+                            for &(_, _, pos) in &frontier[run_start..run_end] {
+                                out_targets[pos] = FrontierKeyTarget::Done(
+                                    KeyLeafResolution::Failed(map_tree_err(TreeError::Io(
+                                        io_err.clone_kind(),
+                                    ))),
+                                );
+                            }
                         }
-                        for &(_, _, pos) in &frontier[run_start..run_end] {
-                            out_targets[pos] = FrontierKeyTarget::Done(KeyLeafResolution::Failed(
-                                map_tree_err(TreeError::Io(io_err.clone_kind())),
-                            ));
+                        return;
+                    }
+                };
+                let last_idx = slice.len() - 1;
+                let mut page_opt = Some(page);
+                for (sub_idx, &(page_ref, expected_level, run_start, run_end)) in
+                    slice.iter().enumerate()
+                {
+                    let page = if sub_idx == last_idx {
+                        page_opt.take().unwrap()
+                    } else {
+                        Arc::clone(page_opt.as_ref().unwrap())
+                    };
+                    match with_decoded_page::<false, _, _, _, _>(
+                        &page,
+                        page_ref,
+                        expected_level,
+                        max_next_id,
+                        (&mut out_targets, &mut next_frontier),
+                        |fview, _, (out_targets, next_frontier)| {
+                            route_keys_fanout(
+                                fview,
+                                &frontier[run_start..run_end],
+                                keys,
+                                out_targets,
+                                next_frontier,
+                            )
+                        },
+                        |view, lvl, (out_targets, next_frontier)| {
+                            route_keys_kv(
+                                view,
+                                lvl,
+                                &frontier[run_start..run_end],
+                                keys,
+                                base_pos,
+                                &decode,
+                                out_targets,
+                                next_frontier,
+                            )
+                        },
+                    ) {
+                        Ok(((), lvl)) => {
+                            pid_lvl[pidx] = Some(pid_lvl[pidx].map_or(lvl, |p| p.max(lvl)));
+                            deferred_admits.admit(
+                                cache,
+                                cache_key(instance_id, page_ref),
+                                page,
+                                lvl,
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            if let Some(lvl) = expected_level {
+                                pid_lvl[pidx] = Some(pid_lvl[pidx].map_or(lvl, |p| p.max(lvl)));
+                            }
+                            for &(_, _, pos) in &frontier[run_start..run_end] {
+                                out_targets[pos] = FrontierKeyTarget::Done(
+                                    KeyLeafResolution::Failed(map_tree_err(clone_tree_error(
+                                        &err,
+                                    ))),
+                                );
+                            }
                         }
                     }
                 }
-                Ok(batch) => {
-                    let mut ref_counts = vec![0usize; pids.len()];
-                    for &pidx in &run_pid_idx {
-                        ref_counts[pidx] += 1;
+            });
+            deferred_admits.flush(cache);
+
+            let batch_err = stream_res.err();
+            for (pidx, &was_delivered) in delivered.iter().enumerate() {
+                if was_delivered {
+                    continue;
+                }
+                let (r_start, r_end) = pid_ranges[pidx];
+                for &(page_ref, expected_level, run_start, run_end) in &cold_runs[r_start..r_end] {
+                    if let Some(lvl) = expected_level {
+                        pid_lvl[pidx] = Some(pid_lvl[pidx].map_or(lvl, |p| p.max(lvl)));
                     }
-                    let mut outcomes: Vec<Option<Result<Arc<AlignedPage>, IoError>>> =
-                        batch.outcomes.into_iter().map(Some).collect();
-                    for ((page_ref, expected_level, run_start, run_end), pidx) in
-                        cold_runs.into_iter().zip(run_pid_idx)
-                    {
-                        ref_counts[pidx] -= 1;
-                        let is_last = ref_counts[pidx] == 0;
-                        let outcome = match outcomes.get_mut(pidx) {
-                            Some(slot) => match slot.as_ref() {
-                                Some(Ok(p)) => {
-                                    if is_last {
-                                        slot.take().unwrap()
-                                    } else {
-                                        Ok(Arc::clone(p))
-                                    }
-                                }
-                                Some(Err(io_err)) => Err(io_err.clone_kind()),
-                                None => Err(IoError::UnexpectedEof {
-                                    page_id: page_ref.id,
-                                    got: 0,
-                                }),
-                            },
-                            None => Err(IoError::UnexpectedEof {
+                    for &(_, _, pos) in &frontier[run_start..run_end] {
+                        let io_err = match &batch_err {
+                            Some(e) => e.clone_kind(),
+                            None => IoError::UnexpectedEof {
                                 page_id: page_ref.id,
                                 got: 0,
-                            }),
-                        };
-                        let page = match outcome {
-                            Ok(p) => p,
-                            Err(io_err) => {
-                                if let Some(lvl) = expected_level {
-                                    pid_lvl[pidx] =
-                                        Some(pid_lvl[pidx].map_or(lvl, |p| p.max(lvl)));
-                                }
-                                for &(_, _, pos) in &frontier[run_start..run_end] {
-                                    out_targets[pos] = FrontierKeyTarget::Done(
-                                        KeyLeafResolution::Failed(map_tree_err(TreeError::Io(
-                                            io_err.clone_kind(),
-                                        ))),
-                                    );
-                                }
-                                continue;
-                            }
-                        };
-                        match with_decoded_page::<false, _, _, _, _>(
-                            &page,
-                            page_ref,
-                            expected_level,
-                            max_next_id,
-                            (&mut out_targets, &mut next_frontier),
-                            |fview, _, (out_targets, next_frontier)| {
-                                route_keys_fanout(
-                                    fview,
-                                    &frontier[run_start..run_end],
-                                    keys,
-                                    out_targets,
-                                    next_frontier,
-                                )
                             },
-                            |view, lvl, (out_targets, next_frontier)| {
-                                route_keys_kv(
-                                    view,
-                                    lvl,
-                                    &frontier[run_start..run_end],
-                                    keys,
-                                    base_pos,
-                                    &decode,
-                                    out_targets,
-                                    next_frontier,
-                                )
-                            },
-                        ) {
-                            Ok(((), lvl)) => {
-                                pid_lvl[pidx] = Some(pid_lvl[pidx].map_or(lvl, |p| p.max(lvl)));
-                                cache.insert_arc(cache_key(instance_id, page_ref), page, lvl);
-                            }
-                            Err(err) => {
-                                if let Some(lvl) = expected_level {
-                                    pid_lvl[pidx] =
-                                        Some(pid_lvl[pidx].map_or(lvl, |p| p.max(lvl)));
-                                }
-                                for &(_, _, pos) in &frontier[run_start..run_end] {
-                                    out_targets[pos] = FrontierKeyTarget::Done(
-                                        KeyLeafResolution::Failed(map_tree_err(clone_tree_error(
-                                            &err,
-                                        ))),
-                                    );
-                                }
-                            }
-                        }
+                        };
+                        out_targets[pos] = FrontierKeyTarget::Done(KeyLeafResolution::Failed(
+                            map_tree_err(TreeError::Io(io_err)),
+                        ));
                     }
                 }
             }
@@ -11199,13 +11952,63 @@ fn admit_missing_leaves_cancellable_serial_core<const PIN_LEAVES: bool>(
             break;
         }
         let pids: Vec<PageId> = chunk.iter().map(|r| r.id).collect();
-        let batch = store.read_pages(&pids).map_err(TreeError::Io)?;
-        for (&lref, outcome) in chunk.iter().zip(batch.outcomes) {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                return Ok(admitted);
+        let mut first_err: Option<TreeError> = None;
+        let mut cancelled = false;
+        let mut delivered_mask: u64 = 0;
+        let mut deferred_admits = DeferredCacheAdmits::new();
+        let stream_res = store.read_pages_streaming(&pids, &mut |idx, outcome| {
+            if first_err.is_some() || cancelled || idx >= chunk.len() {
+                return;
             }
-            verify_and_admit_one_leaf::<PIN_LEAVES>(max_next_id, instance_id, lref, outcome, cache)?;
-            admitted += 1;
+            let bit = 1u64 << idx;
+            if (delivered_mask & bit) != 0 {
+                return;
+            }
+            delivered_mask |= bit;
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                cancelled = true;
+                return;
+            }
+            let lref = chunk[idx];
+            match outcome
+                .map_err(TreeError::Io)
+                .and_then(|page| {
+                    let view = KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
+                        .map_err(TreeError::Page)?;
+                    if !view.is_data() {
+                        return Err(TreeError::Page(PageError::UnexpectedKind {
+                            expected: PageKind::Data,
+                            actual: view.header.kind,
+                        }));
+                    }
+                    Ok(page)
+                }) {
+                Ok(page) => {
+                    deferred_admits.admit(cache, cache_key(instance_id, lref), page, 0, PIN_LEAVES);
+                    admitted += 1;
+                }
+                Err(err) => first_err = Some(err),
+            }
+        });
+        deferred_admits.flush(cache);
+        stream_res.map_err(TreeError::Io)?;
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if cancelled {
+            return Ok(admitted);
+        }
+        let expected_mask = if chunk.len() == 64 {
+            u64::MAX
+        } else {
+            (1u64 << chunk.len()) - 1
+        };
+        if delivered_mask != expected_mask {
+            let missing_idx = (!delivered_mask).trailing_zeros() as usize;
+            return Err(TreeError::Io(IoError::UnexpectedEof {
+                page_id: chunk[missing_idx].id,
+                got: 0,
+            }));
         }
     }
     Ok(admitted)
@@ -12800,5 +13603,124 @@ mod jump_table_tests {
         );
         assert_eq!(b0.unwrap(), (0, true));
         assert_eq!(b1.unwrap(), (1, true));
+    }
+
+    #[test]
+    fn find_best_data_split_columnar_monotonic_and_mixed_owner_dict_counterexample() {
+        use crate::codec::{AccountState, FlatAccountRow, FlatStorageRow};
+        use crate::key::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, SlotHash, U256, keccak256};
+
+        let mut prefix30 = [0x44u8; 30];
+        prefix30[0] = 0x12;
+        let mk_owner = |tail: u16| -> AccountHash {
+            let mut b = [0u8; 32];
+            b[..30].copy_from_slice(&prefix30);
+            b[30..32].copy_from_slice(&tail.to_be_bytes());
+            AccountHash(H256(b))
+        };
+        let o_first = mk_owner(0x0000);
+        let o_last = mk_owner(0x2F00);
+        let v_slot = FlatStorageRow {
+            storage_generation: 1,
+            value: U256::from_u64(1),
+        }
+        .encode()
+        .unwrap();
+        let acct_empty = FlatAccountRow {
+            storage_generation: 1,
+            account: AccountState {
+                nonce: 1,
+                balance: U256::ZERO,
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+        }
+        .encode();
+        let acct_nonempty = FlatAccountRow {
+            storage_generation: 1,
+            account: AccountState {
+                nonce: 1,
+                balance: U256::ZERO,
+                storage_root: keccak256(b"nonempty-root"),
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+        }
+        .encode();
+
+        let mut entries: Vec<(DbKey, Vec<u8>)> = Vec::with_capacity(225);
+        for i in 0u16..107 {
+            let mut sb = [0u8; 32];
+            sb[0..2].copy_from_slice(&(i * 500).to_be_bytes());
+            entries.push((DbKey::flat_storage(o_first, SlotHash(H256(sb))), v_slot.clone()));
+        }
+        entries.push((DbKey::flat_account(mk_owner(0x1000)), acct_empty.clone()));
+        for t in 0x2000u16..=0x200Cu16 {
+            entries.push((DbKey::flat_account(mk_owner(t)), acct_empty.clone()));
+        }
+        entries.push((DbKey::flat_account(o_last), acct_nonempty.clone()));
+        for i in 0u16..103 {
+            let mut sb = [0u8; 32];
+            sb[0..2].copy_from_slice(&(i * 500).to_be_bytes());
+            entries.push((DbKey::flat_storage(o_last, SlotHash(H256(sb))), v_slot.clone()));
+        }
+        entries.sort_by_key(|(k, _)| *k);
+        assert_eq!(entries.len(), 225);
+
+        // Both DataV5 (columnar_v6=false) and Format v6 (columnar_v6=true) MUST find the exact
+        // feasible 2-page split at 107 instead of discarding it via an unsound early reject!
+        for &col_v6 in &[false, true] {
+            let got = find_best_data_split(&entries, true, col_v6);
+            assert_eq!(
+                got,
+                Some(107),
+                "columnar_v6={col_v6}: must find exact feasible 2-page split 107"
+            );
+        }
+
+        // Mirrored 226-entry counterexample where owner-dictionary activation shrinks the LEFT
+        // page as `prefix_nibbles` transitions 61 -> 60 at split 117 (while the right half fits
+        // cleanly via columnar storage!). The exhaustive fallback MUST NOT break early on left
+        // overflow before the 61 -> 60 transition.
+        let o_mid = mk_owner(0x1000);
+        let mut mirrored: Vec<(DbKey, Vec<u8>)> = Vec::with_capacity(226);
+        mirrored.push((DbKey::flat_account(o_first), acct_nonempty.clone()));
+        for i in 0u16..102 {
+            let mut sb = [0u8; 32];
+            sb[0..2].copy_from_slice(&(i * 500).to_be_bytes());
+            mirrored.push((DbKey::flat_storage(o_first, SlotHash(H256(sb))), v_slot.clone()));
+        }
+        for t in 0x0F00u16..=0x0F0Cu16 {
+            mirrored.push((DbKey::flat_account(mk_owner(t)), acct_empty.clone()));
+        }
+        mirrored.push((DbKey::flat_account(o_mid), acct_nonempty));
+        for i in 0u16..109 {
+            let mut sb = [0u8; 32];
+            sb[0..2].copy_from_slice(&(i * 500).to_be_bytes());
+            mirrored.push((DbKey::flat_storage(o_mid, SlotHash(H256(sb))), v_slot.clone()));
+        }
+        mirrored.sort_by_key(|(k, _)| *k);
+        assert_eq!(mirrored.len(), 226);
+        assert_eq!(
+            find_best_data_split(&mirrored, true, true),
+            Some(117),
+            "mirrored 226-entry 61->60 left-shrink counterexample must find exact split 117"
+        );
+        let left_117 = encoded_data_page_bytes_with_flags(true, true, 117, |i| {
+            (mirrored[i].0, mirrored[i].1.as_slice())
+        });
+        let right_117 = encoded_data_page_bytes_with_flags(true, true, 226 - 117, |i| {
+            (mirrored[117 + i].0, mirrored[117 + i].1.as_slice())
+        });
+        assert!(left_117 <= PAGE_SIZE && right_117 <= PAGE_SIZE);
+
+        // Homogeneous 1,200-entry columnar batch that cannot fit in 2 pages MUST reject cleanly.
+        let mut unsplittable: Vec<(DbKey, Vec<u8>)> = Vec::with_capacity(1200);
+        for i in 0u16..1200 {
+            let mut sb = [0u8; 32];
+            sb[0..2].copy_from_slice(&(i * 50).to_be_bytes());
+            unsplittable.push((DbKey::flat_storage(o_first, SlotHash(H256(sb))), v_slot.clone()));
+        }
+        unsplittable.sort_by_key(|(k, _)| *k);
+        assert_eq!(find_best_data_split(&unsplittable, true, true), None);
     }
 }

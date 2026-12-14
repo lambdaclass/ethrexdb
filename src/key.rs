@@ -475,18 +475,20 @@ impl NibblePath {
                 bytes,
             }
         } else {
-            let mut out = Self::empty();
-            for i in start..end {
-                let nib = self.get(i);
-                let dst = i - start;
-                if (dst & 1) == 0 {
-                    out.bytes[dst >> 1] = nib << 4;
-                } else {
-                    out.bytes[dst >> 1] |= nib;
-                }
+            let byte_start = start >> 1;
+            let full_pairs = new_len >> 1;
+            let mut bytes = [0u8; 64];
+            let src = &self.bytes[byte_start..];
+            for k in 0..full_pairs {
+                bytes[k] = (src[k] << 4) | (src[k + 1] >> 4);
             }
-            out.len = new_len as u8;
-            out
+            if (new_len & 1) == 1 {
+                bytes[full_pairs] = src[full_pairs] << 4;
+            }
+            Self {
+                len: new_len as u8,
+                bytes,
+            }
         }
     }
 
@@ -1033,18 +1035,20 @@ impl CompactPath {
                 bytes,
             }
         } else {
-            let mut out = Self::empty();
-            for i in start..end {
-                let nib = self.get(i);
-                let dst = i - start;
-                if (dst & 1) == 0 {
-                    out.bytes[dst >> 1] = nib << 4;
-                } else {
-                    out.bytes[dst >> 1] |= nib;
-                }
+            let byte_start = start >> 1;
+            let full_pairs = new_len >> 1;
+            let mut bytes = [0u8; 32];
+            let src = &self.bytes[byte_start..];
+            for k in 0..full_pairs {
+                bytes[k] = (src[k] << 4) | (src[k + 1] >> 4);
             }
-            out.len = new_len as u8;
-            out
+            if (new_len & 1) == 1 {
+                bytes[full_pairs] = src[full_pairs] << 4;
+            }
+            Self {
+                len: new_len as u8,
+                bytes,
+            }
         }
     }
 

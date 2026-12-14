@@ -647,6 +647,7 @@ fn audit_partition_inner(
             }
         } else {
             let view = KvPageView::decode(&page, Some(root_ref), None, Some(root.next_id))?;
+            view.verify_local_singleton_hashes()?;
             let lvl = view.header.tree_level;
             tree_height = tree_height.max(lvl + 1);
             total_accum.live_tree_pages += 1;
@@ -744,6 +745,7 @@ fn audit_partition_inner(
                                     None,
                                     Some(root.next_id),
                                 )?;
+                                view.verify_local_singleton_hashes()?;
                                 let lvl = view.header.tree_level;
                                 if lvl != 0 {
                                     return Err(AllocError::InvalidChildLevel {
@@ -874,6 +876,7 @@ fn audit_partition_inner(
                                         None,
                                         Some(root.next_id),
                                     )?;
+                                    view.verify_local_singleton_hashes()?;
                                     let lvl = view.header.tree_level;
                                     if lvl != exp_lvl {
                                         return Err(AllocError::InvalidChildLevel {

@@ -70,6 +70,18 @@ pub const V6_STATE_SPLIT_THRESHOLD: usize = 16;
 /// `SplitBranch16` anchor; bottom leaf-splits co-locate right inside `physical_root` `DataV5`!).
 pub const V6_STORAGE_SPLIT_THRESHOLD: usize = 20;
 
+/// Format v6 `DataV5` page-local 35-byte singleton reference child tag inside `wire tag 5`
+/// (`SplitBranch16`): `[ctag = 5u8 (1 B)][target_slot_idx: u16 LE (2 B)][leaf_hash: [u8; 32] (32 B)]`.
+/// Only valid on `DataV5` `StateMerkleAnchor` cells carrying `DATA_V5_FLAG_ANCHOR_LOCAL_REFS`.
+pub(crate) const SPLIT16_CTAG_LOCAL_SINGLETON: u8 = 5;
+
+/// Internal-only in-memory `phys_ops` staging child tag for [`SubtreeSummary::HashedSingleLeaf`]:
+/// `[ctag = 6u8 (1 B)][key: [u8; 32] (32 B)][leaf_hash: [u8; 32] (32 B)]` (65 B).
+/// Converted into 35-byte [`SPLIT16_CTAG_LOCAL_SINGLETON`] when `FlatAccount(key)` is on the same
+/// `DataV5` page, or materialized to canonical `ctag = 3` (`SingleLeaf`) before page encoding on
+/// page splits. NEVER written to disk; strictly rejected by `KvPageView::decode` and `decode_for_format`!
+pub(crate) const SPLIT16_CTAG_STAGING_SINGLETON: u8 = 6;
+
 /// Exact Ethereum Yellow Paper MPT child reference (Eq. 194):
 /// - `Empty`: empty slot (`0x80` in Branch RLP)
 /// - `Inline`: raw node RLP when `rlp.len() < 32` (embedded verbatim without hashing)
@@ -285,6 +297,18 @@ pub enum SubtreeSummary {
         key: CompactPath,
         value_rlp: SmallRlp,
     },
+    /// Format v6 zero-heap-allocation pre-hashed singleton leaf reference (`<= 66 B` inline inside
+    /// `SubtreeSummary`'s `80 B` footprint — eliminates `Box<[u8]>` heap allocs AND repeated
+    /// Keccak-256 hashing for clean singleton siblings inside co-located `SplitBranch16` anchors!).
+    ///
+    /// Holds the exact 64-nibble `key`, the exact precomputed
+    /// `leaf_hash = keccak256(leaf_rlp(key[child_depth..64], value_rlp))`, and `child_depth`.
+    #[doc(hidden)]
+    HashedSingleLeaf {
+        key: CompactPath,
+        leaf_hash: H256,
+        child_depth: u8,
+    },
     /// At least 2 live keys under this prefix whose topmost Ethereum MPT Branch sits at
     /// `branch_path` (`branch_path.len() >= prefix.len()`) with exact Branch reference `branch_ref`.
     BranchAt {
@@ -341,6 +365,18 @@ impl PartialEq for SubtreeSummary {
                     value_rlp: v2,
                 },
             ) => k1 == k2 && v1 == v2,
+            (
+                Self::HashedSingleLeaf {
+                    key: k1,
+                    leaf_hash: h1,
+                    child_depth: d1,
+                },
+                Self::HashedSingleLeaf {
+                    key: k2,
+                    leaf_hash: h2,
+                    child_depth: d2,
+                },
+            ) => k1 == k2 && h1 == h2 && d1 == d2,
             (
                 Self::BranchAt {
                     branch_path: p1,
@@ -615,6 +651,7 @@ impl SubtreeSummary {
                 16 + std::mem::size_of::<[SubtreeSummary; 16]>() + extra
             }
             Self::Empty
+            | Self::HashedSingleLeaf { .. }
             | Self::BranchAt { .. }
             | Self::SplitBranchAt { .. }
             | Self::CoLocatedSplitBranchAt { .. } => 0,
@@ -672,6 +709,11 @@ impl SubtreeSummary {
                 out.extend_from_slice(&(value_rlp.len() as u16).to_le_bytes());
                 out.extend_from_slice(value_rlp);
                 out
+            }
+            Self::HashedSingleLeaf { .. } => {
+                unreachable!(
+                    "HashedSingleLeaf cannot be encoded with standalone SubtreeSummary::encode(); use encode_v4_staging() or materialize first"
+                );
             }
             Self::BranchAt {
                 branch_path,
@@ -752,6 +794,7 @@ impl SubtreeSummary {
         let mut out = Vec::with_capacity(match self {
             Self::Empty => 1,
             Self::SingleLeaf { value_rlp, .. } => 35 + value_rlp.len(),
+            Self::HashedSingleLeaf { .. } => 65,
             Self::BranchAt { .. }
             | Self::SplitBranchAt { .. }
             | Self::CoLocatedSplitBranchAt { .. } => 42,
@@ -761,7 +804,49 @@ impl SubtreeSummary {
         out
     }
 
+    /// Fallible canonical Format v4 encoder: returns `Err` instead of panicking if this summary
+    /// (or any inline child) is an unmaterialized internal [`Self::HashedSingleLeaf`].
+    pub fn try_encode_v4(&self) -> Result<Vec<u8>, CodecError> {
+        if self.has_hashed_single_leaf() {
+            return Err(CodecError::MalformedRlp(
+                "HashedSingleLeaf requires materialization before canonical encoding",
+            ));
+        }
+        Ok(self.encode_v4())
+    }
+
+    /// Returns `true` if this summary or any of its inline `SplitBranch16` children is a
+    /// [`Self::HashedSingleLeaf`].
+    #[inline]
+    pub(crate) fn has_hashed_single_leaf(&self) -> bool {
+        match self {
+            Self::HashedSingleLeaf { .. } => true,
+            Self::SplitBranch16 { children, .. } => children
+                .iter()
+                .any(|c| matches!(c, Self::HashedSingleLeaf { .. })),
+            _ => false,
+        }
+    }
+
+    /// Internal Format v6 `phys_ops` staging encoder for co-located `StateMerkleAnchor`s:
+    /// encodes any [`Self::HashedSingleLeaf`] child using internal staging tag `ctag = 6`
+    /// (`[6u8][key: 32 B][leaf_hash: 32 B]` = 65 B) so `CowTx` / `encode_data_v5_page` can emit
+    /// 35-byte page-local `ctag = 5` refs with ZERO Keccak-256 (or materialize off-page splits to
+    /// canonical `ctag = 3`). NEVER written to disk!
+    pub(crate) fn encode_v4_staging(&self) -> Vec<u8> {
+        if !self.has_hashed_single_leaf() {
+            return self.encode_v4();
+        }
+        let mut out = Vec::with_capacity(640);
+        self.encode_v4_into_inner(&mut out, true);
+        out
+    }
+
     pub fn encode_v4_into(&self, out: &mut Vec<u8>) {
+        self.encode_v4_into_inner(out, false);
+    }
+
+    fn encode_v4_into_inner(&self, out: &mut Vec<u8>, allow_staging_refs: bool) {
         match self {
             Self::SplitBranch16 {
                 branch_path,
@@ -817,6 +902,15 @@ impl SubtreeSummary {
                         } if cp.len() == child_depth && *cp == expected_path => {
                             out.push(4u8);
                             out.extend_from_slice(h.as_bytes());
+                        }
+                        Self::HashedSingleLeaf {
+                            key,
+                            leaf_hash,
+                            child_depth: d,
+                        } if allow_staging_refs && *d as usize == child_depth && key.len() == 64 => {
+                            out.push(SPLIT16_CTAG_STAGING_SINGLETON);
+                            out.extend_from_slice(key.packed_bytes());
+                            out.extend_from_slice(leaf_hash.as_bytes());
                         }
                         other => {
                             out.push(3u8);
@@ -1038,6 +1132,9 @@ impl SubtreeSummary {
                         child_heap_bytes,
                     })
                 } else if kind_tag == 4 {
+                    if branch_path.len() >= 64 {
+                        return Err(CodecError::MalformedRlp("SplitBranch16 depth >= 64"));
+                    }
                     let mut arr: [SubtreeSummary; 16] = std::array::from_fn(|_| Self::Empty);
                     for slot in &mut arr {
                         if pos + 2 > input.len() {
@@ -1099,6 +1196,296 @@ impl SubtreeSummary {
         }
     }
 
+    /// Validate all 16 decoded `SplitBranch16` children against `anchor_path` (called when
+    /// loading a persisted `StateMerkleAnchor` for Merkle recombination, guaranteeing zero
+    /// out-of-bounds `CompactPath::slice` panics even on corrupted legacy/unflagged pages!).
+    pub(crate) fn validate_split16_for_anchor(
+        &self,
+        anchor_path: &CompactPath,
+    ) -> Result<(), CodecError> {
+        let Self::SplitBranch16 {
+            branch_path,
+            children,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let alen = anchor_path.len();
+        if branch_path.len() < alen {
+            return Err(CodecError::MalformedRlp(
+                "SplitBranch16 branch_path shorter than anchor_path",
+            ));
+        }
+        let full = alen / 2;
+        let ap = anchor_path.packed_bytes();
+        let bp = branch_path.packed_bytes();
+        if bp[..full] != ap[..full] || ((alen & 1) == 1 && (bp[full] & 0xf0) != (ap[full] & 0xf0)) {
+            return Err(CodecError::MalformedRlp(
+                "SplitBranch16 branch_path does not extend anchor_path",
+            ));
+        }
+        for (idx, child) in children.iter().enumerate() {
+            Self::validate_split16_child_prefix(anchor_path, idx as u8, child)?;
+        }
+        Ok(())
+    }
+
+    /// Validate that a decoded `SplitBranch16` child at nibble `nib` extends `branch_path || nib`
+    /// with valid depth (`>= branch_path.len() + 1` and `<= 64`), preventing panics in
+    /// `CompactPath::slice` during Merkle recombination on malformed inputs.
+    fn validate_split16_child_prefix(
+        branch_path: &CompactPath,
+        nib: u8,
+        child: &Self,
+    ) -> Result<(), CodecError> {
+        let plen = branch_path.len();
+        let child_depth = plen + 1;
+        let matches_prefix = |p: &CompactPath| -> bool {
+            if p.len() < child_depth || p.len() > 64 {
+                return false;
+            }
+            let full_bytes = plen / 2;
+            let bp = branch_path.packed_bytes();
+            let pp = p.packed_bytes();
+            if pp[..full_bytes] != bp[..full_bytes] {
+                return false;
+            }
+            if (plen & 1) == 1 {
+                pp[full_bytes] == ((bp[full_bytes] & 0xf0) | (nib & 0x0f))
+            } else {
+                (pp[full_bytes] >> 4) == nib
+            }
+        };
+        match child {
+            Self::Empty => Ok(()),
+            Self::SingleLeaf { key, .. } => {
+                if key.len() == 64 && matches_prefix(key) {
+                    Ok(())
+                } else {
+                    Err(CodecError::MalformedRlp(
+                        "SplitBranch16 SingleLeaf key does not match child prefix",
+                    ))
+                }
+            }
+            Self::HashedSingleLeaf {
+                key,
+                child_depth: d,
+                ..
+            } => {
+                if *d as usize == child_depth && key.len() == 64 && matches_prefix(key) {
+                    Ok(())
+                } else {
+                    Err(CodecError::MalformedRlp(
+                        "SplitBranch16 HashedSingleLeaf key/depth does not match child prefix",
+                    ))
+                }
+            }
+            Self::BranchAt {
+                branch_path: cp, ..
+            }
+            | Self::SplitBranchAt {
+                branch_path: cp, ..
+            }
+            | Self::CoLocatedSplitBranchAt {
+                branch_path: cp, ..
+            } => {
+                if matches_prefix(cp) {
+                    Ok(())
+                } else {
+                    Err(CodecError::MalformedRlp(
+                        "SplitBranch16 child branch_path does not extend child prefix",
+                    ))
+                }
+            }
+            Self::SplitBranch16 { .. } => Err(CodecError::MalformedRlp(
+                "nested SplitBranch16 child forbidden",
+            )),
+        }
+    }
+
+    /// Decode a Format v6 `DataV5` `wire tag 5` co-located `StateMerkleAnchor` that contains
+    /// page-local 35-byte singleton references (`ctag = 5`: `[5u8][slot_idx: u16][leaf_hash: 32B]`).
+    ///
+    /// Returns `(SplitBranch16, local_slots)` where every `ctag = 5` child is decoded directly into
+    /// [`Self::HashedSingleLeaf`] with ZERO `Box<[u8]>` heap allocations, ZERO `FlatAccountRow`
+    /// decodes, and ZERO Keccak-256 hashing!
+    pub(crate) fn decode_split16_with_local_refs<F>(
+        input: &[u8],
+        mut resolve_slot_key: F,
+    ) -> Result<(Self, [Option<u16>; 16]), CodecError>
+    where
+        F: FnMut(u16) -> Result<CompactPath, CodecError>,
+    {
+        if input.len() < 4 || input[0] != 5 {
+            return Err(CodecError::MalformedRlp(
+                "page-local singleton anchor must be wire tag 5 SplitBranch16",
+            ));
+        }
+        let plen = input[1] as usize;
+        if plen >= 64 {
+            return Err(CodecError::MalformedRlp("SplitBranch16 v4 depth >= 64"));
+        }
+        let pbytes = plen.div_ceil(2);
+        let ref_off = 2 + pbytes;
+        if input.len() < ref_off + 1 {
+            return Err(CodecError::Truncated {
+                expected: ref_off + 1,
+                actual: input.len(),
+            });
+        }
+        let branch_path = CompactPath::from_packed_checked(&input[2..ref_off], plen)
+            .map_err(|_| CodecError::MalformedRlp("invalid BranchAt path"))?;
+        let tag = input[ref_off];
+        let (branch_ref, mut pos) = if tag == 0 {
+            let end = ref_off + 33;
+            if input.len() < end {
+                return Err(CodecError::Truncated {
+                    expected: end,
+                    actual: input.len(),
+                });
+            }
+            let mut h = [0u8; 32];
+            h.copy_from_slice(&input[ref_off + 1..end]);
+            (MptChildRef::Hash(H256(h)), end)
+        } else if tag <= 31 {
+            let n = tag as usize;
+            let end = ref_off + 1 + n;
+            if input.len() < end {
+                return Err(CodecError::Truncated {
+                    expected: end,
+                    actual: input.len(),
+                });
+            }
+            let mut bytes = [0u8; 31];
+            bytes[..n].copy_from_slice(&input[ref_off + 1..end]);
+            (MptChildRef::Inline { len: tag, bytes }, end)
+        } else {
+            return Err(CodecError::MalformedRlp("invalid BranchAt MptChildRef tag"));
+        };
+
+        let child_depth = (plen + 1) as u8;
+        let mut arr: [SubtreeSummary; 16] = std::array::from_fn(|_| Self::Empty);
+        let mut local_slots = [None; 16];
+        let mut any_local = false;
+        for idx in 0..16usize {
+            let i = idx as u8;
+            if pos >= input.len() {
+                return Err(CodecError::Truncated {
+                    expected: pos + 1,
+                    actual: input.len(),
+                });
+            }
+            let ctag = input[pos];
+            pos += 1;
+            match ctag {
+                0 => {}
+                1 | 2 | 4 => {
+                    if pos + 32 > input.len() {
+                        return Err(CodecError::Truncated {
+                            expected: pos + 32,
+                            actual: input.len(),
+                        });
+                    }
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&input[pos..pos + 32]);
+                    pos += 32;
+                    let mut cpath = branch_path;
+                    cpath
+                        .push(i)
+                        .map_err(|_| CodecError::MalformedRlp("v4 child path overflow"))?;
+                    arr[idx] = if ctag == 1 {
+                        Self::BranchAt {
+                            branch_path: cpath,
+                            branch_ref: MptChildRef::Hash(H256(h)),
+                        }
+                    } else if ctag == 2 {
+                        Self::SplitBranchAt {
+                            branch_path: cpath,
+                            branch_ref: MptChildRef::Hash(H256(h)),
+                        }
+                    } else {
+                        Self::CoLocatedSplitBranchAt {
+                            branch_path: cpath,
+                            branch_ref: MptChildRef::Hash(H256(h)),
+                        }
+                    };
+                }
+                3 => {
+                    if pos + 2 > input.len() {
+                        return Err(CodecError::Truncated {
+                            expected: pos + 2,
+                            actual: input.len(),
+                        });
+                    }
+                    let clen = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
+                    pos += 2;
+                    if pos + clen > input.len() {
+                        return Err(CodecError::Truncated {
+                            expected: pos + clen,
+                            actual: input.len(),
+                        });
+                    }
+                    let child_slice = &input[pos..pos + clen];
+                    if matches!(child_slice.first(), Some(4 | 5)) {
+                        return Err(CodecError::MalformedRlp(
+                            "nested SplitBranch16 child forbidden",
+                        ));
+                    }
+                    let decoded_child = Self::decode_for_format(child_slice, true)?;
+                    Self::validate_split16_child_prefix(&branch_path, i, &decoded_child)?;
+                    arr[idx] = decoded_child;
+                    pos += clen;
+                }
+                SPLIT16_CTAG_LOCAL_SINGLETON => {
+                    if pos + 34 > input.len() {
+                        return Err(CodecError::Truncated {
+                            expected: pos + 34,
+                            actual: input.len(),
+                        });
+                    }
+                    let slot_idx = u16::from_le_bytes([input[pos], input[pos + 1]]);
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&input[pos + 2..pos + 34]);
+                    pos += 34;
+                    let key = resolve_slot_key(slot_idx)?;
+                    let leaf = Self::HashedSingleLeaf {
+                        key,
+                        leaf_hash: H256(h),
+                        child_depth,
+                    };
+                    Self::validate_split16_child_prefix(&branch_path, i, &leaf)?;
+                    arr[idx] = leaf;
+                    local_slots[idx] = Some(slot_idx);
+                    any_local = true;
+                }
+                _ => {
+                    return Err(CodecError::MalformedRlp(
+                        "unknown SplitBranch16 v6 local child tag",
+                    ));
+                }
+            }
+        }
+        if input.len() > pos {
+            return Err(CodecError::TrailingBytes(input.len() - pos));
+        }
+        if !any_local {
+            return Err(CodecError::MalformedRlp(
+                "page-local singleton flag set without any ctag=5 child",
+            ));
+        }
+        let child_heap_bytes = Self::compute_children_heap_bytes(&arr);
+        Ok((
+            Self::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                children: Arc::new(arr),
+                child_heap_bytes,
+            },
+            local_slots,
+        ))
+    }
+
     /// Encode with a leading `storage_generation: u64` for wipe-safe `Tag 5` storage anchors.
     pub fn encode_storage(&self, storage_generation: u64) -> Vec<u8> {
         let inner = self.encode();
@@ -1138,6 +1525,17 @@ impl SubtreeSummary {
             Self::Empty => MptChildRef::Empty,
             Self::SingleLeaf { key, value_rlp } => {
                 encode_leaf_compact_mpt_ref(&key.slice(child_depth, 64), value_rlp)
+            }
+            Self::HashedSingleLeaf {
+                leaf_hash,
+                child_depth: d,
+                ..
+            } => {
+                debug_assert_eq!(
+                    *d as usize, child_depth,
+                    "HashedSingleLeaf depth mismatch: expected {child_depth}, got {d}"
+                );
+                MptChildRef::Hash(*leaf_hash)
             }
             Self::BranchAt {
                 branch_path,
@@ -1254,6 +1652,17 @@ fn resolve_16_children_simd(
                     branch.children[i] =
                         encode_leaf_compact_mpt_ref(&key.slice(child_depth, 64), value_rlp);
                 }
+            }
+            SubtreeSummary::HashedSingleLeaf {
+                leaf_hash,
+                child_depth: d,
+                ..
+            } => {
+                debug_assert_eq!(
+                    *d as usize, child_depth,
+                    "HashedSingleLeaf depth mismatch in resolve_16_children_simd"
+                );
+                branch.children[i] = MptChildRef::Hash(*leaf_hash);
             }
             SubtreeSummary::BranchAt {
                 branch_path,
@@ -1391,6 +1800,109 @@ pub(crate) fn combine_child_refs_batch(
 pub fn combine_children(prefix: NibblePath, children: &[SubtreeSummary; 16]) -> SubtreeSummary {
     let refs: [&SubtreeSummary; 16] = std::array::from_fn(|i| &children[i]);
     combine_child_refs(prefix, &refs)
+}
+
+/// Format v6 co-located leaf-split variant of [`combine_children`]: computes the exact parent
+/// `SubtreeSummary` AND, when this anchor remains a co-located leaf-split (`non_empty >= 2` and no
+/// split children), converts `SingleLeaf` children whose nibble is set in `convert_mask` and whose
+/// computed MPT child ref is `MptChildRef::Hash(h)` IN-PLACE into zero-heap-alloc
+/// [`SubtreeSummary::HashedSingleLeaf`].
+///
+/// Passing `convert_mask = dirty_mask` on incremental updates preserves known off-page `SingleLeaf`
+/// siblings as embedded `SingleLeaf` (`ctag = 3`) so they never incur repeated checkpoint point
+/// lookups, while converting freshly updated/inserted singletons (and all singletons on freshly
+/// split anchors with `convert_mask = u16::MAX`) with zero extra Keccak-256!
+pub(crate) fn combine_children_v6_colocated(
+    prefix: NibblePath,
+    children: &mut [SubtreeSummary; 16],
+    convert_mask: u16,
+) -> SubtreeSummary {
+    let mut non_empty_count = 0usize;
+    let mut only_idx = 0usize;
+    let mut any_split = false;
+    for (i, ch) in children.iter().enumerate() {
+        if !matches!(ch, SubtreeSummary::Empty) {
+            non_empty_count += 1;
+            only_idx = i;
+            if ch.is_split() {
+                any_split = true;
+            }
+        }
+    }
+    match non_empty_count {
+        0 => SubtreeSummary::Empty,
+        1 => children[only_idx].compact_child(),
+        _ => {
+            let child_depth = prefix.len() + 1;
+            let refs: [&SubtreeSummary; 16] = std::array::from_fn(|i| &children[i]);
+            let branch = resolve_16_children_simd(&refs, child_depth);
+            let branch_ref = branch.compute_mpt_ref();
+            if !any_split && child_depth <= 64 && convert_mask != 0 {
+                for (i, ch) in children.iter_mut().enumerate() {
+                    if (convert_mask & (1u16 << i)) != 0
+                        && let SubtreeSummary::SingleLeaf { key, .. } = ch
+                        && let MptChildRef::Hash(h) = branch.children[i]
+                    {
+                        let k = *key;
+                        *ch = SubtreeSummary::HashedSingleLeaf {
+                            key: k,
+                            leaf_hash: h,
+                            child_depth: child_depth as u8,
+                        };
+                    }
+                }
+            }
+            SubtreeSummary::BranchAt {
+                branch_path: CompactPath::from_mpt_path(prefix),
+                branch_ref,
+            }
+        }
+    }
+}
+
+/// Exact encoded byte length of an Ethereum MPT Leaf RLP `[hp(rem, true), value_rlp]` where
+/// `rem_nibbles = 64 - child_depth`, computed in O(1) without encoding.
+#[inline]
+pub(crate) fn leaf_rlp_encoded_len(child_depth: usize, value_rlp_len: usize) -> usize {
+    let rem_nibbles = 64usize.saturating_sub(child_depth);
+    let hp_len = (rem_nibbles / 2) + 1; // 1..=33 bytes
+    let rlp_item_len = |len: usize| -> usize {
+        if len == 0 {
+            1
+        } else if len == 1 {
+            // Conservative lower bound (1 or 2 B); for hp_len >= 1 and value_rlp_len >= 32 this is exact.
+            1
+        } else if len <= 55 {
+            1 + len
+        } else if len <= 255 {
+            2 + len
+        } else {
+            3 + len
+        }
+    };
+    let payload = rlp_item_len(hp_len) + rlp_item_len(value_rlp_len);
+    if payload <= 55 {
+        1 + payload
+    } else if payload <= 255 {
+        2 + payload
+    } else {
+        3 + payload
+    }
+}
+
+/// Encode Ethereum MPT Leaf RLP `[hp(key[child_depth..64], true), value_rlp]` directly from a
+/// packed 32-byte 64-nibble key into `dst` (must be at least `value_rlp.len() + 44` bytes),
+/// returning `(start, end)` bounds inside `dst`.
+#[inline]
+pub(crate) fn encode_leaf_rlp_from_packed_key(
+    packed_key: &[u8; 32],
+    child_depth: usize,
+    value_rlp: &[u8],
+    dst: &mut [u8],
+) -> (usize, usize) {
+    let key = CompactPath::from_packed_checked(packed_key, 64).expect("64-nibble packed key");
+    let rem = key.slice(child_depth, 64);
+    encode_leaf_rlp_compact_into(&rem, value_rlp, dst)
 }
 
 /// Compute the exact Ethereum MPT [`SubtreeSummary`] over a strictly sorted slice of
@@ -2257,6 +2769,14 @@ pub fn combine_auth_with_dirty_children(
                                 encode_leaf_compact_mpt_ref(&key.slice(child_depth, 64), value_rlp);
                         }
                     }
+                    SubtreeSummary::HashedSingleLeaf {
+                        leaf_hash,
+                        child_depth: d,
+                        ..
+                    } => {
+                        debug_assert_eq!(*d as usize, child_depth);
+                        branch.children[i] = MptChildRef::Hash(*leaf_hash);
+                    }
                     SubtreeSummary::BranchAt {
                         branch_path,
                         branch_ref,
@@ -2473,6 +2993,14 @@ pub fn combine_state_auth_with_dirty_children(
                             branch.children[i] =
                                 encode_leaf_compact_mpt_ref(&key.slice(child_depth, 64), value_rlp);
                         }
+                    }
+                    SubtreeSummary::HashedSingleLeaf {
+                        leaf_hash,
+                        child_depth: d,
+                        ..
+                    } => {
+                        debug_assert_eq!(*d as usize, child_depth);
+                        branch.children[i] = MptChildRef::Hash(*leaf_hash);
                     }
                     SubtreeSummary::BranchAt {
                         branch_path,
@@ -5462,7 +5990,7 @@ fn emit_split_chain_proof(
                         }
                     }
                 }
-                SubtreeSummary::Empty => {}
+                SubtreeSummary::Empty | SubtreeSummary::HashedSingleLeaf { .. } => {}
             }
         }
         return;
@@ -5610,7 +6138,7 @@ fn emit_upper_proof(
                         }
                     }
                 }
-                SubtreeSummary::Empty => {}
+                SubtreeSummary::Empty | SubtreeSummary::HashedSingleLeaf { .. } => {}
             }
         }
         return;
@@ -5649,6 +6177,9 @@ fn emit_upper_proof(
                 if leaf_rlp.len() >= 32 {
                     out.push(leaf_rlp);
                 }
+            }
+            SubtreeSummary::HashedSingleLeaf { .. } => {
+                unreachable!("HashedSingleLeaf cannot appear at depth < 3 in emit_upper_proof");
             }
             SubtreeSummary::BranchAt { branch_path, .. }
             | SubtreeSummary::SplitBranchAt { branch_path, .. }

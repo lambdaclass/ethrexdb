@@ -1696,6 +1696,7 @@ pub fn fold_overlays_for_checkpoint(
             DbKey::state_merkle_anchor(prefix.to_nibble_path()).expect("validated v2 state anchor");
         match val_opt {
             Some(summary) => {
+                debug_assert!(!summary.has_hashed_single_leaf());
                 let bytes = if use_v4_encoding {
                     summary.encode_v4()
                 } else {
@@ -1848,6 +1849,7 @@ pub fn fold_overlays_for_checkpoint_v6(overlays: &[Arc<CommitOverlay>]) -> DualC
             DbKey::state_merkle_anchor(prefix.to_nibble_path()).expect("validated v6 state anchor");
         match val_opt {
             Some(summary) => {
+                debug_assert!(!summary.has_hashed_single_leaf());
                 merkle_ops.insert(key, TreeOp::Put(summary.encode_v4()));
             }
             None => {
@@ -1860,7 +1862,7 @@ pub fn fold_overlays_for_checkpoint_v6(overlays: &[Arc<CommitOverlay>]) -> DualC
             .expect("validated v6 colocated state anchor");
         match val_opt {
             Some(summary) => {
-                phys_ops.insert(key, TreeOp::Put(summary.encode_v4()));
+                phys_ops.insert(key, TreeOp::Put(summary.encode_v4_staging()));
             }
             None => {
                 phys_ops.insert(key, TreeOp::Delete);

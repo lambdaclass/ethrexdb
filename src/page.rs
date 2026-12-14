@@ -6,8 +6,15 @@ use std::ops::{Deref, DerefMut};
 
 use thiserror::Error;
 
-use crate::codec::{CodecError, FlatStorageRow};
-use crate::key::{DbKey, H256, KeyError, KeyTag, MAX_NIBBLES, NibblePath, U256};
+use crate::codec::{CodecError, FlatAccountRow, FlatStorageRow};
+use crate::keccak_simd::keccak256_batch;
+use crate::key::{
+    CompactPath, DbKey, H256, KeyError, KeyTag, MAX_NIBBLES, NibblePath, U256,
+};
+use crate::merkle_v2::{
+    SPLIT16_CTAG_LOCAL_SINGLETON, SPLIT16_CTAG_STAGING_SINGLETON, SubtreeSummary,
+    encode_leaf_rlp_from_packed_key, leaf_rlp_encoded_len,
+};
 
 pub const PAGE_SIZE: usize = 4096;
 pub const PAGE_SHIFT: u8 = 12;
@@ -34,6 +41,22 @@ pub const FORMAT_MAJOR_V5: u16 = 5;
 pub const FORMAT_MAJOR_V6: u16 = 6;
 /// Highest on-disk format major version supported by this build.
 pub const MAX_FORMAT_MAJOR: u16 = FORMAT_MAJOR_V6;
+/// Format v6 `RootPage` `required_features` bit 0 indicating `DataV5` leaves may contain 35-byte
+/// page-local singleton references (`DATA_V5_FLAG_ANCHOR_LOCAL_REFS = 0x40` + `ctag = 5`).
+/// Older Format v6 binaries (which require `required_features == 0`) fail closed at `Database::open`
+/// with `PageError::UnsupportedFeatures(1)` instead of failing mid-read on compressed leaves, while
+/// new binaries seamlessly accept both legacy v6 (`required_features == 0`) and feature-flagged v6!
+pub const ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS: u32 = 1 << 0;
+/// Format v6 `RootPage` `required_features` bit 1 indicating `DataV5` leaves may use the
+/// **Columnar Fixed-Stride Single-Owner Storage Leaf** sub-layout (`owner_count == 0xFF`) for
+/// homogeneous single-owner uniform-generation `FlatStorage` leaves (`>= 2` entries): stores the
+/// 32-byte `owner_hash`, byte-aligned common slot prefix, and `storage_generation` ONCE in the
+/// header, followed by a contiguous fixed-stride sorted key-suffix array and compact value column
+/// (fixed-stride `0 B/entry` metadata or variable-stride `1 B/entry` + 32-entry `u16` checkpoints).
+pub const ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF: u32 = 1 << 1;
+/// All Format v6 `RootPage` `required_features` bits supported and emitted by this build.
+pub const ROOT_FEATURES_V6_ALL: u32 =
+    ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS | ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF;
 /// Exhaustive canonical list of supported on-disk format major versions.
 pub const SUPPORTED_FORMAT_MAJORS: &[u16] = &[
     FORMAT_MAJOR,
@@ -59,7 +82,27 @@ const DATA_V5_FLAG_OWNER_DICT: u8 = 0x08;
 const DATA_V5_FLAG_GEN_DEFAULT_1: u8 = 0x10;
 const DATA_V5_FLAG_GEN_VARINT: u8 = 0x20;
 const DATA_V5_FLAG_VAL_TZ: u8 = 0x40;
+/// Format v6 `DataV5` slot flag for co-located `StateMerkleAnchor` (`wire tag 5` `SplitBranch16`)
+/// containing at least one 35-byte page-local singleton reference (`ctag = 5`).
+/// Disjoint from `DATA_V5_FLAG_VAL_TZ` (`0x40`), which is ONLY valid on `FlatStorage` with
+/// `DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT` set (`StateMerkleAnchor` never sets
+/// `GEN_*` or `OWNER_DICT`).
+const DATA_V5_FLAG_ANCHOR_LOCAL_REFS: u8 = 0x40;
 const DATA_V5_RESERVED_MASK: u8 = 0x80;
+/// Format v6 sentinel in `DataV5`'s `owner_count` byte (`[prefix_end]`) identifying a
+/// Columnar Fixed-Stride Single-Owner Storage Leaf (disjoint from standard `DataV5`, where
+/// `owner_count` is always `0..=254` and strictly `0` whenever `prefix_nibbles > 60`).
+const DATA_V5_OWNER_COUNT_COLUMNAR: u8 = 0xFF;
+/// Columnar `col_flags` bit 6: uniform `storage_generation != 1` follows as a canonical LEB128 varint.
+const COL_FLAG_GEN_VARINT: u8 = 0x40;
+/// Columnar `col_flags` bit 7: reserved (MUST be `0`).
+const COL_FLAG_RESERVED: u8 = 0x80;
+/// Columnar variable-width value offset checkpoint stride (`1 << 5 == 32` entries per `u16` checkpoint).
+const COL_VAL_CKPT_SHIFT: usize = 5;
+/// Columnar `val_meta` bit 7: trailing-zero trimmed payload (`[tz: u8][body: body_len B]`).
+const COL_VAL_META_TZ_FLAG: u8 = 0x80;
+/// Columnar `val_meta` bit 6: reserved (MUST be `0`).
+const COL_VAL_META_RESERVED: u8 = 0x40;
 /// Format v3 compact 48-bit `(id, birth_generation)` `PageRef` (`1.0 Exabyte` address space,
 /// `2.8e14` checkpoints — full TigerBeetle misdirected & phantom write protection in 12 bytes!).
 pub const PAGE_REF_48_BYTES: usize = 12;
@@ -380,7 +423,15 @@ impl RootPage {
         b[13] = PAGE_SHIFT;
         b[14..16].copy_from_slice(&header_len.to_le_bytes());
         // 16..20 CRC filled below
-        // 20..24 required_features = 0
+        // 20..24 required_features: Format v6 sets `ROOT_FEATURES_V6_ALL` so older v6 binaries
+        // fail closed cleanly at open with `UnsupportedFeatures` rather than failing mid-read on
+        // page-local singleton refs (`bit 0`) or columnar single-owner storage leaves (`bit 1`).
+        let req_features: u32 = if format_major >= FORMAT_MAJOR_V6 {
+            ROOT_FEATURES_V6_ALL
+        } else {
+            0
+        };
+        b[20..24].copy_from_slice(&req_features.to_le_bytes());
         b[24..32].copy_from_slice(&self.generation.to_le_bytes());
         b[32..48].copy_from_slice(&self.db_uuid);
         b[48..80].copy_from_slice(self.genesis_hash.as_bytes());
@@ -433,7 +484,12 @@ impl RootPage {
         // extends `header_len` or other header fields reports `UnsupportedFeatures` rather than
         // looking like a corrupt fallback slot.
         let req_features = u32::from_le_bytes(b[20..24].try_into().unwrap());
-        if req_features != 0 {
+        let supported_features = if major >= FORMAT_MAJOR_V6 {
+            ROOT_FEATURES_V6_ALL
+        } else {
+            0
+        };
+        if (req_features & !supported_features) != 0 {
             return Err(PageError::UnsupportedFeatures(req_features));
         }
         let kind = PageKind::try_from(b[12])?;
@@ -1076,9 +1132,23 @@ pub fn interval_can_contain_flat_account(lo_sep: Option<&DbKey>, hi_sep: Option<
 /// Compare the first `common_nibbles` of two packed high-nibble-first byte slices using
 /// word-wide slice comparison for full bytes plus a single masked high-nibble check if odd.
 #[inline]
+fn fast_cmp_equal_len_bytes(a: &[u8], b: &[u8]) -> Ordering {
+    debug_assert_eq!(a.len(), b.len());
+    if a.len() >= 8 {
+        let aw = u64::from_be_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+        let bw = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        if aw != bw {
+            return aw.cmp(&bw);
+        }
+        return a[8..].cmp(&b[8..]);
+    }
+    a.cmp(b)
+}
+
+#[inline]
 fn cmp_packed_nibbles_common(a: &[u8], b: &[u8], common_nibbles: usize) -> Ordering {
     let full_bytes = common_nibbles >> 1;
-    let ord = a[..full_bytes].cmp(&b[..full_bytes]);
+    let ord = fast_cmp_equal_len_bytes(&a[..full_bytes], &b[..full_bytes]);
     if ord != Ordering::Equal {
         return ord;
     }
@@ -1269,17 +1339,90 @@ pub fn encode_data_page_for_format(
     own_ref: PageRef,
     entries: &[(DbKey, &[u8])],
 ) -> Result<AlignedPage, PageError> {
+    encode_data_page_with_flags(compact_v5, false, false, own_ref, entries)
+}
+
+/// Encode a sorted Format v6 `DataV5` leaf page (`level 0`), automatically selecting the
+/// **Columnar Fixed-Stride Single-Owner Storage Leaf** sub-layout (`owner_count == 0xFF`) for
+/// homogeneous single-owner uniform-generation `FlatStorage` leaves (`>= 2` entries), and falling
+/// back seamlessly to standard `DataV5` for all mixed-owner / account / anchor / mixed-gen pages.
+pub fn encode_data_v6_page(
+    own_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+) -> Result<AlignedPage, PageError> {
+    encode_data_page_with_flags(true, true, false, own_ref, entries)
+}
+
+/// Internal `CowTx` / `bulk.rs` leaf encoder with explicit Format v5 / Format v6 columnar /
+/// internal staging flags. Public `encode_data_v5_page`, `encode_data_v6_page`, and
+/// `encode_data_page_for_format` strictly reject untrusted `ctag = 6` staging inputs!
+pub(crate) fn encode_data_page_with_flags(
+    compact_v5: bool,
+    columnar_v6: bool,
+    allow_staging: bool,
+    own_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+) -> Result<AlignedPage, PageError> {
     if compact_v5 {
-        encode_data_v5_page(own_ref, entries)
+        encode_data_v5_page_inner(own_ref, entries, columnar_v6, allow_staging)
     } else {
         encode_data_page(own_ref, entries)
     }
+}
+
+/// Internal `CowTx` encoder allowing verified internal staging `ctag = 6` (`HashedSingleLeaf`)
+/// references in co-located Format v6 `StateMerkleAnchor`s to convert directly to 35-byte
+/// `ctag = 5` refs without re-hashing. Public `encode_data_v5_page` / `encode_data_page_for_format`
+/// strictly reject untrusted `ctag = 6` inputs!
+pub(crate) fn encode_data_page_for_format_cow(
+    compact_v5: bool,
+    columnar_v6: bool,
+    own_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+) -> Result<AlignedPage, PageError> {
+    encode_data_page_with_flags(compact_v5, columnar_v6, true, own_ref, entries)
+}
+
+/// Checked exact encoded byte size for a Format v6 leaf page (`columnar_v6 = true`).
+/// Validates strict ascending key ordering and canonical `DbKey` path lengths before sizing;
+/// guaranteed 100% byte-identical to [`encode_data_v6_page`] on valid inputs!
+pub fn encoded_data_v6_page_bytes<'a, F>(count: usize, get_entry: F) -> Result<usize, PageError>
+where
+    F: Fn(usize) -> (DbKey, &'a [u8]),
+{
+    let mut prev: Option<DbKey> = None;
+    for i in 0..count {
+        let (k, _) = get_entry(i);
+        k.validate_data_key()?;
+        if let Some(p) = prev
+            && p >= k
+        {
+            return Err(PageError::KeysOutOfOrder(i));
+        }
+        prev = Some(k);
+    }
+    Ok(encoded_data_page_bytes_with_flags(true, true, count, get_entry))
 }
 
 /// Exact encoded byte size for a `DataPage` (`compact_v5 = false`) or Format v5 prefix-compressed
 /// `DataV5` page (`compact_v5 = true`). Guaranteed 100% byte-identical to `encode_data_page_for_format`!
 pub fn encoded_data_page_bytes_for_format<'a, F>(
     compact_v5: bool,
+    count: usize,
+    get_entry: F,
+) -> usize
+where
+    F: Fn(usize) -> (DbKey, &'a [u8]),
+{
+    encoded_data_page_bytes_with_flags(compact_v5, false, count, get_entry)
+}
+
+/// Exact encoded byte size for Format v1–v4 (`Data`), Format v5 (`DataV5`), or Format v6
+/// (`DataV5` + columnar single-owner storage leaves). Guaranteed 100% byte-identical to
+/// [`encode_data_page_with_flags`]!
+pub(crate) fn encoded_data_page_bytes_with_flags<'a, F>(
+    compact_v5: bool,
+    columnar_v6: bool,
     count: usize,
     get_entry: F,
 ) -> usize
@@ -1295,6 +1438,11 @@ where
     if count == 0 {
         // Header + 1-byte `owner_count = 0`.
         return ORDINARY_HEADER_LEN + 1;
+    }
+    if columnar_v6
+        && let Some(plan) = columnar_storage_plan(count, &get_entry)
+    {
+        return plan.total_bytes;
     }
     let first = get_entry(0).0;
     let last = get_entry(count - 1).0;
@@ -1352,7 +1500,17 @@ where
             i = j;
         } else {
             let key_cell_bytes = (k.path.len() - prefix_len).div_ceil(2);
-            let (_, val_cell_bytes) = v5_encoded_value_meta(k.tag, v);
+            let val_cell_bytes = if k.tag == KeyTag::StateMerkleAnchor {
+                if let Some(plan) =
+                    v5_plan_state_anchor_local_refs(i, k, v, count, &get_entry)
+                {
+                    plan.encoded_len
+                } else {
+                    v.len()
+                }
+            } else {
+                v5_encoded_value_meta(k.tag, v).1
+            };
             cell_total += key_cell_bytes + val_cell_bytes;
             i += 1;
         }
@@ -1367,7 +1525,7 @@ where
 }
 
 #[inline]
-fn varint_u64_len(mut v: u64) -> usize {
+pub(crate) fn varint_u64_len(mut v: u64) -> usize {
     let mut len = 1usize;
     while v >= 0x80 {
         v >>= 7;
@@ -1450,6 +1608,854 @@ fn v5_encoded_value_meta(tag: KeyTag, val: &[u8]) -> (u8, usize) {
 #[inline]
 pub fn v5_encoded_value_len(tag: KeyTag, val: &[u8]) -> usize {
     v5_encoded_value_meta(tag, val).1
+}
+
+/// Parse a `wire tag 5` (`SplitBranch16`) anchor header, returning `(branch_path, children_off)`.
+#[inline]
+fn parse_split16_v4_header(raw: &[u8]) -> Option<(CompactPath, usize)> {
+    if raw.len() < 4 || raw[0] != 5 {
+        return None;
+    }
+    let plen = raw[1] as usize;
+    if plen >= 64 {
+        return None;
+    }
+    let pbytes = plen.div_ceil(2);
+    let ref_off = 2 + pbytes;
+    if raw.len() <= ref_off {
+        return None;
+    }
+    let branch_path = CompactPath::from_packed_checked(&raw[2..ref_off], plen).ok()?;
+    let rtag = raw[ref_off];
+    let children_off = if rtag == 0 {
+        ref_off + 33
+    } else if rtag <= 31 {
+        ref_off + 1 + rtag as usize
+    } else {
+        return None;
+    };
+    if children_off > raw.len() {
+        return None;
+    }
+    Some((branch_path, children_off))
+}
+
+#[inline]
+fn cmp_dbkey_to_flat_account(k: &DbKey, acct_bytes: &[u8; 32]) -> Ordering {
+    let k_len = k.path.len();
+    let k_bytes = k.path.packed_bytes();
+    if k_len == 64 {
+        k_bytes[..32]
+            .cmp(acct_bytes.as_slice())
+            .then_with(|| (k.tag as u8).cmp(&(KeyTag::FlatAccount as u8)))
+    } else if k_len > 64 {
+        // 64..=128 nibbles: compare first 32 bytes; if equal, `k_len > 64` is Greater!
+        k_bytes[..32].cmp(acct_bytes.as_slice()).then(Ordering::Greater)
+    } else {
+        // `< 64` nibbles (e.g. StateMerkleAnchor): compare common `k_len` nibbles; if equal, Less!
+        cmp_packed_nibbles_common(k_bytes, acct_bytes, k_len).then(Ordering::Less)
+    }
+}
+
+/// Reconstruct a `StateMerkleAnchor`'s `CompactPath` (`len <= 63`) on the stack from
+/// `(page_prefix, suffix_bytes, suffix_nibbles)` with ZERO heap allocations.
+#[inline]
+fn reconstruct_anchor_compact_path(
+    page_prefix: &NibblePath,
+    suffix_bytes: &[u8],
+    suffix_nibbles: usize,
+) -> Option<CompactPath> {
+    let pfx_len = page_prefix.len();
+    let total = pfx_len + suffix_nibbles;
+    if total > 63 {
+        return None;
+    }
+    let mut cp = CompactPath::from_nibble_path(page_prefix).ok()?;
+    for j in 0..suffix_nibbles {
+        let byte = suffix_bytes[j >> 1];
+        let nib = if (j & 1) == 0 { byte >> 4 } else { byte & 0x0f };
+        cp.push(nib).ok()?;
+    }
+    Some(cp)
+}
+
+/// Zero-allocation admission guard for unflagged (`0x40` NOT set) `StateMerkleAnchor` cells on
+/// `DataV5` pages: strictly validates `wire tag 5` (`SplitBranch16`) framing, child prefix bounds
+/// against `anchor_path`, and exact byte length while rejecting local (`ctag = 5`) and staging
+/// (`ctag = 6`) child tags. Non-`wire tag 5` legacy wire tags (`0, 1, 2, 3, 4, 6`) pass through.
+#[inline]
+fn validate_unflagged_v5_state_anchor(
+    page_prefix: &NibblePath,
+    suffix_bytes: &[u8],
+    suffix_nibbles: usize,
+    raw: &[u8],
+) -> bool {
+    if raw.first() != Some(&5u8) {
+        return true;
+    }
+    let Some(anchor_path) =
+        reconstruct_anchor_compact_path(page_prefix, suffix_bytes, suffix_nibbles)
+    else {
+        return false;
+    };
+    validate_split16_v5_wire_input(&anchor_path, raw, false)
+}
+
+/// Shared strict zero-allocation structural validator for `wire tag 5` (`SplitBranch16`)
+/// `StateMerkleAnchor` payloads across BOTH page encoding and page decoding.
+///
+/// - Non-`wire tag 5` payloads return `true` (legitimate legacy wire tags `0, 1, 2, 3, 4, 6`).
+/// - `wire tag 5` payloads MUST have a valid header whose `branch_path` extends `anchor_path`,
+///   exact child framing for all 16 slots, context-checked `ctag = 3` children extending
+///   `anchor_path || nib`, NO raw `ctag = 5`, NO `ctag = 6` unless `allow_staging`, and ZERO
+///   trailing bytes.
+#[inline]
+fn validate_split16_v5_wire_input(
+    anchor_path: &CompactPath,
+    raw: &[u8],
+    allow_staging: bool,
+) -> bool {
+    if raw.first() != Some(&5u8) {
+        return true;
+    }
+    let Some((branch_path, mut pos)) = parse_split16_v4_header(raw) else {
+        return false;
+    };
+    // `branch_path` MUST extend `anchor_path` (`branch_path == anchor_path` for multi-child
+    // branches, or `branch_path > anchor_path` for single-child extensions).
+    let alen = anchor_path.len();
+    if branch_path.len() < alen
+        || cmp_packed_nibbles_common(
+            branch_path.packed_bytes(),
+            anchor_path.packed_bytes(),
+            alen,
+        ) != Ordering::Equal
+    {
+        return false;
+    }
+    // Single-child extension (`branch_path.len() > alen`) can NEVER carry `ctag = 6` staging refs
+    // and can have at most 1 non-empty child; for multi-child branches, children are indexed at
+    // `anchor_path || nib == branch_path || nib`.
+    let is_ext = branch_path.len() > alen;
+    let mut non_empty_count = 0u8;
+    for nib in 0..16u8 {
+        if pos >= raw.len() {
+            return false;
+        }
+        match raw[pos] {
+            0 => pos += 1,
+            1 | 2 | 4 => {
+                if pos + 33 > raw.len() {
+                    return false;
+                }
+                if is_ext {
+                    // Compact ctag 1/2/4 implies `child_path == branch_path || nib`, which is
+                    // impossible for a single-child extension where `branch_path.len() > alen`.
+                    return false;
+                }
+                non_empty_count += 1;
+                pos += 33;
+            }
+            3 => {
+                if pos + 3 > raw.len() {
+                    return false;
+                }
+                let clen = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+                let end = pos + 3 + clen;
+                if end > raw.len() {
+                    return false;
+                }
+                let child_slice = &raw[pos + 3..end];
+                if !validate_compact_child_wire(child_slice, anchor_path, nib) {
+                    return false;
+                }
+                if child_slice.first() != Some(&0u8) {
+                    non_empty_count += 1;
+                }
+                pos = end;
+            }
+            SPLIT16_CTAG_STAGING_SINGLETON if allow_staging && !is_ext => {
+                if pos + 65 > raw.len() {
+                    return false;
+                }
+                let key_bytes: [u8; 32] = raw[pos + 1..pos + 33].try_into().unwrap();
+                if !packed_key_matches_child_prefix(&key_bytes, anchor_path, nib) {
+                    return false;
+                }
+                non_empty_count += 1;
+                pos += 65;
+            }
+            _ => return false,
+        }
+    }
+    if is_ext && non_empty_count > 1 {
+        return false;
+    }
+    pos == raw.len()
+}
+
+/// Zero-allocation context-aware structural validator for a `ctag = 3` child slice inside
+/// `wire tag 5` (`SplitBranch16`): validates wire tags `0, 1, 2, 3, 6`, enforces child prefix &
+/// depth invariants against `(parent_branch_path, nib)`, and strictly rejects nested `4 | 5` or
+/// unknown/truncated/trailing bytes with ZERO heap allocations.
+#[inline]
+fn validate_compact_child_wire(
+    child: &[u8],
+    parent_branch_path: &CompactPath,
+    nib: u8,
+) -> bool {
+    let parent_len = parent_branch_path.len();
+    if parent_len >= 64 {
+        return false;
+    }
+    let child_depth = parent_len + 1;
+    let Some(&tag) = child.first() else {
+        return false;
+    };
+    match tag {
+        0 => child.len() == 1,
+        1 => {
+            if child.len() < 35 {
+                return false;
+            }
+            let rlp_len = u16::from_le_bytes([child[33], child[34]]) as usize;
+            if 35 + rlp_len != child.len() {
+                return false;
+            }
+            let key_bytes: [u8; 32] = child[1..33].try_into().unwrap();
+            packed_key_matches_child_prefix(&key_bytes, parent_branch_path, nib)
+        }
+        2 | 3 | 6 => {
+            if child.len() < 3 {
+                return false;
+            }
+            let plen = child[1] as usize;
+            if plen < child_depth || plen > 64 {
+                return false;
+            }
+            let pbytes = plen.div_ceil(2);
+            let ref_off = 2 + pbytes;
+            if child.len() < ref_off + 1 {
+                return false;
+            }
+            if (plen & 1) == 1 && (child[ref_off - 1] & 0x0f) != 0 {
+                return false;
+            }
+            if !packed_prefix_matches_child_prefix(&child[2..ref_off], parent_branch_path, nib) {
+                return false;
+            }
+            let rtag = child[ref_off];
+            let end = if rtag == 0 {
+                ref_off + 33
+            } else if rtag <= 31 {
+                ref_off + 1 + rtag as usize
+            } else {
+                return false;
+            };
+            end == child.len()
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn packed_prefix_matches_child_prefix(
+    child_packed: &[u8],
+    branch_path: &CompactPath,
+    nib: u8,
+) -> bool {
+    let plen = branch_path.len();
+    let full_bytes = plen / 2;
+    let bp = branch_path.packed_bytes();
+    if child_packed.len() <= full_bytes || child_packed[..full_bytes] != bp[..full_bytes] {
+        return false;
+    }
+    if (plen & 1) == 1 {
+        let expected_byte = (bp[full_bytes] & 0xf0) | (nib & 0x0f);
+        child_packed[full_bytes] == expected_byte
+    } else {
+        (child_packed[full_bytes] >> 4) == nib
+    }
+}
+
+#[inline]
+fn packed_key_matches_child_prefix(key_bytes: &[u8; 32], branch_path: &CompactPath, nib: u8) -> bool {
+    let plen = branch_path.len();
+    let full_bytes = plen / 2;
+    let bp = branch_path.packed_bytes();
+    if key_bytes[..full_bytes] != bp[..full_bytes] {
+        return false;
+    }
+    if (plen & 1) == 1 {
+        // High nibble of byte `full_bytes` is the last nibble of `branch_path`; low nibble is `nib`.
+        let expected_byte = (bp[full_bytes] & 0xf0) | (nib & 0x0f);
+        key_bytes[full_bytes] == expected_byte
+    } else {
+        // High nibble of byte `full_bytes` is `nib`.
+        (key_bytes[full_bytes] >> 4) == nib
+    }
+}
+
+#[inline]
+pub(crate) fn flat_account_rlp_matches(flat_acct_val: &[u8], expected_rlp: &[u8]) -> bool {
+    let Ok((row, _)) = FlatAccountRow::decode_for_format(flat_acct_val, true) else {
+        return false;
+    };
+    let mut rlp_buf = [0u8; 112];
+    row.account.encode_rlp_stack(&mut rlp_buf) == expected_rlp
+}
+
+/// Extract qualifying canonical `ctag = 3` `SingleLeaf` children from a `wire tag 5`
+/// `StateMerkleAnchor` for O(1) incremental `DataV5` size tracking in `bulk.rs::LeafBuffer`.
+/// Returns `true` iff all qualifying `SingleLeaf` RLPs fit in the `112`-byte stack buffer.
+pub(crate) fn extract_state_anchor_single_leaves(
+    anchor_key: DbKey,
+    raw: &[u8],
+    out: &mut Vec<([u8; 32], usize, [u8; 112], u8)>,
+) -> bool {
+    out.clear();
+    let Some((branch_path, mut pos)) = parse_split16_v4_header(raw) else {
+        return true;
+    };
+    // Exact structural agreement with `v5_plan_state_anchor_local_refs` & `validate_v5_local_ref_anchor`:
+    // require `branch_path == anchor_key.path` and valid compact child wire encoding!
+    if branch_path.len() != anchor_key.path.len()
+        || cmp_packed_nibbles_common(
+            branch_path.packed_bytes(),
+            anchor_key.path.packed_bytes(),
+            branch_path.len(),
+        ) != Ordering::Equal
+    {
+        return true;
+    }
+    let child_depth = branch_path.len() + 1;
+    for nib in 0..16u8 {
+        if pos >= raw.len() {
+            out.clear();
+            return true;
+        }
+        match raw[pos] {
+            0 => pos += 1,
+            1 | 2 | 4 => {
+                if pos + 33 > raw.len() {
+                    out.clear();
+                    return true;
+                }
+                pos += 33;
+            }
+            3 => {
+                if pos + 3 > raw.len() {
+                    out.clear();
+                    return true;
+                }
+                let clen = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+                let end = pos + 3 + clen;
+                if end > raw.len() {
+                    out.clear();
+                    return true;
+                }
+                let child_slice = &raw[pos + 3..end];
+                if !validate_compact_child_wire(child_slice, &branch_path, nib) {
+                    out.clear();
+                    return true;
+                }
+                if child_slice.len() >= 35 && child_slice[0] == 1 && clen + 3 > 35 {
+                    let rlp_len = u16::from_le_bytes([child_slice[33], child_slice[34]]) as usize;
+                    if 35 + rlp_len == child_slice.len()
+                        && leaf_rlp_encoded_len(child_depth, rlp_len) >= 32
+                    {
+                        let key_bytes: [u8; 32] = child_slice[1..33].try_into().unwrap();
+                        if packed_key_matches_child_prefix(&key_bytes, &branch_path, nib) {
+                            if rlp_len > 112 {
+                                out.clear();
+                                return false;
+                            }
+                            let mut rlp_buf = [0u8; 112];
+                            rlp_buf[..rlp_len].copy_from_slice(&child_slice[35..]);
+                            out.push((key_bytes, (clen + 3) - 35, rlp_buf, rlp_len as u8));
+                        }
+                    }
+                }
+                pos = end;
+            }
+            _ => {
+                out.clear();
+                return false;
+            }
+        }
+    }
+    if pos != raw.len() {
+        out.clear();
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+enum AnchorChildPlan {
+    Copy {
+        src_start: usize,
+        src_end: usize,
+    },
+    CompressFromSingleLeaf {
+        target_slot_idx: u16,
+        key_off: usize,
+        rlp_off: usize,
+        rlp_len: usize,
+    },
+    CompressFromStaging {
+        target_slot_idx: u16,
+        key_off: usize,
+        hash_off: usize,
+    },
+    UnresolvedStaging,
+}
+
+struct AnchorLocalPlan {
+    header_len: usize,
+    child_depth: usize,
+    encoded_len: usize,
+    any_local: bool,
+    has_unresolved_staging: bool,
+    children: [AnchorChildPlan; 16],
+}
+
+/// Analyze a `KeyTag::StateMerkleAnchor` (`wire tag 5` `SplitBranch16`) at `anchor_idx` against
+/// subsequent entries on the same `DataV5` page, planning 35-byte page-local singleton references
+/// (`ctag = 5`) for every `SingleLeaf` (`ctag = 3`) or staging `HashedSingleLeaf` (`ctag = 6`)
+/// whose matching `FlatAccount` row resides on the exact same page!
+fn v5_plan_state_anchor_local_refs<'a, F>(
+    anchor_idx: usize,
+    anchor_key: DbKey,
+    raw: &[u8],
+    count: usize,
+    get_entry: &F,
+) -> Option<AnchorLocalPlan>
+where
+    F: Fn(usize) -> (DbKey, &'a [u8]),
+{
+    if anchor_key.tag != KeyTag::StateMerkleAnchor {
+        return None;
+    }
+    let (branch_path, children_off) = parse_split16_v4_header(raw)?;
+    let plen = branch_path.len();
+    // Exact structural agreement with `validate_v5_local_ref_anchor`: `branch_path` MUST equal
+    // `anchor_key.path` so child nibbles are unambiguously indexed at `anchor_key.path.len()`.
+    if plen != anchor_key.path.len()
+        || cmp_packed_nibbles_common(branch_path.packed_bytes(), anchor_key.path.packed_bytes(), plen)
+            != Ordering::Equal
+    {
+        return None;
+    }
+    let child_depth = plen + 1;
+    let mut pos = children_off;
+    let mut scan_idx = anchor_idx + 1;
+    let mut encoded_len = children_off;
+    let mut any_local = false;
+    let mut has_unresolved_staging = false;
+    let mut children = [AnchorChildPlan::Copy {
+        src_start: 0,
+        src_end: 0,
+    }; 16];
+
+    for (nib_usize, slot_plan) in children.iter_mut().enumerate() {
+        if pos >= raw.len() {
+            return None;
+        }
+        let nib = nib_usize as u8;
+        let ctag = raw[pos];
+        match ctag {
+            0 => {
+                *slot_plan = AnchorChildPlan::Copy {
+                    src_start: pos,
+                    src_end: pos + 1,
+                };
+                pos += 1;
+                encoded_len += 1;
+            }
+            1 | 2 | 4 => {
+                if pos + 33 > raw.len() {
+                    return None;
+                }
+                *slot_plan = AnchorChildPlan::Copy {
+                    src_start: pos,
+                    src_end: pos + 33,
+                };
+                pos += 33;
+                encoded_len += 33;
+            }
+            3 => {
+                if pos + 3 > raw.len() {
+                    return None;
+                }
+                let clen = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+                let end = pos + 3 + clen;
+                if end > raw.len() {
+                    return None;
+                }
+                let child_slice = &raw[pos + 3..end];
+                if !validate_compact_child_wire(child_slice, &branch_path, nib) {
+                    return None;
+                }
+                let mut compressed = false;
+                if child_slice.len() >= 35
+                    && child_slice[0] == 1
+                    && clen + 3 > 35
+                {
+                    let rlp_len = u16::from_le_bytes([child_slice[33], child_slice[34]]) as usize;
+                    if 35 + rlp_len == child_slice.len()
+                        && leaf_rlp_encoded_len(child_depth, rlp_len) >= 32
+                    {
+                        let key_bytes: [u8; 32] = child_slice[1..33].try_into().unwrap();
+                        if packed_key_matches_child_prefix(&key_bytes, &branch_path, nib) {
+                            while scan_idx < count {
+                                let (sk, _) = get_entry(scan_idx);
+                                if cmp_dbkey_to_flat_account(&sk, &key_bytes) == Ordering::Less {
+                                    scan_idx += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if scan_idx < count && scan_idx <= u16::MAX as usize {
+                                let (sk, sv) = get_entry(scan_idx);
+                                if sk.tag == KeyTag::FlatAccount
+                                    && sk.path.packed_bytes()[..32] == key_bytes
+                                    && flat_account_rlp_matches(sv, &child_slice[35..])
+                                {
+                                    *slot_plan = AnchorChildPlan::CompressFromSingleLeaf {
+                                        target_slot_idx: scan_idx as u16,
+                                        key_off: pos + 4,
+                                        rlp_off: pos + 38,
+                                        rlp_len,
+                                    };
+                                    encoded_len += 35;
+                                    any_local = true;
+                                    compressed = true;
+                                    scan_idx += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !compressed {
+                    *slot_plan = AnchorChildPlan::Copy {
+                        src_start: pos,
+                        src_end: end,
+                    };
+                    encoded_len += 3 + clen;
+                }
+                pos = end;
+            }
+            SPLIT16_CTAG_STAGING_SINGLETON => {
+                if pos + 65 > raw.len() {
+                    return None;
+                }
+                let key_bytes: [u8; 32] = raw[pos + 1..pos + 33].try_into().unwrap();
+                let mut matched_slot: Option<u16> = None;
+                if packed_key_matches_child_prefix(&key_bytes, &branch_path, nib) {
+                    while scan_idx < count {
+                        let (sk, _) = get_entry(scan_idx);
+                        if cmp_dbkey_to_flat_account(&sk, &key_bytes) == Ordering::Less {
+                            scan_idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if scan_idx < count && scan_idx <= u16::MAX as usize {
+                        let (sk, sv) = get_entry(scan_idx);
+                        if sk.tag == KeyTag::FlatAccount
+                            && sk.path.packed_bytes()[..32] == key_bytes
+                            && FlatAccountRow::decode_for_format(sv, true).is_ok()
+                        {
+                            matched_slot = Some(scan_idx as u16);
+                            scan_idx += 1;
+                        }
+                    }
+                }
+                if let Some(slot_idx) = matched_slot {
+                    *slot_plan = AnchorChildPlan::CompressFromStaging {
+                        target_slot_idx: slot_idx,
+                        key_off: pos + 1,
+                        hash_off: pos + 33,
+                    };
+                    encoded_len += 35;
+                    any_local = true;
+                } else {
+                    *slot_plan = AnchorChildPlan::UnresolvedStaging;
+                    // Conservative worst-case account `SingleLeaf` (`3 + 35 + 110 = 148 B`) so
+                    // split sizing never underestimates before `materialize_offpage_staging_anchor`.
+                    encoded_len += 148;
+                    has_unresolved_staging = true;
+                }
+                pos += 65;
+            }
+            _ => return None,
+        }
+    }
+    if pos != raw.len() {
+        return None;
+    }
+    Some(AnchorLocalPlan {
+        header_len: children_off,
+        child_depth,
+        encoded_len,
+        any_local,
+        has_unresolved_staging,
+        children,
+    })
+}
+
+/// Fast O(1) check whether an encoded `StateMerkleAnchor` buffer contains any internal staging
+/// `ctag = 6` (`HashedSingleLeaf`) children.
+#[inline]
+pub(crate) fn anchor_has_staging_refs(raw: &[u8]) -> bool {
+    let Some((_, mut pos)) = parse_split16_v4_header(raw) else {
+        return false;
+    };
+    for _ in 0..16 {
+        if pos >= raw.len() {
+            return false;
+        }
+        match raw[pos] {
+            0 => pos += 1,
+            1 | 2 | 4 => pos += 33,
+            3 => {
+                if pos + 3 > raw.len() {
+                    return false;
+                }
+                let clen = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+                pos += 3 + clen;
+            }
+            SPLIT16_CTAG_STAGING_SINGLETON => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Materialize ONLY off-page `ctag = 6` (`HashedSingleLeaf`) children in a staged
+/// `StateMerkleAnchor` buffer into canonical `ctag = 3` (`SingleLeaf`), leaving on-page `ctag = 6`
+/// children untouched so `encode_data_v5_page` writes 35-byte `ctag = 5` refs with ZERO Keccak!
+///
+/// Returns `Ok(None)` with ZERO allocations when all `ctag = 6` children are already on-page.
+pub(crate) fn materialize_offpage_staging_anchor<H, R, E>(
+    raw: &[u8],
+    mut has_on_page: H,
+    mut resolve_acct_bytes: R,
+) -> Result<Option<Vec<u8>>, E>
+where
+    H: FnMut(&[u8; 32]) -> bool,
+    R: FnMut(&[u8; 32]) -> Result<Option<Vec<u8>>, E>,
+{
+    let Some((_, children_off)) = parse_split16_v4_header(raw) else {
+        return Ok(None);
+    };
+    // First pass: check if ANY `ctag = 6` child is off-page (0 allocs in the ~99.5% common case!).
+    let mut pos = children_off;
+    let mut any_offpage = false;
+    for _ in 0..16 {
+        if pos >= raw.len() {
+            return Ok(None);
+        }
+        match raw[pos] {
+            0 => pos += 1,
+            1 | 2 | 4 => pos += 33,
+            3 => {
+                if pos + 3 > raw.len() {
+                    return Ok(None);
+                }
+                let clen = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+                pos += 3 + clen;
+            }
+            SPLIT16_CTAG_STAGING_SINGLETON => {
+                if pos + 65 > raw.len() {
+                    return Ok(None);
+                }
+                let key_bytes: [u8; 32] = raw[pos + 1..pos + 33].try_into().unwrap();
+                if !has_on_page(&key_bytes) {
+                    any_offpage = true;
+                }
+                pos += 65;
+            }
+            _ => return Ok(None),
+        }
+    }
+    if !any_offpage || pos != raw.len() {
+        return Ok(None);
+    }
+
+    // Second pass: rebuild buffer materializing ONLY off-page `ctag = 6` children to `ctag = 3`.
+    let mut out = Vec::with_capacity(raw.len() + 256);
+    out.extend_from_slice(&raw[..children_off]);
+    let mut pos = children_off;
+    for _ in 0..16 {
+        match raw[pos] {
+            0 => {
+                out.push(0);
+                pos += 1;
+            }
+            1 | 2 | 4 => {
+                out.extend_from_slice(&raw[pos..pos + 33]);
+                pos += 33;
+            }
+            3 => {
+                let clen = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+                let end = pos + 3 + clen;
+                out.extend_from_slice(&raw[pos..end]);
+                pos = end;
+            }
+            SPLIT16_CTAG_STAGING_SINGLETON => {
+                let key_bytes: [u8; 32] = raw[pos + 1..pos + 33].try_into().unwrap();
+                if has_on_page(&key_bytes) {
+                    out.extend_from_slice(&raw[pos..pos + 65]);
+                } else if let Some(acct_bytes) = resolve_acct_bytes(&key_bytes)?
+                    && let Ok((row, _)) = FlatAccountRow::decode_for_format(&acct_bytes, true)
+                {
+                    let mut rlp_buf = [0u8; 112];
+                    let rlp = row.account.encode_rlp_stack(&mut rlp_buf);
+                    let enc_len = 35 + rlp.len();
+                    out.push(3u8);
+                    out.extend_from_slice(&(enc_len as u16).to_le_bytes());
+                    out.push(1u8);
+                    out.extend_from_slice(&key_bytes);
+                    out.extend_from_slice(&(rlp.len() as u16).to_le_bytes());
+                    out.extend_from_slice(rlp);
+                } else {
+                    // Preserve staging bytes so `encode_data_v5_page` fails closed if still missing.
+                    out.extend_from_slice(&raw[pos..pos + 65]);
+                }
+                pos += 65;
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Encode a `StateMerkleAnchor` using an [`AnchorLocalPlan`] into `dst` (must have exact length
+/// `plan.encoded_len`), using ONE SIMD `keccak256_batch` call for all `CompressFromSingleLeaf`
+/// children and ZERO Keccak for `CompressFromStaging` children!
+fn encode_v5_state_anchor_with_plan(
+    raw: &[u8],
+    plan: &AnchorLocalPlan,
+    entries: &[(DbKey, &[u8])],
+    dst: &mut [u8],
+) {
+    debug_assert!(!plan.has_unresolved_staging);
+    debug_assert_eq!(dst.len(), plan.encoded_len);
+
+    // Batch-hash all `CompressFromSingleLeaf` children in one SIMD `keccak256_batch` call.
+    let mut slabs = [[0u8; 160]; 16];
+    let mut heap_slabs: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut pending_meta: [(usize, usize, usize); 16] = [(0, 0, 0); 16];
+    let mut pending_len = 0usize;
+    let mut computed_hashes = [H256::ZERO; 16];
+
+    for (i, ch) in plan.children.iter().enumerate() {
+        if let AnchorChildPlan::CompressFromSingleLeaf {
+            key_off,
+            rlp_off,
+            rlp_len,
+            ..
+        } = *ch
+        {
+            let key_bytes: [u8; 32] = raw[key_off..key_off + 32].try_into().unwrap();
+            let val_rlp = &raw[rlp_off..rlp_off + rlp_len];
+            if rlp_len <= 112 {
+                let (start, end) = encode_leaf_rlp_from_packed_key(
+                    &key_bytes,
+                    plan.child_depth,
+                    val_rlp,
+                    &mut slabs[pending_len],
+                );
+                pending_meta[pending_len] = (i, start, end);
+                pending_len += 1;
+            } else {
+                let mut big = vec![0u8; rlp_len + 64];
+                let (start, end) = encode_leaf_rlp_from_packed_key(
+                    &key_bytes,
+                    plan.child_depth,
+                    val_rlp,
+                    &mut big,
+                );
+                heap_slabs.push((i, big[start..end].to_vec()));
+            }
+        }
+    }
+    if pending_len > 0 {
+        let mut refs: [&[u8]; 16] = [&[]; 16];
+        let mut hashes = [H256::ZERO; 16];
+        for idx in 0..pending_len {
+            let (_, start, end) = pending_meta[idx];
+            refs[idx] = &slabs[idx][start..end];
+        }
+        keccak256_batch(&refs[..pending_len], &mut hashes[..pending_len]);
+        for idx in 0..pending_len {
+            let (child_i, _, _) = pending_meta[idx];
+            computed_hashes[child_i] = hashes[idx];
+        }
+    }
+    for (child_i, rlp) in heap_slabs {
+        computed_hashes[child_i] = crate::key::keccak256(&rlp);
+    }
+
+    dst[..plan.header_len].copy_from_slice(&raw[..plan.header_len]);
+    let mut out_pos = plan.header_len;
+    for (i, ch) in plan.children.iter().enumerate() {
+        match *ch {
+            AnchorChildPlan::Copy { src_start, src_end } => {
+                let len = src_end - src_start;
+                dst[out_pos..out_pos + len].copy_from_slice(&raw[src_start..src_end]);
+                out_pos += len;
+            }
+            AnchorChildPlan::CompressFromSingleLeaf {
+                target_slot_idx, ..
+            } => {
+                dst[out_pos] = SPLIT16_CTAG_LOCAL_SINGLETON;
+                dst[out_pos + 1..out_pos + 3].copy_from_slice(&target_slot_idx.to_le_bytes());
+                dst[out_pos + 3..out_pos + 35].copy_from_slice(computed_hashes[i].as_bytes());
+                out_pos += 35;
+            }
+            AnchorChildPlan::CompressFromStaging {
+                target_slot_idx,
+                key_off,
+                hash_off,
+            } => {
+                #[cfg(debug_assertions)]
+                {
+                    let key_bytes: [u8; 32] = raw[key_off..key_off + 32].try_into().unwrap();
+                    let (row, _) = FlatAccountRow::decode_for_format(
+                        entries[target_slot_idx as usize].1,
+                        true,
+                    )
+                    .expect("debug check staging FlatAccountRow");
+                    let mut rlp_buf = [0u8; 112];
+                    let rlp = row.account.encode_rlp_stack(&mut rlp_buf);
+                    let mut leaf_buf = [0u8; 160];
+                    let (s, e) = encode_leaf_rlp_from_packed_key(
+                        &key_bytes,
+                        plan.child_depth,
+                        rlp,
+                        &mut leaf_buf,
+                    );
+                    let expected_h = crate::key::keccak256(&leaf_buf[s..e]);
+                    debug_assert_eq!(
+                        &raw[hash_off..hash_off + 32],
+                        expected_h.as_bytes(),
+                        "staging HashedSingleLeaf hash MUST match co-located FlatAccount RLP"
+                    );
+                }
+                let _ = (key_off, entries);
+                dst[out_pos] = SPLIT16_CTAG_LOCAL_SINGLETON;
+                dst[out_pos + 1..out_pos + 3].copy_from_slice(&target_slot_idx.to_le_bytes());
+                dst[out_pos + 3..out_pos + 35].copy_from_slice(&raw[hash_off..hash_off + 32]);
+                out_pos += 35;
+            }
+            AnchorChildPlan::UnresolvedStaging => {
+                unreachable!("unresolved staging ref rejected before encode")
+            }
+        }
+    }
+    debug_assert_eq!(out_pos, dst.len());
 }
 
 /// Write a `DataV5` value into `dst` (must have exact length `v5_encoded_value_meta(tag, val).1`).
@@ -1614,6 +2620,253 @@ fn decode_v5_value_into(tag: KeyTag, meta: u8, raw: &[u8], buf: &mut [u8; 96]) -
     }
 }
 
+/// Compute `(val_meta_byte, tz_count, encoded_val_col_bytes)` for a canonical `FlatStorageRow`
+/// big-endian U256 payload (`1..=32` bytes, `payload[0] != 0`) inside a Format v6 Columnar
+/// Single-Owner Storage Leaf (`Mode 1: VarVal`).
+#[inline]
+pub(crate) fn columnar_var_val_meta_and_len(payload: &[u8]) -> (u8, usize, usize) {
+    let plen = payload.len();
+    let mut tz = 0usize;
+    while tz + 1 < plen && payload[plen - 1 - tz] == 0 {
+        tz += 1;
+    }
+    if tz >= 2 && payload[plen - 1 - tz] != 0 {
+        let body_len = plen - tz;
+        (COL_VAL_META_TZ_FLAG | (body_len as u8), tz, 1 + body_len)
+    } else {
+        (plen as u8, 0, plen)
+    }
+}
+
+/// Exact columnar variable-width value column byte count for a canonical `FlatStorageRow` payload
+/// (used by `bulk.rs::LeafBuffer` O(1) incremental sizing).
+#[inline]
+pub(crate) fn columnar_var_val_encoded_len(payload: &[u8]) -> usize {
+    columnar_var_val_meta_and_len(payload).2
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ColumnarPlan {
+    prefix_bytes: usize,
+    key_stride: usize,
+    storage_gen: u64,
+    gen_hdr_bytes: usize,
+    val_stride: u8,
+    keys_start: usize,
+    lo: usize,
+    val_bytes: usize,
+    total_bytes: usize,
+}
+
+/// Returns `true` iff `entries` qualifies for Format v6's Columnar Fixed-Stride Single-Owner
+/// Storage Leaf encoding (guarantees strict monotonicity of `l_sz(split)` for `split >= 2` and
+/// `r_sz(split)` for `split <= n - 2` in `tree.rs::find_best_data_split`).
+#[inline]
+pub(crate) fn is_columnar_storage_eligible(entries: &[(DbKey, Vec<u8>)]) -> bool {
+    let get_entry = |i: usize| (entries[i].0, entries[i].1.as_slice());
+    columnar_storage_plan(entries.len(), &get_entry).is_some()
+}
+
+/// Analyze whether a sorted leaf entry sequence qualifies for Format v6's **Columnar Fixed-Stride
+/// Single-Owner Storage Leaf** sub-layout (`n >= 2`, all `KeyTag::FlatStorage`, identical 32-byte
+/// `owner_hash`, uniform `storage_generation`, all canonical `FlatStorageRow` payloads), choosing
+/// the strictly tighter of Mode 0 (`FixedVal`, `0 B/entry` meta) vs Mode 1 (`VarVal`, `1 B/entry`
+/// meta + 32-entry `u16` checkpoints).
+///
+/// Rejects non-storage / mixed-owner / `n < 2` pages in O(1) (~3 instructions).
+fn columnar_storage_plan<'a, F>(count: usize, get_entry: &F) -> Option<ColumnarPlan>
+where
+    F: Fn(usize) -> (DbKey, &'a [u8]),
+{
+    if count < 2 {
+        return None;
+    }
+    let (first_k, first_v) = get_entry(0);
+    if first_k.tag != KeyTag::FlatStorage
+        || first_k.path.len() != 128
+        || !(9..=40).contains(&first_v.len())
+        || first_v[8] == 0
+    {
+        return None;
+    }
+    let (last_k, _) = get_entry(count - 1);
+    if last_k.tag != KeyTag::FlatStorage || last_k.path.len() != 128 {
+        return None;
+    }
+    let first_bytes = first_k.path.packed_bytes();
+    let last_bytes = last_k.path.packed_bytes();
+    if first_bytes[0..32] != last_bytes[0..32] {
+        return None;
+    }
+    let mut prefix_bytes = 32usize;
+    while prefix_bytes < 64 && first_bytes[prefix_bytes] == last_bytes[prefix_bytes] {
+        prefix_bytes += 1;
+    }
+    if prefix_bytes == 64 {
+        return None;
+    }
+    let key_stride = 64 - prefix_bytes;
+    let storage_gen = u64::from_le_bytes(first_v[0..8].try_into().unwrap());
+    let mut fixed_len: Option<u8> = Some((first_v.len() - 8) as u8);
+    let mut raw_val_total = 0usize;
+    let mut var_val_total = 0usize;
+
+    for i in 0..count {
+        let (k, v) = get_entry(i);
+        if k.tag != KeyTag::FlatStorage
+            || k.path.len() != 128
+            || !(9..=40).contains(&v.len())
+            || v[8] == 0
+        {
+            return None;
+        }
+        if i > 0 && k.path.packed_bytes()[0..32] != first_bytes[0..32] {
+            return None;
+        }
+        let sgen = u64::from_le_bytes(v[0..8].try_into().unwrap());
+        if sgen != storage_gen {
+            return None;
+        }
+        let payload = &v[8..];
+        let plen = payload.len();
+        raw_val_total += plen;
+        if fixed_len != Some(plen as u8) {
+            fixed_len = None;
+        }
+        var_val_total += columnar_var_val_encoded_len(payload);
+    }
+
+    let gen_hdr_bytes = if storage_gen == 1 {
+        0
+    } else {
+        varint_u64_len(storage_gen)
+    };
+    let keys_start = ORDINARY_HEADER_LEN + prefix_bytes + 2 + gen_hdr_bytes;
+    let keys_end = keys_start + count * key_stride;
+    let mode0_total = if fixed_len.is_some() {
+        keys_end + raw_val_total
+    } else {
+        usize::MAX
+    };
+    let num_ckpts = (count - 1) >> COL_VAL_CKPT_SHIFT;
+    let mode1_lo = keys_end + count + num_ckpts * 2;
+    let mode1_total = mode1_lo + var_val_total;
+
+    let (val_stride, lo, val_bytes, total_bytes) = if let Some(fl) = fixed_len
+        && mode0_total <= mode1_total
+    {
+        (fl, keys_end, raw_val_total, mode0_total)
+    } else {
+        (0u8, mode1_lo, var_val_total, mode1_total)
+    };
+
+    Some(ColumnarPlan {
+        prefix_bytes,
+        key_stride,
+        storage_gen,
+        gen_hdr_bytes,
+        val_stride,
+        keys_start,
+        lo,
+        val_bytes,
+        total_bytes,
+    })
+}
+
+/// Zero-allocation encoder for a Format v6 Columnar Fixed-Stride Single-Owner Storage Leaf.
+///
+/// Layout (`PageKind::DataV5`, `layout_version == 1`, `owner_count == 0xFF`):
+/// - `[0..64)`: `OrdinaryHeader` (`prefix_nibbles` even in `64..=126`, `entry_count >= 2`)
+/// - `[64..prefix_end)`: byte-aligned `[owner_hash: 32B][common_slot_prefix: 0..=31B]`
+/// - `[prefix_end]`: `0xFF` (`DATA_V5_OWNER_COUNT_COLUMNAR`)
+/// - `[prefix_end + 1]`: `col_flags` (`bits 0..=5`: `val_stride` `0`=VarVal / `1..=32`=FixedVal; `bit 6`: `gen_varint`; `bit 7`: `0`)
+/// - `[prefix_end + 2..keys_start)`: optional canonical LEB128 `storage_generation` (`!= 1`)
+/// - `[keys_start..keys_end)`: `n * key_stride` contiguous sorted slot suffixes
+/// - `[keys_end..lo)`: empty (`Mode 0`), or `[val_meta: n B][val_ckpts: ((n-1)/32) * 2 B]` (`Mode 1`)
+/// - `[lo..hi)`: zero-padded free space
+/// - `[hi..4096)`: contiguous value column (`Mode 0`: `n * val_stride` B; `Mode 1`: packed values)
+fn encode_columnar_storage_page(
+    own_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+    plan: ColumnarPlan,
+) -> Result<AlignedPage, PageError> {
+    if plan.total_bytes > PAGE_SIZE {
+        return Err(PageError::PageOverflow {
+            needed: plan.total_bytes,
+        });
+    }
+    let n = entries.len();
+    let mut page = AlignedPage::zeroed();
+    let b = &mut page.0;
+    let prefix_end = ORDINARY_HEADER_LEN + plan.prefix_bytes;
+    b[ORDINARY_HEADER_LEN..prefix_end]
+        .copy_from_slice(&entries[0].0.path.packed_bytes()[..plan.prefix_bytes]);
+    b[prefix_end] = DATA_V5_OWNER_COUNT_COLUMNAR;
+    let mut col_flags = plan.val_stride;
+    if plan.storage_gen != 1 {
+        col_flags |= COL_FLAG_GEN_VARINT;
+    }
+    b[prefix_end + 1] = col_flags;
+    if plan.storage_gen != 1 {
+        let written = encode_varint_u64(plan.storage_gen, &mut b[prefix_end + 2..]);
+        debug_assert_eq!(written, plan.gen_hdr_bytes);
+    }
+
+    let mut k_pos = plan.keys_start;
+    for (k, _) in entries {
+        b[k_pos..k_pos + plan.key_stride]
+            .copy_from_slice(&k.path.packed_bytes()[plan.prefix_bytes..64]);
+        k_pos += plan.key_stride;
+    }
+    let keys_end = k_pos;
+
+    let hi = PAGE_SIZE - plan.val_bytes;
+    let mut v_pos = hi;
+    if plan.val_stride > 0 {
+        let vs = plan.val_stride as usize;
+        for (_, v) in entries {
+            b[v_pos..v_pos + vs].copy_from_slice(&v[8..]);
+            v_pos += vs;
+        }
+    } else {
+        let meta_start = keys_end;
+        let ckpt_start = meta_start + n;
+        for (i, (_, v)) in entries.iter().enumerate() {
+            if i > 0 && (i & ((1usize << COL_VAL_CKPT_SHIFT) - 1)) == 0 {
+                let ckpt_idx = (i >> COL_VAL_CKPT_SHIFT) - 1;
+                let rel_off = (v_pos - hi) as u16;
+                let co = ckpt_start + ckpt_idx * 2;
+                b[co..co + 2].copy_from_slice(&rel_off.to_le_bytes());
+            }
+            let payload = &v[8..];
+            let (meta_byte, tz, enc_len) = columnar_var_val_meta_and_len(payload);
+            b[meta_start + i] = meta_byte;
+            if tz > 0 {
+                let body_len = payload.len() - tz;
+                b[v_pos] = tz as u8;
+                b[v_pos + 1..v_pos + 1 + body_len].copy_from_slice(&payload[..body_len]);
+            } else {
+                b[v_pos..v_pos + enc_len].copy_from_slice(payload);
+            }
+            v_pos += enc_len;
+        }
+    }
+    debug_assert_eq!(v_pos, PAGE_SIZE);
+
+    let header = OrdinaryHeader {
+        kind: PageKind::DataV5,
+        tree_level: 0,
+        prefix_nibbles: (plan.prefix_bytes * 2) as u8,
+        entry_count: n as u16,
+        lo: plan.lo as u16,
+        hi: hi as u16,
+        own_ref,
+        aux_ref: PageRef::NULL,
+    };
+    header.write_to(&mut page);
+    Ok(page)
+}
+
 /// Encode a sorted Format v5 prefix-compressed `DataV5` leaf page (`level 0`).
 ///
 /// Layout:
@@ -1628,6 +2881,15 @@ pub fn encode_data_v5_page(
     own_ref: PageRef,
     entries: &[(DbKey, &[u8])],
 ) -> Result<AlignedPage, PageError> {
+    encode_data_v5_page_inner(own_ref, entries, false, false)
+}
+
+fn encode_data_v5_page_inner(
+    own_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+    columnar_v6: bool,
+    allow_staging: bool,
+) -> Result<AlignedPage, PageError> {
     if own_ref.id < 2 {
         return Err(PageError::InvalidPageRef(own_ref));
     }
@@ -1638,6 +2900,13 @@ pub fn encode_data_v5_page(
     }
     for (k, _) in entries {
         k.validate_data_key()?;
+    }
+
+    if columnar_v6 {
+        let get_entry = |idx: usize| entries[idx];
+        if let Some(plan) = columnar_storage_plan(entries.len(), &get_entry) {
+            return encode_columnar_storage_page(own_ref, entries, plan);
+        }
     }
 
     let n = entries.len();
@@ -1693,16 +2962,59 @@ pub fn encode_data_v5_page(
     let lo = dir_start + n * DATA_V5_SLOT_BYTES;
 
     let mut total_cells = 0usize;
-    let mut val_plans: Vec<(u8, usize)> = Vec::with_capacity(n);
+    // Compact per-entry plan (`16 B`/entry vs `560 B`/entry inline `Option<AnchorLocalPlan>`):
+    // `plan_idx == u16::MAX` means no local-ref plan; `anchor_plans` stays empty (0 B alloc!) on
+    // pure flat pages and holds only 1–2 entries on co-located state pages.
+    let mut val_plans: Vec<(u8, usize, u16)> = Vec::with_capacity(n);
+    let mut anchor_plans: Vec<AnchorLocalPlan> = Vec::new();
+    let get_entry = |idx: usize| entries[idx];
     for (idx, (k, v)) in entries.iter().enumerate() {
         let key_cell_bytes = if entry_owner_idx[idx].is_some() {
             if k.tag == KeyTag::FlatAccount { 0 } else { 32 }
         } else {
             (k.path.len() - prefix_len).div_ceil(2)
         };
-        let plan = v5_encoded_value_meta(k.tag, v);
-        val_plans.push(plan);
-        total_cells += key_cell_bytes + plan.1;
+        if k.tag == KeyTag::StateMerkleAnchor {
+            let valid_w5 = CompactPath::from_nibble_path(&k.path)
+                .is_ok_and(|ap| validate_split16_v5_wire_input(&ap, v, allow_staging));
+            if !valid_w5 {
+                return Err(PageError::InvalidCellLayout {
+                    index: idx,
+                    offset: 0,
+                    len: v.len().min(u16::MAX as usize) as u16,
+                });
+            }
+            if let Some(plan) = v5_plan_state_anchor_local_refs(idx, *k, v, n, &get_entry) {
+                if plan.has_unresolved_staging {
+                    return Err(PageError::InvalidCellLayout {
+                        index: idx,
+                        offset: 0,
+                        len: v.len().min(u16::MAX as usize) as u16,
+                    });
+                }
+                if plan.any_local {
+                    let vlen = plan.encoded_len;
+                    let plan_idx = anchor_plans.len() as u16;
+                    anchor_plans.push(plan);
+                    val_plans.push((DATA_V5_FLAG_ANCHOR_LOCAL_REFS, vlen, plan_idx));
+                    total_cells += key_cell_bytes + vlen;
+                    continue;
+                }
+            }
+            if anchor_has_staging_refs(v) {
+                return Err(PageError::InvalidCellLayout {
+                    index: idx,
+                    offset: 0,
+                    len: v.len().min(u16::MAX as usize) as u16,
+                });
+            }
+            val_plans.push((0u8, v.len(), u16::MAX));
+            total_cells += key_cell_bytes + v.len();
+        } else {
+            let (vflags, vlen) = v5_encoded_value_meta(k.tag, v);
+            val_plans.push((vflags, vlen, u16::MAX));
+            total_cells += key_cell_bytes + vlen;
+        }
     }
     if lo + total_cells > PAGE_SIZE {
         return Err(PageError::PageOverflow {
@@ -1720,7 +3032,7 @@ pub fn encode_data_v5_page(
     }
 
     let mut cursor = PAGE_SIZE;
-    for (i, ((k, v), (vflags, vlen))) in entries.iter().zip(val_plans).enumerate() {
+    for (i, ((k, v), (vflags, vlen, plan_idx))) in entries.iter().zip(val_plans).enumerate() {
         let (aux_byte, owner_flag, key_cell_bytes) = if let Some(oidx) = entry_owner_idx[i] {
             let kbytes = if k.tag == KeyTag::FlatAccount { 0 } else { 32 };
             (oidx, DATA_V5_FLAG_OWNER_DICT, kbytes)
@@ -1745,12 +3057,21 @@ pub fn encode_data_v5_page(
             let suffix = k.path.slice(prefix_len, k.path.len());
             b[cursor..cursor + key_cell_bytes].copy_from_slice(suffix.packed_bytes());
         }
-        encode_v5_value_into(
-            k.tag,
-            v,
-            vflags,
-            &mut b[cursor + key_cell_bytes..cursor + cell_len],
-        );
+        if plan_idx != u16::MAX {
+            encode_v5_state_anchor_with_plan(
+                v,
+                &anchor_plans[plan_idx as usize],
+                entries,
+                &mut b[cursor + key_cell_bytes..cursor + cell_len],
+            );
+        } else {
+            encode_v5_value_into(
+                k.tag,
+                v,
+                vflags,
+                &mut b[cursor + key_cell_bytes..cursor + cell_len],
+            );
+        }
 
         let slot_off = dir_start + i * DATA_V5_SLOT_BYTES;
         b[slot_off..slot_off + 2].copy_from_slice(&(cursor as u16).to_le_bytes());
@@ -1882,7 +3203,18 @@ fn encode_kv_page(
     Ok(page)
 }
 
-/// Verified borrowed view over a `DataPage`, `DataV5`, `BranchPage`, or `BranchV3`.
+/// Compact metadata cached in [`KvPageView`] for Format v6 Columnar Fixed-Stride Single-Owner
+/// Storage Leaves (`PageKind::DataV5` with `owner_count == 0xFF`).
+#[derive(Clone, Copy, Debug)]
+struct ColumnarMeta {
+    keys_start: u16,
+    key_stride: u8,
+    val_stride: u8,
+    storage_gen: u64,
+}
+
+/// Verified borrowed view over a `DataPage`, `DataV5` (standard or v6 columnar storage),
+/// `BranchPage`, or `BranchV3`.
 #[derive(Clone, Debug)]
 pub struct KvPageView<'a> {
     pub header: OrdinaryHeader,
@@ -1892,6 +3224,16 @@ pub struct KvPageView<'a> {
     owner_count: u8,
     owner_dict_start: usize,
     owner_suffix_bytes: usize,
+    columnar: Option<ColumnarMeta>,
+}
+
+struct V5Layout {
+    prefix: NibblePath,
+    dir_start: usize,
+    owner_count: u8,
+    owner_dict_start: usize,
+    owner_suffix_bytes: usize,
+    columnar: Option<ColumnarMeta>,
 }
 
 impl<'a> KvPageView<'a> {
@@ -1899,13 +3241,46 @@ impl<'a> KvPageView<'a> {
     fn compute_v5_layout(
         page: &'a AlignedPage,
         header: &OrdinaryHeader,
-    ) -> Result<(NibblePath, usize, u8, usize, usize), PageError> {
+    ) -> Result<V5Layout, PageError> {
         let prefix_len = header.prefix_nibbles as usize;
         let prefix_bytes_len = prefix_len.div_ceil(2);
         let prefix_end = ORDINARY_HEADER_LEN + prefix_bytes_len;
         let prefix = NibblePath::from_packed_checked(&page.0[ORDINARY_HEADER_LEN..prefix_end], prefix_len)?;
         if header.kind == PageKind::DataV5 {
             let owner_count = page.0[prefix_end];
+            if owner_count == DATA_V5_OWNER_COUNT_COLUMNAR && prefix_len > 60 {
+                if !(64..=126).contains(&prefix_len) || (prefix_len & 1) != 0 {
+                    return Err(PageError::InvalidPrefixLen(header.prefix_nibbles));
+                }
+                let col_flags = page.0[prefix_end + 1];
+                let val_stride = col_flags & 0x3f;
+                let (storage_gen, keys_start) = if (col_flags & COL_FLAG_GEN_VARINT) == 0 {
+                    (1u64, prefix_end + 2)
+                } else {
+                    let (g, consumed) = decode_varint_u64(&page.0[prefix_end + 2..]).ok_or(
+                        PageError::InvalidCellLayout {
+                            index: 0,
+                            offset: (prefix_end + 2) as u16,
+                            len: 0,
+                        },
+                    )?;
+                    (g, prefix_end + 2 + consumed)
+                };
+                let col = ColumnarMeta {
+                    keys_start: keys_start as u16,
+                    key_stride: (64 - prefix_bytes_len) as u8,
+                    val_stride,
+                    storage_gen,
+                };
+                return Ok(V5Layout {
+                    prefix,
+                    dir_start: keys_start,
+                    owner_count: 0,
+                    owner_dict_start: 0,
+                    owner_suffix_bytes: 0,
+                    columnar: Some(col),
+                });
+            }
             let owner_dict_start = prefix_end + 1;
             let owner_suffix_bytes = if owner_count > 0 {
                 (64 - prefix_len).div_ceil(2)
@@ -1913,9 +3288,23 @@ impl<'a> KvPageView<'a> {
                 0
             };
             let dir_start = owner_dict_start + (owner_count as usize) * owner_suffix_bytes;
-            Ok((prefix, dir_start, owner_count, owner_dict_start, owner_suffix_bytes))
+            Ok(V5Layout {
+                prefix,
+                dir_start,
+                owner_count,
+                owner_dict_start,
+                owner_suffix_bytes,
+                columnar: None,
+            })
         } else {
-            Ok((prefix, prefix_end, 0, 0, 0))
+            Ok(V5Layout {
+                prefix,
+                dir_start: prefix_end,
+                owner_count: 0,
+                owner_dict_start: 0,
+                owner_suffix_bytes: 0,
+                columnar: None,
+            })
         }
     }
 
@@ -1924,16 +3313,262 @@ impl<'a> KvPageView<'a> {
     /// Avoids recomputing CRC32C and rescanning all `n` directory cells on every cache hit!
     pub fn from_verified_cached(page: &'a AlignedPage) -> Result<Self, PageError> {
         let header = OrdinaryHeader::decode_cached(page)?;
-        let (prefix, dir_start, owner_count, owner_dict_start, owner_suffix_bytes) =
-            Self::compute_v5_layout(page, &header)?;
+        let layout = Self::compute_v5_layout(page, &header)?;
+        Ok(Self {
+            header,
+            prefix: layout.prefix,
+            page,
+            dir_start: layout.dir_start,
+            owner_count: layout.owner_count,
+            owner_dict_start: layout.owner_dict_start,
+            owner_suffix_bytes: layout.owner_suffix_bytes,
+            columnar: layout.columnar,
+        })
+    }
+
+    /// Strict fail-closed validator & decoder for a Format v6 Columnar Fixed-Stride Single-Owner
+    /// Storage Leaf (`PageKind::DataV5`, `owner_count == 0xFF`).
+    fn decode_columnar_v6(
+        page: &'a AlignedPage,
+        header: OrdinaryHeader,
+        prefix: NibblePath,
+        prefix_len: usize,
+        prefix_end: usize,
+    ) -> Result<Self, PageError> {
+        let n = header.entry_count as usize;
+        if n < 2 {
+            return Err(PageError::InvalidDirectoryBounds {
+                lo: header.lo,
+                hi: header.hi,
+                expected_lo: prefix_end + 2,
+            });
+        }
+        if !(64..=126).contains(&prefix_len) || (prefix_len & 1) != 0 {
+            return Err(PageError::InvalidPrefixLen(header.prefix_nibbles));
+        }
+        let prefix_bytes = prefix_len >> 1; // 32..=63
+        let key_stride = 64 - prefix_bytes; // 1..=32
+        let b = &page.0;
+        let col_flags = b[prefix_end + 1];
+        if (col_flags & COL_FLAG_RESERVED) != 0 {
+            return Err(PageError::NonZeroPadding);
+        }
+        let val_stride = col_flags & 0x3f;
+        if val_stride > 32 {
+            return Err(PageError::InvalidCellLayout {
+                index: 0,
+                offset: (prefix_end + 1) as u16,
+                len: 1,
+            });
+        }
+        let (storage_gen, keys_start) = if (col_flags & COL_FLAG_GEN_VARINT) == 0 {
+            (1u64, prefix_end + 2)
+        } else {
+            let Some((g, consumed)) = decode_varint_u64(&b[prefix_end + 2..]) else {
+                return Err(PageError::InvalidCellLayout {
+                    index: 0,
+                    offset: (prefix_end + 2) as u16,
+                    len: 0,
+                });
+            };
+            if g == 1 {
+                return Err(PageError::InvalidCellLayout {
+                    index: 0,
+                    offset: (prefix_end + 2) as u16,
+                    len: consumed as u16,
+                });
+            }
+            (g, prefix_end + 2 + consumed)
+        };
+
+        let Some(keys_bytes) = n.checked_mul(key_stride) else {
+            return Err(PageError::InvalidDirectoryBounds {
+                lo: header.lo,
+                hi: header.hi,
+                expected_lo: PAGE_SIZE + 1,
+            });
+        };
+        let Some(keys_end) = keys_start.checked_add(keys_bytes) else {
+            return Err(PageError::InvalidDirectoryBounds {
+                lo: header.lo,
+                hi: header.hi,
+                expected_lo: PAGE_SIZE + 1,
+            });
+        };
+        let expected_lo = if val_stride > 0 {
+            keys_end
+        } else {
+            let num_ckpts = (n - 1) >> COL_VAL_CKPT_SHIFT;
+            let Some(lo_val) = keys_end
+                .checked_add(n)
+                .and_then(|x| x.checked_add(num_ckpts.saturating_mul(2)))
+            else {
+                return Err(PageError::InvalidDirectoryBounds {
+                    lo: header.lo,
+                    hi: header.hi,
+                    expected_lo: PAGE_SIZE + 1,
+                });
+            };
+            lo_val
+        };
+        if expected_lo > PAGE_SIZE
+            || header.lo as usize != expected_lo
+            || header.hi < header.lo
+            || header.hi as usize > PAGE_SIZE
+        {
+            return Err(PageError::InvalidDirectoryBounds {
+                lo: header.lo,
+                hi: header.hi,
+                expected_lo,
+            });
+        }
+        if b[header.lo as usize..header.hi as usize]
+            .iter()
+            .any(|&x| x != 0)
+        {
+            return Err(PageError::NonZeroPadding);
+        }
+
+        if key_stride >= 8 {
+            let mut prev_off = keys_start;
+            let mut prev_w0 = u64::from_be_bytes(b[prev_off..prev_off + 8].try_into().unwrap());
+            for i in 1..n {
+                let cur_off = prev_off + key_stride;
+                let cur_w0 = u64::from_be_bytes(b[cur_off..cur_off + 8].try_into().unwrap());
+                if prev_w0 > cur_w0
+                    || (prev_w0 == cur_w0
+                        && b[prev_off + 8..prev_off + key_stride]
+                            >= b[cur_off + 8..cur_off + key_stride])
+                {
+                    return Err(PageError::KeysOutOfOrder(i));
+                }
+                prev_off = cur_off;
+                prev_w0 = cur_w0;
+            }
+        } else {
+            let mut prev_off = keys_start;
+            for i in 1..n {
+                let cur_off = prev_off + key_stride;
+                if b[prev_off..prev_off + key_stride] >= b[cur_off..cur_off + key_stride] {
+                    return Err(PageError::KeysOutOfOrder(i));
+                }
+                prev_off = cur_off;
+            }
+        }
+        // Canonical maximal even byte prefix: first and last key suffixes MUST differ at byte 0.
+        if b[keys_start] == b[keys_start + (n - 1) * key_stride] {
+            return Err(PageError::InvalidPrefixLen(header.prefix_nibbles));
+        }
+
+        let hi = header.hi as usize;
+        let val_total = PAGE_SIZE - hi;
+        if val_stride > 0 {
+            let vs = val_stride as usize;
+            if n.checked_mul(vs) != Some(val_total) {
+                return Err(PageError::InvalidDirectoryBounds {
+                    lo: header.lo,
+                    hi: header.hi,
+                    expected_lo,
+                });
+            }
+            for i in 0..n {
+                let v_off = hi + i * vs;
+                if b[v_off] == 0 {
+                    return Err(PageError::InvalidCellLayout {
+                        index: i,
+                        offset: v_off as u16,
+                        len: vs as u16,
+                    });
+                }
+            }
+        } else {
+            let meta_start = keys_end;
+            let ckpt_start = meta_start + n;
+            let mut rel_off = 0usize;
+            for i in 0..n {
+                if i > 0 && (i & ((1usize << COL_VAL_CKPT_SHIFT) - 1)) == 0 {
+                    let ckpt_idx = (i >> COL_VAL_CKPT_SHIFT) - 1;
+                    let co = ckpt_start + ckpt_idx * 2;
+                    let stored = u16::from_le_bytes([b[co], b[co + 1]]) as usize;
+                    if stored != rel_off {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: co as u16,
+                            len: 2,
+                        });
+                    }
+                }
+                let m = b[meta_start + i];
+                if (m & COL_VAL_META_RESERVED) != 0 {
+                    return Err(PageError::NonZeroPadding);
+                }
+                let v_off = hi + rel_off;
+                if (m & COL_VAL_META_TZ_FLAG) == 0 {
+                    let vlen = m as usize;
+                    if vlen == 0
+                        || vlen > 32
+                        || rel_off + vlen > val_total
+                        || b[v_off] == 0
+                        || (vlen >= 3
+                            && b[v_off + vlen - 1] == 0
+                            && b[v_off + vlen - 2] == 0)
+                    {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: v_off as u16,
+                            len: vlen as u16,
+                        });
+                    }
+                    rel_off += vlen;
+                } else {
+                    let body_len = (m & 0x3f) as usize;
+                    let enc_len = 1 + body_len;
+                    if body_len == 0 || body_len > 30 || rel_off + enc_len > val_total {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: v_off as u16,
+                            len: enc_len as u16,
+                        });
+                    }
+                    let tz = b[v_off] as usize;
+                    let body_start = v_off + 1;
+                    if tz < 2
+                        || body_len + tz > 32
+                        || b[body_start] == 0
+                        || b[body_start + body_len - 1] == 0
+                    {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: v_off as u16,
+                            len: enc_len as u16,
+                        });
+                    }
+                    rel_off += enc_len;
+                }
+            }
+            if rel_off != val_total {
+                return Err(PageError::InvalidDirectoryBounds {
+                    lo: header.lo,
+                    hi: header.hi,
+                    expected_lo,
+                });
+            }
+        }
+
         Ok(Self {
             header,
             prefix,
             page,
-            dir_start,
-            owner_count,
-            owner_dict_start,
-            owner_suffix_bytes,
+            dir_start: keys_start,
+            owner_count: 0,
+            owner_dict_start: 0,
+            owner_suffix_bytes: 0,
+            columnar: Some(ColumnarMeta {
+                keys_start: keys_start as u16,
+                key_stride: key_stride as u8,
+                val_stride,
+                storage_gen,
+            }),
         })
     }
 
@@ -2021,6 +3656,9 @@ impl<'a> KvPageView<'a> {
                 });
             }
             let oc = b[prefix_end];
+            if oc == DATA_V5_OWNER_COUNT_COLUMNAR && prefix_len > 60 {
+                return Self::decode_columnar_v6(page, header, prefix, prefix_len, prefix_end);
+            }
             if oc > 0 && (n == 0 || prefix_len > 60) {
                 return Err(PageError::InvalidPrefixLen(header.prefix_nibbles));
             }
@@ -2076,7 +3714,198 @@ impl<'a> KvPageView<'a> {
         // completely in-place (zero `NibblePath` copies, zero `prefix.concat` shifts, zero
         // `DataV5` value scratch writes — 100% identical structural & error semantics!).
         let mut expected_end = PAGE_SIZE;
-        if is_data_v5 {
+        let mut local_anchor_stack: [u16; 8] = [0; 8];
+        let mut local_anchor_stack_len = 0usize;
+        let mut local_anchor_overflow: Vec<u16> = Vec::new();
+        if is_data_v5 && owner_count == 0 {
+            // Fast register-only `DataV5` verification loop for `owner_count == 0` pages (>90% of
+            // pure-account & single-contract storage leaves): zero `PrevV5Key` enum dispatch, zero
+            // owner-dict branches, and direct `u64` prefix word compare!
+            const META_FLAT_ACCT_GEN1: u8 =
+                (KeyTag::FlatAccount as u8) | DATA_V5_FLAG_GEN_DEFAULT_1;
+            let acct_suffix_nibbles = 64usize.saturating_sub(prefix_len);
+            let acct_suffix_bytes = acct_suffix_nibbles.div_ceil(2);
+            let acct_odd = (acct_suffix_nibbles & 1) == 1;
+            let mut has_prev = false;
+            let mut ps = 0usize;
+            let mut pn = 0usize;
+            let mut pb = 0usize;
+            let mut pt = 0u8;
+
+            for i in 0..n {
+                let slot_off = dir_start + i * DATA_V5_SLOT_BYTES;
+                let cell_offset = u16::from_le_bytes([b[slot_off], b[slot_off + 1]]);
+                let aux_byte = b[slot_off + 2];
+                let meta = b[slot_off + 3];
+                let start = cell_offset as usize;
+                if start > expected_end || start < header.hi as usize {
+                    return Err(PageError::InvalidCellLayout {
+                        index: i,
+                        offset: cell_offset,
+                        len: 0,
+                    });
+                }
+                let len = expected_end - start;
+                expected_end = start;
+
+                // Super-fast hot path: canonical `FlatAccount` with `storage_generation == 1`!
+                if meta == META_FLAT_ACCT_GEN1 && aux_byte == 0 && prefix_len <= 64 {
+                    if acct_suffix_bytes > len {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: cell_offset,
+                            len: len as u16,
+                        });
+                    }
+                    if acct_odd && (b[start + acct_suffix_bytes - 1] & 0x0f) != 0 {
+                        return Err(PageError::Key(crate::key::KeyError::NonZeroOddPadding));
+                    }
+                    let val_len = len - acct_suffix_bytes;
+                    if !(3..=75).contains(&val_len) {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: cell_offset,
+                            len: len as u16,
+                        });
+                    }
+                    if has_prev {
+                        let ord = if pn == acct_suffix_nibbles {
+                            fast_cmp_equal_len_bytes(
+                                &b[ps..ps + pb],
+                                &b[start..start + acct_suffix_bytes],
+                            )
+                            .then_with(|| pt.cmp(&(KeyTag::FlatAccount as u8)))
+                        } else {
+                            cmp_packed_nibbles(
+                                &b[ps..ps + pb],
+                                pn,
+                                &b[start..start + acct_suffix_bytes],
+                                acct_suffix_nibbles,
+                            )
+                            .then_with(|| pt.cmp(&(KeyTag::FlatAccount as u8)))
+                        };
+                        if ord != Ordering::Less {
+                            return Err(PageError::KeysOutOfOrder(i));
+                        }
+                    }
+                    has_prev = true;
+                    ps = start;
+                    pn = acct_suffix_nibbles;
+                    pb = acct_suffix_bytes;
+                    pt = KeyTag::FlatAccount as u8;
+                    continue;
+                }
+
+                if (meta & DATA_V5_RESERVED_MASK) != 0 {
+                    return Err(PageError::NonZeroPadding);
+                }
+                let tag = KeyTag::try_from(meta & 0x07)?;
+                if (meta & DATA_V5_FLAG_OWNER_DICT) != 0 {
+                    return Err(PageError::InvalidCellLayout {
+                        index: i,
+                        offset: cell_offset,
+                        len: len as u16,
+                    });
+                }
+                let suffix_nibbles = match tag {
+                    KeyTag::FlatAccount => {
+                        if aux_byte != 0 || prefix_len > 64 {
+                            return Err(PageError::InvalidCellLayout {
+                                index: i,
+                                offset: cell_offset,
+                                len: len as u16,
+                            });
+                        }
+                        64 - prefix_len
+                    }
+                    KeyTag::FlatStorage => {
+                        if aux_byte != 0 || prefix_len > 128 {
+                            return Err(PageError::InvalidCellLayout {
+                                index: i,
+                                offset: cell_offset,
+                                len: len as u16,
+                            });
+                        }
+                        128 - prefix_len
+                    }
+                    _ => aux_byte as usize,
+                };
+                let suffix_bytes = suffix_nibbles.div_ceil(2);
+                if suffix_bytes > len {
+                    return Err(PageError::InvalidCellLayout {
+                        index: i,
+                        offset: cell_offset,
+                        len: len as u16,
+                    });
+                }
+                check_packed_nibbles_zero_pad(&b[start..start + suffix_bytes], suffix_nibbles)?;
+                validate_data_key_len(tag, prefix_len + suffix_nibbles)?;
+                let tag_u8 = tag as u8;
+                if has_prev {
+                    let ord = if pn == suffix_nibbles {
+                        fast_cmp_equal_len_bytes(&b[ps..ps + pb], &b[start..start + suffix_bytes])
+                            .then_with(|| pt.cmp(&tag_u8))
+                    } else {
+                        cmp_packed_nibbles(
+                            &b[ps..ps + pb],
+                            pn,
+                            &b[start..start + suffix_bytes],
+                            suffix_nibbles,
+                        )
+                        .then_with(|| pt.cmp(&tag_u8))
+                    };
+                    if ord != Ordering::Less {
+                        return Err(PageError::KeysOutOfOrder(i));
+                    }
+                }
+                has_prev = true;
+                ps = start;
+                pn = suffix_nibbles;
+                pb = suffix_bytes;
+                pt = tag_u8;
+
+                let raw_val = &b[start + suffix_bytes..start + len];
+                let has_gen_flag =
+                    (meta & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) != 0;
+                if has_gen_flag {
+                    if !validate_v5_value(tag, meta, raw_val) {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: cell_offset,
+                            len: len as u16,
+                        });
+                    }
+                } else if (meta & DATA_V5_FLAG_ANCHOR_LOCAL_REFS) != 0 {
+                    if tag != KeyTag::StateMerkleAnchor {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: cell_offset,
+                            len: len as u16,
+                        });
+                    }
+                    let idx_u16 = i as u16;
+                    if local_anchor_stack_len < local_anchor_stack.len() {
+                        local_anchor_stack[local_anchor_stack_len] = idx_u16;
+                        local_anchor_stack_len += 1;
+                    } else {
+                        local_anchor_overflow.push(idx_u16);
+                    }
+                } else if tag == KeyTag::StateMerkleAnchor
+                    && !validate_unflagged_v5_state_anchor(
+                        &prefix,
+                        &b[start..start + suffix_bytes],
+                        suffix_nibbles,
+                        raw_val,
+                    )
+                {
+                    return Err(PageError::InvalidCellLayout {
+                        index: i,
+                        offset: cell_offset,
+                        len: len as u16,
+                    });
+                }
+            }
+        } else if is_data_v5 {
             #[derive(Clone, Copy)]
             enum PrevV5Key {
                 Dict {
@@ -2261,8 +4090,7 @@ impl<'a> KvPageView<'a> {
                             },
                         ) => {
                             if pn == cn {
-                                b[ps..ps + pb]
-                                    .cmp(&b[cs..cs + cb])
+                                fast_cmp_equal_len_bytes(&b[ps..ps + pb], &b[cs..cs + cb])
                                     .then_with(|| (pt as u8).cmp(&(ct as u8)))
                             } else {
                                 cmp_packed_nibbles(&b[ps..ps + pb], pn, &b[cs..cs + cb], cn)
@@ -2306,7 +4134,29 @@ impl<'a> KvPageView<'a> {
                             len: len as u16,
                         });
                     }
-                } else if (meta & DATA_V5_FLAG_VAL_TZ) != 0 {
+                } else if (meta & DATA_V5_FLAG_ANCHOR_LOCAL_REFS) != 0 {
+                    if tag != KeyTag::StateMerkleAnchor || uses_owner_dict {
+                        return Err(PageError::InvalidCellLayout {
+                            index: i,
+                            offset: cell_offset,
+                            len: len as u16,
+                        });
+                    }
+                    let idx_u16 = i as u16;
+                    if local_anchor_stack_len < local_anchor_stack.len() {
+                        local_anchor_stack[local_anchor_stack_len] = idx_u16;
+                        local_anchor_stack_len += 1;
+                    } else {
+                        local_anchor_overflow.push(idx_u16);
+                    }
+                } else if tag == KeyTag::StateMerkleAnchor
+                    && !validate_unflagged_v5_state_anchor(
+                        &prefix,
+                        &b[start..start + key_cell_bytes],
+                        aux_byte as usize,
+                        raw_val,
+                    )
+                {
                     return Err(PageError::InvalidCellLayout {
                         index: i,
                         offset: cell_offset,
@@ -2420,7 +4270,7 @@ impl<'a> KvPageView<'a> {
             });
         }
 
-        Ok(Self {
+        let view = Self {
             header,
             prefix,
             page,
@@ -2428,7 +4278,27 @@ impl<'a> KvPageView<'a> {
             owner_count,
             owner_dict_start,
             owner_suffix_bytes,
-        })
+            columnar: None,
+        };
+        if local_anchor_stack_len > 0 {
+            for &anchor_idx_u16 in local_anchor_stack[..local_anchor_stack_len]
+                .iter()
+                .chain(local_anchor_overflow.iter())
+            {
+                let anchor_idx = anchor_idx_u16 as usize;
+                let (cell_offset, cell_bytes, aux_byte, _) = view.slot_v5_raw(anchor_idx);
+                let key_cell_bytes = (aux_byte as usize).div_ceil(2);
+                let raw_val = &b[cell_offset + key_cell_bytes..cell_offset + cell_bytes];
+                if !view.validate_v5_local_ref_anchor(anchor_idx, raw_val) {
+                    return Err(PageError::InvalidCellLayout {
+                        index: anchor_idx,
+                        offset: cell_offset as u16,
+                        len: cell_bytes as u16,
+                    });
+                }
+            }
+        }
+        Ok(view)
     }
 
     /// O(1) view over an immutable cached page that already passed full `KvPageView::decode`
@@ -2448,16 +4318,16 @@ impl<'a> KvPageView<'a> {
                 actual: header.kind,
             });
         }
-        let (prefix, dir_start, owner_count, owner_dict_start, owner_suffix_bytes) =
-            Self::compute_v5_layout(page, &header)?;
+        let layout = Self::compute_v5_layout(page, &header)?;
         Ok(Self {
             header,
-            prefix,
+            prefix: layout.prefix,
             page,
-            dir_start,
-            owner_count,
-            owner_dict_start,
-            owner_suffix_bytes,
+            dir_start: layout.dir_start,
+            owner_count: layout.owner_count,
+            owner_dict_start: layout.owner_dict_start,
+            owner_suffix_bytes: layout.owner_suffix_bytes,
+            columnar: layout.columnar,
         })
     }
 
@@ -2480,6 +4350,69 @@ impl<'a> KvPageView<'a> {
     #[inline]
     pub fn owner_dict_len(&self) -> usize {
         self.owner_count as usize
+    }
+
+    /// Returns `true` iff this `DataV5` leaf uses Format v6's Columnar Fixed-Stride Single-Owner
+    /// Storage Leaf sub-layout (`owner_count == 0xFF`).
+    #[inline]
+    pub fn is_columnar_storage(&self) -> bool {
+        self.columnar.is_some()
+    }
+
+    #[inline]
+    fn col_var_val_offset_and_meta(&self, col: ColumnarMeta, idx: usize) -> (usize, u8) {
+        let b = &self.page.0;
+        let n = self.header.entry_count as usize;
+        let meta_start = col.keys_start as usize + n * (col.key_stride as usize);
+        let chunk = idx >> COL_VAL_CKPT_SHIFT;
+        let mut rel = if chunk == 0 {
+            0usize
+        } else {
+            let co = meta_start + n + (chunk - 1) * 2;
+            u16::from_le_bytes([b[co], b[co + 1]]) as usize
+        };
+        for &m in &b[meta_start + (chunk << COL_VAL_CKPT_SHIFT)..meta_start + idx] {
+            rel += ((m & 0x3f) + (m >> 7)) as usize;
+        }
+        (self.header.hi as usize + rel, b[meta_start + idx])
+    }
+
+    #[inline]
+    fn decode_col_value_into(&self, col: ColumnarMeta, idx: usize, buf: &mut [u8; 40]) -> usize {
+        let b = &self.page.0;
+        buf[0..8].copy_from_slice(&col.storage_gen.to_le_bytes());
+        if col.val_stride > 0 {
+            let vs = col.val_stride as usize;
+            let v_off = self.header.hi as usize + idx * vs;
+            buf[8..8 + vs].copy_from_slice(&b[v_off..v_off + vs]);
+            return 8 + vs;
+        }
+        let (v_off, m) = self.col_var_val_offset_and_meta(col, idx);
+        if (m & COL_VAL_META_TZ_FLAG) == 0 {
+            let vlen = m as usize;
+            buf[8..8 + vlen].copy_from_slice(&b[v_off..v_off + vlen]);
+            8 + vlen
+        } else {
+            let body_len = (m & 0x3f) as usize;
+            let tz = b[v_off] as usize;
+            buf[8..8 + body_len].copy_from_slice(&b[v_off + 1..v_off + 1 + body_len]);
+            buf[8 + body_len..8 + body_len + tz].fill(0);
+            8 + body_len + tz
+        }
+    }
+
+    #[inline]
+    fn col_key_at(&self, col: ColumnarMeta, idx: usize) -> DbKey {
+        let b = &self.page.0;
+        let p_bytes = (self.header.prefix_nibbles as usize) >> 1;
+        let k_off = col.keys_start as usize + idx * (col.key_stride as usize);
+        let mut full_bytes = [0u8; 64];
+        full_bytes[..p_bytes].copy_from_slice(&b[ORDINARY_HEADER_LEN..ORDINARY_HEADER_LEN + p_bytes]);
+        full_bytes[p_bytes..64].copy_from_slice(&b[k_off..k_off + col.key_stride as usize]);
+        DbKey {
+            path: NibblePath::from_bytes_64(full_bytes),
+            tag: KeyTag::FlatStorage,
+        }
     }
 
     #[inline]
@@ -2566,6 +4499,10 @@ impl<'a> KvPageView<'a> {
     /// Reconstruct key at directory index `idx` (supports `Data`, `DataV5`, `Branch`, `BranchV3`).
     #[inline]
     pub fn key_at(&self, idx: usize) -> DbKey {
+        if let Some(col) = self.columnar {
+            debug_assert!(idx < self.len());
+            return self.col_key_at(col, idx);
+        }
         if self.header.kind != PageKind::DataV5 {
             return self.entry(idx).0;
         }
@@ -2660,6 +4597,12 @@ impl<'a> KvPageView<'a> {
     /// buffer (~3 ns, 0 heap allocs!) and passes `&[u8]` straight to `f`.
     #[inline]
     pub fn with_value_at<R>(&self, idx: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+        if let Some(col) = self.columnar {
+            debug_assert!(idx < self.len());
+            let mut buf = [0u8; 40];
+            let len = self.decode_col_value_into(col, idx, &mut buf);
+            return f(&buf[..len]);
+        }
         if self.header.kind != PageKind::DataV5 {
             return f(self.value_at(idx));
         }
@@ -2683,6 +4626,9 @@ impl<'a> KvPageView<'a> {
             let len = decode_v5_value_into(tag, meta, raw_val, &mut stack_buf)
                 .expect("validated DataV5 value");
             f(&stack_buf[..len])
+        } else if (meta & DATA_V5_FLAG_ANCHOR_LOCAL_REFS) != 0 {
+            let expanded = self.expand_v5_local_ref_anchor(raw_val);
+            f(&expanded)
         } else {
             f(raw_val)
         }
@@ -2691,6 +4637,12 @@ impl<'a> KvPageView<'a> {
     /// Read canonical value bytes at directory index `idx` as `Cow<'a, [u8]>` (supports `Data` & `DataV5`).
     #[inline]
     pub fn value_cow(&self, idx: usize) -> Cow<'a, [u8]> {
+        if let Some(col) = self.columnar {
+            debug_assert!(idx < self.len());
+            let mut buf = [0u8; 40];
+            let len = self.decode_col_value_into(col, idx, &mut buf);
+            return Cow::Owned(buf[..len].to_vec());
+        }
         if self.header.kind != PageKind::DataV5 {
             return Cow::Borrowed(self.value_at(idx));
         }
@@ -2713,9 +4665,360 @@ impl<'a> KvPageView<'a> {
             let len = decode_v5_value_into(tag, meta, raw_val, &mut stack_buf)
                 .expect("validated DataV5 value");
             Cow::Owned(stack_buf[..len].to_vec())
+        } else if (meta & DATA_V5_FLAG_ANCHOR_LOCAL_REFS) != 0 {
+            Cow::Owned(self.expand_v5_local_ref_anchor(raw_val))
         } else {
             Cow::Borrowed(raw_val)
         }
+    }
+
+    /// Zero-copy, zero-allocation structural + bounds validator for a `DataV5` `StateMerkleAnchor`
+    /// carrying `DATA_V5_FLAG_ANCHOR_LOCAL_REFS` (called during `KvPageView::decode` after all
+    /// directory slots and `FlatAccount` cell framings have passed validation).
+    fn validate_v5_local_ref_anchor(&self, anchor_idx: usize, raw: &[u8]) -> bool {
+        let Some((branch_path, mut pos)) = parse_split16_v4_header(raw) else {
+            return false;
+        };
+        let plen = branch_path.len();
+        let page_pfx_len = self.prefix.len();
+        // Verify `branch_path` starts with `anchor_key.path` in-place (zero `NibblePath` copies!).
+        let b = &self.page.0;
+        let (a_cell_off, a_aux, a_meta) = self.slot_v5_meta_fast(anchor_idx);
+        if (a_meta & 0x07) != KeyTag::StateMerkleAnchor as u8
+            || (a_meta & DATA_V5_FLAG_OWNER_DICT) != 0
+        {
+            return false;
+        }
+        let a_suffix_nibbles = a_aux as usize;
+        let a_total_nibbles = page_pfx_len + a_suffix_nibbles;
+        // Exact structural agreement with encoder & update path: `branch_path` MUST equal
+        // `anchor_key.path` so child nibbles are unambiguously indexed at `anchor_key.path.len()`.
+        if plen != a_total_nibbles || page_pfx_len > plen {
+            return false;
+        }
+        // Check `self.prefix[0..page_pfx_len] == branch_path[0..page_pfx_len]`.
+        if page_pfx_len > 0
+            && cmp_packed_nibbles_common(
+                self.prefix.packed_bytes(),
+                branch_path.packed_bytes(),
+                page_pfx_len,
+            ) != Ordering::Equal
+        {
+            return false;
+        }
+        // Check anchor's own suffix matches `branch_path[page_pfx_len..a_total_nibbles]`.
+        for j in 0..a_suffix_nibbles {
+            let byte = b[a_cell_off + (j >> 1)];
+            let a_nib = if (j & 1) == 0 { byte >> 4 } else { byte & 0x0f };
+            if a_nib != branch_path.get(page_pfx_len + j) {
+                return false;
+            }
+        }
+
+        let extra_branch_nibbles = plen - page_pfx_len;
+        let n = self.len();
+        let mut any_local = false;
+        for idx in 0..16u8 {
+            if pos >= raw.len() {
+                return false;
+            }
+            let ctag = raw[pos];
+            pos += 1;
+            match ctag {
+                0 => {}
+                1 | 2 | 4 => {
+                    if pos + 32 > raw.len() {
+                        return false;
+                    }
+                    pos += 32;
+                }
+                3 => {
+                    if pos + 2 > raw.len() {
+                        return false;
+                    }
+                    let clen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+                    pos += 2;
+                    if pos + clen > raw.len() {
+                        return false;
+                    }
+                    let child_slice = &raw[pos..pos + clen];
+                    if !validate_compact_child_wire(child_slice, &branch_path, idx) {
+                        return false;
+                    }
+                    pos += clen;
+                }
+                SPLIT16_CTAG_LOCAL_SINGLETON => {
+                    if pos + 34 > raw.len() {
+                        return false;
+                    }
+                    let slot_idx = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+                    pos += 34;
+                    if slot_idx <= anchor_idx || slot_idx >= n {
+                        return false;
+                    }
+                    let (t_cell_off, t_aux, t_meta) = self.slot_v5_meta_fast(slot_idx);
+                    if (t_meta & 0x07) != KeyTag::FlatAccount as u8 {
+                        return false;
+                    }
+                    let suffix_start = if (t_meta & DATA_V5_FLAG_OWNER_DICT) != 0 {
+                        self.owner_dict_start + (t_aux as usize) * self.owner_suffix_bytes
+                    } else {
+                        t_cell_off
+                    };
+                    // Fast path: `page_pfx_len == plen` -> child nibble is literally high nibble of byte 0!
+                    if extra_branch_nibbles == 0 {
+                        if (b[suffix_start] >> 4) != idx {
+                            return false;
+                        }
+                    } else {
+                        for j in 0..extra_branch_nibbles {
+                            let byte = b[suffix_start + (j >> 1)];
+                            let tn = if (j & 1) == 0 { byte >> 4 } else { byte & 0x0f };
+                            if tn != branch_path.get(page_pfx_len + j) {
+                                return false;
+                            }
+                        }
+                        let c_byte = b[suffix_start + (extra_branch_nibbles >> 1)];
+                        let c_nib = if (extra_branch_nibbles & 1) == 0 {
+                            c_byte >> 4
+                        } else {
+                            c_byte & 0x0f
+                        };
+                        if c_nib != idx {
+                            return false;
+                        }
+                    }
+                    any_local = true;
+                }
+                _ => return false,
+            }
+        }
+        any_local && pos == raw.len()
+    }
+
+    /// Reconstruct canonical `wire tag 5` bytes (expanding `ctag = 5` page-local refs back into
+    /// canonical `ctag = 3` `SingleLeaf` entries) for generic callers (`to_data_entries`, `value_cow`,
+    /// `with_value_at`, compaction, splits). Never panics even on a forged-CRC corrupt account cell!
+    fn expand_v5_local_ref_anchor(&self, raw: &[u8]) -> Vec<u8> {
+        let (_, children_off) =
+            parse_split16_v4_header(raw).expect("validated DataV5 local-ref anchor header");
+        let mut out = Vec::with_capacity(raw.len() + 512);
+        out.extend_from_slice(&raw[..children_off]);
+        let mut pos = children_off;
+        for _ in 0..16 {
+            let ctag = raw[pos];
+            match ctag {
+                0 => {
+                    out.push(0);
+                    pos += 1;
+                }
+                1 | 2 | 4 => {
+                    out.extend_from_slice(&raw[pos..pos + 33]);
+                    pos += 33;
+                }
+                3 => {
+                    let clen = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+                    let end = pos + 3 + clen;
+                    out.extend_from_slice(&raw[pos..end]);
+                    pos = end;
+                }
+                SPLIT16_CTAG_LOCAL_SINGLETON => {
+                    let slot_idx = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+                    pos += 35;
+                    let target_key = self.key_at(slot_idx);
+                    let mut rlp_buf = [0u8; 112];
+                    let rlp_len_opt = self.with_value_at(slot_idx, |v| {
+                        FlatAccountRow::decode_for_format(v, true)
+                            .ok()
+                            .map(|(row, _)| row.account.encode_rlp_stack(&mut rlp_buf).len())
+                    });
+                    if let Some(rlp_len) = rlp_len_opt {
+                        let enc_len = 35 + rlp_len;
+                        out.push(3u8);
+                        out.extend_from_slice(&(enc_len as u16).to_le_bytes());
+                        out.push(1u8);
+                        out.extend_from_slice(&target_key.path.packed_bytes()[..32]);
+                        out.extend_from_slice(&(rlp_len as u16).to_le_bytes());
+                        out.extend_from_slice(&rlp_buf[..rlp_len]);
+                    } else {
+                        // Fail-closed sentinel (invalid inner wire tag 0xff) on forged-CRC corrupt
+                        // FlatAccountRow so downstream decoders return `Err(CodecError)` without panicking.
+                        out.extend_from_slice(&[3u8, 1u8, 0u8, 0xffu8]);
+                    }
+                }
+                _ => unreachable!("validated DataV5 local-ref anchor ctag"),
+            }
+        }
+        out
+    }
+
+    /// Verify every 35-byte `ctag = 5` singleton `leaf_hash` inside a single flagged
+    /// `StateMerkleAnchor` cell against the exact Keccak-256 MPT leaf hash of its co-located
+    /// `FlatAccountRow` at `slot_idx` using ONE stack-allocated SIMD `keccak256_batch` call.
+    fn verify_local_singleton_hashes_at(
+        &self,
+        anchor_idx: usize,
+        cell_offset: usize,
+        cell_bytes: usize,
+        raw: &[u8],
+    ) -> Result<(), PageError> {
+        let Some((branch_path, mut pos)) = parse_split16_v4_header(raw) else {
+            return Err(PageError::InvalidCellLayout {
+                index: anchor_idx,
+                offset: cell_offset as u16,
+                len: cell_bytes as u16,
+            });
+        };
+        let child_depth = branch_path.len() + 1;
+        let mut slabs = [[0u8; 160]; 16];
+        let mut expected_hashes = [[0u8; 32]; 16];
+        let mut bounds = [(0usize, 0usize); 16];
+        let mut count = 0usize;
+        for _ in 0..16 {
+            if pos >= raw.len() {
+                return Err(PageError::InvalidCellLayout {
+                    index: anchor_idx,
+                    offset: cell_offset as u16,
+                    len: cell_bytes as u16,
+                });
+            }
+            match raw[pos] {
+                0 => pos += 1,
+                1 | 2 | 4 => pos += 33,
+                3 => {
+                    let clen = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+                    pos += 3 + clen;
+                }
+                SPLIT16_CTAG_LOCAL_SINGLETON => {
+                    let slot_idx = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+                    let stored_h: [u8; 32] = raw[pos + 3..pos + 35].try_into().unwrap();
+                    pos += 35;
+                    let target_key = self.key_at(slot_idx);
+                    let key_bytes: [u8; 32] = target_key.path.packed_bytes()[..32]
+                        .try_into()
+                        .unwrap();
+                    let mut rlp_buf = [0u8; 112];
+                    let rlp_len = self
+                        .with_value_at(slot_idx, |v| {
+                            FlatAccountRow::decode_for_format(v, true)
+                                .map(|(row, _)| row.account.encode_rlp_stack(&mut rlp_buf).len())
+                        })
+                        .map_err(|_| PageError::InvalidCellLayout {
+                            index: anchor_idx,
+                            offset: cell_offset as u16,
+                            len: cell_bytes as u16,
+                        })?;
+                    let (s, e) = encode_leaf_rlp_from_packed_key(
+                        &key_bytes,
+                        child_depth,
+                        &rlp_buf[..rlp_len],
+                        &mut slabs[count],
+                    );
+                    if e - s < 32 {
+                        return Err(PageError::InvalidCellLayout {
+                            index: anchor_idx,
+                            offset: cell_offset as u16,
+                            len: cell_bytes as u16,
+                        });
+                    }
+                    bounds[count] = (s, e);
+                    expected_hashes[count] = stored_h;
+                    count += 1;
+                }
+                _ => {
+                    return Err(PageError::InvalidCellLayout {
+                        index: anchor_idx,
+                        offset: cell_offset as u16,
+                        len: cell_bytes as u16,
+                    });
+                }
+            }
+        }
+        if count > 0 {
+            let mut refs: [&[u8]; 16] = [&[]; 16];
+            let mut actual = [H256::ZERO; 16];
+            for idx in 0..count {
+                let (s, e) = bounds[idx];
+                refs[idx] = &slabs[idx][s..e];
+            }
+            keccak256_batch(&refs[..count], &mut actual[..count]);
+            for idx in 0..count {
+                if actual[idx].as_bytes() != &expected_hashes[idx] {
+                    return Err(PageError::InvalidCellLayout {
+                        index: anchor_idx,
+                        offset: cell_offset as u16,
+                        len: cell_bytes as u16,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Cryptographic scrub verifier for `DataV5` pages carrying `DATA_V5_FLAG_ANCHOR_LOCAL_REFS`:
+    /// verifies that EVERY 35-byte `ctag = 5` singleton `leaf_hash` matches the exact Keccak-256
+    /// MPT leaf hash computed from its co-located `FlatAccountRow` at `slot_idx` (fail closed on
+    /// ANY hash mismatch or malformed `FlatAccountRow`, even on a CRC-valid page!).
+    pub fn verify_local_singleton_hashes(&self) -> Result<(), PageError> {
+        if self.header.kind != PageKind::DataV5 || self.columnar.is_some() {
+            return Ok(());
+        }
+        let b = &self.page.0;
+        let n = self.len();
+        for i in 0..n {
+            let (cell_offset, cell_bytes, aux_byte, meta) = self.slot_v5_raw(i);
+            let has_gen_flag =
+                (meta & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) != 0;
+            if has_gen_flag || (meta & DATA_V5_FLAG_ANCHOR_LOCAL_REFS) == 0 {
+                continue;
+            }
+            let key_cell_bytes = (aux_byte as usize).div_ceil(2);
+            let raw = &b[cell_offset + key_cell_bytes..cell_offset + cell_bytes];
+            self.verify_local_singleton_hashes_at(i, cell_offset, cell_bytes, raw)?;
+        }
+        Ok(())
+    }
+
+    /// Internal fast Format v6 co-located `StateMerkleAnchor` decoder directly from a verified
+    /// `KvPageView`.
+    ///
+    /// When the anchor uses `DataV5` 35-byte page-local singleton refs (`ctag = 5`), cryptographically
+    /// verifies EVERY `ctag = 5` `leaf_hash` against its co-located `FlatAccountRow` in one
+    /// stack-allocated SIMD `keccak256_batch` call (fail closed on CRC-valid hash corruption BEFORE
+    /// entering incremental MPT computation!), then decodes every `ctag = 5` child directly into
+    /// zero-heap-alloc [`SubtreeSummary::HashedSingleLeaf`] so all subsequent cached commits skip
+    /// Keccak-256 AND heap allocations, returning `[Option<u16>; 16]` slot indices for O(1) dirty
+    /// account preloading without binary search.
+    pub(crate) fn decode_state_anchor_at(
+        &self,
+        idx: usize,
+    ) -> Result<(SubtreeSummary, [Option<u16>; 16]), CodecError> {
+        if self.header.kind == PageKind::DataV5 && self.columnar.is_none() {
+            let b = &self.page.0;
+            let (cell_offset, cell_bytes, aux_byte, meta) = self.slot_v5_raw(idx);
+            let has_gen_flag =
+                (meta & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) != 0;
+            if !has_gen_flag && (meta & DATA_V5_FLAG_ANCHOR_LOCAL_REFS) != 0 {
+                let key_cell_bytes = (aux_byte as usize).div_ceil(2);
+                let raw_val = &b[cell_offset + key_cell_bytes..cell_offset + cell_bytes];
+                self.verify_local_singleton_hashes_at(idx, cell_offset, cell_bytes, raw_val)
+                    .map_err(|_| {
+                        CodecError::MalformedRlp(
+                            "page-local singleton leaf_hash mismatch against co-located FlatAccount",
+                        )
+                    })?;
+                return SubtreeSummary::decode_split16_with_local_refs(raw_val, |slot_idx| {
+                    let k = self.key_at(slot_idx as usize);
+                    CompactPath::from_packed_checked(&k.path.packed_bytes()[..32], 64)
+                        .map_err(|_| CodecError::MalformedRlp("invalid local singleton key"))
+                });
+            }
+        }
+        let s = self.with_value_at(idx, |bytes| SubtreeSummary::decode_for_format(bytes, true))?;
+        if let Ok(ap) = CompactPath::from_nibble_path(&self.key_at(idx).path) {
+            s.validate_split16_for_anchor(&ap)?;
+        }
+        Ok((s, [None; 16]))
     }
 
     /// Fast `DataV5` suffix comparison for pages with `owner_count == 0` (>85% of Mainnet storage
@@ -2859,12 +5162,68 @@ impl<'a> KvPageView<'a> {
         }
     }
 
-    /// Zero-allocation binary search for exact key in BOTH `Data` and `DataV5` leaf pages!
+    /// Zero-allocation binary search for exact key in BOTH `Data` and `DataV5` (standard & v6
+    /// columnar) leaf pages!
     /// Hoists `PageKind` & `owner_count` dispatch outside the binary-search loop so single-contract
-    /// `DataV5` pages execute a tight register loop with zero per-step kind/dict checks!
+    /// pages execute a tight register loop with zero per-step kind/dict checks!
     #[inline]
     pub fn get_with<R>(&self, target: &DbKey, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
         debug_assert!(self.is_data());
+        if let Some(col) = self.columnar {
+            if target.tag != KeyTag::FlatStorage || target.path.len() != 128 {
+                return f(None);
+            }
+            let p_bytes = (self.header.prefix_nibbles as usize) >> 1;
+            let b = &self.page.0;
+            let target_bytes = target.path.packed_bytes();
+            if b[ORDINARY_HEADER_LEN..ORDINARY_HEADER_LEN + p_bytes] != target_bytes[..p_bytes] {
+                return f(None);
+            }
+            let target_suffix = &target_bytes[p_bytes..64];
+            let ks = col.keys_start as usize;
+            let stride = col.key_stride as usize;
+            let mut lo = 0usize;
+            let mut hi = self.header.entry_count as usize;
+            if stride >= 8 {
+                let target_w0 = u64::from_be_bytes(target_suffix[0..8].try_into().unwrap());
+                let target_tail = &target_suffix[8..];
+                while lo < hi {
+                    let mid = lo + ((hi - lo) >> 1);
+                    let k_off = ks + mid * stride;
+                    let kw0 = u64::from_be_bytes(b[k_off..k_off + 8].try_into().unwrap());
+                    if kw0 < target_w0 {
+                        lo = mid + 1;
+                    } else if kw0 > target_w0 {
+                        hi = mid;
+                    } else {
+                        match b[k_off + 8..k_off + stride].cmp(target_tail) {
+                            Ordering::Less => lo = mid + 1,
+                            Ordering::Greater => hi = mid,
+                            Ordering::Equal => {
+                                let mut buf = [0u8; 40];
+                                let len = self.decode_col_value_into(col, mid, &mut buf);
+                                return f(Some(&buf[..len]));
+                            }
+                        }
+                    }
+                }
+            } else {
+                while lo < hi {
+                    let mid = lo + ((hi - lo) >> 1);
+                    let k_off = ks + mid * stride;
+                    match b[k_off..k_off + stride].cmp(target_suffix) {
+                        Ordering::Less => lo = mid + 1,
+                        Ordering::Greater => hi = mid,
+                        Ordering::Equal => {
+                            let mut buf = [0u8; 40];
+                            let len = self.decode_col_value_into(col, mid, &mut buf);
+                            return f(Some(&buf[..len]));
+                        }
+                    }
+                }
+            }
+            return f(None);
+        }
         let n = self.len();
         if n == 0 || self.cmp_prefix_against_target(target) != Ordering::Equal {
             return f(None);
@@ -2971,9 +5330,95 @@ impl<'a> KvPageView<'a> {
         None
     }
 
+    /// Contiguous fixed-stride binary search on a Format v6 Columnar Single-Owner Storage Leaf
+    /// over `[start, n)` for `lower_bound` (`is_upper = false`) or `upper_bound_from` (`is_upper = true`).
+    #[inline]
+    fn col_bound_from(&self, col: ColumnarMeta, start: usize, target: &DbKey, is_upper: bool) -> usize {
+        let n = self.header.entry_count as usize;
+        let start = start.min(n);
+        if start >= n {
+            return n;
+        }
+        match self.cmp_prefix_against_target(target) {
+            Ordering::Greater => return start,
+            Ordering::Less => return n,
+            Ordering::Equal => {}
+        }
+        let p_nibbles = self.header.prefix_nibbles as usize;
+        let p_bytes = p_nibbles >> 1;
+        let ks = col.keys_start as usize;
+        let stride = col.key_stride as usize;
+        let b = &self.page.0;
+        let mut lo = start;
+        let mut hi = n;
+
+        if target.path.len() == 128 {
+            let target_suffix = &target.path.packed_bytes()[p_bytes..64];
+            let advance_on_eq = if is_upper {
+                (target.tag as u8) >= (KeyTag::FlatStorage as u8)
+            } else {
+                (target.tag as u8) > (KeyTag::FlatStorage as u8)
+            };
+            if stride >= 8 {
+                let target_w0 = u64::from_be_bytes(target_suffix[0..8].try_into().unwrap());
+                let target_tail = &target_suffix[8..];
+                while lo < hi {
+                    let mid = lo + ((hi - lo) >> 1);
+                    let k_off = ks + mid * stride;
+                    let kw0 = u64::from_be_bytes(b[k_off..k_off + 8].try_into().unwrap());
+                    let ord = if kw0 != target_w0 {
+                        kw0.cmp(&target_w0)
+                    } else {
+                        b[k_off + 8..k_off + stride].cmp(target_tail)
+                    };
+                    if ord == Ordering::Less || (advance_on_eq && ord == Ordering::Equal) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            } else {
+                while lo < hi {
+                    let mid = lo + ((hi - lo) >> 1);
+                    let k_off = ks + mid * stride;
+                    let ord = b[k_off..k_off + stride].cmp(target_suffix);
+                    if ord == Ordering::Less || (advance_on_eq && ord == Ordering::Equal) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            }
+            return lo;
+        }
+
+        // `target.path.len() < 128`: every entry has 128 nibbles, so equal common prefix implies
+        // `entry > target` for BOTH `lower_bound` and `upper_bound_from`.
+        let rem_nibbles = target.path.len() - p_nibbles;
+        if rem_nibbles == 0 {
+            return start;
+        }
+        let target_suffix = &target.path.packed_bytes()[p_bytes..];
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            let k_off = ks + mid * stride;
+            if cmp_packed_nibbles_common(&b[k_off..k_off + stride], target_suffix, rem_nibbles)
+                == Ordering::Less
+            {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
     /// Raw packed-byte binary search returning the smallest directory index `0..=len()` whose
     /// key is `>= target` (zero `NibblePath` allocations during range scans; supports `Data` & `DataV5`!).
     pub fn lower_bound(&self, target: &DbKey) -> usize {
+        if let Some(col) = self.columnar {
+            return self.col_bound_from(col, 0, target, false);
+        }
         let n = self.len();
         if n == 0 {
             return 0;
@@ -3052,6 +5497,9 @@ impl<'a> KvPageView<'a> {
     /// whose key is strictly `> target` (exclusive upper bound for inclusive `[lo, hi]` scans).
     /// Eliminates per-row `key_at(i)` + `k > hi` comparisons across range scans!
     pub fn upper_bound_from(&self, start: usize, target: &DbKey) -> usize {
+        if let Some(col) = self.columnar {
+            return self.col_bound_from(col, start, target, true);
+        }
         let n = self.len();
         let start = start.min(n);
         if start >= n {
@@ -3143,6 +5591,39 @@ impl<'a> KvPageView<'a> {
         expected_gen: u64,
     ) -> Result<Option<(NibblePath, U256)>, CodecError> {
         debug_assert!(idx < self.len());
+        if let Some(col) = self.columnar {
+            if col.storage_gen != expected_gen {
+                return Ok(None);
+            }
+            let b = &self.page.0;
+            let mut u = [0u8; 32];
+            if col.val_stride > 0 {
+                let vs = col.val_stride as usize;
+                let v_off = self.header.hi as usize + idx * vs;
+                u[32 - vs..].copy_from_slice(&b[v_off..v_off + vs]);
+            } else {
+                let (v_off, m) = self.col_var_val_offset_and_meta(col, idx);
+                if (m & COL_VAL_META_TZ_FLAG) == 0 {
+                    let vlen = m as usize;
+                    u[32 - vlen..].copy_from_slice(&b[v_off..v_off + vlen]);
+                } else {
+                    let body_len = (m & 0x3f) as usize;
+                    let tz = b[v_off] as usize;
+                    let total = body_len + tz;
+                    u[32 - total..32 - tz].copy_from_slice(&b[v_off + 1..v_off + 1 + body_len]);
+                }
+            }
+            let slot_p_bytes = ((self.header.prefix_nibbles as usize) >> 1) - 32;
+            let k_off = col.keys_start as usize + idx * (col.key_stride as usize);
+            let mut slot_bytes = [0u8; 32];
+            if slot_p_bytes > 0 {
+                slot_bytes[..slot_p_bytes].copy_from_slice(
+                    &b[ORDINARY_HEADER_LEN + 32..ORDINARY_HEADER_LEN + 32 + slot_p_bytes],
+                );
+            }
+            slot_bytes[slot_p_bytes..].copy_from_slice(&b[k_off..k_off + col.key_stride as usize]);
+            return Ok(Some((NibblePath::from_h256(&H256(slot_bytes)), U256(u))));
+        }
         if self.header.kind == PageKind::Data {
             if self.entry_tag(idx) != KeyTag::FlatStorage {
                 return Ok(None);
@@ -3289,6 +5770,90 @@ impl<'a> KvPageView<'a> {
         Ok(Some((slot_path, val_u256)))
     }
 
+    /// Zero-staging sequential `FlatStorage` range decoder over `[start_idx, end_idx)` matching
+    /// `expected_gen`. On Format v6 columnar variable-width leaves, initializes the value offset
+    /// ONCE at `start_idx` and advances sequentially in O(1)/entry (eliminating repeated checkpoint
+    /// rescans across sequential bucket scans and prewarming!). Return `false` from `on_slot` to
+    /// stop early.
+    #[inline]
+    pub fn for_each_flat_storage_in_range(
+        &self,
+        start_idx: usize,
+        end_idx: usize,
+        expected_gen: u64,
+        mut on_slot: impl FnMut(NibblePath, U256) -> bool,
+    ) -> Result<(), CodecError> {
+        let end = end_idx.min(self.len());
+        if start_idx >= end {
+            return Ok(());
+        }
+        if let Some(col) = self.columnar {
+            if col.storage_gen != expected_gen {
+                return Ok(());
+            }
+            let b = &self.page.0;
+            let n = self.header.entry_count as usize;
+            let ks = col.keys_start as usize;
+            let stride = col.key_stride as usize;
+            let slot_p_bytes = ((self.header.prefix_nibbles as usize) >> 1) - 32;
+            let mut slot_bytes = [0u8; 32];
+            if slot_p_bytes > 0 {
+                slot_bytes[..slot_p_bytes].copy_from_slice(
+                    &b[ORDINARY_HEADER_LEN + 32..ORDINARY_HEADER_LEN + 32 + slot_p_bytes],
+                );
+            }
+            if col.val_stride > 0 {
+                let vs = col.val_stride as usize;
+                let mut v_off = self.header.hi as usize + start_idx * vs;
+                let mut k_off = ks + start_idx * stride;
+                for _ in start_idx..end {
+                    let mut u = [0u8; 32];
+                    u[32 - vs..].copy_from_slice(&b[v_off..v_off + vs]);
+                    slot_bytes[slot_p_bytes..].copy_from_slice(&b[k_off..k_off + stride]);
+                    v_off += vs;
+                    k_off += stride;
+                    if !on_slot(NibblePath::from_h256(&H256(slot_bytes)), U256(u)) {
+                        break;
+                    }
+                }
+            } else {
+                let meta_start = ks + n * stride;
+                let (mut v_off, _) = self.col_var_val_offset_and_meta(col, start_idx);
+                let mut k_off = ks + start_idx * stride;
+                for i in start_idx..end {
+                    let m = b[meta_start + i];
+                    let mut u = [0u8; 32];
+                    if (m & COL_VAL_META_TZ_FLAG) == 0 {
+                        let vlen = m as usize;
+                        u[32 - vlen..].copy_from_slice(&b[v_off..v_off + vlen]);
+                        v_off += vlen;
+                    } else {
+                        let body_len = (m & 0x3f) as usize;
+                        let tz = b[v_off] as usize;
+                        let total = body_len + tz;
+                        u[32 - total..32 - tz]
+                            .copy_from_slice(&b[v_off + 1..v_off + 1 + body_len]);
+                        v_off += 1 + body_len;
+                    }
+                    slot_bytes[slot_p_bytes..].copy_from_slice(&b[k_off..k_off + stride]);
+                    k_off += stride;
+                    if !on_slot(NibblePath::from_h256(&H256(slot_bytes)), U256(u)) {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        for i in start_idx..end {
+            if let Some((slot_path, val)) = self.decode_flat_storage_at(i, expected_gen)?
+                && !on_slot(slot_path, val)
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Route a key through a `BranchPage` / `BranchV3`, returning child slot index `0..=len()`.
     pub fn child_index(&self, target: &DbKey) -> usize {
         debug_assert!(self.is_branch());
@@ -3330,6 +5895,9 @@ impl<'a> KvPageView<'a> {
     /// Fast 1-byte `KeyTag` lookup for directory slot `idx` without decoding `NibblePath`.
     #[inline]
     pub fn entry_tag(&self, idx: usize) -> KeyTag {
+        if self.columnar.is_some() {
+            return KeyTag::FlatStorage;
+        }
         if self.header.kind == PageKind::DataV5 {
             let meta = self.page.0[self.dir_start + idx * DATA_V5_SLOT_BYTES + 3];
             return KeyTag::try_from(meta & 0x07).expect("validated DataV5 tag");
@@ -3487,9 +6055,142 @@ impl<'a> KvPageView<'a> {
         })
     }
 
+    /// Convert a `DataV5` `StateMerkleAnchor` carrying `DATA_V5_FLAG_ANCHOR_LOCAL_REFS` (`ctag = 5`)
+    /// into internal `CowTx` staging format (`ctag = 6`: `[6][key: 32B][leaf_hash: 32B]`) with
+    /// ZERO `FlatAccountRow` decodes, ZERO RLP encodes, and ZERO Keccak-256!
+    fn stage_v5_local_ref_anchor(&self, raw: &[u8]) -> Vec<u8> {
+        let (_, children_off) =
+            parse_split16_v4_header(raw).expect("validated DataV5 local-ref anchor header");
+        let mut out = Vec::with_capacity(raw.len() + 256);
+        out.extend_from_slice(&raw[..children_off]);
+        let mut pos = children_off;
+        for _ in 0..16 {
+            let ctag = raw[pos];
+            match ctag {
+                0 => {
+                    out.push(0);
+                    pos += 1;
+                }
+                1 | 2 | 4 => {
+                    out.extend_from_slice(&raw[pos..pos + 33]);
+                    pos += 33;
+                }
+                3 => {
+                    let clen = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+                    let end = pos + 3 + clen;
+                    out.extend_from_slice(&raw[pos..end]);
+                    pos = end;
+                }
+                SPLIT16_CTAG_LOCAL_SINGLETON => {
+                    let slot_idx = u16::from_le_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+                    let hash_slice = &raw[pos + 3..pos + 35];
+                    pos += 35;
+                    let target_key = self.key_at(slot_idx);
+                    out.push(SPLIT16_CTAG_STAGING_SINGLETON);
+                    out.extend_from_slice(&target_key.path.packed_bytes()[..32]);
+                    out.extend_from_slice(hash_slice);
+                }
+                _ => unreachable!("validated DataV5 local-ref anchor ctag"),
+            }
+        }
+        out
+    }
+
+    /// Return all `(DbKey, Vec<u8>)` entries for `CowTx::ensure_dirty`, preserving unmodified
+    /// `DataV5` `ctag = 5` page-local singleton refs as internal `ctag = 6` staging refs (so
+    /// untouched co-located anchors on a dirty page re-encode with ZERO `FlatAccountRow` decode,
+    /// ZERO RLP encode, and ZERO Keccak-256!). Returns `(entries, has_staging_refs)`.
+    pub(crate) fn to_data_entries_cow(&self) -> (Vec<(DbKey, Vec<u8>)>, bool) {
+        debug_assert!(self.is_data());
+        if self.columnar.is_some() || self.header.kind != PageKind::DataV5 {
+            return (self.to_data_entries(), false);
+        }
+        let n = self.len();
+        let b = &self.page.0;
+        let mut out = Vec::with_capacity(n);
+        let mut any_staged = false;
+        for i in 0..n {
+            let (cell_offset, cell_bytes, aux_byte, meta) = self.slot_v5_raw(i);
+            let has_gen_flag =
+                (meta & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) != 0;
+            if !has_gen_flag && (meta & DATA_V5_FLAG_ANCHOR_LOCAL_REFS) != 0 {
+                let key_cell_bytes = (aux_byte as usize).div_ceil(2);
+                let raw_val = &b[cell_offset + key_cell_bytes..cell_offset + cell_bytes];
+                out.push((self.key_at(i), self.stage_v5_local_ref_anchor(raw_val)));
+                any_staged = true;
+            } else {
+                out.push((self.key_at(i), self.value_cow(i).into_owned()));
+            }
+        }
+        (out, any_staged)
+    }
+
     /// Return all `(DbKey, Vec<u8>)` entries (for CoW scratch loading; supports `Data` & `DataV5`).
     pub fn to_data_entries(&self) -> Vec<(DbKey, Vec<u8>)> {
         debug_assert!(self.is_data());
+        if let Some(col) = self.columnar {
+            // Single sequential forward pass over keys + values (zero per-entry checkpoint scans!).
+            let n = self.header.entry_count as usize;
+            let b = &self.page.0;
+            let p_bytes = (self.header.prefix_nibbles as usize) >> 1;
+            let stride = col.key_stride as usize;
+            let ks = col.keys_start as usize;
+            let sgen_bytes = col.storage_gen.to_le_bytes();
+            let mut key_buf = [0u8; 64];
+            key_buf[..p_bytes].copy_from_slice(&b[ORDINARY_HEADER_LEN..ORDINARY_HEADER_LEN + p_bytes]);
+            let mut out = Vec::with_capacity(n);
+            let mut v_pos = self.header.hi as usize;
+            if col.val_stride > 0 {
+                let vs = col.val_stride as usize;
+                for i in 0..n {
+                    let k_off = ks + i * stride;
+                    key_buf[p_bytes..64].copy_from_slice(&b[k_off..k_off + stride]);
+                    let mut val = Vec::with_capacity(8 + vs);
+                    val.extend_from_slice(&sgen_bytes);
+                    val.extend_from_slice(&b[v_pos..v_pos + vs]);
+                    v_pos += vs;
+                    out.push((
+                        DbKey {
+                            path: NibblePath::from_bytes_64(key_buf),
+                            tag: KeyTag::FlatStorage,
+                        },
+                        val,
+                    ));
+                }
+            } else {
+                let meta_start = ks + n * stride;
+                for i in 0..n {
+                    let k_off = ks + i * stride;
+                    key_buf[p_bytes..64].copy_from_slice(&b[k_off..k_off + stride]);
+                    let m = b[meta_start + i];
+                    let val = if (m & COL_VAL_META_TZ_FLAG) == 0 {
+                        let vlen = m as usize;
+                        let mut v = Vec::with_capacity(8 + vlen);
+                        v.extend_from_slice(&sgen_bytes);
+                        v.extend_from_slice(&b[v_pos..v_pos + vlen]);
+                        v_pos += vlen;
+                        v
+                    } else {
+                        let body_len = (m & 0x3f) as usize;
+                        let tz = b[v_pos] as usize;
+                        let mut v = Vec::with_capacity(8 + body_len + tz);
+                        v.extend_from_slice(&sgen_bytes);
+                        v.extend_from_slice(&b[v_pos + 1..v_pos + 1 + body_len]);
+                        v.resize(8 + body_len + tz, 0);
+                        v_pos += 1 + body_len;
+                        v
+                    };
+                    out.push((
+                        DbKey {
+                            path: NibblePath::from_bytes_64(key_buf),
+                            tag: KeyTag::FlatStorage,
+                        },
+                        val,
+                    ));
+                }
+            }
+            return out;
+        }
         (0..self.len())
             .map(|i| (self.key_at(i), self.value_cow(i).into_owned()))
             .collect()
@@ -3946,5 +6647,131 @@ impl<'a> FanOutPageView<'a> {
             children,
             child_levels,
         }
+    }
+}
+
+#[cfg(test)]
+mod local_singleton_unit_tests {
+    use super::*;
+    use crate::codec::{AccountState, FlatAccountRow, StorageAnchorLoc};
+    use crate::key::{AccountHash, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, NibblePath, U256, keccak256};
+    use crate::merkle_v2::{SubtreeSummary, combine_children};
+
+    #[test]
+    fn decode_state_anchor_at_zero_heap_verified_and_fail_closed() {
+        let prefix = NibblePath::from_nibbles(&[0xa, 0xb, 0xc, 0xd, 0xe, 0xf]).unwrap();
+        let anchor_key = DbKey::state_merkle_anchor(prefix).unwrap();
+        let mut children: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+        let mut entries: Vec<(DbKey, Vec<u8>)> = Vec::new();
+        let mut acct_keys: Vec<AccountHash> = Vec::new();
+        for nib in 0..10u8 {
+            let mut key_bytes = [0u8; 32];
+            key_bytes[0] = 0xab;
+            key_bytes[1] = 0xcd;
+            key_bytes[2] = 0xef;
+            key_bytes[3] = (nib << 4) | 0x05;
+            key_bytes[31] = nib + 1;
+            let ah = AccountHash(H256(key_bytes));
+            let acct = AccountState {
+                nonce: 100 + nib as u64,
+                balance: U256::from_u64(1_000_000 + nib as u64),
+                storage_root: keccak256(&[nib, 0x77]),
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            let row = FlatAccountRow {
+                storage_generation: 1,
+                account: acct,
+            };
+            children[nib as usize] = SubtreeSummary::SingleLeaf {
+                key: CompactPath::from_packed_checked(&key_bytes, 64).unwrap(),
+                value_rlp: crate::merkle_v2::SmallRlp::from_slice(&acct.encode_rlp()),
+            };
+            acct_keys.push(ah);
+            entries.push((
+                DbKey::flat_account(ah),
+                row.encode_v6(StorageAnchorLoc::Inline),
+            ));
+        }
+        let split16 = combine_children(prefix, &children).into_split16_v6_owned(children);
+        let canonical = split16.encode_v4();
+        entries.insert(0, (anchor_key, canonical.clone()));
+        entries.sort_by_key(|(k, _)| *k);
+
+        let pref = PageRef::new(42, 1);
+        let refs: Vec<(DbKey, &[u8])> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        let page = encode_data_v5_page(pref, &refs).unwrap();
+        let view = KvPageView::decode(&page, Some(pref), None, Some(100)).unwrap();
+
+        let (fast_sum, local_slots) = view.decode_state_anchor_at(0).expect("verified fast decode");
+        let ch = fast_sum.inline_children().expect("SplitBranch16");
+        for nib in 0..10usize {
+            assert!(matches!(
+                ch[nib],
+                SubtreeSummary::HashedSingleLeaf { child_depth: 7, .. }
+            ));
+            let slot_idx = local_slots[nib].expect("slot_idx");
+            assert_eq!(
+                view.key_at(slot_idx as usize),
+                DbKey::flat_account(acct_keys[nib])
+            );
+        }
+        assert_eq!(
+            fast_sum.heap_bytes(),
+            16 + std::mem::size_of::<[SubtreeSummary; 16]>()
+        );
+        assert_eq!(
+            combine_children(prefix, ch).to_root_hash(),
+            split16.to_root_hash()
+        );
+        // Fallible public encoder reports error instead of panicking on HashedSingleLeaf!
+        assert!(fast_sum.try_encode_v4().is_err());
+
+        // Legacy unflagged anchor decodes cleanly too.
+        let legacy_only = [(anchor_key, canonical.as_slice())];
+        let legacy_page = encode_data_v5_page(pref, &legacy_only).unwrap();
+        let legacy_view = KvPageView::decode(&legacy_page, Some(pref), None, Some(100)).unwrap();
+        let (legacy_sum, legacy_slots) = legacy_view.decode_state_anchor_at(0).unwrap();
+        assert_eq!(legacy_sum, split16);
+        assert!(legacy_slots.iter().all(Option::is_none));
+        assert_eq!(legacy_sum.try_encode_v4().unwrap(), canonical);
+
+        // Mismatched FlatAccount stays embedded ctag=3 while matching sibling compresses to ctag=5.
+        let mut mismatched = entries.clone();
+        let bad_row = FlatAccountRow {
+            storage_generation: 1,
+            account: AccountState {
+                nonce: 999_999,
+                balance: U256::from_u64(42),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+        };
+        mismatched[1].1 = bad_row.encode_v6(StorageAnchorLoc::Inline);
+        let mis_refs: Vec<(DbKey, &[u8])> =
+            mismatched.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        let mis_page = encode_data_v5_page(pref, &mis_refs).unwrap();
+        let mis_view = KvPageView::decode(&mis_page, Some(pref), None, Some(100)).unwrap();
+        let (mis_sum, mis_slots) = mis_view.decode_state_anchor_at(0).unwrap();
+        assert!(mis_slots[0].is_none());
+        assert!(matches!(
+            mis_sum.inline_children().unwrap()[0],
+            SubtreeSummary::SingleLeaf { .. }
+        ));
+        assert!(mis_slots[1].is_some());
+
+        // CRC-valid corrupted ctag=5 leaf_hash MUST fail closed inside `decode_state_anchor_at`!
+        let mut bad_page = page.clone();
+        let cell_off = u16::from_le_bytes([bad_page.0[60], bad_page.0[61]]) as usize;
+        // Corrupt a byte inside child 9's 32-byte `leaf_hash` (children 10..15 are 6 bytes of `0u8`).
+        let cell_end = PAGE_SIZE;
+        bad_page.0[cell_end - 7] ^= 0x01;
+        let crc = page_crc32c(&bad_page.0, 8);
+        bad_page.0[8..12].copy_from_slice(&crc.to_le_bytes());
+        let bad_view = KvPageView::decode(&bad_page, Some(pref), None, Some(100)).unwrap();
+        assert!(
+            bad_view.decode_state_anchor_at(0).is_err(),
+            "decode_state_anchor_at MUST fail closed on CRC-valid corrupted singleton leaf_hash!"
+        );
+        let _ = cell_off;
     }
 }

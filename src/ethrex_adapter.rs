@@ -17,7 +17,7 @@
 //!   `removed`, `removed_storage` wipe barriers, same-block post-wipe writes, and zero-slot deletes.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -36,7 +36,7 @@ use crate::db::{
 use crate::diff::{
     DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key,
 };
-use crate::io::PageStore;
+use crate::io::{IoError, PageStore};
 #[cfg(not(target_os = "linux"))]
 use crate::io::posix::PosixFileStore;
 #[cfg(target_os = "linux")]
@@ -1457,6 +1457,11 @@ impl EthrexStateStore {
     /// Stream a sorted mainnet/testnet flat-state iterator directly into a new Format v6 co-located
     /// leaf-Merkle database at `path` in strictly bounded RAM (streaming large contracts' storage
     /// slots without buffering them in memory) using buffered Linux `io_uring`.
+    ///
+    /// Writes into a uniquely named sibling staging file guarded by an RAII cleanup drop guard,
+    /// atomically publishing to `path` only after full root verification succeeds (never
+    /// overwriting an existing file at `path`) and automatically removing the staging file on any
+    /// failure so failed imports never leave stranded multi-hundred-GiB files on disk.
     #[allow(clippy::too_many_arguments)]
     pub fn bulk_load_v6_streaming_bounded_path<I, F, S, E>(
         path: &Path,
@@ -1474,15 +1479,51 @@ impl EthrexStateStore {
         S: Iterator<Item = std::result::Result<(SlotHash, U256), E>>,
         BulkError: From<E>,
     {
+        struct StagingFileGuard {
+            path: Option<PathBuf>,
+        }
+        impl Drop for StagingFileGuard {
+            fn drop(&mut self) {
+                if let Some(ref p) = self.path {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+
+        if path.try_exists().map_err(IoError::from)? {
+            return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("database file already exists: {}", path.display()),
+            ))));
+        }
+
+        let parent_dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ethrexdb.dat");
+        let staging_path = parent_dir.join(format!(
+            ".{file_name}.staging.{}.{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let mut staging_guard = StagingFileGuard {
+            path: Some(staging_path.clone()),
+        };
+
         #[cfg(target_os = "linux")]
         let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new_buffered(
-            path,
+            &staging_path,
             RECOMMENDED_ETHREX_QUEUE_DEPTH,
             RECOMMENDED_ETHREX_WORKERS,
         )?);
         #[cfg(not(target_os = "linux"))]
-        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(path)?);
-        let (db, stats, root) = Database::bulk_load_v6_streaming_bounded(
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(&staging_path)?);
+
+        let (staged_db, stats, root) = Database::bulk_load_v6_streaming_bounded(
             store,
             config,
             block_number,
@@ -1492,6 +1533,44 @@ impl EthrexStateStore {
             sorted_accounts,
             open_slots,
         )?;
+
+        // Shut down the staged handle and release its exclusive lock before publishing `path`.
+        drop(staged_db);
+
+        // Publish atomically without clobbering any concurrently created destination file.
+        match std::fs::hard_link(&staging_path, path) {
+            Ok(()) => {
+                // `staging_guard` drop removes the temporary staging link cleanly.
+                drop(staging_guard);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                if path.try_exists().map_err(IoError::from)? {
+                    return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("database file already exists: {}", path.display()),
+                    ))));
+                }
+                std::fs::rename(&staging_path, path).map_err(IoError::from)?;
+                staging_guard.path = None;
+            }
+            Err(e) => {
+                return Err(DbError::Io(IoError::Os(e)));
+            }
+        }
+
+        if let Ok(dir_fd) = std::fs::File::open(parent_dir) {
+            let _ = dir_fd.sync_all();
+        }
+
+        #[cfg(target_os = "linux")]
+        let final_store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::open_buffered(
+            path,
+            RECOMMENDED_ETHREX_QUEUE_DEPTH,
+            RECOMMENDED_ETHREX_WORKERS,
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        let final_store: Arc<dyn PageStore> = Arc::new(PosixFileStore::open(path)?);
+        let db = Database::open(final_store, config)?;
         Ok((Self::new(Arc::new(db)), stats, root))
     }
 

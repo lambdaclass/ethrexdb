@@ -534,6 +534,47 @@ impl IoUringDirectStore {
         Self::create_new_with_options(path, queue_depth, worker_count, false)
     }
 
+    /// Create a brand-new buffered `io_uring` database file at `staging_path` under exclusive
+    /// `flock`, recording `final_path` as its logical backing path so the caller can atomically
+    /// publish `staging_path -> final_path` without ever releasing the exclusive file lock.
+    pub(crate) fn create_new_staged_buffered(
+        staging_path: &Path,
+        final_path: PathBuf,
+        queue_depth: usize,
+        worker_count: usize,
+    ) -> Result<Self, IoError> {
+        let file = open_uring_file(staging_path, true, false)?;
+        let res = (|| -> Result<usize, IoError> {
+            lock_exclusive(&file)?;
+            let dio_align = verify_buffered_alignment(&file)?;
+            sync_parent_dir(staging_path)?;
+            Ok(dio_align)
+        })();
+        let dio_align = match res {
+            Ok(a) => a,
+            Err(err) => {
+                drop(file);
+                let _ = std::fs::remove_file(staging_path);
+                return Err(err);
+            }
+        };
+        match Self::from_file(
+            file,
+            final_path,
+            true,
+            false,
+            dio_align,
+            queue_depth,
+            worker_count,
+        ) {
+            Ok(store) => Ok(store),
+            Err(err) => {
+                let _ = std::fs::remove_file(staging_path);
+                Err(err)
+            }
+        }
+    }
+
     /// Open an existing database file using Linux `io_uring` with explicit `direct_io` control.
     ///
     /// - `direct_io = true`: opens with `O_DIRECT` (bypasses OS page cache, deterministic RSS).

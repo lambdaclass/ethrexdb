@@ -1000,6 +1000,11 @@ pub struct Published {
     pub bloom: Option<Arc<OverlayBloom>>,
     /// Optional Milestone 57 1-hop `.lidx` leaf directory + MVCC-consistent retired-leaf bitmap.
     pub lidx: Option<Arc<PublishedLeafDir>>,
+    /// Monotonic physical incarnation ID of `disk` (`0` at open/create; inherited from the newest
+    /// checkpointed overlay on `rebase_after_checkpoint`).
+    pub disk_incarnation: u64,
+    /// Monotonic physical incarnation IDs parallel to `overlays` (assigned per `append_overlay`).
+    pub overlay_incarnations: Arc<[u64]>,
 }
 
 impl Published {
@@ -1010,6 +1015,24 @@ impl Published {
         } else {
             self.overlays[self.tip - 1].block
         }
+    }
+
+    /// Monotonic physical incarnation ID at `overlay_end` (`0` = durable disk base, `k > 0` =
+    /// `overlays[k - 1]`). Distinct across rollback+replay even when the replayed block has an
+    /// identical `BlockId` (number, hash, state_root) but different storage generations, while
+    /// remaining invariant across background checkpoint rebasing and compaction.
+    #[inline]
+    pub fn incarnation_at(&self, overlay_end: usize) -> u64 {
+        if overlay_end == 0 {
+            self.disk_incarnation
+        } else {
+            self.overlay_incarnations[overlay_end - 1]
+        }
+    }
+
+    #[inline]
+    pub fn head_incarnation(&self) -> u64 {
+        self.incarnation_at(self.tip)
     }
 
     #[inline]
@@ -1047,6 +1070,7 @@ pub struct ReorgRing {
     published: ArcSwap<Published>,
     max_window: usize,
     overlay_budget_bytes: usize,
+    next_incarnation: std::sync::atomic::AtomicU64,
 }
 
 impl ReorgRing {
@@ -1062,11 +1086,14 @@ impl ReorgRing {
             rollback_floor: 0,
             bloom: None,
             lidx: None,
+            disk_incarnation: 0,
+            overlay_incarnations: Arc::from([]),
         };
         Self {
             published: ArcSwap::from_pointee(initial),
             max_window,
             overlay_budget_bytes,
+            next_incarnation: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -1124,6 +1151,13 @@ impl ReorgRing {
         let head = overlay.block;
         next_vec.push(overlay);
 
+        let mut next_incarnations = Vec::with_capacity(cur.tip + 1);
+        next_incarnations.extend_from_slice(&cur.overlay_incarnations[..cur.tip]);
+        let inc = self
+            .next_incarnation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        next_incarnations.push(inc);
+
         let new_tip = next_vec.len();
         let mut new_floor = cur.rollback_floor.min(new_tip);
         let mut overflow_seal_hash = None;
@@ -1142,6 +1176,8 @@ impl ReorgRing {
             rollback_floor: new_floor,
             bloom: Some(Arc::new(next_bloom)),
             lidx: cur.lidx.clone(),
+            disk_incarnation: cur.disk_incarnation,
+            overlay_incarnations: Arc::from(next_incarnations.into_boxed_slice()),
         };
         self.published.store(Arc::new(next));
         Ok((head, overflow_seal_hash))
@@ -1163,6 +1199,8 @@ impl ReorgRing {
             rollback_floor: cur.rollback_floor,
             bloom: OverlayBloom::from_overlays(&cur.overlays[..new_tip]),
             lidx: cur.lidx.clone(),
+            disk_incarnation: cur.disk_incarnation,
+            overlay_incarnations: cur.overlay_incarnations.clone(),
         };
         let head = next.head_block();
         self.published.store(Arc::new(next));
@@ -1192,6 +1230,8 @@ impl ReorgRing {
                 rollback_floor: new_floor,
                 bloom: cur.bloom.clone(),
                 lidx: cur.lidx.clone(),
+                disk_incarnation: cur.disk_incarnation,
+                overlay_incarnations: cur.overlay_incarnations.clone(),
             };
             self.published.store(Arc::new(next));
         }
@@ -1234,6 +1274,13 @@ impl ReorgRing {
         let remaining_floor = cur.rollback_floor.saturating_sub(sealed_count);
         let remaining_overlays: Vec<Arc<CommitOverlay>> =
             cur.overlays[sealed_count..cur.tip].to_vec();
+        let next_disk_incarnation = if sealed_count > 0 {
+            cur.overlay_incarnations[sealed_count - 1]
+        } else {
+            cur.disk_incarnation
+        };
+        let remaining_incarnations: Vec<u64> =
+            cur.overlay_incarnations[sealed_count..cur.tip].to_vec();
 
         let next_lidx = match (cur.lidx.as_ref(), expected_prev_lidx) {
             (Some(cur_pld), Some(exp_pld)) if Arc::ptr_eq(cur_pld, exp_pld) => precomputed_lidx,
@@ -1250,6 +1297,8 @@ impl ReorgRing {
             tip: remaining_tip,
             rollback_floor: remaining_floor,
             lidx: next_lidx,
+            disk_incarnation: next_disk_incarnation,
+            overlay_incarnations: Arc::from(remaining_incarnations.into_boxed_slice()),
         };
         self.published.store(Arc::new(next));
         has_lidx
@@ -1267,6 +1316,8 @@ impl ReorgRing {
             rollback_floor: cur.rollback_floor,
             bloom: cur.bloom.clone(),
             lidx: None,
+            disk_incarnation: cur.disk_incarnation,
+            overlay_incarnations: cur.overlay_incarnations.clone(),
         };
         self.published.store(Arc::new(next));
     }
@@ -1281,6 +1332,8 @@ impl ReorgRing {
             rollback_floor: cur.rollback_floor,
             bloom: cur.bloom.clone(),
             lidx,
+            disk_incarnation: cur.disk_incarnation,
+            overlay_incarnations: cur.overlay_incarnations.clone(),
         };
         self.published.store(Arc::new(next));
     }

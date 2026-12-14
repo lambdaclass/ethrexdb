@@ -1467,10 +1467,19 @@ impl EthrexStateStore {
     /// leaf-Merkle database at `path` in strictly bounded RAM (streaming large contracts' storage
     /// slots without buffering them in memory) using buffered Linux `io_uring`.
     ///
-    /// Writes into a uniquely named sibling staging file guarded by an RAII cleanup drop guard,
-    /// atomically publishing to `path` only after full root verification succeeds (never
-    /// overwriting an existing file at `path`) and automatically removing the staging file on any
-    /// failure so failed imports never leave stranded multi-hundred-GiB files on disk.
+    /// Writes into a uniquely named sibling staging file (`.<name>.staging.<pid>.<uuid>`) guarded
+    /// by an RAII cleanup guard armed only after exclusive file creation succeeds. Keeps the
+    /// exclusive file lock held continuously through atomic non-clobbering publication
+    /// (`renameat2(RENAME_NOREPLACE)` on Linux, `hard_link` + unlink fallback, never falling back
+    /// to a clobbering `rename`) and propagates parent-directory `fsync` errors.
+    ///
+    /// **Crash/failure recovery:**
+    /// - Any error before publication releases the file lock and removes the staging file.
+    /// - If parent-directory `fsync` fails *after* `path` was atomically linked/renamed, `path`
+    ///   remains intact (its data and `RootPage` slot 0 were already synced) and the directory
+    ///   sync error is returned to the caller.
+    /// - If the process terminates via `SIGKILL` mid-import, operators/callers may sweep orphaned
+    ///   `.<name>.staging.<pid>.<uuid>` files from the target directory before retrying.
     #[allow(clippy::too_many_arguments)]
     pub fn bulk_load_v6_streaming_bounded_path<I, F, S, E>(
         path: &Path,
@@ -1490,6 +1499,28 @@ impl EthrexStateStore {
     {
         struct StagingFileGuard {
             path: Option<PathBuf>,
+        }
+        impl StagingFileGuard {
+            fn unarmed() -> Self {
+                Self { path: None }
+            }
+            fn arm(&mut self, path: PathBuf) {
+                self.path = Some(path);
+            }
+            fn disarm(&mut self) {
+                self.path = None;
+            }
+            fn remove_now(&mut self) -> std::io::Result<()> {
+                if let Some(p) = self.path.take() {
+                    match std::fs::remove_file(&p) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(())
+                }
+            }
         }
         impl Drop for StagingFileGuard {
             fn drop(&mut self) {
@@ -1519,20 +1550,27 @@ impl EthrexStateStore {
             std::process::id(),
             uuid::Uuid::new_v4()
         ));
-        let mut staging_guard = StagingFileGuard {
-            path: Some(staging_path.clone()),
-        };
+
+        // Declared BEFORE `store`/`db` so if unwinding/early-return drops locals in reverse
+        // order, the file handle & exclusive flock are released before the staging file is unlinked.
+        let mut staging_guard = StagingFileGuard::unarmed();
 
         #[cfg(target_os = "linux")]
-        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new_buffered(
+        let store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::create_new_staged_buffered(
             &staging_path,
+            path.to_path_buf(),
             RECOMMENDED_ETHREX_QUEUE_DEPTH,
             RECOMMENDED_ETHREX_WORKERS,
         )?);
         #[cfg(not(target_os = "linux"))]
-        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new(&staging_path)?);
+        let store: Arc<dyn PageStore> = Arc::new(PosixFileStore::create_new_staged(
+            &staging_path,
+            path.to_path_buf(),
+        )?);
+        // Arm cleanup guard ONLY after exclusive creation succeeded.
+        staging_guard.arm(staging_path.clone());
 
-        let (staged_db, stats, root) = Database::bulk_load_v6_streaming_bounded(
+        let (db, stats, root) = match Database::bulk_load_v6_streaming_bounded(
             store,
             config,
             block_number,
@@ -1541,45 +1579,69 @@ impl EthrexStateStore {
             bulk_config,
             sorted_accounts,
             open_slots,
-        )?;
-
-        // Shut down the staged handle and release its exclusive lock before publishing `path`.
-        drop(staged_db);
-
-        // Publish atomically without clobbering any concurrently created destination file.
-        match std::fs::hard_link(&staging_path, path) {
-            Ok(()) => {
-                // `staging_guard` drop removes the temporary staging link cleanly.
-                drop(staging_guard);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                if path.try_exists().map_err(IoError::from)? {
-                    return Err(DbError::Io(IoError::Os(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        format!("database file already exists: {}", path.display()),
-                    ))));
+        ) {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Err(cleanup_err) = staging_guard.remove_now() {
+                    eprintln!(
+                        "[ethrexdb] warning: failed to remove staging file {} after import error: {cleanup_err}",
+                        staging_path.display()
+                    );
                 }
-                std::fs::rename(&staging_path, path).map_err(IoError::from)?;
-                staging_guard.path = None;
+                return Err(err);
             }
-            Err(e) => {
-                return Err(DbError::Io(IoError::Os(e)));
-            }
-        }
+        };
 
-        if let Ok(dir_fd) = std::fs::File::open(parent_dir) {
-            let _ = dir_fd.sync_all();
-        }
+        // Publish `staging_path -> path` atomically WITHOUT releasing the exclusive flock on `db`
+        // and WITHOUT ever clobbering an existing file at `path`.
+        let publish_via_hard_link = |staging: &Path, dst: &Path| -> Result<()> {
+            std::fs::hard_link(staging, dst).map_err(IoError::from)?;
+            // Persist destination directory entry before unlinking the staging name.
+            crate::io::posix::sync_parent_dir(dst)?;
+            std::fs::remove_file(staging).map_err(IoError::from)?;
+            crate::io::posix::sync_parent_dir(dst)?;
+            Ok(())
+        };
 
         #[cfg(target_os = "linux")]
-        let final_store: Arc<dyn PageStore> = Arc::new(IoUringDirectStore::open_buffered(
-            path,
-            RECOMMENDED_ETHREX_QUEUE_DEPTH,
-            RECOMMENDED_ETHREX_WORKERS,
-        )?);
+        {
+            match rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                &staging_path,
+                rustix::fs::CWD,
+                path,
+                rustix::fs::RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => {
+                    staging_guard.disarm();
+                    crate::io::posix::sync_parent_dir(path)?;
+                }
+                Err(errno)
+                    if errno == rustix::io::Errno::INVAL
+                        || errno == rustix::io::Errno::NOSYS
+                        || errno == rustix::io::Errno::OPNOTSUPP =>
+                {
+                    publish_via_hard_link(&staging_path, path)?;
+                    staging_guard.disarm();
+                }
+                Err(errno) => {
+                    let io_err = std::io::Error::from_raw_os_error(errno.raw_os_error());
+                    drop(db);
+                    let _ = staging_guard.remove_now();
+                    return Err(DbError::Io(IoError::Os(io_err)));
+                }
+            }
+        }
         #[cfg(not(target_os = "linux"))]
-        let final_store: Arc<dyn PageStore> = Arc::new(PosixFileStore::open(path)?);
-        let db = Database::open(final_store, config)?;
+        {
+            if let Err(err) = publish_via_hard_link(&staging_path, path) {
+                drop(db);
+                let _ = staging_guard.remove_now();
+                return Err(err);
+            }
+            staging_guard.disarm();
+        }
+
         Ok((Self::new(Arc::new(db)), stats, root))
     }
 

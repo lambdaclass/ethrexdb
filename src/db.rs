@@ -4273,7 +4273,7 @@ impl Database {
         S: Iterator<Item = std::result::Result<(SlotHash, U256), E>>,
         BulkError: From<E>,
     {
-        Self::bulk_load_v6_streaming_bounded_with_anchor_budget(
+        Self::bulk_load_v6_streaming_bounded_with_budgets(
             store,
             config,
             block_number,
@@ -4283,11 +4283,12 @@ impl Database {
             sorted_accounts,
             open_slots,
             DEFAULT_STORAGE_ANCHOR_MEM_BUDGET,
+            DEFAULT_BUCKET_ACCT_MEM_BUDGET,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn bulk_load_v6_streaming_bounded_with_anchor_budget<I, F, S, E>(
+    fn bulk_load_v6_streaming_bounded_with_budgets<I, F, S, E>(
         store: Arc<dyn PageStore>,
         config: Config,
         block_number: u64,
@@ -4297,6 +4298,7 @@ impl Database {
         sorted_accounts: I,
         open_slots: F,
         anchor_mem_budget: usize,
+        bucket_acct_mem_budget: usize,
     ) -> Result<(Self, BulkLoadStats, H256)>
     where
         I: IntoIterator<Item = std::result::Result<(AccountHash, AccountState), E>>,
@@ -4319,6 +4321,7 @@ impl Database {
             open_slots,
             std::rc::Rc::clone(&shared_level3),
             anchor_mem_budget,
+            bucket_acct_mem_budget,
         );
         let built = bulk_load_v6_dual_into_store::<_, BulkError>(
             store.as_ref(),
@@ -6423,29 +6426,36 @@ impl Database {
         let budget = self.inner.config.overlay_budget_bytes;
 
         // Defense-in-depth: never reuse speculative results or preindexed parent-row resolutions
-        // originating from a snapshot whose full `BlockId` differs from `update.parent`.
-        if spec_bundle
-            .as_ref()
-            .is_some_and(|bundle| bundle.snap.block() != update.parent)
-        {
+        // originating from a snapshot whose full `BlockId` OR physical ring incarnation differs
+        // from the current head (even after rollback + replay with identical `BlockId` but newer
+        // physical storage generations).
+        let entry_ring = self.inner.ring.load();
+        let entry_head_inc = entry_ring.head_incarnation();
+        if spec_bundle.as_ref().is_some_and(|bundle| {
+            bundle.snap.block() != update.parent
+                || bundle.snap.incarnation() != entry_head_inc
+        }) {
             spec_bundle = None;
             preindexed = None;
         }
         if preindexed.as_ref().is_some_and(|p| {
             p.ram_parent_rows_snap
-                .is_some_and(|(_, blk, _)| blk != update.parent)
+                .is_some_and(|(_, blk, _, inc)| blk != update.parent || inc != entry_head_inc)
         }) {
             preindexed = None;
         }
 
         // Fast single-`pub_lock` session finish: when `V2BlockCommitSession` already pinned the
-        // exact parent snapshot, `anchor_cache`, and `l3_overrides` AND the ring head still
-        // matches `update.parent`, build the overlay immediately WITHOUT taking `pub_lock` first,
-        // without re-calling `get_or_load_v2_anchors`, and without re-running `collect_l3_overrides`!
+        // exact parent snapshot incarnation, `anchor_cache`, and `l3_overrides` AND the ring head
+        // still matches `(update.parent, incarnation)`, build the overlay immediately WITHOUT taking
+        // `pub_lock` first, without re-calling `get_or_load_v2_anchors`, and without re-running
+        // `collect_l3_overrides`!
         let mut cached_build: Option<CachedV2Build> = None;
         if let Some(ref mut bundle) = spec_bundle {
             let cur = self.inner.ring.load();
+            let b_inc = bundle.snap.incarnation();
             if cur.head_block() == update.parent
+                && cur.head_incarnation() == b_inc
                 && bundle.snap.block() == update.parent
                 && !(async_auto && cur.rollback_floor >= self.inner.config.max_pending_sealed)
             {
@@ -6480,6 +6490,7 @@ impl Database {
                 }
                 cached_build = Some((
                     update.parent,
+                    b_inc,
                     Arc::new(overlay),
                     sroots,
                     dbuckets,
@@ -6522,10 +6533,13 @@ impl Database {
                     });
                 }
 
+                let head_inc = cur.head_incarnation();
                 if async_auto && cur.rollback_floor >= self.inner.config.max_pending_sealed {
                     (None, Some(None))
-                } else if let Some((norm_parent, ref overlay, _, _, _, _, _, _)) = cached_build
+                } else if let Some((norm_parent, norm_inc, ref overlay, _, _, _, _, _, _)) =
+                    cached_build
                     && norm_parent == head
+                    && norm_inc == head_inc
                 {
                     if budget > 0 && overlay.approx_bytes > budget {
                         return Err(DbError::Ring(RingError::OverlayBudgetExceeded {
@@ -6542,6 +6556,7 @@ impl Database {
                         (None, Some(Some(overlay.approx_bytes)))
                     } else {
                         let (
+                            _,
                             _,
                             overlay,
                             sroots,
@@ -6643,9 +6658,10 @@ impl Database {
                     .filter(|e| e.block == snap.block() && e.physical_root == snap_phys_root)
                     .map(|e| (e.block.state_root, Arc::clone(&e.level2)));
                 let warm_streak_snap = self.inner.load_warm_streak();
+                let snap_inc = snap.incarnation();
                 let spec_matches_snap = spec_bundle
                     .as_ref()
-                    .is_some_and(|b| b.snap.block() == snap.block());
+                    .is_some_and(|b| b.snap.block() == snap.block() && b.snap.incarnation() == snap_inc);
                 let usable_spec = if spec_matches_snap {
                     spec_bundle.as_mut()
                 } else {
@@ -6654,7 +6670,7 @@ impl Database {
                 };
                 let usable_preindexed = preindexed.take().filter(|p| {
                     p.ram_parent_rows_snap
-                        .is_none_or(|(_, blk, _)| blk == snap.block())
+                        .is_none_or(|(_, blk, _, inc)| blk == snap.block() && inc == snap_inc)
                 });
                 let (overlay, sroots, dbuckets, telemetry, next_l2, warm_feedback) =
                     build_v2_inline_merkle_overlay(
@@ -6676,6 +6692,7 @@ impl Database {
                 }
                 cached_build = Some((
                     snap_head,
+                    snap_inc,
                     Arc::new(overlay),
                     sroots,
                     dbuckets,
@@ -6800,13 +6817,13 @@ impl Database {
                 for _ in 0..num_workers {
                     s.spawn(|| {
                         let mut local_l3: Vec<(usize, SubtreeSummary)> = Vec::new();
-                        let mut cur_bucket_accts: Vec<(NibblePath, AccountState)> = Vec::new();
+                        let mut cur_bucket_hasher = StreamingSortedAccountSummaryHasher::new();
                         let mut cur_acct_hasher = StreamingSortedSlotRootHasher::new();
 
                         let flush_acct =
                             |cur_acct: &mut Option<(NibblePath, AccountHash, FlatAccountRow)>,
                              cur_acct_hasher: &mut StreamingSortedSlotRootHasher,
-                             cur_bucket_accts: &mut Vec<(NibblePath, AccountState)>|
+                             cur_bucket_hasher: &mut StreamingSortedAccountSummaryHasher|
                              -> Result<()> {
                                 if let Some((path, acct, row)) = cur_acct.take() {
                                     let actual_sroot = cur_acct_hasher.finish_and_reset();
@@ -6819,7 +6836,7 @@ impl Database {
                                             },
                                         ));
                                     }
-                                    cur_bucket_accts.push((path, row.account));
+                                    cur_bucket_hasher.push_account_path(path, row.account)?;
                                 }
                                 Ok(())
                             };
@@ -6837,7 +6854,7 @@ impl Database {
                                     AccountHash,
                                     FlatAccountRow,
                                 )> = None;
-                                cur_bucket_accts.clear();
+                                cur_bucket_hasher.clear();
                                 cur_acct_hasher.clear();
 
                                 tree::visit_subtree_streaming(
@@ -6854,7 +6871,7 @@ impl Database {
                                                 flush_acct(
                                                     &mut cur_acct,
                                                     &mut cur_acct_hasher,
-                                                    &mut cur_bucket_accts,
+                                                    &mut cur_bucket_hasher,
                                                 )?;
                                                 let (row, _) =
                                                     FlatAccountRow::decode_for_format(val, is_v6)?;
@@ -6872,11 +6889,8 @@ impl Database {
                                                 {
                                                     local_l3.push((
                                                         prev_b,
-                                                        compute_summary_from_sorted_accounts(
-                                                            &cur_bucket_accts,
-                                                        ),
+                                                        cur_bucket_hasher.finish_and_reset(),
                                                     ));
-                                                    cur_bucket_accts.clear();
                                                 }
                                                 cur_bucket = Some(b_idx);
                                                 cur_acct = Some((key.path, acct, row));
@@ -6907,14 +6921,10 @@ impl Database {
                                 flush_acct(
                                     &mut cur_acct,
                                     &mut cur_acct_hasher,
-                                    &mut cur_bucket_accts,
+                                    &mut cur_bucket_hasher,
                                 )?;
                                 if let Some(prev_b) = cur_bucket {
-                                    local_l3.push((
-                                        prev_b,
-                                        compute_summary_from_sorted_accounts(&cur_bucket_accts),
-                                    ));
-                                    cur_bucket_accts.clear();
+                                    local_l3.push((prev_b, cur_bucket_hasher.finish_and_reset()));
                                 }
                             }
                             Ok(())
@@ -6944,13 +6954,13 @@ impl Database {
             }
         } else {
             let mut cur_bucket: Option<usize> = None;
-            let mut cur_bucket_accts: Vec<(NibblePath, AccountState)> = Vec::new();
+            let mut cur_bucket_hasher = StreamingSortedAccountSummaryHasher::new();
             let mut cur_acct: Option<(NibblePath, AccountHash, FlatAccountRow)> = None;
             let mut cur_acct_hasher = StreamingSortedSlotRootHasher::new();
 
             let flush_acct = |cur_acct: &mut Option<(NibblePath, AccountHash, FlatAccountRow)>,
                               cur_acct_hasher: &mut StreamingSortedSlotRootHasher,
-                              cur_bucket_accts: &mut Vec<(NibblePath, AccountState)>|
+                              cur_bucket_hasher: &mut StreamingSortedAccountSummaryHasher|
              -> Result<()> {
                 if let Some((path, acct, row)) = cur_acct.take() {
                     let actual_sroot = cur_acct_hasher.finish_and_reset();
@@ -6961,7 +6971,7 @@ impl Database {
                             actual: actual_sroot,
                         }));
                     }
-                    cur_bucket_accts.push((path, row.account));
+                    cur_bucket_hasher.push_account_path(path, row.account)?;
                 }
                 Ok(())
             };
@@ -6973,7 +6983,11 @@ impl Database {
                 |key, val| -> Result<()> {
                     match key.tag {
                         KeyTag::FlatAccount => {
-                            flush_acct(&mut cur_acct, &mut cur_acct_hasher, &mut cur_bucket_accts)?;
+                            flush_acct(
+                                &mut cur_acct,
+                                &mut cur_acct_hasher,
+                                &mut cur_bucket_hasher,
+                            )?;
                             let (row, _) = FlatAccountRow::decode_for_format(val, is_v6)?;
                             let acct =
                                 AccountHash(key.path.prefix_h256().expect("64-nibble account"));
@@ -6982,9 +6996,7 @@ impl Database {
                             if let Some(prev_b) = cur_bucket
                                 && prev_b != b_idx
                             {
-                                level3[prev_b] =
-                                    compute_summary_from_sorted_accounts(&cur_bucket_accts);
-                                cur_bucket_accts.clear();
+                                level3[prev_b] = cur_bucket_hasher.finish_and_reset();
                             }
                             cur_bucket = Some(b_idx);
                             cur_acct = Some((key.path, acct, row));
@@ -7006,9 +7018,9 @@ impl Database {
                 },
             )?;
 
-            flush_acct(&mut cur_acct, &mut cur_acct_hasher, &mut cur_bucket_accts)?;
+            flush_acct(&mut cur_acct, &mut cur_acct_hasher, &mut cur_bucket_hasher)?;
             if let Some(prev_b) = cur_bucket {
-                level3[prev_b] = compute_summary_from_sorted_accounts(&cur_bucket_accts);
+                level3[prev_b] = cur_bucket_hasher.finish_and_reset();
             }
         }
 
@@ -7288,9 +7300,10 @@ impl Database {
     }
 
     /// Atomically ensure the active head equals `expected_parent` (matching `number`, `hash`, AND
-    /// `state_root`), rolling back in `O(1)` if `expected_parent` lies within the inclusive
-    /// rollbackable window (`overlays[rollback_floor.saturating_sub(1)..tip]`, or `disk.block`
-    /// when `rollback_floor == 0`).
+    /// `state_root`), rolling back in `O(window)` (scanning active overlays and rebuilding the
+    /// cumulative Bloom filter over surviving overlays) if `expected_parent` lies within the
+    /// inclusive rollbackable window (`overlays[rollback_floor.saturating_sub(1)..tip]`, or
+    /// `disk.block` when `rollback_floor == 0`).
     ///
     /// Returns [`DbError::Ring(RingError::BeyondRollbackFloor)`] if `expected_parent` is present
     /// in the ring but rolling back to it would discard a sealed overlay (`target_tip <
@@ -7399,7 +7412,7 @@ impl Database {
     }
 
     /// Returns `true` iff `state_root` can be extended immediately (is the active head) or after
-    /// an `O(1)` [`Self::rollback_to_block`] within the inclusive rollback boundary:
+    /// a [`Self::rollback_to_block`] within the inclusive rollback boundary:
     /// `overlays[rollback_floor.saturating_sub(1)..tip]`, plus `disk.block` when
     /// `rollback_floor == 0`.
     ///
@@ -9231,6 +9244,11 @@ impl ReadSnapshot {
         } else {
             self.published.overlays[self.overlay_end - 1].block
         }
+    }
+
+    #[inline]
+    pub(crate) fn incarnation(&self) -> u64 {
+        self.published.incarnation_at(self.overlay_end)
     }
 
     #[inline]
@@ -12371,9 +12389,24 @@ const V6_BOUNDED_LARGE_CONTRACT_SLOTS: usize = 4_096;
 /// Maximum total cached slots held across all small contracts in one 3-nibble state bucket (~4 MiB).
 const V6_BOUNDED_BUCKET_CACHED_SLOTS: usize = 65_536;
 
-/// Default RAM budget for buffering one contract's adaptive storage anchors before spilling
+/// Default RAM budget for buffering adaptive Merkle anchors (state or storage) before spilling
 /// sorted runs to an auto-cleaned temporary file and k-way merging them (32 MiB).
 const DEFAULT_STORAGE_ANCHOR_MEM_BUDGET: usize = 32 * 1024 * 1024;
+
+/// Default RAM budget for buffering per-bucket `BoundedBucketAccount` metadata before spilling
+/// sequentially to an auto-cleaned temporary file (32 MiB).
+const DEFAULT_BUCKET_ACCT_MEM_BUDGET: usize = 32 * 1024 * 1024;
+
+/// Hard upper bound on any single encoded adaptive anchor record in a spill file (64 KiB;
+/// `SplitBranch16` records are <= ~2.5 KiB in practice).
+const MAX_SPILLED_ANCHOR_BYTES: usize = 64 * 1024;
+
+/// Maximum k-way merge fan-in per pass; excess runs are collapsed in bounded multipass merges
+/// so merge memory is strictly `O(min(runs, MAX_MERGE_FAN_IN))`.
+const MAX_MERGE_FAN_IN: usize = 64;
+
+/// Fixed byte length of one serialized `BoundedBucketAccount` spill record (with trailing CRC32C).
+const SPILLED_ACCT_RECORD_BYTES: usize = 32 + 8 + 32 + 32 + 32 + 1 + 4;
 
 struct StreamingStorageFrame {
     prefix: NibblePath,
@@ -12519,7 +12552,140 @@ impl StreamingSortedSlotRootHasher {
     }
 }
 
-/// Auto-cleaned temporary spill file for bounded-memory external anchor sorting.
+/// Constant-RAM (`<= 64` frames, ~85 KiB) reusable streaming Ethereum MPT account-bucket summary
+/// hasher over strictly sorted 64-nibble `(NibblePath, AccountState)` pairs. Eliminates per-bucket
+/// `Vec<(NibblePath, AccountState)>` accumulation during `verify_inline_merkle_v2_on_disk`.
+struct StreamingSortedAccountSummaryHasher {
+    levels: Vec<Option<StreamingStorageFrame>>,
+    max_open_depth: usize,
+    pending: Option<(NibblePath, AccountState)>,
+    left_lcp: usize,
+    total_count: u64,
+}
+
+impl StreamingSortedAccountSummaryHasher {
+    fn new() -> Self {
+        Self {
+            levels: (0..64).map(|_| None).collect(),
+            max_open_depth: 0,
+            pending: None,
+            left_lcp: 0,
+            total_count: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.total_count > 0 || self.pending.is_some() {
+            for slot in &mut self.levels[..=self.max_open_depth.min(63)] {
+                *slot = None;
+            }
+            self.max_open_depth = 0;
+            self.pending = None;
+            self.left_lcp = 0;
+            self.total_count = 0;
+        }
+    }
+
+    fn push_account_path(&mut self, key: NibblePath, state: AccountState) -> Result<()> {
+        if key.len() != 64 {
+            return Err(DbError::Page(PageError::Key(
+                crate::key::KeyError::InvalidTagPathLen {
+                    tag: KeyTag::FlatAccount,
+                    len: key.len(),
+                },
+            )));
+        }
+        if let Some((prev_key, prev_state)) = self.pending.replace((key, state)) {
+            if key <= prev_key {
+                return Err(DbError::Page(PageError::KeysOutOfOrder(
+                    self.total_count as usize,
+                )));
+            }
+            let right_lcp = prev_key.common_prefix_len(&key);
+            let attach_depth = self.left_lcp.max(right_lcp);
+            self.insert_leaf(attach_depth, prev_key, prev_state);
+            self.close_down_to(right_lcp + 1);
+            self.left_lcp = right_lcp;
+        }
+        self.total_count += 1;
+        Ok(())
+    }
+
+    fn insert_leaf(&mut self, depth: usize, key: NibblePath, state: AccountState) {
+        debug_assert!(depth < 64);
+        let mut buf = [0u8; 112];
+        let rlp = state.encode_rlp_stack(&mut buf);
+        let leaf = SubtreeSummary::SingleLeaf {
+            key: CompactPath::from_mpt_path(key),
+            value_rlp: SmallRlp::from_slice(rlp),
+        };
+        let frame = self.levels[depth].get_or_insert_with(|| StreamingStorageFrame {
+            prefix: key.slice(0, depth),
+            count: 0,
+            children: std::array::from_fn(|_| SubtreeSummary::Empty),
+        });
+        let nib = key.get(depth) as usize;
+        frame.children[nib] = leaf;
+        frame.count += 1;
+        if depth > self.max_open_depth {
+            self.max_open_depth = depth;
+        }
+    }
+
+    fn close_down_to(&mut self, min_depth: usize) -> Option<SubtreeSummary> {
+        let top = self.max_open_depth;
+        if top < min_depth {
+            return None;
+        }
+        let mut root_out = None;
+        for d in (min_depth..=top).rev() {
+            let Some(frame) = self.levels[d].take() else {
+                continue;
+            };
+            let summary = combine_children(frame.prefix, &frame.children);
+            if d == 0 {
+                root_out = Some(summary);
+            } else {
+                let parent_depth = d - 1;
+                let parent_nib = frame.prefix.get(parent_depth) as usize;
+                let parent =
+                    self.levels[parent_depth].get_or_insert_with(|| StreamingStorageFrame {
+                        prefix: frame.prefix.slice(0, parent_depth),
+                        count: 0,
+                        children: std::array::from_fn(|_| SubtreeSummary::Empty),
+                    });
+                parent.children[parent_nib] = summary;
+                parent.count += frame.count;
+            }
+        }
+        self.max_open_depth = min_depth.saturating_sub(1);
+        root_out
+    }
+
+    fn finish_and_reset(&mut self) -> SubtreeSummary {
+        let Some((last_key, last_state)) = self.pending.take() else {
+            self.clear();
+            return SubtreeSummary::Empty;
+        };
+        let summary = if self.total_count == 1 {
+            let mut buf = [0u8; 112];
+            let rlp = last_state.encode_rlp_stack(&mut buf);
+            SubtreeSummary::SingleLeaf {
+                key: CompactPath::from_mpt_path(last_key),
+                value_rlp: SmallRlp::from_slice(rlp),
+            }
+        } else {
+            self.insert_leaf(self.left_lcp, last_key, last_state);
+            self.close_down_to(0).expect("non-empty bucket summary")
+        };
+        self.max_open_depth = 0;
+        self.left_lcp = 0;
+        self.total_count = 0;
+        summary
+    }
+}
+
+/// Auto-cleaned temporary spill file for bounded-memory external anchor and account sorting.
 ///
 /// On Unix, the directory entry is unlinked immediately after creation so the OS reclaims disk
 /// space even on abnormal termination (`SIGKILL`). On non-Unix platforms, [`Drop`] removes the
@@ -12531,13 +12697,10 @@ struct SpillTempFile {
 }
 
 impl SpillTempFile {
-    fn create() -> std::result::Result<Self, BulkError> {
+    fn create(tag: &str) -> std::result::Result<Self, BulkError> {
         let dir = std::env::temp_dir();
         let pid = std::process::id();
-        let path = dir.join(format!(
-            "ethrexdb-anchors-{pid}-{}.spill",
-            uuid::Uuid::new_v4()
-        ));
+        let path = dir.join(format!("ethrexdb-{tag}-{pid}-{}.spill", uuid::Uuid::new_v4()));
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -12563,6 +12726,53 @@ impl Drop for SpillTempFile {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AnchorSpillTarget {
+    State,
+    Storage(AccountHash),
+}
+
+impl AnchorSpillTarget {
+    fn to_db_key(self, prefix: NibblePath) -> std::result::Result<DbKey, BulkError> {
+        match self {
+            Self::State => Ok(DbKey::state_merkle_anchor(prefix)?),
+            Self::Storage(acct) => Ok(DbKey::storage_merkle_anchor(acct, prefix)?),
+        }
+    }
+}
+
+fn write_spilled_anchor_record<W: std::io::Write>(
+    writer: &mut W,
+    prefix: NibblePath,
+    encoded: &[u8],
+    colocated: bool,
+) -> std::result::Result<u64, BulkError> {
+    if encoded.len() > MAX_SPILLED_ANCHOR_BYTES {
+        return Err(BulkError::Io(IoError::Injected(format!(
+            "encoded anchor size {} exceeds spill limit {}",
+            encoded.len(),
+            MAX_SPILLED_ANCHOR_BYTES
+        ))));
+    }
+    let prefix_len = prefix.len() as u8;
+    let val_len = encoded.len() as u32;
+    let packed = prefix.packed_bytes();
+    let mut hdr = [0u8; 6];
+    hdr[0] = prefix_len;
+    hdr[1] = u8::from(colocated);
+    hdr[2..6].copy_from_slice(&val_len.to_le_bytes());
+
+    let mut crc = crc32c::crc32c(&hdr);
+    crc = crc32c::crc32c_append(crc, packed);
+    crc = crc32c::crc32c_append(crc, encoded);
+
+    writer.write_all(&hdr).map_err(IoError::from)?;
+    writer.write_all(packed).map_err(IoError::from)?;
+    writer.write_all(encoded).map_err(IoError::from)?;
+    writer.write_all(&crc.to_le_bytes()).map_err(IoError::from)?;
+    Ok(6 + packed.len() as u64 + encoded.len() as u64 + 4)
+}
+
 struct SpillRunCursor {
     pos: u64,
     end: u64,
@@ -12582,6 +12792,14 @@ impl SpillRunCursor {
         }
     }
 
+    #[inline]
+    fn remaining_bytes(&self) -> u64 {
+        self.end
+            .saturating_sub(self.pos)
+            .saturating_add((self.buf_len - self.buf_pos) as u64)
+    }
+
+    #[inline]
     fn is_eof(&self) -> bool {
         self.pos >= self.end && self.buf_pos >= self.buf_len
     }
@@ -12603,17 +12821,16 @@ impl SpillRunCursor {
             }
             if self.pos >= self.end {
                 return Err(BulkError::Io(IoError::Injected(
-                    "unexpected EOF reading spilled storage anchor run".into(),
+                    "unexpected EOF reading spilled run".into(),
                 )));
             }
             let rem = (self.end - self.pos) as usize;
             let to_read = rem.min(self.buf.len());
-            file.seek(SeekFrom::Start(self.pos))
-                .map_err(IoError::from)?;
+            file.seek(SeekFrom::Start(self.pos)).map_err(IoError::from)?;
             let n = file.read(&mut self.buf[..to_read]).map_err(IoError::from)?;
             if n == 0 {
                 return Err(BulkError::Io(IoError::Injected(
-                    "unexpected EOF reading spilled storage anchor run".into(),
+                    "unexpected EOF reading spilled run".into(),
                 )));
             }
             self.pos += n as u64;
@@ -12635,17 +12852,39 @@ impl SpillRunCursor {
         let prefix_len = hdr[0] as usize;
         let colocated = hdr[1] != 0;
         let val_len = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
+        if prefix_len > 63 {
+            return Err(BulkError::Io(IoError::Injected(format!(
+                "corrupt spilled anchor prefix length {prefix_len}"
+            ))));
+        }
+        if val_len > MAX_SPILLED_ANCHOR_BYTES {
+            return Err(BulkError::Io(IoError::Injected(format!(
+                "corrupt spilled anchor value length {val_len} exceeds limit {MAX_SPILLED_ANCHOR_BYTES}"
+            ))));
+        }
         let packed_len = prefix_len.div_ceil(2);
-        if packed_len > 64 {
+        let needed_after_hdr = (packed_len + val_len + 4) as u64;
+        if needed_after_hdr > self.remaining_bytes() {
             return Err(BulkError::Io(IoError::Injected(
-                "corrupt spilled storage anchor prefix length".into(),
+                "truncated or corrupt spilled anchor record length".into(),
             )));
         }
-        let mut packed = [0u8; 64];
+        let mut packed = [0u8; 32];
         self.read_exact(file, &mut packed[..packed_len])?;
         let prefix = NibblePath::from_packed_checked(&packed[..packed_len], prefix_len)?;
         let mut encoded = vec![0u8; val_len];
         self.read_exact(file, &mut encoded)?;
+        let mut crc_bytes = [0u8; 4];
+        self.read_exact(file, &mut crc_bytes)?;
+        let expected_crc = u32::from_le_bytes(crc_bytes);
+        let mut actual_crc = crc32c::crc32c(&hdr);
+        actual_crc = crc32c::crc32c_append(actual_crc, &packed[..packed_len]);
+        actual_crc = crc32c::crc32c_append(actual_crc, &encoded);
+        if actual_crc != expected_crc {
+            return Err(BulkError::Io(IoError::Injected(format!(
+                "corrupt spilled anchor checksum: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
+            ))));
+        }
         Ok(Some((prefix, encoded, colocated)))
     }
 }
@@ -12679,30 +12918,28 @@ impl Ord for MergeHeapEntry {
     }
 }
 
-/// Bounded-memory k-way merger over sorted storage anchor runs spilled to a single temporary file.
-struct SpilledAnchorMerger {
-    account: AccountHash,
-    spill: SpillTempFile,
+/// Bounded-fan-in (`<= MAX_MERGE_FAN_IN`) k-way merge state over a slice of sorted runs within
+/// one `SpillTempFile`.
+struct SpilledAnchorRunGroup {
     runs: Vec<SpillRunCursor>,
     heap: std::collections::BinaryHeap<std::cmp::Reverse<MergeHeapEntry>>,
 }
 
-impl SpilledAnchorMerger {
+impl SpilledAnchorRunGroup {
     fn new(
-        account: AccountHash,
-        mut spill: SpillTempFile,
-        run_ranges: Vec<(u64, u64)>,
+        file: &mut std::fs::File,
+        run_ranges: &[(u64, u64)],
         mem_budget: usize,
     ) -> std::result::Result<Self, BulkError> {
         let num_runs = run_ranges.len().max(1);
-        let buf_per_run = (mem_budget / num_runs).clamp(256, 8 * 1024);
+        let buf_per_run = (mem_budget / (num_runs * 2).max(1)).clamp(256, 8 * 1024);
         let mut runs: Vec<SpillRunCursor> = run_ranges
-            .into_iter()
-            .map(|(s, e)| SpillRunCursor::new(s, e, buf_per_run))
+            .iter()
+            .map(|&(s, e)| SpillRunCursor::new(s, e, buf_per_run))
             .collect();
         let mut heap = std::collections::BinaryHeap::with_capacity(runs.len());
         for (run_idx, cursor) in runs.iter_mut().enumerate() {
-            if let Some((prefix, encoded, colocated)) = cursor.next_record(&mut spill.file)? {
+            if let Some((prefix, encoded, colocated)) = cursor.next_record(file)? {
                 heap.push(std::cmp::Reverse(MergeHeapEntry {
                     prefix,
                     run_idx,
@@ -12711,21 +12948,18 @@ impl SpilledAnchorMerger {
                 }));
             }
         }
-        Ok(Self {
-            account,
-            spill,
-            runs,
-            heap,
-        })
+        Ok(Self { runs, heap })
     }
 
-    #[allow(clippy::type_complexity)]
-    fn next_anchor(&mut self) -> std::result::Result<Option<(DbKey, Vec<u8>, bool)>, BulkError> {
+    fn next_raw(
+        &mut self,
+        file: &mut std::fs::File,
+    ) -> std::result::Result<Option<(NibblePath, Vec<u8>, bool)>, BulkError> {
         let Some(std::cmp::Reverse(entry)) = self.heap.pop() else {
             return Ok(None);
         };
         if let Some((next_prefix, next_encoded, next_colocated)) =
-            self.runs[entry.run_idx].next_record(&mut self.spill.file)?
+            self.runs[entry.run_idx].next_record(file)?
         {
             self.heap.push(std::cmp::Reverse(MergeHeapEntry {
                 prefix: next_prefix,
@@ -12734,17 +12968,74 @@ impl SpilledAnchorMerger {
                 colocated: next_colocated,
             }));
         }
-        let key = DbKey::storage_merkle_anchor(self.account, entry.prefix)?;
-        Ok(Some((key, entry.encoded, entry.colocated)))
+        Ok(Some((entry.prefix, entry.encoded, entry.colocated)))
     }
 }
 
-enum StorageAnchorStream {
+/// Bounded-memory multipass k-way merger over sorted anchor runs spilled to an auto-cleaned
+/// temporary file (`<= MAX_MERGE_FAN_IN` live cursors regardless of total run count).
+struct SpilledAnchorMerger {
+    target: AnchorSpillTarget,
+    spill: SpillTempFile,
+    group: SpilledAnchorRunGroup,
+}
+
+impl SpilledAnchorMerger {
+    fn new(
+        target: AnchorSpillTarget,
+        mut spill: SpillTempFile,
+        mut runs: Vec<(u64, u64)>,
+        mem_budget: usize,
+    ) -> std::result::Result<Self, BulkError> {
+        use std::io::Write;
+        while runs.len() > MAX_MERGE_FAN_IN {
+            let mut next_spill = SpillTempFile::create("anchors-merge")?;
+            let mut next_runs = Vec::with_capacity(runs.len().div_ceil(MAX_MERGE_FAN_IN));
+            let mut next_len = 0u64;
+            for chunk in runs.chunks(MAX_MERGE_FAN_IN) {
+                let mut group = SpilledAnchorRunGroup::new(&mut spill.file, chunk, mem_budget)?;
+                let start = next_len;
+                let mut writer =
+                    std::io::BufWriter::with_capacity(64 * 1024, &mut next_spill.file);
+                let mut written = 0u64;
+                while let Some((prefix, encoded, colocated)) = group.next_raw(&mut spill.file)? {
+                    written +=
+                        write_spilled_anchor_record(&mut writer, prefix, &encoded, colocated)?;
+                }
+                writer.flush().map_err(IoError::from)?;
+                drop(writer);
+                next_len = start + written;
+                next_runs.push((start, next_len));
+            }
+            spill = next_spill;
+            runs = next_runs;
+        }
+        let group = SpilledAnchorRunGroup::new(&mut spill.file, &runs, mem_budget)?;
+        Ok(Self {
+            target,
+            spill,
+            group,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn next_anchor(
+        &mut self,
+    ) -> std::result::Result<Option<(DbKey, Vec<u8>, bool)>, BulkError> {
+        let Some((prefix, encoded, colocated)) = self.group.next_raw(&mut self.spill.file)? else {
+            return Ok(None);
+        };
+        let key = self.target.to_db_key(prefix)?;
+        Ok(Some((key, encoded, colocated)))
+    }
+}
+
+enum AnchorStream {
     InMemory(std::vec::IntoIter<(DbKey, Vec<u8>, bool)>),
     Spilled(Box<SpilledAnchorMerger>),
 }
 
-impl StorageAnchorStream {
+impl AnchorStream {
     fn empty() -> Self {
         Self::InMemory(Vec::new().into_iter())
     }
@@ -12754,6 +13045,100 @@ impl StorageAnchorStream {
         match self {
             Self::InMemory(it) => Ok(it.next()),
             Self::Spilled(merger) => merger.next_anchor(),
+        }
+    }
+}
+
+/// Bounded-memory sorted anchor accumulator shared by [`StreamingStorageAdaptiveBuilder`] and
+/// [`StreamingStateAdaptiveBuilder`]. Spills CRC32C-verified sorted runs to an auto-cleaned
+/// temporary file whenever buffered memory reaches `mem_budget`.
+struct AnchorSpillBuffer {
+    target: AnchorSpillTarget,
+    mem_budget: usize,
+    anchors: Vec<(NibblePath, Vec<u8>, bool)>,
+    anchors_bytes: usize,
+    spill_file: Option<SpillTempFile>,
+    spill_len: u64,
+    spill_runs: Vec<(u64, u64)>,
+}
+
+impl AnchorSpillBuffer {
+    fn new(target: AnchorSpillTarget, mem_budget: usize) -> Self {
+        Self {
+            target,
+            mem_budget: mem_budget.max(1),
+            anchors: Vec::new(),
+            anchors_bytes: 0,
+            spill_file: None,
+            spill_len: 0,
+            spill_runs: Vec::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        prefix: NibblePath,
+        encoded: Vec<u8>,
+        colocated: bool,
+    ) -> std::result::Result<(), BulkError> {
+        let entry_bytes =
+            std::mem::size_of::<(NibblePath, Vec<u8>, bool)>() + encoded.capacity();
+        self.anchors.push((prefix, encoded, colocated));
+        self.anchors_bytes = self.anchors_bytes.saturating_add(entry_bytes);
+        if self.anchors_bytes >= self.mem_budget {
+            self.spill_now()?;
+        }
+        Ok(())
+    }
+
+    fn spill_now(&mut self) -> std::result::Result<(), BulkError> {
+        use std::io::{Seek, SeekFrom, Write};
+        if self.anchors.is_empty() {
+            return Ok(());
+        }
+        self.anchors.sort_unstable_by_key(|(p, _, _)| *p);
+        if self.spill_file.is_none() {
+            self.spill_file = Some(SpillTempFile::create("anchors")?);
+        }
+        let spill = self.spill_file.as_mut().expect("spill file initialized");
+        let start = self.spill_len;
+        spill
+            .file
+            .seek(SeekFrom::Start(start))
+            .map_err(IoError::from)?;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut spill.file);
+        let mut written = 0u64;
+        for (prefix, encoded, colocated) in self.anchors.drain(..) {
+            written += write_spilled_anchor_record(&mut writer, prefix, &encoded, colocated)?;
+        }
+        writer.flush().map_err(IoError::from)?;
+        drop(writer);
+        self.spill_len = start + written;
+        self.spill_runs.push((start, self.spill_len));
+        self.anchors_bytes = 0;
+        Ok(())
+    }
+
+    fn finish(mut self) -> std::result::Result<AnchorStream, BulkError> {
+        if self.spill_runs.is_empty() {
+            self.anchors.sort_unstable_by_key(|(p, _, _)| *p);
+            let mut records = Vec::with_capacity(self.anchors.len());
+            for (prefix, encoded, colocated) in self.anchors {
+                records.push((self.target.to_db_key(prefix)?, encoded, colocated));
+            }
+            Ok(AnchorStream::InMemory(records.into_iter()))
+        } else {
+            if !self.anchors.is_empty() {
+                self.spill_now()?;
+            }
+            drop(self.anchors);
+            let spill = self
+                .spill_file
+                .take()
+                .expect("spill file must exist when spill_runs is non-empty");
+            let merger =
+                SpilledAnchorMerger::new(self.target, spill, self.spill_runs, self.mem_budget)?;
+            Ok(AnchorStream::Spilled(Box::new(merger)))
         }
     }
 }
@@ -12769,18 +13154,13 @@ struct StreamingStorageAdaptiveBuilder {
     storage_gen: u64,
     emit_anchors: bool,
     build_splits: bool,
-    anchor_mem_budget: usize,
     levels: Vec<Option<StreamingStorageFrame>>,
     max_open_depth: usize,
     pending: Option<(NibblePath, U256)>,
     left_lcp: usize,
     prev_slot: Option<SlotHash>,
     total_count: u64,
-    anchors: Vec<(NibblePath, Vec<u8>, bool)>,
-    anchors_bytes: usize,
-    spill_file: Option<SpillTempFile>,
-    spill_len: u64,
-    spill_runs: Vec<(u64, u64)>,
+    anchor_buf: AnchorSpillBuffer,
 }
 
 impl StreamingStorageAdaptiveBuilder {
@@ -12804,18 +13184,16 @@ impl StreamingStorageAdaptiveBuilder {
             storage_gen,
             emit_anchors,
             build_splits: true,
-            anchor_mem_budget: anchor_mem_budget.max(1),
             levels: (0..64).map(|_| None).collect(),
             max_open_depth: 0,
             pending: None,
             left_lcp: 0,
             prev_slot: None,
             total_count: 0,
-            anchors: Vec::new(),
-            anchors_bytes: 0,
-            spill_file: None,
-            spill_len: 0,
-            spill_runs: Vec::new(),
+            anchor_buf: AnchorSpillBuffer::new(
+                AnchorSpillTarget::Storage(account),
+                anchor_mem_budget,
+            ),
         }
     }
 
@@ -12823,48 +13201,6 @@ impl StreamingStorageAdaptiveBuilder {
         let mut b = Self::new(account, storage_gen, false);
         b.build_splits = false;
         b
-    }
-
-    fn spill_anchors(&mut self) -> std::result::Result<(), BulkError> {
-        use std::io::{Seek, SeekFrom, Write};
-        if self.anchors.is_empty() {
-            return Ok(());
-        }
-        self.anchors.sort_unstable_by_key(|(p, _, _)| *p);
-        if self.spill_file.is_none() {
-            self.spill_file = Some(SpillTempFile::create()?);
-        }
-        let spill = self.spill_file.as_mut().expect("spill file initialized");
-        let start = self.spill_len;
-        spill
-            .file
-            .seek(SeekFrom::Start(start))
-            .map_err(IoError::from)?;
-        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut spill.file);
-        let mut written = 0u64;
-        for (prefix, encoded, colocated) in self.anchors.drain(..) {
-            let prefix_len = prefix.len() as u8;
-            let val_len = u32::try_from(encoded.len()).map_err(|_| {
-                BulkError::Io(IoError::Injected(
-                    "storage anchor exceeds u32 length".into(),
-                ))
-            })?;
-            let packed = prefix.packed_bytes();
-            let mut hdr = [0u8; 6];
-            hdr[0] = prefix_len;
-            hdr[1] = u8::from(colocated);
-            hdr[2..6].copy_from_slice(&val_len.to_le_bytes());
-            writer.write_all(&hdr).map_err(IoError::from)?;
-            writer.write_all(packed).map_err(IoError::from)?;
-            writer.write_all(&encoded).map_err(IoError::from)?;
-            written += 6 + packed.len() as u64 + encoded.len() as u64;
-        }
-        writer.flush().map_err(IoError::from)?;
-        drop(writer);
-        self.spill_len = start + written;
-        self.spill_runs.push((start, self.spill_len));
-        self.anchors_bytes = 0;
-        Ok(())
     }
 
     fn push_slot(&mut self, slot: SlotHash, value: U256) -> std::result::Result<(), BulkError> {
@@ -12935,13 +13271,7 @@ impl StreamingStorageAdaptiveBuilder {
                 if self.emit_anchors {
                     let colocated = split16.is_leaf_split();
                     let encoded = split16.encode_storage_v4(self.storage_gen);
-                    let entry_bytes =
-                        std::mem::size_of::<(NibblePath, Vec<u8>, bool)>() + encoded.capacity();
-                    self.anchors.push((frame.prefix, encoded, colocated));
-                    self.anchors_bytes = self.anchors_bytes.saturating_add(entry_bytes);
-                    if self.anchors_bytes >= self.anchor_mem_budget {
-                        self.spill_anchors()?;
-                    }
+                    self.anchor_buf.push(frame.prefix, encoded, colocated)?;
                 }
                 split16
             } else {
@@ -12966,11 +13296,9 @@ impl StreamingStorageAdaptiveBuilder {
         Ok(root_out)
     }
 
-    fn finish(
-        mut self,
-    ) -> std::result::Result<(SubtreeSummary, u64, StorageAnchorStream), BulkError> {
+    fn finish(mut self) -> std::result::Result<(SubtreeSummary, u64, AnchorStream), BulkError> {
         let Some((last_key, last_val)) = self.pending.take() else {
-            return Ok((SubtreeSummary::Empty, 0, StorageAnchorStream::empty()));
+            return Ok((SubtreeSummary::Empty, 0, AnchorStream::empty()));
         };
         if self.total_count == 1 {
             let mut buf = [0u8; 33];
@@ -12981,43 +13309,155 @@ impl StreamingStorageAdaptiveBuilder {
                     value_rlp: SmallRlp::from_slice(rlp),
                 },
                 1,
-                StorageAnchorStream::empty(),
+                AnchorStream::empty(),
             ));
         }
         self.insert_leaf(self.left_lcp, last_key, last_val);
         let root = self.close_down_to(0)?.expect("non-empty root summary");
         if !self.emit_anchors {
-            return Ok((root, self.total_count, StorageAnchorStream::empty()));
+            return Ok((root, self.total_count, AnchorStream::empty()));
         }
-        let anchor_stream = if self.spill_runs.is_empty() {
-            self.anchors.sort_unstable_by_key(|(p, _, _)| *p);
-            let mut records = Vec::with_capacity(self.anchors.len());
-            for (prefix, encoded, colocated) in self.anchors {
-                records.push((
-                    DbKey::storage_merkle_anchor(self.account, prefix)?,
-                    encoded,
-                    colocated,
-                ));
-            }
-            StorageAnchorStream::InMemory(records.into_iter())
-        } else {
-            if !self.anchors.is_empty() {
-                self.spill_anchors()?;
-            }
-            drop(self.anchors);
-            let spill = self
-                .spill_file
-                .take()
-                .expect("spill file must exist when spill_runs is non-empty");
-            let merger = SpilledAnchorMerger::new(
-                self.account,
-                spill,
-                self.spill_runs,
-                self.anchor_mem_budget,
-            )?;
-            StorageAnchorStream::Spilled(Box::new(merger))
-        };
+        let anchor_stream = self.anchor_buf.finish()?;
         Ok((root, self.total_count, anchor_stream))
+    }
+}
+
+/// Constant-RAM (`<= 64` stack frames, ~85 KiB) streaming bottom-up Ethereum MPT + Format v6
+/// adaptive state anchor builder for one 3-nibble state bucket (`D = 3..6`). Eliminates the
+/// per-bucket `sorted_acct_states` and unbounded `raw_state_anchors` vectors completely.
+struct StreamingStateAdaptiveBuilder {
+    b3_prefix: NibblePath,
+    levels: Vec<Option<StreamingStorageFrame>>,
+    max_open_depth: usize,
+    pending: Option<(NibblePath, AccountState)>,
+    left_lcp: usize,
+    total_count: u64,
+    anchor_buf: AnchorSpillBuffer,
+}
+
+impl StreamingStateAdaptiveBuilder {
+    fn new(b3_prefix: NibblePath, anchor_mem_budget: usize) -> Self {
+        debug_assert_eq!(b3_prefix.len(), DEFAULT_STATE_ANCHOR_DEPTH);
+        Self {
+            b3_prefix,
+            levels: (0..64).map(|_| None).collect(),
+            max_open_depth: 0,
+            pending: None,
+            left_lcp: 0,
+            total_count: 0,
+            anchor_buf: AnchorSpillBuffer::new(AnchorSpillTarget::State, anchor_mem_budget),
+        }
+    }
+
+    fn push_account(
+        &mut self,
+        account: AccountHash,
+        state: AccountState,
+    ) -> std::result::Result<(), BulkError> {
+        let key = NibblePath::from_account(account);
+        self.total_count += 1;
+        if let Some((prev_key, prev_state)) = self.pending.replace((key, state)) {
+            let right_lcp = prev_key.common_prefix_len(&key);
+            debug_assert!(right_lcp >= DEFAULT_STATE_ANCHOR_DEPTH);
+            let attach_depth = self.left_lcp.max(right_lcp);
+            self.insert_leaf(attach_depth, prev_key, prev_state);
+            self.close_down_to(right_lcp + 1)?;
+            self.left_lcp = right_lcp;
+        }
+        Ok(())
+    }
+
+    fn insert_leaf(&mut self, depth: usize, key: NibblePath, state: AccountState) {
+        debug_assert!((DEFAULT_STATE_ANCHOR_DEPTH..64).contains(&depth));
+        let mut buf = [0u8; 112];
+        let rlp = state.encode_rlp_stack(&mut buf);
+        let leaf = SubtreeSummary::SingleLeaf {
+            key: CompactPath::from_mpt_path(key),
+            value_rlp: SmallRlp::from_slice(rlp),
+        };
+        let frame = self.levels[depth].get_or_insert_with(|| StreamingStorageFrame {
+            prefix: key.slice(0, depth),
+            count: 0,
+            children: std::array::from_fn(|_| SubtreeSummary::Empty),
+        });
+        let nib = key.get(depth) as usize;
+        frame.children[nib] = leaf;
+        frame.count += 1;
+        if depth > self.max_open_depth {
+            self.max_open_depth = depth;
+        }
+    }
+
+    fn close_down_to(
+        &mut self,
+        min_depth: usize,
+    ) -> std::result::Result<Option<SubtreeSummary>, BulkError> {
+        let top = self.max_open_depth;
+        if top < min_depth {
+            return Ok(None);
+        }
+        let mut root_out = None;
+        for d in (min_depth..=top).rev() {
+            let Some(frame) = self.levels[d].take() else {
+                continue;
+            };
+            let combined = combine_children(frame.prefix, &frame.children);
+            let summary = if (DEFAULT_STATE_ANCHOR_DEPTH..V6_STATE_MAX_ADAPTIVE_DEPTH).contains(&d)
+                && frame.count > V6_STATE_SPLIT_THRESHOLD as u64
+            {
+                let split16 = combined.into_split16_v6_owned(frame.children);
+                let colocated = d > DEFAULT_STATE_ANCHOR_DEPTH && split16.is_leaf_split();
+                self.anchor_buf
+                    .push(frame.prefix, split16.encode_v4(), colocated)?;
+                split16
+            } else {
+                if d == DEFAULT_STATE_ANCHOR_DEPTH && !matches!(combined, SubtreeSummary::Empty) {
+                    self.anchor_buf
+                        .push(frame.prefix, combined.encode_v4(), false)?;
+                }
+                combined
+            };
+            if d == DEFAULT_STATE_ANCHOR_DEPTH {
+                root_out = Some(summary);
+            } else {
+                let parent_depth = d - 1;
+                let parent_nib = frame.prefix.get(parent_depth) as usize;
+                let parent =
+                    self.levels[parent_depth].get_or_insert_with(|| StreamingStorageFrame {
+                        prefix: frame.prefix.slice(0, parent_depth),
+                        count: 0,
+                        children: std::array::from_fn(|_| SubtreeSummary::Empty),
+                    });
+                parent.children[parent_nib] = summary;
+                parent.count += frame.count;
+            }
+        }
+        self.max_open_depth = min_depth.saturating_sub(1);
+        Ok(root_out)
+    }
+
+    fn finish(mut self) -> std::result::Result<(SubtreeSummary, AnchorStream), BulkError> {
+        let Some((last_key, last_state)) = self.pending.take() else {
+            return Ok((SubtreeSummary::Empty, AnchorStream::empty()));
+        };
+        if self.total_count == 1 {
+            let mut buf = [0u8; 112];
+            let rlp = last_state.encode_rlp_stack(&mut buf);
+            let leaf = SubtreeSummary::SingleLeaf {
+                key: CompactPath::from_mpt_path(last_key),
+                value_rlp: SmallRlp::from_slice(rlp),
+            };
+            self.anchor_buf
+                .push(self.b3_prefix, leaf.encode_v4(), false)?;
+            let stream = self.anchor_buf.finish()?;
+            return Ok((leaf, stream));
+        }
+        self.insert_leaf(self.left_lcp, last_key, last_state);
+        let root = self
+            .close_down_to(DEFAULT_STATE_ANCHOR_DEPTH)?
+            .expect("non-empty state bucket summary");
+        let stream = self.anchor_buf.finish()?;
+        Ok((root, stream))
     }
 }
 
@@ -13031,6 +13471,182 @@ struct BoundedBucketAccount {
     has_storage: bool,
 }
 
+fn encode_spilled_bucket_account(acct: &BoundedBucketAccount) -> [u8; SPILLED_ACCT_RECORD_BYTES] {
+    let mut rec = [0u8; SPILLED_ACCT_RECORD_BYTES];
+    rec[0..32].copy_from_slice(&acct.account.0.0);
+    rec[32..40].copy_from_slice(&acct.state.nonce.to_le_bytes());
+    rec[40..72].copy_from_slice(&acct.state.balance.0);
+    rec[72..104].copy_from_slice(&acct.state.storage_root.0);
+    rec[104..136].copy_from_slice(&acct.state.code_hash.0);
+    let loc_bits: u8 = match acct.anchor_loc {
+        StorageAnchorLoc::Unknown => 0,
+        StorageAnchorLoc::Inline => 1,
+        StorageAnchorLoc::CoLocated => 2,
+        StorageAnchorLoc::MerkleTree => 3,
+    };
+    rec[136] = loc_bits | (u8::from(acct.has_storage) << 2);
+    let crc = crc32c::crc32c(&rec[..137]);
+    rec[137..141].copy_from_slice(&crc.to_le_bytes());
+    rec
+}
+
+fn decode_spilled_bucket_account(
+    rec: &[u8; SPILLED_ACCT_RECORD_BYTES],
+) -> std::result::Result<BoundedBucketAccount, BulkError> {
+    let expected_crc = u32::from_le_bytes([rec[137], rec[138], rec[139], rec[140]]);
+    let actual_crc = crc32c::crc32c(&rec[..137]);
+    if actual_crc != expected_crc {
+        return Err(BulkError::Io(IoError::Injected(format!(
+            "corrupt spilled account record checksum: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
+        ))));
+    }
+    let mut acct_bytes = [0u8; 32];
+    acct_bytes.copy_from_slice(&rec[0..32]);
+    let nonce = u64::from_le_bytes(rec[32..40].try_into().unwrap());
+    let mut bal = [0u8; 32];
+    bal.copy_from_slice(&rec[40..72]);
+    let mut sroot = [0u8; 32];
+    sroot.copy_from_slice(&rec[72..104]);
+    let mut chash = [0u8; 32];
+    chash.copy_from_slice(&rec[104..136]);
+    let flags = rec[136];
+    let anchor_loc = match flags & 0x03 {
+        0 => StorageAnchorLoc::Unknown,
+        1 => StorageAnchorLoc::Inline,
+        2 => StorageAnchorLoc::CoLocated,
+        3 => StorageAnchorLoc::MerkleTree,
+        _ => unreachable!(),
+    };
+    let has_storage = (flags & 0x04) != 0;
+    Ok(BoundedBucketAccount {
+        account: AccountHash(H256(acct_bytes)),
+        state: AccountState {
+            nonce,
+            balance: U256(bal),
+            storage_root: H256(sroot),
+            code_hash: H256(chash),
+        },
+        anchor_loc,
+        cached_slots: None,
+        has_storage,
+    })
+}
+
+/// Bounded-memory per-bucket account buffer. Retains `BoundedBucketAccount` in RAM while under
+/// `mem_budget`, and spills sequentially (already in ascending `AccountHash` order) to a
+/// CRC32C-verified auto-cleaned temporary file if an adversarial 3-nibble bucket exceeds the cap.
+struct BucketAccountBuffer {
+    mem_budget: usize,
+    accts: Vec<BoundedBucketAccount>,
+    mem_bytes: usize,
+    spill: Option<SpillTempFile>,
+    spill_len: u64,
+}
+
+impl BucketAccountBuffer {
+    fn new(mem_budget: usize) -> Self {
+        Self {
+            mem_budget: mem_budget.max(1),
+            accts: Vec::new(),
+            mem_bytes: 0,
+            spill: None,
+            spill_len: 0,
+        }
+    }
+
+    fn is_spilled(&self) -> bool {
+        self.spill.is_some()
+    }
+
+    fn push(&mut self, mut acct: BoundedBucketAccount) -> std::result::Result<(), BulkError> {
+        if self.spill.is_some() {
+            // Once spilled, drop any cached slots so total bucket RAM stays strictly O(1).
+            acct.cached_slots = None;
+            return self.write_one_spilled(&acct);
+        }
+        let item_bytes = std::mem::size_of::<BoundedBucketAccount>();
+        self.accts.push(acct);
+        self.mem_bytes = self.mem_bytes.saturating_add(item_bytes);
+        if self.mem_bytes >= self.mem_budget {
+            self.spill_all_buffered()?;
+        }
+        Ok(())
+    }
+
+    fn spill_all_buffered(&mut self) -> std::result::Result<(), BulkError> {
+        use std::io::{Seek, SeekFrom, Write};
+        if self.spill.is_none() {
+            self.spill = Some(SpillTempFile::create("bucket-accts")?);
+        }
+        let spill = self.spill.as_mut().expect("spill file initialized");
+        spill
+            .file
+            .seek(SeekFrom::Start(self.spill_len))
+            .map_err(IoError::from)?;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut spill.file);
+        for acct in self.accts.drain(..) {
+            let rec = encode_spilled_bucket_account(&acct);
+            writer.write_all(&rec).map_err(IoError::from)?;
+            self.spill_len += SPILLED_ACCT_RECORD_BYTES as u64;
+        }
+        writer.flush().map_err(IoError::from)?;
+        self.mem_bytes = 0;
+        Ok(())
+    }
+
+    fn write_one_spilled(&mut self, acct: &BoundedBucketAccount) -> std::result::Result<(), BulkError> {
+        use std::io::{Seek, SeekFrom, Write};
+        let spill = self.spill.as_mut().expect("spill file initialized");
+        spill
+            .file
+            .seek(SeekFrom::Start(self.spill_len))
+            .map_err(IoError::from)?;
+        let rec = encode_spilled_bucket_account(acct);
+        spill.file.write_all(&rec).map_err(IoError::from)?;
+        self.spill_len += SPILLED_ACCT_RECORD_BYTES as u64;
+        Ok(())
+    }
+
+    fn finish(self) -> BucketAccountStream {
+        if let Some(spill) = self.spill {
+            BucketAccountStream::Spilled {
+                spill,
+                cursor: SpillRunCursor::new(0, self.spill_len, 4 * 1024),
+            }
+        } else {
+            BucketAccountStream::InMemory(self.accts.into_iter())
+        }
+    }
+}
+
+enum BucketAccountStream {
+    InMemory(std::vec::IntoIter<BoundedBucketAccount>),
+    Spilled {
+        spill: SpillTempFile,
+        cursor: SpillRunCursor,
+    },
+}
+
+impl BucketAccountStream {
+    fn empty() -> Self {
+        Self::InMemory(Vec::new().into_iter())
+    }
+
+    fn next_account(&mut self) -> std::result::Result<Option<BoundedBucketAccount>, BulkError> {
+        match self {
+            Self::InMemory(it) => Ok(it.next()),
+            Self::Spilled { spill, cursor } => {
+                if cursor.is_eof() {
+                    return Ok(None);
+                }
+                let mut rec = [0u8; SPILLED_ACCT_RECORD_BYTES];
+                cursor.read_exact(&mut spill.file, &mut rec)?;
+                Ok(Some(decode_spilled_bucket_account(&rec)?))
+            }
+        }
+    }
+}
+
 enum ActiveSlotIter<S> {
     Cached(std::vec::IntoIter<(SlotHash, U256)>),
     Streaming(S),
@@ -13038,7 +13654,7 @@ enum ActiveSlotIter<S> {
 
 struct ActiveContractStorage<S> {
     account: AccountHash,
-    anchors: StorageAnchorStream,
+    anchors: AnchorStream,
     peeked_anchor: Option<(DbKey, Vec<u8>, bool)>,
     anchors_eof: bool,
     slots: ActiveSlotIter<S>,
@@ -13163,8 +13779,7 @@ where
 
 /// Bounded-memory Format v6 bulk record stream emitting `StateMerkleAnchor`, `FlatAccount`,
 /// `StorageMerkleAnchor`, and `FlatStorage` directly in global `DbKey` ascending order without
-/// buffering large contracts' storage slots, unbounded storage anchors, or a bucket-wide
-/// `records` `Vec`.
+/// unbounded buffering of contract slots, storage/state anchors, or per-bucket account metadata.
 struct V6BoundedBulkRecordStream<I, F, S, E>
 where
     I: Iterator<Item = std::result::Result<(AccountHash, AccountState), E>>,
@@ -13175,9 +13790,12 @@ where
     open_slots: F,
     shared_level3: std::rc::Rc<std::cell::RefCell<Vec<SubtreeSummary>>>,
     anchor_mem_budget: usize,
+    bucket_acct_mem_budget: usize,
     prev_acct: Option<AccountHash>,
-    state_anchors: std::iter::Peekable<std::vec::IntoIter<(DbKey, Vec<u8>, bool)>>,
-    bucket_accts: std::vec::IntoIter<BoundedBucketAccount>,
+    state_anchors: AnchorStream,
+    peeked_state_anchor: Option<(DbKey, Vec<u8>, bool)>,
+    state_anchors_eof: bool,
+    bucket_accts: BucketAccountStream,
     pending_account: Option<BoundedBucketAccount>,
     active_storage: Option<ActiveContractStorage<S>>,
     done: bool,
@@ -13195,19 +13813,34 @@ where
         open_slots: F,
         shared_level3: std::rc::Rc<std::cell::RefCell<Vec<SubtreeSummary>>>,
         anchor_mem_budget: usize,
+        bucket_acct_mem_budget: usize,
     ) -> Self {
         Self {
             source: source.peekable(),
             open_slots,
             shared_level3,
             anchor_mem_budget,
+            bucket_acct_mem_budget,
             prev_acct: None,
-            state_anchors: Vec::new().into_iter().peekable(),
-            bucket_accts: Vec::new().into_iter(),
+            state_anchors: AnchorStream::empty(),
+            peeked_state_anchor: None,
+            state_anchors_eof: true,
+            bucket_accts: BucketAccountStream::empty(),
             pending_account: None,
             active_storage: None,
             done: false,
         }
+    }
+
+    fn fill_next_state_anchor(&mut self) -> std::result::Result<(), BulkError> {
+        if self.peeked_state_anchor.is_some() || self.state_anchors_eof {
+            return Ok(());
+        }
+        match self.state_anchors.next_anchor()? {
+            Some(rec) => self.peeked_state_anchor = Some(rec),
+            None => self.state_anchors_eof = true,
+        }
+        Ok(())
     }
 
     fn process_account_pass1(
@@ -13326,10 +13959,19 @@ where
             &NibblePath::from_account(first_acct),
             DEFAULT_STATE_ANCHOR_DEPTH,
         );
+        let b3_prefix = prefix_from_bucket_index(cur_bucket, DEFAULT_STATE_ANCHOR_DEPTH);
+        let mut state_builder =
+            StreamingStateAdaptiveBuilder::new(b3_prefix, self.anchor_mem_budget);
+        let mut acct_buf = BucketAccountBuffer::new(self.bucket_acct_mem_budget);
         let mut bucket_cached_slots = 0usize;
+
         let first_processed =
             self.process_account_pass1(first_acct, first_state, &mut bucket_cached_slots)?;
-        let mut accts = vec![first_processed];
+        state_builder.push_account(first_processed.account, first_processed.state)?;
+        acct_buf.push(first_processed)?;
+        if acct_buf.is_spilled() {
+            bucket_cached_slots = V6_BOUNDED_BUCKET_CACHED_SLOTS;
+        }
 
         while let Some(peek_res) = self.source.peek() {
             let Ok((next_acct, _)) = peek_res else {
@@ -13354,35 +13996,20 @@ where
             }
             self.prev_acct = Some(acct);
             let processed = self.process_account_pass1(acct, state, &mut bucket_cached_slots)?;
-            accts.push(processed);
+            state_builder.push_account(processed.account, processed.state)?;
+            acct_buf.push(processed)?;
+            if acct_buf.is_spilled() {
+                bucket_cached_slots = V6_BOUNDED_BUCKET_CACHED_SLOTS;
+            }
         }
 
-        let sorted_acct_states: Vec<(NibblePath, AccountState)> = accts
-            .iter()
-            .map(|a| (NibblePath::from_account(a.account), a.state))
-            .collect();
-        let b3_prefix = prefix_from_bucket_index(cur_bucket, DEFAULT_STATE_ANCHOR_DEPTH);
-        let mut raw_state_anchors: Vec<(NibblePath, Vec<u8>, bool)> = Vec::new();
-        let b3_summary = emit_adaptive_state_anchors_bulk_v6(
-            b3_prefix,
-            &sorted_acct_states,
-            &mut raw_state_anchors,
-        );
+        let (b3_summary, state_anchor_stream) = state_builder.finish()?;
         self.shared_level3.borrow_mut()[cur_bucket] = b3_summary;
-        let mut state_anchor_records: Vec<(DbKey, Vec<u8>, bool)> = raw_state_anchors
-            .into_iter()
-            .map(|(prefix, encoded, colocated)| {
-                (
-                    DbKey::state_merkle_anchor(prefix).expect("valid v6 state anchor key"),
-                    encoded,
-                    colocated,
-                )
-            })
-            .collect();
-        state_anchor_records.sort_unstable_by_key(|(k, _, _)| *k);
-        self.state_anchors = state_anchor_records.into_iter().peekable();
-        self.bucket_accts = accts.into_iter();
-        self.pending_account = self.bucket_accts.next();
+        self.state_anchors = state_anchor_stream;
+        self.peeked_state_anchor = None;
+        self.state_anchors_eof = false;
+        self.bucket_accts = acct_buf.finish();
+        self.pending_account = self.bucket_accts.next_account()?;
         Ok(true)
     }
 
@@ -13407,7 +14034,7 @@ where
                     let (_, _, stream) = builder.finish()?;
                     stream
                 } else {
-                    StorageAnchorStream::empty()
+                    AnchorStream::empty()
                 };
                 let expected_len = slots.len() as u64;
                 (
@@ -13488,15 +14115,26 @@ where
                 self.active_storage = None;
             }
 
+            if let Err(e) = self.fill_next_state_anchor() {
+                self.done = true;
+                return Some(Err(e));
+            }
+
             if let Some(ref acct) = self.pending_account {
                 let acct_key = DbKey::flat_account(acct.account);
-                if let Some((anchor_key, _, _)) = self.state_anchors.peek()
+                if let Some((anchor_key, _, _)) = self.peeked_state_anchor.as_ref()
                     && *anchor_key < acct_key
                 {
-                    return self.state_anchors.next().map(Ok);
+                    return self.peeked_state_anchor.take().map(Ok);
                 }
                 let next_acct = self.pending_account.take().unwrap();
-                self.pending_account = self.bucket_accts.next();
+                match self.bucket_accts.next_account() {
+                    Ok(next) => self.pending_account = next,
+                    Err(e) => {
+                        self.done = true;
+                        return Some(Err(e));
+                    }
+                }
                 if next_acct.has_storage {
                     match self.start_contract_storage(
                         next_acct.account,
@@ -13521,7 +14159,7 @@ where
                 )));
             }
 
-            if let Some(anchor) = self.state_anchors.next() {
+            if let Some(anchor) = self.peeked_state_anchor.take() {
                 return Some(Ok(anchor));
             }
 
@@ -20159,6 +20797,7 @@ type WarmStreakFeedback = (u64, Option<bool>);
 
 type CachedV2Build = (
     BlockId,
+    u64,
     Arc<CommitOverlay>,
     Vec<(AccountHash, H256)>,
     usize,
@@ -24249,16 +24888,6 @@ fn target_speculative_state_prefix(
     }
 }
 
-/// Streaming Format v2 block commit session powered by a single-owner `lambdaclass/spawned`
-/// actor ([`V2SessionActor`]) enabling full **exec / merkle pipeline overlap** with **~40 ns
-/// zero-lock Core-0 submission overhead**:
-/// - Call [`Self::prefetch_touched`], [`Self::submit_storage_deltas`],
-///   [`Self::submit_account_deltas`], and/or [`Self::submit_contract_update`] during `exec` —
-///   each call enqueues a typed FIFO message to `V2SessionActor` with zero `Mutex` locks,
-///   zero `HashMap` mutations, and zero sorting on Core 0!
-/// - Call [`Self::finish`] post-exec to drain the FIFO mailbox, reuse every exact matching
-///   `storage_root` AND `D = 4` / `D = 3` state sub-bucket summary in O(1), and publish the
-///   canonical Yellow Paper `state_root` atomically!
 enum DbHandle<'a> {
     Borrowed(&'a Database),
     Owned(Arc<Database>),
@@ -24276,6 +24905,16 @@ impl std::ops::Deref for DbHandle<'_> {
     }
 }
 
+/// Streaming Format v2 block commit session powered by a single-owner `lambdaclass/spawned`
+/// actor ([`V2SessionActor`]) enabling full **exec / merkle pipeline overlap** with **~40 ns
+/// zero-lock Core-0 submission overhead**:
+/// - Call [`Self::prefetch_touched`], [`Self::submit_storage_deltas`],
+///   [`Self::submit_account_deltas`], and/or [`Self::submit_contract_update`] during `exec` —
+///   each call enqueues a typed FIFO message to `V2SessionActor` with zero `Mutex` locks,
+///   zero `HashMap` mutations, and zero sorting on Core 0!
+/// - Call [`Self::finish`] post-exec to drain the FIFO mailbox, reuse every exact matching
+///   `storage_root` AND `D = 4` / `D = 3` state sub-bucket summary in O(1), and publish the
+///   canonical Yellow Paper `state_root` atomically!
 pub struct V2BlockCommitSession<'a> {
     db: DbHandle<'a>,
     parent: BlockId,
@@ -24692,7 +25331,7 @@ impl<'a> V2BlockCommitSession<'a> {
     /// storage nibble, pre-combined `D=3` `SplitBranch16` anchor, and parent account row in O(1),
     /// completes any remaining delta in parallel across all `V2WorkerPool` workers, and publishes
     /// atomically!
-    pub fn finish(mut self, mut update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
+    pub fn finish(mut self, update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
         self.finished = true;
         let finish_start = std::time::Instant::now();
 
@@ -24756,9 +25395,15 @@ impl<'a> V2BlockCommitSession<'a> {
                 (p as u64, d as u64)
             },
         );
-        update.parent = self.parent;
-        update.block_number = self.block_number;
-        update.block_hash = self.block_hash;
+        if update.parent != self.parent
+            || update.block_number != self.block_number
+            || update.block_hash != self.block_hash
+        {
+            return Err(DbError::ParentMismatch {
+                expected: Box::new(self.parent),
+                got: Box::new(update.parent),
+            });
+        }
 
         // Fast bounded promoted drain: returns instantaneously when `running == 0` across all 4
         // shards. Wide warm pools (`>= 10` workers) keep `1,200 / 400 µs` to finish promoted
@@ -26008,7 +26653,7 @@ struct PreIndexedBlockUpdate {
     total_slot_hint: usize,
     all_touched_vec: Vec<AccountHash>,
     bloom: Box<OverlayBloom>,
-    ram_parent_rows_snap: Option<(PageRef, BlockId, usize)>,
+    ram_parent_rows_snap: Option<(PageRef, BlockId, usize, u64)>,
     ram_parent_rows: Vec<Option<Option<(FlatAccountRow, StorageAnchorLoc)>>>,
 }
 
@@ -26221,7 +26866,10 @@ impl PreIndexedBlockUpdate {
                 };
                 rows.push(resolved);
             }
-            (Some((phys_root, snap.block(), snap.overlay_end)), rows)
+            (
+                Some((phys_root, snap.block(), snap.overlay_end, snap.incarnation())),
+                rows,
+            )
         } else {
             (None, Vec::new())
         };
@@ -26341,6 +26989,7 @@ fn build_v2_inline_merkle_overlay(
             snap.published.disk.physical_root,
             snap.block(),
             snap.overlay_end,
+            snap.incarnation(),
         ))
         && ram_parent_rows.len() == all_touched_vec.len();
     let has_spec_parents = spec_bundle
@@ -31477,26 +32126,27 @@ mod pr2_audit_regression_tests {
         slots.sort_unstable_by_key(|(s, _)| *s);
         slots.dedup_by_key(|(s, _)| *s);
 
-        // 1. Direct builder comparison: default in-memory budget vs forced 4 KiB spill budget.
+        // 1. Direct builder comparison: default in-memory budget vs forced 1 KiB spill budget
+        // (forcing > MAX_MERGE_FAN_IN runs to also exercise multipass bounded-fan-in merging!).
         let mut mem_builder = StreamingStorageAdaptiveBuilder::new(acct, 1, true);
         let mut spill_builder =
-            StreamingStorageAdaptiveBuilder::with_anchor_budget(acct, 1, true, 4 * 1024);
+            StreamingStorageAdaptiveBuilder::with_anchor_budget(acct, 1, true, 1024);
         for &(s, v) in &slots {
             mem_builder.push_slot(s, v).expect("mem push");
             spill_builder.push_slot(s, v).expect("spill push");
         }
         assert!(
-            spill_builder.spill_runs.len() >= 4,
-            "expected >= 4 spilled anchor runs with 4 KiB budget, got {}",
-            spill_builder.spill_runs.len()
+            spill_builder.anchor_buf.spill_runs.len() > MAX_MERGE_FAN_IN,
+            "expected > {MAX_MERGE_FAN_IN} spilled anchor runs with 1 KiB budget to exercise multipass merge, got {}",
+            spill_builder.anchor_buf.spill_runs.len()
         );
         let (mem_root, mem_cnt, mut mem_stream) = mem_builder.finish().expect("mem finish");
         let (spill_root, spill_cnt, mut spill_stream) =
             spill_builder.finish().expect("spill finish");
         assert_eq!(mem_root.to_root_hash(), spill_root.to_root_hash());
         assert_eq!(mem_cnt, spill_cnt);
-        assert!(matches!(mem_stream, StorageAnchorStream::InMemory(_)));
-        assert!(matches!(spill_stream, StorageAnchorStream::Spilled(_)));
+        assert!(matches!(mem_stream, AnchorStream::InMemory(_)));
+        assert!(matches!(spill_stream, AnchorStream::Spilled(_)));
 
         let mut mem_anchors = Vec::new();
         while let Some(rec) = mem_stream.next_anchor().expect("mem next") {
@@ -31552,7 +32202,7 @@ mod pr2_audit_regression_tests {
             PosixFileStore::create_new(dir.path().join("spill.dat")).expect("create spill"),
         );
         let (spill_db, _, spill_db_root) =
-            Database::bulk_load_v6_streaming_bounded_with_anchor_budget(
+            Database::bulk_load_v6_streaming_bounded_with_budgets(
                 spill_store,
                 Config::default(),
                 100,
@@ -31561,6 +32211,7 @@ mod pr2_audit_regression_tests {
                 BulkConfig::default(),
                 std::iter::once(Ok::<_, BulkError>((acct, st))),
                 |_| Ok::<_, BulkError>(slots.clone().into_iter().map(Ok)),
+                4 * 1024,
                 4 * 1024,
             )
             .expect("spilled bounded load");
@@ -31855,5 +32506,346 @@ mod pr2_audit_regression_tests {
             head_snap.get_storage_direct(acct, s2).expect("get s2"),
             Some(U256::from_u64(333).0)
         );
+    }
+
+    #[test]
+    fn same_block_id_rollback_wipe_recommit_invalidates_stale_session_and_cached_build() {
+        // Exact reproduction of Codex P1-1:
+        // 1. Account has storage at generation 1 in block B1.
+        // 2. Begin session against B1 (incarnation 1).
+        // 3. Roll back and recommit B1 wiping & restoring IDENTICAL storage (same BlockId,
+        //    but newer storage_generation and incarnation 2!).
+        // 4. Finish the original session with an account-only update.
+        // 5. Stale incarnation MUST be discarded so storage rows remain readable & verifiable!
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("incarnation_replay.dat");
+        let store = Arc::new(PosixFileStore::create_new(&path).expect("create"));
+        let genesis = BlockId {
+            number: 0,
+            hash: keccak256(b"inc-genesis"),
+            state_root: EMPTY_TRIE_HASH,
+        };
+        let cfg = Config::default()
+            .checkpoint_lag(16)
+            .async_checkpoint(false)
+            .auto_checkpoint(false);
+        let db = Arc::new(Database::create_v6(store, cfg, genesis).expect("create v6"));
+
+        let acct = mk_acct(9999);
+        let slot = mk_slot(9999, 1);
+        let slot_val = U256::from_u64(777_777);
+        let b0_hash = keccak256(b"blk0-seed");
+        let b1_hash = keccak256(b"blk1-same-id");
+        let b2_hash = keccak256(b"blk2-acct-only");
+
+        // Block 1 (base): create account with storage at generation 1.
+        let r0 = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: genesis,
+                block_number: 1,
+                block_hash: b0_hash,
+                accounts: vec![(
+                    acct,
+                    Some(AccountState {
+                        nonce: 1,
+                        balance: U256::from_u64(100),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                )],
+                storage: vec![(acct, vec![(slot, Some(slot_val))])],
+                wiped_storages: vec![],
+            })
+            .expect("commit base");
+        let b0 = BlockId {
+            number: 1,
+            hash: b0_hash,
+            state_root: r0.state_root,
+        };
+
+        // Block 2 (first incarnation): preserve storage at generation 1, bump nonce to 2.
+        let r1 = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: b0,
+                block_number: 2,
+                block_hash: b1_hash,
+                accounts: vec![(
+                    acct,
+                    Some(AccountState {
+                        nonce: 2,
+                        balance: U256::from_u64(100),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                )],
+                storage: vec![],
+                wiped_storages: vec![],
+            })
+            .expect("commit B1 incarnation 1");
+        let b1 = BlockId {
+            number: 2,
+            hash: b1_hash,
+            state_root: r1.state_root,
+        };
+
+        // Start owned session on B1 (incarnation 1) and prefetch account so spec cache holds gen 1!
+        let mut sess = db
+            .begin_v2_block_session_owned(b1, 3, b2_hash)
+            .expect("begin owned session on B1 inc 1");
+        sess.prefetch_touched(&[acct]);
+
+        // Roll back to b0 and recommit B1 with WIPE + identical storage restored -> EXACT same
+        // BlockId (number, hash, state_root), but storage_generation bumped to 2 and new incarnation!
+        db.rollback_to_block(b0).expect("rollback to b0");
+        let r1_replayed = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: b0,
+                block_number: 2,
+                block_hash: b1_hash,
+                accounts: vec![(
+                    acct,
+                    Some(AccountState {
+                        nonce: 2,
+                        balance: U256::from_u64(100),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                )],
+                storage: vec![(acct, vec![(slot, Some(slot_val))])],
+                wiped_storages: vec![acct],
+            })
+            .expect("recommit B1 with wiped+restored identical storage");
+        assert_eq!(
+            r1_replayed.state_root, b1.state_root,
+            "replayed B1 must have identical state_root to trigger same-BlockId scenario"
+        );
+
+        // Finish original session with an account-only update (nonce 2 -> 3).
+        let r2 = sess
+            .finish(FlatBlockUpdate {
+                parent: b1,
+                block_number: 3,
+                block_hash: b2_hash,
+                accounts: vec![(
+                    acct,
+                    Some(AccountState {
+                        nonce: 3,
+                        balance: U256::from_u64(100),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                )],
+                storage: vec![],
+                wiped_storages: vec![],
+            })
+            .expect("finish session after same-BlockId replay");
+
+        // Storage slot MUST still be readable (generation 2 preserved!) and verify cleanly on disk!
+        let snap = db.begin_read(At::Head).expect("read head");
+        assert_eq!(
+            snap.get_storage_direct(acct, slot).expect("get slot"),
+            Some(slot_val.0),
+            "storage row must not be orphaned by stale storage_generation from old incarnation"
+        );
+        db.checkpoint_through(b2_hash).expect("checkpoint B2");
+        assert_eq!(
+            db.verify_inline_merkle_v2().expect("verify B2 on disk"),
+            r2.state_root
+        );
+    }
+
+    #[test]
+    fn single_bucket_account_spill_and_state_anchor_spill_matches_legacy_bit_for_bit() {
+        // Place 320 accounts all sharing the SAME 3-nibble bucket prefix `0xabc` (including deep
+        // shared-prefix clusters at depth 5/6) + contracts with storage, and force tiny 4 KiB
+        // budgets for BOTH account metadata AND anchors so both spill paths execute!
+        let mut accounts_map: std::collections::BTreeMap<
+            AccountHash,
+            (AccountState, Vec<(SlotHash, U256)>),
+        > = std::collections::BTreeMap::new();
+
+        for i in 1u64..=300 {
+            let mut raw = [0u8; 32];
+            let h = keccak256(&i.to_be_bytes());
+            raw.copy_from_slice(&h.0);
+            raw[0] = 0xab;
+            raw[1] = 0xc0 | (raw[1] & 0x0f);
+            let acct = AccountHash(H256(raw));
+            let mut slots = Vec::new();
+            if i % 25 == 0 {
+                for j in 1u64..=30 {
+                    slots.push((mk_slot(i, j), U256::from_u64(i * 100 + j)));
+                }
+                slots.sort_unstable_by_key(|(s, _)| *s);
+                slots.dedup_by_key(|(s, _)| *s);
+            }
+            let st = AccountState {
+                nonce: i,
+                balance: U256::from_u64(i * 1_000),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            accounts_map.insert(acct, (st, slots));
+        }
+        // Add a deep shared-prefix cluster of 30 accounts all under `0xabc12345...`
+        for j in 1u64..=30 {
+            let mut raw = [0u8; 32];
+            raw[0] = 0xab;
+            raw[1] = 0xc1;
+            raw[2] = 0x23;
+            raw[3] = 0x45;
+            raw[31] = j as u8;
+            let acct = AccountHash(H256(raw));
+            let st = AccountState {
+                nonce: 10_000 + j,
+                balance: U256::from_u64(j * 999),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            accounts_map.insert(acct, (st, Vec::new()));
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bhash = keccak256(b"single-bucket-spill");
+
+        let ref_store = Arc::new(
+            PosixFileStore::create_new(dir.path().join("legacy_bkt.dat")).expect("create legacy"),
+        );
+        let (ref_db, _, ref_root) = Database::bulk_load_v6_streaming(
+            ref_store,
+            Config::default(),
+            200,
+            bhash,
+            BulkConfig::default(),
+            accounts_map
+                .iter()
+                .map(|(&a, (s, slots))| Ok::<BulkFlatAccount, BulkError>((a, *s, slots.clone()))),
+        )
+        .expect("legacy load");
+        let (ref_data, ref_merkle) = collect_durable(&ref_db);
+        drop(ref_db);
+
+        let bnd_store = Arc::new(
+            PosixFileStore::create_new(dir.path().join("spilled_bkt.dat")).expect("create spilled"),
+        );
+        let (bnd_db, _, bnd_root) = Database::bulk_load_v6_streaming_bounded_with_budgets(
+            bnd_store,
+            Config::default(),
+            200,
+            bhash,
+            Some(ref_root),
+            BulkConfig::default(),
+            accounts_map
+                .iter()
+                .map(|(&a, (s, _))| Ok::<_, BulkError>((a, *s))),
+            |acct| {
+                let slots = accounts_map
+                    .get(&acct)
+                    .map(|(_, s)| s.clone())
+                    .unwrap_or_default();
+                Ok::<_, BulkError>(slots.into_iter().map(Ok))
+            },
+            2 * 1024, // force state + storage anchor spills
+            4 * 1024, // force account bucket metadata spill
+        )
+        .expect("spilled bucket bulk load");
+        assert_eq!(bnd_root, ref_root);
+        assert_eq!(bnd_db.verify_inline_merkle_v2().expect("verify"), ref_root);
+        let (bnd_data, bnd_merkle) = collect_durable(&bnd_db);
+        assert_eq!(bnd_data, ref_data, "spilled account bucket data entries must match legacy");
+        assert_eq!(bnd_merkle, ref_merkle, "spilled state+storage anchors must match legacy");
+    }
+
+    #[test]
+    fn streaming_sorted_account_summary_hasher_matches_reference_across_distributions() {
+        let mut hasher = StreamingSortedAccountSummaryHasher::new();
+
+        for &count in &[0usize, 1, 2, 3, 20, 21, 100, 500] {
+            let mut accts: Vec<(NibblePath, AccountState)> = (1..=count as u64)
+                .map(|i| {
+                    let mut raw = keccak256(&i.to_be_bytes()).0;
+                    raw[0] = 0xde;
+                    raw[1] = 0xf0 | (raw[1] & 0x0f);
+                    let st = AccountState {
+                        nonce: i,
+                        balance: U256::from_u64(i * 42),
+                        storage_root: if i % 3 == 0 {
+                            keccak256(&i.to_le_bytes())
+                        } else {
+                            EMPTY_TRIE_HASH
+                        },
+                        code_hash: EMPTY_KECCAK_HASH,
+                    };
+                    (NibblePath::from_h256(&H256(raw)), st)
+                })
+                .collect();
+            accts.sort_unstable_by_key(|(p, _)| *p);
+            accts.dedup_by_key(|(p, _)| *p);
+
+            let expected = compute_summary_from_sorted_accounts(&accts);
+            for &(path, st) in &accts {
+                hasher.push_account_path(path, st).expect("push acct");
+            }
+            let actual = hasher.finish_and_reset();
+            assert_eq!(actual.encode_v4(), expected.encode_v4(), "mismatch for count={count}");
+        }
+    }
+
+    #[test]
+    fn spill_decoder_rejects_corrupt_crc_and_oversized_length_before_alloc() {
+        use std::io::Write;
+        // 1. Corrupt CRC in anchor spill file -> rejected!
+        {
+            let mut spill = SpillTempFile::create("test-corrupt-crc").expect("create");
+            let prefix = NibblePath::from_nibbles(&[1, 2, 3]).expect("prefix");
+            let len = write_spilled_anchor_record(&mut spill.file, prefix, b"hello-anchor", true)
+                .expect("write");
+            // Flip a byte inside the payload to break CRC32C.
+            use std::io::{Seek, SeekFrom};
+            spill.file.seek(SeekFrom::Start(8)).unwrap();
+            spill.file.write_all(&[0xff]).unwrap();
+            let mut cursor = SpillRunCursor::new(0, len, 256);
+            assert!(
+                cursor.next_record(&mut spill.file).is_err(),
+                "corrupt anchor CRC32C must be rejected"
+            );
+        }
+
+        // 2. Oversized val_len (near 4 GiB) -> rejected BEFORE allocating!
+        {
+            let mut spill = SpillTempFile::create("test-oversized-len").expect("create");
+            let mut hdr = [0u8; 6];
+            hdr[0] = 3; // prefix_len = 3
+            hdr[1] = 0;
+            hdr[2..6].copy_from_slice(&(u32::MAX - 16).to_le_bytes());
+            spill.file.write_all(&hdr).unwrap();
+            let mut cursor = SpillRunCursor::new(0, 6, 256);
+            assert!(
+                cursor.next_record(&mut spill.file).is_err(),
+                "oversized val_len must be rejected before allocation"
+            );
+        }
+
+        // 3. Corrupt CRC in spilled account record -> rejected!
+        {
+            let acct = BoundedBucketAccount {
+                account: mk_acct(1),
+                state: AccountState {
+                    nonce: 1,
+                    balance: U256::from_u64(5),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                },
+                anchor_loc: StorageAnchorLoc::Inline,
+                cached_slots: None,
+                has_storage: false,
+            };
+            let mut rec = encode_spilled_bucket_account(&acct);
+            rec[5] ^= 0x01;
+            assert!(
+                decode_spilled_bucket_account(&rec).is_err(),
+                "corrupt account spill CRC32C must be rejected"
+            );
+        }
     }
 }

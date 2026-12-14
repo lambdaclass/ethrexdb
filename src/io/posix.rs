@@ -37,16 +37,29 @@ impl PosixFileStore {
     /// and synchronize the parent directory.
     pub fn create_new(path: impl AsRef<Path>) -> Result<Self, IoError> {
         let path = path.as_ref();
+        Self::create_new_staged(path, path.to_path_buf())
+    }
+
+    /// Create a brand-new database file at `staging_path` under exclusive `flock`, recording
+    /// `final_path` as its logical backing path so the caller can atomically publish
+    /// `staging_path -> final_path` without ever releasing the exclusive file lock.
+    pub(crate) fn create_new_staged(
+        staging_path: &Path,
+        final_path: PathBuf,
+    ) -> Result<Self, IoError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
-            .open(path)?;
-        lock_exclusive(&file)?;
-        sync_parent_dir(path)?;
+            .open(staging_path)?;
+        if let Err(err) = lock_exclusive(&file).and_then(|()| sync_parent_dir(staging_path)) {
+            drop(file);
+            let _ = std::fs::remove_file(staging_path);
+            return Err(err);
+        }
         Ok(Self {
             file,
-            path: path.to_path_buf(),
+            path: final_path,
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(0),
             prealloc_len: AtomicU64::new(0),

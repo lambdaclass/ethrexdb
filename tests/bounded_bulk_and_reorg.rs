@@ -607,6 +607,25 @@ fn owned_and_borrowed_sessions_reject_parent_identity_mismatch() {
         Err(DbError::ParentMismatch { .. })
     ));
 
+    // 2b. Session::finish MUST reject mismatched caller-supplied update identity (P2-9)!
+    {
+        let sess_bad_upd = db
+            .begin_v2_block_session_owned(b1_r1, 2, keccak256(b"blk2-expected"))
+            .expect("begin session");
+        let err = sess_bad_upd.finish(FlatBlockUpdate {
+            parent: genesis, // wrong parent!
+            block_number: 2,
+            block_hash: keccak256(b"blk2-expected"),
+            accounts: vec![],
+            storage: vec![],
+            wiped_storages: vec![],
+        });
+        assert!(
+            matches!(err, Err(DbError::ParentMismatch { .. })),
+            "finish() must reject mismatched update.parent instead of silently overwriting"
+        );
+    }
+
     // 3. Session starts on valid (1, H, R1), then DB rolls back and commits (1, H, R2).
     // Finishing the session MUST fail with ParentMismatch and leave R2 intact!
     let sess = db
@@ -792,6 +811,12 @@ fn bounded_path_import_cleans_up_staging_on_failure_and_preserves_existing_targe
         entries,
         vec![std::ffi::OsString::from("snap_state.dat")],
         "no staging files may remain after successful publish"
+    );
+    // P1-3: Exclusive lock MUST have remained held continuously through publication so a second
+    // exclusive opener on `target` is rejected while `store` is alive!
+    assert!(
+        PosixFileStore::open(&target).is_err(),
+        "published DB must still hold exclusive flock without a lock-release gap"
     );
     drop(store);
 

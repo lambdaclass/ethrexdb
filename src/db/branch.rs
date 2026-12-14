@@ -192,6 +192,8 @@ impl StateBranch {
             tip,
             rollback_floor: 0,
             lidx: snap.published.lidx.clone(),
+            disk_incarnation: snap.published.disk_incarnation,
+            overlay_incarnations: vec![0; tip].into(),
         };
         let mut snapshot = snap.clone();
         snapshot.published = Arc::new(published);

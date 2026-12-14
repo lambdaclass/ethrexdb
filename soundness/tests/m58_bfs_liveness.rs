@@ -263,10 +263,10 @@ impl M58State {
     fn folded_ring_overlays(&self) -> ([bool; 2], [u8; 2]) {
         let mut pres = [false, false];
         let mut vals = [0u8, 0u8];
-        for i in 0..self.ring_len as usize {
-            let b = (self.ring[i].bucket - 1) as usize;
+        for entry in self.ring.iter().take(self.ring_len as usize) {
+            let b = (entry.bucket - 1) as usize;
             pres[b] = true;
-            vals[b] = self.ring[i].val;
+            vals[b] = entry.val;
         }
         (pres, vals)
     }
@@ -538,8 +538,13 @@ impl M58State {
             for d in 1..=avail {
                 let mut n = *self;
                 let new_len = self.ring_len - d;
-                for i in new_len as usize..cfg.ring_cap as usize {
-                    n.ring[i] = Self::empty_overlay();
+                for slot in n
+                    .ring
+                    .iter_mut()
+                    .take(cfg.ring_cap as usize)
+                    .skip(new_len as usize)
+                {
+                    *slot = Self::empty_overlay();
                 }
                 n.ring_len = new_len;
                 out.push((ActionKind::ReorgRollback(d), n));
@@ -575,10 +580,10 @@ impl M58State {
             let k = self.ckpt_in_flight as usize;
             let mut dirty_mask = 0u8;
             let mut last_val = [0u8; 2];
-            for i in 0..k {
-                let b_idx = (self.ring[i].bucket - 1) as usize;
+            for entry in self.ring.iter().take(k) {
+                let b_idx = (entry.bucket - 1) as usize;
                 dirty_mask |= 1u8 << b_idx;
-                last_val[b_idx] = self.ring[i].val;
+                last_val[b_idx] = entry.val;
             }
             let free_mask = self.free_pid_mask(cfg);
             if dirty_mask.count_ones() <= free_mask.count_ones() {

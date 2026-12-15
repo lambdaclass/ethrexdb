@@ -1,0 +1,17 @@
+[package]
+name = "levm-check"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+ethrexdb = { path = "../.." }
+ethrex-common = { path = "../../../ethrex/crates/common", default-features = false }
+ethrex-levm = { path = "../../../ethrex/crates/vm/levm", default-features = false }
+ethrex-crypto = { path = "../../../ethrex/crates/common/crypto", default-features = false, features = ["std", "secp256k1"] }
+
+[[bin]]
+name = "levm-check"
+path = "main.rs"

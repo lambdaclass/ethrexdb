@@ -1,0 +1,60 @@
+[package]
+name = "ethrexdb"
+version = "0.5.0"
+edition = "2024"
+repository = "https://github.com/lambdaclass/ethrexdb"
+description = "Ethereum-native 4 KiB CoW + Linux io_uring O_DIRECT live-state database for ethrex"
+license = "MIT OR Apache-2.0"
+
+[features]
+# Opt-in zero-production-overhead deterministic rendezvous hooks for `soundness/` tests only.
+soundness-test-hooks = []
+
+[dependencies]
+arc-swap = "1"
+bytes = "1"
+crc32c = "0.6"
+pulp = { version = "0.22", features = ["x86-v4"] }
+rustix = { version = "1", features = ["fs"] }
+spawned-concurrency = { version = "0.9", default-features = false, features = ["threads"] }
+thiserror = "2"
+tiny-keccak = { version = "2", features = ["keccak"] }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7"
+libc = "0.2"
+
+[dev-dependencies]
+loom = "0.7"
+proptest = "1"
+rand = "0.8"
+tempfile = "3"
+
+[[bin]]
+name = "ethrexdb-bench"
+path = "src/bin/ethrexdb-bench.rs"
+
+[[bin]]
+name = "ethrexdb-verify"
+path = "src/bin/ethrexdb-verify.rs"
+
+[[bin]]
+name = "ethrexdb-sim"
+path = "src/bin/ethrexdb-sim.rs"
+
+[[bin]]
+name = "ethrexdb-filter"
+path = "src/bin/ethrexdb-filter.rs"
+
+[[bin]]
+name = "ethrexdb-snapshot"
+path = "src/bin/ethrexdb-snapshot.rs"
+
+[[bin]]
+name = "ethrexdb-migrate"
+path = "src/bin/ethrexdb-migrate.rs"
+
+[[bin]]
+name = "ethrexdb-lidx"
+path = "src/bin/ethrexdb-lidx.rs"

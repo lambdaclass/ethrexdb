@@ -1,0 +1,6 @@
+/target/
+*.db
+*.db.*
+*.ethrexdb
+*.tmp
+Cargo.lock.bak

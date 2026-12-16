@@ -1643,15 +1643,14 @@ impl V2WorkerPool {
         Ok(ordered.into_iter().map(|o| o.unwrap()).collect())
     }
 
-    /// Milestone 37: Dynamic work-stealing batch execution preserving exact `0..items.len()`
-    /// output order. Callers pre-sort `items` in LPT (heaviest-first) order; workers pop from the
-    /// front of the LPT queue (`Vec::pop` from a reversed stack) so a single cold NVMe miss or
-    /// mega-contract never traps subsequent tasks in a static round-robin chunk!
+    /// Claim heaviest-first work with one relaxed increment per task. The
+    /// immutable input is published through the pool queue. Only completion
+    /// synchronizes the workers with the caller, which restores input order.
     fn map_batch_steal<T, R, F>(&self, items: Vec<T>, max_workers: usize, f: F) -> Result<Vec<R>>
     where
-        T: Send + 'static,
+        T: Send + Sync + 'static,
         R: Send + 'static,
-        F: Fn(T) -> Result<R> + Send + Sync + 'static,
+        F: Fn(&T) -> Result<R> + Send + Sync + 'static,
     {
         let total = items.len();
         if total == 0 {
@@ -1659,17 +1658,32 @@ impl V2WorkerPool {
         }
         let n_workers = self.total_parallelism().min(max_workers).min(total).max(1);
         if n_workers <= 1 {
-            return items.into_iter().map(f).collect();
+            return items.iter().map(f).collect();
         }
         let remote_count = n_workers - 1;
 
-        // Store `(orig_idx, item)` reversed so `Vec::pop()` yields `0, 1, 2, ...` (heaviest first
-        // when caller sorted `items` by descending weight!).
-        let mut stack: Vec<(usize, T)> = items.into_iter().enumerate().collect();
-        stack.reverse();
-        let shared_queue = Arc::new(Mutex::new(stack));
+        let items = Arc::new(items);
         let aborted = Arc::new(AtomicBool::new(false));
-        let f_arc = Arc::new(f);
+        let run = {
+            let items = Arc::clone(&items);
+            let aborted = Arc::clone(&aborted);
+            let cursor = AtomicUsize::new(0);
+            Arc::new(move || -> Result<Vec<(usize, R)>> {
+                let mut out = Vec::with_capacity(total.div_ceil(n_workers));
+                while !aborted.load(Ordering::Relaxed) {
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(idx) else { break };
+                    match f(item) {
+                        Ok(r) => out.push((idx, r)),
+                        Err(e) => {
+                            aborted.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(out)
+            })
+        };
         let done_state = Arc::new((
             Mutex::new((
                 0usize,
@@ -1684,44 +1698,18 @@ impl V2WorkerPool {
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             if q.closed {
                 drop(q);
-                let mut stack = shared_queue.lock().unwrap_or_else(|e| e.into_inner());
-                let mut ordered: Vec<Option<R>> = (0..total).map(|_| None).collect();
-                while let Some((idx, item)) = stack.pop() {
-                    ordered[idx] = Some(f_arc(item)?);
-                }
-                return Ok(ordered.into_iter().map(|o| o.unwrap()).collect());
+                return run().map(|rows| rows.into_iter().map(|(_, row)| row).collect());
             }
             for _ in 0..remote_count {
-                let q_c = Arc::clone(&shared_queue);
+                let run = Arc::clone(&run);
                 let ab_c = Arc::clone(&aborted);
-                let f_c = Arc::clone(&f_arc);
                 let ds = Arc::clone(&done_state);
                 q.priority_jobs.push_back((
                     None,
                     Box::new(move || {
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let mut out: Vec<(usize, R)> = Vec::new();
-                            loop {
-                                if ab_c.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let next = {
-                                    let mut guard = q_c.lock().unwrap_or_else(|e| e.into_inner());
-                                    guard.pop()
-                                };
-                                let Some((idx, x)) = next else {
-                                    break;
-                                };
-                                match f_c(x) {
-                                    Ok(r) => out.push((idx, r)),
-                                    Err(e) => {
-                                        ab_c.store(true, Ordering::Relaxed);
-                                        return Err(e);
-                                    }
-                                }
-                            }
-                            Ok(out)
-                        }));
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run()));
+                        drop(run);
                         if outcome.is_err() {
                             ab_c.store(true, Ordering::Relaxed);
                         }
@@ -1753,29 +1741,8 @@ impl V2WorkerPool {
             }
         }
 
-        let local_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut out: Vec<(usize, R)> = Vec::new();
-            loop {
-                if aborted.load(Ordering::Relaxed) {
-                    break;
-                }
-                let next = {
-                    let mut guard = shared_queue.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.pop()
-                };
-                let Some((idx, x)) = next else {
-                    break;
-                };
-                match f_arc(x) {
-                    Ok(r) => out.push((idx, r)),
-                    Err(e) => {
-                        aborted.store(true, Ordering::Relaxed);
-                        return Err(e);
-                    }
-                }
-            }
-            Ok(out)
-        }));
+        let local_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run()));
+        drop(run);
         if local_outcome.is_err() {
             aborted.store(true, Ordering::Relaxed);
         }
@@ -1788,6 +1755,12 @@ impl V2WorkerPool {
             }
             (std::mem::take(&mut g.1), g.2.take())
         };
+
+        // Only tasks own the large input buffers. Drop the closure and
+        // its snapshot handles before queueing disposal of a normal batch.
+        if (64..=4096).contains(&total) {
+            defer_drop_on_v2_pool(Some(self), items);
+        }
 
         if let Some(payload) = remote_panic {
             std::panic::resume_unwind(payload);
@@ -27756,6 +27729,7 @@ fn build_v2_inline_merkle_overlay(
     // EOA buckets that waited on `v4_wave`/`coloc` overlap with `flat_tasks` in `UnifiedMerkleTask`!
     type BucketAccountMuts = Vec<(NibblePath, Option<AccountState>)>;
     type BucketResult = (usize, SubtreeSummary, AnchorDeltaVec);
+    type PartialInput = (Box<[SubtreeSummary; 16]>, AnchorDeltaVec);
     enum StateBucketTask {
         Full {
             b_idx: usize,
@@ -27765,8 +27739,9 @@ fn build_v2_inline_merkle_overlay(
         PartialSplit16 {
             b_idx: usize,
             prefix3: NibblePath,
-            children: Box<[SubtreeSummary; 16]>,
-            hit_anchors: AnchorDeltaVec,
+            // This payload is consumed by exactly one worker. A per-task
+            // take transfers ownership without cloning 16 child summaries.
+            input: Mutex<Option<PartialInput>>,
             missed_slices: Vec<(usize, NibblePath, BucketAccountMuts)>,
         },
     }
@@ -27785,7 +27760,7 @@ fn build_v2_inline_merkle_overlay(
     let exec_state_task = |snap_ref: &ReadSnapshot,
                            pref_ref: Option<&PrefetchedStateAnchors>,
                            coloc_refs: Option<&ColocStateLeafRefs>,
-                           task: StateBucketTask|
+                           task: &StateBucketTask|
      -> Result<BucketResult> {
         match task {
             StateBucketTask::Full {
@@ -27793,28 +27768,32 @@ fn build_v2_inline_merkle_overlay(
                 cur_summary,
                 bucket_muts,
             } => {
-                let prefix = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
+                let prefix = prefix_from_bucket_index(*b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
                 let mut anchors = Vec::new();
                 let summary = update_state_prefix_adaptive(
                     snap_ref,
                     prefix,
-                    Some(&cur_summary),
+                    Some(cur_summary),
                     false,
-                    &bucket_muts,
+                    bucket_muts,
                     pref_ref,
                     coloc_refs,
                     &mut anchors,
                 )?;
-                Ok((b_idx, summary, anchors))
+                Ok((*b_idx, summary, anchors))
             }
             StateBucketTask::PartialSplit16 {
                 b_idx,
                 prefix3,
-                mut children,
-                mut hit_anchors,
+                input,
                 missed_slices,
             } => {
-                for (nib, prefix4, sub_muts) in missed_slices {
+                let (mut children, mut hit_anchors) = input
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("partial bucket can be claimed only once");
+                for &(nib, prefix4, ref sub_muts) in missed_slices {
                     let child_known = (!children[nib].is_split()).then_some(&children[nib]);
                     let child_colocated = children[nib].is_colocated_split();
                     children[nib] = update_state_prefix_adaptive(
@@ -27822,23 +27801,23 @@ fn build_v2_inline_merkle_overlay(
                         prefix4,
                         child_known,
                         child_colocated,
-                        &sub_muts,
+                        sub_muts,
                         pref_ref,
                         coloc_refs,
                         &mut hit_anchors,
                     )?;
                 }
-                let combined = combine_children(prefix3, &children);
+                let combined = combine_children(*prefix3, &children);
                 let final_summary = emit_split16_transition(
                     snap_ref,
-                    prefix3,
+                    *prefix3,
                     Some(false),
                     combined,
                     *children,
                     true,
                     &mut hit_anchors,
                 );
-                Ok((b_idx, final_summary, hit_anchors))
+                Ok((*b_idx, final_summary, hit_anchors))
             }
         }
     };
@@ -27973,8 +27952,7 @@ fn build_v2_inline_merkle_overlay(
                             pending_tasks.push(StateBucketTask::PartialSplit16 {
                                 b_idx,
                                 prefix3,
-                                children,
-                                hit_anchors,
+                                input: Mutex::new(Some((children, hit_anchors))),
                                 missed_slices,
                             });
                             continue;
@@ -28322,7 +28300,9 @@ fn build_v2_inline_merkle_overlay(
             }
         }
 
-        let run_stor_prep_chunk = |snap_ref: &ReadSnapshot, chunk: StorPrepChunk| -> Result<StorPrepOut> {
+        let run_stor_prep_chunk = |snap_ref: &ReadSnapshot,
+                                   chunk: &StorPrepChunk|
+         -> Result<StorPrepOut> {
             let dc_ref = snap_deep_cache(snap_ref);
             let bloom_ref = snap_ref.published.bloom.as_deref();
             let v6_flag = snap_ref.is_format_v6();
@@ -28333,7 +28313,7 @@ fn build_v2_inline_merkle_overlay(
             let mut local_unified: Vec<(AccountHash, CompactAnchorPrefix, DbKey)> = Vec::new();
             let mut local_coloc: Vec<DbKey> = Vec::new();
             let mut local_cond: Vec<(AccountHash, u64, NibblePath, usize)> = Vec::new();
-            for prefix in chunk.slots {
+            for prefix in &chunk.slots {
                 let sp = prefix.to_nibble_path();
                 for d in 1..MAX_ADAPTIVE_DEPTH {
                     let pd = CompactAnchorPrefix::from_path_prefix(&sp, d);
@@ -30531,11 +30511,11 @@ fn build_v2_inline_merkle_overlay(
         let exec_flat_storage = |snap_ref: &ReadSnapshot,
                                  pref_ref: Option<&PrefetchedStorageAnchors>,
                                  coloc_refs: Option<&ColocStorLeafRefs>,
-                                 task: FlatStorageTask|
+                                 task: &FlatStorageTask|
          -> Result<FlatStorageOutcome> {
             match task {
                 FlatStorageTask::Whole(item) => Ok(FlatStorageOutcome::Whole(
-                    execute_storage_work_item(snap_ref, &item, pref_ref, coloc_refs)?,
+                    execute_storage_work_item(snap_ref, item, pref_ref, coloc_refs)?,
                 )),
                 FlatStorageTask::Child(sc) => {
                     let mut anchors = Vec::new();
@@ -30665,7 +30645,7 @@ fn build_v2_inline_merkle_overlay(
             })?
         } else {
             flat_tasks
-                .into_iter()
+                .iter()
                 .map(|task| {
                     let t0 = stor_max_task_us.as_ref().map(|_| std::time::Instant::now());
                     let res = exec_flat_storage(
@@ -31250,7 +31230,7 @@ fn build_v2_inline_merkle_overlay(
             })
         } else {
             pending_tasks
-                .into_iter()
+                .iter()
                 .map(|task| {
                     exec_state_task(
                         snap,
@@ -32653,6 +32633,43 @@ mod pr2_audit_regression_tests {
             queue.prefetch_jobs.clear();
             queue.spec_state_jobs.clear();
         }
+    }
+
+    #[test]
+    fn atomic_merkle_claims_are_ordered_and_recover_after_failure() {
+        let pool = V2WorkerPool::new(4, 5, None, false);
+        for len in [0, 1, 2, 63, 64, 1_001, 4097] {
+            let visits: Arc<Vec<_>> = Arc::new((0..len).map(|_| AtomicUsize::new(0)).collect());
+            let seen = Arc::clone(&visits);
+            let result = pool
+                .map_batch_steal((0..len).collect(), 5, move |&i: &usize| {
+                    if i % 7 == 0 {
+                        std::thread::yield_now();
+                    }
+                    seen[i].fetch_add(1, Ordering::Relaxed);
+                    Ok(i)
+                })
+                .unwrap();
+            assert!(result.into_iter().eq(0..len));
+            assert!(visits.iter().all(|v| v.load(Ordering::Relaxed) == 1));
+        }
+        let failed = pool.map_batch_steal((0..500).collect(), 5, |&i| {
+            if i == 17 {
+                Err(DbError::AlreadyInitialized)
+            } else {
+                Ok(i)
+            }
+        });
+        assert!(matches!(failed, Err(DbError::AlreadyInitialized)));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = pool.map_batch_steal((0..200).collect(), 5, |&i| {
+                assert_ne!(i, 8, "injected worker failure");
+                Ok(i)
+            });
+        }));
+        assert!(panic.is_err());
+        let result = pool.map_batch_steal(vec![3, 1, 4], 5, |&i| Ok(i)).unwrap();
+        assert_eq!(result, [3, 1, 4]);
     }
 
     #[test]

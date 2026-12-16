@@ -1,5 +1,6 @@
 //! Warm v6 storage Merkle benchmark. Run the same file against both revisions.
 //! Compare finish() with the same pinned parent after each rollback.
+//! Pass --overlay to keep the parent anchors in the uncheckpointed overlay.
 #![forbid(unsafe_code)]
 use ethrexdb::{
     AccountHash, AccountState, BlockId, Config, Database, FaultInjectingMemoryStore,
@@ -55,7 +56,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         base.iter().map(|(&s, &v)| (s, Some(v))).collect(),
     );
     let parent = db.commit_flat_v2(initial)?.visible.block;
-    db.checkpoint_through(parent.hash)?;
+    if !std::env::args().any(|arg| arg == "--overlay") {
+        db.checkpoint_through(parent.hash)?;
+    }
     println!("case,writes,finish_p50_us,finish_p95_us,storage_p50_us");
     for (case, count) in [
         ("light", 4),

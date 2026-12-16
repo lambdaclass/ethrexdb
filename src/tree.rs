@@ -1193,6 +1193,7 @@ fn descend_ram_until_leaf_or_miss_with_stats(
 /// On the uncontended fast path (`try_write` succeeds), `pending` never allocates; any contended
 /// pages are flushed via blocking `insert_arc` immediately after `read_pages_streaming` returns.
 pub(crate) struct DeferredCacheAdmits {
+    prefetch: bool,
     pending: Vec<(CacheKey, Arc<AlignedPage>, u8, bool)>,
     needs_upper_refresh: bool,
 }
@@ -1200,7 +1201,12 @@ pub(crate) struct DeferredCacheAdmits {
 impl DeferredCacheAdmits {
     #[inline]
     pub(crate) fn new() -> Self {
+        Self::with_intent(false)
+    }
+
+    fn with_intent(prefetch: bool) -> Self {
         Self {
+            prefetch,
             pending: Vec::new(),
             needs_upper_refresh: false,
         }
@@ -1215,7 +1221,7 @@ impl DeferredCacheAdmits {
         level: u8,
         pinned_leaf: bool,
     ) {
-        match cache.try_insert_arc_nonblocking(key, page, level, pinned_leaf) {
+        match cache.try_insert_arc_nonblocking(key, page, level, pinned_leaf, self.prefetch) {
             Ok(needs_refresh) => {
                 if needs_refresh {
                     self.needs_upper_refresh = true;
@@ -1231,7 +1237,7 @@ impl DeferredCacheAdmits {
             if pinned_leaf {
                 cache.insert_arc_pinned_leaf(key, page);
             } else {
-                cache.insert_arc(key, page, level);
+                cache.insert_arc_with_intent(key, page, level, self.prefetch);
             }
         }
         if self.needs_upper_refresh {
@@ -3469,7 +3475,7 @@ where
                 i += 1;
             }
             let g_end = i;
-            let hit = cache.get_with(cache_key(instance_id, expected_ref), |page| {
+            let hit = cache.get_with_intent(cache_key(instance_id, expected_ref), PREFETCH_ONLY, |page| {
                 let Ok(view) = KvPageView::from_verified_cached_checked(page, expected_ref) else {
                     for &(_, pos) in &lidx_candidates[g_start..g_end] {
                         fallback_positions.push(pos);
@@ -3586,7 +3592,7 @@ where
             let mut delivered: Vec<bool> = vec![false; pid_chunk.len()];
             type DeferredLeafOutcome = (usize, Result<Option<Vec<u8>>, TreeError>);
             let mut deferred_leaves: Vec<DeferredLeafOutcome> = Vec::new();
-            let mut deferred_admits = DeferredCacheAdmits::new();
+            let mut deferred_admits = DeferredCacheAdmits::with_intent(PREFETCH_ONLY);
 
             let stream_res = store.read_pages_streaming(pid_chunk, &mut |rel, outcome| {
                 if rel >= pid_chunk.len() || delivered[rel] {
@@ -4132,7 +4138,7 @@ where
 
             type DeferredLeafOutcome = (usize, Result<Option<Vec<u8>>, TreeError>);
             let mut deferred_leaves: Vec<DeferredLeafOutcome> = Vec::new();
-            let mut deferred_admits = DeferredCacheAdmits::new();
+            let mut deferred_admits = DeferredCacheAdmits::with_intent(PREFETCH_ONLY);
             let stream_res = store.read_pages_streaming(&page_ids, &mut |pid_idx, outcome| {
                 if pid_idx >= page_ids.len() || delivered[pid_idx] {
                     return;

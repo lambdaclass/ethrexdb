@@ -26,7 +26,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
@@ -1187,7 +1187,7 @@ impl StorageSlotFilter {
         }
     }
 
-    /// Crash-safe atomic persistence to a sidecar file (`<path>.tmp` + `sync_all` + `rename` +
+    /// Crash-safe atomic persistence to a sidecar file (unique temporary file + `sync_all` + `rename` +
     /// `sync_parent_dir`).
     ///
     /// Writes `EDBSFLT1` for Bloom filters and `EDBSFLT2` for Ribbon + Live Delta filters, bound
@@ -1211,8 +1211,29 @@ impl StorageSlotFilter {
         physical_root: PageRef,
         state_root: Option<H256>,
     ) -> Result<(), IoError> {
-        let tmp_path = path.with_extension("sflt.tmp");
-        let file = File::create(&tmp_path).map_err(IoError::from)?;
+        // Multiple handles may persist different sidecars in the same directory.
+        // Never truncate another writer's staging file.
+        let tmp_path = path.with_file_name(format!(".{}.sflt.tmp", uuid::Uuid::new_v4()));
+        let file = File::create_new(&tmp_path)?;
+        let result = (|| {
+            self.write_sidecar(file, durable_gen, physical_root, state_root)?;
+            fs::rename(&tmp_path, path)?;
+            Ok::<_, IoError>(())
+        })();
+        if let Err(err) = result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        crate::io::posix::sync_parent_dir(path)
+    }
+
+    fn write_sidecar(
+        &self,
+        file: File,
+        durable_gen: u64,
+        physical_root: PageRef,
+        state_root: Option<H256>,
+    ) -> Result<(), IoError> {
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
 
         let mut owners_sorted: Vec<AccountHash> = self
@@ -1227,113 +1248,66 @@ impl StorageSlotFilter {
         seed_bytes[0..8].copy_from_slice(&self.hash_seed[0].to_le_bytes());
         seed_bytes[8..16].copy_from_slice(&self.hash_seed[1].to_le_bytes());
 
-        match &self.backend {
+        let mut header = [0u8; SIDECAR_HEADER_LEN_V2];
+        let (header_len, blocks, words) = match &self.backend {
             FilterBackend::Bloom { num_blocks, words } => {
-                let mut header = [0u8; SIDECAR_HEADER_LEN_V1];
-                header[0..8].copy_from_slice(SIDECAR_MAGIC_V1);
-                header[8..24].copy_from_slice(&self.db_uuid);
-                header[24..32].copy_from_slice(&durable_gen.to_le_bytes());
-                header[32..40].copy_from_slice(&physical_root.id.to_le_bytes());
-                header[40..48].copy_from_slice(&physical_root.birth_generation.to_le_bytes());
-                header[48..56].copy_from_slice(&(*num_blocks as u64).to_le_bytes());
-                header[56..64].copy_from_slice(&(owners_sorted.len() as u64).to_le_bytes());
-                header[64..72]
-                    .copy_from_slice(&self.covered_slots.load(Ordering::Relaxed).to_le_bytes());
-                header[72..76].copy_from_slice(&mode_flag.to_le_bytes());
-
-                let mut sr_ext = [0u8; 33];
-                if let Some(sr) = state_root {
-                    sr_ext[0] = 1;
-                    sr_ext[1..33].copy_from_slice(sr.as_bytes());
-                }
-
-                let mut crc = crc32c::crc32c(&header[0..76]);
-                crc = crc32c::crc32c_append(crc, &seed_bytes);
-                crc = crc32c::crc32c_append(crc, &sr_ext);
-                for a in &owners_sorted {
-                    crc = crc32c::crc32c_append(crc, a.as_bytes());
-                }
-                crc = crc32c_atomic_words(crc, words);
-                header[76..80].copy_from_slice(&crc.to_le_bytes());
-
-                writer.write_all(&header).map_err(IoError::from)?;
-                writer.write_all(&seed_bytes).map_err(IoError::from)?;
-                writer.write_all(&sr_ext).map_err(IoError::from)?;
-                for a in &owners_sorted {
-                    writer.write_all(a.as_bytes()).map_err(IoError::from)?;
-                }
-                write_atomic_words(&mut writer, words)?;
+                header[..8].copy_from_slice(SIDECAR_MAGIC_V1);
+                (SIDECAR_HEADER_LEN_V1, num_blocks, words)
             }
-            FilterBackend::Ribbon {
-                base,
-                delta_num_blocks,
-                delta_words,
-            } => {
-                let live_inserts = self.live_inserts.load(Ordering::Acquire);
-                let mut header = [0u8; SIDECAR_HEADER_LEN_V2];
-                header[0..8].copy_from_slice(SIDECAR_MAGIC_V2);
-                header[8..24].copy_from_slice(&self.db_uuid);
-                header[24..32].copy_from_slice(&durable_gen.to_le_bytes());
-                header[32..40].copy_from_slice(&physical_root.id.to_le_bytes());
-                header[40..48].copy_from_slice(&physical_root.birth_generation.to_le_bytes());
-                header[48..56].copy_from_slice(&(*delta_num_blocks as u64).to_le_bytes());
-                header[56..64].copy_from_slice(&(owners_sorted.len() as u64).to_le_bytes());
-                header[64..72]
-                    .copy_from_slice(&self.covered_slots.load(Ordering::Relaxed).to_le_bytes());
-                header[72..76].copy_from_slice(&mode_flag.to_le_bytes());
+            FilterBackend::Ribbon { base, delta_num_blocks, delta_words } => {
+                header[..8].copy_from_slice(SIDECAR_MAGIC_V2);
                 header[76] = base.fingerprint_bits;
                 header[77] = base.scheme as u8;
                 header[78..80].copy_from_slice(&(base.shards.len() as u16).to_le_bytes());
-                header[80..88].copy_from_slice(&live_inserts.to_le_bytes());
-                let sr_tag = state_root.map_or(0u32, Self::state_root_tag);
-                header[88..92].copy_from_slice(&sr_tag.to_le_bytes());
-                let mut sr_ext = [0u8; 33];
-                if let Some(sr) = state_root {
-                    sr_ext[0] = 1;
-                    sr_ext[1..33].copy_from_slice(sr.as_bytes());
-                }
-
-                let mut crc = crc32c::crc32c(&header[0..92]);
-                crc = crc32c::crc32c_append(crc, &seed_bytes);
-                crc = crc32c::crc32c_append(crc, &sr_ext);
-                for a in &owners_sorted {
-                    crc = crc32c::crc32c_append(crc, a.as_bytes());
-                }
-                for sh in base.shards.iter() {
-                    let mut sh_hdr = [0u8; 16];
-                    sh_hdr[0..8].copy_from_slice(&(sh.num_rows as u64).to_le_bytes());
-                    sh_hdr[8..16].copy_from_slice(&sh.salt.to_le_bytes());
-                    crc = crc32c::crc32c_append(crc, &sh_hdr);
-                    crc = crc32c_u64_slice(crc, &sh.sol_words);
-                }
-                crc = crc32c_atomic_words(crc, delta_words);
-                header[92..96].copy_from_slice(&crc.to_le_bytes());
-
-                writer.write_all(&header).map_err(IoError::from)?;
-                writer.write_all(&seed_bytes).map_err(IoError::from)?;
-                writer.write_all(&sr_ext).map_err(IoError::from)?;
-                for a in &owners_sorted {
-                    writer.write_all(a.as_bytes()).map_err(IoError::from)?;
-                }
-                for sh in base.shards.iter() {
-                    let mut sh_hdr = [0u8; 16];
-                    sh_hdr[0..8].copy_from_slice(&(sh.num_rows as u64).to_le_bytes());
-                    sh_hdr[8..16].copy_from_slice(&sh.salt.to_le_bytes());
-                    writer.write_all(&sh_hdr).map_err(IoError::from)?;
-                    write_u64_slice(&mut writer, &sh.sol_words)?;
-                }
-                write_atomic_words(&mut writer, delta_words)?;
+                header[80..88].copy_from_slice(&self.live_inserts.load(Ordering::Acquire).to_le_bytes());
+                header[88..92].copy_from_slice(&state_root.map_or(0, Self::state_root_tag).to_le_bytes());
+                (SIDECAR_HEADER_LEN_V2, delta_num_blocks, delta_words)
             }
+        };
+        header[8..24].copy_from_slice(&self.db_uuid);
+        header[24..32].copy_from_slice(&durable_gen.to_le_bytes());
+        header[32..40].copy_from_slice(&physical_root.id.to_le_bytes());
+        header[40..48].copy_from_slice(&physical_root.birth_generation.to_le_bytes());
+        header[48..56].copy_from_slice(&(*blocks as u64).to_le_bytes());
+        header[56..64].copy_from_slice(&(owners_sorted.len() as u64).to_le_bytes());
+        header[64..72].copy_from_slice(&self.covered_slots.load(Ordering::Relaxed).to_le_bytes());
+        header[72..76].copy_from_slice(&mode_flag.to_le_bytes());
+        let mut sr_ext = [0u8; 33];
+        if let Some(sr) = state_root {
+            sr_ext[0] = 1;
+            sr_ext[1..].copy_from_slice(sr.as_bytes());
         }
 
-        writer.flush().map_err(IoError::from)?;
-        let file = writer
-            .into_inner()
-            .map_err(|e| IoError::from(e.into_error()))?;
-        file.sync_all().map_err(IoError::from)?;
-        drop(file);
-        fs::rename(&tmp_path, path).map_err(IoError::from)?;
-        crate::io::posix::sync_parent_dir(path)?;
+        // Checkpoint writes only set bits. A later generation can add false
+        // positives for the captured generation, never remove one of its bits.
+        // Hash exactly the bytes written, including a single load of each live
+        // word. A separate checksum pass could race a checkpoint.
+        let crc_offset = header_len - 4;
+        writer.write_all(&header[..header_len])?;
+        let mut crc = crc32c::crc32c(&header[..crc_offset]);
+        let mut emit = |bytes: &[u8]| -> Result<(), IoError> {
+            writer.write_all(bytes)?;
+            crc = crc32c::crc32c_append(crc, bytes);
+            Ok(())
+        };
+        emit(&seed_bytes)?;
+        emit(&sr_ext)?;
+        for a in &owners_sorted {
+            emit(a.as_bytes())?;
+        }
+        if let FilterBackend::Ribbon { base, .. } = &self.backend {
+            for sh in base.shards.iter() {
+                emit(&(sh.num_rows as u64).to_le_bytes())?;
+                emit(&sh.salt.to_le_bytes())?;
+                emit_words(&mut emit, &sh.sol_words, |w| *w)?;
+            }
+        }
+        emit_words(&mut emit, words, |w| w.load(Ordering::Acquire))?;
+
+        writer.seek(SeekFrom::Start(crc_offset as u64))?;
+        writer.write_all(&crc.to_le_bytes())?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
         Ok(())
     }
 
@@ -1765,78 +1739,17 @@ fn read_owners(
     }
 }
 
-fn crc32c_atomic_words(mut crc: u32, words: &[AtomicU64]) -> u32 {
-    let mut chunk_buf = [0u8; 4096];
-    let mut chunk_pos = 0usize;
-    for w in words {
-        let bytes = w.load(Ordering::Acquire).to_le_bytes();
-        chunk_buf[chunk_pos..chunk_pos + 8].copy_from_slice(&bytes);
-        chunk_pos += 8;
-        if chunk_pos == chunk_buf.len() {
-            crc = crc32c::crc32c_append(crc, &chunk_buf);
-            chunk_pos = 0;
+fn emit_words<T>(
+    emit: &mut impl FnMut(&[u8]) -> Result<(), IoError>,
+    words: &[T],
+    load: impl Fn(&T) -> u64,
+) -> Result<(), IoError> {
+    let mut buf = [0u8; 4096];
+    for chunk in words.chunks(buf.len() / 8) {
+        for (word, bytes) in chunk.iter().zip(buf.as_chunks_mut::<8>().0) {
+            bytes.copy_from_slice(&load(word).to_le_bytes());
         }
-    }
-    if chunk_pos > 0 {
-        crc = crc32c::crc32c_append(crc, &chunk_buf[..chunk_pos]);
-    }
-    crc
-}
-
-fn crc32c_u64_slice(mut crc: u32, words: &[u64]) -> u32 {
-    let mut chunk_buf = [0u8; 4096];
-    let mut chunk_pos = 0usize;
-    for &w in words {
-        let bytes = w.to_le_bytes();
-        chunk_buf[chunk_pos..chunk_pos + 8].copy_from_slice(&bytes);
-        chunk_pos += 8;
-        if chunk_pos == chunk_buf.len() {
-            crc = crc32c::crc32c_append(crc, &chunk_buf);
-            chunk_pos = 0;
-        }
-    }
-    if chunk_pos > 0 {
-        crc = crc32c::crc32c_append(crc, &chunk_buf[..chunk_pos]);
-    }
-    crc
-}
-
-fn write_atomic_words(writer: &mut BufWriter<File>, words: &[AtomicU64]) -> Result<(), IoError> {
-    let mut chunk_buf = [0u8; 4096];
-    let mut chunk_pos = 0usize;
-    for w in words {
-        let bytes = w.load(Ordering::Acquire).to_le_bytes();
-        chunk_buf[chunk_pos..chunk_pos + 8].copy_from_slice(&bytes);
-        chunk_pos += 8;
-        if chunk_pos == chunk_buf.len() {
-            writer.write_all(&chunk_buf).map_err(IoError::from)?;
-            chunk_pos = 0;
-        }
-    }
-    if chunk_pos > 0 {
-        writer
-            .write_all(&chunk_buf[..chunk_pos])
-            .map_err(IoError::from)?;
-    }
-    Ok(())
-}
-
-fn write_u64_slice(writer: &mut BufWriter<File>, words: &[u64]) -> Result<(), IoError> {
-    let mut chunk_buf = [0u8; 4096];
-    let mut chunk_pos = 0usize;
-    for &w in words {
-        let bytes = w.to_le_bytes();
-        chunk_buf[chunk_pos..chunk_pos + 8].copy_from_slice(&bytes);
-        chunk_pos += 8;
-        if chunk_pos == chunk_buf.len() {
-            writer.write_all(&chunk_buf).map_err(IoError::from)?;
-            chunk_pos = 0;
-        }
-    }
-    if chunk_pos > 0 {
-        writer
-            .write_all(&chunk_buf[..chunk_pos])
-            .map_err(IoError::from)?;
+        emit(&buf[..chunk.len() * 8])?;
     }
     Ok(())
 }

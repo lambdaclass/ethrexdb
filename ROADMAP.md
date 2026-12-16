@@ -264,8 +264,9 @@ See the [ranked performance plan and papers](#performance-priorities-for-full-no
 
 1. [Parallel POSIX reads and snapshot filter rebuilds](./docs/live-reads.md) are available. Replay cold and warm with the container's real I/O policy. Measure checkpoint latency, cancellation time, CPU, memory and tail latency during a rebuild.
 2. Use the slow-read and Merkle drain traces to classify the remaining long reads and the under-15M-gas blocks. Compare the same blocks with identical roots and the same cache budget.
-3. Evaluate Mithril-style correlated slot prefetch on 32 GiB nodes. Start with a 64 MiB history, cap it at 128 MiB, bound fan-out and deduplicate against the Ira arena. Feed predictions only into prefetch. Measure useful hits, extra reads and evictions.
-4. Compare the existing S3-FIFO policy against a lightweight Baleen-style admission policy for prefetched pages. Include scans and one-hit workloads with a 4 GiB page cache. Track demand-read p99 and extra memory before enabling it.
+3. Evaluate the [opt-in Mithril predictor](./docs/mithril.md) on 32 GiB nodes. The synthetic probe reduced demand reads for recurring pairs and increased total reads when the pattern changed. Use one 63 MiB table on SIGMA with 1 MiB reserved for bookkeeping, bound fan-out and deduplicate against the Ira arena. Feed predictions only into prefetch. Measure useful hits, extra reads and evictions.
+4. Compare the existing S3-FIFO policy against the [opt-in leaf admission guard](./docs/live-reads.md#cache-admission-under-scan-pressure) before considering a learned admission policy. Include scans and one-hit workloads with a 4 GiB page cache. Track demand-read p99 and extra memory before enabling it.
+5. [Separate SSTORE read costs from Merkle work](./docs/live-reads.md#attribute-sstore-costs) on matched blocks. Compare first writes, repeated writes and distinct owners with the same cache settings.
 
 ### Performance priorities for full nodes
 

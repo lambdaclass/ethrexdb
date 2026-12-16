@@ -2,6 +2,8 @@
 
 mod branch;
 mod filter_build;
+mod mithril;
+pub use mithril::{Mithril, MithrilBlock, MithrilStats};
 #[cfg(feature = "storage-read-trace")]
 pub(crate) mod read_trace;
 use filter_build::{FilterBuild, FilterDelta};
@@ -85,7 +87,8 @@ use crate::ring::{
     lookup_state_anchor_colocated_in_overlays_with_bloom,
     lookup_state_anchor_in_overlays_with_bloom, lookup_state_node_in_overlays,
     lookup_storage_anchor_colocated_in_overlays_with_bloom,
-    lookup_storage_anchor_in_overlays_with_bloom, lookup_storage_node_in_overlays,
+    lookup_storage_anchor_in_overlays_with_bloom,
+    lookup_storage_anchor_in_overlays_with_bloom_ref, lookup_storage_node_in_overlays,
     lookup_storage_slot_in_overlays,
 };
 use crate::row_cache::{HotRowCache, RowCacheStats};
@@ -1876,6 +1879,8 @@ struct DbInner {
     /// Milestone 14 / 18: Optional lock-free empty-slot rejection filter (Bloom v1 or Ribbon +
     /// Live Delta v2) guarding durable `FlatStorage` lookups (~4–10 ns rejection, 0% false negatives).
     storage_filter: ArcSwap<Option<Arc<StorageSlotFilter>>>,
+    // Serialize sidecar writers only. Checkpoints never acquire this mutex.
+    storage_filter_save: Mutex<()>,
     /// Milestone 18 #4: Bounded `~48 KiB` heavy-hitter table tracking contracts suffering the most
     /// empty (`0`) durable `SLOAD` misses for Dynamic L3-Resident (`40–64 MiB`) Top-K Ribbon builds!
     empty_sload_tracker: Arc<EmptySloadTracker>,
@@ -3470,6 +3475,9 @@ impl Database {
             generation: initial_disk.generation,
             block: initial_disk.block,
         };
+        cache.set_leaf_admission_guard(
+            std::env::var("ETHREXDB_GUARD_HOT_LEAVES").as_deref() == Ok("1"),
+        );
         let initial_metrics = ckpt.last_metrics;
         let initial_reused = ckpt.allocator.reused_pages();
         let (_, eff_row_bytes, eff_og_bytes, eff_hot_subtree_bytes) =
@@ -3566,6 +3574,7 @@ impl Database {
             hot_state_cache,
             warm_streak_state: AtomicU64::new(0),
             storage_filter: ArcSwap::from_pointee(None),
+            storage_filter_save: Mutex::new(()),
             empty_sload_tracker: Arc::new(EmptySloadTracker::new()),
             jump_table: ArcSwap::from_pointee((initial_jump, None)),
             merkle_jump_table: ArcSwap::from_pointee((initial_merkle_jump, None)),
@@ -5844,24 +5853,34 @@ impl Database {
         Ok(stats)
     }
 
-    /// Persist the active `StorageSlotFilter` atomically to a crash-safe sidecar file (`<path>.tmp`
-    /// + `sync_all` + `rename`) bound to `(db_uuid, durable_head.generation, physical_root, crc32c)`.
-    ///
-    /// Returns `Ok(true)` if saved, or `Ok(false)` if no filter is currently attached.
+    /// Persist the filter bound to the durable head at capture. This blocks the
+    /// caller, but holds no checkpoint lock during encoding, file sync or rename.
+    /// A checkpoint can make the saved generation stale before this call returns.
+    /// Loading such a file returns `Ok(None)`. Returns false if no filter is active.
     pub fn save_storage_filter(&self, path: &std::path::Path) -> Result<bool> {
-        let ckpt = self.inner.checkpoint_lock.lock().unwrap();
-        let disk = Arc::clone(&self.inner.ring.load().disk);
-        let guard = self.inner.storage_filter.load();
-        let Some(ref filter) = **guard else {
-            return Ok(false);
+        self.with_filter_for_save(|filter, generation, root, state_root| {
+            filter.save_to_file_bound(path, generation, root, Some(state_root))
+        })
+    }
+
+    fn with_filter_for_save(
+        &self,
+        save: impl FnOnce(&StorageSlotFilter, u64, PageRef, H256) -> std::result::Result<(), IoError>,
+    ) -> Result<bool> {
+        let _writer = self.inner.storage_filter_save.lock().unwrap_or_else(|p| p.into_inner());
+        let (filter, generation, root, state_root) = {
+            let _ckpt = self.inner.lock_ckpt()?;
+            let head = self.inner.ring.load();
+            let disk = &head.disk;
+            let Some(filter) = (**self.inner.storage_filter.load()).clone() else {
+                return Ok(false);
+            };
+            if filter.disk_generation() != disk.generation {
+                return Err(DbError::StorageFilter("filter generation mismatch".into()));
+            }
+            (filter, disk.generation, disk.physical_root, disk.block.state_root)
         };
-        filter.save_to_file_bound(
-            path,
-            disk.generation,
-            disk.physical_root,
-            Some(disk.block.state_root),
-        )?;
-        drop(ckpt);
+        save(&filter, generation, root, state_root)?;
         Ok(true)
     }
 
@@ -8542,7 +8561,7 @@ impl Database {
                 if !known_empty_storage
                     && seen_stor.insert((acct, CompactAnchorPrefix::EMPTY))
                     && matches!(
-                        lookup_storage_anchor_in_overlays_with_bloom(
+                        lookup_storage_anchor_in_overlays_with_bloom_ref(
                             snap.overlays(),
                             cum_bloom,
                             acct,
@@ -8567,7 +8586,7 @@ impl Database {
                     let pd = CompactAnchorPrefix::from_path_prefix(&sp, depth);
                     if seen_stor.insert((acct, pd))
                         && matches!(
-                            lookup_storage_anchor_in_overlays_with_bloom(
+                            lookup_storage_anchor_in_overlays_with_bloom_ref(
                                 snap.overlays(),
                                 cum_bloom,
                                 acct,
@@ -9171,6 +9190,15 @@ impl Database {
             disk.next_id,
             self.inner.store.as_ref(),
         )?))
+    }
+
+    /// Opt in to scan-resistant admission for unpinned leaves on full shards.
+    pub fn set_leaf_admission_guard(&self, enabled: bool) {
+        self.inner.cache.set_leaf_admission_guard(enabled);
+    }
+
+    pub fn admission_stats(&self) -> crate::cache::AdmissionStats {
+        self.inner.cache.admission_stats()
     }
 
     /// Current userspace page cache statistics.
@@ -22039,7 +22067,7 @@ impl ActorHandler<SessionPrefetch> for V2PrefetchActor {
             if !known_empty_storage
                 && sess.prefetched_storage_roots.insert(acct)
                 && matches!(
-                    lookup_storage_anchor_in_overlays_with_bloom(
+                    lookup_storage_anchor_in_overlays_with_bloom_ref(
                         sess.snap.overlays(),
                         sess.snap.published.bloom.as_deref(),
                         acct,
@@ -22243,7 +22271,7 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                     }
                 } else if (!is_v6 || known_v6_loc == Some(StorageAnchorLoc::MerkleTree))
                     && matches!(
-                        lookup_storage_anchor_in_overlays_with_bloom(
+                        lookup_storage_anchor_in_overlays_with_bloom_ref(
                             sess.snap.overlays(),
                             cum_bloom,
                             acct,
@@ -22407,7 +22435,7 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
             if want_p1
                 && sess.prefetched_storage_anchors.insert((acct, p1))
                 && matches!(
-                    lookup_storage_anchor_in_overlays_with_bloom(
+                    lookup_storage_anchor_in_overlays_with_bloom_ref(
                         sess.snap.overlays(),
                         cum_bloom,
                         acct,
@@ -22424,7 +22452,7 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
             if want_p2
                 && sess.prefetched_storage_anchors.insert((acct, p2))
                 && matches!(
-                    lookup_storage_anchor_in_overlays_with_bloom(
+                    lookup_storage_anchor_in_overlays_with_bloom_ref(
                         sess.snap.overlays(),
                         cum_bloom,
                         acct,
@@ -24554,7 +24582,7 @@ impl V2SessionActor {
                      mtargets: &mut Vec<BatchAnchorTarget>| {
                         if seen.insert((acct, cp))
                             && matches!(
-                                lookup_storage_anchor_in_overlays_with_bloom(
+                                lookup_storage_anchor_in_overlays_with_bloom_ref(
                                     snap.overlays(),
                                     cum_bloom,
                                     acct,
@@ -24606,7 +24634,7 @@ impl V2SessionActor {
                                             let cp1 = CompactAnchorPrefix::from_path_prefix(sp, 1);
                                             if seen.insert((acct, cp1))
                                                 && matches!(
-                                                    lookup_storage_anchor_in_overlays_with_bloom(
+                                                    lookup_storage_anchor_in_overlays_with_bloom_ref(
                                                         snap.overlays(),
                                                         cum_bloom,
                                                         acct,
@@ -24655,7 +24683,7 @@ impl V2SessionActor {
                                                                 );
                                                             if seen.insert((acct, cp2))
                                                                 && matches!(
-                                                                    lookup_storage_anchor_in_overlays_with_bloom(
+                                                                    lookup_storage_anchor_in_overlays_with_bloom_ref(
                                                                         snap.overlays(),
                                                                         cum_bloom,
                                                                         acct,
@@ -31530,6 +31558,20 @@ fn build_v2_inline_merkle_overlay(
     overlay.approx_bytes =
         overlay.estimate_bytes_with_precomputed(state_anchor_bytes, stor_anchor_bytes);
     telemetry.publish_us = t_publish.elapsed().as_micros() as u64;
+    if m48_telem_enabled() {
+        let input_slots: usize = update.storage.iter().map(|(_, slots)| slots.len()).sum();
+        let deletions = overlay.storage_slots.values().filter(|row| row.is_none()).count();
+        let max_owner_slots = overlay.storage_by_account.values()
+            .map(|rows| rows.entries.len()).max().unwrap_or(0);
+        eprintln!(
+            "[EDB_STORAGE_UPDATE] block={} input_slots={input_slots} unique_slots={} deletes={deletions} owners={} largest_owner={max_owner_slots} wipes={} ready={} total={} d2_hits={} d3_splits={} parent_us={} v4_wave_us={} coloc_us={} stor_pref_us={} stor_merkle_us={} state_merkle_us={}",
+            block.number, overlay.storage_slots.len(), overlay.storage_by_account.len(),
+            overlay.wiped_owners.len(), telemetry.stor_ready, telemetry.stor_total,
+            telemetry.stor_d2_hits, telemetry.stor_d3_splits, telemetry.parent_us,
+            telemetry.v4_wave_us, telemetry.coloc_us, telemetry.stor_pref_us,
+            telemetry.stor_merkle_us, telemetry.state_merkle_us,
+        );
+    }
     Ok((
         overlay,
         updated_storage_roots,

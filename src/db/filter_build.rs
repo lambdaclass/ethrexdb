@@ -168,3 +168,93 @@ impl Database {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EMPTY_KECCAK_HASH, FaultInjectingMemoryStore, keccak256};
+
+    #[test]
+    fn sidecar_save_can_overlap_a_checkpoint_without_rebinding_its_contents() {
+        let owner = AccountHash(keccak256(b"owner"));
+        let slot = |n: u64| SlotHash(keccak256(&n.to_be_bytes()));
+        let state = AccountState {
+            nonce: 1,
+            balance: U256::from_u64(1),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        for ribbon in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.sflt");
+            let (db, _, _) = Database::bulk_load_v6(
+                Arc::new(FaultInjectingMemoryStore::new()),
+                Config::default()
+                    .auto_checkpoint(false)
+                    .async_checkpoint(false),
+                1,
+                keccak256(b"seed"),
+                BulkConfig::default(),
+                vec![(owner, state, vec![(slot(1), U256::from_u64(1))])],
+            )
+            .unwrap();
+            assert!(!db.save_storage_filter(&path).unwrap());
+            if ribbon {
+                db.build_storage_filter_l3_hot(1 << 20, 7).unwrap();
+            } else {
+                db.build_storage_filter(1 << 20, 0).unwrap();
+            }
+            let advance = |n: u64| {
+                let hash = keccak256(&n.to_be_bytes());
+                db.commit_flat_v2(FlatBlockUpdate {
+                    parent: db.head_block(),
+                    block_number: n,
+                    block_hash: hash,
+                    accounts: vec![],
+                    storage: vec![(owner, vec![(slot(n), Some(U256::from_u64(n)))])],
+                    wiped_storages: vec![],
+                })
+                .unwrap();
+                db.checkpoint_through(hash).unwrap();
+            };
+            advance(2);
+            let saved = db
+                .with_filter_for_save(|filter, generation, root, state_root| {
+                    // Simulate a checkpoint between capture and sidecar serialization.
+                    assert!(db.inner.checkpoint_lock.try_lock().is_ok());
+                    advance(3);
+                    filter.save_to_file_bound(&path, generation, root, Some(state_root))?;
+                    let old = StorageSlotFilter::load_from_file_bound(
+                        &path,
+                        filter.db_uuid(),
+                        generation,
+                        root,
+                        Some(state_root),
+                    )?
+                    .unwrap();
+                    for n in 1..=2 {
+                        assert!(old.may_contain(owner, slot(n)));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert!(saved);
+            assert!(db.load_storage_filter(&path).unwrap().is_none());
+            assert!(db.save_storage_filter(&path).unwrap());
+            db.clear_storage_filter();
+            assert!(db.load_storage_filter(&path).unwrap().is_some());
+            let snap = db.begin_read(At::Head).unwrap();
+            for n in 1..=3 {
+                assert_eq!(
+                    snap.storage(owner, slot(n)).unwrap(),
+                    Some(U256::from_u64(n))
+                );
+            }
+            // A failed final rename must remove only the writer's own temporary file.
+            let invalid = dir.path().join("directory");
+            std::fs::create_dir(&invalid).unwrap();
+            assert!(db.save_storage_filter(&invalid).is_err());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
+    }
+}

@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- [Paired slot benchmarks and an opt-in S3-FIFO admission guard](./docs/live-reads.md#benchmark-slot-reads-and-writes). Storage update telemetry now separates input writes, distinct slots and owners. Merkle prefetch borrows overlay anchors for presence checks.
+- [Mithril storage prefetch](./docs/mithril.md) is available as an opt-in experiment with bounded history, per-block admission limits and a synthetic replay example.
+- [Filter persistence](./docs/live-reads.md#saving-while-checkpoints-continue) releases the checkpoint lock before encoding and syncing the sidecar. Both storage filter formats remain compatible. `EthrexStateStore` now exposes the snapshot builder.
 - [Parallel POSIX batch reads, live filter rebuilds and replay diagnostics](./docs/live-reads.md). The new `Database::build_storage_filter_l3_hot_from_snapshot` accepts a worker limit and a cancellation flag. Callers matching every `DbError` variant need to handle `StorageFilterCancelled`.
 - The optional `storage-read-trace` feature reports slow storage queries. `ETHREXDB_M28_TELEMETRY=1` now breaks down the Merkle drain. Shards send their results before releasing staging maps.
 

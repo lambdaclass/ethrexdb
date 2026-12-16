@@ -67,7 +67,7 @@ cargo run --release --locked --example merkle_skew
 
 For integration, start with the [prepared reads guide](./docs/prepared-reads.md). Preparing a single warm read pass can cost more than it saves. The example includes preparation time so you can see when reuse pays off. The [Mainnet replay protocol](./docs/prepared-reads.md#mainnet-replay-protocol) covers end-to-end measurements.
 
-See [live reads and filter rebuilds](./docs/live-reads.md) for POSIX batch results, cancellable background filter construction and Mainnet replay diagnostics.
+See [live reads and filter rebuilds](./docs/live-reads.md) for POSIX batch results, cancellable background filter construction and Mainnet replay diagnostics. The [paired slot benchmarks](./docs/live-reads.md#benchmark-slot-reads-and-writes) separate original reads from Merkle updates and show both cold gains and warm regressions. The [Mithril experiment](./docs/mithril.md) measures when predicting the next storage read helps and what wrong guesses cost.
 
 ### Command-line tools
 

@@ -1043,6 +1043,19 @@ impl EthrexStateStore {
             .build_storage_filter_l3_hot(max_budget_bytes, fingerprint_bits)
     }
 
+    /// Build and attach a filter while checkpoints continue. Call on a background task.
+    pub fn build_storage_filter_l3_hot_from_snapshot(
+        &self,
+        max_budget_bytes: usize,
+        fingerprint_bits: u8,
+        max_workers: usize,
+        cancel: &AtomicBool,
+    ) -> Result<crate::storage_filter::StorageFilterStats> {
+        self.db.build_storage_filter_l3_hot_from_snapshot(
+            max_budget_bytes, fingerprint_bits, max_workers, cancel,
+        )
+    }
+
     #[inline]
     pub fn empty_sload_hot_contracts(&self, limit: usize) -> Vec<(AccountHash, u64)> {
         self.db.empty_sload_hot_contracts(limit)

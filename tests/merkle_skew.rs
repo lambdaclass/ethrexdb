@@ -258,3 +258,50 @@ fn no_deep_fanout_for_one_child_or_a_wiped_owner() {
     assert_eq!(receipt.session_telemetry.stor_d3_splits, 0);
     f.check(&writes, true);
 }
+
+#[test]
+fn prepared_finish_is_private_abortable_and_validates_late_edits() {
+    let f = Fixture::new();
+    let parent = f.db.head_block();
+    let key = slot(0x20, 1, 5);
+    let writes = vec![(key, Some(U256::MAX)), (slot(0x21, 0, 0), None)];
+    let prepare = || {
+        let update = block(parent, f.owner, writes.clone());
+        let mut session =
+            f.db.begin_v2_block_session(parent, 2, update.block_hash)
+                .unwrap();
+        session.submit_contract_update(f.owner, Some(state()), &[(key, None)], false);
+        session.prepare_finish(update).unwrap()
+    };
+    let aborted = prepare();
+    assert_eq!(f.db.head_block(), parent);
+    drop(aborted);
+    f.check(&[], false);
+    let sealed = prepare();
+    // Simulate post-execution validation outlasting the shared worker deadline.
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(f.db.head_block(), parent);
+    sealed.finish().unwrap();
+    f.check(&writes, false);
+}
+
+#[test]
+fn prepared_finish_rejects_changed_head_and_invalid_block() {
+    let f = Fixture::new();
+    let parent = f.db.head_block();
+    let make = || block(parent, f.owner, vec![(slot(0x21, 0, 0), None)]);
+    let session = || {
+        f.db.begin_v2_block_session(parent, 2, make().block_hash)
+            .unwrap()
+    };
+    let mut wrong = make();
+    wrong.block_hash = keccak256(b"wrong");
+    assert!(session().prepare_finish(wrong).is_err());
+    let prepared = session().prepare_finish(make()).unwrap();
+    let writes = vec![(slot(0x20, 1, 5), Some(U256::MAX))];
+    let mut sibling = block(parent, f.owner, writes.clone());
+    sibling.block_hash = keccak256(b"sibling");
+    f.db.commit_flat_v2(sibling).unwrap();
+    assert!(prepared.finish().is_err());
+    f.check(&writes, false);
+}

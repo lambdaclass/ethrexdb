@@ -25876,49 +25876,19 @@ impl<'a> V2BlockCommitSession<'a> {
         );
     }
 
-    /// Finalize the block post-exec: aborts `V2PrefetchActor`, cancels unstarted tail jobs
-    /// immediately, drains all four shards with a shared worker deadline
-    /// selected by pool size and promotion count, reuses every exact matching pre-computed `storage_root`, per-`D=1`
-    /// storage nibble, pre-combined `D=3` `SplitBranch16` anchor, and parent account row in O(1),
-    /// completes any remaining delta in parallel across all `V2WorkerPool` workers, and publishes
-    /// atomically!
-    pub fn finish(mut self, update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
-        self.finished = true;
+    /// Prepare and publish a block in one call.
+    pub fn finish(self, update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
+        self.prepare_finish(update)?.finish()
+    }
+
+    /// Seal the final writes and start the bounded shard drain before external
+    /// validation completes. This does not publish a block, wait for replies or
+    /// perform synchronous disk reads. Drop the result to abort on validation
+    /// failure. Only call [`PreparedV2Commit::finish`] after validation succeeds.
+    pub fn prepare_finish(self, update: FlatBlockUpdate) -> Result<PreparedV2Commit<'a>> {
+        // The session's Drop impl cancels queued jobs and all shards on any
+        // error, including partial dispatch or dropping a prepared commit.
         let finish_start = std::time::Instant::now();
-
-        // RAII cleanup guard guarantees `prefetch_cancelled`, `cancelled`, `leave_exec_phase`,
-        // and queue cleanup ALWAYS run even if a shard disconnects (`DbError::Shutdown`) early!
-        struct FinishCleanupGuard<'g> {
-            pool: Option<&'g V2WorkerPool>,
-            shards: &'g [ActorRef<V2SessionActor>],
-            session_id: u64,
-            cancelled: &'g Arc<AtomicBool>,
-            prefetch_cancelled: &'g Arc<AtomicBool>,
-            cleaned: bool,
-        }
-        impl Drop for FinishCleanupGuard<'_> {
-            fn drop(&mut self) {
-                if !self.cleaned {
-                    self.prefetch_cancelled.store(true, Ordering::Release);
-                    self.cancelled.store(true, Ordering::Release);
-                    for shard in self.shards {
-                        let _ = shard.send(SessionAbort {
-                            session_id: self.session_id,
-                        });
-                    }
-                    if let Some(pool) = self.pool {
-                        pool.leave_exec_phase(self.session_id);
-                        let _ = pool.clear_speculative_queue_for(self.cancelled);
-                        let _ = pool.clear_speculative_queue_for(self.prefetch_cancelled);
-                    }
-                }
-            }
-        }
-
-        // Milestone 28: Stop background prefetching via its isolated `prefetch_cancelled` flag
-        // (NEVER touching the 4 merkle shards' `self.cancelled`!), clear any unstarted shard
-        // ingress backlog so `SessionFinishAsync` isn't stalled behind stale ingress, lift the
-        // exec-phase worker cap, and PROMOTE queued merkle jobs into tagged `priority_jobs`!
         self.prefetch_cancelled.store(true, Ordering::Release);
         let _ = self.prefetch_actor.send(SessionAbort {
             session_id: self.session_id,
@@ -25927,14 +25897,6 @@ impl<'a> V2BlockCommitSession<'a> {
             let mut q = ingress.lock().unwrap_or_else(|e| e.into_inner());
             q.retain(|ev| ev.session_id() != self.session_id);
         }
-        let mut cleanup_guard = FinishCleanupGuard {
-            pool: self.db.inner.v2_pool.as_deref(),
-            shards: &self.shards,
-            session_id: self.session_id,
-            cancelled: &self.cancelled,
-            prefetch_cancelled: &self.prefetch_cancelled,
-            cleaned: false,
-        };
         let (spec_promoted, spec_dropped_on_promote) = self.db.inner.v2_pool.as_ref().map_or(
             (0u64, 0u64),
             |pool| {
@@ -25975,10 +25937,6 @@ impl<'a> V2BlockCommitSession<'a> {
             250
         };
         let shared_deadline = finish_start + std::time::Duration::from_micros(drain_budget_us);
-        let mut shards: [Option<ShardSpeculativeBundle>; V2_SESSION_SHARDS] =
-            [None, None, None, None];
-        let mut has_parent_accounts = false;
-
         // Milestone 26+27+28: Dispatch `SessionFinishAsync` to ALL 4 shards concurrently and keep
         // their disjoint HashMaps in `shards[0..4]` with ZERO Core-0 HashMap merging/rehashing!
         let trace = m48_telem_enabled();
@@ -26019,7 +25977,71 @@ impl<'a> V2BlockCommitSession<'a> {
         } else {
             None
         };
-        let indexed_us = trace.then(|| finish_start.elapsed().as_micros());
+        let prepared_at = std::time::Instant::now();
+        let indexed_us = trace.then(|| prepared_at.duration_since(finish_start).as_micros());
+        Ok(PreparedV2Commit {
+            session: self,
+            update,
+            preindexed,
+            rxs,
+            shared_deadline,
+            finish_start,
+            prepared_at,
+            drain_budget_us,
+            spec_promoted,
+            spec_dropped_on_promote,
+            dispatch_us,
+            indexed_us,
+            total_slot_writes,
+        })
+    }
+}
+
+/// A sealed, unpublished block. Owns its session, parent snapshot and exact
+/// input together, so an index cannot be applied to a different update.
+#[must_use = "dropping the prepared commit aborts the session"]
+pub struct PreparedV2Commit<'a> {
+    session: V2BlockCommitSession<'a>,
+    update: FlatBlockUpdate,
+    preindexed: Option<PreIndexedBlockUpdate>,
+    rxs: Vec<std::sync::mpsc::Receiver<Option<ShardSpeculativeBundle>>>,
+    shared_deadline: std::time::Instant,
+    finish_start: std::time::Instant,
+    prepared_at: std::time::Instant,
+    drain_budget_us: u64,
+    spec_promoted: u64,
+    spec_dropped_on_promote: u64,
+    dispatch_us: Option<u128>,
+    indexed_us: Option<u128>,
+    total_slot_writes: usize,
+}
+
+impl PreparedV2Commit<'_> {
+    /// Collect any remaining replies and publish using the normal parent,
+    /// generation and incarnation checks. The deadline starts at preparation
+    /// and is never extended by time spent at the caller's validation gate.
+    pub fn finish(self) -> Result<V2CommitReceipt> {
+        let Self {
+            mut session,
+            update,
+            preindexed,
+            rxs,
+            shared_deadline,
+            finish_start,
+            prepared_at,
+            drain_budget_us,
+            spec_promoted,
+            spec_dropped_on_promote,
+            dispatch_us,
+            indexed_us,
+            total_slot_writes,
+        } = self;
+        let gate_wait = prepared_at.elapsed();
+        let trace = indexed_us.is_some();
+        let mut shards: [Option<ShardSpeculativeBundle>; V2_SESSION_SHARDS] =
+            [None, None, None, None];
+        let mut has_parent_accounts = false;
+
         let recv_hard_deadline = shared_deadline + std::time::Duration::from_millis(5);
         for (s_idx, rx) in rxs.into_iter().enumerate() {
             let rem = recv_hard_deadline.saturating_duration_since(std::time::Instant::now());
@@ -26039,32 +26061,36 @@ impl<'a> V2BlockCommitSession<'a> {
         let replied_us = trace.then(|| finish_start.elapsed().as_micros());
         // Cancel & clear any remaining unstarted tail (including promoted `priority_jobs`!)
         // strictly AFTER all 4 shards have replied or hit the bounded deadline.
-        self.cancelled.store(true, Ordering::Release);
+        session.cancelled.store(true, Ordering::Release);
         let spec_dropped = spec_dropped_on_promote
-            + self.db.inner.v2_pool.as_ref().map_or(0, |pool| {
-                let d = pool.clear_speculative_queue_for(&self.cancelled);
-                let _ = pool.clear_speculative_queue_for(&self.prefetch_cancelled);
+            + session.db.inner.v2_pool.as_ref().map_or(0, |pool| {
+                let d = pool.clear_speculative_queue_for(&session.cancelled);
+                let _ = pool.clear_speculative_queue_for(&session.prefetch_cancelled);
                 d
             }) as u64;
-        cleanup_guard.cleaned = true;
-        drop(cleanup_guard);
-        let cvar_us = finish_start.elapsed().as_micros() as u64;
+        session.finished = true;
+        let elapsed = finish_start.elapsed();
+        let cvar_us = elapsed.saturating_sub(gate_wait).as_micros() as u64;
         if let (Some(dispatch), Some(indexed), Some(replied)) = (dispatch_us, indexed_us, replied_us) {
             let work_items = total_slot_writes
                 .saturating_add(update.accounts.len())
                 .saturating_add(update.wiped_storages.len());
             eprintln!(
-                "[EDB_DRAIN] block={} budget_us={drain_budget_us} promoted={spec_promoted} setup_us={dispatch} dispatch_index_us={} recv_us={} cleanup_us={} total_us={cvar_us} work_items={work_items}",
-                self.block_number, indexed - dispatch, replied - indexed, cvar_us as u128 - replied,
+                "[EDB_DRAIN] block={} budget_us={drain_budget_us} promoted={spec_promoted} setup_us={dispatch} dispatch_index_us={} recv_us={} cleanup_us={} total_us={cvar_us} work_items={work_items} gate_us={}",
+                session.block_number,
+                indexed.saturating_sub(dispatch),
+                replied.saturating_sub(indexed + gate_wait.as_micros()),
+                elapsed.as_micros().saturating_sub(replied),
+                gate_wait.as_micros(),
             );
         }
-        let spec_superseded = self.spec_superseded.load(Ordering::Relaxed);
+        let spec_superseded = session.spec_superseded.load(Ordering::Relaxed);
 
         let spec_bundle = Some(SpeculativeBundle {
-            point_start: self.point_start,
-            snap: self.snap.clone(),
-            anchor_cache: Arc::clone(&self.anchor_cache),
-            l3_overrides: Arc::clone(&self.l3_overrides),
+            point_start: session.point_start,
+            snap: session.snap.clone(),
+            anchor_cache: Arc::clone(&session.anchor_cache),
+            l3_overrides: Arc::clone(&session.l3_overrides),
             shards,
             has_parent_accounts,
             spec_dropped,
@@ -26073,7 +26099,7 @@ impl<'a> V2BlockCommitSession<'a> {
             cvar_us,
         });
 
-        self.db
+        session.db
             .commit_flat_v2_inner(update, spec_bundle, preindexed)
     }
 }

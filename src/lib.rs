@@ -38,7 +38,7 @@ pub use codec::{AccountState, CodecError, NodeKind, NodeValue, StorageAnchorLoc}
 pub use db::{
     AccountStorageDelta, At, Batch, BranchError, BranchLimits, BulkFlatAccount, Config, Database,
     DbError, Durable, FlatBlockUpdate, MigrateReport, Mithril, MithrilBlock, MithrilStats, PrewarmStats, ReadSnapshot, Result,
-    ScrubRangeReport, ScrubReport, SnapshotReport, StateBranch, V2BlockCommitSession,
+    PreparedV2Commit, ScrubRangeReport, ScrubReport, SnapshotReport, StateBranch, V2BlockCommitSession,
     V2CommitReceipt, V2SessionPrefetchHandle, V2SessionTelemetry, Visible, WarmBatchReport,
 };
 pub use diff::{DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key};

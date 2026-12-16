@@ -455,23 +455,31 @@ fn storage_filter_async_checkpoint_concurrent_readers_and_format_v2_odirect() {
     let _ = db.build_storage_filter(64 * 1024, 0).unwrap();
 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (started, ready) = std::sync::mpsc::channel();
     let mut readers = Vec::new();
     for tid in 0..4u64 {
         let db_r = Arc::clone(&db);
         let stop_r = Arc::clone(&stop);
+        let mut first_live_read = Some(started.clone());
         readers.push(std::thread::spawn(move || {
             let mut iters = 0u64;
             while !stop_r.load(std::sync::atomic::Ordering::Relaxed) {
                 let snap = db_r.begin_read(At::Head).unwrap();
                 let acct = hash_address(&[((iters + tid) % 8) as u8; 20]);
                 let absent_slot = hash_slot(&h_u64(900_000 + iters).0);
-                let _ = snap.storage(acct, absent_slot).unwrap();
+                assert_eq!(snap.storage(acct, absent_slot).unwrap(), None);
                 iters += 1;
+                if snap.block().number > 0
+                    && let Some(tx) = first_live_read.take()
+                {
+                    tx.send(()).unwrap();
+                }
             }
             iters
         }));
     }
 
+    drop(started);
     let mut parent = genesis;
     let mut expected: HashMap<(AccountHash, SlotHash), U256> = HashMap::new();
     for blk in 1..=20u64 {
@@ -502,6 +510,15 @@ fn storage_filter_async_checkpoint_concurrent_readers_and_format_v2_odirect() {
             })
             .unwrap();
         parent = rec.visible.block;
+        if blk == 1 {
+            // A fast writer can finish before a reader is scheduled. Require
+            // every reader to exercise a live head before the remaining writes.
+            for _ in &readers {
+                ready
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .unwrap();
+            }
+        }
     }
 
     // Drain final async checkpoint and stop readers!

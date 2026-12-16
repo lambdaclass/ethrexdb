@@ -305,3 +305,35 @@ fn prepared_finish_rejects_changed_head_and_invalid_block() {
     assert!(prepared.finish().is_err());
     f.check(&writes, false);
 }
+
+#[test]
+fn prepared_storage_rechecks_parent_after_checkpoint_and_wipe() {
+    let f = Fixture::new();
+    let a = slot(0x20, 1, 5);
+    let b = slot(0x21, 0, 0);
+    let first = block(f.db.head_block(), f.owner, vec![(a, None)]);
+    let parent = f.db.commit_flat_v2(first).unwrap().visible.block;
+    let mut update = block(parent, f.owner, vec![(a, None), (b, Some(U256::MAX))]);
+    update
+        .storage
+        .push((f.owner, vec![(a, Some(U256::MAX)), (b, Some(U256::ZERO))]));
+    let sealed =
+        f.db.begin_v2_block_session(parent, 3, update.block_hash)
+            .unwrap()
+            .prepare_finish(update)
+            .unwrap();
+    f.db.checkpoint_through(parent.hash).unwrap();
+    let third = sealed.finish().unwrap().visible.block;
+    f.check(&[(a, Some(U256::MAX)), (b, None)], false);
+
+    let writes = vec![(b, Some(U256::from_u64(999)))];
+    let mut update = block(third, f.owner, writes.clone());
+    update.wiped_storages.push(f.owner);
+    f.db.begin_v2_block_session(third, 4, update.block_hash)
+        .unwrap()
+        .prepare_finish(update)
+        .unwrap()
+        .finish()
+        .unwrap();
+    f.check(&writes, true);
+}

@@ -27233,6 +27233,45 @@ fn defer_drop_on_v2_pool<T: Send + 'static>(pool: Option<&V2WorkerPool>, value: 
 
 type PreSortedContractSlots = (Vec<(NibblePath, Option<U256>)>, Vec<SlotHash>, Vec<u64>, u16);
 
+/// One set of output maps shared by early preparation and late misses.
+/// The maps only leave this builder as part of a validated commit overlay.
+struct FlatStorageMaps {
+    slots: HashMap<(AccountHash, SlotHash), Option<FlatStorageRow>, FastBuildHasher>,
+    owners: HashMap<AccountHash, crate::ring::AccountStorageSorted, FastBuildHasher>,
+}
+
+impl FlatStorageMaps {
+    fn new(slots: usize, owners: usize) -> Self {
+        Self {
+            slots: HashMap::with_capacity_and_hasher(slots, FastBuildHasher),
+            owners: HashMap::with_capacity_and_hasher(owners, FastBuildHasher),
+        }
+    }
+
+    fn materialize(&mut self, acct: AccountHash, generation: u64, sorted: &mut PreSortedContractSlots) {
+        let (edits, keys, prefixes, mask) = sorted;
+        debug_assert_eq!(edits.len(), keys.len());
+        debug_assert_eq!(keys.len(), prefixes.len());
+        let mut entries = Vec::with_capacity(edits.len());
+        for (&(path, value), &slot) in edits.iter().zip(keys.iter()) {
+            let row = value.map(|value| FlatStorageRow {
+                storage_generation: generation,
+                value,
+            });
+            self.slots.insert((acct, slot), row);
+            entries.push((path, row));
+        }
+        self.owners.insert(
+            acct,
+            crate::ring::AccountStorageSorted {
+                nibble0_mask: *mask,
+                prefix_u64: std::mem::take(prefixes),
+                entries,
+            },
+        );
+    }
+}
+
 /// Milestone 41 / 58-W4: Pre-indexed, pre-sorted `FlatBlockUpdate` + pre-populated `bloom`,
 /// `storage_by_account` prefix indexes, and RAM-only `parent_rows` built on Core 0 DURING the
 /// `V2BlockCommitSession::finish()` promoted-drain `cvar_us` window (`450–1,200 µs`), turning
@@ -27243,7 +27282,7 @@ struct PreIndexedBlockUpdate {
     wiped_set: HashSet<AccountHash, FastBuildHasher>,
     acct_updates: HashMap<AccountHash, Option<AccountState>, FastBuildHasher>,
     sorted_storage: HashMap<AccountHash, PreSortedContractSlots, FastBuildHasher>,
-    total_slot_hint: usize,
+    flat: FlatStorageMaps,
     all_touched_vec: Vec<AccountHash>,
     bloom: Box<OverlayBloom>,
     ram_parent_rows_snap: Option<(PageRef, BlockId, usize, u64)>,
@@ -27364,6 +27403,7 @@ impl PreIndexedBlockUpdate {
             sorted_storage.insert(acct, (sorted_muts, sorted_slots, prefix_u64, nibble0_mask));
         }
 
+        let mut flat = FlatStorageMaps::new(total_slot_hint, sorted_storage.len());
         // Milestone 58-W4: Overlap pure-RAM `parent_rows` resolution (overlays -> `HotRowCache`
         // -> RAM-resident `S3FifoPageCache`, ZERO disk I/O!) during the `cvar_us` wait!
         let (ram_parent_rows_snap, ram_parent_rows) = if let Some(snap) = snap_opt {
@@ -27450,6 +27490,15 @@ impl PreIndexedBlockUpdate {
                         }
                     }
                 };
+                // The parent generation is final for existing, non-wiped
+                // owners. Fill these rows while the shards are still hashing.
+                // Misses, creates and wipes use the normal generation checks.
+                if let Some(Some((row, _))) = resolved
+                    && let Some(sorted) = sorted_storage.get_mut(&acct)
+                    && !wiped_set.contains(&acct)
+                {
+                    flat.materialize(acct, row.storage_generation, sorted);
+                }
                 rows.push(resolved);
             }
             (
@@ -27466,7 +27515,7 @@ impl PreIndexedBlockUpdate {
             wiped_set,
             acct_updates,
             sorted_storage,
-            total_slot_hint,
+            flat,
             all_touched_vec,
             bloom,
             ram_parent_rows_snap,
@@ -27495,13 +27544,27 @@ fn build_v2_inline_merkle_overlay(
         ..V2SessionTelemetry::default()
     };
 
+    // An intervening checkpoint may change the physical root or overlay
+    // boundary without changing the logical head. Rebuild all derived rows in
+    // that case, including any generation-bearing slot maps.
+    let parent_identity = (
+        snap.published.disk.physical_root,
+        snap.block(),
+        snap.overlay_end,
+        snap.incarnation(),
+    );
+    let preindexed = preindexed.filter(|p| {
+        p.ram_parent_rows_snap.is_none_or(|id| {
+            id == parent_identity && p.ram_parent_rows.len() == p.all_touched_vec.len()
+        })
+    });
     let PreIndexedBlockUpdate {
         #[cfg(feature = "soundness-test-hooks")]
         storage_limit,
         mut wiped_set,
         acct_updates,
         mut sorted_storage,
-        total_slot_hint,
+        mut flat,
         all_touched_vec,
         mut bloom,
         ram_parent_rows_snap,
@@ -27513,16 +27576,6 @@ fn build_v2_inline_merkle_overlay(
         HashMap::with_capacity_and_hasher(update.wiped_storages.len(), FastBuildHasher);
     let mut overlay_accounts: HashMap<AccountHash, Option<FlatAccountRow>, FastBuildHasher> =
         HashMap::with_capacity_and_hasher(all_touched_vec.len(), FastBuildHasher);
-    let mut overlay_storage_slots: HashMap<
-        (AccountHash, SlotHash),
-        Option<FlatStorageRow>,
-        FastBuildHasher,
-    > = HashMap::with_capacity_and_hasher(total_slot_hint, FastBuildHasher);
-    let mut storage_by_account: HashMap<
-        AccountHash,
-        crate::ring::AccountStorageSorted,
-        FastBuildHasher,
-    > = HashMap::with_capacity_and_hasher(stor_acct_hint, FastBuildHasher);
     type StorAnchorBatch = (AccountHash, u64, AnchorDeltaVec);
     let mut stor_anchor_batches: Vec<StorAnchorBatch> = Vec::with_capacity(stor_acct_hint * 2);
     let mut total_stor_anchor_deltas = 0usize;
@@ -27573,14 +27626,7 @@ fn build_v2_inline_merkle_overlay(
     // purely in RAM during `V2BlockCommitSession::finish()` `cvar_us`, calling parallel
     // `parent_accounts_batch_with_pool` ONLY on the missed subset!
     let t_parent = std::time::Instant::now();
-    let ram_rows_valid = ram_parent_rows_snap
-        == Some((
-            snap.published.disk.physical_root,
-            snap.block(),
-            snap.overlay_end,
-            snap.incarnation(),
-        ))
-        && ram_parent_rows.len() == all_touched_vec.len();
+    let ram_rows_valid = ram_parent_rows_snap.is_some();
     let has_spec_parents = spec_bundle
         .as_deref()
         .is_some_and(|b| b.has_parent_accounts);
@@ -27683,33 +27729,14 @@ fn build_v2_inline_merkle_overlay(
 
         if is_wiped || has_slot_writes {
             telemetry.stor_total += 1;
-            let sorted_muts: Vec<(NibblePath, Option<U256>)> =
-                if let Some((sorted_muts, sorted_slots, prefix_u64, nibble0_mask)) = pre_sorted_opt
-                {
-                    let mut acct_sorted_rows: Vec<(NibblePath, Option<FlatStorageRow>)> =
-                        Vec::with_capacity(sorted_muts.len());
-                    for (&(sp, val_opt), &slot) in sorted_muts.iter().zip(sorted_slots.iter()) {
-                        let row_opt = val_opt.map(|v| FlatStorageRow {
-                            storage_generation: new_gen,
-                            value: v,
-                        });
-                        overlay_storage_slots.insert((acct, slot), row_opt);
-                        acct_sorted_rows.push((sp, row_opt));
-                    }
-                    if !acct_sorted_rows.is_empty() {
-                        storage_by_account.insert(
-                            acct,
-                            crate::ring::AccountStorageSorted {
-                                nibble0_mask,
-                                prefix_u64,
-                                entries: acct_sorted_rows,
-                            },
-                        );
-                    }
-                    sorted_muts
-                } else {
-                    Vec::new()
-                };
+            let sorted_muts = if let Some(mut sorted) = pre_sorted_opt {
+                if !flat.owners.contains_key(&acct) {
+                    flat.materialize(acct, new_gen, &mut sorted);
+                }
+                sorted.0
+            } else {
+                Vec::new()
+            };
 
             // O(1) zero-clone speculative reuse if background `V2BlockCommitSession` already
             // hashed the exact same `(is_wiped, sorted_muts)` during `exec`!
@@ -27769,6 +27796,11 @@ fn build_v2_inline_merkle_overlay(
             bloom.insert_account(acct);
         }
     }
+
+    let FlatStorageMaps {
+        slots: overlay_storage_slots,
+        owners: storage_by_account,
+    } = flat;
 
     // Milestone 16 / Format v4 (`FORMAT_MAJOR_V4 = 4`):
     // RAM-guided, cumulative-Bloom-gated unified `merkle_root` fetch with **strictly conditional

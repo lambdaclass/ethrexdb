@@ -7115,7 +7115,7 @@ impl Database {
     /// storage root by streaming flat disk pages, bypassing the RAM caches.
     ///
     /// A fan-out root partitions contracts and depth-three buckets into disjoint
-    /// subtrees. Use at most 16 scan workers with 256-page leaf batches (1 MiB
+    /// subtrees. Use at most 24 scan workers with 256-page leaf batches (1 MiB
     /// per worker). On hosts with spare CPUs, up to four additional workers
     /// hash slots of one large contract. Other roots require a single ordered
     /// stream because one contract can span multiple subtrees.
@@ -7153,7 +7153,13 @@ impl Database {
                 });
             }
             let cpus = std::thread::available_parallelism().map_or(4, usize::from);
-            let num_workers = cpus.min(16).min(subtrees.len());
+            // Reserve the four hash lanes before adding more scan workers.
+            let scan_limit = if cpus >= 16 + verify::LANES {
+                (cpus - verify::LANES).min(24)
+            } else {
+                cpus.min(16)
+            };
+            let num_workers = scan_limit.min(subtrees.len());
             let split_heaviest = cpus >= num_workers + verify::LANES;
             let cursor = AtomicUsize::new(0);
             let abort = AtomicBool::new(false);
@@ -7166,13 +7172,13 @@ impl Database {
                 for _ in 0..num_workers {
                     s.spawn(|| {
                         let mut local_l3: Vec<(usize, SubtreeSummary)> = Vec::new();
-                        let mut cur_bucket_hasher = StreamingSortedAccountSummaryHasher::new();
+                        let mut cur_bucket_hasher = verify::AccountBucket::new();
                         let mut cur_acct_hasher = verify::SlotVerifier::new(s);
 
                         let flush_acct =
                             |cur_acct: &mut Option<(NibblePath, AccountHash, FlatAccountRow)>,
                              cur_acct_hasher: &mut verify::SlotVerifier,
-                             cur_bucket_hasher: &mut StreamingSortedAccountSummaryHasher|
+                             cur_bucket_hasher: &mut verify::AccountBucket|
                              -> Result<()> {
                                 if let Some((path, acct, row)) = cur_acct.take() {
                                     let actual_sroot = cur_acct_hasher.finish()?;
@@ -7203,7 +7209,6 @@ impl Database {
                                     AccountHash,
                                     FlatAccountRow,
                                 )> = None;
-                                cur_bucket_hasher.clear();
 
                                 tree::visit_subtree_streaming(
                                     sub_ref,
@@ -12942,7 +12947,7 @@ impl StreamingSortedAccountSummaryHasher {
         }
     }
 
-    fn push_account_path(&mut self, key: NibblePath, state: AccountState) -> Result<()> {
+    fn validate_key(key: &NibblePath) -> Result<()> {
         if key.len() != 64 {
             return Err(DbError::Page(PageError::Key(
                 crate::key::KeyError::InvalidTagPathLen {
@@ -12951,6 +12956,11 @@ impl StreamingSortedAccountSummaryHasher {
                 },
             )));
         }
+        Ok(())
+    }
+
+    fn push_account_path(&mut self, key: NibblePath, state: AccountState) -> Result<()> {
+        Self::validate_key(&key)?;
         if let Some((prev_key, prev_state)) = self.pending.replace((key, state)) {
             if key <= prev_key {
                 return Err(DbError::Page(PageError::KeysOutOfOrder(

@@ -107,16 +107,17 @@ pub struct CommitOverlay {
 /// Milestone 50 + 51: O(1)-per-entry zero-deref RAM weight for a `state_anchors` /
 /// `state_anchors_colocated` map (`4 B` key + `80 B` value + table slack = `96 B` + O(1)
 /// `SubtreeSummary::heap_bytes()`), shared between `CommitOverlay::estimate_bytes` and off-Core-0
-/// `build_state_anchor_maps_into` so accounting can never drift.
+/// incremental publication so accounting can never drift.
+#[inline]
+pub(crate) fn state_anchor_entry_bytes(summary: &Option<SubtreeSummary>) -> usize {
+    96 + summary.as_ref().map_or(0, SubtreeSummary::heap_bytes)
+}
+
 #[inline]
 pub fn estimate_state_anchor_map_bytes(
     map: &HashMap<CompactAnchorPrefix, Option<SubtreeSummary>, FastBuildHasher>,
 ) -> usize {
-    let mut total = map.len() * 96;
-    for s in map.values().flatten() {
-        total += s.heap_bytes();
-    }
-    total
+    map.values().map(state_anchor_entry_bytes).sum()
 }
 
 /// Milestone 50 + 51: O(1)-per-entry zero-deref RAM weight for a `storage_anchors` /

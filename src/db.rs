@@ -81,7 +81,7 @@ use crate::page::{
 };
 use crate::ring::{
     BlockId, CommitOverlay, DiskVersion, OverlayBloom, OverlayHit, Published, ReorgRing, RingError,
-    estimate_state_anchor_map_bytes, estimate_storage_anchor_map_bytes,
+    estimate_storage_anchor_map_bytes, state_anchor_entry_bytes,
     fold_overlays_for_checkpoint, fold_overlays_for_checkpoint_v6,
     lookup_account_anchor_loc_in_overlays, lookup_account_in_overlays,
     lookup_state_anchor_colocated_in_overlays_with_bloom,
@@ -21287,6 +21287,115 @@ struct AnchorDelta {
 
 type AnchorDeltaVec = Vec<AnchorDelta>;
 
+type BucketResult = (usize, SubtreeSummary, AnchorDeltaVec);
+type StateAnchorMap = HashMap<CompactAnchorPrefix, Option<SubtreeSummary>, FastBuildHasher>;
+
+/// Private until the root and every bucket have succeeded. Never publish a partial map.
+struct StatePublication {
+    bytes: usize,
+    upper: StateAnchorMap,
+    colocated: StateAnchorMap,
+    bits: crate::ring::StateAnchorBloomBits,
+}
+
+impl StatePublication {
+    fn build(batches: Vec<AnchorDeltaVec>) -> Self {
+        let mut upper = 0;
+        let mut colocated = 0;
+        for delta in batches.iter().flatten() {
+            if delta.colocated {
+                colocated += 1;
+            } else {
+                upper += 1;
+            }
+        }
+        let mut maps = Self {
+            bytes: 0,
+            upper: HashMap::with_capacity_and_hasher(upper, FastBuildHasher),
+            colocated: HashMap::with_capacity_and_hasher(colocated, FastBuildHasher),
+            bits: Default::default(),
+        };
+        maps.append(batches);
+        maps
+    }
+
+    fn append(&mut self, batches: Vec<AnchorDeltaVec>) {
+        for delta in batches.into_iter().flatten() {
+            self.bits.insert(delta.prefix);
+            let dst = if delta.colocated {
+                &mut self.colocated
+            } else {
+                &mut self.upper
+            };
+            self.bytes += state_anchor_entry_bytes(&delta.summary);
+            if let Some(old) = dst.insert(delta.prefix, delta.summary) {
+                self.bytes -= state_anchor_entry_bytes(&old);
+            }
+        }
+    }
+}
+
+type StatePublicationResult = std::thread::Result<StatePublication>;
+struct PublicationJob(std::sync::mpsc::Receiver<StatePublicationResult>);
+
+impl PublicationJob {
+    // The work owns all its inputs. The worker can finish even if a later bucket
+    // fails and the coordinator drops the receiver before reaching publication.
+    fn start(pool: &V2WorkerPool, batches: &mut Vec<AnchorDeltaVec>) -> Option<Self> {
+        let input = Arc::new(Mutex::new(Some(std::mem::take(batches))));
+        let worker = Arc::clone(&input);
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        if pool.spawn_priority_oneshot(Box::new(move || {
+            let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let batches = worker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .unwrap();
+                StatePublication::build(batches)
+            }));
+            let _ = send.send(output);
+        })) {
+            Some(Self(recv))
+        } else {
+            *batches = input
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap();
+            None
+        }
+    }
+
+    fn join(self) -> StatePublication {
+        match self.0.recv().expect("state publication job lost") {
+            Ok(maps) => maps,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+}
+
+/// Move only the immutable anchor deltas. The coordinator still owns all
+/// bucket summaries, in their original order, for incremental root bubbling.
+fn start_ready_publication(
+    pool: Option<&V2WorkerPool>,
+    ready: &mut [BucketResult],
+    expected: usize,
+) -> Option<PublicationJob> {
+    let pool = pool.filter(|p| p.num_workers > 0)?;
+    if ready.len() * 4 < expected * 3 || ready.iter().map(|r| r.2.len()).sum::<usize>() < 64 {
+        return None;
+    }
+    let mut batches: Vec<_> = ready.iter_mut().map(|r| std::mem::take(&mut r.2)).collect();
+    let job = PublicationJob::start(pool, &mut batches);
+    if job.is_none() {
+        for (bucket, anchors) in ready.iter_mut().zip(batches) {
+            bucket.2 = anchors;
+        }
+    }
+    job
+}
+
 #[inline]
 fn storage_anchor_loc_for_root(summary: &SubtreeSummary) -> StorageAnchorLoc {
     match summary {
@@ -27728,7 +27837,6 @@ fn build_v2_inline_merkle_overlay(
     // state buckets can execute CONCURRENTLY WITH `v4_wave` + `early_coloc`, while any remaining
     // EOA buckets that waited on `v4_wave`/`coloc` overlap with `flat_tasks` in `UnifiedMerkleTask`!
     type BucketAccountMuts = Vec<(NibblePath, Option<AccountState>)>;
-    type BucketResult = (usize, SubtreeSummary, AnchorDeltaVec);
     type PartialInput = (Box<[SubtreeSummary; 16]>, AnchorDeltaVec);
     enum StateBucketTask {
         Full {
@@ -29497,6 +29605,7 @@ fn build_v2_inline_merkle_overlay(
     let had_storage_work = !storage_work.is_empty();
     let mut stor_miss_pg_observed = 0u64;
     let mut stor_miss_counter_reset = false;
+    let mut publication = None;
     let mut used_unified_eoa_state = false;
     let mut storage_work_b3: [u64; 64] = [0u64; 64];
     let mut early_eoa_accounts_sorted: Vec<(NibblePath, Option<AccountState>)> = Vec::new();
@@ -29537,6 +29646,10 @@ fn build_v2_inline_merkle_overlay(
                 &mut early_state_ranges,
                 &mut early_state_deep_seeds,
             );
+            // These EOA buckets are disjoint from all storage work. Start
+            // building their maps while the remaining contracts are hashed.
+            publication =
+                start_ready_publication(v2_pool, &mut ready_results, overlay_accounts.len());
             if v4_preloaded {
                 if let Some(ref mut ram) = v4_state_ram_opt {
                     resolve_v4_state_deep_seeds(
@@ -31115,6 +31228,10 @@ fn build_v2_inline_merkle_overlay(
     };
     telemetry.b_total = dirty_bucket_count;
 
+    if publication.is_none() && !pending_tasks.is_empty() {
+        publication = start_ready_publication(v2_pool, &mut ready_results, dirty_bucket_count);
+    }
+
     // On the warm path, workers resolve missing state anchors on demand.
     let prefetched_state_anchors = if v4_preloaded {
         if let Some(arc_ram) = shared_v4_state_anchors.take() {
@@ -31277,93 +31394,6 @@ fn build_v2_inline_merkle_overlay(
     );
     let t_publish = std::time::Instant::now();
 
-    // Milestone 48 + 49 + 50: Partition `state_anchors_l3` (needed by Core-0
-    // `compute_root_and_l2_with_parent`) from `all_anchor_vecs` (needed only to assemble the 2
-    // zero-encode overlay state-anchor HashMaps + 2 KiB bloom + exact state-anchor byte count),
-    // overlapping Core-0 `D = 2` root bubbling WITH background state-anchor HashMap construction!
-    type StateAnchorMapsOnly = (
-        HashMap<CompactAnchorPrefix, Option<SubtreeSummary>, FastBuildHasher>,
-        HashMap<CompactAnchorPrefix, Option<SubtreeSummary>, FastBuildHasher>,
-        usize,
-    );
-    type StateAnchorMapsBundle = (StateAnchorMapsOnly, crate::ring::StateAnchorBloomBits);
-    let build_state_anchor_maps_into_bits =
-        |anchor_vecs: Vec<AnchorDeltaVec>,
-         dst_bits: &mut crate::ring::StateAnchorBloomBits|
-         -> StateAnchorMapsOnly {
-            let mut state_non_coloc_cnt = 0usize;
-            let mut state_coloc_cnt = 0usize;
-            for anchors in &anchor_vecs {
-                for delta in anchors {
-                    if delta.colocated {
-                        state_coloc_cnt += 1;
-                    } else {
-                        state_non_coloc_cnt += 1;
-                    }
-                }
-            }
-            let mut ov_state_anchors: HashMap<
-                CompactAnchorPrefix,
-                Option<SubtreeSummary>,
-                FastBuildHasher,
-            > = HashMap::with_capacity_and_hasher(state_non_coloc_cnt, FastBuildHasher);
-            let mut ov_state_anchors_colocated: HashMap<
-                CompactAnchorPrefix,
-                Option<SubtreeSummary>,
-                FastBuildHasher,
-            > = HashMap::with_capacity_and_hasher(state_coloc_cnt, FastBuildHasher);
-            for anchors in anchor_vecs {
-                for delta in anchors {
-                    dst_bits.insert(delta.prefix);
-                    if delta.colocated {
-                        ov_state_anchors_colocated.insert(delta.prefix, delta.summary);
-                    } else {
-                        ov_state_anchors.insert(delta.prefix, delta.summary);
-                    }
-                }
-            }
-            let state_bytes = estimate_state_anchor_map_bytes(&ov_state_anchors)
-                + estimate_state_anchor_map_bytes(&ov_state_anchors_colocated);
-            (ov_state_anchors, ov_state_anchors_colocated, state_bytes)
-        };
-    let build_state_anchor_maps_into =
-        |anchor_vecs: Vec<AnchorDeltaVec>, dst_bloom: &mut OverlayBloom| -> StateAnchorMapsOnly {
-            let mut state_non_coloc_cnt = 0usize;
-            let mut state_coloc_cnt = 0usize;
-            for anchors in &anchor_vecs {
-                for delta in anchors {
-                    if delta.colocated {
-                        state_coloc_cnt += 1;
-                    } else {
-                        state_non_coloc_cnt += 1;
-                    }
-                }
-            }
-            let mut ov_state_anchors: HashMap<
-                CompactAnchorPrefix,
-                Option<SubtreeSummary>,
-                FastBuildHasher,
-            > = HashMap::with_capacity_and_hasher(state_non_coloc_cnt, FastBuildHasher);
-            let mut ov_state_anchors_colocated: HashMap<
-                CompactAnchorPrefix,
-                Option<SubtreeSummary>,
-                FastBuildHasher,
-            > = HashMap::with_capacity_and_hasher(state_coloc_cnt, FastBuildHasher);
-            for anchors in anchor_vecs {
-                for delta in anchors {
-                    dst_bloom.insert_state_anchor(delta.prefix);
-                    if delta.colocated {
-                        ov_state_anchors_colocated.insert(delta.prefix, delta.summary);
-                    } else {
-                        ov_state_anchors.insert(delta.prefix, delta.summary);
-                    }
-                }
-            }
-            let state_bytes = estimate_state_anchor_map_bytes(&ov_state_anchors)
-                + estimate_state_anchor_map_bytes(&ov_state_anchors_colocated);
-            (ov_state_anchors, ov_state_anchors_colocated, state_bytes)
-        };
-
     let mut state_anchors_l3: Vec<(usize, SubtreeSummary)> =
         Vec::with_capacity(dirty_bucket_count);
     let mut all_anchor_vecs: Vec<AnchorDeltaVec> =
@@ -31377,84 +31407,11 @@ fn build_v2_inline_merkle_overlay(
         }
     }
 
-    type PubMapsOutcome = std::result::Result<StateAnchorMapsBundle, Box<dyn std::any::Any + Send>>;
-    type PubMapsSignal = Arc<(Mutex<(bool, Option<PubMapsOutcome>)>, Condvar)>;
-    struct PubMapsJoinGuard(Option<PubMapsSignal>);
-    impl PubMapsJoinGuard {
-        fn join_bundle(&mut self) -> Option<StateAnchorMapsBundle> {
-            let sig = self.0.take()?;
-            let (lock, cvar) = &*sig;
-            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !g.0 {
-                g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
-            }
-            match g.1.take() {
-                Some(Ok(bundle)) => Some(bundle),
-                Some(Err(payload)) => std::panic::resume_unwind(payload),
-                None => panic!("pub_maps background job finished without outcome"),
-            }
-        }
-    }
-    impl Drop for PubMapsJoinGuard {
-        fn drop(&mut self) {
-            if let Some(sig) = self.0.take() {
-                let (lock, cvar) = &*sig;
-                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !g.0 {
-                    g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
-                }
-                if !std::thread::panicking()
-                    && let Some(Err(payload)) = g.1.take()
-                {
-                    drop(g);
-                    std::panic::resume_unwind(payload);
-                }
-            }
-        }
-    }
-
-    let mut pub_maps_guard = PubMapsJoinGuard(None);
-    let mut inline_anchor_vecs: Option<Vec<AnchorDeltaVec>> = None;
-    if total_state_anchor_deltas >= 64
-        && let Some(pool) = v2_pool
-        && pool.num_workers > 0
+    if publication.is_none()
+        && total_state_anchor_deltas >= 64
+        && let Some(pool) = v2_pool.filter(|p| p.num_workers > 0)
     {
-        let input_slot = Arc::new(Mutex::new(Some(all_anchor_vecs)));
-        let sig: PubMapsSignal = Arc::new((Mutex::new((false, None)), Condvar::new()));
-        let input_c = Arc::clone(&input_slot);
-        let sig_c = Arc::clone(&sig);
-        let queued = pool.spawn_priority_oneshot(Box::new(move || {
-            struct DoneGuard(PubMapsSignal);
-            impl Drop for DoneGuard {
-                fn drop(&mut self) {
-                    let (lock, cvar) = &*self.0;
-                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    g.0 = true;
-                    cvar.notify_all();
-                }
-            }
-            let _done = DoneGuard(Arc::clone(&sig_c));
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let vecs = input_c
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                    .unwrap_or_default();
-                let mut state_bits = crate::ring::StateAnchorBloomBits::default();
-                let maps = build_state_anchor_maps_into_bits(vecs, &mut state_bits);
-                (maps, state_bits)
-            }));
-            let (lock, _) = &*sig_c;
-            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            g.1 = Some(res);
-        }));
-        if queued {
-            pub_maps_guard.0 = Some(sig);
-        } else {
-            inline_anchor_vecs = input_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-        }
-    } else {
-        inline_anchor_vecs = Some(all_anchor_vecs);
+        publication = PublicationJob::start(pool, &mut all_anchor_vecs);
     }
 
     // Milestone 46: Incremental `D = 2` state-root bubbling using the cached tip `parent_l2`
@@ -31465,13 +31422,18 @@ fn build_v2_inline_merkle_overlay(
         &state_anchors_l3,
         parent_l2,
     );
-    let (overlay_state_anchors, overlay_state_anchors_colocated, state_anchor_bytes) =
-        if let Some((maps, state_bits)) = pub_maps_guard.join_bundle() {
-            bloom.or_state_anchor_bits(&state_bits);
-            maps
-        } else {
-            build_state_anchor_maps_into(inline_anchor_vecs.unwrap_or_default(), &mut bloom)
-        };
+    // Apply late buckets last, including tombstones. No result is visible to readers yet.
+    let maps = if let Some(job) = publication {
+        let mut maps = job.join();
+        maps.append(all_anchor_vecs);
+        maps
+    } else {
+        StatePublication::build(all_anchor_vecs)
+    };
+    bloom.or_state_anchor_bits(&maps.bits);
+    let overlay_state_anchors = maps.upper;
+    let overlay_state_anchors_colocated = maps.colocated;
+    let state_anchor_bytes = maps.bytes;
     let (overlay_storage_anchors, overlay_storage_anchors_colocated, stor_anchor_bytes) =
         if let Some((maps, stor_bits)) = stor_maps_guard.join_bundle() {
             bloom.or_storage_anchor_bits(&stor_bits);
@@ -32632,6 +32594,54 @@ mod pr2_audit_regression_tests {
             assert_eq!(queue.effective_exec_spec_cap(), cap);
             queue.prefetch_jobs.clear();
             queue.spec_state_jobs.clear();
+        }
+    }
+
+    #[test]
+    fn early_state_publication_preserves_late_tombstones_and_accounting() {
+        let pool = V2WorkerPool::new(2, 3, None, false);
+        let delta = |i| AnchorDelta {
+            prefix: CompactAnchorPrefix::from_bucket_index(i, 3),
+            colocated: i % 2 == 1,
+            summary: Some(SubtreeSummary::Empty),
+        };
+        let mut ready: Vec<_> = (0..64)
+            .map(|i| (i, SubtreeSummary::Empty, vec![delta(i)]))
+            .collect();
+        assert!(start_ready_publication(None, &mut ready, 64).is_none());
+        assert!(start_ready_publication(Some(&pool), &mut ready, 90).is_none());
+        let mut maps = start_ready_publication(Some(&pool), &mut ready, 80)
+            .unwrap()
+            .join();
+        assert!(
+            ready
+                .iter()
+                .enumerate()
+                .all(|(i, r)| i == r.0 && r.2.is_empty())
+        );
+        maps.append(vec![vec![
+            AnchorDelta {
+                summary: None,
+                ..delta(0)
+            },
+            AnchorDelta {
+                summary: None,
+                ..delta(1)
+            },
+            delta(64),
+        ]]);
+        assert_eq!((maps.upper.len(), maps.colocated.len()), (33, 32));
+        assert!(maps.upper[&delta(0).prefix].is_none());
+        assert!(maps.colocated[&delta(1).prefix].is_none());
+        assert_eq!(
+            maps.bytes,
+            crate::ring::estimate_state_anchor_map_bytes(&maps.upper)
+                + crate::ring::estimate_state_anchor_map_bytes(&maps.colocated)
+        );
+        let mut bloom = OverlayBloom::default();
+        bloom.or_state_anchor_bits(&maps.bits);
+        for i in 0..65 {
+            assert!(bloom.might_contain_state_anchor(delta(i).prefix));
         }
     }
 

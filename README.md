@@ -30,7 +30,16 @@ EthrexDB handles live state and recent reorganizations. In [Ethrex's hybrid back
 
 ## Mainnet results
 
-A [newer 128-block comparison](./docs/rocksdb-replay.md) found that cache size changes the winner. With a 4 GiB RocksDB block cache, EthrexDB used 25–41% less time per block. With a 12 GiB RocksDB block cache and 11.75 GiB configured for EthrexDB, EthrexDB was 7–13% faster cold and 9–12% slower warm. Warm Merkle work after execution took about 1.9 ms longer on EthrexDB in that comparison. The [per-run results](./docs/rocksdb-replay.csv) include memory, CPU and latency.
+On a [128-block Mainnet replay](./docs/merkle-drain.md), warm block time fell **6.1% on six threads** and **6.8% on sixteen** against EthrexDB `8b5fddc`. After four warm samples, the database can let workers fetch trie summaries as they need them. This cut the time spent waiting for Merkle work after execution by 19.2% and 25.6%, respectively.
+
+| Warm profile | Previous EthrexDB | Current EthrexDB | RocksDB |
+|---|---:|---:|---:|
+| 6 threads | 21.89 ms | 20.55 ms | 27.72 ms |
+| 16 threads | 13.11 ms | 12.21 ms | 12.49 ms |
+
+These are mean milliseconds per block across four paired rounds on a shared machine. EthrexDB had a 4 GiB cache budget. RocksDB had a 4 GiB block cache on six threads and 12 GiB on sixteen. Cold six-thread results at 4 GiB were effectively flat on average, with p99 up 0.48 ms across 16 pairs. The [run data](./docs/merkle-drain.csv) includes cold starts, p99 and process memory.
+
+An [earlier comparison](./docs/rocksdb-replay.md) found that cache size changes the winner. With a 4 GiB RocksDB block cache, EthrexDB used 25–41% less time per block. With a 12 GiB RocksDB block cache and 11.75 GiB configured for EthrexDB, EthrexDB was 7–13% faster cold and 9–12% slower warm. Warm Merkle work after execution took about 1.9 ms longer on EthrexDB in that comparison. The [per-run results](./docs/rocksdb-replay.csv) include memory, CPU and latency.
 
 ### Earlier comparison
 

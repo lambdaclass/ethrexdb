@@ -6949,11 +6949,11 @@ fn milestone52_bftree_auto_cache_tiers_preserve_exact_total_budget() {
 
     assert_eq!(
         ethrexdb::HotStorageBucketCache::auto_budget_for_total_cache(GIB),
-        0
+        64 * MIB
     );
     assert_eq!(
         ethrexdb::HotStorageBucketCache::auto_budget_for_total_cache(2 * GIB - 1),
-        0
+        64 * MIB
     );
     assert_eq!(
         ethrexdb::HotStorageBucketCache::auto_budget_for_total_cache(2 * GIB),
@@ -6969,7 +6969,8 @@ fn milestone52_bftree_auto_cache_tiers_preserve_exact_total_budget() {
     );
 
     for (total, expected_hot) in [
-        (GIB, 0),
+        (GIB - 1, 0),
+        (GIB, 64 * MIB),
         (2 * GIB, 128 * MIB),
         (4 * GIB, 256 * MIB),
     ] {
@@ -8472,7 +8473,7 @@ fn milestone56_coloc_storage_auth_promotion_and_hot_state_bucket_cache_end_to_en
         state_root: EMPTY_TRIE_HASH,
     };
 
-    // 1. Equal-RAM budget invariant: < 2 GiB MUST keep hot caches at 0 B!
+    // An explicit zero overrides automatic sizing on small nodes.
     let (_, _, _, hot_1g) = Config::default()
         .cache_bytes(1024 * 1024 * 1024)
         .hot_subtree_cache_bytes_strict(0)
@@ -8480,7 +8481,7 @@ fn milestone56_coloc_storage_auth_promotion_and_hot_state_bucket_cache_end_to_en
     assert_eq!(hot_1g, 0);
     assert_eq!(
         ethrexdb::HotStorageBucketCache::auto_budget_for_total_cache(1024 * 1024 * 1024),
-        0
+        64 * 1024 * 1024
     );
     assert_eq!(
         ethrexdb::HotStorageBucketCache::auto_budget_for_total_cache(2 * 1024 * 1024 * 1024),
@@ -10344,4 +10345,77 @@ fn page_local_35b_singleton_refs_codex_regression_suite() {
         );
     }
     let _ = RootPage::decode_with_major;
+}
+
+#[test]
+fn buffered_warm_session_resolves_missing_anchors_on_demand() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::default()
+        .cache_bytes(3usize << 30)
+        .preallocate_page_frames(false)
+        .auto_checkpoint(false)
+        .async_checkpoint(false)
+        .ring_capacity(16);
+    let genesis = ethrexdb::BlockId {
+        state_root: EMPTY_TRIE_HASH,
+        ..Default::default()
+    };
+    let db = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(dir.path().join("demand.db")).unwrap()),
+        config,
+        genesis,
+    )
+    .unwrap();
+    let owner = test_acct("hot-owner");
+    let slot = |n: u64| SlotHash(keccak256(&n.to_be_bytes()));
+    let update = |parent: ethrexdb::BlockId, number: u64, slots| FlatBlockUpdate {
+        parent,
+        block_number: number,
+        block_hash: keccak256(&number.to_be_bytes()),
+        accounts: vec![(
+            owner,
+            Some(AccountState {
+                nonce: number,
+                ..Default::default()
+            }),
+        )],
+        storage: vec![(owner, slots)],
+        wiped_storages: Vec::new(),
+    };
+    let initial = (0..8192)
+        .map(|n| (slot(n), Some(U256::from_u64(n + 1))))
+        .collect();
+    db.commit_flat_v2(update(genesis, 1, initial)).unwrap();
+    db.checkpoint_through(db.head_block().hash).unwrap();
+    for number in 2..=7 {
+        db.commit_flat_v2(update(
+            db.head_block(),
+            number,
+            vec![(slot(1), Some(U256::from_u64(number)))],
+        ))
+        .unwrap();
+    }
+    let parent = db.head_block();
+    let changes = (0..256)
+        .map(|n| (slot(31 * n), (n % 3 != 0).then(|| U256::from_u64(n + 42))))
+        .collect();
+    let last = update(parent, 8, changes);
+    let result = db
+        .begin_v2_block_session(parent, 8, last.block_hash)
+        .unwrap()
+        .finish(last.clone())
+        .unwrap();
+    assert!(result.session_telemetry.warm_pref_skip);
+    assert_eq!(result.session_telemetry.v4_wave_keys, 0);
+    db.rollback_to_block(parent).unwrap();
+    let reference = db.commit_flat_v2(last).unwrap();
+    assert_eq!(
+        result.visible.block.state_root,
+        reference.visible.block.state_root
+    );
+    db.checkpoint_through(db.head_block().hash).unwrap();
+    assert_eq!(
+        db.verify_inline_merkle_v2().unwrap(),
+        result.visible.block.state_root
+    );
 }

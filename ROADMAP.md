@@ -263,7 +263,7 @@ See the [ranked performance plan and papers](#performance-priorities-for-full-no
 ### Labs read performance
 
 1. [Parallel POSIX reads and snapshot filter rebuilds](./docs/live-reads.md) are available. Replay cold and warm with the container's real I/O policy. Measure checkpoint latency, cancellation time, CPU, memory and tail latency during a rebuild.
-2. Prioritize [post-execution Merkle work](./docs/rocksdb-replay.md) on both warm and cold profiles. Target under 1.5 ms of exposed drain. Require matching outputs and compare p99, memory and end-to-end latency.
+2. Reduce [post-execution Merkle work](./docs/merkle-drain.md) to under 1.5 ms on warm and cold profiles. Buffered reads now inform the prefetch decision. Measure how often independent child hashes become ready together before changing worker scheduling. Keep the depth-three split threshold unless a replay shows concentrated writes. Require matching roots and compare p99, memory and end-to-end latency.
 3. Keep [Mithril](./docs/mithril.md#mainnet-decision) off. Measure useful physical reads on a miss-only stream before retrying. Test 50–500 blocks of history and a smaller table within 64 MiB on SIGMA.
 4. Retain standard [S3-FIFO admission](./docs/live-reads.md#cache-and-worker-settings). The leaf guard worsened cold latency alone and with Mithril.
 5. [Separate SSTORE read costs from Merkle work](./docs/live-reads.md#attribute-sstore-costs) on matched blocks. Compare first writes, repeated writes and distinct owners with the same cache settings.

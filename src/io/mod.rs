@@ -104,6 +104,8 @@ pub struct ReadBatch {
 /// Atomic I/O counters shared by all backends.
 #[derive(Debug, Default)]
 pub struct IoTelemetry {
+    buffered_points: StripedCounter,
+    slow_buffered_points: StripedCounter,
     pub(crate) read_calls: StripedCounter,
     pub(crate) read_pages_requested: StripedCounter,
     pub(crate) read_pages_completed: StripedCounter,
@@ -141,6 +143,21 @@ pub struct IoStatsSnapshot {
 }
 
 impl IoTelemetry {
+    #[inline]
+    fn record_buffered_point(&self, start: std::time::Instant, success: bool) {
+        if !success || start.elapsed() >= std::time::Duration::from_micros(40) {
+            self.slow_buffered_points.inc();
+        }
+        self.buffered_points.inc();
+    }
+
+    fn buffered_points(&self) -> (u64, u64) {
+        (
+            self.buffered_points.load(),
+            self.slow_buffered_points.load(),
+        )
+    }
+
     #[inline]
     pub fn record_read_call(&self, pages_requested: u64) {
         self.read_calls.inc();
@@ -194,6 +211,17 @@ impl IoTelemetry {
 
 /// Storage backend contract per ARCHITECTURE.md §4.
 pub trait PageStore: Send + Sync {
+    /// Whether the backend bypasses the operating system page cache.
+    fn uses_direct_io(&self) -> bool {
+        false
+    }
+
+    /// Lifetime counts of buffered single-page requests and slow requests.
+    /// Direct I/O and uninstrumented stores keep conservative prefetch behavior.
+    fn buffered_point_reads(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError>;
 
     /// Progressively read `ids`, invoking `on_page(idx, outcome)` as each page completes (in

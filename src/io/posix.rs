@@ -373,7 +373,11 @@ impl PosixFileStore {
         self.telemetry.read_calls.inc();
         self.telemetry.read_pages_requested.add(ids.len() as u64);
         let pool = self.frame_pool.load();
+        let point_start = (ids.len() == 1).then(std::time::Instant::now);
         let mut complete = |i, result: PageResult| {
+            if let Some(start) = point_start {
+                self.telemetry.record_buffered_point(start, result.is_ok());
+            }
             if result.is_ok() {
                 self.telemetry.read_pages_completed.inc();
                 self.telemetry.read_bytes.add(PAGE_SIZE as u64);
@@ -529,6 +533,10 @@ impl PageStore for PosixFileStore {
     #[inline]
     fn instance_id(&self) -> u64 {
         self.instance_id
+    }
+
+    fn buffered_point_reads(&self) -> Option<(u64, u64)> {
+        Some(self.telemetry.buffered_points())
     }
 
     fn stats(&self) -> IoStatsSnapshot {

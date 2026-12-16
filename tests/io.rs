@@ -56,6 +56,31 @@ fn logical_io_suite_fault_memory_and_posix() {
 }
 
 #[test]
+fn buffered_latency_counts_only_point_reads_and_survives_stats_resets() {
+    fn check(store: &dyn PageStore) {
+        store.ensure_len(2).unwrap();
+        assert_eq!(store.buffered_point_reads(), Some((0, 0)));
+        store.read_pages(&[0, 1]).unwrap();
+        assert_eq!(store.buffered_point_reads(), Some((0, 0)));
+        assert!(store.read_pages(&[0]).unwrap().outcomes[0].is_ok());
+        let (points, slow) = store.buffered_point_reads().unwrap();
+        assert_eq!(points, 1);
+        assert!(slow <= 1);
+        store.reset_stats();
+        assert_eq!(store.buffered_point_reads(), Some((points, slow)));
+        store
+            .read_pages_streaming(&[5], &mut |_, result| assert!(result.is_err()))
+            .unwrap();
+        assert_eq!(store.buffered_point_reads(), Some((2, slow + 1)));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    check(&PosixFileStore::create_new(dir.path().join("points.db")).unwrap());
+    #[cfg(target_os = "linux")]
+    check(&IoUringDirectStore::create_new_buffered(dir.path().join("buffered.db"), 64, 1).unwrap());
+}
+
+#[test]
 fn per_page_read_error_isolation_preserves_independent_batch_results() {
     let store = Arc::new(FaultInjectingMemoryStore::new());
     let genesis = BlockId {
@@ -136,6 +161,7 @@ fn linux_io_uring_direct_256_pages_in_single_enter_and_cross_backend_reopen() {
         Err(e) => panic!("unexpected error creating IoUringDirectStore: {e}"),
     };
 
+    assert_eq!(store.buffered_point_reads(), None);
     run_backend_logical_suite(store.clone());
 
     // Populate 300 distinct pages, then read 256 distinct pages in ONE read_pages call

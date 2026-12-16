@@ -1741,9 +1741,26 @@ pub(crate) fn combine_child_refs_batch(
         return;
     }
 
-    // Flat arena for branch RLP encodings (each `<= 544 B`) to hash in one `keccak256_batch` call.
-    let mut rlp_arena: Vec<[u8; 544]> = Vec::with_capacity(groups.len());
-    let mut pending_meta: Vec<(usize, NibblePath, usize, usize)> = Vec::with_capacity(groups.len());
+    // Encode directly into a bounded batch. Empty and inline groups do not
+    // consume lanes. Preserve the original group index across sparse batches.
+    let mut arena = [[0u8; 544]; 8];
+    let mut pending = [(0usize, 0usize, 0usize); 8];
+    let mut count = 0;
+    let flush =
+        |arena: &[[u8; 544]; 8], pending: &[(usize, usize, usize)], out: &mut [SubtreeSummary]| {
+            let mut refs: [&[u8]; 8] = [&[]; 8];
+            for (lane, &(_, start, end)) in pending.iter().enumerate() {
+                refs[lane] = &arena[lane][start..end];
+            }
+            let mut hashes = [H256::ZERO; 8];
+            keccak256_batch(&refs[..pending.len()], &mut hashes[..pending.len()]);
+            for (&(idx, _, _), hash) in pending.iter().zip(hashes) {
+                out[idx] = SubtreeSummary::BranchAt {
+                    branch_path: CompactPath::from_mpt_path(groups[idx].0),
+                    branch_ref: MptChildRef::Hash(hash),
+                };
+            }
+        };
 
     for (g_idx, (prefix, children)) in groups.iter().enumerate() {
         let mut non_empty_count = 0usize;
@@ -1762,8 +1779,8 @@ pub(crate) fn combine_child_refs_batch(
             _ => {
                 let child_depth = prefix.len() + 1;
                 let branch = resolve_16_children_simd(children, child_depth);
-                let mut buf = [0u8; 544];
-                let (start, end) = encode_branch_rlp_into(&branch.children, &mut buf);
+                let buf = &mut arena[count];
+                let (start, end) = encode_branch_rlp_into(&branch.children, buf);
                 let len = end - start;
                 if len < 32 {
                     let mut bytes = [0u8; 31];
@@ -1776,27 +1793,18 @@ pub(crate) fn combine_child_refs_batch(
                         },
                     };
                 } else {
-                    rlp_arena.push(buf);
-                    pending_meta.push((g_idx, *prefix, start, end));
+                    pending[count] = (g_idx, start, end);
+                    count += 1;
+                    if count == pending.len() {
+                        flush(&arena, &pending, out);
+                        count = 0;
+                    }
                 }
             }
         }
     }
-
-    if !pending_meta.is_empty() {
-        let refs: Vec<&[u8]> = rlp_arena
-            .iter()
-            .zip(pending_meta.iter())
-            .map(|(buf, &(_, _, start, end))| &buf[start..end])
-            .collect();
-        let mut hashes = vec![H256::ZERO; refs.len()];
-        keccak256_batch(&refs, &mut hashes);
-        for (&(g_idx, prefix, _, _), h) in pending_meta.iter().zip(hashes) {
-            out[g_idx] = SubtreeSummary::BranchAt {
-                branch_path: CompactPath::from_mpt_path(prefix),
-                branch_ref: MptChildRef::Hash(h),
-            };
-        }
+    if count != 0 {
+        flush(&arena, &pending[..count], out);
     }
 }
 
@@ -5542,6 +5550,21 @@ impl V2StateAnchorCache {
         delta_updates: &[(usize, SubtreeSummary)],
         parent_l2: Option<(H256, &Arc<[SubtreeSummary; 256]>)>,
     ) -> (H256, Arc<[SubtreeSummary; 256]>) {
+        self.compute_root_and_l2_from_iter(
+            base_overrides
+                .iter()
+                .map(|(&bucket, summary)| (bucket, summary)),
+            delta_updates,
+            parent_l2,
+        )
+    }
+
+    pub(crate) fn compute_root_and_l2_from_iter<'a>(
+        &self,
+        base_overrides: impl Iterator<Item = (usize, &'a SubtreeSummary)>,
+        delta_updates: &[(usize, SubtreeSummary)],
+        parent_l2: Option<(H256, &Arc<[SubtreeSummary; 256]>)>,
+    ) -> (H256, Arc<[SubtreeSummary; 256]>) {
         if delta_updates.is_empty()
             && let Some((prev_root, prev_l2)) = parent_l2
         {
@@ -5551,14 +5574,15 @@ impl V2StateAnchorCache {
             Some((_, prev)) => (**prev).clone(),
             None => std::array::from_fn(|i| self.level2[i].clone()),
         };
-        if base_overrides.is_empty() && delta_updates.is_empty() {
+        let mut base_overrides = base_overrides.peekable();
+        if delta_updates.is_empty() && base_overrides.peek().is_none() {
             return (self.root.to_root_hash(), Arc::new(l2_next));
         }
         let mut l3_eff: [Option<&SubtreeSummary>; 4096] = [None; 4096];
         let mut dirty_l2_bits = [0u64; 4];
         let mut dirty_l1_mask: u16 = 0;
         let has_parent_l2 = parent_l2.is_some();
-        for (&b, s) in base_overrides {
+        for (b, s) in base_overrides {
             l3_eff[b] = Some(s);
             let p2 = b >> 4;
             dirty_l1_mask |= 1u16 << (p2 >> 4);
@@ -6431,6 +6455,40 @@ mod tests {
     use crate::cache::FastBuildHasher;
     use crate::page::PageRef;
     use crate::{AccountHash, AccountState, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, U256, keccak256};
+
+    #[test]
+    fn sparse_branch_batches_match_individual_hashes_across_lane_boundaries() {
+        let branches: Vec<[SubtreeSummary; 16]> = (0..40)
+            .map(|idx| {
+                std::array::from_fn(|nib| {
+                    if nib >= [0, 1, 2, 5, 16][idx % 5] {
+                        return SubtreeSummary::Empty;
+                    }
+                    let mut raw = keccak256(&[idx as u8, nib as u8]).0;
+                    raw[0] = idx as u8;
+                    raw[1] = (nib as u8) << 4;
+                    SubtreeSummary::SingleLeaf {
+                        key: CompactPath::from_mpt_path(NibblePath::from_h256(&H256(raw))),
+                        value_rlp: SmallRlp::from_vec(vec![1]),
+                    }
+                })
+            })
+            .collect();
+        let groups: Vec<_> = branches
+            .iter()
+            .enumerate()
+            .map(|(idx, ch)| (prefix_from_bucket_index(idx, 2), ch.each_ref()))
+            .collect();
+        let expected: Vec<_> = groups
+            .iter()
+            .map(|(prefix, refs)| combine_child_refs(*prefix, refs))
+            .collect();
+        let mut out = Vec::new();
+        for len in (0..=groups.len()).rev() {
+            combine_child_refs_batch(&groups[..len], &mut out);
+            assert_eq!(out, expected[..len]);
+        }
+    }
 
     #[test]
     fn milestone39_flattened_layered_root_matches_full_recomputation() {

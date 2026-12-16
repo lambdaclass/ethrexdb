@@ -93,6 +93,10 @@ Mithril won 119/120 cold read pairs and 118/120 cold update pairs, but only 2/12
 
 Use `Config::exec_spec_worker_cap(None)` for adaptive backlog relief, `Some(n)` for a fixed positive cap, or `Some(0)` to use the full worker pool. Use `Config::hot_subtree_cache_bytes_strict(bytes)` for a fixed subtree cache budget, including zero to disable it. The default automatic allocation comes from the page cache. An explicit positive budget is additional memory. These settings are local to each database.
 
+With automatic sizing, hot buckets receive 64 MiB at 1 GiB, 128 MiB at 2 GiB and 256 MiB at 3 GiB or more. Below 1 GiB they are disabled. Storage receives three quarters of the allocation and accounts receive the rest. Use `Config::effective_all_cache_budgets()` to inspect the final split. The configured total covers caches only. Measure process RSS separately.
+
+On buffered stores, the [warm prefetch decision](./merkle-drain.md#what-changed) uses single-page read latency as well as page counts. The optional `PageStore::buffered_point_reads()` counters span the store lifetime. Resetting I/O statistics leaves them intact. Custom stores can keep the default `None` to use the page-count rule. On stores reporting `PageStore::uses_direct_io()`, a pool with an execution cap of four through seven can prioritize two prefetch jobs alongside hashing. At eight or more it prioritizes one. All jobs count toward the existing cap.
+
 Keep normal S3-FIFO admission. In the Ethrex team's four-round Mainnet comparison, the experimental leaf guard added 0.36 ms to cold six-thread block time and 5.97 ms to p99. With Mithril it added 0.15 ms and won one round. We removed the guard.
 
 ## Attribute SSTORE costs

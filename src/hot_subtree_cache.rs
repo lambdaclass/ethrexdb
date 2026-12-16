@@ -508,8 +508,8 @@ impl HotStorageBucketCache {
     /// - `>= 3 GiB` (UTILITY / 4+ GiB caches): `256 MiB` (`-0.82 ms` steady, `-0.36 ms` drain,
     ///   `-305 MiB` lower RSS vs `0 MiB`)
     /// - `2..3 GiB`: `128 MiB`
-    /// - `< 2 GiB` (constrained `1 GiB` cold SIGMA): `0 B` (preserves 100% of `S3FifoPageCache`
-    ///   for cold `O_DIRECT` `SLOAD` pages)
+    /// - `1..2 GiB`: `64 MiB` within the existing total
+    /// - `< 1 GiB`: disabled
     #[inline]
     pub const fn auto_budget_for_total_cache(total_cache_bytes: usize) -> usize {
         const MIB: usize = 1024 * 1024;
@@ -518,6 +518,8 @@ impl HotStorageBucketCache {
             256 * MIB
         } else if total_cache_bytes >= 2 * GIB {
             128 * MIB
+        } else if total_cache_bytes >= GIB {
+            64 * MIB
         } else {
             0
         }

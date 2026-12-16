@@ -1218,7 +1218,9 @@ impl IoUringDirectStore {
         // memcpy, and lazy per-thread ring setup while keeping batched `io_uring` `ReadFixed`
         // for all multi-page (`len >= 2`) and `O_DIRECT` reads.
         if !self.direct_io && ids.len() == 1 {
+            let start = std::time::Instant::now();
             let outcome = self.read_single_buffered_page(ids[0], frame_pool);
+            self.telemetry.record_buffered_point(start, outcome.is_ok());
             on_page(0, outcome);
             return Ok(());
         }
@@ -2154,6 +2156,14 @@ impl PageStore for IoUringDirectStore {
     #[inline]
     fn instance_id(&self) -> u64 {
         self.instance_id
+    }
+
+    fn uses_direct_io(&self) -> bool {
+        self.direct_io
+    }
+
+    fn buffered_point_reads(&self) -> Option<(u64, u64)> {
+        (!self.direct_io).then(|| self.telemetry.buffered_points())
     }
 
     fn stats(&self) -> IoStatsSnapshot {

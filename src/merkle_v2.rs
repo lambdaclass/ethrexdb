@@ -2139,7 +2139,9 @@ pub fn compute_summary_from_sorted_accounts(entries: &[(NibblePath, AccountState
         2 => {
             let lcp = entries[0].0.common_prefix_len(&entries[1].0);
             let branch_path = CompactPath::from_mpt_path(entries[0].0.slice(0, lcp));
-            let branch_ref = compute_branch_ref_sorted_accounts(entries, lcp);
+            let mut children = [MptChildRef::Empty; 2];
+            precompute_account_leaf_refs_simd_stack_cap::<2>(entries, &mut children);
+            let branch_ref = pair_branch(&entries[0].0, &entries[1].0, lcp, children);
             SubtreeSummary::BranchAt {
                 branch_path,
                 branch_ref,
@@ -2188,7 +2190,9 @@ pub fn compute_summary_from_sorted_slots(entries: &[(NibblePath, U256)]) -> Subt
         2 => {
             let lcp = entries[0].0.common_prefix_len(&entries[1].0);
             let branch_path = CompactPath::from_mpt_path(entries[0].0.slice(0, lcp));
-            let branch_ref = compute_branch_ref_sorted_slots(entries, lcp);
+            let mut children = [MptChildRef::Empty; 2];
+            precompute_slot_leaf_refs_simd_stack_cap::<2>(entries, &mut children);
+            let branch_ref = pair_branch(&entries[0].0, &entries[1].0, lcp, children);
             SubtreeSummary::BranchAt {
                 branch_path,
                 branch_ref,
@@ -3125,67 +3129,15 @@ fn compute_branch_ref_sorted(entries: &[(NibblePath, Vec<u8>)], branch_depth: us
     branch.compute_mpt_ref()
 }
 
-fn compute_branch_ref_sorted_accounts(
-    entries: &[(NibblePath, AccountState)],
-    branch_depth: usize,
+fn pair_branch(
+    a: &NibblePath,
+    b: &NibblePath,
+    depth: usize,
+    leaves: [MptChildRef; 2],
 ) -> MptChildRef {
     let mut branch = InlineBranchNode::default();
-    let mut i = 0usize;
-    let n = entries.len();
-    while i < n {
-        let nib = entries[i].0.get(branch_depth) as usize;
-        let start = i;
-        i += 1;
-        while i < n && entries[i].0.get(branch_depth) as usize == nib {
-            i += 1;
-        }
-        let sub = &entries[start..i];
-        branch.children[nib] = if sub.len() == 1 {
-            let mut rlp_buf = [0u8; 112];
-            let rlp = sub[0].1.encode_rlp_stack(&mut rlp_buf);
-            encode_leaf_mpt_ref(&sub[0].0.slice(branch_depth + 1, 64), rlp)
-        } else {
-            let sub_lcp = sub[0].0.common_prefix_len(&sub[sub.len() - 1].0);
-            let sub_branch = compute_branch_ref_sorted_accounts(sub, sub_lcp);
-            if sub_lcp > branch_depth + 1 {
-                encode_extension_mpt_ref(&sub[0].0.slice(branch_depth + 1, sub_lcp), sub_branch)
-            } else {
-                sub_branch
-            }
-        };
-    }
-    branch.compute_mpt_ref()
-}
-
-fn compute_branch_ref_sorted_slots(
-    entries: &[(NibblePath, U256)],
-    branch_depth: usize,
-) -> MptChildRef {
-    let mut branch = InlineBranchNode::default();
-    let mut i = 0usize;
-    let n = entries.len();
-    while i < n {
-        let nib = entries[i].0.get(branch_depth) as usize;
-        let start = i;
-        i += 1;
-        while i < n && entries[i].0.get(branch_depth) as usize == nib {
-            i += 1;
-        }
-        let sub = &entries[start..i];
-        branch.children[nib] = if sub.len() == 1 {
-            let mut rlp_buf = [0u8; 33];
-            let rlp = rlp_encode_u256_stack(&sub[0].1, &mut rlp_buf);
-            encode_leaf_mpt_ref(&sub[0].0.slice(branch_depth + 1, 64), rlp)
-        } else {
-            let sub_lcp = sub[0].0.common_prefix_len(&sub[sub.len() - 1].0);
-            let sub_branch = compute_branch_ref_sorted_slots(sub, sub_lcp);
-            if sub_lcp > branch_depth + 1 {
-                encode_extension_mpt_ref(&sub[0].0.slice(branch_depth + 1, sub_lcp), sub_branch)
-            } else {
-                sub_branch
-            }
-        };
-    }
+    branch.children[a.get(depth) as usize] = leaves[0];
+    branch.children[b.get(depth) as usize] = leaves[1];
     branch.compute_mpt_ref()
 }
 
@@ -6455,6 +6407,39 @@ mod tests {
     use crate::cache::FastBuildHasher;
     use crate::page::PageRef;
     use crate::{AccountHash, AccountState, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, U256, keccak256};
+
+    #[test]
+    fn paired_leaf_batches_match_flat_rlp_for_inline_and_hashed_children() {
+        let first = NibblePath::from_h256(&H256::ZERO);
+        for depth in 0..64 {
+            let mut raw = [0u8; 32];
+            raw[depth / 2] = if depth % 2 == 0 { 0x10 } else { 1 };
+            let second = NibblePath::from_h256(&H256(raw));
+            let acct = AccountState {
+                nonce: 7,
+                balance: U256::MAX,
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            let accounts = [(first, acct), (second, acct)];
+            assert_eq!(
+                compute_summary_from_sorted_accounts(&accounts),
+                compute_summary_from_sorted_flat(&accounts.map(|(p, a)| (p, a.encode_rlp())))
+            );
+            for a in [U256::from_u64(1), U256::MAX] {
+                for b in [U256::from_u64(2), U256::MAX] {
+                    let slots = [(first, a), (second, b)];
+                    let flat =
+                        slots.map(|(p, v)| (p, rlp_encode_u256_stack(&v, &mut [0; 33]).to_vec()));
+                    assert_eq!(
+                        compute_summary_from_sorted_slots(&slots),
+                        compute_summary_from_sorted_flat(&flat),
+                        "branch depth {depth}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn sparse_branch_batches_match_individual_hashes_across_lane_boundaries() {

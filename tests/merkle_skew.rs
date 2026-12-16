@@ -258,3 +258,54 @@ fn no_deep_fanout_for_one_child_or_a_wiped_owner() {
     assert_eq!(receipt.session_telemetry.stor_d3_splits, 0);
     f.check(&writes, true);
 }
+
+#[test]
+fn warm_planner_can_split_a_cached_branch_without_a_bulk_wave() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::new();
+    f.db = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(dir.path().join("warm.db")).unwrap()),
+        Config::default()
+            .cache_bytes(3usize << 30)
+            .preallocate_page_frames(false)
+            .ring_capacity(16)
+            .auto_checkpoint(false)
+            .async_checkpoint(false),
+        BlockId::default(),
+    )
+    .unwrap();
+    let init = f.base.iter().map(|(&k, &v)| (k, Some(v))).collect();
+    f.db.commit_flat_v2(block(f.db.head_block(), f.owner, init))
+        .unwrap();
+    f.db.checkpoint_through(f.db.head_block().hash).unwrap();
+    for _ in 0..6 {
+        let key = slot(0x20, 1, 0);
+        f.db.commit_flat_v2(block(
+            f.db.head_block(),
+            f.owner,
+            vec![(key, Some(f.base[&key]))],
+        ))
+        .unwrap();
+    }
+    let parent = f.db.head_block();
+    let writes: Writes = (0..12)
+        .map(|i| {
+            (
+                slot(0x20, (i % 8) as u8, i / 8),
+                (i % 3 != 0).then_some(U256::MAX),
+            )
+        })
+        .collect();
+    let update = block(parent, f.owner, writes.clone());
+    let receipt =
+        f.db.begin_v2_block_session(parent, update.block_number, update.block_hash)
+            .unwrap()
+            .finish(update)
+            .unwrap();
+    assert!(receipt.session_telemetry.warm_pref_skip);
+    assert_eq!(receipt.session_telemetry.v4_wave_keys, 0);
+    assert_eq!(receipt.session_telemetry.stor_d3_splits, 1);
+    f.check(&writes, false);
+    f.db.rollback(1).unwrap();
+    f.check(&[], false);
+}

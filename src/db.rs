@@ -1645,7 +1645,7 @@ impl V2WorkerPool {
 
     /// Milestone 37: Dynamic work-stealing batch execution preserving exact `0..items.len()`
     /// output order. Callers pre-sort `items` in LPT (heaviest-first) order; workers pop from the
-    /// front of the LPT queue (`Vec::pop` from a reversed stack) so a single cold NVMe miss or
+    /// front of the queue so a single cold NVMe miss or
     /// mega-contract never traps subsequent tasks in a static round-robin chunk!
     fn map_batch_steal<T, R, F>(&self, items: Vec<T>, max_workers: usize, f: F) -> Result<Vec<R>>
     where
@@ -1663,11 +1663,9 @@ impl V2WorkerPool {
         }
         let remote_count = n_workers - 1;
 
-        // Store `(orig_idx, item)` reversed so `Vec::pop()` yields `0, 1, 2, ...` (heaviest first
-        // when caller sorted `items` by descending weight!).
-        let mut stack: Vec<(usize, T)> = items.into_iter().enumerate().collect();
-        stack.reverse();
-        let shared_queue = Arc::new(Mutex::new(stack));
+        // Consume the caller's heaviest-first vector directly. An enumerated
+        // iterator preserves result order without copying or reversing tasks.
+        let shared_queue = Arc::new(Mutex::new(items.into_iter().enumerate()));
         let aborted = Arc::new(AtomicBool::new(false));
         let f_arc = Arc::new(f);
         let done_state = Arc::new((
@@ -1686,7 +1684,7 @@ impl V2WorkerPool {
                 drop(q);
                 let mut stack = shared_queue.lock().unwrap_or_else(|e| e.into_inner());
                 let mut ordered: Vec<Option<R>> = (0..total).map(|_| None).collect();
-                while let Some((idx, item)) = stack.pop() {
+                for (idx, item) in stack.by_ref() {
                     ordered[idx] = Some(f_arc(item)?);
                 }
                 return Ok(ordered.into_iter().map(|o| o.unwrap()).collect());
@@ -1700,14 +1698,14 @@ impl V2WorkerPool {
                     None,
                     Box::new(move || {
                         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let mut out: Vec<(usize, R)> = Vec::new();
+                            let mut out: Vec<(usize, R)> = Vec::with_capacity(total.div_ceil(n_workers));
                             loop {
                                 if ab_c.load(Ordering::Relaxed) {
                                     break;
                                 }
                                 let next = {
                                     let mut guard = q_c.lock().unwrap_or_else(|e| e.into_inner());
-                                    guard.pop()
+                                    guard.next()
                                 };
                                 let Some((idx, x)) = next else {
                                     break;
@@ -1754,14 +1752,14 @@ impl V2WorkerPool {
         }
 
         let local_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut out: Vec<(usize, R)> = Vec::new();
+            let mut out: Vec<(usize, R)> = Vec::with_capacity(total.div_ceil(n_workers));
             loop {
                 if aborted.load(Ordering::Relaxed) {
                     break;
                 }
                 let next = {
                     let mut guard = shared_queue.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.pop()
+                    guard.next()
                 };
                 let Some((idx, x)) = next else {
                     break;
@@ -7115,7 +7113,7 @@ impl Database {
     /// storage root by streaming flat disk pages, bypassing the RAM caches.
     ///
     /// A fan-out root partitions contracts and depth-three buckets into disjoint
-    /// subtrees. Use at most 16 scan workers with 256-page leaf batches (1 MiB
+    /// subtrees. Use at most 24 scan workers with 256-page leaf batches (1 MiB
     /// per worker). On hosts with spare CPUs, up to four additional workers
     /// hash slots of one large contract. Other roots require a single ordered
     /// stream because one contract can span multiple subtrees.
@@ -7153,7 +7151,13 @@ impl Database {
                 });
             }
             let cpus = std::thread::available_parallelism().map_or(4, usize::from);
-            let num_workers = cpus.min(16).min(subtrees.len());
+            // Reserve the four hash lanes before adding more scan workers.
+            let scan_limit = if cpus >= 16 + verify::LANES {
+                (cpus - verify::LANES).min(24)
+            } else {
+                cpus.min(16)
+            };
+            let num_workers = scan_limit.min(subtrees.len());
             let split_heaviest = cpus >= num_workers + verify::LANES;
             let cursor = AtomicUsize::new(0);
             let abort = AtomicBool::new(false);
@@ -7166,13 +7170,13 @@ impl Database {
                 for _ in 0..num_workers {
                     s.spawn(|| {
                         let mut local_l3: Vec<(usize, SubtreeSummary)> = Vec::new();
-                        let mut cur_bucket_hasher = StreamingSortedAccountSummaryHasher::new();
+                        let mut cur_bucket_hasher = verify::AccountBucket::new();
                         let mut cur_acct_hasher = verify::SlotVerifier::new(s);
 
                         let flush_acct =
                             |cur_acct: &mut Option<(NibblePath, AccountHash, FlatAccountRow)>,
                              cur_acct_hasher: &mut verify::SlotVerifier,
-                             cur_bucket_hasher: &mut StreamingSortedAccountSummaryHasher|
+                             cur_bucket_hasher: &mut verify::AccountBucket|
                              -> Result<()> {
                                 if let Some((path, acct, row)) = cur_acct.take() {
                                     let actual_sroot = cur_acct_hasher.finish()?;
@@ -7203,7 +7207,6 @@ impl Database {
                                     AccountHash,
                                     FlatAccountRow,
                                 )> = None;
-                                cur_bucket_hasher.clear();
 
                                 tree::visit_subtree_streaming(
                                     sub_ref,
@@ -12942,7 +12945,7 @@ impl StreamingSortedAccountSummaryHasher {
         }
     }
 
-    fn push_account_path(&mut self, key: NibblePath, state: AccountState) -> Result<()> {
+    fn validate_key(key: &NibblePath) -> Result<()> {
         if key.len() != 64 {
             return Err(DbError::Page(PageError::Key(
                 crate::key::KeyError::InvalidTagPathLen {
@@ -12951,6 +12954,11 @@ impl StreamingSortedAccountSummaryHasher {
                 },
             )));
         }
+        Ok(())
+    }
+
+    fn push_account_path(&mut self, key: NibblePath, state: AccountState) -> Result<()> {
+        Self::validate_key(&key)?;
         if let Some((prev_key, prev_state)) = self.pending.replace((key, state)) {
             if key <= prev_key {
                 return Err(DbError::Page(PageError::KeysOutOfOrder(
@@ -25272,7 +25280,15 @@ impl ActorHandler<StopV2Session> for V2SessionActor {
 }
 
 // Keep one index per pool. The scratch slot never owns a snapshot or the pool itself.
-type L3Scratch = Arc<Mutex<Box<[usize]>>>;
+type L3Scratch = Arc<Mutex<L3Buffer>>;
+
+#[derive(Default)]
+struct L3Buffer {
+    positions: Box<[usize]>,
+    // Weak identities prevent address reuse without pinning any overlay contents.
+    indexed: Vec<std::sync::Weak<CommitOverlay>>,
+}
+
 
 /// The pinned overlay array owns all the summaries. Each nonzero index identifies
 /// a layer and an entry in that layer, so dropping a session never has to release
@@ -25280,6 +25296,7 @@ type L3Scratch = Arc<Mutex<Box<[usize]>>>;
 struct L3Overrides {
     layers: Arc<[Arc<CommitOverlay>]>,
     positions: Box<[usize]>,
+    indexed: Vec<std::sync::Weak<CommitOverlay>>,
     scratch: Option<L3Scratch>,
 }
 
@@ -25288,9 +25305,10 @@ impl Drop for L3Overrides {
         if !self.positions.is_empty()
             && let Some(scratch) = &self.scratch
             && let Ok(mut slot) = scratch.try_lock()
-            && slot.is_empty()
+            && slot.positions.is_empty()
         {
-            *slot = std::mem::take(&mut self.positions);
+            slot.positions = std::mem::take(&mut self.positions);
+            slot.indexed = std::mem::take(&mut self.indexed);
         }
     }
 }
@@ -25328,22 +25346,42 @@ fn collect_l3_overrides(snap: &ReadSnapshot) -> L3Overrides {
 
 fn index_l3_overrides(snap: &ReadSnapshot, scratch: Option<L3Scratch>) -> L3Overrides {
     let layers = snap.overlays();
-    let mut positions = if layers.is_empty() {
-        Box::default()
-    } else if let Some(slot) = &scratch
-        && let Ok(mut slot) = slot.try_lock()
-        && !slot.is_empty()
-    {
-        let mut positions = std::mem::take(&mut *slot);
-        drop(slot);
-        positions.fill(0);
-        positions
+    let mut buffer = if layers.is_empty() {
+        L3Buffer::default()
     } else {
-        vec![0; L3Overrides::BUCKETS].into_boxed_slice()
+        scratch
+            .as_ref()
+            .and_then(|s| s.try_lock().ok().map(|mut buf| std::mem::take(&mut *buf)))
+            .unwrap_or_default()
     };
-    // Each overlay contains at most one final entry per dirty D=3 bucket.
-    // Walk forwards so newer entries, including deletions, replace earlier ones.
-    for (idx, layer) in layers.iter().enumerate() {
+    // Only an exact prefix of the pinned, immutable layer sequence may be
+    // extended. A shorter tip, a checkpoint or any changed layer invalidates
+    // every cached offset, even if the application reuses the same block ID.
+    let extend = !buffer.indexed.is_empty()
+        && buffer.indexed.len() <= layers.len()
+        && buffer
+            .indexed
+            .iter()
+            .zip(layers)
+            .all(|(old, new)| old.as_ptr() == Arc::as_ptr(new));
+    if !layers.is_empty() && buffer.positions.is_empty() {
+        buffer.positions = vec![0; L3Overrides::BUCKETS].into_boxed_slice();
+    } else if !extend {
+        buffer.positions.fill(0);
+        buffer.indexed.clear();
+    }
+    let L3Buffer {
+        mut positions,
+        mut indexed,
+    } = buffer;
+    // Limit retained weak identities even on unusually long unsealed forks.
+    let start = indexed.len();
+    if scratch.is_some() && layers.len() <= 256 {
+        indexed.extend(layers[start..].iter().map(Arc::downgrade));
+    } else {
+        indexed.clear();
+    }
+    for (idx, layer) in layers.iter().enumerate().skip(start) {
         let base = (idx + 1) * L3Overrides::BUCKETS;
         if layer.state_anchors_l3.is_empty() {
             for prefix in layer.state_anchors.keys() {
@@ -25361,6 +25399,7 @@ fn index_l3_overrides(snap: &ReadSnapshot, scratch: Option<L3Scratch>) -> L3Over
     L3Overrides {
         layers: Arc::clone(&snap.published.overlays),
         positions,
+        indexed,
         scratch,
     }
 }
@@ -25956,18 +25995,24 @@ impl<'a> V2BlockCommitSession<'a> {
             });
         }
 
-        // Fast bounded promoted drain: returns instantaneously when `running == 0` across all 4
-        // shards. Wide warm pools (`>= 10` workers) keep `1,200 / 400 µs` to finish promoted
-        // state+storage jobs cleanly (M47 `[M28_TELEM]` proved `550 µs` traded `-228 µs` `cvar_us`
-        // for `+288 µs` in `v4w+stor_m+state_m`), while constrained pools (`< 10` workers) cap at
-        // `450 / 250 µs` so Core 0 never stalls behind cold serial storage I/O.
+        // Once buffered reads are consistently warm, workers can split
+        // remaining branches from RAM. Spend less of the critical path
+        // waiting on speculative jobs. Direct I/O keeps the full budget.
         let wide_pool = self
             .db
             .inner
             .v2_pool
             .as_ref()
             .is_some_and(|p| p.num_workers >= 10);
-        let drain_budget_us = if wide_pool {
+        let warm = wide_pool
+            && self.point_start.is_some()
+            && should_skip_warm_leaf_prefetch(
+                self.snap.cache.capacity_bytes(),
+                self.db.inner.load_warm_streak().1,
+            );
+        let drain_budget_us = if warm && spec_promoted > 0 {
+            650
+        } else if wide_pool {
             if spec_promoted > 0 { 1_200 } else { 400 }
         } else if spec_promoted > 0 {
             450
@@ -25996,7 +26041,7 @@ impl<'a> V2BlockCommitSession<'a> {
             rxs.push(rx);
         }
         // Milestone 41: Overlap Core-0 block-update indexing & storage-slot sorting/deduplication
-        // WITH the bounded `cvar_us` promoted-drain wait (`450–1,200 µs`) while background workers
+        // WITH the bounded promoted-drain wait while background workers
         // finish promoted speculative jobs! Zero locks, zero I/O, 100% required regardless of hits!
         // Size-gated (`<= 8,192` slot writes / accounts) and skipped under count backpressure so
         // oversized synthetic blocks cancel promptly and blocked sessions retain zero extra heap.
@@ -27205,7 +27250,7 @@ fn defer_drop_on_v2_pool<T: Send + 'static>(pool: Option<&V2WorkerPool>, value: 
     drop(value);
 }
 
-type PreSortedContractSlots = (Vec<(NibblePath, Option<U256>)>, Vec<SlotHash>, Vec<u64>, u16);
+type PreSortedContractSlots = (Vec<(NibblePath, Option<U256>)>, Vec<u64>, u16);
 
 /// Milestone 41 / 58-W4: Pre-indexed, pre-sorted `FlatBlockUpdate` + pre-populated `bloom`,
 /// `storage_by_account` prefix indexes, and RAM-only `parent_rows` built on Core 0 DURING the
@@ -27252,8 +27297,15 @@ impl PreIndexedBlockUpdate {
             Multi(Vec<usize>),
         }
         let mut total_slot_hint = 0usize;
-        let mut slot_slice_refs: HashMap<AccountHash, SlotSliceRef, FastBuildHasher> =
-            HashMap::with_capacity_and_hasher(update.storage.len(), FastBuildHasher);
+        type Groups = HashMap<AccountHash, SlotSliceRef, FastBuildHasher>;
+        // Retain the owner table only. Draining drops any duplicate-group
+        // vectors and no borrowed update data survives across blocks.
+        thread_local! {
+            static OWNER_GROUPS: std::cell::Cell<Groups> =
+                const { std::cell::Cell::new(HashMap::with_hasher(FastBuildHasher)) };
+        }
+        let mut slot_slice_refs = OWNER_GROUPS.take();
+        slot_slice_refs.reserve(update.storage.len());
         for (idx, (acct, slots)) in update.storage.iter().enumerate() {
             if slots.is_empty() {
                 continue;
@@ -27276,15 +27328,22 @@ impl PreIndexedBlockUpdate {
             }
         }
 
-        let mut all_touched: HashSet<AccountHash, FastBuildHasher> =
-            HashSet::with_capacity_and_hasher(
-                acct_updates.len() + slot_slice_refs.len() + wiped_set.len(),
-                FastBuildHasher,
-            );
-        all_touched.extend(acct_updates.keys().copied());
-        all_touched.extend(slot_slice_refs.keys().copied());
-        all_touched.extend(wiped_set.iter().copied());
-        let all_touched_vec: Vec<AccountHash> = all_touched.into_iter().collect();
+        // All three inputs are already unique. Avoid a fourth hash table.
+        let mut all_touched_vec =
+            Vec::with_capacity(acct_updates.len() + slot_slice_refs.len() + wiped_set.len());
+        all_touched_vec.extend(acct_updates.keys().copied());
+        all_touched_vec.extend(
+            slot_slice_refs
+                .keys()
+                .filter(|&a| !acct_updates.contains_key(a))
+                .copied(),
+        );
+        all_touched_vec.extend(
+            wiped_set
+                .iter()
+                .filter(|&a| !acct_updates.contains_key(a) && !slot_slice_refs.contains_key(a))
+                .copied(),
+        );
 
         // Pre-sort & deduplicate every non-deleted contract's storage slots + pre-compute
         // `prefix_u64` / `nibble0_mask` and slot bloom bits in ONE pass!
@@ -27293,7 +27352,7 @@ impl PreIndexedBlockUpdate {
         // Sort references to the canonical 32-byte hashes. Construct paths and
         // normalize values only for the last write to each distinct slot.
         let mut raw_slot_scratch = Vec::new();
-        for (acct, sref) in slot_slice_refs {
+        for (acct, sref) in slot_slice_refs.drain() {
             if matches!(acct_updates.get(&acct), Some(None)) {
                 continue;
             }
@@ -27312,10 +27371,12 @@ impl PreIndexedBlockUpdate {
                     );
                 }
             }
-            raw_slot_scratch.sort_unstable_by_key(|&(seq, (slot, _))| (*slot, seq));
+            if !raw_slot_scratch.is_sorted_by(|a, b| a.1.0 <= b.1.0) {
+                raw_slot_scratch
+                    .sort_unstable_by(|a, b| a.1.0.cmp(&b.1.0).then_with(|| a.0.cmp(&b.0)));
+            }
             let raw_len = raw_slot_scratch.len();
             let mut sorted_muts: Vec<(NibblePath, Option<U256>)> = Vec::with_capacity(raw_len);
-            let mut sorted_slots: Vec<SlotHash> = Vec::with_capacity(raw_len);
             let mut prefix_u64: Vec<u64> = Vec::with_capacity(raw_len);
             let mut nibble0_mask: u16 = 0;
             let mut i = 0usize;
@@ -27332,10 +27393,13 @@ impl PreIndexedBlockUpdate {
                 nibble0_mask |= 1u16 << ((top >> 60) as usize);
                 prefix_u64.push(top);
                 sorted_muts.push((sp, val_opt));
-                sorted_slots.push(slot);
                 i = last + 1;
             }
-            sorted_storage.insert(acct, (sorted_muts, sorted_slots, prefix_u64, nibble0_mask));
+            sorted_storage.insert(acct, (sorted_muts, prefix_u64, nibble0_mask));
+        }
+
+        if slot_slice_refs.capacity() <= MAX_RETAINED_WORKER_SCRATCH {
+            OWNER_GROUPS.set(slot_slice_refs);
         }
 
         // Milestone 58-W4: Overlap pure-RAM `parent_rows` resolution (overlays -> `HotRowCache`
@@ -27658,11 +27722,12 @@ fn build_v2_inline_merkle_overlay(
         if is_wiped || has_slot_writes {
             telemetry.stor_total += 1;
             let sorted_muts: Vec<(NibblePath, Option<U256>)> =
-                if let Some((sorted_muts, sorted_slots, prefix_u64, nibble0_mask)) = pre_sorted_opt
+                if let Some((sorted_muts, prefix_u64, nibble0_mask)) = pre_sorted_opt
                 {
                     let mut acct_sorted_rows: Vec<(NibblePath, Option<FlatStorageRow>)> =
                         Vec::with_capacity(sorted_muts.len());
-                    for (&(sp, val_opt), &slot) in sorted_muts.iter().zip(sorted_slots.iter()) {
+                    for &(sp, val_opt) in &sorted_muts {
+                        let slot = SlotHash(sp.prefix_h256().expect("full storage slot path"));
                         let row_opt = val_opt.map(|v| FlatStorageRow {
                             storage_generation: new_gen,
                             value: v,
@@ -30051,7 +30116,7 @@ fn build_v2_inline_merkle_overlay(
             fn work_weight(&self) -> usize {
                 match self {
                     Self::Whole(w) => w.sorted_muts.len(),
-                    Self::Child(sc) => sc.mutations.len(),
+                    Self::Child(sc) => sc.mutations().len(),
                 }
             }
         }
@@ -30071,10 +30136,18 @@ fn build_v2_inline_merkle_overlay(
         // return disjoint child updates. Recombine deepest branches first.
         let mut d1_nodes: Vec<SplitBranch> = Vec::new();
         let mut d2_nodes: Vec<SplitBranch> = Vec::new();
-        let threshold = storage_plan::deep_threshold(
-            pending_mutations,
-            v2_pool.map_or(1, V2WorkerPool::total_parallelism),
-        );
+        let workers = v2_pool.map_or(1, V2WorkerPool::total_parallelism);
+        // A warm worker may otherwise walk a concentrated D=2 prefix serially.
+        // Cap the extra D=3 parents separately so small groups never fan out
+        // without bound. Preserve the bulk plan on cold reads.
+        let deep_limit = workers.saturating_mul(2);
+        let threshold = if demand_anchors && workers > 1 {
+            pending_mutations
+                .div_ceil(workers.saturating_mul(16))
+                .max(8)
+        } else {
+            storage_plan::deep_threshold(pending_mutations, workers)
+        };
         #[cfg(feature = "soundness-test-hooks")]
         let threshold = match storage_limit {
             Some(soundness::StorageLimit::DepthTwo) => usize::MAX,
@@ -30093,17 +30166,35 @@ fn build_v2_inline_merkle_overlay(
                     .as_ref()
                     .and_then(SubtreeSummary::inline_children)
             {
-                let plan = StoragePlan {
-                    acct: item.acct,
-                    generation: item.new_gen,
-                    ram: &v4_stor_ram,
-                    threshold,
-                };
                 let prior = |nib: usize| {
                     spec_bundle
                         .as_deref()
                         .and_then(|b| b.get_storage_child(item.acct, nib as u8))
                         .filter(|h| h.expected_gen == item.new_gen)
+                };
+                if demand_anchors && workers > 1 && item.sorted_muts.len() >= 2 {
+                    for sub in storage_plan::groups(&item.sorted_muts, 0) {
+                        let nib = sub[0].0.get(0) as usize;
+                        storage_plan::seed_warm_group(
+                            snap,
+                            &mut v4_stor_ram,
+                            (item.acct, item.new_gen),
+                            &inline[nib],
+                            sub,
+                            prior(nib),
+                            if d2_nodes.len() < deep_limit {
+                                threshold
+                            } else {
+                                usize::MAX
+                            },
+                        );
+                    }
+                }
+                let plan = StoragePlan {
+                    acct: item.acct,
+                    generation: item.new_gen,
+                    ram: &v4_stor_ram,
+                    threshold,
                 };
                 // Keep a single ordinary task on the zero-copy Whole path.
                 let bounds = item.sorted_muts.first().zip(item.sorted_muts.last());
@@ -30122,7 +30213,8 @@ fn build_v2_inline_merkle_overlay(
                     let c_idx = split_accums.len();
                     let mut children = Box::new(inline.clone());
                     let mut hit_anchors: AnchorDeltaVec = Vec::new();
-                    for sub in storage_plan::groups(&item.sorted_muts, 0) {
+                    let writes = Arc::new(item.sorted_muts);
+                    for (r1, sub) in storage_plan::indexed_groups(&writes, 0, 0) {
                         let nib = sub[0].0.get(0) as usize;
                         let cached = prior(nib);
                         if let Some(hit) = cached.filter(|h| h.sorted_sub_muts == sub) {
@@ -30175,7 +30267,7 @@ fn build_v2_inline_merkle_overlay(
                             });
                             telemetry.stor_d2_hits += hits.count_ones() as usize;
                             let d1_idx = d1_nodes.len();
-                            for group in storage_plan::groups(sub, 1) {
+                            for (r2, group) in storage_plan::indexed_groups(sub, 1, r1.start) {
                                 let nib2 = group[0].0.get(1) as usize;
                                 if hits & (1 << nib2) != 0 {
                                     continue;
@@ -30185,13 +30277,23 @@ fn build_v2_inline_merkle_overlay(
                                         group.iter().map(|&(p, _)| (item.acct, item.new_gen, p)),
                                     );
                                 }
-                                if let Some(d3) = plan.d3(&d2[nib2], group) {
+                                if d2_nodes.len() < deep_limit
+                                    && let Some(d3) = plan.d3(&d2[nib2], group)
+                                {
                                     let d2_idx = d2_nodes.len();
-                                    for part in storage_plan::groups(group, 2) {
+                                    for (r3, part) in
+                                        storage_plan::indexed_groups(group, 2, r2.start)
+                                    {
                                         let nib3 = part[0].0.get(2) as usize;
                                         flat_tasks.push(FlatStorageTask::Child(Box::new(
                                             StorageChild::new(
-                                                d2_idx, item.acct, item.new_gen, 3, &d3[nib3], part,
+                                                d2_idx,
+                                                item.acct,
+                                                item.new_gen,
+                                                3,
+                                                &d3[nib3],
+                                                &writes,
+                                                r3,
                                             ),
                                         )));
                                     }
@@ -30204,7 +30306,13 @@ fn build_v2_inline_merkle_overlay(
                                 } else {
                                     flat_tasks.push(FlatStorageTask::Child(Box::new(
                                         StorageChild::new(
-                                            d1_idx, item.acct, item.new_gen, 2, &d2[nib2], group,
+                                            d1_idx,
+                                            item.acct,
+                                            item.new_gen,
+                                            2,
+                                            &d2[nib2],
+                                            &writes,
+                                            r2,
                                         ),
                                     )));
                                 }
@@ -30221,7 +30329,13 @@ fn build_v2_inline_merkle_overlay(
                                 );
                             }
                             flat_tasks.push(FlatStorageTask::Child(Box::new(StorageChild::new(
-                                c_idx, item.acct, item.new_gen, 1, &children[nib], sub,
+                                c_idx,
+                                item.acct,
+                                item.new_gen,
+                                1,
+                                &children[nib],
+                                &writes,
+                                r1,
                             ))));
                         }
                     }
@@ -30546,7 +30660,7 @@ fn build_v2_inline_merkle_overlay(
                         sc.prefix,
                         sc.known.as_ref().map(Some),
                         sc.colocated,
-                        &sc.mutations,
+                        sc.mutations(),
                         pref_ref,
                         coloc_refs,
                         &mut anchors,
@@ -32691,8 +32805,13 @@ mod pr2_audit_regression_tests {
         let live = db.begin_read(At::Head).unwrap();
         let scratch = L3Scratch::default();
         let historical = index_l3_overrides(&old, Some(Arc::clone(&scratch)));
+        let seed = index_l3_overrides(&old, Some(Arc::clone(&scratch)));
+        let seed_ptr = seed.positions.as_ptr();
+        drop(seed);
         let deleted = index_l3_overrides(&live, Some(Arc::clone(&scratch)));
-        assert!(scratch.lock().unwrap().is_empty());
+        assert_eq!(deleted.positions.as_ptr(), seed_ptr);
+        assert_eq!(deleted.indexed.len(), live.overlays().len());
+        assert!(scratch.lock().unwrap().positions.is_empty());
         assert!(matches!(
             historical.get(&key),
             Some(SubtreeSummary::SingleLeaf { .. })
@@ -32706,7 +32825,7 @@ mod pr2_audit_regression_tests {
         let ptr = deleted.positions.as_ptr();
         drop(deleted);
         let unused = (key + 1) % L3Overrides::BUCKETS;
-        scratch.lock().unwrap()[unused] = usize::MAX;
+        scratch.lock().unwrap().positions[unused] = usize::MAX;
         let replacement = index_l3_overrides(&db.begin_read(At::Head).unwrap(), Some(scratch));
         assert_eq!(ptr, replacement.positions.as_ptr());
         assert_eq!(replacement.get(&unused), None);
@@ -32735,10 +32854,11 @@ mod pr2_audit_regression_tests {
             wiped_storages: vec![],
         };
         let index = PreIndexedBlockUpdate::build(&update);
-        let (edits, slots, _, _) = &index.sorted_storage[&owner];
+        let (edits, _, _) = &index.sorted_storage[&owner];
         assert_eq!(edits.len(), 2);
-        assert!(slots[0] < slots[1]);
-        for (&slot, &(path, val)) in slots.iter().zip(edits) {
+        let mut slots = [a, b];
+        slots.sort();
+        for (slot, &(path, val)) in slots.into_iter().zip(edits) {
             assert_eq!(path, NibblePath::from_h256(&slot.0));
             assert_eq!(val, (slot == b).then_some(U256::MAX));
         }

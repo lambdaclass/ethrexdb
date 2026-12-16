@@ -5,6 +5,7 @@ use super::{
     AccountHash, AnchorDeltaVec, CompactAnchorPrefix, NibblePath, PrefetchedStorageAnchors,
     SpeculativeStorageChildEntry, SubtreeSummary, U256,
 };
+use std::{ops::Range, sync::Arc};
 
 type Mutation = (NibblePath, Option<U256>);
 
@@ -22,26 +23,33 @@ pub(super) struct StorageChild {
     pub prefix: NibblePath,
     pub known: Option<SubtreeSummary>,
     pub colocated: bool,
-    pub mutations: Vec<Mutation>,
+    mutations: Arc<Vec<Mutation>>,
+    range: Range<usize>,
 }
 
 impl StorageChild {
+    pub fn mutations(&self) -> &[Mutation] {
+        &self.mutations[self.range.clone()]
+    }
+
     pub fn new(
         parent: usize,
         acct: AccountHash,
         generation: u64,
         depth: usize,
         child: &SubtreeSummary,
-        mutations: &[Mutation],
+        mutations: &Arc<Vec<Mutation>>,
+        range: Range<usize>,
     ) -> Self {
         Self {
             parent,
             acct,
             generation,
-            prefix: mutations[0].0.slice(0, depth),
+            prefix: mutations[range.start].0.slice(0, depth),
             known: (!child.is_split()).then(|| child.clone()),
             colocated: child.is_colocated_split(),
-            mutations: mutations.to_vec(),
+            mutations: Arc::clone(mutations),
+            range,
         }
     }
 }
@@ -54,6 +62,78 @@ pub(super) fn deep_threshold(mutations: usize, workers: usize) -> usize {
         return usize::MAX;
     }
     mutations.div_ceil(workers.saturating_mul(2)).max(32)
+}
+
+/// The warm plan skips the bulk anchor wave. Recover only the interior
+/// branches needed to partition work, without issuing I/O on the coordinator.
+/// A wipe, tombstone or generation mismatch must never fall through to disk.
+fn warm_branch(
+    snap: &super::ReadSnapshot,
+    acct: AccountHash,
+    generation: u64,
+    child: &SubtreeSummary,
+    prefix: CompactAnchorPrefix,
+) -> Option<SubtreeSummary> {
+    if !child.is_split() || child.is_colocated_split() {
+        return None;
+    }
+    let found = match super::lookup_storage_anchor_in_overlays_with_bloom(
+        snap.overlays(),
+        snap.published.bloom.as_deref(),
+        acct,
+        prefix,
+    ) {
+        super::OverlayHit::Resolved(v) => v,
+        super::OverlayHit::Fallthrough => {
+            super::snap_deep_cache(snap).and_then(|cache| cache.get_storage_compact(acct, prefix))
+        }
+    };
+    if let Some((g, summary)) = found
+        && g == generation
+        && summary.inline_children().is_some()
+    {
+        return Some(summary);
+    }
+    None
+}
+
+/// Resolve a single changed D=1 group before dispatch. An exact speculative
+/// hit needs no extra branch, and deeper prefixes must span multiple children.
+pub(super) fn seed_warm_group(
+    snap: &super::ReadSnapshot,
+    ram: &mut PrefetchedStorageAnchors,
+    owner: (AccountHash, u64),
+    child: &SubtreeSummary,
+    sub: &[Mutation],
+    cached: Option<&SpeculativeStorageChildEntry>,
+    threshold: usize,
+) {
+    if sub.len() < 2
+        || (sub.len() < 8 && cached.is_none())
+        || cached.is_some_and(|h| h.sorted_sub_muts == sub)
+    {
+        return;
+    }
+    let (acct, generation) = owner;
+    let cp = CompactAnchorPrefix::from_path_prefix(&sub[0].0, 1);
+    let Some(summary) = warm_branch(snap, acct, generation, child, cp) else {
+        return;
+    };
+    if sub.len() >= threshold
+        && let Some(children) = summary.inline_children()
+    {
+        for group in groups(sub, 1) {
+            if group.len() < threshold || group[0].0.get(2) == group[group.len() - 1].0.get(2) {
+                continue;
+            }
+            let nib = group[0].0.get(1) as usize;
+            let prefix = CompactAnchorPrefix::from_path_prefix(&group[0].0, 2);
+            if let Some(branch) = warm_branch(snap, acct, generation, &children[nib], prefix) {
+                ram.insert((acct, prefix), Some((generation, branch)));
+            }
+        }
+    }
+    ram.insert((acct, cp), Some((generation, summary)));
 }
 
 pub(super) struct StoragePlan<'a> {
@@ -153,6 +233,20 @@ impl<'a> StoragePlan<'a> {
 
 pub(super) fn groups(sub: &[Mutation], depth: usize) -> impl Iterator<Item = &[Mutation]> {
     sub.chunk_by(move |a, b| a.0.get(depth) == b.0.get(depth))
+}
+
+/// Preserve absolute offsets even for subgroups satisfied by speculation.
+/// Child tasks share the original allocation until the last worker finishes.
+pub(super) fn indexed_groups(
+    sub: &[Mutation],
+    depth: usize,
+    mut start: usize,
+) -> impl Iterator<Item = (Range<usize>, &[Mutation])> {
+    groups(sub, depth).map(move |chunk| {
+        let first = start;
+        start += chunk.len();
+        (first..start, chunk)
+    })
 }
 
 #[cfg(test)]

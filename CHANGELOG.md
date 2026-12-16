@@ -21,9 +21,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- [Warm Merkle workers](./docs/merkle-workers.md) can split cached contract branches without a bulk prefetch. Tasks share the sorted writes, the indexer reuses scratch space, and a pinned overlay index can extend an unchanged sequence of layers. Buffered pools with at least ten workers shorten their wait for promoted work after a warm streak.
 - [Merkle replay](./docs/merkle-drain.md) compares the updated commit path with `8b5fddc` and RocksDB. Buffered sessions use read latency to skip redundant leaf prefetch and fetch v6 trie summaries on demand. Sessions index pinned summaries, sort references to slot writes and batch independent parent hashes in bounded scratch space.
 - A 1 GiB automatic cache budget now includes 48 MiB for storage buckets and 16 MiB for account buckets. The total configured budget stays the same.
-- Full verification schedules larger partitions first. Up to 16 workers scan the tree and four additional workers can hash one large contract when CPUs are available. Roots that can split a contract across subtrees retain ordered verification.
+- Full verification schedules larger partitions first. Up to 24 workers scan disjoint account subtrees and four additional workers can hash one large contract when CPUs are available. Bounded batches accelerate account and storage hashing. Oversized groups fall back to streaming. Roots that can split a contract across subtrees retain ordered verification.
 - Format v6 compacts newly split branch entries in place when building Merkle anchors. [Local paired results](./docs/merkle-skew.md#in-place-branch-compaction) show a small effect.
 - Snapshot filter builds stop scanning or solving when the catch-up journal overflows. The active filter stays in place.
 - The worker cap and hot subtree budget now use [per-database configuration](./docs/live-reads.md#cache-and-worker-settings). For struct literals, replace `hot_subtree_cache_env_override` with `auto_hot_subtree_cache`. The environment parsing helpers on `HotStorageBucketCache` have been removed.

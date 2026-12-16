@@ -732,21 +732,29 @@ impl LeafDirectory {
 
     #[inline]
     pub fn record_hit(&self) {
+        #[cfg(feature = "storage-read-trace")]
+        crate::db::read_trace::directory(1, 0);
         self.hits.inc();
     }
 
     #[inline]
     pub fn record_hits(&self, n: u64) {
+        #[cfg(feature = "storage-read-trace")]
+        crate::db::read_trace::directory(n, 0);
         self.hits.add(n);
     }
 
     #[inline]
     pub fn record_fallback(&self) {
+        #[cfg(feature = "storage-read-trace")]
+        crate::db::read_trace::directory(0, 1);
         self.fallbacks.inc();
     }
 
     #[inline]
     pub fn record_fallbacks(&self, n: u64) {
+        #[cfg(feature = "storage-read-trace")]
+        crate::db::read_trace::directory(0, n);
         self.fallbacks.add(n);
     }
 

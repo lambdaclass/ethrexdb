@@ -7,6 +7,8 @@ description = "Ethereum-native 4 KiB CoW + Linux io_uring O_DIRECT live-state da
 license = "MIT OR Apache-2.0"
 
 [features]
+# Diagnostic replays only. Logs synchronous storage lookups taking >=120 us.
+storage-read-trace = []
 # Opt-in zero-production-overhead deterministic rendezvous hooks for `soundness/` tests only.
 soundness-test-hooks = []
 

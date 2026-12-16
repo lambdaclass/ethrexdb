@@ -520,6 +520,8 @@ impl FaultInjectingMemoryStore {
 
 impl PageStore for FaultInjectingMemoryStore {
     fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
+        #[cfg(feature = "storage-read-trace")]
+        crate::db::read_trace::batch(ids.len());
         self.telemetry.read_calls.inc();
         self.telemetry.read_pages_requested.add(ids.len() as u64);
 

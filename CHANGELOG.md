@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- [Parallel POSIX batch reads, live filter rebuilds and replay diagnostics](./docs/live-reads.md). The new `Database::build_storage_filter_l3_hot_from_snapshot` accepts a worker limit and a cancellation flag. Callers matching every `DbError` variant need to handle `StorageFilterCancelled`.
+- The optional `storage-read-trace` feature reports slow storage queries. `ETHREXDB_M28_TELEMETRY=1` now breaks down the Merkle drain. Shards send their results before releasing staging maps.
+
 - [Dependency-driven Merkle hashing](./docs/merkle-skew.md#dependency-driven-state-hashing) is available for v6 replay with `ETHREXDB_DEPENDENCY_MERKLE=1`. Eligible account buckets run on the worker completing their final storage root. The default scheduler, file format and receipt fields are unchanged.
 - A [standalone LEVM experiment](./experiments/reuse/README.md) checks overlapping reads and partial computation reuse on a fixed contract. It requires a sibling Ethrex checkout and adds no runtime dependencies to EthrexDB.
 - The [prepared reads example](./docs/prepared-reads.md#overlap-experiment) accepts `--pipeline` to compare direct, bulk, sequential and overlapping reads. The [performance roadmap](./ROADMAP.md#performance-priorities-for-full-nodes) covers Mainnet replay and dependent Merkle hashing. Database behavior is unchanged.

@@ -1235,6 +1235,29 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    // Exercise V3 even on V4 hosts, where runtime dispatch would skip it.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn explicit_avx2_and_avx512_batches_match_scalar() {
+        let inputs: Vec<_> = [0, 1, 31, 32, 55, 64, 135, 136, 137, 271, 272, 517]
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| vec![i as u8; n])
+            .collect();
+        let inputs: Vec<_> = inputs.iter().map(Vec::as_slice).collect();
+        let expected: Vec<_> = inputs.iter().map(|m| keccak256_scalar(m)).collect();
+        let mut out = vec![H256([0; 32]); inputs.len()];
+        if let Some(v3) = pulp::x86::V3::try_new() {
+            avx2::hash_batch_v3(v3, &inputs, &mut out);
+            assert_eq!(out, expected);
+        }
+        if let Some(v4) = pulp::x86::V4::try_new() {
+            out.fill(H256([0; 32]));
+            avx512::hash_batch_v4(v4, &inputs, &mut out);
+            assert_eq!(out, expected);
+        }
+    }
+
     #[test]
     fn keccak256_batch_bit_identical_0_to_32_and_small_batch_speedup() {
         // 0. Exhaustive single-input bit-identity for every length 0..=600 against `tiny_keccak`.

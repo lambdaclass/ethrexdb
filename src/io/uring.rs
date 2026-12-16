@@ -1202,6 +1202,8 @@ impl IoUringDirectStore {
         ids: &[PageId],
         mut on_page: impl FnMut(usize, Result<Arc<AlignedPage>, IoError>),
     ) -> Result<(), IoError> {
+        #[cfg(feature = "storage-read-trace")]
+        crate::db::read_trace::batch(ids.len());
         self.telemetry.read_calls.inc();
         self.telemetry.read_pages_requested.add(ids.len() as u64);
 

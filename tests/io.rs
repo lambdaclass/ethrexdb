@@ -222,3 +222,43 @@ fn linux_io_uring_direct_256_pages_in_single_enter_and_cross_backend_reopen() {
     assert_eq!(snap.storage(a, s).unwrap(), Some(U256::from_u64(999_999)));
     assert!(db_uring.audit_allocator().is_ok());
 }
+
+#[test]
+fn posix_concurrent_streams_preserve_indices_errors_and_telemetry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stream.db");
+    let store = Arc::new(PosixFileStore::create_new(&path).unwrap());
+    run_backend_logical_suite(store.clone());
+    store.reset_stats();
+
+    let mut ids: Vec<_> = (0..127).map(|i| (i * 7) % 16).collect();
+    ids.insert(1, 999);
+    ids.push(u64::MAX);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for n in [0, 1, 3, 4, ids.len()] {
+                    let mut seen = vec![false; n];
+                    let caller = std::thread::current().id();
+                    store.read_pages_streaming(&ids[..n], &mut |i, result| {
+                        assert_eq!(std::thread::current().id(), caller);
+                        assert!(!std::mem::replace(&mut seen[i], true));
+                        match ids[i] {
+                            999 => assert!(matches!(result, Err(IoError::UnexpectedEof { page_id: 999, .. }))),
+                            u64::MAX => assert!(matches!(result, Err(IoError::OffsetOverflow(u64::MAX)))),
+                            id => assert_eq!(&result.unwrap().0[..8], &id.to_le_bytes()),
+                        }
+                    }).unwrap();
+                    assert!(seen.into_iter().all(|v| v));
+                }
+            });
+        }
+    });
+    let stats = store.stats();
+    assert_eq!(stats.read_calls, 8 * 5);
+    assert_eq!(stats.read_pages_requested, 8 * (8 + 129));
+    assert_eq!(stats.read_pages_completed, 8 * (6 + 127));
+    assert_eq!(stats.read_bytes, stats.read_pages_completed * PAGE_SIZE as u64);
+    drop(store);
+    PosixFileStore::open(path).unwrap();
+}

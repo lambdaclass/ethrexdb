@@ -4,14 +4,14 @@ use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::Instant;
 
 use arc_swap::ArcSwapOption;
-use rustix::fs::{FlockOperation, flock};
 #[cfg(target_os = "linux")]
 use rustix::fs::{FallocateFlags, fallocate};
+use rustix::fs::{FlockOperation, flock};
 
 use crate::cache::PageFramePool;
 
@@ -23,7 +23,7 @@ use crate::page::{AlignedPage, PAGE_SIZE, PageId};
 
 /// Portable POSIX positional-I/O backend using `pread`/`pwrite` and exclusive `flock`.
 pub struct PosixFileStore {
-    file: File,
+    file: Arc<File>,
     path: PathBuf,
     instance_id: u64,
     logical_len: AtomicU64,
@@ -46,7 +46,7 @@ impl PosixFileStore {
         lock_exclusive(&file)?;
         sync_parent_dir(path)?;
         Ok(Self {
-            file,
+            file: Arc::new(file),
             path: path.to_path_buf(),
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(0),
@@ -78,7 +78,7 @@ impl PosixFileStore {
             return Err(err);
         }
         Ok(Self {
-            file,
+            file: Arc::new(file),
             path: final_path,
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(0),
@@ -110,7 +110,7 @@ impl PosixFileStore {
             .open(&tmp_path)?;
         lock_exclusive(&file)?;
         let store = Self {
-            file,
+            file: Arc::new(file),
             path: path.to_path_buf(),
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(0),
@@ -136,7 +136,7 @@ impl PosixFileStore {
         lock_exclusive(&file)?;
         let cur_len = file.metadata()?.len();
         Ok(Self {
-            file,
+            file: Arc::new(file),
             path: path.to_path_buf(),
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(cur_len),
@@ -154,7 +154,7 @@ impl PosixFileStore {
         let file = OpenOptions::new().read(true).open(path)?;
         let cur_len = file.metadata()?.len();
         Ok(Self {
-            file,
+            file: Arc::new(file),
             path: path.to_path_buf(),
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(cur_len),
@@ -253,61 +253,203 @@ pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), IoError> {
     Ok(())
 }
 
-impl PageStore for PosixFileStore {
-    fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
+thread_local! {
+    static INLINE_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Only for dedicated, short-lived background scan threads.
+pub(crate) fn use_inline_reads_for_background_worker() {
+    INLINE_READS.set(true);
+}
+
+type PageResult = Result<Arc<AlignedPage>, IoError>;
+const READ_WORKERS: usize = 12;
+const READ_WINDOW: usize = 2 * READ_WORKERS;
+
+struct ReadJob {
+    file: Arc<File>,
+    pool: Option<Arc<PageFramePool>>,
+    id: PageId,
+    index: usize,
+    reply: mpsc::Sender<(usize, PageResult)>,
+}
+
+// Share one bounded pool across concurrent callers and stores. Workers never run
+// callbacks or wait for the caller to consume a completion. Each caller keeps at
+// most READ_WINDOW requests outstanding, including unread completions.
+static READ_QUEUE: LazyLock<Option<mpsc::SyncSender<ReadJob>>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::sync_channel::<ReadJob>(READ_WINDOW);
+    let rx = Arc::new(Mutex::new(rx));
+    for i in 0..READ_WORKERS {
+        let rx = Arc::clone(&rx);
+        let worker = std::thread::Builder::new()
+            .name(format!("edb-pread-{i}"))
+            .spawn(move || {
+                loop {
+                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(ReadJob {
+                        file,
+                        pool,
+                        id,
+                        index,
+                        reply,
+                    }) = job
+                    else {
+                        return;
+                    };
+                    let result = read_page(&file, pool.as_deref(), id);
+                    // A caller may close and immediately reopen this flock'ed store.
+                    drop(file);
+                    let _ = reply.send((index, result));
+                }
+            });
+        if worker.is_err() {
+            return (i > 0).then_some(tx);
+        }
+    }
+    Some(tx)
+});
+
+fn read_page(file: &File, pool: Option<&PageFramePool>, id: PageId) -> PageResult {
+    let offset = page_offset(id)?;
+    let mut buf = pool
+        .and_then(PageFramePool::pop)
+        .unwrap_or_else(|| Arc::new(AlignedPage::zeroed()));
+    let slice = Arc::get_mut(&mut buf).expect("unique newly allocated page");
+    let mut done = 0;
+    while done < PAGE_SIZE {
+        let error = match file.read_at(&mut slice.0[done..], offset + done as u64) {
+            Ok(0) => IoError::UnexpectedEof {
+                page_id: id,
+                got: done,
+            },
+            Ok(n) => {
+                done += n;
+                continue;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => IoError::Os(e),
+        };
+        if let Some(pool) = pool {
+            pool.push(buf);
+        }
+        return Err(error);
+    }
+    Ok(buf)
+}
+
+// Consume a warm prefix without paying a worker handoff on every cache hit.
+// Unsupported filesystems, short reads and all errors go through normal pread.
+#[cfg(target_os = "linux")]
+fn cached_page(file: &File, pool: Option<&PageFramePool>, id: PageId) -> Option<Arc<AlignedPage>> {
+    use rustix::io::{ReadWriteFlags, preadv2};
+    let offset = page_offset(id).ok()?;
+    let mut buf = pool
+        .and_then(PageFramePool::pop)
+        .unwrap_or_else(|| Arc::new(AlignedPage::zeroed()));
+    let slice = Arc::get_mut(&mut buf).expect("unique newly allocated page");
+    let mut iov = [std::io::IoSliceMut::new(&mut slice.0)];
+    if matches!(
+        preadv2(file, &mut iov, offset, ReadWriteFlags::NOWAIT),
+        Ok(PAGE_SIZE)
+    ) {
+        Some(buf)
+    } else {
+        if let Some(pool) = pool {
+            pool.push(buf);
+        }
+        None
+    }
+}
+
+impl PosixFileStore {
+    fn read_batch(
+        &self,
+        ids: &[PageId],
+        mut deliver: impl FnMut(usize, PageResult),
+    ) -> Result<(), IoError> {
+        #[cfg(feature = "storage-read-trace")]
+        crate::db::read_trace::batch(ids.len());
         self.telemetry.read_calls.inc();
         self.telemetry.read_pages_requested.add(ids.len() as u64);
-
-        let frame_pool_guard = self.frame_pool.load();
-        let frame_pool = frame_pool_guard.as_deref();
-
-        let mut outcomes = Vec::with_capacity(ids.len());
-        for &id in ids {
-            let offset = match page_offset(id) {
-                Ok(off) => off,
-                Err(e) => {
-                    outcomes.push(Err(e));
-                    continue;
-                }
-            };
-            let mut buf = frame_pool
-                .and_then(|p| p.pop())
-                .unwrap_or_else(|| Arc::new(AlignedPage::zeroed()));
-            let slice = Arc::get_mut(&mut buf).expect("unique newly allocated page");
-            let mut done = 0usize;
-            let mut outcome = Ok(());
-            while done < PAGE_SIZE {
-                match self.file.read_at(&mut slice.0[done..], offset + done as u64) {
-                    Ok(0) => {
-                        outcome = Err(IoError::UnexpectedEof {
-                            page_id: id,
-                            got: done,
-                        });
-                        break;
-                    }
-                    Ok(n) => done += n,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        outcome = Err(IoError::Os(e));
-                        break;
-                    }
-                }
+        let pool = self.frame_pool.load();
+        let mut complete = |i, result: PageResult| {
+            if result.is_ok() {
+                self.telemetry.read_pages_completed.inc();
+                self.telemetry.read_bytes.add(PAGE_SIZE as u64);
             }
-            match outcome {
-                Ok(()) => {
-                    self.telemetry.read_pages_completed.inc();
-                    self.telemetry.read_bytes.add(PAGE_SIZE as u64);
-                    outcomes.push(Ok(buf));
+            deliver(i, result);
+        };
+        #[cfg(target_os = "linux")]
+        let start = if ids.len() >= 4 && !INLINE_READS.get() {
+            let mut i = 0;
+            while i < ids.len()
+                && let Some(page) = cached_page(&self.file, pool.as_deref(), ids[i])
+            {
+                complete(i, Ok(page));
+                i += 1;
+            }
+            i
+        } else {
+            0
+        };
+        #[cfg(not(target_os = "linux"))]
+        let start = 0;
+
+        if ids.len() - start >= 4
+            && !INLINE_READS.get()
+            && let Some(queue) = READ_QUEUE.as_ref()
+        {
+            let (reply, results) = mpsc::channel();
+            let mut next = start;
+            for received in start..ids.len() {
+                while next < ids.len() && next - received < READ_WINDOW {
+                    let job = ReadJob {
+                        file: Arc::clone(&self.file),
+                        pool: pool.as_ref().cloned(),
+                        id: ids[next],
+                        index: next,
+                        reply: reply.clone(),
+                    };
+                    queue
+                        .send(job)
+                        .map_err(|_| std::io::Error::other("POSIX read pool stopped"))?;
+                    next += 1;
                 }
-                Err(e) => {
-                    if let Some(pool) = frame_pool {
-                        pool.push(buf);
-                    }
-                    outcomes.push(Err(e));
-                }
+                let (index, result) = results
+                    .recv()
+                    .map_err(|_| std::io::Error::other("POSIX read worker stopped"))?;
+                complete(index, result);
+            }
+        } else {
+            for (index, &id) in ids.iter().enumerate().skip(start) {
+                complete(index, read_page(&self.file, pool.as_deref(), id));
             }
         }
+        Ok(())
+    }
+}
+
+impl PageStore for PosixFileStore {
+    fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
+        let mut outcomes = Vec::with_capacity(ids.len());
+        if ids.len() < 4 {
+            self.read_batch(ids, |_, result| outcomes.push(result))?;
+        } else {
+            outcomes.resize_with(ids.len(), || {
+                Err(IoError::UnexpectedEof { page_id: 0, got: 0 })
+            });
+            self.read_batch(ids, |index, result| outcomes[index] = result)?;
+        }
         Ok(ReadBatch { outcomes })
+    }
+
+    fn read_pages_streaming(
+        &self,
+        ids: &[PageId],
+        on_page: &mut dyn FnMut(usize, PageResult),
+    ) -> Result<(), IoError> {
+        self.read_batch(ids, on_page)
     }
 
     fn write_pages(&self, pages: &[WritePage<'_>]) -> Result<(), IoError> {
@@ -319,10 +461,7 @@ impl PageStore for PosixFileStore {
             let offset = page_offset(wp.id)?;
             let mut done = 0usize;
             while done < PAGE_SIZE {
-                match self
-                    .file
-                    .write_at(&wp.data.0[done..], offset + done as u64)
-                {
+                match self.file.write_at(&wp.data.0[done..], offset + done as u64) {
                     Ok(0) => {
                         return Err(IoError::ShortWrite {
                             page_id: wp.id,
@@ -402,7 +541,7 @@ impl PageStore for PosixFileStore {
 
     #[cfg(target_os = "linux")]
     fn advise_dontneed(&self) -> Result<(), IoError> {
-        rustix::fs::fadvise(&self.file, 0, None, rustix::fs::Advice::DontNeed)
+        rustix::fs::fadvise(self.file.as_ref(), 0, None, rustix::fs::Advice::DontNeed)
             .map_err(|e| IoError::Os(std::io::Error::from(e)))
     }
 

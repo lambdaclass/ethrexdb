@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
 mod branch;
+mod filter_build;
+#[cfg(feature = "storage-read-trace")]
+pub(crate) mod read_trace;
+use filter_build::{FilterBuild, FilterDelta};
 #[cfg(feature = "soundness-test-hooks")]
 mod soundness;
 mod state_plan;
@@ -116,6 +120,8 @@ pub enum DbError {
     LeafDir(#[from] LeafDirError),
     #[error("storage filter build error: {0}")]
     StorageFilter(String),
+    #[error("storage filter build cancelled")]
+    StorageFilterCancelled,
     #[error("database file already initialized")]
     AlreadyInitialized,
     #[error("no valid root page found on open")]
@@ -174,7 +180,8 @@ pub struct V2SessionTelemetry {
     pub spec_promoted: u64,
     /// Speculative jobs skipped because a newer tx superseded the same account/prefix sequence.
     pub spec_superseded: u64,
-    /// Microseconds spent cooperatively draining in-flight + promoted workers on `finish()`.
+    /// Elapsed time from finish entry through queue cleanup. Includes promotion,
+    /// pre-indexing and shard replies, which can overlap worker execution.
     pub cvar_us: u64,
     /// Wall-clock microseconds resolving missed parent `FlatAccountRow`s in `finish()`.
     pub parent_us: u64,
@@ -648,6 +655,9 @@ impl Config {
     }
 }
 
+#[cfg(feature = "soundness-test-hooks")]
+type LidxCaptureHook = Arc<dyn Fn((u64, u64, PageRef, u64, usize, usize)) + Send + Sync>;
+
 struct CheckpointState {
     db_uuid: [u8; 16],
     genesis_hash: H256,
@@ -655,6 +665,7 @@ struct CheckpointState {
     valid_slot_gens: [Option<u64>; 2],
     valid_slot_next_ids: [Option<u64>; 2],
     live_versions: Vec<Weak<DiskVersion>>,
+    filter_build: Weak<Mutex<FilterDelta>>,
     tainted: bool,
     last_metrics: MutationMetrics,
     total_checkpoints: u64,
@@ -1935,8 +1946,7 @@ struct DbInner {
     #[cfg(feature = "soundness-test-hooks")]
     soundness_pre_ckpt_capture_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(feature = "soundness-test-hooks")]
-    soundness_post_precompute_lidx_hook:
-        Mutex<Option<Arc<dyn Fn((u64, u64, PageRef, u64, usize, usize)) + Send + Sync>>>,
+    soundness_post_precompute_lidx_hook: Mutex<Option<LidxCaptureHook>>,
 }
 
 /// Fire-and-forget message waking the `spawned` background checkpoint & compaction actor.
@@ -2753,13 +2763,20 @@ impl DbInner {
         // CkptStep1UpdateFilter (`StorageFilterAndWipeCoherence.tla`): monotonically insert all
         // newly-written durable slots and release-publish `new_gen` BEFORE advancing `HotRowCache`
         // seqlock, hot mini-bucket caches, or publishing `new_disk`.
-        if let Some(ref filter) = **self.storage_filter.load() {
-            let written_slots = sealed_overlays.iter().flat_map(|ov| {
+        let written_slots = || {
+            sealed_overlays.iter().flat_map(|ov| {
                 ov.storage_slots
                     .iter()
                     .filter_map(|(&(acct, slot), v)| v.is_some().then_some((acct, slot)))
-            });
-            filter.insert_batch_and_advance(new_gen, written_slots);
+            })
+        };
+        if let Some(ref filter) = **self.storage_filter.load() {
+            filter.insert_batch_and_advance(new_gen, written_slots());
+        }
+        // Deletes and wipes only introduce harmless false positives. Every
+        // surviving insertion must be visible to the builder before publication.
+        if let Some(delta) = ckpt.filter_build.upgrade() {
+            delta.lock().unwrap().record(written_slots());
         }
 
         // CkptStep2BeginSeqlock (`StorageFilterAndWipeCoherence.tla`): advance the hot-row &
@@ -3859,6 +3876,7 @@ impl Database {
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
             live_versions,
+            filter_build: Weak::new(),
             tainted: false,
             last_metrics: built.metrics,
             total_checkpoints: 0,
@@ -3945,6 +3963,7 @@ impl Database {
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
             live_versions,
+            filter_build: Weak::new(),
             tainted: false,
             last_metrics: built.metrics,
             total_checkpoints: 0,
@@ -4032,6 +4051,7 @@ impl Database {
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
             live_versions,
+            filter_build: Weak::new(),
             tainted: false,
             last_metrics: built.metrics,
             total_checkpoints: 0,
@@ -4158,6 +4178,7 @@ impl Database {
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
             live_versions,
+            filter_build: Weak::new(),
             tainted: false,
             last_metrics: MutationMetrics {
                 dirty_pages: built_flat.metrics.dirty_pages + built_merkle.metrics.dirty_pages,
@@ -4785,6 +4806,7 @@ impl Database {
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
             live_versions,
+            filter_build: Weak::new(),
             tainted: false,
             last_metrics: MutationMetrics {
                 dirty_pages: built.stats.leaf_pages + built.stats.branch_pages,
@@ -4974,6 +4996,7 @@ impl Database {
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
             live_versions,
+            filter_build: Weak::new(),
             tainted: false,
             last_metrics: MutationMetrics {
                 dirty_pages: built.stats.leaf_pages + built.stats.branch_pages,
@@ -5131,6 +5154,7 @@ impl Database {
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
             live_versions,
+            filter_build: Weak::new(),
             tainted: false,
             last_metrics: MutationMetrics {
                 dirty_pages: built.stats.leaf_pages + built.stats.branch_pages,
@@ -5263,6 +5287,7 @@ impl Database {
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
             live_versions,
+            filter_build: Weak::new(),
             tainted: false,
             last_metrics: MutationMetrics {
                 dirty_pages: built.stats.total_pages,
@@ -5504,6 +5529,7 @@ impl Database {
             valid_slot_gens,
             valid_slot_next_ids,
             live_versions,
+            filter_build: Weak::new(),
             tainted: false,
             last_metrics: MutationMetrics::default(),
             total_checkpoints: 0,
@@ -6108,6 +6134,7 @@ impl Database {
             r,
             shard_count,
             covered_owners.as_ref(),
+            FilterBuild::OFFLINE,
         ) {
             Ok(ok) => ok,
             Err(DbError::StorageFilter(_)) => build_ribbon_filter_parallel(
@@ -6118,6 +6145,7 @@ impl Database {
                 r,
                 shard_count,
                 covered_owners.as_ref(),
+                FilterBuild::OFFLINE,
             )?,
             Err(e) => return Err(e),
         };
@@ -6153,7 +6181,26 @@ impl Database {
     ) -> Result<StorageFilterStats> {
         let ckpt = self.inner.checkpoint_lock.lock().unwrap();
         let disk = Arc::clone(&self.inner.ring.load().disk);
-        let db_uuid = ckpt.db_uuid;
+        let filter = self.build_hot_ribbon(
+            &disk, max_budget_bytes, fingerprint_bits, FilterBuild::OFFLINE,
+        )?;
+        let stats = filter.stats();
+        self.inner
+            .storage_filter
+            .store(Arc::new(Some(Arc::new(filter))));
+        drop(ckpt);
+        Ok(stats)
+    }
+
+    fn build_hot_ribbon(
+        &self,
+        disk: &DiskVersion,
+        max_budget_bytes: usize,
+        fingerprint_bits: u8,
+        control: FilterBuild<'_>,
+    ) -> Result<StorageSlotFilter> {
+        control.check()?;
+        let db_uuid = self.inner.db_uuid;
         let store = self.inner.store.as_ref();
         let (subtrees, is_fanout) =
             tree::collect_root_subtrees(disk.physical_root, disk.next_id, store)?;
@@ -6175,6 +6222,7 @@ impl Database {
                 store,
                 max_slots,
                 &hot_misses_map,
+                control,
             )?;
 
         let mut expected_slots = total_slots;
@@ -6254,6 +6302,7 @@ impl Database {
                 Some(set)
             };
 
+        control.check()?;
         let shard_count = choose_ribbon_shard_count(expected_slots, max_contract_slots);
         let (base, covered_slots) = match build_ribbon_filter_parallel(
             &subtrees,
@@ -6263,6 +6312,7 @@ impl Database {
             r,
             shard_count,
             covered_owners.as_ref(),
+            control,
         ) {
             Ok(ok) => ok,
             Err(DbError::StorageFilter(_)) => build_ribbon_filter_parallel(
@@ -6273,6 +6323,7 @@ impl Database {
                 r,
                 shard_count,
                 covered_owners.as_ref(),
+                control,
             )?,
             Err(e) => return Err(e),
         };
@@ -6285,12 +6336,7 @@ impl Database {
             covered_owners,
             delta_bytes,
         );
-        let stats = filter.stats();
-        self.inner
-            .storage_filter
-            .store(Arc::new(Some(Arc::new(filter))));
-        drop(ckpt);
-        Ok(stats)
+        Ok(filter)
     }
 
     /// Wait for the background worker to drain sealed overlays when bounded backpressure
@@ -9323,7 +9369,7 @@ impl Database {
     #[cfg(feature = "soundness-test-hooks")]
     pub fn set_soundness_post_precompute_lidx_hook(
         &self,
-        hook: Option<Arc<dyn Fn((u64, u64, PageRef, u64, usize, usize)) + Send + Sync>>,
+        hook: Option<LidxCaptureHook>,
     ) {
         *self
             .inner
@@ -10107,6 +10153,8 @@ impl ReadSnapshot {
     /// Lookup a single storage slot (returning `None` for missing owner, absent slot,
     /// wiped slot, or mismatched `storage_generation`) on a zero-allocation stack path.
     pub fn storage(&self, a: AccountHash, s: SlotHash) -> Result<Option<U256>> {
+        #[cfg(feature = "storage-read-trace")]
+        let _timer = read_trace::StorageTimer::start();
         let overlay_owner = self.lookup_account_fast(a);
         if matches!(overlay_owner, OverlayHit::Resolved(None)) {
             return Ok(None);
@@ -25131,33 +25179,22 @@ impl V2SessionActor {
     }
 }
 
-impl V2SessionActor {
-    fn finish_session_inner(
-        &mut self,
-        session_id: u64,
-        deadline: std::time::Instant,
-    ) -> Option<ShardSpeculativeBundle> {
-        self.clear_ingress_for(session_id, false);
-        let sess = if self.active_session_id == session_id {
-            self.active.take()?
-        } else {
-            return None;
-        };
-
-        // Milestone 28: Non-cancelling promoted drain! Keep `sess.cancelled == false` until all
+impl ActiveV2Session {
+    fn drain_results(&self, deadline: std::time::Instant) -> ShardSpeculativeBundle {
+        // Milestone 28: Non-cancelling promoted drain! Keep `self.cancelled == false` until all
         // in-flight & promoted workers complete (or `deadline` expires), returning IMMEDIATELY the
         // microsecond `running == 0`! Only mark `cancelled = true` after exiting the wait loop so
         // any slow straggler exits cleanly without stalling `finish()`.
-        let mut wr = sess
+        let mut wr = self
             .worker_results
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        while sess.running.load(Ordering::Acquire) > 0 {
+        while self.running.load(Ordering::Acquire) > 0 {
             let now = std::time::Instant::now();
             if now >= deadline {
                 break;
             }
-            let (guard, timeout) = sess
+            let (guard, timeout) = self
                 .spec_cvar
                 .wait_timeout(wr, deadline.saturating_duration_since(now))
                 .unwrap_or_else(|e| e.into_inner());
@@ -25166,7 +25203,7 @@ impl V2SessionActor {
                 break;
             }
         }
-        // Note: do NOT set shared `sess.cancelled = true` here — sibling shards 0..4 share the
+        // Note: do NOT set shared `self.cancelled = true` here — sibling shards 0..4 share the
         // same `Arc<AtomicBool>` and may still be finishing promoted jobs! `V2BlockCommitSession::finish()`
         // sets `self.cancelled = true` + clears any unstarted tail strictly AFTER all 4 shards reply.
         let bundle = ShardSpeculativeBundle {
@@ -25178,7 +25215,7 @@ impl V2SessionActor {
             parent_accounts: std::mem::take(&mut wr.parent_accounts),
         };
         drop(wr);
-        Some(bundle)
+        bundle
     }
 }
 
@@ -25189,9 +25226,17 @@ impl ActorHandler<SessionFinishAsync> for V2SessionActor {
         _reply: PendingReply<'_, ()>,
         _ctx: &ActorContext<Self>,
     ) {
-        let _ = msg
-            .reply
-            .send(self.finish_session_inner(msg.session_id, msg.deadline));
+        self.clear_ingress_for(msg.session_id, false);
+        let session = if self.active_session_id == msg.session_id {
+            self.active.take()
+        } else {
+            None
+        };
+        let bundle = session.as_ref().map(|s| s.drain_results(msg.deadline));
+        // Release Core 0 before destroying staged slots, sequence maps and
+        // snapshot handles. These belong to this actor, never to the reply.
+        let _ = msg.reply.send(bundle);
+        drop(session);
     }
 }
 
@@ -25765,8 +25810,8 @@ impl<'a> V2BlockCommitSession<'a> {
     }
 
     /// Finalize the block post-exec: aborts `V2PrefetchActor`, cancels unstarted tail jobs
-    /// immediately, drains all 4 disjoint `V2SessionActor` shards within ONE shared `200 µs`
-    /// cooperative budget, reuses every exact matching pre-computed `storage_root`, per-`D=1`
+    /// immediately, drains all four shards with a shared worker deadline
+    /// selected by pool size and promotion count, reuses every exact matching pre-computed `storage_root`, per-`D=1`
     /// storage nibble, pre-combined `D=3` `SplitBranch16` anchor, and parent account row in O(1),
     /// completes any remaining delta in parallel across all `V2WorkerPool` workers, and publishes
     /// atomically!
@@ -25869,6 +25914,8 @@ impl<'a> V2BlockCommitSession<'a> {
 
         // Milestone 26+27+28: Dispatch `SessionFinishAsync` to ALL 4 shards concurrently and keep
         // their disjoint HashMaps in `shards[0..4]` with ZERO Core-0 HashMap merging/rehashing!
+        let trace = m48_telem_enabled();
+        let dispatch_us = trace.then(|| finish_start.elapsed().as_micros());
         let mut rxs = Vec::with_capacity(self.shards.len());
         for shard in &self.shards {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -25905,6 +25952,7 @@ impl<'a> V2BlockCommitSession<'a> {
         } else {
             None
         };
+        let indexed_us = trace.then(|| finish_start.elapsed().as_micros());
         let recv_hard_deadline = shared_deadline + std::time::Duration::from_millis(5);
         for (s_idx, rx) in rxs.into_iter().enumerate() {
             let rem = recv_hard_deadline.saturating_duration_since(std::time::Instant::now());
@@ -25921,6 +25969,7 @@ impl<'a> V2BlockCommitSession<'a> {
                 }
             }
         }
+        let replied_us = trace.then(|| finish_start.elapsed().as_micros());
         // Cancel & clear any remaining unstarted tail (including promoted `priority_jobs`!)
         // strictly AFTER all 4 shards have replied or hit the bounded deadline.
         self.cancelled.store(true, Ordering::Release);
@@ -25933,6 +25982,12 @@ impl<'a> V2BlockCommitSession<'a> {
         cleanup_guard.cleaned = true;
         drop(cleanup_guard);
         let cvar_us = finish_start.elapsed().as_micros() as u64;
+        if let (Some(dispatch), Some(indexed), Some(replied)) = (dispatch_us, indexed_us, replied_us) {
+            eprintln!(
+                "[EDB_DRAIN] block={} budget_us={drain_budget_us} promoted={spec_promoted} setup_us={dispatch} dispatch_index_us={} recv_us={} cleanup_us={} total_us={cvar_us}",
+                self.block_number, indexed - dispatch, replied - indexed, cvar_us as u128 - replied,
+            );
+        }
         let spec_superseded = self.spec_superseded.load(Ordering::Relaxed);
 
         let spec_bundle = Some(SpeculativeBundle {
@@ -32011,6 +32066,7 @@ fn collect_storage_owners_top_k_parallel(
 /// Even a 180M-slot Ethereum Mainnet single mega-contract splits uniformly 64 ways (`~2.8M` slots
 /// per sub-shard) instead of piling into one shard, keeping GF(2) elimination L3-resident and
 /// immediately releasing any oversized mega-subtree bucket memory after solving!
+#[allow(clippy::too_many_arguments)]
 fn build_ribbon_filter_parallel(
     subtrees: &[(PageRef, u8)],
     is_fanout: bool,
@@ -32019,6 +32075,7 @@ fn build_ribbon_filter_parallel(
     fingerprint_bits: u8,
     shard_count: usize,
     covered_owners: Option<&HashSet<AccountHash, FastBuildHasher>>,
+    control: FilterBuild<'_>,
 ) -> Result<(RibbonBase, u64)> {
     debug_assert!(
         shard_count == RIBBON_SHARDS_256
@@ -32044,102 +32101,103 @@ fn build_ribbon_filter_parallel(
         let total_slots = AtomicU64::new(0);
         let solved: Mutex<Vec<(usize, RibbonShard)>> = Mutex::new(Vec::with_capacity(shard_count));
 
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| {
-                    let mut local_buckets: Vec<Vec<(u64, u64)>> =
-                        (0..subs_per_fanout).map(|_| Vec::new()).collect();
-                    let mut scratch = RibbonSolverScratch::default();
-                    let mut local_slots = 0u64;
-                    let mut local_solved: Vec<(usize, RibbonShard)> = Vec::new();
-                    loop {
-                        if abort.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if idx >= 256 {
-                            break;
-                        }
-                        for b in &mut local_buckets {
-                            b.clear();
-                        }
-                        let (sref, slvl) = subtrees[idx];
-                        let res = tree::visit_subtree_streaming::<DbError, _>(
-                            sref,
-                            slvl,
-                            max_next_id,
-                            store,
-                            |key, _val| {
-                                if key.tag == KeyTag::FlatStorage && key.path.len() == 128 {
-                                    let pb = key.path.packed_bytes();
-                                    let acct = AccountHash(H256(pb[0..32].try_into().unwrap()));
-                                    if let Some(owners) = covered_owners
-                                        && !owners.contains(&acct)
-                                    {
-                                        return Ok(());
-                                    }
-                                    let slot = SlotHash(H256(pb[32..64].try_into().unwrap()));
-                                    let sub = if subs_per_fanout == 1 {
-                                        0
-                                    } else {
-                                        (pb[32] >> slot_shift) as usize
-                                    };
-                                    local_buckets[sub].push(hash_storage_pair(acct, slot, hash_seed));
-                                }
-                                Ok(())
-                            },
-                        );
-                        if let Err(e) = res {
-                            abort.store(true, Ordering::Relaxed);
-                            let mut g = first_err.lock().unwrap_or_else(|p| p.into_inner());
-                            if g.is_none() {
-                                *g = Some(e);
+        control.run(workers, || {
+            let mut local_buckets: Vec<Vec<(u64, u64)>> =
+                (0..subs_per_fanout).map(|_| Vec::new()).collect();
+            let mut scratch = RibbonSolverScratch::default();
+            let mut local_slots = 0u64;
+            let mut local_solved: Vec<(usize, RibbonShard)> = Vec::new();
+            loop {
+                if abort.load(Ordering::Relaxed) || control.check().is_err() {
+                    break;
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= 256 {
+                    break;
+                }
+                for b in &mut local_buckets {
+                    b.clear();
+                }
+                let (sref, slvl) = subtrees[idx];
+                let res = tree::visit_subtree_streaming::<DbError, _>(
+                    sref,
+                    slvl,
+                    max_next_id,
+                    store,
+                    |key, _val| {
+                        control.check()?;
+                        if key.tag == KeyTag::FlatStorage && key.path.len() == 128 {
+                            let pb = key.path.packed_bytes();
+                            let acct = AccountHash(H256(pb[0..32].try_into().unwrap()));
+                            if let Some(owners) = covered_owners
+                                && !owners.contains(&acct)
+                            {
+                                return Ok(());
                             }
-                            break;
+                            let slot = SlotHash(H256(pb[32..64].try_into().unwrap()));
+                            let sub = if subs_per_fanout == 1 {
+                                0
+                            } else {
+                                (pb[32] >> slot_shift) as usize
+                            };
+                            local_buckets[sub].push(hash_storage_pair(acct, slot, hash_seed));
                         }
-                        for (sub, bucket) in local_buckets.iter_mut().enumerate() {
-                            if !bucket.is_empty() {
-                                local_slots = local_slots.saturating_add(bucket.len() as u64);
-                                let sh = match RibbonShard::build_from_hashes_with_scratch(
-                                    bucket,
-                                    fingerprint_bits,
-                                    hash_seed,
-                                    &mut scratch,
-                                ) {
-                                    Ok(sh) => sh,
-                                    Err(e) => {
-                                        abort.store(true, Ordering::Relaxed);
-                                        let mut g =
-                                            first_err.lock().unwrap_or_else(|p| p.into_inner());
-                                        if g.is_none() {
-                                            *g = Some(DbError::StorageFilter(e.to_string()));
-                                        }
-                                        break;
-                                    }
-                                };
-                                local_solved.push((idx * subs_per_fanout + sub, sh));
-                                // Release oversized mega-contract sub-bucket memory immediately!
-                                if bucket.capacity() > 262_144 {
-                                    *bucket = Vec::new();
-                                } else {
-                                    bucket.clear();
+                        Ok(())
+                    },
+                );
+                if let Err(e) = res {
+                    abort.store(true, Ordering::Relaxed);
+                    let mut g = first_err.lock().unwrap_or_else(|p| p.into_inner());
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                    break;
+                }
+                for (sub, bucket) in local_buckets.iter_mut().enumerate() {
+                    if control.check().is_err() {
+                        break;
+                    }
+                    if !bucket.is_empty() {
+                        local_slots = local_slots.saturating_add(bucket.len() as u64);
+                        let sh = match RibbonShard::build_from_hashes_with_scratch(
+                            bucket,
+                            fingerprint_bits,
+                            hash_seed,
+                            &mut scratch,
+                        ) {
+                            Ok(sh) => sh,
+                            Err(e) => {
+                                abort.store(true, Ordering::Relaxed);
+                                let mut g =
+                                    first_err.lock().unwrap_or_else(|p| p.into_inner());
+                                if g.is_none() {
+                                    *g = Some(DbError::StorageFilter(e.to_string()));
                                 }
+                                break;
                             }
-                        }
-                        if abort.load(Ordering::Relaxed) {
-                            break;
+                        };
+                        local_solved.push((idx * subs_per_fanout + sub, sh));
+                        // Release oversized mega-contract sub-bucket memory immediately!
+                        if bucket.capacity() > 262_144 {
+                            *bucket = Vec::new();
+                        } else {
+                            bucket.clear();
                         }
                     }
-                    total_slots.fetch_add(local_slots, Ordering::Relaxed);
-                    if !local_solved.is_empty() {
-                        solved
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .extend(local_solved);
-                    }
-                });
+                }
+                if abort.load(Ordering::Relaxed) || control.check().is_err() {
+                    break;
+                }
+            }
+            total_slots.fetch_add(local_slots, Ordering::Relaxed);
+            if !local_solved.is_empty() {
+                solved
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .extend(local_solved);
             }
         });
+        control.check()?;
 
         if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
             return Err(err);
@@ -32164,6 +32222,7 @@ fn build_ribbon_filter_parallel(
     let mut total_slots = 0u64;
     for &(sref, slvl) in subtrees {
         tree::visit_subtree_streaming::<DbError, _>(sref, slvl, max_next_id, store, |key, _val| {
+            control.check()?;
             if key.tag == KeyTag::FlatStorage && key.path.len() == 128 {
                 let pb = key.path.packed_bytes();
                 let acct = AccountHash(H256(pb[0..32].try_into().unwrap()));
@@ -32191,47 +32250,44 @@ fn build_ribbon_filter_parallel(
     let abort = AtomicBool::new(false);
     let first_err: Mutex<Option<DbError>> = Mutex::new(None);
     let solved: Mutex<Vec<(usize, RibbonShard)>> = Mutex::new(Vec::with_capacity(non_empty.len()));
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| {
-                let mut scratch = RibbonSolverScratch::default();
-                let mut local: Vec<(usize, RibbonShard)> = Vec::new();
-                loop {
-                    if abort.load(Ordering::Relaxed) {
-                        break;
+    control.run(workers, || {
+        let mut scratch = RibbonSolverScratch::default();
+        let mut local: Vec<(usize, RibbonShard)> = Vec::new();
+        loop {
+            if abort.load(Ordering::Relaxed) || control.check().is_err() {
+                break;
+            }
+            let pos = next_idx.fetch_add(1, Ordering::Relaxed);
+            if pos >= non_empty.len() {
+                break;
+            }
+            let shard_id = non_empty[pos];
+            let sh = match RibbonShard::build_from_hashes_with_scratch(
+                &buckets[shard_id],
+                fingerprint_bits,
+                hash_seed,
+                &mut scratch,
+            ) {
+                Ok(sh) => sh,
+                Err(e) => {
+                    abort.store(true, Ordering::Relaxed);
+                    let mut g = first_err.lock().unwrap_or_else(|p| p.into_inner());
+                    if g.is_none() {
+                        *g = Some(DbError::StorageFilter(e.to_string()));
                     }
-                    let pos = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if pos >= non_empty.len() {
-                        break;
-                    }
-                    let shard_id = non_empty[pos];
-                    let sh = match RibbonShard::build_from_hashes_with_scratch(
-                        &buckets[shard_id],
-                        fingerprint_bits,
-                        hash_seed,
-                        &mut scratch,
-                    ) {
-                        Ok(sh) => sh,
-                        Err(e) => {
-                            abort.store(true, Ordering::Relaxed);
-                            let mut g = first_err.lock().unwrap_or_else(|p| p.into_inner());
-                            if g.is_none() {
-                                *g = Some(DbError::StorageFilter(e.to_string()));
-                            }
-                            break;
-                        }
-                    };
-                    local.push((shard_id, sh));
+                    break;
                 }
-                if !local.is_empty() {
-                    solved
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .extend(local);
-                }
-            });
+            };
+            local.push((shard_id, sh));
+        }
+        if !local.is_empty() {
+            solved
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend(local);
         }
     });
+    control.check()?;
     if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
         return Err(err);
     }
@@ -32257,6 +32313,7 @@ struct SubtreeL3HotScan {
     top_candidates: Vec<(u64, AccountHash)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_subtree_l3_hot(
     sref: PageRef,
     slvl: u8,
@@ -32265,6 +32322,7 @@ fn scan_subtree_l3_hot(
     store: &dyn PageStore,
     max_slots: u64,
     hot_set: &HashMap<AccountHash, u64, FastBuildHasher>,
+    control: FilterBuild<'_>,
 ) -> Result<SubtreeL3HotScan> {
     const PER_SUBTREE_MAX_TRACKED: usize = 65_536;
     let mut total_slots: u64 = 0;
@@ -32277,6 +32335,7 @@ fn scan_subtree_l3_hot(
     let mut heap_sum: u64 = 0;
 
     tree::visit_subtree_streaming::<DbError, _>(sref, slvl, max_next_id, store, |key, _val| {
+        control.check()?;
         if key.tag == KeyTag::FlatStorage && key.path.len() == 128 {
             total_slots += 1;
             let pb = key.path.packed_bytes();
@@ -32350,6 +32409,7 @@ fn collect_storage_owners_l3_hot_parallel(
     store: &dyn PageStore,
     max_slots: u64,
     hot_set: &HashMap<AccountHash, u64, FastBuildHasher>,
+    control: FilterBuild<'_>,
 ) -> Result<(
     u64,
     HashMap<AccountHash, u64, FastBuildHasher>,
@@ -32369,6 +32429,7 @@ fn collect_storage_owners_l3_hot_parallel(
                 store,
                 max_slots,
                 hot_set,
+                control,
             )?);
         }
     } else {
@@ -32378,48 +32439,46 @@ fn collect_storage_owners_l3_hot_parallel(
         let out_mu: Mutex<Vec<(usize, SubtreeL3HotScan)>> =
             Mutex::new(Vec::with_capacity(subtrees.len()));
 
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| {
-                    let mut local: Vec<(usize, SubtreeL3HotScan)> = Vec::new();
-                    loop {
-                        if abort.load(Ordering::Relaxed) {
-                            break;
+        control.run(workers, || {
+            let mut local: Vec<(usize, SubtreeL3HotScan)> = Vec::new();
+            loop {
+                if abort.load(Ordering::Relaxed) || control.check().is_err() {
+                    break;
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= subtrees.len() {
+                    break;
+                }
+                let (sref, slvl) = subtrees[idx];
+                match scan_subtree_l3_hot(
+                    sref,
+                    slvl,
+                    is_fanout,
+                    max_next_id,
+                    store,
+                    max_slots,
+                    hot_set,
+                    control,
+                ) {
+                    Ok(sc) => local.push((idx, sc)),
+                    Err(e) => {
+                        abort.store(true, Ordering::Relaxed);
+                        let mut g = first_err.lock().unwrap_or_else(|p| p.into_inner());
+                        if g.is_none() {
+                            *g = Some(e);
                         }
-                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if idx >= subtrees.len() {
-                            break;
-                        }
-                        let (sref, slvl) = subtrees[idx];
-                        match scan_subtree_l3_hot(
-                            sref,
-                            slvl,
-                            is_fanout,
-                            max_next_id,
-                            store,
-                            max_slots,
-                            hot_set,
-                        ) {
-                            Ok(sc) => local.push((idx, sc)),
-                            Err(e) => {
-                                abort.store(true, Ordering::Relaxed);
-                                let mut g = first_err.lock().unwrap_or_else(|p| p.into_inner());
-                                if g.is_none() {
-                                    *g = Some(e);
-                                }
-                                break;
-                            }
-                        }
+                        break;
                     }
-                    if !local.is_empty() {
-                        out_mu
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .extend(local);
-                    }
-                });
+                }
+            }
+            if !local.is_empty() {
+                out_mu
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .extend(local);
             }
         });
+        control.check()?;
         if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
             return Err(err);
         }
@@ -32437,6 +32496,7 @@ fn collect_storage_owners_l3_hot_parallel(
     let mut carry: Option<(AccountHash, u64)> = None;
 
     for sc in scans.into_iter().flatten() {
+        control.check()?;
         total_slots = total_slots.saturating_add(sc.total_slots);
         for (acct, cnt) in sc.hot_counts {
             *hot_slot_counts.entry(acct).or_insert(0) += cnt;

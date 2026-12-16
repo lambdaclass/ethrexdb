@@ -235,6 +235,7 @@ Stage 1 delivers ~95% of the `SIGMA` (32 GiB / 6t), `UTILITY` (64+ GiB / 16t), d
 - [ ] **Cold Block History & Canonical Metadata Store (Pure-Rust Static Files + `ethrexdb` Metadata):**
   - Move `HEADERS`, `BODIES`, `RECEIPTS`, and `TRANSACTION_LOCATIONS` out of RocksDB into append-only immutable flat static-file segments (fixed-stride index + `pread`/`mmap` + CRC32C checksums + clean EIP-4444 history expiry / segment pruning).
   - Move canonical chain pointers (`canonical_hash`, `head`, `safe`, `finalized`, sync checkpoints, and recent unfinalized blocks) into `ethrexdb` so all hot + recent-reorg state and metadata live in one pure-Rust engine.
+- [ ] Evaluate independently compressed `CodeSlab` records with bounded decoding and verified code hashes. Compare total disk usage, cold reads and recovery with the same retained history. Treat 130 GiB as a target pending measurement.
 - [ ] **Single-DB Atomic `RootPage` (Delete All Two-DB Glue):**
   - Extend `RootPage` (cleanly versioned) to commit the live state root + canonical chain head + cold static-file & `CodeSlab` durable watermarks atomically under the same double-buffered `fdatasync` commit domain (explicitly verifying cross-file recovery for any externally persisted immutable segment) — permanently deleting every two-DB `RocksDB <-> ethrexdb` crash-recovery, restart-reconciliation, and reorg-rollback edge case.
 - [ ] **Default Switch, Optional Operator Migrator & `rocksdb` Crate Deletion:**
@@ -258,6 +259,13 @@ See the [ranked performance plan and papers](#performance-priorities-for-full-no
 - [ ] **Multi-Month Zero-Corruption Soak:** Verified zero disk/fragmentation creep, zero RSS creep, and clean restart/recovery across upgrades on both `amd64` and `arm64` over 100,000+ consecutive mainnet blocks.
 - [x] **Zero-Downtime Tooling:** [x] Online MVCC hot backup/snapshot (`Database::snapshot_to_file` / `ethrexdb-snapshot`, `src/bin/ethrexdb-snapshot.rs`), [x] streaming O(height)-RAM DB version migration (`Database::migrate_to_v5` / `migrate_to_v6` / `ethrexdb-migrate`, `src/bin/ethrexdb-migrate.rs`), [x] `ethrexdb-filter` parallel `.sflt` builder/verifier CLI (`src/bin/ethrexdb-filter.rs`), [x] `ethrexdb-verify` parallel offline integrity scrubber CLI (`src/bin/ethrexdb-verify.rs`), and [x] incremental idle-slot CRC32C scrubber (`Database::scrub_page_range`).
 - [ ] **Glamsterdam / BAL & Gigagas Tuning:** Parallel BAL-driven multi-page `io_uring` prefetch + lock-free parallel state-root commits targeting `100–1000 Mgas/s` sustained throughput with flat `p99` latency.
+
+### Labs read performance
+
+1. [Parallel POSIX reads and snapshot filter rebuilds](./docs/live-reads.md) are available. Replay cold and warm with the container's real I/O policy. Measure checkpoint latency, cancellation time, CPU, memory and tail latency during a rebuild.
+2. Use the slow-read and Merkle drain traces to classify the remaining long reads and the under-15M-gas blocks. Compare the same blocks with identical roots and the same cache budget.
+3. Evaluate Mithril-style correlated slot prefetch on 32 GiB nodes. Start with a 64 MiB history, cap it at 128 MiB, bound fan-out and deduplicate against the Ira arena. Feed predictions only into prefetch. Measure useful hits, extra reads and evictions.
+4. Compare the existing S3-FIFO policy against a lightweight Baleen-style admission policy for prefetched pages. Include scans and one-hit workloads with a 4 GiB page cache. Track demand-read p99 and extra memory before enabling it.
 
 ### Performance priorities for full nodes
 

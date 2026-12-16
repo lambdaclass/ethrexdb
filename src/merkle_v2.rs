@@ -1619,114 +1619,129 @@ fn encode_branch_rlp_into(children: &[MptChildRef; 16], dst: &mut [u8; 544]) -> 
     (start, pos)
 }
 
-/// Populate `branch.children` from 16 `SubtreeSummary` child refs using SIMD-batched Keccak-256
-/// whenever `>= 3` children require leaf or extension hashing.
+/// Keep independent leaf and extension encodings from adjacent parents
+/// together until a full hash batch is ready. Parent RLPs are built only
+/// once all their children have been resolved.
+#[inline]
+fn resolve_child_groups<'a, const N: usize>(
+    groups: impl Iterator<Item = (usize, &'a [&'a SubtreeSummary; 16])>,
+) -> [InlineBranchNode; N] {
+    let mut branches = [InlineBranchNode::default(); N];
+    let mut slabs = [[0u8; 256]; 16];
+    let mut pending_meta = [(0usize, 0usize, 0usize, 0usize); 16];
+    let mut pending_len = 0;
+    let flush = |slabs: &[[u8; 256]; 16],
+                 pending: &[(usize, usize, usize, usize)],
+                 branches: &mut [InlineBranchNode]| {
+        let mut refs: [&[u8]; 16] = [&[]; 16];
+        let mut hashes = [H256::ZERO; 16];
+        for (idx, &(_, _, start, end)) in pending.iter().enumerate() {
+            refs[idx] = &slabs[idx][start..end];
+        }
+        keccak256_batch(&refs[..pending.len()], &mut hashes[..pending.len()]);
+        for (&(parent, nib, _, _), hash) in pending.iter().zip(hashes) {
+            branches[parent].children[nib] = MptChildRef::Hash(hash);
+        }
+    };
+    for (parent, (child_depth, children)) in groups.enumerate() {
+        for (i, ch) in children.iter().enumerate() {
+            match ch {
+                SubtreeSummary::Empty => {
+                    branches[parent].children[i] = MptChildRef::Empty;
+                }
+                SubtreeSummary::SingleLeaf { key, value_rlp } => {
+                    if value_rlp.len() <= 200 {
+                        let rem = key.slice(child_depth, 64);
+                        let (start, end) =
+                            encode_leaf_rlp_compact_into(&rem, value_rlp, &mut slabs[pending_len]);
+                        let len = end - start;
+                        if len < 32 {
+                            let mut bytes = [0u8; 31];
+                            bytes[..len].copy_from_slice(&slabs[pending_len][start..end]);
+                            branches[parent].children[i] = MptChildRef::Inline {
+                                len: len as u8,
+                                bytes,
+                            };
+                        } else {
+                            pending_meta[pending_len] = (parent, i, start, end);
+                            pending_len += 1;
+                        }
+                    } else {
+                        branches[parent].children[i] =
+                            encode_leaf_compact_mpt_ref(&key.slice(child_depth, 64), value_rlp);
+                    }
+                }
+                SubtreeSummary::HashedSingleLeaf {
+                    leaf_hash,
+                    child_depth: d,
+                    ..
+                } => {
+                    debug_assert_eq!(
+                        *d as usize, child_depth,
+                        "HashedSingleLeaf depth mismatch in resolve_16_children_simd"
+                    );
+                    branches[parent].children[i] = MptChildRef::Hash(*leaf_hash);
+                }
+                SubtreeSummary::BranchAt {
+                    branch_path,
+                    branch_ref,
+                }
+                | SubtreeSummary::SplitBranchAt {
+                    branch_path,
+                    branch_ref,
+                }
+                | SubtreeSummary::CoLocatedSplitBranchAt {
+                    branch_path,
+                    branch_ref,
+                }
+                | SubtreeSummary::SplitBranch16 {
+                    branch_path,
+                    branch_ref,
+                    ..
+                } => {
+                    debug_assert!(branch_path.len() >= child_depth);
+                    if branch_path.len() == child_depth {
+                        branches[parent].children[i] = *branch_ref;
+                    } else {
+                        let ext_nibbles = branch_path.slice(child_depth, branch_path.len());
+                        let mut tmp = [0u8; 96];
+                        let (start, end) =
+                            encode_extension_rlp_compact_into(&ext_nibbles, *branch_ref, &mut tmp);
+                        let len = end - start;
+                        if len < 32 {
+                            let mut bytes = [0u8; 31];
+                            bytes[..len].copy_from_slice(&tmp[start..end]);
+                            branches[parent].children[i] = MptChildRef::Inline {
+                                len: len as u8,
+                                bytes,
+                            };
+                        } else {
+                            slabs[pending_len][..len].copy_from_slice(&tmp[start..end]);
+                            pending_meta[pending_len] = (parent, i, 0, len);
+                            pending_len += 1;
+                        }
+                    }
+                }
+            }
+
+            if N > 1 && pending_len == pending_meta.len() {
+                flush(&slabs, &pending_meta, &mut branches);
+                pending_len = 0;
+            }
+        }
+    }
+    if pending_len != 0 {
+        flush(&slabs, &pending_meta[..pending_len], &mut branches);
+    }
+    branches
+}
+
 #[inline]
 fn resolve_16_children_simd(
     children: &[&SubtreeSummary; 16],
     child_depth: usize,
 ) -> InlineBranchNode {
-    let mut branch = InlineBranchNode::default();
-    let mut slabs = [[0u8; 256]; 16];
-    let mut pending_meta: [(usize, usize, usize); 16] = [(0, 0, 0); 16];
-    let mut pending_len = 0usize;
-
-    for (i, ch) in children.iter().enumerate() {
-        match ch {
-            SubtreeSummary::Empty => {
-                branch.children[i] = MptChildRef::Empty;
-            }
-            SubtreeSummary::SingleLeaf { key, value_rlp } => {
-                if value_rlp.len() <= 200 {
-                    let rem = key.slice(child_depth, 64);
-                    let (start, end) =
-                        encode_leaf_rlp_compact_into(&rem, value_rlp, &mut slabs[pending_len]);
-                    let len = end - start;
-                    if len < 32 {
-                        let mut bytes = [0u8; 31];
-                        bytes[..len].copy_from_slice(&slabs[pending_len][start..end]);
-                        branch.children[i] = MptChildRef::Inline {
-                            len: len as u8,
-                            bytes,
-                        };
-                    } else {
-                        pending_meta[pending_len] = (i, start, end);
-                        pending_len += 1;
-                    }
-                } else {
-                    branch.children[i] =
-                        encode_leaf_compact_mpt_ref(&key.slice(child_depth, 64), value_rlp);
-                }
-            }
-            SubtreeSummary::HashedSingleLeaf {
-                leaf_hash,
-                child_depth: d,
-                ..
-            } => {
-                debug_assert_eq!(
-                    *d as usize, child_depth,
-                    "HashedSingleLeaf depth mismatch in resolve_16_children_simd"
-                );
-                branch.children[i] = MptChildRef::Hash(*leaf_hash);
-            }
-            SubtreeSummary::BranchAt {
-                branch_path,
-                branch_ref,
-            }
-            | SubtreeSummary::SplitBranchAt {
-                branch_path,
-                branch_ref,
-            }
-            | SubtreeSummary::CoLocatedSplitBranchAt {
-                branch_path,
-                branch_ref,
-            }
-            | SubtreeSummary::SplitBranch16 {
-                branch_path,
-                branch_ref,
-                ..
-            } => {
-                debug_assert!(branch_path.len() >= child_depth);
-                if branch_path.len() == child_depth {
-                    branch.children[i] = *branch_ref;
-                } else {
-                    let ext_nibbles = branch_path.slice(child_depth, branch_path.len());
-                    let mut tmp = [0u8; 96];
-                    let (start, end) =
-                        encode_extension_rlp_compact_into(&ext_nibbles, *branch_ref, &mut tmp);
-                    let len = end - start;
-                    if len < 32 {
-                        let mut bytes = [0u8; 31];
-                        bytes[..len].copy_from_slice(&tmp[start..end]);
-                        branch.children[i] = MptChildRef::Inline {
-                            len: len as u8,
-                            bytes,
-                        };
-                    } else {
-                        slabs[pending_len][..len].copy_from_slice(&tmp[start..end]);
-                        pending_meta[pending_len] = (i, 0, len);
-                        pending_len += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    if pending_len > 0 {
-        let mut refs: [&[u8]; 16] = [&[]; 16];
-        let mut hashes = [H256::ZERO; 16];
-        for idx in 0..pending_len {
-            let (_, start, end) = pending_meta[idx];
-            refs[idx] = &slabs[idx][start..end];
-        }
-        keccak256_batch(&refs[..pending_len], &mut hashes[..pending_len]);
-        for idx in 0..pending_len {
-            let (nib, _, _) = pending_meta[idx];
-            branch.children[nib] = MptChildRef::Hash(hashes[idx]);
-        }
-    }
-
-    branch
+    resolve_child_groups::<1>(std::iter::once((child_depth, children)))[0]
 }
 
 /// Batch-combine multiple `(prefix, 16 child summaries)` groups simultaneously via AVX-512/AVX2
@@ -1762,43 +1777,58 @@ pub(crate) fn combine_child_refs_batch(
             }
         };
 
-    for (g_idx, (prefix, children)) in groups.iter().enumerate() {
-        let mut non_empty_count = 0usize;
-        let mut only_idx = 0usize;
-        for (i, ch) in children.iter().enumerate() {
-            if !matches!(ch, SubtreeSummary::Empty) {
-                non_empty_count += 1;
-                only_idx = i;
+    // Skip single-child collapses before allocating a lane. A group of
+    // eight parents can have up to 128 independent leaf/extension hashes.
+    let mut remaining = groups.iter().enumerate();
+    let mut indices = [0; 8];
+    loop {
+        let mut n = 0;
+        for (idx, (_, children)) in remaining.by_ref() {
+            let mut present = children
+                .iter()
+                .filter(|ch| !matches!(ch, SubtreeSummary::Empty));
+            let Some(first) = present.next() else {
+                continue;
+            };
+            if present.next().is_none() {
+                out[idx] = first.compact_child();
+                continue;
+            }
+            indices[n] = idx;
+            n += 1;
+            if n == indices.len() {
+                break;
             }
         }
-        match non_empty_count {
-            0 => {}
-            1 => {
-                out[g_idx] = children[only_idx].compact_child();
-            }
-            _ => {
-                let child_depth = prefix.len() + 1;
-                let branch = resolve_16_children_simd(children, child_depth);
-                let buf = &mut arena[count];
-                let (start, end) = encode_branch_rlp_into(&branch.children, buf);
-                let len = end - start;
-                if len < 32 {
-                    let mut bytes = [0u8; 31];
-                    bytes[..len].copy_from_slice(&buf[start..end]);
-                    out[g_idx] = SubtreeSummary::BranchAt {
-                        branch_path: CompactPath::from_mpt_path(*prefix),
-                        branch_ref: MptChildRef::Inline {
-                            len: len as u8,
-                            bytes,
-                        },
-                    };
-                } else {
-                    pending[count] = (g_idx, start, end);
-                    count += 1;
-                    if count == pending.len() {
-                        flush(&arena, &pending, out);
-                        count = 0;
-                    }
+        if n == 0 {
+            break;
+        }
+        let branches = resolve_child_groups::<8>(
+            indices[..n]
+                .iter()
+                .map(|&idx| (groups[idx].0.len() + 1, &groups[idx].1)),
+        );
+        for (&g_idx, branch) in indices[..n].iter().zip(&branches) {
+            let prefix = &groups[g_idx].0;
+            let buf = &mut arena[count];
+            let (start, end) = encode_branch_rlp_into(&branch.children, buf);
+            let len = end - start;
+            if len < 32 {
+                let mut bytes = [0u8; 31];
+                bytes[..len].copy_from_slice(&buf[start..end]);
+                out[g_idx] = SubtreeSummary::BranchAt {
+                    branch_path: CompactPath::from_mpt_path(*prefix),
+                    branch_ref: MptChildRef::Inline {
+                        len: len as u8,
+                        bytes,
+                    },
+                };
+            } else {
+                pending[count] = (g_idx, start, end);
+                count += 1;
+                if count == pending.len() {
+                    flush(&arena, &pending, out);
+                    count = 0;
                 }
             }
         }
@@ -6455,6 +6485,49 @@ mod tests {
     use crate::cache::FastBuildHasher;
     use crate::page::PageRef;
     use crate::{AccountHash, AccountState, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, U256, keccak256};
+
+    #[test]
+    fn mixed_parent_batches_match_flat_tries_at_varied_depths() {
+        let mut groups = Vec::new();
+        let mut expected = Vec::new();
+        for idx in 0..37 {
+            let depth = [0, 2, 7, 57, 62][idx % 5];
+            let mut leaves = Vec::new();
+            let mut branches = std::array::from_fn(|_| SubtreeSummary::Empty);
+            let mut prefix = NibblePath::empty();
+            for (nib, branch) in branches.iter_mut().enumerate().take(idx % 17) {
+                let mut entries = Vec::new();
+                for j in 0..=usize::from((nib + idx) % 3 == 0) {
+                    let mut raw = [idx as u8; 32];
+                    let offset = depth / 2;
+                    if depth % 2 == 0 {
+                        raw[offset] = nib as u8 * 16;
+                    } else {
+                        raw[offset] = nib as u8;
+                    }
+                    raw[31] = (raw[31] & 0xf0) | j as u8;
+                    let path = NibblePath::from_h256(&H256(raw));
+                    prefix = path.slice(0, depth);
+                    let value = if (nib + idx) % 2 == 0 {
+                        vec![1]
+                    } else {
+                        vec![0x42; 96]
+                    };
+                    entries.push((path, value));
+                }
+                *branch = compute_summary_from_sorted_flat(&entries);
+                leaves.extend(entries);
+            }
+            expected.push(compute_summary_from_sorted_flat(&leaves).to_root_hash());
+            groups.push((prefix, branches));
+        }
+        let refs: Vec<_> = groups.iter().map(|(p, b)| (*p, b.each_ref())).collect();
+        let mut results = Vec::new();
+        combine_child_refs_batch(&refs, &mut results);
+        for (actual, root) in results.iter().zip(expected) {
+            assert_eq!(actual.to_root_hash(), root);
+        }
+    }
 
     #[test]
     fn sparse_branch_batches_match_individual_hashes_across_lane_boundaries() {

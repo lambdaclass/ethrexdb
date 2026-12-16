@@ -263,9 +263,9 @@ See the [ranked performance plan and papers](#performance-priorities-for-full-no
 ### Labs read performance
 
 1. [Parallel POSIX reads and snapshot filter rebuilds](./docs/live-reads.md) are available. Replay cold and warm with the container's real I/O policy. Measure checkpoint latency, cancellation time, CPU, memory and tail latency during a rebuild.
-2. Use the slow-read and Merkle drain traces to classify the remaining long reads and the under-15M-gas blocks. Compare the same blocks with identical roots and the same cache budget.
-3. Evaluate the [opt-in Mithril predictor](./docs/mithril.md) on 32 GiB nodes. The synthetic probe reduced demand reads for recurring pairs and increased total reads when the pattern changed. Use one 63 MiB table on SIGMA with 1 MiB reserved for bookkeeping, bound fan-out and deduplicate against the Ira arena. Feed predictions only into prefetch. Measure useful hits, extra reads and evictions.
-4. Compare the existing S3-FIFO policy against the [opt-in leaf admission guard](./docs/live-reads.md#cache-admission-under-scan-pressure) before considering a learned admission policy. Include scans and one-hit workloads with a 4 GiB page cache. Track demand-read p99 and extra memory before enabling it.
+2. Prioritize [post-execution Merkle work](./docs/rocksdb-replay.md) on both warm and cold profiles. Target under 1.5 ms of exposed drain. Require matching outputs and compare p99, memory and end-to-end latency.
+3. Keep [Mithril](./docs/mithril.md#mainnet-decision) off. Measure useful physical reads on a miss-only stream before retrying. Test 50–500 blocks of history and a smaller table within 64 MiB on SIGMA.
+4. Retain standard [S3-FIFO admission](./docs/live-reads.md#cache-and-worker-settings). The leaf guard worsened cold latency alone and with Mithril.
 5. [Separate SSTORE read costs from Merkle work](./docs/live-reads.md#attribute-sstore-costs) on matched blocks. Compare first writes, repeated writes and distinct owners with the same cache settings.
 
 ### Performance priorities for full nodes
@@ -274,27 +274,27 @@ Optimize time from payload arrival to validation on a six-core home node first. 
 
 | Order | Work | Where it helps | Decision |
 |---|---|---|---|
-| 1 | Overlap state reads with execution | Ordinary nodes with predicted reads or independent work | Compare [incremental and bulk preparation](./docs/prepared-reads.md#overlap-experiment) directly on the parent view. Measure EVM stalls before changing the interpreter. |
-| 2 | Start dependent account hashes earlier | All blocks, including private transactions | Measure M60 scheduling delays, then release each bucket when its last dependency completes. |
+| 1 | Reduce exposed Merkle work | Blocks with storage writes | Separate storage prefetch, hashing and state reduction. Test on matched warm and cold replays. |
+| 2 | Overlap state reads with execution | Ordinary nodes with predicted reads or independent work | Compare [incremental and bulk preparation](./docs/prepared-reads.md#overlap-experiment) on the parent view. Measure EVM stalls before changing the interpreter. |
 | 3 | Reuse parts of speculative executions | Nodes that see enough transactions early | Start in Ethrex only if rejected predictions account for substantial execution time. |
 | 4 | Share a physical plan across execution and hashing | Blocks with an EIP-7928 access list | Prioritize this first on BAL workloads. Compare with the existing optimistic execution and trie paths. |
 | 5 | Plan across multiple blocks | Catch-up sync and historical replay | Benchmark throughput separately from live validation. |
 | 6 | Share prefixes between competing candidates | Builders | Start from [private state branches](./docs/state-branches.md). Measure valid candidate value at fixed deadlines. |
 
-#### 1. Reuse predicted reads before BALs
+#### 1. Shorten the Merkle critical path
+
+- [x] Reuse authenticated storage children at depth two when a late write changes a sibling. Split heavy jobs at depth three using the existing worker pool. Check roots, proofs, deletes, wipes, branch collapse, rollback and checkpointing. See the [synthetic benchmark](./docs/merkle-skew.md).
+- [x] Retire the [last-producer hashing pilot](./docs/merkle-skew.md#dependency-driven-state-hashing) after four Mainnet rounds. Keep the mixed-bucket [differential tests](./soundness/tests/merkle_plans.rs).
+- [ ] Measure speculative completions lost to shorter deadlines and separate queued work from I/O. Require repeatable whole-block gains before changing the default.
+- [ ] Compare a fixed cache split with moving small amounts of RAM between pages, rows, buckets and anchors based on observed time saved per MiB. [AdCache](https://www.openproceedings.org/2026/conf/edbt/paper-89.pdf) studies LSM caches. Its allocation idea needs a separate evaluation on this CoW engine. Defer physical layout and device changes until measurement identifies an I/O limit.
+
+#### 2. Reuse predicted reads before BALs
 
 - [x] **EthrexDB 0.4.0** provides bounded, cancellable preparation of account and storage hints on a pinned view. It deduplicates keys, preserves known absences, falls back on misses and compares recorded values. The [example](./examples/prepared_reads.rs) includes preparation time and incomplete hint coverage.
 - [x] **Local scheduling experiment** compares direct, bulk, sequential group and pipelined group reads. The [warm results](./docs/prepared-reads.md#overlap-experiment) show why early availability alone is insufficient.
 - [ ] **Ethrex integration** should first run the [Mainnet replay protocol](./docs/prepared-reads.md#mainnet-replay-protocol). Keep duplicate preparation off behind `CachingDatabase`. Try switching to independent work while reads are outstanding, then issuing dependent reads as their inputs arrive. [Weaver](https://arxiv.org/abs/2611.06462) also uses symbolic execution. Defer that EVM change until traces show substantial remaining stalls.
 - [ ] **Admission** should favor repeated reads. Limit predicted work, concurrent views, CPU and memory. Cancel on payload arrival or head changes. Check the exact parent, transaction context, fork and all dependencies against the transaction pre-state, including earlier writes. Re-execute on mismatch. Predictions must never determine consensus or witness contents.
 - [ ] **Experiment** with hints from calldata or correlated accesses only if traces show useful misses. Use [An Analysis of Ethereum Workloads from a Key-Value Storage Perspective](https://www.cse.cuhk.edu.hk/~pclee/www/pubs/iiswc25.pdf) to design correlation measurements. Train on earlier blocks and evaluate on held-out slots including private order flow.
-
-#### 2. Shorten the Merkle critical path
-
-- [x] Reuse authenticated storage children at depth two when a late write changes a sibling. Split heavy jobs at depth three using the existing worker pool. Check roots, proofs, deletes, wipes, branch collapse, rollback and checkpointing. See the [synthetic benchmark](./docs/merkle-skew.md).
-- [x] The opt-in [dependency-driven hashing pilot](./docs/merkle-skew.md#dependency-driven-state-hashing) lets the last whole-contract storage producer hash its state bucket. The [differential tests](./soundness/tests/merkle_plans.rs) cover shared prefixes, split and mixed buckets, stale predictions, wipes, rollback and recovery.
-- [ ] Measure coverage and warm and cold validation on Mainnet under equal worker budgets. Record the delay between the last storage root and dependent account hashing. Check whether processing split contracts earlier would justify giving up some SIMD batching.
-- [ ] Compare a fixed cache split with moving small amounts of RAM between pages, rows, buckets and anchors based on observed time saved per MiB. [AdCache](https://www.openproceedings.org/2026/conf/edbt/paper-89.pdf) studies LSM caches. Its allocation idea needs a separate evaluation on this CoW engine. Defer physical layout and device changes until measurement identifies an I/O limit.
 
 #### 3. Reuse partial execution safely
 

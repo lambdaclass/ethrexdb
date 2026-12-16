@@ -4,6 +4,10 @@
 
 The [Mithril paper](https://juncheng.seas.harvard.edu/publication/socc17-Mithril.pdf) looks for pairs that recur within a short sequence of accesses, even when other requests intervene. This implementation uses an online table with a fixed number of entries. It tracks up to four successors per key and considers a successor after at least three appearances and 75% support. Repeatedly hot sources are suppressed after 32 observations. Entries age out after 4,096 observations. Hash collisions replace an entry and can lose a prediction.
 
+## Mainnet decision
+
+Keep this experiment off in production. On the Ethrex team's 128-block Mainnet replay, the predictor submitted 33–69 keys across about 107,000 observations. It fetched zero pages. Warm 16-thread latency increased by 0.53 ms, and cold latency was flat. High prediction precision alone cannot help when those pages are already cached. A future trial should train on actual misses, use a smaller table and compare longer histories under the same memory and fan-out limits.
+
 ## Integrating with Ethrex
 
 Keep one model for an ordered stream, such as the main execution thread. Preserve it across blocks. Each additional model has its own memory budget. Use a fresh block handle for the parent snapshot and reset it at transaction boundaries. Feed it demand keys even when a previous prefetch helped. Feeding only misses hides successful predictions.

@@ -8,17 +8,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- [Paired slot benchmarks and an opt-in S3-FIFO admission guard](./docs/live-reads.md#benchmark-slot-reads-and-writes). Storage update telemetry now separates input writes, distinct slots and owners. Merkle prefetch borrows overlay anchors for presence checks.
+- [Paired slot benchmarks](./docs/live-reads.md#benchmark-slot-reads-and-writes). Storage update telemetry now separates input writes, distinct slots and owners. Merkle prefetch borrows overlay anchors for presence checks.
 - [Mithril storage prefetch](./docs/mithril.md) is available as an opt-in experiment with bounded history, per-block admission limits and a synthetic replay example.
 - [Filter persistence](./docs/live-reads.md#saving-while-checkpoints-continue) releases the checkpoint lock before encoding and syncing the sidecar. Both storage filter formats remain compatible. `EthrexStateStore` now exposes the snapshot builder.
 - [Parallel POSIX batch reads, live filter rebuilds and replay diagnostics](./docs/live-reads.md). The new `Database::build_storage_filter_l3_hot_from_snapshot` accepts a worker limit and a cancellation flag. Callers matching every `DbError` variant need to handle `StorageFilterCancelled`.
 - The optional `storage-read-trace` feature reports slow storage queries. `ETHREXDB_M28_TELEMETRY=1` now breaks down the Merkle drain. Shards send their results before releasing staging maps.
-
-- [Dependency-driven Merkle hashing](./docs/merkle-skew.md#dependency-driven-state-hashing) is available for v6 replay with `ETHREXDB_DEPENDENCY_MERKLE=1`. Eligible account buckets run on the worker completing their final storage root. The default scheduler, file format and receipt fields are unchanged.
+- [Paired Mainnet replay against RocksDB](./docs/rocksdb-replay.md) and submitted work counts in `[EDB_DRAIN]`.
 - A [standalone LEVM experiment](./experiments/reuse/README.md) checks overlapping reads and partial computation reuse on a fixed contract. It requires a sibling Ethrex checkout and adds no runtime dependencies to EthrexDB.
 - The [prepared reads example](./docs/prepared-reads.md#overlap-experiment) accepts `--pipeline` to compare direct, bulk, sequential and overlapping reads. The [performance roadmap](./ROADMAP.md#performance-priorities-for-full-nodes) covers Mainnet replay and dependent Merkle hashing. Database behavior is unchanged.
 - [Verification for storage hashing and checkpoint recovery](./soundness/verification.md) compares four Merkle execution plans with an independent trie, checks checkpoint write preconditions, and reopens crash images from bounded v6 histories. CI also checks an abstract recovery proof in Lean and validates a real Rust execution against the M58 TLA+ model. The new database test controls compile only with `soundness-test-hooks`. The default page fill remains 88%.
 - [History checks](./soundness/verification.md#history-checks) test v6 snapshot linearizability around individual commits and rollbacks. They also compare the same workloads across three configurations and require durable progress after storage faults clear.
+
+### Changed
+
+- Format v6 compacts newly split branch entries in place when building Merkle anchors. [Local paired results](./docs/merkle-skew.md#in-place-branch-compaction) show a small effect.
+- Snapshot filter builds stop scanning or solving when the catch-up journal overflows. The active filter stays in place.
+- The worker cap and hot subtree budget now use [per-database configuration](./docs/live-reads.md#cache-and-worker-settings). For struct literals, replace `hot_subtree_cache_env_override` with `auto_hot_subtree_cache`. The environment parsing helpers on `HotStorageBucketCache` have been removed.
+- Removed the experimental last-producer Merkle scheduler and leaf admission guard, including their switches, setters and counters. Standard S3-FIFO and independent account hashing remain enabled.
 
 ## [0.5.0] — 2026-12-14
 
@@ -121,7 +127,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Milestone 52 — Bf-Tree (`VLDB '24`) Compact Authenticated Mini-Buckets (`HotStorageBucketCache`) With `>= 2 GiB` Equal-RAM Auto-Tiering & Codex `gpt-6.2-astra xhigh` Audit (`src/hot_subtree_cache.rs`, `src/db.rs`, `src/ethrex_adapter.rs`, `src/lib.rs`, `src/sim.rs`, `tests/format_v6.rs` — ZERO Format v1–v6 on-disk change!):**
   - **Architecture:** Implemented `#![forbid(unsafe_code)]` 64-shard byte-budgeted SIEVE `HotStorageBucketCache` caching committed durable base slots of unsplit multi-slot storage buckets (`2..=storage_split_threshold`, ~`400–800 B` per bucket vs `4,112 B` physical 4 KiB pages) keyed by `(AccountHash, CompactAnchorPrefix)` (`36 B`) with `storage_generation` incarnation validation and O(1) epoch-versioned seqlock + bounded `PrevEpochDirtyBuckets` (`<= 25%` of budget) MVCC invalidation on checkpoint/compaction.
   - **Commit + Prefetch Integration:** Wired hits into `scan_and_merge_storage_prefix_with_scratch` (bypassing `scan_range_leaf_views_with_jump` + `DataV5` leaf decoding) AND `hot_subtree_covers(...)` deduplicated pre-skip into `build_v2_inline_merkle_overlay`, `batch_prefetch_storage_anchors_guided_with_coloc`, `V2PrefetchActor` (`SessionPrefetch`, `SessionPrefetchStorage`), and `SessionContractUpdate` speculative storage jobs.
-  - **Equal-RAM Auto-Tiering (`Config::effective_all_cache_budgets`):** Automatically carves `256 MiB` at `>= 3 GiB`, `128 MiB` at `2..3 GiB`, and `0 B` below `2 GiB` strictly inside `cache_bytes` (preserving 100% of `S3FifoPageCache` on constrained `1 GiB` cold `O_DIRECT` SIGMA nodes; `ETHREXDB_HOT_SUBTREE_MIB` env override supported).
+  - **Equal-RAM Auto-Tiering (`Config::effective_all_cache_budgets`):** Automatically carves `256 MiB` at `>= 3 GiB`, `128 MiB` at `2..3 GiB`, and `0 B` below `2 GiB` strictly inside `cache_bytes` (preserving 100% of `S3FifoPageCache` on constrained `1 GiB` cold `O_DIRECT` SIGMA nodes).
   - **496 GiB Ethereum Mainnet Equal-RAM `AB/BA` Results (`concrete-ci2`, `128/128` bit-identical):**
     - **Warm `16c` (`ccd16`, buffered, equal `4 GiB` total cache vs M51 `a5edee9` & `12 GiB` RocksDB):** **`steady = 16.61 vs 17.43 ms` (`-0.82 ms` / `-4.7%` WIN both rounds!)**, **record warm drain `d = 4.40 vs 4.76 ms` (`-0.36 ms` / `-7.6%`)**, `exec = 11.33 vs 11.72 ms` (`-0.39 ms`), `p95 = 28.80 vs 33.26 ms` (`-4.46 ms`), `p99 = 35.11 vs 42.07 ms` (`-6.96 ms`), `all128 = 32.29 ms` (**`-5.84 ms` / `-15.3%` faster than `12 GiB` RocksDB `38.13 ms`** with **6.8× lower p99**), and **`-305 MiB` LOWER RSS** (`9,220 vs 9,525 MiB`, `-4.51 GiB` less than RocksDB!).
     - **Cold `6c` (`cold_mask6t`, `O_DIRECT`, `1 GiB`):** Auto-sized to `0 B` (`0.00 ms` regression; clean M51 `steady = 42.67 ms`, `d = 8.65 ms` virtually tied with 12 GiB RocksDB `8.54 ms`, `all128 = 62.38 vs 65.90 ms`, `4.58×` lower p99, `5.47 vs 13.34 GiB` RSS).

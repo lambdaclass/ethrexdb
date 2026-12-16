@@ -30,6 +30,10 @@ EthrexDB handles live state and recent reorganizations. In [Ethrex's hybrid back
 
 ## Mainnet results
 
+A [newer 128-block comparison](./docs/rocksdb-replay.md) found that cache size changes the winner. With a 4 GiB RocksDB block cache, EthrexDB used 25–41% less time per block. With a 12 GiB RocksDB block cache and 11.75 GiB configured for EthrexDB, EthrexDB was 7–13% faster cold and 9–12% slower warm. Warm Merkle work after execution took about 1.9 ms longer on EthrexDB in that comparison. The [per-run results](./docs/rocksdb-replay.csv) include memory, CPU and latency.
+
+### Earlier comparison
+
 The [Milestone 58 replay](./docs/logs/EXPERIMENT_LOG.md#2026-12-13--ethrexdb-milestone-58-zero-format-change-99-clean-sweep-over-12-gib-rocksdb-a44c747c) ran Ethrex `a44c747c` on the same NVMe host in forward and reverse backend order. It covered Mainnet blocks **26,539,878–26,540,005**. This run used EthrexDB format v6 with the leaf directory enabled and predates releases 0.4.0 and 0.5.0.
 
 | Profile | Block time | RocksDB | EthrexDB | Reduction |

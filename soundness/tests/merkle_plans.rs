@@ -275,7 +275,7 @@ fn matched_deletions_survive_checkpoint_and_speculative_only_changes_disappear()
 }
 
 #[test]
-fn last_storage_producer_joins_shared_buckets_and_defers_mixed_buckets() {
+fn shared_and_mixed_buckets_match_naive_trie_after_rollback_and_wipe() {
     let f = Fixture::new();
     let parent = f.db.head_block();
     let old = f.db.begin_read(At::Head).unwrap();
@@ -313,11 +313,8 @@ fn last_storage_producer_joins_shared_buckets_and_defers_mixed_buckets() {
         }
     }
     let (root, roots) = compute_yellow_paper_state_root(&accounts, &slots);
-    // A + B share a bucket, C is alone. A split owner and a plain account edit
-    // each force their entire bucket back onto the existing reduction path.
-    for (enabled, speculate) in [(false, false), (true, false), (true, true)] {
-        f.db.set_dependency_merkle_enabled(enabled);
-        let before = f.db.dependency_merkle_buckets();
+    // A and B share a bucket. Other buckets mix split storage and plain account edits.
+    for speculate in [false, true] {
         let receipt = if speculate {
             let mut session =
                 f.db.begin_v2_block_session(parent, 2, update.block_hash)
@@ -332,10 +329,6 @@ fn last_storage_producer_joins_shared_buckets_and_defers_mixed_buckets() {
         assert_eq!(receipt.dirty_state_buckets, 4);
         assert_eq!(receipt.session_telemetry.b_total, 4);
         assert!(receipt.session_telemetry.stor_d3_splits > 0);
-        assert_eq!(
-            f.db.dependency_merkle_buckets() - before,
-            if enabled { 2 } else { 0 }
-        );
         let snap = f.db.begin_read(At::Head).unwrap();
         for (&addr, state) in &accounts {
             let proof = snap.get_proof_v6(addr, &[key]).unwrap();
@@ -382,10 +375,8 @@ fn last_storage_producer_joins_shared_buckets_and_defers_mixed_buckets() {
     slots.insert((mixed, key), U256::MAX);
     accounts.remove(&sibling);
     let (expected, _) = compute_yellow_paper_state_root(&accounts, &slots);
-    let before = f.db.dependency_merkle_buckets();
     let receipt = f.db.commit_flat_v2(second).unwrap();
     assert_eq!(receipt.state_root, expected);
-    assert_eq!(f.db.dependency_merkle_buckets() - before, 1);
     f.db.checkpoint_through(receipt.visible.block.hash).unwrap();
     let db = Database::open(Arc::new(f.store.crash_drop_all_unsynced()), config()).unwrap();
     assert_eq!(db.verify_inline_merkle_v2().unwrap(), expected);

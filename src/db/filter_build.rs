@@ -8,18 +8,23 @@ const MAX_DELTA_SLOTS: usize = 262_144; // 16 MiB of (owner, slot) pairs.
 
 #[derive(Default)]
 pub(super) struct FilterDelta {
-    slots: Vec<(AccountHash, SlotHash)>,
-    overflow: bool,
+    slots: Mutex<Vec<(AccountHash, SlotHash)>>,
+    // Scanners poll this without acquiring the journal or checkpoint lock.
+    overflow: AtomicBool,
 }
 
 impl FilterDelta {
-    pub(super) fn record(&mut self, writes: impl Iterator<Item = (AccountHash, SlotHash)>) {
+    pub(super) fn record(&self, writes: impl Iterator<Item = (AccountHash, SlotHash)>) {
+        if self.overflow.load(Ordering::Acquire) {
+            return;
+        }
+        let mut slots = self.slots.lock().unwrap();
         for pair in writes {
-            if self.slots.len() == MAX_DELTA_SLOTS {
-                self.overflow = true;
+            if slots.len() == MAX_DELTA_SLOTS {
+                self.overflow.store(true, Ordering::Release);
                 break;
             }
-            self.slots.push(pair);
+            slots.push(pair);
         }
     }
 }
@@ -27,18 +32,25 @@ impl FilterDelta {
 #[derive(Clone, Copy)]
 pub(super) struct FilterBuild<'a> {
     cancel: Option<&'a AtomicBool>,
+    overflow: Option<&'a AtomicBool>,
     max_workers: usize,
 }
 
 impl FilterBuild<'_> {
     pub(super) const OFFLINE: Self = Self {
         cancel: None,
+        overflow: None,
         max_workers: 12,
     };
 
     pub(super) fn check(self) -> Result<()> {
         if self.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(DbError::StorageFilterCancelled);
+        }
+        if self.overflow.is_some_and(|o| o.load(Ordering::Acquire)) {
+            return Err(DbError::StorageFilter(
+                "snapshot delta capacity exceeded".into(),
+            ));
         }
         Ok(())
     }
@@ -99,11 +111,12 @@ impl Database {
         max_workers: usize,
         cancel: &AtomicBool,
     ) -> Result<StorageFilterStats> {
+        let delta = Arc::new(FilterDelta::default());
         let control = FilterBuild {
+            overflow: Some(&delta.overflow),
             max_workers: max_workers.clamp(1, 2),
             cancel: Some(cancel),
         };
-        let delta = Arc::new(Mutex::new(FilterDelta::default()));
         let (disk, previous) = {
             let mut ckpt = control.lock(self)?;
             if ckpt.filter_build.upgrade().is_some() {
@@ -135,15 +148,9 @@ impl Database {
         loop {
             let ckpt = control.lock(self)?;
             let generation = self.inner.ring.load().disk.generation;
-            let pending = {
-                let mut journal = delta.lock().unwrap();
-                if journal.overflow {
-                    return Err(DbError::StorageFilter(
-                        "snapshot delta capacity exceeded".into(),
-                    ));
-                }
-                std::mem::take(&mut journal.slots)
-            };
+            // A checkpoint can fill the journal while we wait for its lock.
+            control.check()?;
+            let pending = std::mem::take(&mut *delta.slots.lock().unwrap());
             if pending.is_empty() {
                 // Compaction and deletion-only checkpoints advance generation too.
                 filter.insert_batch_and_advance(generation, std::iter::empty());
@@ -173,6 +180,22 @@ impl Database {
 mod tests {
     use super::*;
     use crate::{EMPTY_KECCAK_HASH, FaultInjectingMemoryStore, keccak256};
+
+    #[test]
+    fn overflow_interrupts_the_scan_even_before_delta_replay() {
+        let delta = FilterDelta::default();
+        let control = FilterBuild {
+            overflow: Some(&delta.overflow),
+            ..FilterBuild::OFFLINE
+        };
+        let key = (AccountHash::default(), SlotHash::default());
+        delta.record(std::iter::repeat_n(key, MAX_DELTA_SLOTS));
+        control.check().unwrap();
+        delta.record(std::iter::once(key));
+        assert_eq!(delta.slots.lock().unwrap().len(), MAX_DELTA_SLOTS);
+        assert!(matches!(control.check(), Err(DbError::StorageFilter(_))));
+        assert!(FilterBuild::OFFLINE.check().is_ok());
+    }
 
     #[test]
     fn sidecar_save_can_overlap_a_checkpoint_without_rebinding_its_contents() {

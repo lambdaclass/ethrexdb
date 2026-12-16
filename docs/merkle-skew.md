@@ -41,28 +41,25 @@ The keys deliberately share prefixes. A large contract with uniformly distribute
 
 ## Dependency-driven state hashing
 
-Set `ETHREXDB_DEPENDENCY_MERKLE=1` before opening a v6 database to try the [data-driven task scheduling](https://www.cs.rice.edu/~vs3/PDF/DDT-ICPP2011.pdf) experiment. It defaults to off. The same binary can switch between runs using `Database::set_dependency_merkle_enabled(bool)`. The switch applies to all clones. Sample `Database::dependency_merkle_buckets()` before and after a run to count completed buckets, including any discarded builds. No new receipt fields, BALs or file changes are required.
+We retired the [data-driven scheduling](https://www.cs.rice.edu/~vs3/PDF/DDT-ICPP2011.pdf) pilot. It let the worker completing the last storage root hash its account bucket. The synthetic benchmark made every bucket eligible and reduced median finish time by 16–19%. In the Ethrex team's four paired Mainnet rounds on `109dca4`, the warm 16-thread profile lost all four rounds (+0.134 ms per block). The other profiles were flat.
 
-The [plan](../src/db/state_plan.rs) counts outstanding whole-contract roots by three-nibble account prefix. The worker finishing the last input hashes that state bucket immediately against the pinned parent. A single owner needs no join lock. Shared buckets gather final edits under a per-bucket lock, then release it before sorting and hashing. The coordinator retains all account rows and skips only hashes returned by successful workers. Errors abort the build. There is no cross-block reuse of pending work.
+Independent account buckets still run alongside storage jobs. The [differential test](../soundness/tests/merkle_plans.rs) compares shared and mixed buckets against a separately constructed trie, including stale predictions, proofs, rollback, wipes, checkpoint and reopen.
 
-The pilot requires the v6 anchor prefetch path, at least two workers and at least two tasks. Buckets containing split contracts, already-resolved speculative edits, deletions of accounts or other account-only edits stay on the existing path. Private branches keep their caller-controlled scheduler. The worker path can move work from state time to storage time and forgo some late prefetch or speculative reuse. Compare total drain and validation latency.
+## Measuring the worker deadline
 
-### Reproduce the warm experiment
+Use `ETHREXDB_M28_TELEMETRY=1` for a separate diagnostic replay. In `[EDB_DRAIN]`, `work_items` counts submitted account edits, slot edits and wipes before deduplication. The deadline runs from the start of finish. Indexing overlaps work on the shards, which can reply before the deadline. Compare `recv_us` with storage hashing, total drain and block latency on the same blocks. An earlier reply can leave useful work unfinished. See the [paired deadline trials](./rocksdb-replay.md#worker-deadlines).
 
-```sh
-cargo build --release --locked --example dependency_merkle
-taskset -c 2-7 target/release/examples/dependency_merkle
-```
+## In-place branch compaction
 
-The [example](../examples/dependency_merkle.rs) checkpoints 8,192 accounts in 128 deliberately populated buckets on an in-memory store. It adds one slot per modified owner, with no speculative hits. It alternates AB/BA on the same parent, discards ten warm-up pairs and times 100 pairs per workload. Each run checks both the state root against a separately constructed trie and the exact number of buckets executed by the pilot. The timer covers only `session.finish()`.
+When building an owned v6 anchor, we now compact only entries containing a nested split. Existing compact siblings stay in place. The routing decision still distinguishes a co-located leaf split from an interior branch.
 
-Median of four runs on six Ryzen 9 9950X cores. Percentages use the median of the four within-run reductions in p50.
+We built the same `merkle_skew` example before and after this change and ran `taskset -c 2-7 target/release/examples/merkle_skew --overlay` in 24 alternating AB/BA pairs. Each arm checked roots against the independent oracle and measured 40 updates per case after five warmups. Times below are medians of per-run finish times in µs.
 
-| Dirty buckets | Owners per bucket | Baseline p50 (µs) | Pilot p50 (µs) | Reduction |
-|---:|---:|---:|---:|---:|
-| 8 | 1 | 37.45 | 30.60 | 18.2% |
-| 32 | 1 | 91.45 | 74.20 | 18.3% |
-| 32 | 2 | 137.60 | 115.10 | 16.0% |
-| 128 | 1 | 278.85 | 225.70 | 19.1% |
+| Case | p50 before → after | p95 before → after | Lower p50 |
+|---|---:|---:|---:|
+| Four writes | 23.8 → 23.1 | 28.1 → 26.8 | 15/24 |
+| Spread writes | 259.5 → 257.75 | 306.65 → 293.45 | 18/24 |
+| One byte prefix | 113.1 → 113.5 | 134.8 → 133.85 | 13/24 |
+| Late overwrite | 185.7 → 182.8 | 294.1 → 296.4 | 14/24 |
 
-All 16 p50 comparisons improved. One eight-bucket run had slightly worse p95 (43.4 to 43.5 µs). Every dirty bucket qualifies by construction. Before enabling by default, compare the same binary with the switch off and on over four paired Mainnet AB/BA rounds. Hold the read arena setting fixed within a pair. Record eligible work using the counter delta, total dirty buckets, warm and cold drain, end-to-end p50 and p99, CPU, RSS, I/O and snapshot pins. Require identical roots, receipts and validation decisions. Measure six cores first and sixteen second.
+The changes are small, and the concentrated case was flat. Measure on Mainnet before attributing a block-level improvement to this change.

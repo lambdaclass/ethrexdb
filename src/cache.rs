@@ -413,21 +413,6 @@ impl Default for FrameMeta {
     }
 }
 
-#[derive(Default)]
-struct LeafAdmission {
-    enabled: AtomicBool,
-    demand_bypasses: AtomicU64,
-    prefetch_bypasses: AtomicU64,
-}
-
-/// Verified leaf pages returned to the caller without displacing cache residents.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AdmissionStats {
-    pub enabled: bool,
-    pub demand_bypasses: u64,
-    pub prefetch_bypasses: u64,
-}
-
 struct Shard {
     /// Maximum frame capacity for this shard (frames/metadata grow lazily on demand up to `cap`).
     cap: usize,
@@ -701,23 +686,6 @@ impl Shard {
         None
     }
 
-    // A new flat leaf can replace an unreferenced probationary leaf. Inspect
-    // a bounded FIFO prefix so the work under the shard lock stays constant.
-    // If every candidate has a hit, rotate the prefix and leave the main and
-    // pinned queues alone. A bypassed demand gets a second chance via ghosts.
-    fn select_cold_leaf(&mut self) -> bool {
-        let sample = self.small.len().min(8);
-        if let Some(pos) = self.small.iter().take(sample).position(|&slot| {
-            self.meta[slot].level == 0 && self.freqs[slot].load(Ordering::Relaxed) == 0
-        }) {
-            self.small.swap(0, pos);
-            true
-        } else {
-            self.small.rotate_left(sample);
-            false
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn insert(
         &mut self,
@@ -726,17 +694,11 @@ impl Shard {
         parsed_branch: Option<Arc<ParsedBranch>>,
         level: u8,
         pinned_leaf: bool,
-        admission: &LeafAdmission,
-        prefetch: bool,
         evictions: &AtomicU64,
         promotions: &AtomicU64,
         ghost_hits: &AtomicU64,
     ) -> Option<Arc<AlignedPage>> {
-        let protect = level == 0 && !pinned_leaf && admission.enabled.load(Ordering::Relaxed);
         if let Some(&slot) = self.index.get(&key) {
-            if protect && prefetch {
-                return Some(page);
-            }
             let f = self.freqs[slot].load(Ordering::Relaxed);
             if f < 3 {
                 self.freqs[slot].store(f + 1, Ordering::Relaxed);
@@ -872,9 +834,7 @@ impl Shard {
         }
 
         // Standard S3-FIFO admission for leaf pages (`level == 0`) or unpinned mode.
-        // A speculative read is not evidence of repeat demand. A ghost hit
-        // from a real read still follows normal S3-FIFO promotion.
-        let in_ghost = !(protect && prefetch) && self.ghost_set.remove(&key);
+        let in_ghost = self.ghost_set.remove(&key);
         if in_ghost {
             ghost_hits.fetch_add(1, Ordering::Relaxed);
         }
@@ -885,18 +845,6 @@ impl Shard {
         // from excess `level == 1` pinned branches (if `upper_pin_cap` was lowered), `small`, or `main`.
         let slot_and_evicted = if let Some(free) = self.alloc_slot() {
             Some((free, None))
-        } else if protect && !target_main {
-            if !self.select_cold_leaf() {
-                if prefetch {
-                    admission.prefetch_bypasses.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    self.push_ghost(key);
-                    admission.demand_bypasses.fetch_add(1, Ordering::Relaxed);
-                }
-                return Some(page);
-            }
-            // The selected front slot has zero references under this same lock.
-            self.evict_small(eff_main_cap, evictions, promotions)
         } else if self.pinned_total() > self.upper_pin_cap && self.pinned_level1 > 0 {
             self.evict_pinned_upper(evictions, false)
         } else if target_main {
@@ -1032,7 +980,6 @@ pub struct CacheStats {
 /// - **Pinned upper-branch tier:** `BranchPage`s (`level >= 1`) are protected from cold leaf
 ///   eviction while letting 100% of unused upper capacity serve leaves.
 pub struct S3FifoPageCache {
-    admission: LeafAdmission,
     shards: Vec<RwLock<Shard>>,
     frame_pool: Arc<PageFramePool>,
     /// Milestone 24: Lock-free read-mostly snapshot of `level >= 2` upper-tree pages (`FanOutPage`
@@ -1075,7 +1022,6 @@ impl S3FifoPageCache {
         let total_frames = cache_bytes / BYTES_PER_FRAME_BUDGET;
         if total_frames == 0 {
             return Self {
-                admission: LeafAdmission::default(),
                 shards: Vec::new(),
                 frame_pool: Arc::new(PageFramePool::new(0)),
                 upper_pin_snapshot: ArcSwapOption::empty(),
@@ -1140,7 +1086,6 @@ impl S3FifoPageCache {
         }
 
         Self {
-            admission: LeafAdmission::default(),
             shards,
             frame_pool,
             upper_pin_snapshot: ArcSwapOption::empty(),
@@ -1156,19 +1101,6 @@ impl S3FifoPageCache {
             evictions: AtomicU64::new(0),
             promotions: AtomicU64::new(0),
             ghost_hits: AtomicU64::new(0),
-        }
-    }
-
-    /// Enable bounded victim selection on full shards. Disabled by default.
-    pub fn set_leaf_admission_guard(&self, enabled: bool) {
-        self.admission.enabled.store(enabled, Ordering::Relaxed);
-    }
-
-    pub fn admission_stats(&self) -> AdmissionStats {
-        AdmissionStats {
-            enabled: self.admission.enabled.load(Ordering::Relaxed),
-            demand_bypasses: self.admission.demand_bypasses.load(Ordering::Relaxed),
-            prefetch_bypasses: self.admission.prefetch_bypasses.load(Ordering::Relaxed),
         }
     }
 
@@ -1408,16 +1340,6 @@ impl S3FifoPageCache {
     where
         F: FnOnce(&AlignedPage) -> T,
     {
-        self.get_with_intent(key, false, f)
-    }
-
-    #[inline]
-    pub(crate) fn get_with_intent<T>(
-        &self,
-        key: CacheKey,
-        prefetch: bool,
-        f: impl FnOnce(&AlignedPage) -> T,
-    ) -> Option<T> {
         if self.shards.is_empty() {
             self.misses.inc();
             return None;
@@ -1429,9 +1351,7 @@ impl S3FifoPageCache {
             // Never dirty frequency counters on pinned branch pages or saturated (`>= 3`) leaves!
             // Pinned merkle leaves and S3-FIFO leaves use monotonic saturating CAS so concurrent
             // readers under a shared lock can never decrement `freq`.
-            if shard.meta[slot].queue != QueueKind::PinnedUpper
-                && !(prefetch && self.admission.enabled.load(Ordering::Relaxed))
-            {
+            if shard.meta[slot].queue != QueueKind::PinnedUpper {
                 bump_freq_saturating(&shard.freqs[slot]);
             }
             self.hits.inc();
@@ -1485,12 +1405,6 @@ impl S3FifoPageCache {
 
     /// Zero-copy admission of a verified committed `Arc<AlignedPage>` with its tree level.
     pub fn insert_arc(&self, key: CacheKey, page: Arc<AlignedPage>, level: u8) {
-        self.insert_arc_with_intent(key, page, level, false);
-    }
-
-    pub(crate) fn insert_arc_with_intent(
-        &self, key: CacheKey, page: Arc<AlignedPage>, level: u8, prefetch: bool,
-    ) {
         if self.shards.is_empty() {
             return;
         }
@@ -1511,8 +1425,6 @@ impl S3FifoPageCache {
                 parsed_branch,
                 level,
                 false,
-                &self.admission,
-                prefetch,
                 &self.evictions,
                 &self.promotions,
                 &self.ghost_hits,
@@ -1544,8 +1456,6 @@ impl S3FifoPageCache {
                 None,
                 0,
                 true,
-                &self.admission,
-                false,
                 &self.evictions,
                 &self.promotions,
                 &self.ghost_hits,
@@ -1571,7 +1481,6 @@ impl S3FifoPageCache {
         page: Arc<AlignedPage>,
         level: u8,
         pinned_leaf: bool,
-        prefetch: bool,
     ) -> Result<bool, Arc<AlignedPage>> {
         if self.shards.is_empty() {
             return Ok(false);
@@ -1591,8 +1500,6 @@ impl S3FifoPageCache {
                 parsed_branch,
                 level,
                 pinned_leaf,
-                &self.admission,
-                prefetch,
                 &self.evictions,
                 &self.promotions,
                 &self.ghost_hits,
@@ -1604,8 +1511,6 @@ impl S3FifoPageCache {
                 parsed_branch,
                 level,
                 pinned_leaf,
-                &self.admission,
-                prefetch,
                 &self.evictions,
                 &self.promotions,
                 &self.ghost_hits,
@@ -1665,8 +1570,6 @@ impl S3FifoPageCache {
         self.evictions.store(0, Ordering::Relaxed);
         self.promotions.store(0, Ordering::Relaxed);
         self.ghost_hits.store(0, Ordering::Relaxed);
-        self.admission.demand_bypasses.store(0, Ordering::Relaxed);
-        self.admission.prefetch_bypasses.store(0, Ordering::Relaxed);
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -1695,75 +1598,5 @@ impl S3FifoPageCache {
             ghost_hits: self.ghost_hits.load(Ordering::Relaxed),
             resident_by_level,
         }
-    }
-}
-
-#[cfg(test)]
-mod admission_tests {
-    use super::*;
-
-    fn key(id: u64) -> CacheKey {
-        CacheKey {
-            instance_id: 12,
-            page_id: id,
-            birth_generation: 1,
-        }
-    }
-
-    fn page() -> Arc<AlignedPage> {
-        Arc::new(AlignedPage::zeroed())
-    }
-
-    #[test]
-    fn guarded_prefetch_preserves_hot_pages_and_demand_can_replace_them() {
-        let cache = S3FifoPageCache::with_options(12 * BYTES_PER_FRAME_BUDGET, false);
-        cache.set_leaf_admission_guard(true);
-        for id in 0..12 {
-            cache.insert_arc(key(id), page(), 0);
-            assert!(cache.get(key(id)).is_some());
-        }
-        for id in 12..1012 {
-            cache.insert_arc_with_intent(key(id), page(), 0, true);
-        }
-        assert_eq!(cache.stats().evictions, 0);
-        assert_eq!(cache.admission_stats().prefetch_bypasses, 1000);
-        assert!((0..12).all(|id| cache.contains(key(id))));
-        cache.insert_arc(key(3000), page(), 0);
-        assert!(!cache.contains(key(3000)));
-        assert_eq!(cache.admission_stats().demand_bypasses, 1);
-        // A speculative hint must not consume or promote a ghost.
-        cache.insert_arc_with_intent(key(3000), page(), 0, true);
-        assert!(!cache.contains(key(3000)));
-        cache.insert_arc(key(3000), page(), 0);
-        assert!(cache.contains(key(3000)));
-        assert_eq!(cache.stats().ghost_hits, 1);
-        assert_eq!(cache.stats().resident_frames, 12);
-        cache.reset_stats();
-        assert_eq!(cache.admission_stats().demand_bypasses, 0);
-        assert_eq!(cache.admission_stats().prefetch_bypasses, 0);
-    }
-
-    #[test]
-    fn guarded_prefetch_neither_promotes_duplicate_hints_nor_evicts_pinned_leaves() {
-        let cache = S3FifoPageCache::with_options(12 * BYTES_PER_FRAME_BUDGET, true);
-        cache.set_leaf_admission_guard(true);
-        cache.insert_arc_pinned_leaf(key(0), page());
-        for id in 1..12 {
-            cache.insert_arc(key(id), page(), 0);
-            if id != 4 {
-                cache.get(key(id)).unwrap();
-            }
-        }
-        cache.insert_arc_with_intent(key(4), page(), 0, true);
-        assert!(cache.get_with_intent(key(4), true, |_| ()).is_some());
-        cache
-            .try_insert_arc_nonblocking(key(42), page(), 0, false, true)
-            .ok()
-            .unwrap();
-        assert!(cache.contains(key(42)));
-        assert!(!cache.contains(key(4)));
-        assert!(cache.contains(key(0)));
-        assert_eq!(cache.stats().evictions, 1);
-        assert_eq!(cache.stats().resident_frames, 12);
     }
 }

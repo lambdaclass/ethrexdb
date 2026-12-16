@@ -659,10 +659,15 @@ impl SubtreeSummary {
     }
 
     /// Zero-clone owned Format v6 variant of [`into_split16_v6`], moving all 16 children in-place.
-    pub fn into_split16_v6_owned(self, children: [SubtreeSummary; 16]) -> Self {
-        let compact: Arc<[SubtreeSummary; 16]> =
-            Arc::new(children.map(Self::into_compact_child_v6));
-        self.into_split16_with_arc(compact)
+    pub fn into_split16_v6_owned(self, mut children: [SubtreeSummary; 16]) -> Self {
+        // Unchanged siblings are already compact. Only a freshly materialized
+        // split needs its routing tag recomputed before we publish this anchor.
+        for child in &mut children {
+            if matches!(child, Self::SplitBranch16 { .. }) {
+                *child = child.compact_child_v6();
+            }
+        }
+        self.into_split16_with_arc(Arc::new(children))
     }
 
     fn into_split16_with_arc(self, compact: Arc<[SubtreeSummary; 16]>) -> Self {

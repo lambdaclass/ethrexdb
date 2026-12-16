@@ -523,25 +523,6 @@ impl HotStorageBucketCache {
         }
     }
 
-    /// Resolve effective byte budget, allowing `ETHREXDB_HOT_SUBTREE_MIB` (in MiB) to override
-    /// `configured_bytes` so a single binary can cleanly A/B `0 / 32 / 128 / 256 MiB`.
-    pub fn resolve_budget_bytes(configured_bytes: usize) -> usize {
-        if let Ok(val) = std::env::var("ETHREXDB_HOT_SUBTREE_MIB")
-            && let Ok(mib) = val.trim().parse::<usize>()
-        {
-            return mib.saturating_mul(1024 * 1024);
-        }
-        configured_bytes
-    }
-
-    /// Parse explicit `ETHREXDB_HOT_SUBTREE_MIB` override if present in the process environment.
-    pub fn env_override_bytes() -> Option<usize> {
-        std::env::var("ETHREXDB_HOT_SUBTREE_MIB")
-            .ok()
-            .and_then(|val| val.trim().parse::<usize>().ok())
-            .map(|mib| mib.saturating_mul(1024 * 1024))
-    }
-
     /// Construct a new `HotStorageBucketCache` strictly bounded by `budget_bytes` (`0` disables
     /// the cache with zero shard allocations).
     ///

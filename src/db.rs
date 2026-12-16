@@ -9,7 +9,6 @@ pub(crate) mod read_trace;
 use filter_build::{FilterBuild, FilterDelta};
 #[cfg(feature = "soundness-test-hooks")]
 mod soundness;
-mod state_plan;
 mod storage_plan;
 pub use branch::{BranchError, BranchLimits, StateBranch};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -388,13 +387,10 @@ pub struct Config {
     pub owner_gen_cache_bytes: usize,
     /// Optional fixed byte budget for the Bf-Tree compact authenticated mini-bucket cache
     /// (`HotStorageBucketCache`) caching committed durable base slots of unsplit multi-slot
-    /// storage buckets (`2..=storage_split_threshold` slots; `0` disables unless overridden by
-    /// `ETHREXDB_HOT_SUBTREE_MIB`).
+    /// storage buckets (`2..=storage_split_threshold` slots).
     pub hot_subtree_cache_bytes: usize,
-    /// Allow `ETHREXDB_HOT_SUBTREE_MIB` to override `hot_subtree_cache_bytes` at open/create
-    /// time (default `true`; set to `false` via [`Config::hot_subtree_cache_bytes_strict`] to
-    /// isolate deterministic parity/budget tests from ambient shell environment variables).
-    pub hot_subtree_cache_env_override: bool,
+    /// Carve the default subtree budget from the page cache when the fixed budget is zero.
+    pub auto_hot_subtree_cache: bool,
     /// Optional explicit byte budget override for the `HotRowCache` storage tier (`row_stor`).
     /// - `None` (default): automatic 75% slice of `row_cache_bytes`.
     /// - `Some(0)`: disables `row_stor` completely (zero RAM / zero lock / zero ghost-filter CPU
@@ -442,7 +438,7 @@ impl Default for Config {
             row_cache_bytes: 0,
             owner_gen_cache_bytes: 0,
             hot_subtree_cache_bytes: 0,
-            hot_subtree_cache_env_override: true,
+            auto_hot_subtree_cache: true,
             storage_row_cache_bytes: None,
             pin_upper_branches: true,
             preallocate_page_frames: false,
@@ -480,10 +476,10 @@ impl Config {
         self
     }
 
-    /// Set a strict byte budget for `HotStorageBucketCache` that ignores `ETHREXDB_HOT_SUBTREE_MIB`.
+    /// Set a fixed subtree budget, including zero to disable automatic allocation.
     pub fn hot_subtree_cache_bytes_strict(mut self, bytes: usize) -> Self {
         self.hot_subtree_cache_bytes = bytes;
-        self.hot_subtree_cache_env_override = false;
+        self.auto_hot_subtree_cache = false;
         self
     }
 
@@ -633,19 +629,11 @@ impl Config {
     /// Effective `(page_cache_bytes, row_cache_bytes, owner_gen_cache_bytes, hot_subtree_cache_bytes)`
     /// RAM budgets, automatically carving the Bf-Tree `HotStorageBucketCache` strictly inside
     /// `cache_bytes` on `>= 2 GiB` caches (`128 MiB` at `2..3 GiB`, `256 MiB` at `>= 3 GiB`, `0`
-    /// below `2 GiB`) unless explicitly configured or overridden by `ETHREXDB_HOT_SUBTREE_MIB`.
+    /// below `2 GiB`) unless explicitly configured.
     #[inline]
     pub fn effective_all_cache_budgets(&self) -> (usize, usize, usize, usize) {
         let (page, row, og) = self.effective_cache_budgets();
-        let env_override = if self.hot_subtree_cache_env_override {
-            HotStorageBucketCache::env_override_bytes()
-        } else {
-            None
-        };
-        if let Some(env_bytes) = env_override {
-            return (page, row, og, env_bytes);
-        }
-        if self.hot_subtree_cache_bytes > 0 || !self.hot_subtree_cache_env_override {
+        if self.hot_subtree_cache_bytes > 0 || !self.auto_hot_subtree_cache {
             return (page, row, og, self.hot_subtree_cache_bytes);
         }
         if self.row_cache_bytes == 0 && self.owner_gen_cache_bytes == 0 {
@@ -668,7 +656,7 @@ struct CheckpointState {
     valid_slot_gens: [Option<u64>; 2],
     valid_slot_next_ids: [Option<u64>; 2],
     live_versions: Vec<Weak<DiskVersion>>,
-    filter_build: Weak<Mutex<FilterDelta>>,
+    filter_build: Weak<FilterDelta>,
     tainted: bool,
     last_metrics: MutationMetrics,
     total_checkpoints: u64,
@@ -898,8 +886,6 @@ impl WorkerCoord {
 struct V2WorkerPool {
     state: Arc<(Mutex<V2PoolQueue>, Condvar)>,
     num_workers: usize,
-    dependency_merkle: AtomicBool,
-    dependent_buckets: AtomicU64,
     pending_deferred_drops: Arc<AtomicUsize>,
     handles: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -1074,43 +1060,12 @@ impl V2WorkerPool {
         let (max_exec_spec_workers, relief_exec_spec_workers, adaptive_exec_cap) =
             match cap_override {
                 None => {
-                    let env_cap = std::env::var("ETHREXDB_MAX_EXEC_SPEC_WORKERS")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<usize>().ok());
-                    let env_relief = std::env::var("ETHREXDB_ADAPTIVE_RELIEF")
-                        .ok()
-                        .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
-                            "0" | "false" | "off" | "no" => Some(false),
-                            "1" | "true" | "on" | "yes" => Some(true),
-                            _ => None,
-                        });
                     let default_relief = if avail_cores >= 12 {
                         num_workers.saturating_sub(1).max(default_cap)
                     } else {
                         num_workers.max(default_cap)
                     };
-                    match env_cap {
-                        Some(0) => (num_workers, num_workers, false),
-                        Some(c) => {
-                            let base = c.clamp(1, num_workers);
-                            let adaptive = env_relief.unwrap_or(false);
-                            let relief = if adaptive {
-                                default_relief.max(base)
-                            } else {
-                                base
-                            };
-                            (base, relief, adaptive)
-                        }
-                        None => {
-                            let adaptive = env_relief.unwrap_or(true);
-                            let relief = if adaptive {
-                                default_relief
-                            } else {
-                                default_cap
-                            };
-                            (default_cap, relief, adaptive)
-                        }
-                    }
+                    (default_cap, default_relief, true)
                 }
                 Some(0) => (num_workers, num_workers, false),
                 Some(c) => {
@@ -1192,10 +1147,6 @@ impl V2WorkerPool {
         Self {
             state,
             num_workers: live_workers,
-            dependency_merkle: AtomicBool::new(
-                std::env::var("ETHREXDB_DEPENDENCY_MERKLE").as_deref() == Ok("1"),
-            ),
-            dependent_buckets: AtomicU64::new(0),
             pending_deferred_drops: Arc::new(AtomicUsize::new(0)),
             handles: Mutex::new(handles),
         }
@@ -2781,7 +2732,7 @@ impl DbInner {
         // Deletes and wipes only introduce harmless false positives. Every
         // surviving insertion must be visible to the builder before publication.
         if let Some(delta) = ckpt.filter_build.upgrade() {
-            delta.lock().unwrap().record(written_slots());
+            delta.record(written_slots());
         }
 
         // CkptStep2BeginSeqlock (`StorageFilterAndWipeCoherence.tla`): advance the hot-row &
@@ -3475,9 +3426,6 @@ impl Database {
             generation: initial_disk.generation,
             block: initial_disk.block,
         };
-        cache.set_leaf_admission_guard(
-            std::env::var("ETHREXDB_GUARD_HOT_LEAVES").as_deref() == Ok("1"),
-        );
         let initial_metrics = ckpt.last_metrics;
         let initial_reused = ckpt.allocator.reused_pages();
         let (_, eff_row_bytes, eff_og_bytes, eff_hot_subtree_bytes) =
@@ -9192,15 +9140,6 @@ impl Database {
         )?))
     }
 
-    /// Opt in to scan-resistant admission for unpinned leaves on full shards.
-    pub fn set_leaf_admission_guard(&self, enabled: bool) {
-        self.inner.cache.set_leaf_admission_guard(enabled);
-    }
-
-    pub fn admission_stats(&self) -> crate::cache::AdmissionStats {
-        self.inner.cache.admission_stats()
-    }
-
     /// Current userspace page cache statistics.
     pub fn cache_stats(&self) -> CacheStats {
         self.inner.cache.stats()
@@ -9240,23 +9179,6 @@ impl Database {
     pub fn v2_deep_anchor_stats(&self) -> Option<V2DeepAnchorStats> {
         let guard = self.inner.v2_anchor_cache.load();
         guard.0.as_ref()?.deep.as_ref().map(|d| d.stats())
-    }
-
-    /// Opt into experimental v6 account hashing on the last storage producer.
-    /// Shared by clones of this database. The setting is sampled once per overlay build.
-    /// Defaults to off unless ETHREXDB_DEPENDENCY_MERKLE=1 at open.
-    pub fn set_dependency_merkle_enabled(&self, enabled: bool) {
-        if let Some(pool) = &self.inner.v2_pool {
-            pool.dependency_merkle.store(enabled, Ordering::Relaxed);
-        }
-    }
-
-    /// Buckets hashed on storage workers since open. Counts completed batches,
-    /// including work discarded by later validation, retries or rollback.
-    pub fn dependency_merkle_buckets(&self) -> u64 {
-        self.inner.v2_pool.as_ref().map_or(0, |pool| {
-            pool.dependent_buckets.load(Ordering::Relaxed)
-        })
     }
 
     /// Milestone 19 #3 / 25: Base exec-phase speculative worker cap on `V2WorkerPool` (`0` on v1).
@@ -26011,8 +25933,11 @@ impl<'a> V2BlockCommitSession<'a> {
         drop(cleanup_guard);
         let cvar_us = finish_start.elapsed().as_micros() as u64;
         if let (Some(dispatch), Some(indexed), Some(replied)) = (dispatch_us, indexed_us, replied_us) {
+            let work_items = total_slot_writes
+                .saturating_add(update.accounts.len())
+                .saturating_add(update.wiped_storages.len());
             eprintln!(
-                "[EDB_DRAIN] block={} budget_us={drain_budget_us} promoted={spec_promoted} setup_us={dispatch} dispatch_index_us={} recv_us={} cleanup_us={} total_us={cvar_us}",
+                "[EDB_DRAIN] block={} budget_us={drain_budget_us} promoted={spec_promoted} setup_us={dispatch} dispatch_index_us={} recv_us={} cleanup_us={} total_us={cvar_us} work_items={work_items}",
                 self.block_number, indexed - dispatch, replied - indexed, cvar_us as u128 - replied,
             );
         }
@@ -27834,7 +27759,6 @@ fn build_v2_inline_merkle_overlay(
 
     let classify_state_slice =
         |slice: &[(NibblePath, Option<AccountState>)],
-         completed: Option<&[u64; 64]>,
          spec_bundle: &mut Option<&mut SpeculativeBundle>,
          coloc_state: &HashSet<CompactAnchorPrefix, FastBuildHasher>,
          telemetry: &mut V2SessionTelemetry,
@@ -27857,9 +27781,6 @@ fn build_v2_inline_merkle_overlay(
                     cursor_all += 1;
                 }
                 *dirty_bucket_count += 1;
-                if completed.is_some_and(|bits| bits[b_idx >> 6] & (1 << (b_idx & 63)) != 0) {
-                    continue;
-                }
                 let bucket_slice = &slice[start_all..cursor_all];
 
                 if let Some(pre) = spec_bundle
@@ -29492,7 +29413,6 @@ fn build_v2_inline_merkle_overlay(
     let mut stor_miss_counter_reset = false;
     let mut used_unified_eoa_state = false;
     let mut storage_work_b3: [u64; 64] = [0u64; 64];
-    let mut completed_b3: Option<Box<[u64; 64]>> = None;
     let mut early_eoa_accounts_sorted: Vec<(NibblePath, Option<AccountState>)> = Vec::new();
     let mut v4_state_ram_opt: Option<PrefetchedStateAnchors> = Some(v4_state_ram);
     let mut shared_v4_state_anchors: Option<Arc<PrefetchedStateAnchors>> = None;
@@ -29502,12 +29422,7 @@ fn build_v2_inline_merkle_overlay(
         let mut early_state_ranges: Vec<(DbKey, DbKey)> = Vec::new();
         let mut early_prefetched_state_anchors: Option<Arc<PrefetchedStateAnchors>> = None;
 
-        let dependency_merkle = is_v6 && v4_preloaded && v2_pool.is_some_and(|p| {
-            p.num_workers > 1 && p.dependency_merkle.load(Ordering::Relaxed)
-        });
-        if v2_pool.is_some_and(|p| p.num_workers > 1)
-            && (!overlay_accounts.is_empty() || dependency_merkle)
-        {
+        if v2_pool.is_some_and(|p| p.num_workers > 1) && !overlay_accounts.is_empty() {
             used_unified_eoa_state = true;
             for w in &storage_work {
                 let p = NibblePath::from_account(w.acct);
@@ -29527,7 +29442,6 @@ fn build_v2_inline_merkle_overlay(
             let mut early_state_deep_seeds: Vec<NibblePath> = Vec::new();
             classify_state_slice(
                 &early_eoa_accounts_sorted,
-                None,
                 &mut spec_bundle,
                 &coloc_covered_no_straddle_state,
                 &mut telemetry,
@@ -30551,7 +30465,6 @@ fn build_v2_inline_merkle_overlay(
         enum UnifiedMerkleOutcome {
             Storage(FlatStorageOutcome),
             State(BucketResult),
-            Both(Box<(FlatStorageOutcome, BucketResult)>),
         }
         let telem_on = m48_telem_enabled();
         let t_stor_exec = telem_on.then(std::time::Instant::now);
@@ -30569,19 +30482,7 @@ fn build_v2_inline_merkle_overlay(
         };
         let stor_max_task_us: Option<Arc<AtomicU64>> = telem_on.then(|| Arc::new(AtomicU64::new(0)));
         let stor_task_cnt = flat_tasks.len() + early_state_tasks.len();
-        let plan = if dependency_merkle && stor_task_cnt >= 2 {
-            state_plan::Plan::new(
-                flat_tasks.iter().filter_map(|task| match task {
-                    FlatStorageTask::Whole(item) => Some(item.acct),
-                    FlatStorageTask::Child(_) => None,
-                }),
-                split_accums.iter().map(|acc| acc.acct).chain(overlay_accounts.keys().copied()),
-                |idx| base_l3_overrides.get(&idx).unwrap_or(&anchor_cache.level3[idx]),
-            )
-        } else {
-            None
-        };
-        let outcomes: Vec<FlatStorageOutcome> = if (!early_state_tasks.is_empty() || plan.is_some())
+        let outcomes: Vec<FlatStorageOutcome> = if !early_state_tasks.is_empty()
             && let Some(pool) = v2_pool
         {
             let mut unified_tasks: Vec<UnifiedMerkleTask> =
@@ -30605,35 +30506,13 @@ fn build_v2_inline_merkle_overlay(
             let mixed = pool.map_batch_steal(unified_tasks, max_c, move |task| {
                 let t0 = max_us_c.as_ref().map(|_| std::time::Instant::now());
                 let res = match task {
-                    UnifiedMerkleTask::Storage(ft) => {
-                        let outcome = exec_flat_storage(
-                            &snap_c,
-                            stor_pref_c.as_deref(),
-                            coloc_stor_c.as_deref(),
-                            ft,
-                        )?;
-                        if let Some(plan) = &plan
-                            && let FlatStorageOutcome::Whole((owner, _, state, ..)) = &outcome
-                            && let Some((idx, parent, edits)) = plan.complete(*owner, *state)
-                        {
-                            let mut anchors = Vec::new();
-                            let summary = update_state_prefix_adaptive(
-                                &snap_c,
-                                prefix_from_bucket_index(idx, DEFAULT_STATE_ANCHOR_DEPTH),
-                                Some(parent),
-                                false,
-                                &edits,
-                                state_pref_c.as_deref(),
-                                coloc_state_c.as_deref(),
-                                &mut anchors,
-                            )?;
-                            Ok(UnifiedMerkleOutcome::Both(Box::new((
-                                outcome, (idx, summary, anchors),
-                            ))))
-                        } else {
-                            Ok(UnifiedMerkleOutcome::Storage(outcome))
-                        }
-                    }
+                    UnifiedMerkleTask::Storage(ft) => exec_flat_storage(
+                        &snap_c,
+                        stor_pref_c.as_deref(),
+                        coloc_stor_c.as_deref(),
+                        ft,
+                    )
+                    .map(UnifiedMerkleOutcome::Storage),
                     UnifiedMerkleTask::State(st) => exec_state_task(
                         &snap_c,
                         state_pref_c.as_deref(),
@@ -30648,25 +30527,11 @@ fn build_v2_inline_merkle_overlay(
                 res
             })?;
             let mut stor_out = Vec::new();
-            let mut chained = 0u64;
             for item in mixed {
                 match item {
                     UnifiedMerkleOutcome::Storage(o) => stor_out.push(o),
                     UnifiedMerkleOutcome::State(br) => ready_results.push(br),
-                    UnifiedMerkleOutcome::Both(pair) => {
-                        let (outcome, result) = *pair;
-                        let idx = result.0;
-                        let bits = completed_b3.get_or_insert_with(|| Box::new([0; 64]));
-                        debug_assert_eq!(bits[idx >> 6] & (1 << (idx & 63)), 0);
-                        bits[idx >> 6] |= 1 << (idx & 63);
-                        chained += 1;
-                        stor_out.push(outcome);
-                        ready_results.push(result);
-                    }
                 }
-            }
-            if chained != 0 {
-                pool.dependent_buckets.fetch_add(chained, Ordering::Relaxed);
             }
             stor_out
         } else if flat_tasks.len() >= 2
@@ -31131,7 +30996,6 @@ fn build_v2_inline_merkle_overlay(
         late_accounts_sorted.sort_unstable_by_key(|(p, _)| *p);
         classify_state_slice(
             &late_accounts_sorted,
-            completed_b3.as_deref(),
             &mut spec_bundle,
             &coloc_covered_no_straddle_state,
             &mut telemetry,
@@ -31151,7 +31015,6 @@ fn build_v2_inline_merkle_overlay(
         all_sorted.sort_unstable_by_key(|(p, _)| *p);
         classify_state_slice(
             &all_sorted,
-            None,
             &mut spec_bundle,
             &coloc_covered_no_straddle_state,
             &mut telemetry,

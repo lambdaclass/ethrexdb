@@ -65,7 +65,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         BulkConfig::default(),
         records,
     )?;
-    db.set_leaf_admission_guard(false);
     db.build_leaf_directory()?;
     let stats =
         db.build_storage_filter_l3_hot_from_snapshot(64 << 20, 7, 2, &AtomicBool::new(false))?;

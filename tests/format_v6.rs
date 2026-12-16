@@ -6362,7 +6362,7 @@ fn bftree_hot_storage_bucket_cache_soundness_reorg_wipe_and_hit_parity() {
         row_cache_bytes: 0,
         owner_gen_cache_bytes: 0,
         hot_subtree_cache_bytes: 0,
-        hot_subtree_cache_env_override: false,
+        auto_hot_subtree_cache: false,
         auto_checkpoint: false,
         async_checkpoint: false,
         ring_capacity: 16,
@@ -6968,20 +6968,18 @@ fn milestone52_bftree_auto_cache_tiers_preserve_exact_total_budget() {
         256 * MIB
     );
 
-    if ethrexdb::HotStorageBucketCache::env_override_bytes().is_none() {
-        for (total, expected_hot) in [
-            (GIB, 0),
-            (2 * GIB, 128 * MIB),
-            (4 * GIB, 256 * MIB),
-        ] {
-            let cfg = Config::default().cache_bytes(total);
-            let (p, r, og, hs) = cfg.effective_all_cache_budgets();
-            assert_eq!(hs, expected_hot, "total={total}");
-            assert_eq!(p + r + og + hs, total, "total RAM must stay exact");
-        }
+    for (total, expected_hot) in [
+        (GIB, 0),
+        (2 * GIB, 128 * MIB),
+        (4 * GIB, 256 * MIB),
+    ] {
+        let cfg = Config::default().cache_bytes(total);
+        let (p, r, og, hs) = cfg.effective_all_cache_budgets();
+        assert_eq!(hs, expected_hot, "total={total}");
+        assert_eq!(p + r + og + hs, total, "total RAM must stay exact");
     }
 
-    // Strict 0 disables auto-carving regardless of total cache size or env.
+    // Strict 0 disables auto-carving regardless of total cache size.
     let cfg_strict_off = Config::default()
         .cache_bytes(4 * GIB)
         .hot_subtree_cache_bytes_strict(0);
@@ -7009,7 +7007,7 @@ fn milestone53_bftree_auth_subtrees_parity_all_edge_cases() {
         row_cache_bytes: 0,
         owner_gen_cache_bytes: 0,
         hot_subtree_cache_bytes: 0,
-        hot_subtree_cache_env_override: false,
+        auto_hot_subtree_cache: false,
         storage_row_cache_bytes: Some(0),
         auto_checkpoint: false,
         async_checkpoint: false,
@@ -7447,7 +7445,7 @@ fn milestone53_warm_leaf_prefetch_skip_streak_and_resets() {
         row_cache_bytes: 0,
         owner_gen_cache_bytes: 0,
         hot_subtree_cache_bytes: 0,
-        hot_subtree_cache_env_override: false,
+        auto_hot_subtree_cache: false,
         storage_row_cache_bytes: Some(0),
         auto_checkpoint: false,
         async_checkpoint: false,
@@ -8497,7 +8495,7 @@ fn milestone56_coloc_storage_auth_promotion_and_hot_state_bucket_cache_end_to_en
         cache_bytes: 16 * 1024 * 1024,
         row_cache_bytes: 2 * 1024 * 1024,
         hot_subtree_cache_bytes: 0,
-        hot_subtree_cache_env_override: false,
+        auto_hot_subtree_cache: false,
         auto_checkpoint: false,
         ..Config::default()
     };

@@ -1,5 +1,4 @@
-//! Synthetic v6 probe for admission under scans and the split between
-//! original-slot reads and applying a set of final writes.
+//! Compare original-slot reads and commit I/O for raw and coalesced writes.
 use ethrexdb::{
     AccountHash, AccountState, At, BulkConfig, Config, Database, EMPTY_KECCAK_HASH,
     EMPTY_TRIE_HASH, FaultInjectingMemoryStore, FlatBlockUpdate, PageStore, SlotHash, U256,
@@ -56,46 +55,10 @@ fn fixture() -> ethrexdb::Result<(Database, Arc<FaultInjectingMemoryStore>)> {
 }
 
 fn main() -> ethrexdb::Result<()> {
-    let (db, store) = fixture()?;
-    for guard in [false, true] {
-        db.set_leaf_admission_guard(guard);
-        db.clear_cache();
-        let snap = db.begin_read(At::Head)?;
-        for phase in 0..2 {
-            let hot = 1 + phase * 100;
-            let demand = || -> ethrexdb::Result<u64> {
-                let before = store.stats().read_pages_completed;
-                for id in hot..hot + 40 {
-                    let (a, s) = key(id);
-                    assert_eq!(snap.storage(a, s)?, Some(U256::from_u64(id)));
-                }
-                Ok(store.stats().read_pages_completed - before)
-            };
-            let first = demand()?;
-            let second = demand()?;
-            let before = db.cache_stats();
-            let bypasses = db.admission_stats().prefetch_bypasses;
-            let mut hot_pages = 0;
-            for wave in 0..32 {
-                let start = 1000 + phase * 5000 + wave * 128;
-                let hints = (start..start + 128).map(key).collect::<Vec<_>>();
-                snap.prefetch_storage(&hints);
-                hot_pages += demand()?;
-            }
-            let after = db.cache_stats();
-            println!(
-                "guard={guard} phase={phase} first={first} second={second} hot_demand_pages={hot_pages} evictions={} bypasses={}",
-                after.evictions - before.evictions,
-                db.admission_stats().prefetch_bypasses - bypasses
-            );
-        }
-    }
-    drop(db);
     for shape in ["repeated", "one_owner", "many_owners"] {
         let mut root = None;
-        for guard in [false, true] {
+        for coalesce in [false, true] {
             let (db, store) = fixture()?;
-            db.set_leaf_admission_guard(guard);
             let snap = db.begin_read(At::Head)?;
             let mut writes = Vec::new();
             let mut original = std::collections::HashSet::new();
@@ -112,6 +75,10 @@ fn main() -> ethrexdb::Result<()> {
                 }
                 writes.push((a, vec![(s, Some(U256::from_u64(i + 1024)))]));
             }
+            if coalesce && shape == "repeated" {
+                writes = vec![writes.pop().unwrap()];
+            }
+            let write_count = writes.len();
             let original_pages = store.stats().read_pages_completed;
             let receipt = db.commit_flat_v2(FlatBlockUpdate {
                 parent: snap.block(),
@@ -125,7 +92,7 @@ fn main() -> ethrexdb::Result<()> {
             let actual = receipt.visible.block.state_root;
             assert_eq!(*root.get_or_insert(actual), actual);
             println!(
-                "guard={guard} shape={shape} writes=128 unique={} original_pages={original_pages} commit_pages={commit_pages}",
+                "coalesce={coalesce} shape={shape} writes={write_count} unique={} original_pages={original_pages} commit_pages={commit_pages}",
                 original.len()
             );
         }

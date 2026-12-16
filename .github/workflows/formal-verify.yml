@@ -11,6 +11,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  TLA2TOOLS_SHA256: b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
 
 jobs:
   checkpoint-proof:
@@ -81,7 +82,7 @@ jobs:
         run: |
           curl -fsSL -o /tmp/tla2tools.jar \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-          echo "23fd7a13617b05a86f2ed3de0d86776968fa1f4096bbff2f5db98190728d091d  /tmp/tla2tools.jar" | sha256sum -c -
+          echo "${TLA2TOOLS_SHA256}  /tmp/tla2tools.jar" | sha256sum -c -
           ./soundness/tla_refinement/replay.sh
 
       - name: Full Root Release Test Suite (Unit, Format v1–v6, .lidx, TLA+ BFS, Drift Guard, Loom, Jepsen, SIGKILL)
@@ -114,7 +115,7 @@ jobs:
         run: |
           curl -fsSL -o /tmp/tla2tools.jar \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-          echo "23fd7a13617b05a86f2ed3de0d86776968fa1f4096bbff2f5db98190728d091d  /tmp/tla2tools.jar" | sha256sum -c -
+          echo "${TLA2TOOLS_SHA256}  /tmp/tla2tools.jar" | sha256sum -c -
       - name: Run TLC on all 8 specs / 10 .cfg files with isolated -metadir and exact state-count assertions
         run: |
           set -euo pipefail

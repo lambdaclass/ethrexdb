@@ -286,3 +286,105 @@ fn preindexed_storage_rechecks_parent_after_checkpoint_and_wipe() {
         .unwrap();
     f.check(&writes, true);
 }
+
+#[test]
+fn warm_skew_uses_the_same_reduction_for_unrelated_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(dir.path().join("warm.db")).unwrap()),
+        Config::default()
+            .cache_bytes(3usize << 30)
+            .preallocate_page_frames(false)
+            .ring_capacity(16)
+            .auto_checkpoint(false)
+            .async_checkpoint(false),
+        BlockId::default(),
+    )
+    .unwrap();
+    let owners = [1, 14, 239].map(|n| AccountHash(keccak256(&[n])));
+    let accounts: BTreeMap<_, _> = owners.map(|a| (a, state())).into();
+    let mut storage = BTreeMap::new();
+    let make = |parent: BlockId, writes: Writes| {
+        let mut u = block(parent, owners[0], vec![]);
+        u.accounts = owners.map(|a| (a, Some(state()))).into();
+        u.storage = owners.map(|a| (a, writes.clone())).into();
+        u
+    };
+    // Each D=2 subtree has interior D=3 children. Keep the parent anchors
+    // in the pinned overlays, with no dependence on the disk cache.
+    let base: Writes = [0x20, 0x21, 0x80]
+        .into_iter()
+        .flat_map(|b| {
+            (0..128).map(move |i| (slot(b, (i % 4) as u8, i / 4), Some(U256::from_u64(i + 1))))
+        })
+        .collect();
+    for a in owners {
+        storage.insert(
+            a,
+            base.iter()
+                .map(|&(k, v)| (k, v.unwrap()))
+                .collect::<BTreeMap<_, _>>(),
+        );
+    }
+    db.commit_flat_v2(make(db.head_block(), base)).unwrap();
+    for n in 2..=7 {
+        let key = slot(0x80, 2, 0);
+        let val = U256::from_u64(n);
+        db.commit_flat_v2(make(db.head_block(), vec![(key, Some(val))]))
+            .unwrap();
+        for slots in storage.values_mut() {
+            slots.insert(key, val);
+        }
+    }
+    let parent = db.head_block();
+    assert_eq!(parent.state_root, oracle_state_root(&accounts, &storage));
+    let mut changes = vec![];
+    for i in 0..12 {
+        let key = slot(0x20, (i % 4) as u8, i / 4);
+        let new = (i % 3 != 0).then_some(U256::MAX);
+        changes.push((key, Some(U256::from_u64(123))));
+        changes.push((key, new));
+        for slots in storage.values_mut() {
+            if let Some(v) = new {
+                slots.insert(key, v);
+            } else {
+                slots.remove(&key);
+            }
+        }
+    }
+    let update = make(parent, changes);
+    let result = db
+        .begin_v2_block_session(parent, 8, update.block_hash)
+        .unwrap()
+        .finish(update.clone())
+        .unwrap();
+    assert!(result.session_telemetry.warm_pref_skip);
+    assert_eq!(result.session_telemetry.v4_wave_keys, 0);
+    assert_eq!(result.session_telemetry.stor_d3_splits, owners.len());
+    assert_eq!(result.state_root, oracle_state_root(&accounts, &storage));
+    db.rollback_to_block(parent).unwrap();
+    let reference = db.commit_flat_v2(update).unwrap();
+    assert_eq!(reference.state_root, result.state_root);
+    db.checkpoint_through(reference.visible.block.hash).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), reference.state_root);
+}
+
+#[test]
+fn fresh_and_wiped_owners_ignore_deleted_children_and_old_anchors() {
+    let f = Fixture::new();
+    let mut writes = vec![];
+    for i in 0..512 {
+        let b = ((i % 16) as u8) << 4;
+        let key = slot(b, (i % 5) as u8, i);
+        // Some children have only tombstones.
+        writes.push((key, Some(U256::MAX)));
+        writes.push((key, (i % 4 != 0).then_some(U256::from_u64(i + 1))));
+    }
+    let mut update = block(f.db.head_block(), f.owner, writes.clone());
+    update.wiped_storages.push(f.owner);
+    let result = f.db.commit_flat_v2(update).unwrap();
+    f.check(&writes, true);
+    f.db.checkpoint_through(result.visible.block.hash).unwrap();
+    f.check(&writes, true);
+    assert_eq!(f.db.verify_inline_merkle_v2().unwrap(), result.state_root);
+}

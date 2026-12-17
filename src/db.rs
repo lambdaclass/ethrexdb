@@ -30077,7 +30077,7 @@ fn build_v2_inline_merkle_overlay(
             acct: AccountHash,
             new_gen: u64,
             acct_state: AccountState,
-            root_was_colocated: bool,
+            root_was_colocated: Option<bool>,
             children: Box<[SubtreeSummary; 16]>,
         }
 
@@ -30086,6 +30086,7 @@ fn build_v2_inline_merkle_overlay(
         enum FlatStorageTask {
             Whole(Box<StorageWorkItem>),
             Child(Box<StorageChild>),
+            Fresh(usize, Box<[(NibblePath, U256)]>),
         }
 
         impl FlatStorageTask {
@@ -30093,7 +30094,8 @@ fn build_v2_inline_merkle_overlay(
             fn work_weight(&self) -> usize {
                 match self {
                     Self::Whole(w) => w.sorted_muts.len(),
-                    Self::Child(sc) => sc.mutations.len(),
+                    Self::Child(sc) => sc.weight,
+                    Self::Fresh(_, slots) => slots.len(),
                 }
             }
         }
@@ -30113,10 +30115,16 @@ fn build_v2_inline_merkle_overlay(
         // return disjoint child updates. Recombine deepest branches first.
         let mut d1_nodes: Vec<SplitBranch> = Vec::new();
         let mut d2_nodes: Vec<SplitBranch> = Vec::new();
-        let threshold = storage_plan::deep_threshold(
-            pending_mutations,
-            v2_pool.map_or(1, V2WorkerPool::total_parallelism),
-        );
+        let workers = v2_pool.map_or(1, V2WorkerPool::total_parallelism);
+        let mut split_budget = storage_plan::SplitBudget::new(workers);
+        // Start from an empty map on the demand path. Every additional
+        // D=2 or D=3 task here must have been charged against this block.
+        let stage_warm = demand_anchors && workers >= 2 && v4_stor_ram.is_empty();
+        let threshold = if stage_warm {
+            8
+        } else {
+            storage_plan::deep_threshold(pending_mutations, workers)
+        };
         #[cfg(feature = "soundness-test-hooks")]
         let threshold = match storage_limit {
             Some(soundness::StorageLimit::DepthTwo) => usize::MAX,
@@ -30128,7 +30136,36 @@ fn build_v2_inline_merkle_overlay(
         let cache_on = snap.cache.capacity_frames() > 0;
         let do_leaf_prefetch = cache_on && !warm_pref_skip;
 
+        if stage_warm {
+            split_budget.stage_warm(snap, &storage_work, &mut v4_stor_ram);
+        }
+        let allow_fresh = is_v6;
+        #[cfg(feature = "soundness-test-hooks")]
+        let allow_fresh = allow_fresh && storage_limit.is_none();
+
         for item in storage_work {
+            if allow_fresh && item.is_fresh_or_wiped
+                && split_budget.fresh(&item.sorted_muts)
+            {
+                let parent = split_accums.len();
+                split_accums.push(SplitContractAccum {
+                    acct: item.acct,
+                    new_gen: item.new_gen,
+                    acct_state: item.acct_state,
+                    root_was_colocated: None,
+                    children: Box::new(std::array::from_fn(|_| SubtreeSummary::Empty)),
+                });
+                for group in storage_plan::groups(&item.sorted_muts, 0) {
+                    let live: Vec<_> = group.iter()
+                        .filter_map(|&(p, v)| v.map(|v| (p, v)))
+                        .collect();
+                    if !live.is_empty() {
+                        flat_tasks.push(FlatStorageTask::Fresh(parent, live.into_boxed_slice()));
+                    }
+                }
+                continue;
+            }
+
             if !item.is_fresh_or_wiped
                 && let Some(inline) = item
                     .root_anchor
@@ -30161,6 +30198,7 @@ fn build_v2_inline_merkle_overlay(
                 #[cfg(feature = "soundness-test-hooks")]
                 let split = split && storage_limit != Some(soundness::StorageLimit::Whole);
                 if split {
+                    let first_task = flat_tasks.len();
                     let c_idx = split_accums.len();
                     let mut children = Box::new(inline.clone());
                     let mut hit_anchors: AnchorDeltaVec = Vec::new();
@@ -30267,6 +30305,17 @@ fn build_v2_inline_merkle_overlay(
                             ))));
                         }
                     }
+                    // Give the largest remaining subtree one early dispatch
+                    // per busy owner. Speculative hits contribute no weight.
+                    if stage_warm && item.sorted_muts.len() >= 8 {
+                        let tasks = &mut flat_tasks[first_task..];
+                        let pending = tasks.iter().map(FlatStorageTask::work_weight).sum();
+                        if let Some(FlatStorageTask::Child(lead)) =
+                            tasks.iter_mut().max_by_key(|t| t.work_weight())
+                        {
+                            lead.weight = pending;
+                        }
+                    }
                     if !hit_anchors.is_empty() {
                         total_stor_anchor_deltas += hit_anchors.len();
                         stor_anchor_batches.push((item.acct, item.new_gen, hit_anchors));
@@ -30275,7 +30324,7 @@ fn build_v2_inline_merkle_overlay(
                         acct: item.acct,
                         new_gen: item.new_gen,
                         acct_state: item.acct_state,
-                        root_was_colocated: item.root_was_colocated,
+                        root_was_colocated: Some(item.root_was_colocated),
                         children,
                     });
                     continue;
@@ -30579,6 +30628,12 @@ fn build_v2_inline_merkle_overlay(
                 FlatStorageTask::Whole(item) => Ok(FlatStorageOutcome::Whole(
                     execute_storage_work_item(snap_ref, &item, pref_ref, coloc_refs)?,
                 )),
+                FlatStorageTask::Fresh(parent, slots) => {
+                    let prefix = slots[0].0.slice(0, 1);
+                    let mut anchors = Vec::new();
+                    let summary = emit_adaptive_storage_anchors_deltas_v6(prefix, &slots, &mut anchors);
+                    Ok(FlatStorageOutcome::Child { parent, prefix, summary, anchors })
+                }
                 FlatStorageTask::Child(sc) => {
                     let mut anchors = Vec::new();
                     let summary = update_storage_prefix_adaptive(
@@ -30866,7 +30921,7 @@ fn build_v2_inline_merkle_overlay(
             let final_summary = emit_split16_transition(
                 snap,
                 NibblePath::empty(),
-                Some(acc.root_was_colocated),
+                acc.root_was_colocated,
                 combined,
                 *acc.children,
                 false,

@@ -237,8 +237,9 @@ struct WriteState {
     /// Set before any append or index save starts and cleared only after a full
     /// `sync_and_save_index`, so a failed append or save leaves the next sync to retry.
     dirty_since_index_save: bool,
-    /// False while the data file may hold records nobody synced: after opening with a matching
-    /// `.cidx`, which older builds could save without syncing the data first.
+    /// False after opening with a matching `.cidx` until the data file and the directory holding
+    /// `.cidx` are synced: older builds could save the index without syncing the data first, and
+    /// a process that stopped right after renaming `.cidx` into place never synced the directory.
     data_synced_since_open: bool,
 }
 
@@ -1045,7 +1046,8 @@ impl CodeSlab {
     ///
     /// Skips the `.cidx` rewrite when nothing was appended since the last successful save and
     /// the `.cidx` file is still present: data and index are already in agreement. The data
-    /// file is still synced once after opening with an existing `.cidx`.
+    /// file and the directory holding `.cidx` are still synced once after opening with an
+    /// existing `.cidx`.
     pub fn sync_and_save_index(&self) -> Result<()> {
         if self.read_only {
             return Ok(());
@@ -1056,6 +1058,7 @@ impl CodeSlab {
                 ws.file
                     .sync_all()
                     .map_err(|e| DbError::Io(IoError::Os(e)))?;
+                sync_parent_dir(&self.index_path).map_err(DbError::Io)?;
                 ws.data_synced_since_open = true;
             }
             return Ok(());
@@ -2044,6 +2047,23 @@ mod tests {
         let slab = CodeSlab::open_or_create(&path, 0).unwrap();
         assert!(!slab.stats().recovered_from_scan);
         assert!(!slab.writer.lock().unwrap().data_synced_since_open);
+
+        // Nor is it marked done until the directory holding `.cidx` is synced. Without read
+        // permission the directory cannot be opened for its sync, yet `.cidx` stays visible.
+        use std::os::unix::fs::PermissionsExt;
+        let set_mode = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(0o300);
+        // A privileged user opens the directory anyway, and then the failure cannot be injected.
+        let injected = File::open(dir.path()).is_err();
+        let failed_sync = slab.sync_and_save_index();
+        let synced_after_failure = slab.writer.lock().unwrap().data_synced_since_open;
+        set_mode(0o700);
+        if injected {
+            assert!(failed_sync.is_err());
+            assert!(!synced_after_failure);
+        }
         slab.sync_and_save_index().unwrap();
         assert!(slab.writer.lock().unwrap().data_synced_since_open);
         assert_eq!(slab.stats().index_saves, 0, "a clean slab keeps its index");

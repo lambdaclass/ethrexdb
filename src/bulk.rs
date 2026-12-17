@@ -8,7 +8,7 @@
 //! preserving every `ethrexdb` format v1 invariant and passing the full `[2, next_id)`
 //! allocator partition audit.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -20,12 +20,12 @@ use crate::io::{IoError, PageStore, WritePage};
 use crate::key::{AccountHash, DbKey, EMPTY_TRIE_HASH, H256, KeyError, KeyTag, NibblePath, SlotHash, U256};
 use crate::page::{
     AlignedPage, BRANCH_V3_SLOT_BYTES, DATA_V5_SLOT_BYTES, DIR_SLOT_BYTES, FANOUT_USED_BYTES,
-    FanOutPage, ORDINARY_HEADER_LEN, PAGE_REF_48_BYTES, PAGE_SIZE, PageError, PageId, PageRef,
-    columnar_var_val_encoded_len, encode_branch_page_for_format, encode_data_page_for_format,
-    encode_data_page_with_flags, encoded_branch_page_bytes_for_format,
-    encoded_data_page_bytes_for_format, encoded_data_page_bytes_with_flags,
-    extract_state_anchor_single_leaves, fanout_bucket_for_key, flat_account_rlp_matches,
-    patch_ordinary_page_ref, v5_encoded_value_len, varint_u64_len,
+    FanOutPage, FreeExtent, ORDINARY_HEADER_LEN, PAGE_REF_48_BYTES, PAGE_SIZE, PageError, PageId,
+    PageRef, columnar_var_val_encoded_len, encode_branch_page_for_format,
+    encode_data_page_for_format, encode_data_page_with_flags,
+    encoded_branch_page_bytes_for_format, encoded_data_page_bytes_for_format,
+    encoded_data_page_bytes_with_flags, extract_state_anchor_single_leaves, fanout_bucket_for_key,
+    flat_account_rlp_matches, patch_ordinary_page_ref, v5_encoded_value_len, varint_u64_len,
 };
 
 /// Default target fill factor for bulk-loaded leaf `DataPage`s (leaving ~12% headroom for
@@ -62,6 +62,20 @@ pub const SHARD_RANGES_16: [(u8, u8); 16] = [
     (0xe0, 0xef),
     (0xf0, 0xff),
 ];
+
+const fn make_shard_ranges_256() -> [(u8, u8); 256] {
+    let mut out = [(0u8, 0u8); 256];
+    let mut i = 0usize;
+    while i < 256 {
+        out[i] = (i as u8, i as u8);
+        i += 1;
+    }
+    out
+}
+
+/// Canonical 256-shard single-byte bucket partition (`(0x00, 0x00)` through `(0xff, 0xff)`),
+/// ideal for high-core-count parallel builds and incremental per-bucket Snap Sync sessions.
+pub const SHARD_RANGES_256: [(u8, u8); 256] = make_shard_ranges_256();
 
 #[derive(Debug, Error)]
 pub enum BulkError {
@@ -126,7 +140,7 @@ pub struct BulkConfig {
     pub target_branch_fill: f64,
     /// Number of 4 KiB pages accumulated before each batched `PageStore::write_pages` flush.
     pub write_batch_pages: usize,
-    /// Maximum worker threads for sharded parallel bulk loading (clamped to `1..=16`, default `16`).
+    /// Maximum worker threads for sharded parallel bulk loading (clamped to `1..=64`, default `16`).
     pub workers: usize,
 }
 
@@ -320,6 +334,49 @@ pub(crate) struct BulkBuildOutputV4 {
     pub stats: BulkLoadStats,
 }
 
+/// O(1)-RAM cryptographic commitment over an ordered stream of `(DbKey, &[u8])` Merkle anchor
+/// records or `(AccountHash, u64)` owner tuples.
+pub(crate) struct AnchorStreamDigest {
+    hasher: tiny_keccak::Keccak,
+    count: u64,
+}
+
+impl AnchorStreamDigest {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            hasher: tiny_keccak::Keccak::v256(),
+            count: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn absorb_entry(&mut self, key: &DbKey, val: &[u8]) {
+        use tiny_keccak::Hasher;
+        self.hasher.update(&[key.tag as u8, key.path.len() as u8]);
+        self.hasher.update(key.path.packed_bytes());
+        self.hasher.update(&(val.len() as u64).to_le_bytes());
+        self.hasher.update(val);
+        self.count += 1;
+    }
+
+    #[inline]
+    pub(crate) fn absorb_account_gen(&mut self, acct: AccountHash, storage_gen: u64) {
+        use tiny_keccak::Hasher;
+        self.hasher.update(&acct.0.0);
+        self.hasher.update(&storage_gen.to_le_bytes());
+        self.count += 1;
+    }
+
+    #[inline]
+    pub(crate) fn finish(self) -> (u64, H256) {
+        use tiny_keccak::Hasher;
+        let mut out = [0u8; 32];
+        self.hasher.finalize(&mut out);
+        (self.count, H256(out))
+    }
+}
+
 /// Output of a single disjoint first-byte shard worker in Format v6 parallel bulk loading.
 #[derive(Debug)]
 pub(crate) struct BulkShardOutputV6 {
@@ -327,6 +384,10 @@ pub(crate) struct BulkShardOutputV6 {
     pub bucket_hi: u8,
     pub flat_subtrees: Vec<(u8, PageRef, u8)>,
     pub merkle_subtrees: Vec<(u8, PageRef, u8)>,
+    pub flat_anchor_count: u64,
+    pub flat_anchor_digest: H256,
+    pub merkle_anchor_count: u64,
+    pub merkle_anchor_digest: H256,
     pub entries: u64,
     pub leaf_pages: u64,
     pub branch_pages: u64,
@@ -874,10 +935,12 @@ impl BranchLevel {
     }
 }
 
-/// PageId allocator shared either within one thread (`Local`) or across parallel shard workers (`Atomic`).
+/// PageId allocator shared either within one thread (`Local`) or across parallel shard workers
+/// (`Atomic` / `AtomicTracked`).
 enum PageIdAllocator<'a> {
     Local(Rc<Cell<PageId>>),
     Atomic(&'a AtomicU64),
+    AtomicTracked(&'a AtomicU64, Rc<RefCell<Vec<FreeExtent>>>),
 }
 
 impl PageIdAllocator<'_> {
@@ -890,6 +953,24 @@ impl PageIdAllocator<'_> {
                 base
             }
             Self::Atomic(atom) => atom.fetch_add(count, Ordering::Relaxed),
+            Self::AtomicTracked(atom, log) => {
+                let base = atom.fetch_add(count, Ordering::Relaxed);
+                if count > 0 {
+                    let mut guard = log.borrow_mut();
+                    if let Some(last) = guard.last_mut()
+                        && last.first_id + last.page_count == base
+                    {
+                        last.page_count += count;
+                    } else {
+                        guard.push(FreeExtent {
+                            first_id: base,
+                            page_count: count,
+                            death_generation: 0,
+                        });
+                    }
+                }
+                base
+            }
         }
     }
 
@@ -902,7 +983,7 @@ impl PageIdAllocator<'_> {
     fn current(&self) -> PageId {
         match self {
             Self::Local(cell) => cell.get(),
-            Self::Atomic(atom) => atom.load(Ordering::Acquire),
+            Self::Atomic(atom) | Self::AtomicTracked(atom, _) => atom.load(Ordering::Acquire),
         }
     }
 }
@@ -920,6 +1001,10 @@ struct StreamingTreeBuilder<'a> {
     columnar_v6: bool,
     colocate_v6: bool,
     allow_v6_markers: bool,
+    /// When set by internal `V6BoundedBulkRecordStream`-fed shard builders, skips redundant full
+    /// `SubtreeSummary` re-decoding of freshly self-encoded anchor payloads while still checking
+    /// storage-generation headers and ownership (full decode remains asserted in debug builds).
+    skip_anchor_payload_redecode: bool,
     skip_storage_owner_check: bool,
     batch_leaves: bool,
 
@@ -1020,6 +1105,7 @@ impl<'a> StreamingTreeBuilder<'a> {
             columnar_v6: false,
             colocate_v6: false,
             allow_v6_markers: false,
+            skip_anchor_payload_redecode: false,
             skip_storage_owner_check,
             batch_leaves,
             next_id,
@@ -1136,17 +1222,21 @@ impl<'a> StreamingTreeBuilder<'a> {
                 })
                 .collect();
             self.store.write_pages(&batch)?;
+            leaves.clear();
         } else {
             if self.write_buf.len() + leaves.len() > self.write_batch_pages {
                 self.flush_writes()?;
             }
-            for (i, (page, _, _)) in leaves.into_iter().enumerate() {
+            for (i, (page, _, _)) in leaves.drain(..).enumerate() {
                 self.write_buf.push((base_id + i as u64, page));
             }
             if self.write_buf.len() >= self.write_batch_pages {
                 self.flush_writes()?;
             }
         }
+        // Preserve the preallocated vector capacity so subsequent pushes never double past
+        // `write_batch_pages`.
+        self.pending_leaves = leaves;
 
         for summary in summaries {
             self.push_to_branch(0, summary)?;
@@ -1301,16 +1391,45 @@ impl<'a> StreamingTreeBuilder<'a> {
                 }
             }
             KeyTag::StateMerkleAnchor => {
-                let _ = crate::merkle_v2::SubtreeSummary::decode_for_format(
-                    value,
-                    self.allow_v6_markers,
-                )?;
+                if self.skip_anchor_payload_redecode {
+                    if value.is_empty() {
+                        return Err(BulkError::Codec(CodecError::Truncated {
+                            expected: 1,
+                            actual: 0,
+                        }));
+                    }
+                    debug_assert!(
+                        crate::merkle_v2::SubtreeSummary::decode_for_format(
+                            value,
+                            self.allow_v6_markers,
+                        )
+                        .is_ok()
+                    );
+                } else {
+                    let _ = crate::merkle_v2::SubtreeSummary::decode_for_format(
+                        value,
+                        self.allow_v6_markers,
+                    )?;
+                }
             }
             KeyTag::StorageMerkleAnchor => {
-                let (row_gen, _) = crate::merkle_v2::SubtreeSummary::decode_storage_for_format(
-                    value,
-                    self.allow_v6_markers,
-                )?;
+                let row_gen = if self.skip_anchor_payload_redecode {
+                    let g = crate::merkle_v2::SubtreeSummary::decode_storage_generation(value)?;
+                    debug_assert!(
+                        crate::merkle_v2::SubtreeSummary::decode_storage_for_format(
+                            value,
+                            self.allow_v6_markers,
+                        )
+                        .is_ok()
+                    );
+                    g
+                } else {
+                    crate::merkle_v2::SubtreeSummary::decode_storage_for_format(
+                        value,
+                        self.allow_v6_markers,
+                    )?
+                    .0
+                };
                 if !self.skip_storage_owner_check {
                     let acct = AccountHash(
                         key.path
@@ -1803,7 +1922,7 @@ where
             matches!(k.tag, KeyTag::StateMerkleAnchor | KeyTag::StorageMerkleAnchor) && !colocated;
         if to_merkle {
             if k.tag == KeyTag::StorageMerkleAnchor {
-                let (row_gen, _) = crate::merkle_v2::SubtreeSummary::decode_storage(&v)?;
+                let row_gen = crate::merkle_v2::SubtreeSummary::decode_storage_generation(&v)?;
                 let acct = AccountHash(
                     k.path
                         .prefix_h256()
@@ -1949,6 +2068,67 @@ where
     I: IntoIterator<Item = Result<(DbKey, Vec<u8>, bool), E>>,
     BulkError: From<E>,
 {
+    bulk_load_v6_shard_into_store_with_allocator(
+        store,
+        generation,
+        PageIdAllocator::Atomic(shared_next_id),
+        PageIdAllocator::Atomic(shared_next_id),
+        config,
+        bucket_lo,
+        bucket_hi,
+        abort,
+        iter,
+    )
+}
+
+/// Like [`bulk_load_v6_shard_into_store`], while recording every allocated `[first_id, first_id + count)`
+/// page extent into `allocated_log` so incremental sessions can reclaim superseded or failed shard
+/// pages cleanly into the durable free-list chain with zero leaks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bulk_load_v6_shard_into_store_tracked<I, E>(
+    store: &dyn PageStore,
+    generation: u64,
+    shared_next_id: &AtomicU64,
+    allocated_log: Rc<RefCell<Vec<FreeExtent>>>,
+    config: BulkConfig,
+    bucket_lo: u8,
+    bucket_hi: u8,
+    abort: &AtomicBool,
+    iter: I,
+) -> Result<Option<BulkShardOutputV6>, BulkError>
+where
+    I: IntoIterator<Item = Result<(DbKey, Vec<u8>, bool), E>>,
+    BulkError: From<E>,
+{
+    bulk_load_v6_shard_into_store_with_allocator(
+        store,
+        generation,
+        PageIdAllocator::AtomicTracked(shared_next_id, Rc::clone(&allocated_log)),
+        PageIdAllocator::AtomicTracked(shared_next_id, allocated_log),
+        config,
+        bucket_lo,
+        bucket_hi,
+        abort,
+        iter,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bulk_load_v6_shard_into_store_with_allocator<I, E>(
+    store: &dyn PageStore,
+    generation: u64,
+    flat_alloc: PageIdAllocator<'_>,
+    merkle_alloc: PageIdAllocator<'_>,
+    config: BulkConfig,
+    bucket_lo: u8,
+    bucket_hi: u8,
+    abort: &AtomicBool,
+    iter: I,
+) -> Result<Option<BulkShardOutputV6>, BulkError>
+where
+    I: IntoIterator<Item = Result<(DbKey, Vec<u8>, bool), E>>,
+    BulkError: From<E>,
+{
     let mut flat_builder = StreamingTreeBuilder::new_with_allocator(
         store,
         generation,
@@ -1956,7 +2136,7 @@ where
         config,
         true,
         true,
-        PageIdAllocator::Atomic(shared_next_id),
+        flat_alloc,
         false,
         true,
     )?;
@@ -1964,6 +2144,7 @@ where
     flat_builder.columnar_v6 = true;
     flat_builder.leaf_current.enable_columnar_v6();
     flat_builder.allow_v6_markers = true;
+    flat_builder.skip_anchor_payload_redecode = true;
 
     let mut merkle_config = config;
     merkle_config.write_batch_pages = merkle_config.write_batch_pages.clamp(1, 64);
@@ -1974,17 +2155,20 @@ where
         merkle_config,
         true,
         true,
-        PageIdAllocator::Atomic(shared_next_id),
+        merkle_alloc,
         true,
         true,
     )?;
     merkle_builder.allow_v6_markers = true;
+    merkle_builder.skip_anchor_payload_redecode = true;
 
     let cap = (bucket_hi as usize) - (bucket_lo as usize) + 1;
     let mut flat_subtrees: Vec<(u8, PageRef, u8)> = Vec::with_capacity(cap);
     let mut merkle_subtrees: Vec<(u8, PageRef, u8)> = Vec::with_capacity(cap);
     let mut flat_bucket: Option<u8> = None;
     let mut merkle_bucket: Option<u8> = None;
+    let mut flat_anchors = AnchorStreamDigest::new();
+    let mut merkle_anchors = AnchorStreamDigest::new();
 
     for item in iter {
         if abort.load(Ordering::Acquire) {
@@ -2008,7 +2192,7 @@ where
             matches!(k.tag, KeyTag::StateMerkleAnchor | KeyTag::StorageMerkleAnchor) && !colocated;
         if to_merkle {
             if k.tag == KeyTag::StorageMerkleAnchor {
-                let (row_gen, _) = crate::merkle_v2::SubtreeSummary::decode_storage(&v)?;
+                let row_gen = crate::merkle_v2::SubtreeSummary::decode_storage_generation(&v)?;
                 let acct = AccountHash(
                     k.path
                         .prefix_h256()
@@ -2034,8 +2218,12 @@ where
                 merkle_subtrees.push((prev_b, sub_root, sub_lvl));
             }
             merkle_bucket = Some(b);
+            merkle_anchors.absorb_entry(&k, &v);
             merkle_builder.push(k, v)?;
         } else {
+            if matches!(k.tag, KeyTag::StateMerkleAnchor | KeyTag::StorageMerkleAnchor) {
+                flat_anchors.absorb_entry(&k, &v);
+            }
             if let Some(prev_b) = flat_bucket
                 && prev_b != b
                 && let Some((sub_root, sub_lvl)) = flat_builder.finish_subtree()?
@@ -2065,11 +2253,18 @@ where
     flat_builder.flush_writes()?;
     merkle_builder.flush_writes()?;
 
+    let (flat_anchor_count, flat_anchor_digest) = flat_anchors.finish();
+    let (merkle_anchor_count, merkle_anchor_digest) = merkle_anchors.finish();
+
     Ok(Some(BulkShardOutputV6 {
         bucket_lo,
         bucket_hi,
         flat_subtrees,
         merkle_subtrees,
+        flat_anchor_count,
+        flat_anchor_digest,
+        merkle_anchor_count,
+        merkle_anchor_digest,
         entries: flat_builder.entries + merkle_builder.entries,
         leaf_pages: flat_builder.leaf_pages + merkle_builder.leaf_pages,
         branch_pages: flat_builder.branch_pages + merkle_builder.branch_pages,
@@ -2247,7 +2442,7 @@ where
             KeyTag::StateMerkleAnchor | KeyTag::StorageMerkleAnchor => {
                 if k.tag == KeyTag::StorageMerkleAnchor {
                     // Validate storage anchor ownership against `flat_builder`'s active owner!
-                    let (row_gen, _) = crate::merkle_v2::SubtreeSummary::decode_storage(&v)?;
+                    let row_gen = crate::merkle_v2::SubtreeSummary::decode_storage_generation(&v)?;
                     let acct = AccountHash(
                         k.path
                             .prefix_h256()

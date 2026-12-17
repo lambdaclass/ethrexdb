@@ -508,6 +508,102 @@ impl EpochAllocator {
         Ok((encoded, head_ref))
     }
 
+    /// Persist an initial set of reclaimed extents (for example, pages allocated by rebuilt or
+    /// failed shards during an incremental bulk-load session) into a generation-`generation`
+    /// `FreeListPage` chain so `[2, next_id)` satisfies the strict allocator partition invariant.
+    ///
+    /// When `reclaimed` contains no non-empty extents, returns `(Vec::new(), PageRef::NULL)`
+    /// without mutating `next_id`.
+    pub(crate) fn install_initial_free_extents(
+        &mut self,
+        reclaimed: Vec<FreeExtent>,
+        generation: u64,
+    ) -> Result<(Vec<(PageId, AlignedPage)>, PageRef), AllocError> {
+        debug_assert!(self.extents.is_empty() && self.free_list_pages.is_empty());
+        for mut ext in reclaimed {
+            if ext.page_count == 0 {
+                continue;
+            }
+            let end = ext
+                .end_id()
+                .ok_or(AllocError::PageOutOfRange(ext.first_id, self.next_id))?;
+            if ext.first_id < 2 || end > self.next_id {
+                return Err(AllocError::PageOutOfRange(ext.first_id, self.next_id));
+            }
+            ext.death_generation = generation;
+            self.extents.push(ext);
+        }
+        if self.extents.is_empty() {
+            self.reset_cursors();
+            return Ok((Vec::new(), PageRef::NULL));
+        }
+
+        // Verify pairwise disjointness after sorting, then coalesce adjacent extents.
+        self.extents.sort_by_key(|e| e.first_id);
+        let mut prev_end = 0u64;
+        for ext in &self.extents {
+            if prev_end != 0 && ext.first_id < prev_end {
+                return Err(AllocError::ExtentsNotOrdered(ext.first_id));
+            }
+            prev_end = ext
+                .end_id()
+                .ok_or(AllocError::PageOutOfRange(ext.first_id, self.next_id))?;
+        }
+        self.coalesce();
+
+        // Reclaim any trailing reclaimed extents flush against `self.next_id`.
+        while let Some(last) = self.extents.last().copied() {
+            if last.death_generation <= generation
+                && last.first_id >= 2
+                && last.first_id + last.page_count == self.next_id
+            {
+                self.extents.pop();
+                self.next_id = last.first_id;
+                self.tail_reclaimed_pages += last.page_count;
+            } else {
+                break;
+            }
+        }
+        if self.extents.is_empty() {
+            self.reset_cursors();
+            return Ok((Vec::new(), PageRef::NULL));
+        }
+
+        let meta_pages_needed = self.extents.len().div_ceil(MAX_EXTENTS_PER_PAGE);
+        let mut meta_ids = Vec::with_capacity(meta_pages_needed);
+        for _ in 0..meta_pages_needed {
+            meta_ids.push(self.alloc_one_with_lifetime(generation, PageLifetime::Hot));
+        }
+        self.compact_zero_extents();
+        debug_assert!(self.extents.len() <= meta_pages_needed * MAX_EXTENTS_PER_PAGE);
+
+        let mut encoded = Vec::with_capacity(meta_pages_needed);
+        for (idx, &page_id) in meta_ids.iter().enumerate() {
+            let start = idx * MAX_EXTENTS_PER_PAGE;
+            let end = ((idx + 1) * MAX_EXTENTS_PER_PAGE).min(self.extents.len());
+            let slice = if start < self.extents.len() {
+                self.extents[start..end].to_vec()
+            } else {
+                Vec::new()
+            };
+            let next_page = if idx + 1 < meta_ids.len() {
+                PageRef::new(meta_ids[idx + 1], generation)
+            } else {
+                PageRef::NULL
+            };
+            let fl = FreeListPage {
+                own_ref: PageRef::new(page_id, generation),
+                next_page,
+                extents: slice,
+            };
+            encoded.push((page_id, fl.encode()?));
+        }
+
+        let head_ref = PageRef::new(meta_ids[0], generation);
+        self.free_list_pages = meta_ids;
+        Ok((encoded, head_ref))
+    }
+
     fn coalesce(&mut self) {
         self.has_zero_extents = false;
         if self.extents.is_empty() {

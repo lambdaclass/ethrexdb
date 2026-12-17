@@ -67,6 +67,8 @@ pub struct CodeSlabStats {
     pub dedup_skips: u64,
     pub recovered_from_scan: bool,
     pub truncated_tail_bytes: u64,
+    /// `.cidx` rewrites since open, including the one `open_or_create` may perform.
+    pub index_saves: u64,
 }
 
 /// Deep scrub verification report returned by [`CodeSlab::scrub_all`].
@@ -232,6 +234,8 @@ impl SieveCodeShard {
 struct WriteState {
     file: File,
     write_offset: u64,
+    /// Set before any append starts and cleared only after a full `sync_and_save_index`, so a
+    /// failed append or save leaves the next sync to retry.
     dirty_since_index_save: bool,
 }
 
@@ -251,6 +255,7 @@ pub struct CodeSlab {
     disk_reads: StripedCounter,
     puts: AtomicU64,
     dedup_skips: AtomicU64,
+    index_saves: AtomicU64,
 }
 
 impl CodeSlab {
@@ -309,6 +314,7 @@ impl CodeSlab {
 
         let mut recovered_from_scan = false;
         let mut truncated_tail_bytes = 0u64;
+        let mut index_saves = 0u64;
         let mut index_shards: [HashMap<H256, CodeLoc, FastBuildHasher>; CACHE_SHARDS] =
             std::array::from_fn(|_| HashMap::with_hasher(FastBuildHasher));
 
@@ -322,6 +328,7 @@ impl CodeSlab {
             let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
                 index_shards.iter().collect();
             save_index_file_sharded(&index_path, file_len, &shard_refs)?;
+            index_saves += 1;
         } else {
             validate_data_header(&mut file)?;
             if let Some(loaded) = try_load_index_file_sharded(&index_path, file_len) {
@@ -333,13 +340,16 @@ impl CodeSlab {
                     truncated_tail_bytes = file_len - valid_end;
                     file.set_len(valid_end)
                         .map_err(|e| DbError::Io(IoError::Os(e)))?;
-                    file.sync_all().map_err(|e| DbError::Io(IoError::Os(e)))?;
                     file_len = valid_end;
                 }
+                // The recovered records may never have been synced. The slab opens clean, so
+                // make them durable before an index that covers them.
+                file.sync_all().map_err(|e| DbError::Io(IoError::Os(e)))?;
                 index_shards = scanned;
                 let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
                     index_shards.iter().collect();
                 save_index_file_sharded(&index_path, file_len, &shard_refs)?;
+                index_saves += 1;
             }
         }
 
@@ -369,6 +379,7 @@ impl CodeSlab {
             disk_reads: StripedCounter::new(),
             puts: AtomicU64::new(0),
             dedup_skips: AtomicU64::new(0),
+            index_saves: AtomicU64::new(index_saves),
         })
     }
 
@@ -619,6 +630,7 @@ impl CodeSlab {
                 }
             }
             let offset = ws.write_offset;
+            ws.dirty_since_index_save = true;
             ws.file
                 .seek(SeekFrom::Start(offset))
                 .map_err(|e| DbError::Io(IoError::Os(e)))?;
@@ -626,7 +638,6 @@ impl CodeSlab {
                 .write_all(&rec_bytes)
                 .map_err(|e| DbError::Io(IoError::Os(e)))?;
             ws.write_offset = offset + rec_bytes.len() as u64;
-            ws.dirty_since_index_save = true;
             let loc = CodeLoc {
                 offset,
                 len: len_u32,
@@ -712,6 +723,7 @@ impl CodeSlab {
                 return Ok(0);
             }
             let start_off = ws.write_offset;
+            ws.dirty_since_index_save = true;
             ws.file
                 .seek(SeekFrom::Start(start_off))
                 .map_err(|e| DbError::Io(IoError::Os(e)))?;
@@ -719,7 +731,6 @@ impl CodeSlab {
                 .write_all(&staging)
                 .map_err(|e| DbError::Io(IoError::Os(e)))?;
             ws.write_offset = cur_off;
-            ws.dirty_since_index_save = true;
             // Acquire touched shard write locks in strict ascending `0..CACHE_SHARDS` order so
             // all entries in `put_batch` become visible coherently with zero lock-order cycle!
             let mut touched_mask = 0u16;
@@ -763,6 +774,8 @@ impl CodeSlab {
         DbError: From<E>,
     {
         let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        // Early returns below may already have appended records and indexed them.
+        ws.dirty_since_index_save = true;
         let mut idx_guards: Vec<_> = self
             .index
             .iter()
@@ -816,6 +829,7 @@ impl CodeSlab {
         let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
             idx_guards.iter().map(|g| &**g).collect();
         save_index_file_sharded(&self.index_path, ws.write_offset, &shard_refs)?;
+        self.index_saves.fetch_add(1, Ordering::Relaxed);
         ws.dirty_since_index_save = false;
         self.puts.fetch_add(added, Ordering::Relaxed);
         drop(idx_guards);
@@ -824,8 +838,14 @@ impl CodeSlab {
     }
 
     /// Fsync `ethrexdb.code` and atomically persist `<path>.cidx` so subsequent opens are instant.
+    ///
+    /// Returns immediately when nothing was appended since the last successful save and the
+    /// `.cidx` file is still present: data and index are already durable and in agreement.
     pub fn sync_and_save_index(&self) -> Result<()> {
         let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if !ws.dirty_since_index_save && self.index_path.exists() {
+            return Ok(());
+        }
         ws.file.sync_all().map_err(|e| DbError::Io(IoError::Os(e)))?;
         let idx_guards: Vec<_> = self
             .index
@@ -835,6 +855,7 @@ impl CodeSlab {
         let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
             idx_guards.iter().map(|g| &**g).collect();
         save_index_file_sharded(&self.index_path, ws.write_offset, &shard_refs)?;
+        self.index_saves.fetch_add(1, Ordering::Relaxed);
         ws.dirty_since_index_save = false;
         Ok(())
     }
@@ -967,6 +988,7 @@ impl CodeSlab {
             dedup_skips: self.dedup_skips.load(Ordering::Relaxed),
             recovered_from_scan: self.recovered_from_scan.load(Ordering::Relaxed),
             truncated_tail_bytes: self.truncated_tail_bytes.load(Ordering::Relaxed),
+            index_saves: self.index_saves.load(Ordering::Relaxed),
         }
     }
 

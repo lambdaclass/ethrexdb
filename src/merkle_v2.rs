@@ -1603,6 +1603,21 @@ impl SubtreeSummary {
         out
     }
 
+    /// Decode only the leading `storage_generation: u64` of a `Tag 5` storage anchor record
+    /// without allocating or parsing the inner `SubtreeSummary` payload.
+    ///
+    /// Rejects truncated payloads lacking the 8-byte generation header or the leading summary tag.
+    #[inline]
+    pub fn decode_storage_generation(input: &[u8]) -> Result<u64, CodecError> {
+        if input.len() < 9 {
+            return Err(CodecError::Truncated {
+                expected: 9,
+                actual: input.len(),
+            });
+        }
+        Ok(u64::from_le_bytes(input[0..8].try_into().unwrap()))
+    }
+
     /// Decode a wipe-safe `Tag 5` storage anchor record `(storage_generation, SubtreeSummary)`.
     pub fn decode_storage(input: &[u8]) -> Result<(u64, Self), CodecError> {
         Self::decode_storage_for_format(input, true)

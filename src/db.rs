@@ -34,10 +34,10 @@ use crate::alloc::{
     AllocError, AuditReport, EpochAllocator, audit_partition, audit_partition_with_stats,
 };
 use crate::bulk::{
-    BulkConfig, BulkError, BulkLoadStats, BulkRecord, BulkShardOutputV6, bulk_load_into_store,
-    bulk_load_v3_into_store, bulk_load_v4_dual_into_store, bulk_load_v5_dual_into_store,
-    bulk_load_v6_dual_into_store, bulk_load_v6_shard_into_store, stitch_v6_sharded_fanouts,
-    validate_shard_ranges,
+    AnchorStreamDigest, BulkConfig, BulkError, BulkLoadStats, BulkRecord, BulkShardOutputV6,
+    bulk_load_into_store, bulk_load_v3_into_store, bulk_load_v4_dual_into_store,
+    bulk_load_v5_dual_into_store, bulk_load_v6_dual_into_store, bulk_load_v6_shard_into_store,
+    bulk_load_v6_shard_into_store_tracked, stitch_v6_sharded_fanouts, validate_shard_ranges,
 };
 use crate::cache::{CacheKey, CacheStats, FastBuildHasher, PageFramePoolStats, S3FifoPageCache};
 use crate::codec::{
@@ -77,7 +77,7 @@ use crate::merkle_v2::{
 use crate::page::{
     AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FORMAT_MAJOR_V4, FORMAT_MAJOR_V5,
     FORMAT_MAJOR_V6, FanOutPageView, FreeExtent, FreeListPage, KvPageView, PAGE_SIZE, PageError,
-    PageId, PageKind, PageRef, RootPage, page_kind_fast,
+    PageId, PageKind, PageRef, RootPage, fanout_bucket_for_key, page_kind_fast,
 };
 use crate::ring::{
     BlockId, CommitOverlay, DiskVersion, OverlayBloom, OverlayHit, Published, ReorgRing, RingError,
@@ -4443,7 +4443,7 @@ impl Database {
     /// Partitions the 256 first-byte `FanOutPage` buckets into disjoint contiguous ranges
     /// `shard_ranges` (typically [`crate::bulk::SHARD_RANGES_16`], `16` shards of `16` buckets
     /// each) and builds every shard in parallel inside `std::thread::scope` using up to
-    /// `bulk_config.workers.clamp(1, 16)` worker threads.
+    /// `bulk_config.workers.clamp(1, 64)` worker threads.
     ///
     /// Each worker invokes `open_shard(shard_idx, bucket_lo, bucket_hi)` locally (so per-shard
     /// account iterators and slot openers need NOT be `Send` or `Sync`), builds identical Format v6
@@ -4521,11 +4521,12 @@ impl Database {
 
         let start = std::time::Instant::now();
         let num_shards = shard_ranges.len();
-        let num_workers = bulk_config.workers.clamp(1, 16).min(num_shards);
+        let num_workers = bulk_config.workers.clamp(1, 64).min(num_shards);
 
         // Keep aggregate scratch RAM strictly bounded across all concurrent workers
-        // (<= 256 MiB anchors + <= 256 MiB bucket accounts + <= 256 pre-encoded 4 KiB pages/worker
-        // in flat_builder and <= 64 in merkle_builder), while honoring tighter caller budgets.
+        // (<= 256 MiB anchors + <= 256 MiB bucket accounts + <= 32 MiB across all four 4 KiB
+        // write/leaf staging buffers in flat_builder and merkle_builder), while honoring tighter
+        // caller budgets.
         const MAX_AGGREGATE_ANCHOR_BUDGET: usize = 256 * 1024 * 1024;
         const MAX_AGGREGATE_BUCKET_ACCT_BUDGET: usize = 256 * 1024 * 1024;
         let per_worker_anchor_budget = (MAX_AGGREGATE_ANCHOR_BUDGET / num_workers)
@@ -4534,8 +4535,11 @@ impl Database {
         let per_worker_bucket_acct_budget = (MAX_AGGREGATE_BUCKET_ACCT_BUDGET / num_workers)
             .min(bucket_acct_mem_budget)
             .max(1);
+        let max_worker_batch_pages = (2048 / num_workers).clamp(16, 256);
         let mut worker_bulk_config = bulk_config;
-        worker_bulk_config.write_batch_pages = worker_bulk_config.write_batch_pages.clamp(1, 256);
+        worker_bulk_config.write_batch_pages = worker_bulk_config
+            .write_batch_pages
+            .clamp(1, max_worker_batch_pages);
 
         let shared_next_id = AtomicU64::new(2);
         let next_shard_idx = AtomicUsize::new(0);
@@ -4694,6 +4698,949 @@ impl Database {
             FORMAT_MAJOR_V6,
         )
     }
+}
+
+/// Completed, on-disk-verified state for one shard inside [`V6ShardedBulkSession`].
+struct CompletedV6Shard {
+    output: BulkShardOutputV6,
+    /// Adaptive `D = 3` state summaries from the stream, cryptographically verified against the
+    /// independent on-disk scan via canonical `MptChildRef` commitment equality.
+    verified_l3: Vec<SubtreeSummary>,
+    allocated_extents: Vec<FreeExtent>,
+}
+
+/// Unwind-safe bounded concurrency gate keeping active `build_and_verify_shard` workers within
+/// `max` so aggregate scratch memory stays strictly bounded regardless of caller thread count.
+struct WorkerSlots {
+    in_flight: Mutex<usize>,
+    cv: Condvar,
+    max: usize,
+}
+
+struct WorkerSlotGuard<'a> {
+    slots: &'a WorkerSlots,
+}
+
+impl WorkerSlots {
+    fn new(max: usize) -> Self {
+        Self {
+            in_flight: Mutex::new(0),
+            cv: Condvar::new(),
+            max: max.max(1),
+        }
+    }
+
+    fn acquire(&self) -> WorkerSlotGuard<'_> {
+        let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard >= self.max {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        *guard += 1;
+        WorkerSlotGuard { slots: self }
+    }
+}
+
+impl Drop for WorkerSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .slots
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = guard.saturating_sub(1);
+        self.slots.cv.notify_one();
+    }
+}
+
+/// Incremental, thread-safe Format v6 sharded bulk-load session (`#B2`).
+///
+/// Allows callers (such as Snap Sync) to build and immediately on-disk verify disjoint
+/// first-byte shards `[bucket_lo..=bucket_hi]` concurrently and out of order — overlapping
+/// shard construction with ongoing downloads — and rebuild any shard if healing later updates
+/// accounts or storage slots in that shard.
+///
+/// Every call to [`Self::build_and_verify_shard`] writes the shard's Format v6 flat + merkle
+/// B+ trees into the shared `PageStore` and immediately verifies all written pages from disk
+/// (while hot in the OS page cache): exclusive page ownership against this attempt's allocation
+/// extents, B+ tree separator bounds and global leaf key ordering, every account's `storage_root`
+/// against its on-disk `FlatStorage` slots, Merkle anchor payloads/ownership, and canonical
+/// `D = 3` Merkle commitments. [`Self::finish`] fails closed if any shard is missing or if the
+/// combined on-disk state root mismatches `expected_state_root`, stitches and verifies the two
+/// root `FanOutPage`s, records any superseded/failed shard pages in the durable `FreeListPage`
+/// chain so `[2, next_id)` stays strictly leak-free, and installs `RootPage` slot 0 atomically.
+pub struct V6ShardedBulkSession {
+    store: Arc<dyn PageStore>,
+    config: Config,
+    lease: Arc<StoreLease>,
+    worker_bulk_config: BulkConfig,
+    shard_ranges: Vec<(u8, u8)>,
+    per_worker_anchor_budget: usize,
+    per_worker_bucket_acct_budget: usize,
+    shared_next_id: AtomicU64,
+    start: std::time::Instant,
+    /// Caps simultaneous active shard builds to `bulk_config.workers.clamp(1, 64).min(num_shards)`
+    /// so aggregate scratch budgets cannot be exceeded even if callers spawn more threads.
+    worker_slots: WorkerSlots,
+    /// Per-shard mutex serializing concurrent builds/rebuilds of the same `shard_idx` while
+    /// allowing completely uncontended parallel execution across distinct shards.
+    shard_locks: Vec<Mutex<()>>,
+    /// Completed, on-disk-verified shard outputs indexed by `shard_idx`.
+    shards: Mutex<Vec<Option<CompletedV6Shard>>>,
+    /// Extents allocated by superseded (rebuilt) or failed shard attempts, persisted into the
+    /// durable free-list chain on [`Self::finish`] so `[2, next_id)` has zero leaked pages.
+    reclaimed_extents: Mutex<Vec<FreeExtent>>,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<V6ShardedBulkSession>();
+};
+
+impl V6ShardedBulkSession {
+    /// Create a new incremental Format v6 sharded bulk-load session on an empty `store`.
+    pub fn create(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        bulk_config: BulkConfig,
+        shard_ranges: &[(u8, u8)],
+    ) -> Result<Self> {
+        Self::create_with_budgets(
+            store,
+            config,
+            bulk_config,
+            shard_ranges,
+            DEFAULT_STORAGE_ANCHOR_MEM_BUDGET,
+            DEFAULT_BUCKET_ACCT_MEM_BUDGET,
+        )
+    }
+
+    /// Like [`Self::create`], with explicit per-worker anchor and bucket-account scratch budgets
+    /// (further capped so total aggregate scratch across all `bulk_config.workers` stays bounded).
+    pub fn create_with_budgets(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        bulk_config: BulkConfig,
+        shard_ranges: &[(u8, u8)],
+        anchor_mem_budget: usize,
+        bucket_acct_mem_budget: usize,
+    ) -> Result<Self> {
+        let lease = StoreLease::try_acquire(store.instance_id())?;
+        if store.len_bytes()? > 0 {
+            return Err(DbError::AlreadyInitialized);
+        }
+
+        bulk_config.validate()?;
+        validate_shard_ranges(shard_ranges)?;
+
+        let num_shards = shard_ranges.len();
+        let num_workers = bulk_config.workers.clamp(1, 64).min(num_shards);
+
+        const MAX_AGGREGATE_ANCHOR_BUDGET: usize = 256 * 1024 * 1024;
+        const MAX_AGGREGATE_BUCKET_ACCT_BUDGET: usize = 256 * 1024 * 1024;
+        let per_worker_anchor_budget = (MAX_AGGREGATE_ANCHOR_BUDGET / num_workers)
+            .min(anchor_mem_budget)
+            .max(1);
+        let per_worker_bucket_acct_budget = (MAX_AGGREGATE_BUCKET_ACCT_BUDGET / num_workers)
+            .min(bucket_acct_mem_budget)
+            .max(1);
+        let max_worker_batch_pages = (2048 / num_workers).clamp(16, 256);
+        let mut worker_bulk_config = bulk_config;
+        worker_bulk_config.write_batch_pages = worker_bulk_config
+            .write_batch_pages
+            .clamp(1, max_worker_batch_pages);
+
+        Ok(Self {
+            store,
+            config,
+            lease,
+            worker_bulk_config,
+            shard_ranges: shard_ranges.to_vec(),
+            per_worker_anchor_budget,
+            per_worker_bucket_acct_budget,
+            shared_next_id: AtomicU64::new(2),
+            start: std::time::Instant::now(),
+            worker_slots: WorkerSlots::new(num_workers),
+            shard_locks: (0..num_shards).map(|_| Mutex::new(())).collect(),
+            shards: Mutex::new((0..num_shards).map(|_| None).collect()),
+            reclaimed_extents: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Shard bucket ranges `(bucket_lo, bucket_hi)` configured for this session.
+    pub fn shard_ranges(&self) -> &[(u8, u8)] {
+        &self.shard_ranges
+    }
+
+    /// Total number of shards in this session.
+    pub fn num_shards(&self) -> usize {
+        self.shard_ranges.len()
+    }
+
+    /// Number of shards currently built and verified on disk.
+    pub fn completed_shards(&self) -> usize {
+        self.shards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|s| s.is_some())
+            .count()
+    }
+
+    /// Returns `true` if `shard_idx` is in bounds and has a completed on-disk-verified build.
+    pub fn is_shard_completed(&self, shard_idx: usize) -> bool {
+        self.shards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(shard_idx)
+            .is_some_and(Option::is_some)
+    }
+
+    /// Build shard `shard_idx` directly into the shared `PageStore` and immediately verify all
+    /// written flat and merkle pages from disk while hot in the OS page cache.
+    ///
+    /// Thread-safe (`&self`): distinct shards execute in parallel with zero cross-shard locking,
+    /// while concurrent calls targeting the same `shard_idx` serialize cleanly. Calling this again
+    /// for an already-completed `shard_idx` (e.g. after Snap healing updates accounts/slots in
+    /// that shard) atomically replaces the shard upon verified success and records the superseded
+    /// pages for durable free-list reclamation in [`Self::finish`].
+    ///
+    /// On any build error, verification error, or panic, every page allocated by the failed
+    /// attempt is automatically recorded for reclamation and any previously verified version of
+    /// `shard_idx` remains untouched.
+    pub fn build_and_verify_shard<I, O, S, E>(
+        &self,
+        shard_idx: usize,
+        accounts_iter: I,
+        open_slots: O,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = std::result::Result<(AccountHash, AccountState), E>>,
+        O: FnMut(AccountHash) -> std::result::Result<S, E>,
+        S: Iterator<Item = std::result::Result<(SlotHash, U256), E>>,
+        BulkError: From<E>,
+    {
+        let &(b_lo, b_hi) = self.shard_ranges.get(shard_idx).ok_or_else(|| {
+            DbError::Bulk(BulkError::InvalidShardLayout(format!(
+                "shard_idx {shard_idx} out of bounds for {} shards",
+                self.shard_ranges.len()
+            )))
+        })?;
+
+        // Strict lock order: per-shard mutex first, then bounded worker slot. Every caller holds
+        // at most one shard lock and never acquires another while holding a worker slot, so the
+        // wait graph is acyclic and duplicate same-shard callers do not consume worker slots.
+        let _shard_guard = self.shard_locks[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _worker_slot = self.worker_slots.acquire();
+
+        let allocated_log = std::rc::Rc::new(std::cell::RefCell::new(Vec::<FreeExtent>::new()));
+
+        struct ReclaimOnDrop<'a> {
+            log: std::rc::Rc<std::cell::RefCell<Vec<FreeExtent>>>,
+            target: &'a Mutex<Vec<FreeExtent>>,
+            armed: bool,
+        }
+        impl Drop for ReclaimOnDrop<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut log = self.log.borrow_mut();
+                    if !log.is_empty() {
+                        let mut reclaimed = self.target.lock().unwrap_or_else(|e| e.into_inner());
+                        reclaimed.append(&mut log);
+                    }
+                }
+            }
+        }
+
+        let mut reclaim_guard = ReclaimOnDrop {
+            log: std::rc::Rc::clone(&allocated_log),
+            target: &self.reclaimed_extents,
+            armed: true,
+        };
+
+        let l3_len = (((b_hi as usize) - (b_lo as usize)) + 1) << 4;
+        let local_l3 = std::rc::Rc::new(std::cell::RefCell::new(vec![
+            SubtreeSummary::Empty;
+            l3_len
+        ]));
+        let never_abort = AtomicBool::new(false);
+        let stream = V6BoundedBulkRecordStream::new_for_shard(
+            accounts_iter.into_iter(),
+            open_slots,
+            std::rc::Rc::clone(&local_l3),
+            self.per_worker_anchor_budget,
+            self.per_worker_bucket_acct_budget,
+            b_lo,
+            b_hi,
+            Some(&never_abort),
+        );
+        let out = bulk_load_v6_shard_into_store_tracked::<_, BulkError>(
+            self.store.as_ref(),
+            0,
+            &self.shared_next_id,
+            std::rc::Rc::clone(&allocated_log),
+            self.worker_bulk_config,
+            b_lo,
+            b_hi,
+            &never_abort,
+            stream,
+        )?
+        .ok_or_else(|| {
+            DbError::Bulk(BulkError::InvalidShardLayout(format!(
+                "shard {shard_idx} aborted unexpectedly"
+            )))
+        })?;
+        let stream_l3 = std::mem::take(&mut *local_l3.borrow_mut());
+
+        // Immediately verify every written flat & merkle page from `PageStore` while hot in the
+        // OS page cache: exclusive page ownership against `allocated_log`, B+ tree separator
+        // bounds & global key order, storage roots, Merkle anchor payloads/ownership, and
+        // canonical D=3 Merkle commitments.
+        let next_id_bound = self.shared_next_id.load(Ordering::Acquire);
+        {
+            let alloc_view = allocated_log.borrow();
+            verify_v6_shard_on_disk(
+                self.store.as_ref(),
+                &out,
+                &stream_l3,
+                &alloc_view,
+                next_id_bound,
+                b_lo,
+                b_hi,
+            )?;
+        }
+
+        // Verification succeeded: commit the validated adaptive `stream_l3` summaries (whose
+        // canonical Merkle commitments matched on-disk `verified_l3` bucket-for-bucket) and
+        // reclaim any superseded shard's pages.
+        reclaim_guard.armed = false;
+        let allocated_extents = std::mem::take(&mut *allocated_log.borrow_mut());
+        let old = {
+            let mut guard = self.shards.lock().unwrap_or_else(|e| e.into_inner());
+            guard[shard_idx].replace(CompletedV6Shard {
+                output: out,
+                verified_l3: stream_l3,
+                allocated_extents,
+            })
+        };
+        if let Some(mut prev) = old
+            && !prev.allocated_extents.is_empty()
+        {
+            self.reclaimed_extents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .append(&mut prev.allocated_extents);
+        }
+        Ok(())
+    }
+
+    /// Finalize the incremental session into a durable Format v6 [`Database`].
+    ///
+    /// Fails closed without writing `RootPage` slot 0 if any shard was not built, if the combined
+    /// on-disk-verified state root mismatches `expected_state_root`, or if reading back the
+    /// stitched `FanOutPage`s fails validation.
+    pub fn finish(
+        self,
+        block_number: u64,
+        block_hash: H256,
+        expected_state_root: Option<H256>,
+    ) -> Result<(Database, BulkLoadStats, H256)> {
+        let num_shards = self.shard_ranges.len();
+        let completed = self.shards.into_inner().unwrap_or_else(|e| e.into_inner());
+        let num_buckets = 1usize << (DEFAULT_STATE_ANCHOR_DEPTH * 4);
+        let mut level3 = vec![SubtreeSummary::Empty; num_buckets];
+        let mut shard_outputs = Vec::with_capacity(num_shards);
+
+        for (s, item) in completed.into_iter().enumerate() {
+            let (b_lo, b_hi) = self.shard_ranges[s];
+            let shard = item.ok_or_else(|| {
+                DbError::Bulk(BulkError::InvalidShardLayout(format!(
+                    "shard {s} [0x{b_lo:02x}..=0x{b_hi:02x}] was not built before finish()"
+                )))
+            })?;
+            let l3_lo = (shard.output.bucket_lo as usize) << 4;
+            let expected_len =
+                (((shard.output.bucket_hi as usize) - (shard.output.bucket_lo as usize)) + 1) << 4;
+            debug_assert_eq!(shard.verified_l3.len(), expected_len);
+            for (offset, summary) in shard.verified_l3.into_iter().enumerate() {
+                level3[l3_lo + offset] = summary;
+            }
+            shard_outputs.push(shard.output);
+        }
+
+        let state_root = combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &level3);
+        if let Some(expected) = expected_state_root
+            && state_root != expected
+        {
+            return Err(DbError::Bulk(BulkError::StateRootMismatch {
+                expected,
+                actual: state_root,
+            }));
+        }
+
+        let mut built = stitch_v6_sharded_fanouts(
+            self.store.as_ref(),
+            0,
+            &self.shared_next_id,
+            &shard_outputs,
+            self.start,
+        )?;
+
+        // Read back and verify the 2 stitched FanOutPages before installing RootPage slot 0 so
+        // the complete chain `RootPage -> FanOutPage -> verified shard subtrees -> state_root` is
+        // verified directly from persisted bytes.
+        verify_stitched_fanouts_on_disk(
+            self.store.as_ref(),
+            built.physical_root,
+            built.merkle_root,
+            built.next_id,
+            &shard_outputs,
+        )?;
+
+        let reclaimed = self
+            .reclaimed_extents
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut allocator = EpochAllocator::new(built.next_id);
+        let free_list_head = if reclaimed.is_empty() {
+            PageRef::NULL
+        } else {
+            let (fl_pages, head_ref) = allocator.install_initial_free_extents(reclaimed, 0)?;
+            built.next_id = allocator.next_id();
+            if !fl_pages.is_empty() {
+                self.store.ensure_len(built.next_id)?;
+                let writes: Vec<WritePage<'_>> = fl_pages
+                    .iter()
+                    .map(|(id, page)| WritePage { id: *id, data: page })
+                    .collect();
+                self.store.write_pages(&writes)?;
+            }
+            head_ref
+        };
+
+        Database::finalize_dual_bulk_load_with_allocator(
+            self.store,
+            self.config,
+            self.lease,
+            block_number,
+            block_hash,
+            state_root,
+            built,
+            level3,
+            FORMAT_MAJOR_V6,
+            allocator,
+            free_list_head,
+        )
+    }
+}
+
+/// Compact bitmap proving an exact bijection between the pages visited on disk during
+/// `verify_v6_shard_on_disk` and the `allocated_extents` reserved by that shard attempt.
+///
+/// Rejects any reference to a page outside the current attempt (e.g. a superseded build),
+/// any duplicate/aliased page reference, and any allocated page left unreachable.
+struct ShardPageOwnershipTracker {
+    /// Sorted, coalesced, pairwise-disjoint `(first_id, end_id, bit_offset)` extents.
+    extents: Vec<(PageId, PageId, usize)>,
+    visited_bits: Vec<u64>,
+    visited_count: u64,
+    total_pages: u64,
+    next_id_bound: PageId,
+}
+
+impl ShardPageOwnershipTracker {
+    fn new(raw_extents: &[FreeExtent], next_id_bound: PageId) -> Result<Self> {
+        let mut sorted: Vec<(PageId, PageId)> = Vec::with_capacity(raw_extents.len());
+        for ext in raw_extents {
+            if ext.page_count == 0 {
+                continue;
+            }
+            let end = ext
+                .end_id()
+                .ok_or(DbError::Alloc(AllocError::PageOutOfRange(
+                    ext.first_id,
+                    next_id_bound,
+                )))?;
+            if ext.first_id < 2 || end > next_id_bound {
+                return Err(DbError::Alloc(AllocError::PageOutOfRange(
+                    ext.first_id,
+                    next_id_bound,
+                )));
+            }
+            sorted.push((ext.first_id, end));
+        }
+        sorted.sort_by_key(|&(first, _)| first);
+
+        let mut extents: Vec<(PageId, PageId, usize)> = Vec::with_capacity(sorted.len());
+        let mut total_pages = 0u64;
+        for (first, end) in sorted {
+            if let Some(last) = extents.last_mut() {
+                if first < last.1 {
+                    return Err(DbError::Alloc(AllocError::DuplicateOwnership(first)));
+                }
+                if first == last.1 {
+                    last.1 = end;
+                    total_pages += end - first;
+                    continue;
+                }
+            }
+            let bit_offset = usize::try_from(total_pages)
+                .map_err(|_| DbError::Alloc(AllocError::PageOutOfRange(first, next_id_bound)))?;
+            extents.push((first, end, bit_offset));
+            total_pages += end - first;
+        }
+        let words = usize::try_from(total_pages)
+            .map_err(|_| DbError::Alloc(AllocError::PageOutOfRange(next_id_bound, next_id_bound)))?
+            .div_ceil(64);
+        Ok(Self {
+            extents,
+            visited_bits: vec![0u64; words],
+            visited_count: 0,
+            total_pages,
+            next_id_bound,
+        })
+    }
+
+    #[inline]
+    fn mark(&mut self, pid: PageId) -> Result<()> {
+        let idx = self.extents.partition_point(|&(first, _, _)| first <= pid);
+        if idx == 0 {
+            return Err(DbError::Alloc(AllocError::PageOutOfRange(
+                pid,
+                self.next_id_bound,
+            )));
+        }
+        let (first, end, bit_offset) = self.extents[idx - 1];
+        if pid >= end {
+            return Err(DbError::Alloc(AllocError::PageOutOfRange(
+                pid,
+                self.next_id_bound,
+            )));
+        }
+        let slot = bit_offset + (pid - first) as usize;
+        let word = &mut self.visited_bits[slot >> 6];
+        let mask = 1u64 << (slot & 63);
+        if (*word & mask) != 0 {
+            return Err(DbError::Alloc(AllocError::DuplicateOwnership(pid)));
+        }
+        *word |= mask;
+        self.visited_count += 1;
+        Ok(())
+    }
+
+    fn finish_all_visited(&self) -> Result<()> {
+        if self.visited_count == self.total_pages {
+            return Ok(());
+        }
+        for &(first, end, bit_offset) in &self.extents {
+            let len = (end - first) as usize;
+            for rel in 0..len {
+                let slot = bit_offset + rel;
+                if (self.visited_bits[slot >> 6] & (1u64 << (slot & 63))) == 0 {
+                    return Err(DbError::Alloc(AllocError::LeakedPage(
+                        first + rel as u64,
+                        self.next_id_bound,
+                    )));
+                }
+            }
+        }
+        Err(DbError::Alloc(AllocError::LeakedPage(
+            2,
+            self.next_id_bound,
+        )))
+    }
+}
+
+/// Immediately verify all written flat and merkle pages of one Format v6 shard directly from
+/// `store` (while hot in the OS page cache):
+/// 1. Exact exclusive page ownership and 100% reachability against `allocated_extents`.
+/// 2. B+ tree separator bounds and strict global ascending key order across page boundaries.
+/// 3. Every account's on-disk `storage_root` against its on-disk `FlatStorage` slots.
+/// 4. Every co-located and external `StateMerkleAnchor` / `StorageMerkleAnchor` payload,
+///    `StorageAnchorLoc` placement consistency, and owner/generation match.
+/// 5. Canonical `MptChildRef` commitment equality between on-disk `verified_l3` and `stream_l3`
+///    (handling `SplitBranch16` vs `BranchAt` dense buckets equivalently).
+#[allow(clippy::too_many_arguments)]
+fn verify_v6_shard_on_disk(
+    store: &dyn PageStore,
+    out: &BulkShardOutputV6,
+    stream_l3: &[SubtreeSummary],
+    allocated_extents: &[FreeExtent],
+    next_id_bound: PageId,
+    b_lo: u8,
+    b_hi: u8,
+) -> Result<()> {
+    let l3_offset = (b_lo as usize) << 4;
+    let l3_len = (((b_hi as usize) - (b_lo as usize)) + 1) << 4;
+    debug_assert_eq!(stream_l3.len(), l3_len);
+
+    let mut page_tracker = ShardPageOwnershipTracker::new(allocated_extents, next_id_bound)?;
+    let mut verified_l3 = vec![SubtreeSummary::Empty; l3_len];
+    let mut read_flat_anchors = AnchorStreamDigest::new();
+    let mut read_merkle_anchors = AnchorStreamDigest::new();
+    let mut flat_merkle_d0_owners = AnchorStreamDigest::new();
+    let mut merkle_d0_owners = AnchorStreamDigest::new();
+
+    // 1. Validate flat subtrees: strict bucket bounds/order, page ownership, B+ tree separator
+    //    bounds, page-local singleton hashes, every account's on-disk storage root, co-located
+    //    anchor payloads/digest, and D=3 state summaries.
+    let mut prev_flat_b: Option<u8> = None;
+    for &(b, _, _) in &out.flat_subtrees {
+        if b < b_lo || b > b_hi || prev_flat_b.is_some_and(|p| b <= p) {
+            return Err(DbError::Bulk(BulkError::InvalidShardLayout(format!(
+                "flat subtree bucket 0x{b:02x} out of order or outside [0x{b_lo:02x}..=0x{b_hi:02x}]"
+            ))));
+        }
+        prev_flat_b = Some(b);
+    }
+
+    std::thread::scope(|scope| -> Result<()> {
+        let mut cur_bucket_hasher = verify::AccountBucket::new();
+        let mut cur_acct_hasher = verify::SlotVerifier::new(scope);
+
+        type ActiveFlatAcct = (NibblePath, AccountHash, FlatAccountRow, StorageAnchorLoc, bool);
+        let flush_acct = |cur_acct: &mut Option<ActiveFlatAcct>,
+                          cur_acct_hasher: &mut verify::SlotVerifier,
+                          cur_bucket_hasher: &mut verify::AccountBucket|
+         -> Result<()> {
+            if let Some((path, acct, row, loc, saw_phys_d0)) = cur_acct.take() {
+                let actual_sroot = cur_acct_hasher.finish()?;
+                if actual_sroot != row.account.storage_root {
+                    return Err(DbError::Diff(DiffError::StorageRootMismatch {
+                        account: acct,
+                        expected: row.account.storage_root,
+                        actual: actual_sroot,
+                    }));
+                }
+                if loc == StorageAnchorLoc::CoLocated && !saw_phys_d0 {
+                    return Err(DbError::Codec(CodecError::UnknownSlimFlags(loc as u8)));
+                }
+                cur_bucket_hasher.push_account_path(path, row.account)?;
+            }
+            Ok(())
+        };
+
+        for &(b, sub_root, sub_lvl) in &out.flat_subtrees {
+            let mut cur_bucket: Option<usize> = None;
+            let mut cur_acct: Option<ActiveFlatAcct> = None;
+
+            tree::visit_subtree_streaming_verified(
+                sub_root,
+                sub_lvl,
+                next_id_bound,
+                store,
+                |pid| page_tracker.mark(pid),
+                |key, val| -> Result<()> {
+                    let Some(key_b) = fanout_bucket_for_key(&key) else {
+                        return Err(DbError::Bulk(BulkError::Page(PageError::InvalidPrefixLen(
+                            key.path.len() as u8,
+                        ))));
+                    };
+                    if key_b != b {
+                        return Err(DbError::Bulk(BulkError::KeyOutOfShardRange {
+                            key: Box::new(key),
+                            bucket: key_b,
+                            bucket_lo: b,
+                            bucket_hi: b,
+                        }));
+                    }
+                    match key.tag {
+                        KeyTag::FlatAccount => {
+                            flush_acct(
+                                &mut cur_acct,
+                                &mut cur_acct_hasher,
+                                &mut cur_bucket_hasher,
+                            )?;
+                            let (row, anchor_loc) = FlatAccountRow::decode_for_format(val, true)?;
+                            if (row.account.storage_root == EMPTY_TRIE_HASH)
+                                != (anchor_loc == StorageAnchorLoc::Unknown)
+                            {
+                                return Err(DbError::Codec(CodecError::UnknownSlimFlags(
+                                    anchor_loc as u8,
+                                )));
+                            }
+                            let acct = AccountHash(
+                                key.path.prefix_h256().ok_or_else(|| {
+                                    DbError::Page(PageError::InvalidPrefixLen(key.path.len() as u8))
+                                })?,
+                            );
+                            if anchor_loc == StorageAnchorLoc::MerkleTree {
+                                flat_merkle_d0_owners
+                                    .absorb_account_gen(acct, row.storage_generation);
+                            }
+                            let b_idx =
+                                bucket_index_from_path(&key.path, DEFAULT_STATE_ANCHOR_DEPTH);
+                            if let Some(prev_b) = cur_bucket
+                                && prev_b != b_idx
+                            {
+                                verified_l3[prev_b - l3_offset] =
+                                    cur_bucket_hasher.finish_and_reset();
+                            }
+                            cur_bucket = Some(b_idx);
+                            cur_acct = Some((key.path, acct, row, anchor_loc, false));
+                        }
+                        KeyTag::FlatStorage => {
+                            let row = FlatStorageRow::decode(val)?;
+                            let acct = AccountHash(
+                                key.path.prefix_h256().ok_or_else(|| {
+                                    DbError::Page(PageError::InvalidPrefixLen(key.path.len() as u8))
+                                })?,
+                            );
+                            match cur_acct {
+                                Some((_, owner_acct, owner_row, _, _)) if owner_acct == acct => {
+                                    if row.storage_generation != owner_row.storage_generation {
+                                        return Err(DbError::Bulk(
+                                            BulkError::StorageGenerationMismatch {
+                                                account: acct,
+                                                owner_gen: owner_row.storage_generation,
+                                                row_gen: row.storage_generation,
+                                            },
+                                        ));
+                                    }
+                                    cur_acct_hasher.push(
+                                        key.path.slice(64, 128),
+                                        row.value,
+                                        false,
+                                    )?;
+                                }
+                                _ => {
+                                    return Err(DbError::Bulk(BulkError::OrphanStorageRow {
+                                        account: acct,
+                                    }));
+                                }
+                            }
+                        }
+                        KeyTag::StateMerkleAnchor => {
+                            let _ = SubtreeSummary::decode_for_format(val, true)?;
+                            read_flat_anchors.absorb_entry(&key, val);
+                        }
+                        KeyTag::StorageMerkleAnchor => {
+                            let (row_gen, _) = SubtreeSummary::decode_storage_for_format(val, true)?;
+                            let acct = AccountHash(
+                                key.path.prefix_h256().ok_or_else(|| {
+                                    DbError::Page(PageError::InvalidPrefixLen(key.path.len() as u8))
+                                })?,
+                            );
+                            match cur_acct.as_mut() {
+                                Some((_, owner_acct, owner_row, owner_loc, saw_phys_d0))
+                                    if *owner_acct == acct =>
+                                {
+                                    if row_gen != owner_row.storage_generation {
+                                        return Err(DbError::Bulk(
+                                            BulkError::StorageGenerationMismatch {
+                                                account: acct,
+                                                owner_gen: owner_row.storage_generation,
+                                                row_gen,
+                                            },
+                                        ));
+                                    }
+                                    if key.path.len() == 64 {
+                                        if *owner_loc != StorageAnchorLoc::CoLocated {
+                                            return Err(DbError::Codec(
+                                                CodecError::UnknownSlimFlags(*owner_loc as u8),
+                                            ));
+                                        }
+                                        *saw_phys_d0 = true;
+                                    } else if !matches!(
+                                        *owner_loc,
+                                        StorageAnchorLoc::CoLocated | StorageAnchorLoc::MerkleTree
+                                    ) {
+                                        return Err(DbError::Codec(CodecError::UnknownSlimFlags(
+                                            *owner_loc as u8,
+                                        )));
+                                    }
+                                }
+                                _ => {
+                                    return Err(DbError::Bulk(BulkError::OrphanStorageRow {
+                                        account: acct,
+                                    }));
+                                }
+                            }
+                            read_flat_anchors.absorb_entry(&key, val);
+                        }
+                        other => {
+                            return Err(DbError::Bulk(BulkError::InvalidShardLayout(format!(
+                                "unexpected key tag {other:?} in Format v6 flat subtree"
+                            ))));
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+
+            flush_acct(&mut cur_acct, &mut cur_acct_hasher, &mut cur_bucket_hasher)?;
+            if let Some(prev_b) = cur_bucket {
+                verified_l3[prev_b - l3_offset] = cur_bucket_hasher.finish_and_reset();
+            }
+        }
+        Ok(())
+    })?;
+
+    // Authenticate every co-located anchor key + exact canonical payload against the build stream.
+    let (read_flat_cnt, read_flat_digest) = read_flat_anchors.finish();
+    if read_flat_cnt != out.flat_anchor_count || read_flat_digest != out.flat_anchor_digest {
+        return Err(DbError::Diff(DiffError::StateRootMismatch {
+            expected: out.flat_anchor_digest,
+            actual: read_flat_digest,
+        }));
+    }
+
+    // Compare canonical Merkle commitments bucket-by-bucket so equivalent representations
+    // (e.g. `SplitBranch16` for dense >16-account buckets vs `BranchAt` from `AccountBucket`)
+    // match strictly on their Yellow Paper commitment while rejecting any actual divergence.
+    let commitments_match = verified_l3.iter().zip(stream_l3.iter()).all(|(v, s)| {
+        v.to_child_ref(DEFAULT_STATE_ANCHOR_DEPTH) == s.to_child_ref(DEFAULT_STATE_ANCHOR_DEPTH)
+    });
+    if !commitments_match {
+        let num_buckets = 1usize << (DEFAULT_STATE_ANCHOR_DEPTH * 4);
+        let mut exp_full = vec![SubtreeSummary::Empty; num_buckets];
+        let mut act_full = vec![SubtreeSummary::Empty; num_buckets];
+        for (i, s) in stream_l3.iter().enumerate() {
+            exp_full[l3_offset + i] = s.clone();
+        }
+        for (i, s) in verified_l3.iter().enumerate() {
+            act_full[l3_offset + i] = s.clone();
+        }
+        return Err(DbError::Diff(DiffError::StateRootMismatch {
+            expected: combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &exp_full),
+            actual: combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &act_full),
+        }));
+    }
+
+    // 2. Validate merkle subtrees on disk as well (exclusive page ownership, B+ tree separator
+    //    bounds, global key order, bucket ownership, anchor payloads/digest, and D=0 placement).
+    let mut prev_merkle_b: Option<u8> = None;
+    for &(b, sub_root, sub_lvl) in &out.merkle_subtrees {
+        if b < b_lo || b > b_hi || prev_merkle_b.is_some_and(|p| b <= p) {
+            return Err(DbError::Bulk(BulkError::InvalidShardLayout(format!(
+                "merkle subtree bucket 0x{b:02x} out of order or outside [0x{b_lo:02x}..=0x{b_hi:02x}]"
+            ))));
+        }
+        prev_merkle_b = Some(b);
+        tree::visit_subtree_streaming_verified(
+            sub_root,
+            sub_lvl,
+            next_id_bound,
+            store,
+            |pid| page_tracker.mark(pid),
+            |key, val| -> Result<()> {
+                let Some(key_b) = fanout_bucket_for_key(&key) else {
+                    return Err(DbError::Bulk(BulkError::Page(PageError::InvalidPrefixLen(
+                        key.path.len() as u8,
+                    ))));
+                };
+                if key_b != b {
+                    return Err(DbError::Bulk(BulkError::KeyOutOfShardRange {
+                        key: Box::new(key),
+                        bucket: key_b,
+                        bucket_lo: b,
+                        bucket_hi: b,
+                    }));
+                }
+                match key.tag {
+                    KeyTag::StateMerkleAnchor => {
+                        let _ = SubtreeSummary::decode_for_format(val, true)?;
+                        read_merkle_anchors.absorb_entry(&key, val);
+                    }
+                    KeyTag::StorageMerkleAnchor => {
+                        let (row_gen, _) = SubtreeSummary::decode_storage_for_format(val, true)?;
+                        let acct = AccountHash(
+                            key.path.prefix_h256().ok_or_else(|| {
+                                DbError::Page(PageError::InvalidPrefixLen(key.path.len() as u8))
+                            })?,
+                        );
+                        if key.path.len() == 64 {
+                            merkle_d0_owners.absorb_account_gen(acct, row_gen);
+                        }
+                        read_merkle_anchors.absorb_entry(&key, val);
+                    }
+                    other => {
+                        return Err(DbError::Bulk(BulkError::InvalidShardLayout(format!(
+                            "unexpected key tag {other:?} in Format v6 merkle subtree"
+                        ))));
+                    }
+                }
+                Ok(())
+            },
+        )?;
+    }
+
+    // Authenticate every external merkle anchor key + exact canonical payload against the build stream.
+    let (read_merkle_cnt, read_merkle_digest) = read_merkle_anchors.finish();
+    if read_merkle_cnt != out.merkle_anchor_count || read_merkle_digest != out.merkle_anchor_digest
+    {
+        return Err(DbError::Diff(DiffError::StateRootMismatch {
+            expected: out.merkle_anchor_digest,
+            actual: read_merkle_digest,
+        }));
+    }
+
+    // Authenticate exact 1:1 D=0 StorageAnchorLoc::MerkleTree placement & generation binding in O(1) RAM.
+    let (flat_d0_cnt, flat_d0_digest) = flat_merkle_d0_owners.finish();
+    let (merkle_d0_cnt, merkle_d0_digest) = merkle_d0_owners.finish();
+    if flat_d0_cnt != merkle_d0_cnt || flat_d0_digest != merkle_d0_digest {
+        return Err(DbError::Codec(CodecError::UnknownSlimFlags(
+            StorageAnchorLoc::MerkleTree as u8,
+        )));
+    }
+
+    // 3. Prove 100% of pages allocated by this shard attempt were visited exactly once.
+    page_tracker.finish_all_visited()?;
+
+    Ok(())
+}
+
+/// Read back and validate both stitched `FanOutPage`s (`physical_root` and `merkle_root`) from
+/// `store` against `shard_outputs` before installing `RootPage` slot 0.
+fn verify_stitched_fanouts_on_disk(
+    store: &dyn PageStore,
+    physical_root: PageRef,
+    merkle_root: PageRef,
+    next_id: PageId,
+    shard_outputs: &[BulkShardOutputV6],
+) -> Result<()> {
+    let batch = store.read_pages(&[physical_root.id, merkle_root.id])?;
+    if batch.outcomes.len() != 2 {
+        return Err(DbError::Io(IoError::Injected(format!(
+            "short read batch: requested 2 stitched fanout pages, got {}",
+            batch.outcomes.len()
+        ))));
+    }
+    let mut outcomes = batch.outcomes.into_iter();
+    let flat_page = outcomes.next().unwrap()?;
+    let merkle_page = outcomes.next().unwrap()?;
+
+    let flat_view = FanOutPageView::decode(&flat_page, Some(physical_root), Some(next_id))?;
+    let merkle_view = FanOutPageView::decode(&merkle_page, Some(merkle_root), Some(next_id))?;
+
+    let mut expected_flat: [Option<(PageRef, u8)>; 256] = [None; 256];
+    let mut expected_merkle: [Option<(PageRef, u8)>; 256] = [None; 256];
+    for out in shard_outputs {
+        for &(b, sub_root, sub_lvl) in &out.flat_subtrees {
+            expected_flat[b as usize] = Some((sub_root, sub_lvl));
+        }
+        for &(b, sub_root, sub_lvl) in &out.merkle_subtrees {
+            expected_merkle[b as usize] = Some((sub_root, sub_lvl));
+        }
+    }
+
+    for b in 0u8..=u8::MAX {
+        if flat_view.child(b) != expected_flat[b as usize] {
+            return Err(DbError::Bulk(BulkError::InvalidShardLayout(format!(
+                "stitched physical FanOutPage mismatch at bucket 0x{b:02x}"
+            ))));
+        }
+        if merkle_view.child(b) != expected_merkle[b as usize] {
+            return Err(DbError::Bulk(BulkError::InvalidShardLayout(format!(
+                "stitched merkle FanOutPage mismatch at bucket 0x{b:02x}"
+            ))));
+        }
+    }
+    Ok(())
+}
+
+impl Database {
 
     fn bulk_load_dual_streaming_with_major<I, E>(
         store: Arc<dyn PageStore>,
@@ -4782,6 +5729,36 @@ impl Database {
         level3: Vec<SubtreeSummary>,
         format_major: u16,
     ) -> Result<(Self, BulkLoadStats, H256)> {
+        let allocator = EpochAllocator::new(built.next_id);
+        Self::finalize_dual_bulk_load_with_allocator(
+            store,
+            config,
+            lease,
+            block_number,
+            block_hash,
+            state_root,
+            built,
+            level3,
+            format_major,
+            allocator,
+            PageRef::NULL,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_dual_bulk_load_with_allocator(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        lease: Arc<StoreLease>,
+        block_number: u64,
+        block_hash: H256,
+        state_root: H256,
+        built: crate::bulk::BulkBuildOutputV4,
+        level3: Vec<SubtreeSummary>,
+        format_major: u16,
+        allocator: EpochAllocator,
+        free_list_head: PageRef,
+    ) -> Result<(Self, BulkLoadStats, H256)> {
         let preseeded_anchors = Arc::new(V2StateAnchorCache::from_level3_with_budget(
             built.physical_root,
             level3,
@@ -4794,7 +5771,8 @@ impl Database {
         };
 
         let db_uuid = *uuid::Uuid::new_v4().as_bytes();
-        let next_id = built.next_id;
+        let next_id = allocator.next_id();
+        debug_assert_eq!(next_id, built.next_id);
         store.ensure_len(next_id)?;
 
         let zero_slot1 = AlignedPage::zeroed();
@@ -4812,7 +5790,7 @@ impl Database {
             block_hash: genesis.hash,
             state_root: genesis.state_root,
             physical_root: built.physical_root,
-            free_list_head: PageRef::NULL,
+            free_list_head,
             next_id,
             merkle_root: built.merkle_root,
         };
@@ -4829,13 +5807,12 @@ impl Database {
             config.pin_upper_branches,
             config.preallocate_page_frames,
         ));
-        let allocator = EpochAllocator::new(next_id);
         let disk_ver = Arc::new(DiskVersion {
             generation: 0,
             block: genesis,
             physical_root: built.physical_root,
             merkle_root: built.merkle_root,
-            free_list_head: PageRef::NULL,
+            free_list_head,
             next_id,
         });
         let live_versions = vec![Arc::downgrade(&disk_ver)];

@@ -12985,6 +12985,210 @@ where
     visit_stack_streaming::<256, E, F>(stack, max_next_id, store, on_entry)
 }
 
+#[inline]
+fn flush_streaming_leaves_verified<E, Fp, F>(
+    leaf_batch: &mut Vec<(PageRef, Option<DbKey>, Option<DbKey>)>,
+    max_next_id: PageId,
+    store: &dyn PageStore,
+    prev_global_key: &mut Option<DbKey>,
+    on_page: &mut Fp,
+    on_entry: &mut F,
+) -> Result<(), E>
+where
+    E: From<TreeError>,
+    Fp: FnMut(PageId) -> Result<(), E>,
+    F: FnMut(DbKey, &[u8]) -> Result<(), E>,
+{
+    if leaf_batch.is_empty() {
+        return Ok(());
+    }
+    let pids: Vec<PageId> = leaf_batch.iter().map(|(r, _, _)| r.id).collect();
+    let batch = store
+        .read_pages(&pids)
+        .map_err(TreeError::Io)
+        .map_err(E::from)?;
+    if batch.outcomes.len() != pids.len() {
+        return Err(E::from(TreeError::Io(IoError::Injected(format!(
+            "short read batch: requested {} leaf pages, got {}",
+            pids.len(),
+            batch.outcomes.len()
+        )))));
+    }
+    for ((lref, lo_bound, hi_bound), outcome) in leaf_batch.drain(..).zip(batch.outcomes) {
+        on_page(lref.id)?;
+        let page = outcome.map_err(TreeError::Io).map_err(E::from)?;
+        let view = KvPageView::decode(&page, Some(lref), None, Some(max_next_id))
+            .map_err(TreeError::Page)
+            .map_err(E::from)?;
+        if !view.is_data() {
+            return Err(E::from(TreeError::Page(PageError::UnexpectedKind {
+                expected: PageKind::Data,
+                actual: view.header.kind,
+            })));
+        }
+        view.verify_local_singleton_hashes()
+            .map_err(TreeError::Page)
+            .map_err(E::from)?;
+        for i in 0..view.len() {
+            let k = view.key_at(i);
+            if let Some(lo) = lo_bound
+                && k < lo
+            {
+                return Err(E::from(TreeError::Page(PageError::KeysOutOfOrder(i))));
+            }
+            if let Some(hi) = hi_bound
+                && k >= hi
+            {
+                return Err(E::from(TreeError::Page(PageError::KeysOutOfOrder(i))));
+            }
+            if let Some(prev) = *prev_global_key
+                && k <= prev
+            {
+                return Err(E::from(TreeError::Page(PageError::KeysOutOfOrder(i))));
+            }
+            *prev_global_key = Some(k);
+            view.with_value_at(i, |v| on_entry(k, v))?;
+        }
+    }
+    Ok(())
+}
+
+/// Verified streaming in-order B+ tree subtree visitor used by incremental sharded bulk-load
+/// verification (`V6ShardedBulkSession`).
+///
+/// In addition to everything checked by [`visit_subtree_streaming`], this visitor:
+/// 1. Invokes `on_page(page_id)` for every visited branch and leaf page (enabling exact
+///    exclusive-ownership and reachability verification against a shard's allocation extents).
+/// 2. Propagates exact branch separator bounds `[lo, hi)` down every child edge, validating
+///    that all branch separators and leaf keys strictly obey B+ tree routing invariants.
+/// 3. Enforces strict global ascending key order across page boundaries.
+pub fn visit_subtree_streaming_verified<E, Fp, F>(
+    subtree_root: PageRef,
+    subtree_level: u8,
+    max_next_id: PageId,
+    store: &dyn PageStore,
+    mut on_page: Fp,
+    mut on_entry: F,
+) -> Result<(), E>
+where
+    E: From<TreeError>,
+    Fp: FnMut(PageId) -> Result<(), E>,
+    F: FnMut(DbKey, &[u8]) -> Result<(), E>,
+{
+    let mut prev_global_key: Option<DbKey> = None;
+    let mut leaf_batch: Vec<(PageRef, Option<DbKey>, Option<DbKey>)> = Vec::with_capacity(256);
+
+    if subtree_level == 0 {
+        leaf_batch.push((subtree_root, None, None));
+        return flush_streaming_leaves_verified(
+            &mut leaf_batch,
+            max_next_id,
+            store,
+            &mut prev_global_key,
+            &mut on_page,
+            &mut on_entry,
+        );
+    }
+
+    type VerifiedChild = (PageRef, u8, Option<DbKey>, Option<DbKey>);
+    let mut stack: Vec<(Vec<VerifiedChild>, usize)> = Vec::with_capacity(8);
+    stack.push((vec![(subtree_root, subtree_level, None, None)], 0));
+
+    while let Some((children, cursor)) = stack.last_mut() {
+        if *cursor >= children.len() {
+            stack.pop();
+            continue;
+        }
+        let (next_ref, exp_lvl, lo_bound, hi_bound) = children[*cursor];
+        *cursor += 1;
+
+        if exp_lvl == 0 {
+            leaf_batch.push((next_ref, lo_bound, hi_bound));
+            if leaf_batch.len() >= 256 {
+                flush_streaming_leaves_verified(
+                    &mut leaf_batch,
+                    max_next_id,
+                    store,
+                    &mut prev_global_key,
+                    &mut on_page,
+                    &mut on_entry,
+                )?;
+            }
+        } else {
+            on_page(next_ref.id)?;
+            let mut outcomes = store
+                .read_pages(&[next_ref.id])
+                .map_err(TreeError::Io)
+                .map_err(E::from)?
+                .outcomes;
+            if outcomes.len() != 1 {
+                return Err(E::from(TreeError::Io(IoError::Injected(format!(
+                    "short read batch: requested 1 branch page, got {}",
+                    outcomes.len()
+                )))));
+            }
+            let page = outcomes
+                .pop()
+                .unwrap()
+                .map_err(TreeError::Io)
+                .map_err(E::from)?;
+            let view = KvPageView::decode(&page, Some(next_ref), None, Some(max_next_id))
+                .map_err(TreeError::Page)
+                .map_err(E::from)?;
+            if !view.is_branch() {
+                return Err(E::from(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Branch,
+                    actual: view.header.kind,
+                })));
+            }
+            if view.header.tree_level != exp_lvl {
+                return Err(E::from(TreeError::LevelMismatch {
+                    expected: exp_lvl,
+                    actual: view.header.tree_level,
+                }));
+            }
+            let n = view.len();
+            let sub_lvl = exp_lvl - 1;
+            let mut seps = Vec::with_capacity(n);
+            for i in 0..n {
+                let sep = view.key_at(i);
+                if let Some(lo) = lo_bound
+                    && sep < lo
+                {
+                    return Err(E::from(TreeError::Page(PageError::KeysOutOfOrder(i))));
+                }
+                if let Some(hi) = hi_bound
+                    && sep >= hi
+                {
+                    return Err(E::from(TreeError::Page(PageError::KeysOutOfOrder(i))));
+                }
+                seps.push(sep);
+            }
+            let mut sub_children = Vec::with_capacity(n + 1);
+            sub_children.push((
+                view.header.aux_ref,
+                sub_lvl,
+                lo_bound,
+                seps.first().copied().or(hi_bound),
+            ));
+            for i in 0..n {
+                let child_hi = seps.get(i + 1).copied().or(hi_bound);
+                sub_children.push((view.child_ref_at(i), sub_lvl, Some(seps[i]), child_hi));
+            }
+            stack.push((sub_children, 0));
+        }
+    }
+
+    flush_streaming_leaves_verified(
+        &mut leaf_batch,
+        max_next_id,
+        store,
+        &mut prev_global_key,
+        &mut on_page,
+        &mut on_entry,
+    )
+}
+
 /// Dump every `(DbKey, Vec<u8>)` in the tree in sorted order (for differential & crash tests).
 pub fn dump_all_entries(
     physical_root: PageRef,

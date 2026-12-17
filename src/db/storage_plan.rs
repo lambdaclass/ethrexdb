@@ -8,6 +8,95 @@ use super::{
 
 type Mutation = (NibblePath, Option<U256>);
 
+/// A large owner with a broad first level already has enough tasks.
+/// Only spend extra work when at least half the pending writes are in
+/// one owner and its dirty first-level children occupy at most half the
+/// pool. Both counts come from canonical writes after deduplication.
+pub(super) fn concentrated(writes: usize, pending: usize, mask: u16, workers: usize) -> bool {
+    writes >= 64
+        && writes >= pending.div_ceil(2)
+        && mask != 0
+        && mask.count_ones() as usize <= workers / 2
+}
+
+/// Limit the additional planner work per block, including unsuccessful probes.
+/// A charge covers every possible task emitted for one branch. Descending into
+/// one child costs another charge. Never allocate a 256-entry fanout table.
+pub(super) struct SplitBudget(usize);
+
+impl SplitBudget {
+    pub fn new(workers: usize) -> Self {
+        Self(if workers < 2 { 0 } else { workers.min(16) * 8 })
+    }
+
+    fn charge(&mut self, jobs: usize) -> bool {
+        if jobs == 0 || jobs > self.0 {
+            return false;
+        }
+        self.0 -= jobs;
+        true
+    }
+
+    /// Probe only the current parent overlays and generation-bound cache.
+    /// A cache miss, tombstone, co-located leaf or stale generation leaves
+    /// resolution to the ordinary pinned worker. No planner disk I/O.
+    pub fn stage(
+        &mut self,
+        snap: &super::ReadSnapshot,
+        item: &super::StorageWorkItem,
+        root: &[SubtreeSummary; 16],
+        ram: &mut PrefetchedStorageAnchors,
+    ) {
+        for sub in groups(&item.sorted_muts, 0) {
+            if self.0 == 0 {
+                break;
+            }
+            let child = &root[sub[0].0.get(0) as usize];
+            let Some((key, branch)) = self.probe(snap, item, child, sub, 1) else {
+                continue;
+            };
+            if let Some(children) = branch.inline_children() {
+                for group in groups(sub, 1) {
+                    let next = &children[group[0].0.get(1) as usize];
+                    if let Some((key, summary)) = self.probe(snap, item, next, group, 2) {
+                        ram.insert((item.acct, key), Some((item.new_gen, summary)));
+                    }
+                }
+                ram.insert((item.acct, key), Some((item.new_gen, branch)));
+            }
+        }
+    }
+
+    fn probe(
+        &mut self,
+        snap: &super::ReadSnapshot,
+        item: &super::StorageWorkItem,
+        child: &SubtreeSummary,
+        sub: &[Mutation],
+        depth: usize,
+    ) -> Option<(CompactAnchorPrefix, SubtreeSummary)> {
+        if self.0 == 0 || sub.len() < 8 || !child.is_split() || child.is_colocated_split() {
+            return None;
+        }
+        let jobs = groups(sub, depth).count();
+        if (depth == 2 && jobs == 1) || !self.charge(jobs) {
+            return None;
+        }
+        let prefix = CompactAnchorPrefix::from_path_prefix(&sub[0].0, depth);
+        let (generation, summary) = match super::lookup_storage_anchor_in_overlays_with_bloom(
+            snap.overlays(),
+            snap.published.bloom.as_deref(),
+            item.acct,
+            prefix,
+        ) {
+            super::OverlayHit::Resolved(value) => value,
+            super::OverlayHit::Fallthrough => super::snap_deep_cache(snap)
+                .and_then(|cache| cache.get_storage_compact(item.acct, prefix)),
+        }?;
+        (generation == item.new_gen).then_some((prefix, summary))
+    }
+}
+
 /// A D=1 or D=2 branch whose children will be filled by the worker results.
 pub(super) struct SplitBranch {
     pub parent: usize,
@@ -158,6 +247,39 @@ pub(super) fn groups(sub: &[Mutation], depth: usize) -> impl Iterator<Item = &[M
 #[cfg(test)]
 mod tests {
     use super::deep_threshold;
+
+    #[test]
+    fn require_concentration_in_both_the_owner_and_its_branches() {
+        use super::concentrated;
+        assert!(concentrated(64, 128, 0x8421, 8));
+        assert!(concentrated(64, 127, 0x000f, 8));
+        assert!(!concentrated(63, 63, 1, 16));
+        assert!(!concentrated(64, 129, 1, 16));
+        assert!(!concentrated(192, 192, 0xffff, 16));
+        assert!(!concentrated(192, 192, 0x000f, 6));
+        assert!(!concentrated(192, 192, 0, 16));
+        assert!(!concentrated(192, 192, 1, 1));
+    }
+
+    #[test]
+    fn extra_tasks_are_bounded_even_with_extreme_parallelism() {
+        for (workers, cap) in [
+            (0, 0),
+            (1, 0),
+            (2, 16),
+            (6, 48),
+            (16, 128),
+            (usize::MAX, 128),
+        ] {
+            let mut budget = super::SplitBudget::new(workers);
+            assert!(!budget.charge(usize::MAX));
+            assert!(!budget.charge(0));
+            for _ in 0..cap / 16 {
+                assert!(budget.charge(16));
+            }
+            assert!(!budget.charge(1));
+        }
+    }
 
     #[test]
     fn deep_splits_require_parallelism_and_bound_the_number_of_parents() {

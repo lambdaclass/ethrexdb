@@ -26932,6 +26932,7 @@ fn compute_speculative_state_prefix(
 }
 
 struct StorageWorkItem {
+    dirty_mask: u16,
     acct: AccountHash,
     new_gen: u64,
     acct_state: AccountState,
@@ -27667,7 +27668,7 @@ fn build_v2_inline_merkle_overlay(
 
         if is_wiped || has_slot_writes {
             telemetry.stor_total += 1;
-            let sorted_muts: Vec<(NibblePath, Option<U256>)> =
+            let (sorted_muts, dirty_mask) =
                 if let Some((sorted_muts, sorted_slots, prefix_u64, nibble0_mask)) = pre_sorted_opt
                 {
                     let mut acct_sorted_rows: Vec<(NibblePath, Option<FlatStorageRow>)> =
@@ -27690,9 +27691,9 @@ fn build_v2_inline_merkle_overlay(
                             },
                         );
                     }
-                    sorted_muts
+                    (sorted_muts, nibble0_mask)
                 } else {
-                    Vec::new()
+                    (Vec::new(), 0)
                 };
 
             // O(1) zero-clone speculative reuse if background `V2BlockCommitSession` already
@@ -27724,6 +27725,7 @@ fn build_v2_inline_merkle_overlay(
 
             let is_fresh_or_wiped = is_wiped || parent_row.is_none();
             storage_work.push(StorageWorkItem {
+                dirty_mask,
                 acct,
                 new_gen,
                 acct_state,
@@ -30081,10 +30083,10 @@ fn build_v2_inline_merkle_overlay(
         // return disjoint child updates. Recombine deepest branches first.
         let mut d1_nodes: Vec<SplitBranch> = Vec::new();
         let mut d2_nodes: Vec<SplitBranch> = Vec::new();
-        let threshold = storage_plan::deep_threshold(
-            pending_mutations,
-            v2_pool.map_or(1, V2WorkerPool::total_parallelism),
-        );
+        let workers = v2_pool.map_or(1, V2WorkerPool::total_parallelism);
+        let mut budget = storage_plan::SplitBudget::new(workers);
+        let warm = demand_anchors && v4_stor_ram.is_empty();
+        let threshold = storage_plan::deep_threshold(pending_mutations, workers);
         #[cfg(feature = "soundness-test-hooks")]
         let threshold = match storage_limit {
             Some(soundness::StorageLimit::DepthTwo) => usize::MAX,
@@ -30103,11 +30105,19 @@ fn build_v2_inline_merkle_overlay(
                     .as_ref()
                     .and_then(SubtreeSummary::inline_children)
             {
+                // Reuse the existing mask instead of counting dirty children
+                // in a separate pass. Other owners keep their original plan.
+                let expand = warm && storage_plan::concentrated(
+                    item.sorted_muts.len(), pending_mutations, item.dirty_mask, workers,
+                );
+                if expand {
+                    budget.stage(snap, &item, inline, &mut v4_stor_ram);
+                }
                 let plan = StoragePlan {
                     acct: item.acct,
                     generation: item.new_gen,
                     ram: &v4_stor_ram,
-                    threshold,
+                    threshold: if expand && threshold != usize::MAX { 8 } else { threshold },
                 };
                 let prior = |nib: usize| {
                     spec_bundle

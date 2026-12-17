@@ -258,3 +258,93 @@ fn no_deep_fanout_for_one_child_or_a_wiped_owner() {
     assert_eq!(receipt.session_telemetry.stor_d3_splits, 0);
     f.check(&writes, true);
 }
+
+#[test]
+fn warm_splits_require_distinct_writes_and_owner_dominance() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_v6(
+        Arc::new(ethrexdb::PosixFileStore::create_new(dir.path().join("skew.db")).unwrap()),
+        Config::default()
+            .cache_bytes(3usize << 30)
+            .preallocate_page_frames(false)
+            .ring_capacity(32)
+            .auto_checkpoint(false)
+            .async_checkpoint(false),
+        BlockId::default(),
+    )
+    .unwrap();
+    let owners = [1, 14, 239].map(|n| AccountHash(keccak256(&[n])));
+    let accounts: BTreeMap<_, _> = owners.map(|a| (a, state())).into();
+    let mut storage = BTreeMap::new();
+    let make = |parent: BlockId, writes: [Writes; 3]| {
+        let mut update = block(parent, owners[0], Vec::new());
+        update.accounts = owners.map(|a| (a, Some(state()))).into();
+        update.storage = owners.into_iter().zip(writes).collect();
+        update
+    };
+    // Keep the interior branches available in the pinned overlay. Every
+    // owner has the same shape, independent of its account hash.
+    let key = |i: u64| slot(0x20 + (i % 2) as u8, ((i / 2) % 4) as u8, i / 8);
+    let initial = owners.map(|a| {
+        let mut base: BTreeMap<_, _> = (0..256).map(|i| (key(i), U256::from_u64(i + 1))).collect();
+        // Keep a second first-level child so the root is an interior branch.
+        base.extend((0..32).map(|i| (slot(0x80, 1, i), U256::MAX)));
+        let writes = base.iter().map(|(&k, &v)| (k, Some(v))).collect();
+        storage.insert(a, base);
+        writes
+    });
+    db.commit_flat_v2(make(db.head_block(), initial)).unwrap();
+    for n in 2..=7 {
+        let value = U256::from_u64(n);
+        let writes = owners.map(|a| {
+            storage.get_mut(&a).unwrap().insert(key(255), value);
+            vec![(key(255), Some(value))]
+        });
+        db.commit_flat_v2(make(db.head_block(), writes)).unwrap();
+    }
+
+    // The first two blocks have enough raw writes but fail after dedup
+    // or because no single owner represents half the work. Rotate the
+    // dominant owner in the next three blocks, including an exact 50% tie.
+    for (counts, expected) in [
+        ([63, 0, 0], 0),
+        ([64, 64, 64], 0),
+        ([64, 32, 32], 2),
+        ([8, 64, 8], 2),
+        ([8, 8, 64], 2),
+    ] {
+        let parent = db.head_block();
+        let writes = std::array::from_fn(|index| {
+            let mut edits = Vec::new();
+            for i in 0..counts[index] {
+                let k = key(i);
+                let slots = storage.get_mut(&owners[index]).unwrap();
+                let v = if (i + parent.number).is_multiple_of(7) {
+                    slots.remove(&k);
+                    None
+                } else {
+                    let v = U256::from_u64(parent.number + 100);
+                    slots.insert(k, v);
+                    Some(v)
+                };
+                edits.extend([(k, Some(U256::MAX)), (k, v)]);
+            }
+            edits
+        });
+        let update = make(parent, writes);
+        let receipt = db
+            .begin_v2_block_session(parent, parent.number + 1, update.block_hash)
+            .unwrap()
+            .finish(update)
+            .unwrap();
+        assert!(receipt.session_telemetry.warm_pref_skip);
+        assert_eq!(
+            receipt.session_telemetry.stor_d3_splits, expected,
+            "{counts:?}"
+        );
+        assert_eq!(receipt.state_root, oracle_state_root(&accounts, &storage));
+    }
+    let head = db.head_block();
+    db.checkpoint_through(head.hash).unwrap();
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), head.state_root);
+}

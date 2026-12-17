@@ -2847,13 +2847,13 @@ impl DbInner {
                     || kind == PageKind::FanOut as u8
                 {
                     let level = page.0[6];
-                    self.cache.insert_arc(
+                    self.cache.insert(
                         crate::cache::CacheKey {
                             instance_id,
                             page_id: pid,
                             birth_generation: new_gen,
                         },
-                        Arc::new(page),
+                        &page,
                         level,
                     );
                 } else if kind == PageKind::Data as u8 || kind == PageKind::DataV5 as u8 {
@@ -2878,9 +2878,9 @@ impl DbInner {
                             birth_generation: new_gen,
                         };
                         if is_merkle_leaf && is_v6 {
-                            self.cache.insert_arc_pinned_leaf(ckey, Arc::new(page));
+                            self.cache.insert_pinned_leaf(ckey, &page);
                         } else {
-                            self.cache.insert_arc(ckey, Arc::new(page), 0);
+                            self.cache.insert(ckey, &page, 0);
                         }
                     }
                 }
@@ -3496,13 +3496,13 @@ impl DbInner {
                     || kind == PageKind::FanOut as u8
                 {
                     let level = page.0[6];
-                    self.cache.insert_arc(
+                    self.cache.insert(
                         crate::cache::CacheKey {
                             instance_id,
                             page_id: pid,
                             birth_generation: new_gen,
                         },
-                        Arc::new(page),
+                        &page,
                         level,
                     );
                 }

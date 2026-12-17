@@ -350,6 +350,23 @@ fn warm_splits_require_distinct_writes_and_twice_a_worker_share() {
         );
         assert_eq!(receipt.state_root, oracle_state_root(&accounts, &storage));
     }
+    // Spread writes over all 16 first-level branches while keeping
+    // two busy second-level prefixes in just one of them.
+    let parent = db.head_block();
+    let mut wide = Vec::new();
+    for k in (0..32).map(key).chain((0..16).map(|n| slot(n << 4, 9, 42))) {
+        storage.get_mut(&owners[1]).unwrap().insert(k, U256::MAX);
+        wide.push((k, Some(U256::MAX)));
+    }
+    let update = make(parent, [Vec::new(), wide, Vec::new()]);
+    let receipt = db
+        .begin_v2_block_session(parent, parent.number + 1, update.block_hash)
+        .unwrap()
+        .finish(update)
+        .unwrap();
+    assert!(receipt.session_telemetry.warm_pref_skip);
+    assert_eq!(receipt.session_telemetry.stor_d3_splits, 2);
+    assert_eq!(receipt.state_root, oracle_state_root(&accounts, &storage));
     let head = db.head_block();
     db.checkpoint_through(head.hash).unwrap();
     assert_eq!(db.verify_inline_merkle_v2().unwrap(), head.state_root);

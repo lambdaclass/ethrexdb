@@ -10,12 +10,19 @@ type Mutation = (NibblePath, Option<U256>);
 
 /// Require at least twice an even share of the pending canonical writes.
 /// Cross-multiply to avoid rounding down for odd totals or worker counts.
-/// A broad first level already supplies independent tasks.
-pub(super) fn concentrated(writes: usize, pending: usize, mask: u16, workers: usize) -> bool {
-    writes >= 32
-        && mask != 0
-        && mask.count_ones() as usize <= workers / 2
-        && (writes as u128) * (workers as u128) >= 2 * pending as u128
+pub(super) fn concentrated(writes: usize, pending: usize, workers: usize) -> bool {
+    writes >= 32 && workers >= 2 && (writes as u128) * (workers as u128) >= 2 * pending as u128
+}
+
+pub(super) const WARM_SPLIT_MIN: usize = 8;
+
+/// A wide root can still hide a heavy D=2 branch. Check sorted writes
+/// within one first-level child before spending any anchor probe budget.
+fn has_fanout(sub: &[Mutation]) -> bool {
+    sub.len() >= WARM_SPLIT_MIN
+        && groups(sub, 1).any(|group| {
+            group.len() >= WARM_SPLIT_MIN && group[0].0.get(2) != group[group.len() - 1].0.get(2)
+        })
 }
 
 /// Limit the additional planner work per block, including unsuccessful probes.
@@ -50,6 +57,9 @@ impl SplitBudget {
             if self.0 == 0 {
                 break;
             }
+            if !has_fanout(sub) {
+                continue;
+            }
             let child = &root[sub[0].0.get(0) as usize];
             let Some((key, branch)) = self.probe(snap, item, child, sub, 1) else {
                 continue;
@@ -74,7 +84,11 @@ impl SplitBudget {
         sub: &[Mutation],
         depth: usize,
     ) -> Option<(CompactAnchorPrefix, SubtreeSummary)> {
-        if self.0 == 0 || sub.len() < 8 || !child.is_split() || child.is_colocated_split() {
+        if self.0 == 0
+            || sub.len() < WARM_SPLIT_MIN
+            || !child.is_split()
+            || child.is_colocated_split()
+        {
             return None;
         }
         let jobs = groups(sub, depth).count();
@@ -248,21 +262,36 @@ mod tests {
     use super::deep_threshold;
 
     #[test]
-    fn require_concentration_in_both_the_owner_and_its_branches() {
+    fn require_twice_a_worker_share_and_at_least_32_writes() {
         use super::concentrated;
-        assert!(!concentrated(31, 31, 1, 16));
-        assert!(concentrated(32, 256, 0xff, 16));
-        assert!(!concentrated(32, 257, 1, 16));
-        assert!(concentrated(33, 257, 1, 16));
-        assert!(concentrated(64, 192, 0x8420, 6));
-        assert!(!concentrated(64, 193, 0x8420, 6));
-        assert!(!concentrated(64, 225, 1, 7));
-        assert!(concentrated(65, 225, 1, 7));
-        assert!(!concentrated(usize::MAX / 8, usize::MAX, 1, 16));
-        assert!(!concentrated(192, 192, 0xffff, 16));
-        assert!(!concentrated(192, 192, 0x000f, 6));
-        assert!(!concentrated(192, 192, 0, 16));
-        assert!(!concentrated(192, 192, 1, 1));
+        assert!(!concentrated(31, 31, 16));
+        assert!(concentrated(32, 256, 16));
+        assert!(!concentrated(32, 257, 16));
+        assert!(concentrated(33, 257, 16));
+        assert!(concentrated(64, 192, 6));
+        assert!(!concentrated(64, 193, 6));
+        assert!(!concentrated(64, 225, 7));
+        assert!(concentrated(65, 225, 7));
+        assert!(!concentrated(usize::MAX / 8, usize::MAX, 16));
+        assert!(!concentrated(192, 192, 1));
+    }
+
+    #[test]
+    fn only_probe_branches_with_enough_distinct_writes_and_children() {
+        let group = |second: u8, n: u8, spread: bool| {
+            (0..n).map(move |i| {
+                let mut key = crate::keccak256(&[i]);
+                key.0[0] = second;
+                key.0[1] = if spread { i << 4 } else { i };
+                (super::NibblePath::from_h256(&key), None)
+            })
+        };
+        let flat: Vec<_> = (0..16).flat_map(|n| group(n, 7, true)).collect();
+        assert!(!super::has_fanout(&flat));
+        let single: Vec<_> = group(0, 8, false).collect();
+        assert!(!super::has_fanout(&single));
+        let skew: Vec<_> = group(0, 7, true).chain(group(1, 8, true)).collect();
+        assert!(super::has_fanout(&skew));
     }
 
     #[test]

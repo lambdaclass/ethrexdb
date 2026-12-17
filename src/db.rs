@@ -26932,7 +26932,6 @@ fn compute_speculative_state_prefix(
 }
 
 struct StorageWorkItem {
-    dirty_mask: u16,
     acct: AccountHash,
     new_gen: u64,
     acct_state: AccountState,
@@ -27668,7 +27667,7 @@ fn build_v2_inline_merkle_overlay(
 
         if is_wiped || has_slot_writes {
             telemetry.stor_total += 1;
-            let (sorted_muts, dirty_mask) =
+            let sorted_muts: Vec<(NibblePath, Option<U256>)> =
                 if let Some((sorted_muts, sorted_slots, prefix_u64, nibble0_mask)) = pre_sorted_opt
                 {
                     let mut acct_sorted_rows: Vec<(NibblePath, Option<FlatStorageRow>)> =
@@ -27691,9 +27690,9 @@ fn build_v2_inline_merkle_overlay(
                             },
                         );
                     }
-                    (sorted_muts, nibble0_mask)
+                    sorted_muts
                 } else {
-                    (Vec::new(), 0)
+                    Vec::new()
                 };
 
             // O(1) zero-clone speculative reuse if background `V2BlockCommitSession` already
@@ -27725,7 +27724,6 @@ fn build_v2_inline_merkle_overlay(
 
             let is_fresh_or_wiped = is_wiped || parent_row.is_none();
             storage_work.push(StorageWorkItem {
-                dirty_mask,
                 acct,
                 new_gen,
                 acct_state,
@@ -30105,10 +30103,8 @@ fn build_v2_inline_merkle_overlay(
                     .as_ref()
                     .and_then(SubtreeSummary::inline_children)
             {
-                // Reuse the existing mask instead of counting dirty children
-                // in a separate pass. Other owners keep their original plan.
                 let expand = warm && storage_plan::concentrated(
-                    item.sorted_muts.len(), pending_mutations, item.dirty_mask, workers,
+                    item.sorted_muts.len(), pending_mutations, workers,
                 );
                 if expand {
                     budget.stage(snap, &item, inline, &mut v4_stor_ram);
@@ -30117,7 +30113,11 @@ fn build_v2_inline_merkle_overlay(
                     acct: item.acct,
                     generation: item.new_gen,
                     ram: &v4_stor_ram,
-                    threshold: if expand && threshold != usize::MAX { 8 } else { threshold },
+                    threshold: if expand && threshold != usize::MAX {
+                        storage_plan::WARM_SPLIT_MIN
+                    } else {
+                        threshold
+                    },
                 };
                 let prior = |nib: usize| {
                     spec_bundle

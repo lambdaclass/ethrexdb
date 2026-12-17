@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `ReadSnapshot::prepare_proofs_v2` and `EthrexStateView::prepare_proofs_v2` return a `PreparedProofsV2` for witnesses and multi-account `eth_getProof`. It resolves the snapshot's depth-three state anchors once and shares the state trie above them, so each proof only descends into its own account bucket. It owns its snapshot, is `Send + Sync`, and returns the same bytes as `get_proof_v2`.
 - [Paired slot benchmarks](./docs/live-reads.md#benchmark-slot-reads-and-writes). Storage update telemetry now separates input writes, distinct slots and owners. Merkle prefetch borrows overlay anchors for presence checks.
 - [Mithril storage prefetch](./docs/mithril.md) is available as an opt-in experiment with bounded history, per-block admission limits and a synthetic replay example.
 - [Filter persistence](./docs/live-reads.md#saving-while-checkpoints-continue) releases the checkpoint lock before encoding and syncing the sidecar. Both storage filter formats remain compatible. `EthrexStateStore` now exposes the snapshot builder.

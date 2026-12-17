@@ -30,7 +30,7 @@ use crate::codec::{AccountState, rlp_decode_u256};
 pub use crate::db::{PrewarmStats, V2SessionPrefetchHandle};
 use crate::db::{
     At, Batch, BulkFlatAccount, Config, Database, DbError, Durable, FlatBlockUpdate, MigrateReport,
-    ReadSnapshot, Result, ScrubRangeReport, ScrubReport, SnapshotReport, V2BlockCommitSession,
+    PreparedProofsV2, ReadSnapshot, Result, ScrubRangeReport, ScrubReport, SnapshotReport, V2BlockCommitSession,
     V2CommitReceipt, Visible, WarmBatchReport,
 };
 use crate::diff::{
@@ -424,6 +424,13 @@ impl EthrexStateView {
         slots: &[SlotHash],
     ) -> Result<AccountProofV2> {
         self.snapshot.get_proof_v6(account, slots)
+    }
+
+    /// Share one snapshot's upper state trie across many proofs (for example a witness or a
+    /// multi-account `eth_getProof`). Proofs equal [`Self::get_proof_v2_hashed`] byte for byte.
+    #[inline]
+    pub fn prepare_proofs_v2(&self) -> Result<PreparedProofsV2> {
+        self.snapshot.prepare_proofs_v2()
     }
 
     /// Mirrors `ethrex_storage::StateView::account_states_batch`: hashes each 20-byte address

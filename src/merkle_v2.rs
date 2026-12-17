@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use thiserror::Error;
 
@@ -7399,18 +7399,7 @@ pub fn build_mpt_proof_with_level3_and_split_chain(
     let b2 = b3 >> 4;
     let b1 = b2 >> 4;
 
-    let mut level2 = Vec::with_capacity(256);
-    for p2 in 0..256 {
-        let prefix = prefix_from_bucket_index(p2, 2);
-        let ch: &[SubtreeSummary; 16] = level3[p2 * 16..(p2 + 1) * 16].try_into().unwrap();
-        level2.push(combine_children(prefix, ch));
-    }
-    let mut level1: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
-    for (p1, slot) in level1.iter_mut().enumerate() {
-        let prefix = prefix_from_bucket_index(p1, 1);
-        let ch: &[SubtreeSummary; 16] = level2[p1 * 16..(p1 + 1) * 16].try_into().unwrap();
-        *slot = combine_children(prefix, ch);
-    }
+    let (level2, level1) = upper_levels(level3);
 
     let mut out = Vec::new();
     let root_summary = combine_children(NibblePath::empty(), &level1);
@@ -7431,9 +7420,39 @@ pub fn build_mpt_proof_with_level3_and_split_chain(
         target,
         leaf_entries,
         true,
+        None,
         &mut out,
     );
     out
+}
+
+/// Combine the 4,096 depth-three summaries into the 256 depth-two and 16 depth-one summaries.
+fn upper_levels(level3: &[SubtreeSummary]) -> (Vec<SubtreeSummary>, [SubtreeSummary; 16]) {
+    let mut level2 = Vec::with_capacity(256);
+    for p2 in 0..256 {
+        let prefix = prefix_from_bucket_index(p2, 2);
+        let ch: &[SubtreeSummary; 16] = level3[p2 * 16..(p2 + 1) * 16].try_into().unwrap();
+        level2.push(combine_children(prefix, ch));
+    }
+    let mut level1: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+    for (p1, slot) in level1.iter_mut().enumerate() {
+        let prefix = prefix_from_bucket_index(p1, 1);
+        let ch: &[SubtreeSummary; 16] = level2[p1 * 16..(p1 + 1) * 16].try_into().unwrap();
+        *slot = combine_children(prefix, ch);
+    }
+    (level2, level1)
+}
+
+/// Branch nodes above the depth-three anchors: the root, 16 at depth one, 256 at depth two.
+const UPPER_BRANCHES: usize = 1 + 16 + 256;
+
+#[inline]
+fn upper_branch_index(depth: usize, idx: usize) -> usize {
+    match depth {
+        0 => 0,
+        1 => 1 + idx,
+        _ => 17 + idx,
+    }
 }
 
 /// Canonical RLP of the branch node whose 16 children sit at `child_depth`.
@@ -7443,6 +7462,75 @@ fn branch_rlp_of(children: &[SubtreeSummary; 16], child_depth: usize) -> Vec<u8>
         branch.children[i] = ch.to_child_ref(child_depth);
     }
     encode_branch_rlp_vec(&branch.children)
+}
+
+/// The state trie above the 4,096 depth-three anchors of one state, shared by many proofs.
+///
+/// Levels one and two are combined once at construction. Each upper branch node is encoded
+/// the first time a proof passes through it and reused by every later proof. Proofs are
+/// byte-identical to [`build_mpt_proof_with_level3_and_split_chain`] over the same `level3`.
+pub(crate) struct UpperStateTrie {
+    level3: Vec<SubtreeSummary>,
+    level2: Vec<SubtreeSummary>,
+    level1: [SubtreeSummary; 16],
+    root_is_empty: bool,
+    branch_rlps: Vec<OnceLock<Vec<u8>>>,
+}
+
+impl UpperStateTrie {
+    pub(crate) fn new(level3: Vec<SubtreeSummary>) -> Self {
+        debug_assert_eq!(level3.len(), 4096);
+        let (level2, level1) = upper_levels(&level3);
+        let root_is_empty = matches!(
+            combine_children(NibblePath::empty(), &level1),
+            SubtreeSummary::Empty
+        );
+        Self {
+            level3,
+            level2,
+            level1,
+            root_is_empty,
+            branch_rlps: (0..UPPER_BRANCHES).map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn level3(&self) -> &[SubtreeSummary] {
+        &self.level3
+    }
+
+    /// Proof for `target` through these upper levels, then `split_chain` and `leaf_entries`.
+    pub(crate) fn prove(
+        &self,
+        split_chain: &[(usize, Arc<SplitChildren16>)],
+        target: &NibblePath,
+        leaf_entries: &[(NibblePath, Vec<u8>)],
+    ) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if self.root_is_empty {
+            return out;
+        }
+        let b3 = bucket_index_from_path(target, 3);
+        let b2 = b3 >> 4;
+        let b1 = b2 >> 4;
+        emit_upper_proof(
+            &self.level1,
+            &self.level2,
+            &self.level3,
+            0,
+            0,
+            b1,
+            b2,
+            b3,
+            split_chain,
+            target,
+            leaf_entries,
+            true,
+            Some(&self.branch_rlps),
+            &mut out,
+        );
+        out
+    }
 }
 
 /// Encoded split-chain branch nodes of one storage trie, keyed by the node's prefix.
@@ -7650,6 +7738,7 @@ fn emit_upper_proof(
     target: &NibblePath,
     leaf_entries: &[(NibblePath, Vec<u8>)],
     is_root: bool,
+    branch_rlps: Option<&[OnceLock<Vec<u8>>]>,
     out: &mut Vec<Vec<u8>>,
 ) {
     let children_slice: &[SubtreeSummary] = match cur_depth {
@@ -7693,6 +7782,7 @@ fn emit_upper_proof(
                 target,
                 leaf_entries,
                 is_root,
+                branch_rlps,
                 out,
             );
         } else if cur_depth == 2 && on_target_path {
@@ -7752,14 +7842,15 @@ fn emit_upper_proof(
 
     let branch_prefix = prefix_from_bucket_index(cur_idx, cur_depth);
     let child_depth = cur_depth + 1;
-    let mut branch = InlineBranchNode::default();
-    for (i, ch) in children.iter().enumerate() {
-        branch.children[i] = ch.to_child_ref(child_depth);
-    }
-    let branch_rlp = encode_branch_rlp_vec(&branch.children);
-    let branch_ref = MptChildRef::from_node_rlp(&branch_rlp);
+    let branch_rlp = match branch_rlps {
+        Some(cache) => cache[upper_branch_index(cur_depth, cur_idx)]
+            .get_or_init(|| branch_rlp_of(children, child_depth))
+            .clone(),
+        None => branch_rlp_of(children, child_depth),
+    };
 
     if is_root && cur_depth > 0 {
+        let branch_ref = MptChildRef::from_node_rlp(&branch_rlp);
         let ext_rlp = encode_extension_rlp_vec(&branch_prefix, branch_ref);
         out.push(ext_rlp);
         if branch_rlp.len() >= 32 {
@@ -7805,6 +7896,7 @@ fn emit_upper_proof(
                         target,
                         leaf_entries,
                         false,
+                        branch_rlps,
                         out,
                     );
                 } else {
@@ -7853,6 +7945,7 @@ fn emit_upper_proof(
                                 target,
                                 leaf_entries,
                                 false,
+                                branch_rlps,
                                 out,
                             );
                         }
@@ -8033,6 +8126,105 @@ mod tests {
     use crate::cache::FastBuildHasher;
     use crate::page::PageRef;
     use crate::{AccountHash, AccountState, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, U256, keccak256};
+
+    /// Keys with chosen leading nibbles, so tries can collapse at any upper level.
+    fn key_with_nibbles(seed: u64, nibbles: &[u8]) -> H256 {
+        let mut h = keccak256(&seed.to_be_bytes());
+        for (i, &n) in nibbles.iter().enumerate() {
+            let b = &mut h.0[i / 2];
+            *b = if i % 2 == 0 {
+                (n << 4) | (*b & 0x0f)
+            } else {
+                (*b & 0xf0) | n
+            };
+        }
+        h
+    }
+
+    #[test]
+    fn upper_state_trie_matches_per_call_builder_and_flat_proofs() {
+        let random = |n: u64, salt: u64| -> Vec<H256> {
+            (0..n).map(|i| keccak256(&(salt << 32 | i).to_be_bytes())).collect()
+        };
+        let shapes: Vec<Vec<H256>> = vec![
+            vec![],
+            vec![key_with_nibbles(1, &[])],
+            vec![key_with_nibbles(1, &[1, 2, 3, 4]), key_with_nibbles(2, &[1, 2, 3, 5])],
+            vec![key_with_nibbles(1, &[1]), key_with_nibbles(2, &[9])],
+            vec![key_with_nibbles(1, &[4, 1]), key_with_nibbles(2, &[4, 2])],
+            vec![key_with_nibbles(1, &[4, 1, 7]), key_with_nibbles(2, &[4, 1, 8])],
+            vec![
+                key_with_nibbles(1, &[4, 1, 7]),
+                key_with_nibbles(2, &[4, 1, 8]),
+                key_with_nibbles(3, &[4, 2]),
+            ],
+            (0..30).map(|i| key_with_nibbles(i, &[0xa, 0xb, 0xc])).collect(),
+            (0..30).map(|i| key_with_nibbles(i, &[0xa, 0xb])).collect(),
+            random(3, 1),
+            random(60, 2),
+            random(5000, 3),
+        ];
+        for keys in shapes {
+            let mut accounts: Vec<(NibblePath, AccountState)> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let state = AccountState {
+                        nonce: i as u64 + 1,
+                        ..Default::default()
+                    };
+                    (NibblePath::from_h256(k), state)
+                })
+                .collect();
+            accounts.sort_by_key(|(p, _)| *p);
+            accounts.dedup_by_key(|(p, _)| *p);
+            let mut level3 = vec![SubtreeSummary::Empty; 4096];
+            for bucket in accounts.chunk_by(|a, b| {
+                bucket_index_from_path(&a.0, 3) == bucket_index_from_path(&b.0, 3)
+            }) {
+                level3[bucket_index_from_path(&bucket[0].0, 3)] =
+                    compute_summary_from_sorted_accounts(bucket);
+            }
+            let flat: Vec<(NibblePath, Vec<u8>)> =
+                accounts.iter().map(|(p, s)| (*p, s.encode_rlp())).collect();
+            let root = compute_root_from_sorted_flat(&flat);
+
+            let mut targets: Vec<H256> = keys.iter().take(200).copied().collect();
+            targets.extend(random(20, 99));
+            for (i, k) in keys.iter().take(20).enumerate() {
+                for depth in 0..5 {
+                    let mut nibbles: Vec<u8> = (0..depth)
+                        .map(|d| NibblePath::from_h256(k).get(d))
+                        .collect();
+                    nibbles.push((NibblePath::from_h256(k).get(depth) + 1) % 16);
+                    targets.push(key_with_nibbles(1000 + i as u64, &nibbles));
+                }
+            }
+
+            let upper = UpperStateTrie::new(level3.clone());
+            // The second round reads branch nodes encoded during the first.
+            for _ in 0..2 {
+                for t in &targets {
+                    let target = NibblePath::from_h256(t);
+                    let b3 = bucket_index_from_path(&target, 3);
+                    let bucket: Vec<(NibblePath, Vec<u8>)> = flat
+                        .iter()
+                        .filter(|(p, _)| bucket_index_from_path(p, 3) == b3)
+                        .cloned()
+                        .collect();
+                    let expected =
+                        build_mpt_proof_with_level3_and_split_chain(&level3, &[], &target, &bucket);
+                    assert_eq!(upper.prove(&[], &target, &bucket), expected);
+                    assert_eq!(build_mpt_proof_from_sorted_flat(&flat, &target), expected);
+                    let present = flat.binary_search_by_key(&target, |(p, _)| *p);
+                    assert_eq!(
+                        verify_mpt_proof(root, &target, &expected).unwrap(),
+                        present.ok().map(|i| flat[i].1.clone())
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn sparse_branch_batches_match_individual_hashes_across_lane_boundaries() {

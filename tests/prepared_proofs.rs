@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use ethrexdb::codec::rlp_encode_u256;
 use ethrexdb::{
     AccountHash, AccountProofV2, AccountState, At, BlockId, Config, Database, EMPTY_TRIE_HASH,
-    FaultInjectingMemoryStore, FlatBlockUpdate, H256, NibblePath, ReadSnapshot, SlotHash, U256,
-    keccak256, verify_mpt_proof,
+    EthrexStateStore, FaultInjectingMemoryStore, FlatBlockUpdate, H256, NibblePath, ReadSnapshot,
+    SlotHash, U256, keccak256, verify_mpt_proof,
 };
 
 type Writes = Vec<(SlotHash, Option<U256>)>;
@@ -575,10 +575,14 @@ fn hex(h: &H256) -> String {
     h.0.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn check_digest(format: Format, expected: &str) {
+fn worlds(format: Format) -> Vec<World> {
     let mut worlds = vec![build_world(format), reopened_world(format)];
     worlds.extend(sparse_worlds(format));
-    let got = hex(&digest_worlds(&worlds));
+    worlds
+}
+
+fn check_digest(format: Format, expected: &str) {
+    let got = hex(&digest_worlds(&worlds(format)));
     println!("{format:?} proof digest: {got}");
     if !expected.is_empty() {
         assert_eq!(got, expected, "{format:?} proof bytes changed");
@@ -593,6 +597,98 @@ fn proofs_match_recorded_bytes_v2() {
 #[test]
 fn proofs_match_recorded_bytes_v6() {
     check_digest(Format::V6, DIGEST_V6);
+}
+
+/// Prepared proofs equal `get_proof_v2` byte for byte, one by one and in batches, and
+/// reproduce the recorded digest.
+fn check_prepared(format: Format, expected: &str) {
+    let mut digest = Vec::new();
+    for world in &worlds(format) {
+        for (label, snap) in &world.snapshots {
+            let prepared = snap.prepare_proofs_v2().unwrap();
+            assert_eq!(prepared.state_root(), snap.state_root(), "{label}");
+            let mut proofs = Vec::new();
+            for request in &world.requests {
+                let proof = prepared.prove_account(request.0, &request.1).unwrap();
+                let reference = snap.get_proof_v2(request.0, &request.1).unwrap();
+                assert_eq!(proof, reference, "{label}: {:?}", request.0);
+                verify(snap, request, &proof);
+                absorb(&mut digest, &proof);
+                proofs.push(proof);
+            }
+            let requests: Vec<(AccountHash, &[SlotHash])> = world
+                .requests
+                .iter()
+                .map(|(a, slots)| (*a, slots.as_slice()))
+                .collect();
+            assert_eq!(prepared.prove_many(&requests).unwrap(), proofs, "{label}");
+        }
+    }
+    let got = hex(&H256(digest.try_into().expect("32-byte digest")));
+    assert_eq!(got, expected, "{format:?} prepared proof bytes changed");
+}
+
+#[test]
+fn prepared_proofs_match_get_proof_v2() {
+    check_prepared(Format::V2, DIGEST_V2);
+}
+
+#[test]
+fn prepared_proofs_match_get_proof_v6() {
+    check_prepared(Format::V6, DIGEST_V6);
+}
+
+#[test]
+fn state_view_prepares_the_same_proofs() {
+    let world = build_world(Format::V6);
+    let store = EthrexStateStore::new(Arc::new(world.db));
+    let view = store.state_view(At::Head).unwrap();
+    let prepared = view.prepare_proofs_v2().unwrap();
+    for (account, slots) in &world.requests {
+        assert_eq!(
+            prepared.prove_account(*account, slots).unwrap(),
+            view.get_proof_v2_hashed(*account, slots).unwrap()
+        );
+    }
+}
+
+#[test]
+fn prepared_proofs_are_shared_across_threads() {
+    fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<ethrexdb::PreparedProofsV2>();
+
+    const THREADS: usize = 8;
+    let world = build_world(Format::V6);
+    let requests = Arc::new(world.requests.clone());
+    for (label, snap) in &world.snapshots {
+        let expected: Arc<Vec<AccountProofV2>> = Arc::new(
+            requests
+                .iter()
+                .map(|(a, slots)| snap.get_proof_v2(*a, slots).unwrap())
+                .collect(),
+        );
+        let prepared = Arc::new(snap.prepare_proofs_v2().unwrap());
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let (prepared, expected, requests) =
+                    (prepared.clone(), expected.clone(), requests.clone());
+                std::thread::spawn(move || {
+                    // Each thread starts elsewhere so first uses of shared nodes race.
+                    let n = requests.len();
+                    for i in 0..n {
+                        let k = (i + t * n / THREADS) % n;
+                        let (account, slots) = &requests[k];
+                        let proof = prepared.prove_account(*account, slots).unwrap();
+                        assert_eq!(proof, expected[k]);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join()
+                .unwrap_or_else(|_| panic!("{label}: worker panicked"));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -671,22 +767,61 @@ fn bench_world() -> BenchWorld {
 #[ignore = "timing report; run with --ignored --nocapture in release mode"]
 fn proof_timing_report() {
     let w = bench_world();
+    let threads = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(8);
     let serial = time(|| {
         for &a in &w.accounts {
             std::hint::black_box(w.snap.get_proof_v2(a, &[]).unwrap());
         }
     });
+    let prepared_serial = time(|| {
+        let prepared = w.snap.prepare_proofs_v2().unwrap();
+        for &a in &w.accounts {
+            std::hint::black_box(prepared.prove_account(a, &[]).unwrap());
+        }
+    });
+    let prepared_parallel = time(|| {
+        let prepared = w.snap.prepare_proofs_v2().unwrap();
+        let chunk = w.accounts.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            for part in w.accounts.chunks(chunk) {
+                let prepared = &prepared;
+                scope.spawn(move || {
+                    for &a in part {
+                        std::hint::black_box(prepared.prove_account(a, &[]).unwrap());
+                    }
+                });
+            }
+        });
+    });
     let storage = time(|| {
         std::hint::black_box(w.snap.get_proof_v2(w.contract, &w.slots).unwrap());
     });
+    let storage_one_by_one = time(|| {
+        for &s in &w.slots {
+            std::hint::black_box(w.snap.get_proof_v2(w.contract, &[s]).unwrap());
+        }
+    });
+    let prepared = w.snap.prepare_proofs_v2().unwrap();
+    let storage_prepared = time(|| {
+        std::hint::black_box(prepared.prove_account(w.contract, &w.slots).unwrap());
+    });
     println!("| case | median us | stddev us |");
     println!("|---|---|---|");
-    println!(
-        "| 200 accounts, get_proof_v2 serial | {:.0} | {:.0} |",
-        serial.0, serial.1
+    let row = |name: &str, (median, stddev): (f64, f64)| {
+        println!("| {name} | {median:.0} | {stddev:.0} |");
+    };
+    row("200 accounts, get_proof_v2 serial", serial);
+    row("200 accounts, prepare + prove serial", prepared_serial);
+    row(
+        &format!("200 accounts, prepare + prove on {threads} threads"),
+        prepared_parallel,
     );
-    println!(
-        "| 64 slots, get_proof_v2 | {:.0} | {:.0} |",
-        storage.0, storage.1
+    row("64 slots, get_proof_v2", storage);
+    row(
+        "64 slots, 64 single-slot get_proof_v2 calls",
+        storage_one_by_one,
     );
+    row("64 slots, prepared prove_account", storage_prepared);
 }

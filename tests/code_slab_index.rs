@@ -215,7 +215,16 @@ fn a_bulk_load_that_panics_publishes_nothing() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("ethrexdb.code");
     let slab = CodeSlab::open_or_create(&path, 0).unwrap();
-    let written: Vec<(H256, Vec<u8>)> = (0..2).map(code).collect();
+    let len_before = std::fs::metadata(&path).unwrap().len();
+    // Together the two records overflow the loader's 1 MiB write buffer: the first reaches the
+    // file before the panic and the second is flushed when the buffer drops during the unwind.
+    let written: Vec<(H256, Vec<u8>)> = (0..2u32)
+        .map(|i| {
+            let mut bytes = vec![0x60u8; 700 * 1024];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            (keccak256(&bytes), bytes)
+        })
+        .collect();
     let items = written
         .clone()
         .into_iter()
@@ -227,15 +236,32 @@ fn a_bulk_load_that_panics_publishes_nothing() {
         assert!(!slab.contains(*h));
     }
 
-    // A smaller load lands over the bytes the panicked one left behind.
+    // The file is back to its length before the load, so the slab checks out as it is.
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), len_before);
+    assert_eq!(slab.scrub_all().unwrap().records_verified, 0);
+    drop(slab);
+
+    // The index saved at creation still matches the file, so nothing is scanned back in.
+    let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+    let stats = slab.stats();
+    assert!(!stats.recovered_from_scan);
+    assert_eq!(stats.truncated_tail_bytes, 0);
+    assert_eq!(stats.num_codes, 0);
+    for (h, _) in &written {
+        assert!(slab.get(*h).unwrap().is_none());
+    }
+    assert_eq!(slab.scrub_all().unwrap().records_verified, 0);
+
+    // A load cuts whatever a failed append left past the records it writes.
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(&[0xCD; 4096])
+        .unwrap();
     let (h2, b2) = code(2);
     slab.bulk_load([Ok::<_, DbError>((h2, b2.clone()))])
         .unwrap();
     assert_eq!(slab.scrub_all().unwrap().records_verified, 1);
-    drop(slab);
-
-    let slab = CodeSlab::open_or_create(&path, 0).unwrap();
-    assert!(!slab.stats().recovered_from_scan);
-    assert_eq!(slab.stats().num_codes, 1);
     assert_eq!(slab.get(h2).unwrap().unwrap().as_ref(), b2.as_slice());
 }

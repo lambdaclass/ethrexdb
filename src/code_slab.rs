@@ -1452,7 +1452,48 @@ fn scan_and_recover_data_file_sharded(
 ) -> Result<(ShardedIndex, u64)> {
     file.seek(SeekFrom::Start(DATA_HEADER_LEN as u64))
         .map_err(|e| DbError::Io(IoError::Os(e)))?;
-    let mut br = BufReader::with_capacity(1024 * 1024, file);
+    let (shards, offset, corrupt_stop) = scan_records(
+        BufReader::with_capacity(1024 * 1024, &mut *file),
+        file_len,
+        min_committed_end,
+    )?;
+    if let Some(corrupt_rec_len) = corrupt_stop {
+        match check_subsequent_records(file, offset, corrupt_rec_len, file_len)? {
+            ResyncOutcome::NoSubsequentRecord => {}
+            ResyncOutcome::FoundIntactRecord => {
+                return Err(DbError::Io(IoError::Injected(format!(
+                    "code slab interior record corruption at offset {offset} followed by intact committed records"
+                ))));
+            }
+            ResyncOutcome::Inconclusive => {
+                return Err(DbError::Io(IoError::Injected(format!(
+                    "code slab corruption at offset {offset}: remaining tail too large to prove safe tail truncation"
+                ))));
+            }
+        }
+    }
+    Ok((shards, offset))
+}
+
+/// Read exactly `buf.len()` bytes. `Ok(false)` means the data ran out first: a torn tail.
+/// Any other read error is returned, since it says nothing about what is on disk and
+/// treating it as a tail would truncate durable records.
+fn read_record_part<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool> {
+    match reader.read_exact(buf) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(DbError::Io(IoError::Os(e))),
+    }
+}
+
+/// Index the records that follow the data header, returning the end of the valid prefix and,
+/// when the scan stopped at a corrupt record rather than at the end of the data, that record's
+/// length if its header could be parsed.
+fn scan_records<R: Read>(
+    mut br: R,
+    file_len: u64,
+    min_committed_end: Option<u64>,
+) -> Result<(ShardedIndex, u64, Option<Option<u32>>)> {
     let mut shards: [HashMap<H256, CodeLoc, FastBuildHasher>; CACHE_SHARDS] =
         std::array::from_fn(|_| HashMap::with_hasher(FastBuildHasher));
     let mut offset = DATA_HEADER_LEN as u64;
@@ -1472,10 +1513,7 @@ fn scan_and_recover_data_file_sharded(
             }
             break;
         }
-        if let Err(err) = br.read_exact(&mut rec_hdr) {
-            if err.kind() != std::io::ErrorKind::UnexpectedEof {
-                return Err(DbError::Io(IoError::Os(err)));
-            }
+        if !read_record_part(&mut br, &mut rec_hdr)? {
             if let Some(committed) = min_committed_end
                 && offset < committed
             {
@@ -1499,10 +1537,7 @@ fn scan_and_recover_data_file_sharded(
         };
         let len_usize = len as usize;
         payload.resize(len_usize, 0);
-        if let Err(err) = br.read_exact(&mut payload) {
-            if err.kind() != std::io::ErrorKind::UnexpectedEof {
-                return Err(DbError::Io(IoError::Os(err)));
-            }
+        if !read_record_part(&mut br, &mut payload)? {
             if let Some(committed) = min_committed_end
                 && offset < committed
             {
@@ -1529,25 +1564,7 @@ fn scan_and_recover_data_file_sharded(
             .or_insert(CodeLoc { offset, len });
         offset += RECORD_HEADER_LEN as u64 + len as u64;
     }
-
-    // Release `BufReader` borrow before bounded interior-resync lookahead on `file`.
-    let raw_file = br.into_inner();
-    if let Some(corrupt_rec_len) = corrupt_stop {
-        match check_subsequent_records(raw_file, offset, corrupt_rec_len, file_len)? {
-            ResyncOutcome::NoSubsequentRecord => {}
-            ResyncOutcome::FoundIntactRecord => {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "code slab interior record corruption at offset {offset} followed by intact committed records"
-                ))));
-            }
-            ResyncOutcome::Inconclusive => {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "code slab corruption at offset {offset}: remaining tail too large to prove safe tail truncation"
-                ))));
-            }
-        }
-    }
-    Ok((shards, offset))
+    Ok((shards, offset, corrupt_stop))
 }
 
 fn save_index_file_sharded(
@@ -1843,6 +1860,56 @@ mod kani_proofs {
             let rec_end =
                 (loc.offset as u128) + (RECORD_HEADER_LEN as u128) + (loc.len as u128);
             assert!(rec_end <= expected_data_len as u128);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code(i: u32) -> (H256, Vec<u8>) {
+        let mut bytes = vec![0x60u8; 300 + i as usize];
+        bytes[..4].copy_from_slice(&i.to_le_bytes());
+        (keccak256(&bytes), bytes)
+    }
+
+    fn record(i: u32) -> Vec<u8> {
+        let (h, bytes) = code(i);
+        encode_record(h, &bytes)
+    }
+
+    struct FailingDevice;
+
+    impl Read for FailingDevice {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("device read failed"))
+        }
+    }
+
+    #[test]
+    fn scan_truncates_at_end_of_data_but_fails_on_read_errors() {
+        let whole: Vec<u8> = [record(1), record(2)].concat();
+        let valid_end = DATA_HEADER_LEN as u64 + whole.len() as u64;
+        let third = record(3);
+        // The file length claims a third record the reader never finishes.
+        let file_len = valid_end + third.len() as u64;
+
+        // Cut inside the header and inside the payload of the third record.
+        for cut in [0, 20, RECORD_HEADER_LEN + 10] {
+            let torn = whole.as_slice().chain(&third[..cut]);
+            let (shards, end, corrupt_stop) = scan_records(torn, file_len, None).unwrap();
+            assert_eq!(end, valid_end, "cut {cut}");
+            assert_eq!(corrupt_stop, None, "cut {cut}");
+            assert_eq!(shards.iter().map(HashMap::len).sum::<usize>(), 2);
+
+            let failing = whole.as_slice().chain(&third[..cut]).chain(FailingDevice);
+            match scan_records(failing, file_len, None) {
+                Err(DbError::Io(IoError::Os(e))) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::Other, "cut {cut}")
+                }
+                other => panic!("cut {cut}: expected the read error, got {other:?}"),
+            }
         }
     }
 }

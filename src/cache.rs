@@ -885,6 +885,74 @@ impl Shard {
         evicted_page
     }
 
+    /// Non-evicting direct-to-tier admission used by post-restart hot-page cache rehydration.
+    ///
+    /// Returns `true` iff the page was admitted into a free slot. Never evicts an already-resident
+    /// frame (so background warming can never displace live traffic) and admits `admit_main` leaf
+    /// hints directly into `QueueKind::Main` with `freq = 0` so rehydration fills the full cache
+    /// budget without self-evicting through the 10% `small` queue.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_warmed(
+        &mut self,
+        key: CacheKey,
+        page: Arc<AlignedPage>,
+        parsed_branch: Option<Arc<ParsedBranch>>,
+        level: u8,
+        pinned_leaf: bool,
+        admit_main: bool,
+    ) -> Result<(), Arc<AlignedPage>> {
+        if self.index.contains_key(&key) {
+            return Err(page);
+        }
+        let Some(slot) = self.alloc_slot() else {
+            return Err(page);
+        };
+
+        let leaf_avail = self.cap.saturating_sub(self.pinned_total());
+        let eff_small_cap = if leaf_avail >= 2 {
+            (leaf_avail / 10).max(1)
+        } else {
+            leaf_avail
+        };
+        let eff_main_cap = leaf_avail.saturating_sub(eff_small_cap);
+
+        let (queue, init_freq, store_branch) = if level >= 1
+            && self.upper_pin_cap > 0
+            && self.pinned_total() < self.upper_pin_cap
+        {
+            self.pinned_upper.push_back(slot);
+            if level == 1 {
+                self.pinned_level1 += 1;
+            }
+            (QueueKind::PinnedUpper, 3u8, parsed_branch)
+        } else if level == 0
+            && pinned_leaf
+            && self.upper_pin_cap > 0
+            && self.pinned_total() < self.upper_pin_cap
+        {
+            self.pinned_leaves.push_back(slot);
+            (QueueKind::PinnedLeaf, 1u8, None)
+        } else if admit_main && eff_main_cap > 0 && self.main.len() < eff_main_cap {
+            self.main.push_back(slot);
+            (QueueKind::Main, 0u8, parsed_branch)
+        } else if self.small.len() < eff_small_cap || eff_main_cap == 0 {
+            self.small.push_back(slot);
+            (QueueKind::Small, 0u8, parsed_branch)
+        } else {
+            self.main.push_back(slot);
+            (QueueKind::Main, 0u8, parsed_branch)
+        };
+
+        self.frames[slot] = Some(page);
+        self.branches[slot] = store_branch;
+        self.freqs[slot].store(init_freq, Ordering::Relaxed);
+        self.meta[slot] = FrameMeta { key, level, queue };
+        self.index.insert(key, slot);
+        let lvl = (level as usize).min(7);
+        self.level_counts[lvl] += 1;
+        Ok(())
+    }
+
     fn set_upper_pin_cap(
         &mut self,
         new_upper_pin_cap: usize,
@@ -952,6 +1020,38 @@ impl Shard {
         }
         self.level_counts = [0; 8];
     }
+}
+
+/// Prioritized hot-page hints exported from [`S3FifoPageCache`] for fast post-restart
+/// rehydration. Each entry is `(page_id, birth_generation)` belonging to the requested store
+/// `instance_id`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HotPageHintSnapshot {
+    pub pinned_upper: Vec<(PageId, u64)>,
+    pub pinned_leaves: Vec<(PageId, u64)>,
+    pub main: Vec<(PageId, u64)>,
+    pub small: Vec<(PageId, u64)>,
+}
+
+impl HotPageHintSnapshot {
+    #[inline]
+    pub fn total_len(&self) -> usize {
+        self.pinned_upper.len()
+            + self.pinned_leaves.len()
+            + self.main.len()
+            + self.small.len()
+    }
+}
+
+/// Outcome of a lock-light pre-I/O probe for post-restart hot-page warming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WarmProbe {
+    /// Page is already resident in the cache (skip with zero disk I/O).
+    AlreadyCached,
+    /// Target shard is already at 100% capacity with zero free slots (skip with zero disk I/O).
+    ShardFull,
+    /// Target shard has a free slot available for non-evicting warm admission.
+    Ready,
 }
 
 /// Telemetry snapshot for `S3FifoPageCache`.
@@ -1232,6 +1332,23 @@ impl S3FifoPageCache {
         }
         let shard = self.shards[self.shard_idx(key)].read().unwrap();
         shard.index.contains_key(&key)
+    }
+
+    /// Pre-I/O probe for non-evicting background cache warming: checks under one shared shard
+    /// read lock whether `key` is already resident or whether the target shard is already full.
+    #[inline]
+    pub(crate) fn warm_probe(&self, key: CacheKey) -> WarmProbe {
+        if self.shards.is_empty() {
+            return WarmProbe::ShardFull;
+        }
+        let shard = self.shards[self.shard_idx(key)].read().unwrap();
+        if shard.index.contains_key(&key) {
+            WarmProbe::AlreadyCached
+        } else if shard.frames.len() < shard.cap || !shard.free_slots.is_empty() {
+            WarmProbe::Ready
+        } else {
+            WarmProbe::ShardFull
+        }
     }
 
     /// Milestone 24: Rebuild the lock-free `UpperTreePinSnapshot` from all currently resident
@@ -1561,6 +1678,164 @@ impl S3FifoPageCache {
         self.insert_arc(key, arc_page, level);
     }
 
+    /// Non-evicting direct-to-tier admission for post-restart hot-page cache rehydration.
+    ///
+    /// Returns `true` if admitted into a free slot, or `false` if already resident, disabled, or
+    /// the target shard is already full (recycling `page` back into `frame_pool` cleanly).
+    pub(crate) fn insert_arc_warmed(
+        &self,
+        key: CacheKey,
+        page: Arc<AlignedPage>,
+        level: u8,
+        pinned_leaf: bool,
+        admit_main: bool,
+    ) -> bool {
+        if self.shards.is_empty() {
+            return false;
+        }
+        let parsed_branch = if level >= 1 && !pinned_leaf {
+            KvPageView::from_verified_cached(&page)
+                .ok()
+                .and_then(|v| v.to_parsed_branch())
+                .map(Arc::new)
+        } else {
+            None
+        };
+        let res = {
+            let mut shard = self.shards[self.shard_idx(key)].write().unwrap();
+            shard.insert_warmed(key, page, parsed_branch, level, pinned_leaf, admit_main)
+        };
+        match res {
+            Ok(()) => true,
+            Err(rejected) => {
+                self.frame_pool.push(rejected);
+                false
+            }
+        }
+    }
+
+    /// Export up to `max_pages` resident hot-page `(page_id, birth_generation)` hints for
+    /// `instance_id` in strict cache-value priority order:
+    /// 1. `pinned_upper` (`level >= 2` first, then `level == 1`)
+    /// 2. `pinned_leaves` (Format v6 `merkle_root` leaves, highest frequency first)
+    /// 3. `main` (S3-FIFO multi-hit leaves, highest frequency first)
+    /// 4. `small` (only if total is still below `max_pages`, highest frequency first)
+    ///
+    /// Takes only brief per-shard shared read locks so live readers are never blocked, and
+    /// bounds temporary bucket accumulation directly by `max_pages`.
+    pub fn collect_hot_page_hints(
+        &self,
+        instance_id: u64,
+        max_pages: usize,
+    ) -> HotPageHintSnapshot {
+        if self.shards.is_empty() || max_pages == 0 {
+            return HotPageHintSnapshot::default();
+        }
+        let mut upper_l2_plus: Vec<(PageId, u64)> = Vec::new();
+        let mut upper_l1: Vec<(PageId, u64)> = Vec::new();
+        let mut pinned_leaves_by_freq: [Vec<(PageId, u64)>; 4] = Default::default();
+        let mut main_by_freq: [Vec<(PageId, u64)>; 4] = Default::default();
+        let mut small_by_freq: [Vec<(PageId, u64)>; 4] = Default::default();
+
+        for shard_lock in &self.shards {
+            if upper_l2_plus.len() >= max_pages {
+                break;
+            }
+            let shard = shard_lock.read().unwrap();
+            for &slot in &shard.pinned_upper {
+                let meta = shard.meta[slot];
+                if meta.key.instance_id == instance_id && meta.key.page_id >= 2 {
+                    let entry = (meta.key.page_id, meta.key.birth_generation);
+                    if meta.level >= 2 {
+                        if upper_l2_plus.len() < max_pages {
+                            upper_l2_plus.push(entry);
+                        }
+                    } else if upper_l2_plus.len() + upper_l1.len() < max_pages {
+                        upper_l1.push(entry);
+                    }
+                }
+            }
+
+            let upper_count = upper_l2_plus.len() + upper_l1.len();
+            if upper_count >= max_pages {
+                continue;
+            }
+            let rem_after_upper = max_pages - upper_count;
+            for &slot in &shard.pinned_leaves {
+                let meta = shard.meta[slot];
+                if meta.key.instance_id == instance_id && meta.key.page_id >= 2 {
+                    let f = (shard.freqs[slot].load(Ordering::Relaxed) as usize).min(3);
+                    let higher: usize = pinned_leaves_by_freq[(f + 1)..]
+                        .iter()
+                        .map(Vec::len)
+                        .sum();
+                    if higher + pinned_leaves_by_freq[f].len() < rem_after_upper {
+                        pinned_leaves_by_freq[f]
+                            .push((meta.key.page_id, meta.key.birth_generation));
+                    }
+                }
+            }
+
+            let pinned_leaves_count: usize = pinned_leaves_by_freq.iter().map(Vec::len).sum();
+            let rem_after_pleaves = rem_after_upper.saturating_sub(pinned_leaves_count);
+            if rem_after_pleaves == 0 {
+                continue;
+            }
+            for &slot in &shard.main {
+                let meta = shard.meta[slot];
+                if meta.key.instance_id == instance_id && meta.key.page_id >= 2 {
+                    let f = (shard.freqs[slot].load(Ordering::Relaxed) as usize).min(3);
+                    let higher: usize = main_by_freq[(f + 1)..].iter().map(Vec::len).sum();
+                    if higher + main_by_freq[f].len() < rem_after_pleaves {
+                        main_by_freq[f].push((meta.key.page_id, meta.key.birth_generation));
+                    }
+                }
+            }
+
+            let main_count: usize = main_by_freq.iter().map(Vec::len).sum();
+            let rem_after_main = rem_after_pleaves.saturating_sub(main_count);
+            if rem_after_main == 0 {
+                continue;
+            }
+            for &slot in &shard.small {
+                let meta = shard.meta[slot];
+                if meta.key.instance_id == instance_id && meta.key.page_id >= 2 {
+                    let f = (shard.freqs[slot].load(Ordering::Relaxed) as usize).min(3);
+                    let higher: usize = small_by_freq[(f + 1)..].iter().map(Vec::len).sum();
+                    if higher + small_by_freq[f].len() < rem_after_main {
+                        small_by_freq[f].push((meta.key.page_id, meta.key.birth_generation));
+                    }
+                }
+            }
+        }
+
+        let mut remaining = max_pages;
+        let mut out = HotPageHintSnapshot::default();
+
+        let take_into =
+            |src: Vec<(PageId, u64)>, dst: &mut Vec<(PageId, u64)>, rem: &mut usize| {
+                if *rem == 0 || src.is_empty() {
+                    return;
+                }
+                let take = src.len().min(*rem);
+                dst.extend_from_slice(&src[..take]);
+                *rem -= take;
+            };
+
+        take_into(upper_l2_plus, &mut out.pinned_upper, &mut remaining);
+        take_into(upper_l1, &mut out.pinned_upper, &mut remaining);
+        for bucket in pinned_leaves_by_freq.into_iter().rev() {
+            take_into(bucket, &mut out.pinned_leaves, &mut remaining);
+        }
+        for bucket in main_by_freq.into_iter().rev() {
+            take_into(bucket, &mut out.main, &mut remaining);
+        }
+        for bucket in small_by_freq.into_iter().rev() {
+            take_into(bucket, &mut out.small, &mut remaining);
+        }
+        out
+    }
+
     /// Globally unique cache generation token that advances on every construction and [`Self::clear`]
     /// so thread-local leaf scratch caches invalidate in 1 load without ever colliding across
     /// database replacement on the same `PageStore`.
@@ -1643,5 +1918,79 @@ mod tests {
         assert_ne!(g1_b, g1_a);
         assert_ne!(g1_b, g2_a);
         assert_ne!(g1_b, g0_a);
+    }
+
+    #[test]
+    fn hot_page_hints_priority_and_non_evicting_direct_to_main_warming() {
+        let cap_bytes = 512 * BYTES_PER_FRAME_BUDGET;
+        let cache = S3FifoPageCache::new(cap_bytes);
+        let page = Arc::new(AlignedPage::zeroed());
+
+        // Populate upper branch (L2, gen 0 bulk-loaded!), pinned leaf, and main/small leaves
+        // across instance 1 and 2.
+        let k_upper = CacheKey {
+            instance_id: 1,
+            page_id: 10,
+            birth_generation: 0,
+        };
+        let k_pleaf = CacheKey {
+            instance_id: 1,
+            page_id: 11,
+            birth_generation: 3,
+        };
+        let k_other = CacheKey {
+            instance_id: 2,
+            page_id: 12,
+            birth_generation: 3,
+        };
+        cache.insert_arc(k_upper, Arc::clone(&page), 2);
+        cache.insert_arc_pinned_leaf(k_pleaf, Arc::clone(&page));
+        cache.insert_arc(k_other, Arc::clone(&page), 0);
+
+        let mut inserted_main = 0usize;
+        for pid in 20u64..60 {
+            let k = CacheKey {
+                instance_id: 1,
+                page_id: pid,
+                birth_generation: 0,
+            };
+            if cache.insert_arc_warmed(k, Arc::clone(&page), 0, false, true) {
+                inserted_main += 1;
+            }
+        }
+        assert!(inserted_main >= 20);
+
+        // Collect with cap = 5: must return pinned_upper (including gen 0!) first, then
+        // pinned_leaf, then main, and NEVER include instance_id 2!
+        let top5 = cache.collect_hot_page_hints(1, 5);
+        assert_eq!(top5.total_len(), 5);
+        assert_eq!(top5.pinned_upper, vec![(10, 0)]);
+        assert_eq!(top5.pinned_leaves, vec![(11, 3)]);
+        assert_eq!(top5.main.len(), 3);
+        assert!(top5.small.is_empty());
+
+        // Verify direct-to-main warming fills a fresh single-shard cache to 100% capacity without
+        // self-evicting through the 10% small queue, and never evicts live frames once full!
+        let fresh = S3FifoPageCache::with_options(15 * BYTES_PER_FRAME_BUDGET, false);
+        let live_key = CacheKey {
+            instance_id: 7,
+            page_id: 999,
+            birth_generation: 1,
+        };
+        fresh.insert_arc(live_key, Arc::clone(&page), 0);
+        let mut admitted = 0usize;
+        for pid in 2u64..100 {
+            let k = CacheKey {
+                instance_id: 7,
+                page_id: pid,
+                birth_generation: 0,
+            };
+            if fresh.insert_arc_warmed(k, Arc::clone(&page), 0, false, true) {
+                admitted += 1;
+            }
+        }
+        assert_eq!(admitted, fresh.capacity_frames() - 1);
+        assert!(fresh.contains(live_key), "warming must never evict live pages");
+        assert_eq!(fresh.stats().evictions, 0);
     }
 }

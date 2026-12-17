@@ -303,6 +303,12 @@ pub trait PageStore: Send + Sync {
     fn backing_path(&self) -> Option<&std::path::Path> {
         None
     }
+
+    /// Optional `(dev, ino)` file identity obtained directly from the live open database file
+    /// descriptor (`fstat`), immune to working-directory changes and symlink retargeting.
+    fn backing_file_id(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 // ============================================================================

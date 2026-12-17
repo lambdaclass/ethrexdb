@@ -2231,6 +2231,11 @@ impl PageStore for IoUringDirectStore {
     fn backing_path(&self) -> Option<&Path> {
         Some(&self.path)
     }
+
+    fn backing_file_id(&self) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        self.file.metadata().ok().map(|m| (m.dev(), m.ino()))
+    }
 }
 
 /// Clear only the single lowest CPU ID present in `set` when at least 2 CPUs are set.

@@ -596,4 +596,16 @@ impl PageStore for PosixFileStore {
     fn backing_path(&self) -> Option<&Path> {
         Some(&self.path)
     }
+
+    fn backing_file_id(&self) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.file.metadata().ok().map(|m| (m.dev(), m.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
 }

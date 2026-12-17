@@ -8,7 +8,7 @@ EthrexDB is a Rust database for [Ethrex](https://github.com/lambdaclass/ethrex).
 
 On a Mainnet snapshot with 435.64 million accounts and 1.703 billion storage slots, EthrexDB cut the disk space used for live state by **68.5%**, from **470.11 GiB** with Ethrex's RocksDB backend to **148.29 GiB**. In a replay of 128 blocks, **every state root and block hash matched**. The biggest latency gains came on the slowest blocks.
 
-[Mainnet results](#mainnet-results) · [Try it locally](#try-it-locally) · [Architecture](./ARCHITECTURE.md) · [Verification](./soundness/verification.md) · [Roadmap](./ROADMAP.md)
+[Mainnet results](#mainnet-results) · [Engine Benchmarks](https://lambdaclass.github.io/ethrexdb/) · [Try it locally](#try-it-locally) · [Architecture](./ARCHITECTURE.md) · [Verification](./soundness/verification.md) · [Roadmap](./ROADMAP.md)
 
 ## Why build a database for Ethereum?
 
@@ -26,7 +26,7 @@ Imagine a contract with a million storage slots. A block changes three of them. 
 | [libmdbx](https://github.com/erthink/libmdbx) | Ordered key-value tables in a memory-mapped B+ tree | The client defines the Ethereum schema and how to update the trie. |
 | EthrexDB | Ethereum accounts, slots and trie summaries in copy-on-write trees, plus bytecode in a separate file | The client executes transactions and submits block changes. EthrexDB computes the root and serves state proofs. |
 
-EthrexDB handles live state and recent reorganizations. In [Ethrex's hybrid backend](./ROADMAP.md), RocksDB still holds block history, receipts and canonical chain metadata. We benchmarked the two Ethrex backends. The libmdbx comparison covers design only.
+EthrexDB handles live state and recent reorganizations. In [Ethrex's hybrid backend](./ROADMAP.md), RocksDB still holds block history, receipts and canonical chain metadata. See the standalone [comparison benchmark suite](./benchmarks/README.md) and the [GitHub Pages benchmark report](https://lambdaclass.github.io/ethrexdb/) (source in [`docs/benchmarks/`](./docs/benchmarks/)) for reproducible single-machine comparisons across EthrexDB v6, RocksDB, MDBX (`signet-libmdbx`, a fork of `reth-libmdbx`), and `redb`, keeping authenticated Ethereum MPT state separate from raw unauthenticated KV.
 
 ## Mainnet results
 

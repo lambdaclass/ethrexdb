@@ -1,0 +1,1220 @@
+{
+  "generated_at_utc": "2026-12-17T19:55:00Z",
+  "suite_a": {
+    "schema_version": 2,
+    "ethrexdb_commit": "a3a01fc",
+    "hardware": {
+      "hostname": "concrete-ci-2",
+      "cpu_model": "AMD Ryzen 9 7950X3D 16-Core Processor",
+      "logical_cpus": 30,
+      "total_ram_gib": 125.0,
+      "kernel": "7.2.11-arch1-1",
+      "arch": "x86_64"
+    },
+    "config": {
+      "warm_cache_mib": 256,
+      "cold_cache_mib": 16,
+      "sflt_budget_mib": 32,
+      "warm_ops": 250000,
+      "os_ops": 100000,
+      "cold_ops": 10000,
+      "miss_warm_ops": 100000,
+      "miss_cold_ops": 10000,
+      "batch_count": 250,
+      "batch_size": 64,
+      "commit_blocks": 100,
+      "commit_slots_per_block": 500,
+      "commit_accounts_per_block": 100,
+      "zipf_exponent": 1.05,
+      "zipf_method": "Exact H\u00f6rmann-Derflinger discrete Zipf(1.05) over full 0..N universe with coprime modular permutation across contracts",
+      "bulk_load_input_method": "Pre-generated sorted binary fixture warmed in OS page cache before timing (zero synthetic hashing/sorting inside engine timers)",
+      "cold_eviction_method": "Fail-closed posix_fadvise(POSIX_FADV_DONTNEED) + mincore(2) residency check; EthrexDB direct uses Linux io_uring O_DIRECT",
+      "max_cold_residency_pct": 1.0,
+      "isolation_method": "Separate fresh subprocess per engine and per phase for exact /proc/self/status VmHWM and /proc/self/io write_bytes",
+      "parity_method": "Full-byte streaming Keccak-256 computed outside timed read loops over every storage byte (32B) and every comparable account byte (72B) plus exact hit/miss counts across >= 2 distinct engines; every engine reopened after 100 durable block commits to verify final values of all touched accounts and slots"
+    },
+    "dataset": {
+      "seed_hex": "0xe74edb0620260001",
+      "num_accounts": 400000,
+      "num_slots": 8000000,
+      "mega_contracts": 100,
+      "mega_slots_each": 20000,
+      "medium_contracts": 2000,
+      "medium_slots_each": 2000,
+      "small_contracts": 100000,
+      "small_slots_each": 20,
+      "logical_account_bytes": 54400000,
+      "logical_storage_bytes": 768000000,
+      "logical_total_bytes": 822400000,
+      "dataset_keccak256_prefix": "0x14cc9016d9fe2f0d"
+    },
+    "parity_verified": true,
+    "engines": [
+      {
+        "metadata": {
+          "id": "ethrexdb-v6-direct",
+          "display_name": "EthrexDB v6 (io_uring O_DIRECT)",
+          "semantic_tier": "authenticated_mpt",
+          "computes_state_root": true,
+          "language": "Rust",
+          "storage_model": "CoW 4 KiB pages + inline Ethereum MPT + .lidx + .sflt Ribbon",
+          "tuning_notes": "256 MiB warm budget (192 MiB S3-FIFO + 64 MiB HotRowCache), 16 MiB cold data cache + pin_upper_branches + resident .lidx/.sflt sidecars + IoUringDirectStore (O_DIRECT, QD=256, 4 workers) + multi_get_storage_direct"
+        },
+        "load": {
+          "bulk_load_ms": 786.68,
+          "sidecars_ms": 233.27,
+          "total_load_ms": 1019.95,
+          "keys_per_sec": 8235721.9,
+          "disk_bytes": 611516733,
+          "disk_allocated_bytes": 617000960,
+          "data_file_bytes": 598503424,
+          "sidecar_bytes": 13013309,
+          "bytes_per_key": 72.8,
+          "allocated_bytes_per_key": 73.45,
+          "peak_rss_mib": 224.43,
+          "os_write_bytes": 611520512,
+          "write_amplification": 0.74,
+          "state_root": "0xece078c53507b588837459c535cbe0a2bf76b0f731b6ed49ded6bd55efc39569",
+          "self_verified_inline_merkle": true
+        },
+        "reads": {
+          "warm_zipf_storage": {
+            "ops": 250000,
+            "total_ms": 4279.487,
+            "ops_per_sec": 58418.2,
+            "mean_us": 17.076,
+            "p50_us": 0.28,
+            "p95_us": 82.555,
+            "p99_us": 84.82,
+            "checksum_keccak256": "0xb666c3802969d496dff1b655ee431a2b87fddc9e6289f628334871e29ade0a44",
+            "hits": 250000,
+            "misses": 0,
+            "peak_rss_mib": 288.26,
+            "resident_pct_after_evict": null
+          },
+          "warm_zipf_accounts": {
+            "ops": 62500,
+            "total_ms": 884.987,
+            "ops_per_sec": 70622.5,
+            "mean_us": 14.11,
+            "p50_us": 0.11,
+            "p95_us": 82.685,
+            "p99_us": 85.08,
+            "checksum_keccak256": "0x452aa34eb3674f6e8449dab86056c92237a096e670b19c628d56cd5dd22d3f6b",
+            "hits": 62500,
+            "misses": 0,
+            "peak_rss_mib": 153.91,
+            "resident_pct_after_evict": null
+          },
+          "os_uniform_storage": {
+            "ops": 100000,
+            "total_ms": 7420.2,
+            "ops_per_sec": 13476.7,
+            "mean_us": 74.115,
+            "p50_us": 72.447,
+            "p95_us": 83.387,
+            "p99_us": 87.455,
+            "checksum_keccak256": "0x119ea11414b8128bed7def685e81c5d516915a6fb012065af1186e523506d96c",
+            "hits": 100000,
+            "misses": 0,
+            "peak_rss_mib": 92.42,
+            "resident_pct_after_evict": null
+          },
+          "cold_uniform_storage": {
+            "ops": 10000,
+            "total_ms": 754.96,
+            "ops_per_sec": 13245.7,
+            "mean_us": 75.408,
+            "p50_us": 74.3,
+            "p95_us": 86.753,
+            "p99_us": 90.119,
+            "checksum_keccak256": "0xb9e5e4c033148dc8006c873837ef3d6d7a28c570d266d79f2f96bac71bc8f059",
+            "hits": 10000,
+            "misses": 0,
+            "peak_rss_mib": 87.27,
+            "resident_pct_after_evict": 0.0
+          },
+          "cold_batch_storage": {
+            "batches": 250,
+            "batch_size": 64,
+            "total_keys": 16000,
+            "total_ms": 96.315,
+            "ops_per_sec": 166121.4,
+            "amortized_us_per_key": 6.02,
+            "mean_batch_ms": 0.384,
+            "p50_batch_ms": 0.37,
+            "p95_batch_ms": 0.524,
+            "p99_batch_ms": 0.57,
+            "checksum_keccak256": "0xb3a9dc2922f571bbeba40c126fe12080effbfcfb9743be7a19fd13e8fdbe1090",
+            "hits": 16000,
+            "misses": 0,
+            "peak_rss_mib": 87.02,
+            "resident_pct_after_evict": 0.0
+          },
+          "warm_missing_storage": {
+            "ops": 100000,
+            "total_ms": 35.059,
+            "ops_per_sec": 2852331.8,
+            "mean_us": 0.324,
+            "p50_us": 0.07,
+            "p95_us": 0.281,
+            "p99_us": 0.45,
+            "checksum_keccak256": "0xc08a923a3dac8da787862e88b6563a24d51b3cf99d3d605cc0ef58422aee8d46",
+            "hits": 0,
+            "misses": 100000,
+            "peak_rss_mib": 77.14,
+            "resident_pct_after_evict": null
+          },
+          "cold_missing_storage": {
+            "ops": 10000,
+            "total_ms": 3.694,
+            "ops_per_sec": 2706770.2,
+            "mean_us": 0.34,
+            "p50_us": 0.06,
+            "p95_us": 0.071,
+            "p99_us": 0.1,
+            "checksum_keccak256": "0xd2c681514811f507cff0f9e11a0cdcd7fd9dc8f94394513ac958c5b91c1a40f1",
+            "hits": 0,
+            "misses": 10000,
+            "peak_rss_mib": 73.16,
+            "resident_pct_after_evict": 0.0
+          }
+        },
+        "writes": {
+          "blocks": 100,
+          "account_updates": 7786,
+          "slot_puts": 41799,
+          "slot_deletes": 4500,
+          "total_mutations": 54085,
+          "logical_bytes": 5359600,
+          "total_ms": 3135.4,
+          "blocks_per_sec": 31.89,
+          "mutations_per_sec": 17249.8,
+          "mean_block_ms": 31.354,
+          "p50_block_ms": 31.44,
+          "p95_block_ms": 39.04,
+          "p99_block_ms": 41.36,
+          "os_write_bytes": 661254144,
+          "write_amplification": 123.38,
+          "disk_bytes_after": 643817789,
+          "disk_allocated_bytes_after": 650555392,
+          "peak_rss_mib": 350.36,
+          "post_write_reopen_verified": true,
+          "final_state_root": "0xd6a91000708091be046fe14667d1f82d6af25d89c2b3b4dc7443f7e8915506d6"
+        }
+      },
+      {
+        "metadata": {
+          "id": "ethrexdb-v6-buffered",
+          "display_name": "EthrexDB v6 (POSIX buffered)",
+          "semantic_tier": "authenticated_mpt",
+          "computes_state_root": true,
+          "language": "Rust",
+          "storage_model": "CoW 4 KiB pages + inline Ethereum MPT + .lidx + .sflt Ribbon",
+          "tuning_notes": "256 MiB warm budget (192 MiB S3-FIFO + 64 MiB HotRowCache), 16 MiB cold data cache + pin_upper_branches + resident .lidx/.sflt sidecars + PosixFileStore buffered I/O"
+        },
+        "load": {
+          "bulk_load_ms": 1233.36,
+          "sidecars_ms": 171.48,
+          "total_load_ms": 1404.84,
+          "keys_per_sec": 5979309.8,
+          "disk_bytes": 611516733,
+          "disk_allocated_bytes": 617000960,
+          "data_file_bytes": 598503424,
+          "sidecar_bytes": 13013309,
+          "bytes_per_key": 72.8,
+          "allocated_bytes_per_key": 73.45,
+          "peak_rss_mib": 194.33,
+          "os_write_bytes": 611520512,
+          "write_amplification": 0.74,
+          "state_root": "0xece078c53507b588837459c535cbe0a2bf76b0f731b6ed49ded6bd55efc39569",
+          "self_verified_inline_merkle": true
+        },
+        "reads": {
+          "warm_zipf_storage": {
+            "ops": 250000,
+            "total_ms": 277.983,
+            "ops_per_sec": 899336.7,
+            "mean_us": 1.074,
+            "p50_us": 0.17,
+            "p95_us": 3.777,
+            "p99_us": 5.761,
+            "checksum_keccak256": "0xb666c3802969d496dff1b655ee431a2b87fddc9e6289f628334871e29ade0a44",
+            "hits": 250000,
+            "misses": 0,
+            "peak_rss_mib": 284.13,
+            "resident_pct_after_evict": null
+          },
+          "warm_zipf_accounts": {
+            "ops": 62500,
+            "total_ms": 50.929,
+            "ops_per_sec": 1227209.4,
+            "mean_us": 0.772,
+            "p50_us": 0.081,
+            "p95_us": 3.356,
+            "p99_us": 5.51,
+            "checksum_keccak256": "0x452aa34eb3674f6e8449dab86056c92237a096e670b19c628d56cd5dd22d3f6b",
+            "hits": 62500,
+            "misses": 0,
+            "peak_rss_mib": 149.64,
+            "resident_pct_after_evict": null
+          },
+          "os_uniform_storage": {
+            "ops": 100000,
+            "total_ms": 225.431,
+            "ops_per_sec": 443595.5,
+            "mean_us": 2.162,
+            "p50_us": 1.984,
+            "p95_us": 3.547,
+            "p99_us": 6.022,
+            "checksum_keccak256": "0x119ea11414b8128bed7def685e81c5d516915a6fb012065af1186e523506d96c",
+            "hits": 100000,
+            "misses": 0,
+            "peak_rss_mib": 87.3,
+            "resident_pct_after_evict": null
+          },
+          "cold_uniform_storage": {
+            "ops": 10000,
+            "total_ms": 913.949,
+            "ops_per_sec": 10941.5,
+            "mean_us": 91.312,
+            "p50_us": 75.993,
+            "p95_us": 165.681,
+            "p99_us": 180.98,
+            "checksum_keccak256": "0xb9e5e4c033148dc8006c873837ef3d6d7a28c570d266d79f2f96bac71bc8f059",
+            "hits": 10000,
+            "misses": 0,
+            "peak_rss_mib": 80.02,
+            "resident_pct_after_evict": 0.0
+          },
+          "cold_batch_storage": {
+            "batches": 250,
+            "batch_size": 64,
+            "total_keys": 16000,
+            "total_ms": 145.571,
+            "ops_per_sec": 109912.4,
+            "amortized_us_per_key": 9.098,
+            "mean_batch_ms": 0.581,
+            "p50_batch_ms": 0.559,
+            "p95_batch_ms": 0.739,
+            "p99_batch_ms": 0.84,
+            "checksum_keccak256": "0xb3a9dc2922f571bbeba40c126fe12080effbfcfb9743be7a19fd13e8fdbe1090",
+            "hits": 16000,
+            "misses": 0,
+            "peak_rss_mib": 87.7,
+            "resident_pct_after_evict": 0.0
+          },
+          "warm_missing_storage": {
+            "ops": 100000,
+            "total_ms": 11.101,
+            "ops_per_sec": 9007871.3,
+            "mean_us": 0.085,
+            "p50_us": 0.06,
+            "p95_us": 0.151,
+            "p99_us": 0.351,
+            "checksum_keccak256": "0xc08a923a3dac8da787862e88b6563a24d51b3cf99d3d605cc0ef58422aee8d46",
+            "hits": 0,
+            "misses": 100000,
+            "peak_rss_mib": 71.81,
+            "resident_pct_after_evict": null
+          },
+          "cold_missing_storage": {
+            "ops": 10000,
+            "total_ms": 4.588,
+            "ops_per_sec": 2179395.2,
+            "mean_us": 0.429,
+            "p50_us": 0.06,
+            "p95_us": 0.13,
+            "p99_us": 0.18,
+            "checksum_keccak256": "0xd2c681514811f507cff0f9e11a0cdcd7fd9dc8f94394513ac958c5b91c1a40f1",
+            "hits": 0,
+            "misses": 10000,
+            "peak_rss_mib": 66.52,
+            "resident_pct_after_evict": 0.0
+          }
+        },
+        "writes": {
+          "blocks": 100,
+          "account_updates": 7786,
+          "slot_puts": 41799,
+          "slot_deletes": 4500,
+          "total_mutations": 54085,
+          "logical_bytes": 5359600,
+          "total_ms": 3135.92,
+          "blocks_per_sec": 31.89,
+          "mutations_per_sec": 17246.9,
+          "mean_block_ms": 31.359,
+          "p50_block_ms": 31.239,
+          "p95_block_ms": 33.965,
+          "p99_block_ms": 35.189,
+          "os_write_bytes": 695603200,
+          "write_amplification": 129.79,
+          "disk_bytes_after": 643817789,
+          "disk_allocated_bytes_after": 650555392,
+          "peak_rss_mib": 361.47,
+          "post_write_reopen_verified": true,
+          "final_state_root": "0xd6a91000708091be046fe14667d1f82d6af25d89c2b3b4dc7443f7e8915506d6"
+        }
+      },
+      {
+        "metadata": {
+          "id": "rocksdb",
+          "display_name": "RocksDB 0.24 (LZ4 + 10-bit Bloom)",
+          "semantic_tier": "raw_kv",
+          "computes_state_root": false,
+          "language": "C++",
+          "storage_model": "LSM-tree (unauthenticated flat KV; no MPT)",
+          "tuning_notes": "Separate accounts/storage CFs, LZ4 compression, 10-bit/key Bloom filter & SST index kept resident outside the 256 MiB warm / 16 MiB cold LRU data block cache (matching EthrexDB resident sidecars), get_pinned_cf + sorted batched_multi_get_cf, durable WAL sync per block"
+        },
+        "load": {
+          "bulk_load_ms": 1813.15,
+          "sidecars_ms": 0.0,
+          "total_load_ms": 1813.15,
+          "keys_per_sec": 4632832.9,
+          "disk_bytes": 540399032,
+          "disk_allocated_bytes": 540487680,
+          "data_file_bytes": 540399032,
+          "sidecar_bytes": 0,
+          "bytes_per_key": 64.33,
+          "allocated_bytes_per_key": 64.34,
+          "peak_rss_mib": 266.52,
+          "os_write_bytes": 540573696,
+          "write_amplification": 0.66,
+          "state_root": null,
+          "self_verified_inline_merkle": false
+        },
+        "reads": {
+          "warm_zipf_storage": {
+            "ops": 250000,
+            "total_ms": 453.188,
+            "ops_per_sec": 551647.9,
+            "mean_us": 1.733,
+            "p50_us": 1.022,
+            "p95_us": 4.168,
+            "p99_us": 5.541,
+            "checksum_keccak256": "0xb666c3802969d496dff1b655ee431a2b87fddc9e6289f628334871e29ade0a44",
+            "hits": 250000,
+            "misses": 0,
+            "peak_rss_mib": 333.53,
+            "resident_pct_after_evict": null
+          },
+          "warm_zipf_accounts": {
+            "ops": 62500,
+            "total_ms": 73.547,
+            "ops_per_sec": 849799.7,
+            "mean_us": 1.113,
+            "p50_us": 0.771,
+            "p95_us": 3.547,
+            "p99_us": 4.489,
+            "checksum_keccak256": "0x452aa34eb3674f6e8449dab86056c92237a096e670b19c628d56cd5dd22d3f6b",
+            "hits": 62500,
+            "misses": 0,
+            "peak_rss_mib": 116.35,
+            "resident_pct_after_evict": null
+          },
+          "os_uniform_storage": {
+            "ops": 100000,
+            "total_ms": 307.999,
+            "ops_per_sec": 324676.2,
+            "mean_us": 2.962,
+            "p50_us": 2.836,
+            "p95_us": 3.907,
+            "p99_us": 4.709,
+            "checksum_keccak256": "0x119ea11414b8128bed7def685e81c5d516915a6fb012065af1186e523506d96c",
+            "hits": 100000,
+            "misses": 0,
+            "peak_rss_mib": 91.1,
+            "resident_pct_after_evict": null
+          },
+          "cold_uniform_storage": {
+            "ops": 10000,
+            "total_ms": 771.413,
+            "ops_per_sec": 12963.2,
+            "mean_us": 77.038,
+            "p50_us": 77.796,
+            "p95_us": 88.616,
+            "p99_us": 91.943,
+            "checksum_keccak256": "0xb9e5e4c033148dc8006c873837ef3d6d7a28c570d266d79f2f96bac71bc8f059",
+            "hits": 10000,
+            "misses": 0,
+            "peak_rss_mib": 81.3,
+            "resident_pct_after_evict": 0.06
+          },
+          "cold_batch_storage": {
+            "batches": 250,
+            "batch_size": 64,
+            "total_keys": 16000,
+            "total_ms": 1185.822,
+            "ops_per_sec": 13492.8,
+            "amortized_us_per_key": 74.114,
+            "mean_batch_ms": 4.742,
+            "p50_batch_ms": 4.757,
+            "p95_batch_ms": 5.155,
+            "p99_batch_ms": 5.215,
+            "checksum_keccak256": "0xb3a9dc2922f571bbeba40c126fe12080effbfcfb9743be7a19fd13e8fdbe1090",
+            "hits": 16000,
+            "misses": 0,
+            "peak_rss_mib": 81.65,
+            "resident_pct_after_evict": 0.01
+          },
+          "warm_missing_storage": {
+            "ops": 100000,
+            "total_ms": 33.261,
+            "ops_per_sec": 3006485.5,
+            "mean_us": 0.288,
+            "p50_us": 0.241,
+            "p95_us": 0.351,
+            "p99_us": 0.721,
+            "checksum_keccak256": "0xc08a923a3dac8da787862e88b6563a24d51b3cf99d3d605cc0ef58422aee8d46",
+            "hits": 0,
+            "misses": 100000,
+            "peak_rss_mib": 76.65,
+            "resident_pct_after_evict": null
+          },
+          "cold_missing_storage": {
+            "ops": 10000,
+            "total_ms": 10.743,
+            "ops_per_sec": 930819.5,
+            "mean_us": 1.028,
+            "p50_us": 0.251,
+            "p95_us": 0.351,
+            "p99_us": 0.722,
+            "checksum_keccak256": "0xd2c681514811f507cff0f9e11a0cdcd7fd9dc8f94394513ac958c5b91c1a40f1",
+            "hits": 0,
+            "misses": 10000,
+            "peak_rss_mib": 66.07,
+            "resident_pct_after_evict": 0.02
+          }
+        },
+        "writes": {
+          "blocks": 100,
+          "account_updates": 7786,
+          "slot_puts": 41799,
+          "slot_deletes": 4500,
+          "total_mutations": 54085,
+          "logical_bytes": 5359600,
+          "total_ms": 49.6,
+          "blocks_per_sec": 2016.1,
+          "mutations_per_sec": 1090408.2,
+          "mean_block_ms": 0.496,
+          "p50_block_ms": 0.491,
+          "p95_block_ms": 0.551,
+          "p99_block_ms": 0.597,
+          "os_write_bytes": 8908800,
+          "write_amplification": 1.66,
+          "disk_bytes_after": 543708878,
+          "disk_allocated_bytes_after": 543813632,
+          "peak_rss_mib": 51.2,
+          "post_write_reopen_verified": true,
+          "final_state_root": null
+        }
+      },
+      {
+        "metadata": {
+          "id": "mdbx",
+          "display_name": "MDBX (signet-libmdbx 0.8.3)",
+          "semantic_tier": "raw_kv",
+          "computes_state_root": false,
+          "language": "C",
+          "storage_model": "Memory-mapped B+ tree (unauthenticated flat KV; no MPT)",
+          "tuning_notes": "signet-libmdbx (fork of reth-libmdbx), separate accounts/storage DBIs, sorted WriteFlags::APPEND bulk load, Cow<[u8]> account reads and [u8; 32] storage value reads, default durable sync (no NO_SYNC); relies on OS page cache via mmap"
+        },
+        "load": {
+          "bulk_load_ms": 2786.92,
+          "sidecars_ms": 0.0,
+          "total_load_ms": 2786.92,
+          "keys_per_sec": 3014081.3,
+          "disk_bytes": 1006632960,
+          "disk_allocated_bytes": 939950080,
+          "data_file_bytes": 1006632960,
+          "sidecar_bytes": 0,
+          "bytes_per_key": 119.84,
+          "allocated_bytes_per_key": 111.9,
+          "peak_rss_mib": 920.58,
+          "os_write_bytes": 939958272,
+          "write_amplification": 1.14,
+          "state_root": null,
+          "self_verified_inline_merkle": false
+        },
+        "reads": {
+          "warm_zipf_storage": {
+            "ops": 250000,
+            "total_ms": 115.757,
+            "ops_per_sec": 2159691.0,
+            "mean_us": 0.426,
+            "p50_us": 0.291,
+            "p95_us": 0.992,
+            "p99_us": 1.243,
+            "checksum_keccak256": "0xb666c3802969d496dff1b655ee431a2b87fddc9e6289f628334871e29ade0a44",
+            "hits": 250000,
+            "misses": 0,
+            "peak_rss_mib": 953.66,
+            "resident_pct_after_evict": null
+          },
+          "warm_zipf_accounts": {
+            "ops": 62500,
+            "total_ms": 18.297,
+            "ops_per_sec": 3415823.2,
+            "mean_us": 0.238,
+            "p50_us": 0.181,
+            "p95_us": 0.582,
+            "p99_us": 0.822,
+            "checksum_keccak256": "0x452aa34eb3674f6e8449dab86056c92237a096e670b19c628d56cd5dd22d3f6b",
+            "hits": 62500,
+            "misses": 0,
+            "peak_rss_mib": 843.99,
+            "resident_pct_after_evict": null
+          },
+          "os_uniform_storage": {
+            "ops": 100000,
+            "total_ms": 88.507,
+            "ops_per_sec": 1129855.8,
+            "mean_us": 0.848,
+            "p50_us": 0.711,
+            "p95_us": 1.222,
+            "p99_us": 3.216,
+            "checksum_keccak256": "0x119ea11414b8128bed7def685e81c5d516915a6fb012065af1186e523506d96c",
+            "hits": 100000,
+            "misses": 0,
+            "peak_rss_mib": 947.86,
+            "resident_pct_after_evict": null
+          },
+          "cold_uniform_storage": {
+            "ops": 10000,
+            "total_ms": 1003.344,
+            "ops_per_sec": 9966.7,
+            "mean_us": 100.237,
+            "p50_us": 82.145,
+            "p95_us": 164.059,
+            "p99_us": 174.017,
+            "checksum_keccak256": "0xb9e5e4c033148dc8006c873837ef3d6d7a28c570d266d79f2f96bac71bc8f059",
+            "hits": 10000,
+            "misses": 0,
+            "peak_rss_mib": 118.58,
+            "resident_pct_after_evict": 0.0
+          },
+          "cold_batch_storage": {
+            "batches": 250,
+            "batch_size": 64,
+            "total_keys": 16000,
+            "total_ms": 1439.765,
+            "ops_per_sec": 11112.9,
+            "amortized_us_per_key": 89.985,
+            "mean_batch_ms": 5.757,
+            "p50_batch_ms": 5.204,
+            "p95_batch_ms": 8.679,
+            "p99_batch_ms": 9.678,
+            "checksum_keccak256": "0xb3a9dc2922f571bbeba40c126fe12080effbfcfb9743be7a19fd13e8fdbe1090",
+            "hits": 16000,
+            "misses": 0,
+            "peak_rss_mib": 143.04,
+            "resident_pct_after_evict": 0.0
+          },
+          "warm_missing_storage": {
+            "ops": 100000,
+            "total_ms": 60.276,
+            "ops_per_sec": 1659021.8,
+            "mean_us": 0.565,
+            "p50_us": 0.25,
+            "p95_us": 3.135,
+            "p99_us": 6.672,
+            "checksum_keccak256": "0xc08a923a3dac8da787862e88b6563a24d51b3cf99d3d605cc0ef58422aee8d46",
+            "hits": 0,
+            "misses": 100000,
+            "peak_rss_mib": 518.69,
+            "resident_pct_after_evict": null
+          },
+          "cold_missing_storage": {
+            "ops": 10000,
+            "total_ms": 855.377,
+            "ops_per_sec": 11690.8,
+            "mean_us": 85.441,
+            "p50_us": 73.528,
+            "p95_us": 162.866,
+            "p99_us": 169.729,
+            "checksum_keccak256": "0xd2c681514811f507cff0f9e11a0cdcd7fd9dc8f94394513ac958c5b91c1a40f1",
+            "hits": 0,
+            "misses": 10000,
+            "peak_rss_mib": 109.38,
+            "resident_pct_after_evict": 0.0
+          }
+        },
+        "writes": {
+          "blocks": 100,
+          "account_updates": 7786,
+          "slot_puts": 41799,
+          "slot_deletes": 4500,
+          "total_mutations": 54085,
+          "logical_bytes": 5359600,
+          "total_ms": 1168.01,
+          "blocks_per_sec": 85.62,
+          "mutations_per_sec": 46305.4,
+          "mean_block_ms": 11.68,
+          "p50_block_ms": 8.927,
+          "p95_block_ms": 24.937,
+          "p99_block_ms": 41.189,
+          "os_write_bytes": 1557889024,
+          "write_amplification": 290.67,
+          "disk_bytes_after": 1006632960,
+          "disk_allocated_bytes_after": 971776000,
+          "peak_rss_mib": 422.99,
+          "post_write_reopen_verified": true,
+          "final_state_root": null
+        }
+      },
+      {
+        "metadata": {
+          "id": "redb",
+          "display_name": "redb 5.0.1",
+          "semantic_tier": "raw_kv",
+          "computes_state_root": false,
+          "language": "Rust",
+          "storage_model": "Pure-Rust CoW B-tree (unauthenticated flat KV; no MPT)",
+          "tuning_notes": "Separate accounts/storage tables, sorted single-txn bulk load + CompactionMode::Balanced, 256 MiB warm / 16 MiB cold cache, AccessGuard reads, Durability::Immediate per block"
+        },
+        "load": {
+          "bulk_load_ms": 11106.72,
+          "sidecars_ms": 0.0,
+          "total_load_ms": 11106.72,
+          "keys_per_sec": 756299.1,
+          "disk_bytes": 925110272,
+          "disk_allocated_bytes": 925097984,
+          "data_file_bytes": 925110272,
+          "sidecar_bytes": 0,
+          "bytes_per_key": 110.13,
+          "allocated_bytes_per_key": 110.13,
+          "peak_rss_mib": 310.91,
+          "os_write_bytes": 1429372928,
+          "write_amplification": 1.74,
+          "state_root": null,
+          "self_verified_inline_merkle": false
+        },
+        "reads": {
+          "warm_zipf_storage": {
+            "ops": 250000,
+            "total_ms": 296.517,
+            "ops_per_sec": 843122.2,
+            "mean_us": 1.12,
+            "p50_us": 0.521,
+            "p95_us": 3.056,
+            "p99_us": 4.238,
+            "checksum_keccak256": "0xb666c3802969d496dff1b655ee431a2b87fddc9e6289f628334871e29ade0a44",
+            "hits": 250000,
+            "misses": 0,
+            "peak_rss_mib": 323.49,
+            "resident_pct_after_evict": null
+          },
+          "warm_zipf_accounts": {
+            "ops": 62500,
+            "total_ms": 37.688,
+            "ops_per_sec": 1658349.5,
+            "mean_us": 0.533,
+            "p50_us": 0.29,
+            "p95_us": 2.255,
+            "p99_us": 2.985,
+            "checksum_keccak256": "0x452aa34eb3674f6e8449dab86056c92237a096e670b19c628d56cd5dd22d3f6b",
+            "hits": 62500,
+            "misses": 0,
+            "peak_rss_mib": 100.33,
+            "resident_pct_after_evict": null
+          },
+          "os_uniform_storage": {
+            "ops": 100000,
+            "total_ms": 198.244,
+            "ops_per_sec": 504429.2,
+            "mean_us": 1.94,
+            "p50_us": 1.934,
+            "p95_us": 2.785,
+            "p99_us": 4.869,
+            "checksum_keccak256": "0x119ea11414b8128bed7def685e81c5d516915a6fb012065af1186e523506d96c",
+            "hits": 100000,
+            "misses": 0,
+            "peak_rss_mib": 70.36,
+            "resident_pct_after_evict": null
+          },
+          "cold_uniform_storage": {
+            "ops": 10000,
+            "total_ms": 1134.091,
+            "ops_per_sec": 8817.6,
+            "mean_us": 113.307,
+            "p50_us": 85.932,
+            "p95_us": 165.871,
+            "p99_us": 226.887,
+            "checksum_keccak256": "0xb9e5e4c033148dc8006c873837ef3d6d7a28c570d266d79f2f96bac71bc8f059",
+            "hits": 10000,
+            "misses": 0,
+            "peak_rss_mib": 65.59,
+            "resident_pct_after_evict": 0.0
+          },
+          "cold_batch_storage": {
+            "batches": 250,
+            "batch_size": 64,
+            "total_keys": 16000,
+            "total_ms": 1620.446,
+            "ops_per_sec": 9873.8,
+            "amortized_us_per_key": 101.278,
+            "mean_batch_ms": 6.48,
+            "p50_batch_ms": 6.056,
+            "p95_batch_ms": 9.35,
+            "p99_batch_ms": 11.804,
+            "checksum_keccak256": "0xb3a9dc2922f571bbeba40c126fe12080effbfcfb9743be7a19fd13e8fdbe1090",
+            "hits": 16000,
+            "misses": 0,
+            "peak_rss_mib": 65.85,
+            "resident_pct_after_evict": 0.0
+          },
+          "warm_missing_storage": {
+            "ops": 100000,
+            "total_ms": 101.726,
+            "ops_per_sec": 983035.3,
+            "mean_us": 0.975,
+            "p50_us": 0.421,
+            "p95_us": 3.316,
+            "p99_us": 5.13,
+            "checksum_keccak256": "0xc08a923a3dac8da787862e88b6563a24d51b3cf99d3d605cc0ef58422aee8d46",
+            "hits": 0,
+            "misses": 100000,
+            "peak_rss_mib": 149.42,
+            "resident_pct_after_evict": null
+          },
+          "cold_missing_storage": {
+            "ops": 10000,
+            "total_ms": 917.291,
+            "ops_per_sec": 10901.7,
+            "mean_us": 91.657,
+            "p50_us": 76.654,
+            "p95_us": 163.857,
+            "p99_us": 226.436,
+            "checksum_keccak256": "0xd2c681514811f507cff0f9e11a0cdcd7fd9dc8f94394513ac958c5b91c1a40f1",
+            "hits": 0,
+            "misses": 10000,
+            "peak_rss_mib": 65.82,
+            "resident_pct_after_evict": 0.0
+          }
+        },
+        "writes": {
+          "blocks": 100,
+          "account_updates": 7786,
+          "slot_puts": 41799,
+          "slot_deletes": 4500,
+          "total_mutations": 54085,
+          "logical_bytes": 5359600,
+          "total_ms": 2052.08,
+          "blocks_per_sec": 48.73,
+          "mutations_per_sec": 26356.2,
+          "mean_block_ms": 20.521,
+          "p50_block_ms": 19.696,
+          "p95_block_ms": 27.207,
+          "p99_block_ms": 35.36,
+          "os_write_bytes": 415817728,
+          "write_amplification": 77.58,
+          "disk_bytes_after": 1850216448,
+          "disk_allocated_bytes_after": 951021568,
+          "peak_rss_mib": 131.27,
+          "post_write_reopen_verified": true,
+          "final_state_root": null
+        }
+      }
+    ]
+  },
+  "suite_b": {
+    "source_csv": "docs/merkle-drain.csv (series=release, 4 alternating pairs, 100 steady blocks after 28-block warmup)",
+    "snapshot": "496 GiB Ethereum Mainnet (435.64M accounts, 1.703B storage slots), blocks 26,539,878..=26,540,005",
+    "ethrexdb_profiles": [
+      {
+        "id": "ccd16",
+        "label": "16t Warm (ccd16)",
+        "n_rounds": 4,
+        "cache_mib": 4096,
+        "steady_ms": 12.21,
+        "exec_ms": 8.98,
+        "drain_ms": 2.72,
+        "p50_ms": 11.03,
+        "p95_ms": 22.72,
+        "p99_ms": 25.14,
+        "max_rss_mib": 4336.0,
+        "max_rss_gib": 4.23
+      },
+      {
+        "id": "mask6t",
+        "label": "6t Warm (mask6t)",
+        "n_rounds": 4,
+        "cache_mib": 4096,
+        "steady_ms": 20.55,
+        "exec_ms": 15.19,
+        "drain_ms": 4.76,
+        "p50_ms": 19.22,
+        "p95_ms": 36.99,
+        "p99_ms": 40.79,
+        "max_rss_mib": 4193.0,
+        "max_rss_gib": 4.09
+      },
+      {
+        "id": "cold_ccd16",
+        "label": "16t Cold NVMe",
+        "n_rounds": 4,
+        "cache_mib": 4096,
+        "steady_ms": 22.1,
+        "exec_ms": 16.02,
+        "drain_ms": 5.61,
+        "p50_ms": 18.07,
+        "p95_ms": 46.41,
+        "p99_ms": 53.09,
+        "max_rss_mib": 4382.0,
+        "max_rss_gib": 4.28
+      },
+      {
+        "id": "cold_mask6t",
+        "label": "6t Cold NVMe",
+        "n_rounds": 4,
+        "cache_mib": 4096,
+        "steady_ms": 32.32,
+        "exec_ms": 23.96,
+        "drain_ms": 7.86,
+        "p50_ms": 28.87,
+        "p95_ms": 61.61,
+        "p99_ms": 65.19,
+        "max_rss_mib": 4221.0,
+        "max_rss_gib": 4.12
+      }
+    ],
+    "paired_vs_rocksdb": [
+      {
+        "label": "16t Warm",
+        "ethrexdb_ms": 12.21,
+        "rocksdb_ms": 12.49,
+        "rocksdb_cache": "12 GiB"
+      },
+      {
+        "label": "6t Warm",
+        "ethrexdb_ms": 20.55,
+        "rocksdb_ms": 27.72,
+        "rocksdb_cache": "4 GiB"
+      },
+      {
+        "label": "16t Cold NVMe",
+        "ethrexdb_ms": 22.1,
+        "rocksdb_ms": 24.93,
+        "rocksdb_cache": "12 GiB"
+      },
+      {
+        "label": "6t Cold NVMe",
+        "ethrexdb_ms": 32.32,
+        "rocksdb_ms": 44.44,
+        "rocksdb_cache": "4 GiB"
+      }
+    ],
+    "table_rows": [
+      {
+        "profile": "16t Warm (ccd16)",
+        "engine_cache": "EthrexDB (4 GiB)",
+        "highlight": true,
+        "n_rounds": 4,
+        "cache_mib": 4096,
+        "steady_ms": 12.21,
+        "exec_ms": 8.98,
+        "drain_ms": 2.72,
+        "p50_ms": 11.03,
+        "p95_ms": 22.72,
+        "p99_ms": 25.14,
+        "max_rss_mib": 4336.0,
+        "max_rss_gib": 4.23
+      },
+      {
+        "profile": "16t Warm (ccd16)",
+        "engine_cache": "RocksDB (12 GiB)",
+        "highlight": false,
+        "n_rounds": 4,
+        "cache_mib": 12288,
+        "steady_ms": 12.49,
+        "exec_ms": 8.99,
+        "drain_ms": 2.14,
+        "p50_ms": 11.0,
+        "p95_ms": 23.39,
+        "p99_ms": 27.71,
+        "max_rss_mib": 10204.0,
+        "max_rss_gib": 9.97
+      },
+      {
+        "profile": "6t Warm (mask6t)",
+        "engine_cache": "EthrexDB (4 GiB)",
+        "highlight": true,
+        "n_rounds": 4,
+        "cache_mib": 4096,
+        "steady_ms": 20.55,
+        "exec_ms": 15.19,
+        "drain_ms": 4.76,
+        "p50_ms": 19.22,
+        "p95_ms": 36.99,
+        "p99_ms": 40.79,
+        "max_rss_mib": 4193.0,
+        "max_rss_gib": 4.09
+      },
+      {
+        "profile": "6t Warm (mask6t)",
+        "engine_cache": "RocksDB (4 GiB)",
+        "highlight": false,
+        "n_rounds": 4,
+        "cache_mib": 4096,
+        "steady_ms": 27.72,
+        "exec_ms": 21.89,
+        "drain_ms": 4.45,
+        "p50_ms": 25.67,
+        "p95_ms": 56.59,
+        "p99_ms": 85.79,
+        "max_rss_mib": 6195.0,
+        "max_rss_gib": 6.05
+      },
+      {
+        "profile": "16t Cold NVMe",
+        "engine_cache": "EthrexDB (4 GiB, O_DIRECT)",
+        "highlight": true,
+        "n_rounds": 4,
+        "cache_mib": 4096,
+        "steady_ms": 22.1,
+        "exec_ms": 16.02,
+        "drain_ms": 5.61,
+        "p50_ms": 18.07,
+        "p95_ms": 46.41,
+        "p99_ms": 53.09,
+        "max_rss_mib": 4382.0,
+        "max_rss_gib": 4.28
+      },
+      {
+        "profile": "16t Cold NVMe",
+        "engine_cache": "RocksDB (12 GiB)",
+        "highlight": false,
+        "n_rounds": 4,
+        "cache_mib": 12288,
+        "steady_ms": 24.93,
+        "exec_ms": 18.41,
+        "drain_ms": 4.77,
+        "p50_ms": 20.34,
+        "p95_ms": 49.6,
+        "p99_ms": 107.2,
+        "max_rss_mib": 10334.0,
+        "max_rss_gib": 10.09
+      },
+      {
+        "profile": "6t Cold NVMe",
+        "engine_cache": "EthrexDB (4 GiB, O_DIRECT)",
+        "highlight": true,
+        "n_rounds": 4,
+        "cache_mib": 4096,
+        "steady_ms": 32.32,
+        "exec_ms": 23.96,
+        "drain_ms": 7.86,
+        "p50_ms": 28.87,
+        "p95_ms": 61.61,
+        "p99_ms": 65.19,
+        "max_rss_mib": 4221.0,
+        "max_rss_gib": 4.12
+      },
+      {
+        "profile": "6t Cold NVMe",
+        "engine_cache": "RocksDB (4 GiB)",
+        "highlight": false,
+        "n_rounds": 4,
+        "cache_mib": 4096,
+        "steady_ms": 44.44,
+        "exec_ms": 33.2,
+        "drain_ms": 9.7,
+        "p50_ms": 40.32,
+        "p95_ms": 88.83,
+        "p99_ms": 111.91,
+        "max_rss_mib": 6205.0,
+        "max_rss_gib": 6.06
+      }
+    ],
+    "methodology_note": "Values aggregated directly from docs/merkle-drain.csv (release series, 4 alternating pairs on a shared host using 6 and 16 logical threads with SMT; see docs/merkle-drain.md). Earlier pre-on-demand comparisons where 12 GiB RocksDB beat warm EthrexDB by 5\u201312% while losing cold by 7\u201314% are documented separately in docs/rocksdb-replay.md."
+  },
+  "suite_c": {
+    "source_docs": "README.md (435.64M accounts / 1.703B slots live-state snapshot) and docs/merkle-drain.csv (release series peak RSS in GiB = MiB / 1024)",
+    "ethrexdb_live_state_gib": 148.29,
+    "rocksdb_live_state_gib": 470.11,
+    "disk_comparison": [
+      {
+        "label": "EthrexDB live state (.dat only)",
+        "gib": 148.29,
+        "highlight": true
+      },
+      {
+        "label": "Ethrex RocksDB live state (same snap)",
+        "gib": 470.11,
+        "highlight": false
+      }
+    ],
+    "ram_comparison": [
+      {
+        "label": "EthrexDB 6t Warm (4 GiB budget)",
+        "gib": 4.09,
+        "highlight": true
+      },
+      {
+        "label": "EthrexDB 6t Cold (4 GiB budget)",
+        "gib": 4.12,
+        "highlight": true
+      },
+      {
+        "label": "EthrexDB 16t Warm (4 GiB budget)",
+        "gib": 4.23,
+        "highlight": true
+      },
+      {
+        "label": "EthrexDB 16t Cold (4 GiB budget)",
+        "gib": 4.28,
+        "highlight": true
+      },
+      {
+        "label": "Ethrex RocksDB 6t Cold (4 GiB cache)",
+        "gib": 6.06,
+        "highlight": false
+      },
+      {
+        "label": "Ethrex RocksDB 16t Cold (12 GiB cache)",
+        "gib": 10.09,
+        "highlight": false
+      }
+    ],
+    "highlights": [
+      {
+        "title": "Mainnet Live-State Disk",
+        "value": "148.29 GiB",
+        "detail": "68.5% smaller than Ethrex RocksDB (470.11 GiB) on the same 435.64M-account / 1.703B-slot snapshot (README.md). Excludes the 401 MiB .lidx, optional filter, bytecode, and block history."
+      },
+      {
+        "title": "Bounded Replay Peak RSS",
+        "value": "4.09\u20134.28 GiB",
+        "detail": "Measured max process RSS (MiB / 1024) across all 4 paired release profiles in docs/merkle-drain.csv, vs 6.05\u201310.09 GiB on Ethrex RocksDB."
+      },
+      {
+        "title": "6t Cold Tail Latency (p99)",
+        "value": "65.19 ms",
+        "detail": "41.7% lower p99 than paired 4 GiB RocksDB (111.91 ms) on 6-thread cold Mainnet replay, and 53.09 ms vs 107.20 ms on 16-thread cold replay (docs/merkle-drain.csv)."
+      }
+    ]
+  },
+  "suite_d_fallback": {
+    "captured_at_utc": "2026-12-17T19:10:05Z",
+    "window_sec": 3600,
+    "clusters": {
+      "sigma": [
+        {
+          "client": "Nethermind",
+          "n": 182,
+          "mean_ms": 22.32,
+          "p50_ms": 17.0,
+          "p95_ms": 47.0
+        },
+        {
+          "client": "ethrex",
+          "n": 182,
+          "mean_ms": 22.74,
+          "p50_ms": 18.0,
+          "p95_ms": 50.0
+        },
+        {
+          "client": "Reth",
+          "n": 182,
+          "mean_ms": 24.68,
+          "p50_ms": 19.0,
+          "p95_ms": 58.0
+        },
+        {
+          "client": "Besu",
+          "n": 182,
+          "mean_ms": 46.22,
+          "p50_ms": 41.0,
+          "p95_ms": 91.0
+        },
+        {
+          "client": "go-ethereum",
+          "n": 182,
+          "mean_ms": 51.96,
+          "p50_ms": 44.0,
+          "p95_ms": 95.0
+        }
+      ],
+      "utility": [
+        {
+          "client": "Nethermind",
+          "n": 181,
+          "mean_ms": 14.2,
+          "p50_ms": 12.0,
+          "p95_ms": 27.0
+        },
+        {
+          "client": "ethrex",
+          "n": 182,
+          "mean_ms": 16.56,
+          "p50_ms": 14.0,
+          "p95_ms": 33.0
+        },
+        {
+          "client": "Reth",
+          "n": 181,
+          "mean_ms": 19.28,
+          "p50_ms": 16.0,
+          "p95_ms": 36.0
+        },
+        {
+          "client": "Besu",
+          "n": 182,
+          "mean_ms": 34.34,
+          "p50_ms": 29.0,
+          "p95_ms": 70.0
+        },
+        {
+          "client": "erigon",
+          "n": 182,
+          "mean_ms": 34.83,
+          "p50_ms": 33.0,
+          "p95_ms": 58.0
+        },
+        {
+          "client": "go-ethereum",
+          "n": 182,
+          "mean_ms": 45.82,
+          "p50_ms": 39.0,
+          "p95_ms": 78.0
+        }
+      ]
+    }
+  },
+  "suite_e": {
+    "tlc_generated_states": 23274552,
+    "tlc_distinct_states": 4495528,
+    "matrix": [
+      {
+        "title": "Lean 4 CoW Recovery Proof",
+        "stat": "Lean 4.32.1 \u00b7 0 Axioms",
+        "detail": "Proves active-root preservation across arbitrary writes outside protected pages, atomic publication, and safe post-barrier truncation (soundness/proofs/Checkpoint.lean)."
+      },
+      {
+        "title": "TLA+ TLC Exhaustive Model Checking",
+        "stat": "23,274,552 States",
+        "detail": "8 TLA+ specs / 10 CI-enforced configs (4,495,528 distinct states, 0 violations) covering double-root allocator, async checkpoints, .lidx, .sflt, CodeSlab, and M58 base-delta reorgs."
+      },
+      {
+        "title": "Planted-Bug Mutation Kills",
+        "stat": "13 / 13 Killed",
+        "detail": "9 real Java TLC mutation kills (5A\u20135I) plus 4 Rust planted-bug kills executed on every PR to verify invariants are never vacuous."
+      },
+      {
+        "title": "Async Swarm VOPR Soak",
+        "stat": "340 Runs / PR",
+        "detail": "240 runs across formats v1\u2013v6 (40 seeds \u00d7 80 steps) + 100 disjoint v6 runs (100 seeds \u00d7 80 steps) with deterministic storage faults, reorgs, and async checkpoints."
+      },
+      {
+        "title": "Live Trace TLA+ Refinement",
+        "stat": "25-Step Conformance",
+        "detail": "Replays live Rust execution observations against M58 TLA+ transition relations with TLC, plus negative mutation checks confirming altered traces fail."
+      },
+      {
+        "title": "Unsafe Policy & Crash Testing",
+        "stat": "#![deny(unsafe_code)]",
+        "detail": "Production crate root uses #![deny(unsafe_code)] with scoped #[allow(unsafe_code)] confined to Linux io_uring/OS I/O interop (zero new unsafe in root src/; isolated benchmarks/src/sys.rs uses scoped Linux syscall helpers); 48 crash histories across 64 checkpoints testing every 208-byte root-header prefix at one publication and selected prefixes at others (soundness/verification.md), plus Loom and SIGKILL tests."
+      }
+    ]
+  }
+}

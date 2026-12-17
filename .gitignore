@@ -1,4 +1,5 @@
 /target/
+/benchmarks/target/
 *.db
 *.db.*
 *.ethrexdb

@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `get_proof_v2` proves each distinct storage slot once and restores request order and duplicates. Slots under the same prefix of a split storage trie share anchor lookups, the leaf bucket scan and encoded branch nodes. Proof bytes are unchanged.
 - [Merkle replay](./docs/merkle-drain.md) compares the updated commit path with `8b5fddc` and RocksDB. Buffered sessions use read latency to skip redundant leaf prefetch and fetch v6 trie summaries on demand. Sessions index pinned summaries, sort references to slot writes and batch independent parent hashes in bounded scratch space.
 - A 1 GiB automatic cache budget now includes 48 MiB for storage buckets and 16 MiB for account buckets. The total configured budget stays the same.
 - Full verification schedules larger partitions first. Up to 24 workers scan disjoint account subtrees and four additional workers can hash one large contract when CPUs are available. Small storage groups and account prefixes use bounded batches, with an ordered streaming fallback for oversized inputs. Roots that can split a contract across subtrees retain ordered verification.

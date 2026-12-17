@@ -5912,6 +5912,18 @@ pub fn build_mpt_proof_with_level3_and_split_chain(
     out
 }
 
+/// Canonical RLP of the branch node whose 16 children sit at `child_depth`.
+fn branch_rlp_of(children: &[SubtreeSummary; 16], child_depth: usize) -> Vec<u8> {
+    let mut branch = InlineBranchNode::default();
+    for (i, ch) in children.iter().enumerate() {
+        branch.children[i] = ch.to_child_ref(child_depth);
+    }
+    encode_branch_rlp_vec(&branch.children)
+}
+
+/// Encoded split-chain branch nodes of one storage trie, keyed by the node's prefix.
+pub(crate) type SplitBranchRlps = HashMap<NibblePath, Vec<u8>, FastBuildHasher>;
+
 /// Build an on-demand Ethereum Yellow Paper MPT proof from root (`depth = 0`) down a recursive
 /// `SplitBranch16` inline-child chain (`D = 0..=5`, e.g., 10M-slot USDT/WETH mega-contract
 /// storage tries!) scanning ONLY the final unsplit leaf sub-bucket (`<= 20` slots = 1 single page!).
@@ -5924,10 +5936,36 @@ pub fn build_mpt_proof_with_split_chain(
     if split_chain.is_empty() && leaf_entries.is_empty() {
         return out;
     }
-    emit_split_chain_proof(split_chain, 0, 0, target, leaf_entries, true, &mut out);
+    emit_split_chain_proof(split_chain, 0, 0, target, leaf_entries, true, None, &mut out);
     out
 }
 
+/// [`build_mpt_proof_with_split_chain`] for many targets in one trie: each split-chain branch
+/// node is encoded once into `branch_rlps` and reused by later targets passing through it.
+pub(crate) fn build_mpt_proof_with_split_chain_shared(
+    split_chain: &[(usize, Arc<[SubtreeSummary; 16]>)],
+    target: &NibblePath,
+    leaf_entries: &[(NibblePath, Vec<u8>)],
+    branch_rlps: &mut SplitBranchRlps,
+) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if split_chain.is_empty() && leaf_entries.is_empty() {
+        return out;
+    }
+    emit_split_chain_proof(
+        split_chain,
+        0,
+        0,
+        target,
+        leaf_entries,
+        true,
+        Some(branch_rlps),
+        &mut out,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_split_chain_proof(
     split_chain: &[(usize, Arc<[SubtreeSummary; 16]>)],
     idx: usize,
@@ -5935,6 +5973,7 @@ fn emit_split_chain_proof(
     target: &NibblePath,
     leaf_entries: &[(NibblePath, Vec<u8>)],
     is_root: bool,
+    mut branch_rlps: Option<&mut SplitBranchRlps>,
     out: &mut Vec<Vec<u8>>,
 ) {
     if idx >= split_chain.len() {
@@ -5979,6 +6018,7 @@ fn emit_split_chain_proof(
                         target,
                         leaf_entries,
                         is_root,
+                        branch_rlps,
                         out,
                     );
                 }
@@ -6026,14 +6066,16 @@ fn emit_split_chain_proof(
     }
 
     let child_depth = cur_depth + 1;
-    let mut branch = InlineBranchNode::default();
-    for (i, ch) in children.iter().enumerate() {
-        branch.children[i] = ch.to_child_ref(child_depth);
-    }
-    let branch_rlp = encode_branch_rlp_vec(&branch.children);
-    let branch_ref = MptChildRef::from_node_rlp(&branch_rlp);
+    let branch_rlp = match branch_rlps.as_deref_mut() {
+        Some(cache) => cache
+            .entry(target.slice(0, cur_depth))
+            .or_insert_with(|| branch_rlp_of(children, child_depth))
+            .clone(),
+        None => branch_rlp_of(children, child_depth),
+    };
 
     if cur_depth > entry_depth {
+        let branch_ref = MptChildRef::from_node_rlp(&branch_rlp);
         let ext_rlp = encode_extension_rlp_vec(&target.slice(entry_depth, cur_depth), branch_ref);
         if is_root || ext_rlp.len() >= 32 {
             out.push(ext_rlp);
@@ -6062,6 +6104,7 @@ fn emit_split_chain_proof(
                 target,
                 leaf_entries,
                 false,
+                branch_rlps,
                 out,
             );
         }
@@ -6129,7 +6172,16 @@ fn emit_upper_proof(
             );
         } else if cur_depth == 2 && on_target_path {
             let start_depth = if is_root { 0 } else { cur_depth };
-            emit_split_chain_proof(split_chain, 0, start_depth, target, leaf_entries, is_root, out);
+            emit_split_chain_proof(
+                split_chain,
+                0,
+                start_depth,
+                target,
+                leaf_entries,
+                is_root,
+                None,
+                out,
+            );
         } else {
             let start_depth = if is_root { 0 } else { cur_depth };
             match &children[only_nib] {
@@ -6241,6 +6293,7 @@ fn emit_upper_proof(
                             target,
                             leaf_entries,
                             false,
+                            None,
                             out,
                         );
                     } else if branch_path.len() < 3 {
@@ -6299,7 +6352,7 @@ fn emit_upper_proof(
             SubtreeSummary::Empty => {}
         }
     } else {
-        emit_split_chain_proof(split_chain, 0, 3, target, leaf_entries, false, out);
+        emit_split_chain_proof(split_chain, 0, 3, target, leaf_entries, false, None, out);
     }
 }
 

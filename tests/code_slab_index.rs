@@ -139,4 +139,73 @@ fn bulk_load_saves_once_and_a_failed_load_stays_dirty() {
         3,
         "a failed bulk load must not leave the slab clean"
     );
+
+    // The failed load is rolled back whole: the next append lands where its records were.
+    assert!(!slab.contains(h5) && !slab.contains(h6));
+    let (h8, b8) = code(8);
+    assert!(slab.put(h8, &b8).unwrap());
+    slab.sync_and_save_index().unwrap();
+    assert_eq!(slab.scrub_all().unwrap().records_verified, 6);
+    drop(slab);
+
+    let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+    let stats = slab.stats();
+    assert!(!stats.recovered_from_scan);
+    assert_eq!(stats.num_codes, 6);
+    for (h, bytes) in good.iter().chain([(h8, b8)].iter()) {
+        assert_eq!(slab.get(*h).unwrap().unwrap().as_ref(), bytes.as_slice());
+    }
+    assert!(slab.get(h5).unwrap().is_none());
+    assert_eq!(slab.scrub_all().unwrap().records_verified, 6);
+}
+
+#[test]
+fn sync_trims_bytes_left_past_the_last_record() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("ethrexdb.code");
+    let codes: Vec<(H256, Vec<u8>)> = (0..2).map(code).collect();
+    {
+        let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+        assert!(slab.put(codes[0].0, &codes[0].1).unwrap());
+        // What an append that failed part way through its record leaves behind.
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(&[0xCD; 57]).unwrap();
+        drop(f);
+
+        slab.sync_and_save_index().unwrap();
+        assert_eq!(slab.scrub_all().unwrap().records_verified, 1);
+        assert!(slab.put(codes[1].0, &codes[1].1).unwrap());
+        slab.sync_and_save_index().unwrap();
+        assert_eq!(slab.scrub_all().unwrap().records_verified, 2);
+    }
+
+    let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+    let stats = slab.stats();
+    assert!(!stats.recovered_from_scan);
+    assert_eq!(stats.truncated_tail_bytes, 0);
+    assert_eq!(stats.num_codes, 2);
+    for (h, bytes) in &codes {
+        assert_eq!(slab.get(*h).unwrap().unwrap().as_ref(), bytes.as_slice());
+    }
+    slab.scrub_all().unwrap();
+}
+
+#[test]
+fn sync_refuses_a_data_file_shorter_than_its_records() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("ethrexdb.code");
+    let (h, bytes) = code(1);
+    let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+    assert!(slab.put(h, &bytes).unwrap());
+    let full_len = std::fs::metadata(&path).unwrap().len();
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(full_len - 10)
+        .unwrap();
+
+    // Extending the file would put zeros under an indexed record.
+    assert!(slab.sync_and_save_index().is_err());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), full_len - 10);
 }

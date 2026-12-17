@@ -239,6 +239,31 @@ struct WriteState {
     dirty_since_index_save: bool,
 }
 
+impl WriteState {
+    /// Cut the data file back to `write_offset`, dropping whatever a failed append wrote past
+    /// it. A file shorter than `write_offset` is an error: extending it would put zeros under
+    /// indexed records.
+    fn trim_to_write_offset(&mut self) -> Result<()> {
+        let len = self
+            .file
+            .metadata()
+            .map_err(|e| DbError::Io(IoError::Os(e)))?
+            .len();
+        if len < self.write_offset {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "code slab file is {len} bytes, shorter than its write offset {}",
+                self.write_offset
+            ))));
+        }
+        if len > self.write_offset {
+            self.file
+                .set_len(self.write_offset)
+                .map_err(|e| DbError::Io(IoError::Os(e)))?;
+        }
+        Ok(())
+    }
+}
+
 /// Crash-safe, content-addressed append-only immutable bytecode sidecar (`ethrexdb.code`).
 pub struct CodeSlab {
     path: PathBuf,
@@ -744,12 +769,15 @@ impl CodeSlab {
             }
             let offset = ws.write_offset;
             ws.dirty_since_index_save = true;
-            ws.file
+            let appended = ws
+                .file
                 .seek(SeekFrom::Start(offset))
-                .map_err(|e| DbError::Io(IoError::Os(e)))?;
-            ws.file
-                .write_all(&rec_bytes)
-                .map_err(|e| DbError::Io(IoError::Os(e)))?;
+                .and_then(|_| ws.file.write_all(&rec_bytes));
+            if let Err(e) = appended {
+                // Best effort: if this fails as well, the next sync trims the file.
+                let _ = ws.trim_to_write_offset();
+                return Err(DbError::Io(IoError::Os(e)));
+            }
             ws.write_offset = offset + rec_bytes.len() as u64;
             let loc = CodeLoc {
                 offset,
@@ -843,12 +871,15 @@ impl CodeSlab {
             }
             let start_off = ws.write_offset;
             ws.dirty_since_index_save = true;
-            ws.file
+            let appended = ws
+                .file
                 .seek(SeekFrom::Start(start_off))
-                .map_err(|e| DbError::Io(IoError::Os(e)))?;
-            ws.file
-                .write_all(&staging)
-                .map_err(|e| DbError::Io(IoError::Os(e)))?;
+                .and_then(|_| ws.file.write_all(&staging));
+            if let Err(e) = appended {
+                // Best effort: if this fails as well, the next sync trims the file.
+                let _ = ws.trim_to_write_offset();
+                return Err(DbError::Io(IoError::Os(e)));
+            }
             ws.write_offset = cur_off;
             // Acquire touched shard write locks in strict ascending `0..CACHE_SHARDS` order so
             // all entries in `put_batch` become visible coherently with zero lock-order cycle!
@@ -899,7 +930,7 @@ impl CodeSlab {
             ))));
         }
         let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        // Early returns below may already have appended records and indexed them.
+        // Stays set if the load fails, so the next sync re-checks the file length.
         ws.dirty_since_index_save = true;
         let mut idx_guards: Vec<_> = self
             .index
@@ -907,12 +938,15 @@ impl CodeSlab {
             .map(|sh| sh.write().unwrap_or_else(|e| e.into_inner()))
             .collect();
         let start_off = ws.write_offset;
-        ws.file
-            .seek(SeekFrom::Start(start_off))
-            .map_err(|e| DbError::Io(IoError::Os(e)))?;
-        let mut cur_off = ws.write_offset;
-        let mut added = 0u64;
-        {
+        // Records are indexed as they are written, which also skips duplicates within `iter`.
+        // The index write locks are held until the load commits or rolls back, so no reader
+        // sees an entry whose bytes may not be in the file.
+        let mut added: Vec<H256> = Vec::new();
+        let appended = (|| -> Result<u64> {
+            ws.file
+                .seek(SeekFrom::Start(start_off))
+                .map_err(|e| DbError::Io(IoError::Os(e)))?;
+            let mut cur_off = start_off;
             let mut bw = BufWriter::with_capacity(1024 * 1024, &mut ws.file);
             let mut rec_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
             for item in iter {
@@ -945,10 +979,22 @@ impl CodeSlab {
                 };
                 cur_off += rec_buf.len() as u64;
                 idx_guards[s_idx].insert(h, loc);
-                added += 1;
+                added.push(h);
             }
             bw.flush().map_err(|e| DbError::Io(IoError::Os(e)))?;
-        }
+            Ok(cur_off)
+        })();
+        let cur_off = match appended {
+            Ok(end) => end,
+            Err(e) => {
+                for h in &added {
+                    idx_guards[Self::shard_idx(*h)].remove(h);
+                }
+                // Best effort: if this fails as well, the next sync trims the file.
+                let _ = ws.trim_to_write_offset();
+                return Err(e);
+            }
+        };
         ws.write_offset = cur_off;
         ws.file
             .sync_all()
@@ -958,7 +1004,7 @@ impl CodeSlab {
         save_index_file_sharded(&self.index_path, ws.write_offset, &shard_refs)?;
         self.index_saves.fetch_add(1, Ordering::Relaxed);
         ws.dirty_since_index_save = false;
-        self.puts.fetch_add(added, Ordering::Relaxed);
+        self.puts.fetch_add(added.len() as u64, Ordering::Relaxed);
         drop(idx_guards);
         drop(ws);
         Ok(self.stats())
@@ -976,6 +1022,8 @@ impl CodeSlab {
         if !ws.dirty_since_index_save && self.index_path.exists() {
             return Ok(());
         }
+        // The `.cidx` records `write_offset` as the data length, so the file must end there.
+        ws.trim_to_write_offset()?;
         ws.file
             .sync_all()
             .map_err(|e| DbError::Io(IoError::Os(e)))?;

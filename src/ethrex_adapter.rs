@@ -209,6 +209,18 @@ impl EthrexStateView {
         slab.get(code_hash)
     }
 
+    /// O(1) pure-RAM contract bytecode length lookup from the attached `ethrexdb.code` sidecar
+    /// index (returns `Some(0)` for `EMPTY_KECCAK_HASH`, `None` if unattached or absent).
+    #[inline]
+    pub fn get_code_len(&self, code_hash: H256) -> Option<u32> {
+        if code_hash == crate::key::EMPTY_KECCAK_HASH {
+            return Some(0);
+        }
+        let slab_slot = self.code_slab.as_ref()?;
+        let guard = slab_slot.load();
+        guard.as_deref()?.get_len(code_hash)
+    }
+
     /// Milestone 25: Zero-RLP direct typed account + bytecode lookup by pre-hashed `AccountHash`
     /// for direct LEVM execution (returns `Ok(Some((state, Some(Bytes::new()))))` for EOAs without
     /// touching `CodeSlab`, or fetches contract bytecode zero-copy from the attached `CodeSlab`!).
@@ -796,6 +808,17 @@ impl EthrexStateStore {
             return Ok(None);
         };
         slab.get(code_hash)
+    }
+
+    /// O(1) pure-RAM contract bytecode length lookup from the attached `ethrexdb.code` sidecar
+    /// index (returns `Some(0)` for `EMPTY_KECCAK_HASH`, `None` if unattached or absent).
+    #[inline]
+    pub fn get_code_len(&self, code_hash: H256) -> Option<u32> {
+        if code_hash == crate::key::EMPTY_KECCAK_HASH {
+            return Some(0);
+        }
+        let guard = self.code_slab.load();
+        guard.as_deref()?.get_len(code_hash)
     }
 
     /// Batched bytecode read from the attached `ethrexdb.code` sidecar (deduplicated + parallel

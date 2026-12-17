@@ -357,6 +357,13 @@ pub enum PageError {
     Key(#[from] KeyError),
 }
 
+/// Fast word-wide all-zero check for unused page padding (`lo..hi`).
+#[inline]
+fn is_all_zero_fast(bytes: &[u8]) -> bool {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    chunks.iter().all(|c| u64::from_ne_bytes(*c) == 0) && rem.iter().all(|&b| b == 0)
+}
+
 /// Compute CRC32C over a 4,096-byte page with bytes `[crc_offset..crc_offset+4]` treated as zero.
 pub fn page_crc32c(buf: &[u8; PAGE_SIZE], crc_offset: usize) -> u32 {
     let mut crc = crc32c::crc32c(&buf[..crc_offset]);
@@ -3433,10 +3440,7 @@ impl<'a> KvPageView<'a> {
                 expected_lo,
             });
         }
-        if b[header.lo as usize..header.hi as usize]
-            .iter()
-            .any(|&x| x != 0)
-        {
+        if !is_all_zero_fast(&b[header.lo as usize..header.hi as usize]) {
             return Err(PageError::NonZeroPadding);
         }
 
@@ -3714,10 +3718,7 @@ impl<'a> KvPageView<'a> {
             });
         }
 
-        if b[header.lo as usize..header.hi as usize]
-            .iter()
-            .any(|&x| x != 0)
-        {
+        if !is_all_zero_fast(&b[header.lo as usize..header.hi as usize]) {
             return Err(PageError::NonZeroPadding);
         }
 

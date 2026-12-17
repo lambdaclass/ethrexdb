@@ -850,6 +850,315 @@ where
     })
 }
 
+/// Zero-allocation single-key point lookup accelerated by an optional lock-free
+/// [`PrefixJumpTable`], releasing all cache shard read locks and TLS borrows BEFORE invoking
+/// `on_leaf` so externally supplied callbacks may safely re-enter the database or clear cache
+/// without deadlocking.
+pub fn point_get_with_jump_unlocked<R, F>(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    key: &DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    jump_table: Option<&PrefixJumpTable>,
+    on_leaf: F,
+) -> Result<R, TreeError>
+where
+    F: FnOnce(Option<&[u8]>) -> R,
+{
+    let ctx = &TreeReadCtx::new(physical_root, max_next_id, store, cache, jump_table, None);
+    let (mut cur_ref, mut expected_level) = ctx.start_for_key(key);
+    let upper_guard = if expected_level != Some(0) {
+        Some(cache.load_upper_pin_snapshot())
+    } else {
+        None
+    };
+    let upper_snap = upper_guard.as_ref().and_then(|g| g.as_deref());
+
+    let leaf_opt: Option<(PageRef, Arc<AlignedPage>)> = loop {
+        let ckey = cache_key(ctx.instance_id, cur_ref);
+        if expected_level == Some(0) {
+            if let Some(page) = cache.get(ckey) {
+                break Some((cur_ref, page));
+            }
+            let batch = store.read_pages(&[cur_ref.id]).map_err(TreeError::Io)?;
+            let page = take_single_outcome(batch, cur_ref.id)?;
+            let view = KvPageView::decode(&page, Some(cur_ref), None, Some(max_next_id))
+                .map_err(TreeError::Page)?;
+            if !view.is_leaf() {
+                return Err(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Data,
+                    actual: view.header.kind,
+                }));
+            }
+            cache.insert_arc(ckey, Arc::clone(&page), 0);
+            break Some((cur_ref, page));
+        }
+
+        if expected_level.is_none() {
+            if let Some(page) = cache.get(ckey) {
+                let mut on_l = Some(|view_opt: Option<&KvPageView<'_>>| view_opt.map(|_| cur_ref));
+                match step_key_cached(&page, None, cur_ref, None, key, &mut on_l)? {
+                    KeyStep::Branch(next_ref, next_lvl) => {
+                        cur_ref = next_ref;
+                        expected_level = Some(next_lvl);
+                        continue;
+                    }
+                    KeyStep::Leaf(None) => break None,
+                    KeyStep::Leaf(Some(lref)) => break Some((lref, page)),
+                }
+            }
+        } else {
+            let cached =
+                probe_upper_or_cache(cache, upper_snap, ckey, expected_level, |page, pb| {
+                    let mut on_l =
+                        Some(|view_opt: Option<&KvPageView<'_>>| view_opt.map(|_| cur_ref));
+                    step_key_cached(page, pb, cur_ref, expected_level, key, &mut on_l)
+                });
+            match cached {
+                Some(Ok(KeyStep::Branch(next_ref, next_lvl))) => {
+                    cur_ref = next_ref;
+                    expected_level = Some(next_lvl);
+                    continue;
+                }
+                Some(Ok(KeyStep::Leaf(None))) => break None,
+                Some(Ok(KeyStep::Leaf(Some(lref)))) => {
+                    if let Some(page) = cache.get(cache_key(ctx.instance_id, lref)) {
+                        break Some((lref, page));
+                    }
+                    cur_ref = lref;
+                    expected_level = Some(0);
+                    continue;
+                }
+                Some(Err(err)) => return Err(err),
+                None => {}
+            }
+        }
+
+        let batch = store.read_pages(&[cur_ref.id]).map_err(TreeError::Io)?;
+        let page = take_single_outcome(batch, cur_ref.id)?;
+        let mut on_l = Some(|view_opt: Option<&KvPageView<'_>>| view_opt.map(|_| cur_ref));
+        match step_key_cold(&page, cur_ref, expected_level, max_next_id, key, &mut on_l)? {
+            ColdKeyStep::Branch {
+                next_ref,
+                next_lvl,
+                page_lvl,
+            } => {
+                cache.insert_arc(ckey, page, page_lvl);
+                cur_ref = next_ref;
+                expected_level = Some(next_lvl);
+            }
+            ColdKeyStep::EmptyFanOut { page_lvl } => {
+                cache.insert_arc(ckey, page, page_lvl);
+                break None;
+            }
+            ColdKeyStep::DataLeaf { out } => {
+                let lref = out.unwrap_or(cur_ref);
+                cache.insert_arc(ckey, Arc::clone(&page), 0);
+                break Some((lref, page));
+            }
+        }
+    };
+    drop(upper_guard);
+    match leaf_opt {
+        Some((lref, page)) => {
+            let view = KvPageView::from_verified_cached_checked(&page, lref)
+                .map_err(TreeError::Page)?;
+            if !view.is_leaf() {
+                return Err(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Data,
+                    actual: view.header.kind,
+                }));
+            }
+            Ok(view.get_with(key, on_leaf))
+        }
+        None => Ok(on_leaf(None)),
+    }
+}
+
+#[inline]
+fn take_single_outcome(
+    mut batch: crate::io::ReadBatch,
+    page_id: PageId,
+) -> Result<Arc<AlignedPage>, TreeError> {
+    if batch.outcomes.len() != 1 {
+        return Err(TreeError::Io(IoError::UnexpectedEof { page_id, got: 0 }));
+    }
+    batch.outcomes.pop().unwrap().map_err(TreeError::Io)
+}
+
+const TLS_LEAF_SLOTS: usize = 4;
+
+struct TlsLeafEntry {
+    instance_id: u64,
+    cache_gen: u64,
+    page_id: PageId,
+    birth_generation: u64,
+    page: AlignedPage,
+}
+
+impl TlsLeafEntry {
+    fn empty() -> Self {
+        Self {
+            instance_id: 0,
+            cache_gen: 0,
+            page_id: 0,
+            birth_generation: 0,
+            page: AlignedPage::zeroed(),
+        }
+    }
+}
+
+struct TlsLeafCache {
+    slots: [TlsLeafEntry; TLS_LEAF_SLOTS],
+    next_evict: usize,
+}
+
+impl TlsLeafCache {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| TlsLeafEntry::empty()),
+            next_evict: 0,
+        }
+    }
+
+    #[inline]
+    fn find(&self, instance_id: u64, cache_gen: u64, lref: PageRef) -> Option<usize> {
+        for (i, s) in self.slots.iter().enumerate() {
+            if s.cache_gen == cache_gen
+                && s.page_id == lref.id
+                && s.birth_generation == lref.birth_generation
+                && s.instance_id == instance_id
+            {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn alloc_victim(&mut self) -> usize {
+        let idx = self.next_evict;
+        self.next_evict = (idx + 1) & (TLS_LEAF_SLOTS - 1);
+        // Invalidate BEFORE overwriting `page` so any I/O error, decode error, or unwind
+        // never leaves stale metadata pointing at partially overwritten bytes.
+        self.slots[idx].cache_gen = 0;
+        idx
+    }
+}
+
+thread_local! {
+    /// 4-slot L1-hot per-thread cache (`16 KiB`/thread) of fully `KvPageView::decode`-verified
+    /// `L0` leaf pages for buffered single-key point reads. Keyed by `(instance_id, cache_gen,
+    /// page_id, birth_generation)` where `cache_gen` is process-global unique per `S3FifoPageCache`
+    /// incarnation and advances on every `clear()`.
+    static TLS_LEAF_CACHE: std::cell::RefCell<TlsLeafCache> =
+        std::cell::RefCell::new(TlsLeafCache::new());
+}
+
+enum TlsLeafReadOutcome<R> {
+    Done(Result<R, TreeError>),
+    /// Shared `S3FifoPageCache` was already probed and missed, but the TLS cell was re-entrantly
+    /// borrowed; caller should proceed directly to disk read without double-probing the cache.
+    FallbackAfterCacheMiss,
+}
+
+/// Zero-allocation buffered `L0` leaf read + full `KvPageView::decode` path backed by the 4-slot
+/// TLS leaf cache and shared `S3FifoPageCache`.
+fn read_buffered_leaf_via_tls<R, F>(
+    ctx: &TreeReadCtx<'_>,
+    lref: PageRef,
+    on_view: F,
+) -> TlsLeafReadOutcome<R>
+where
+    F: FnOnce(&KvPageView<'_>) -> R,
+{
+    let cache_enabled = ctx.cache.capacity_frames() > 0;
+    let cgen = ctx.cache.cache_gen();
+    let ckey = ctx.ckey(lref);
+    let mut on_view = Some(on_view);
+
+    // Step 1: 4-slot L1-hot TLS hit (`~15 ns`, zero locks, zero syscalls, zero CRC).
+    if cache_enabled {
+        let tls_hit: Option<Result<R, TreeError>> = TLS_LEAF_CACHE.with(|cell| {
+            let Ok(tls) = cell.try_borrow() else {
+                return None;
+            };
+            let idx = tls.find(ctx.instance_id, cgen, lref)?;
+            let res = KvPageView::from_verified_cached_checked(&tls.slots[idx].page, lref)
+                .map_err(TreeError::Page)
+                .and_then(|view| {
+                    if !view.is_leaf() {
+                        return Err(TreeError::Page(PageError::UnexpectedKind {
+                            expected: PageKind::Data,
+                            actual: view.header.kind,
+                        }));
+                    }
+                    let f = on_view.take().expect("tls leaf callback unused");
+                    Ok(f(&view))
+                });
+            Some(res)
+        });
+        if let Some(res) = tls_hit {
+            ctx.cache.record_hit();
+            return TlsLeafReadOutcome::Done(res);
+        }
+    }
+
+    // Step 2: Shared `S3FifoPageCache` hit (`~60 ns`, zero syscalls, zero CRC).
+    if let Some(res) = ctx.cache.get_with(ckey, |page| {
+        KvPageView::from_verified_cached_checked(page, lref)
+            .map_err(TreeError::Page)
+            .and_then(|view| {
+                if !view.is_leaf() {
+                    return Err(TreeError::Page(PageError::UnexpectedKind {
+                        expected: PageKind::Data,
+                        actual: view.header.kind,
+                    }));
+                }
+                let f = on_view.take().expect("cache leaf callback unused");
+                Ok(f(&view))
+            })
+    }) {
+        return TlsLeafReadOutcome::Done(res);
+    }
+
+    // Step 3: Buffered single-page miss -> `read_page_into` directly into a TLS scratch slot
+    // (zero `ReadBatch` `Vec`, zero `Arc<AlignedPage::zeroed()>`, zero `memset(4096)`), full
+    // `KvPageView::decode`, populate TLS strictly on success when cache is enabled, and admit
+    // into `S3FifoPageCache` reusing pooled frames!
+    TLS_LEAF_CACHE.with(|cell| {
+        let Ok(mut tls) = cell.try_borrow_mut() else {
+            return TlsLeafReadOutcome::FallbackAfterCacheMiss;
+        };
+        let idx = tls.alloc_victim();
+        let slot = &mut tls.slots[idx];
+        if let Err(io_err) = ctx.store.read_page_into(lref.id, &mut slot.page) {
+            return TlsLeafReadOutcome::Done(Err(TreeError::Io(io_err)));
+        }
+        let view = match KvPageView::decode(&slot.page, Some(lref), None, Some(ctx.max_next_id)) {
+            Ok(v) => v,
+            Err(pe) => return TlsLeafReadOutcome::Done(Err(TreeError::Page(pe))),
+        };
+        if !view.is_leaf() {
+            return TlsLeafReadOutcome::Done(Err(TreeError::Page(PageError::UnexpectedKind {
+                expected: PageKind::Data,
+                actual: view.header.kind,
+            })));
+        }
+        let f = on_view.take().expect("cold tls leaf callback unused");
+        let out = f(&view);
+        if cache_enabled {
+            slot.instance_id = ctx.instance_id;
+            slot.cache_gen = cgen;
+            slot.page_id = lref.id;
+            slot.birth_generation = lref.birth_generation;
+            ctx.cache.insert(ckey, &slot.page, 0);
+        }
+        TlsLeafReadOutcome::Done(Ok(out))
+    })
+}
+
 enum LidxLeafProbe<R> {
     Resolved(R),
     Fallback,
@@ -1363,38 +1672,159 @@ where
     if let Some(expected_ref) = pld.lookup_live_key(key).filter(|r| r.id < ctx.max_next_id) {
         let ckey = ctx.ckey(expected_ref);
         let snapshot_gen = pld.bound_disk_gen();
-        let cached = ctx.cache.get_with(ckey, |page| {
-            match KvPageView::from_verified_cached_checked(page, expected_ref) {
-                Ok(view) => probe_lidx(&view, expected_ref, snapshot_gen, &mut cb),
-                Err(_) => LidxLeafProbe::Fallback,
-            }
-        });
-        match cached {
-            Some(LidxLeafProbe::Resolved(val)) => {
-                pld.dir.record_hit();
-                return Ok(val);
-            }
-            Some(LidxLeafProbe::Fallback) => {
-                pld.dir.record_fallback();
-            }
-            None => {
-                pld.dir.record_disk_read();
-                if let Ok(mut batch) = ctx.store.read_pages(&[expected_ref.id])
-                    && let Some(Ok(page)) = batch.outcomes.pop()
-                    && let Ok(view) =
-                        KvPageView::decode(&page, Some(expected_ref), None, Some(ctx.max_next_id))
-                {
-                    let probe = probe_lidx(&view, expected_ref, snapshot_gen, &mut cb);
-                    let is_leaf = view.is_leaf();
-                    if is_leaf {
-                        admit_leaf::<PIN_LEAVES>(ctx.cache, ckey, page);
-                    }
-                    if let LidxLeafProbe::Resolved(val) = probe {
+        if !PIN_LEAVES && !ctx.store.uses_direct_io() {
+            let cgen = ctx.cache.cache_gen();
+            let tls_probe = if cache_enabled {
+                TLS_LEAF_CACHE.with(|cell| {
+                    let Ok(tls) = cell.try_borrow() else {
+                        return None;
+                    };
+                    let idx = tls.find(ctx.instance_id, cgen, expected_ref)?;
+                    Some(
+                        match KvPageView::from_verified_cached_checked(
+                            &tls.slots[idx].page,
+                            expected_ref,
+                        ) {
+                            Ok(view) => probe_lidx(&view, expected_ref, snapshot_gen, &mut cb),
+                            Err(_) => LidxLeafProbe::Fallback,
+                        },
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some(probe) = tls_probe {
+                ctx.cache.record_hit();
+                match probe {
+                    LidxLeafProbe::Resolved(val) => {
                         pld.dir.record_hit();
                         return Ok(val);
                     }
+                    LidxLeafProbe::Fallback => {
+                        pld.dir.record_fallback();
+                    }
                 }
-                pld.dir.record_fallback();
+            } else {
+                let cached = ctx.cache.get_with(ckey, |page| {
+                    match KvPageView::from_verified_cached_checked(page, expected_ref) {
+                        Ok(view) => probe_lidx(&view, expected_ref, snapshot_gen, &mut cb),
+                        Err(_) => LidxLeafProbe::Fallback,
+                    }
+                });
+                match cached {
+                    Some(LidxLeafProbe::Resolved(val)) => {
+                        pld.dir.record_hit();
+                        return Ok(val);
+                    }
+                    Some(LidxLeafProbe::Fallback) => {
+                        pld.dir.record_fallback();
+                    }
+                    None => {
+                        pld.dir.record_disk_read();
+                        let cold_probe = TLS_LEAF_CACHE.with(|cell| {
+                            let Ok(mut tls) = cell.try_borrow_mut() else {
+                                return None;
+                            };
+                            let idx = tls.alloc_victim();
+                            let slot = &mut tls.slots[idx];
+                            if ctx
+                                .store
+                                .read_page_into(expected_ref.id, &mut slot.page)
+                                .is_ok()
+                                && let Ok(view) = KvPageView::decode(
+                                    &slot.page,
+                                    Some(expected_ref),
+                                    None,
+                                    Some(ctx.max_next_id),
+                                )
+                                && view.is_leaf()
+                            {
+                                let probe =
+                                    probe_lidx(&view, expected_ref, snapshot_gen, &mut cb);
+                                if cache_enabled {
+                                    slot.instance_id = ctx.instance_id;
+                                    slot.cache_gen = cgen;
+                                    slot.page_id = expected_ref.id;
+                                    slot.birth_generation = expected_ref.birth_generation;
+                                    ctx.cache.insert(ckey, &slot.page, 0);
+                                }
+                                return Some(probe);
+                            }
+                            Some(LidxLeafProbe::Fallback)
+                        });
+                        match cold_probe {
+                            Some(LidxLeafProbe::Resolved(val)) => {
+                                pld.dir.record_hit();
+                                return Ok(val);
+                            }
+                            Some(LidxLeafProbe::Fallback) => {
+                                pld.dir.record_fallback();
+                            }
+                            None => {
+                                // Re-entrant TLS borrow fallback: standard heap path.
+                                if let Ok(mut batch) = ctx.store.read_pages(&[expected_ref.id])
+                                    && let Some(Ok(page)) = batch.outcomes.pop()
+                                    && let Ok(view) = KvPageView::decode(
+                                        &page,
+                                        Some(expected_ref),
+                                        None,
+                                        Some(ctx.max_next_id),
+                                    )
+                                {
+                                    let probe =
+                                        probe_lidx(&view, expected_ref, snapshot_gen, &mut cb);
+                                    if view.is_leaf() {
+                                        admit_leaf::<PIN_LEAVES>(ctx.cache, ckey, page);
+                                    }
+                                    if let LidxLeafProbe::Resolved(val) = probe {
+                                        pld.dir.record_hit();
+                                        return Ok(val);
+                                    }
+                                }
+                                pld.dir.record_fallback();
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let cached = ctx.cache.get_with(ckey, |page| {
+                match KvPageView::from_verified_cached_checked(page, expected_ref) {
+                    Ok(view) => probe_lidx(&view, expected_ref, snapshot_gen, &mut cb),
+                    Err(_) => LidxLeafProbe::Fallback,
+                }
+            });
+            match cached {
+                Some(LidxLeafProbe::Resolved(val)) => {
+                    pld.dir.record_hit();
+                    return Ok(val);
+                }
+                Some(LidxLeafProbe::Fallback) => {
+                    pld.dir.record_fallback();
+                }
+                None => {
+                    pld.dir.record_disk_read();
+                    if let Ok(mut batch) = ctx.store.read_pages(&[expected_ref.id])
+                        && let Some(Ok(page)) = batch.outcomes.pop()
+                        && let Ok(view) = KvPageView::decode(
+                            &page,
+                            Some(expected_ref),
+                            None,
+                            Some(ctx.max_next_id),
+                        )
+                    {
+                        let probe = probe_lidx(&view, expected_ref, snapshot_gen, &mut cb);
+                        let is_leaf = view.is_leaf();
+                        if is_leaf {
+                            admit_leaf::<PIN_LEAVES>(ctx.cache, ckey, page);
+                        }
+                        if let LidxLeafProbe::Resolved(val) = probe {
+                            pld.dir.record_hit();
+                            return Ok(val);
+                        }
+                    }
+                    pld.dir.record_fallback();
+                }
             }
         }
     } else {
@@ -1630,32 +2060,44 @@ where
     let upper_snap = upper_guard.as_ref().and_then(|g| g.as_deref());
 
     loop {
+        let mut skip_cache_probe = false;
+        if !PIN_LEAVES && expected_level == Some(0) && !store.uses_direct_io() {
+            match read_buffered_leaf_via_tls(ctx, cur_ref, |view| {
+                let f = on_leaf.take().expect("key leaf callback invoked once");
+                f(Some(view))
+            }) {
+                TlsLeafReadOutcome::Done(res) => return res,
+                TlsLeafReadOutcome::FallbackAfterCacheMiss => {
+                    skip_cache_probe = true;
+                }
+            }
+        }
+
         let ckey = cache_key(instance_id, cur_ref);
 
-        // Milestone 24: Lock-free `UpperTreePinSnapshot` fast-path for `level >= 2` (`0` `RwLock`s,
-        // `0` `freq` atomics, `0` shard contention!).
-        let cached = probe_upper_or_cache(cache, upper_snap, ckey, expected_level, |page, pb| {
-            step_key_cached(page, pb, cur_ref, expected_level, key, &mut on_leaf)
-        });
+        if !skip_cache_probe {
+            // Milestone 24: Lock-free `UpperTreePinSnapshot` fast-path for `level >= 2` (`0`
+            // `RwLock`s, `0` `freq` atomics, `0` shard contention!).
+            let cached =
+                probe_upper_or_cache(cache, upper_snap, ckey, expected_level, |page, pb| {
+                    step_key_cached(page, pb, cur_ref, expected_level, key, &mut on_leaf)
+                });
 
-        match cached {
-            Some(Ok(KeyStep::Branch(next_ref, next_lvl))) => {
-                cur_ref = next_ref;
-                expected_level = Some(next_lvl);
-                continue;
+            match cached {
+                Some(Ok(KeyStep::Branch(next_ref, next_lvl))) => {
+                    cur_ref = next_ref;
+                    expected_level = Some(next_lvl);
+                    continue;
+                }
+                Some(Ok(KeyStep::Leaf(val))) => return Ok(val),
+                Some(Err(err)) => return Err(err),
+                None => {}
             }
-            Some(Ok(KeyStep::Leaf(val))) => return Ok(val),
-            Some(Err(err)) => return Err(err),
-            None => {}
         }
 
         // Cold cache miss: fetch single 4 KiB page, verify CRC32C/bounds, insert into cache.
-        let mut batch = store.read_pages(&[cur_ref.id]).map_err(TreeError::Io)?;
-        let page = batch
-            .outcomes
-            .pop()
-            .expect("single-page read_pages returns one outcome")
-            .map_err(TreeError::Io)?;
+        let batch = store.read_pages(&[cur_ref.id]).map_err(TreeError::Io)?;
+        let page = take_single_outcome(batch, cur_ref.id)?;
         match step_key_cold(&page, cur_ref, expected_level, max_next_id, key, &mut on_leaf)? {
             ColdKeyStep::Branch {
                 next_ref,
@@ -13722,5 +14164,186 @@ mod jump_table_tests {
         }
         unsplittable.sort_by_key(|(k, _)| *k);
         assert_eq!(find_best_data_split(&unsplittable, true, true), None);
+    }
+
+    #[test]
+    fn tls_leaf_invalidation_clear_replacement_disabled_cache_reentrancy_and_malformed_batch() {
+        use crate::codec::FlatStorageRow;
+        use crate::io::{IoStatsSnapshot, ReadBatch, WritePage};
+        use crate::key::{SlotHash, U256};
+        use crate::page::encode_data_v5_page;
+        use std::sync::RwLock;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct FakeBufferedStore {
+            id: u64,
+            pages: RwLock<std::collections::HashMap<PageId, AlignedPage>>,
+            reads: AtomicUsize,
+            return_empty_batch: AtomicBool,
+        }
+
+        impl PageStore for FakeBufferedStore {
+            fn instance_id(&self) -> u64 {
+                self.id
+            }
+            fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
+                self.reads.fetch_add(ids.len(), Ordering::Relaxed);
+                if self.return_empty_batch.load(Ordering::Relaxed) {
+                    return Ok(ReadBatch {
+                        outcomes: Vec::new(),
+                    });
+                }
+                let g = self.pages.read().unwrap();
+                let outcomes = ids
+                    .iter()
+                    .map(|id| {
+                        g.get(id)
+                            .map(|p| Arc::new(p.clone()))
+                            .ok_or(IoError::UnexpectedEof {
+                                page_id: *id,
+                                got: 0,
+                            })
+                    })
+                    .collect();
+                Ok(ReadBatch { outcomes })
+            }
+            fn write_pages(&self, pages: &[WritePage<'_>]) -> Result<(), IoError> {
+                let mut g = self.pages.write().unwrap();
+                for wp in pages {
+                    g.insert(wp.id, wp.data.clone());
+                }
+                Ok(())
+            }
+            fn sync_data(&self) -> Result<(), IoError> {
+                Ok(())
+            }
+            fn ensure_len(&self, _pages: u64) -> Result<(), IoError> {
+                Ok(())
+            }
+            fn len_bytes(&self) -> Result<u64, IoError> {
+                Ok(1024 * 4096)
+            }
+            fn stats(&self) -> IoStatsSnapshot {
+                IoStatsSnapshot::default()
+            }
+            fn reset_stats(&self) {}
+        }
+
+        let store = FakeBufferedStore {
+            id: 777_001,
+            pages: RwLock::new(std::collections::HashMap::new()),
+            reads: AtomicUsize::new(0),
+            return_empty_batch: AtomicBool::new(false),
+        };
+        let acct = AccountHash(keccak256(b"tls-test-acct"));
+        let k1 = DbKey::flat_storage(acct, SlotHash(keccak256(b"tls-slot-1")));
+        let v_old = FlatStorageRow {
+            storage_generation: 1,
+            value: U256::from_u64(111),
+        }
+        .encode()
+        .unwrap();
+        let v_new = FlatStorageRow {
+            storage_generation: 1,
+            value: U256::from_u64(222),
+        }
+        .encode()
+        .unwrap();
+        let lref = PageRef::new(2, 1);
+        let page_old = encode_data_v5_page(lref, &[(k1, v_old.as_slice())]).unwrap();
+        let page_new = encode_data_v5_page(lref, &[(k1, v_new.as_slice())]).unwrap();
+        store.pages.write().unwrap().insert(2, page_old);
+
+        // Helper driving `visit_leaf_for_key_from` directly at `expected_level = Some(0)` so the
+        // 4-slot `TLS_LEAF_CACHE` fast path is genuinely exercised and asserted.
+        let read_leaf_tls = |cache: &S3FifoPageCache| {
+            let ctx = TreeReadCtx::new(lref, 10, &store, cache, None, None);
+            visit_leaf_for_key_from::<false, _, _>(&ctx, lref, Some(0), &k1, |vopt| {
+                vopt.and_then(|v| v.get_with(&k1, |b| b.map(|s| s.to_vec())))
+            })
+        };
+
+        // 1. Warm TLS + cache hit, then clear() + overwrite same PageRef -> MUST read fresh bytes!
+        let cache1 = S3FifoPageCache::new(64 * 1024);
+        let r1 = read_leaf_tls(&cache1).unwrap();
+        assert_eq!(r1.as_deref(), Some(v_old.as_slice()));
+        assert!(
+            TLS_LEAF_CACHE.with(|c| c.borrow().find(store.id, cache1.cache_gen(), lref).is_some()),
+            "first buffered level-0 read must populate TLS_LEAF_CACHE"
+        );
+        let reads_after_first = store.reads.load(Ordering::Relaxed);
+        let r2 = read_leaf_tls(&cache1).unwrap();
+        assert_eq!(r2.as_deref(), Some(v_old.as_slice()));
+        assert_eq!(store.reads.load(Ordering::Relaxed), reads_after_first);
+
+        store.pages.write().unwrap().insert(2, page_new.clone());
+        cache1.clear();
+        assert!(
+            TLS_LEAF_CACHE.with(|c| c.borrow().find(store.id, cache1.cache_gen(), lref).is_none()),
+            "clear() must immediately invalidate TLS_LEAF_CACHE entry"
+        );
+        let r3 = read_leaf_tls(&cache1).unwrap();
+        assert_eq!(
+            r3.as_deref(),
+            Some(v_new.as_slice()),
+            "clear() must invalidate TLS leaf cache"
+        );
+
+        // 2. DB replacement on the SAME PageStore (new S3FifoPageCache, same PageRef) -> fresh bytes!
+        let page_rebuilt = encode_data_v5_page(lref, &[(k1, v_old.as_slice())]).unwrap();
+        store.pages.write().unwrap().insert(2, page_rebuilt);
+        let cache2 = S3FifoPageCache::new(64 * 1024);
+        assert!(
+            TLS_LEAF_CACHE.with(|c| c.borrow().find(store.id, cache2.cache_gen(), lref).is_none()),
+            "new cache incarnation must not match old TLS_LEAF_CACHE entry"
+        );
+        let r4 = read_leaf_tls(&cache2).unwrap();
+        assert_eq!(
+            r4.as_deref(),
+            Some(v_old.as_slice()),
+            "new cache incarnation on same store must invalidate TLS"
+        );
+
+        // 3. Disabled cache (`cache_bytes == 0`) MUST hit store every time (never cached in TLS).
+        let cache0 = S3FifoPageCache::new(0);
+        let before_zero = store.reads.load(Ordering::Relaxed);
+        let _ = read_leaf_tls(&cache0).unwrap();
+        assert!(
+            TLS_LEAF_CACHE.with(|c| c.borrow().find(store.id, cache0.cache_gen(), lref).is_none()),
+            "disabled cache must never publish into TLS_LEAF_CACHE"
+        );
+        let _ = read_leaf_tls(&cache0).unwrap();
+        assert_eq!(
+            store.reads.load(Ordering::Relaxed) - before_zero,
+            2,
+            "disabled cache must reach store on every read"
+        );
+
+        // 4. Re-entrant callback inside `point_get_with_jump_unlocked` clearing cache MUST NOT deadlock!
+        let r_reent = point_get_with_jump_unlocked(lref, 10, &k1, &store, &cache2, None, |v| {
+            cache2.clear();
+            let nested =
+                point_get_with_jump_unlocked(lref, 10, &k1, &store, &cache2, None, |v2| {
+                    v2.map(|b| b.to_vec())
+                })
+                .unwrap();
+            (v.map(|b| b.to_vec()), nested)
+        })
+        .unwrap();
+        assert_eq!(r_reent.0.as_deref(), Some(v_old.as_slice()));
+        assert_eq!(r_reent.1.as_deref(), Some(v_old.as_slice()));
+
+        // 5. Malformed empty ReadBatch MUST return IoError::UnexpectedEof (NEVER panic!).
+        store.return_empty_batch.store(true, Ordering::Relaxed);
+        let mut dst = AlignedPage::zeroed();
+        assert!(matches!(
+            store.read_page_into(2, &mut dst),
+            Err(IoError::UnexpectedEof { page_id: 2, got: 0 })
+        ));
+        cache2.clear();
+        assert!(matches!(
+            read_leaf_tls(&cache2),
+            Err(TreeError::Io(IoError::UnexpectedEof { page_id: 2, got: 0 }))
+        ));
     }
 }

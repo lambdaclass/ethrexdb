@@ -404,6 +404,20 @@ impl CodeSlab {
         idx.contains_key(&code_hash)
     }
 
+    /// O(1) pure-RAM bytecode length lookup from the in-memory `CodeSlab` index.
+    /// Serves `EXTCODESIZE` / `ACCOUNT_CODE_METADATA` without reading, allocating, or
+    /// CRC32C-verifying the full contract bytecode from disk.
+    #[inline]
+    pub fn get_len(&self, code_hash: H256) -> Option<u32> {
+        if code_hash == EMPTY_KECCAK_HASH {
+            return Some(0);
+        }
+        let idx = self.index[Self::shard_idx(code_hash)]
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        idx.get(&code_hash).map(|loc| loc.len)
+    }
+
     /// Concurrent, zero-copy bytecode lookup:
     /// 1. Short-circuits `EMPTY_KECCAK_HASH` (`Bytes::new()`).
     /// 2. Probes the 16-shard SIEVE cache under a shared read lock (zero memcpy!).
@@ -1238,4 +1252,36 @@ fn try_load_index_file_sharded(
         return None;
     }
     Some(shards)
+}
+
+#[cfg(test)]
+mod code_slab_len_tests {
+    use super::*;
+
+    #[test]
+    fn get_len_serves_from_index_without_disk_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ethrexdb.code");
+        let code_a = vec![0x60u8; 1_234];
+        let hash_a = keccak256(&code_a);
+        let absent = keccak256(b"not-stored");
+
+        {
+            let slab = CodeSlab::open_or_create(&path, 0).expect("open");
+            assert!(slab.put(hash_a, &code_a).expect("put"));
+            slab.sync_and_save_index().expect("sync");
+        }
+
+        // Reopen with 0-byte SIEVE bytecode cache so `get()` MUST hit disk while `get_len()`
+        // answers purely from the in-memory index with ZERO disk reads!
+        let slab = CodeSlab::open_or_create(&path, 0).expect("reopen");
+        assert_eq!(slab.get_len(EMPTY_KECCAK_HASH), Some(0));
+        assert_eq!(slab.get_len(hash_a), Some(1_234));
+        assert_eq!(slab.get_len(absent), None);
+        assert_eq!(
+            slab.stats().disk_reads,
+            0,
+            "get_len must serve purely from RAM index without disk reads"
+        );
+    }
 }

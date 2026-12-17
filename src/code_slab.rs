@@ -67,6 +67,8 @@ pub struct CodeSlabStats {
     pub dedup_skips: u64,
     pub recovered_from_scan: bool,
     pub truncated_tail_bytes: u64,
+    /// `.cidx` rewrites since open, including the one `open_or_create` may perform.
+    pub index_saves: u64,
 }
 
 /// Deep scrub verification report returned by [`CodeSlab::scrub_all`].
@@ -232,7 +234,55 @@ impl SieveCodeShard {
 struct WriteState {
     file: File,
     write_offset: u64,
+    /// Set before any append or index save starts and cleared only after a full
+    /// `sync_and_save_index`, so a failed append or save leaves the next sync to retry.
     dirty_since_index_save: bool,
+    /// False after opening with a matching `.cidx` until the data file and the directory holding
+    /// `.cidx` are synced: older builds could save the index without syncing the data first, and
+    /// a process that stopped right after renaming `.cidx` into place never synced the directory.
+    data_synced_since_open: bool,
+}
+
+impl WriteState {
+    /// Cut the data file back to `write_offset`, dropping whatever a failed append wrote past
+    /// it. A file shorter than `write_offset` is an error: extending it would put zeros under
+    /// indexed records.
+    fn trim_to_write_offset(&mut self) -> Result<()> {
+        let len = self
+            .file
+            .metadata()
+            .map_err(|e| DbError::Io(IoError::Os(e)))?
+            .len();
+        if len < self.write_offset {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "code slab file is {len} bytes, shorter than its write offset {}",
+                self.write_offset
+            ))));
+        }
+        if len > self.write_offset {
+            self.file
+                .set_len(self.write_offset)
+                .map_err(|e| DbError::Io(IoError::Os(e)))?;
+        }
+        Ok(())
+    }
+}
+
+/// Rolls an unfinished `bulk_load` back to `write_offset` when dropped, whether it returned an
+/// error or its source panicked: trims what the load wrote past it and seeks back there.
+struct BulkLoadRollback<'a> {
+    ws: &'a mut WriteState,
+    armed: bool,
+}
+
+impl Drop for BulkLoadRollback<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            // Best effort: if this fails as well, the next sync trims the file.
+            let _ = self.ws.trim_to_write_offset();
+            let _ = self.ws.file.seek(SeekFrom::Start(self.ws.write_offset));
+        }
+    }
 }
 
 /// Crash-safe, content-addressed append-only immutable bytecode sidecar (`ethrexdb.code`).
@@ -251,6 +301,7 @@ pub struct CodeSlab {
     disk_reads: StripedCounter,
     puts: AtomicU64,
     dedup_skips: AtomicU64,
+    index_saves: AtomicU64,
 }
 
 impl CodeSlab {
@@ -308,7 +359,9 @@ impl CodeSlab {
             .len();
 
         let mut recovered_from_scan = false;
+        let mut data_synced_since_open = true;
         let mut truncated_tail_bytes = 0u64;
+        let mut index_saves = 0u64;
         let mut index_shards: [HashMap<H256, CodeLoc, FastBuildHasher>; CACHE_SHARDS] =
             std::array::from_fn(|_| HashMap::with_hasher(FastBuildHasher));
 
@@ -322,10 +375,12 @@ impl CodeSlab {
             let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
                 index_shards.iter().collect();
             save_index_file_sharded(&index_path, file_len, &shard_refs)?;
+            index_saves += 1;
         } else {
             validate_data_header(&mut file)?;
             if let Some(loaded) = try_load_index_file_sharded(&index_path, file_len) {
                 index_shards = loaded;
+                data_synced_since_open = false;
             } else {
                 recovered_from_scan = true;
                 let (scanned, valid_end) = scan_and_recover_data_file_sharded(&mut file, file_len)?;
@@ -333,13 +388,16 @@ impl CodeSlab {
                     truncated_tail_bytes = file_len - valid_end;
                     file.set_len(valid_end)
                         .map_err(|e| DbError::Io(IoError::Os(e)))?;
-                    file.sync_all().map_err(|e| DbError::Io(IoError::Os(e)))?;
                     file_len = valid_end;
                 }
+                // The recovered records may never have been synced. The slab opens clean, so
+                // make them durable before an index that covers them.
+                file.sync_all().map_err(|e| DbError::Io(IoError::Os(e)))?;
                 index_shards = scanned;
                 let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
                     index_shards.iter().collect();
                 save_index_file_sharded(&index_path, file_len, &shard_refs)?;
+                index_saves += 1;
             }
         }
 
@@ -358,6 +416,7 @@ impl CodeSlab {
                 file,
                 write_offset: file_len,
                 dirty_since_index_save: false,
+                data_synced_since_open,
             }),
             index,
             cache,
@@ -369,6 +428,7 @@ impl CodeSlab {
             disk_reads: StripedCounter::new(),
             puts: AtomicU64::new(0),
             dedup_skips: AtomicU64::new(0),
+            index_saves: AtomicU64::new(index_saves),
         })
     }
 
@@ -619,14 +679,17 @@ impl CodeSlab {
                 }
             }
             let offset = ws.write_offset;
-            ws.file
-                .seek(SeekFrom::Start(offset))
-                .map_err(|e| DbError::Io(IoError::Os(e)))?;
-            ws.file
-                .write_all(&rec_bytes)
-                .map_err(|e| DbError::Io(IoError::Os(e)))?;
-            ws.write_offset = offset + rec_bytes.len() as u64;
             ws.dirty_since_index_save = true;
+            let appended = ws
+                .file
+                .seek(SeekFrom::Start(offset))
+                .and_then(|_| ws.file.write_all(&rec_bytes));
+            if let Err(e) = appended {
+                // Best effort: if this fails as well, the next sync trims the file.
+                let _ = ws.trim_to_write_offset();
+                return Err(DbError::Io(IoError::Os(e)));
+            }
+            ws.write_offset = offset + rec_bytes.len() as u64;
             let loc = CodeLoc {
                 offset,
                 len: len_u32,
@@ -712,14 +775,17 @@ impl CodeSlab {
                 return Ok(0);
             }
             let start_off = ws.write_offset;
-            ws.file
-                .seek(SeekFrom::Start(start_off))
-                .map_err(|e| DbError::Io(IoError::Os(e)))?;
-            ws.file
-                .write_all(&staging)
-                .map_err(|e| DbError::Io(IoError::Os(e)))?;
-            ws.write_offset = cur_off;
             ws.dirty_since_index_save = true;
+            let appended = ws
+                .file
+                .seek(SeekFrom::Start(start_off))
+                .and_then(|_| ws.file.write_all(&staging));
+            if let Err(e) = appended {
+                // Best effort: if this fails as well, the next sync trims the file.
+                let _ = ws.trim_to_write_offset();
+                return Err(DbError::Io(IoError::Os(e)));
+            }
+            ws.write_offset = cur_off;
             // Acquire touched shard write locks in strict ascending `0..CACHE_SHARDS` order so
             // all entries in `put_batch` become visible coherently with zero lock-order cycle!
             let mut touched_mask = 0u16;
@@ -763,19 +829,29 @@ impl CodeSlab {
         DbError: From<E>,
     {
         let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        // Stays set if the load fails, so the next sync re-checks the file length.
+        ws.dirty_since_index_save = true;
         let mut idx_guards: Vec<_> = self
             .index
             .iter()
             .map(|sh| sh.write().unwrap_or_else(|e| e.into_inner()))
             .collect();
         let start_off = ws.write_offset;
-        ws.file
-            .seek(SeekFrom::Start(start_off))
-            .map_err(|e| DbError::Io(IoError::Os(e)))?;
-        let mut cur_off = ws.write_offset;
-        let mut added = 0u64;
-        {
-            let mut bw = BufWriter::with_capacity(1024 * 1024, &mut ws.file);
+        // New records are staged here and indexed only once their bytes are flushed and
+        // `write_offset` covers them, so an error or a panic part way through indexes nothing.
+        let mut staged: IndexShardMap = HashMap::with_hasher(FastBuildHasher);
+        // Declared out here so it drops after the writer below, which flushes its buffer when
+        // dropped, even while unwinding.
+        let mut rollback = BulkLoadRollback {
+            ws: &mut ws,
+            armed: true,
+        };
+        let appended = (|| -> Result<u64> {
+            let file = &mut rollback.ws.file;
+            file.seek(SeekFrom::Start(start_off))
+                .map_err(|e| DbError::Io(IoError::Os(e)))?;
+            let mut cur_off = start_off;
+            let mut bw = BufWriter::with_capacity(1024 * 1024, file);
             let mut rec_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
             for item in iter {
                 let (h, code_ref) = item?;
@@ -793,7 +869,10 @@ impl CodeSlab {
                     ))));
                 }
                 let s_idx = Self::shard_idx(h);
-                if h == EMPTY_KECCAK_HASH || idx_guards[s_idx].contains_key(&h) {
+                if h == EMPTY_KECCAK_HASH
+                    || idx_guards[s_idx].contains_key(&h)
+                    || staged.contains_key(&h)
+                {
                     self.dedup_skips.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -806,16 +885,27 @@ impl CodeSlab {
                     len: code.len() as u32,
                 };
                 cur_off += rec_buf.len() as u64;
-                idx_guards[s_idx].insert(h, loc);
-                added += 1;
+                staged.insert(h, loc);
             }
             bw.flush().map_err(|e| DbError::Io(IoError::Os(e)))?;
+            Ok(cur_off)
+        })();
+        let cur_off = appended?;
+        rollback.ws.write_offset = cur_off;
+        rollback.armed = false;
+        drop(rollback);
+        let added = staged.len() as u64;
+        for (h, loc) in staged {
+            idx_guards[Self::shard_idx(h)].insert(h, loc);
         }
-        ws.write_offset = cur_off;
+        // A failed append before this load may have left bytes past the records just written.
+        ws.trim_to_write_offset()?;
         ws.file.sync_all().map_err(|e| DbError::Io(IoError::Os(e)))?;
+        ws.data_synced_since_open = true;
         let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
             idx_guards.iter().map(|g| &**g).collect();
         save_index_file_sharded(&self.index_path, ws.write_offset, &shard_refs)?;
+        self.index_saves.fetch_add(1, Ordering::Relaxed);
         ws.dirty_since_index_save = false;
         self.puts.fetch_add(added, Ordering::Relaxed);
         drop(idx_guards);
@@ -824,9 +914,30 @@ impl CodeSlab {
     }
 
     /// Fsync `ethrexdb.code` and atomically persist `<path>.cidx` so subsequent opens are instant.
+    ///
+    /// Skips the `.cidx` rewrite when nothing was appended since the last successful save and
+    /// the `.cidx` file is still present: data and index are already in agreement. The data
+    /// file and the directory holding `.cidx` are still synced once after opening with an
+    /// existing `.cidx`.
     pub fn sync_and_save_index(&self) -> Result<()> {
         let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if !ws.dirty_since_index_save && self.index_path.exists() {
+            if !ws.data_synced_since_open {
+                ws.file
+                    .sync_all()
+                    .map_err(|e| DbError::Io(IoError::Os(e)))?;
+                sync_parent_dir(&self.index_path).map_err(DbError::Io)?;
+                ws.data_synced_since_open = true;
+            }
+            return Ok(());
+        }
+        // A save that fails after its rename leaves `.cidx` present, so only the dirty flag
+        // keeps the next call off the clean path above.
+        ws.dirty_since_index_save = true;
+        // The `.cidx` records `write_offset` as the data length, so the file must end there.
+        ws.trim_to_write_offset()?;
         ws.file.sync_all().map_err(|e| DbError::Io(IoError::Os(e)))?;
+        ws.data_synced_since_open = true;
         let idx_guards: Vec<_> = self
             .index
             .iter()
@@ -835,6 +946,7 @@ impl CodeSlab {
         let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
             idx_guards.iter().map(|g| &**g).collect();
         save_index_file_sharded(&self.index_path, ws.write_offset, &shard_refs)?;
+        self.index_saves.fetch_add(1, Ordering::Relaxed);
         ws.dirty_since_index_save = false;
         Ok(())
     }
@@ -967,6 +1079,7 @@ impl CodeSlab {
             dedup_skips: self.dedup_skips.load(Ordering::Relaxed),
             recovered_from_scan: self.recovered_from_scan.load(Ordering::Relaxed),
             truncated_tail_bytes: self.truncated_tail_bytes.load(Ordering::Relaxed),
+            index_saves: self.index_saves.load(Ordering::Relaxed),
         }
     }
 
@@ -1078,7 +1191,22 @@ fn scan_and_recover_data_file_sharded(
 ) -> Result<(ShardedIndex, u64)> {
     file.seek(SeekFrom::Start(DATA_HEADER_LEN as u64))
         .map_err(|e| DbError::Io(IoError::Os(e)))?;
-    let mut br = BufReader::with_capacity(1024 * 1024, file);
+    scan_records(BufReader::with_capacity(1024 * 1024, file), file_len)
+}
+
+/// Read exactly `buf.len()` bytes. `Ok(false)` means the data ran out first: a torn tail.
+/// Any other read error is returned, since it says nothing about what is on disk and
+/// treating it as a tail would truncate durable records.
+fn read_record_part<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool> {
+    match reader.read_exact(buf) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(DbError::Io(IoError::Os(e))),
+    }
+}
+
+/// Index the records that follow the data header, returning the end of the valid prefix.
+fn scan_records<R: Read>(mut br: R, file_len: u64) -> Result<(ShardedIndex, u64)> {
     let mut shards: [HashMap<H256, CodeLoc, FastBuildHasher>; CACHE_SHARDS] =
         std::array::from_fn(|_| HashMap::with_hasher(FastBuildHasher));
     let mut offset = DATA_HEADER_LEN as u64;
@@ -1091,7 +1219,7 @@ fn scan_and_recover_data_file_sharded(
             // Torn tail header: stop and truncate to `offset`.
             break;
         }
-        if br.read_exact(&mut rec_hdr).is_err() {
+        if !read_record_part(&mut br, &mut rec_hdr)? {
             break;
         }
         let code_hash = H256(rec_hdr[0..32].try_into().unwrap());
@@ -1105,7 +1233,7 @@ fn scan_and_recover_data_file_sharded(
             break;
         }
         payload.resize(len_usize, 0);
-        if br.read_exact(&mut payload).is_err() {
+        if !read_record_part(&mut br, &mut payload)? {
             break;
         }
         let computed_crc = compute_record_crc(code_hash, len, &payload);
@@ -1238,4 +1366,123 @@ fn try_load_index_file_sharded(
         return None;
     }
     Some(shards)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn code(i: u32) -> (H256, Vec<u8>) {
+        let mut bytes = vec![0x60u8; 300 + i as usize];
+        bytes[..4].copy_from_slice(&i.to_le_bytes());
+        (keccak256(&bytes), bytes)
+    }
+
+    fn record(i: u32) -> Vec<u8> {
+        let (h, bytes) = code(i);
+        encode_record(h, &bytes)
+    }
+
+    struct FailingDevice;
+
+    impl Read for FailingDevice {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("device read failed"))
+        }
+    }
+
+    #[test]
+    fn scan_truncates_at_end_of_data_but_fails_on_read_errors() {
+        let whole: Vec<u8> = [record(1), record(2)].concat();
+        let valid_end = DATA_HEADER_LEN as u64 + whole.len() as u64;
+        let third = record(3);
+        // The file length claims a third record the reader never finishes.
+        let file_len = valid_end + third.len() as u64;
+
+        // Cut inside the header and inside the payload of the third record.
+        for cut in [0, 20, RECORD_HEADER_LEN + 10] {
+            let torn = whole.as_slice().chain(&third[..cut]);
+            let (shards, end) = scan_records(torn, file_len).unwrap();
+            assert_eq!(end, valid_end, "cut {cut}");
+            assert_eq!(shards.iter().map(HashMap::len).sum::<usize>(), 2);
+
+            let failing = whole.as_slice().chain(&third[..cut]).chain(FailingDevice);
+            match scan_records(failing, file_len) {
+                Err(DbError::Io(IoError::Os(e))) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::Other, "cut {cut}")
+                }
+                other => panic!("cut {cut}: expected the read error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn failed_index_save_is_retried_even_when_the_index_exists() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ethrexdb.code");
+        let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+        let index_bytes = std::fs::read(slab.index_path()).unwrap();
+        std::fs::remove_file(slab.index_path()).unwrap();
+
+        // A directory where the temporary index goes makes the save of a clean slab fail.
+        let mut tmp = slab.index_path().as_os_str().to_os_string();
+        tmp.push(".tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(slab.sync_and_save_index().is_err());
+        assert!(slab.writer.lock().unwrap().dirty_since_index_save);
+
+        // A save can also fail after its rename made `.cidx` visible, before the directory
+        // sync. The retry must still save instead of taking the clean path.
+        std::fs::write(slab.index_path(), &index_bytes).unwrap();
+        std::fs::remove_dir(&tmp).unwrap();
+        slab.sync_and_save_index().unwrap();
+        assert_eq!(slab.stats().index_saves, 2);
+        assert!(!slab.writer.lock().unwrap().dirty_since_index_save);
+    }
+
+    #[test]
+    fn index_loaded_at_open_gets_one_data_sync() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ethrexdb.code");
+        let (h, bytes) = code(1);
+        {
+            let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+            assert!(slab.writer.lock().unwrap().data_synced_since_open);
+            slab.put(h, &bytes).unwrap();
+            slab.sync_and_save_index().unwrap();
+        }
+
+        // An older build could have saved this `.cidx` without syncing the data it covers.
+        let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+        assert!(!slab.stats().recovered_from_scan);
+        assert!(!slab.writer.lock().unwrap().data_synced_since_open);
+
+        // Nor is it marked done until the directory holding `.cidx` is synced. Without read
+        // permission the directory cannot be opened for its sync, yet `.cidx` stays visible.
+        use std::os::unix::fs::PermissionsExt;
+        let set_mode = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(0o300);
+        // A privileged user opens the directory anyway, and then the failure cannot be injected.
+        let injected = File::open(dir.path()).is_err();
+        let failed_sync = slab.sync_and_save_index();
+        let synced_after_failure = slab.writer.lock().unwrap().data_synced_since_open;
+        set_mode(0o700);
+        if injected {
+            assert!(failed_sync.is_err());
+            assert!(!synced_after_failure);
+        }
+        slab.sync_and_save_index().unwrap();
+        assert!(slab.writer.lock().unwrap().data_synced_since_open);
+        assert_eq!(slab.stats().index_saves, 0, "a clean slab keeps its index");
+        drop(slab);
+
+        // The recovery scan syncs the data itself.
+        std::fs::remove_file(CodeSlab::index_path_for(&path)).unwrap();
+        let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+        assert!(slab.stats().recovered_from_scan);
+        assert!(slab.writer.lock().unwrap().data_synced_since_open);
+    }
 }

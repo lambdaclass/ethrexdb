@@ -267,6 +267,23 @@ impl WriteState {
     }
 }
 
+/// Rolls an unfinished `bulk_load` back to `write_offset` when dropped, whether it returned an
+/// error or its source panicked: trims what the load wrote past it and seeks back there.
+struct BulkLoadRollback<'a> {
+    ws: &'a mut WriteState,
+    armed: bool,
+}
+
+impl Drop for BulkLoadRollback<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            // Best effort: if this fails as well, the next sync trims the file.
+            let _ = self.ws.trim_to_write_offset();
+            let _ = self.ws.file.seek(SeekFrom::Start(self.ws.write_offset));
+        }
+    }
+}
+
 /// Crash-safe, content-addressed append-only immutable bytecode sidecar (`ethrexdb.code`).
 pub struct CodeSlab {
     path: PathBuf,
@@ -822,12 +839,18 @@ impl CodeSlab {
         // New records are staged here and indexed only once their bytes are flushed and
         // `write_offset` covers them, so an error or a panic part way through indexes nothing.
         let mut staged: IndexShardMap = HashMap::with_hasher(FastBuildHasher);
+        // Declared out here so it drops after the writer below, which flushes its buffer when
+        // dropped, even while unwinding.
+        let mut rollback = BulkLoadRollback {
+            ws: &mut ws,
+            armed: true,
+        };
         let appended = (|| -> Result<u64> {
-            ws.file
-                .seek(SeekFrom::Start(start_off))
+            let file = &mut rollback.ws.file;
+            file.seek(SeekFrom::Start(start_off))
                 .map_err(|e| DbError::Io(IoError::Os(e)))?;
             let mut cur_off = start_off;
-            let mut bw = BufWriter::with_capacity(1024 * 1024, &mut ws.file);
+            let mut bw = BufWriter::with_capacity(1024 * 1024, file);
             let mut rec_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
             for item in iter {
                 let (h, code_ref) = item?;
@@ -866,15 +889,10 @@ impl CodeSlab {
             bw.flush().map_err(|e| DbError::Io(IoError::Os(e)))?;
             Ok(cur_off)
         })();
-        let cur_off = match appended {
-            Ok(end) => end,
-            Err(e) => {
-                // Best effort: if this fails as well, the next sync trims the file.
-                let _ = ws.trim_to_write_offset();
-                return Err(e);
-            }
-        };
-        ws.write_offset = cur_off;
+        let cur_off = appended?;
+        rollback.ws.write_offset = cur_off;
+        rollback.armed = false;
+        drop(rollback);
         let added = staged.len() as u64;
         for (h, loc) in staged {
             idx_guards[Self::shard_idx(h)].insert(h, loc);

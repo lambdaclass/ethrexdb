@@ -946,10 +946,9 @@ impl CodeSlab {
             .map(|sh| sh.write().unwrap_or_else(|e| e.into_inner()))
             .collect();
         let start_off = ws.write_offset;
-        // Records are indexed as they are written, which also skips duplicates within `iter`.
-        // The index write locks are held until the load commits or rolls back, so no reader
-        // sees an entry whose bytes may not be in the file.
-        let mut added: Vec<H256> = Vec::new();
+        // New records are staged here and indexed only once their bytes are flushed and
+        // `write_offset` covers them, so an error or a panic part way through indexes nothing.
+        let mut staged: IndexShardMap = HashMap::with_hasher(FastBuildHasher);
         let appended = (|| -> Result<u64> {
             ws.file
                 .seek(SeekFrom::Start(start_off))
@@ -973,7 +972,10 @@ impl CodeSlab {
                     ))));
                 }
                 let s_idx = Self::shard_idx(h);
-                if h == EMPTY_KECCAK_HASH || idx_guards[s_idx].contains_key(&h) {
+                if h == EMPTY_KECCAK_HASH
+                    || idx_guards[s_idx].contains_key(&h)
+                    || staged.contains_key(&h)
+                {
                     self.dedup_skips.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -986,8 +988,7 @@ impl CodeSlab {
                     len: code.len() as u32,
                 };
                 cur_off += rec_buf.len() as u64;
-                idx_guards[s_idx].insert(h, loc);
-                added.push(h);
+                staged.insert(h, loc);
             }
             bw.flush().map_err(|e| DbError::Io(IoError::Os(e)))?;
             Ok(cur_off)
@@ -995,15 +996,18 @@ impl CodeSlab {
         let cur_off = match appended {
             Ok(end) => end,
             Err(e) => {
-                for h in &added {
-                    idx_guards[Self::shard_idx(*h)].remove(h);
-                }
                 // Best effort: if this fails as well, the next sync trims the file.
                 let _ = ws.trim_to_write_offset();
                 return Err(e);
             }
         };
         ws.write_offset = cur_off;
+        let added = staged.len() as u64;
+        for (h, loc) in staged {
+            idx_guards[Self::shard_idx(h)].insert(h, loc);
+        }
+        // A failed append before this load may have left bytes past the records just written.
+        ws.trim_to_write_offset()?;
         ws.file
             .sync_all()
             .map_err(|e| DbError::Io(IoError::Os(e)))?;
@@ -1013,7 +1017,7 @@ impl CodeSlab {
         save_index_file_sharded(&self.index_path, ws.write_offset, &shard_refs)?;
         self.index_saves.fetch_add(1, Ordering::Relaxed);
         ws.dirty_since_index_save = false;
-        self.puts.fetch_add(added.len() as u64, Ordering::Relaxed);
+        self.puts.fetch_add(added, Ordering::Relaxed);
         drop(idx_guards);
         drop(ws);
         Ok(self.stats())

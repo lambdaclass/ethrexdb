@@ -122,12 +122,12 @@ pub struct PageFramePoolStats {
     pub recycles: u64,
 }
 
-/// Sharded, 100% safe (`#![forbid(unsafe_code)]`) pool of pre-faulted, uniquely-owned
-/// `Arc<AlignedPage>` buffers.
+/// Sharded, 100% safe (`#![forbid(unsafe_code)]`) pool of pre-faulted, uniquely-owned transient
+/// `Arc<AlignedPage>` I/O read buffers.
 ///
-/// Eliminates cold-ramp minor page-fault storms (e.g., `+276k` virgin `Arc<AlignedPage>` heap
-/// allocations under 16-thread `mmap_lock` contention on `2 GiB+` `O_DIRECT` page caches) AND
-/// steady-state `malloc`/`free` churn on S3-FIFO evictions.
+/// Resident [`S3FifoPageCache`] frames live directly in exact-4 KiB contiguous shard slabs, so
+/// this pool only retains a bounded set of transient I/O buffers recycled immediately on cache
+/// admission (eliminating per-read `malloc`/`free` churn and minor page faults).
 pub struct PageFramePool {
     shards: Box<[Mutex<Vec<Arc<AlignedPage>>>]>,
     max_frames: usize,
@@ -158,11 +158,25 @@ impl PageFramePool {
     /// buffers in parallel across up to 16 threads so physical OS pages are faulted at open time
     /// instead of during live block execution.
     pub fn preallocate(&self, count: usize) {
-        let cur = self.available.load(Ordering::Relaxed);
-        let target = count.min(self.max_frames).saturating_sub(cur);
-        if target == 0 {
+        if count == 0 || self.max_frames == 0 {
             return;
         }
+        // Atomically reserve exact target occupancy before allocating so concurrent
+        // `push`/`preallocate` calls can never overshoot `self.max_frames` or double-allocate.
+        let desired = count.min(self.max_frames);
+        let target = loop {
+            let cur = self.available.load(Ordering::Acquire);
+            if cur >= desired {
+                return;
+            }
+            if self
+                .available
+                .compare_exchange_weak(cur, desired, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break desired - cur;
+            }
+        };
         let threads = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(4)
@@ -199,7 +213,6 @@ impl PageFramePool {
                         shard_idx += threads;
                     }
                     if local_added > 0 {
-                        self.available.fetch_add(local_added, Ordering::Relaxed);
                         self.preallocated
                             .fetch_add(local_added as u64, Ordering::Relaxed);
                     }
@@ -209,10 +222,10 @@ impl PageFramePool {
     }
 
     /// Pop a uniquely-owned (`Arc::get_mut` guaranteed `Some`), already-faulted `Arc<AlignedPage>`
-    /// from the pool. Fast-paths to a single relaxed atomic load when empty.
+    /// from the pool. Fast-paths to a single acquire atomic load when empty.
     #[inline]
     pub fn pop(&self) -> Option<Arc<AlignedPage>> {
-        if self.available.load(Ordering::Relaxed) == 0 {
+        if self.available.load(Ordering::Acquire) == 0 {
             return None;
         }
         let start = POOL_SHARD_HINT.with(|h| *h) & (FRAME_POOL_SHARDS - 1);
@@ -221,42 +234,52 @@ impl PageFramePool {
             if let Ok(mut guard) = self.shards[idx].try_lock()
                 && let Some(mut page) = guard.pop()
             {
-                self.available.fetch_sub(1, Ordering::Relaxed);
+                self.available.fetch_sub(1, Ordering::AcqRel);
                 if Arc::get_mut(&mut page).is_some() {
                     self.pops.fetch_add(1, Ordering::Relaxed);
                     return Some(page);
                 }
             }
-            if offset >= 3 && self.available.load(Ordering::Relaxed) == 0 {
+            if offset >= 3 && self.available.load(Ordering::Acquire) == 0 {
                 break;
             }
         }
         None
     }
 
-    /// Recycle a sole-owner evicted `Arc<AlignedPage>` back into the pool if under `max_frames`.
-    /// Shared pages (`strong_count > 1`) or contended/full pools simply drop the reference cleanly.
+    /// Recycle a sole-owner transient `Arc<AlignedPage>` back into the pool if strictly under
+    /// `max_frames`. Shared pages (`strong_count > 1`) or contended/full pools simply drop cleanly.
     #[inline]
     pub fn push(&self, mut page: Arc<AlignedPage>) {
-        if self.max_frames == 0 || self.available.load(Ordering::Relaxed) >= self.max_frames {
+        if self.max_frames == 0 || Arc::get_mut(&mut page).is_none() {
             return;
         }
-        if Arc::get_mut(&mut page).is_none() {
-            return;
+        // Atomically reserve 1 slot before taking any shard mutex so concurrent pushes can NEVER
+        // overshoot `self.max_frames`.
+        loop {
+            let cur = self.available.load(Ordering::Acquire);
+            if cur >= self.max_frames {
+                return;
+            }
+            if self
+                .available
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
         }
         let start = POOL_SHARD_HINT.with(|h| *h) & (FRAME_POOL_SHARDS - 1);
         for offset in 0..2 {
             let idx = (start + offset) & (FRAME_POOL_SHARDS - 1);
             if let Ok(mut guard) = self.shards[idx].try_lock() {
-                // Re-check cap inside lock to keep total pooled frames closely bounded.
-                if self.available.load(Ordering::Relaxed) < self.max_frames {
-                    guard.push(page);
-                    self.available.fetch_add(1, Ordering::Relaxed);
-                    self.recycles.fetch_add(1, Ordering::Relaxed);
-                }
+                guard.push(page);
+                self.recycles.fetch_add(1, Ordering::Relaxed);
                 return;
             }
         }
+        // Contended on both probe shards: roll back reservation and drop cleanly.
+        self.available.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Snapshot pool telemetry counters.
@@ -413,11 +436,30 @@ impl Default for FrameMeta {
     }
 }
 
+/// Number of 4 KiB `AlignedPage` frames packed into each contiguous slab chunk (`32 * 4,096 B =
+/// 128 KiB`, an exact jemalloc power-of-two size class with `0 B` internal fragmentation vs
+/// `1,008 B` / `24.6%` wasted per `Arc<AlignedPage>` in jemalloc's `5,120 B` class).
+const SLAB_CHUNK_SHIFT: usize = 5;
+const SLAB_CHUNK_PAGES: usize = 1 << SLAB_CHUNK_SHIFT;
+const SLAB_CHUNK_MASK: usize = SLAB_CHUNK_PAGES - 1;
+
+/// Maximum transient `Arc<AlignedPage>` buffers retained in [`PageFramePool`] for in-flight
+/// `PageStore::read_pages` I/O (`2,048` frames <= `10 MiB`), since resident cache frames live in
+/// exact-4 KiB contiguous shard slabs and admit-time `Arc`s recycle immediately.
+const TRANSIENT_FRAME_POOL_MAX: usize = 2_048;
+
+const _: () = {
+    assert!(SLAB_CHUNK_PAGES * PAGE_SIZE == 128 * 1024);
+};
+
 struct Shard {
-    /// Maximum frame capacity for this shard (frames/metadata grow lazily on demand up to `cap`).
+    /// Maximum frame capacity for this shard (slab chunks and metadata grow lazily on demand up to `cap`).
     cap: usize,
-    /// Immutable shared pages: zero 4 KiB `memcpy` on reads AND on `Arc<AlignedPage>` admissions.
-    frames: Vec<Option<Arc<AlignedPage>>>,
+    /// Contiguous exact-4 KiB-stride page slabs (`<= 32` `AlignedPage`s = `128 KiB` per full
+    /// chunk, exact jemalloc power-of-two size class with `0 B` per-frame internal fragmentation).
+    chunks: Vec<Box<[AlignedPage]>>,
+    /// Number of logical slots initialized so far (`<= cap`).
+    slot_count: usize,
     /// Optional L1-cache-resident `ParsedBranch` materialized for admitted `BranchPage`s (`level >= 1`).
     /// Shared via `Arc` so `PrefixJumpTable` can swizzle hot upper branches with zero copies!
     branches: Vec<Option<Arc<ParsedBranch>>>,
@@ -472,12 +514,34 @@ fn compute_upper_pin_cap(
 }
 
 impl Shard {
+    #[inline(always)]
+    fn page_ref(&self, slot: usize) -> &AlignedPage {
+        &self.chunks[slot >> SLAB_CHUNK_SHIFT][slot & SLAB_CHUNK_MASK]
+    }
+
+    #[inline(always)]
+    fn page_mut(&mut self, slot: usize) -> &mut AlignedPage {
+        &mut self.chunks[slot >> SLAB_CHUNK_SHIFT][slot & SLAB_CHUNK_MASK]
+    }
+
     fn new(cap: usize, upper_pin_cap: usize, preallocate: bool) -> Self {
         let ghost_cap = cap;
         let pinned_leaf_floor = upper_pin_cap / 4;
         if preallocate {
-            let mut frames = Vec::with_capacity(cap);
-            frames.resize_with(cap, || None);
+            let chunk_count = cap.div_ceil(SLAB_CHUNK_PAGES);
+            let mut chunks = Vec::with_capacity(chunk_count);
+            let mut allocated = 0usize;
+            while allocated < cap {
+                let chunk_len = (cap - allocated).min(SLAB_CHUNK_PAGES);
+                let mut chunk = vec![AlignedPage::zeroed(); chunk_len].into_boxed_slice();
+                // Pre-fault physical 4 KiB OS pages immediately so cold ramp avoids minor faults.
+                for page in &mut chunk {
+                    page.0[0] = 0;
+                    std::hint::black_box(page.0[0]);
+                }
+                chunks.push(chunk);
+                allocated += chunk_len;
+            }
             let mut branches = Vec::with_capacity(cap);
             branches.resize_with(cap, || None);
             let mut freqs = Vec::with_capacity(cap);
@@ -493,7 +557,8 @@ impl Shard {
             let main_cap = leaf_avail.saturating_sub(small_cap);
             return Self {
                 cap,
-                frames,
+                chunks,
+                slot_count: cap,
                 branches,
                 freqs,
                 meta,
@@ -512,11 +577,12 @@ impl Shard {
                 level_counts: [0; 8],
             };
         }
-        // Demand-grow all backing vectors/maps lazily up to `cap` so startup & small working
-        // sets commit zero unused RSS!
+        // Demand-grow all backing slab chunks/vectors/maps lazily up to `cap` so startup & small
+        // working sets commit zero unused RSS!
         Self {
             cap,
-            frames: Vec::new(),
+            chunks: Vec::new(),
+            slot_count: 0,
             branches: Vec::new(),
             freqs: Vec::new(),
             meta: Vec::new(),
@@ -536,15 +602,22 @@ impl Shard {
         }
     }
 
-    /// Obtain a free slot by popping recycled slots first, otherwise lazily growing up to `cap`.
+    /// Obtain a free slot by popping recycled slots first, otherwise lazily growing slab chunks
+    /// (`128 KiB` exact jemalloc blocks) up to `cap`.
     #[inline]
     fn alloc_slot(&mut self) -> Option<usize> {
         if let Some(slot) = self.free_slots.pop() {
             return Some(slot);
         }
-        if self.frames.len() < self.cap {
-            let slot = self.frames.len();
-            self.frames.push(None);
+        if self.slot_count < self.cap {
+            let slot = self.slot_count;
+            let chunk_idx = slot >> SLAB_CHUNK_SHIFT;
+            if chunk_idx == self.chunks.len() {
+                let chunk_len = (self.cap - slot).min(SLAB_CHUNK_PAGES);
+                self.chunks
+                    .push(vec![AlignedPage::zeroed(); chunk_len].into_boxed_slice());
+            }
+            self.slot_count += 1;
             self.branches.push(None);
             self.freqs.push(AtomicU8::new(0));
             self.meta.push(FrameMeta::default());
@@ -553,11 +626,7 @@ impl Shard {
         None
     }
 
-    fn release_slot(
-        &mut self,
-        slot: usize,
-        evictions: &AtomicU64,
-    ) -> (usize, Option<Arc<AlignedPage>>) {
+    fn release_slot(&mut self, slot: usize, evictions: &AtomicU64) -> usize {
         let old = self.meta[slot];
         self.index.remove(&old.key);
         let lvl = (old.level as usize).min(7);
@@ -566,14 +635,13 @@ impl Shard {
             self.pinned_level1 = self.pinned_level1.saturating_sub(1);
         }
         self.meta[slot].queue = QueueKind::Free;
-        let evicted_page = self.frames[slot].take();
         self.branches[slot] = None;
         self.freqs[slot].store(0, Ordering::Relaxed);
         evictions.fetch_add(1, Ordering::Relaxed);
-        (slot, evicted_page)
+        slot
     }
 
-    fn evict_main(&mut self, evictions: &AtomicU64) -> Option<(usize, Option<Arc<AlignedPage>>)> {
+    fn evict_main(&mut self, evictions: &AtomicU64) -> Option<usize> {
         while let Some(slot) = self.main.pop_front() {
             let f = self.freqs[slot].load(Ordering::Relaxed);
             if f > 0 {
@@ -591,10 +659,7 @@ impl Shard {
         self.pinned_upper.len() + self.pinned_leaves.len()
     }
 
-    fn evict_pinned_leaf(
-        &mut self,
-        evictions: &AtomicU64,
-    ) -> Option<(usize, Option<Arc<AlignedPage>>)> {
+    fn evict_pinned_leaf(&mut self, evictions: &AtomicU64) -> Option<usize> {
         while let Some(slot) = self.pinned_leaves.pop_front() {
             let f = self.freqs[slot].load(Ordering::Relaxed);
             if f > 0 {
@@ -611,7 +676,7 @@ impl Shard {
         &mut self,
         evictions: &AtomicU64,
         allow_evict_l2_plus: bool,
-    ) -> Option<(usize, Option<Arc<AlignedPage>>)> {
+    ) -> Option<usize> {
         // Protect top-level branches (`level >= 2`: `FanOutPage` + L2/L3 — tiny ~1–2k pages even
         // on 500 GB Mainnet!) from EVER being evicted by `level == 1` branch churn on tight `1 GiB`
         // configs:
@@ -661,7 +726,7 @@ impl Shard {
         eff_main_cap: usize,
         evictions: &AtomicU64,
         promotions: &AtomicU64,
-    ) -> Option<(usize, Option<Arc<AlignedPage>>)> {
+    ) -> Option<usize> {
         while let Some(slot) = self.small.pop_front() {
             if self.freqs[slot].load(Ordering::Relaxed) > 0 && eff_main_cap > 0 {
                 self.freqs[slot].store(0, Ordering::Relaxed);
@@ -687,23 +752,23 @@ impl Shard {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn insert(
+    fn insert_bytes(
         &mut self,
         key: CacheKey,
-        page: Arc<AlignedPage>,
+        page: &AlignedPage,
         parsed_branch: Option<Arc<ParsedBranch>>,
         level: u8,
         pinned_leaf: bool,
         evictions: &AtomicU64,
         promotions: &AtomicU64,
         ghost_hits: &AtomicU64,
-    ) -> Option<Arc<AlignedPage>> {
+    ) {
         if let Some(&slot) = self.index.get(&key) {
             let f = self.freqs[slot].load(Ordering::Relaxed);
             if f < 3 {
                 self.freqs[slot].store(f + 1, Ordering::Relaxed);
             }
-            return Some(page);
+            return;
         }
 
         let leaf_avail = self.cap.saturating_sub(self.pinned_total());
@@ -726,7 +791,7 @@ impl Shard {
                 || self.pinned_level1 > 0
                 || self.pinned_leaves.len() > self.pinned_leaf_floor;
             if can_pin_upper {
-                let slot_and_evicted = if self.pinned_total() >= self.upper_pin_cap {
+                let slot_opt = if self.pinned_total() >= self.upper_pin_cap {
                     if self.pinned_leaves.len() > self.pinned_leaf_floor {
                         self.evict_pinned_leaf(evictions)
                             .or_else(|| self.evict_pinned_upper(evictions, allow_evict_l2_plus))
@@ -740,12 +805,11 @@ impl Shard {
                                 }
                             })
                     }
-                    .or_else(|| self.alloc_slot().map(|s| (s, None)))
+                    .or_else(|| self.alloc_slot())
                     .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
                     .or_else(|| self.evict_main(evictions))
                 } else {
                     self.alloc_slot()
-                        .map(|s| (s, None))
                         .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
                         .or_else(|| self.evict_main(evictions))
                         .or_else(|| {
@@ -765,8 +829,8 @@ impl Shard {
                             }
                         })
                 };
-                if let Some((slot, evicted_page)) = slot_and_evicted {
-                    self.frames[slot] = Some(page);
+                if let Some(slot) = slot_opt {
+                    self.page_mut(slot).0.copy_from_slice(&page.0);
                     self.branches[slot] = parsed_branch;
                     self.freqs[slot].store(3, Ordering::Relaxed);
                     self.meta[slot] = FrameMeta {
@@ -781,9 +845,8 @@ impl Shard {
                     self.index.insert(key, slot);
                     let lvl = (level as usize).min(7);
                     self.level_counts[lvl] += 1;
-                    return evicted_page;
                 }
-                return Some(page);
+                return;
             }
         }
 
@@ -798,27 +861,26 @@ impl Shard {
                 || !self.pinned_leaves.is_empty()
                 || can_reclaim_l1;
             if can_pin {
-                let slot_and_evicted = if self.pinned_total() >= self.upper_pin_cap {
+                let slot_opt = if self.pinned_total() >= self.upper_pin_cap {
                     if can_reclaim_l1 {
                         self.evict_pinned_upper(evictions, false)
                             .or_else(|| self.evict_pinned_leaf(evictions))
                     } else {
                         self.evict_pinned_leaf(evictions)
                     }
-                    .or_else(|| self.alloc_slot().map(|s| (s, None)))
+                    .or_else(|| self.alloc_slot())
                     .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
                     .or_else(|| self.evict_main(evictions))
                 } else {
                     self.alloc_slot()
-                        .map(|s| (s, None))
                         .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
                         .or_else(|| self.evict_main(evictions))
                         .or_else(|| self.evict_pinned_leaf(evictions))
                 };
-                let Some((slot, evicted_page)) = slot_and_evicted else {
-                    return Some(page);
+                let Some(slot) = slot_opt else {
+                    return;
                 };
-                self.frames[slot] = Some(page);
+                self.page_mut(slot).0.copy_from_slice(&page.0);
                 self.branches[slot] = None;
                 self.freqs[slot].store(1, Ordering::Relaxed);
                 self.meta[slot] = FrameMeta {
@@ -829,7 +891,7 @@ impl Shard {
                 self.pinned_leaves.push_back(slot);
                 self.index.insert(key, slot);
                 self.level_counts[0] += 1;
-                return evicted_page;
+                return;
             }
         }
 
@@ -843,8 +905,8 @@ impl Shard {
         // S3-FIFO invariant (SOSP '23): NEVER evict a resident frame while free capacity remains!
         // Only once the shard reaches 100% occupancy (`alloc_slot()` returns `None`) do we evict
         // from excess `level == 1` pinned branches (if `upper_pin_cap` was lowered), `small`, or `main`.
-        let slot_and_evicted = if let Some(free) = self.alloc_slot() {
-            Some((free, None))
+        let slot_opt = if let Some(free) = self.alloc_slot() {
+            Some(free)
         } else if self.pinned_total() > self.upper_pin_cap && self.pinned_level1 > 0 {
             self.evict_pinned_upper(evictions, false)
         } else if target_main {
@@ -863,12 +925,12 @@ impl Shard {
                 .or_else(|| self.evict_small(eff_main_cap, evictions, promotions))
         };
 
-        let Some((slot, evicted_page)) = slot_and_evicted else {
+        let Some(slot) = slot_opt else {
             // Only pinned upper pages exist in this tiny shard; do NOT evict pinned branches for a leaf!
-            return Some(page);
+            return;
         };
 
-        self.frames[slot] = Some(page);
+        self.page_mut(slot).0.copy_from_slice(&page.0);
         self.branches[slot] = parsed_branch;
         self.freqs[slot].store(0, Ordering::Relaxed);
         let queue = if target_main && eff_main_cap > 0 {
@@ -882,7 +944,6 @@ impl Shard {
         self.index.insert(key, slot);
         let lvl = (level as usize).min(7);
         self.level_counts[lvl] += 1;
-        evicted_page
     }
 
     /// Non-evicting direct-to-tier admission used by post-restart hot-page cache rehydration.
@@ -892,20 +953,20 @@ impl Shard {
     /// hints directly into `QueueKind::Main` with `freq = 0` so rehydration fills the full cache
     /// budget without self-evicting through the 10% `small` queue.
     #[allow(clippy::too_many_arguments)]
-    fn insert_warmed(
+    fn insert_warmed_bytes(
         &mut self,
         key: CacheKey,
-        page: Arc<AlignedPage>,
+        page: &AlignedPage,
         parsed_branch: Option<Arc<ParsedBranch>>,
         level: u8,
         pinned_leaf: bool,
         admit_main: bool,
-    ) -> Result<(), Arc<AlignedPage>> {
+    ) -> bool {
         if self.index.contains_key(&key) {
-            return Err(page);
+            return false;
         }
         let Some(slot) = self.alloc_slot() else {
-            return Err(page);
+            return false;
         };
 
         let leaf_avail = self.cap.saturating_sub(self.pinned_total());
@@ -943,22 +1004,17 @@ impl Shard {
             (QueueKind::Main, 0u8, parsed_branch)
         };
 
-        self.frames[slot] = Some(page);
+        self.page_mut(slot).0.copy_from_slice(&page.0);
         self.branches[slot] = store_branch;
         self.freqs[slot].store(init_freq, Ordering::Relaxed);
         self.meta[slot] = FrameMeta { key, level, queue };
         self.index.insert(key, slot);
         let lvl = (level as usize).min(7);
         self.level_counts[lvl] += 1;
-        Ok(())
+        true
     }
 
-    fn set_upper_pin_cap(
-        &mut self,
-        new_upper_pin_cap: usize,
-        evictions: &AtomicU64,
-        recycled: &mut Vec<Arc<AlignedPage>>,
-    ) {
+    fn set_upper_pin_cap(&mut self, new_upper_pin_cap: usize, evictions: &AtomicU64) {
         self.upper_pin_cap = new_upper_pin_cap;
         self.pinned_leaf_floor = new_upper_pin_cap / 4;
         // When lowering `upper_pin_cap` (e.g. `.lidx` attached on `< 2 GiB` cache), immediately
@@ -966,28 +1022,22 @@ impl Shard {
         // NEVER evicting `level >= 2` upper-tree branches.
         while self.pinned_total() > self.upper_pin_cap {
             if self.pinned_level1 > 0
-                && let Some((slot, evicted_page)) = self.evict_pinned_upper(evictions, false)
+                && let Some(slot) = self.evict_pinned_upper(evictions, false)
             {
                 self.free_slots.push(slot);
-                if let Some(page) = evicted_page {
-                    recycled.push(page);
-                }
                 continue;
             }
             if self.pinned_leaves.len() > self.pinned_leaf_floor
-                && let Some((slot, evicted_page)) = self.evict_pinned_leaf(evictions)
+                && let Some(slot) = self.evict_pinned_leaf(evictions)
             {
                 self.free_slots.push(slot);
-                if let Some(page) = evicted_page {
-                    recycled.push(page);
-                }
                 continue;
             }
             break;
         }
     }
 
-    fn clear(&mut self, pool: &PageFramePool, preserve_slots: bool) {
+    fn clear(&mut self, preserve_slots: bool) {
         self.index.clear();
         self.small.clear();
         self.main.clear();
@@ -996,11 +1046,6 @@ impl Shard {
         self.pinned_leaves.clear();
         self.ghost_queue.clear();
         self.ghost_set.clear();
-        for frame in &mut self.frames {
-            if let Some(page) = frame.take() {
-                pool.push(page);
-            }
-        }
         if preserve_slots {
             self.branches.fill(None);
             for f in &self.freqs {
@@ -1008,12 +1053,14 @@ impl Shard {
             }
             self.meta.fill(FrameMeta::default());
             self.free_slots.clear();
-            for slot in (0..self.frames.len()).rev() {
+            for slot in (0..self.slot_count).rev() {
                 self.free_slots.push(slot);
             }
         } else {
             self.free_slots.clear();
-            self.frames.clear();
+            self.chunks.clear();
+            self.chunks.shrink_to_fit();
+            self.slot_count = 0;
             self.branches.clear();
             self.freqs.clear();
             self.meta.clear();
@@ -1069,11 +1116,12 @@ pub struct CacheStats {
     pub resident_by_level: [u64; 8],
 }
 
-/// Fixed-budget sharded, read-mostly, zero-copy S3-FIFO page cache with pinned upper-branch
-/// protection.
+/// Fixed-budget sharded, read-mostly, exact-4 KiB slab-backed S3-FIFO page cache with pinned
+/// upper-branch protection.
 ///
-/// - **Zero-copy hits:** Pages are stored as immutable `Arc<AlignedPage>`, avoiding 4 KiB
-///   `memcpy` on cache hits and on `Arc`-owned disk admissions.
+/// - **Zero-copy in-slab hits:** Resident pages live in contiguous `128 KiB` (`32 × 4,096 B`)
+///   shard slabs (`0 B` jemalloc internal fragmentation vs `1,008 B` / `24.6%` wasted per
+///   `Arc<AlignedPage>`), served directly via [`Self::get_with`] / [`Self::get_with_branch`].
 /// - **Concurrent readers (`RwLock` + saturated `AtomicU8`):** All reader threads access the
 ///   root and internal `BranchPage`s concurrently under shared read locks with read-before-write
 ///   frequency counters (eliminating cache-line ping-pong across 16+ cores).
@@ -1085,6 +1133,9 @@ pub struct S3FifoPageCache {
     /// Milestone 24: Lock-free read-mostly snapshot of `level >= 2` upper-tree pages (`FanOutPage`
     /// + L2/L3 `BranchV3`), rebuilt once per checkpoint / upper admission batch.
     upper_pin_snapshot: ArcSwapOption<UpperTreePinSnapshot>,
+    /// Serializes `refresh_upper_pin_snapshot` against `clear()` (always acquired BEFORE any
+    /// shard lock) so an in-flight snapshot rebuild can never resurrect entries after `clear()`.
+    upper_pin_lock: Mutex<()>,
     upper_pin_dirty: AtomicUsize,
     upper_pin_refreshing: AtomicBool,
     preallocate_frames: bool,
@@ -1122,7 +1173,7 @@ impl S3FifoPageCache {
     }
 
     /// Construct a cache with explicit upper-branch pinning and optional eager pre-allocation /
-    /// pre-faulting of all `Arc<AlignedPage>` frames + shard metadata tables (Milestone 20b).
+    /// pre-faulting of all exact-4 KiB slab chunks + shard metadata tables (Milestone 20b).
     pub fn with_full_options(
         cache_bytes: usize,
         pin_upper_branches: bool,
@@ -1134,6 +1185,7 @@ impl S3FifoPageCache {
                 shards: Vec::new(),
                 frame_pool: Arc::new(PageFramePool::new(0)),
                 upper_pin_snapshot: ArcSwapOption::empty(),
+                upper_pin_lock: Mutex::new(()),
                 upper_pin_dirty: AtomicUsize::new(0),
                 upper_pin_refreshing: AtomicBool::new(false),
                 preallocate_frames,
@@ -1171,34 +1223,57 @@ impl S3FifoPageCache {
         // slots remain 100% available to leaf pages (zero wasted RAM). Caches `< 512 MiB` keep `50%`.
         let base = total_frames / shard_count;
         let rem = total_frames % shard_count;
-        let mut shards = Vec::with_capacity(shard_count);
-        for i in 0..shard_count {
-            let cap = base + usize::from(i < rem);
-            let upper_pin_cap = compute_upper_pin_cap(cap, cache_bytes, pin_upper_branches, false);
-            shards.push(RwLock::new(Shard::new(
-                cap,
-                upper_pin_cap,
-                preallocate_frames,
-            )));
-        }
-
-        // Preallocated caches pool up to 100% of `total_frames` and pre-fault them in parallel at
-        // open time; lazy caches keep a bounded steady-state recycle pool (zero startup RSS!) so
-        // evicted frames still bypass `malloc`/`free` once full.
-        let pool_max = if preallocate_frames {
-            total_frames
+        let shards: Vec<RwLock<Shard>> = if preallocate_frames && shard_count > 1 {
+            let threads = std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(4)
+                .clamp(1, 16)
+                .min(shard_count);
+            let mut slots: Vec<Option<RwLock<Shard>>> = (0..shard_count).map(|_| None).collect();
+            let per_thread = shard_count.div_ceil(threads);
+            std::thread::scope(|s| {
+                for (t, slice) in slots.chunks_mut(per_thread).enumerate() {
+                    let start_idx = t * per_thread;
+                    s.spawn(move || {
+                        for (off, dst) in slice.iter_mut().enumerate() {
+                            let i = start_idx + off;
+                            let cap = base + usize::from(i < rem);
+                            let upper_pin_cap =
+                                compute_upper_pin_cap(cap, cache_bytes, pin_upper_branches, false);
+                            *dst = Some(RwLock::new(Shard::new(cap, upper_pin_cap, true)));
+                        }
+                    });
+                }
+            });
+            slots.into_iter().map(Option::unwrap).collect()
         } else {
-            total_frames.min(4_096)
+            (0..shard_count)
+                .map(|i| {
+                    let cap = base + usize::from(i < rem);
+                    let upper_pin_cap =
+                        compute_upper_pin_cap(cap, cache_bytes, pin_upper_branches, false);
+                    RwLock::new(Shard::new(cap, upper_pin_cap, preallocate_frames))
+                })
+                .collect()
         };
+
+        // Resident frames live directly in exact-4 KiB contiguous shard slabs (`0 B` jemalloc
+        // fragmentation), so `PageFramePool` only retains a proportionally bounded transient pool
+        // (`6.25%` of `total_frames` for caches >= 256 frames, clamped to `[16, 2_048]` and
+        // `<= total_frames`) for in-flight `PageStore::read_pages` buffers.
+        let pool_max = (total_frames / 16)
+            .clamp(16, TRANSIENT_FRAME_POOL_MAX)
+            .min(total_frames);
         let frame_pool = Arc::new(PageFramePool::new(pool_max));
         if preallocate_frames {
-            frame_pool.preallocate(total_frames);
+            frame_pool.preallocate(pool_max);
         }
 
         Self {
             shards,
             frame_pool,
             upper_pin_snapshot: ArcSwapOption::empty(),
+            upper_pin_lock: Mutex::new(()),
             upper_pin_dirty: AtomicUsize::new(0),
             upper_pin_refreshing: AtomicBool::new(false),
             preallocate_frames,
@@ -1265,7 +1340,6 @@ impl S3FifoPageCache {
         {
             return;
         }
-        let mut recycled = Vec::new();
         for shard_lock in &self.shards {
             let mut shard = shard_lock.write().unwrap();
             let current_active = self.lidx_active.load(Ordering::Acquire);
@@ -1275,10 +1349,7 @@ impl S3FifoPageCache {
                 self.pin_upper_branches,
                 current_active,
             );
-            shard.set_upper_pin_cap(new_cap, &self.evictions, &mut recycled);
-        }
-        for page in recycled {
-            self.frame_pool.push(page);
+            shard.set_upper_pin_cap(new_cap, &self.evictions);
         }
     }
 
@@ -1344,7 +1415,7 @@ impl S3FifoPageCache {
         let shard = self.shards[self.shard_idx(key)].read().unwrap();
         if shard.index.contains_key(&key) {
             WarmProbe::AlreadyCached
-        } else if shard.frames.len() < shard.cap || !shard.free_slots.is_empty() {
+        } else if shard.slot_count < shard.cap || !shard.free_slots.is_empty() {
             WarmProbe::Ready
         } else {
             WarmProbe::ShardFull
@@ -1354,11 +1425,14 @@ impl S3FifoPageCache {
     /// Milestone 24: Rebuild the lock-free `UpperTreePinSnapshot` from all currently resident
     /// `level >= 2` upper-tree pages (`FanOutPage` + L2/L3 `BranchV3`, capped at `8,192` pages).
     pub fn refresh_upper_pin_snapshot(&self) -> usize {
+        let _pub_guard = self.upper_pin_lock.lock().unwrap();
         if self.shards.is_empty() || !self.pin_upper_branches {
             self.upper_pin_snapshot.store(None);
             return 0;
         }
         const MAX_UPPER_SNAPSHOT_ENTRIES: usize = 8_192;
+        let prev_guard = self.upper_pin_snapshot.load();
+        let prev_snap = prev_guard.as_deref();
         let mut entries: UpperPinMap = HashMap::with_hasher(FastBuildHasher);
         for shard_lock in &self.shards {
             let shard = shard_lock.read().unwrap();
@@ -1371,10 +1445,15 @@ impl S3FifoPageCache {
                     break;
                 }
                 let meta = shard.meta[slot];
-                if meta.level >= 2
-                    && let Some(ref page) = shard.frames[slot]
-                {
-                    entries.insert(meta.key, (Arc::clone(page), shard.branches[slot].clone()));
+                if meta.level >= 2 {
+                    let page_arc = if let Some((existing, _)) =
+                        prev_snap.and_then(|snap| snap.get(&meta.key))
+                    {
+                        Arc::clone(existing)
+                    } else {
+                        Arc::new(shard.page_ref(slot).clone())
+                    };
+                    entries.insert(meta.key, (page_arc, shard.branches[slot].clone()));
                 }
             }
             if entries.len() >= MAX_UPPER_SNAPSHOT_ENTRIES {
@@ -1440,7 +1519,8 @@ impl S3FifoPageCache {
         Some(f(page, branch.as_deref()))
     }
 
-    /// Zero-copy cache probe returning a shared `Arc<AlignedPage>` under a shared read lock.
+    /// Cache probe returning an owned `Arc<AlignedPage>` copy (prefer [`Self::get_with`] or
+    /// [`Self::get_with_branch`] on hot paths for zero-copy in-slab reads).
     #[inline]
     pub fn get(&self, key: CacheKey) -> Option<Arc<AlignedPage>> {
         if self.shards.is_empty() {
@@ -1448,21 +1528,27 @@ impl S3FifoPageCache {
             return None;
         }
         let shard = self.shards[self.shard_idx(key)].read().unwrap();
-        if let Some(&slot) = shard.index.get(&key)
-            && let Some(ref page) = shard.frames[slot]
-        {
+        if let Some(&slot) = shard.index.get(&key) {
             if shard.meta[slot].queue != QueueKind::PinnedUpper {
                 bump_freq_saturating(&shard.freqs[slot]);
             }
             self.hits.inc();
-            return Some(Arc::clone(page));
+            let mut out = self
+                .frame_pool
+                .pop()
+                .unwrap_or_else(|| Arc::new(AlignedPage::zeroed()));
+            Arc::get_mut(&mut out)
+                .expect("fresh or pooled Arc has sole ownership")
+                .0
+                .copy_from_slice(&shard.page_ref(slot).0);
+            return Some(out);
         }
         self.misses.inc();
         None
     }
 
-    /// Probe the cache and run `f(&AlignedPage)` under a shared read lock (zero copy,
-    /// concurrent across all reader threads even on the exact same root/branch page).
+    /// Probe the cache and run `f(&AlignedPage)` under a shared read lock (zero copy directly
+    /// from the shard's exact-4 KiB slab, concurrent across all reader threads).
     #[inline]
     pub fn get_with<T, F>(&self, key: CacheKey, f: F) -> Option<T>
     where
@@ -1473,9 +1559,7 @@ impl S3FifoPageCache {
             return None;
         }
         let shard = self.shards[self.shard_idx(key)].read().unwrap();
-        if let Some(&slot) = shard.index.get(&key)
-            && let Some(ref page) = shard.frames[slot]
-        {
+        if let Some(&slot) = shard.index.get(&key) {
             // Never dirty frequency counters on pinned branch pages or saturated (`>= 3`) leaves!
             // Pinned merkle leaves and S3-FIFO leaves use monotonic saturating CAS so concurrent
             // readers under a shared lock can never decrement `freq`.
@@ -1483,7 +1567,7 @@ impl S3FifoPageCache {
                 bump_freq_saturating(&shard.freqs[slot]);
             }
             self.hits.inc();
-            return Some(f(page));
+            return Some(f(shard.page_ref(slot)));
         }
         self.misses.inc();
         None
@@ -1502,20 +1586,18 @@ impl S3FifoPageCache {
             return None;
         }
         let shard = self.shards[self.shard_idx(key)].read().unwrap();
-        if let Some(&slot) = shard.index.get(&key)
-            && let Some(ref page) = shard.frames[slot]
-        {
+        if let Some(&slot) = shard.index.get(&key) {
             if shard.meta[slot].queue != QueueKind::PinnedUpper {
                 bump_freq_saturating(&shard.freqs[slot]);
             }
             self.hits.inc();
-            return Some(f(page, shard.branches[slot].as_deref()));
+            return Some(f(shard.page_ref(slot), shard.branches[slot].as_deref()));
         }
         self.misses.inc();
         None
     }
 
-    /// Non-stat-mutating zero-copy fetch of `(Arc<AlignedPage>, Option<Arc<ParsedBranch>>)` for
+    /// Non-stat-mutating fetch of `(Arc<AlignedPage>, Option<Arc<ParsedBranch>>)` for
     /// LeanStore-style lock-free upper-branch pointer swizzling inside `PrefixJumpTable`.
     #[inline]
     pub fn get_arc_and_branch(
@@ -1525,82 +1607,63 @@ impl S3FifoPageCache {
         if self.shards.is_empty() {
             return None;
         }
+        if let Some(snap) = self.upper_pin_snapshot.load().as_deref()
+            && let Some((page, branch)) = snap.get(&key)
+        {
+            return Some((Arc::clone(page), branch.clone()));
+        }
         let shard = self.shards[self.shard_idx(key)].read().unwrap();
         let &slot = shard.index.get(&key)?;
-        let page = shard.frames[slot].as_ref()?;
-        Some((Arc::clone(page), shard.branches[slot].clone()))
+        Some((
+            Arc::new(shard.page_ref(slot).clone()),
+            shard.branches[slot].clone(),
+        ))
     }
 
-    /// Zero-copy admission of a verified committed `Arc<AlignedPage>` with its tree level.
+    /// Admission of a verified committed `Arc<AlignedPage>` with its tree level, copying bytes
+    /// into the shard's exact-4 KiB slab and immediately recycling sole-owner transient `Arc`s
+    /// back into `frame_pool`.
     pub fn insert_arc(&self, key: CacheKey, page: Arc<AlignedPage>, level: u8) {
-        if self.shards.is_empty() {
-            return;
-        }
-        // Materialize L1-resident `ParsedBranch` outside the shard write lock for `level >= 1`.
-        let parsed_branch = if level >= 1 {
-            KvPageView::from_verified_cached(&page)
-                .ok()
-                .and_then(|v| v.to_parsed_branch())
-                .map(Arc::new)
-        } else {
-            None
-        };
-        let evicted = {
-            let mut shard = self.shards[self.shard_idx(key)].write().unwrap();
-            shard.insert(
-                key,
-                page,
-                parsed_branch,
-                level,
-                false,
-                &self.evictions,
-                &self.promotions,
-                &self.ghost_hits,
-            )
-        };
-        if let Some(evicted_page) = evicted {
-            self.frame_pool.push(evicted_page);
-        }
-        if level >= 2 && self.pin_upper_branches {
-            let dirty = self.upper_pin_dirty.fetch_add(1, Ordering::Relaxed) + 1;
-            if dirty == 1 || dirty == 8 || dirty == 32 || dirty.is_multiple_of(128) {
-                self.maybe_refresh_upper_pin_snapshot();
-            }
-        }
+        self.insert(key, &page, level);
+        self.frame_pool.push(page);
     }
 
-    /// Milestone 31: Zero-copy admission of a verified Format v6 `merkle_root` leaf (`level == 0`)
-    /// into the protected `pinned_upper` tier (Clock-LRU among pinned leaves, strictly below
-    /// `BranchPage`s `level >= 1`, and 100% immune to `physical_root` flat-leaf scan eviction!).
+    /// Milestone 31: Admission of a verified Format v6 `merkle_root` leaf (`level == 0`) into the
+    /// protected `pinned_upper` tier (Clock-LRU among pinned leaves, strictly below `BranchPage`s
+    /// `level >= 1`, and 100% immune to `physical_root` flat-leaf scan eviction!), recycling
+    /// sole-owner transient `Arc`s back into `frame_pool`.
     pub fn insert_arc_pinned_leaf(&self, key: CacheKey, page: Arc<AlignedPage>) {
+        self.insert_pinned_leaf(key, &page);
+        self.frame_pool.push(page);
+    }
+
+    /// Direct zero-`Arc` admission of a verified Format v6 `merkle_root` leaf (`level == 0`)
+    /// into the protected `pinned_leaves` tier.
+    pub fn insert_pinned_leaf(&self, key: CacheKey, page: &AlignedPage) {
         if self.shards.is_empty() {
             return;
         }
-        let evicted = {
-            let mut shard = self.shards[self.shard_idx(key)].write().unwrap();
-            shard.insert(
-                key,
-                page,
-                None,
-                0,
-                true,
-                &self.evictions,
-                &self.promotions,
-                &self.ghost_hits,
-            )
-        };
-        if let Some(evicted_page) = evicted {
-            self.frame_pool.push(evicted_page);
-        }
+        let mut shard = self.shards[self.shard_idx(key)].write().unwrap();
+        shard.insert_bytes(
+            key,
+            page,
+            None,
+            0,
+            true,
+            &self.evictions,
+            &self.promotions,
+            &self.ghost_hits,
+        );
     }
 
-    /// Non-blocking zero-copy admission for progressive `read_pages_streaming` callbacks.
+    /// Non-blocking admission for progressive `read_pages_streaming` callbacks.
     ///
     /// Attempts `try_write()` on the target shard without blocking on concurrent readers (breaking
     /// any potential cross-thread cycle between a reader holding a shard read lock and an
     /// unresolved singleflight leader). Returns:
-    /// - `Ok(needs_upper_refresh)`: admitted (or cache disabled); caller should invoke
-    ///   `refresh_upper_pin_if_needed()` after the streaming wave completes if `true`.
+    /// - `Ok(needs_upper_refresh)`: admitted (or cache disabled) and transient `page` recycled;
+    ///   caller should invoke `refresh_upper_pin_if_needed()` after the streaming wave completes
+    ///   if `true`.
     /// - `Err(page)`: shard write lock was contended (`WouldBlock`); caller must defer admission
     ///   until after `read_pages_streaming` returns.
     pub(crate) fn try_insert_arc_nonblocking(
@@ -1621,10 +1684,10 @@ impl S3FifoPageCache {
         } else {
             None
         };
-        let evicted = match self.shards[self.shard_idx(key)].try_write() {
-            Ok(mut shard) => shard.insert(
+        match self.shards[self.shard_idx(key)].try_write() {
+            Ok(mut shard) => shard.insert_bytes(
                 key,
-                page,
+                &page,
                 parsed_branch,
                 level,
                 pinned_leaf,
@@ -1633,9 +1696,9 @@ impl S3FifoPageCache {
                 &self.ghost_hits,
             ),
             Err(std::sync::TryLockError::WouldBlock) => return Err(page),
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().insert(
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().insert_bytes(
                 key,
-                page,
+                &page,
                 parsed_branch,
                 level,
                 pinned_leaf,
@@ -1643,10 +1706,8 @@ impl S3FifoPageCache {
                 &self.promotions,
                 &self.ghost_hits,
             ),
-        };
-        if let Some(evicted_page) = evicted {
-            self.frame_pool.push(evicted_page);
         }
+        self.frame_pool.push(page);
         if !pinned_leaf && level >= 2 && self.pin_upper_branches {
             let dirty = self.upper_pin_dirty.fetch_add(1, Ordering::Relaxed) + 1;
             if dirty == 1 || dirty == 8 || dirty == 32 || dirty.is_multiple_of(128) {
@@ -1661,27 +1722,46 @@ impl S3FifoPageCache {
         self.maybe_refresh_upper_pin_snapshot();
     }
 
-    /// Admit a verified committed page with its tree level (`0` = data, `>=1` = branch).
+    /// Direct zero-`Arc` admission of a verified committed page with its tree level (`0` = data,
+    /// `>=1` = branch) straight into the shard's exact-4 KiB slab.
     pub fn insert(&self, key: CacheKey, page: &AlignedPage, level: u8) {
         if self.shards.is_empty() {
             return;
         }
-        let arc_page = if let Some(mut pooled) = self.frame_pool.pop() {
-            Arc::get_mut(&mut pooled)
-                .expect("pooled frame has sole ownership")
-                .0
-                .copy_from_slice(&page.0);
-            pooled
+        // Materialize L1-resident `ParsedBranch` outside the shard write lock for `level >= 1`.
+        let parsed_branch = if level >= 1 {
+            KvPageView::from_verified_cached(page)
+                .ok()
+                .and_then(|v| v.to_parsed_branch())
+                .map(Arc::new)
         } else {
-            Arc::new(page.clone())
+            None
         };
-        self.insert_arc(key, arc_page, level);
+        {
+            let mut shard = self.shards[self.shard_idx(key)].write().unwrap();
+            shard.insert_bytes(
+                key,
+                page,
+                parsed_branch,
+                level,
+                false,
+                &self.evictions,
+                &self.promotions,
+                &self.ghost_hits,
+            );
+        }
+        if level >= 2 && self.pin_upper_branches {
+            let dirty = self.upper_pin_dirty.fetch_add(1, Ordering::Relaxed) + 1;
+            if dirty == 1 || dirty == 8 || dirty == 32 || dirty.is_multiple_of(128) {
+                self.maybe_refresh_upper_pin_snapshot();
+            }
+        }
     }
 
     /// Non-evicting direct-to-tier admission for post-restart hot-page cache rehydration.
     ///
     /// Returns `true` if admitted into a free slot, or `false` if already resident, disabled, or
-    /// the target shard is already full (recycling `page` back into `frame_pool` cleanly).
+    /// the target shard is already full. Always recycles sole-owner `page` back into `frame_pool`.
     pub(crate) fn insert_arc_warmed(
         &self,
         key: CacheKey,
@@ -1701,17 +1781,12 @@ impl S3FifoPageCache {
         } else {
             None
         };
-        let res = {
+        let admitted = {
             let mut shard = self.shards[self.shard_idx(key)].write().unwrap();
-            shard.insert_warmed(key, page, parsed_branch, level, pinned_leaf, admit_main)
+            shard.insert_warmed_bytes(key, &page, parsed_branch, level, pinned_leaf, admit_main)
         };
-        match res {
-            Ok(()) => true,
-            Err(rejected) => {
-                self.frame_pool.push(rejected);
-                false
-            }
-        }
+        self.frame_pool.push(page);
+        admitted
     }
 
     /// Export up to `max_pages` resident hot-page `(page_id, birth_generation)` hints for
@@ -1844,18 +1919,16 @@ impl S3FifoPageCache {
         self.cache_gen.load(Ordering::Acquire)
     }
 
-    /// Clear all cached pages (useful for cold-cache benchmarks). Sole-owner evicted frames are
-    /// recycled back into `frame_pool` up to its capacity so pre-faulted buffers stay warm.
+    /// Clear all cached pages (useful for cold-cache benchmarks). Preallocated caches preserve
+    /// their pre-faulted slab chunks; lazy caches release slab chunks immediately.
     pub fn clear(&self) {
+        let _pub_guard = self.upper_pin_lock.lock().unwrap();
         let next_gen = NEXT_CACHE_GEN.fetch_add(1, Ordering::Relaxed);
         self.cache_gen.store(next_gen, Ordering::Release);
         self.upper_pin_snapshot.store(None);
         self.upper_pin_dirty.store(0, Ordering::Relaxed);
         for shard in &self.shards {
-            shard
-                .write()
-                .unwrap()
-                .clear(&self.frame_pool, self.preallocate_frames);
+            shard.write().unwrap().clear(self.preallocate_frames);
         }
     }
 
@@ -1992,5 +2065,146 @@ mod tests {
         assert_eq!(admitted, fresh.capacity_frames() - 1);
         assert!(fresh.contains(live_key), "warming must never evict live pages");
         assert_eq!(fresh.stats().evictions, 0);
+    }
+
+    #[test]
+    fn exact_4k_slab_growth_partial_tail_recycle_and_clear() {
+        // 1. Directly exercise `Shard` across chunk boundaries (`SLAB_CHUNK_PAGES = 32`), partial
+        //    tail chunks, slot >= 32 and >= 64 indexing, eviction reuse, and clear(true/false).
+        for &cap in &[1usize, 31, 32, 33, 45, 63, 64, 65] {
+            for &prealloc in &[false, true] {
+                let mut shard = Shard::new(cap, 0, prealloc);
+                let expected_chunks = cap.div_ceil(SLAB_CHUNK_PAGES);
+                if prealloc {
+                    assert_eq!(shard.chunks.len(), expected_chunks);
+                    assert_eq!(shard.slot_count, cap);
+                    let total_slab_slots: usize = shard.chunks.iter().map(|c| c.len()).sum();
+                    assert_eq!(total_slab_slots, cap);
+                } else {
+                    assert!(shard.chunks.is_empty());
+                    assert_eq!(shard.slot_count, 0);
+                }
+
+                let ev = AtomicU64::new(0);
+                let pr = AtomicU64::new(0);
+                let gh = AtomicU64::new(0);
+                let fill_total = cap + 25;
+                for pid in 1..=(fill_total as u64) {
+                    let mut page = AlignedPage::zeroed();
+                    page.0[0..8].copy_from_slice(&pid.to_le_bytes());
+                    page.0[PAGE_SIZE - 8..PAGE_SIZE].copy_from_slice(&(!pid).to_le_bytes());
+                    let k = CacheKey {
+                        instance_id: 9,
+                        page_id: pid,
+                        birth_generation: 1,
+                    };
+                    shard.insert_bytes(k, &page, None, 0, false, &ev, &pr, &gh);
+                }
+                assert_eq!(shard.chunks.len(), expected_chunks);
+                assert_eq!(shard.slot_count, cap);
+                let total_slab_slots: usize = shard.chunks.iter().map(|c| c.len()).sum();
+                assert_eq!(total_slab_slots, cap);
+                assert_eq!(shard.index.len(), cap);
+                assert!(ev.load(Ordering::Relaxed) >= 25);
+
+                // Every currently resident entry must match its exact key payload (zero aliasing!).
+                for (&k, &slot) in &shard.index {
+                    let p = shard.page_ref(slot);
+                    assert_eq!(&p.0[0..8], &k.page_id.to_le_bytes());
+                    assert_eq!(&p.0[PAGE_SIZE - 8..PAGE_SIZE], &(!k.page_id).to_le_bytes());
+                }
+
+                // Clear, verify chunk retention/release, and refill across the full capacity.
+                shard.clear(prealloc);
+                assert_eq!(shard.index.len(), 0);
+                if prealloc {
+                    assert_eq!(shard.chunks.len(), expected_chunks);
+                    assert_eq!(shard.free_slots.len(), cap);
+                } else {
+                    assert!(shard.chunks.is_empty());
+                    assert_eq!(shard.slot_count, 0);
+                }
+                for pid in 1000..=(1000 + cap as u64 - 1) {
+                    let mut page = AlignedPage::zeroed();
+                    page.0[0..8].copy_from_slice(&pid.to_le_bytes());
+                    let k = CacheKey {
+                        instance_id: 9,
+                        page_id: pid,
+                        birth_generation: 2,
+                    };
+                    shard.insert_bytes(k, &page, None, 0, false, &ev, &pr, &gh);
+                }
+                assert_eq!(shard.index.len(), cap);
+                for (&k, &slot) in &shard.index {
+                    assert_eq!(&shard.page_ref(slot).0[0..8], &k.page_id.to_le_bytes());
+                }
+            }
+        }
+
+        // 2. Verify `S3FifoPageCache` transient `PageFramePool` proportional cap & recycling.
+        let cache = S3FifoPageCache::with_full_options(512 * BYTES_PER_FRAME_BUDGET, true, true);
+        assert_eq!(cache.capacity_frames(), 512);
+        let init_pool = cache.frame_pool_stats();
+        assert_eq!(init_pool.max_frames, 32); // 512 / 16 = 32 (never 2x duplication!)
+        assert_eq!(init_pool.preallocated_frames, 32);
+        let k0 = CacheKey {
+            instance_id: 3,
+            page_id: 42,
+            birth_generation: 7,
+        };
+        let mut p = AlignedPage::zeroed();
+        p.0[0] = 0xAB;
+        p.0[PAGE_SIZE - 1] = 0xCD;
+        cache.insert_arc(k0, Arc::new(p), 0);
+        assert_eq!(
+            cache.get_with(k0, |g| (g.0[0], g.0[PAGE_SIZE - 1])),
+            Some((0xAB, 0xCD))
+        );
+        cache.clear();
+        assert!(!cache.contains(k0));
+        assert!(cache.get_upper_pin_with(k0, |_, _| ()).is_none());
+    }
+
+    #[test]
+    fn frame_pool_strict_atomic_cap_under_concurrent_saturation() {
+        let max_frames = 32usize;
+        let pool = Arc::new(PageFramePool::new(max_frames));
+        std::thread::scope(|s| {
+            for t in 0..16usize {
+                let pool = Arc::clone(&pool);
+                s.spawn(move || {
+                    if t % 4 == 0 {
+                        pool.preallocate(max_frames);
+                    }
+                    for i in 0..200 {
+                        let page = pool
+                            .pop()
+                            .unwrap_or_else(|| Arc::new(AlignedPage::zeroed()));
+                        pool.push(page);
+                        if i % 10 == 0 {
+                            let st = pool.stats();
+                            assert!(
+                                st.available_frames <= max_frames,
+                                "PageFramePool exceeded max_frames: {} > {}",
+                                st.available_frames,
+                                max_frames
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        let physical_frames: usize = pool.shards.iter().map(|s| s.lock().unwrap().len()).sum();
+        let st = pool.stats();
+        assert_eq!(physical_frames, st.available_frames);
+        assert!(physical_frames <= max_frames);
+
+        // Verify `preallocate(count)` preserves target-occupancy (idempotent) semantics.
+        let idemp = PageFramePool::new(64);
+        idemp.preallocate(16);
+        idemp.preallocate(16);
+        let phys_idemp: usize = idemp.shards.iter().map(|s| s.lock().unwrap().len()).sum();
+        assert_eq!(phys_idemp, 16);
+        assert_eq!(idemp.stats().available_frames, 16);
     }
 }

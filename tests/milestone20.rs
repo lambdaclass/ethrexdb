@@ -775,11 +775,16 @@ fn milestone20b_fix3_preallocate_page_frames_zero_fault_recycle_and_clean_drop()
     let cap = db.cache_stats().capacity_frames;
     let init_pool = db.page_frame_pool_stats();
     assert!(cap > 0);
-    assert_eq!(
-        init_pool.preallocated_frames as usize, cap,
-        "expected all {cap} cache frames pre-allocated at open"
+    assert!(
+        init_pool.max_frames > 0 && init_pool.max_frames <= cap,
+        "expected bounded transient PageFramePool (0 < {} <= {cap})",
+        init_pool.max_frames
     );
-    assert_eq!(init_pool.max_frames, cap);
+    assert_eq!(
+        init_pool.preallocated_frames as usize, init_pool.max_frames,
+        "expected all {} transient I/O pool frames pre-allocated at open",
+        init_pool.max_frames
+    );
 
     // Run two full cold/evicting mixed read waves and verify 100% exact values + frame recycling!
     let snap = db.begin_read(At::Head).unwrap();

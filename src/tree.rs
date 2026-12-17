@@ -962,15 +962,26 @@ where
     drop(upper_guard);
     match leaf_opt {
         Some((lref, page)) => {
-            let view = KvPageView::from_verified_cached_checked(&page, lref)
-                .map_err(TreeError::Page)?;
-            if !view.is_leaf() {
-                return Err(TreeError::Page(PageError::UnexpectedKind {
-                    expected: PageKind::Data,
-                    actual: view.header.kind,
-                }));
-            }
-            Ok(view.get_with(key, on_leaf))
+            let res = {
+                let view = match KvPageView::from_verified_cached_checked(&page, lref) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        cache.frame_pool().push(page);
+                        return Err(TreeError::Page(e));
+                    }
+                };
+                if !view.is_leaf() {
+                    let actual = view.header.kind;
+                    cache.frame_pool().push(page);
+                    return Err(TreeError::Page(PageError::UnexpectedKind {
+                        expected: PageKind::Data,
+                        actual,
+                    }));
+                }
+                view.get_with(key, on_leaf)
+            };
+            cache.frame_pool().push(page);
+            Ok(res)
         }
         None => Ok(on_leaf(None)),
     }
@@ -4949,6 +4960,42 @@ impl<'a> CowTx<'a> {
         self.scratch[id] = None;
     }
 
+    fn read_committed_with<R, F>(&self, page_ref: PageRef, f: F) -> Result<R, TreeError>
+    where
+        F: FnOnce(&AlignedPage) -> Result<R, TreeError>,
+    {
+        let ckey = CacheKey {
+            instance_id: self.store.instance_id(),
+            page_id: page_ref.id,
+            birth_generation: page_ref.birth_generation,
+        };
+        let mut f_opt = Some(f);
+        if let Some(res) = self
+            .cache
+            .get_with(ckey, |page| (f_opt.take().unwrap())(page))
+        {
+            return res;
+        }
+        let batch = self.store.read_pages(&[page_ref.id])?;
+        let page = take_single_outcome(batch, page_ref.id)?;
+        let view = KvPageView::decode(&page, Some(page_ref), None, Some(self.max_next_id))?;
+        let level = view.header.tree_level;
+        match (f_opt.take().unwrap())(&page) {
+            Ok(val) => {
+                if level == 0 && self.pin_leaves {
+                    self.cache.insert_arc_pinned_leaf(ckey, page);
+                } else {
+                    self.cache.insert_arc(ckey, page, level);
+                }
+                Ok(val)
+            }
+            Err(err) => {
+                self.cache.frame_pool().push(page);
+                Err(err)
+            }
+        }
+    }
+
     fn read_committed(&self, page_ref: PageRef) -> Result<Arc<AlignedPage>, TreeError> {
         let ckey = CacheKey {
             instance_id: self.store.instance_id(),
@@ -4959,7 +5006,7 @@ impl<'a> CowTx<'a> {
             return Ok(page);
         }
         let batch = self.store.read_pages(&[page_ref.id])?;
-        let page = batch.outcomes.into_iter().next().unwrap()?;
+        let page = take_single_outcome(batch, page_ref.id)?;
         let view = KvPageView::decode(&page, Some(page_ref), None, Some(self.max_next_id))?;
         let level = view.header.tree_level;
         if level == 0 && self.pin_leaves {
@@ -4976,56 +5023,59 @@ impl<'a> CowTx<'a> {
         match handle {
             NodeHandle::Dirty(sid) => Ok(sid),
             NodeHandle::Committed(page_ref) => {
-                let page = self.read_committed(page_ref)?;
-                let view = KvPageView::from_verified_cached_checked(&page, page_ref)?;
-                let node = match view.header.kind {
-                    PageKind::Data | PageKind::DataV5 => {
-                        if view.header.kind == PageKind::DataV5 {
-                            view.verify_local_singleton_hashes()?;
+                let allow_staging = self.allow_staging
+                    && self.compact_v5
+                    && !self.staging_fallback_root.is_null();
+                let max_next_id = self.max_next_id;
+                let (node, has_staged) = self.read_committed_with(page_ref, |page| {
+                    let view = KvPageView::from_verified_cached_checked(page, page_ref)?;
+                    match view.header.kind {
+                        PageKind::Data | PageKind::DataV5 => {
+                            if view.header.kind == PageKind::DataV5 {
+                                view.verify_local_singleton_hashes()?;
+                            }
+                            let (entries, has_staged) = if allow_staging {
+                                view.to_data_entries_cow()
+                            } else {
+                                (view.to_data_entries(), false)
+                            };
+                            Ok((MutableNode::Data { entries }, has_staged))
                         }
-                        let (entries, has_staged) = if self.allow_staging
-                            && self.compact_v5
-                            && !self.staging_fallback_root.is_null()
-                        {
-                            view.to_data_entries_cow()
-                        } else {
-                            (view.to_data_entries(), false)
-                        };
-                        if has_staged {
-                            self.has_staging_anchors = true;
-                        }
-                        MutableNode::Data { entries }
-                    }
-                    PageKind::Branch | PageKind::BranchV3 => {
-                        if view.header.aux_ref.id >= self.max_next_id {
-                            return Err(TreeError::Page(PageError::PageRefOutOfBounds {
-                                page_ref: view.header.aux_ref,
-                                next_id: self.max_next_id,
-                            }));
-                        }
-                        let mut branch_entries = Vec::with_capacity(view.len());
-                        for (k, r) in view.to_branch_entries() {
-                            if r.id >= self.max_next_id {
+                        PageKind::Branch | PageKind::BranchV3 => {
+                            if view.header.aux_ref.id >= max_next_id {
                                 return Err(TreeError::Page(PageError::PageRefOutOfBounds {
-                                    page_ref: r,
-                                    next_id: self.max_next_id,
+                                    page_ref: view.header.aux_ref,
+                                    next_id: max_next_id,
                                 }));
                             }
-                            branch_entries.push((k, NodeHandle::Committed(r)));
+                            let mut branch_entries = Vec::with_capacity(view.len());
+                            for (k, r) in view.to_branch_entries() {
+                                if r.id >= max_next_id {
+                                    return Err(TreeError::Page(PageError::PageRefOutOfBounds {
+                                        page_ref: r,
+                                        next_id: max_next_id,
+                                    }));
+                                }
+                                branch_entries.push((k, NodeHandle::Committed(r)));
+                            }
+                            Ok((
+                                MutableNode::Branch {
+                                    level: view.header.tree_level,
+                                    leftmost: NodeHandle::Committed(view.header.aux_ref),
+                                    entries: branch_entries,
+                                },
+                                false,
+                            ))
                         }
-                        MutableNode::Branch {
-                            level: view.header.tree_level,
-                            leftmost: NodeHandle::Committed(view.header.aux_ref),
-                            entries: branch_entries,
-                        }
-                    }
-                    other => {
-                        return Err(TreeError::Page(PageError::UnexpectedKind {
+                        other => Err(TreeError::Page(PageError::UnexpectedKind {
                             expected: PageKind::Data,
                             actual: other,
-                        }));
+                        })),
                     }
-                };
+                })?;
+                if has_staged {
+                    self.has_staging_anchors = true;
+                }
                 self.retired_pages.push(page_ref.id);
                 Ok(self.alloc_scratch(node))
             }
@@ -5049,14 +5099,22 @@ impl<'a> CowTx<'a> {
                 Ok(())
             }
             NodeHandle::Committed(page_ref) => {
-                let page = self.read_committed(page_ref)?;
-                let view = KvPageView::from_verified_cached_checked(&page, page_ref)?;
-                self.retired_pages.push(page_ref.id);
-                if view.is_branch() {
-                    self.retire_subtree(NodeHandle::Committed(view.header.aux_ref))?;
-                    for i in 0..view.len() {
-                        self.retire_subtree(NodeHandle::Committed(view.child_ref_at(i)))?;
+                let children = self.read_committed_with(page_ref, |page| {
+                    let view = KvPageView::from_verified_cached_checked(page, page_ref)?;
+                    if view.is_branch() {
+                        let mut kids = Vec::with_capacity(view.len() + 1);
+                        kids.push(view.header.aux_ref);
+                        for i in 0..view.len() {
+                            kids.push(view.child_ref_at(i));
+                        }
+                        Ok(kids)
+                    } else {
+                        Ok(Vec::new())
                     }
+                })?;
+                self.retired_pages.push(page_ref.id);
+                for kid in children {
+                    self.retire_subtree(NodeHandle::Committed(kid))?;
                 }
                 Ok(())
             }
@@ -5073,11 +5131,9 @@ impl<'a> CowTx<'a> {
     ) -> Result<(NodeHandle, Vec<(DbKey, NodeHandle)>), TreeError> {
         let is_branch = match handle {
             NodeHandle::Dirty(sid) => matches!(self.scratch[sid], Some(MutableNode::Branch { .. })),
-            NodeHandle::Committed(r) => {
-                let page = self.read_committed(r)?;
-                let view = KvPageView::from_verified_cached_checked(&page, r)?;
-                view.is_branch()
-            }
+            NodeHandle::Committed(r) => self.read_committed_with(r, |page| {
+                Ok(KvPageView::from_verified_cached_checked(page, r)?.is_branch())
+            })?,
         };
 
         if !is_branch {
@@ -5086,15 +5142,17 @@ impl<'a> CowTx<'a> {
                 TreeOp::Delete => {
                     // Check if key actually exists before dirtying a committed leaf!
                     if let NodeHandle::Committed(r) = handle {
-                        let page = self.read_committed(r)?;
-                        let view = KvPageView::from_verified_cached_checked(&page, r)?;
-                        if !view.is_data() {
-                            return Err(TreeError::Page(PageError::UnexpectedKind {
-                                expected: PageKind::Data,
-                                actual: view.header.kind,
-                            }));
-                        }
-                        if view.get_with(key, |v| v.is_none()) {
+                        let missing = self.read_committed_with(r, |page| {
+                            let view = KvPageView::from_verified_cached_checked(page, r)?;
+                            if !view.is_data() {
+                                return Err(TreeError::Page(PageError::UnexpectedKind {
+                                    expected: PageKind::Data,
+                                    actual: view.header.kind,
+                                }));
+                            }
+                            Ok(view.get_with(key, |v| v.is_none()))
+                        })?;
+                        if missing {
                             return Ok((handle, Vec::new()));
                         }
                     }
@@ -5259,11 +5317,9 @@ impl<'a> CowTx<'a> {
 
         let is_branch = match handle {
             NodeHandle::Dirty(sid) => matches!(self.scratch[sid], Some(MutableNode::Branch { .. })),
-            NodeHandle::Committed(r) => {
-                let page = self.read_committed(r)?;
-                let view = KvPageView::from_verified_cached_checked(&page, r)?;
-                view.is_branch()
-            }
+            NodeHandle::Committed(r) => self.read_committed_with(r, |page| {
+                Ok(KvPageView::from_verified_cached_checked(page, r)?.is_branch())
+            })?,
         };
 
         if !is_branch {
@@ -5287,21 +5343,23 @@ impl<'a> CowTx<'a> {
 
             // Fast no-dirty check when every op in the batch is a Delete on a Committed leaf.
             if all_deletes && let NodeHandle::Committed(r) = handle {
-                let page = self.read_committed(r)?;
-                let view = KvPageView::from_verified_cached_checked(&page, r)?;
-                if !view.is_data() {
-                    return Err(TreeError::Page(PageError::UnexpectedKind {
-                        expected: PageKind::Data,
-                        actual: view.header.kind,
-                    }));
-                }
-                let mut any_exists = false;
-                for &(k, _) in ops {
-                    if view.get_with(&k, |v| v.is_some()) {
-                        any_exists = true;
-                        break;
+                let any_exists = self.read_committed_with(r, |page| {
+                    let view = KvPageView::from_verified_cached_checked(page, r)?;
+                    if !view.is_data() {
+                        return Err(TreeError::Page(PageError::UnexpectedKind {
+                            expected: PageKind::Data,
+                            actual: view.header.kind,
+                        }));
                     }
-                }
+                    let mut exists = false;
+                    for &(k, _) in ops {
+                        if view.get_with(&k, |v| v.is_some()) {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    Ok(exists)
+                })?;
                 if !any_exists {
                     return Ok((handle, Vec::new(), false));
                 }
@@ -5436,33 +5494,36 @@ impl<'a> CowTx<'a> {
                 }
             }
             NodeHandle::Committed(r) => {
-                let page = self.read_committed(r)?;
-                let view = KvPageView::from_verified_cached_checked(&page, r)?;
-                if !view.is_branch() {
-                    return Err(TreeError::Page(PageError::UnexpectedKind {
-                        expected: PageKind::Branch,
-                        actual: view.header.kind,
-                    }));
-                }
-                let n = view.len();
-                let mut pos = 0usize;
-                while pos < ops.len() {
-                    let (c_idx, child_ref) = view.child_index_and_ref_for(&ops[pos].0);
-                    if child_ref.id >= self.max_next_id {
-                        return Err(TreeError::Page(PageError::PageRefOutOfBounds {
-                            page_ref: child_ref,
-                            next_id: self.max_next_id,
+                let max_next_id = self.max_next_id;
+                self.read_committed_with(r, |page| {
+                    let view = KvPageView::from_verified_cached_checked(page, r)?;
+                    if !view.is_branch() {
+                        return Err(TreeError::Page(PageError::UnexpectedKind {
+                            expected: PageKind::Branch,
+                            actual: view.header.kind,
                         }));
                     }
-                    let end = if c_idx < n {
-                        let fence = view.key_at(c_idx);
-                        pos + ops[pos..].partition_point(|(k, _)| *k < fence)
-                    } else {
-                        ops.len()
-                    };
-                    child_slices.push((c_idx, NodeHandle::Committed(child_ref), pos, end));
-                    pos = end;
-                }
+                    let n = view.len();
+                    let mut pos = 0usize;
+                    while pos < ops.len() {
+                        let (c_idx, child_ref) = view.child_index_and_ref_for(&ops[pos].0);
+                        if child_ref.id >= max_next_id {
+                            return Err(TreeError::Page(PageError::PageRefOutOfBounds {
+                                page_ref: child_ref,
+                                next_id: max_next_id,
+                            }));
+                        }
+                        let end = if c_idx < n {
+                            let fence = view.key_at(c_idx);
+                            pos + ops[pos..].partition_point(|(k, _)| *k < fence)
+                        } else {
+                            ops.len()
+                        };
+                        child_slices.push((c_idx, NodeHandle::Committed(child_ref), pos, end));
+                        pos = end;
+                    }
+                    Ok(())
+                })?;
             }
         }
 
@@ -5606,12 +5667,11 @@ impl<'a> CowTx<'a> {
                     MutableNode::Data { .. } => 0,
                     MutableNode::Branch { level, .. } => *level,
                 },
-                NodeHandle::Committed(r) => {
-                    let page = self.read_committed(r)?;
-                    KvPageView::from_verified_cached_checked(&page, r)?
+                NodeHandle::Committed(r) => self.read_committed_with(r, |page| {
+                    Ok(KvPageView::from_verified_cached_checked(page, r)?
                         .header
-                        .tree_level
-                }
+                        .tree_level)
+                })?,
             };
             let new_branch = MutableNode::Branch {
                 level: child_level + 1,
@@ -5665,19 +5725,16 @@ impl<'a> CowTx<'a> {
     ) -> Result<NodeHandle, TreeError> {
         let is_branch = match handle {
             NodeHandle::Dirty(sid) => matches!(self.scratch[sid], Some(MutableNode::Branch { .. })),
-            NodeHandle::Committed(r) => {
-                let page = self.read_committed(r)?;
-                let view = KvPageView::from_verified_cached_checked(&page, r)?;
-                view.is_branch()
-            }
+            NodeHandle::Committed(r) => self.read_committed_with(r, |page| {
+                Ok(KvPageView::from_verified_cached_checked(page, r)?.is_branch())
+            })?,
         };
 
         if !is_branch {
             // Check if leaf has any key in [lo, hi] before dirtying!
             let has_hit = match handle {
-                NodeHandle::Committed(r) => {
-                    let page = self.read_committed(r)?;
-                    let view = KvPageView::from_verified_cached_checked(&page, r)?;
+                NodeHandle::Committed(r) => self.read_committed_with(r, |page| {
+                    let view = KvPageView::from_verified_cached_checked(page, r)?;
                     if !view.is_data() {
                         return Err(TreeError::Page(PageError::UnexpectedKind {
                             expected: PageKind::Data,
@@ -5685,13 +5742,13 @@ impl<'a> CowTx<'a> {
                         }));
                     }
                     if view.is_empty() {
-                        false
+                        Ok(false)
                     } else {
                         let first = view.key_at(0);
                         let last = view.key_at(view.len() - 1);
-                        last >= *lo && first <= *hi
+                        Ok(last >= *lo && first <= *hi)
                     }
-                }
+                })?,
                 NodeHandle::Dirty(sid) => {
                     let Some(MutableNode::Data { entries }) = self.scratch[sid].as_ref() else {
                         unreachable!();
@@ -5791,9 +5848,8 @@ impl<'a> CowTx<'a> {
                     Ok((idx, entries[idx - 1].1))
                 }
             }
-            NodeHandle::Committed(r) => {
-                let page = self.read_committed(r)?;
-                let view = KvPageView::from_verified_cached_checked(&page, r)?;
+            NodeHandle::Committed(r) => self.read_committed_with(r, |page| {
+                let view = KvPageView::from_verified_cached_checked(page, r)?;
                 if !view.is_branch() {
                     return Err(TreeError::Page(PageError::UnexpectedKind {
                         expected: PageKind::Branch,
@@ -5802,7 +5858,7 @@ impl<'a> CowTx<'a> {
                 }
                 let (idx, child_ref) = view.child_index_and_ref_for(key);
                 Ok((idx, NodeHandle::Committed(child_ref)))
-            }
+            }),
         }
     }
 
@@ -5820,9 +5876,8 @@ impl<'a> CowTx<'a> {
                 };
                 Ok((*leftmost, entries.clone()))
             }
-            NodeHandle::Committed(r) => {
-                let page = self.read_committed(r)?;
-                let view = KvPageView::from_verified_cached_checked(&page, r)?;
+            NodeHandle::Committed(r) => self.read_committed_with(r, |page| {
+                let view = KvPageView::from_verified_cached_checked(page, r)?;
                 if !view.is_branch() {
                     return Err(TreeError::Page(PageError::UnexpectedKind {
                         expected: PageKind::Branch,
@@ -5836,7 +5891,7 @@ impl<'a> CowTx<'a> {
                         .map(|(k, cr)| (k, NodeHandle::Committed(cr)))
                         .collect(),
                 ))
-            }
+            }),
         }
     }
 
@@ -5896,11 +5951,10 @@ impl<'a> CowTx<'a> {
                 MutableNode::Data { entries } => entries.is_empty(),
                 MutableNode::Branch { .. } => false,
             }),
-            NodeHandle::Committed(r) => {
-                let page = self.read_committed(r)?;
-                let view = KvPageView::from_verified_cached_checked(&page, r)?;
+            NodeHandle::Committed(r) => self.read_committed_with(r, |page| {
+                let view = KvPageView::from_verified_cached_checked(page, r)?;
                 Ok(view.is_data() && view.is_empty())
-            }
+            }),
         }
     }
 
@@ -5910,11 +5964,10 @@ impl<'a> CowTx<'a> {
                 .as_ref()
                 .unwrap()
                 .is_underfull(self.compact_v3, self.compact_v5, self.columnar_v6)),
-            NodeHandle::Committed(r) => {
-                let page = self.read_committed(r)?;
-                let view = KvPageView::from_verified_cached_checked(&page, r)?;
+            NodeHandle::Committed(r) => self.read_committed_with(r, |page| {
+                let view = KvPageView::from_verified_cached_checked(page, r)?;
                 Ok(view.occupied_bytes() < UNDERFLOW_THRESHOLD)
-            }
+            }),
         }
     }
 
@@ -6806,10 +6859,13 @@ fn apply_mutations_fanout(
                     // FanOut slot & level and mark `any_changed = true` so the retired branch is
                     // NEVER retained in the published FanOutPage!
                     any_changed = true;
-                    let page = tx.read_committed(r)?;
-                    let view = KvPageView::from_verified_cached_checked(&page, r)?;
+                    let child_level = tx.read_committed_with(r, |page| {
+                        Ok(KvPageView::from_verified_cached_checked(page, r)?
+                            .header
+                            .tree_level)
+                    })?;
                     fanout.children[b] = r;
-                    fanout.child_levels[b] = view.header.tree_level;
+                    fanout.child_levels[b] = child_level;
                 }
             }
             Some(NodeHandle::Dirty(sid)) => {

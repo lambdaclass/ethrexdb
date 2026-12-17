@@ -85,9 +85,8 @@ use crate::ring::{
     fold_overlays_for_checkpoint, fold_overlays_for_checkpoint_v6,
     lookup_account_anchor_loc_in_overlays, lookup_account_in_overlays,
     lookup_state_anchor_colocated_in_overlays_with_bloom,
-    lookup_state_anchor_in_overlays_with_bloom, lookup_state_node_in_overlays,
+    lookup_state_anchor_in_overlays_with_bloom_ref, lookup_state_node_in_overlays,
     lookup_storage_anchor_colocated_in_overlays_with_bloom,
-    lookup_storage_anchor_in_overlays_with_bloom,
     lookup_storage_anchor_in_overlays_with_bloom_ref, lookup_storage_node_in_overlays,
     lookup_storage_slot_in_overlays,
 };
@@ -1935,14 +1934,17 @@ struct DbInner {
     /// taking `checkpoint_lock`).
     db_uuid: [u8; 16],
     genesis_hash: H256,
-    ring: ReorgRing,
+    ring: Arc<ReorgRing>,
     config: Config,
     /// Exclusive ownership lease for `store.instance_id()`, shared with every `ReadSnapshot`.
     lease: Arc<StoreLease>,
     /// Brief lock serializing overlay publications, sealing, rebasing, rollbacks, and closing.
     /// NEVER held across disk I/O or condvar waits.
     /// Strict lock order: `checkpoint_lock` -> `pub_lock` -> `coord_lock`.
-    pub_lock: Mutex<()>,
+    pub_lock: Arc<Mutex<()>>,
+    /// Single-flight gate & shutdown flag for off-critical-path `OverlayTipIndex` refreshes.
+    tip_index_refresh_in_flight: Arc<AtomicBool>,
+    tip_index_closed: Arc<AtomicBool>,
     /// Lock serializing durable checkpoints (disk writes, allocator state, and root flips).
     checkpoint_lock: Mutex<CheckpointState>,
     /// Lightweight coordination state for background checkpoint actor, `checkpoint_through`,
@@ -2957,6 +2959,14 @@ impl DbInner {
         } else {
             None
         };
+        let precomputed_tip_index = if pre_pub.tip > sealed_count {
+            let suffix = &pre_pub.overlays[sealed_count..pre_pub.tip];
+            let incs = pre_pub.overlay_incarnations[sealed_count..pre_pub.tip].to_vec();
+            crate::ring::OverlayTipIndex::from_overlays(suffix)
+                .map(|(base_len, idx)| (incs, base_len, idx))
+        } else {
+            None
+        };
         #[cfg(feature = "soundness-test-hooks")]
         if let Some(ref pld) = precomputed_lidx {
             let hook = self
@@ -3001,6 +3011,7 @@ impl DbInner {
                 prev_lidx.as_ref(),
                 precomputed_lidx,
                 precomputed_wide_bloom,
+                precomputed_tip_index,
             );
             #[cfg(feature = "soundness-test-hooks")]
             self.soundness_ckpt_in_flight_len
@@ -3612,10 +3623,12 @@ impl Database {
             format_major,
             db_uuid,
             genesis_hash,
-            ring,
+            ring: Arc::new(ring),
             config,
             lease,
-            pub_lock: Mutex::new(()),
+            pub_lock: Arc::new(Mutex::new(())),
+            tip_index_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            tip_index_closed: Arc::new(AtomicBool::new(false)),
             checkpoint_lock: Mutex::new(ckpt),
             coord_lock: Mutex::new(WorkerCoord::new(initial_durable)),
             ckpt_actor: OnceLock::new(),
@@ -3679,6 +3692,7 @@ impl Database {
                 }
                 if matches!(coord.shutdown_state, ShutdownState::Open) {
                     coord.shutdown_state = ShutdownState::Closing;
+                    self.inner.tip_index_closed.store(true, Ordering::Release);
                     self.inner.stop_ckpt_actor();
                     self.inner.caller_cvar.notify_all();
                 }
@@ -3688,6 +3702,7 @@ impl Database {
             match coord.shutdown_state {
                 ShutdownState::Open => {
                     coord.shutdown_state = ShutdownState::Closing;
+                    self.inner.tip_index_closed.store(true, Ordering::Release);
                     coord.joiner_active = true;
                     self.inner.stop_ckpt_actor();
                     self.inner.caller_cvar.notify_all();
@@ -6570,10 +6585,10 @@ impl Database {
                     } else {
                         // Admit overlay atomically while holding `pub_lock -> coord_lock`!
                         let overlay = Arc::clone(overlay);
-                        let (_, seal_hash) = self
-                            .inner
-                            .ring
-                            .append_overlay(overlay, Some(pre_wide.clone()))?;
+                        let (_, seal_hash) =
+                            self.inner
+                                .ring
+                                .append_overlay(overlay, Some(pre_wide.clone()))?;
                         self.inner.tip_l2_cache.store(None);
                         self.inner.reset_warm_streak();
                         coord.last_committed = Some((diff.parent, diff.block));
@@ -6666,9 +6681,16 @@ impl Database {
                     .cloned()
                     .unwrap_or_default();
                 next_wide.add_overlay(&norm);
-                cached_norm = Some((snap_head, snap_inc, Arc::new(norm), (snap_inc, Arc::new(next_wide))));
+                cached_norm = Some((
+                    snap_head,
+                    snap_inc,
+                    Arc::new(norm),
+                    (snap_inc, Arc::new(next_wide)),
+                ));
             }
         }
+
+        self.maybe_schedule_tip_index_refresh();
 
         if let Some(seal_hash) = sync_seal_target {
             // `_guard` stays alive until synchronous auto-checkpoint completes!
@@ -6995,10 +7017,8 @@ impl Database {
                             (sample_epoch, warm_sample),
                         ) = cached_build.take().expect("matched cached_build");
                         let block = overlay.block;
-                        let (_, seal_hash) = self
-                            .inner
-                            .ring
-                            .append_overlay(overlay, Some(pre_wide))?;
+                        let (_, seal_hash) =
+                            self.inner.ring.append_overlay(overlay, Some(pre_wide))?;
                         self.inner.tip_l2_cache.store(Some(Arc::new(CachedTipL2 {
                             block,
                             physical_root: snap_phys_root,
@@ -7143,6 +7163,8 @@ impl Database {
             }
         }
 
+        self.maybe_schedule_tip_index_refresh();
+
         if let Some(seal_hash) = sync_seal_target {
             let _guard = sync_guard;
             self.checkpoint_through_sync_registered(seal_hash)?;
@@ -7176,6 +7198,99 @@ impl Database {
             dirty_state_buckets: final_dirty_buckets,
             session_telemetry: final_telemetry,
         })
+    }
+
+    /// Schedule an off-critical-path `OverlayTipIndex` refresh on `v2_pool` whenever the unindexed
+    /// overlay tail reaches [`crate::ring::TIP_INDEX_STRIDE`]. Holds ZERO reference to `DbInner`
+    /// or `V2WorkerPool` so `Database::drop` can never deadlock, and drops replaced indices
+    /// outside `pub_lock` on the background worker.
+    fn maybe_schedule_tip_index_refresh(&self) {
+        if self.inner.tip_index_closed.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(pool) = self.inner.v2_pool.as_ref() else {
+            return;
+        };
+        let snap_pub = self.inner.ring.load();
+        let target_len = snap_pub.tip.min(crate::ring::TIP_INDEX_MAX_OVERLAYS);
+        let prev_base = if snap_pub.tip_index.is_some() {
+            snap_pub.tip_index_base_len
+        } else {
+            0
+        };
+        if target_len < crate::ring::TIP_INDEX_STRIDE
+            || target_len.saturating_sub(prev_base) < crate::ring::TIP_INDEX_STRIDE
+        {
+            return;
+        }
+        if self
+            .inner
+            .tip_index_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        struct TipIndexRefreshGuard(Arc<AtomicBool>);
+        impl Drop for TipIndexRefreshGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let guard = TipIndexRefreshGuard(Arc::clone(&self.inner.tip_index_refresh_in_flight));
+        let ring = Arc::clone(&self.inner.ring);
+        let pub_lock = Arc::clone(&self.inner.pub_lock);
+        let closed = Arc::clone(&self.inner.tip_index_closed);
+        pool.spawn_prefetch(
+            Arc::new(AtomicBool::new(false)),
+            Box::new(move || {
+                let _guard = guard;
+                if closed.load(Ordering::Acquire) {
+                    return;
+                }
+                let cur = ring.load();
+                let target_len = cur.tip.min(crate::ring::TIP_INDEX_MAX_OVERLAYS);
+                let prev_base = if cur.tip_index.is_some() && cur.tip_index_base_len <= target_len {
+                    cur.tip_index_base_len
+                } else {
+                    0
+                };
+                if target_len < crate::ring::TIP_INDEX_STRIDE
+                    || target_len.saturating_sub(prev_base) < crate::ring::TIP_INDEX_STRIDE
+                {
+                    return;
+                }
+                let mut next_idx = if prev_base > 0 {
+                    cur.tip_index
+                        .as_deref()
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    crate::ring::OverlayTipIndex::default()
+                };
+                for (offset, layer) in cur.overlays[prev_base..target_len].iter().enumerate() {
+                    next_idx.add_overlay(prev_base + offset, layer);
+                }
+                if closed.load(Ordering::Acquire) {
+                    return;
+                }
+                let exp_disk_inc = cur.disk_incarnation;
+                let target_inc = cur.incarnation_at(target_len);
+                let next_arc = Arc::new(next_idx);
+                let replaced = {
+                    let Ok(_pub_guard) = pub_lock.lock() else {
+                        return;
+                    };
+                    if closed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    ring.install_tip_index(exp_disk_inc, target_len, target_inc, next_arc)
+                };
+                // Drop old `Published` / `OverlayTipIndex` outside `pub_lock` on this worker.
+                drop(replaced);
+                drop(cur);
+            }),
+        );
     }
 
     /// Constant-RAM (`O(height)`) streaming in-order scan over every durable `(DbKey, &[u8])`
@@ -8590,7 +8705,6 @@ impl Database {
                 Storage(AccountHash, CompactAnchorPrefix),
             }
 
-            let cum_bloom = snap.published.bloom.as_deref();
             let l3_overrides = collect_l3_overrides(&snap);
             let mut merkle_keys: Vec<DbKey> = Vec::new();
             let mut merkle_targets: Vec<WarmAnchorTarget> = Vec::new();
@@ -8618,10 +8732,7 @@ impl Database {
                     let b4 = p4.bucket_index();
                     if seen_d4.insert(b4)
                         && matches!(
-                            lookup_state_anchor_in_overlays_with_bloom(
-                                snap.overlays(),
-                                cum_bloom,
-                                p4
+                            snap.lookup_state_anchor_overlay(p4
                             ),
                             OverlayHit::Fallthrough
                         )
@@ -8649,11 +8760,7 @@ impl Database {
                 if !known_empty_storage
                     && seen_stor.insert((acct, CompactAnchorPrefix::EMPTY))
                     && matches!(
-                        lookup_storage_anchor_in_overlays_with_bloom_ref(
-                            snap.overlays(),
-                            cum_bloom,
-                            acct,
-                            CompactAnchorPrefix::EMPTY
+                        snap.lookup_storage_anchor_overlay_ref(acct, CompactAnchorPrefix::EMPTY
                         ),
                         OverlayHit::Fallthrough
                     )
@@ -8674,11 +8781,7 @@ impl Database {
                     let pd = CompactAnchorPrefix::from_path_prefix(&sp, depth);
                     if seen_stor.insert((acct, pd))
                         && matches!(
-                            lookup_storage_anchor_in_overlays_with_bloom_ref(
-                                snap.overlays(),
-                                cum_bloom,
-                                acct,
-                                pd
+                            snap.lookup_storage_anchor_overlay_ref(acct, pd
                             ),
                             OverlayHit::Fallthrough
                         )
@@ -9662,6 +9765,218 @@ impl ReadSnapshot {
     }
 
     #[inline]
+    fn tip_index_parts(
+        &self,
+    ) -> Option<(&crate::ring::OverlayTipIndex, usize, Option<&OverlayBloom>)> {
+        if self.overlay_end == self.published.tip
+            && let Some(ref idx) = self.published.tip_index
+        {
+            Some((
+                idx,
+                self.published.tip_index_base_len,
+                self.published.tip_tail_bloom.as_deref(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn lookup_state_anchor_overlay_ref(
+        &self,
+        prefix: CompactAnchorPrefix,
+    ) -> OverlayHit<&SubtreeSummary> {
+        let overlays = self.overlays();
+        if overlays.is_empty() {
+            return OverlayHit::Fallthrough;
+        }
+        if let Some((tip_idx, base_len, tail_bloom)) = self.tip_index_parts() {
+            let tail = &overlays[base_len..];
+            if !tail.is_empty()
+                && tail_bloom.is_none_or(|b| b.might_contain_state_anchor(prefix))
+            {
+                for layer in tail.iter().rev() {
+                    if layer.bloom.might_contain_state_anchor(prefix)
+                        && let Some(val) = layer.state_anchors.get(&prefix)
+                    {
+                        return OverlayHit::Resolved(val.as_ref());
+                    }
+                }
+            }
+            if let Some(i) = tip_idx.state_anchor_idx(prefix)
+                && let Some(val) = overlays[i].state_anchors.get(&prefix)
+            {
+                return OverlayHit::Resolved(val.as_ref());
+            }
+            return OverlayHit::Fallthrough;
+        }
+        lookup_state_anchor_in_overlays_with_bloom_ref(overlays, self.cumulative_bloom(), prefix)
+    }
+
+    #[inline]
+    fn lookup_state_anchor_overlay(
+        &self,
+        prefix: CompactAnchorPrefix,
+    ) -> OverlayHit<SubtreeSummary> {
+        match self.lookup_state_anchor_overlay_ref(prefix) {
+            OverlayHit::Resolved(opt) => OverlayHit::Resolved(opt.cloned()),
+            OverlayHit::Fallthrough => OverlayHit::Fallthrough,
+        }
+    }
+
+    #[inline]
+    fn lookup_state_anchor_colocated_overlay(
+        &self,
+        prefix: CompactAnchorPrefix,
+    ) -> OverlayHit<SubtreeSummary> {
+        let overlays = self.overlays();
+        if overlays.is_empty() {
+            return OverlayHit::Fallthrough;
+        }
+        if let Some((tip_idx, base_len, tail_bloom)) = self.tip_index_parts() {
+            let tail = &overlays[base_len..];
+            if !tail.is_empty()
+                && tail_bloom.is_none_or(|b| b.might_contain_state_anchor(prefix))
+            {
+                for layer in tail.iter().rev() {
+                    if layer.bloom.might_contain_state_anchor(prefix)
+                        && let Some(val) = layer.state_anchors_colocated.get(&prefix)
+                    {
+                        return OverlayHit::Resolved(val.clone());
+                    }
+                }
+            }
+            if let Some(i) = tip_idx.state_anchor_colocated_idx(prefix)
+                && let Some(val) = overlays[i].state_anchors_colocated.get(&prefix)
+            {
+                return OverlayHit::Resolved(val.clone());
+            }
+            return OverlayHit::Fallthrough;
+        }
+        lookup_state_anchor_colocated_in_overlays_with_bloom(
+            overlays,
+            self.cumulative_bloom(),
+            prefix,
+        )
+    }
+
+    #[inline]
+    fn lookup_storage_anchor_overlay_ref(
+        &self,
+        account: AccountHash,
+        prefix: CompactAnchorPrefix,
+    ) -> OverlayHit<(u64, &SubtreeSummary)> {
+        let overlays = self.overlays();
+        if overlays.is_empty() {
+            return OverlayHit::Fallthrough;
+        }
+        if let Some((tip_idx, base_len, tail_bloom)) = self.tip_index_parts() {
+            let tail = &overlays[base_len..];
+            if !tail.is_empty()
+                && tail_bloom.is_none_or(|b| {
+                    b.might_contain_storage_anchor(account, prefix)
+                        || b.might_contain_wiped(account)
+                })
+            {
+                for layer in tail.iter().rev() {
+                    if layer.bloom.might_contain_storage_anchor(account, prefix)
+                        && let Some(val) = layer.storage_anchors.get(&(account, prefix))
+                    {
+                        return OverlayHit::Resolved(val.as_ref().map(|(g, s)| (*g, s)));
+                    }
+                    if layer.bloom.might_contain_wiped(account)
+                        && (layer.wiped_owners.contains_key(&account)
+                            || matches!(layer.accounts.get(&account), Some(None)))
+                    {
+                        return OverlayHit::Resolved(None);
+                    }
+                }
+            }
+            let wipe_idx = tip_idx.wiped_overlay_idx(account);
+            if let Some(ai) = tip_idx.storage_anchor_idx(account, prefix)
+                && wipe_idx.is_none_or(|wi| ai >= wi)
+                && let Some(val) = overlays[ai].storage_anchors.get(&(account, prefix))
+            {
+                return OverlayHit::Resolved(val.as_ref().map(|(g, s)| (*g, s)));
+            }
+            if wipe_idx.is_some() {
+                return OverlayHit::Resolved(None);
+            }
+            return OverlayHit::Fallthrough;
+        }
+        lookup_storage_anchor_in_overlays_with_bloom_ref(
+            overlays,
+            self.cumulative_bloom(),
+            account,
+            prefix,
+        )
+    }
+
+    #[inline]
+    fn lookup_storage_anchor_overlay(
+        &self,
+        account: AccountHash,
+        prefix: CompactAnchorPrefix,
+    ) -> OverlayHit<(u64, SubtreeSummary)> {
+        match self.lookup_storage_anchor_overlay_ref(account, prefix) {
+            OverlayHit::Resolved(opt) => OverlayHit::Resolved(opt.map(|(g, s)| (g, s.clone()))),
+            OverlayHit::Fallthrough => OverlayHit::Fallthrough,
+        }
+    }
+
+    #[inline]
+    fn lookup_storage_anchor_colocated_overlay(
+        &self,
+        account: AccountHash,
+        prefix: CompactAnchorPrefix,
+    ) -> OverlayHit<(u64, SubtreeSummary)> {
+        let overlays = self.overlays();
+        if overlays.is_empty() {
+            return OverlayHit::Fallthrough;
+        }
+        if let Some((tip_idx, base_len, tail_bloom)) = self.tip_index_parts() {
+            let tail = &overlays[base_len..];
+            if !tail.is_empty()
+                && tail_bloom.is_none_or(|b| {
+                    b.might_contain_storage_anchor(account, prefix)
+                        || b.might_contain_wiped(account)
+                })
+            {
+                for layer in tail.iter().rev() {
+                    if layer.bloom.might_contain_storage_anchor(account, prefix)
+                        && let Some(val) = layer.storage_anchors_colocated.get(&(account, prefix))
+                    {
+                        return OverlayHit::Resolved(val.clone());
+                    }
+                    if layer.bloom.might_contain_wiped(account)
+                        && (layer.wiped_owners.contains_key(&account)
+                            || matches!(layer.accounts.get(&account), Some(None)))
+                    {
+                        return OverlayHit::Resolved(None);
+                    }
+                }
+            }
+            let wipe_idx = tip_idx.wiped_overlay_idx(account);
+            if let Some(ai) = tip_idx.storage_anchor_colocated_idx(account, prefix)
+                && wipe_idx.is_none_or(|wi| ai >= wi)
+                && let Some(val) = overlays[ai].storage_anchors_colocated.get(&(account, prefix))
+            {
+                return OverlayHit::Resolved(val.clone());
+            }
+            if wipe_idx.is_some() {
+                return OverlayHit::Resolved(None);
+            }
+            return OverlayHit::Fallthrough;
+        }
+        lookup_storage_anchor_colocated_in_overlays_with_bloom(
+            overlays,
+            self.cumulative_bloom(),
+            account,
+            prefix,
+        )
+    }
+
+    #[inline]
     fn lookup_account_fast(&self, a: AccountHash) -> OverlayHit<FlatAccountRow> {
         if self.overlay_end == 0 {
             return OverlayHit::Fallthrough;
@@ -9674,6 +9989,32 @@ impl ReadSnapshot {
             } else if let Some(ref bloom) = self.published.bloom
                 && !bloom.might_contain_account(a)
             {
+                return OverlayHit::Fallthrough;
+            }
+            if let Some((tip_idx, base_len, tail_bloom)) = self.tip_index_parts() {
+                let overlays = self.overlays();
+                let tail = &overlays[base_len..];
+                if !tail.is_empty() && tail_bloom.is_none_or(|b| b.might_contain_account(a)) {
+                    for layer in tail.iter().rev() {
+                        if layer.bloom.might_contain_account(a)
+                            && let Some(val) = layer.accounts.get(&a)
+                        {
+                            return OverlayHit::Resolved(*val);
+                        }
+                    }
+                }
+                let mask = tip_idx.state_b3_mask(crate::ring::account_b3_index(a));
+                for w in (0..4usize).rev() {
+                    let mut bits = mask[w];
+                    while bits != 0 {
+                        let bit = 63 - (bits.leading_zeros() as usize);
+                        bits &= !(1u64 << bit);
+                        let i = (w << 6) + bit;
+                        if let Some(val) = overlays[i].accounts.get(&a) {
+                            return OverlayHit::Resolved(*val);
+                        }
+                    }
+                }
                 return OverlayHit::Fallthrough;
             }
         }
@@ -9701,6 +10042,49 @@ impl ReadSnapshot {
                 {
                     return OverlayHit::Fallthrough;
                 }
+            }
+            if let Some((tip_idx, base_len, tail_bloom)) = self.tip_index_parts() {
+                let overlays = self.overlays();
+                let tail = &overlays[base_len..];
+                if !tail.is_empty()
+                    && tail_bloom
+                        .is_none_or(|b| b.might_contain_slot(a, s) || b.might_contain_wiped(a))
+                {
+                    for layer in tail.iter().rev() {
+                        if layer.bloom.might_contain_slot(a, s)
+                            && let Some(val) = layer.storage_slots.get(&(a, s))
+                        {
+                            return OverlayHit::Resolved(*val);
+                        }
+                        if layer.bloom.might_contain_wiped(a)
+                            && (layer.wiped_owners.contains_key(&a)
+                                || matches!(layer.accounts.get(&a), Some(None)))
+                        {
+                            return OverlayHit::Resolved(None);
+                        }
+                    }
+                }
+                let wipe_idx = tip_idx.wiped_overlay_idx(a);
+                if let Some(mask) = tip_idx.storage_owner_slot_mask(a, s) {
+                    for w in (0..4usize).rev() {
+                        let mut bits = mask[w];
+                        while bits != 0 {
+                            let bit = 63 - (bits.leading_zeros() as usize);
+                            bits &= !(1u64 << bit);
+                            let i = (w << 6) + bit;
+                            if wipe_idx.is_some_and(|wi| i < wi) {
+                                return OverlayHit::Resolved(None);
+                            }
+                            if let Some(val) = overlays[i].storage_slots.get(&(a, s)) {
+                                return OverlayHit::Resolved(*val);
+                            }
+                        }
+                    }
+                }
+                if wipe_idx.is_some() {
+                    return OverlayHit::Resolved(None);
+                }
+                return OverlayHit::Fallthrough;
             }
         }
         lookup_storage_slot_in_overlays(self.overlays(), a, s)
@@ -15939,23 +16323,76 @@ fn collect_eff_muts_no_wipe(
         return false;
     }
     sc.ov_slot_map.clear();
-    for layer in overlays {
-        if !layer.bloom.might_contain_storage_owner(acct) {
-            continue;
-        }
-        debug_assert!(
-            !(layer.bloom.might_contain_wiped(acct)
-                && (layer.wiped_owners.contains_key(&acct)
-                    || matches!(layer.accounts.get(&acct), Some(None)))),
-            "collect_eff_muts_no_wipe called for owner wiped in overlays"
-        );
-        for &(sp, row_opt) in layer.storage_in_prefix(acct, prefix) {
-            match row_opt {
-                Some(r) if r.storage_generation == expected_gen => {
-                    sc.ov_slot_map.insert(sp, Some(r.value));
+    if let Some((tip_idx, base_len, tail_bloom)) = snap.tip_index_parts() {
+        if let Some(mask) = tip_idx.storage_owner_prefix_mask(acct, prefix) {
+            for (w, &word) in mask.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let i = (w << 6) + (bits.trailing_zeros() as usize);
+                    bits &= bits - 1;
+                    let layer = &overlays[i];
+                    debug_assert!(
+                        !(layer.bloom.might_contain_wiped(acct)
+                            && (layer.wiped_owners.contains_key(&acct)
+                                || matches!(layer.accounts.get(&acct), Some(None)))),
+                        "collect_eff_muts_no_wipe called for owner wiped in overlays"
+                    );
+                    for &(sp, row_opt) in layer.storage_in_prefix(acct, prefix) {
+                        match row_opt {
+                            Some(r) if r.storage_generation == expected_gen => {
+                                sc.ov_slot_map.insert(sp, Some(r.value));
+                            }
+                            _ => {
+                                sc.ov_slot_map.insert(sp, None);
+                            }
+                        }
+                    }
                 }
-                _ => {
-                    sc.ov_slot_map.insert(sp, None);
+            }
+        }
+        let tail = &overlays[base_len..];
+        if !tail.is_empty() && tail_bloom.is_none_or(|b| b.might_contain_storage_owner(acct)) {
+            for layer in tail {
+                if !layer.bloom.might_contain_storage_owner(acct) {
+                    continue;
+                }
+                debug_assert!(
+                    !(layer.bloom.might_contain_wiped(acct)
+                        && (layer.wiped_owners.contains_key(&acct)
+                            || matches!(layer.accounts.get(&acct), Some(None)))),
+                    "collect_eff_muts_no_wipe called for owner wiped in overlays"
+                );
+                for &(sp, row_opt) in layer.storage_in_prefix(acct, prefix) {
+                    match row_opt {
+                        Some(r) if r.storage_generation == expected_gen => {
+                            sc.ov_slot_map.insert(sp, Some(r.value));
+                        }
+                        _ => {
+                            sc.ov_slot_map.insert(sp, None);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for layer in overlays {
+            if !layer.bloom.might_contain_storage_owner(acct) {
+                continue;
+            }
+            debug_assert!(
+                !(layer.bloom.might_contain_wiped(acct)
+                    && (layer.wiped_owners.contains_key(&acct)
+                        || matches!(layer.accounts.get(&acct), Some(None)))),
+                "collect_eff_muts_no_wipe called for owner wiped in overlays"
+            );
+            for &(sp, row_opt) in layer.storage_in_prefix(acct, prefix) {
+                match row_opt {
+                    Some(r) if r.storage_generation == expected_gen => {
+                        sc.ov_slot_map.insert(sp, Some(r.value));
+                    }
+                    _ => {
+                        sc.ov_slot_map.insert(sp, None);
+                    }
                 }
             }
         }
@@ -16690,14 +17127,39 @@ fn collect_eff_acct_muts(
         return false;
     }
     sc.ov_acct_map.clear();
-    for layer in overlays {
-        if let Some(b3) = b3_gate
-            && !layer.bloom.has_dirty_state_b3(b3)
-        {
-            continue;
+    if let (Some(b3), Some((tip_idx, base_len, tail_bloom))) = (b3_gate, snap.tip_index_parts()) {
+        let mask = tip_idx.state_b3_mask(b3);
+        for (w, &word) in mask.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let i = (w << 6) + (bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+                for &(p, st_opt) in overlays[i].accounts_in_prefix(prefix) {
+                    sc.ov_acct_map.insert(p, st_opt);
+                }
+            }
         }
-        for &(p, st_opt) in layer.accounts_in_prefix(prefix) {
-            sc.ov_acct_map.insert(p, st_opt);
+        let tail = &overlays[base_len..];
+        if !tail.is_empty() && tail_bloom.is_none_or(|b| b.has_dirty_state_b3(b3)) {
+            for layer in tail {
+                if !layer.bloom.has_dirty_state_b3(b3) {
+                    continue;
+                }
+                for &(p, st_opt) in layer.accounts_in_prefix(prefix) {
+                    sc.ov_acct_map.insert(p, st_opt);
+                }
+            }
+        }
+    } else {
+        for layer in overlays {
+            if let Some(b3) = b3_gate
+                && !layer.bloom.has_dirty_state_b3(b3)
+            {
+                continue;
+            }
+            for &(p, st_opt) in layer.accounts_in_prefix(prefix) {
+                sc.ov_acct_map.insert(p, st_opt);
+            }
         }
     }
     if sc.ov_acct_map.is_empty() {
@@ -17318,22 +17780,14 @@ fn lookup_storage_anchor_v2_routed(
                 .as_ref()
                 .and_then(|(g, s)| (*g == expected_gen).then(|| s.clone())));
         }
-        match lookup_storage_anchor_in_overlays_with_bloom(
-            snap.overlays(),
-            snap.published.bloom.as_deref(),
-            acct,
-            cp,
+        match snap.lookup_storage_anchor_overlay(acct, cp,
         ) {
             OverlayHit::Resolved(Some((g, s))) => return Ok((g == expected_gen).then_some(s)),
             OverlayHit::Resolved(None) => return Ok(None),
             OverlayHit::Fallthrough => {}
         }
     } else {
-        match lookup_storage_anchor_colocated_in_overlays_with_bloom(
-            snap.overlays(),
-            snap.published.bloom.as_deref(),
-            acct,
-            cp,
+        match snap.lookup_storage_anchor_colocated_overlay(acct, cp,
         ) {
             OverlayHit::Resolved(Some((g, s))) => return Ok((g == expected_gen).then_some(s)),
             OverlayHit::Resolved(None) => return Ok(None),
@@ -17626,7 +18080,6 @@ fn batch_prefetch_storage_anchors_guided_with_coloc(
         return Ok(out);
     }
     let deep = snap_deep_cache(snap);
-    let cum_bloom = snap.published.bloom.as_deref();
     let max_d = snap
         .storage_max_adaptive_depth()
         .saturating_sub(1)
@@ -17662,11 +18115,7 @@ fn batch_prefetch_storage_anchors_guided_with_coloc(
             let mut d1_known_unsplit = false;
             if seen_12.insert((acct, p1)) {
                 expected_gens.insert((acct, p1), expected_gen);
-                match lookup_storage_anchor_in_overlays_with_bloom(
-                    snap.overlays(),
-                    cum_bloom,
-                    acct,
-                    p1,
+                match snap.lookup_storage_anchor_overlay(acct, p1,
                 ) {
                     OverlayHit::Resolved(Some((g, s))) => {
                         if g == expected_gen {
@@ -17703,11 +18152,7 @@ fn batch_prefetch_storage_anchors_guided_with_coloc(
                 let p2 = CompactAnchorPrefix::from_path_prefix(&sp, 2);
                 if seen_12.insert((acct, p2)) {
                     expected_gens.insert((acct, p2), expected_gen);
-                    match lookup_storage_anchor_in_overlays_with_bloom(
-                        snap.overlays(),
-                        cum_bloom,
-                        acct,
-                        p2,
+                    match snap.lookup_storage_anchor_overlay(acct, p2,
                     ) {
                         OverlayHit::Resolved(Some((g, s))) => {
                             if g == expected_gen {
@@ -17841,11 +18286,7 @@ fn batch_prefetch_storage_anchors_guided_with_coloc(
                 continue;
             }
             expected_gens.insert((acct, prefix), expected_gen);
-            match lookup_storage_anchor_in_overlays_with_bloom(
-                snap.overlays(),
-                cum_bloom,
-                acct,
-                prefix,
+            match snap.lookup_storage_anchor_overlay(acct, prefix,
             ) {
                 OverlayHit::Resolved(Some((g, s))) => {
                     if g == expected_gen {
@@ -19944,11 +20385,7 @@ fn lookup_storage_anchors_batch_v2(
     let mut disk_nibs: Vec<usize> = Vec::with_capacity(prefixes.len());
 
     for &(nib, prefix) in prefixes {
-        match lookup_storage_anchor_in_overlays_with_bloom(
-            snap.overlays(),
-            snap.published.bloom.as_deref(),
-            acct,
-            CompactAnchorPrefix::from_path_prefix(&prefix, prefix.len()),
+        match snap.lookup_storage_anchor_overlay(acct, CompactAnchorPrefix::from_path_prefix(&prefix, prefix.len()),
         ) {
             OverlayHit::Resolved(Some((g, s))) => {
                 if g == expected_gen {
@@ -20014,19 +20451,13 @@ fn lookup_state_anchor_v2_routed(
         if let Some(hit) = prefetched.and_then(|m| m.get(&cp)) {
             return Ok(hit.clone());
         }
-        match lookup_state_anchor_in_overlays_with_bloom(
-            snap.overlays(),
-            snap.published.bloom.as_deref(),
-            cp,
+        match snap.lookup_state_anchor_overlay(cp,
         ) {
             OverlayHit::Resolved(opt) => return Ok(opt),
             OverlayHit::Fallthrough => {}
         }
     } else {
-        match lookup_state_anchor_colocated_in_overlays_with_bloom(
-            snap.overlays(),
-            snap.published.bloom.as_deref(),
-            cp,
+        match snap.lookup_state_anchor_colocated_overlay(cp,
         ) {
             OverlayHit::Resolved(opt) => return Ok(opt),
             OverlayHit::Fallthrough => {}
@@ -20291,7 +20722,6 @@ fn batch_prefetch_state_anchors_guided(
         return Ok(out);
     }
     let deep = snap_deep_cache(snap);
-    let cum_bloom = snap.published.bloom.as_deref();
 
     // --- Level D = 4 (Bloom-gated overlays + V2DeepAnchorCache; D = 5 strictly conditional!) ---
     let mut seen4: HashSet<CompactAnchorPrefix, FastBuildHasher> =
@@ -20306,7 +20736,7 @@ fn batch_prefetch_state_anchors_guided(
         if !seen4.insert(p4) {
             continue;
         }
-        match lookup_state_anchor_in_overlays_with_bloom(snap.overlays(), cum_bloom, p4) {
+        match snap.lookup_state_anchor_overlay(p4) {
             OverlayHit::Resolved(Some(s)) => {
                 d4_resolved.insert(p4, s);
             }
@@ -20372,7 +20802,7 @@ fn batch_prefetch_state_anchors_guided(
         for &p in &need_d5 {
             let p5 = CompactAnchorPrefix::from_path_prefix(&p, 5);
             if seen5.insert(p5) {
-                match lookup_state_anchor_in_overlays_with_bloom(snap.overlays(), cum_bloom, p5) {
+                match snap.lookup_state_anchor_overlay(p5) {
                     OverlayHit::Resolved(_) => {}
                     OverlayHit::Fallthrough => {
                         if let Some(dc) = deep
@@ -20418,10 +20848,7 @@ fn lookup_state_anchors_batch_v2(
     let mut disk_nibs: Vec<usize> = Vec::with_capacity(prefixes.len());
 
     for &(nib, prefix) in prefixes {
-        match lookup_state_anchor_in_overlays_with_bloom(
-            snap.overlays(),
-            snap.published.bloom.as_deref(),
-            CompactAnchorPrefix::from_path_prefix(&prefix, prefix.len()),
+        match snap.lookup_state_anchor_overlay(CompactAnchorPrefix::from_path_prefix(&prefix, prefix.len()),
         ) {
             OverlayHit::Resolved(Some(s)) => {
                 out_children[nib] = s;
@@ -20474,10 +20901,7 @@ fn load_state_bucket_anchors_v2(snap: &ReadSnapshot, depth: usize) -> Result<Vec
 
     for (b_idx, slot) in summaries.iter_mut().enumerate() {
         let cp = CompactAnchorPrefix::from_bucket_index(b_idx, depth);
-        match lookup_state_anchor_in_overlays_with_bloom(
-            snap.overlays(),
-            snap.published.bloom.as_deref(),
-            cp,
+        match snap.lookup_state_anchor_overlay(cp,
         ) {
             OverlayHit::Resolved(Some(s)) => {
                 *slot = s;
@@ -20557,11 +20981,7 @@ fn update_storage_prefix_adaptive(
         Some(opt) => opt.is_some_and(SubtreeSummary::is_split),
         None => {
             if was_colocated && snap.is_format_v6() {
-                match lookup_storage_anchor_colocated_in_overlays_with_bloom(
-                    snap.overlays(),
-                    snap.published.bloom.as_deref(),
-                    acct,
-                    cp,
+                match snap.lookup_storage_anchor_colocated_overlay(acct, cp,
                 ) {
                     OverlayHit::Resolved(Some((g, s))) => {
                         owned_existing = (g == expected_gen).then_some(s);
@@ -20673,42 +21093,53 @@ fn update_storage_prefix_adaptive(
             }
         }
 
-        let (mut children, upgraded_from_legacy) = if let Some(ch) = owned_existing
-            .take()
-            .and_then(SubtreeSummary::into_inline_children_owned)
+        let is_v6 = snap.is_format_v6();
+        let (mut children_arc, mut child_heap_bytes, upgraded_from_legacy) = if let Some((arc, hb)) =
+            owned_existing
+                .take()
+                .and_then(SubtreeSummary::into_inline_children_arc)
         {
-            // Milestone 45: Zero-clone move out of uniquely owned freshly decoded `Arc`!
-            (ch, false)
-        } else if let Some(inline) = known_existing
+            // In-place `Arc::make_mut` when uniquely owned (ZERO stack copy, ZERO free+malloc!).
+            (arc, hb, false)
+        } else if let Some((arc, hb)) = known_existing
             .flatten()
-            .and_then(SubtreeSummary::inline_children)
+            .and_then(SubtreeSummary::inline_children_with_heap)
         {
-            // Fast path: ALL 16 child summaries are already inline in `SplitBranch16`!
-            (inline.clone(), false)
+            (Arc::clone(arc), hb, false)
         } else {
-                // Legacy `SplitBranchAt` (wire tag 3): batch-load clean siblings & upgrade.
-                let mut ch: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
-                let mut clean_siblings: Vec<(usize, NibblePath)> = Vec::with_capacity(16);
-                let mut dirty_mask = 0u16;
-                for &(nib, _, _, _) in &dirty_slices[..dirty_len] {
-                    dirty_mask |= 1u16 << nib;
+            // Legacy `SplitBranchAt` (wire tag 3): batch-load clean siblings & upgrade.
+            let mut ch: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+            let mut clean_siblings: Vec<(usize, NibblePath)> = Vec::with_capacity(16);
+            let mut dirty_mask = 0u16;
+            for &(nib, _, _, _) in &dirty_slices[..dirty_len] {
+                dirty_mask |= 1u16 << nib;
+            }
+            for nib in 0..16usize {
+                if (dirty_mask & (1u16 << nib)) == 0 {
+                    clean_siblings.push((nib, push_nibble(prefix, nib as u8)));
                 }
-                for nib in 0..16usize {
-                    if (dirty_mask & (1u16 << nib)) == 0 {
-                        clean_siblings.push((nib, push_nibble(prefix, nib as u8)));
-                    }
+            }
+            if !clean_siblings.is_empty() {
+                lookup_storage_anchors_batch_v2(
+                    snap,
+                    acct,
+                    expected_gen,
+                    &clean_siblings,
+                    &mut ch,
+                )?;
+            }
+            for c in &mut ch {
+                if matches!(c, SubtreeSummary::SplitBranch16 { .. }) {
+                    *c = if is_v6 {
+                        c.compact_child_v6()
+                    } else {
+                        c.compact_child()
+                    };
                 }
-                if !clean_siblings.is_empty() {
-                    lookup_storage_anchors_batch_v2(
-                        snap,
-                        acct,
-                        expected_gen,
-                        &clean_siblings,
-                        &mut ch,
-                    )?;
-                }
-                (ch, true)
-            };
+            }
+            let hb = SubtreeSummary::compute_children_heap_bytes(&ch);
+            (Arc::new(ch), hb, true)
+        };
 
         // When descending through a wide interior split (`dirty_len >= 4`) on the demand path,
         // coalesce missing interior `merkle_root` anchors and `physical_root` leaf reads into
@@ -20717,13 +21148,12 @@ fn update_storage_prefix_adaptive(
             std::array::from_fn(|_| None);
         if dirty_len >= 4 && !upgraded_from_legacy {
             if snap.is_format_v4() {
-                let cum_bloom = snap.published.bloom.as_deref();
                 let deep = snap_deep_cache(snap);
                 let mut merkle_keys: Vec<DbKey> = Vec::with_capacity(dirty_len);
                 let mut merkle_meta: Vec<(usize, CompactAnchorPrefix)> =
                     Vec::with_capacity(dirty_len);
                 for &(nib, child_prefix, _, _) in &dirty_slices[..dirty_len] {
-                    if !children[nib].is_split() || children[nib].is_colocated_split() {
+                    if !children_arc[nib].is_split() || children_arc[nib].is_colocated_split() {
                         continue;
                     }
                     let Some(child_cp) = CompactAnchorPrefix::from_nibble_path(&child_prefix)
@@ -20733,12 +21163,7 @@ fn update_storage_prefix_adaptive(
                     if prefetched.is_some_and(|m| m.contains_key(&(acct, child_cp))) {
                         continue;
                     }
-                    match lookup_storage_anchor_in_overlays_with_bloom(
-                        snap.overlays(),
-                        cum_bloom,
-                        acct,
-                        child_cp,
-                    ) {
+                    match snap.lookup_storage_anchor_overlay(acct, child_cp) {
                         OverlayHit::Resolved(opt) => {
                             batched_merkle_known[nib] =
                                 Some(opt.and_then(|(g, s)| (g == expected_gen).then_some(s)));
@@ -20811,9 +21236,9 @@ fn update_storage_prefix_adaptive(
                     if (preloaded_contained_mask & (1u16 << nib)) != 0 {
                         continue;
                     }
-                    if !children[nib].is_split()
+                    if !children_arc[nib].is_split()
                         && !matches!(
-                            children[nib],
+                            children_arc[nib],
                             SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
                         )
                         && let Some(child_cp) =
@@ -20837,6 +21262,7 @@ fn update_storage_prefix_adaptive(
             }
         }
 
+        let children = Arc::make_mut(&mut children_arc);
         let mut pre_cursor = 0usize;
         let thresh = snap.storage_split_threshold();
         let max_d = snap.storage_max_adaptive_depth();
@@ -20853,7 +21279,7 @@ fn update_storage_prefix_adaptive(
                 {
                     pre_cursor += 1;
                 }
-                children[nib] = merge_preloaded_storage_prefix_with_auth(
+                let updated = merge_preloaded_storage_prefix_with_auth(
                     snap,
                     acct,
                     expected_gen,
@@ -20863,6 +21289,13 @@ fn update_storage_prefix_adaptive(
                     thresh,
                     max_d,
                     out_anchors,
+                );
+                SubtreeSummary::set_split16_child(
+                    children,
+                    &mut child_heap_bytes,
+                    nib,
+                    updated,
+                    is_v6,
                 );
                 continue;
             }
@@ -20874,7 +21307,7 @@ fn update_storage_prefix_adaptive(
             } else {
                 None
             };
-            children[nib] = update_storage_prefix_adaptive(
+            let updated = update_storage_prefix_adaptive(
                 snap,
                 acct,
                 expected_gen,
@@ -20887,6 +21320,13 @@ fn update_storage_prefix_adaptive(
                 batch_demand_leaves,
                 out_anchors,
             )?;
+            SubtreeSummary::set_split16_child(
+                children,
+                &mut child_heap_bytes,
+                nib,
+                updated,
+                is_v6,
+            );
         }
 
         if upgraded_from_legacy {
@@ -20903,13 +21343,14 @@ fn update_storage_prefix_adaptive(
             }
         }
 
-        let combined = combine_children(prefix, &children);
-        Ok(emit_split16_transition(
+        let combined = combine_children(prefix, children);
+        Ok(emit_split16_transition_arc(
             snap,
             prefix,
             Some(was_colocated),
             combined,
-            children,
+            children_arc,
+            child_heap_bytes,
             false,
             out_anchors,
         ))
@@ -21109,10 +21550,7 @@ fn update_state_prefix_adaptive(
         Some(s) => s.is_split(),
         None => {
             if was_colocated && snap.is_format_v6() {
-                match lookup_state_anchor_colocated_in_overlays_with_bloom(
-                    snap.overlays(),
-                    snap.published.bloom.as_deref(),
-                    cp,
+                match snap.lookup_state_anchor_colocated_overlay(cp,
                 ) {
                     OverlayHit::Resolved(opt) => {
                         owned_existing = opt;
@@ -21217,34 +21655,47 @@ fn update_state_prefix_adaptive(
             }
         }
 
-        let (mut children, upgraded_from_legacy) = if let Some(ch) = owned_existing
-            .take()
-            .and_then(SubtreeSummary::into_inline_children_owned)
+        let is_v6 = snap.is_format_v6();
+        let (mut children_arc, mut child_heap_bytes, upgraded_from_legacy) = if let Some((arc, hb)) =
+            owned_existing
+                .take()
+                .and_then(SubtreeSummary::into_inline_children_arc)
         {
-            // Milestone 45: Zero-clone move out of uniquely owned freshly decoded `Arc`!
-            (ch, false)
-        } else if let Some(inline) = known_summary.and_then(SubtreeSummary::inline_children) {
-            // Fast path: ALL 16 child summaries are already inline in `SplitBranch16`!
-            (inline.clone(), false)
+            (arc, hb, false)
+        } else if let Some((arc, hb)) =
+            known_summary.and_then(SubtreeSummary::inline_children_with_heap)
+        {
+            (Arc::clone(arc), hb, false)
         } else {
-                // Legacy `SplitBranchAt` (wire tag 3): batch-load clean siblings & upgrade.
-                let mut ch: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
-                let mut clean_siblings: Vec<(usize, NibblePath)> = Vec::with_capacity(16);
-                let mut dirty_mask = 0u16;
-                for &(nib, _, _, _) in &dirty_slices[..dirty_len] {
-                    dirty_mask |= 1u16 << nib;
+            // Legacy `SplitBranchAt` (wire tag 3): batch-load clean siblings & upgrade.
+            let mut ch: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+            let mut clean_siblings: Vec<(usize, NibblePath)> = Vec::with_capacity(16);
+            let mut dirty_mask = 0u16;
+            for &(nib, _, _, _) in &dirty_slices[..dirty_len] {
+                dirty_mask |= 1u16 << nib;
+            }
+            for nib in 0..16usize {
+                if (dirty_mask & (1u16 << nib)) == 0 {
+                    clean_siblings.push((nib, push_nibble(prefix, nib as u8)));
                 }
-                for nib in 0..16usize {
-                    if (dirty_mask & (1u16 << nib)) == 0 {
-                        clean_siblings.push((nib, push_nibble(prefix, nib as u8)));
-                    }
+            }
+            if !clean_siblings.is_empty() {
+                lookup_state_anchors_batch_v2(snap, &clean_siblings, &mut ch)?;
+            }
+            for c in &mut ch {
+                if matches!(c, SubtreeSummary::SplitBranch16 { .. }) {
+                    *c = if is_v6 {
+                        c.compact_child_v6()
+                    } else {
+                        c.compact_child()
+                    };
                 }
-                if !clean_siblings.is_empty() {
-                    lookup_state_anchors_batch_v2(snap, &clean_siblings, &mut ch)?;
-                }
-                (ch, true)
-            };
+            }
+            let hb = SubtreeSummary::compute_children_heap_bytes(&ch);
+            (Arc::new(ch), hb, true)
+        };
 
+        let children = Arc::make_mut(&mut children_arc);
         let mut pre_cursor = 0usize;
         let thresh = snap.state_split_threshold();
         let max_d = snap.state_max_adaptive_depth();
@@ -21261,7 +21712,7 @@ fn update_state_prefix_adaptive(
                 {
                     pre_cursor += 1;
                 }
-                children[nib] = merge_preloaded_state_prefix_with_auth(
+                let updated = merge_preloaded_state_prefix_with_auth(
                     snap,
                     child_prefix,
                     &preloaded_base_accts[p_start..pre_cursor],
@@ -21269,6 +21720,13 @@ fn update_state_prefix_adaptive(
                     thresh,
                     max_d,
                     out_anchors,
+                );
+                SubtreeSummary::set_split16_child(
+                    children,
+                    &mut child_heap_bytes,
+                    nib,
+                    updated,
+                    is_v6,
                 );
                 continue;
             }
@@ -21278,7 +21736,7 @@ fn update_state_prefix_adaptive(
             } else {
                 None
             };
-            children[nib] = update_state_prefix_adaptive(
+            let updated = update_state_prefix_adaptive(
                 snap,
                 child_prefix,
                 child_known,
@@ -21288,6 +21746,13 @@ fn update_state_prefix_adaptive(
                 coloc_leaf_refs,
                 out_anchors,
             )?;
+            SubtreeSummary::set_split16_child(
+                children,
+                &mut child_heap_bytes,
+                nib,
+                updated,
+                is_v6,
+            );
         }
 
         if upgraded_from_legacy {
@@ -21304,7 +21769,7 @@ fn update_state_prefix_adaptive(
             }
         }
 
-        let combined = if snap.is_format_v6() && depth > DEFAULT_STATE_ANCHOR_DEPTH {
+        let combined = if is_v6 && depth > DEFAULT_STATE_ANCHOR_DEPTH {
             // Before combining: if this anchor is collapsing to 1 surviving child OR promoting
             // from a co-located leaf-split to an interior `merkle_root` anchor, materialize any
             // `HashedSingleLeaf` children into full `SingleLeaf` (invariant: `merkle_root` and
@@ -21312,7 +21777,7 @@ fn update_state_prefix_adaptive(
             let mut non_empty_count = 0usize;
             let mut any_child_split = false;
             let mut any_hashed_leaf = false;
-            for ch in &children {
+            for ch in children.iter() {
                 if !matches!(ch, SubtreeSummary::Empty) {
                     non_empty_count += 1;
                     if ch.is_split() {
@@ -21324,12 +21789,10 @@ fn update_state_prefix_adaptive(
                 }
             }
             if any_hashed_leaf && (non_empty_count <= 1 || any_child_split) {
-                for ch in &mut children {
-                    if let SubtreeSummary::HashedSingleLeaf { key, .. } = ch {
-                        let acct_key = *key;
+                for nib in 0..16usize {
+                    if let SubtreeSummary::HashedSingleLeaf { key, .. } = children[nib] {
                         let acct_hash = AccountHash(
-                            acct_key
-                                .to_nibble_path()
+                            key.to_nibble_path()
                                 .prefix_h256()
                                 .expect("64-nibble HashedSingleLeaf key"),
                         );
@@ -21338,12 +21801,19 @@ fn update_state_prefix_adaptive(
                                 "missing FlatAccount for HashedSingleLeaf materialization",
                             ),
                         ))?;
-                        *ch = SubtreeSummary::SingleLeaf {
-                            key: acct_key,
+                        let mat = SubtreeSummary::SingleLeaf {
+                            key,
                             value_rlp: crate::merkle_v2::SmallRlp::from_vec(
                                 row.account.encode_rlp(),
                             ),
                         };
+                        SubtreeSummary::set_split16_child(
+                            children,
+                            &mut child_heap_bytes,
+                            nib,
+                            mat,
+                            true,
+                        );
                     }
                 }
             }
@@ -21351,16 +21821,23 @@ fn update_state_prefix_adaptive(
             for &(nib, _, _, _) in &dirty_slices[..dirty_len] {
                 dirty_mask |= 1u16 << nib;
             }
-            combine_children_v6_colocated(prefix, &mut children, dirty_mask)
+            let comb = combine_children_v6_colocated(prefix, children, dirty_mask);
+            // `combine_children_v6_colocated` may demote dirty `SingleLeaf` children into
+            // zero-heap `HashedSingleLeaf`; refresh `child_heap_bytes` when non-zero.
+            if child_heap_bytes != 0 {
+                child_heap_bytes = SubtreeSummary::compute_children_heap_bytes(children);
+            }
+            comb
         } else {
-            combine_children(prefix, &children)
+            combine_children(prefix, children)
         };
-        Ok(emit_split16_transition(
+        Ok(emit_split16_transition_arc(
             snap,
             prefix,
             Some(was_colocated),
             combined,
-            children,
+            children_arc,
+            child_heap_bytes,
             true,
             out_anchors,
         ))
@@ -21590,6 +22067,72 @@ fn storage_anchor_loc_for_root(summary: &SubtreeSummary) -> StorageAnchorLoc {
         | SubtreeSummary::BranchAt { .. }
         | SubtreeSummary::SplitBranchAt { .. }
         | SubtreeSummary::CoLocatedSplitBranchAt { .. } => StorageAnchorLoc::Inline,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn emit_split16_transition_arc(
+    snap: &ReadSnapshot,
+    prefix: NibblePath,
+    was_colocated: Option<bool>,
+    combined: SubtreeSummary,
+    children: Arc<[SubtreeSummary; 16]>,
+    child_heap_bytes: u16,
+    is_state: bool,
+    out_anchors: &mut AnchorDeltaVec,
+) -> SubtreeSummary {
+    let is_v6 = snap.is_format_v6();
+    let cp = CompactAnchorPrefix::from_path_prefix(&prefix, prefix.len());
+    match combined {
+        SubtreeSummary::BranchAt { .. }
+        | SubtreeSummary::SplitBranchAt { .. }
+        | SubtreeSummary::CoLocatedSplitBranchAt { .. }
+        | SubtreeSummary::SplitBranch16 { .. } => {
+            let split16 = combined.into_split16_arc_with_heap(children, child_heap_bytes);
+            let now_colocated = is_v6
+                && split16.is_leaf_split()
+                && (!is_state || prefix.len() > DEFAULT_STATE_ANCHOR_DEPTH);
+            debug_assert!(
+                now_colocated || !split16.has_hashed_single_leaf(),
+                "HashedSingleLeaf MUST NEVER enter non-colocated merkle_root anchors"
+            );
+            if let Some(prev_col) = was_colocated
+                && prev_col != now_colocated
+            {
+                out_anchors.push(AnchorDelta {
+                    prefix: cp,
+                    colocated: prev_col,
+                    summary: None,
+                });
+            }
+            out_anchors.push(AnchorDelta {
+                prefix: cp,
+                colocated: now_colocated,
+                summary: Some(split16.clone()),
+            });
+            split16
+        }
+        SubtreeSummary::Empty
+        | SubtreeSummary::SingleLeaf { .. }
+        | SubtreeSummary::HashedSingleLeaf { .. } => {
+            let del_col = was_colocated.unwrap_or(false);
+            if is_state && prefix.len() == DEFAULT_STATE_ANCHOR_DEPTH {
+                out_anchors.push(AnchorDelta {
+                    prefix: cp,
+                    colocated: false,
+                    summary: (!matches!(combined, SubtreeSummary::Empty))
+                        .then(|| combined.clone()),
+                });
+            } else {
+                out_anchors.push(AnchorDelta {
+                    prefix: cp,
+                    colocated: del_col,
+                    summary: None,
+                });
+            }
+            combined
+        }
     }
 }
 
@@ -22428,11 +22971,7 @@ impl ActorHandler<SessionPrefetch> for V2PrefetchActor {
             if !known_empty_storage
                 && sess.prefetched_storage_roots.insert(acct)
                 && matches!(
-                    lookup_storage_anchor_in_overlays_with_bloom_ref(
-                        sess.snap.overlays(),
-                        sess.snap.published.bloom.as_deref(),
-                        acct,
-                        CompactAnchorPrefix::EMPTY
+                    sess.snap.lookup_storage_anchor_overlay_ref(acct, CompactAnchorPrefix::EMPTY
                     ),
                     OverlayHit::Fallthrough
                 )
@@ -22564,10 +23103,7 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                     let cp4 = CompactAnchorPrefix::from_path_prefix(&ap, 4);
                     if seen_d4.insert(b4)
                         && matches!(
-                            lookup_state_anchor_in_overlays_with_bloom(
-                                sess.snap.overlays(),
-                                cum_bloom,
-                                cp4
+                            sess.snap.lookup_state_anchor_overlay(cp4
                             ),
                             OverlayHit::Fallthrough
                         )
@@ -22619,11 +23155,7 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
             {
                 if known_v6_loc == Some(StorageAnchorLoc::CoLocated) {
                     if matches!(
-                        lookup_storage_anchor_colocated_in_overlays_with_bloom(
-                            sess.snap.overlays(),
-                            cum_bloom,
-                            acct,
-                            CompactAnchorPrefix::EMPTY
+                        sess.snap.lookup_storage_anchor_colocated_overlay(acct, CompactAnchorPrefix::EMPTY
                         ),
                         OverlayHit::Fallthrough
                     ) && let Ok(k) = DbKey::storage_merkle_anchor(acct, NibblePath::empty())
@@ -22632,11 +23164,7 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                     }
                 } else if (!is_v6 || known_v6_loc == Some(StorageAnchorLoc::MerkleTree))
                     && matches!(
-                        lookup_storage_anchor_in_overlays_with_bloom_ref(
-                            sess.snap.overlays(),
-                            cum_bloom,
-                            acct,
-                            CompactAnchorPrefix::EMPTY
+                        sess.snap.lookup_storage_anchor_overlay_ref(acct, CompactAnchorPrefix::EMPTY
                         ),
                         OverlayHit::Fallthrough
                     )
@@ -22689,11 +23217,7 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                     Some(StorageAnchorLoc::CoLocated) => {
                         if sess.prefetched_storage_anchors.insert((acct, p0))
                             && matches!(
-                                lookup_storage_anchor_colocated_in_overlays_with_bloom(
-                                    sess.snap.overlays(),
-                                    cum_bloom,
-                                    acct,
-                                    p0
+                                sess.snap.lookup_storage_anchor_colocated_overlay(acct, p0
                                 ),
                                 OverlayHit::Fallthrough
                             )
@@ -22709,11 +23233,7 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
 
             // Check RAM (`overlay` / `V2DeepAnchorCache`) to avoid speculative reads for contracts
             // already known to be unsplit at `D = 0` or `D = 1`.
-            let root_ram: Option<Option<SubtreeSummary>> = match lookup_storage_anchor_in_overlays_with_bloom(
-                sess.snap.overlays(),
-                cum_bloom,
-                acct,
-                p0,
+            let root_ram: Option<Option<SubtreeSummary>> = match sess.snap.lookup_storage_anchor_overlay(acct, p0,
             ) {
                 OverlayHit::Resolved(Some((_, s))) => Some(Some(s)),
                 OverlayHit::Resolved(None) => Some(None),
@@ -22735,11 +23255,7 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                     }
                     Some(ch0) if ch0[sp.get(0) as usize].is_split() => {
                         let d1_ram: Option<Option<SubtreeSummary>> =
-                            match lookup_storage_anchor_in_overlays_with_bloom(
-                                sess.snap.overlays(),
-                                cum_bloom,
-                                acct,
-                                p1,
+                            match sess.snap.lookup_storage_anchor_overlay(acct, p1,
                             ) {
                                 OverlayHit::Resolved(Some((_, s))) => Some(Some(s)),
                                 OverlayHit::Resolved(None) => Some(None),
@@ -22796,11 +23312,7 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
             if want_p1
                 && sess.prefetched_storage_anchors.insert((acct, p1))
                 && matches!(
-                    lookup_storage_anchor_in_overlays_with_bloom_ref(
-                        sess.snap.overlays(),
-                        cum_bloom,
-                        acct,
-                        p1
+                    sess.snap.lookup_storage_anchor_overlay_ref(acct, p1
                     ),
                     OverlayHit::Fallthrough
                 )
@@ -22813,11 +23325,7 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
             if want_p2
                 && sess.prefetched_storage_anchors.insert((acct, p2))
                 && matches!(
-                    lookup_storage_anchor_in_overlays_with_bloom_ref(
-                        sess.snap.overlays(),
-                        cum_bloom,
-                        acct,
-                        p2
+                    sess.snap.lookup_storage_anchor_overlay_ref(acct, p2
                     ),
                     OverlayHit::Fallthrough
                 )
@@ -22957,7 +23465,6 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                 let mut stor_leaf_ranges: Vec<(DbKey, DbKey)> = Vec::new();
                 if !fresh_slots.is_empty() {
                     let dc_opt = snap_deep_cache(&snap);
-                    let cb = snap.published.bloom.as_deref();
                     let mut root_cache: HashMap<
                         AccountHash,
                         Option<(u64, SubtreeSummary)>,
@@ -22968,11 +23475,7 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                         HashSet::with_hasher(FastBuildHasher);
                     for (acct, slot) in fresh_slots {
                         let root_entry = root_cache.entry(acct).or_insert_with(|| {
-                            match lookup_storage_anchor_in_overlays_with_bloom(
-                                snap.overlays(),
-                                cb,
-                                acct,
-                                CompactAnchorPrefix::EMPTY,
+                            match snap.lookup_storage_anchor_overlay(acct, CompactAnchorPrefix::EMPTY,
                             ) {
                                 OverlayHit::Resolved(opt) => opt,
                                 OverlayHit::Fallthrough => dc_opt
@@ -23111,11 +23614,7 @@ impl ActorHandler<SessionPrefetchStorage> for V2PrefetchActor {
                         continue;
                     }
                     unique_accts.push(acct);
-                    match lookup_storage_anchor_in_overlays_with_bloom(
-                        snap.overlays(),
-                        snap.published.bloom.as_deref(),
-                        acct,
-                        CompactAnchorPrefix::EMPTY,
+                    match snap.lookup_storage_anchor_overlay(acct, CompactAnchorPrefix::EMPTY,
                     ) {
                         OverlayHit::Resolved(Some((g, s))) => {
                             root_anchors.insert(acct, (g, s));
@@ -23555,7 +24054,6 @@ fn prewarm_merkle_working_set_on_snap(
     let hot_on = snap.hot_subtree_cache.is_enabled();
     let disk_gen = snap.published.disk.generation;
     let deep = snap_deep_cache(snap);
-    let cum_bloom = snap.published.bloom.as_deref();
 
     let mut account_ranges: Vec<(DbKey, DbKey)> = Vec::new();
     let mut deep_state_paths: Vec<NibblePath> = Vec::new();
@@ -23600,7 +24098,7 @@ fn prewarm_merkle_working_set_on_snap(
                 let cp4 = CompactAnchorPrefix::from_path_prefix(&ap, 4);
                 if seen_d4.insert(b4)
                     && matches!(
-                        lookup_state_anchor_in_overlays_with_bloom(snap.overlays(), cum_bloom, cp4),
+                        snap.lookup_state_anchor_overlay(cp4),
                         OverlayHit::Fallthrough
                     )
                     && !deep.is_some_and(|d| d.contains_d4(b4))
@@ -23675,11 +24173,7 @@ fn prewarm_merkle_working_set_on_snap(
             if seen_coloc_inspect.insert((acct, p0)) {
                 coloc_anchors_to_inspect.push((acct, p0, expected_gen, false));
                 if matches!(
-                    lookup_storage_anchor_colocated_in_overlays_with_bloom(
-                        snap.overlays(),
-                        cum_bloom,
-                        acct,
-                        p0
+                    snap.lookup_storage_anchor_colocated_overlay(acct, p0
                     ),
                     OverlayHit::Fallthrough
                 ) && let Ok(k) = DbKey::storage_merkle_anchor(acct, NibblePath::empty())
@@ -23691,7 +24185,7 @@ fn prewarm_merkle_working_set_on_snap(
         }
         // `MerkleTree` / `Unknown` / non-v6: check overlay -> `V2DeepAnchorCache` -> `merkle_root`.
         let p0 = CompactAnchorPrefix::EMPTY;
-        match lookup_storage_anchor_in_overlays_with_bloom(snap.overlays(), cum_bloom, acct, p0) {
+        match snap.lookup_storage_anchor_overlay(acct, p0) {
             OverlayHit::Resolved(opt) => {
                 d0_stor_resolved.insert(acct, opt);
             }
@@ -23890,11 +24384,7 @@ fn prewarm_merkle_working_set_on_snap(
                     if seen_coloc_inspect.insert((acct, cp1)) {
                         coloc_anchors_to_inspect.push((acct, cp1, expected_gen, false));
                         if matches!(
-                            lookup_storage_anchor_colocated_in_overlays_with_bloom(
-                                snap.overlays(),
-                                cum_bloom,
-                                acct,
-                                cp1
+                            snap.lookup_storage_anchor_colocated_overlay(acct, cp1
                             ),
                             OverlayHit::Fallthrough
                         ) && let Ok(k) = DbKey::storage_merkle_anchor(acct, sp.slice(0, 1))
@@ -23913,11 +24403,7 @@ fn prewarm_merkle_working_set_on_snap(
             if seen_coloc_inspect.insert((acct, p0)) {
                 coloc_anchors_to_inspect.push((acct, p0, expected_gen, true));
                 if matches!(
-                    lookup_storage_anchor_colocated_in_overlays_with_bloom(
-                        snap.overlays(),
-                        cum_bloom,
-                        acct,
-                        p0
+                    snap.lookup_storage_anchor_colocated_overlay(acct, p0
                     ),
                     OverlayHit::Fallthrough
                 ) && let Ok(k) = DbKey::storage_merkle_anchor(acct, NibblePath::empty())
@@ -23965,11 +24451,7 @@ fn prewarm_merkle_working_set_on_snap(
             for d in 1..max_d {
                 let cp = CompactAnchorPrefix::from_path_prefix(&sp, d);
                 let anchor_opt: Option<SubtreeSummary> =
-                    match lookup_storage_anchor_in_overlays_with_bloom(
-                        snap.overlays(),
-                        cum_bloom,
-                        acct,
-                        cp,
+                    match snap.lookup_storage_anchor_overlay(acct, cp,
                     ) {
                         OverlayHit::Resolved(Some((g, s))) if g == expected_gen => Some(s),
                         OverlayHit::Resolved(_) => None,
@@ -24042,11 +24524,7 @@ fn prewarm_merkle_working_set_on_snap(
             return stats;
         }
         let anchor_opt: Option<(u64, SubtreeSummary)> =
-            match lookup_storage_anchor_colocated_in_overlays_with_bloom(
-                snap.overlays(),
-                cum_bloom,
-                acct,
-                coloc_cp,
+            match snap.lookup_storage_anchor_colocated_overlay(acct, coloc_cp,
             ) {
                 OverlayHit::Resolved(opt) => opt,
                 OverlayHit::Fallthrough => {
@@ -24956,7 +25434,6 @@ impl V2SessionActor {
                 }
 
                 let deep = snap_deep_cache(&snap);
-                let cum_bloom = snap.published.bloom.as_deref();
                 let mut merkle_keys: Vec<DbKey> = Vec::new();
                 let mut merkle_targets: Vec<BatchAnchorTarget> = Vec::new();
                 let mut seen_d4: HashSet<usize, FastBuildHasher> =
@@ -24976,11 +25453,7 @@ impl V2SessionActor {
                      mtargets: &mut Vec<BatchAnchorTarget>| {
                         if seen.insert((acct, cp))
                             && matches!(
-                                lookup_storage_anchor_in_overlays_with_bloom_ref(
-                                    snap.overlays(),
-                                    cum_bloom,
-                                    acct,
-                                    cp
+                                snap.lookup_storage_anchor_overlay_ref(acct, cp
                                 ),
                                 OverlayHit::Fallthrough
                             )
@@ -25006,11 +25479,7 @@ impl V2SessionActor {
                      pkeys: &mut Vec<DbKey>| {
                         let p0 = CompactAnchorPrefix::EMPTY;
                         let root_ram: Option<Option<SubtreeSummary>> =
-                            match lookup_storage_anchor_in_overlays_with_bloom(
-                                snap.overlays(),
-                                cum_bloom,
-                                acct,
-                                p0,
+                            match snap.lookup_storage_anchor_overlay(acct, p0,
                             ) {
                                 OverlayHit::Resolved(Some((_, s))) => Some(Some(s)),
                                 OverlayHit::Resolved(None) => Some(None),
@@ -25028,11 +25497,7 @@ impl V2SessionActor {
                                             let cp1 = CompactAnchorPrefix::from_path_prefix(sp, 1);
                                             if seen.insert((acct, cp1))
                                                 && matches!(
-                                                    lookup_storage_anchor_in_overlays_with_bloom_ref(
-                                                        snap.overlays(),
-                                                        cum_bloom,
-                                                        acct,
-                                                        cp1,
+                                                    snap.lookup_storage_anchor_overlay_ref(acct, cp1,
                                                     ),
                                                     OverlayHit::Fallthrough
                                                 )
@@ -25049,11 +25514,7 @@ impl V2SessionActor {
                                         } else if c0.is_split() {
                                             let cp1 = CompactAnchorPrefix::from_path_prefix(sp, 1);
                                             let d1_ram: Option<Option<SubtreeSummary>> =
-                                                match lookup_storage_anchor_in_overlays_with_bloom(
-                                                    snap.overlays(),
-                                                    cum_bloom,
-                                                    acct,
-                                                    cp1,
+                                                match snap.lookup_storage_anchor_overlay(acct, cp1,
                                                 ) {
                                                     OverlayHit::Resolved(Some((_, s))) => {
                                                         Some(Some(s))
@@ -25077,11 +25538,7 @@ impl V2SessionActor {
                                                                 );
                                                             if seen.insert((acct, cp2))
                                                                 && matches!(
-                                                                    lookup_storage_anchor_in_overlays_with_bloom_ref(
-                                                                        snap.overlays(),
-                                                                        cum_bloom,
-                                                                        acct,
-                                                                        cp2,
+                                                                    snap.lookup_storage_anchor_overlay_ref(acct, cp2,
                                                                     ),
                                                                     OverlayHit::Fallthrough
                                                                 )
@@ -25279,10 +25736,7 @@ impl V2SessionActor {
                             let cp4 = CompactAnchorPrefix::from_path_prefix(&spec.prefix, 4);
                             if seen_d4.insert(b4)
                                 && matches!(
-                                    lookup_state_anchor_in_overlays_with_bloom(
-                                        snap.overlays(),
-                                        cum_bloom,
-                                        cp4
+                                    snap.lookup_state_anchor_overlay(cp4
                                     ),
                                     OverlayHit::Fallthrough
                                 )
@@ -25320,10 +25774,7 @@ impl V2SessionActor {
                             let cp4 = CompactAnchorPrefix::from_path_prefix(&spec.prefix, 4);
                             if seen_d4.insert(b4)
                                 && matches!(
-                                    lookup_state_anchor_in_overlays_with_bloom(
-                                        snap.overlays(),
-                                        cum_bloom,
-                                        cp4
+                                    snap.lookup_state_anchor_overlay(cp4
                                     ),
                                     OverlayHit::Fallthrough
                                 )
@@ -26505,7 +26956,7 @@ fn publish_spec_state_and_precombine(
     let cur_l3 = l3_overrides
         .get(&b_idx)
         .unwrap_or(&anchor_cache.level3[b_idx]);
-    let Some(inline) = cur_l3.inline_children() else {
+    let Some((inline_arc, base_heap_bytes)) = cur_l3.inline_children_with_heap() else {
         let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
         wr.state_results.insert(prefix, entry);
         return;
@@ -26531,21 +26982,25 @@ fn publish_spec_state_and_precombine(
         snap_kids
     };
 
-    let mut children = inline.clone();
+    let is_v6 = snap.is_format_v6();
+    let mut children_arc = Arc::clone(inline_arc);
+    let mut child_heap_bytes = base_heap_bytes;
+    let children = Arc::make_mut(&mut children_arc);
     let mut sorted_bucket_muts: Vec<(NibblePath, Option<AccountState>)> = Vec::new();
     let mut anchors: AnchorDeltaVec = Vec::new();
     for (n, e) in ready_children {
-        children[n] = e.summary;
+        SubtreeSummary::set_split16_child(children, &mut child_heap_bytes, n, e.summary, is_v6);
         sorted_bucket_muts.extend(e.sorted_muts);
         anchors.extend(e.anchors);
     }
-    let combined = combine_children(prefix3, &children);
-    let final_summary = emit_split16_transition(
+    let combined = combine_children(prefix3, children);
+    let final_summary = emit_split16_transition_arc(
         snap,
         prefix3,
         Some(false),
         combined,
-        children,
+        children_arc,
+        child_heap_bytes,
         true,
         &mut anchors,
     );
@@ -27481,7 +27936,6 @@ fn resolve_demand_storage_split_anchors(
     }
 
     let deep_cache = snap_deep_cache(snap);
-    let cum_bloom = snap.published.bloom.as_deref();
     let cache_on = snap.cache.capacity_frames() > 0;
     let instance_id = snap.store.instance_id();
     let merkle_root = snap.merkle_root();
@@ -27500,7 +27954,7 @@ fn resolve_demand_storage_split_anchors(
         if ram.contains_key(&(acct, cp)) {
             return Ok(());
         }
-        match lookup_storage_anchor_in_overlays_with_bloom(snap.overlays(), cum_bloom, acct, cp) {
+        match snap.lookup_storage_anchor_overlay(acct, cp) {
             OverlayHit::Resolved(opt) => {
                 ram.insert((acct, cp), opt);
                 return Ok(());
@@ -28601,7 +29055,8 @@ fn build_v2_inline_merkle_overlay(
         PartialSplit16 {
             b_idx: usize,
             prefix3: NibblePath,
-            children: Box<[SubtreeSummary; 16]>,
+            children: Arc<[SubtreeSummary; 16]>,
+            child_heap_bytes: u16,
             hit_anchors: AnchorDeltaVec,
             missed_slices: Vec<(usize, NibblePath, BucketAccountMuts)>,
         },
@@ -28647,30 +29102,43 @@ fn build_v2_inline_merkle_overlay(
                 b_idx,
                 prefix3,
                 mut children,
+                mut child_heap_bytes,
                 mut hit_anchors,
                 missed_slices,
             } => {
+                let is_v6 = snap_ref.is_format_v6();
                 for (nib, prefix4, sub_muts) in missed_slices {
-                    let child_known = (!children[nib].is_split()).then_some(&children[nib]);
-                    let child_colocated = children[nib].is_colocated_split();
-                    children[nib] = update_state_prefix_adaptive(
-                        snap_ref,
-                        prefix4,
-                        child_known,
-                        child_colocated,
-                        &sub_muts,
-                        pref_ref,
-                        coloc_refs,
-                        &mut hit_anchors,
-                    )?;
+                    let updated = {
+                        let cur_child = &children[nib];
+                        let child_known = (!cur_child.is_split()).then_some(cur_child);
+                        let child_colocated = cur_child.is_colocated_split();
+                        update_state_prefix_adaptive(
+                            snap_ref,
+                            prefix4,
+                            child_known,
+                            child_colocated,
+                            &sub_muts,
+                            pref_ref,
+                            coloc_refs,
+                            &mut hit_anchors,
+                        )?
+                    };
+                    SubtreeSummary::set_split16_child(
+                        Arc::make_mut(&mut children),
+                        &mut child_heap_bytes,
+                        nib,
+                        updated,
+                        is_v6,
+                    );
                 }
                 let combined = combine_children(prefix3, &children);
-                let final_summary = emit_split16_transition(
+                let final_summary = emit_split16_transition_arc(
                     snap_ref,
                     prefix3,
                     Some(false),
                     combined,
-                    *children,
+                    children,
+                    child_heap_bytes,
                     true,
                     &mut hit_anchors,
                 );
@@ -28749,15 +29217,18 @@ fn build_v2_inline_merkle_overlay(
                             ready_results.push((b_idx, hit.summary, hit.anchors));
                             continue;
                         }
-                    } else if let Some(inline) = cur_summary_ref.inline_children() {
-                        let mut children = Box::new(inline.clone());
+                    } else if let Some((inline_arc, mut child_heap_bytes)) =
+                        cur_summary_ref.inline_children_with_heap()
+                    {
+                        let mut children = Arc::clone(inline_arc);
                         let mut hit_anchors = Vec::new();
                         let mut missed_slices: Vec<(usize, NibblePath, BucketAccountMuts)> =
                             Vec::new();
                         let mut cursor = 0usize;
                         let n = bucket_slice.len();
                         let mut hit_count = 0usize;
-                        for (nib, child_slot) in children.iter_mut().enumerate() {
+                        let is_v6_local = snap.is_format_v6();
+                        for nib in 0..16usize {
                             let start = cursor;
                             while cursor < n && bucket_slice[cursor].0.get(3) as usize == nib {
                                 cursor += 1;
@@ -28769,9 +29240,16 @@ fn build_v2_inline_merkle_overlay(
                                     && hit.sorted_muts == sub
                                 {
                                     hit_count += 1;
-                                    *child_slot = hit.summary.clone();
+                                    SubtreeSummary::set_split16_child(
+                                        Arc::make_mut(&mut children),
+                                        &mut child_heap_bytes,
+                                        nib,
+                                        hit.summary.clone(),
+                                        is_v6_local,
+                                    );
                                     hit_anchors.extend(hit.anchors.iter().cloned());
                                 } else {
+                                    let child_slot = &children[nib];
                                     if !child_slot.is_split() {
                                         if emit_state_leaves
                                             && !matches!(
@@ -28810,6 +29288,7 @@ fn build_v2_inline_merkle_overlay(
                                 b_idx,
                                 prefix3,
                                 children,
+                                child_heap_bytes,
                                 hit_anchors,
                                 missed_slices,
                             });
@@ -28874,17 +29353,13 @@ fn build_v2_inline_merkle_overlay(
                 return Ok(());
             }
             let deep = snap_deep_cache(snap);
-            let cum_bloom = snap.published.bloom.as_deref();
             let mut seen_leaf: HashSet<CompactAnchorPrefix, FastBuildHasher> =
                 HashSet::with_hasher(FastBuildHasher);
             for &p in seeds {
                 let cp4 = CompactAnchorPrefix::from_path_prefix(&p, 4);
                 let nib4 = p.get(4) as usize;
                 if let std::collections::hash_map::Entry::Vacant(e) = state_ram.entry(cp4) {
-                    let resolved = match lookup_state_anchor_in_overlays_with_bloom(
-                        snap.overlays(),
-                        cum_bloom,
-                        cp4,
+                    let resolved = match snap.lookup_state_anchor_overlay(cp4,
                     ) {
                         OverlayHit::Resolved(Some(val)) => Some(Some(val)),
                         OverlayHit::Resolved(None) => Some(None),
@@ -28945,7 +29420,6 @@ fn build_v2_inline_merkle_overlay(
     if v4_preloaded && !demand_anchors {
         let t_v4w = std::time::Instant::now();
         let deep_cache = snap_deep_cache(snap);
-        let cum_bloom = snap.published.bloom.as_deref();
         #[derive(Clone, Copy)]
         enum UnifiedKeyKind {
             Storage(AccountHash, CompactAnchorPrefix),
@@ -28969,7 +29443,6 @@ fn build_v2_inline_merkle_overlay(
         // 4-byte `CompactAnchorPrefix` single-probe `entry` RAM anchor resolution!
         fn ensure_stor_ram_ref<'m>(
             snap: &ReadSnapshot,
-            cum_bloom: Option<&OverlayBloom>,
             deep_cache: Option<&crate::merkle_v2::V2DeepAnchorCache>,
             acct: AccountHash,
             prefix: CompactAnchorPrefix,
@@ -28978,12 +29451,7 @@ fn build_v2_inline_merkle_overlay(
             match ram.entry((acct, prefix)) {
                 std::collections::hash_map::Entry::Occupied(o) => Ok(Some(o.into_mut())),
                 std::collections::hash_map::Entry::Vacant(v) => {
-                    match lookup_storage_anchor_in_overlays_with_bloom(
-                        snap.overlays(),
-                        cum_bloom,
-                        acct,
-                        prefix,
-                    ) {
+                    match snap.lookup_storage_anchor_overlay(acct, prefix) {
                         OverlayHit::Resolved(opt) => Ok(Some(v.insert(opt))),
                         OverlayHit::Fallthrough => {
                             if let Some(dc) = deep_cache
@@ -29002,7 +29470,7 @@ fn build_v2_inline_merkle_overlay(
                                prefix: CompactAnchorPrefix,
                                ram: &mut PrefetchedStorageAnchors|
          -> Result<bool> {
-            Ok(ensure_stor_ram_ref(snap, cum_bloom, deep_cache, acct, prefix, ram)?.is_some())
+            Ok(ensure_stor_ram_ref(snap, deep_cache, acct, prefix, ram)?.is_some())
         };
 
         // Milestone 36: Collect per-chunk storage prep tasks (`(acct, new_gen, ch0_kinds, slots)`)
@@ -29035,11 +29503,7 @@ fn build_v2_inline_merkle_overlay(
                         .as_deref()
                         .is_some_and(|b| b.get_storage_root_anchor(item.acct, item.new_gen).is_some())
                     && matches!(
-                        lookup_storage_anchor_colocated_in_overlays_with_bloom(
-                            snap.overlays(),
-                            cum_bloom,
-                            item.acct,
-                            CompactAnchorPrefix::EMPTY,
+                        snap.lookup_storage_anchor_colocated_overlay(item.acct, CompactAnchorPrefix::EMPTY,
                         ),
                         OverlayHit::Fallthrough
                     )
@@ -29160,7 +29624,6 @@ fn build_v2_inline_merkle_overlay(
 
         let run_stor_prep_chunk = |snap_ref: &ReadSnapshot, chunk: StorPrepChunk| -> Result<StorPrepOut> {
             let dc_ref = snap_deep_cache(snap_ref);
-            let bloom_ref = snap_ref.published.bloom.as_deref();
             let v6_flag = snap_ref.is_format_v6();
             let mut local_ram: PrefetchedStorageAnchors =
                 HashMap::with_capacity_and_hasher(chunk.slots.len().min(512), FastBuildHasher);
@@ -29175,7 +29638,6 @@ fn build_v2_inline_merkle_overlay(
                     let pd = CompactAnchorPrefix::from_path_prefix(&sp, d);
                     if let Some(entry_ref) = ensure_stor_ram_ref(
                         snap_ref,
-                        bloom_ref,
                         dc_ref,
                         chunk.acct,
                         pd,
@@ -29217,7 +29679,6 @@ fn build_v2_inline_merkle_overlay(
                         let p2 = CompactAnchorPrefix::from_path_prefix(&sp, 2);
                         if ensure_stor_ram_ref(
                             snap_ref,
-                            bloom_ref,
                             dc_ref,
                             chunk.acct,
                             p2,
@@ -29277,7 +29738,6 @@ fn build_v2_inline_merkle_overlay(
                             let pd = CompactAnchorPrefix::from_path_prefix(&sp, d);
                             if let Some(entry_ref) = ensure_stor_ram_ref(
                                 snap,
-                                cum_bloom,
                                 deep_cache,
                                 chunk.acct,
                                 pd,
@@ -29322,7 +29782,6 @@ fn build_v2_inline_merkle_overlay(
                                 let p2 = CompactAnchorPrefix::from_path_prefix(&sp, 2);
                                 if ensure_stor_ram_ref(
                                     snap,
-                                    cum_bloom,
                                     deep_cache,
                                     chunk.acct,
                                     p2,
@@ -29354,10 +29813,7 @@ fn build_v2_inline_merkle_overlay(
                 match ram.entry(pd) {
                     std::collections::hash_map::Entry::Occupied(_) => Ok(true),
                     std::collections::hash_map::Entry::Vacant(v) => {
-                        match lookup_state_anchor_in_overlays_with_bloom(
-                            snap.overlays(),
-                            cum_bloom,
-                            pd,
+                        match snap.lookup_state_anchor_overlay(pd,
                         ) {
                             OverlayHit::Resolved(opt) => {
                                 v.insert(opt);
@@ -29506,7 +29962,6 @@ fn build_v2_inline_merkle_overlay(
             let snap_c = snap.clone();
             let mut parts = pool.map_batch(chunks, max_c, move |chunk| {
                 let dc_ref = snap_deep_cache(&snap_c);
-                let bloom_ref = snap_c.published.bloom.as_deref();
                 let v6_flag = snap_c.is_format_v6();
                 let mut local_ram: PrefetchedStateAnchors =
                     HashMap::with_capacity_and_hasher(chunk.len(), FastBuildHasher);
@@ -29521,10 +29976,7 @@ fn build_v2_inline_merkle_overlay(
                         match ram.entry(pd) {
                             std::collections::hash_map::Entry::Occupied(_) => Ok(true),
                             std::collections::hash_map::Entry::Vacant(v) => {
-                                match lookup_state_anchor_in_overlays_with_bloom(
-                                    snap_c.overlays(),
-                                    bloom_ref,
-                                    pd,
+                                match snap_c.lookup_state_anchor_overlay(pd,
                                 ) {
                                     OverlayHit::Resolved(opt) => {
                                         v.insert(opt);
@@ -30449,11 +30901,7 @@ fn build_v2_inline_merkle_overlay(
                         // Non-empty v6 contract with `Unknown` hint (e.g. defensive legacy/corrupt
                         // hint parity with `get_proof_v6`): probe `merkle_root` first (fallthrough)
                         // and also check co-located physical anchor if absent there.
-                        match lookup_storage_anchor_colocated_in_overlays_with_bloom(
-                            snap.overlays(),
-                            snap.published.bloom.as_deref(),
-                            item.acct,
-                            CompactAnchorPrefix::EMPTY,
+                        match snap.lookup_storage_anchor_colocated_overlay(item.acct, CompactAnchorPrefix::EMPTY,
                         ) {
                             OverlayHit::Resolved(Some((g, s))) => {
                                 if g == item.new_gen {
@@ -30473,11 +30921,7 @@ fn build_v2_inline_merkle_overlay(
                         }
                     }
                     StorageAnchorLoc::CoLocated => {
-                        match lookup_storage_anchor_colocated_in_overlays_with_bloom(
-                            snap.overlays(),
-                            snap.published.bloom.as_deref(),
-                            item.acct,
-                            CompactAnchorPrefix::EMPTY,
+                        match snap.lookup_storage_anchor_colocated_overlay(item.acct, CompactAnchorPrefix::EMPTY,
                         ) {
                             OverlayHit::Resolved(Some((g, s))) => {
                                 if g == item.new_gen {
@@ -30517,11 +30961,7 @@ fn build_v2_inline_merkle_overlay(
                 }
                 continue;
             }
-            match lookup_storage_anchor_in_overlays_with_bloom(
-                snap.overlays(),
-                snap.published.bloom.as_deref(),
-                item.acct,
-                CompactAnchorPrefix::EMPTY,
+            match snap.lookup_storage_anchor_overlay(item.acct, CompactAnchorPrefix::EMPTY,
             ) {
                 OverlayHit::Resolved(Some((g, s))) => {
                     if g == item.new_gen {
@@ -31185,7 +31625,6 @@ fn build_v2_inline_merkle_overlay(
                     let ram_c = Arc::clone(&arc_stor_ram);
                     let range_parts = pool.map_batch(chunks, max_c, move |chunk| {
                         let deep = snap_deep_cache(&snap_c);
-                        let cum_bloom = snap_c.published.bloom.as_deref();
                         let mut local_seen: HashSet<(AccountHash, CompactAnchorPrefix), FastBuildHasher> =
                             HashSet::with_hasher(FastBuildHasher);
                         let mut local_fb: HashMap<
@@ -31209,11 +31648,7 @@ fn build_v2_inline_merkle_overlay(
                                             local_fb.entry((acct, cp))
                                         {
                                             let val =
-                                                match lookup_storage_anchor_in_overlays_with_bloom(
-                                                    snap_c.overlays(),
-                                                    cum_bloom,
-                                                    acct,
-                                                    cp,
+                                                match snap_c.lookup_storage_anchor_overlay(acct, cp,
                                                 ) {
                                                     OverlayHit::Resolved(opt) => opt,
                                                     OverlayHit::Fallthrough => deep.and_then(|dc| {
@@ -31277,7 +31712,6 @@ fn build_v2_inline_merkle_overlay(
                     }
                 } else {
                     let deep = snap_deep_cache(snap);
-                    let cum_bloom = snap.published.bloom.as_deref();
                     let mut seen_leaf: HashSet<(AccountHash, CompactAnchorPrefix), FastBuildHasher> =
                         HashSet::with_hasher(FastBuildHasher);
                     let mut local_fb: HashMap<
@@ -31300,11 +31734,7 @@ fn build_v2_inline_merkle_overlay(
                                         local_fb.entry((acct, cp))
                                     {
                                         let val =
-                                            match lookup_storage_anchor_in_overlays_with_bloom(
-                                                snap.overlays(),
-                                                cum_bloom,
-                                                acct,
-                                                cp,
+                                            match snap.lookup_storage_anchor_overlay(acct, cp,
                                             ) {
                                                 OverlayHit::Resolved(opt) => opt,
                                                 OverlayHit::Fallthrough => deep.and_then(|dc| {
@@ -32007,7 +32437,6 @@ fn build_v2_inline_merkle_overlay(
             // `v4_state_ram` `Arc` (with zero clone; fallback to overlay/deep_cache if absent).
             if !state_deep_seeds.is_empty() && emit_state_leaves {
                 let deep = snap_deep_cache(snap);
-                let cum_bloom = snap.published.bloom.as_deref();
                 let mut seen_leaf: HashSet<CompactAnchorPrefix, FastBuildHasher> =
                     HashSet::with_hasher(FastBuildHasher);
                 let mut late_fallback_d4: HashMap<
@@ -32024,10 +32453,7 @@ fn build_v2_inline_merkle_overlay(
                         if let std::collections::hash_map::Entry::Vacant(e) =
                             late_fallback_d4.entry(cp4)
                         {
-                            let val = match lookup_state_anchor_in_overlays_with_bloom(
-                                snap.overlays(),
-                                cum_bloom,
-                                cp4,
+                            let val = match snap.lookup_state_anchor_overlay(cp4,
                             ) {
                                 OverlayHit::Resolved(opt) => opt,
                                 OverlayHit::Fallthrough => {

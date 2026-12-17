@@ -182,8 +182,9 @@ impl InlineBranchNode {
 /// Inline-first immutable RLP byte buffer for [`SubtreeSummary::SingleLeaf`].
 ///
 /// Stores up to `38` bytes inline with ZERO heap allocation (covering **100%** of all Ethereum
-/// storage slot RLP payloads, which are `<= 33` bytes!) and falls back to compact `Box<[u8]>` for
-/// longer account RLPs (`70..=110` bytes). Fits completely inside [`SubtreeSummary`]'s compact
+/// storage slot RLP payloads, which are `<= 33` bytes!) and falls back to shared `Arc<[u8]>` for
+/// longer account RLPs (`70..=110` bytes), making sibling `SubtreeSummary::clone()` O(1) with
+/// zero heap allocation or `memcpy`. Fits completely inside [`SubtreeSummary`]'s compact
 /// `80`-byte enum footprint (`sizeof(SubtreeSummary)` stays `<= 80` bytes!).
 #[derive(Clone, Debug)]
 pub struct SmallRlp(SmallRlpRepr);
@@ -191,7 +192,7 @@ pub struct SmallRlp(SmallRlpRepr);
 #[derive(Clone, Debug)]
 enum SmallRlpRepr {
     Inline { len: u8, bytes: [u8; 38] },
-    Heap(Box<[u8]>),
+    Heap(Arc<[u8]>),
 }
 
 impl SmallRlp {
@@ -208,7 +209,7 @@ impl SmallRlp {
                 bytes,
             })
         } else {
-            Self(SmallRlpRepr::Heap(src.into()))
+            Self(SmallRlpRepr::Heap(Arc::from(src)))
         }
     }
 
@@ -217,7 +218,7 @@ impl SmallRlp {
         if v.len() <= Self::INLINE_CAP {
             Self::from_slice(&v)
         } else {
-            Self(SmallRlpRepr::Heap(v.into_boxed_slice()))
+            Self(SmallRlpRepr::Heap(Arc::from(v)))
         }
     }
 
@@ -471,6 +472,66 @@ impl SubtreeSummary {
         }
     }
 
+    /// Borrow the `Arc<[SubtreeSummary; 16]>` and its precomputed `child_heap_bytes` without
+    /// cloning the 1,280-byte child array.
+    #[inline]
+    pub fn inline_children_with_heap(&self) -> Option<(&Arc<[SubtreeSummary; 16]>, u16)> {
+        match self {
+            Self::SplitBranch16 {
+                children,
+                child_heap_bytes,
+                ..
+            } => Some((children, *child_heap_bytes)),
+            _ => None,
+        }
+    }
+
+    /// Extract `(Arc<[SubtreeSummary; 16]>, child_heap_bytes)` by value for in-place
+    /// `Arc::make_mut` mutation with ZERO stack-copy and ZERO `free`+`malloc` when uniquely owned.
+    #[inline]
+    pub fn into_inline_children_arc(self) -> Option<(Arc<[SubtreeSummary; 16]>, u16)> {
+        match self {
+            Self::SplitBranch16 {
+                children,
+                child_heap_bytes,
+                ..
+            } => Some((children, child_heap_bytes)),
+            _ => None,
+        }
+    }
+
+    /// Compact `new_child` and install it at `children[nib]`, updating `child_heap_bytes`
+    /// incrementally in O(1) without rescanning all 16 children.
+    #[inline]
+    pub fn set_split16_child(
+        children: &mut [SubtreeSummary; 16],
+        child_heap_bytes: &mut u16,
+        nib: usize,
+        new_child: SubtreeSummary,
+        is_v6: bool,
+    ) {
+        let compacted = if is_v6 {
+            new_child.into_compact_child_v6()
+        } else {
+            new_child.into_compact_child()
+        };
+        let old_b = match &children[nib] {
+            Self::SingleLeaf { value_rlp, .. } => value_rlp.heap_bytes(),
+            _ => 0,
+        };
+        let new_b = match &compacted {
+            Self::SingleLeaf { value_rlp, .. } => value_rlp.heap_bytes(),
+            _ => 0,
+        };
+        if *child_heap_bytes != u16::MAX {
+            let updated = (*child_heap_bytes as usize)
+                .saturating_sub(old_b)
+                .saturating_add(new_b);
+            *child_heap_bytes = updated.min(u16::MAX as usize) as u16;
+        }
+        children[nib] = compacted;
+    }
+
     /// Milestone 45: Move all 16 inline children out of `Arc<[SubtreeSummary; 16]>` in-place when
     /// uniquely owned (`strong_count == 1`, e.g., freshly decoded co-located or disk anchors!),
     /// falling back to cloning only when shared with a live cache entry.
@@ -668,6 +729,48 @@ impl SubtreeSummary {
             }
         }
         self.into_split16_with_arc(Arc::new(children))
+    }
+
+    /// Wrap a combined `BranchAt`/`SplitBranchAt`/`CoLocatedSplitBranchAt`/`SplitBranch16` with
+    /// an already-compacted `Arc<[SubtreeSummary; 16]>` and incrementally maintained
+    /// `child_heap_bytes` — ZERO 16-child compaction scan, ZERO `compute_children_heap_bytes`,
+    /// and ZERO `1,280 B` stack-to-heap copy!
+    #[inline]
+    pub fn into_split16_arc_with_heap(
+        self,
+        compact: Arc<[SubtreeSummary; 16]>,
+        child_heap_bytes: u16,
+    ) -> Self {
+        debug_assert!(
+            child_heap_bytes == u16::MAX
+                || child_heap_bytes == Self::compute_children_heap_bytes(&compact),
+            "incremental child_heap_bytes mismatch"
+        );
+        match self {
+            Self::BranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | Self::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | Self::CoLocatedSplitBranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | Self::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                ..
+            } => Self::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                children: compact,
+                child_heap_bytes,
+            },
+            other => other,
+        }
     }
 
     fn into_split16_with_arc(self, compact: Arc<[SubtreeSummary; 16]>) -> Self {
@@ -6976,5 +7079,113 @@ mod tests {
             let muts: Vec<(NibblePath, Option<AccountState>)> = mut_map.into_iter().collect();
             verify_case(&pfx, &base, &muts);
         }
+    }
+
+    #[test]
+    fn split16_incremental_heap_bytes_and_arc_small_rlp_parity() {
+        // Heap SmallRlp shares underlying Arc buffer on clone with identical bytes & heap_bytes.
+        let big_rlp = SmallRlp::from_vec(vec![0xab; 128]);
+        assert_eq!(big_rlp.heap_bytes(), 128);
+        let big_clone = big_rlp.clone();
+        assert_eq!(big_rlp.as_slice(), big_clone.as_slice());
+        assert_eq!(big_clone.heap_bytes(), 128);
+
+        let inline_rlp = SmallRlp::from_vec(vec![0xcd; 24]);
+        assert_eq!(inline_rlp.heap_bytes(), 0);
+
+        let key = CompactPath::from_nibble_path(&NibblePath::from_h256(&H256([0x11; 32]))).unwrap();
+        let mut children: Arc<[SubtreeSummary; 16]> =
+            Arc::new(std::array::from_fn(|_| SubtreeSummary::Empty));
+        let mut heap_bytes = SubtreeSummary::compute_children_heap_bytes(&children);
+        assert_eq!(heap_bytes, 0);
+
+        // Insert heap leaf, inline leaf, overwrite heap leaf with smaller heap leaf, then clear.
+        SubtreeSummary::set_split16_child(
+            Arc::make_mut(&mut children),
+            &mut heap_bytes,
+            2,
+            SubtreeSummary::SingleLeaf {
+                key,
+                value_rlp: big_rlp,
+            },
+            true,
+        );
+        assert_eq!(heap_bytes, SubtreeSummary::compute_children_heap_bytes(&children));
+        assert_eq!(heap_bytes, 128);
+
+        SubtreeSummary::set_split16_child(
+            Arc::make_mut(&mut children),
+            &mut heap_bytes,
+            5,
+            SubtreeSummary::SingleLeaf {
+                key,
+                value_rlp: inline_rlp,
+            },
+            true,
+        );
+        assert_eq!(heap_bytes, SubtreeSummary::compute_children_heap_bytes(&children));
+        assert_eq!(heap_bytes, 128);
+
+        // Replace with a nested SplitBranch16 that compacts to CoLocatedSplitBranchAt (v6) / SplitBranchAt (v4).
+        let nested_v6 = SubtreeSummary::BranchAt {
+            branch_path: CompactPath::empty(),
+            branch_ref: MptChildRef::Hash(H256([0x33; 32])),
+        }
+        .into_split16_arc_with_heap(
+            Arc::new(std::array::from_fn(|_| SubtreeSummary::Empty)),
+            0,
+        );
+        SubtreeSummary::set_split16_child(
+            Arc::make_mut(&mut children),
+            &mut heap_bytes,
+            2,
+            nested_v6.clone(),
+            true,
+        );
+        assert!(matches!(children[2], SubtreeSummary::CoLocatedSplitBranchAt { .. }));
+        assert_eq!(heap_bytes, 0);
+        assert_eq!(heap_bytes, SubtreeSummary::compute_children_heap_bytes(&children));
+
+        SubtreeSummary::set_split16_child(
+            Arc::make_mut(&mut children),
+            &mut heap_bytes,
+            3,
+            nested_v6,
+            false,
+        );
+        assert!(matches!(children[3], SubtreeSummary::SplitBranchAt { .. }));
+        assert_eq!(heap_bytes, 0);
+
+        // Verify u16::MAX overflow sentinel is sticky and heap_bytes() falls back to exact sum.
+        let huge_rlp = SmallRlp::from_vec(vec![0xef; 70_000]);
+        SubtreeSummary::set_split16_child(
+            Arc::make_mut(&mut children),
+            &mut heap_bytes,
+            7,
+            SubtreeSummary::SingleLeaf {
+                key,
+                value_rlp: huge_rlp,
+            },
+            true,
+        );
+        assert_eq!(heap_bytes, u16::MAX);
+        // Clearing another slot keeps sentinel intact instead of underflowing.
+        SubtreeSummary::set_split16_child(
+            Arc::make_mut(&mut children),
+            &mut heap_bytes,
+            7,
+            SubtreeSummary::Empty,
+            true,
+        );
+        assert_eq!(heap_bytes, u16::MAX);
+        let parent = SubtreeSummary::BranchAt {
+            branch_path: CompactPath::empty(),
+            branch_ref: MptChildRef::Hash(H256([0x44; 32])),
+        }
+        .into_split16_arc_with_heap(children, heap_bytes);
+        assert_eq!(
+            parent.heap_bytes(),
+            16 + std::mem::size_of::<[SubtreeSummary; 16]>()
+        );
     }
 }

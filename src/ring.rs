@@ -659,6 +659,219 @@ impl WideFlatOverlayBloom {
     }
 }
 
+/// Number of newly appended tail overlays before rebuilding the cumulative `OverlayTipIndex`
+/// outside `pub_lock` (keeps tail scan bounded to `<= 7` overlays while amortizing incremental
+/// index updates over 8 blocks!).
+pub const TIP_INDEX_STRIDE: usize = 8;
+/// Maximum overlay prefix length covered by `OverlayTipIndex`'s 256-bit `[u64; 4]` masks.
+pub const TIP_INDEX_MAX_OVERLAYS: usize = 256;
+
+/// O(1) cumulative index over `Published.overlays[..tip_index_base_len]` (refreshed asynchronously
+/// off the commit critical path every [`TIP_INDEX_STRIDE`] blocks and on checkpoint rebase).
+///
+/// Eliminates `O(N_overlays)` reverse scans across 64–255 overlays for:
+/// - `state_anchors` / `state_anchors_colocated` (`CompactAnchorPrefix -> latest overlay_idx`)
+/// - `storage_anchors` / `storage_anchors_colocated` (`(AccountHash, CompactAnchorPrefix) -> latest overlay_idx`)
+/// - `collect_eff_acct_muts` & `lookup_account_fast` (`state_b3_bits[b3]`: exact 256-bit overlay mask)
+/// - `collect_eff_muts_no_wipe` & `lookup_storage_slot_fast` (`storage_owner_bits`, `storage_owner_nib0_bits`:
+///   exact 256-bit overlay masks)
+/// - Wipe/delete barriers (`wiped_owners`: latest overlay index where an owner was wiped or deleted).
+#[derive(Clone, Debug)]
+pub struct OverlayTipIndex {
+    pub(crate) state_b3_bits: Box<[[u64; 4]; 4096]>,
+    pub(crate) storage_owner_bits: HashMap<AccountHash, [u64; 4], FastBuildHasher>,
+    pub(crate) storage_owner_nib0_bits: HashMap<(AccountHash, u8), [u64; 4], FastBuildHasher>,
+    pub(crate) state_anchors: HashMap<CompactAnchorPrefix, u16, FastBuildHasher>,
+    pub(crate) state_anchors_colocated: HashMap<CompactAnchorPrefix, u16, FastBuildHasher>,
+    pub(crate) storage_anchors: HashMap<(AccountHash, CompactAnchorPrefix), u16, FastBuildHasher>,
+    pub(crate) storage_anchors_colocated:
+        HashMap<(AccountHash, CompactAnchorPrefix), u16, FastBuildHasher>,
+    pub(crate) wiped_owners: HashMap<AccountHash, u16, FastBuildHasher>,
+}
+
+impl Default for OverlayTipIndex {
+    fn default() -> Self {
+        Self {
+            state_b3_bits: vec![[0u64; 4]; 4096]
+                .into_boxed_slice()
+                .try_into()
+                .expect("4096 state b3 buckets"),
+            storage_owner_bits: HashMap::with_hasher(FastBuildHasher),
+            storage_owner_nib0_bits: HashMap::with_hasher(FastBuildHasher),
+            state_anchors: HashMap::with_hasher(FastBuildHasher),
+            state_anchors_colocated: HashMap::with_hasher(FastBuildHasher),
+            storage_anchors: HashMap::with_hasher(FastBuildHasher),
+            storage_anchors_colocated: HashMap::with_hasher(FastBuildHasher),
+            wiped_owners: HashMap::with_hasher(FastBuildHasher),
+        }
+    }
+}
+
+#[inline]
+fn set_mask_bit(mask: &mut [u64; 4], idx: usize) {
+    debug_assert!(idx < TIP_INDEX_MAX_OVERLAYS);
+    mask[idx >> 6] |= 1u64 << (idx & 63);
+}
+
+#[inline]
+pub(crate) fn account_b3_index(a: AccountHash) -> usize {
+    let b = a.0.as_bytes();
+    ((b[0] as usize) << 4) | ((b[1] as usize) >> 4)
+}
+
+impl OverlayTipIndex {
+    /// Fold a single overlay at exact ring position `idx < TIP_INDEX_MAX_OVERLAYS` into this index.
+    pub fn add_overlay(&mut self, idx: usize, overlay: &CommitOverlay) {
+        if idx >= TIP_INDEX_MAX_OVERLAYS {
+            return;
+        }
+        let idx_u16 = idx as u16;
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+
+        for (&acct, row_opt) in &overlay.accounts {
+            let b3 = account_b3_index(acct);
+            self.state_b3_bits[b3][word] |= bit;
+            if row_opt.is_none() {
+                self.wiped_owners.insert(acct, idx_u16);
+            }
+        }
+        for &acct in overlay.wiped_owners.keys() {
+            self.wiped_owners.insert(acct, idx_u16);
+        }
+
+        if !overlay.storage_by_account.is_empty() {
+            for (&acct, sorted) in &overlay.storage_by_account {
+                if sorted.entries.is_empty() {
+                    continue;
+                }
+                set_mask_bit(self.storage_owner_bits.entry(acct).or_insert([0; 4]), idx);
+                let mut m = sorted.nibble0_mask;
+                while m != 0 {
+                    let nib0 = m.trailing_zeros() as u8;
+                    m &= m - 1;
+                    set_mask_bit(
+                        self.storage_owner_nib0_bits
+                            .entry((acct, nib0))
+                            .or_insert([0; 4]),
+                        idx,
+                    );
+                }
+            }
+        } else if !overlay.storage_slots.is_empty() {
+            for &(acct, slot) in overlay.storage_slots.keys() {
+                set_mask_bit(self.storage_owner_bits.entry(acct).or_insert([0; 4]), idx);
+                let nib0 = slot.0.as_bytes()[0] >> 4;
+                set_mask_bit(
+                    self.storage_owner_nib0_bits
+                        .entry((acct, nib0))
+                        .or_insert([0; 4]),
+                    idx,
+                );
+            }
+        }
+
+        for &cp in overlay.state_anchors.keys() {
+            self.state_anchors.insert(cp, idx_u16);
+        }
+        for &cp in overlay.state_anchors_colocated.keys() {
+            self.state_anchors_colocated.insert(cp, idx_u16);
+        }
+        for &k in overlay.storage_anchors.keys() {
+            self.storage_anchors.insert(k, idx_u16);
+        }
+        for &k in overlay.storage_anchors_colocated.keys() {
+            self.storage_anchors_colocated.insert(k, idx_u16);
+        }
+    }
+
+    /// Build a fresh `OverlayTipIndex` covering `overlays[..overlays.len().min(TIP_INDEX_MAX_OVERLAYS)]`.
+    pub fn from_overlays(overlays: &[Arc<CommitOverlay>]) -> Option<(usize, Arc<Self>)> {
+        let len = overlays.len().min(TIP_INDEX_MAX_OVERLAYS);
+        if len == 0 {
+            return None;
+        }
+        let mut idx = Self::default();
+        for (i, layer) in overlays[..len].iter().enumerate() {
+            idx.add_overlay(i, layer);
+        }
+        Some((len, Arc::new(idx)))
+    }
+
+    #[inline]
+    pub fn state_b3_mask(&self, b3: usize) -> [u64; 4] {
+        self.state_b3_bits[b3]
+    }
+
+    #[inline]
+    pub fn storage_owner_mask(&self, acct: AccountHash) -> Option<[u64; 4]> {
+        self.storage_owner_bits.get(&acct).copied()
+    }
+
+    #[inline]
+    pub fn storage_owner_prefix_mask(
+        &self,
+        acct: AccountHash,
+        prefix: &NibblePath,
+    ) -> Option<[u64; 4]> {
+        if !prefix.is_empty() {
+            self.storage_owner_nib0_bits
+                .get(&(acct, prefix.get(0)))
+                .copied()
+        } else {
+            self.storage_owner_bits.get(&acct).copied()
+        }
+    }
+
+    #[inline]
+    pub fn storage_owner_slot_mask(&self, acct: AccountHash, slot: SlotHash) -> Option<[u64; 4]> {
+        let nib0 = slot.0.as_bytes()[0] >> 4;
+        self.storage_owner_nib0_bits.get(&(acct, nib0)).copied()
+    }
+
+    #[inline]
+    pub fn wiped_overlay_idx(&self, acct: AccountHash) -> Option<usize> {
+        if self.wiped_owners.is_empty() {
+            return None;
+        }
+        self.wiped_owners.get(&acct).map(|&i| i as usize)
+    }
+
+    #[inline]
+    pub fn state_anchor_idx(&self, prefix: CompactAnchorPrefix) -> Option<usize> {
+        self.state_anchors.get(&prefix).map(|&i| i as usize)
+    }
+
+    #[inline]
+    pub fn state_anchor_colocated_idx(&self, prefix: CompactAnchorPrefix) -> Option<usize> {
+        self.state_anchors_colocated
+            .get(&prefix)
+            .map(|&i| i as usize)
+    }
+
+    #[inline]
+    pub fn storage_anchor_idx(
+        &self,
+        acct: AccountHash,
+        prefix: CompactAnchorPrefix,
+    ) -> Option<usize> {
+        self.storage_anchors
+            .get(&(acct, prefix))
+            .map(|&i| i as usize)
+    }
+
+    #[inline]
+    pub fn storage_anchor_colocated_idx(
+        &self,
+        acct: AccountHash,
+        prefix: CompactAnchorPrefix,
+    ) -> Option<usize> {
+        self.storage_anchors_colocated
+            .get(&(acct, prefix))
+            .map(|&i| i as usize)
+    }
+}
+
 /// Milestone 58-W4: Lean 2 KiB state-anchor-only bloom slice returned from background
 /// `pub_maps_guard` workers (avoiding allocating & moving a full `26.9 KiB` `OverlayBloom`!).
 #[derive(Clone, Debug)]
@@ -1123,6 +1336,14 @@ pub struct Published {
     /// Wide cumulative flat-state Bloom covering `overlays[..tip]` (`160 KiB` per retained
     /// publication or private branch) preventing saturation across 16–255 overlays.
     pub wide_flat_bloom: Option<Arc<WideFlatOverlayBloom>>,
+    /// O(1) cumulative overlay tip index covering `overlays[..tip_index_base_len]` (rebuilt
+    /// incrementally outside `pub_lock` every [`TIP_INDEX_STRIDE`] blocks and on checkpoint rebase).
+    pub tip_index: Option<Arc<OverlayTipIndex>>,
+    /// Exact prefix length covered by `tip_index` (`<= tip.min(TIP_INDEX_MAX_OVERLAYS)`).
+    pub tip_index_base_len: usize,
+    /// Cumulative `OverlayBloom` covering ONLY the small unindexed tail `overlays[tip_index_base_len..tip]`
+    /// (`<= 7` overlays in steady state, `< 1%` FPR).
+    pub tip_tail_bloom: Option<Arc<OverlayBloom>>,
     /// Optional Milestone 57 1-hop `.lidx` leaf directory + MVCC-consistent retired-leaf bitmap.
     pub lidx: Option<Arc<PublishedLeafDir>>,
     /// Monotonic physical incarnation ID of `disk` (`0` at open/create; inherited from the newest
@@ -1211,6 +1432,9 @@ impl ReorgRing {
             rollback_floor: 0,
             bloom: None,
             wide_flat_bloom: None,
+            tip_index: None,
+            tip_index_base_len: 0,
+            tip_tail_bloom: None,
             lidx: None,
             disk_incarnation: 0,
             overlay_incarnations: Arc::from([]),
@@ -1287,19 +1511,35 @@ impl ReorgRing {
             }
         };
 
-        let mut next_vec = Vec::with_capacity(cur.tip + 1);
+        let new_tip = cur.tip + 1;
+        let (next_tip_index, next_tip_base_len, next_tip_tail_bloom) = if cur.tip_index.is_some() {
+            let mut tb = cur
+                .tip_tail_bloom
+                .as_deref()
+                .cloned()
+                .unwrap_or_default();
+            tb.or_assign(&overlay.bloom);
+            (
+                cur.tip_index.clone(),
+                cur.tip_index_base_len,
+                Some(Arc::new(tb)),
+            )
+        } else {
+            (None, 0, None)
+        };
+
+        let mut next_vec = Vec::with_capacity(new_tip);
         next_vec.extend_from_slice(&cur.overlays[..cur.tip]);
         let head = overlay.block;
         next_vec.push(overlay);
 
-        let mut next_incarnations = Vec::with_capacity(cur.tip + 1);
+        let mut next_incarnations = Vec::with_capacity(new_tip);
         next_incarnations.extend_from_slice(&cur.overlay_incarnations[..cur.tip]);
         let inc = self
             .next_incarnation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         next_incarnations.push(inc);
 
-        let new_tip = next_vec.len();
         let mut new_floor = cur.rollback_floor.min(new_tip);
         let mut overflow_seal_hash = None;
         if new_tip > self.max_window {
@@ -1317,12 +1557,54 @@ impl ReorgRing {
             rollback_floor: new_floor,
             bloom: Some(Arc::new(next_bloom)),
             wide_flat_bloom: Some(next_wide_bloom),
+            tip_index: next_tip_index,
+            tip_index_base_len: next_tip_base_len,
+            tip_tail_bloom: next_tip_tail_bloom,
             lidx: cur.lidx.clone(),
             disk_incarnation: cur.disk_incarnation,
             overlay_incarnations: Arc::from(next_incarnations.into_boxed_slice()),
         };
         self.published.store(Arc::new(next));
         Ok((head, overflow_seal_hash))
+    }
+
+    /// Atomically install a background-built `OverlayTipIndex` covering `overlays[..target_len]`
+    /// (caller holds `pub_lock`). Returns the replaced `Arc<Published>` so the caller drops the
+    /// old `OverlayTipIndex` OUTSIDE `pub_lock` on the background worker thread!
+    pub(crate) fn install_tip_index(
+        &self,
+        exp_disk_inc: u64,
+        target_len: usize,
+        target_inc: u64,
+        next_tip: Arc<OverlayTipIndex>,
+    ) -> Option<Arc<Published>> {
+        let cur = self.published.load_full();
+        if cur.disk_incarnation != exp_disk_inc
+            || target_len == 0
+            || target_len > cur.tip
+            || target_len > TIP_INDEX_MAX_OVERLAYS
+            || target_len <= cur.tip_index_base_len
+            || cur.incarnation_at(target_len) != target_inc
+        {
+            return None;
+        }
+        let tail_bloom = OverlayBloom::from_overlays(&cur.overlays[target_len..cur.tip]);
+        let next = Published {
+            disk: cur.disk.clone(),
+            overlays: cur.overlays.clone(),
+            tip: cur.tip,
+            rollback_floor: cur.rollback_floor,
+            bloom: cur.bloom.clone(),
+            wide_flat_bloom: cur.wide_flat_bloom.clone(),
+            tip_index: Some(next_tip),
+            tip_index_base_len: target_len,
+            tip_tail_bloom: tail_bloom,
+            lidx: cur.lidx.clone(),
+            disk_incarnation: cur.disk_incarnation,
+            overlay_incarnations: cur.overlay_incarnations.clone(),
+        };
+        self.published.store(Arc::new(next));
+        Some(cur)
     }
 
     /// `O(1)` rollback sharing the immutable overlay array with a smaller `tip` index.
@@ -1341,6 +1623,13 @@ impl ReorgRing {
         } else {
             cur.wide_flat_bloom.clone()
         };
+        let (tip_index, tip_index_base_len, tip_tail_bloom) =
+            if cur.tip_index.is_some() && new_tip >= cur.tip_index_base_len {
+                let tb = OverlayBloom::from_overlays(&cur.overlays[cur.tip_index_base_len..new_tip]);
+                (cur.tip_index.clone(), cur.tip_index_base_len, tb)
+            } else {
+                (None, 0, None)
+            };
         let next = Published {
             disk: cur.disk.clone(),
             overlays: cur.overlays.clone(),
@@ -1348,6 +1637,9 @@ impl ReorgRing {
             rollback_floor: cur.rollback_floor,
             bloom: OverlayBloom::from_overlays(&cur.overlays[..new_tip]),
             wide_flat_bloom,
+            tip_index,
+            tip_index_base_len,
+            tip_tail_bloom,
             lidx: cur.lidx.clone(),
             disk_incarnation: cur.disk_incarnation,
             overlay_incarnations: cur.overlay_incarnations.clone(),
@@ -1380,6 +1672,9 @@ impl ReorgRing {
                 rollback_floor: new_floor,
                 bloom: cur.bloom.clone(),
                 wide_flat_bloom: cur.wide_flat_bloom.clone(),
+                tip_index: cur.tip_index.clone(),
+                tip_index_base_len: cur.tip_index_base_len,
+                tip_tail_bloom: cur.tip_tail_bloom.clone(),
                 lidx: cur.lidx.clone(),
                 disk_incarnation: cur.disk_incarnation,
                 overlay_incarnations: cur.overlay_incarnations.clone(),
@@ -1417,6 +1712,7 @@ impl ReorgRing {
         expected_prev_lidx: Option<&Arc<PublishedLeafDir>>,
         precomputed_lidx: Option<Arc<PublishedLeafDir>>,
         precomputed_wide_bloom: Option<(Vec<u64>, Arc<WideFlatOverlayBloom>)>,
+        precomputed_tip_index: Option<(Vec<u64>, usize, Arc<OverlayTipIndex>)>,
     ) -> bool {
         let cur = self.published.load_full();
         debug_assert!(sealed_count <= cur.rollback_floor);
@@ -1460,10 +1756,33 @@ impl ReorgRing {
             cur.wide_flat_bloom.clone()
         };
 
+        // Strictly O(1) exact `OverlayTipIndex` installation under `pub_lock`: install only when
+        // `remaining_incarnations` still starts with the exact precomputed `pre_base_len` prefix
+        // (verified in O(1) via unique monotonic tail incarnation at `pre_base_len - 1`).
+        let (tip_index, tip_index_base_len, tip_tail_bloom) = if remaining_tip == 0 {
+            (None, 0, None)
+        } else if let Some((pre_incs, pre_base_len, pre_tip)) = precomputed_tip_index {
+            if pre_base_len > 0
+                && pre_base_len <= remaining_tip
+                && pre_base_len <= pre_incs.len()
+                && remaining_incarnations[pre_base_len - 1] == pre_incs[pre_base_len - 1]
+            {
+                let tb = OverlayBloom::from_overlays(&remaining_overlays[pre_base_len..]);
+                (Some(pre_tip), pre_base_len, tb)
+            } else {
+                (None, 0, None)
+            }
+        } else {
+            (None, 0, None)
+        };
+
         let next = Published {
             disk: new_disk,
             bloom: OverlayBloom::from_overlays(&remaining_overlays),
             wide_flat_bloom,
+            tip_index,
+            tip_index_base_len,
+            tip_tail_bloom,
             overlays: Arc::from(remaining_overlays.into_boxed_slice()),
             tip: remaining_tip,
             rollback_floor: remaining_floor,
@@ -1487,6 +1806,9 @@ impl ReorgRing {
             rollback_floor: cur.rollback_floor,
             bloom: cur.bloom.clone(),
             wide_flat_bloom: cur.wide_flat_bloom.clone(),
+            tip_index: cur.tip_index.clone(),
+            tip_index_base_len: cur.tip_index_base_len,
+            tip_tail_bloom: cur.tip_tail_bloom.clone(),
             lidx: None,
             disk_incarnation: cur.disk_incarnation,
             overlay_incarnations: cur.overlay_incarnations.clone(),
@@ -1504,6 +1826,9 @@ impl ReorgRing {
             rollback_floor: cur.rollback_floor,
             bloom: cur.bloom.clone(),
             wide_flat_bloom: cur.wide_flat_bloom.clone(),
+            tip_index: cur.tip_index.clone(),
+            tip_index_base_len: cur.tip_index_base_len,
+            tip_tail_bloom: cur.tip_tail_bloom.clone(),
             lidx,
             disk_incarnation: cur.disk_incarnation,
             overlay_incarnations: cur.overlay_incarnations.clone(),
@@ -2538,7 +2863,7 @@ mod prefix_index_tests {
         // Concurrent append of block 3 before rebase!
         let (ov3, a3, s3) = mk_overlay(3, b2, 1);
         ring.append_overlay(Arc::clone(&ov3), None).unwrap();
-        ring.rebase_after_checkpoint(mk_disk(1), 1, None, None, pre_wide);
+        ring.rebase_after_checkpoint(mk_disk(1), 1, None, None, pre_wide, None);
         let p = ring.load();
         let wb = p.wide_flat_bloom.as_deref().expect("wide bloom present");
         assert!(wb.might_contain_account(a2));
@@ -2562,10 +2887,297 @@ mod prefix_index_tests {
         ring2.rollback(1).unwrap();
         let (f2_alt, a_alt, s_alt) = mk_overlay(3, fb1, 9);
         ring2.append_overlay(Arc::clone(&f2_alt), None).unwrap();
-        ring2.rebase_after_checkpoint(mk_disk(2), 1, None, None, pre2_wide);
+        ring2.rebase_after_checkpoint(mk_disk(2), 1, None, None, pre2_wide, None);
         let p2 = ring2.load();
         let wb2 = p2.wide_flat_bloom.as_deref().expect("wide bloom present");
         assert!(wb2.might_contain_account(a_alt));
         assert!(wb2.might_contain_slot(a_alt, s_alt));
+    }
+
+    #[test]
+    fn overlay_tip_index_matches_linear_overlay_scans_across_stride_wipes_rollback_and_rebase() {
+        use crate::EMPTY_TRIE_HASH;
+        use crate::key::{CompactAnchorPrefix, CompactPath, NibblePath};
+        use crate::merkle_v2::{MptChildRef, SubtreeSummary};
+
+        let mk_disk = |num: u64| {
+            Arc::new(DiskVersion {
+                generation: num + 1,
+                block: BlockId {
+                    number: num,
+                    hash: keccak256(&[b'd', num as u8]),
+                    state_root: EMPTY_TRIE_HASH,
+                },
+                physical_root: PageRef::new(2, num + 1),
+                merkle_root: PageRef::NULL,
+                free_list_head: PageRef::NULL,
+                next_id: 3,
+            })
+        };
+        let mk_summary = |tag: u8| SubtreeSummary::BranchAt {
+            branch_path: CompactPath::empty(),
+            branch_ref: MptChildRef::Hash(keccak256(&[b'm', tag])),
+        };
+
+        let acct_a = AccountHash(keccak256(b"tip_acct_a"));
+        let acct_b = AccountHash(keccak256(b"tip_acct_b"));
+        let slot_1 = SlotHash(keccak256(b"tip_slot_1"));
+        let slot_2 = SlotHash(keccak256(b"tip_slot_2"));
+        let st_pfx = CompactAnchorPrefix::from_path_prefix(
+            &NibblePath::from_h256(&acct_a.0),
+            4,
+        );
+        let stor_pfx = CompactAnchorPrefix::from_path_prefix(
+            &NibblePath::from_h256(&slot_1.0),
+            2,
+        );
+
+        let disk0 = mk_disk(0);
+        let ring = ReorgRing::new(Arc::clone(&disk0), 64, 0);
+        let mut parent = disk0.block;
+
+        for step in 1u64..=20 {
+            let mut ov = empty_overlay();
+            ov.block = BlockId {
+                number: step,
+                hash: keccak256(&[b'b', step as u8]),
+                state_root: EMPTY_TRIE_HASH,
+            };
+            ov.parent = parent;
+            let acct = if step % 2 == 0 { acct_a } else { acct_b };
+            let slot = if step % 3 == 0 { slot_2 } else { slot_1 };
+            ov.accounts.insert(
+                acct,
+                Some(FlatAccountRow {
+                    storage_generation: step,
+                    account: AccountState {
+                        nonce: step,
+                        balance: U256::from_u64(step),
+                        ..AccountState::default()
+                    },
+                }),
+            );
+            ov.bloom.insert_account(acct);
+            if step == 9 {
+                // Wipe acct_a and write a fresh anchor in the SAME overlay (post-wipe-before-barrier!).
+                ov.wiped_owners.insert(acct_a, step);
+                ov.bloom.insert_wiped(acct_a);
+                ov.storage_anchors
+                    .insert((acct_a, stor_pfx), Some((step, mk_summary(step as u8))));
+                ov.bloom.insert_storage_anchor(acct_a, stor_pfx);
+            } else if step == 14 {
+                // Pure wipe without post-wipe anchor (must barrier older anchors).
+                ov.wiped_owners.insert(acct_b, step);
+                ov.bloom.insert_wiped(acct_b);
+            } else {
+                ov.storage_slots.insert(
+                    (acct, slot),
+                    Some(FlatStorageRow {
+                        storage_generation: step,
+                        value: U256::from_u64(step * 10),
+                    }),
+                );
+                ov.bloom.insert_slot(acct, slot);
+                if step % 4 == 0 {
+                    ov.state_anchors.insert(st_pfx, Some(mk_summary(step as u8)));
+                    ov.bloom.insert_state_anchor(st_pfx);
+                }
+                if step % 5 == 0 {
+                    ov.storage_anchors_colocated
+                        .insert((acct_a, stor_pfx), Some((step, mk_summary(step as u8))));
+                    ov.bloom.insert_storage_anchor(acct_a, stor_pfx);
+                }
+            }
+            ov.build_range_indexes();
+            let ov = Arc::new(ov);
+
+            let (blk, _) = ring.append_overlay(ov, None).unwrap();
+            parent = blk;
+
+            let post_pub = ring.load();
+            if post_pub.tip >= TIP_INDEX_STRIDE
+                && post_pub.tip.saturating_sub(post_pub.tip_index_base_len) >= TIP_INDEX_STRIDE
+            {
+                let target_len = post_pub.tip.min(TIP_INDEX_MAX_OVERLAYS);
+                let idx = if let Some(ref cur) = post_pub.tip_index
+                    && post_pub.tip_index_base_len <= target_len
+                {
+                    let mut cloned = (**cur).clone();
+                    for i in post_pub.tip_index_base_len..target_len {
+                        cloned.add_overlay(i, &post_pub.overlays[i]);
+                    }
+                    cloned
+                } else {
+                    let mut fresh = OverlayTipIndex::default();
+                    for i in 0..target_len {
+                        fresh.add_overlay(i, &post_pub.overlays[i]);
+                    }
+                    fresh
+                };
+                assert!(
+                    ring.install_tip_index(
+                        post_pub.disk_incarnation,
+                        target_len,
+                        post_pub.incarnation_at(target_len),
+                        Arc::new(idx),
+                    )
+                    .is_some()
+                );
+            }
+
+            // Verify tip_index matches brute-force scan across [0..tip_index_base_len).
+            let p = ring.load();
+            if let Some(ref idx) = p.tip_index {
+                let base = p.tip_index_base_len;
+                assert!(base <= p.tip);
+                assert!(p.tip - base < TIP_INDEX_STRIDE);
+                for acct_chk in [acct_a, acct_b] {
+                    let expected_wipe = (0..base)
+                        .rev()
+                        .find(|&i| {
+                            p.overlays[i].wiped_owners.contains_key(&acct_chk)
+                                || matches!(p.overlays[i].accounts.get(&acct_chk), Some(None))
+                        });
+                    assert_eq!(idx.wiped_overlay_idx(acct_chk), expected_wipe);
+
+                    let expected_sa = (0..base)
+                        .rev()
+                        .find(|&i| p.overlays[i].storage_anchors.contains_key(&(acct_chk, stor_pfx)));
+                    assert_eq!(idx.storage_anchor_idx(acct_chk, stor_pfx), expected_sa);
+
+                    let expected_coloc = (0..base)
+                        .rev()
+                        .find(|&i| {
+                            p.overlays[i]
+                                .storage_anchors_colocated
+                                .contains_key(&(acct_chk, stor_pfx))
+                        });
+                    assert_eq!(
+                        idx.storage_anchor_colocated_idx(acct_chk, stor_pfx),
+                        expected_coloc
+                    );
+
+                    let expected_owner_mask = (0..base).fold([0u64; 4], |mut m, i| {
+                        let o = &p.overlays[i];
+                        if o.storage_by_account
+                            .get(&acct_chk)
+                            .is_some_and(|s| !s.entries.is_empty())
+                        {
+                            m[i >> 6] |= 1u64 << (i & 63);
+                        }
+                        m
+                    });
+                    assert_eq!(
+                        idx.storage_owner_mask(acct_chk).unwrap_or([0; 4]),
+                        expected_owner_mask
+                    );
+                }
+                let expected_state_a = (0..base)
+                    .rev()
+                    .find(|&i| p.overlays[i].state_anchors.contains_key(&st_pfx));
+                assert_eq!(idx.state_anchor_idx(st_pfx), expected_state_a);
+            }
+        }
+
+        // At tip == 20, tip_index_base_len should be 16 (rebuilt at 8 and 16).
+        let p20 = ring.load();
+        assert_eq!(p20.tip, 20);
+        assert_eq!(p20.tip_index_base_len, 16);
+        assert!(p20.tip_index.is_some());
+
+        // Rollback 2 blocks (tip = 18 >= 16): tip_index retained!
+        ring.rollback(2).unwrap();
+        let p18 = ring.load();
+        assert_eq!(p18.tip, 18);
+        assert_eq!(p18.tip_index_base_len, 16);
+        assert!(p18.tip_index.is_some());
+
+        // Rollback 4 more blocks (tip = 14 < 16): tip_index safely invalidated to None!
+        ring.rollback(4).unwrap();
+        let p14 = ring.load();
+        assert_eq!(p14.tip, 14);
+        assert_eq!(p14.tip_index_base_len, 0);
+        assert!(p14.tip_index.is_none());
+
+        // Rebase after checkpoint racing a concurrent append: tail_inc check preserves index!
+        let seal_hash = p14.overlays[1].block.hash;
+        ring.seal_only_through(seal_hash).unwrap();
+        let pre_reb = ring.load();
+        let kept = &pre_reb.overlays[2..pre_reb.tip];
+        let pre_incs = pre_reb.overlay_incarnations[2..pre_reb.tip].to_vec();
+        let (base_len, built_idx) = OverlayTipIndex::from_overlays(kept).unwrap();
+        let pre_idx = (pre_incs, base_len, built_idx);
+        // Concurrent append of block 15 while checkpoint runs!
+        let mut ov15 = empty_overlay();
+        ov15.block = BlockId {
+            number: 15,
+            hash: keccak256(b"race_blk_15"),
+            state_root: EMPTY_TRIE_HASH,
+        };
+        ov15.parent = pre_reb.head_block();
+        ov15.accounts.insert(
+            acct_a,
+            Some(FlatAccountRow {
+                storage_generation: 99,
+                account: AccountState {
+                    nonce: 99,
+                    ..AccountState::default()
+                },
+            }),
+        );
+        ov15.bloom.insert_account(acct_a);
+        ov15.build_range_indexes();
+        ring.append_overlay(Arc::new(ov15), None).unwrap();
+
+        // Stale disk_inc or stale target_inc must be rejected by install_tip_index!
+        let stale_snap = ring.load();
+        let (_, dummy_idx) = OverlayTipIndex::from_overlays(&stale_snap.overlays[..stale_snap.tip]).unwrap();
+        assert!(
+            ring.install_tip_index(
+                stale_snap.disk_incarnation + 999,
+                stale_snap.tip,
+                stale_snap.head_incarnation(),
+                Arc::clone(&dummy_idx),
+            )
+            .is_none()
+        );
+        assert!(
+            ring.install_tip_index(
+                stale_snap.disk_incarnation,
+                stale_snap.tip,
+                stale_snap.head_incarnation() + 999,
+                dummy_idx,
+            )
+            .is_none()
+        );
+
+        ring.rebase_after_checkpoint(mk_disk(2), 2, None, None, None, Some(pre_idx));
+        let post = ring.load();
+        assert_eq!(post.tip, kept.len() + 1);
+        assert_eq!(post.tip_index_base_len, kept.len());
+        assert!(post.tip_index.is_some());
+        assert!(post.tip_tail_bloom.as_deref().unwrap().might_contain_account(acct_a));
+
+        // Now race rebase with a divergent rollback (tail_inc mismatch) -> safely falls back to None!
+        let seal2 = post.overlays[0].block.hash;
+        ring.seal_only_through(seal2).unwrap();
+        let pre_reb2 = ring.load();
+        let kept2 = &pre_reb2.overlays[1..pre_reb2.tip];
+        let pre_incs2 = pre_reb2.overlay_incarnations[1..pre_reb2.tip].to_vec();
+        let (base_len2, built_idx2) = OverlayTipIndex::from_overlays(kept2).unwrap();
+        let stale_pre_idx = (pre_incs2, base_len2, built_idx2);
+        ring.rollback(1).unwrap();
+        let mut alt = empty_overlay();
+        alt.block = BlockId {
+            number: 15,
+            hash: keccak256(b"alt_blk_15"),
+            state_root: EMPTY_TRIE_HASH,
+        };
+        alt.parent = ring.load().head_block();
+        ring.append_overlay(Arc::new(alt), None).unwrap();
+        ring.rebase_after_checkpoint(mk_disk(3), 1, None, None, None, Some(stale_pre_idx));
+        let post2 = ring.load();
+        assert!(post2.tip_index.is_none());
+        assert_eq!(post2.tip_index_base_len, 0);
     }
 }

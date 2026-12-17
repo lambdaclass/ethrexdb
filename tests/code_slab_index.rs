@@ -209,3 +209,33 @@ fn sync_refuses_a_data_file_shorter_than_its_records() {
     assert!(slab.sync_and_save_index().is_err());
     assert_eq!(std::fs::metadata(&path).unwrap().len(), full_len - 10);
 }
+
+#[test]
+fn a_bulk_load_that_panics_publishes_nothing() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("ethrexdb.code");
+    let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+    let written: Vec<(H256, Vec<u8>)> = (0..2).map(code).collect();
+    let items = written
+        .clone()
+        .into_iter()
+        .map(Ok::<_, DbError>)
+        .chain(std::iter::from_fn(|| panic!("code source failed")));
+    let load = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slab.bulk_load(items)));
+    assert!(load.is_err());
+    for (h, _) in &written {
+        assert!(!slab.contains(*h));
+    }
+
+    // A smaller load lands over the bytes the panicked one left behind.
+    let (h2, b2) = code(2);
+    slab.bulk_load([Ok::<_, DbError>((h2, b2.clone()))])
+        .unwrap();
+    assert_eq!(slab.scrub_all().unwrap().records_verified, 1);
+    drop(slab);
+
+    let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+    assert!(!slab.stats().recovered_from_scan);
+    assert_eq!(slab.stats().num_codes, 1);
+    assert_eq!(slab.get(h2).unwrap().unwrap().as_ref(), b2.as_slice());
+}

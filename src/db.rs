@@ -65,8 +65,8 @@ use crate::leaf_dir::{
 };
 use crate::merkle_v2::{
     ADAPTIVE_STATE_SPLIT_THRESHOLD, ADAPTIVE_STORAGE_SPLIT_THRESHOLD, AccountProofV2,
-    DEFAULT_STATE_ANCHOR_DEPTH, MAX_ADAPTIVE_DEPTH, SmallRlp, StorageBucketAuth, StorageProofV2,
-    SplitBranchRlps, SubtreeSummary, UpperStateTrie, V2DeepAnchorStats, V2StateAnchorCache,
+    DEFAULT_STATE_ANCHOR_DEPTH, MAX_ADAPTIVE_DEPTH, SmallRlp, SplitBranchRlps, StorageBucketAuth,
+    StorageProofV2, SubtreeSummary, UpperStateTrie, V2DeepAnchorStats, V2StateAnchorCache,
     V6_STATE_MAX_ADAPTIVE_DEPTH, V6_STATE_SPLIT_THRESHOLD, V6_STORAGE_MAX_ADAPTIVE_DEPTH,
     V6_STORAGE_SPLIT_THRESHOLD, bucket_index_from_path, build_mpt_proof_from_sorted_flat,
     build_mpt_proof_with_level3_and_split_chain, build_mpt_proof_with_split_chain_shared,
@@ -10104,8 +10104,12 @@ impl ReadSnapshot {
                 &[]
             };
 
-            let proof =
-                build_mpt_proof_with_split_chain_shared(&st_chain, &sp, leaf_entries, &mut branch_rlps);
+            let proof = build_mpt_proof_with_split_chain_shared(
+                &st_chain,
+                &sp,
+                leaf_entries,
+                &mut branch_rlps,
+            );
             proofs.push(StorageProofV2 { slot, value, proof });
         }
         Ok(proofs)

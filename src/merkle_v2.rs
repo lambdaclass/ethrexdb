@@ -6024,7 +6024,16 @@ pub fn build_mpt_proof_with_split_chain(
     if split_chain.is_empty() && leaf_entries.is_empty() {
         return out;
     }
-    emit_split_chain_proof(split_chain, 0, 0, target, leaf_entries, true, None, &mut out);
+    emit_split_chain_proof(
+        split_chain,
+        0,
+        0,
+        target,
+        leaf_entries,
+        true,
+        None,
+        &mut out,
+    );
     out
 }
 
@@ -6619,21 +6628,31 @@ mod tests {
     #[test]
     fn upper_state_trie_matches_per_call_builder_and_flat_proofs() {
         let random = |n: u64, salt: u64| -> Vec<H256> {
-            (0..n).map(|i| keccak256(&(salt << 32 | i).to_be_bytes())).collect()
+            (0..n)
+                .map(|i| keccak256(&(salt << 32 | i).to_be_bytes()))
+                .collect()
         };
         let shapes: Vec<Vec<H256>> = vec![
             vec![],
             vec![key_with_nibbles(1, &[])],
-            vec![key_with_nibbles(1, &[1, 2, 3, 4]), key_with_nibbles(2, &[1, 2, 3, 5])],
+            vec![
+                key_with_nibbles(1, &[1, 2, 3, 4]),
+                key_with_nibbles(2, &[1, 2, 3, 5]),
+            ],
             vec![key_with_nibbles(1, &[1]), key_with_nibbles(2, &[9])],
             vec![key_with_nibbles(1, &[4, 1]), key_with_nibbles(2, &[4, 2])],
-            vec![key_with_nibbles(1, &[4, 1, 7]), key_with_nibbles(2, &[4, 1, 8])],
+            vec![
+                key_with_nibbles(1, &[4, 1, 7]),
+                key_with_nibbles(2, &[4, 1, 8]),
+            ],
             vec![
                 key_with_nibbles(1, &[4, 1, 7]),
                 key_with_nibbles(2, &[4, 1, 8]),
                 key_with_nibbles(3, &[4, 2]),
             ],
-            (0..30).map(|i| key_with_nibbles(i, &[0xa, 0xb, 0xc])).collect(),
+            (0..30)
+                .map(|i| key_with_nibbles(i, &[0xa, 0xb, 0xc]))
+                .collect(),
             (0..30).map(|i| key_with_nibbles(i, &[0xa, 0xb])).collect(),
             random(3, 1),
             random(60, 2),
@@ -6654,9 +6673,9 @@ mod tests {
             accounts.sort_by_key(|(p, _)| *p);
             accounts.dedup_by_key(|(p, _)| *p);
             let mut level3 = vec![SubtreeSummary::Empty; 4096];
-            for bucket in accounts.chunk_by(|a, b| {
-                bucket_index_from_path(&a.0, 3) == bucket_index_from_path(&b.0, 3)
-            }) {
+            for bucket in accounts
+                .chunk_by(|a, b| bucket_index_from_path(&a.0, 3) == bucket_index_from_path(&b.0, 3))
+            {
                 level3[bucket_index_from_path(&bucket[0].0, 3)] =
                     compute_summary_from_sorted_accounts(bucket);
             }
@@ -6677,7 +6696,7 @@ mod tests {
             }
 
             let upper = UpperStateTrie::new(level3.clone());
-            // The second round reads branch nodes encoded during the first.
+            // The second pass reads branch nodes encoded during the first.
             for _ in 0..2 {
                 for t in &targets {
                     let target = NibblePath::from_h256(t);

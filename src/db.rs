@@ -11875,8 +11875,12 @@ impl Database {
     }
 
     /// Approximate bytes held by in-memory overlays, sealed and unsealed, that are not yet
-    /// durable. A commit fails with `RingError::OverlayBudgetExceeded` when this plus the new
-    /// block's overlay would exceed [`Self::overlay_budget_bytes`].
+    /// durable: the sum commit admission checks against [`Self::overlay_budget_bytes`].
+    /// A block whose own overlay exceeds the budget fails with
+    /// `RingError::OverlayBudgetExceeded` reporting that overlay's size. When this sum plus the
+    /// new overlay would exceed the budget, a commit under async checkpointing with sealed
+    /// overlays pending waits for a checkpoint to free memory and retries; otherwise it fails
+    /// with the same error reporting the projected total.
     pub fn overlay_bytes_used(&self) -> usize {
         self.inner.ring.load().active_overlay_bytes()
     }

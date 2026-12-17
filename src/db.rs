@@ -377,7 +377,9 @@ pub struct Durable {
 /// Runtime database configuration.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    /// Fixed userspace page cache byte budget (strictly bounded).
+    /// Fixed userspace page cache byte budget (strictly bounded; buffered single-key reader
+    /// threads additionally hold a fixed 16 KiB per-thread L1 leaf scratch buffer invalidated on
+    /// every `clear()` and cache replacement, and bypassed when `cache_bytes == 0`).
     pub cache_bytes: usize,
     /// Optional fixed byte budget for the compact decoded hot-row cache (~32–40× denser than
     /// 4 KiB pages for hot accounts & storage slots; `0` disables the row cache).
@@ -2889,10 +2891,12 @@ impl DbInner {
         let persisted: HashSet<H256> = sealed_overlays.iter().map(|o| o.block.hash).collect();
         let last_ov = sealed_overlays.last().unwrap();
         let tip_pair = (last_ov.parent, last_ov.block);
-        // Milestone 57: Pre-compute the next MVCC `PublishedLeafDir` retired-leaf bitmap BEFORE
-        // acquiring `pub_lock` / `coord_lock` so large retirement batches never stall commits or
-        // rollbacks during publication!
-        let prev_lidx = self.ring.load().lidx.clone();
+        // Milestone 57: Pre-compute the next MVCC `PublishedLeafDir` retired-leaf bitmap AND
+        // rebased `WideFlatOverlayBloom` BEFORE acquiring `pub_lock` / `coord_lock` so large
+        // retirement batches or retained overlays never stall commits or rollbacks during
+        // publication!
+        let pre_pub = self.ring.load();
+        let prev_lidx = pre_pub.lidx.clone();
         let precomputed_lidx = prev_lidx.as_ref().and_then(|prev| {
             prev.advance_for_checkpoint(
                 new_disk.generation,
@@ -2901,6 +2905,14 @@ impl DbInner {
                 &flat_new_leaf_spans,
             )
         });
+        let sealed_count = sealed_overlays.len();
+        let precomputed_wide_bloom = if pre_pub.tip > sealed_count {
+            let suffix = &pre_pub.overlays[sealed_count..pre_pub.tip];
+            let incs = pre_pub.overlay_incarnations[sealed_count..pre_pub.tip].to_vec();
+            crate::ring::WideFlatOverlayBloom::from_overlays(suffix).map(|b| (incs, b))
+        } else {
+            None
+        };
         #[cfg(feature = "soundness-test-hooks")]
         if let Some(ref pld) = precomputed_lidx {
             let hook = self
@@ -2944,6 +2956,7 @@ impl DbInner {
                 sealed_overlays.len(),
                 prev_lidx.as_ref(),
                 precomputed_lidx,
+                precomputed_wide_bloom,
             );
             #[cfg(feature = "soundness-test-hooks")]
             self.soundness_ckpt_in_flight_len
@@ -6420,7 +6433,8 @@ impl Database {
         let max_sealed = self.inner.config.max_pending_sealed.max(1);
         let budget = self.inner.config.overlay_budget_bytes;
 
-        let mut cached_norm: Option<(BlockId, Arc<CommitOverlay>)> = None;
+        let mut cached_norm: Option<(BlockId, u64, Arc<CommitOverlay>, PrecomputedWideBloom)> =
+            None;
         let mut sync_seal_target: Option<H256> = None;
         let mut sync_guard: Option<SyncInFlightGuard<'_>> = None;
 
@@ -6487,10 +6501,13 @@ impl Database {
                     }
                 }
 
+                let head_inc = cur.head_incarnation();
                 if async_auto && cur.rollback_floor >= max_sealed {
                     (None, Some(None))
-                } else if let Some((norm_parent, ref overlay)) = cached_norm
+                } else if let Some((norm_parent, norm_inc, ref overlay, ref pre_wide)) =
+                    cached_norm
                     && norm_parent == head
+                    && norm_inc == head_inc
                 {
                     // Reject individually oversized overlays immediately without waiting!
                     if budget > 0 && overlay.approx_bytes > budget {
@@ -6509,7 +6526,10 @@ impl Database {
                     } else {
                         // Admit overlay atomically while holding `pub_lock -> coord_lock`!
                         let overlay = Arc::clone(overlay);
-                        let (_, seal_hash) = self.inner.ring.append_overlay(overlay)?;
+                        let (_, seal_hash) = self
+                            .inner
+                            .ring
+                            .append_overlay(overlay, Some(pre_wide.clone()))?;
                         self.inner.tip_l2_cache.store(None);
                         self.inner.reset_warm_streak();
                         coord.last_committed = Some((diff.parent, diff.block));
@@ -6594,7 +6614,15 @@ impl Database {
                         budget,
                     }));
                 }
-                cached_norm = Some((snap_head, Arc::new(norm)));
+                let snap_inc = snap.incarnation();
+                let mut next_wide = snap
+                    .published
+                    .wide_flat_bloom
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default();
+                next_wide.add_overlay(&norm);
+                cached_norm = Some((snap_head, snap_inc, Arc::new(norm), (snap_inc, Arc::new(next_wide))));
             }
         }
 
@@ -6826,10 +6854,18 @@ impl Database {
                         budget,
                     }));
                 }
+                let mut next_wide = b_snap
+                    .published
+                    .wide_flat_bloom
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default();
+                next_wide.add_overlay(&overlay);
                 cached_build = Some((
                     update.parent,
                     b_inc,
                     Arc::new(overlay),
+                    (b_inc, Arc::new(next_wide)),
                     sroots,
                     dbuckets,
                     telemetry,
@@ -6874,7 +6910,7 @@ impl Database {
                 let head_inc = cur.head_incarnation();
                 if async_auto && cur.rollback_floor >= self.inner.config.max_pending_sealed {
                     (None, Some(None))
-                } else if let Some((norm_parent, norm_inc, ref overlay, _, _, _, _, _, _)) =
+                } else if let Some((norm_parent, norm_inc, ref overlay, _, _, _, _, _, _, _)) =
                     cached_build
                     && norm_parent == head
                     && norm_inc == head_inc
@@ -6897,6 +6933,7 @@ impl Database {
                             _,
                             _,
                             overlay,
+                            pre_wide,
                             sroots,
                             dbuckets,
                             telemetry,
@@ -6905,7 +6942,10 @@ impl Database {
                             (sample_epoch, warm_sample),
                         ) = cached_build.take().expect("matched cached_build");
                         let block = overlay.block;
-                        let (_, seal_hash) = self.inner.ring.append_overlay(overlay)?;
+                        let (_, seal_hash) = self
+                            .inner
+                            .ring
+                            .append_overlay(overlay, Some(pre_wide))?;
                         self.inner.tip_l2_cache.store(Some(Arc::new(CachedTipL2 {
                             block,
                             physical_root: snap_phys_root,
@@ -7028,10 +7068,18 @@ impl Database {
                         budget,
                     }));
                 }
+                let mut next_wide = snap
+                    .published
+                    .wide_flat_bloom
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default();
+                next_wide.add_overlay(&overlay);
                 cached_build = Some((
                     snap_head,
                     snap_inc,
                     Arc::new(overlay),
+                    (snap_inc, Arc::new(next_wide)),
                     sroots,
                     dbuckets,
                     telemetry,
@@ -9565,11 +9613,16 @@ impl ReadSnapshot {
         if self.overlay_end == 0 {
             return OverlayHit::Fallthrough;
         }
-        if self.overlay_end == self.published.tip
-            && let Some(ref bloom) = self.published.bloom
-            && !bloom.might_contain_account(a)
-        {
-            return OverlayHit::Fallthrough;
+        if self.overlay_end == self.published.tip {
+            if let Some(ref wide) = self.published.wide_flat_bloom {
+                if !wide.might_contain_account(a) {
+                    return OverlayHit::Fallthrough;
+                }
+            } else if let Some(ref bloom) = self.published.bloom
+                && !bloom.might_contain_account(a)
+            {
+                return OverlayHit::Fallthrough;
+            }
         }
         lookup_account_in_overlays(self.overlays(), a)
     }
@@ -9579,12 +9632,23 @@ impl ReadSnapshot {
         if self.overlay_end == 0 {
             return OverlayHit::Fallthrough;
         }
-        if self.overlay_end == self.published.tip
-            && let Some(ref bloom) = self.published.bloom
-            && !bloom.might_contain_slot(a, s)
-            && !bloom.might_contain_wiped(a)
-        {
-            return OverlayHit::Fallthrough;
+        if self.overlay_end == self.published.tip {
+            let wiped = self
+                .published
+                .bloom
+                .as_deref()
+                .is_none_or(|b| b.might_contain_wiped(a));
+            if !wiped {
+                if let Some(ref wide) = self.published.wide_flat_bloom {
+                    if !wide.might_contain_slot(a, s) {
+                        return OverlayHit::Fallthrough;
+                    }
+                } else if let Some(ref bloom) = self.published.bloom
+                    && !bloom.might_contain_slot(a, s)
+                {
+                    return OverlayHit::Fallthrough;
+                }
+            }
         }
         lookup_storage_slot_in_overlays(self.overlays(), a, s)
     }
@@ -10302,7 +10366,7 @@ impl ReadSnapshot {
                 match lookup_state_node_in_overlays(self.overlays(), path) {
                     OverlayHit::Resolved(Some(node)) => Ok(f(Some(node.rlp.as_ref()))),
                     OverlayHit::Resolved(None) => Ok(f(None)),
-                    OverlayHit::Fallthrough => tree::point_get_with_jump(
+                    OverlayHit::Fallthrough => tree::point_get_with_jump_unlocked(
                         self.published.disk.physical_root,
                         self.published.disk.next_id,
                         &db_key,
@@ -10359,7 +10423,7 @@ impl ReadSnapshot {
                             let Some(owner_gen) = self.owner_storage_gen(*account)? else {
                                 return Ok(f(None));
                             };
-                            tree::point_get_with_jump(
+                            tree::point_get_with_jump_unlocked(
                                 self.published.disk.physical_root,
                                 self.published.disk.next_id,
                                 &db_key,
@@ -10380,7 +10444,7 @@ impl ReadSnapshot {
                                 return Ok(f(None));
                             };
                             let synth_empty = owner_row.account.storage_root == EMPTY_TRIE_HASH;
-                            tree::point_get_with_jump(
+                            tree::point_get_with_jump_unlocked(
                                 self.published.disk.physical_root,
                                 self.published.disk.next_id,
                                 &db_key,
@@ -21289,10 +21353,12 @@ pub(crate) const fn should_skip_warm_leaf_prefetch(page_cache_bytes: usize, stre
 
 type WarmStreakFeedback = (u64, Option<bool>);
 
+type PrecomputedWideBloom = (u64, Arc<crate::ring::WideFlatOverlayBloom>);
 type CachedV2Build = (
     BlockId,
     u64,
     Arc<CommitOverlay>,
+    PrecomputedWideBloom,
     Vec<(AccountHash, H256)>,
     usize,
     V2SessionTelemetry,

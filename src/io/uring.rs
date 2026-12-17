@@ -1800,6 +1800,52 @@ impl IoUringDirectStore {
 }
 
 impl PageStore for IoUringDirectStore {
+    fn read_page_into(&self, id: PageId, dst: &mut AlignedPage) -> Result<(), IoError> {
+        if !self.direct_io {
+            #[cfg(feature = "storage-read-trace")]
+            crate::db::read_trace::batch(1);
+            self.telemetry.read_calls.inc();
+            self.telemetry.read_pages_requested.inc();
+            let start = std::time::Instant::now();
+            let res = (|| -> Result<(), IoError> {
+                let off = page_offset(id)?;
+                let mut done = 0usize;
+                while done < PAGE_SIZE {
+                    match self.file.read_at(&mut dst.0[done..], off + done as u64) {
+                        Ok(0) => {
+                            return Err(IoError::UnexpectedEof {
+                                page_id: id,
+                                got: done,
+                            });
+                        }
+                        Ok(n) => done += n,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(IoError::Os(e)),
+                    }
+                }
+                Ok(())
+            })();
+            self.telemetry.record_buffered_point(start, res.is_ok());
+            if res.is_ok() {
+                self.telemetry.read_pages_completed.inc();
+                self.telemetry.read_bytes.add(PAGE_SIZE as u64);
+            }
+            return res;
+        }
+        #[cfg(feature = "storage-read-trace")]
+        crate::db::read_trace::batch(1);
+        self.telemetry.read_calls.inc();
+        self.telemetry.read_pages_requested.inc();
+        let frame_pool_guard = self.frame_pool.load();
+        let frame_pool = frame_pool_guard.as_deref();
+        let page = self.read_single_direct_page(id, frame_pool)??;
+        dst.0.copy_from_slice(&page.0);
+        if let Some(pool) = frame_pool {
+            pool.push(page);
+        }
+        Ok(())
+    }
+
     fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
         if ids.is_empty() {
             self.telemetry.read_calls.inc();

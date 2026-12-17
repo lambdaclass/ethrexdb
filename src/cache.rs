@@ -992,12 +992,21 @@ pub struct S3FifoPageCache {
     capacity_frames: usize,
     pin_upper_branches: bool,
     lidx_active: AtomicBool,
+    /// Globally unique cache incarnation token allocated from [`NEXT_CACHE_GEN`] on construction
+    /// and on every [`Self::clear`] so thread-local scratch leaf caches invalidate immediately
+    /// across both clears and DB replacement on the same `PageStore`.
+    cache_gen: AtomicU64,
     hits: StripedCounter,
     misses: StripedCounter,
     evictions: AtomicU64,
     promotions: AtomicU64,
     ghost_hits: AtomicU64,
 }
+
+/// Process-global monotonic cache generation counter (`>= 1`). Every `S3FifoPageCache`
+/// construction and every `clear()` draws a fresh unique token so TLS entries can never collide
+/// across database close/reopen or replacement on the same underlying `PageStore`.
+static NEXT_CACHE_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Conservative per-frame memory overhead (page + Arc + meta + HashMap + queues + ghost key).
 const BYTES_PER_FRAME_BUDGET: usize = PAGE_SIZE + 256;
@@ -1032,6 +1041,7 @@ impl S3FifoPageCache {
                 capacity_frames: 0,
                 pin_upper_branches,
                 lidx_active: AtomicBool::new(false),
+                cache_gen: AtomicU64::new(NEXT_CACHE_GEN.fetch_add(1, Ordering::Relaxed)),
                 hits: StripedCounter::new(),
                 misses: StripedCounter::new(),
                 evictions: AtomicU64::new(0),
@@ -1096,6 +1106,7 @@ impl S3FifoPageCache {
             capacity_frames: total_frames,
             pin_upper_branches,
             lidx_active: AtomicBool::new(false),
+            cache_gen: AtomicU64::new(NEXT_CACHE_GEN.fetch_add(1, Ordering::Relaxed)),
             hits: StripedCounter::new(),
             misses: StripedCounter::new(),
             evictions: AtomicU64::new(0),
@@ -1550,9 +1561,19 @@ impl S3FifoPageCache {
         self.insert_arc(key, arc_page, level);
     }
 
+    /// Globally unique cache generation token that advances on every construction and [`Self::clear`]
+    /// so thread-local leaf scratch caches invalidate in 1 load without ever colliding across
+    /// database replacement on the same `PageStore`.
+    #[inline]
+    pub(crate) fn cache_gen(&self) -> u64 {
+        self.cache_gen.load(Ordering::Acquire)
+    }
+
     /// Clear all cached pages (useful for cold-cache benchmarks). Sole-owner evicted frames are
     /// recycled back into `frame_pool` up to its capacity so pre-faulted buffers stay warm.
     pub fn clear(&self) {
+        let next_gen = NEXT_CACHE_GEN.fetch_add(1, Ordering::Relaxed);
+        self.cache_gen.store(next_gen, Ordering::Release);
         self.upper_pin_snapshot.store(None);
         self.upper_pin_dirty.store(0, Ordering::Relaxed);
         for shard in &self.shards {
@@ -1598,5 +1619,29 @@ impl S3FifoPageCache {
             ghost_hits: self.ghost_hits.load(Ordering::Relaxed),
             resident_by_level,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_gen_is_globally_unique_across_instances_and_clears() {
+        let c1 = S3FifoPageCache::new(64 * 1024);
+        let c2 = S3FifoPageCache::new(64 * 1024);
+        let c0 = S3FifoPageCache::new(0);
+        let g1_a = c1.cache_gen();
+        let g2_a = c2.cache_gen();
+        let g0_a = c0.cache_gen();
+        assert_ne!(g1_a, g2_a);
+        assert_ne!(g1_a, g0_a);
+        assert_ne!(g2_a, g0_a);
+
+        c1.clear();
+        let g1_b = c1.cache_gen();
+        assert_ne!(g1_b, g1_a);
+        assert_ne!(g1_b, g2_a);
+        assert_ne!(g1_b, g0_a);
     }
 }

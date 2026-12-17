@@ -224,6 +224,22 @@ pub trait PageStore: Send + Sync {
 
     fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError>;
 
+    /// Zero-allocation single-page read directly into caller-owned `dst` (e.g. an L1-hot
+    /// thread-local buffer). Default delegates to [`Self::read_pages`]; buffered POSIX/uring
+    /// stores override this to issue a direct `pread64` with zero `Vec`/`Arc`/`memset(0)` churn.
+    fn read_page_into(&self, id: PageId, dst: &mut AlignedPage) -> Result<(), IoError> {
+        let mut batch = self.read_pages(&[id])?;
+        if batch.outcomes.len() != 1 {
+            return Err(IoError::UnexpectedEof {
+                page_id: id,
+                got: 0,
+            });
+        }
+        let page = batch.outcomes.pop().unwrap()?;
+        dst.0.copy_from_slice(&page.0);
+        Ok(())
+    }
+
     /// Progressively read `ids`, invoking `on_page(idx, outcome)` as each page completes (in
     /// arbitrary completion order) so callers can overlap CPU CRC32C verification, page decoding,
     /// and cache admission with in-flight NVMe tail latency.

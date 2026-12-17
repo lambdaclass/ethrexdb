@@ -435,6 +435,38 @@ impl PosixFileStore {
 }
 
 impl PageStore for PosixFileStore {
+    fn read_page_into(&self, id: PageId, dst: &mut AlignedPage) -> Result<(), IoError> {
+        #[cfg(feature = "storage-read-trace")]
+        crate::db::read_trace::batch(1);
+        self.telemetry.read_calls.inc();
+        self.telemetry.read_pages_requested.inc();
+        let start = Instant::now();
+        let res = (|| -> Result<(), IoError> {
+            let offset = page_offset(id)?;
+            let mut done = 0usize;
+            while done < PAGE_SIZE {
+                match self.file.read_at(&mut dst.0[done..], offset + done as u64) {
+                    Ok(0) => {
+                        return Err(IoError::UnexpectedEof {
+                            page_id: id,
+                            got: done,
+                        });
+                    }
+                    Ok(n) => done += n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(IoError::Os(e)),
+                }
+            }
+            Ok(())
+        })();
+        self.telemetry.record_buffered_point(start, res.is_ok());
+        if res.is_ok() {
+            self.telemetry.read_pages_completed.inc();
+            self.telemetry.read_bytes.add(PAGE_SIZE as u64);
+        }
+        res
+    }
+
     fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
         let mut outcomes = Vec::with_capacity(ids.len());
         if ids.len() < 4 {

@@ -183,11 +183,26 @@ impl StateBranch {
             prefix
         });
         bloom.or_assign(&overlay.bloom);
+        let mut wide_flat_bloom = if snap.overlay_end == snap.published.tip {
+            snap.published
+                .wide_flat_bloom
+                .as_deref()
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            let mut prefix = crate::ring::WideFlatOverlayBloom::default();
+            for layer in &layers {
+                prefix.add_overlay(layer);
+            }
+            prefix
+        };
+        wide_flat_bloom.add_overlay(&overlay);
         layers.push(Arc::new(overlay));
         let tip = layers.len();
         let published = Published {
             disk: Arc::clone(&snap.published.disk),
             bloom: Some(Arc::new(bloom)),
+            wide_flat_bloom: Some(Arc::new(wide_flat_bloom)),
             overlays: layers.into(),
             tip,
             rollback_floor: 0,

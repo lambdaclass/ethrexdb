@@ -537,6 +537,128 @@ const STATE_ANCHOR_BLOOM_MASK: usize = (STATE_ANCHOR_BLOOM_WORDS * 64) - 1;
 pub const STOR_ANCHOR_BLOOM_WORDS: usize = 512; // 32,768 bits = 4 KiB
 const STOR_ANCHOR_BLOOM_MASK: usize = (STOR_ANCHOR_BLOOM_WORDS * 64) - 1;
 
+// Wide cumulative flat-state Bloom (8× wider than per-block `OverlayBloom`, attached to
+// `Published` rather than per overlay = `160 KiB` per retained publication or private branch).
+// Prevents cumulative Bloom saturation across 16–255 active overlays (drops FPR from 18–95% down
+// to <0.05% at 16 overlays and <1.5% at 128 overlays!).
+const WIDE_ACCT_BLOOM_WORDS: usize = 4096; // 262,144 bits = 32 KiB
+const WIDE_ACCT_BLOOM_MASK: usize = (WIDE_ACCT_BLOOM_WORDS * 64) - 1;
+const WIDE_SLOT_BLOOM_WORDS: usize = 16384; // 1,048,576 bits = 128 KiB
+const WIDE_SLOT_BLOOM_MASK: usize = (WIDE_SLOT_BLOOM_WORDS * 64) - 1;
+
+/// Wide DB-level cumulative flat-state Bloom attached to [`Published`].
+#[derive(Clone, Debug)]
+pub struct WideFlatOverlayBloom {
+    acct_bits: Box<[u64; WIDE_ACCT_BLOOM_WORDS]>,
+    slot_bits: Box<[u64; WIDE_SLOT_BLOOM_WORDS]>,
+    has_accounts: bool,
+    has_slots: bool,
+}
+
+impl Default for WideFlatOverlayBloom {
+    fn default() -> Self {
+        Self {
+            acct_bits: vec![0u64; WIDE_ACCT_BLOOM_WORDS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("WIDE_ACCT_BLOOM_WORDS"),
+            slot_bits: vec![0u64; WIDE_SLOT_BLOOM_WORDS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("WIDE_SLOT_BLOOM_WORDS"),
+            has_accounts: false,
+            has_slots: false,
+        }
+    }
+}
+
+impl WideFlatOverlayBloom {
+    #[inline]
+    fn acct_positions(a: AccountHash) -> (usize, usize, usize) {
+        let b = a.0.as_bytes();
+        let x0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
+        let x1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
+        let h1 = (x0 as usize) & WIDE_ACCT_BLOOM_MASK;
+        let h2 = ((x0 >> 21) as usize) & WIDE_ACCT_BLOOM_MASK;
+        let h3 = (x1 as usize) & WIDE_ACCT_BLOOM_MASK;
+        (h1, h2, h3)
+    }
+
+    #[inline]
+    fn slot_positions(a: AccountHash, s: SlotHash) -> (usize, usize, usize) {
+        let ab = a.0.as_bytes();
+        let sb = s.0.as_bytes();
+        let x0 = u64::from_le_bytes(ab[0..8].try_into().unwrap())
+            ^ u64::from_le_bytes(sb[0..8].try_into().unwrap());
+        let x1 = u64::from_le_bytes(ab[8..16].try_into().unwrap())
+            ^ u64::from_le_bytes(sb[8..16].try_into().unwrap());
+        let h1 = (x0 as usize) & WIDE_SLOT_BLOOM_MASK;
+        let h2 = ((x0 >> 20) as usize) & WIDE_SLOT_BLOOM_MASK;
+        let h3 = (x1 as usize) & WIDE_SLOT_BLOOM_MASK;
+        (h1, h2, h3)
+    }
+
+    #[inline]
+    pub fn insert_account(&mut self, a: AccountHash) {
+        self.has_accounts = true;
+        let (h1, h2, h3) = Self::acct_positions(a);
+        self.acct_bits[h1 >> 6] |= 1u64 << (h1 & 63);
+        self.acct_bits[h2 >> 6] |= 1u64 << (h2 & 63);
+        self.acct_bits[h3 >> 6] |= 1u64 << (h3 & 63);
+    }
+
+    #[inline]
+    pub fn insert_slot(&mut self, a: AccountHash, s: SlotHash) {
+        self.has_slots = true;
+        let (h1, h2, h3) = Self::slot_positions(a, s);
+        self.slot_bits[h1 >> 6] |= 1u64 << (h1 & 63);
+        self.slot_bits[h2 >> 6] |= 1u64 << (h2 & 63);
+        self.slot_bits[h3 >> 6] |= 1u64 << (h3 & 63);
+    }
+
+    pub fn add_overlay(&mut self, overlay: &CommitOverlay) {
+        for &a in overlay.accounts.keys() {
+            self.insert_account(a);
+        }
+        for &(a, s) in overlay.storage_slots.keys() {
+            self.insert_slot(a, s);
+        }
+    }
+
+    pub fn from_overlays(overlays: &[Arc<CommitOverlay>]) -> Option<Arc<Self>> {
+        if overlays.is_empty() {
+            return None;
+        }
+        let mut wide = Self::default();
+        for layer in overlays {
+            wide.add_overlay(layer);
+        }
+        Some(Arc::new(wide))
+    }
+
+    #[inline]
+    pub fn might_contain_account(&self, a: AccountHash) -> bool {
+        if !self.has_accounts {
+            return false;
+        }
+        let (h1, h2, h3) = Self::acct_positions(a);
+        ((self.acct_bits[h1 >> 6] >> (h1 & 63)) & 1) != 0
+            && ((self.acct_bits[h2 >> 6] >> (h2 & 63)) & 1) != 0
+            && ((self.acct_bits[h3 >> 6] >> (h3 & 63)) & 1) != 0
+    }
+
+    #[inline]
+    pub fn might_contain_slot(&self, a: AccountHash, s: SlotHash) -> bool {
+        if !self.has_slots {
+            return false;
+        }
+        let (h1, h2, h3) = Self::slot_positions(a, s);
+        ((self.slot_bits[h1 >> 6] >> (h1 & 63)) & 1) != 0
+            && ((self.slot_bits[h2 >> 6] >> (h2 & 63)) & 1) != 0
+            && ((self.slot_bits[h3 >> 6] >> (h3 & 63)) & 1) != 0
+    }
+}
+
 /// Milestone 58-W4: Lean 2 KiB state-anchor-only bloom slice returned from background
 /// `pub_maps_guard` workers (avoiding allocating & moving a full `26.9 KiB` `OverlayBloom`!).
 #[derive(Clone, Debug)]
@@ -998,6 +1120,9 @@ pub struct Published {
     pub rollback_floor: usize,
     /// L1-resident cumulative Bloom filter covering `overlays[..tip]` (~1.5 ns negative check!).
     pub bloom: Option<Arc<OverlayBloom>>,
+    /// Wide cumulative flat-state Bloom covering `overlays[..tip]` (`160 KiB` per retained
+    /// publication or private branch) preventing saturation across 16–255 overlays.
+    pub wide_flat_bloom: Option<Arc<WideFlatOverlayBloom>>,
     /// Optional Milestone 57 1-hop `.lidx` leaf directory + MVCC-consistent retired-leaf bitmap.
     pub lidx: Option<Arc<PublishedLeafDir>>,
     /// Monotonic physical incarnation ID of `disk` (`0` at open/create; inherited from the newest
@@ -1085,6 +1210,7 @@ impl ReorgRing {
             tip: 0,
             rollback_floor: 0,
             bloom: None,
+            wide_flat_bloom: None,
             lidx: None,
             disk_incarnation: 0,
             overlay_incarnations: Arc::from([]),
@@ -1129,10 +1255,17 @@ impl ReorgRing {
     }
 
     /// Publish a new overlay on top of the active tip (caller holds `pub_lock`).
+    /// Accepts an optional `(expected_head_inc, precomputed_wide)` pair built outside `pub_lock`:
+    /// because `head_incarnation()` is globally unique and monotonic, whenever `cur.head_incarnation()
+    /// == expected_head_inc`, `cur`'s active overlays are guaranteed to be a suffix of the snapshot
+    /// from which `precomputed_wide` was built (even if a concurrent checkpoint rebased older blocks!),
+    /// so `precomputed_wide` is a 100% sound O(1) conservative superset with ZERO per-entry hashing
+    /// under `pub_lock`!
     /// Returns `(new_head, sealed_block_hash_if_overflowed)`.
     pub(crate) fn append_overlay(
         &self,
         overlay: Arc<CommitOverlay>,
+        precomputed_wide: Option<(u64, Arc<WideFlatOverlayBloom>)>,
     ) -> Result<(BlockId, Option<H256>), RingError> {
         let cur = self.published.load_full();
         let projected_bytes = cur.active_overlay_bytes() + overlay.approx_bytes;
@@ -1145,6 +1278,14 @@ impl ReorgRing {
 
         let mut next_bloom = cur.bloom.as_deref().cloned().unwrap_or_default();
         next_bloom.or_assign(&overlay.bloom);
+        let next_wide_bloom = match precomputed_wide {
+            Some((exp_head_inc, next_wide)) if cur.head_incarnation() == exp_head_inc => next_wide,
+            _ => {
+                let mut w = cur.wide_flat_bloom.as_deref().cloned().unwrap_or_default();
+                w.add_overlay(&overlay);
+                Arc::new(w)
+            }
+        };
 
         let mut next_vec = Vec::with_capacity(cur.tip + 1);
         next_vec.extend_from_slice(&cur.overlays[..cur.tip]);
@@ -1175,6 +1316,7 @@ impl ReorgRing {
             tip: new_tip,
             rollback_floor: new_floor,
             bloom: Some(Arc::new(next_bloom)),
+            wide_flat_bloom: Some(next_wide_bloom),
             lidx: cur.lidx.clone(),
             disk_incarnation: cur.disk_incarnation,
             overlay_incarnations: Arc::from(next_incarnations.into_boxed_slice()),
@@ -1192,12 +1334,20 @@ impl ReorgRing {
             return Err(RingError::BeyondRollbackFloor { depth, available });
         }
         let new_tip = cur.tip - depth;
+        // Retain `cur.wide_flat_bloom` as an O(1) conservative superset when overlays remain
+        // (zero false negatives, zero per-entry scanning under `pub_lock`; pruned on next rebase).
+        let wide_flat_bloom = if new_tip == 0 {
+            None
+        } else {
+            cur.wide_flat_bloom.clone()
+        };
         let next = Published {
             disk: cur.disk.clone(),
             overlays: cur.overlays.clone(),
             tip: new_tip,
             rollback_floor: cur.rollback_floor,
             bloom: OverlayBloom::from_overlays(&cur.overlays[..new_tip]),
+            wide_flat_bloom,
             lidx: cur.lidx.clone(),
             disk_incarnation: cur.disk_incarnation,
             overlay_incarnations: cur.overlay_incarnations.clone(),
@@ -1229,6 +1379,7 @@ impl ReorgRing {
                 tip: cur.tip,
                 rollback_floor: new_floor,
                 bloom: cur.bloom.clone(),
+                wide_flat_bloom: cur.wide_flat_bloom.clone(),
                 lidx: cur.lidx.clone(),
                 disk_incarnation: cur.disk_incarnation,
                 overlay_incarnations: cur.overlay_incarnations.clone(),
@@ -1265,6 +1416,7 @@ impl ReorgRing {
         sealed_count: usize,
         expected_prev_lidx: Option<&Arc<PublishedLeafDir>>,
         precomputed_lidx: Option<Arc<PublishedLeafDir>>,
+        precomputed_wide_bloom: Option<(Vec<u64>, Arc<WideFlatOverlayBloom>)>,
     ) -> bool {
         let cur = self.published.load_full();
         debug_assert!(sealed_count <= cur.rollback_floor);
@@ -1290,9 +1442,28 @@ impl ReorgRing {
         };
         let has_lidx = next_lidx.is_some();
 
+        // Strictly O(1) wide-Bloom installation under `pub_lock`: because append incarnations are
+        // globally unique and strictly monotonic, matching the tail incarnation proves `remaining`
+        // is a prefix of `pre_incs` (exact match or concurrent rollback) in O(1); otherwise retain
+        // `cur.wide_flat_bloom` as an O(1) sound conservative superset (pruned on next checkpoint!).
+        let wide_flat_bloom = if remaining_tip == 0 {
+            None
+        } else if let Some((pre_incs, pre_bloom)) = precomputed_wide_bloom {
+            if remaining_tip <= pre_incs.len()
+                && pre_incs[remaining_tip - 1] == remaining_incarnations[remaining_tip - 1]
+            {
+                Some(pre_bloom)
+            } else {
+                cur.wide_flat_bloom.clone()
+            }
+        } else {
+            cur.wide_flat_bloom.clone()
+        };
+
         let next = Published {
             disk: new_disk,
             bloom: OverlayBloom::from_overlays(&remaining_overlays),
+            wide_flat_bloom,
             overlays: Arc::from(remaining_overlays.into_boxed_slice()),
             tip: remaining_tip,
             rollback_floor: remaining_floor,
@@ -1315,6 +1486,7 @@ impl ReorgRing {
             tip: cur.tip,
             rollback_floor: cur.rollback_floor,
             bloom: cur.bloom.clone(),
+            wide_flat_bloom: cur.wide_flat_bloom.clone(),
             lidx: None,
             disk_incarnation: cur.disk_incarnation,
             overlay_incarnations: cur.overlay_incarnations.clone(),
@@ -1331,6 +1503,7 @@ impl ReorgRing {
             tip: cur.tip,
             rollback_floor: cur.rollback_floor,
             bloom: cur.bloom.clone(),
+            wide_flat_bloom: cur.wide_flat_bloom.clone(),
             lidx,
             disk_incarnation: cur.disk_incarnation,
             overlay_incarnations: cur.overlay_incarnations.clone(),
@@ -2254,5 +2427,145 @@ mod prefix_index_tests {
         ov_dense.build_range_indexes();
         assert!(ov_dense.accounts_d2_offsets.is_some());
         check_all_depths_for_overlay(&ov_dense, owner, &dense_probes);
+    }
+
+    #[test]
+    fn wide_flat_overlay_bloom_zero_false_negatives_and_low_fpr_at_128_blocks() {
+        let mut wide = WideFlatOverlayBloom::default();
+        let mut inserted_accts = Vec::with_capacity(4_000);
+        let mut inserted_slots = Vec::with_capacity(20_000);
+        for i in 0u64..4_000 {
+            let a = AccountHash(keccak256(&[&b"wa"[..], &i.to_le_bytes()].concat()));
+            wide.insert_account(a);
+            inserted_accts.push(a);
+        }
+        let owner = inserted_accts[0];
+        for i in 0u64..20_000 {
+            let s = SlotHash(keccak256(&[&b"ws"[..], &i.to_le_bytes()].concat()));
+            wide.insert_slot(owner, s);
+            inserted_slots.push(s);
+        }
+        for &a in &inserted_accts {
+            assert!(
+                wide.might_contain_account(a),
+                "zero false negatives for accounts"
+            );
+        }
+        for &s in &inserted_slots {
+            assert!(
+                wide.might_contain_slot(owner, s),
+                "zero false negatives for slots"
+            );
+        }
+        let mut acct_fp = 0usize;
+        let mut slot_fp = 0usize;
+        for i in 0u64..10_000 {
+            let a = AccountHash(keccak256(&[&b"neg_a"[..], &i.to_le_bytes()].concat()));
+            if wide.might_contain_account(a) {
+                acct_fp += 1;
+            }
+            let s = SlotHash(keccak256(&[&b"neg_s"[..], &i.to_le_bytes()].concat()));
+            if wide.might_contain_slot(owner, s) {
+                slot_fp += 1;
+            }
+        }
+        assert!(acct_fp < 50, "account FPR too high: {acct_fp}/10000");
+        assert!(slot_fp < 50, "slot FPR too high: {slot_fp}/10000");
+    }
+
+    #[test]
+    fn wide_flat_bloom_rebase_races_append_rollback_and_divergent_fork_without_false_negatives() {
+        use crate::EMPTY_TRIE_HASH;
+        let mk_disk = |num: u64| {
+            Arc::new(DiskVersion {
+                generation: num + 1,
+                block: BlockId {
+                    number: num,
+                    hash: keccak256(&num.to_le_bytes()),
+                    state_root: EMPTY_TRIE_HASH,
+                },
+                physical_root: PageRef::new(2, num + 1),
+                merkle_root: PageRef::NULL,
+                free_list_head: PageRef::NULL,
+                next_id: 3,
+            })
+        };
+        let mk_overlay = |num: u64, parent: BlockId, tag: u8| {
+            let acct = AccountHash(keccak256(&[b'a', num as u8, tag]));
+            let slot = SlotHash(keccak256(&[b's', num as u8, tag]));
+            let mut ov = empty_overlay();
+            ov.block = BlockId {
+                number: num,
+                hash: keccak256(&[num as u8, tag]),
+                state_root: EMPTY_TRIE_HASH,
+            };
+            ov.parent = parent;
+            ov.accounts.insert(
+                acct,
+                Some(FlatAccountRow {
+                    storage_generation: 1,
+                    account: AccountState {
+                        nonce: num,
+                        balance: U256::from_u64(num),
+                        ..AccountState::default()
+                    },
+                }),
+            );
+            ov.storage_slots.insert(
+                (acct, slot),
+                Some(FlatStorageRow {
+                    storage_generation: 1,
+                    value: U256::from_u64(num + 1),
+                }),
+            );
+            ov.bloom.insert_account(acct);
+            ov.bloom.insert_slot(acct, slot);
+            (Arc::new(ov), acct, slot)
+        };
+
+        // 1. Concurrent append after precomputation: rebase retains conservative superset covering new block.
+        let disk0 = mk_disk(0);
+        let ring = ReorgRing::new(Arc::clone(&disk0), 16, 0);
+        let (ov1, _a1, _s1) = mk_overlay(1, disk0.block, 1);
+        let (b1, _) = ring.append_overlay(Arc::clone(&ov1), None).unwrap();
+        let (ov2, a2, s2) = mk_overlay(2, b1, 1);
+        let (b2, _) = ring.append_overlay(Arc::clone(&ov2), None).unwrap();
+        ring.seal_only_through(b1.hash).unwrap();
+        let pre_pub = ring.load();
+        let pre_incs = pre_pub.overlay_incarnations[1..pre_pub.tip].to_vec();
+        let pre_wide = WideFlatOverlayBloom::from_overlays(&pre_pub.overlays[1..pre_pub.tip])
+            .map(|b| (pre_incs, b));
+        // Concurrent append of block 3 before rebase!
+        let (ov3, a3, s3) = mk_overlay(3, b2, 1);
+        ring.append_overlay(Arc::clone(&ov3), None).unwrap();
+        ring.rebase_after_checkpoint(mk_disk(1), 1, None, None, pre_wide);
+        let p = ring.load();
+        let wb = p.wide_flat_bloom.as_deref().expect("wide bloom present");
+        assert!(wb.might_contain_account(a2));
+        assert!(wb.might_contain_slot(a2, s2));
+        assert!(wb.might_contain_account(a3));
+        assert!(wb.might_contain_slot(a3, s3));
+
+        // 2. Concurrent rollback + divergent fork after precomputation: rebase still covers fork!
+        let disk1 = mk_disk(1);
+        let ring2 = ReorgRing::new(Arc::clone(&disk1), 16, 0);
+        let (f1, _, _) = mk_overlay(2, disk1.block, 2);
+        let (fb1, _) = ring2.append_overlay(Arc::clone(&f1), None).unwrap();
+        let (f2, _, _) = mk_overlay(3, fb1, 2);
+        ring2.append_overlay(Arc::clone(&f2), None).unwrap();
+        ring2.seal_only_through(fb1.hash).unwrap();
+        let pre2 = ring2.load();
+        let pre2_incs = pre2.overlay_incarnations[1..pre2.tip].to_vec();
+        let pre2_wide = WideFlatOverlayBloom::from_overlays(&pre2.overlays[1..pre2.tip])
+            .map(|b| (pre2_incs, b));
+        // Roll back block 3 and append divergent fork block 3'!
+        ring2.rollback(1).unwrap();
+        let (f2_alt, a_alt, s_alt) = mk_overlay(3, fb1, 9);
+        ring2.append_overlay(Arc::clone(&f2_alt), None).unwrap();
+        ring2.rebase_after_checkpoint(mk_disk(2), 1, None, None, pre2_wide);
+        let p2 = ring2.load();
+        let wb2 = p2.wide_flat_bloom.as_deref().expect("wide bloom present");
+        assert!(wb2.might_contain_account(a_alt));
+        assert!(wb2.might_contain_slot(a_alt, s_alt));
     }
 }

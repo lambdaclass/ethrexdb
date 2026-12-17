@@ -3474,7 +3474,7 @@ fn validate_pure_flat_storage_gen1<const ODD: bool>(
     let mut ps = 0usize;
     let mut prev_w0 = 0u64;
 
-    for (i, slot) in dir.chunks_exact(DATA_V5_SLOT_BYTES).enumerate() {
+    for (i, slot) in dir.as_chunks::<DATA_V5_SLOT_BYTES>().0.iter().enumerate() {
         let aux = slot[2];
         let meta = slot[3];
         if aux != 0 || (meta & !DATA_V5_FLAG_VAL_TZ) != META_FLAT_STOR_GEN1 {
@@ -3549,7 +3549,7 @@ fn validate_pure_flat_account_gen1(
     let mut ps = 0usize;
     let mut prev_w0 = 0u64;
 
-    for (i, slot) in dir.chunks_exact(DATA_V5_SLOT_BYTES).enumerate() {
+    for (i, slot) in dir.as_chunks::<DATA_V5_SLOT_BYTES>().0.iter().enumerate() {
         let aux_meta = u16::from_le_bytes([slot[2], slot[3]]);
         if aux_meta != EXPECT_ACCT_GEN1 {
             return Ok(PureLoopOutcome::ResumeAt {
@@ -3619,7 +3619,7 @@ fn validate_pure_storage_anchor(
     let mut pb = 0usize;
     let mut prev_w0 = 0u64;
 
-    for (i, slot) in dir.chunks_exact(DATA_V5_SLOT_BYTES).enumerate() {
+    for (i, slot) in dir.as_chunks::<DATA_V5_SLOT_BYTES>().0.iter().enumerate() {
         if slot[3] != META_STOR_ANCHOR {
             return Ok(PureLoopOutcome::ResumeAt {
                 index: i,
@@ -3721,7 +3721,9 @@ fn validate_data_v5_oc0_general(
     local_anchors: &mut LocalAnchorIndices,
 ) -> Result<usize, PageError> {
     for (rel_i, slot) in dir[start_idx * DATA_V5_SLOT_BYTES..]
-        .chunks_exact(DATA_V5_SLOT_BYTES)
+        .as_chunks::<DATA_V5_SLOT_BYTES>()
+        .0
+        .iter()
         .enumerate()
     {
         let i = start_idx + rel_i;
@@ -4257,7 +4259,7 @@ fn validate_data_v5_owner_dict(
     };
 
     let dir = &b[dir_start..dir_start + n * DATA_V5_SLOT_BYTES];
-    for (i, slot) in dir.chunks_exact(DATA_V5_SLOT_BYTES).enumerate() {
+    for (i, slot) in dir.as_chunks::<DATA_V5_SLOT_BYTES>().0.iter().enumerate() {
         let cell_offset = u16::from_le_bytes([slot[0], slot[1]]);
         let aux_byte = slot[2];
         let meta = slot[3];
@@ -4511,7 +4513,7 @@ fn validate_branch_v3(
     let mut prev_w0 = 0u64;
 
     let dir = &b[dir_start..dir_start + n * BRANCH_V3_SLOT_BYTES];
-    for (i, slot) in dir.chunks_exact(BRANCH_V3_SLOT_BYTES).enumerate() {
+    for (i, slot) in dir.as_chunks::<BRANCH_V3_SLOT_BYTES>().0.iter().enumerate() {
         let cell_offset = u16::from_le_bytes([slot[0], slot[1]]);
         let suffix_nibbles = slot[2] as usize;
         let tag = KeyTag::try_from(slot[3])?;
@@ -4615,7 +4617,7 @@ fn validate_legacy_kv(
     let mut prev_raw: Option<(usize, usize, usize, u8)> = None;
 
     let dir = &b[dir_start..dir_start + n * DIR_SLOT_BYTES];
-    for (i, slot) in dir.chunks_exact(DIR_SLOT_BYTES).enumerate() {
+    for (i, slot) in dir.as_chunks::<DIR_SLOT_BYTES>().0.iter().enumerate() {
         let cell_offset = u16::from_le_bytes([slot[0], slot[1]]);
         let cell_bytes = u16::from_le_bytes([slot[2], slot[3]]);
         let suffix_nibbles = slot[4] as usize;

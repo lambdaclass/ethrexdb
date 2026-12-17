@@ -1,0 +1,368 @@
+name: Deploy EthrexDB Benchmarks to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/benchmarks/**"
+      - "docs/merkle-drain.csv"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy static benchmark showcase
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate static benchmark site, full schema, parity, CSV traceability, and XSS invariants
+        run: |
+          python3 - <<'PY'
+          import csv, json, math, pathlib, re, statistics
+
+          base = pathlib.Path("docs/benchmarks")
+          for fname in ("index.html", "styles.css", "app.js", "results.json"):
+              assert (base / fname).is_file(), f"missing {fname}"
+
+          js = (base / "app.js").read_text()
+          for bad in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+              assert bad not in js, f"forbidden sink {bad} in app.js"
+
+          HEX16 = re.compile(r"0x[0-9a-f]{16}\Z")
+          HEX64 = re.compile(r"0x[0-9a-f]{64}\Z")
+
+          def reject_nonstandard_json(token):
+              raise ValueError(f"non-standard JSON constant not allowed: {token}")
+
+          def is_strict_int(v):
+              return type(v) is int
+
+          def pos_int(v, label):
+              assert is_strict_int(v) and v > 0, f"{label} must be positive int, got {v!r}"
+
+          def nonneg_int(v, label):
+              assert is_strict_int(v) and v >= 0, f"{label} must be non-negative int, got {v!r}"
+
+          def strict_bool(v, label):
+              assert type(v) is bool, f"{label} must be bool, got {v!r}"
+
+          def finite_pos(v, label):
+              assert isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0, f"{label}={v!r}"
+
+          def finite_nonneg(v, label):
+              assert isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0, f"{label}={v!r}"
+
+          def non_empty_str(v, label):
+              assert isinstance(v, str) and len(v.strip()) > 0, f"{label} must be non-empty string"
+
+          def match_hex16(v, label):
+              assert isinstance(v, str) and HEX16.fullmatch(v) is not None, f"{label} invalid hex16: {v!r}"
+
+          def match_hex64(v, label):
+              assert isinstance(v, str) and HEX64.fullmatch(v) is not None, f"{label} invalid hex64: {v!r}"
+
+          data = json.loads((base / "results.json").read_text(), parse_constant=reject_nonstandard_json)
+          assert isinstance(data, dict)
+          for section in ("generated_at_utc", "suite_a", "suite_b", "suite_c", "suite_d_fallback", "suite_e"):
+              assert section in data, f"missing top-level section {section}"
+          non_empty_str(data["generated_at_utc"], "generated_at_utc")
+
+          # --- Suite A ---
+          sa = data["suite_a"]
+          assert isinstance(sa, dict)
+          pos_int(sa.get("schema_version"), "suite_a.schema_version")
+          assert sa.get("parity_verified") is True, "suite_a.parity_verified must be true"
+          non_empty_str(sa.get("ethrexdb_commit"), "suite_a.ethrexdb_commit")
+
+          hw = sa["hardware"]
+          assert isinstance(hw, dict)
+          for k in ("hostname", "cpu_model", "kernel", "arch"):
+              non_empty_str(hw.get(k), f"hardware.{k}")
+          pos_int(hw.get("logical_cpus"), "hardware.logical_cpus")
+          finite_pos(hw.get("total_ram_gib"), "hardware.total_ram_gib")
+
+          cfg = sa["config"]
+          assert isinstance(cfg, dict)
+          for k in (
+              "warm_cache_mib", "cold_cache_mib", "sflt_budget_mib", "warm_ops", "os_ops",
+              "cold_ops", "miss_warm_ops", "miss_cold_ops", "batch_count", "batch_size",
+              "commit_blocks", "commit_slots_per_block", "commit_accounts_per_block",
+          ):
+              pos_int(cfg.get(k), f"config.{k}")
+          finite_pos(cfg.get("zipf_exponent"), "config.zipf_exponent")
+          finite_pos(cfg.get("max_cold_residency_pct"), "config.max_cold_residency_pct")
+          for k in ("zipf_method", "bulk_load_input_method", "cold_eviction_method", "isolation_method", "parity_method"):
+              non_empty_str(cfg.get(k), f"config.{k}")
+
+          ds = sa["dataset"]
+          assert isinstance(ds, dict)
+          match_hex16(ds.get("seed_hex"), "dataset.seed_hex")
+          match_hex16(ds.get("dataset_keccak256_prefix"), "dataset.dataset_keccak256_prefix")
+          for k in ("num_accounts", "num_slots", "logical_account_bytes", "logical_storage_bytes", "logical_total_bytes"):
+              pos_int(ds.get(k), f"dataset.{k}")
+          assert ds["logical_total_bytes"] == ds["logical_account_bytes"] + ds["logical_storage_bytes"]
+
+          expected_tiers = {
+              "ethrexdb-v6-direct": ("authenticated_mpt", True),
+              "ethrexdb-v6-buffered": ("authenticated_mpt", True),
+              "rocksdb": ("raw_kv", False),
+              "mdbx": ("raw_kv", False),
+              "redb": ("raw_kv", False),
+          }
+          expected_read_ops = {
+              "warm_zipf_storage": (cfg["warm_ops"], False),
+              "warm_zipf_accounts": (max(1, cfg["warm_ops"] // 4), False),
+              "os_uniform_storage": (cfg["os_ops"], False),
+              "cold_uniform_storage": (cfg["cold_ops"], False),
+              "cold_batch_storage": (cfg["batch_count"] * cfg["batch_size"], False),
+              "warm_missing_storage": (cfg["miss_warm_ops"], True),
+              "cold_missing_storage": (cfg["miss_cold_ops"], True),
+          }
+
+          engines = sa["engines"]
+          assert isinstance(engines, list) and len(engines) == 5
+          ids = [e["metadata"]["id"] for e in engines]
+          assert set(ids) == set(expected_tiers.keys()) and len(set(ids)) == 5
+
+          ref_checksums = {}
+          ref_write_shape = None
+          ethrex_load_roots = []
+          ethrex_write_roots = []
+          for e in engines:
+              assert isinstance(e, dict)
+              md = e["metadata"]
+              eid = md["id"]
+              exp_tier, exp_root_flag = expected_tiers[eid]
+              assert md.get("semantic_tier") == exp_tier, f"tier mismatch for {eid}"
+              strict_bool(md.get("computes_state_root"), f"{eid}.metadata.computes_state_root")
+              assert md["computes_state_root"] is exp_root_flag
+              for k in ("display_name", "language", "storage_model", "tuning_notes"):
+                  non_empty_str(md.get(k), f"{eid}.metadata.{k}")
+
+              l = e["load"]
+              for k in ("bulk_load_ms", "total_load_ms", "keys_per_sec", "bytes_per_key", "allocated_bytes_per_key", "peak_rss_mib", "write_amplification"):
+                  finite_pos(l.get(k), f"{eid}.load.{k}")
+              finite_nonneg(l.get("sidecars_ms"), f"{eid}.load.sidecars_ms")
+              for k in ("disk_bytes", "disk_allocated_bytes", "data_file_bytes", "os_write_bytes"):
+                  pos_int(l.get(k), f"{eid}.load.{k}")
+              nonneg_int(l.get("sidecar_bytes"), f"{eid}.load.sidecar_bytes")
+              strict_bool(l.get("self_verified_inline_merkle"), f"{eid}.load.self_verified_inline_merkle")
+
+              w = e["writes"]
+              assert w.get("post_write_reopen_verified") is True
+              pos_int(w.get("blocks"), f"{eid}.writes.blocks")
+              assert w["blocks"] == cfg["commit_blocks"]
+              nonneg_int(w.get("account_updates"), f"{eid}.writes.account_updates")
+              nonneg_int(w.get("slot_puts"), f"{eid}.writes.slot_puts")
+              nonneg_int(w.get("slot_deletes"), f"{eid}.writes.slot_deletes")
+              pos_int(w.get("total_mutations"), f"{eid}.writes.total_mutations")
+              pos_int(w.get("logical_bytes"), f"{eid}.writes.logical_bytes")
+              pos_int(w.get("os_write_bytes"), f"{eid}.writes.os_write_bytes")
+              pos_int(w.get("disk_bytes_after"), f"{eid}.writes.disk_bytes_after")
+              pos_int(w.get("disk_allocated_bytes_after"), f"{eid}.writes.disk_allocated_bytes_after")
+              assert w["account_updates"] <= cfg["commit_blocks"] * cfg["commit_accounts_per_block"]
+              assert w["slot_puts"] + w["slot_deletes"] <= cfg["commit_blocks"] * cfg["commit_slots_per_block"]
+              assert w["total_mutations"] == w["account_updates"] + w["slot_puts"] + w["slot_deletes"]
+              assert w["logical_bytes"] == w["account_updates"] * 136 + w["slot_puts"] * 96 + w["slot_deletes"] * 64
+              write_shape = (w["blocks"], w["account_updates"], w["slot_puts"], w["slot_deletes"], w["total_mutations"], w["logical_bytes"])
+              if ref_write_shape is None:
+                  ref_write_shape = write_shape
+              else:
+                  assert write_shape == ref_write_shape, f"write workload shape mismatch on {eid}: {write_shape} vs {ref_write_shape}"
+              for k in ("total_ms", "blocks_per_sec", "mutations_per_sec", "mean_block_ms", "p50_block_ms", "p95_block_ms", "p99_block_ms", "write_amplification", "peak_rss_mib"):
+                  finite_pos(w.get(k), f"{eid}.writes.{k}")
+
+              if exp_tier == "authenticated_mpt":
+                  assert l["self_verified_inline_merkle"] is True
+                  match_hex64(l.get("state_root"), f"{eid}.load.state_root")
+                  match_hex64(w.get("final_state_root"), f"{eid}.writes.final_state_root")
+                  ethrex_load_roots.append(l["state_root"])
+                  ethrex_write_roots.append(w["final_state_root"])
+              else:
+                  assert l["self_verified_inline_merkle"] is False
+                  assert l.get("state_root") is None and w.get("final_state_root") is None
+
+              for rk, (exp_n, is_missing) in expected_read_ops.items():
+                  rec = e["reads"][rk]
+                  assert isinstance(rec, dict)
+                  finite_pos(rec.get("ops_per_sec"), f"{eid}.reads.{rk}.ops_per_sec")
+                  finite_pos(rec.get("total_ms"), f"{eid}.reads.{rk}.total_ms")
+                  finite_pos(rec.get("peak_rss_mib"), f"{eid}.reads.{rk}.peak_rss_mib")
+                  nonneg_int(rec.get("hits"), f"{eid}.reads.{rk}.hits")
+                  nonneg_int(rec.get("misses"), f"{eid}.reads.{rk}.misses")
+                  if rk == "cold_batch_storage":
+                      pos_int(rec.get("batches"), f"{eid}.reads.{rk}.batches")
+                      pos_int(rec.get("batch_size"), f"{eid}.reads.{rk}.batch_size")
+                      pos_int(rec.get("total_keys"), f"{eid}.reads.{rk}.total_keys")
+                      assert rec["batches"] == cfg["batch_count"] and rec["batch_size"] == cfg["batch_size"]
+                      n = rec["total_keys"]
+                      for bk in ("amortized_us_per_key", "mean_batch_ms", "p50_batch_ms", "p95_batch_ms", "p99_batch_ms"):
+                          finite_pos(rec.get(bk), f"{eid}.reads.{rk}.{bk}")
+                  else:
+                      pos_int(rec.get("ops"), f"{eid}.reads.{rk}.ops")
+                      n = rec["ops"]
+                      for sk in ("mean_us", "p50_us", "p95_us", "p99_us"):
+                          finite_pos(rec.get(sk), f"{eid}.reads.{rk}.{sk}")
+                  assert n == exp_n, f"{eid}.reads.{rk} count mismatch: {n} vs {exp_n}"
+                  assert rec["hits"] + rec["misses"] == n
+                  if is_missing:
+                      assert rec["misses"] == n and rec["hits"] == 0
+                  else:
+                      assert rec["hits"] == n and rec["misses"] == 0
+                  if rk.startswith("cold"):
+                      res = rec.get("resident_pct_after_evict")
+                      finite_nonneg(res, f"{eid}.reads.{rk}.resident_pct_after_evict")
+                      assert res <= cfg["max_cold_residency_pct"], f"cold residency too high: {res}"
+                  csum = rec.get("checksum_keccak256")
+                  match_hex64(csum, f"{eid}.reads.{rk}.checksum_keccak256")
+                  if rk in ref_checksums:
+                      assert ref_checksums[rk] == (csum, rec["hits"], rec["misses"]), f"parity mismatch on {rk}"
+                  else:
+                      ref_checksums[rk] = (csum, rec["hits"], rec["misses"])
+
+          assert len(ethrex_load_roots) == 2 and ethrex_load_roots[0] == ethrex_load_roots[1]
+          assert len(ethrex_write_roots) == 2 and ethrex_write_roots[0] == ethrex_write_roots[1]
+
+          # --- Suite B (full CSV cross-check for BOTH EthrexDB and RocksDB) ---
+          csv_rows = [r for r in csv.DictReader(open("docs/merkle-drain.csv")) if r["series"] == "release"]
+
+          def expected_csv_agg(prof, tag):
+              grp = [r for r in csv_rows if r["profile"] == prof and r["tag"] == tag]
+              assert len(grp) == 4, f"expected 4 release rows for ({prof}, {tag}), got {len(grp)}"
+              peak_mib = max(float(r["rss_mib"]) for r in grp)
+              return {
+                  "n_rounds": len(grp),
+                  "cache_mib": int(grp[0]["cache_mib"]),
+                  "steady_ms": round(statistics.mean(float(r["steady_ms"]) for r in grp), 2),
+                  "exec_ms": round(statistics.mean(float(r["exec_ms"]) for r in grp), 2),
+                  "drain_ms": round(statistics.mean(float(r["drain_ms"]) for r in grp), 2),
+                  "p50_ms": round(statistics.mean(float(r["p50_ms"]) for r in grp), 2),
+                  "p95_ms": round(statistics.mean(float(r["p95_ms"]) for r in grp), 2),
+                  "p99_ms": round(statistics.mean(float(r["p99_ms"]) for r in grp), 2),
+                  "max_rss_mib": round(peak_mib, 0),
+                  "max_rss_gib": round(peak_mib / 1024.0, 2),
+              }
+
+          def check_agg_record(rec, exp, label):
+              assert isinstance(rec, dict), f"{label} must be object"
+              pos_int(rec.get("n_rounds"), f"{label}.n_rounds")
+              pos_int(rec.get("cache_mib"), f"{label}.cache_mib")
+              assert rec["n_rounds"] == exp["n_rounds"] and rec["cache_mib"] == exp["cache_mib"]
+              for mk in ("steady_ms", "exec_ms", "drain_ms", "p50_ms", "p95_ms", "p99_ms", "max_rss_mib", "max_rss_gib"):
+                  finite_pos(rec.get(mk), f"{label}.{mk}")
+                  assert abs(rec[mk] - exp[mk]) <= 0.01, f"{label}.{mk} drift: {rec[mk]} vs {exp[mk]}"
+
+          sb = data["suite_b"]
+          assert isinstance(sb, dict)
+          non_empty_str(sb.get("methodology_note"), "suite_b.methodology_note")
+          profs = sb["ethrexdb_profiles"]
+          assert isinstance(profs, list) and len(profs) == 4
+          seen_profs = set()
+          for p in profs:
+              assert isinstance(p, dict)
+              pid = p.get("id")
+              assert pid in {"ccd16", "mask6t", "cold_ccd16", "cold_mask6t"} and pid not in seen_profs
+              seen_profs.add(pid)
+              non_empty_str(p.get("label"), f"suite_b.ethrexdb_profiles.{pid}.label")
+              check_agg_record(p, expected_csv_agg(pid, "single"), f"suite_b.ethrexdb_profiles.{pid}")
+
+          paired_spec = [
+              ("16t Warm", "ccd16", "12 GiB"),
+              ("6t Warm", "mask6t", "4 GiB"),
+              ("16t Cold NVMe", "cold_ccd16", "12 GiB"),
+              ("6t Cold NVMe", "cold_mask6t", "4 GiB"),
+          ]
+          paired = sb["paired_vs_rocksdb"]
+          assert isinstance(paired, list) and len(paired) == 4
+          for row, (exp_label, prof, exp_cache) in zip(paired, paired_spec):
+              assert isinstance(row, dict)
+              assert row.get("label") == exp_label and row.get("rocksdb_cache") == exp_cache
+              finite_pos(row.get("ethrexdb_ms"), f"paired.{prof}.ethrexdb_ms")
+              finite_pos(row.get("rocksdb_ms"), f"paired.{prof}.rocksdb_ms")
+              assert abs(row["ethrexdb_ms"] - expected_csv_agg(prof, "single")["steady_ms"]) <= 0.01
+              assert abs(row["rocksdb_ms"] - expected_csv_agg(prof, "rocksdb")["steady_ms"]) <= 0.01
+
+          table_spec = [
+              ("ccd16", "single", True), ("ccd16", "rocksdb", False),
+              ("mask6t", "single", True), ("mask6t", "rocksdb", False),
+              ("cold_ccd16", "single", True), ("cold_ccd16", "rocksdb", False),
+              ("cold_mask6t", "single", True), ("cold_mask6t", "rocksdb", False),
+          ]
+          table_rows = sb["table_rows"]
+          assert isinstance(table_rows, list) and len(table_rows) == 8
+          for row, (prof, tag, exp_hl) in zip(table_rows, table_spec):
+              assert isinstance(row, dict)
+              non_empty_str(row.get("profile"), f"table_rows.{prof}.{tag}.profile")
+              non_empty_str(row.get("engine_cache"), f"table_rows.{prof}.{tag}.engine_cache")
+              strict_bool(row.get("highlight"), f"table_rows.{prof}.{tag}.highlight")
+              assert row["highlight"] is exp_hl
+              check_agg_record(row, expected_csv_agg(prof, tag), f"table_rows.{prof}.{tag}")
+
+          # --- Suite C ---
+          sc = data["suite_c"]
+          assert isinstance(sc, dict)
+          finite_pos(sc.get("ethrexdb_live_state_gib"), "suite_c.ethrexdb_live_state_gib")
+          finite_pos(sc.get("rocksdb_live_state_gib"), "suite_c.rocksdb_live_state_gib")
+          for ck in ("disk_comparison", "ram_comparison"):
+              arr = sc.get(ck)
+              assert isinstance(arr, list) and len(arr) >= 2
+              for idx, item in enumerate(arr):
+                  assert isinstance(item, dict), f"suite_c.{ck}[{idx}] must be object"
+                  non_empty_str(item.get("label"), f"suite_c.{ck}[{idx}].label")
+                  finite_pos(item.get("gib"), f"suite_c.{ck}[{idx}].gib")
+                  strict_bool(item.get("highlight"), f"suite_c.{ck}[{idx}].highlight")
+          hl = sc.get("highlights")
+          assert isinstance(hl, list) and len(hl) >= 2
+          for idx, item in enumerate(hl):
+              assert isinstance(item, dict), f"suite_c.highlights[{idx}] must be object"
+              for k in ("title", "value", "detail"):
+                  non_empty_str(item.get(k), f"suite_c.highlights[{idx}].{k}")
+
+          # --- Suite D fallback ---
+          sd = data["suite_d_fallback"]
+          assert isinstance(sd, dict)
+          non_empty_str(sd.get("captured_at_utc"), "suite_d_fallback.captured_at_utc")
+          pos_int(sd.get("window_sec"), "suite_d_fallback.window_sec")
+          for cl in ("sigma", "utility"):
+              entries = sd["clusters"][cl]
+              assert isinstance(entries, list) and len(entries) >= 3
+              for row in entries:
+                  assert isinstance(row, dict)
+                  non_empty_str(row.get("client"), f"suite_d.{cl}.client")
+                  pos_int(row.get("n"), f"suite_d.{cl}.n")
+                  for mk in ("mean_ms", "p50_ms", "p95_ms"):
+                      finite_nonneg(row.get(mk), f"suite_d.{cl}.{mk}")
+
+          # --- Suite E ---
+          se = data["suite_e"]
+          assert isinstance(se, dict)
+          pos_int(se.get("tlc_generated_states"), "suite_e.tlc_generated_states")
+          pos_int(se.get("tlc_distinct_states"), "suite_e.tlc_distinct_states")
+          assert se["tlc_generated_states"] == 23274552
+          assert se["tlc_distinct_states"] == 4495528
+          assert isinstance(se.get("matrix"), list) and len(se["matrix"]) >= 6
+          for item in se["matrix"]:
+              assert isinstance(item, dict)
+              for k in ("title", "stat", "detail"):
+                  non_empty_str(item.get(k), f"suite_e.matrix.{k}")
+
+          print("Strict benchmark site + full schema + CSV traceability validation PASSED")
+          PY
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/benchmarks
+      - id: deployment
+        uses: actions/deploy-pages@v4

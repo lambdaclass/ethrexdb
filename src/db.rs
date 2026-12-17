@@ -9339,9 +9339,9 @@ impl Database {
     /// durable: the sum commit admission checks against [`Self::overlay_budget_bytes`].
     /// A block whose own overlay exceeds the budget fails with
     /// `RingError::OverlayBudgetExceeded` reporting that overlay's size. When this sum plus the
-    /// new overlay would exceed the budget, a commit under async checkpointing with sealed
-    /// overlays pending waits for a checkpoint to free memory and retries; otherwise it fails
-    /// with the same error reporting the projected total.
+    /// new overlay would exceed the budget, a commit with both `async_checkpoint` and
+    /// `auto_checkpoint` enabled and sealed overlays pending waits for a checkpoint to free
+    /// memory and retries; otherwise it fails with the same error reporting the projected total.
     pub fn overlay_bytes_used(&self) -> usize {
         self.inner.ring.load().active_overlay_bytes()
     }

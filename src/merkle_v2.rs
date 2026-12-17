@@ -2241,6 +2241,105 @@ fn leaf_parent_branch_depth<'a, F: Fn(usize) -> &'a NibblePath>(
     left.max(right)
 }
 
+/// Resolve independent, unsplit v6 storage roots. Child depths are local to
+/// the owner. Lane indices are the only data shared between contracts.
+pub(crate) fn inline_storage_roots(owners: &[&[(NibblePath, U256)]], out: &mut [H256]) {
+    const WIDTH: usize = 8;
+    assert!(owners.len() <= WIDTH && owners.len() == out.len());
+    if owners.len() == 1 {
+        out[0] = compute_root_from_sorted_slots(owners[0]);
+        return;
+    }
+    let mut leaves = [[MptChildRef::Empty; V6_STORAGE_SPLIT_THRESHOLD]; WIDTH];
+    let mut slab = [[0u8; 80]; WIDTH];
+    let mut pending = [(0usize, 0usize, 0usize, 0usize); WIDTH];
+    let mut n = 0;
+    let flush = |slab: &[[u8; 80]; WIDTH],
+                 batch: &[(usize, usize, usize, usize)],
+                 leaves: &mut [[MptChildRef; V6_STORAGE_SPLIT_THRESHOLD]; WIDTH]| {
+        let mut inputs: [&[u8]; WIDTH] = [&[]; WIDTH];
+        for (lane, &(_, _, start, end)) in batch.iter().enumerate() {
+            inputs[lane] = &slab[lane][start..end];
+        }
+        let mut hashes = [H256::ZERO; WIDTH];
+        keccak256_batch(&inputs[..batch.len()], &mut hashes[..batch.len()]);
+        for (&(owner, slot, _, _), hash) in batch.iter().zip(hashes) {
+            leaves[owner][slot] = MptChildRef::Hash(hash);
+        }
+    };
+    for (owner, &entries) in owners.iter().enumerate() {
+        assert!(entries.len() <= V6_STORAGE_SPLIT_THRESHOLD);
+        let key_at = |i: usize| &entries[i].0;
+        for (slot, (key, value)) in entries.iter().enumerate() {
+            let depth = if entries.len() == 1 {
+                0
+            } else {
+                leaf_parent_branch_depth(slot, entries.len(), &key_at) + 1
+            };
+            let mut buf = [0; 33];
+            let rlp = rlp_encode_u256_stack(value, &mut buf);
+            let (start, end) = encode_leaf_rlp_into(&key.slice(depth, 64), rlp, &mut slab[n]);
+            if end - start < 32 {
+                leaves[owner][slot] = MptChildRef::from_node_rlp(&slab[n][start..end]);
+            } else {
+                pending[n] = (owner, slot, start, end);
+                n += 1;
+                if n == WIDTH {
+                    flush(&slab, &pending, &mut leaves);
+                    n = 0;
+                }
+            }
+        }
+    }
+    if n > 0 {
+        flush(&slab, &pending[..n], &mut leaves);
+    }
+
+    let mut arena = [[0; 544]; WIDTH];
+    let mut branches = [(0usize, 0usize, 0usize); WIDTH];
+    let mut count = 0;
+    for (owner, &entries) in owners.iter().enumerate() {
+        match entries.len() {
+            0 => out[owner] = EMPTY_TRIE_HASH,
+            1 => out[owner] = leaves[owner][0].to_root_hash(),
+            len => {
+                let depth = entries[0].0.common_prefix_len(&entries[len - 1].0);
+                let branch = compute_branch_node_prehashed_inner(
+                    &|i| &entries[i].0,
+                    &leaves[owner][..len],
+                    0,
+                    len,
+                    depth,
+                );
+                if depth > 0 {
+                    // An extension may wrap an inline branch. Keep the canonical
+                    // encoding for that case, even when its siblings are hashed.
+                    out[owner] = SubtreeSummary::BranchAt {
+                        branch_path: CompactPath::from_mpt_path(entries[0].0.slice(0, depth)),
+                        branch_ref: branch.compute_mpt_ref(),
+                    }
+                    .to_root_hash();
+                } else {
+                    let (start, end) = encode_branch_rlp_into(&branch.children, &mut arena[count]);
+                    branches[count] = (owner, start, end);
+                    count += 1;
+                }
+            }
+        }
+    }
+    if count > 0 {
+        let mut inputs: [&[u8]; WIDTH] = [&[]; WIDTH];
+        for (lane, &(_, start, end)) in branches[..count].iter().enumerate() {
+            inputs[lane] = &arena[lane][start..end];
+        }
+        let mut hashes = [H256::ZERO; WIDTH];
+        keccak256_batch(&inputs[..count], &mut hashes[..count]);
+        for (&(owner, _, _), hash) in branches[..count].iter().zip(hashes) {
+            out[owner] = hash;
+        }
+    }
+}
+
 /// Stack-only SIMD batch leaf hasher with right-sized `const CAP` stack slabs (`<= 8` / `<= 24` /
 /// `<= 64`) to avoid zero-initializing 10 KiB on small Format v6 buckets (`<= 16` accounts).
 fn precompute_account_leaf_refs_simd_stack_cap<const CAP: usize>(
@@ -6455,6 +6554,55 @@ mod tests {
     use crate::cache::FastBuildHasher;
     use crate::page::PageRef;
     use crate::{AccountHash, AccountState, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, U256, keccak256};
+
+    #[test]
+    fn independent_inline_roots_preserve_owner_boundaries_and_extensions() {
+        for seed in 0..48usize {
+            let owners: Vec<Vec<_>> = (0..8)
+                .map(|i| {
+                    let count = (seed + 3 * i) % (V6_STORAGE_SPLIT_THRESHOLD + 1);
+                    let mut rows: Vec<_> = (0..count)
+                        .map(|slot| {
+                            let mut key = keccak256(&[seed as u8, i as u8, slot as u8]);
+                            match (i + seed) % 4 {
+                                0 => {
+                                    key.0[..31].fill(0);
+                                    key.0[31] = slot as u8;
+                                }
+                                1 => key.0[..17].fill(1),
+                                2 => {
+                                    key.0[0] = (slot % 4) as u8 * 16;
+                                }
+                                _ => {}
+                            }
+                            let value = if slot % 5 == 0 {
+                                U256::MAX
+                            } else {
+                                U256::from_u64(1 + slot as u64)
+                            };
+                            (NibblePath::from_h256(&key), value)
+                        })
+                        .collect();
+                    rows.sort_unstable_by_key(|r| r.0);
+                    rows
+                })
+                .collect();
+            let expected: Vec<_> = owners
+                .iter()
+                .map(|e| compute_root_from_sorted_slots(e))
+                .collect();
+            let inputs: Vec<_> = owners.iter().map(Vec::as_slice).collect();
+            for width in 1..=8 {
+                let mut got = [H256::ZERO; 8];
+                inline_storage_roots(&inputs[..width], &mut got[..width]);
+                assert_eq!(
+                    got[..width],
+                    expected[..width],
+                    "seed={seed}, lanes={width}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn sparse_branch_batches_match_individual_hashes_across_lane_boundaries() {

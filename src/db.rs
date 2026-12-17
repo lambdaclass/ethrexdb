@@ -16110,7 +16110,7 @@ fn merge_preloaded_storage_prefix_with_auth(
 ///   `depth < 64`) and immediately applies it on that hit (zero double-hashing!).
 /// - 3rd+ hits run purely O(dirty) with zero clean-nibble leaf unpacking, RLP encoding, or hashing!
 #[allow(clippy::too_many_arguments)]
-fn update_unsplit_storage_bucket_adaptive(
+fn update_unsplit_storage_bucket_adaptive<R: From<SubtreeSummary>>(
     snap: &ReadSnapshot,
     acct: AccountHash,
     expected_gen: u64,
@@ -16122,19 +16122,20 @@ fn update_unsplit_storage_bucket_adaptive(
     thresh: usize,
     max_d: usize,
     out_anchors: &mut AnchorDeltaVec,
-) -> Result<SubtreeSummary> {
+    finish_slots: impl Fn(&[(NibblePath, U256)]) -> R,
+) -> Result<R> {
     let depth = prefix.len();
     let finish_unsplit = |sorted_slots: &[(NibblePath, U256)],
                           out_anchors: &mut AnchorDeltaVec|
-     -> SubtreeSummary {
+     -> R {
         if sorted_slots.len() > thresh && depth < max_d {
             if snap.is_format_v6() {
-                emit_adaptive_storage_anchors_deltas_v6(prefix, sorted_slots, out_anchors)
+                emit_adaptive_storage_anchors_deltas_v6(prefix, sorted_slots, out_anchors).into()
             } else {
-                emit_adaptive_storage_anchors_deltas(prefix, sorted_slots, out_anchors)
+                emit_adaptive_storage_anchors_deltas(prefix, sorted_slots, out_anchors).into()
             }
         } else {
-            let summary = compute_summary_from_sorted_slots(sorted_slots);
+            let summary = finish_slots(sorted_slots);
             if depth == 0 && existing.is_some() {
                 out_anchors.push(AnchorDelta {
                     prefix: cp,
@@ -16146,7 +16147,7 @@ fn update_unsplit_storage_bucket_adaptive(
         }
     };
 
-    let mut run = |sc: &mut V2WorkerScratch| -> Result<SubtreeSummary> {
+    let mut run = |sc: &mut V2WorkerScratch| -> Result<R> {
         let disk_gen = snap.published.disk.generation;
         let cache_enabled = snap.hot_subtree_cache.is_enabled();
         let wiped_in_overlays = cache_enabled && owner_wiped_in_overlays(snap, acct);
@@ -16183,7 +16184,7 @@ fn update_unsplit_storage_bucket_adaptive(
                         });
                     }
                     sc.maybe_shrink();
-                    return Ok(summary);
+                    return Ok(summary.into());
                 }
                 // Fallback (>8 dirty nibbles or crossing split threshold): unpack & merge.
                 sc.base_slots.clear();
@@ -16230,7 +16231,7 @@ fn update_unsplit_storage_bucket_adaptive(
                             });
                         }
                         sc.maybe_shrink();
-                        return Ok(summary);
+                        return Ok(summary.into());
                     }
                 }
             }
@@ -16343,7 +16344,7 @@ fn update_unsplit_storage_bucket_adaptive(
                         });
                     }
                     sc.maybe_shrink();
-                    return Ok(summary);
+                    return Ok(summary.into());
                 }
             } else {
                 snap.hot_subtree_cache
@@ -20823,6 +20824,7 @@ fn update_storage_prefix_adaptive(
             thresh,
             max_d,
             out_anchors,
+            compute_summary_from_sorted_slots,
         )
     }
 }
@@ -26962,23 +26964,34 @@ struct StorageWorkItem {
     sorted_muts: Vec<(NibblePath, Option<U256>)>,
 }
 
+enum StorageRoot {
+    Ready(H256, StorageAnchorLoc),
+    Inline(Vec<(NibblePath, U256)>),
+}
+
+impl From<SubtreeSummary> for StorageRoot {
+    fn from(summary: SubtreeSummary) -> Self {
+        Self::Ready(summary.to_root_hash(), storage_anchor_loc_for_root(&summary))
+    }
+}
+
 type StorageWorkResult = (
     AccountHash,
     u64,
     AccountState,
-    H256,
-    StorageAnchorLoc,
+    StorageRoot,
     AnchorDeltaVec,
 );
 
 fn execute_storage_work_item(
     snap: &ReadSnapshot,
     item: &StorageWorkItem,
+    batch_inline: bool,
     prefetched: Option<&PrefetchedStorageAnchors>,
     coloc_leaf_refs: Option<&ColocStorLeafRefs>,
 ) -> Result<StorageWorkResult> {
     let mut local_anchors: AnchorDeltaVec = Vec::new();
-    let (sroot, anchor_loc) = if item.is_fresh_or_wiped {
+    let root = if item.is_fresh_or_wiped {
         let live_slots: Vec<(NibblePath, U256)> = item
             .sorted_muts
             .iter()
@@ -26993,15 +27006,17 @@ fn execute_storage_work_item(
                     &mut local_anchors,
                 );
                 let loc = storage_anchor_loc_for_root(&split16);
-                (split16.to_root_hash(), loc)
+                StorageRoot::Ready(split16.to_root_hash(), loc)
             } else {
                 let split16 = emit_adaptive_storage_anchors_deltas(
                     NibblePath::empty(),
                     &live_slots,
                     &mut local_anchors,
                 );
-                (split16.to_root_hash(), StorageAnchorLoc::Unknown)
+                StorageRoot::Ready(split16.to_root_hash(), StorageAnchorLoc::Unknown)
             }
+        } else if batch_inline {
+            StorageRoot::Inline(live_slots)
         } else {
             let sr = compute_root_from_sorted_slots(&live_slots);
             let loc = if !snap.is_format_v6() || sr == EMPTY_TRIE_HASH {
@@ -27009,8 +27024,30 @@ fn execute_storage_work_item(
             } else {
                 StorageAnchorLoc::Inline
             };
-            (sr, loc)
+            StorageRoot::Ready(sr, loc)
         }
+    } else if batch_inline
+        && item.root_anchor_known
+        && item.root_anchor.is_none()
+        && !item.root_was_colocated
+        && item.parent_loc == StorageAnchorLoc::Inline
+    {
+        // Same disk, overlay, generation, cache and split handling as the
+        // recursive path. Only the final inline hash can be deferred.
+        update_unsplit_storage_bucket_adaptive(
+            snap,
+            item.acct,
+            item.new_gen,
+            NibblePath::empty(),
+            CompactAnchorPrefix::EMPTY,
+            None,
+            false,
+            &item.sorted_muts,
+            snap.storage_split_threshold(),
+            snap.storage_max_adaptive_depth(),
+            &mut local_anchors,
+            |slots| StorageRoot::Inline(slots.to_vec()),
+        )?
     } else {
         let was_colocated = item.root_was_colocated;
         let known_existing = item.root_anchor_known.then_some(item.root_anchor.as_ref());
@@ -27031,19 +27068,10 @@ fn execute_storage_work_item(
         } else {
             StorageAnchorLoc::Unknown
         };
-        (summary.to_root_hash(), loc)
+        StorageRoot::Ready(summary.to_root_hash(), loc)
     };
 
-    let mut final_state = item.acct_state;
-    final_state.storage_root = sroot;
-    Ok((
-        item.acct,
-        item.new_gen,
-        final_state,
-        sroot,
-        anchor_loc,
-        local_anchors,
-    ))
+    Ok((item.acct, item.new_gen, item.acct_state, root, local_anchors))
 }
 
 /// Milestone 22: Parallel Two-Phase Coalesced parent account resolution on `V2WorkerPool` when
@@ -30144,6 +30172,9 @@ fn build_v2_inline_merkle_overlay(
         let cache_on = snap.cache.capacity_frames() > 0;
         let do_leaf_prefetch = cache_on && !warm_pref_skip;
 
+        // At most 64 owners x 20 slots can survive beyond their worker.
+        // Larger workloads keep the fully parallel root path.
+        let batch_inline = is_v6 && (2..=64).contains(&storage_work.len());
         for item in storage_work {
             if !item.is_fresh_or_wiped
                 && let Some(inline) = item
@@ -30586,14 +30617,14 @@ fn build_v2_inline_merkle_overlay(
         }
         telemetry.stor_pref_us = t_stor_merkle.elapsed().as_micros() as u64;
 
-        let exec_flat_storage = |snap_ref: &ReadSnapshot,
+        let exec_flat_storage = move |snap_ref: &ReadSnapshot,
                                  pref_ref: Option<&PrefetchedStorageAnchors>,
                                  coloc_refs: Option<&ColocStorLeafRefs>,
                                  task: FlatStorageTask|
          -> Result<FlatStorageOutcome> {
             match task {
                 FlatStorageTask::Whole(item) => Ok(FlatStorageOutcome::Whole(
-                    execute_storage_work_item(snap_ref, &item, pref_ref, coloc_refs)?,
+                    execute_storage_work_item(snap_ref, &item, batch_inline, pref_ref, coloc_refs)?,
                 )),
                 FlatStorageTask::Child(sc) => {
                     let mut anchors = Vec::new();
@@ -30766,16 +30797,47 @@ fn build_v2_inline_merkle_overlay(
         }
         let t_stor_fin = telem_on.then(std::time::Instant::now);
 
+        // Gather only deferred owners. Preserve the original task order
+        // for storage-root receipts, even with interleaved split tasks.
+        let mut roots = Vec::new();
+        if batch_inline {
+            let mut inputs: [&[(NibblePath, U256)]; 8] = [&[]; 8];
+            let mut count = 0;
+            let mut flush = |batch: &[&[(NibblePath, U256)]]| {
+                let pos = roots.len();
+                roots.resize(pos + batch.len(), H256::ZERO);
+                crate::merkle_v2::inline_storage_roots(batch, &mut roots[pos..]);
+            };
+            for outcome in &outcomes {
+                if let FlatStorageOutcome::Whole((_, _, _, StorageRoot::Inline(slots), _)) = outcome {
+                    inputs[count] = slots;
+                    count += 1;
+                    if count == inputs.len() {
+                        flush(&inputs);
+                        count = 0;
+                    }
+                }
+            }
+            if count > 0 {
+                flush(&inputs[..count]);
+            }
+        }
+        let mut roots = roots.into_iter();
         for outcome in outcomes {
             match outcome {
-                FlatStorageOutcome::Whole((
-                    acct,
-                    new_gen,
-                    final_state,
-                    sroot,
-                    anchor_loc,
-                    local_anchors,
-                )) => {
+                FlatStorageOutcome::Whole((acct, new_gen, mut final_state, root, local_anchors)) => {
+                    let (sroot, anchor_loc) = match root {
+                        StorageRoot::Ready(root, loc) => (root, loc),
+                        StorageRoot::Inline(slots) => {
+                            let loc = if slots.is_empty() {
+                                StorageAnchorLoc::Unknown
+                            } else {
+                                StorageAnchorLoc::Inline
+                            };
+                            (roots.next().expect("batched inline storage root"), loc)
+                        }
+                    };
+                    final_state.storage_root = sroot;
                     updated_storage_roots.push((acct, sroot));
                     if !local_anchors.is_empty() {
                         total_stor_anchor_deltas += local_anchors.len();

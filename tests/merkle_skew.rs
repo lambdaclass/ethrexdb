@@ -260,7 +260,7 @@ fn no_deep_fanout_for_one_child_or_a_wiped_owner() {
 }
 
 #[test]
-fn warm_splits_require_distinct_writes_and_owner_dominance() {
+fn warm_splits_require_distinct_writes_and_twice_a_worker_share() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_v6(
         Arc::new(ethrexdb::PosixFileStore::create_new(dir.path().join("skew.db")).unwrap()),
@@ -303,13 +303,19 @@ fn warm_splits_require_distinct_writes_and_owner_dominance() {
         db.commit_flat_v2(make(db.head_block(), writes)).unwrap();
     }
 
-    // The first two blocks have enough raw writes but fail after dedup
-    // or because no single owner represents half the work. Rotate the
-    // dominant owner in the next three blocks, including an exact 50% tie.
+    // Duplicates never count toward the floor. Three owners with 64
+    // writes each reach twice a worker's share on a six-way pool. Each
+    // contributes two independent D=2 branches, even with identical keys.
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(3, 17);
     for (counts, expected) in [
-        ([63, 0, 0], 0),
-        ([64, 64, 64], 0),
-        ([64, 32, 32], 2),
+        ([31, 0, 0], 0),
+        ([32, 0, 0], 2),
+        ([63, 0, 0], 2),
+        ([64, 64, 64], if workers >= 6 { 6 } else { 0 }),
+        ([64, 31, 31], if workers >= 4 { 2 } else { 0 }),
         ([8, 64, 8], 2),
         ([8, 8, 64], 2),
     ] {

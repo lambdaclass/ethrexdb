@@ -8,15 +8,14 @@ use super::{
 
 type Mutation = (NibblePath, Option<U256>);
 
-/// A large owner with a broad first level already has enough tasks.
-/// Only spend extra work when at least half the pending writes are in
-/// one owner and its dirty first-level children occupy at most half the
-/// pool. Both counts come from canonical writes after deduplication.
+/// Require at least twice an even share of the pending canonical writes.
+/// Cross-multiply to avoid rounding down for odd totals or worker counts.
+/// A broad first level already supplies independent tasks.
 pub(super) fn concentrated(writes: usize, pending: usize, mask: u16, workers: usize) -> bool {
-    writes >= 64
-        && writes >= pending.div_ceil(2)
+    writes >= 32
         && mask != 0
         && mask.count_ones() as usize <= workers / 2
+        && (writes as u128) * (workers as u128) >= 2 * pending as u128
 }
 
 /// Limit the additional planner work per block, including unsuccessful probes.
@@ -251,10 +250,15 @@ mod tests {
     #[test]
     fn require_concentration_in_both_the_owner_and_its_branches() {
         use super::concentrated;
-        assert!(concentrated(64, 128, 0x8421, 8));
-        assert!(concentrated(64, 127, 0x000f, 8));
-        assert!(!concentrated(63, 63, 1, 16));
-        assert!(!concentrated(64, 129, 1, 16));
+        assert!(!concentrated(31, 31, 1, 16));
+        assert!(concentrated(32, 256, 0xff, 16));
+        assert!(!concentrated(32, 257, 1, 16));
+        assert!(concentrated(33, 257, 1, 16));
+        assert!(concentrated(64, 192, 0x8420, 6));
+        assert!(!concentrated(64, 193, 0x8420, 6));
+        assert!(!concentrated(64, 225, 1, 7));
+        assert!(concentrated(65, 225, 1, 7));
+        assert!(!concentrated(usize::MAX / 8, usize::MAX, 1, 16));
         assert!(!concentrated(192, 192, 0xffff, 16));
         assert!(!concentrated(192, 192, 0x000f, 6));
         assert!(!concentrated(192, 192, 0, 16));

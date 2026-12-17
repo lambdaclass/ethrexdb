@@ -6043,6 +6043,7 @@ impl Database {
     /// A checkpoint can make the saved generation stale before this call returns.
     /// Loading such a file returns `Ok(None)`. Returns false if no filter is active.
     pub fn save_storage_filter(&self, path: &std::path::Path) -> Result<bool> {
+        self.ensure_writable()?;
         self.with_filter_for_save(|filter, generation, root, state_root| {
             filter.save_to_file_bound(path, generation, root, Some(state_root))
         })
@@ -6156,6 +6157,7 @@ impl Database {
     /// sidecar that would be rejected immediately on reopen; call `build_leaf_directory()` first
     /// to refresh it for the current head).
     pub fn save_leaf_directory(&self, path: &Path) -> Result<bool> {
+        self.ensure_writable()?;
         let _ckpt = self.inner.checkpoint_lock.lock().unwrap();
         let pub_snap = self.inner.ring.load();
         let Some(ref pld) = pub_snap.lidx else {
@@ -6854,6 +6856,7 @@ impl Database {
         block_number: u64,
         block_hash: H256,
     ) -> Result<V2BlockCommitSession<'_>> {
+        self.ensure_writable()?;
         Self::begin_v2_block_session_with_handle(
             DbHandle::Borrowed(self),
             parent,
@@ -6870,6 +6873,7 @@ impl Database {
         block_number: u64,
         block_hash: H256,
     ) -> Result<V2BlockCommitSession<'static>> {
+        self.ensure_writable()?;
         Self::begin_v2_block_session_with_handle(
             DbHandle::Owned(Arc::clone(self)),
             parent,
@@ -6977,6 +6981,7 @@ impl Database {
         mut spec_bundle: Option<SpeculativeBundle>,
         mut preindexed: Option<PreIndexedBlockUpdate>,
     ) -> Result<V2CommitReceipt> {
+        self.ensure_writable()?;
         if self.inner.format_major < FORMAT_MAJOR_V2 {
             return Err(DbError::Page(PageError::UnsupportedVersion {
                 major: self.inner.format_major,
@@ -8054,6 +8059,7 @@ impl Database {
         target_fill_pct: u8,
         max_merges: usize,
     ) -> Result<CompactionReport> {
+        self.ensure_writable()?;
         let mut ckpt = self.inner.lock_ckpt()?;
         if ckpt.tainted {
             return Err(DbError::WriterTainted);

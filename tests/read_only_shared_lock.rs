@@ -146,3 +146,25 @@ fn read_only_shared_lock_allows_concurrent_readers_blocks_writer_and_branches_ze
     drop(writer_store);
     let _ = EMPTY_KECCAK_HASH;
 }
+
+
+#[test]
+fn read_only_db_blocks_v2_session_compaction_and_sidecar_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let dat = dir.path().join("ethrexdb.dat");
+    {
+        let store = Arc::new(PosixFileStore::create_new(&dat).unwrap());
+        let db = Database::create_v6(store, Config::default(), BlockId::default()).unwrap();
+        db.shutdown().unwrap();
+    }
+    let ro_store = Arc::new(PosixFileStore::open_read_only_shared_lock(&dat).unwrap());
+    let ro = Arc::new(Database::open_read_only(ro_store, Config::default()).unwrap());
+    let head = ro.head_block();
+    assert!(ro.begin_v2_block_session(head, head.number + 1, H256([0x11; 32])).is_err());
+    assert!(ro.begin_v2_block_session_owned(head, head.number + 1, H256([0x12; 32])).is_err());
+    assert!(ro.compact_underfilled_pages(50, 1).is_err());
+    assert!(ro.save_storage_filter(&dir.path().join("nope.sflt")).is_err());
+    assert!(ro.save_leaf_directory(&dir.path().join("nope.lidx")).is_err());
+    assert!(!dir.path().join("nope.sflt").exists());
+    assert!(!dir.path().join("nope.lidx").exists());
+}

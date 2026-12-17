@@ -4,6 +4,8 @@ mod branch;
 mod filter_build;
 mod mithril;
 pub use mithril::{Mithril, MithrilBlock, MithrilStats};
+mod proofs;
+pub use proofs::PreparedProofsV2;
 #[cfg(feature = "storage-read-trace")]
 pub(crate) mod read_trace;
 use filter_build::{FilterBuild, FilterDelta};
@@ -64,7 +66,7 @@ use crate::leaf_dir::{
 use crate::merkle_v2::{
     ADAPTIVE_STATE_SPLIT_THRESHOLD, ADAPTIVE_STORAGE_SPLIT_THRESHOLD, AccountProofV2,
     DEFAULT_STATE_ANCHOR_DEPTH, MAX_ADAPTIVE_DEPTH, SmallRlp, StorageBucketAuth, StorageProofV2,
-    SplitBranchRlps, SubtreeSummary, V2DeepAnchorStats, V2StateAnchorCache,
+    SplitBranchRlps, SubtreeSummary, UpperStateTrie, V2DeepAnchorStats, V2StateAnchorCache,
     V6_STATE_MAX_ADAPTIVE_DEPTH, V6_STATE_SPLIT_THRESHOLD, V6_STORAGE_MAX_ADAPTIVE_DEPTH,
     V6_STORAGE_SPLIT_THRESHOLD, bucket_index_from_path, build_mpt_proof_from_sorted_flat,
     build_mpt_proof_with_level3_and_split_chain, build_mpt_proof_with_split_chain_shared,
@@ -9748,29 +9750,71 @@ impl ReadSnapshot {
         account: AccountHash,
         slots: &[SlotHash],
     ) -> Result<AccountProofV2> {
-        let mut level3 = if let Some(ref cached) = self.v2_anchors
-            && cached.physical_root == self.published.disk.physical_root
-        {
-            let mut l3 = cached.level3.clone();
-            for layer in self.overlays() {
-                if !layer.state_anchors_l3.is_empty() {
-                    for (b_idx, summary) in &layer.state_anchors_l3 {
-                        l3[*b_idx] = summary.clone();
-                    }
-                } else {
-                    for (&prefix, val_opt) in &layer.state_anchors {
-                        if prefix.len() == DEFAULT_STATE_ANCHOR_DEPTH {
-                            let b_idx = prefix.bucket_index();
-                            l3[b_idx] = val_opt.clone().unwrap_or(SubtreeSummary::Empty);
-                        }
+        let level3 = self.state_level3_anchors_v2()?;
+        self.prove_v2(&level3, None, account, slots)
+    }
+
+    /// Resolve this snapshot's depth-three state anchors once for many proofs. See
+    /// [`PreparedProofsV2`].
+    pub fn prepare_proofs_v2(&self) -> Result<PreparedProofsV2> {
+        PreparedProofsV2::new(self)
+    }
+
+    /// The 4,096 depth-three state anchors visible at this snapshot.
+    fn state_level3_anchors_v2(&self) -> Result<Vec<SubtreeSummary>> {
+        let Some(ref cached) = self.v2_anchors else {
+            return load_state_bucket_anchors_v2(self, DEFAULT_STATE_ANCHOR_DEPTH);
+        };
+        if cached.physical_root != self.published.disk.physical_root {
+            return load_state_bucket_anchors_v2(self, DEFAULT_STATE_ANCHOR_DEPTH);
+        }
+        let mut l3 = cached.level3.clone();
+        for layer in self.overlays() {
+            if !layer.state_anchors_l3.is_empty() {
+                for (b_idx, summary) in &layer.state_anchors_l3 {
+                    l3[*b_idx] = summary.clone();
+                }
+            } else {
+                for (&prefix, val_opt) in &layer.state_anchors {
+                    if prefix.len() == DEFAULT_STATE_ANCHOR_DEPTH {
+                        let b_idx = prefix.bucket_index();
+                        l3[b_idx] = val_opt.clone().unwrap_or(SubtreeSummary::Empty);
                     }
                 }
             }
-            l3
-        } else {
-            load_state_bucket_anchors_v2(self, DEFAULT_STATE_ANCHOR_DEPTH)?
-        };
+        }
+        Ok(l3)
+    }
 
+    /// Account and storage proofs against `level3`. `upper`, when given, was built from the
+    /// same `level3` and shares the levels above it across calls.
+    fn prove_v2(
+        &self,
+        level3: &[SubtreeSummary],
+        upper: Option<&UpperStateTrie>,
+        account: AccountHash,
+        slots: &[SlotHash],
+    ) -> Result<AccountProofV2> {
+        let account_proof = self.account_proof_v2(level3, upper, account)?;
+        let acct_row_loc = self.account_row_with_loc(account)?;
+        let acct_row = acct_row_loc.map(|(r, _)| r);
+        let acct_loc = acct_row_loc.map_or(StorageAnchorLoc::Unknown, |(_, l)| l);
+        let storage_proofs = self.storage_proofs_v2(account, acct_row, acct_loc, slots)?;
+        Ok(AccountProofV2 {
+            account,
+            state: acct_row.map(|r| r.account),
+            account_proof,
+            storage_proofs,
+        })
+    }
+
+    fn account_proof_v2(
+        &self,
+        level3: &[SubtreeSummary],
+        upper: Option<&UpperStateTrie>,
+        account: AccountHash,
+    ) -> Result<Vec<Vec<u8>>> {
+        debug_assert!(upper.is_none_or(|u| std::ptr::eq(u.level3(), level3)));
         let acct_path = NibblePath::from_account(account);
         let b3_idx = bucket_index_from_path(&acct_path, DEFAULT_STATE_ANCHOR_DEPTH);
         let b3_prefix = prefix_from_bucket_index(b3_idx, DEFAULT_STATE_ANCHOR_DEPTH);
@@ -9813,38 +9857,38 @@ impl ReadSnapshot {
 
         let bucket_entries: Vec<(NibblePath, Vec<u8>)> = if need_state_scan {
             let sorted_accts = scan_state_bucket_sorted_v2(self, scan_prefix)?;
+            let entries: Vec<(NibblePath, Vec<u8>)> = sorted_accts
+                .iter()
+                .map(|(p, st)| (*p, st.encode_rlp()))
+                .collect();
             // Keep `level3[b3_idx]` consistent even if called on an empty/freshly created DB.
+            // The levels above it change too, so shared upper levels cannot be used.
             if state_split_chain.is_empty()
                 && matches!(level3[b3_idx], SubtreeSummary::Empty)
                 && !sorted_accts.is_empty()
             {
-                level3[b3_idx] = compute_summary_from_sorted_accounts(&sorted_accts);
+                let mut patched = level3.to_vec();
+                patched[b3_idx] = compute_summary_from_sorted_accounts(&sorted_accts);
+                return Ok(build_mpt_proof_with_level3_and_split_chain(
+                    &patched,
+                    &state_split_chain,
+                    &acct_path,
+                    &entries,
+                ));
             }
-            sorted_accts
-                .iter()
-                .map(|(p, st)| (*p, st.encode_rlp()))
-                .collect()
+            entries
         } else {
             Vec::new()
         };
 
-        let account_proof = build_mpt_proof_with_level3_and_split_chain(
-            &level3,
-            &state_split_chain,
-            &acct_path,
-            &bucket_entries,
-        );
-
-        let acct_row_loc = self.account_row_with_loc(account)?;
-        let acct_row = acct_row_loc.map(|(r, _)| r);
-        let acct_loc = acct_row_loc.map_or(StorageAnchorLoc::Unknown, |(_, l)| l);
-        let storage_proofs = self.storage_proofs_v2(account, acct_row, acct_loc, slots)?;
-
-        Ok(AccountProofV2 {
-            account,
-            state: acct_row.map(|r| r.account),
-            account_proof,
-            storage_proofs,
+        Ok(match upper {
+            Some(upper) => upper.prove(&state_split_chain, &acct_path, &bucket_entries),
+            None => build_mpt_proof_with_level3_and_split_chain(
+                level3,
+                &state_split_chain,
+                &acct_path,
+                &bucket_entries,
+            ),
         })
     }
 
@@ -10048,7 +10092,6 @@ impl ReadSnapshot {
         }
         Ok(proofs)
     }
-
 
     fn account_row(&self, a: AccountHash) -> Result<Option<FlatAccountRow>> {
         match self.lookup_account_fast(a) {

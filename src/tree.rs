@@ -12,8 +12,8 @@ use crate::io::{IoError, PageStore};
 use crate::key::{AccountHash, DbKey, H256, KeyTag};
 use crate::leaf_dir::{DeltaLeafSpan, PublishedLeafDir};
 use crate::page::{
-    AlignedPage, FanOutPage, FanOutPageView, KvPageView, PAGE_SIZE, PageError, PageId, PageKind,
-    PageRef, ParsedBranch, SingleAccountChild, anchor_has_staging_refs,
+    AlignedPage, FanOutPage, FanOutPageView, KvPageView, LeafLookup, PAGE_SIZE, PageError, PageId,
+    PageKind, PageRef, ParsedBranch, SingleAccountChild, anchor_has_staging_refs,
     encode_branch_page_for_format, encode_data_page_for_format_cow, encode_data_page_with_flags,
     encoded_branch_page_bytes_for_format, encoded_data_page_bytes_with_flags, fanout_bucket_bounds,
     fanout_bucket_for_key, is_columnar_storage_eligible, materialize_offpage_staging_anchor,
@@ -1302,21 +1302,17 @@ fn probe_lidx_leaf_view<R, F: FnOnce(Option<&[u8]>) -> R>(
     if !is_valid_lidx_leaf_view(view, expected_ref, snapshot_gen, 1) {
         return LidxLeafProbe::Fallback;
     }
-    let found = view.get_with(key, |opt| {
-        opt.map(|bytes| {
-            let f = on_leaf.take().expect("lidx leaf callback invoked once");
-            f(Some(bytes))
-        })
-    });
-    if let Some(res) = found {
-        return LidxLeafProbe::Resolved(res);
-    }
-    let n = view.len();
-    if n >= 2 && view.key_at(0) < *key && *key < view.key_at(n - 1) {
+    match view.lookup_lidx_with(key, |bytes| {
         let f = on_leaf.take().expect("lidx leaf callback invoked once");
-        return LidxLeafProbe::Resolved(f(None));
+        f(Some(bytes))
+    }) {
+        LeafLookup::Found(res) => LidxLeafProbe::Resolved(res),
+        LeafLookup::InteriorMiss => {
+            let f = on_leaf.take().expect("lidx leaf callback invoked once");
+            LidxLeafProbe::Resolved(f(None))
+        }
+        LeafLookup::BoundaryMiss => LidxLeafProbe::Fallback,
     }
-    LidxLeafProbe::Fallback
 }
 
 /// CoW Live-Leaf verifier for whole-leaf visitors (`first_key <= key <= last_key`).
@@ -1329,8 +1325,8 @@ fn probe_lidx_whole_leaf_view<R, F: FnOnce(Option<&KvPageView<'_>>) -> R>(
     on_leaf: &mut Option<F>,
 ) -> LidxLeafProbe<R> {
     if is_valid_lidx_leaf_view(view, expected_ref, snapshot_gen, 1)
-        && view.key_at(0) <= *key
-        && *key <= view.key_at(view.len() - 1)
+        && view.cmp_key_at(0, key) != std::cmp::Ordering::Greater
+        && view.cmp_key_at(view.len() - 1, key) != std::cmp::Ordering::Less
     {
         let f = on_leaf.take().expect("lidx leaf visitor invoked once");
         LidxLeafProbe::Resolved(f(Some(view)))
@@ -9588,15 +9584,28 @@ fn verify_lidx_key_leaf_item(
     };
     let is_leaf = view.is_leaf();
     if is_valid_lidx_leaf_view(&view, expected_ref, snapshot_gen, 1) {
-        let first = view.key_at(0);
-        let last = view.key_at(view.len() - 1);
-        for (pos, k) in items {
-            if first <= k && k <= last {
-                out.resolved.push((pos, expected_ref));
+        if items.len() == 1 {
+            let (pos, k) = &items[0];
+            if view.cmp_key_at(0, k) != std::cmp::Ordering::Greater
+                && view.cmp_key_at(view.len() - 1, k) != std::cmp::Ordering::Less
+            {
+                out.resolved.push((*pos, expected_ref));
                 out.hits += 1;
             } else {
-                out.fallback_positions.push(pos);
+                out.fallback_positions.push(*pos);
                 out.fallbacks += 1;
+            }
+        } else {
+            let first = view.key_at(0);
+            let last = view.key_at(view.len() - 1);
+            for (pos, k) in items {
+                if first <= k && k <= last {
+                    out.resolved.push((pos, expected_ref));
+                    out.hits += 1;
+                } else {
+                    out.fallback_positions.push(pos);
+                    out.fallbacks += 1;
+                }
             }
         }
     } else {
@@ -9740,14 +9749,26 @@ pub(crate) fn probe_ranges_hybrid_lidx_slice(
                     }
                     return;
                 }
-                let first = view.key_at(0);
-                let last = view.key_at(view.len() - 1);
-                for item in group {
-                    if first < item.2 && item.3 < last {
+                if group.len() == 1 {
+                    let item = &group[0];
+                    if view.cmp_key_at(0, &item.2) == std::cmp::Ordering::Less
+                        && view.cmp_key_at(view.len() - 1, &item.3) == std::cmp::Ordering::Greater
+                    {
                         hits += 1;
                     } else {
                         fallback_indices.push(item.1);
                         fallbacks += 1;
+                    }
+                } else {
+                    let first = view.key_at(0);
+                    let last = view.key_at(view.len() - 1);
+                    for item in group {
+                        if first < item.2 && item.3 < last {
+                            hits += 1;
+                        } else {
+                            fallback_indices.push(item.1);
+                            fallbacks += 1;
+                        }
                     }
                 }
             });

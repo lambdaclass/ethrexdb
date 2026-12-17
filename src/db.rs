@@ -30203,7 +30203,7 @@ fn build_v2_inline_merkle_overlay(
                     }
                     let cached = prior(nib);
                     cached.is_some_and(|h| h.sorted_sub_muts == item.sorted_muts)
-                        || plan.d2(&inline[nib], &item.sorted_muts, cached.is_some()).is_some()
+                        || plan.d2(&inline[nib], &item.sorted_muts, cached).is_some()
                 });
                 #[cfg(feature = "soundness-test-hooks")]
                 let split = split && storage_limit != Some(soundness::StorageLimit::Whole);
@@ -30257,7 +30257,7 @@ fn build_v2_inline_merkle_overlay(
                         let prefetch_deep = children[nib].is_split()
                             && !children[nib].is_colocated_split()
                             && (!v4_preloaded || do_leaf_prefetch);
-                        if let Some(inline) = plan.d2(&children[nib], sub, cached.is_some()) {
+                        if let Some(inline) = plan.d2(&children[nib], sub, cached) {
                             let mut d2 = Box::new(inline.clone());
                             let hits = cached.map_or(0, |h| {
                                 plan.reuse(h, sub, &mut d2, &mut hit_anchors)

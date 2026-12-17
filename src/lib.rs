@@ -32,16 +32,18 @@ pub use bulk::{
     SHARD_RANGES_256,
 };
 pub use cache::{
-    CacheStats, PageFramePool, PageFramePoolStats, S3FifoPageCache, UpperTreePinSnapshot,
+    CacheStats, HotPageHintSnapshot, PageFramePool, PageFramePoolStats, S3FifoPageCache,
+    UpperTreePinSnapshot,
 };
 pub use code_slab::{CodeScrubReport, CodeSlab, CodeSlabStats};
 pub use codec::{AccountState, CodecError, NodeKind, NodeValue, StorageAnchorLoc};
 pub use db::{
     AccountStorageDelta, At, Batch, BranchError, BranchLimits, BulkFlatAccount, Config, Database,
-    DbError, Durable, FlatBlockUpdate, MigrateReport, Mithril, MithrilBlock, MithrilStats,
-    PrewarmStats, ReadSnapshot, Result, ScrubRangeReport, ScrubReport, SnapshotReport, StateBranch,
-    V2BlockCommitSession, V2CommitReceipt, V2SessionPrefetchHandle, V2SessionTelemetry,
-    V6ShardedBulkSession, Visible, WarmBatchReport,
+    DbError, Durable, FlatBlockUpdate, MAX_HOT_PAGES_HINT_ENTRIES, MigrateReport, Mithril,
+    MithrilBlock, MithrilStats, PrewarmStats, ReadSnapshot, Result, ScrubRangeReport, ScrubReport,
+    SnapshotReport, StateBranch, V2BlockCommitSession, V2CommitReceipt, V2SessionPrefetchHandle,
+    V2SessionTelemetry, V6ShardedBulkSession, Visible, WarmBatchReport, WarmStats,
+    default_hot_pages_path,
 };
 pub use diff::{DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key};
 pub use ethrex_adapter::{

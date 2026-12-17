@@ -267,6 +267,114 @@ pub struct PrewarmStats {
     pub cancelled: bool,
 }
 
+/// Telemetry returned by [`Database::warm_cache_from_hints`] and
+/// [`Database::warm_cache_from_hints_with_yield`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WarmStats {
+    /// Total hint entries recorded in the validated sidecar header.
+    pub hints_total: usize,
+    /// Pages successfully read, CRC32C/header/layout-validated, and admitted into `S3FifoPageCache`.
+    pub pages_admitted: usize,
+    /// Pages already resident in `S3FifoPageCache` (skipped with zero disk I/O).
+    pub pages_already_cached: usize,
+    /// Pages skipped due to stale `birth_generation`, out-of-range `page_id`, corrupt CRC/layout,
+    /// or full cache shard.
+    pub pages_skipped: usize,
+    /// True if warming stopped early due to `cancel`, shutdown, yield cancellation, or `max_bytes`.
+    pub stopped_early: bool,
+}
+
+const HOT_PAGES_MAGIC: [u8; 8] = *b"EDBHOT01";
+const HOT_PAGES_VERSION: u32 = 1;
+const HOT_PAGES_HEADER_LEN: usize = 72;
+const HOT_PAGES_ENTRY_LEN: usize = 16;
+/// Hard safety cap on hint entries per sidecar (`8M` entries = `128 MiB` file, covering `32+ GiB`
+/// page caches while bounding sidecar load allocation).
+pub const MAX_HOT_PAGES_HINT_ENTRIES: usize = 8 * 1024 * 1024;
+
+/// Default sidecar path for hot-page cache rehydration hints (`<db_path>.hotpages`).
+pub fn default_hot_pages_path(db_path: &Path) -> PathBuf {
+    let mut os = std::ffi::OsString::from(db_path.as_os_str());
+    os.push(".hotpages");
+    PathBuf::from(os)
+}
+
+#[cfg(unix)]
+fn validate_hot_pages_target_in_dir(
+    dir_fd: &rustix::fd::OwnedFd,
+    file_name: &std::ffi::OsStr,
+    live_file_id: Option<(u64, u64)>,
+) -> std::io::Result<bool> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+    use std::io::Read;
+
+    match statat(dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => {
+            if FileType::from_raw_mode(st.st_mode) == FileType::Symlink {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "hot-pages hint destination must not be a symlink",
+                ));
+            }
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "hot-pages hint destination must be a regular file",
+                ));
+            }
+            #[allow(clippy::unnecessary_cast)]
+            let target_dev = st.st_dev as u64;
+            #[allow(clippy::unnecessary_cast)]
+            let target_ino = st.st_ino as u64;
+            if let Some((db_dev, db_ino)) = live_file_id {
+                if target_dev == db_dev && target_ino == db_ino {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "hot-pages hint path aliases backing database file",
+                    ));
+                }
+            } else {
+                // Backing file identity is unavailable (e.g., custom/wrapped store): refuse to
+                // overwrite any existing file that does not already carry `HOT_PAGES_MAGIC`!
+                let fd = openat(
+                    dir_fd,
+                    file_name,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(std::io::Error::from)?;
+                let mut f = std::fs::File::from(fd);
+                let mut magic = [0u8; 8];
+                if f.read_exact(&mut magic).is_err() || magic != HOT_PAGES_MAGIC {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to overwrite non-hotpages file without backing DB identity",
+                    ));
+                }
+            }
+            Ok(true)
+        }
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(errno) => Err(std::io::Error::from(errno)),
+    }
+}
+
+#[cfg(not(unix))]
+fn path_aliases_backing_db(path: &Path, db_path: Option<&Path>) -> bool {
+    let Some(db_path) = db_path else {
+        return false;
+    };
+    if path == db_path {
+        return true;
+    }
+    if let (Ok(c_dst), Ok(c_db)) = (std::fs::canonicalize(path), std::fs::canonicalize(db_path))
+        && c_dst == c_db
+    {
+        return true;
+    }
+    false
+}
+
 /// Summary returned by [`Database::migrate_to_v5`] after streaming a Format v2/v3/v4/v5 DB into a
 /// fresh compressed Format v5 (`DataV5`) file with bit-identical canonical `state_root`.
 #[derive(Clone, Debug, PartialEq)]
@@ -9970,6 +10078,579 @@ impl Database {
             stats.cancelled = true;
         }
         stats
+    }
+
+    /// Persist up to `max_pages` resident hot-page `(page_id, birth_generation)` hints from
+    /// `S3FifoPageCache` to `path` via directory-descriptor-anchored atomic temp-file +
+    /// `sync_data` + `renameat` + `fsync(dir_fd)` with header & payload CRC32C checksums and
+    /// `db_uuid` binding.
+    ///
+    /// Rejects destinations aliasing the live backing database file (by live open-fd `(dev, ino)`
+    /// on Unix, and refusing to overwrite existing non-hotpages files when backing identity is
+    /// unavailable). Returns `Ok(0)` without modifying any existing file if the cache has no
+    /// resident pages or `max_pages == 0`.
+    pub fn save_hot_page_hints(&self, path: &Path, max_pages: usize) -> Result<usize> {
+        use std::io::{BufWriter, Write};
+
+        let file_name = path.file_name().ok_or_else(|| {
+            DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "hot-pages hint path missing file name",
+            )))
+        })?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        #[cfg(unix)]
+        let (dir_fd, initial_existed) = {
+            use rustix::fs::{Mode, OFlags, open};
+            let fd = open(
+                parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| DbError::Io(IoError::from(std::io::Error::from(e))))?;
+            let existed = validate_hot_pages_target_in_dir(
+                &fd,
+                file_name,
+                self.inner.store.backing_file_id(),
+            )
+            .map_err(|e| DbError::Io(IoError::from(e)))?;
+            (fd, existed)
+        };
+        #[cfg(not(unix))]
+        if path_aliases_backing_db(path, self.inner.store.backing_path()) {
+            return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "hot-pages hint path aliases backing database file",
+            ))));
+        }
+
+        let clamped_max = max_pages.min(MAX_HOT_PAGES_HINT_ENTRIES);
+        if clamped_max == 0 || self.inner.cache.capacity_frames() == 0 {
+            return Ok(0);
+        }
+        let hints = self
+            .inner
+            .cache
+            .collect_hot_page_hints(self.inner.store.instance_id(), clamped_max);
+        let total = hints.total_len();
+        if total == 0 {
+            return Ok(0);
+        }
+
+        let tiers: [&[(PageId, u64)]; 4] = [
+            &hints.pinned_upper,
+            &hints.pinned_leaves,
+            &hints.main,
+            &hints.small,
+        ];
+        let mut payload_crc = 0u32;
+        for tier in tiers {
+            for &(pid, birth_gen) in tier {
+                let mut rec = [0u8; HOT_PAGES_ENTRY_LEN];
+                rec[0..8].copy_from_slice(&pid.to_le_bytes());
+                rec[8..16].copy_from_slice(&birth_gen.to_le_bytes());
+                payload_crc = crc32c::crc32c_append(payload_crc, &rec);
+            }
+        }
+
+        let mut hdr = [0u8; HOT_PAGES_HEADER_LEN];
+        hdr[0..8].copy_from_slice(&HOT_PAGES_MAGIC);
+        hdr[8..12].copy_from_slice(&HOT_PAGES_VERSION.to_le_bytes());
+        hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+        hdr[16..32].copy_from_slice(&self.inner.db_uuid);
+        hdr[32..40].copy_from_slice(&(hints.pinned_upper.len() as u64).to_le_bytes());
+        hdr[40..48].copy_from_slice(&(hints.pinned_leaves.len() as u64).to_le_bytes());
+        hdr[48..56].copy_from_slice(&(hints.main.len() as u64).to_le_bytes());
+        hdr[56..64].copy_from_slice(&(hints.small.len() as u64).to_le_bytes());
+        hdr[64..68].copy_from_slice(&payload_crc.to_le_bytes());
+        let header_crc = crc32c::crc32c(&hdr[..68]);
+        hdr[68..72].copy_from_slice(&header_crc.to_le_bytes());
+
+        let file_name_str = file_name.to_str().unwrap_or("ethrexdb.hotpages");
+        let tmp_name = format!(".{file_name_str}.tmp.{}", uuid::Uuid::new_v4());
+
+        let write_payload = |file: std::fs::File| -> std::io::Result<()> {
+            let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+            writer.write_all(&hdr)?;
+            for tier in tiers {
+                for &(pid, birth_gen) in tier {
+                    let mut rec = [0u8; HOT_PAGES_ENTRY_LEN];
+                    rec[0..8].copy_from_slice(&pid.to_le_bytes());
+                    rec[8..16].copy_from_slice(&birth_gen.to_le_bytes());
+                    writer.write_all(&rec)?;
+                }
+            }
+            writer.flush()?;
+            let file = writer.into_inner().map_err(|e| e.into_error())?;
+            file.sync_data()?;
+            Ok(())
+        };
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, renameat, unlinkat};
+            let tmp_fd = openat(
+                &dir_fd,
+                &tmp_name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .map_err(|e| DbError::Io(IoError::from(std::io::Error::from(e))))?;
+            let tmp_file = std::fs::File::from(tmp_fd);
+            if let Err(err) = write_payload(tmp_file) {
+                let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+                return Err(DbError::Io(IoError::from(err)));
+            }
+            // Re-validate the exact target slot inside `dir_fd` right before publication!
+            let target_existed = match validate_hot_pages_target_in_dir(
+                &dir_fd,
+                file_name,
+                self.inner.store.backing_file_id(),
+            ) {
+                Ok(existed) => existed,
+                Err(err) => {
+                    let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+                    return Err(DbError::Io(IoError::from(err)));
+                }
+            };
+            let must_not_replace = !initial_existed || !target_existed;
+            let pub_res = if must_not_replace {
+                #[cfg(target_os = "linux")]
+                let res = match rustix::fs::renameat_with(
+                    &dir_fd,
+                    &tmp_name,
+                    &dir_fd,
+                    file_name,
+                    rustix::fs::RenameFlags::NOREPLACE,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(errno)
+                        if errno == rustix::io::Errno::INVAL
+                            || errno == rustix::io::Errno::NOSYS
+                            || errno == rustix::io::Errno::OPNOTSUPP =>
+                    {
+                        rustix::fs::linkat(
+                            &dir_fd,
+                            &tmp_name,
+                            &dir_fd,
+                            file_name,
+                            AtFlags::empty(),
+                        )
+                        .map(|()| {
+                            let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+                        })
+                    }
+                    Err(errno) => Err(errno),
+                };
+                #[cfg(not(target_os = "linux"))]
+                let res = rustix::fs::linkat(
+                    &dir_fd,
+                    &tmp_name,
+                    &dir_fd,
+                    file_name,
+                    AtFlags::empty(),
+                )
+                .map(|()| {
+                    let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+                });
+                res
+            } else {
+                renameat(&dir_fd, &tmp_name, &dir_fd, file_name)
+            };
+            if let Err(err) = pub_res {
+                let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+                return Err(DbError::Io(IoError::from(std::io::Error::from(err))));
+            }
+            fsync(&dir_fd).map_err(|e| DbError::Io(IoError::from(std::io::Error::from(e))))?;
+            Ok(total)
+        }
+        #[cfg(not(unix))]
+        {
+            let tmp_path = parent.join(&tmp_name);
+            let tmp_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| DbError::Io(IoError::from(e)))?;
+            if let Err(err) = write_payload(tmp_file) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(DbError::Io(IoError::from(err)));
+            }
+            if let Err(err) = std::fs::rename(&tmp_path, path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(DbError::Io(IoError::from(err)));
+            }
+            crate::io::posix::sync_parent_dir(path)?;
+            Ok(total)
+        }
+    }
+
+    /// Rehydrate `S3FifoPageCache` from a persisted hot-page hint sidecar created by
+    /// [`Self::save_hot_page_hints`], stopping cleanly when `cancel` is set, the database closes,
+    /// or `max_bytes` have been admitted.
+    ///
+    /// Every page read from disk undergoes full fail-closed `FanOutPageView::decode` /
+    /// `KvPageView::decode` verification (CRC32C + exact `PageRef { id, birth_generation }` +
+    /// `birth_generation <= disk.generation` + structural bounds); stale, recycled, out-of-range,
+    /// or invalid pages are silently skipped. Never evicts already-resident live cache frames.
+    pub fn warm_cache_from_hints(
+        &self,
+        path: &Path,
+        max_bytes: usize,
+        cancel: &AtomicBool,
+    ) -> Result<WarmStats> {
+        self.warm_cache_from_hints_with_yield(path, max_bytes, cancel, || true)
+    }
+
+    /// Variant of [`Self::warm_cache_from_hints`] invoking `on_batch_yield()` before each 128-page
+    /// (`512 KiB`) I/O batch so callers can cooperatively pause during foreground `engine_newPayload`
+    /// execution (returning `true` to continue or `false` to cancel early).
+    pub fn warm_cache_from_hints_with_yield<F>(
+        &self,
+        path: &Path,
+        max_bytes: usize,
+        cancel: &AtomicBool,
+        mut on_batch_yield: F,
+    ) -> Result<WarmStats>
+    where
+        F: FnMut() -> bool,
+    {
+        use std::io::Read;
+
+        let cache_cap_frames = self.inner.cache.capacity_frames();
+        let max_admit_pages = (max_bytes / PAGE_SIZE).min(cache_cap_frames);
+        if max_admit_pages == 0 {
+            return Ok(WarmStats::default());
+        }
+        if cancel.load(Ordering::Acquire) || self.inner.tip_index_closed.load(Ordering::Acquire) {
+            return Ok(WarmStats {
+                stopped_early: true,
+                ..Default::default()
+            });
+        }
+
+        let mut file = {
+            #[cfg(unix)]
+            {
+                use rustix::fs::{Mode, OFlags, open};
+                match open(
+                    path,
+                    OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => std::fs::File::from(fd),
+                    Err(rustix::io::Errno::NOENT) => return Ok(WarmStats::default()),
+                    Err(e) => return Err(DbError::Io(IoError::from(std::io::Error::from(e)))),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                match std::fs::File::open(path) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(WarmStats::default());
+                    }
+                    Err(e) => return Err(DbError::Io(IoError::from(e))),
+                }
+            }
+        };
+
+        let invalid_data = |msg: &'static str| {
+            DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                msg,
+            )))
+        };
+
+        let meta = file
+            .metadata()
+            .map_err(|e| DbError::Io(IoError::from(e)))?;
+        if !meta.file_type().is_file() {
+            return Err(invalid_data("hot-pages hint path is not a regular file"));
+        }
+        let file_len = meta.len();
+        let max_file_bytes = (HOT_PAGES_HEADER_LEN as u64)
+            + (MAX_HOT_PAGES_HINT_ENTRIES as u64) * (HOT_PAGES_ENTRY_LEN as u64);
+        if file_len < HOT_PAGES_HEADER_LEN as u64 || file_len > max_file_bytes {
+            return Err(invalid_data("invalid hot-pages hint file length"));
+        }
+
+        let mut hdr = [0u8; HOT_PAGES_HEADER_LEN];
+        file.read_exact(&mut hdr)
+            .map_err(|e| DbError::Io(IoError::from(e)))?;
+        if hdr[0..8] != HOT_PAGES_MAGIC {
+            return Err(invalid_data("invalid hot-pages hint magic"));
+        }
+        let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let flags = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+        if version != HOT_PAGES_VERSION || flags != 0 {
+            return Err(invalid_data("unsupported hot-pages hint version or flags"));
+        }
+        let expected_hdr_crc = u32::from_le_bytes(hdr[68..72].try_into().unwrap());
+        if crc32c::crc32c(&hdr[..68]) != expected_hdr_crc {
+            return Err(invalid_data("hot-pages hint header CRC32C mismatch"));
+        }
+
+        let file_uuid: [u8; 16] = hdr[16..32].try_into().unwrap();
+        if file_uuid != self.inner.db_uuid {
+            // Hints belong to a different database instance: ignore cleanly with zero disk I/O.
+            return Ok(WarmStats::default());
+        }
+
+        let pinned_upper_count = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
+        let pinned_leaf_count = u64::from_le_bytes(hdr[40..48].try_into().unwrap());
+        let main_count = u64::from_le_bytes(hdr[48..56].try_into().unwrap());
+        let small_count = u64::from_le_bytes(hdr[56..64].try_into().unwrap());
+        let expected_payload_crc = u32::from_le_bytes(hdr[64..68].try_into().unwrap());
+
+        let total_entries_u64 = pinned_upper_count
+            .checked_add(pinned_leaf_count)
+            .and_then(|v| v.checked_add(main_count))
+            .and_then(|v| v.checked_add(small_count))
+            .ok_or_else(|| invalid_data("hot-pages hint entry count overflow"))?;
+        if total_entries_u64 > MAX_HOT_PAGES_HINT_ENTRIES as u64 {
+            return Err(invalid_data("hot-pages hint entry count exceeds cap"));
+        }
+        let expected_payload_bytes = total_entries_u64
+            .checked_mul(HOT_PAGES_ENTRY_LEN as u64)
+            .ok_or_else(|| invalid_data("hot-pages hint payload size overflow"))?;
+        if (HOT_PAGES_HEADER_LEN as u64) + expected_payload_bytes != file_len {
+            return Err(invalid_data("hot-pages hint file length mismatch"));
+        }
+
+        let total_entries = total_entries_u64 as usize;
+        let mut stats = WarmStats {
+            hints_total: total_entries,
+            ..Default::default()
+        };
+        if total_entries == 0 {
+            if crc32c::crc32c(&[]) != expected_payload_crc {
+                return Err(invalid_data("hot-pages hint payload CRC32C mismatch"));
+            }
+            return Ok(stats);
+        }
+
+        let mut payload = vec![0u8; expected_payload_bytes as usize];
+        file.read_exact(&mut payload)
+            .map_err(|e| DbError::Io(IoError::from(e)))?;
+        if crc32c::crc32c(&payload) != expected_payload_crc {
+            return Err(invalid_data("hot-pages hint payload CRC32C mismatch"));
+        }
+
+        let (records, _) = payload.as_chunks::<HOT_PAGES_ENTRY_LEN>();
+        let c0 = pinned_upper_count as usize;
+        let c1 = c0 + pinned_leaf_count as usize;
+        let c2 = c1 + main_count as usize;
+        let tier_specs: [(&[[u8; HOT_PAGES_ENTRY_LEN]], bool, bool, bool); 4] = [
+            (&records[..c0], false, false, true),
+            (&records[c0..c1], true, false, false),
+            (&records[c1..c2], false, true, false),
+            (&records[c2..], false, false, false),
+        ];
+
+        const WARM_BATCH_PAGES: usize = 128;
+        let instance_id = self.inner.store.instance_id();
+        let frame_pool = self.inner.cache.frame_pool();
+        let mut admitted_upper_l2 = false;
+        let mut batch_hints: Vec<(PageId, u64)> = Vec::with_capacity(WARM_BATCH_PAGES);
+        let mut batch_seen: HashSet<(PageId, u64), FastBuildHasher> =
+            HashSet::with_capacity_and_hasher(WARM_BATCH_PAGES, FastBuildHasher);
+        let mut unique_ids: Vec<PageId> = Vec::with_capacity(WARM_BATCH_PAGES);
+
+        'tiers: for (tier_slice, tier_pinned_leaf, tier_admit_main, is_upper_tier) in tier_specs {
+            let mut offset = 0usize;
+            while offset < tier_slice.len() {
+                if stats.pages_admitted >= max_admit_pages
+                    || cancel.load(Ordering::Acquire)
+                    || self.inner.tip_index_closed.load(Ordering::Acquire)
+                {
+                    stats.stopped_early = true;
+                    break 'tiers;
+                }
+                if !on_batch_yield()
+                    || cancel.load(Ordering::Acquire)
+                    || self.inner.tip_index_closed.load(Ordering::Acquire)
+                {
+                    stats.stopped_early = true;
+                    break 'tiers;
+                }
+
+                let end = (offset + WARM_BATCH_PAGES).min(tier_slice.len());
+                let chunk = &tier_slice[offset..end];
+                offset = end;
+
+                // Capture a single consistent durable DiskVersion snapshot for BOTH `next_id`
+                // and `generation` so future-generation recycled slots can never be admitted!
+                let disk = self.inner.ring.load().disk.clone();
+                let disk_next_id = disk.next_id;
+                let disk_generation = disk.generation;
+                let file_pages = self.inner.store.len_bytes()? / PAGE_SIZE as u64;
+                let valid_id_limit = disk_next_id.min(file_pages);
+
+                batch_hints.clear();
+                batch_seen.clear();
+                for rec in chunk {
+                    let pid = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+                    let birth_gen = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+                    if pid < 2 || pid >= valid_id_limit || birth_gen > disk_generation {
+                        stats.pages_skipped += 1;
+                        continue;
+                    }
+                    let ckey = CacheKey {
+                        instance_id,
+                        page_id: pid,
+                        birth_generation: birth_gen,
+                    };
+                    match self.inner.cache.warm_probe(ckey) {
+                        crate::cache::WarmProbe::AlreadyCached => {
+                            stats.pages_already_cached += 1;
+                            continue;
+                        }
+                        crate::cache::WarmProbe::ShardFull => {
+                            stats.pages_skipped += 1;
+                            continue;
+                        }
+                        crate::cache::WarmProbe::Ready => {}
+                    }
+                    if !batch_seen.insert((pid, birth_gen)) {
+                        stats.pages_skipped += 1;
+                        continue;
+                    }
+                    batch_hints.push((pid, birth_gen));
+                }
+                if batch_hints.is_empty() {
+                    continue;
+                }
+
+                // Read unique physical `page_id`s in ascending disk offset order for NVMe/readahead
+                // locality, then validate & admit in exact original priority order!
+                unique_ids.clear();
+                unique_ids.extend(batch_hints.iter().map(|&(pid, _)| pid));
+                unique_ids.sort_unstable();
+                unique_ids.dedup();
+
+                let read_batch = self.inner.store.read_pages(&unique_ids)?;
+                if read_batch.outcomes.len() != unique_ids.len() {
+                    return Err(invalid_data("store returned mismatched read_pages batch length"));
+                }
+
+                let mut pages_by_id: HashMap<PageId, Arc<AlignedPage>, FastBuildHasher> =
+                    HashMap::with_capacity_and_hasher(unique_ids.len(), FastBuildHasher);
+                let mut first_io_err: Option<IoError> = None;
+                for (&pid, outcome) in unique_ids.iter().zip(read_batch.outcomes) {
+                    match outcome {
+                        Ok(page) => {
+                            pages_by_id.insert(pid, page);
+                        }
+                        Err(IoError::CorruptPage(_)) => {}
+                        Err(err @ IoError::UnexpectedEof { page_id, .. }) => {
+                            let cur_file_pages = self.inner.store.len_bytes()? / PAGE_SIZE as u64;
+                            if page_id < cur_file_pages && first_io_err.is_none() {
+                                first_io_err = Some(err);
+                            }
+                        }
+                        Err(err) => {
+                            if first_io_err.is_none() {
+                                first_io_err = Some(err);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_io_err {
+                    for (_, unused) in pages_by_id.drain() {
+                        frame_pool.push(unused);
+                    }
+                    return Err(DbError::Io(err));
+                }
+
+                for &(pid, birth_gen) in &batch_hints {
+                    if stats.pages_admitted >= max_admit_pages
+                        || cancel.load(Ordering::Acquire)
+                        || self.inner.tip_index_closed.load(Ordering::Acquire)
+                    {
+                        stats.stopped_early = true;
+                        for (_, unused) in pages_by_id.drain() {
+                            frame_pool.push(unused);
+                        }
+                        break 'tiers;
+                    }
+                    let Some(page_ref) = pages_by_id.get(&pid) else {
+                        stats.pages_skipped += 1;
+                        continue;
+                    };
+                    let expected_ref = PageRef::new(pid, birth_gen);
+                    let verified_level =
+                        if crate::page::page_kind_fast(page_ref) == Some(PageKind::FanOut) {
+                            match FanOutPageView::decode(
+                                page_ref,
+                                Some(expected_ref),
+                                Some(disk_next_id),
+                            ) {
+                                Ok(fv) => fv.header.tree_level,
+                                Err(_) => {
+                                    stats.pages_skipped += 1;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            match KvPageView::decode(
+                                page_ref,
+                                Some(expected_ref),
+                                None,
+                                Some(disk_next_id),
+                            ) {
+                                Ok(kv) => kv.header.tree_level,
+                                Err(_) => {
+                                    stats.pages_skipped += 1;
+                                    continue;
+                                }
+                            }
+                        };
+                    // Move the verified `Arc<AlignedPage>` out so `frame_pool` retains sole
+                    // ownership on any future eviction (no other generation can match `pid`).
+                    let page = pages_by_id.remove(&pid).expect("page present");
+                    let ckey = CacheKey {
+                        instance_id,
+                        page_id: pid,
+                        birth_generation: birth_gen,
+                    };
+                    let is_pinned_leaf = tier_pinned_leaf && verified_level == 0;
+                    let admit_main = tier_admit_main && verified_level == 0;
+                    if self.inner.cache.insert_arc_warmed(
+                        ckey,
+                        page,
+                        verified_level,
+                        is_pinned_leaf,
+                        admit_main,
+                    ) {
+                        stats.pages_admitted += 1;
+                        if verified_level >= 2 {
+                            admitted_upper_l2 = true;
+                        }
+                    } else {
+                        stats.pages_skipped += 1;
+                    }
+                }
+                for (_, unused) in pages_by_id.drain() {
+                    frame_pool.push(unused);
+                }
+            }
+
+            if is_upper_tier && admitted_upper_l2 {
+                let _ = self.inner.cache.refresh_upper_pin_snapshot();
+                admitted_upper_l2 = false;
+            }
+        }
+
+        if admitted_upper_l2 {
+            let _ = self.inner.cache.refresh_upper_pin_snapshot();
+        }
+
+        Ok(stats)
     }
 
     /// Milestone 23: Streaming Format `v2/v3/v4 -> v5` migration!
@@ -36231,5 +36912,305 @@ mod pr2_audit_regression_tests {
             elapsed_idle < std::time::Duration::from_millis(80),
             "bounded try_lock_until drain stalled past deadline: {elapsed_idle:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod hot_page_cache_rehydration_tests {
+    use super::*;
+    use crate::io::posix::PosixFileStore;
+    use crate::key::{AccountHash, SlotHash, U256, keccak256};
+
+    fn mk_acct(i: u64) -> AccountHash {
+        AccountHash(keccak256(&[&b"hp_acct"[..], &i.to_le_bytes()].concat()))
+    }
+
+    fn mk_slot(i: u64) -> SlotHash {
+        SlotHash(keccak256(&[&b"hp_slot"[..], &i.to_le_bytes()].concat()))
+    }
+
+    #[test]
+    fn hot_page_hints_save_reopen_warm_zero_disk_reads_and_fail_closed_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rehydrate.dat");
+        let hints_path = default_hot_pages_path(&db_path);
+
+        let cfg = Config {
+            cache_bytes: 8 * 1024 * 1024,
+            row_cache_bytes: 0,
+            owner_gen_cache_bytes: 0,
+            hot_subtree_cache_bytes: 0,
+            storage_row_cache_bytes: Some(0),
+            auto_checkpoint: false,
+            async_checkpoint: false,
+            ..Config::default()
+        };
+        let genesis = BlockId {
+            number: 0,
+            hash: keccak256(b"hp_genesis"),
+            state_root: EMPTY_TRIE_HASH,
+        };
+
+        // 1. Create a Format v6 DB, commit multiple blocks with accounts & storage, checkpoint to disk.
+        let store1 = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+        let db1 = Database::create_v6(store1, cfg, genesis).unwrap();
+        let mut parent = db1.head_block();
+
+        for blk in 1u64..=4 {
+            let mut accounts = Vec::new();
+            let mut storage = Vec::new();
+            for i in 0u64..40 {
+                let id = blk * 100 + i;
+                let a = mk_acct(id);
+                accounts.push((
+                    a,
+                    Some(AccountState {
+                        nonce: blk,
+                        balance: U256::from_u64(id * 1000),
+                        ..AccountState::default()
+                    }),
+                ));
+                storage.push((
+                    a,
+                    vec![
+                        (mk_slot(id), Some(U256::from_u64(id + 1))),
+                        (mk_slot(id + 10_000), Some(U256::from_u64(id + 2))),
+                    ],
+                ));
+            }
+            let receipt = db1
+                .commit_flat_v2(FlatBlockUpdate {
+                    parent,
+                    block_number: blk,
+                    block_hash: keccak256(&[b'h', blk as u8]),
+                    accounts,
+                    storage,
+                    wiped_storages: Vec::new(),
+                })
+                .unwrap();
+            parent = receipt.visible.block;
+        }
+        db1.checkpoint_through(parent.hash).unwrap();
+
+        // Read every account + slot to populate S3FifoPageCache cleanly, then save hot-page hints.
+        {
+            let snap = db1.begin_read(At::Head).unwrap();
+            for blk in 1u64..=4 {
+                for i in 0u64..40 {
+                    let id = blk * 100 + i;
+                    let a = mk_acct(id);
+                    assert!(snap.get_account_direct(a).unwrap().is_some());
+                    assert_eq!(
+                        snap.get_storage_direct(a, mk_slot(id)).unwrap(),
+                        Some(U256::from_u64(id + 1).0)
+                    );
+                }
+            }
+        }
+        // Saving over the live backing DB path must be rejected fail-closed!
+        assert!(
+            db1.save_hot_page_hints(&db_path, 4096).is_err(),
+            "save_hot_page_hints must reject paths aliasing the live database file"
+        );
+        let saved = db1.save_hot_page_hints(&hints_path, 4096).unwrap();
+        assert!(saved > 0, "expected non-empty saved hot-page hints");
+        db1.shutdown().unwrap();
+        drop(db1);
+
+        // 2. Reopen cold DB, warm from hints, and prove subsequent reads hit S3FifoPageCache with
+        //    ZERO disk I/O!
+        let store2 = Arc::new(PosixFileStore::open(&db_path).unwrap());
+        let db2 = Database::open(Arc::clone(&store2) as Arc<dyn PageStore>, cfg).unwrap();
+        let cancel = AtomicBool::new(false);
+        let warm = db2
+            .warm_cache_from_hints(&hints_path, 8 * 1024 * 1024, &cancel)
+            .unwrap();
+        assert_eq!(warm.hints_total, saved);
+        assert_eq!(warm.pages_admitted + warm.pages_already_cached, saved);
+        assert!(warm.pages_admitted > 0);
+        assert_eq!(warm.pages_skipped, 0);
+        assert!(!warm.stopped_early);
+        assert!(db2.cache_stats().resident_frames >= saved);
+
+        // Warming a second time skips every page as already cached with zero disk reads.
+        let reads_before_repeat = store2.stats().read_pages_completed;
+        let warm2 = db2
+            .warm_cache_from_hints(&hints_path, 8 * 1024 * 1024, &cancel)
+            .unwrap();
+        assert_eq!(warm2.pages_admitted, 0);
+        assert_eq!(warm2.pages_already_cached, saved);
+        assert_eq!(store2.stats().read_pages_completed, reads_before_repeat);
+
+        // Every previously touched account & storage slot must now serve with ZERO disk reads!
+        let reads_before_queries = store2.stats().read_pages_completed;
+        {
+            let snap = db2.begin_read(At::Head).unwrap();
+            for blk in 1u64..=4 {
+                for i in 0u64..40 {
+                    let id = blk * 100 + i;
+                    let a = mk_acct(id);
+                    assert_eq!(
+                        snap.get_account_direct(a).unwrap().unwrap().balance,
+                        U256::from_u64(id * 1000)
+                    );
+                    assert_eq!(
+                        snap.get_storage_direct(a, mk_slot(id)).unwrap(),
+                        Some(U256::from_u64(id + 1).0)
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            store2.stats().read_pages_completed,
+            reads_before_queries,
+            "rehydrated S3FifoPageCache must serve all warmed reads with zero disk I/O"
+        );
+
+        // 3. Cancellation & max_bytes cap stop cleanly on a cleared cache.
+        db2.clear_cache();
+        cancel.store(true, Ordering::Release);
+        let cancelled = db2
+            .warm_cache_from_hints(&hints_path, 8 * 1024 * 1024, &cancel)
+            .unwrap();
+        assert_eq!(cancelled.pages_admitted, 0);
+        assert!(cancelled.stopped_early);
+
+        cancel.store(false, Ordering::Release);
+        let yield_stopped = db2
+            .warm_cache_from_hints_with_yield(&hints_path, 8 * 1024 * 1024, &cancel, || false)
+            .unwrap();
+        assert_eq!(yield_stopped.pages_admitted, 0);
+        assert!(yield_stopped.stopped_early);
+
+        let capped = db2
+            .warm_cache_from_hints(&hints_path, 2 * PAGE_SIZE, &cancel)
+            .unwrap();
+        assert!(capped.pages_admitted <= 2);
+
+        // 4. Missing file returns Ok(default); corrupted header/payload returns Err(InvalidData).
+        let missing = db2
+            .warm_cache_from_hints(&dir.path().join("does_not_exist.hotpages"), 1024 * 1024, &cancel)
+            .unwrap();
+        assert_eq!(missing, WarmStats::default());
+
+        let mut corrupt_bytes = std::fs::read(&hints_path).unwrap();
+        let last = corrupt_bytes.len() - 1;
+        corrupt_bytes[last] ^= 0xff;
+        let corrupt_path = dir.path().join("corrupt.hotpages");
+        std::fs::write(&corrupt_path, &corrupt_bytes).unwrap();
+        assert!(
+            db2.warm_cache_from_hints(&corrupt_path, 8 * 1024 * 1024, &cancel)
+                .is_err(),
+            "payload bitflip must be rejected fail-closed"
+        );
+
+        let mut hdr_corrupt = std::fs::read(&hints_path).unwrap();
+        hdr_corrupt[40] ^= 0x01;
+        std::fs::write(&corrupt_path, &hdr_corrupt).unwrap();
+        assert!(
+            db2.warm_cache_from_hints(&corrupt_path, 8 * 1024 * 1024, &cancel)
+                .is_err(),
+            "header bitflip must be rejected fail-closed"
+        );
+
+        // Empty-payload file with invalid payload CRC must also be rejected!
+        let mut bad_empty = [0u8; HOT_PAGES_HEADER_LEN];
+        bad_empty[0..8].copy_from_slice(&HOT_PAGES_MAGIC);
+        bad_empty[8..12].copy_from_slice(&HOT_PAGES_VERSION.to_le_bytes());
+        bad_empty[16..32].copy_from_slice(&db2.inner.db_uuid);
+        bad_empty[64..68].copy_from_slice(&0xdead_beef_u32.to_le_bytes());
+        let hcrc = crc32c::crc32c(&bad_empty[..68]);
+        bad_empty[68..72].copy_from_slice(&hcrc.to_le_bytes());
+        std::fs::write(&corrupt_path, bad_empty).unwrap();
+        assert!(
+            db2.warm_cache_from_hints(&corrupt_path, 8 * 1024 * 1024, &cancel)
+                .is_err(),
+            "empty payload with invalid payload_crc32c must be rejected"
+        );
+
+        // Future birth_generation (`> disk.generation`) hint must be skipped (zero poisoning!).
+        let cur_disk_gen = db2.inner.ring.load().disk.generation;
+        let mut future_file = Vec::with_capacity(HOT_PAGES_HEADER_LEN + HOT_PAGES_ENTRY_LEN);
+        let mut f_rec = [0u8; HOT_PAGES_ENTRY_LEN];
+        f_rec[0..8].copy_from_slice(&2u64.to_le_bytes());
+        f_rec[8..16].copy_from_slice(&(cur_disk_gen + 1).to_le_bytes());
+        let mut f_hdr = [0u8; HOT_PAGES_HEADER_LEN];
+        f_hdr[0..8].copy_from_slice(&HOT_PAGES_MAGIC);
+        f_hdr[8..12].copy_from_slice(&HOT_PAGES_VERSION.to_le_bytes());
+        f_hdr[16..32].copy_from_slice(&db2.inner.db_uuid);
+        f_hdr[48..56].copy_from_slice(&1u64.to_le_bytes());
+        f_hdr[64..68].copy_from_slice(&crc32c::crc32c(&f_rec).to_le_bytes());
+        let f_hcrc = crc32c::crc32c(&f_hdr[..68]);
+        f_hdr[68..72].copy_from_slice(&f_hcrc.to_le_bytes());
+        future_file.extend_from_slice(&f_hdr);
+        future_file.extend_from_slice(&f_rec);
+        let future_path = dir.path().join("future.hotpages");
+        std::fs::write(&future_path, &future_file).unwrap();
+        db2.clear_cache();
+        let future_res = db2
+            .warm_cache_from_hints(&future_path, 8 * 1024 * 1024, &cancel)
+            .unwrap();
+        assert_eq!(future_res.pages_admitted, 0);
+        assert_eq!(future_res.pages_skipped, 1);
+
+        // 5. Different database UUID ignores hints cleanly with Ok(default) and zero admissions.
+        let other_path = dir.path().join("other.dat");
+        let other_store = Arc::new(PosixFileStore::create_new(&other_path).unwrap());
+        let other_db = Database::create_v6(other_store, cfg, genesis).unwrap();
+        let mismatch = other_db
+            .warm_cache_from_hints(&hints_path, 8 * 1024 * 1024, &cancel)
+            .unwrap();
+        assert_eq!(mismatch, WarmStats::default());
+        other_db.shutdown().unwrap();
+
+        // 6. Advance DB with mutations + checkpoint so some hinted pages get recycled/stale:
+        //    stale birth_generation hints must be skipped safely without error or cache corruption!
+        let mut p = db2.head_block();
+        for blk in 5u64..=10 {
+            let mut accounts = Vec::new();
+            for i in 0u64..40 {
+                let id = 100 + i;
+                accounts.push((
+                    mk_acct(id),
+                    Some(AccountState {
+                        nonce: blk,
+                        balance: U256::from_u64(blk * 10_000 + id),
+                        ..AccountState::default()
+                    }),
+                ));
+            }
+            let r = db2
+                .commit_flat_v2(FlatBlockUpdate {
+                    parent: p,
+                    block_number: blk,
+                    block_hash: keccak256(&[b'k', blk as u8]),
+                    accounts,
+                    storage: Vec::new(),
+                    wiped_storages: Vec::new(),
+                })
+                .unwrap();
+            p = r.visible.block;
+            db2.checkpoint_through(p.hash).unwrap();
+        }
+        db2.clear_cache();
+        let after_churn = db2
+            .warm_cache_from_hints(&hints_path, 8 * 1024 * 1024, &cancel)
+            .unwrap();
+        assert_eq!(
+            after_churn.pages_admitted + after_churn.pages_already_cached + after_churn.pages_skipped,
+            after_churn.hints_total
+        );
+        // Live reads after warming with stale hints must return exact latest state!
+        {
+            let snap = db2.begin_read(At::Head).unwrap();
+            for i in 0u64..40 {
+                let id = 100 + i;
+                assert_eq!(
+                    snap.get_account_direct(mk_acct(id)).unwrap().unwrap().nonce,
+                    10
+                );
+            }
+        }
+        db2.shutdown().unwrap();
     }
 }

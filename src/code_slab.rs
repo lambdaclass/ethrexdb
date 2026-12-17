@@ -234,9 +234,12 @@ impl SieveCodeShard {
 struct WriteState {
     file: File,
     write_offset: u64,
-    /// Set before any append starts and cleared only after a full `sync_and_save_index`, so a
-    /// failed append or save leaves the next sync to retry.
+    /// Set before any append or index save starts and cleared only after a full
+    /// `sync_and_save_index`, so a failed append or save leaves the next sync to retry.
     dirty_since_index_save: bool,
+    /// False while the data file may hold records nobody synced: after opening with a matching
+    /// `.cidx`, which older builds could save without syncing the data first.
+    data_synced_since_open: bool,
 }
 
 impl WriteState {
@@ -339,6 +342,7 @@ impl CodeSlab {
             .len();
 
         let mut recovered_from_scan = false;
+        let mut data_synced_since_open = true;
         let mut truncated_tail_bytes = 0u64;
         let mut index_saves = 0u64;
         let mut index_shards: [HashMap<H256, CodeLoc, FastBuildHasher>; CACHE_SHARDS] =
@@ -364,6 +368,7 @@ impl CodeSlab {
             validate_data_header(&mut file)?;
             if let Some(loaded) = try_load_index_file_sharded(&index_path, file_len)? {
                 index_shards = loaded;
+                data_synced_since_open = false;
             } else {
                 recovered_from_scan = true;
                 let min_committed_end = try_read_valid_cidx_data_len(&index_path)?;
@@ -408,6 +413,7 @@ impl CodeSlab {
                 file,
                 write_offset: file_len,
                 dirty_since_index_save: false,
+                data_synced_since_open,
             }),
             index,
             cache,
@@ -484,6 +490,8 @@ impl CodeSlab {
                 file,
                 write_offset: file_len,
                 dirty_since_index_save: false,
+                // A read-only slab never syncs: `sync_and_save_index` returns before reading this.
+                data_synced_since_open: true,
             }),
             index,
             cache,
@@ -999,6 +1007,7 @@ impl CodeSlab {
         ws.file
             .sync_all()
             .map_err(|e| DbError::Io(IoError::Os(e)))?;
+        ws.data_synced_since_open = true;
         let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
             idx_guards.iter().map(|g| &**g).collect();
         save_index_file_sharded(&self.index_path, ws.write_offset, &shard_refs)?;
@@ -1012,21 +1021,32 @@ impl CodeSlab {
 
     /// Fsync `ethrexdb.code` and atomically persist `<path>.cidx` so subsequent opens are instant.
     ///
-    /// Returns immediately when nothing was appended since the last successful save and the
-    /// `.cidx` file is still present: data and index are already durable and in agreement.
+    /// Skips the `.cidx` rewrite when nothing was appended since the last successful save and
+    /// the `.cidx` file is still present: data and index are already in agreement. The data
+    /// file is still synced once after opening with an existing `.cidx`.
     pub fn sync_and_save_index(&self) -> Result<()> {
         if self.read_only {
             return Ok(());
         }
         let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         if !ws.dirty_since_index_save && self.index_path.exists() {
+            if !ws.data_synced_since_open {
+                ws.file
+                    .sync_all()
+                    .map_err(|e| DbError::Io(IoError::Os(e)))?;
+                ws.data_synced_since_open = true;
+            }
             return Ok(());
         }
+        // A save that fails after its rename leaves `.cidx` present, so only the dirty flag
+        // keeps the next call off the clean path above.
+        ws.dirty_since_index_save = true;
         // The `.cidx` records `write_offset` as the data length, so the file must end there.
         ws.trim_to_write_offset()?;
         ws.file
             .sync_all()
             .map_err(|e| DbError::Io(IoError::Os(e)))?;
+        ws.data_synced_since_open = true;
         let idx_guards: Vec<_> = self
             .index
             .iter()
@@ -1915,6 +1935,7 @@ mod kani_proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     fn code(i: u32) -> (H256, Vec<u8>) {
         let mut bytes = vec![0x60u8; 300 + i as usize];
@@ -1959,5 +1980,57 @@ mod tests {
                 other => panic!("cut {cut}: expected the read error, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn failed_index_save_is_retried_even_when_the_index_exists() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ethrexdb.code");
+        let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+        let index_bytes = std::fs::read(slab.index_path()).unwrap();
+        std::fs::remove_file(slab.index_path()).unwrap();
+
+        // A directory where the temporary index goes makes the save of a clean slab fail.
+        let mut tmp = slab.index_path().as_os_str().to_os_string();
+        tmp.push(".tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(slab.sync_and_save_index().is_err());
+        assert!(slab.writer.lock().unwrap().dirty_since_index_save);
+
+        // A save can also fail after its rename made `.cidx` visible, before the directory
+        // sync. The retry must still save instead of taking the clean path.
+        std::fs::write(slab.index_path(), &index_bytes).unwrap();
+        std::fs::remove_dir(&tmp).unwrap();
+        slab.sync_and_save_index().unwrap();
+        assert_eq!(slab.stats().index_saves, 2);
+        assert!(!slab.writer.lock().unwrap().dirty_since_index_save);
+    }
+
+    #[test]
+    fn index_loaded_at_open_gets_one_data_sync() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ethrexdb.code");
+        let (h, bytes) = code(1);
+        {
+            let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+            assert!(slab.writer.lock().unwrap().data_synced_since_open);
+            slab.put(h, &bytes).unwrap();
+            slab.sync_and_save_index().unwrap();
+        }
+
+        // An older build could have saved this `.cidx` without syncing the data it covers.
+        let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+        assert!(!slab.stats().recovered_from_scan);
+        assert!(!slab.writer.lock().unwrap().data_synced_since_open);
+        slab.sync_and_save_index().unwrap();
+        assert!(slab.writer.lock().unwrap().data_synced_since_open);
+        assert_eq!(slab.stats().index_saves, 0, "a clean slab keeps its index");
+        drop(slab);
+
+        // The recovery scan syncs the data itself.
+        std::fs::remove_file(CodeSlab::index_path_for(&path)).unwrap();
+        let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+        assert!(slab.stats().recovered_from_scan);
+        assert!(slab.writer.lock().unwrap().data_synced_since_open);
     }
 }

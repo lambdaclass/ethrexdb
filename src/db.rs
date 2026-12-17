@@ -183,8 +183,8 @@ pub struct V2SessionTelemetry {
     pub spec_promoted: u64,
     /// Speculative jobs skipped because a newer tx superseded the same account/prefix sequence.
     pub spec_superseded: u64,
-    /// Elapsed time from finish entry through queue cleanup. Includes promotion,
-    /// pre-indexing and shard replies, which can overlap worker execution.
+    /// Time from preparation through queue cleanup, excluding any external
+    /// validation wait. Promotion, indexing and shard replies can overlap.
     pub cvar_us: u64,
     /// Wall-clock microseconds resolving missed parent `FlatAccountRow`s in `finish()`.
     pub parent_us: u64,

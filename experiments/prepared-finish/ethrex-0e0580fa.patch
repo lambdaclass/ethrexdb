@@ -1,0 +1,103 @@
+--- a/crates/storage/backend/ethrexdb_hybrid.rs
++++ b/crates/storage/backend/ethrexdb_hybrid.rs
+@@ -6539,7 +6539,7 @@
+         Ok(Box::new(EthrexDbV2Session {
+             fence_guard,
+             state_store: store,
+-            session,
++            session: Some(session),
+             parent,
+             block_number,
+             block_hash: H256(block_hash.0),
+@@ -6918,7 +6918,7 @@
+ struct EthrexDbV2Session<'a> {
+     fence_guard: FenceSharedGuard,
+     state_store: Arc<EthrexStateStore>,
+-    session: V2BlockCommitSession<'a>,
++    session: Option<V2BlockCommitSession<'a>>,
+     parent: BlockId,
+     block_number: u64,
+     block_hash: H256,
+@@ -6934,9 +6934,8 @@
+     batch_wave_slots: Vec<(AccountHash, SlotHash)>,
+     batch_acct_deltas: Vec<(AccountHash, Option<AccountState>)>,
+     batch_spec_jobs: Vec<V2ContractSpecJob>,
+-    /// Pre-materialized [`FlatBlockUpdate`] built in pure memory by [`Self::prepare_finish`]
+-    /// while overlapping with Core-0 post-execution validation before `v2_commit_gate`.
+-    prepared_update: Option<FlatBlockUpdate>,
++    // Staged only. Dropping the result before the gate succeeds aborts the session.
++    prepared_update: Option<Result<ethrexdb::PreparedV2Commit<'a>, StoreError>>,
+     io_mode: EthrexDbIoMode,
+     ira_cold_recommended: Arc<std::sync::atomic::AtomicBool>,
+     ira_prev_cache_misses: Arc<AtomicU64>,
+@@ -7133,31 +7132,32 @@
+         }
+         self.wave_dirty.clear();
+
++        let session = self.session.as_mut().expect("wave after preparation");
+         // 1. M20 slot-guided unified `merkle_root` + `physical_root` warming on `V2PrefetchActor`
+         //    (covers newly touched accounts AND all mutated `(acct, slot)` pairs in ONE wave!).
+         if !self.batch_accts.is_empty() || !self.batch_wave_slots.is_empty() {
+             let accts = std::mem::take(&mut self.batch_accts);
+             let slots = std::mem::take(&mut self.batch_wave_slots);
+-            self.session.prefetch_touched_with_slots_owned(accts, slots);
++            session.prefetch_touched_with_slots_owned(accts, slots);
+         }
+         // 2. Dispatch speculative D=4/D=3 state sub-bucket hashing across the 4 disjoint
+         //    M17 `V2SessionActor` shards (coalesced wave hits M17's `>= 4` batch `io_uring` path!).
+         if !self.batch_acct_deltas.is_empty() {
+             let deltas = std::mem::take(&mut self.batch_acct_deltas);
+-            self.session.submit_account_deltas_owned(deltas);
++            session.submit_account_deltas_owned(deltas);
+         }
+         // 3. Dispatch speculative per-contract storage_root (parallel D=1 nibble fanout + O(1)
+         //    untouched nibble reuse!) + D=4/D=3 state sub-bucket continuation!
+         for (acct_hash, acct_state_opt, wiped, slots) in self.batch_spec_jobs.drain(..) {
+             if let Some(acct_state) = acct_state_opt {
+-                self.session.submit_contract_update_owned(
++                session.submit_contract_update_owned(
+                     acct_hash,
+                     Some(acct_state),
+                     slots,
+                     wiped,
+                 );
+             } else {
+-                self.session
++                session
+                     .submit_contract_storage_overlap_owned(acct_hash, slots, wiped);
+             }
+         }
+@@ -7189,7 +7189,7 @@
+ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
+     fn prefetch_handle(&self) -> Option<Arc<dyn InlineMerkleV2PrefetchHandle>> {
+         Some(Arc::new(EthrexDbV2PrefetchHandle(
+-            EthrexSessionPrefetchHandle::new(self.session.prefetch_handle()),
++            EthrexSessionPrefetchHandle::new(self.session.as_ref()?.prefetch_handle()),
+         )))
+     }
+
+@@ -7293,18 +7293,17 @@
+
+     fn prepare_finish(&mut self) {
+         if self.prepared_update.is_none() {
+-            self.prepared_update = Some(self.build_flat_block_update());
++            let update = self.build_flat_block_update();
++            let session = self.session.take().expect("unprepared session");
++            self.prepared_update = Some(session.prepare_finish(update).map_err(map_db_err));
+         }
+     }
+
+     fn finish(mut self: Box<Self>) -> Result<V2CommitOutput, StoreError> {
+         self.fence_guard.verify_current()?;
+-        let update = self
+-            .prepared_update
+-            .take()
+-            .unwrap_or_else(|| self.build_flat_block_update());
+-
+-        let receipt = self.session.finish(update).map_err(map_db_err)?;
++        self.prepare_finish();
++        let prepared = self.prepared_update.take().expect("prepared session")?;
++        let receipt = prepared.finish().map_err(map_db_err)?;
+
+         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
+         let slow_points = self

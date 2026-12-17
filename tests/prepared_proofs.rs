@@ -740,15 +740,15 @@ fn bench_world() -> BenchWorld {
     let head = b.commit(accounts, vec![(contract, writes(&universe, 0))], vec![]);
     b.checkpoint(head);
     // Three overlay blocks so state anchors differ from the durable cache.
-    for round in 0..3u64 {
+    for block in 0..3u64 {
         let accounts = all
             .iter()
-            .skip(round as usize)
+            .skip(block as usize)
             .step_by(80)
-            .map(|&a| (a, Some(state(100_000 + round))))
+            .map(|&a| (a, Some(state(100_000 + block))))
             .collect();
         let slots = writes(
-            &universe[(round as usize * 100)..(round as usize * 100 + 100)],
+            &universe[(block as usize * 100)..(block as usize * 100 + 100)],
             50_000,
         );
         b.commit(accounts, vec![(contract, slots)], vec![]);

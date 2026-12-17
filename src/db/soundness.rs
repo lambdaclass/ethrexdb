@@ -34,6 +34,7 @@ struct ObserveStorage {
 
 struct StorageObserver {
     results: Arc<Mutex<SpeculativeWorkerResults>>,
+    done_lock: Arc<Mutex<()>>,
     completed: Arc<Condvar>,
 }
 
@@ -48,6 +49,7 @@ impl ActorHandler<ObserveStorage> for V2SessionActor {
         if let Some(sess) = self.active_for(msg.session_id) {
             let _ = msg.reply.send(StorageObserver {
                 results: Arc::clone(&sess.worker_results),
+                done_lock: Arc::clone(&sess.done_lock),
                 completed: Arc::clone(&sess.spec_cvar),
             });
         }
@@ -72,17 +74,23 @@ impl V2BlockCommitSession<'_> {
         let observer = rx
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("speculative session did not acknowledge ingress");
-        let guard = observer.results.lock().unwrap();
-        let (guard, _) = observer
-            .completed
-            .wait_timeout_while(
-                guard,
-                deadline.saturating_duration_since(Instant::now()),
-                |wr| !wr.results.contains_key(&owner),
-            )
-            .unwrap();
+        let mut done = observer.done_lock.lock().unwrap();
+        loop {
+            if observer.results.lock().unwrap().results.contains_key(&owner) {
+                return;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (guard, timeout) = observer.completed.wait_timeout(done, rem).unwrap();
+            done = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
         assert!(
-            guard.results.contains_key(&owner),
+            observer.results.lock().unwrap().results.contains_key(&owner),
             "missing speculative storage for {owner:?}"
         );
     }

@@ -1172,6 +1172,24 @@ impl EthrexStateStore {
         self.db.checkpoint_through(block_hash)
     }
 
+    /// See [`Database::overlay_bytes_used`].
+    #[inline]
+    pub fn overlay_bytes_used(&self) -> usize {
+        self.db.overlay_bytes_used()
+    }
+
+    /// See [`Database::overlay_budget_bytes`].
+    #[inline]
+    pub fn overlay_budget_bytes(&self) -> usize {
+        self.db.overlay_budget_bytes()
+    }
+
+    /// See [`Database::unsealed_overlay_count`].
+    #[inline]
+    pub fn unsealed_overlay_count(&self) -> usize {
+        self.db.unsealed_overlay_count()
+    }
+
     #[inline]
     pub fn rollback(&self, depth: usize) -> Result<BlockId> {
         self.db.rollback(depth)

@@ -11868,6 +11868,24 @@ impl Database {
         self.inner.ring.load().tip
     }
 
+    /// Overlays committed but not yet sealed for checkpointing.
+    pub fn unsealed_overlay_count(&self) -> usize {
+        let published = self.inner.ring.load();
+        published.tip.saturating_sub(published.rollback_floor)
+    }
+
+    /// Approximate bytes held by in-memory overlays, sealed and unsealed, that are not yet
+    /// durable. A commit fails with `RingError::OverlayBudgetExceeded` when this plus the new
+    /// block's overlay would exceed [`Self::overlay_budget_bytes`].
+    pub fn overlay_bytes_used(&self) -> usize {
+        self.inner.ring.load().active_overlay_bytes()
+    }
+
+    /// Overlay memory budget checked on every commit; `0` means unlimited.
+    pub fn overlay_budget_bytes(&self) -> usize {
+        self.inner.ring.overlay_budget_bytes()
+    }
+
     /// Observe live `(ckpt_in_flight_overlay_count, active_external_reader_snapshots)` directly
     /// from runtime state (compiled ONLY under opt-in `soundness-test-hooks` feature).
     #[cfg(feature = "soundness-test-hooks")]

@@ -625,6 +625,30 @@ const TLA_SPEC_REGISTRY: &[SpecRegistryEntry] = &[
         ],
     },
     SpecRegistryEntry {
+        module: "BlockJournalCrashAndReorg",
+        bfs_test_fn: "fn tla_exhaustive_bfs_block_journal_crash_and_reorg()",
+        refinement_test_fn: "fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec()",
+        invariants: &[
+            "PreconfirmedBlocksNeverLost",
+            "VisibleStateMatchesAckChain",
+            "PruneNeverDropsUncheckpointedBlocks",
+            "MidFileBitRotFailsClosed",
+        ],
+        properties: &[],
+        next_actions: &[
+            "CommitL2Block",
+            "CommitL2SyncFault",
+            "RollbackL2",
+            "AsyncCheckpoint",
+            "StagePruneTmp",
+            "AtomicRenamePrune",
+            "InjectMidFileBitRot",
+            "PowerCut",
+            "Recover",
+            "OperatorRestore",
+        ],
+    },
+    SpecRegistryEntry {
         module: "CodeSlabCrashRecovery",
         bfs_test_fn: "fn tla_exhaustive_bfs_code_slab_crash_recovery()",
         refinement_test_fn: "fn refinement_trace_code_slab_crash_recovery_matches_tla_spec()",
@@ -2035,4 +2059,100 @@ fn protocol_anchor_m58_delta_leaf_overlay_and_lidx_policy_lock_ordering() {
             "M58-C3 lock-order invariant (set_lidx_desired under pub_lock, apply_lidx_policy after unlock)",
         );
     }
+}
+
+#[test]
+fn protocol_anchor_block_journal_lock_taint_and_prune_ordering() {
+    let root = workspace_root();
+    let bj_src = sanitize_rust_code(
+        &std::fs::read_to_string(root.join("src/block_journal.rs")).unwrap(),
+    );
+    let adapter_src = sanitize_rust_code(
+        &std::fs::read_to_string(root.join("src/ethrex_adapter.rs")).unwrap(),
+    );
+    let spec = "BlockJournalCrashAndReorg.tla (PreconfirmedBlocksNeverLost + PruneNeverDropsUncheckpointedBlocks + MidFileBitRotFailsClosed)";
+
+    // 1. open_or_create_at_base MUST acquire exclusive flock BEFORE deleting any stale `.tmp`.
+    let open_body = extract_fn_body(
+        &bj_src,
+        "pub fn open_or_create_at_base(",
+        "src/block_journal.rs",
+    );
+    assert_ordered(
+        &open_body,
+        "lock_exclusive(&file)",
+        "remove_file(&tmp_path)",
+        "BlockJournal::open_or_create_at_base",
+        spec,
+    );
+
+    // 2. prune_through MUST lock `.tmp` BEFORE `sync_all()` BEFORE `rename()` BEFORE `sync_parent_dir()`.
+    let prune_body = extract_fn_body(&bj_src, "pub fn prune_through(", "src/block_journal.rs");
+    assert_ordered(
+        &prune_body,
+        "lock_exclusive(&tmp_file)",
+        "tmp_file.sync_all()",
+        "BlockJournal::prune_through",
+        spec,
+    );
+    assert_ordered(
+        &prune_body,
+        "tmp_file.sync_all()",
+        "std::fs::rename(",
+        "BlockJournal::prune_through",
+        spec,
+    );
+    assert_ordered(
+        &prune_body,
+        "std::fs::rename(",
+        "sync_parent_dir(",
+        "BlockJournal::prune_through",
+        spec,
+    );
+
+    // 3. Per-record CRC32C MUST be keyed with `identity.db_uuid` (calldata forgery & splice defense).
+    let crc_body = extract_fn_body(&bj_src, "fn record_crc32c(", "src/block_journal.rs");
+    find_anchor(&crc_body, "identity.db_uuid", "block_journal::record_crc32c", spec);
+
+    // 4. commit_l2_block MUST pre-validate journal continuity BEFORE mutating Database and append AFTER.
+    let commit_body = extract_fn_body(
+        &adapter_src,
+        "pub fn commit_l2_block(",
+        "src/ethrex_adapter.rs",
+    );
+    assert_ordered(
+        &commit_body,
+        "journal.validate_next_block(",
+        "self.db.commit_flat_v2(",
+        "EthrexStateStore::commit_l2_block",
+        spec,
+    );
+    assert_ordered(
+        &commit_body,
+        "self.db.commit_flat_v2(",
+        "journal.append_block(",
+        "EthrexStateStore::commit_l2_block",
+        spec,
+    );
+
+    // 5. rollback_l2_to_block MUST pre-validate journal rollback target BEFORE mutating Database.
+    let rb_body = extract_fn_body(
+        &adapter_src,
+        "pub fn rollback_l2_to_block(",
+        "src/ethrex_adapter.rs",
+    );
+    assert_ordered(
+        &rb_body,
+        "journal.validate_rollback_target(",
+        "self.db.rollback_to_block(",
+        "EthrexStateStore::rollback_l2_to_block",
+        spec,
+    );
+    assert_ordered(
+        &rb_body,
+        "self.db.rollback_to_block(",
+        "journal.record_rollback(",
+        "EthrexStateStore::rollback_l2_to_block",
+        spec,
+    );
 }

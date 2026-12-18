@@ -1,6 +1,6 @@
 # `ethrexdb` Formal TLA+ Specifications
 
-Inspired by `lambdaclass/spawned` and FoundationDB/TigerBeetle formal verification workflows, these **7 formal TLA+ specifications** model every critical crash-safety, concurrency, and coherence protocol in `ethrexdb`:
+Inspired by `lambdaclass/spawned` and FoundationDB/TigerBeetle formal verification workflows, these **8 formal TLA+ specifications** model every critical crash-safety, concurrency, and coherence protocol in `ethrexdb`:
 
 1. **[`DoubleRootAndEpochAlloc.tla`](DoubleRootAndEpochAlloc.tla)** (`DoubleRootAndEpochAlloc.cfg`)
    - Models the 4-step double-buffered `RootPage` commit (`WriteOrdinary -> SyncBarrier1 -> WriteAlternateRoot -> SyncBarrier2`), sudden power loss at any step with arbitrary unsynced writes and torn root headers, MVCC reader snapshot pins, and `EpochAllocator` quarantine/reuse.
@@ -30,10 +30,14 @@ Inspired by `lambdaclass/spawned` and FoundationDB/TigerBeetle formal verificati
    - Models 1-hop `.lidx` `LeafDirectory` + MVCC 2-level CoW `RetiredLeafSet` bitmap (`MAX_RETIRED_LEAVES` auto-detach, compaction detach, and `LeafDirIdentity` sidecar crash recovery) together with `Hot{Storage,State}BucketCache` epoch-seqlock + `PrevEpochDirtyBuckets` invalidation under `SELFDESTRUCT`+recreate wipes, live overlay wipes, reorg rollbacks, concurrent MVCC snapshots, async checkpoints, and sudden power cuts.
    - Verifies safety invariants: `LiveLeafInteriorTheorem`, `NoStaleHotBucketCacheAuth`, `LidxIdentityBindingSoundness`, `CompactionDetachesLidxSafely`, plus **temporal liveness** (`AlwaysEventuallyQuiescent`).
 
-> All **7 specifications** are synchronized with production Rust via four automated gates on every push/PR (`.github/workflows/formal-verify.yml` & `./scripts/verify_tla.sh`):
+8. **[`BlockJournalCrashAndReorg.tla`](BlockJournalCrashAndReorg.tla)** (`BlockJournalCrashAndReorg.cfg`)
+   - Models the optional L2 logical block journal (`ethrexdb.journal`, `src/block_journal.rs`) paired with asynchronous CoW checkpoints (`Database::durable_head`), competing fork reorg rollbacks, fail-closed sync-fault tainting, atomic lock-preserving `.journal.tmp -> .journal` pruning, EOF torn tails, and fail-closed mid-file bit-rot detection.
+   - Verifies safety invariants: `PreconfirmedBlocksNeverLost`, `VisibleStateMatchesAckChain`, `PruneNeverDropsUncheckpointedBlocks`, `MidFileBitRotFailsClosed`, plus **temporal liveness** (`AlwaysEventuallyRecovered`).
+
+> All **8 specifications** are synchronized with production Rust via four automated gates on every push/PR (`.github/workflows/formal-verify.yml` & `./scripts/verify_tla.sh`):
 > 1. **Un-Bypassable Model–Implementation Drift Guard** ([`tests/soundness_drift_guard.rs`](../tests/soundness_drift_guard.rs)) locking exhaustive enum/struct protocol surfaces (zero `_ =>` wildcards), bidirectional `.tla`/`.cfg`/`Next`/BFS/refinement registries, and critical-section protocol ordering anchors with zero hot-path runtime cost.
 > 2. **Exhaustive Rust BFS Safety + Temporal-Liveness Model Checkers** ([`tests/tla_model_check.rs`](../tests/tla_model_check.rs)) verifying **100% of reachable states** on every `cargo test --release`.
-> 3. **7 Dedicated Live Production Refinement-Trace Validators** ([`tests/tla_refinement_trace.rs`](../tests/tla_refinement_trace.rs)) projecting real running `Database` / `CheckpointActor` / `StorageSlotFilter` / `CodeSlab` / `LeafDirectory` / `Hot{Storage,State}BucketCache` disk & memory state onto all 7 TLA+ specs after every operation and crash.
+> 3. **8 Dedicated Live Production Refinement-Trace Validators** ([`tests/tla_refinement_trace.rs`](../tests/tla_refinement_trace.rs)) projecting real running `Database` / `CheckpointActor` / `StorageSlotFilter` / `CodeSlab` / `LeafDirectory` / `Hot{Storage,State}BucketCache` / `BlockJournal` disk & memory state onto all 8 TLA+ specs after every operation and crash.
 > 4. **Real Java TLA+ TLC (`tla2tools.jar`)** running in CI across every `specs/*.tla` + `specs/*.cfg`.
 
 ## Running TLC Model Checking
@@ -48,7 +52,8 @@ for spec in \
   FormatV4DualTreeCommit \
   StorageFilterAndWipeCoherence \
   CodeSlabCrashRecovery \
-  LeafDirAndHotBucketCoherence; do
+  LeafDirAndHotBucketCoherence \
+  BlockJournalCrashAndReorg; do
   java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC \
     -workers auto -config "specs/${spec}.cfg" "specs/${spec}.tla"
 done

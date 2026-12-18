@@ -2365,3 +2365,334 @@ fn tla_exhaustive_bfs_leaf_dir_and_hot_bucket_coherence() {
         "wipe_gen_separated_states={wipe_gen_separated_states}"
     );
 }
+
+// ============================================================================
+// Model 8: specs/BlockJournalCrashAndReorg.tla (Exact 1-to-1 Safety + Liveness)
+// ============================================================================
+
+const BJ_MAX_BLOCKS: usize = 3;
+const BJ_MAX_FORKS: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SmallSeq {
+    len: u8,
+    elems: [u8; BJ_MAX_BLOCKS],
+}
+
+impl SmallSeq {
+    const fn empty() -> Self {
+        Self {
+            len: 0,
+            elems: [0; BJ_MAX_BLOCKS],
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.elems[..self.len as usize]
+    }
+
+    fn append(mut self, v: u8) -> Self {
+        self.elems[self.len as usize] = v;
+        self.len += 1;
+        self
+    }
+
+    fn prefix(self, n: usize) -> Self {
+        let mut out = Self::empty();
+        out.len = n as u8;
+        out.elems[..n].copy_from_slice(&self.elems[..n]);
+        out
+    }
+
+    fn suffix_from(self, start: usize) -> Self {
+        let mut out = Self::empty();
+        let count = (self.len as usize).saturating_sub(start);
+        out.len = count as u8;
+        out.elems[..count].copy_from_slice(&self.elems[start..start + count]);
+        out
+    }
+
+    fn concat(mut self, other: Self) -> Self {
+        let a = self.len as usize;
+        let b = other.len as usize;
+        self.elems[a..a + b].copy_from_slice(&other.elems[..b]);
+        self.len = (a + b) as u8;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BlockJournalState {
+    db_durable: SmallSeq,
+    db_visible: SmallSeq,
+    journal_base: u8,
+    journal_entries: SmallSeq,
+    ack_chain: SmallSeq,
+    torn_tail: bool,
+    mid_file_corrupt: bool,
+    tainted: bool,
+    tmp_prune_base: i8,
+    crashed: bool,
+}
+
+impl BlockJournalState {
+    fn init() -> Self {
+        Self {
+            db_durable: SmallSeq::empty(),
+            db_visible: SmallSeq::empty(),
+            journal_base: 0,
+            journal_entries: SmallSeq::empty(),
+            ack_chain: SmallSeq::empty(),
+            torn_tail: false,
+            mid_file_corrupt: false,
+            tainted: false,
+            tmp_prune_base: -1,
+            crashed: false,
+        }
+    }
+
+    fn check_invariants(&self) {
+        let dur = self.db_durable.as_slice();
+        let vis = self.db_visible.as_slice();
+        let jent = self.journal_entries.as_slice();
+        let ack = self.ack_chain.as_slice();
+        let jbase = self.journal_base as usize;
+
+        // 1. PreconfirmedBlocksNeverLost
+        assert!(
+            dur.len() <= ack.len()
+                && dur == &ack[..dur.len()]
+                && jbase <= dur.len()
+                && jbase + jent.len() == ack.len()
+                && jent == &ack[jbase..],
+            "PreconfirmedBlocksNeverLost violated: {self:?}"
+        );
+
+        // 2. VisibleStateMatchesAckChain
+        if !self.crashed {
+            assert!(
+                vis == ack && !self.torn_tail && !self.mid_file_corrupt,
+                "VisibleStateMatchesAckChain violated: {self:?}"
+            );
+        }
+
+        // 3. PruneNeverDropsUncheckpointedBlocks
+        assert!(jbase <= dur.len());
+        if self.tmp_prune_base >= 0 {
+            let tb = self.tmp_prune_base as usize;
+            assert!(
+                tb > jbase && tb <= dur.len(),
+                "PruneNeverDropsUncheckpointedBlocks violated: {self:?}"
+            );
+        }
+
+        // 4. MidFileBitRotFailsClosed
+        if self.mid_file_corrupt {
+            assert!(
+                self.crashed && jbase + jent.len() == ack.len(),
+                "MidFileBitRotFailsClosed violated: {self:?}"
+            );
+        }
+    }
+
+    fn successors(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        let dur_len = self.db_durable.len as usize;
+        let vis_len = self.db_visible.len as usize;
+        let jbase = self.journal_base as usize;
+        let jent_len = self.journal_entries.len as usize;
+
+        // 1. CommitL2Block(fork)
+        if !self.crashed
+            && !self.tainted
+            && !self.torn_tail
+            && !self.mid_file_corrupt
+            && self.tmp_prune_base == -1
+            && vis_len < BJ_MAX_BLOCKS
+            && vis_len == jbase + jent_len
+        {
+            for f in 1..=BJ_MAX_FORKS {
+                let mut n = *self;
+                n.db_visible = n.db_visible.append(f);
+                n.journal_entries = n.journal_entries.append(f);
+                n.ack_chain = n.ack_chain.append(f);
+                out.push(n);
+            }
+        }
+
+        // 2. CommitL2SyncFault
+        if !self.crashed
+            && !self.tainted
+            && !self.torn_tail
+            && !self.mid_file_corrupt
+            && self.tmp_prune_base == -1
+            && vis_len < BJ_MAX_BLOCKS
+        {
+            let mut n = *self;
+            n.tainted = true;
+            out.push(n);
+        }
+
+        // 3. RollbackL2(depth)
+        if !self.crashed
+            && !self.tainted
+            && !self.torn_tail
+            && !self.mid_file_corrupt
+            && self.tmp_prune_base == -1
+        {
+            for d in 1..=BJ_MAX_BLOCKS {
+                if d <= vis_len - dur_len {
+                    let mut n = *self;
+                    n.db_visible = n.db_visible.prefix(vis_len - d);
+                    n.journal_entries = n.journal_entries.prefix(jent_len - d);
+                    n.ack_chain = n.ack_chain.prefix(n.ack_chain.len as usize - d);
+                    out.push(n);
+                }
+            }
+        }
+
+        // 4. AsyncCheckpoint
+        if !self.crashed && dur_len < vis_len {
+            let mut n = *self;
+            n.db_durable = n.db_visible.prefix(dur_len + 1);
+            out.push(n);
+        }
+
+        // 5. StagePruneTmp
+        if !self.crashed
+            && !self.tainted
+            && !self.torn_tail
+            && !self.mid_file_corrupt
+            && self.tmp_prune_base == -1
+            && jbase < dur_len
+        {
+            let mut n = *self;
+            n.tmp_prune_base = dur_len as i8;
+            out.push(n);
+        }
+
+        // 6. AtomicRenamePrune
+        if !self.crashed
+            && !self.tainted
+            && !self.torn_tail
+            && !self.mid_file_corrupt
+            && self.tmp_prune_base > self.journal_base as i8
+            && (self.tmp_prune_base as usize) <= dur_len
+        {
+            let tb = self.tmp_prune_base as usize;
+            let drop_n = tb - jbase;
+            let mut n = *self;
+            n.journal_base = tb as u8;
+            n.journal_entries = n.journal_entries.suffix_from(drop_n);
+            n.tmp_prune_base = -1;
+            out.push(n);
+        }
+
+        // 7. InjectMidFileBitRot
+        if !self.crashed && !self.mid_file_corrupt && jent_len >= 2 {
+            let mut n = *self;
+            n.db_visible = n.db_durable;
+            n.mid_file_corrupt = true;
+            n.tainted = false;
+            n.tmp_prune_base = -1;
+            n.crashed = true;
+            out.push(n);
+        }
+
+        // 8. PowerCut(injectTear)
+        if !self.crashed {
+            for inject_tear in [false, true] {
+                let mut n = *self;
+                n.db_visible = n.db_durable;
+                n.torn_tail = n.torn_tail || inject_tear;
+                n.tainted = false;
+                n.tmp_prune_base = -1;
+                n.crashed = true;
+                out.push(n);
+            }
+        }
+
+        // 9. Recover (normal crash recovery — strictly disabled on mid-file corruption!)
+        if self.crashed && !self.mid_file_corrupt {
+            let pending_start = dur_len - jbase;
+            let mut n = *self;
+            n.db_visible = n
+                .db_durable
+                .concat(n.journal_entries.suffix_from(pending_start));
+            n.torn_tail = false;
+            n.tainted = false;
+            n.tmp_prune_base = -1;
+            n.crashed = false;
+            out.push(n);
+        }
+
+        // 10. OperatorRestore (external recovery after fail-closed mid-file bit-rot)
+        if self.crashed && self.mid_file_corrupt {
+            let pending_start = dur_len - jbase;
+            let mut n = *self;
+            n.db_visible = n
+                .db_durable
+                .concat(n.journal_entries.suffix_from(pending_start));
+            n.torn_tail = false;
+            n.mid_file_corrupt = false;
+            n.tainted = false;
+            n.tmp_prune_base = -1;
+            n.crashed = false;
+            out.push(n);
+        }
+
+        out
+    }
+}
+
+#[test]
+fn tla_exhaustive_bfs_block_journal_crash_and_reorg() {
+    let init = BlockJournalState::init();
+    let mut visited: HashSet<BlockJournalState> = HashSet::new();
+    let mut queue: VecDeque<BlockJournalState> = VecDeque::new();
+    let mut edges: Vec<(BlockJournalState, Vec<BlockJournalState>)> = Vec::new();
+    visited.insert(init);
+    queue.push_back(init);
+
+    let mut generated: usize = 1;
+    let mut mid_rot_states = 0usize;
+    let mut torn_states = 0usize;
+    let mut pruned_states = 0usize;
+    while let Some(st) = queue.pop_front() {
+        st.check_invariants();
+        if st.mid_file_corrupt {
+            mid_rot_states += 1;
+        }
+        if st.torn_tail {
+            torn_states += 1;
+        }
+        if st.journal_base > 0 {
+            pruned_states += 1;
+        }
+        let nexts = st.successors();
+        assert!(!nexts.is_empty(), "deadlock in BlockJournalState: {st:?}");
+        generated += nexts.len();
+        for &nxt in &nexts {
+            if visited.insert(nxt) {
+                queue.push_back(nxt);
+            }
+        }
+        edges.push((st, nexts));
+    }
+
+    assert_always_eventually_good(
+        &edges,
+        |s| !s.crashed && !s.tainted && !s.torn_tail && !s.mid_file_corrupt,
+        "BlockJournalCrashAndReorg (AlwaysEventuallyRecovered)",
+    );
+    // Exact 1-to-1 generated-edge and distinct-state parity with Java TLC!
+    assert_eq!(generated, 1_398, "generated state count diverged from TLC");
+    assert_eq!(
+        visited.len(),
+        530,
+        "distinct state count diverged from TLC"
+    );
+    assert!(mid_rot_states > 0);
+    assert!(torn_states > 0);
+    assert!(pruned_states > 0);
+}

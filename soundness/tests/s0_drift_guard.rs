@@ -569,17 +569,17 @@ fn s0_all_specs_nontrivial_invariants_lock() {
         }
     }
     assert_eq!(
-        cfg_count, 10,
-        "expected exactly 10 TLC .cfg files across 8 specs"
+        cfg_count, 11,
+        "expected exactly 11 TLC .cfg files across 9 specs"
     );
     assert_eq!(
-        total_invs, 38,
-        "expected exactly 38 non-trivial safety invariant entries across 10 .cfg files"
+        total_invs, 42,
+        "expected exactly 42 non-trivial safety invariant entries across 11 .cfg files"
     );
 
-    // Exact layout-preserving locks for ALL 27 invariants & temporal properties across ALL 7
+    // Exact layout-preserving locks for ALL 31 invariants & temporal properties across ALL 8
     // legacy `specs/*.tla` modules (closing unused-LET / vacuous-tautology weakenings across
-    // 100% of all 8/8 TLA+ specs in the entire repository!).
+    // 100% of all 9/9 TLA+ specs in the entire repository!).
     let legacy_locks: &[(&str, &[(&str, &str)])] = &[
         (
             "AsyncCheckpointAndReorg",
@@ -595,6 +595,41 @@ fn s0_all_specs_nontrivial_invariants_lock() {
                 (
                     "CleanShutdownNoStrandedWork",
                     "stoppedClean => rollbackFloor = 0",
+                ),
+            ],
+        ),
+        (
+            "BlockJournalCrashAndReorg",
+            &[
+                (
+                    "PreconfirmedBlocksNeverLost",
+                    r#"
+    /\ Len(dbDurable) <= Len(ackChain)
+    /\ (\A i \in 1..Len(dbDurable) : dbDurable[i] = ackChain[i])
+    /\ journalBase <= Len(dbDurable)
+    /\ journalBase + Len(journalEntries) = Len(ackChain)
+    /\ (\A i \in 1..Len(journalEntries) : journalEntries[i] = ackChain[journalBase + i])
+"#,
+                ),
+                (
+                    "VisibleStateMatchesAckChain",
+                    r#"
+    ~crashed =>
+        /\ dbVisible = ackChain
+        /\ ~tornTail
+        /\ ~midFileCorrupt
+"#,
+                ),
+                (
+                    "PruneNeverDropsUncheckpointedBlocks",
+                    r#"
+    /\ journalBase <= Len(dbDurable)
+    /\ (tmpPruneBase >= 0 => (tmpPruneBase > journalBase /\ tmpPruneBase <= Len(dbDurable)))
+"#,
+                ),
+                (
+                    "MidFileBitRotFailsClosed",
+                    r#"midFileCorrupt => (crashed /\ journalBase + Len(journalEntries) = Len(ackChain))"#,
                 ),
             ],
         ),
@@ -1081,6 +1116,7 @@ fn s0_workspace_lockfile_and_roadmap_sync_guard() {
     for token in [
         "DoubleRootAndEpochAlloc",
         "AsyncCheckpointAndReorg",
+        "BlockJournalCrashAndReorg",
         "CompactionAndTailTruncate",
         "FormatV4DualTreeCommit",
         "StorageFilterAndWipeCoherence",
@@ -1095,8 +1131,8 @@ fn s0_workspace_lockfile_and_roadmap_sync_guard() {
         "1,072,325",
         "7,048,358",
         "1,366,229",
-        "23,274,552",
-        "4,495,528",
+        "23,275,950",
+        "4,496,058",
     ] {
         assert!(
             soundness_readme.contains(token),
@@ -1111,8 +1147,8 @@ fn s0_workspace_lockfile_and_roadmap_sync_guard() {
         "S3",
         "S4",
         "S5",
-        "23,274,552",
-        "4,495,528",
+        "23,275,950",
+        "4,496,058",
     ] {
         assert!(
             soundness_roadmap.contains(token) && docs_roadmap.contains(token),

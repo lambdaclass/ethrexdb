@@ -89,7 +89,7 @@ expected_tlc_counts() {
         StorageFilterAndWipeCoherence) echo "318833 93752" ;;
         CodeSlabCrashRecovery)         echo "1973 306" ;;
         LeafDirAndHotBucketCoherence)  echo "2620226 376546" ;;
-        BlockJournalCrashAndReorg)     echo "1398 530" ;;
+        BlockJournalCrashAndReorg)     echo "3035 889" ;;
         M58BaseDeltaReorg)             echo "8138326 1576341" ;;
         M58BaseDeltaReorgAutoSeal)     echo "5094150 1072325" ;;
         M58BaseDeltaReorgRetireCap)    echo "7048358 1366229" ;;
@@ -150,7 +150,7 @@ elif [[ -n "$JAVA_EXE" && -x "$JAVA_EXE" && -n "$TLA_JAR" && -f "$TLA_JAR" ]]; t
         TOTAL_GEN=$((TOTAL_GEN + got_gen))
         TOTAL_DIST=$((TOTAL_DIST + got_dist))
     done
-    if [[ "$CFG_COUNT" -ne 11 || "$TOTAL_GEN" -ne 23275950 || "$TOTAL_DIST" -ne 4496058 ]]; then
+    if [[ "$CFG_COUNT" -ne 11 || "$TOTAL_GEN" -ne 23277587 || "$TOTAL_DIST" -ne 4496417 ]]; then
         echo "ERROR: TLC aggregate mismatch: cfgs=$CFG_COUNT gen=$TOTAL_GEN dist=$TOTAL_DIST" >&2
         exit 1
     fi

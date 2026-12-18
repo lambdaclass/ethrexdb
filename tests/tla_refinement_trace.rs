@@ -55,9 +55,11 @@ const TLA_NEXT_ACTION_REGISTRY: &[(&str, &[&str])] = &[
     (
         "BlockJournalCrashAndReorg",
         &[
-            "CommitL2Block",
-            "CommitL2SyncFault",
-            "RollbackL2",
+            "BeginCommitL2",
+            "FinishCommitL2",
+            "AbortCommitL2SyncFault",
+            "BeginRollbackL2",
+            "FinishRollbackL2",
             "AsyncCheckpoint",
             "StagePruneTmp",
             "AtomicRenamePrune",
@@ -2319,9 +2321,11 @@ fn refinement_trace_leaf_dir_and_hot_bucket_coherence_matches_tla_spec() {
 
 /// Live Refinement Trace Validator #8 (`specs/BlockJournalCrashAndReorg.tla`):
 /// Projects REAL `EthrexStateStore` + `BlockJournal` (`ethrexdb.journal`) operations —
-/// `CommitL2Block`, `RollbackL2` (competing fork), `AsyncCheckpoint`, `StagePruneTmp` +
-/// `AtomicRenamePrune`, `PowerCut` (with EOF torn tail), `Recover` (zero data loss replay), and
-/// `InjectMidFileBitRot` (fail-closed rejection) — directly onto `BlockJournalCrashAndReorg.tla`!
+/// `BeginCommitL2`/`FinishCommitL2`, `BeginRollbackL2`/`FinishRollbackL2` (competing fork),
+/// `AsyncCheckpoint`, `StagePruneTmp`/`AtomicRenamePrune`, `PowerCut` (with EOF torn tail
+/// and Case-3 mid-commit checkpoint race), `Recover` (auto-reconciliation + zero-data-loss
+/// replay), and `InjectMidFileBitRot` (fail-closed rejection) — directly onto
+/// `BlockJournalCrashAndReorg.tla`!
 #[test]
 fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec() {
     use ethrexdb::{
@@ -2514,4 +2518,48 @@ fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec() {
         orig_len,
         "MidFileBitRotFailsClosed must NEVER truncate synced entries on mid-file corruption"
     );
+
+    // Action: BeginCommitL2 -> AsyncCheckpoint -> PowerCut(persistPending=FALSE) -> Recover (Case-3)
+    let case3_db = dir.path().join("tla_refine_case3.dat");
+    let case3_j = default_journal_path(&case3_db);
+    let mut case3_ack: Vec<(BlockId, u64)> = Vec::new();
+    {
+        let s = Arc::new(PosixFileStore::create_new(&case3_db).unwrap());
+        let db = Arc::new(Database::create_v6(s, cfg, genesis).unwrap());
+        let store = EthrexStateStore::new(db);
+        store.attach_block_journal(&case3_j).unwrap();
+        let r1 = store
+            .commit_l2_account_updates(
+                genesis,
+                1,
+                keccak256(b"l2-case3-1"),
+                &make_updates(1, 1),
+                &encode_payload(1, 1),
+            )
+            .unwrap();
+        case3_ack.push((r1.visible.block, 1));
+        assert_refinement(&store, &case3_ack, "case3_commit_1");
+        // Simulate AsyncCheckpoint promoting in-flight block 2 into `ethrexdb.dat` BEFORE
+        // `journal.append_block` synced prior to PowerCut(persistPending = FALSE).
+        store.detach_block_journal().unwrap();
+        let r2 = store
+            .apply_account_updates_v2(
+                r1.visible.block,
+                2,
+                keccak256(b"l2-case3-2"),
+                &make_updates(2, 1),
+            )
+            .unwrap();
+        store.checkpoint_through(r2.visible.block.hash).unwrap();
+        case3_ack.push((r2.visible.block, 1));
+        store.shutdown().unwrap();
+    }
+    let c3_s = Arc::new(PosixFileStore::open(&case3_db).unwrap());
+    let c3_db = Arc::new(Database::open(c3_s, cfg).unwrap());
+    let c3_store = EthrexStateStore::new(c3_db);
+    let c3_stats = c3_store.attach_block_journal(&case3_j).unwrap();
+    assert_eq!(c3_stats.base_block_number, 2);
+    assert_eq!(c3_stats.entries, 0);
+    assert_refinement(&c3_store, &case3_ack, "case3_post_recover");
+    c3_store.shutdown().unwrap();
 }

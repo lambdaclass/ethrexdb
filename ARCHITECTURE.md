@@ -76,7 +76,7 @@
 
 ## 4. Formal Verification & Un-Bypassable Model–Code Drift Guard
 
-- **8 Formal TLA+ Specifications (`specs/*.tla` — `2.995M` generated / `481,163` distinct states in CI):**
+- **8 Formal TLA+ Specifications (`specs/*.tla` — `2.997M` generated / `481,522` distinct states in CI):**
   1. `DoubleRootAndEpochAlloc.tla`
   2. `AsyncCheckpointAndReorg.tla`
   3. `CompactionAndTailTruncate.tla`

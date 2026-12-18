@@ -636,9 +636,11 @@ const TLA_SPEC_REGISTRY: &[SpecRegistryEntry] = &[
         ],
         properties: &[],
         next_actions: &[
-            "CommitL2Block",
-            "CommitL2SyncFault",
-            "RollbackL2",
+            "BeginCommitL2",
+            "FinishCommitL2",
+            "AbortCommitL2SyncFault",
+            "BeginRollbackL2",
+            "FinishRollbackL2",
             "AsyncCheckpoint",
             "StagePruneTmp",
             "AtomicRenamePrune",
@@ -2153,6 +2155,27 @@ fn protocol_anchor_block_journal_lock_taint_and_prune_ordering() {
         "self.db.rollback_to_block(",
         "journal.record_rollback(",
         "EthrexStateStore::rollback_l2_to_block",
+        spec,
+    );
+
+    // 6. attach_block_journal MUST reconcile Case-3 journals lagging durable_head BEFORE publishing handle.
+    let attach_body = extract_fn_body(
+        &adapter_src,
+        "pub fn attach_block_journal(",
+        "src/ethrex_adapter.rs",
+    );
+    assert_ordered(
+        &attach_body,
+        "BlockJournal::open_or_create_at_base(",
+        "journal.prune_through(durable)",
+        "EthrexStateStore::attach_block_journal",
+        spec,
+    );
+    assert_ordered(
+        &attach_body,
+        "journal.prune_through(durable)",
+        "self.block_journal.store(Some(journal))",
+        "EthrexStateStore::attach_block_journal",
         spec,
     );
 }

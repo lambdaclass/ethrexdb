@@ -604,20 +604,25 @@ fn s0_all_specs_nontrivial_invariants_lock() {
                 (
                     "PreconfirmedBlocksNeverLost",
                     r#"
-    /\ Len(dbDurable) <= Len(ackChain)
-    /\ (\A i \in 1..Len(dbDurable) : dbDurable[i] = ackChain[i])
-    /\ journalBase <= Len(dbDurable)
-    /\ journalBase + Len(journalEntries) = Len(ackChain)
-    /\ (\A i \in 1..Len(journalEntries) : journalEntries[i] = ackChain[journalBase + i])
+    LET safeLen == IF pendingOp = "Rollback" THEN Len(ackChain) - pendingVal ELSE Len(ackChain)
+        rec == IF journalBase + Len(journalEntries) >= Len(dbDurable)
+               THEN dbDurable \o SubSeq(journalEntries, Len(dbDurable) - journalBase + 1, Len(journalEntries))
+               ELSE dbDurable
+    IN /\ journalBase <= Len(dbDurable)
+       /\ Len(rec) >= safeLen
+       /\ (\A i \in 1..safeLen : rec[i] = ackChain[i])
+       /\ ((~crashed /\ pendingOp = "None") =>
+             /\ journalBase + Len(journalEntries) = Len(ackChain)
+             /\ (\A i \in 1..Len(journalEntries) : journalEntries[i] = ackChain[journalBase + i]))
 "#,
                 ),
                 (
                     "VisibleStateMatchesAckChain",
                     r#"
-    ~crashed =>
+    (~crashed /\ pendingOp = "None") =>
         /\ dbVisible = ackChain
         /\ ~tornTail
-        /\ ~midFileCorrupt
+        /\ corruptIdx = 0
 "#,
                 ),
                 (
@@ -629,7 +634,12 @@ fn s0_all_specs_nontrivial_invariants_lock() {
                 ),
                 (
                     "MidFileBitRotFailsClosed",
-                    r#"midFileCorrupt => (crashed /\ journalBase + Len(journalEntries) = Len(ackChain))"#,
+                    r#"
+    corruptIdx > 0 =>
+        /\ crashed
+        /\ corruptIdx < Len(journalEntries)
+        /\ journalBase + Len(journalEntries) = Len(ackChain)
+"#,
                 ),
             ],
         ),
@@ -1131,8 +1141,8 @@ fn s0_workspace_lockfile_and_roadmap_sync_guard() {
         "1,072,325",
         "7,048,358",
         "1,366,229",
-        "23,275,950",
-        "4,496,058",
+        "23,277,587",
+        "4,496,417",
     ] {
         assert!(
             soundness_readme.contains(token),
@@ -1147,8 +1157,8 @@ fn s0_workspace_lockfile_and_roadmap_sync_guard() {
         "S3",
         "S4",
         "S5",
-        "23,275,950",
-        "4,496,058",
+        "23,277,587",
+        "4,496,417",
     ] {
         assert!(
             soundness_roadmap.contains(token) && docs_roadmap.contains(token),

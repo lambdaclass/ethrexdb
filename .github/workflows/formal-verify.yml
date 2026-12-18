@@ -128,7 +128,7 @@ jobs:
               StorageFilterAndWipeCoherence) echo "318833 93752" ;;
               CodeSlabCrashRecovery)         echo "1973 306" ;;
               LeafDirAndHotBucketCoherence)  echo "2620226 376546" ;;
-              BlockJournalCrashAndReorg)     echo "1398 530" ;;
+              BlockJournalCrashAndReorg)     echo "3035 889" ;;
               M58BaseDeltaReorg)             echo "8138326 1576341" ;;
               M58BaseDeltaReorgAutoSeal)     echo "5094150 1072325" ;;
               M58BaseDeltaReorgRetireCap)    echo "7048358 1366229" ;;
@@ -166,8 +166,8 @@ jobs:
             TOTAL_DIST=$((TOTAL_DIST + got_dist))
           done
           test "$CFG_COUNT" -eq 11
-          test "$TOTAL_GEN" -eq 23275950
-          test "$TOTAL_DIST" -eq 4496058
+          test "$TOTAL_GEN" -eq 23277587
+          test "$TOTAL_DIST" -eq 4496417
       - name: Run Real Java TLC Planted-Bug Mutation Kills (Clean Baseline + 5A–5I)
         run: |
           TLA2TOOLS_JAR=/tmp/tla2tools.jar ./soundness/planted/run_planted_kills.sh --tlc-only

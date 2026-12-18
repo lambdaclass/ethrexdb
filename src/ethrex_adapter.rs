@@ -783,10 +783,25 @@ impl EthrexStateStore {
             db_uuid: self.db.db_uuid(),
             genesis_hash: self.db.genesis_hash(),
         };
-        let base_block = self.db.durable_head().block.number;
+        let durable = self.db.durable_head().block;
         let journal = Arc::new(BlockJournal::open_or_create_at_base(
-            path, identity, base_block,
+            path,
+            identity,
+            durable.number,
         )?);
+        // Reconcile Case-3 mid-commit crash window: if an async checkpoint promoted an in-flight
+        // L2 commit into `ethrexdb.dat` before `journal.append_block` synced prior to a power cut,
+        // `journal` can end strictly behind `durable.number`. Auto-pruning through `durable`
+        // verifies no fork mismatch and advances `base_block_number = durable.number` so the next
+        // L2 commit (`durable.number + 1`) never wedges with `ContinuityError`.
+        if journal
+            .head()
+            .map_or(journal.stats().base_block_number < durable.number, |h| {
+                h.number < durable.number
+            })
+        {
+            journal.prune_through(durable)?;
+        }
         let stats = journal.stats();
         self.block_journal.store(Some(journal));
         Ok(stats)

@@ -31,7 +31,7 @@ Inspired by `lambdaclass/spawned` and FoundationDB/TigerBeetle formal verificati
    - Verifies safety invariants: `LiveLeafInteriorTheorem`, `NoStaleHotBucketCacheAuth`, `LidxIdentityBindingSoundness`, `CompactionDetachesLidxSafely`, plus **temporal liveness** (`AlwaysEventuallyQuiescent`).
 
 8. **[`BlockJournalCrashAndReorg.tla`](BlockJournalCrashAndReorg.tla)** (`BlockJournalCrashAndReorg.cfg`)
-   - Models the optional L2 logical block journal (`ethrexdb.journal`, `src/block_journal.rs`) paired with asynchronous CoW checkpoints (`Database::durable_head`), competing fork reorg rollbacks, fail-closed sync-fault tainting, atomic lock-preserving `.journal.tmp -> .journal` pruning, EOF torn tails, and fail-closed mid-file bit-rot detection.
+   - Models the optional L2 logical block journal (`ethrexdb.journal`, `src/block_journal.rs`) with non-atomic two-step L2 commits (`BeginCommitL2 -> FinishCommitL2 / AbortCommitL2SyncFault`) and rollbacks (`BeginRollbackL2 -> FinishRollbackL2`), racing asynchronous CoW checkpoints (`Database::durable_head`), unsynced OS page-cache crash outcomes (`PowerCut(persistPending, injectTear)`), Case-3 attach-time auto-reconciliation, atomic lock-preserving `.journal.tmp -> .journal` pruning, EOF torn tails, and indexed fail-closed mid-file bit-rot detection.
    - Verifies safety invariants: `PreconfirmedBlocksNeverLost`, `VisibleStateMatchesAckChain`, `PruneNeverDropsUncheckpointedBlocks`, `MidFileBitRotFailsClosed`, plus **temporal liveness** (`AlwaysEventuallyRecovered`).
 
 > All **8 specifications** are synchronized with production Rust via four automated gates on every push/PR (`.github/workflows/formal-verify.yml` & `./scripts/verify_tla.sh`):

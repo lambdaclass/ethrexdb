@@ -1225,3 +1225,70 @@ fn l2_rejects_genesis_block_zero_append() {
         DbError::BlockJournal(JournalError::ContinuityError { .. })
     ));
 }
+
+#[test]
+fn l2_attach_reconciles_journal_behind_durable_head_after_mid_commit_checkpoint_crash() {
+    // Regression for Case-3 bug discovered by 2-step `BlockJournalCrashAndReorg.tla`:
+    // Suppose block 1 was committed & checkpointed to `ethrexdb.dat` (`durable_head == 1`),
+    // while `ethrexdb.journal` crashed BEFORE syncing block 1 (`base == 0, entries == []`,
+    // or `entries == [1..N-1]` while `durable_head == N`).
+    // Reattaching `attach_block_journal` MUST auto-reconcile `base_block_number = durable.number`
+    // so the sequencer can immediately commit `durable.number + 1` without wedging!
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("l2_case3.dat");
+    let genesis = genesis_block("case3");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .checkpoint_lag(0)
+        .async_checkpoint(false);
+
+    // 1. Create DB + attach journal, commit block 1 via L2 (journal=[1], durable=1).
+    let b2 = {
+        let store = create_l2_store(&db_path, cfg, genesis);
+        let r1 = store
+            .commit_l2_account_updates(
+                genesis,
+                1,
+                block_hash("case3", 1),
+                &deterministic_updates_for_payload(1, 0),
+                &encode_l2_payload(1, 0),
+            )
+            .unwrap();
+        // Detach journal BEFORE simulating block 2 getting checkpointed to DB without reaching journal!
+        store.detach_block_journal().unwrap();
+        let r2 = store
+            .apply_account_updates_v2(
+                r1.visible.block,
+                2,
+                block_hash("case3", 2),
+                &deterministic_updates_for_payload(2, 0),
+            )
+            .unwrap();
+        assert_eq!(store.database().durable_head().block.number, 2);
+        store.shutdown().unwrap();
+        r2.visible.block
+    };
+
+    // 2. Reopen DB (durable_head == 2) and attach stale journal (which only has block 1!).
+    let reopened = open_l2_store(&db_path, cfg);
+    assert_eq!(reopened.database().durable_head().block, b2);
+    let stats = reopened.block_journal_stats().unwrap();
+    assert_eq!(
+        stats.base_block_number, 2,
+        "attach_block_journal must auto-advance base_block_number to durable_head"
+    );
+    assert_eq!(stats.entries, 0);
+    assert!(reopened.pending_journal_blocks().unwrap().is_empty());
+
+    // 3. Sequencer MUST be able to commit block 3 immediately without ContinuityError!
+    let r3 = reopened
+        .commit_l2_account_updates(
+            b2,
+            3,
+            block_hash("case3", 3),
+            &deterministic_updates_for_payload(3, 0),
+            &encode_l2_payload(3, 0),
+        )
+        .expect("block 3 must commit cleanly after Case-3 auto-reconciliation");
+    assert_eq!(r3.visible.block.number, 3);
+    reopened.shutdown().unwrap();
+}

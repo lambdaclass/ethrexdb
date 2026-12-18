@@ -70,10 +70,11 @@ use crate::merkle_v2::{
     build_mpt_proof_with_level3_and_split_chain, build_mpt_proof_with_split_chain,
     combine_auth_with_dirty_children, combine_bucket_summaries_to_root, combine_children,
     combine_children_v6_colocated, combine_split_children16, combine_split_children16_batch,
-    combine_split_children16_v6_colocated, combine_state_auth_with_dirty_children,
-    compute_root_from_sorted_slots, compute_state_bucket_auth, compute_storage_bucket_auth,
-    compute_summary_from_sorted_accounts, compute_summary_from_sorted_slots,
-    prefix_from_bucket_index,
+    combine_split_children16_v6_colocated, combine_split_children16_v6_colocated_batch,
+    combine_state_auth_with_dirty_children, compute_root_from_sorted_slots,
+    compute_state_bucket_auth, compute_storage_bucket_auth,
+    compute_summaries_from_sorted_accounts_batch, compute_summary_from_sorted_accounts,
+    compute_summary_from_sorted_slots, prefix_from_bucket_index,
 };
 use crate::page::{
     AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FORMAT_MAJOR_V4, FORMAT_MAJOR_V5,
@@ -2012,7 +2013,7 @@ struct DbInner {
     /// least 2 GiB. Checkpoints, compactions, rollbacks, legacy commits and
     /// cache clears advance the epoch and reset the streak so in-flight builds
     /// cannot commit a stale sample.
-    warm_streak_state: AtomicU64,
+    warm_streak_state: Arc<AtomicU64>,
     /// Milestone 14 / 18: Optional lock-free empty-slot rejection filter (Bloom v1 or Ribbon +
     /// Live Delta v2) guarding durable `FlatStorage` lookups (~4–10 ns rejection, 0% false negatives).
     storage_filter: ArcSwap<Option<Arc<StorageSlotFilter>>>,
@@ -3752,7 +3753,7 @@ impl Database {
             row_cache,
             hot_subtree_cache,
             hot_state_cache,
-            warm_streak_state: AtomicU64::new(0),
+            warm_streak_state: Arc::new(AtomicU64::new(0)),
             storage_filter: ArcSwap::from_pointee(None),
             storage_filter_save: Mutex::new(()),
             hot_pages_save: Mutex::new(()),
@@ -8139,6 +8140,18 @@ impl Database {
             .inner
             .next_v2_session_id
             .fetch_add(1, Ordering::Relaxed);
+        // Require a slightly longer warm streak (`>= 8` consecutive warm blocks) before skipping
+        // `exec`-time session prefetching so cold replays with a brief run of small blocks never
+        // disable cold prefetch prematurely, while steady warm nodes hit 100/100 warm skips.
+        // Guard the flag with the sampled warm-streak epoch so any concurrent checkpoint,
+        // rollback, or cache clear immediately re-enables full cold prefetching mid-session!
+        const EXEC_WARM_PREF_SKIP_MIN_STREAK: u32 = 8;
+        let (warm_epoch, warm_streak) = db.inner.load_warm_streak();
+        let warm_pref_skip_guard: Option<(Arc<AtomicU64>, u64)> =
+            (should_skip_warm_leaf_prefetch(snap.cache.capacity_bytes(), warm_streak)
+                && warm_streak >= EXEC_WARM_PREF_SKIP_MIN_STREAK)
+                .then(|| (Arc::clone(&db.inner.warm_streak_state), warm_epoch));
+        let session_io_reads_start = snap.store.stats().read_pages_completed;
         let cancelled = Arc::new(AtomicBool::new(false));
         let ingress_stopped = Arc::new(AtomicBool::new(false));
         let prefetch_cancelled = Arc::new(AtomicBool::new(false));
@@ -8152,6 +8165,7 @@ impl Database {
                 snap: snap.clone(),
                 anchor_cache: Arc::clone(&anchor_cache),
                 l3_overrides: Arc::clone(&l3_overrides),
+                warm_pref_skip_guard: warm_pref_skip_guard.clone(),
                 cancelled: Arc::clone(&prefetch_cancelled),
                 ingress_stopped: Arc::clone(&ingress_stopped),
                 spec_superseded: Arc::clone(&spec_superseded),
@@ -8166,6 +8180,7 @@ impl Database {
                     snap: snap.clone(),
                     anchor_cache: Arc::clone(&anchor_cache),
                     l3_overrides: Arc::clone(&l3_overrides),
+                    warm_pref_skip_guard: warm_pref_skip_guard.clone(),
                     cancelled: Arc::clone(&cancelled),
                     ingress_stopped: Arc::clone(&ingress_stopped),
                     spec_superseded: Arc::clone(&spec_superseded),
@@ -8181,11 +8196,13 @@ impl Database {
         let prefetch_actor = prefetch_actor.clone();
         Ok(V2BlockCommitSession {
             point_start: snap.store.buffered_point_reads(),
+            session_io_reads_start,
             db,
             parent,
             block_number,
             block_hash,
             session_id,
+            warm_pref_skip_guard,
             cancelled,
             ingress_stopped,
             prefetch_cancelled,
@@ -10338,6 +10355,7 @@ impl Database {
             &l3_overrides,
             accounts,
             slots,
+            false,
             cancel,
             None,
         );
@@ -19643,6 +19661,119 @@ fn merge_preloaded_state_prefix_with_auth(
     )
 }
 
+/// Deferred-leaf sibling of [`merge_preloaded_state_prefix_with_auth`] used by
+/// [`update_state_prefixes_v6_batched`]: preserves 100% of `HotStateBucketCache` admission and
+/// O(dirty) `StateBucketAuth` fast hits, while returning `Err(sorted_accts)` for `2..=thresh`
+/// multi-account leaf buckets so the caller can batch-hash all leaves & leaf-bucket root branches
+/// across the entire mini-batch in ONE 8-way AVX-512 `keccak256_batch` wave!
+#[allow(clippy::too_many_arguments)]
+fn merge_preloaded_state_prefix_with_auth_deferred(
+    snap: &ReadSnapshot,
+    child_prefix: NibblePath,
+    preloaded_base: &[(NibblePath, AccountState)],
+    sorted_muts: &[(NibblePath, Option<AccountState>)],
+    thresh: usize,
+    max_d: usize,
+    out_anchors: &mut AnchorDeltaVec,
+) -> std::result::Result<SubtreeSummary, Vec<(NibblePath, AccountState)>> {
+    let child_depth = child_prefix.len();
+    let cache_cp = if snap.hot_state_cache.is_enabled() {
+        CompactAnchorPrefix::from_nibble_path(&child_prefix)
+    } else {
+        None
+    };
+
+    if let Some(cp) = cache_cp
+        && preloaded_base.len() >= 2
+        && preloaded_base.len() <= thresh
+    {
+        let disk_gen = snap.published.disk.generation;
+        let compact: HotStateBucketAccounts = preloaded_base
+            .iter()
+            .map(|&(p, a)| (CompactPath::from_mpt_path(p), a))
+            .collect();
+        let already_present = snap.hot_state_cache.contains(disk_gen, cp);
+        let low_fill =
+            snap.hot_state_cache.used_bytes_approx() < snap.hot_state_cache.budget_bytes() / 2;
+        if (already_present || low_fill)
+            && preloaded_base.len() >= MIN_AUTH_BUCKET_SLOTS
+            && preloaded_base.len() <= MAX_AUTH_BUCKET_SLOTS
+            && child_depth < 64
+        {
+            let auth = Arc::new(compute_state_bucket_auth(child_depth, preloaded_base));
+            if already_present {
+                let _ = snap.hot_state_cache.promote_auth(
+                    disk_gen,
+                    cp,
+                    Arc::clone(&compact),
+                    Arc::clone(&auth),
+                );
+            } else if !snap.hot_state_cache.insert_entry(
+                disk_gen,
+                cp,
+                HotStateBucketEntry {
+                    accounts: Arc::clone(&compact),
+                    auth: Some(Arc::clone(&auth)),
+                },
+            ) {
+                snap.hot_state_cache.insert(disk_gen, cp, Arc::clone(&compact));
+            }
+            let fast_summary = V2_WORKER_SCRATCH.with(|cell| {
+                let run_fast = |sc: &mut V2WorkerScratch| -> Option<SubtreeSummary> {
+                    let has_ov = collect_eff_acct_muts(snap, &child_prefix, sorted_muts, sc);
+                    let eff_muts: &[(NibblePath, Option<AccountState>)] = if has_ov {
+                        &sc.eff_acct_muts
+                    } else {
+                        sorted_muts
+                    };
+                    let res = try_update_state_bucket_with_auth(
+                        child_prefix,
+                        &compact,
+                        &auth,
+                        eff_muts,
+                        thresh,
+                        max_d,
+                    );
+                    sc.maybe_shrink();
+                    res
+                };
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    run_fast(&mut guard)
+                } else {
+                    let mut local = V2WorkerScratch::default();
+                    run_fast(&mut local)
+                }
+            });
+            if let Some(summary) = fast_summary {
+                snap.hot_state_cache.record_fast_hit();
+                return Ok(summary);
+            }
+        } else {
+            snap.hot_state_cache.insert(disk_gen, cp, compact);
+        }
+    }
+
+    merge_preloaded_state_prefix_with_scratch(
+        snap,
+        child_prefix,
+        preloaded_base,
+        sorted_muts,
+        |sorted_accts| {
+            if sorted_accts.len() > thresh && child_depth < max_d {
+                Ok(emit_adaptive_state_anchors_deltas_v6(
+                    child_prefix,
+                    sorted_accts,
+                    out_anchors,
+                ))
+            } else if (2..=64).contains(&sorted_accts.len()) {
+                Err(sorted_accts.to_vec())
+            } else {
+                Ok(compute_summary_from_sorted_accounts(sorted_accts))
+            }
+        },
+    )
+}
+
 /// Milestone 56: Unsplit multi-leaf state bucket update combining `HotStateBucketCache` with
 /// O(dirty) `StateBucketAuth` combine and low-fill / 2nd-touch promotion!
 #[allow(clippy::too_many_arguments)]
@@ -24214,6 +24345,688 @@ fn update_state_prefix_adaptive(
     }
 }
 
+struct StatePrefixBatchReq<'a> {
+    prefix: NibblePath,
+    known_summary: Option<&'a SubtreeSummary>,
+    was_colocated: bool,
+    sorted_muts: &'a [(NibblePath, Option<AccountState>)],
+}
+
+/// Wave-batched Format v6 state-trie adaptive updater: processes `K` independent state prefix
+/// updates (`2..=8`) level-by-level so ALL unsplit multi-account leaf buckets AND ALL
+/// `SplitBranch16` anchors at each depth (`D = 6, 5, 4, 3`) hash simultaneously via 8-way
+/// AVX-512 / 4-way AVX2 `keccak256_batch` instead of serial `hash_single_v4` calls!
+///
+/// Produces results and `AnchorDeltaVec`s 100% bit-identical to calling
+/// [`update_state_prefix_adaptive`] on each request individually.
+fn update_state_prefixes_v6_batched(
+    snap: &ReadSnapshot,
+    reqs: &[StatePrefixBatchReq<'_>],
+    prefetched: Option<&PrefetchedStateAnchors>,
+    coloc_leaf_refs: Option<&ColocStateLeafRefs>,
+) -> Vec<Result<(SubtreeSummary, AnchorDeltaVec)>> {
+    const MAX_BATCH_DEPTH: usize = 8;
+
+    let n_reqs = reqs.len();
+    if n_reqs == 0 {
+        return Vec::new();
+    }
+    if n_reqs == 1 || !snap.is_format_v6() {
+        return reqs
+            .iter()
+            .map(|r| {
+                let mut anchors = Vec::new();
+                let sum = update_state_prefix_adaptive(
+                    snap,
+                    r.prefix,
+                    r.known_summary,
+                    r.was_colocated,
+                    r.sorted_muts,
+                    prefetched,
+                    coloc_leaf_refs,
+                    &mut anchors,
+                )?;
+                Ok((sum, anchors))
+            })
+            .collect();
+    }
+
+    struct StateSplitFrame {
+        req_idx: usize,
+        parent: Option<(usize, usize)>, // (idx in frames_by_depth[depth - 1], nib)
+        prefix: NibblePath,
+        was_colocated: bool,
+        dirty_mask: u16,
+        children_arc: Arc<SplitChildren16>,
+        child_heap_bytes: u16,
+    }
+
+    struct StateLeafBatchJob {
+        req_idx: usize,
+        parent: Option<(usize, usize, usize)>, // (parent_depth, idx_in_level, nib)
+        prefix: NibblePath,
+        entries: Vec<(NibblePath, AccountState)>,
+    }
+
+    struct BatchState {
+        frames_by_depth: [Vec<StateSplitFrame>; MAX_BATCH_DEPTH],
+        leaf_jobs: Vec<StateLeafBatchJob>,
+        req_results: Vec<Option<SubtreeSummary>>,
+        req_anchors: Vec<AnchorDeltaVec>,
+        req_errors: Vec<Option<DbError>>,
+    }
+
+    impl BatchState {
+        fn install_summary(
+            &mut self,
+            req_idx: usize,
+            parent: Option<(usize, usize, usize)>,
+            summary: SubtreeSummary,
+        ) {
+            if let Some((p_depth, p_idx, nib)) = parent {
+                let frame = &mut self.frames_by_depth[p_depth][p_idx];
+                SubtreeSummary::set_split16_child(
+                    Arc::make_mut(&mut frame.children_arc),
+                    &mut frame.child_heap_bytes,
+                    nib,
+                    summary,
+                    true,
+                );
+            } else {
+                self.req_results[req_idx] = Some(summary);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn descend_state_prefix_batched(
+        snap: &ReadSnapshot,
+        req_idx: usize,
+        parent: Option<(usize, usize, usize)>,
+        prefix: NibblePath,
+        known_summary: Option<&SubtreeSummary>,
+        was_colocated: bool,
+        sorted_muts: &[(NibblePath, Option<AccountState>)],
+        prefetched: Option<&PrefetchedStateAnchors>,
+        coloc_leaf_refs: Option<&ColocStateLeafRefs>,
+        state: &mut BatchState,
+    ) -> Result<()> {
+        let depth = prefix.len();
+        if depth >= MAX_BATCH_DEPTH {
+            let sum = update_state_prefix_adaptive(
+                snap,
+                prefix,
+                known_summary,
+                was_colocated,
+                sorted_muts,
+                prefetched,
+                coloc_leaf_refs,
+                &mut state.req_anchors[req_idx],
+            )?;
+            state.install_summary(req_idx, parent, sum);
+            return Ok(());
+        }
+        let cp = CompactAnchorPrefix::from_nibble_path(&prefix).ok_or(DbError::Codec(
+            CodecError::MalformedRlp(
+                "state anchor update depth exceeds CompactAnchorPrefix::MAX_LEN",
+            ),
+        ))?;
+
+        let mut preloaded_contained_mask = 0u16;
+        let mut preloaded_base_accts: Vec<(NibblePath, AccountState)> = Vec::new();
+        let mut owned_existing: Option<SubtreeSummary> = None;
+        let is_split = match known_summary {
+            Some(s) => s.is_split(),
+            None => {
+                if was_colocated {
+                    match snap.lookup_state_anchor_colocated_overlay(cp) {
+                        OverlayHit::Resolved(opt) => {
+                            owned_existing = opt;
+                        }
+                        OverlayHit::Fallthrough => {
+                            let mut slices = [(0usize, NibblePath::empty(), 0usize, 0usize); 16];
+                            let mut slen = 0usize;
+                            let mut cur = 0usize;
+                            let n = sorted_muts.len();
+                            for nib in 0..16usize {
+                                let st = cur;
+                                while cur < n && sorted_muts[cur].0.get(depth) as usize == nib {
+                                    cur += 1;
+                                }
+                                if cur > st {
+                                    slices[slen] = (nib, push_nibble(prefix, nib as u8), st, cur);
+                                    slen += 1;
+                                }
+                            }
+                            let deep_coloc = snap_deep_cache(snap).filter(|d| d.coloc_enabled());
+                            let mut skipped_bundle = false;
+                            if let Some(deep) = deep_coloc
+                                && let Some(cached_anc) = deep.get_coloc_state(cp)
+                                && let Some(ch) = cached_anc.inline_children()
+                            {
+                                let disk_gen = snap.published.disk.generation;
+                                let hot_on = snap.hot_state_cache.is_enabled();
+                                let all_fast =
+                                    slices[..slen].iter().all(|&(nib, child_prefix, st, en)| {
+                                        match &ch[nib] {
+                                            InlineChild::Empty
+                                            | InlineChild::SingleLeafInline { .. }
+                                            | InlineChild::SingleLeafHeap { .. } => true,
+                                            InlineChild::HashedSingleLeaf { key, .. } => {
+                                                en - st == 1
+                                                    && sorted_muts[st].0 == key.to_nibble_path()
+                                            }
+                                            c if c.is_split() => true,
+                                            _ => {
+                                                hot_on
+                                                    && CompactAnchorPrefix::from_nibble_path(
+                                                        &child_prefix,
+                                                    )
+                                                    .is_some_and(|ccp| {
+                                                        snap.hot_state_cache
+                                                            .contains_auth(disk_gen, ccp)
+                                                    })
+                                            }
+                                        }
+                                    });
+                                if all_fast {
+                                    owned_existing = Some(cached_anc);
+                                    skipped_bundle = true;
+                                }
+                            }
+                            if !skipped_bundle {
+                                let page_hint = coloc_leaf_refs.and_then(|m| m.get(&cp).copied());
+                                let (anc, cmask, baccts) = load_colocated_state_leaf_bundle(
+                                    snap,
+                                    prefix,
+                                    &slices[..slen],
+                                    sorted_muts,
+                                    page_hint,
+                                )?;
+                                if let Some(deep) = deep_coloc
+                                    && let Some(ref s) = anc
+                                    && s.is_split()
+                                {
+                                    deep.insert_coloc_state(cp, s.clone());
+                                }
+                                owned_existing = anc;
+                                preloaded_contained_mask = cmask;
+                                preloaded_base_accts = baccts;
+                            }
+                        }
+                    }
+                } else {
+                    owned_existing =
+                        lookup_state_anchor_v2_routed(snap, prefix, was_colocated, prefetched)?;
+                }
+                owned_existing.as_ref().is_some_and(SubtreeSummary::is_split)
+            }
+        };
+
+        if is_split {
+            let children_and_hb = if let Some((arc, hb)) = owned_existing
+                .take()
+                .and_then(SubtreeSummary::into_inline_children_arc)
+            {
+                Some((arc, hb))
+            } else {
+                known_summary
+                    .and_then(SubtreeSummary::inline_children_with_heap)
+                    .map(|(arc, hb)| (Arc::clone(arc), hb))
+            };
+            let Some((children_arc, child_heap_bytes)) = children_and_hb else {
+                // Rare legacy `SplitBranchAt` (wire tag 3): delegate cleanly to scalar updater.
+                let sum = update_state_prefix_adaptive(
+                    snap,
+                    prefix,
+                    known_summary,
+                    was_colocated,
+                    sorted_muts,
+                    prefetched,
+                    coloc_leaf_refs,
+                    &mut state.req_anchors[req_idx],
+                )?;
+                state.install_summary(req_idx, parent, sum);
+                return Ok(());
+            };
+
+            let mut dirty_slices = [(0usize, NibblePath::empty(), 0usize, 0usize); 16];
+            let mut dirty_len = 0usize;
+            let mut dirty_mask = 0u16;
+            let mut cursor = 0usize;
+            let n = sorted_muts.len();
+            for nib in 0..16usize {
+                let start = cursor;
+                while cursor < n && sorted_muts[cursor].0.get(depth) as usize == nib {
+                    cursor += 1;
+                }
+                if cursor > start {
+                    dirty_slices[dirty_len] = (nib, push_nibble(prefix, nib as u8), start, cursor);
+                    dirty_len += 1;
+                    dirty_mask |= 1u16 << nib;
+                }
+            }
+
+            // Snapshot child metadata before pushing frame so we can descend without borrowing `state`.
+            let mut child_meta: [(bool, Option<SubtreeSummary>); 16] =
+                std::array::from_fn(|_| (false, None));
+            for &(nib, _, _, _) in &dirty_slices[..dirty_len] {
+                if (preloaded_contained_mask & (1u16 << nib)) == 0 {
+                    let c = &children_arc[nib];
+                    let col = c.is_colocated_split();
+                    let known_child = (!c.is_split()).then(|| children_arc.get_summary(nib));
+                    child_meta[nib] = (col, known_child);
+                }
+            }
+
+            let parent_in_prev = parent.map(|(pd, pidx, pnib)| {
+                debug_assert_eq!(pd + 1, depth);
+                (pidx, pnib)
+            });
+            let my_idx = state.frames_by_depth[depth].len();
+            state.frames_by_depth[depth].push(StateSplitFrame {
+                req_idx,
+                parent: parent_in_prev,
+                prefix,
+                was_colocated,
+                dirty_mask,
+                children_arc,
+                child_heap_bytes,
+            });
+
+            let mut pre_cursor = 0usize;
+            let thresh = snap.state_split_threshold();
+            let max_d = snap.state_max_adaptive_depth();
+            for &(nib, child_prefix, start, end) in &dirty_slices[..dirty_len] {
+                if (preloaded_contained_mask & (1u16 << nib)) != 0 {
+                    while pre_cursor < preloaded_base_accts.len()
+                        && (preloaded_base_accts[pre_cursor].0.get(depth) as usize) < nib
+                    {
+                        pre_cursor += 1;
+                    }
+                    let p_start = pre_cursor;
+                    while pre_cursor < preloaded_base_accts.len()
+                        && (preloaded_base_accts[pre_cursor].0.get(depth) as usize) == nib
+                    {
+                        pre_cursor += 1;
+                    }
+                    match merge_preloaded_state_prefix_with_auth_deferred(
+                        snap,
+                        child_prefix,
+                        &preloaded_base_accts[p_start..pre_cursor],
+                        &sorted_muts[start..end],
+                        thresh,
+                        max_d,
+                        &mut state.req_anchors[req_idx],
+                    ) {
+                        Ok(summary) => {
+                            state.install_summary(req_idx, Some((depth, my_idx, nib)), summary);
+                        }
+                        Err(entries) => {
+                            state.leaf_jobs.push(StateLeafBatchJob {
+                                req_idx,
+                                parent: Some((depth, my_idx, nib)),
+                                prefix: child_prefix,
+                                entries,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                let (child_colocated, ref child_known_owned) = child_meta[nib];
+                descend_state_prefix_batched(
+                    snap,
+                    req_idx,
+                    Some((depth, my_idx, nib)),
+                    child_prefix,
+                    child_known_owned.as_ref(),
+                    child_colocated,
+                    &sorted_muts[start..end],
+                    prefetched,
+                    coloc_leaf_refs,
+                    state,
+                )?;
+            }
+            return Ok(());
+        }
+
+        // Unsplit leaf bucket (depth >= 3): defer `2..=64` account buckets into the batch leaf wave!
+        let existing: Option<&SubtreeSummary> = known_summary.or(owned_existing.as_ref());
+        let thresh = snap.state_split_threshold();
+        let max_d = snap.state_max_adaptive_depth();
+        if let Some(SubtreeSummary::Empty) = existing {
+            let live: Vec<(NibblePath, AccountState)> = sorted_muts
+                .iter()
+                .filter_map(|&(p, v)| v.map(|val| (p, val)))
+                .collect();
+            if live.len() > thresh && depth < max_d {
+                let sum = emit_adaptive_state_anchors_deltas_v6(
+                    prefix,
+                    &live,
+                    &mut state.req_anchors[req_idx],
+                );
+                state.install_summary(req_idx, parent, sum);
+                return Ok(());
+            }
+            if depth > DEFAULT_STATE_ANCHOR_DEPTH && (2..=64).contains(&live.len()) {
+                state.leaf_jobs.push(StateLeafBatchJob {
+                    req_idx,
+                    parent,
+                    prefix,
+                    entries: live,
+                });
+                return Ok(());
+            }
+            let summary = compute_summary_from_sorted_accounts(&live);
+            if depth == DEFAULT_STATE_ANCHOR_DEPTH {
+                state.req_anchors[req_idx].push(AnchorDelta {
+                    prefix: cp,
+                    colocated: false,
+                    summary: (!matches!(summary, SubtreeSummary::Empty)).then(|| summary.clone()),
+                });
+            }
+            state.install_summary(req_idx, parent, summary);
+            return Ok(());
+        }
+        if let Some(SubtreeSummary::HashedSingleLeaf { key: base_key, .. }) = existing {
+            let base_key_np = base_key.to_nibble_path();
+            if sorted_muts.len() == 1 && sorted_muts[0].0 == base_key_np {
+                let summary = match sorted_muts[0].1 {
+                    Some(acct) => SubtreeSummary::SingleLeaf {
+                        key: *base_key,
+                        value_rlp: crate::merkle_v2::SmallRlp::from_vec(acct.encode_rlp()),
+                    },
+                    None => SubtreeSummary::Empty,
+                };
+                if depth == DEFAULT_STATE_ANCHOR_DEPTH {
+                    state.req_anchors[req_idx].push(AnchorDelta {
+                        prefix: cp,
+                        colocated: false,
+                        summary: (!matches!(summary, SubtreeSummary::Empty))
+                            .then(|| summary.clone()),
+                    });
+                }
+                state.install_summary(req_idx, parent, summary);
+                return Ok(());
+            }
+            if (sorted_muts.len() < thresh || depth >= max_d)
+                && let Some(row) = snap.account_row(AccountHash(
+                    base_key_np
+                        .prefix_h256()
+                        .expect("64-nibble HashedSingleLeaf key"),
+                ))?
+            {
+                let mut merged: Vec<(NibblePath, AccountState)> =
+                    Vec::with_capacity(sorted_muts.len() + 1);
+                let mut base_emitted = false;
+                for &(mp, mv) in sorted_muts {
+                    if !base_emitted && base_key_np < mp {
+                        merged.push((base_key_np, row.account));
+                        base_emitted = true;
+                    }
+                    if !base_emitted && base_key_np == mp {
+                        base_emitted = true;
+                    }
+                    if let Some(acct) = mv {
+                        merged.push((mp, acct));
+                    }
+                }
+                if !base_emitted {
+                    merged.push((base_key_np, row.account));
+                }
+                if depth > DEFAULT_STATE_ANCHOR_DEPTH && (2..=64).contains(&merged.len()) {
+                    state.leaf_jobs.push(StateLeafBatchJob {
+                        req_idx,
+                        parent,
+                        prefix,
+                        entries: merged,
+                    });
+                    return Ok(());
+                }
+                let summary = compute_summary_from_sorted_accounts(&merged);
+                if depth == DEFAULT_STATE_ANCHOR_DEPTH {
+                    state.req_anchors[req_idx].push(AnchorDelta {
+                        prefix: cp,
+                        colocated: false,
+                        summary: (!matches!(summary, SubtreeSummary::Empty))
+                            .then(|| summary.clone()),
+                    });
+                }
+                state.install_summary(req_idx, parent, summary);
+                return Ok(());
+            }
+        }
+
+        // Remaining unsplit cases (`SingleLeaf` raw RLP or full `update_unsplit_state_bucket_adaptive`).
+        let sum = update_state_prefix_adaptive(
+            snap,
+            prefix,
+            existing,
+            was_colocated,
+            sorted_muts,
+            prefetched,
+            coloc_leaf_refs,
+            &mut state.req_anchors[req_idx],
+        )?;
+        state.install_summary(req_idx, parent, sum);
+        Ok(())
+    }
+
+    let mut state = BatchState {
+        frames_by_depth: std::array::from_fn(|_| Vec::new()),
+        leaf_jobs: Vec::new(),
+        req_results: vec![None; n_reqs],
+        req_anchors: (0..n_reqs).map(|_| Vec::new()).collect(),
+        req_errors: (0..n_reqs).map(|_| None).collect(),
+    };
+
+    // Phase 1: Top-down descent across all `K` requests.
+    for (req_idx, req) in reqs.iter().enumerate() {
+        if let Err(err) = descend_state_prefix_batched(
+            snap,
+            req_idx,
+            None,
+            req.prefix,
+            req.known_summary,
+            req.was_colocated,
+            req.sorted_muts,
+            prefetched,
+            coloc_leaf_refs,
+            &mut state,
+        ) {
+            state.req_errors[req_idx] = Some(err);
+        }
+    }
+
+    // Phase 2: 8-way AVX-512 batched leaf-bucket hashing across all deferred leaf jobs!
+    if !state.leaf_jobs.is_empty() {
+        let valid_indices: Vec<usize> = state
+            .leaf_jobs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, j)| state.req_errors[j.req_idx].is_none().then_some(i))
+            .collect();
+        if !valid_indices.is_empty() {
+            let slices: Vec<&[(NibblePath, AccountState)]> = valid_indices
+                .iter()
+                .map(|&i| state.leaf_jobs[i].entries.as_slice())
+                .collect();
+            let mut summaries = Vec::with_capacity(slices.len());
+            compute_summaries_from_sorted_accounts_batch(&slices, &mut summaries);
+            for (job_idx, summary) in valid_indices.into_iter().zip(summaries) {
+                let req_idx = state.leaf_jobs[job_idx].req_idx;
+                let parent = state.leaf_jobs[job_idx].parent;
+                let pfx = state.leaf_jobs[job_idx].prefix;
+                if pfx.len() == DEFAULT_STATE_ANCHOR_DEPTH {
+                    let cp = CompactAnchorPrefix::from_path_prefix(&pfx, pfx.len());
+                    state.req_anchors[req_idx].push(AnchorDelta {
+                        prefix: cp,
+                        colocated: false,
+                        summary: (!matches!(summary, SubtreeSummary::Empty))
+                            .then(|| summary.clone()),
+                    });
+                }
+                state.install_summary(req_idx, parent, summary);
+            }
+        }
+    }
+
+    // Phase 3: Bottom-up 8-way AVX-512 batched `SplitBranch16` combining (`D = 6 -> 5 -> 4 -> 3`)!
+    for depth in (0..MAX_BATCH_DEPTH).rev() {
+        let mut level = std::mem::take(&mut state.frames_by_depth[depth]);
+        if level.is_empty() {
+            continue;
+        }
+        // Materialize `HashedSingleLeaf` children on any collapsing or promoting anchor
+        // (exact parity with `update_state_prefix_adaptive` lines 24011-24058!).
+        if depth > DEFAULT_STATE_ANCHOR_DEPTH {
+            for frame in &mut level {
+                if state.req_errors[frame.req_idx].is_some() {
+                    continue;
+                }
+                let mut non_empty_count = 0usize;
+                let mut any_child_split = false;
+                let mut any_hashed_leaf = false;
+                for ch in frame.children_arc.iter() {
+                    if !ch.is_empty() {
+                        non_empty_count += 1;
+                        if ch.is_split() {
+                            any_child_split = true;
+                        }
+                        if ch.is_hashed_single_leaf() {
+                            any_hashed_leaf = true;
+                        }
+                    }
+                }
+                if any_hashed_leaf && (non_empty_count <= 1 || any_child_split) {
+                    let children = Arc::make_mut(&mut frame.children_arc);
+                    for nib in 0..16usize {
+                        if let InlineChild::HashedSingleLeaf { key, .. } = children[nib] {
+                            let acct_hash = AccountHash(
+                                key.to_nibble_path()
+                                    .prefix_h256()
+                                    .expect("64-nibble HashedSingleLeaf key"),
+                            );
+                            match snap.account_row(acct_hash) {
+                                Ok(Some(row)) => {
+                                    let mat = SubtreeSummary::SingleLeaf {
+                                        key,
+                                        value_rlp: crate::merkle_v2::SmallRlp::from_vec(
+                                            row.account.encode_rlp(),
+                                        ),
+                                    };
+                                    SubtreeSummary::set_split16_child(
+                                        children,
+                                        &mut frame.child_heap_bytes,
+                                        nib,
+                                        mat,
+                                        true,
+                                    );
+                                }
+                                Ok(None) => {
+                                    state.req_errors[frame.req_idx] = Some(DbError::Codec(
+                                        CodecError::MalformedRlp(
+                                            "missing FlatAccount for HashedSingleLeaf materialization",
+                                        ),
+                                    ));
+                                    break;
+                                }
+                                Err(e) => {
+                                    state.req_errors[frame.req_idx] = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut combined_vec: Vec<SubtreeSummary> = Vec::with_capacity(level.len());
+        if depth > DEFAULT_STATE_ANCHOR_DEPTH {
+            let mut groups: Vec<(NibblePath, &mut SplitChildren16, &mut u16, u16)> =
+                Vec::with_capacity(level.len());
+            let mut active_indices: Vec<usize> = Vec::with_capacity(level.len());
+            for (idx, frame) in level.iter_mut().enumerate() {
+                if state.req_errors[frame.req_idx].is_none() {
+                    active_indices.push(idx);
+                    groups.push((
+                        frame.prefix,
+                        Arc::make_mut(&mut frame.children_arc),
+                        &mut frame.child_heap_bytes,
+                        frame.dirty_mask,
+                    ));
+                }
+            }
+            if groups.len() >= 2 {
+                combine_split_children16_v6_colocated_batch(&mut groups, &mut combined_vec);
+            } else if let Some((pfx, ch, hb, dm)) = groups.into_iter().next() {
+                combined_vec.push(combine_split_children16_v6_colocated(pfx, ch, hb, dm));
+            }
+            let mut slots: Vec<Option<StateSplitFrame>> = level.into_iter().map(Some).collect();
+            for (idx, combined) in active_indices.into_iter().zip(combined_vec) {
+                let frame = slots[idx].take().unwrap();
+                let final_sum = emit_split16_transition_arc(
+                    snap,
+                    frame.prefix,
+                    Some(frame.was_colocated),
+                    combined,
+                    frame.children_arc,
+                    frame.child_heap_bytes,
+                    true,
+                    &mut state.req_anchors[frame.req_idx],
+                );
+                let parent = frame.parent.map(|(pidx, pnib)| (depth - 1, pidx, pnib));
+                state.install_summary(frame.req_idx, parent, final_sum);
+            }
+        } else {
+            let mut groups: Vec<(NibblePath, &SplitChildren16)> = Vec::with_capacity(level.len());
+            let mut active_indices: Vec<usize> = Vec::with_capacity(level.len());
+            for (idx, frame) in level.iter().enumerate() {
+                if state.req_errors[frame.req_idx].is_none() {
+                    active_indices.push(idx);
+                    groups.push((frame.prefix, frame.children_arc.as_ref()));
+                }
+            }
+            if groups.len() >= 2 {
+                combine_split_children16_batch(&groups, &mut combined_vec);
+            } else if let Some((pfx, ch)) = groups.into_iter().next() {
+                combined_vec.push(combine_split_children16(pfx, ch));
+            }
+            let mut slots: Vec<Option<StateSplitFrame>> = level.into_iter().map(Some).collect();
+            for (idx, combined) in active_indices.into_iter().zip(combined_vec) {
+                let frame = slots[idx].take().unwrap();
+                let final_sum = emit_split16_transition_arc(
+                    snap,
+                    frame.prefix,
+                    Some(frame.was_colocated),
+                    combined,
+                    frame.children_arc,
+                    frame.child_heap_bytes,
+                    true,
+                    &mut state.req_anchors[frame.req_idx],
+                );
+                let parent = frame.parent.map(|(pidx, pnib)| (depth - 1, pidx, pnib));
+                state.install_summary(frame.req_idx, parent, final_sum);
+            }
+        }
+    }
+
+    (0..n_reqs)
+        .map(|i| {
+            if let Some(err) = state.req_errors[i].take() {
+                Err(err)
+            } else {
+                let sum = state.req_results[i]
+                    .take()
+                    .expect("batched state prefix request must produce a summary");
+                let anchors = std::mem::take(&mut state.req_anchors[i]);
+                Ok((sum, anchors))
+            }
+        })
+        .collect()
+}
+
 struct CachedTipL2 {
     block: BlockId,
     physical_root: PageRef,
@@ -24456,10 +25269,18 @@ fn v2_account_shard(acct: AccountHash) -> usize {
     (acct.as_bytes()[0] >> 6) as usize
 }
 
+/// Returns `true` iff `exec`-time warm prefetch skip was enabled at session start AND the global
+/// warm-streak epoch has not been invalidated by a concurrent checkpoint, rollback, or cache clear.
+#[inline]
+fn is_warm_pref_skip_active(guard: Option<&(Arc<AtomicU64>, u64)>) -> bool {
+    guard.is_some_and(|(state, epoch)| (state.load(Ordering::Acquire) >> 16) == *epoch)
+}
+
 /// Zero-merge sharded handoff returned by `V2BlockCommitSession::finish` directly from all 4
 /// disjoint `V2SessionActor` shards (zero Core-0 HashMap merging/rehashing/dropping!).
 struct SpeculativeBundle {
     point_start: Option<(u64, u64)>,
+    session_io_reads_start: Option<u64>,
     snap: ReadSnapshot,
     anchor_cache: Arc<V2StateAnchorCache>,
     l3_overrides: Arc<L3Overrides>,
@@ -24586,6 +25407,7 @@ struct SpeculativeWorkerResults {
     storage_root_anchors: SpeculativeStorageRootAnchorMap,
     state_results: SpeculativeStateMap,
     l3_ready_mask: HashMap<usize, u16, FastBuildHasher>,
+    l3_version: HashMap<usize, u64, FastBuildHasher>,
     precombined_l3: PrecombinedL3Map,
     parent_accounts: SessionParentAccountMap,
 }
@@ -24728,6 +25550,7 @@ struct ActiveV2Session {
     snap: ReadSnapshot,
     anchor_cache: Arc<V2StateAnchorCache>,
     l3_overrides: Arc<L3Overrides>,
+    warm_pref_skip_guard: Option<(Arc<AtomicU64>, u64)>,
     prefetched_mutated_leaves: HashSet<(AccountHash, SlotHash), FastBuildHasher>,
     acct_seq: HashMap<AccountHash, Arc<AtomicU64>, FastBuildHasher>,
     prefix_seq: HashMap<NibblePath, Arc<AtomicU64>, FastBuildHasher>,
@@ -24748,6 +25571,7 @@ struct ActiveV2Prefetch {
     snap: ReadSnapshot,
     anchor_cache: Arc<V2StateAnchorCache>,
     l3_overrides: Arc<L3Overrides>,
+    warm_pref_skip_guard: Option<(Arc<AtomicU64>, u64)>,
     prefetched_keys: HashSet<u64, FastBuildHasher>,
     prefetched_storage_roots: HashSet<AccountHash, FastBuildHasher>,
     prefetched_storage_anchors: HashSet<(AccountHash, CompactAnchorPrefix), FastBuildHasher>,
@@ -24789,6 +25613,7 @@ struct SessionBegin {
     snap: ReadSnapshot,
     anchor_cache: Arc<V2StateAnchorCache>,
     l3_overrides: Arc<L3Overrides>,
+    warm_pref_skip_guard: Option<(Arc<AtomicU64>, u64)>,
     cancelled: Arc<AtomicBool>,
     ingress_stopped: Arc<AtomicBool>,
     spec_superseded: Arc<AtomicU64>,
@@ -24982,6 +25807,7 @@ impl ActorHandler<SessionBegin> for V2PrefetchActor {
             snap: msg.snap,
             anchor_cache: msg.anchor_cache,
             l3_overrides: msg.l3_overrides,
+            warm_pref_skip_guard: msg.warm_pref_skip_guard,
             prefetched_keys: HashSet::with_hasher(FastBuildHasher),
             prefetched_storage_roots: HashSet::with_hasher(FastBuildHasher),
             prefetched_storage_anchors: HashSet::with_hasher(FastBuildHasher),
@@ -25097,6 +25923,7 @@ impl ActorHandler<SessionBegin> for V2SessionActor {
             snap: msg.snap,
             anchor_cache: msg.anchor_cache,
             l3_overrides: msg.l3_overrides,
+            warm_pref_skip_guard: msg.warm_pref_skip_guard,
             prefetched_mutated_leaves: HashSet::with_hasher(FastBuildHasher),
             acct_seq: HashMap::with_hasher(FastBuildHasher),
             prefix_seq: HashMap::with_hasher(FastBuildHasher),
@@ -25124,7 +25951,10 @@ impl ActorHandler<SessionPrefetch> for V2PrefetchActor {
         let Some(sess) = self.active_for(msg.session_id) else {
             return;
         };
-        if msg.accounts.is_empty() || sess.snap.cache.capacity_frames() == 0 {
+        if is_warm_pref_skip_active(sess.warm_pref_skip_guard.as_ref())
+            || msg.accounts.is_empty()
+            || sess.snap.cache.capacity_frames() == 0
+        {
             return;
         }
         let mut ranges: Vec<(DbKey, DbKey)> = Vec::new();
@@ -25232,7 +26062,8 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
         let Some(sess) = self.active_for(msg.session_id) else {
             return;
         };
-        if (msg.accounts.is_empty() && msg.slots.is_empty())
+        if is_warm_pref_skip_active(sess.warm_pref_skip_guard.as_ref())
+            || (msg.accounts.is_empty() && msg.slots.is_empty())
             || sess.snap.cache.capacity_frames() == 0
         {
             return;
@@ -25768,7 +26599,10 @@ impl ActorHandler<SessionPrefetchStorage> for V2PrefetchActor {
         let Some(sess) = self.active_for(msg.session_id) else {
             return;
         };
-        if msg.slots.is_empty() || sess.snap.cache.capacity_frames() == 0 {
+        if is_warm_pref_skip_active(sess.warm_pref_skip_guard.as_ref())
+            || msg.slots.is_empty()
+            || sess.snap.cache.capacity_frames() == 0
+        {
             return;
         }
         let mut fresh_slots: Vec<(AccountHash, SlotHash)> = Vec::new();
@@ -25933,7 +26767,10 @@ impl ActorHandler<SessionPrefetchMutatedLeaves> for V2PrefetchActor {
         let Some(sess) = self.active_for(msg.session_id) else {
             return;
         };
-        if msg.slots.is_empty() || sess.snap.cache.capacity_frames() == 0 {
+        if is_warm_pref_skip_active(sess.warm_pref_skip_guard.as_ref())
+            || msg.slots.is_empty()
+            || sess.snap.cache.capacity_frames() == 0
+        {
             return;
         }
         let mut keys: Vec<DbKey> = Vec::with_capacity(msg.slots.len());
@@ -26179,12 +27016,14 @@ fn prewarm_auth_bucket_chunk(
 /// 3. Format v6 co-located leaf-split anchors + narrow account & storage leaf spans
 ///    (`S3FifoPageCache`), AND
 /// 4. Pre-computed [`StorageBucketAuth`] mini-buckets in `HotStorageBucketCache` (when enabled).
+#[allow(clippy::too_many_arguments)]
 fn prewarm_merkle_working_set_on_snap(
     snap: &ReadSnapshot,
     anchor_cache: &V2StateAnchorCache,
     l3_overrides: &L3Overrides,
     accounts: &[AccountHash],
     slots: &[(AccountHash, SlotHash)],
+    warm_storage_auth_only: bool,
     cancel: Option<&AtomicBool>,
     spawn_auth_pool: Option<(&Weak<V2WorkerPool>, &Arc<AtomicBool>, &Arc<AtomicUsize>)>,
 ) -> PrewarmStats {
@@ -26252,7 +27091,9 @@ fn prewarm_merkle_working_set_on_snap(
     let mut stor_leaf_ranges: Vec<(DbKey, DbKey)> = Vec::new();
     let mut direct_slot_keys: Vec<DbKey> = Vec::new();
 
-    // Phase B1: State `D = 4` `Tag 4` + account leaf ranges.
+    // Phase B1: State `D = 4` `Tag 4` + account leaf ranges (skipped on warm sessions where
+    // Wave-1 only needs storage `StorageBucketAuth` pre-warming for `HotStorageBucketCache`).
+    if !warm_storage_auth_only {
     for &acct in &all_accts {
         let ap = NibblePath::from_account(acct);
         let b3 = bucket_index_from_path(&ap, DEFAULT_STATE_ANCHOR_DEPTH);
@@ -26297,6 +27138,7 @@ fn prewarm_merkle_working_set_on_snap(
             }
         }
     }
+    }
 
     // Phase B2: Deduplicate hinted slots & group by live non-empty storage contracts.
     let mut slots_by_acct: HashMap<AccountHash, Vec<NibblePath>, FastBuildHasher> =
@@ -26312,7 +27154,9 @@ fn prewarm_merkle_working_set_on_snap(
                 .entry(acct)
                 .or_default()
                 .push(NibblePath::from_h256(&slot.0));
-            direct_slot_keys.push(DbKey::flat_storage(acct, slot));
+            if !warm_storage_auth_only {
+                direct_slot_keys.push(DbKey::flat_storage(acct, slot));
+            }
             stats.slots_warmed += 1;
         }
     }
@@ -26903,20 +27747,28 @@ impl ActorHandler<SessionPrefetchWave1> for V2PrefetchActor {
         let Some(sess) = self.active_for(msg.session_id) else {
             return;
         };
-        if (msg.accounts.is_empty() && msg.slots.is_empty())
+        let warm_auth_only = is_warm_pref_skip_active(sess.warm_pref_skip_guard.as_ref());
+        if (warm_auth_only && (!sess.snap.hot_subtree_cache.is_enabled() || msg.slots.is_empty()))
+            || (msg.accounts.is_empty() && msg.slots.is_empty())
             || (sess.snap.cache.capacity_frames() == 0 && !sess.snap.hot_subtree_cache.is_enabled())
         {
             return;
         }
-        let mut fresh_accts: Vec<AccountHash> = Vec::with_capacity(msg.accounts.len());
-        for acct in msg.accounts {
-            if sess.prefetched_wave1_accounts.len() >= MAX_WAVE1_HINTS_PER_SESSION {
-                break;
+        let mut fresh_accts: Vec<AccountHash> = if warm_auth_only {
+            Vec::new()
+        } else {
+            let mut v = Vec::with_capacity(msg.accounts.len());
+            for acct in msg.accounts {
+                if sess.prefetched_wave1_accounts.len() >= MAX_WAVE1_HINTS_PER_SESSION {
+                    break;
+                }
+                if sess.prefetched_wave1_accounts.insert(acct) {
+                    v.push(acct);
+                }
             }
-            if sess.prefetched_wave1_accounts.insert(acct) {
-                fresh_accts.push(acct);
-            }
-        }
+            v
+        };
+        let _ = &mut fresh_accts;
         let mut fresh_slots: Vec<(AccountHash, SlotHash)> = Vec::with_capacity(msg.slots.len());
         for (acct, slot) in msg.slots {
             if sess.prefetched_wave1_slots.len() >= MAX_WAVE1_HINTS_PER_SESSION {
@@ -26952,6 +27804,7 @@ impl ActorHandler<SessionPrefetchWave1> for V2PrefetchActor {
                         &l3_overrides,
                         &fresh_accts,
                         &fresh_slots,
+                        warm_auth_only,
                         Some(&cancelled),
                         Some((&weak_pool, &cancelled, &in_flight)),
                     );
@@ -27022,6 +27875,7 @@ impl V2SessionActor {
         > = HashMap::with_hasher(FastBuildHasher);
         let mut cold_write_keys: Vec<DbKey> = Vec::new();
         let cache_enabled = sess.snap.cache.capacity_frames() > 0;
+        let warm_pref_skip = is_warm_pref_skip_active(sess.warm_pref_skip_guard.as_ref());
 
         // 1. Stage & deduplicate every event in FIFO order into `sess.staged_*`.
         for ev in batch {
@@ -27045,6 +27899,7 @@ impl V2SessionActor {
                     }
                     if !wiped
                         && cache_enabled
+                        && !warm_pref_skip
                         && let Some(ref filter) = sess.snap.storage_filter
                     {
                         for &(s, v_opt) in &slots {
@@ -27080,6 +27935,7 @@ impl V2SessionActor {
                     }
                     if !wiped
                         && cache_enabled
+                        && !warm_pref_skip
                         && let Some(ref filter) = sess.snap.storage_filter
                     {
                         for &(s, v_opt) in &slots {
@@ -27407,6 +28263,7 @@ impl V2SessionActor {
                         spec.sorted_muts,
                         spec.a_ctr,
                         spec.a_seq,
+                        warm_pref_skip,
                         cancelled,
                         running,
                         wr_arc,
@@ -27482,6 +28339,7 @@ impl V2SessionActor {
                             spec.sorted_slot_muts,
                             spec.a_ctr,
                             spec.a_seq,
+                            warm_pref_skip,
                             cancelled,
                             running,
                             wr_arc,
@@ -27501,6 +28359,7 @@ impl V2SessionActor {
                     other_prefix_muts: spec.other_prefix_muts,
                     p_ctr: spec.p_ctr,
                     p_seq: spec.p_seq,
+                    warm_pref_skip,
                     anchor_cache,
                     l3_overrides,
                 };
@@ -27516,6 +28375,7 @@ impl V2SessionActor {
                         spec.sorted_slot_muts,
                         spec.a_ctr,
                         spec.a_seq,
+                        warm_pref_skip,
                         cancelled,
                         running,
                         wr_arc,
@@ -27529,7 +28389,7 @@ impl V2SessionActor {
             })
         };
 
-        let build_state_job = |spec: StateBucketSpec,
+        let build_state_job = move |spec: StateBucketSpec,
                                snap: ReadSnapshot,
                                anchor_cache: Arc<V2StateAnchorCache>,
                                l3_overrides: Arc<L3Overrides>,
@@ -27539,7 +28399,8 @@ impl V2SessionActor {
                                wr_arc: Arc<Mutex<SpeculativeWorkerResults>>,
                                done_lock: Arc<Mutex<()>>,
                                cvar: Arc<Condvar>,
-                               pre_admitted: bool|
+                               pre_admitted: bool,
+                               skip_state_prefetch: bool|
          -> V2PoolJob {
             if !pre_admitted {
                 running.fetch_add(1, Ordering::AcqRel);
@@ -27564,9 +28425,13 @@ impl V2SessionActor {
                     spec.known.as_ref(),
                     spec.was_colocated,
                     &spec.raw_muts,
+                    skip_state_prefetch,
                     &wr_arc,
                 );
-                if let Ok((sorted_muts, summary, anchors)) = computed {
+                if let Ok((sorted_muts, summary, anchors)) = computed
+                    && !cancelled.load(Ordering::Acquire)
+                    && spec.p_ctr.load(Ordering::Relaxed) == spec.p_seq
+                {
                     publish_spec_state_and_precombine(
                         &snap,
                         &wr_arc,
@@ -27578,6 +28443,122 @@ impl V2SessionActor {
                             summary,
                             anchors,
                         },
+                    );
+                }
+            })
+        };
+
+        let build_state_batch_job = move |specs: Vec<StateBucketSpec>,
+                                          snap: ReadSnapshot,
+                                          anchor_cache: Arc<V2StateAnchorCache>,
+                                          l3_overrides: Arc<L3Overrides>,
+                                          cancelled: Arc<AtomicBool>,
+                                          superseded: Arc<AtomicU64>,
+                                          running: Arc<AtomicUsize>,
+                                          wr_arc: Arc<Mutex<SpeculativeWorkerResults>>,
+                                          done_lock: Arc<Mutex<()>>,
+                                          cvar: Arc<Condvar>,
+                                          pre_admitted: bool,
+                                          skip_state_prefetch: bool|
+         -> V2PoolJob {
+            if !pre_admitted {
+                running.fetch_add(1, Ordering::AcqRel);
+            }
+            let guard = SpecJobRunningGuard {
+                running,
+                done_lock,
+                cvar,
+            };
+            Box::new(move || {
+                let _guard = guard;
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut active: Vec<StateBucketSpec> = Vec::with_capacity(specs.len());
+                for spec in specs {
+                    if spec.p_ctr.load(Ordering::Relaxed) != spec.p_seq {
+                        superseded.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    active.push(spec);
+                }
+                if active.is_empty() {
+                    return;
+                }
+                if active.len() == 1 {
+                    let spec = active.pop().unwrap();
+                    if let Ok((sorted_muts, summary, anchors)) = compute_speculative_state_prefix(
+                        &snap,
+                        spec.prefix,
+                        spec.known.as_ref(),
+                        spec.was_colocated,
+                        &spec.raw_muts,
+                        skip_state_prefetch,
+                        &wr_arc,
+                    ) && !cancelled.load(Ordering::Acquire)
+                        && spec.p_ctr.load(Ordering::Relaxed) == spec.p_seq
+                    {
+                        publish_spec_state_and_precombine(
+                            &snap,
+                            &wr_arc,
+                            &anchor_cache,
+                            &l3_overrides,
+                            spec.prefix,
+                            SpeculativeStateEntry {
+                                sorted_muts,
+                                summary,
+                                anchors,
+                            },
+                        );
+                    }
+                    return;
+                }
+                let raw_reqs: Vec<SpecStateBatchInput<'_>> = active
+                    .iter()
+                    .map(|s| SpecStateBatchInput {
+                        prefix: s.prefix,
+                        known: s.known.as_ref(),
+                        was_colocated: s.was_colocated,
+                        raw_muts: &s.raw_muts,
+                    })
+                    .collect();
+                let computed = compute_speculative_state_prefixes_batch(
+                    &snap,
+                    &raw_reqs,
+                    skip_state_prefetch,
+                    &wr_arc,
+                );
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut completed: Vec<CompletedSpecStateEntry> =
+                    Vec::with_capacity(active.len());
+                for (spec, res) in active.into_iter().zip(computed) {
+                    if spec.p_ctr.load(Ordering::Relaxed) != spec.p_seq {
+                        superseded.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if let Ok((sorted_muts, summary, anchors)) = res {
+                        completed.push(CompletedSpecStateEntry {
+                            prefix: spec.prefix,
+                            p_ctr: spec.p_ctr,
+                            p_seq: spec.p_seq,
+                            entry: SpeculativeStateEntry {
+                                sorted_muts,
+                                summary,
+                                anchors,
+                            },
+                        });
+                    }
+                }
+                if !completed.is_empty() && !cancelled.load(Ordering::Acquire) {
+                    publish_spec_state_and_precombine_batch(
+                        &snap,
+                        &wr_arc,
+                        &anchor_cache,
+                        &l3_overrides,
+                        &cancelled,
+                        completed,
                     );
                 }
             })
@@ -27596,6 +28577,7 @@ impl V2SessionActor {
         //    bucket ranges) BEFORE fanning out all worker jobs!
         if let Some(ref pool) = pool
             && cache_enabled
+            && !warm_pref_skip
             && (total_items >= 2 || !cold_write_keys.is_empty())
         {
             if !try_admit_top_level_spec_jobs(&running, 1) {
@@ -28161,6 +29143,7 @@ impl V2SessionActor {
                             Arc::clone(&done_lock),
                             Arc::clone(&cvar),
                             false,
+                            warm_pref_skip,
                         ));
                     }
                     if !st_jobs.is_empty() {
@@ -28176,10 +29159,19 @@ impl V2SessionActor {
             return;
         }
 
-        // Single-item fast path (or no pool): atomically admit all top-level jobs against
-        // `SHARD_INGRESS_CLOSED_BIT` before dispatching!
-        let direct_count = storage_only_specs.len() + contract_specs.len() + state_specs.len();
-        if !try_admit_top_level_spec_jobs(&running, direct_count) {
+        // Direct fast path (warm_pref_skip, single-item, or no pool): atomically admit all
+        // top-level jobs against `SHARD_INGRESS_CLOSED_BIT` before dispatching!
+        // Only batch `state_specs` (`<= 4` per 4-lane AVX-512VL YMM wave) on warm sessions so cold
+        // sessions preserve full per-bucket concurrent I/O parallelism across all workers.
+        const STATE_SPEC_BATCH_MAX: usize = 4;
+        let use_state_batch = warm_pref_skip && snap.is_format_v6() && state_specs.len() >= 2;
+        let state_job_count = if use_state_batch {
+            state_specs.len().div_ceil(STATE_SPEC_BATCH_MAX)
+        } else {
+            state_specs.len()
+        };
+        let direct_count = storage_only_specs.len() + contract_specs.len() + state_job_count;
+        if direct_count == 0 || !try_admit_top_level_spec_jobs(&running, direct_count) {
             return;
         }
         let mut stor_jobs: Vec<V2PoolJob> =
@@ -28224,25 +29216,71 @@ impl V2SessionActor {
                 job();
             }
         }
-        let mut st_jobs: Vec<V2PoolJob> = Vec::with_capacity(state_specs.len());
-        for spec in state_specs {
-            let job = build_state_job(
-                spec,
-                snap.clone(),
-                Arc::clone(&anchor_cache),
-                Arc::clone(&l3_overrides),
-                Arc::clone(&cancelled),
-                Arc::clone(&superseded),
-                Arc::clone(&running),
-                Arc::clone(&wr_arc),
-                Arc::clone(&done_lock),
-                Arc::clone(&cvar),
-                true,
-            );
-            if pool.is_some() {
-                st_jobs.push(job);
-            } else {
-                job();
+        let mut st_jobs: Vec<V2PoolJob> = Vec::with_capacity(state_job_count);
+        if use_state_batch {
+            let mut iter = state_specs.into_iter();
+            while iter.len() > 0 {
+                let chunk: Vec<StateBucketSpec> =
+                    iter.by_ref().take(STATE_SPEC_BATCH_MAX).collect();
+                let job = if chunk.len() == 1 {
+                    let spec = chunk.into_iter().next().unwrap();
+                    build_state_job(
+                        spec,
+                        snap.clone(),
+                        Arc::clone(&anchor_cache),
+                        Arc::clone(&l3_overrides),
+                        Arc::clone(&cancelled),
+                        Arc::clone(&superseded),
+                        Arc::clone(&running),
+                        Arc::clone(&wr_arc),
+                        Arc::clone(&done_lock),
+                        Arc::clone(&cvar),
+                        true,
+                        warm_pref_skip,
+                    )
+                } else {
+                    build_state_batch_job(
+                        chunk,
+                        snap.clone(),
+                        Arc::clone(&anchor_cache),
+                        Arc::clone(&l3_overrides),
+                        Arc::clone(&cancelled),
+                        Arc::clone(&superseded),
+                        Arc::clone(&running),
+                        Arc::clone(&wr_arc),
+                        Arc::clone(&done_lock),
+                        Arc::clone(&cvar),
+                        true,
+                        warm_pref_skip,
+                    )
+                };
+                if pool.is_some() {
+                    st_jobs.push(job);
+                } else {
+                    job();
+                }
+            }
+        } else {
+            for spec in state_specs {
+                let job = build_state_job(
+                    spec,
+                    snap.clone(),
+                    Arc::clone(&anchor_cache),
+                    Arc::clone(&l3_overrides),
+                    Arc::clone(&cancelled),
+                    Arc::clone(&superseded),
+                    Arc::clone(&running),
+                    Arc::clone(&wr_arc),
+                    Arc::clone(&done_lock),
+                    Arc::clone(&cvar),
+                    true,
+                    warm_pref_skip,
+                );
+                if pool.is_some() {
+                    st_jobs.push(job);
+                } else {
+                    job();
+                }
             }
         }
         if let Some(ref pool) = pool {
@@ -28499,11 +29537,13 @@ impl std::ops::Deref for DbHandle<'_> {
 ///   the canonical Yellow Paper `state_root` atomically!
 pub struct V2BlockCommitSession<'a> {
     point_start: Option<(u64, u64)>,
+    session_io_reads_start: u64,
     db: DbHandle<'a>,
     parent: BlockId,
     block_number: u64,
     block_hash: H256,
     session_id: u64,
+    warm_pref_skip_guard: Option<(Arc<AtomicU64>, u64)>,
     cancelled: Arc<AtomicBool>,
     ingress_stopped: Arc<AtomicBool>,
     prefetch_cancelled: Arc<AtomicBool>,
@@ -28552,6 +29592,8 @@ impl Drop for V2BlockCommitSession<'_> {
 #[derive(Clone)]
 pub struct V2SessionPrefetchHandle {
     session_id: u64,
+    warm_pref_skip_guard: Option<(Arc<AtomicU64>, u64)>,
+    hot_subtree_cache_enabled: bool,
     prefetch_actor: ActorRef<V2PrefetchActor>,
     cancelled: Arc<AtomicBool>,
     wave1_budget_used: Arc<AtomicUsize>,
@@ -28576,6 +29618,12 @@ impl V2SessionPrefetchHandle {
         mut accounts: Vec<AccountHash>,
         mut slots: Vec<(AccountHash, SlotHash)>,
     ) {
+        if is_warm_pref_skip_active(self.warm_pref_skip_guard.as_ref()) {
+            if !self.hot_subtree_cache_enabled {
+                return;
+            }
+            accounts.clear();
+        }
         if (accounts.is_empty() && slots.is_empty()) || self.cancelled.load(Ordering::Acquire) {
             return;
         }
@@ -28605,6 +29653,14 @@ impl V2SessionPrefetchHandle {
     /// `cancelled` every 64 items while hashing).
     #[inline]
     pub fn submit_wave1_addresses(&self, accounts: &[[u8; 20]], slots: &[([u8; 20], U256)]) {
+        let accounts: &[[u8; 20]] = if is_warm_pref_skip_active(self.warm_pref_skip_guard.as_ref()) {
+            if !self.hot_subtree_cache_enabled {
+                return;
+            }
+            &[]
+        } else {
+            accounts
+        };
         if (accounts.is_empty() && slots.is_empty()) || self.cancelled.load(Ordering::Acquire) {
             return;
         }
@@ -28674,12 +29730,19 @@ impl V2SessionPrefetchHandle {
 }
 
 impl<'a> V2BlockCommitSession<'a> {
+    #[inline]
+    fn is_warm_pref_skip(&self) -> bool {
+        is_warm_pref_skip_active(self.warm_pref_skip_guard.as_ref())
+    }
+
     /// Milestone 54: Obtain a clonable `Send + Sync` prefetch handle for parallel `LEVM::warm_block`
     /// Wave-1 threads to submit discovered dirty `(AccountHash, SlotHash)` hints off Core 0.
     #[inline]
     pub fn prefetch_handle(&self) -> V2SessionPrefetchHandle {
         V2SessionPrefetchHandle {
             session_id: self.session_id,
+            warm_pref_skip_guard: self.warm_pref_skip_guard.clone(),
+            hot_subtree_cache_enabled: self.snap.hot_subtree_cache.is_enabled(),
             prefetch_actor: self.prefetch_actor.clone(),
             cancelled: Arc::clone(&self.prefetch_cancelled),
             wave1_budget_used: Arc::clone(&self.wave1_budget_used),
@@ -28689,7 +29752,7 @@ impl<'a> V2BlockCommitSession<'a> {
     /// Non-blocking hint during `exec`: asynchronously warms account-bearing leaf pages for
     /// `accounts` off Core 0 on dedicated `V2PrefetchActor` (never blocking merkle shards!).
     pub fn prefetch_touched(&mut self, accounts: &[AccountHash]) {
-        if accounts.is_empty() {
+        if self.is_warm_pref_skip() || accounts.is_empty() {
             return;
         }
         self.prefetch_touched_owned(accounts.to_vec());
@@ -28697,7 +29760,7 @@ impl<'a> V2BlockCommitSession<'a> {
 
     /// Zero-copy owned variant of [`Self::prefetch_touched`] (zero Core-0 Vec clone!).
     pub fn prefetch_touched_owned(&mut self, accounts: Vec<AccountHash>) {
-        if accounts.is_empty() {
+        if self.is_warm_pref_skip() || accounts.is_empty() {
             return;
         }
         let _ = self.prefetch_actor.send(SessionPrefetch {
@@ -28714,7 +29777,7 @@ impl<'a> V2BlockCommitSession<'a> {
         accounts: &[AccountHash],
         slots: &[(AccountHash, SlotHash)],
     ) {
-        if accounts.is_empty() && slots.is_empty() {
+        if self.is_warm_pref_skip() || (accounts.is_empty() && slots.is_empty()) {
             return;
         }
         self.prefetch_touched_with_slots_owned(accounts.to_vec(), slots.to_vec());
@@ -28726,7 +29789,7 @@ impl<'a> V2BlockCommitSession<'a> {
         accounts: Vec<AccountHash>,
         slots: Vec<(AccountHash, SlotHash)>,
     ) {
-        if accounts.is_empty() && slots.is_empty() {
+        if self.is_warm_pref_skip() || (accounts.is_empty() && slots.is_empty()) {
             return;
         }
         let _ = self.prefetch_actor.send(SessionPrefetchTouchedWithSlots {
@@ -28740,7 +29803,7 @@ impl<'a> V2BlockCommitSession<'a> {
     /// unsplit storage leaf spans into `V2DeepAnchorCache` + `S3FifoPageCache` WITHOUT triggering
     /// speculative `storage_root` Keccak recomputation (decoupled from `MAX_SPEC_SUBMITS=1`!).
     pub fn prefetch_storage_anchors(&mut self, slots: &[(AccountHash, SlotHash)]) {
-        if slots.is_empty() {
+        if self.is_warm_pref_skip() || slots.is_empty() {
             return;
         }
         self.prefetch_storage_anchors_owned(slots.to_vec());
@@ -28748,7 +29811,7 @@ impl<'a> V2BlockCommitSession<'a> {
 
     /// Zero-copy owned variant of [`Self::prefetch_storage_anchors`] (~40 ns non-blocking send!).
     pub fn prefetch_storage_anchors_owned(&mut self, slots: Vec<(AccountHash, SlotHash)>) {
-        if slots.is_empty() {
+        if self.is_warm_pref_skip() || slots.is_empty() {
             return;
         }
         let _ = self.prefetch_actor.send(SessionPrefetchStorage {
@@ -28763,7 +29826,7 @@ impl<'a> V2BlockCommitSession<'a> {
     /// lane, preserving 100% of `.sflt`'s `exec` win with zero `drain` shift and zero starvation
     /// of `SessionAccountDeltas` (`b_ready`).
     pub fn prefetch_mutated_storage_leaves(&mut self, slots: &[(AccountHash, SlotHash)]) {
-        if slots.is_empty() {
+        if self.is_warm_pref_skip() || slots.is_empty() {
             return;
         }
         self.prefetch_mutated_storage_leaves_owned(slots.to_vec());
@@ -28771,7 +29834,7 @@ impl<'a> V2BlockCommitSession<'a> {
 
     /// Zero-copy owned variant of [`Self::prefetch_mutated_storage_leaves`] (~40 ns send!).
     pub fn prefetch_mutated_storage_leaves_owned(&mut self, slots: Vec<(AccountHash, SlotHash)>) {
-        if slots.is_empty() {
+        if self.is_warm_pref_skip() || slots.is_empty() {
             return;
         }
         let _ = self.prefetch_actor.send(SessionPrefetchMutatedLeaves {
@@ -29127,6 +30190,7 @@ impl<'a> V2BlockCommitSession<'a> {
 
         let spec_bundle = Some(SpeculativeBundle {
             point_start: self.point_start,
+            session_io_reads_start: Some(self.session_io_reads_start),
             snap: self.snap.clone(),
             anchor_cache: Arc::clone(&self.anchor_cache),
             l3_overrides: Arc::clone(&self.l3_overrides),
@@ -29173,12 +30237,15 @@ fn publish_spec_state_and_precombine(
     };
 
     let prefix3 = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
-    let ready_children: Vec<(usize, SpeculativeStateEntry)> = {
+    let (l3_ver, ready_children): (u64, Vec<(usize, SpeculativeStateEntry)>) = {
         let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
         wr.state_results.insert(prefix, entry);
         let mask_entry = wr.l3_ready_mask.entry(b_idx).or_insert(0);
         *mask_entry |= 1u16 << nib;
         let mask = *mask_entry;
+        let ver_entry = wr.l3_version.entry(b_idx).or_insert(0);
+        *ver_entry = ver_entry.wrapping_add(1);
+        let ver = *ver_entry;
         let mut snap_kids = Vec::with_capacity(mask.count_ones() as usize);
         let mut bits = mask;
         while bits != 0 {
@@ -29189,7 +30256,7 @@ fn publish_spec_state_and_precombine(
                 snap_kids.push((n, e.clone()));
             }
         }
-        snap_kids
+        (ver, snap_kids)
     };
 
     let is_v6 = snap.is_format_v6();
@@ -29216,14 +30283,213 @@ fn publish_spec_state_and_precombine(
     );
 
     let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
-    wr.precombined_l3.insert(
-        b_idx,
-        PrecombinedL3Entry {
+    if wr.l3_version.get(&b_idx).copied() == Some(l3_ver) {
+        wr.precombined_l3.insert(
+            b_idx,
+            PrecombinedL3Entry {
+                sorted_bucket_muts,
+                summary: final_summary,
+                anchors,
+            },
+        );
+    }
+}
+
+struct CompletedSpecStateEntry {
+    prefix: NibblePath,
+    p_ctr: Arc<AtomicU64>,
+    p_seq: u64,
+    entry: SpeculativeStateEntry,
+}
+
+struct PendingL3Snapshot {
+    b_idx: usize,
+    version: u64,
+    prefix3: NibblePath,
+    inline_arc: Arc<SplitChildren16>,
+    base_heap_bytes: u16,
+    ready_children: Vec<(usize, SpeculativeStateEntry)>,
+}
+
+struct PendingL3Combine {
+    b_idx: usize,
+    version: u64,
+    prefix3: NibblePath,
+    children_arc: Arc<SplitChildren16>,
+    child_heap_bytes: u16,
+    sorted_bucket_muts: Vec<(NibblePath, Option<AccountState>)>,
+    anchors: AnchorDeltaVec,
+}
+
+/// 8-way AVX-512 batched variant of [`publish_spec_state_and_precombine`]: inserts all non-superseded
+/// completed `D = 4` `SpeculativeStateEntry`s in ONE brief lock acquisition (keeping all
+/// `Arc::make_mut` / child-merging / `combine_split_children16_batch` work outside the mutex!),
+/// and publishes version-checked `PrecombinedL3Entry`s in ONE final lock acquisition!
+fn publish_spec_state_and_precombine_batch(
+    snap: &ReadSnapshot,
+    wr_arc: &Arc<Mutex<SpeculativeWorkerResults>>,
+    anchor_cache: &V2StateAnchorCache,
+    l3_overrides: &L3Overrides,
+    cancelled: &AtomicBool,
+    entries: Vec<CompletedSpecStateEntry>,
+) {
+    if entries.len() <= 1 {
+        if let Some(item) = entries.into_iter().next()
+            && !cancelled.load(Ordering::Acquire)
+            && item.p_ctr.load(Ordering::Relaxed) == item.p_seq
+        {
+            publish_spec_state_and_precombine(
+                snap,
+                wr_arc,
+                anchor_cache,
+                l3_overrides,
+                item.prefix,
+                item.entry,
+            );
+        }
+        return;
+    }
+
+    let is_v6 = snap.is_format_v6();
+    let mut touched_b3: Vec<usize> = Vec::with_capacity(entries.len());
+    let mut snapshots: Vec<PendingL3Snapshot> = Vec::with_capacity(entries.len());
+
+    {
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+        for item in entries {
+            if item.p_ctr.load(Ordering::Relaxed) != item.p_seq {
+                continue;
+            }
+            if item.prefix.len() != DEFAULT_STATE_ANCHOR_DEPTH + 1 {
+                wr.state_results.insert(item.prefix, item.entry);
+                continue;
+            }
+            let b_idx = bucket_index_from_path(&item.prefix, DEFAULT_STATE_ANCHOR_DEPTH);
+            let nib = item.prefix.get(DEFAULT_STATE_ANCHOR_DEPTH) as usize;
+            let cur_l3 = l3_overrides
+                .get(&b_idx)
+                .unwrap_or(&anchor_cache.level3[b_idx]);
+            wr.state_results.insert(item.prefix, item.entry);
+            if cur_l3.inline_children_with_heap().is_none() {
+                continue;
+            }
+            let mask_entry = wr.l3_ready_mask.entry(b_idx).or_insert(0);
+            *mask_entry |= 1u16 << nib;
+            let ver_entry = wr.l3_version.entry(b_idx).or_insert(0);
+            *ver_entry = ver_entry.wrapping_add(1);
+            if !touched_b3.contains(&b_idx) {
+                touched_b3.push(b_idx);
+            }
+        }
+        for &b_idx in &touched_b3 {
+            let cur_l3 = l3_overrides
+                .get(&b_idx)
+                .unwrap_or(&anchor_cache.level3[b_idx]);
+            let Some((inline_arc, base_heap_bytes)) = cur_l3.inline_children_with_heap() else {
+                continue;
+            };
+            let prefix3 = prefix_from_bucket_index(b_idx, DEFAULT_STATE_ANCHOR_DEPTH);
+            let version = wr.l3_version.get(&b_idx).copied().unwrap_or(0);
+            let mut bits = wr.l3_ready_mask.get(&b_idx).copied().unwrap_or(0);
+            let mut ready_children = Vec::with_capacity(bits.count_ones() as usize);
+            while bits != 0 {
+                let n = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let p4 = push_nibble(prefix3, n as u8);
+                if let Some(e) = wr.state_results.get(&p4) {
+                    ready_children.push((n, e.clone()));
+                }
+            }
+            snapshots.push(PendingL3Snapshot {
+                b_idx,
+                version,
+                prefix3,
+                inline_arc: Arc::clone(inline_arc),
+                base_heap_bytes,
+                ready_children,
+            });
+        }
+    }
+
+    if snapshots.is_empty() || cancelled.load(Ordering::Acquire) {
+        return;
+    }
+
+    let mut pending_l3: Vec<PendingL3Combine> = Vec::with_capacity(snapshots.len());
+    for snap_l3 in snapshots {
+        let mut children_arc = snap_l3.inline_arc;
+        let mut child_heap_bytes = snap_l3.base_heap_bytes;
+        let children = Arc::make_mut(&mut children_arc);
+        let mut sorted_bucket_muts: Vec<(NibblePath, Option<AccountState>)> = Vec::new();
+        let mut anchors: AnchorDeltaVec = Vec::new();
+        for (n, e) in snap_l3.ready_children {
+            SubtreeSummary::set_split16_child(children, &mut child_heap_bytes, n, e.summary, is_v6);
+            sorted_bucket_muts.extend(e.sorted_muts);
+            anchors.extend(e.anchors);
+        }
+        pending_l3.push(PendingL3Combine {
+            b_idx: snap_l3.b_idx,
+            version: snap_l3.version,
+            prefix3: snap_l3.prefix3,
+            children_arc,
+            child_heap_bytes,
             sorted_bucket_muts,
-            summary: final_summary,
             anchors,
-        },
-    );
+        });
+    }
+
+    let mut combined_vec: Vec<SubtreeSummary> = Vec::with_capacity(pending_l3.len());
+    if pending_l3.len() >= 2 {
+        let groups: Vec<(NibblePath, &SplitChildren16)> = pending_l3
+            .iter()
+            .map(|p| (p.prefix3, p.children_arc.as_ref()))
+            .collect();
+        combine_split_children16_batch(&groups, &mut combined_vec);
+    } else {
+        let p = &pending_l3[0];
+        combined_vec.push(combine_split_children16(p.prefix3, p.children_arc.as_ref()));
+    }
+
+    if cancelled.load(Ordering::Acquire) {
+        return;
+    }
+
+    let mut ready_l3: Vec<(usize, u64, PrecombinedL3Entry)> = Vec::with_capacity(pending_l3.len());
+    for (mut p, combined) in pending_l3.into_iter().zip(combined_vec) {
+        let final_summary = emit_split16_transition_arc(
+            snap,
+            p.prefix3,
+            Some(false),
+            combined,
+            p.children_arc,
+            p.child_heap_bytes,
+            true,
+            &mut p.anchors,
+        );
+        ready_l3.push((
+            p.b_idx,
+            p.version,
+            PrecombinedL3Entry {
+                sorted_bucket_muts: p.sorted_bucket_muts,
+                summary: final_summary,
+                anchors: p.anchors,
+            },
+        ));
+    }
+
+    if cancelled.load(Ordering::Acquire) {
+        return;
+    }
+
+    let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+    for (b_idx, ver, entry) in ready_l3 {
+        if wr.l3_version.get(&b_idx).copied() == Some(ver) {
+            wr.precombined_l3.insert(b_idx, entry);
+        }
+    }
 }
 
 /// Optional post-storage state-bucket continuation attached to `SessionContractUpdate` so the
@@ -29238,6 +30504,7 @@ struct ContractStateContinuation {
     other_prefix_muts: Vec<(AccountHash, Option<AccountState>)>,
     p_ctr: Arc<AtomicU64>,
     p_seq: u64,
+    warm_pref_skip: bool,
     anchor_cache: Arc<V2StateAnchorCache>,
     l3_overrides: Arc<L3Overrides>,
 }
@@ -29265,6 +30532,7 @@ impl ContractStateContinuation {
             self.known.as_ref(),
             self.was_colocated,
             &raw_muts,
+            self.warm_pref_skip,
             wr_arc,
         ) {
             publish_spec_state_and_precombine(
@@ -29390,6 +30658,7 @@ fn run_speculative_storage_job(
     sorted_muts: Vec<(NibblePath, Option<U256>)>,
     a_ctr: Arc<AtomicU64>,
     a_seq: u64,
+    warm_pref_skip: bool,
     cancelled: Arc<AtomicBool>,
     running: Arc<AtomicUsize>,
     wr_arc: Arc<Mutex<SpeculativeWorkerResults>>,
@@ -29554,7 +30823,7 @@ fn run_speculative_storage_job(
         let mut deep_stor_seeds: Vec<(AccountHash, u64, NibblePath)> = Vec::new();
         let mut leaf_ranges: Vec<(DbKey, DbKey)> = Vec::new();
         let mut coloc_keys: Vec<DbKey> = Vec::new();
-        let cache_on = snap.cache.capacity_frames() > 0;
+        let cache_on = snap.cache.capacity_frames() > 0 && !warm_pref_skip;
         {
             let wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
             for &(nib, start, end) in &dirty_nibbles {
@@ -29567,26 +30836,28 @@ fn run_speculative_storage_job(
                     children.set_compact_slot(nib, hit.summary.clone(), is_v6);
                     local_anchors.extend(hit.anchors.iter().cloned());
                 } else {
-                    if children[nib].is_colocated_split() {
-                        if cache_on
-                            && let Ok(k1) = DbKey::storage_merkle_anchor(
-                                account,
-                                push_nibble(NibblePath::empty(), nib as u8),
-                            )
-                        {
-                            coloc_keys.push(k1);
-                        }
-                    } else if children[nib].is_split() {
-                        for &(sp, _) in sub {
-                            deep_stor_seeds.push((account, new_gen, sp));
-                        }
-                    } else if cache_on && !(is_v6 && children[nib].is_empty()) {
-                        let cp1 = CompactAnchorPrefix::from_bucket_index(nib, 1);
-                        if !hot_subtree_covers(&snap, account, cp1, new_gen) {
-                            leaf_ranges.push(storage_prefix_bounds(
-                                account,
-                                push_nibble(NibblePath::empty(), nib as u8),
-                            ));
+                    if !warm_pref_skip {
+                        if children[nib].is_colocated_split() {
+                            if cache_on
+                                && let Ok(k1) = DbKey::storage_merkle_anchor(
+                                    account,
+                                    push_nibble(NibblePath::empty(), nib as u8),
+                                )
+                            {
+                                coloc_keys.push(k1);
+                            }
+                        } else if children[nib].is_split() {
+                            for &(sp, _) in sub {
+                                deep_stor_seeds.push((account, new_gen, sp));
+                            }
+                        } else if cache_on && !(is_v6 && children[nib].is_empty()) {
+                            let cp1 = CompactAnchorPrefix::from_bucket_index(nib, 1);
+                            if !hot_subtree_covers(&snap, account, cp1, new_gen) {
+                                leaf_ranges.push(storage_prefix_bounds(
+                                    account,
+                                    push_nibble(NibblePath::empty(), nib as u8),
+                                ));
+                            }
                         }
                     }
                     missed_nibs.push((nib, start, end));
@@ -29907,6 +31178,7 @@ fn compute_speculative_state_prefix(
     known: Option<&SubtreeSummary>,
     was_colocated: bool,
     raw_muts: &[(AccountHash, Option<AccountState>)],
+    warm_pref_skip: bool,
     wr_arc: &Arc<Mutex<SpeculativeWorkerResults>>,
 ) -> Result<SpecStateComputed> {
     let mut sorted_muts: Vec<(NibblePath, Option<AccountState>)> =
@@ -29954,7 +31226,7 @@ fn compute_speculative_state_prefix(
     // Milestone 10: When `prefix` is a deep-split `D = 4` bucket (`known.is_none()`), run
     // depth-guided `D = 4 -> D = 5` batching (ZERO nonexistent `D = 5` queries, tombstone-free!)
     // and prefetch exact unsplit account spans during `exec`!
-    let prefetched_state = if known.is_none() && !was_colocated && prefix.len() == 4 {
+    let prefetched_state = if !warm_pref_skip && known.is_none() && !was_colocated && prefix.len() == 4 {
         let seeds: Vec<NibblePath> = sorted_muts.iter().map(|&(p, _)| p).collect();
         let cache_on = snap.cache.capacity_frames() > 0;
         let mut ranges: Vec<(DbKey, DbKey)> = Vec::new();
@@ -29991,6 +31263,192 @@ fn compute_speculative_state_prefix(
         &mut anchors,
     )?;
     Ok((sorted_muts, summary, anchors))
+}
+
+struct SpecStateBatchInput<'a> {
+    prefix: NibblePath,
+    known: Option<&'a SubtreeSummary>,
+    was_colocated: bool,
+    raw_muts: &'a [(AccountHash, Option<AccountState>)],
+}
+
+/// Batched Format v6 speculative state prefix updater: resolves parent `storage_root`s in ONE
+/// `wr_arc` lock pass, runs ONE coalesced guided anchor prefetch (when `!warm_pref_skip`), and
+/// executes [`update_state_prefixes_v6_batched`] across all `K` (`2..=8`) state prefixes so ALL
+/// leaf buckets and ALL `D = 6..4` `SplitBranch16` branches hash in 8-way AVX-512!
+fn compute_speculative_state_prefixes_batch(
+    snap: &ReadSnapshot,
+    inputs: &[SpecStateBatchInput<'_>],
+    warm_pref_skip: bool,
+    wr_arc: &Arc<Mutex<SpeculativeWorkerResults>>,
+) -> Vec<Result<SpecStateComputed>> {
+    let n = inputs.len();
+    if n <= 1 || !snap.is_format_v6() {
+        return inputs
+            .iter()
+            .map(|inp| {
+                compute_speculative_state_prefix(
+                    snap,
+                    inp.prefix,
+                    inp.known,
+                    inp.was_colocated,
+                    inp.raw_muts,
+                    warm_pref_skip,
+                    wr_arc,
+                )
+            })
+            .collect();
+    }
+
+    // 1. Resolve any `EMPTY_TRIE_HASH` parent `storage_root`s across the whole mini-batch with
+    //    ONE read lock + ONE write lock on `wr_arc` (instead of `K` separate lock acquisitions).
+    let mut need_parent_accts: Vec<AccountHash> = Vec::new();
+    {
+        let wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+        for inp in inputs {
+            for &(acct, st_opt) in inp.raw_muts {
+                if st_opt.is_some_and(|s| s.storage_root == EMPTY_TRIE_HASH)
+                    && !wr.parent_accounts.contains_key(&acct)
+                {
+                    need_parent_accts.push(acct);
+                }
+            }
+        }
+    }
+    let mut parent_batch_err = false;
+    if !need_parent_accts.is_empty() {
+        need_parent_accts.sort_unstable();
+        need_parent_accts.dedup();
+        match parent_accounts_batch_with_pool(snap, &need_parent_accts, None) {
+            Ok(rows) => {
+                let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+                for (a, r) in need_parent_accts.into_iter().zip(rows) {
+                    wr.parent_accounts.entry(a).or_insert(r);
+                }
+            }
+            Err(_) => {
+                parent_batch_err = true;
+            }
+        }
+    }
+    if parent_batch_err {
+        return inputs
+            .iter()
+            .map(|inp| {
+                compute_speculative_state_prefix(
+                    snap,
+                    inp.prefix,
+                    inp.known,
+                    inp.was_colocated,
+                    inp.raw_muts,
+                    warm_pref_skip,
+                    wr_arc,
+                )
+            })
+            .collect();
+    }
+
+    // 1. Snapshot only the few non-empty parent storage roots needed from `wr.parent_accounts`
+    //    under a brief mutex lock, then build + sort all `NibblePath` mutation vectors outside it.
+    let mut parent_roots: HashMap<AccountHash, H256, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+    {
+        let wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if !wr.parent_accounts.is_empty() {
+            for inp in inputs {
+                for &(acct, st_opt) in inp.raw_muts {
+                    if let Some(s) = st_opt
+                        && s.storage_root == EMPTY_TRIE_HASH
+                        && let Some(Some((pr, _))) = wr.parent_accounts.get(&acct)
+                        && pr.account.storage_root != EMPTY_TRIE_HASH
+                    {
+                        parent_roots.insert(acct, pr.account.storage_root);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sorted_per_req: Vec<Vec<(NibblePath, Option<AccountState>)>> = Vec::with_capacity(n);
+    let mut deep_seeds: Vec<NibblePath> = Vec::new();
+    for inp in inputs {
+        let mut sorted_muts: Vec<(NibblePath, Option<AccountState>)> =
+            Vec::with_capacity(inp.raw_muts.len());
+        for &(acct, st_opt) in inp.raw_muts {
+            let resolved = match st_opt {
+                Some(mut s) => {
+                    if s.storage_root == EMPTY_TRIE_HASH
+                        && let Some(&pr_root) = parent_roots.get(&acct)
+                    {
+                        s.storage_root = pr_root;
+                    }
+                    Some(s)
+                }
+                None => None,
+            };
+            sorted_muts.push((NibblePath::from_account(acct), resolved));
+        }
+        sorted_muts.sort_unstable_by_key(|(p, _)| *p);
+        if !warm_pref_skip
+            && inp.known.is_none()
+            && !inp.was_colocated
+            && inp.prefix.len() == 4
+        {
+            for &(p, _) in &sorted_muts {
+                deep_seeds.push(p);
+            }
+        }
+        sorted_per_req.push(sorted_muts);
+    }
+
+    // 2. When cold (`!warm_pref_skip`), run ONE coalesced guided anchor + leaf prefetch across
+    //    all `K` prefixes in the mini-batch!
+    let prefetched_state = if !deep_seeds.is_empty() {
+        let cache_on = snap.cache.capacity_frames() > 0;
+        let mut ranges: Vec<(DbKey, DbKey)> = Vec::new();
+        match batch_prefetch_state_anchors_guided(
+            snap,
+            None,
+            &deep_seeds,
+            cache_on.then_some(&mut ranges),
+        ) {
+            Ok(map) => {
+                if cache_on && !ranges.is_empty() {
+                    let _ = tree::prefetch_account_ranges_with_lidx(
+                        snap.published.disk.physical_root,
+                        snap.published.disk.next_id,
+                        &ranges,
+                        snap.store.as_ref(),
+                        &snap.cache,
+                        snap.jump_table.as_deref(),
+                        snap.published.lidx.as_deref(),
+                    );
+                }
+                Some(map)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    // 3. Wave-batched 8-way AVX-512 state update across all `K` prefixes!
+    let reqs: Vec<StatePrefixBatchReq<'_>> = inputs
+        .iter()
+        .zip(sorted_per_req.iter())
+        .map(|(inp, sm)| StatePrefixBatchReq {
+            prefix: inp.prefix,
+            known_summary: inp.known,
+            was_colocated: inp.was_colocated,
+            sorted_muts: sm.as_slice(),
+        })
+        .collect();
+    let batch_res = update_state_prefixes_v6_batched(snap, &reqs, prefetched_state.as_ref(), None);
+    sorted_per_req
+        .into_iter()
+        .zip(batch_res)
+        .map(|(sm, res)| res.map(|(summary, anchors)| (sm, summary, anchors)))
+        .collect()
 }
 
 struct StorageWorkItem {
@@ -34738,21 +36196,38 @@ fn build_v2_inline_merkle_overlay(
         };
     let recomputed = recomputed?;
     let io_reads_after_leaf = snap.store.stats().read_pages_completed;
+    let session_io_start = spec_bundle
+        .as_deref()
+        .and_then(|b| b.session_io_reads_start);
+    let session_io_reset = session_io_start.is_some_and(|s| io_reads_after_leaf < s);
     let warm_sample: Option<bool> =
-        if io_reads_after_leaf < io_reads_before_leaf || stor_miss_counter_reset {
+        if io_reads_after_leaf < io_reads_before_leaf
+            || session_io_reset
+            || stor_miss_counter_reset
+        {
             // Concurrent `reset_io_stats()` / `clear_cache()`: never count as a warm 0-miss block.
             Some(false)
         } else {
             let leaf_io_pages = io_reads_after_leaf - io_reads_before_leaf;
+            let exec_io_low = session_io_start.is_none_or(|start| {
+                let session_pages = io_reads_after_leaf - start;
+                if had_storage_work {
+                    session_pages <= WARM_LOW_MISS_MAX_PAGES * 4
+                } else {
+                    session_pages <= WARM_LOW_MISS_MAX_PAGES
+                }
+            });
             let low_misses = leaf_io_pages <= WARM_LOW_MISS_MAX_PAGES
-                && stor_miss_pg_observed <= WARM_LOW_MISS_MAX_PAGES;
+                && stor_miss_pg_observed <= WARM_LOW_MISS_MAX_PAGES
+                && (!warm_pref_skip || exec_io_low);
             let is_warm = low_misses
                 || spec_bundle
                     .as_deref()
                     .and_then(|b| b.point_start)
                     .zip(snap.store.buffered_point_reads())
                     .is_some_and(|(start, end)| fast_buffered_points(start, end));
-            if had_storage_work {
+            let spec_had_work = telemetry.stor_ready > 0 || telemetry.b_ready > 0;
+            if had_storage_work || (warm_pref_skip && spec_had_work) {
                 Some(is_warm)
             } else if warm_pref_skip && !is_warm {
                 Some(false)
@@ -36604,6 +38079,7 @@ mod pr2_audit_regression_tests {
         let l3_r1 = Arc::new(collect_l3_overrides(&snap_r1));
         let stale_bundle = SpeculativeBundle {
             point_start: None,
+            session_io_reads_start: None,
             snap: snap_r1,
             anchor_cache: anchor_cache_r1,
             l3_overrides: l3_r1,
@@ -38126,5 +39602,273 @@ mod hot_page_cache_rehydration_tests {
         assert!(warm2.pages_admitted > 0);
         assert!(!warm2.stopped_early);
         db2.shutdown().unwrap();
+    }
+
+    #[test]
+    fn v6_batched_state_prefixes_and_warm_auth_only_wave1_parity() {
+        use crate::EMPTY_KECCAK_HASH;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v6_batch_state.dat");
+        let store = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+        let cfg = Config {
+            cache_bytes: 16 * 1024 * 1024,
+            hot_subtree_cache_bytes: 8 * 1024 * 1024,
+            auto_checkpoint: false,
+            async_checkpoint: false,
+            ..Config::default()
+        };
+        let genesis = BlockId {
+            number: 0,
+            hash: keccak256(b"v6-batch-genesis"),
+            state_root: EMPTY_TRIE_HASH,
+        };
+        let db = Database::create_v6(store, cfg, genesis).unwrap();
+
+        // Seed 6 distinct D=4 buckets:
+        // - Buckets 0..4 share the SAME D=3 parent `[0x0, 0xa, 0x5]` (`n4 = 0,1,2,3`), with:
+        //   - bucket 0 (24 accts): updates + deletion + insert (interior split stay-split)
+        //   - bucket 1 (18 accts): delete 17 accounts -> forces singleton collapse!
+        //   - bucket 2 (17 accts): delete ALL 17 accounts -> forces full bucket deletion (Empty)!
+        //   - bucket 3 (10 accts): insert 12 new accounts -> promotes unsplit/coloc to SplitBranch16!
+        // - Buckets 4..6 under D=3 `[0x1, 0xa, 0x5]` (`n4 = 4,5`): multi-parent batching + updates.
+        // Plus 1 contract with 12 storage slots to test `warm_storage_auth_only = true` Wave-1 auth.
+        let bucket_specs: &[([u8; 4], usize)] = &[
+            ([0x0, 0xa, 0x5, 0x0], 24),
+            ([0x0, 0xa, 0x5, 0x1], 18),
+            ([0x0, 0xa, 0x5, 0x2], 17),
+            ([0x0, 0xa, 0x5, 0x3], 10),
+            ([0x1, 0xa, 0x5, 0x4], 24),
+            ([0x1, 0xa, 0x5, 0x5], 24),
+        ];
+        let mut init_accts = Vec::new();
+        let mut bucket_accts: Vec<(NibblePath, Vec<AccountHash>)> = Vec::new();
+        for (b, &(nibs, count)) in bucket_specs.iter().enumerate() {
+            let p4 = NibblePath::from_nibbles(&nibs).unwrap();
+            let mut list = Vec::new();
+            for j in 0..count {
+                let mut raw = keccak256(&[b'v', b as u8, j as u8]).0;
+                raw[0] = (nibs[0] << 4) | nibs[1];
+                raw[1] = (nibs[2] << 4) | nibs[3];
+                let ah = AccountHash(H256(raw));
+                list.push(ah);
+                init_accts.push((
+                    ah,
+                    Some(AccountState {
+                        nonce: j as u64 + 1,
+                        balance: U256::from_u64((j as u64 + 1) * 100),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                ));
+            }
+            bucket_accts.push((p4, list));
+        }
+        let contract = AccountHash(keccak256(b"v6-batch-contract"));
+        init_accts.push((
+            contract,
+            Some(AccountState {
+                nonce: 1,
+                balance: U256::from_u64(42),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+        ));
+        let mut contract_slots = Vec::new();
+        for s in 0..12u8 {
+            contract_slots.push((
+                SlotHash(keccak256(&[b's', s])),
+                Some(U256::from_u64((s as u64) + 10)),
+            ));
+        }
+
+        let r1 = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: genesis,
+                block_number: 1,
+                block_hash: keccak256(b"v6-batch-blk1"),
+                accounts: init_accts,
+                storage: vec![(contract, contract_slots.clone())],
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        db.checkpoint_through(r1.visible.block.hash).unwrap();
+
+        let snap = db.begin_read_inner(At::Head, false).unwrap();
+        let anchor_cache = db
+            .inner
+            .get_or_load_v2_anchors(&snap.published.disk, snap.jump_table.as_deref())
+            .unwrap();
+        let l3_overrides = collect_l3_overrides(&snap);
+
+        // Build 6 mutated D=4 requests covering updates, singleton collapse, full deletion, and
+        // unsplit/co-located -> SplitBranch16 promotion.
+        let mut owned_muts: Vec<Vec<(NibblePath, Option<AccountState>)>> = Vec::new();
+        for (idx, (p4, accts)) in bucket_accts.iter().enumerate() {
+            let mut m = Vec::new();
+            match idx {
+                1 => {
+                    // Delete 17 of 18 accounts -> collapses to a single surviving leaf!
+                    for &ah in &accts[1..] {
+                        m.push((NibblePath::from_account(ah), None));
+                    }
+                }
+                2 => {
+                    // Delete ALL 17 accounts -> collapses to Empty!
+                    for &ah in accts {
+                        m.push((NibblePath::from_account(ah), None));
+                    }
+                }
+                3 => {
+                    // Insert 12 brand-new accounts into a 10-account bucket -> promotes to split!
+                    for k in 0..12u8 {
+                        let mut raw = keccak256(&[b'p', idx as u8, k]).0;
+                        raw[0] = (p4.get(0) << 4) | p4.get(1);
+                        raw[1] = (p4.get(2) << 4) | p4.get(3);
+                        m.push((
+                            NibblePath::from_account(AccountHash(H256(raw))),
+                            Some(AccountState {
+                                nonce: k as u64 + 50,
+                                balance: U256::from_u64((k as u64 + 1) * 500),
+                                storage_root: EMPTY_TRIE_HASH,
+                                code_hash: EMPTY_KECCAK_HASH,
+                            }),
+                        ));
+                    }
+                }
+                _ => {
+                    // Update 1 existing + delete 1 existing + insert 1 new account.
+                    m.push((
+                        NibblePath::from_account(accts[0]),
+                        Some(AccountState {
+                            nonce: 99,
+                            balance: U256::from_u64(9999 + idx as u64),
+                            storage_root: EMPTY_TRIE_HASH,
+                            code_hash: EMPTY_KECCAK_HASH,
+                        }),
+                    ));
+                    m.push((NibblePath::from_account(accts[1]), None));
+                    let mut raw = keccak256(&[b'n', idx as u8]).0;
+                    raw[0] = (p4.get(0) << 4) | p4.get(1);
+                    raw[1] = (p4.get(2) << 4) | p4.get(3);
+                    m.push((
+                        NibblePath::from_account(AccountHash(H256(raw))),
+                        Some(AccountState {
+                            nonce: 7,
+                            balance: U256::from_u64(777),
+                            storage_root: EMPTY_TRIE_HASH,
+                            code_hash: EMPTY_KECCAK_HASH,
+                        }),
+                    ));
+                }
+            }
+            m.sort_unstable_by_key(|(p, _)| *p);
+            owned_muts.push(m);
+        }
+
+        let mut scalar_results = Vec::new();
+        let mut req_meta: Vec<(NibblePath, Option<SubtreeSummary>, bool)> = Vec::new();
+        for (idx, (p4, _)) in bucket_accts.iter().enumerate() {
+            let b3 = bucket_index_from_path(p4, DEFAULT_STATE_ANCHOR_DEPTH);
+            let cur3 = l3_overrides.get(&b3).unwrap_or(&anchor_cache.level3[b3]);
+            let (known, was_colocated) = if let Some(ch3) = cur3.inline_children() {
+                let c = &ch3[p4.get(3) as usize];
+                (
+                    (!c.is_split()).then(|| ch3.get_summary(p4.get(3) as usize)),
+                    c.is_colocated_split(),
+                )
+            } else {
+                (None, false)
+            };
+            let mut anchors = Vec::new();
+            let sum = update_state_prefix_adaptive(
+                &snap,
+                *p4,
+                known.as_ref(),
+                was_colocated,
+                &owned_muts[idx],
+                None,
+                None,
+                &mut anchors,
+            )
+            .unwrap();
+            scalar_results.push((sum, anchors));
+            req_meta.push((*p4, known, was_colocated));
+        }
+
+        let reqs: Vec<StatePrefixBatchReq<'_>> = req_meta
+            .iter()
+            .zip(owned_muts.iter())
+            .map(|((p4, known, col), muts)| StatePrefixBatchReq {
+                prefix: *p4,
+                known_summary: known.as_ref(),
+                was_colocated: *col,
+                sorted_muts: muts.as_slice(),
+            })
+            .collect();
+        let batched_results = update_state_prefixes_v6_batched(&snap, &reqs, None, None);
+        assert_eq!(batched_results.len(), scalar_results.len());
+        let assert_summary_exact = |got: &SubtreeSummary, exp: &SubtreeSummary, ctx: &str| {
+            assert_eq!(got, exp, "{ctx}: summary mismatch");
+            assert_eq!(
+                got.inline_children_with_heap().map(|(_, h)| h),
+                exp.inline_children_with_heap().map(|(_, h)| h),
+                "{ctx}: child_heap_bytes mismatch"
+            );
+        };
+        for (idx, (got_res, (exp_sum, exp_anchors))) in
+            batched_results.into_iter().zip(scalar_results).enumerate()
+        {
+            let (got_sum, got_anchors) = got_res.unwrap();
+            assert_summary_exact(&got_sum, &exp_sum, &format!("bucket {idx} top summary"));
+            let mut got_map: HashMap<(CompactAnchorPrefix, bool), Option<SubtreeSummary>> =
+                HashMap::new();
+            for d in got_anchors {
+                got_map.insert((d.prefix, d.colocated), d.summary);
+            }
+            let mut exp_map: HashMap<(CompactAnchorPrefix, bool), Option<SubtreeSummary>> =
+                HashMap::new();
+            for d in exp_anchors {
+                exp_map.insert((d.prefix, d.colocated), d.summary);
+            }
+            assert_eq!(got_map.len(), exp_map.len(), "bucket {idx} anchor delta count");
+            for (k, exp_v) in &exp_map {
+                let got_v = got_map.get(k).expect("missing batched anchor delta");
+                match (got_v, exp_v) {
+                    (Some(g), Some(e)) => {
+                        assert_summary_exact(g, e, &format!("bucket {idx} delta {k:?}"));
+                    }
+                    (None, None) => {}
+                    _ => panic!("bucket {idx} delta {k:?} tombstone mismatch"),
+                }
+            }
+        }
+
+        // Verify `warm_storage_auth_only = true` skips state anchor warming while still warming
+        // `HotStorageBucketCache` `StorageBucketAuth` for hinted storage slots!
+        let stats = prewarm_merkle_working_set_on_snap(
+            &snap,
+            &anchor_cache,
+            &l3_overrides,
+            &[],
+            &[(contract, contract_slots[0].0)],
+            true,
+            None,
+            None,
+        );
+        assert_eq!(stats.state_anchors_warmed, 0);
+        assert!(
+            stats.auth_buckets_warmed >= 1,
+            "warm_storage_auth_only Wave-1 must still prewarm HotStorageBucketCache auth buckets"
+        );
+
+        // Verify epoch-guarded `is_warm_pref_skip_active` immediately turns off on `reset_warm_streak()`.
+        let (ep0, _) = db.inner.load_warm_streak();
+        let guard = Some((Arc::clone(&db.inner.warm_streak_state), ep0));
+        assert!(is_warm_pref_skip_active(guard.as_ref()));
+        db.inner.reset_warm_streak();
+        assert!(!is_warm_pref_skip_active(guard.as_ref()));
+
+        drop(snap);
+        db.shutdown().unwrap();
     }
 }

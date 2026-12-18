@@ -1677,6 +1677,12 @@ fn s8_sidecar_publication_barriers_predecessor_and_dir_fsync_contract() {
         &db_src,
         "src/db.rs",
         "fn save_hot_page_hints_inner<F>(",
+        &["self.save_hot_page_hints_inner_impl("],
+    );
+    assert_ordered_tokens_in_fn(
+        &db_src,
+        "src/db.rs",
+        "fn save_hot_page_hints_inner_impl<F>(",
         &[
             "file.sync_data()",
             "renameat(&dir_fd, &tmp_name, &dir_fd, file_name)",

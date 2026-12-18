@@ -72,6 +72,7 @@ jobs:
           assert_min_passed "s0_codeslab_completeness" 2 cargo test --locked --manifest-path soundness/Cargo.toml --release --test codeslab_completeness
           assert_min_passed "s0_el_reorg_glue" 3 cargo test --locked --manifest-path soundness/Cargo.toml --release --test el_reorg_glue_contract
           assert_min_passed "soundness_fortress" 4 cargo test --release --test soundness_fortress
+          assert_min_passed "s9_loom_concurrency" 16 cargo test --release --test loom_concurrency
           ./soundness/planted/run_planted_kills.sh --rust-only
 
       - uses: actions/setup-java@v4

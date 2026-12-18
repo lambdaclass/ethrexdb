@@ -23335,8 +23335,587 @@ fn load_state_bucket_anchors_v2(snap: &ReadSnapshot, depth: usize) -> Result<Vec
 /// In Format v6 (`snap.is_format_v6()`), `was_colocated` routes the lookup to `physical_root`
 /// (already warmed by `SLOAD` during `exec`) vs `merkle_root`, and `emit_split16_transition`
 /// atomically handles leaf-split ↔ interior-split transitions between the two trees!
+///
+/// When `sorted_muts.len() >= 2`, routes through [`update_storage_prefix_batched`] so all dirty
+/// `SplitBranch16` nodes at each depth `d` are combined simultaneously via 8-way AVX-512 / 4-way
+/// AVX2 [`combine_split_children16_batch`] instead of serial 1-lane `hash_single_v4`!
 #[allow(clippy::too_many_arguments)]
 fn update_storage_prefix_adaptive(
+    snap: &ReadSnapshot,
+    acct: AccountHash,
+    expected_gen: u64,
+    prefix: NibblePath,
+    known_existing: Option<Option<&SubtreeSummary>>,
+    was_colocated: bool,
+    sorted_muts: &[(NibblePath, Option<U256>)],
+    prefetched: Option<&PrefetchedStorageAnchors>,
+    coloc_leaf_refs: Option<&ColocStorLeafRefs>,
+    batch_demand_leaves: bool,
+    out_anchors: &mut AnchorDeltaVec,
+) -> Result<SubtreeSummary> {
+    if sorted_muts.len() >= 2 {
+        return update_storage_prefix_batched(
+            snap,
+            acct,
+            expected_gen,
+            prefix,
+            known_existing,
+            was_colocated,
+            sorted_muts,
+            prefetched,
+            coloc_leaf_refs,
+            batch_demand_leaves,
+            out_anchors,
+        );
+    }
+    update_storage_prefix_adaptive_scalar(
+        snap,
+        acct,
+        expected_gen,
+        prefix,
+        known_existing,
+        was_colocated,
+        sorted_muts,
+        prefetched,
+        coloc_leaf_refs,
+        batch_demand_leaves,
+        out_anchors,
+    )
+}
+
+struct PendingStorSplitNode {
+    parent: Option<(usize, usize)>,
+    prefix: NibblePath,
+    was_colocated: bool,
+    children_arc: Arc<SplitChildren16>,
+    child_heap_bytes: u16,
+    upgraded_from_legacy: bool,
+}
+
+/// Level-by-level bottom-up SIMD-batched variant of [`update_storage_prefix_adaptive_scalar`].
+/// Descends all dirty `SplitBranch16` sub-branches first, then combines every depth level `d`
+/// bottom-up via [`combine_split_children16_batch`] (8-way AVX-512 / 4-way AVX2 Keccak).
+#[allow(clippy::too_many_arguments)]
+fn update_storage_prefix_batched(
+    snap: &ReadSnapshot,
+    acct: AccountHash,
+    expected_gen: u64,
+    prefix: NibblePath,
+    known_existing: Option<Option<&SubtreeSummary>>,
+    was_colocated: bool,
+    sorted_muts: &[(NibblePath, Option<U256>)],
+    prefetched: Option<&PrefetchedStorageAnchors>,
+    coloc_leaf_refs: Option<&ColocStorLeafRefs>,
+    batch_demand_leaves: bool,
+    out_anchors: &mut AnchorDeltaVec,
+) -> Result<SubtreeSummary> {
+    #[allow(clippy::too_many_arguments)]
+    fn descend_storage_prefix_batched(
+        snap: &ReadSnapshot,
+        acct: AccountHash,
+        expected_gen: u64,
+        prefix: NibblePath,
+        known_existing: Option<Option<&SubtreeSummary>>,
+        was_colocated: bool,
+        sorted_muts: &[(NibblePath, Option<U256>)],
+        prefetched: Option<&PrefetchedStorageAnchors>,
+        coloc_leaf_refs: Option<&ColocStorLeafRefs>,
+        batch_demand_leaves: bool,
+        parent: Option<(usize, usize)>,
+        nodes: &mut Vec<Option<PendingStorSplitNode>>,
+        depth_buckets: &mut [Vec<usize>; CompactAnchorPrefix::MAX_LEN + 1],
+        out_anchors: &mut AnchorDeltaVec,
+    ) -> Result<Option<SubtreeSummary>> {
+        let depth = prefix.len();
+        let cp = CompactAnchorPrefix::from_nibble_path(&prefix).ok_or(DbError::Codec(
+            CodecError::MalformedRlp(
+                "storage anchor update depth exceeds CompactAnchorPrefix::MAX_LEN",
+            ),
+        ))?;
+        let mut preloaded_contained_mask = 0u16;
+        let mut preloaded_base_slots: Vec<(NibblePath, U256)> = Vec::new();
+        let mut owned_existing: Option<SubtreeSummary> = None;
+        let is_split = match known_existing {
+            Some(opt) => opt.is_some_and(SubtreeSummary::is_split),
+            None => {
+                if was_colocated && snap.is_format_v6() {
+                    match snap.lookup_storage_anchor_colocated_overlay(acct, cp) {
+                        OverlayHit::Resolved(Some((g, s))) => {
+                            owned_existing = (g == expected_gen).then_some(s);
+                        }
+                        OverlayHit::Resolved(None) => {}
+                        OverlayHit::Fallthrough => {
+                            let mut slices = [(0usize, NibblePath::empty(), 0usize, 0usize); 16];
+                            let mut slen = 0usize;
+                            let mut cur = 0usize;
+                            let n = sorted_muts.len();
+                            for nib in 0..16usize {
+                                let st = cur;
+                                while cur < n && sorted_muts[cur].0.get(depth) as usize == nib {
+                                    cur += 1;
+                                }
+                                if cur > st {
+                                    slices[slen] = (nib, push_nibble(prefix, nib as u8), st, cur);
+                                    slen += 1;
+                                }
+                            }
+                            let deep_coloc = snap_deep_cache(snap).filter(|d| d.coloc_enabled());
+                            let wiped_in_ov =
+                                deep_coloc.is_some() && owner_wiped_in_overlays(snap, acct);
+                            let mut skipped_bundle = false;
+                            if let Some(deep) = deep_coloc
+                                && !wiped_in_ov
+                                && let Some((g, cached_anc)) = deep.get_coloc_storage(acct, cp)
+                                && g == expected_gen
+                                && let Some(ch) = cached_anc.inline_children()
+                            {
+                                let disk_gen = snap.published.disk.generation;
+                                let hot_on = snap.hot_subtree_cache.is_enabled();
+                                let all_fast =
+                                    slices[..slen].iter().all(|&(nib, child_prefix, _, _)| {
+                                        ch[nib].is_empty_or_single_leaf()
+                                            || ch[nib].is_split()
+                                            || (hot_on
+                                                && CompactAnchorPrefix::from_nibble_path(
+                                                    &child_prefix,
+                                                )
+                                                .is_some_and(|ccp| {
+                                                    snap.hot_subtree_cache.contains_auth(
+                                                        disk_gen,
+                                                        acct,
+                                                        ccp,
+                                                        expected_gen,
+                                                    )
+                                                }))
+                                    });
+                                if all_fast {
+                                    owned_existing = Some(cached_anc);
+                                    skipped_bundle = true;
+                                }
+                            }
+                            if !skipped_bundle {
+                                let page_hint =
+                                    coloc_leaf_refs.and_then(|m| m.get(&(acct, cp)).copied());
+                                let (anc, cmask, bslots) = load_colocated_storage_leaf_bundle(
+                                    snap,
+                                    acct,
+                                    expected_gen,
+                                    prefix,
+                                    &slices[..slen],
+                                    page_hint,
+                                )?;
+                                if let Some(deep) = deep_coloc
+                                    && !wiped_in_ov
+                                    && let Some(ref s) = anc
+                                    && s.is_split()
+                                {
+                                    deep.insert_coloc_storage(acct, cp, expected_gen, s.clone());
+                                }
+                                owned_existing = anc;
+                                preloaded_contained_mask = cmask;
+                                preloaded_base_slots = bslots;
+                            }
+                        }
+                    }
+                } else {
+                    owned_existing = lookup_storage_anchor_v2_routed(
+                        snap,
+                        acct,
+                        expected_gen,
+                        prefix,
+                        was_colocated,
+                        prefetched,
+                    )?;
+                }
+                owned_existing.as_ref().is_some_and(SubtreeSummary::is_split)
+            }
+        };
+
+        if !is_split {
+            let existing: Option<&SubtreeSummary> = match known_existing {
+                Some(opt) => opt,
+                None => owned_existing.as_ref(),
+            };
+            let leaf = update_storage_prefix_adaptive_scalar(
+                snap,
+                acct,
+                expected_gen,
+                prefix,
+                Some(existing),
+                was_colocated,
+                sorted_muts,
+                prefetched,
+                coloc_leaf_refs,
+                batch_demand_leaves,
+                out_anchors,
+            )?;
+            return Ok(Some(leaf));
+        }
+        if depth >= CompactAnchorPrefix::MAX_LEN {
+            return Err(DbError::Codec(CodecError::MalformedRlp(
+                "split storage anchor at CompactAnchorPrefix::MAX_LEN",
+            )));
+        }
+
+        let mut dirty_slices = [(0usize, NibblePath::empty(), 0usize, 0usize); 16];
+        let mut dirty_len = 0usize;
+        let mut cursor = 0usize;
+        let n = sorted_muts.len();
+        for nib in 0..16usize {
+            let start = cursor;
+            while cursor < n && sorted_muts[cursor].0.get(depth) as usize == nib {
+                cursor += 1;
+            }
+            if cursor > start {
+                dirty_slices[dirty_len] = (nib, push_nibble(prefix, nib as u8), start, cursor);
+                dirty_len += 1;
+            }
+        }
+
+        let is_v6 = snap.is_format_v6();
+        let (children_arc, child_heap_bytes, upgraded_from_legacy) = if let Some((arc, hb)) =
+            owned_existing
+                .take()
+                .and_then(SubtreeSummary::into_inline_children_arc)
+        {
+            (arc, hb, false)
+        } else if let Some((arc, hb)) = known_existing
+            .flatten()
+            .and_then(SubtreeSummary::inline_children_with_heap)
+        {
+            (Arc::clone(arc), hb, false)
+        } else {
+            let mut ch: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+            let mut clean_siblings: Vec<(usize, NibblePath)> = Vec::with_capacity(16);
+            let mut dirty_mask = 0u16;
+            for &(nib, _, _, _) in &dirty_slices[..dirty_len] {
+                dirty_mask |= 1u16 << nib;
+            }
+            for nib in 0..16usize {
+                if (dirty_mask & (1u16 << nib)) == 0 {
+                    clean_siblings.push((nib, push_nibble(prefix, nib as u8)));
+                }
+            }
+            if !clean_siblings.is_empty() {
+                lookup_storage_anchors_batch_v2(
+                    snap,
+                    acct,
+                    expected_gen,
+                    &clean_siblings,
+                    &mut ch,
+                )?;
+            }
+            let ch16 = if is_v6 {
+                SplitChildren16::from_array_v6(ch)
+            } else {
+                SplitChildren16::from_array(ch)
+            };
+            let hb = SubtreeSummary::compute_children_heap_bytes(&ch16);
+            (Arc::new(ch16), hb, true)
+        };
+
+        let mut batched_merkle_known: [Option<Option<SubtreeSummary>>; 16] =
+            std::array::from_fn(|_| None);
+        if dirty_len >= 4 && !upgraded_from_legacy {
+            if snap.is_format_v4() {
+                let deep = snap_deep_cache(snap);
+                let mut merkle_keys: Vec<DbKey> = Vec::with_capacity(dirty_len);
+                let mut merkle_meta: Vec<(usize, CompactAnchorPrefix)> =
+                    Vec::with_capacity(dirty_len);
+                for &(nib, child_prefix, _, _) in &dirty_slices[..dirty_len] {
+                    if !children_arc[nib].is_split() || children_arc[nib].is_colocated_split() {
+                        continue;
+                    }
+                    let Some(child_cp) = CompactAnchorPrefix::from_nibble_path(&child_prefix)
+                    else {
+                        continue;
+                    };
+                    if prefetched.is_some_and(|m| m.contains_key(&(acct, child_cp))) {
+                        continue;
+                    }
+                    match snap.lookup_storage_anchor_overlay(acct, child_cp) {
+                        OverlayHit::Resolved(opt) => {
+                            batched_merkle_known[nib] =
+                                Some(opt.and_then(|(g, s)| (g == expected_gen).then_some(s)));
+                        }
+                        OverlayHit::Fallthrough => {
+                            if child_prefix.len() < MAX_ADAPTIVE_DEPTH
+                                && let Some(d) = deep
+                                && let Some((g, s)) = d.get_storage_compact(acct, child_cp)
+                            {
+                                batched_merkle_known[nib] =
+                                    Some((g == expected_gen).then_some(s));
+                                continue;
+                            }
+                            if let Ok(key) = DbKey::storage_merkle_anchor(acct, child_prefix) {
+                                merkle_keys.push(key);
+                                merkle_meta.push((nib, child_cp));
+                            }
+                        }
+                    }
+                }
+                if merkle_keys.len() >= 2 {
+                    let mut first_err: Option<DbError> = None;
+                    let _ = tree::multi_get_with_jump_pinned_streaming(
+                        snap.merkle_root(),
+                        snap.published.disk.next_id,
+                        &merkle_keys,
+                        snap.store.as_ref(),
+                        &snap.cache,
+                        snap.merkle_jump_table(),
+                        snap.is_format_v6(),
+                        |idx, res| {
+                            if first_err.is_some() {
+                                return;
+                            }
+                            let (nib, child_cp) = merkle_meta[idx];
+                            match res {
+                                Ok(Some(bytes)) => match SubtreeSummary::decode_storage(bytes) {
+                                    Ok((g, s)) => {
+                                        if child_cp.len() < MAX_ADAPTIVE_DEPTH
+                                            && let Some(d) = deep
+                                        {
+                                            d.insert_storage_compact(acct, child_cp, g, s.clone());
+                                        }
+                                        batched_merkle_known[nib] =
+                                            Some((g == expected_gen).then_some(s));
+                                    }
+                                    Err(e) => first_err = Some(DbError::from(e)),
+                                },
+                                Ok(None) => {
+                                    batched_merkle_known[nib] = Some(None);
+                                }
+                                Err(e) => first_err = Some(DbError::Tree(e)),
+                            }
+                        },
+                    );
+                    if let Some(err) = first_err {
+                        return Err(err);
+                    }
+                }
+            }
+
+            if batch_demand_leaves && snap.cache.capacity_frames() > 0 {
+                let mut phys_ranges: Vec<(DbKey, DbKey)> = Vec::with_capacity(dirty_len);
+                for &(nib, child_prefix, _, _) in &dirty_slices[..dirty_len] {
+                    if (preloaded_contained_mask & (1u16 << nib)) != 0 {
+                        continue;
+                    }
+                    if !children_arc[nib].is_split()
+                        && !children_arc[nib].is_empty_or_single_leaf()
+                        && let Some(child_cp) =
+                            CompactAnchorPrefix::from_nibble_path(&child_prefix)
+                        && !hot_subtree_covers(snap, acct, child_cp, expected_gen)
+                    {
+                        phys_ranges.push(storage_prefix_bounds(acct, child_prefix));
+                    }
+                }
+                if phys_ranges.len() >= 2 {
+                    let _ = tree::prefetch_ranges_with_lidx(
+                        snap.published.disk.physical_root,
+                        snap.published.disk.next_id,
+                        &phys_ranges,
+                        snap.store.as_ref(),
+                        &snap.cache,
+                        snap.jump_table.as_deref(),
+                        snap.published.lidx.as_deref(),
+                    );
+                }
+            }
+        }
+
+        let node_idx = nodes.len();
+        nodes.push(Some(PendingStorSplitNode {
+            parent,
+            prefix,
+            was_colocated,
+            children_arc,
+            child_heap_bytes,
+            upgraded_from_legacy,
+        }));
+        depth_buckets[depth].push(node_idx);
+
+        let mut pre_cursor = 0usize;
+        let thresh = snap.storage_split_threshold();
+        let max_d = snap.storage_max_adaptive_depth();
+        for &(nib, child_prefix, start, end) in &dirty_slices[..dirty_len] {
+            if !upgraded_from_legacy && (preloaded_contained_mask & (1u16 << nib)) != 0 {
+                while pre_cursor < preloaded_base_slots.len()
+                    && (preloaded_base_slots[pre_cursor].0.get(depth) as usize) < nib
+                {
+                    pre_cursor += 1;
+                }
+                let p_start = pre_cursor;
+                while pre_cursor < preloaded_base_slots.len()
+                    && (preloaded_base_slots[pre_cursor].0.get(depth) as usize) == nib
+                {
+                    pre_cursor += 1;
+                }
+                let updated = merge_preloaded_storage_prefix_with_auth(
+                    snap,
+                    acct,
+                    expected_gen,
+                    child_prefix,
+                    &preloaded_base_slots[p_start..pre_cursor],
+                    &sorted_muts[start..end],
+                    thresh,
+                    max_d,
+                    out_anchors,
+                );
+                let node = nodes[node_idx].as_mut().expect("split node live");
+                let ch = Arc::make_mut(&mut node.children_arc);
+                SubtreeSummary::set_split16_child(
+                    ch,
+                    &mut node.child_heap_bytes,
+                    nib,
+                    updated,
+                    is_v6,
+                );
+                continue;
+            }
+            let (child_colocated, child_known_owned) = {
+                let node = nodes[node_idx].as_ref().expect("split node live");
+                let coloc = node.children_arc[nib].is_colocated_split();
+                let known_owned = if batched_merkle_known[nib].is_none()
+                    && !upgraded_from_legacy
+                    && !node.children_arc[nib].is_split()
+                {
+                    Some(node.children_arc.get_summary(nib))
+                } else {
+                    None
+                };
+                (coloc, known_owned)
+            };
+            let child_known = if let Some(ref resolved_opt) = batched_merkle_known[nib] {
+                Some(resolved_opt.as_ref())
+            } else {
+                child_known_owned.as_ref().map(Some)
+            };
+            if let Some(leaf_summary) = descend_storage_prefix_batched(
+                snap,
+                acct,
+                expected_gen,
+                child_prefix,
+                child_known,
+                child_colocated,
+                &sorted_muts[start..end],
+                prefetched,
+                coloc_leaf_refs,
+                batch_demand_leaves,
+                Some((node_idx, nib)),
+                nodes,
+                depth_buckets,
+                out_anchors,
+            )? {
+                let node = nodes[node_idx].as_mut().expect("split node live");
+                let ch = Arc::make_mut(&mut node.children_arc);
+                SubtreeSummary::set_split16_child(
+                    ch,
+                    &mut node.child_heap_bytes,
+                    nib,
+                    leaf_summary,
+                    is_v6,
+                );
+            }
+        }
+
+        Ok(None)
+    }
+
+    let mut nodes: Vec<Option<PendingStorSplitNode>> = Vec::with_capacity(16);
+    let mut depth_buckets: [Vec<usize>; CompactAnchorPrefix::MAX_LEN + 1] =
+        std::array::from_fn(|_| Vec::new());
+
+    if let Some(root_leaf) = descend_storage_prefix_batched(
+        snap,
+        acct,
+        expected_gen,
+        prefix,
+        known_existing,
+        was_colocated,
+        sorted_muts,
+        prefetched,
+        coloc_leaf_refs,
+        batch_demand_leaves,
+        None,
+        &mut nodes,
+        &mut depth_buckets,
+        out_anchors,
+    )? {
+        return Ok(root_leaf);
+    }
+
+    let is_v6 = snap.is_format_v6();
+    let mut combined_vec: Vec<SubtreeSummary> = Vec::new();
+    let mut root_result: Option<SubtreeSummary> = None;
+
+    for ids in depth_buckets.iter().rev() {
+        if ids.is_empty() {
+            continue;
+        }
+        combined_vec.clear();
+        if ids.len() >= 2 {
+            let groups: Vec<(NibblePath, &SplitChildren16)> = ids
+                .iter()
+                .map(|&idx| {
+                    let n = nodes[idx].as_ref().expect("split node live");
+                    (n.prefix, n.children_arc.as_ref())
+                })
+                .collect();
+            combine_split_children16_batch(&groups, &mut combined_vec);
+        } else {
+            let n = nodes[ids[0]].as_ref().expect("split node live");
+            combined_vec.push(combine_split_children16(n.prefix, n.children_arc.as_ref()));
+        }
+
+        for (&idx, combined) in ids.iter().zip(combined_vec.drain(..)) {
+            let node = nodes[idx].take().expect("split node live");
+            if node.upgraded_from_legacy
+                && let Some(cp) = CompactAnchorPrefix::from_nibble_path(&node.prefix)
+            {
+                for (nib, ch) in node.children_arc.iter().enumerate() {
+                    if !ch.is_split()
+                        && let Some(child_cp) = cp.push(nib as u8)
+                    {
+                        out_anchors.push(AnchorDelta {
+                            prefix: child_cp,
+                            colocated: false,
+                            summary: None,
+                        });
+                    }
+                }
+            }
+            let final_summary = emit_split16_transition_arc(
+                snap,
+                node.prefix,
+                Some(node.was_colocated),
+                combined,
+                node.children_arc,
+                node.child_heap_bytes,
+                false,
+                out_anchors,
+            );
+            if let Some((parent_idx, nib)) = node.parent {
+                let p = nodes[parent_idx].as_mut().expect("parent split node live");
+                let ch = Arc::make_mut(&mut p.children_arc);
+                SubtreeSummary::set_split16_child(
+                    ch,
+                    &mut p.child_heap_bytes,
+                    nib,
+                    final_summary,
+                    is_v6,
+                );
+            } else {
+                root_result = Some(final_summary);
+            }
+        }
+    }
+
+    Ok(root_result.expect("root storage split node resolved"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_storage_prefix_adaptive_scalar(
     snap: &ReadSnapshot,
     acct: AccountHash,
     expected_gen: u64,
@@ -23455,6 +24034,11 @@ fn update_storage_prefix_adaptive(
     };
 
     if is_split {
+        if depth >= CompactAnchorPrefix::MAX_LEN {
+            return Err(DbError::Codec(CodecError::MalformedRlp(
+                "split storage anchor at CompactAnchorPrefix::MAX_LEN",
+            )));
+        }
         let mut dirty_slices = [(0usize, NibblePath::empty(), 0usize, 0usize); 16];
         let mut dirty_len = 0usize;
         let mut cursor = 0usize;
@@ -23683,7 +24267,7 @@ fn update_storage_prefix_adaptive(
             } else {
                 child_known_owned.as_ref().map(Some)
             };
-            let updated = update_storage_prefix_adaptive(
+            let updated = update_storage_prefix_adaptive_scalar(
                 snap,
                 acct,
                 expected_gen,
@@ -24017,6 +24601,11 @@ fn update_state_prefix_adaptive(
     };
 
     if is_split {
+        if depth >= CompactAnchorPrefix::MAX_LEN {
+            return Err(DbError::Codec(CodecError::MalformedRlp(
+                "split state anchor at CompactAnchorPrefix::MAX_LEN",
+            )));
+        }
         let mut dirty_slices = [(0usize, NibblePath::empty(), 0usize, 0usize); 16];
         let mut dirty_len = 0usize;
         let mut cursor = 0usize;
@@ -24564,6 +25153,11 @@ fn update_state_prefixes_v6_batched(
         };
 
         if is_split {
+            if depth >= CompactAnchorPrefix::MAX_LEN {
+                return Err(DbError::Codec(CodecError::MalformedRlp(
+                    "split state anchor at CompactAnchorPrefix::MAX_LEN",
+                )));
+            }
             let children_and_hb = if let Some((arc, hb)) = owned_existing
                 .take()
                 .and_then(SubtreeSummary::into_inline_children_arc)
@@ -27192,7 +27786,8 @@ fn prewarm_merkle_working_set_on_snap(
             if seen_auth.insert((acct, p0)) {
                 auth_targets.push((acct, p0, expected_gen));
             }
-            if seen_stor_leaf.insert((acct, p0))
+            if !warm_storage_auth_only
+                && seen_stor_leaf.insert((acct, p0))
                 && (!hot_on || !snap.hot_subtree_cache.contains_auth(disk_gen, acct, p0, expected_gen))
             {
                 stor_leaf_ranges.push(storage_prefix_bounds(acct, NibblePath::empty()));
@@ -27203,11 +27798,13 @@ fn prewarm_merkle_working_set_on_snap(
             let p0 = CompactAnchorPrefix::EMPTY;
             if seen_coloc_inspect.insert((acct, p0)) {
                 coloc_anchors_to_inspect.push((acct, p0, expected_gen, false));
-                if matches!(
-                    snap.lookup_storage_anchor_colocated_overlay(acct, p0
-                    ),
-                    OverlayHit::Fallthrough
-                ) && let Ok(k) = DbKey::storage_merkle_anchor(acct, NibblePath::empty())
+                if !warm_storage_auth_only
+                    && matches!(
+                        snap.lookup_storage_anchor_colocated_overlay(acct, p0
+                        ),
+                        OverlayHit::Fallthrough
+                    )
+                    && let Ok(k) = DbKey::storage_merkle_anchor(acct, NibblePath::empty())
                 {
                     coloc_phys_keys.push(k);
                 }
@@ -27401,7 +27998,8 @@ fn prewarm_merkle_working_set_on_snap(
                         if seen_auth.insert((acct, cp1)) {
                             auth_targets.push((acct, cp1, expected_gen));
                         }
-                        if seen_stor_leaf.insert((acct, cp1))
+                        if !warm_storage_auth_only
+                            && seen_stor_leaf.insert((acct, cp1))
                             && (!hot_on
                                 || !snap
                                     .hot_subtree_cache
@@ -27414,11 +28012,13 @@ fn prewarm_merkle_working_set_on_snap(
                     let cp1 = CompactAnchorPrefix::from_path_prefix(&sp, 1);
                     if seen_coloc_inspect.insert((acct, cp1)) {
                         coloc_anchors_to_inspect.push((acct, cp1, expected_gen, false));
-                        if matches!(
-                            snap.lookup_storage_anchor_colocated_overlay(acct, cp1
-                            ),
-                            OverlayHit::Fallthrough
-                        ) && let Ok(k) = DbKey::storage_merkle_anchor(acct, sp.slice(0, 1))
+                        if !warm_storage_auth_only
+                            && matches!(
+                                snap.lookup_storage_anchor_colocated_overlay(acct, cp1
+                                ),
+                                OverlayHit::Fallthrough
+                            )
+                            && let Ok(k) = DbKey::storage_merkle_anchor(acct, sp.slice(0, 1))
                         {
                             coloc_phys_keys.push(k);
                         }
@@ -27433,11 +28033,13 @@ fn prewarm_merkle_working_set_on_snap(
             let p0 = CompactAnchorPrefix::EMPTY;
             if seen_coloc_inspect.insert((acct, p0)) {
                 coloc_anchors_to_inspect.push((acct, p0, expected_gen, true));
-                if matches!(
-                    snap.lookup_storage_anchor_colocated_overlay(acct, p0
-                    ),
-                    OverlayHit::Fallthrough
-                ) && let Ok(k) = DbKey::storage_merkle_anchor(acct, NibblePath::empty())
+                if !warm_storage_auth_only
+                    && matches!(
+                        snap.lookup_storage_anchor_colocated_overlay(acct, p0
+                        ),
+                        OverlayHit::Fallthrough
+                    )
+                    && let Ok(k) = DbKey::storage_merkle_anchor(acct, NibblePath::empty())
                 {
                     coloc_phys_keys.push(k);
                 }
@@ -27448,7 +28050,8 @@ fn prewarm_merkle_working_set_on_snap(
             if seen_auth.insert((acct, p0)) {
                 auth_targets.push((acct, p0, expected_gen));
             }
-            if seen_stor_leaf.insert((acct, p0))
+            if !warm_storage_auth_only
+                && seen_stor_leaf.insert((acct, p0))
                 && (!hot_on
                     || !snap
                         .hot_subtree_cache
@@ -27460,66 +28063,130 @@ fn prewarm_merkle_working_set_on_snap(
     }
 
     if !deep_stor_seeds.is_empty() && !is_cancelled() {
-        let pref_deep = batch_prefetch_storage_anchors_guided_with_coloc(
-            snap,
-            None,
-            &deep_stor_seeds,
-            Some(&mut stor_leaf_ranges),
-            Some(&mut coloc_phys_keys),
-            cancel,
-        )
-        .unwrap_or_default();
-        stats.storage_anchors_warmed += pref_deep.len();
-
         let max_d = snap
             .storage_max_adaptive_depth()
             .min(CompactAnchorPrefix::MAX_LEN);
-        for &(acct, expected_gen, sp) in &deep_stor_seeds {
-            if is_cancelled() {
-                stats.cancelled = true;
-                return stats;
-            }
-            for d in 1..max_d {
-                let cp = CompactAnchorPrefix::from_path_prefix(&sp, d);
-                let anchor_opt: Option<SubtreeSummary> =
-                    match snap.lookup_storage_anchor_overlay(acct, cp,
-                    ) {
-                        OverlayHit::Resolved(Some((g, s))) if g == expected_gen => Some(s),
-                        OverlayHit::Resolved(_) => None,
-                        OverlayHit::Fallthrough => pref_deep
-                            .get(&(acct, cp))
-                            .and_then(|o| o.as_ref())
-                            .filter(|(g, _)| *g == expected_gen)
-                            .map(|(_, s)| s.clone())
-                            .or_else(|| {
-                                deep.and_then(|dc| dc.get_storage_compact(acct, cp))
-                                    .filter(|(g, _)| *g == expected_gen)
-                                    .map(|(_, s)| s)
-                            }),
+        // On steady warm sessions (`warm_storage_auth_only = true`), resolve deep storage anchor
+        // chains directly from overlay + `V2DeepAnchorCache` in RAM FIRST and ONLY invoke
+        // `batch_prefetch_storage_anchors_guided_with_coloc` (with zero leaf-range / coloc-key
+        // emissions!) for seeds that genuinely miss in RAM!
+        let mut prefetch_seeds: Vec<(AccountHash, u64, NibblePath)> = Vec::new();
+        if warm_storage_auth_only {
+            for &(acct, expected_gen, sp) in &deep_stor_seeds {
+                if is_cancelled() {
+                    stats.cancelled = true;
+                    return stats;
+                }
+                let mut missed = false;
+                for d in 1..max_d {
+                    let cp = CompactAnchorPrefix::from_path_prefix(&sp, d);
+                    let anchor_opt: Option<Option<SubtreeSummary>> =
+                        match snap.lookup_storage_anchor_overlay(acct, cp) {
+                            OverlayHit::Resolved(opt) => {
+                                Some(opt.filter(|(g, _)| *g == expected_gen).map(|(_, s)| s))
+                            }
+                            OverlayHit::Fallthrough => deep
+                                .and_then(|dc| dc.get_storage_compact(acct, cp))
+                                .map(|(g, s)| (g == expected_gen).then_some(s)),
+                        };
+                    let Some(resolved) = anchor_opt else {
+                        missed = true;
+                        break;
                     };
-                let Some(ch) = anchor_opt.as_ref().and_then(SubtreeSummary::inline_children) else {
-                    break;
-                };
-                let next_nib = sp.get(d) as usize;
-                let child = &ch[next_nib];
-                if !child.is_split() {
-                    if !child.is_empty_or_single_leaf() {
-                        let leaf_cp = CompactAnchorPrefix::from_path_prefix(&sp, d + 1);
+                    let Some(ch) = resolved.as_ref().and_then(SubtreeSummary::inline_children)
+                    else {
+                        break;
+                    };
+                    let next_nib = sp.get(d) as usize;
+                    let child = &ch[next_nib];
+                    if !child.is_split() {
+                        if !child.is_empty_or_single_leaf() {
+                            let leaf_cp = CompactAnchorPrefix::from_path_prefix(&sp, d + 1);
+                            if seen_auth.insert((acct, leaf_cp)) {
+                                auth_targets.push((acct, leaf_cp, expected_gen));
+                            }
+                        }
+                        break;
+                    } else if child.is_colocated_split() {
+                        let coloc_cp = CompactAnchorPrefix::from_path_prefix(&sp, d + 1);
+                        if seen_coloc_inspect.insert((acct, coloc_cp)) {
+                            coloc_anchors_to_inspect.push((acct, coloc_cp, expected_gen, false));
+                        }
+                        break;
+                    } else if d + 1 == max_d {
+                        let leaf_cp = CompactAnchorPrefix::from_path_prefix(&sp, max_d);
                         if seen_auth.insert((acct, leaf_cp)) {
                             auth_targets.push((acct, leaf_cp, expected_gen));
                         }
                     }
-                    break;
-                } else if child.is_colocated_split() {
-                    let coloc_cp = CompactAnchorPrefix::from_path_prefix(&sp, d + 1);
-                    if seen_coloc_inspect.insert((acct, coloc_cp)) {
-                        coloc_anchors_to_inspect.push((acct, coloc_cp, expected_gen, false));
-                    }
-                    break;
-                } else if d + 1 == max_d {
-                    let leaf_cp = CompactAnchorPrefix::from_path_prefix(&sp, max_d);
-                    if seen_auth.insert((acct, leaf_cp)) {
-                        auth_targets.push((acct, leaf_cp, expected_gen));
+                }
+                if missed {
+                    prefetch_seeds.push((acct, expected_gen, sp));
+                }
+            }
+        } else {
+            prefetch_seeds = deep_stor_seeds;
+        }
+
+        if !prefetch_seeds.is_empty() && !is_cancelled() {
+            let pref_deep = batch_prefetch_storage_anchors_guided_with_coloc(
+                snap,
+                None,
+                &prefetch_seeds,
+                (!warm_storage_auth_only).then_some(&mut stor_leaf_ranges),
+                (!warm_storage_auth_only).then_some(&mut coloc_phys_keys),
+                cancel,
+            )
+            .unwrap_or_default();
+            stats.storage_anchors_warmed += pref_deep.len();
+
+            for &(acct, expected_gen, sp) in &prefetch_seeds {
+                if is_cancelled() {
+                    stats.cancelled = true;
+                    return stats;
+                }
+                for d in 1..max_d {
+                    let cp = CompactAnchorPrefix::from_path_prefix(&sp, d);
+                    let anchor_opt: Option<SubtreeSummary> =
+                        match snap.lookup_storage_anchor_overlay(acct, cp) {
+                            OverlayHit::Resolved(Some((g, s))) if g == expected_gen => Some(s),
+                            OverlayHit::Resolved(_) => None,
+                            OverlayHit::Fallthrough => pref_deep
+                                .get(&(acct, cp))
+                                .and_then(|o| o.as_ref())
+                                .filter(|(g, _)| *g == expected_gen)
+                                .map(|(_, s)| s.clone())
+                                .or_else(|| {
+                                    deep.and_then(|dc| dc.get_storage_compact(acct, cp))
+                                        .filter(|(g, _)| *g == expected_gen)
+                                        .map(|(_, s)| s)
+                                }),
+                        };
+                    let Some(ch) = anchor_opt.as_ref().and_then(SubtreeSummary::inline_children)
+                    else {
+                        break;
+                    };
+                    let next_nib = sp.get(d) as usize;
+                    let child = &ch[next_nib];
+                    if !child.is_split() {
+                        if !child.is_empty_or_single_leaf() {
+                            let leaf_cp = CompactAnchorPrefix::from_path_prefix(&sp, d + 1);
+                            if seen_auth.insert((acct, leaf_cp)) {
+                                auth_targets.push((acct, leaf_cp, expected_gen));
+                            }
+                        }
+                        break;
+                    } else if child.is_colocated_split() {
+                        let coloc_cp = CompactAnchorPrefix::from_path_prefix(&sp, d + 1);
+                        if seen_coloc_inspect.insert((acct, coloc_cp)) {
+                            coloc_anchors_to_inspect.push((acct, coloc_cp, expected_gen, false));
+                        }
+                        break;
+                    } else if d + 1 == max_d {
+                        let leaf_cp = CompactAnchorPrefix::from_path_prefix(&sp, max_d);
+                        if seen_auth.insert((acct, leaf_cp)) {
+                            auth_targets.push((acct, leaf_cp, expected_gen));
+                        }
                     }
                 }
             }
@@ -27534,7 +28201,7 @@ fn prewarm_merkle_working_set_on_snap(
     // Phase D: Warm Format v6 co-located anchors into `S3FifoPageCache`, inspect their inline
     // children to discover unsplit leaf buckets for `StorageBucketAuth`, and prefetch narrow
     // account & storage leaf ranges!
-    if cache_on && !coloc_phys_keys.is_empty() {
+    if cache_on && !warm_storage_auth_only && !coloc_phys_keys.is_empty() {
         coloc_phys_keys.sort_unstable();
         coloc_phys_keys.dedup();
         let _ = tree::prefetch_keys_cancellable_serial_with_lidx(
@@ -27549,18 +28216,23 @@ fn prewarm_merkle_working_set_on_snap(
         );
     }
 
+    let deep_coloc = deep.filter(|d| d.coloc_enabled());
     for (acct, coloc_cp, expected_gen, fallback_inline_if_missing) in coloc_anchors_to_inspect {
         if is_cancelled() {
             stats.cancelled = true;
             return stats;
         }
         let anchor_opt: Option<(u64, SubtreeSummary)> =
-            match snap.lookup_storage_anchor_colocated_overlay(acct, coloc_cp,
-            ) {
+            match snap.lookup_storage_anchor_colocated_overlay(acct, coloc_cp) {
                 OverlayHit::Resolved(opt) => opt,
                 OverlayHit::Fallthrough => {
-                    if let Ok(k) = DbKey::storage_merkle_anchor(acct, coloc_cp.to_nibble_path()) {
-                        tree::point_get_with_jump_and_lidx(
+                    if let Some(cached) = deep_coloc.and_then(|d| d.get_coloc_storage(acct, coloc_cp))
+                    {
+                        Some(cached)
+                    } else if let Ok(k) =
+                        DbKey::storage_merkle_anchor(acct, coloc_cp.to_nibble_path())
+                    {
+                        let fetched = tree::point_get_with_jump_and_lidx(
                             snap.published.disk.physical_root,
                             snap.published.disk.next_id,
                             &k,
@@ -27574,7 +28246,15 @@ fn prewarm_merkle_working_set_on_snap(
                             },
                         )
                         .ok()
-                        .flatten()
+                        .flatten();
+                        if let Some(dc) = deep_coloc
+                            && let Some((g, ref s)) = fetched
+                            && g == expected_gen
+                            && s.is_split()
+                        {
+                            dc.insert_coloc_storage(acct, coloc_cp, g, s.clone());
+                        }
+                        fetched
                     } else {
                         None
                     }
@@ -27606,7 +28286,8 @@ fn prewarm_merkle_working_set_on_snap(
                         if seen_auth.insert((acct, child_cp)) {
                             auth_targets.push((acct, child_cp, expected_gen));
                         }
-                        if seen_stor_leaf.insert((acct, child_cp))
+                        if !warm_storage_auth_only
+                            && seen_stor_leaf.insert((acct, child_cp))
                             && (!hot_on
                                 || !snap.hot_subtree_cache.contains_auth(
                                     disk_gen,
@@ -27626,7 +28307,8 @@ fn prewarm_merkle_working_set_on_snap(
             if seen_auth.insert((acct, p0)) {
                 auth_targets.push((acct, p0, expected_gen));
             }
-            if seen_stor_leaf.insert((acct, p0))
+            if !warm_storage_auth_only
+                && seen_stor_leaf.insert((acct, p0))
                 && (!hot_on
                     || !snap
                         .hot_subtree_cache
@@ -27637,7 +28319,7 @@ fn prewarm_merkle_working_set_on_snap(
         }
     }
 
-    if cache_on && !is_cancelled() && !account_ranges.is_empty() {
+    if cache_on && !warm_storage_auth_only && !is_cancelled() && !account_ranges.is_empty() {
         let _ = tree::prefetch_account_ranges_cancellable_serial_with_lidx(
             snap.published.disk.physical_root,
             snap.published.disk.next_id,
@@ -27649,7 +28331,7 @@ fn prewarm_merkle_working_set_on_snap(
             cancel,
         );
     }
-    if cache_on && !is_cancelled() && !stor_leaf_ranges.is_empty() {
+    if cache_on && !warm_storage_auth_only && !is_cancelled() && !stor_leaf_ranges.is_empty() {
         let _ = tree::prefetch_ranges_cancellable_serial_with_lidx(
             snap.published.disk.physical_root,
             snap.published.disk.next_id,
@@ -39867,6 +40549,228 @@ mod hot_page_cache_rehydration_tests {
         assert!(is_warm_pref_skip_active(guard.as_ref()));
         db.inner.reset_warm_streak();
         assert!(!is_warm_pref_skip_active(guard.as_ref()));
+
+        drop(snap);
+        db.shutdown().unwrap();
+    }
+
+    #[test]
+    fn v6_storage_prefix_batched_matches_scalar_across_split_collapse_and_warm_wave1() {
+        use crate::EMPTY_KECCAK_HASH;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v6_batch_stor.dat");
+        let store = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+        let cfg = Config {
+            cache_bytes: 16 * 1024 * 1024,
+            hot_subtree_cache_bytes: 8 * 1024 * 1024,
+            auto_checkpoint: false,
+            async_checkpoint: false,
+            ..Config::default()
+        };
+        let genesis = BlockId {
+            number: 0,
+            hash: keccak256(b"v6-batch-stor-genesis"),
+            state_root: EMPTY_TRIE_HASH,
+        };
+        let db = Database::create_v6(store, cfg, genesis).unwrap();
+
+        let contract = AccountHash(keccak256(b"v6-batch-deep-storage-contract"));
+        let mk_slot = |n0: u8, n1: u8, n2: u8, j: u8| {
+            let mut raw = keccak256(&[b'S', n0, n1, n2, j]).0;
+            raw[0] = (n0 << 4) | n1;
+            raw[1] = (n2 << 4) | (raw[1] & 0x0f);
+            SlotHash(H256(raw))
+        };
+        // Seed dense multi-depth storage across multiple D=1/D=2/D=3 sub-branches so Format v6
+        // creates interior `SplitBranch16` + co-located `SplitBranch16` anchors (v6 threshold = 20):
+        // - (0,1,0): 24 slots (including 6 deterministic slots in D=4 bucket `0x0100` >= MIN_AUTH_BUCKET_SLOTS=4!)
+        // - (0,2,0): 24 slots (>20 -> genuine split!) -> delete 23 -> singleton collapse!
+        // - (0,3,0): 24 slots (>20 -> genuine split!) -> delete ALL 24 -> Empty collapse!
+        // - (1,4,0): 10 slots (unsplit) -> insert 14 -> promotes unsplit to SplitBranch16!
+        // - (2,5,0) and (3,6,0): 24 slots each -> multi-branch batch combine across D=1 & D=2!
+        let specs: &[(u8, u8, u8, usize)] = &[
+            (0x0, 0x1, 0x0, 24),
+            (0x0, 0x2, 0x0, 24),
+            (0x0, 0x3, 0x0, 24),
+            (0x1, 0x4, 0x0, 10),
+            (0x2, 0x5, 0x0, 24),
+            (0x3, 0x6, 0x0, 24),
+        ];
+        let mut init_slots = Vec::new();
+        let mut groups: Vec<Vec<SlotHash>> = Vec::new();
+        for (gi, &(n0, n1, n2, count)) in specs.iter().enumerate() {
+            let mut g = Vec::new();
+            for j in 0..count {
+                let mut sh = mk_slot(n0, n1, n2, j as u8);
+                // Put the first 6 slots of group 0 into deterministic D=4 bucket `0x0100`
+                // (`>= MIN_AUTH_BUCKET_SLOTS = 4`) so Wave-1 auth warming has a qualifying bucket.
+                if gi == 0 && j < 6 {
+                    let mut raw = sh.0.0;
+                    raw[1] = n2 << 4;
+                    sh = SlotHash(H256(raw));
+                }
+                g.push(sh);
+                init_slots.push((sh, Some(U256::from_u64((j as u64 + 1) * 100))));
+            }
+            groups.push(g);
+        }
+
+        let r1 = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: genesis,
+                block_number: 1,
+                block_hash: keccak256(b"v6-batch-stor-blk1"),
+                accounts: vec![(
+                    contract,
+                    Some(AccountState {
+                        nonce: 1,
+                        balance: U256::from_u64(1),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                )],
+                storage: vec![(contract, init_slots)],
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        db.checkpoint_through(r1.visible.block.hash).unwrap();
+
+        let snap = db.begin_read_inner(At::Head, false).unwrap();
+        let acct_row = snap.account_row(contract).unwrap().unwrap();
+        let expected_gen = acct_row.storage_generation;
+
+        // Build multi-branch mutations covering updates, singleton collapse from a genuine split,
+        // full deletion from a genuine split, and unsplit -> split promotion.
+        let mut sorted_muts: Vec<(NibblePath, Option<U256>)> = Vec::new();
+        // (0,1,0): update + delete + insert
+        sorted_muts.push((NibblePath::from_h256(&groups[0][0].0), Some(U256::from_u64(9999))));
+        sorted_muts.push((NibblePath::from_h256(&groups[0][1].0), None));
+        sorted_muts.push((
+            NibblePath::from_h256(&mk_slot(0x0, 0x1, 0x0, 200).0),
+            Some(U256::from_u64(777)),
+        ));
+        // (0,2,0): delete 23 of 24 -> singleton collapse from existing split!
+        for &sh in &groups[1][1..] {
+            sorted_muts.push((NibblePath::from_h256(&sh.0), None));
+        }
+        // (0,3,0): delete ALL 24 -> Empty collapse from existing split!
+        for &sh in &groups[2] {
+            sorted_muts.push((NibblePath::from_h256(&sh.0), None));
+        }
+        // (1,4,0): insert 14 new -> promote unsplit to split
+        for k in 0..14u8 {
+            sorted_muts.push((
+                NibblePath::from_h256(&mk_slot(0x1, 0x4, 0x0, 100 + k).0),
+                Some(U256::from_u64((k as u64 + 1) * 55)),
+            ));
+        }
+        // (2,5,0) & (3,6,0): updates + deletes
+        sorted_muts.push((NibblePath::from_h256(&groups[4][0].0), Some(U256::from_u64(4242))));
+        sorted_muts.push((NibblePath::from_h256(&groups[4][1].0), None));
+        sorted_muts.push((NibblePath::from_h256(&groups[5][0].0), Some(U256::from_u64(5353))));
+        sorted_muts.push((NibblePath::from_h256(&groups[5][1].0), None));
+        sorted_muts.sort_unstable_by_key(|(p, _)| *p);
+
+        let mut scalar_anchors = Vec::new();
+        let scalar_sum = update_storage_prefix_adaptive_scalar(
+            &snap,
+            contract,
+            expected_gen,
+            NibblePath::empty(),
+            None,
+            false,
+            &sorted_muts,
+            None,
+            None,
+            false,
+            &mut scalar_anchors,
+        )
+        .unwrap();
+
+        let mut batched_anchors = Vec::new();
+        let batched_sum = update_storage_prefix_batched(
+            &snap,
+            contract,
+            expected_gen,
+            NibblePath::empty(),
+            None,
+            false,
+            &sorted_muts,
+            None,
+            None,
+            false,
+            &mut batched_anchors,
+        )
+        .unwrap();
+
+        assert_eq!(batched_sum, scalar_sum, "batched storage summary must match scalar");
+        assert_eq!(
+            batched_sum.inline_children_with_heap().map(|(_, h)| h),
+            scalar_sum.inline_children_with_heap().map(|(_, h)| h),
+            "batched storage root child_heap_bytes must match scalar"
+        );
+        let mut got_map: HashMap<(CompactAnchorPrefix, bool), Option<SubtreeSummary>> =
+            HashMap::new();
+        for d in batched_anchors {
+            got_map.insert((d.prefix, d.colocated), d.summary);
+        }
+        let mut exp_map: HashMap<(CompactAnchorPrefix, bool), Option<SubtreeSummary>> =
+            HashMap::new();
+        for d in scalar_anchors {
+            exp_map.insert((d.prefix, d.colocated), d.summary);
+        }
+        assert_eq!(got_map.len(), exp_map.len(), "batched storage anchor delta count");
+        for (k, exp_v) in &exp_map {
+            let got_v = got_map.get(k).expect("missing batched storage anchor delta");
+            assert_eq!(got_v, exp_v, "storage anchor delta {k:?} mismatch");
+            if let (Some(g), Some(e)) = (got_v, exp_v) {
+                assert_eq!(
+                    g.inline_children_with_heap().map(|(_, h)| h),
+                    e.inline_children_with_heap().map(|(_, h)| h),
+                    "storage anchor delta {k:?} child_heap_bytes mismatch"
+                );
+            }
+        }
+
+        // Verify `warm_storage_auth_only = true` Wave-1 RAM-first deep anchor resolution warms
+        // `HotStorageBucketCache` auth buckets cleanly on a deep multi-level contract.
+        // Clear `hot_subtree_cache` (which was populated by the scalar/batched calls above) while
+        // keeping `V2DeepAnchorCache` warm so Wave-1 must resolve the D=4 bucket `0x0100` from RAM
+        // and transition it from unauthenticated -> authenticated!
+        let disk_gen = snap.published.disk.generation;
+        let target_cp =
+            CompactAnchorPrefix::from_path_prefix(&NibblePath::from_h256(&groups[0][0].0), 4);
+        snap.hot_subtree_cache.clear();
+        assert!(
+            !snap
+                .hot_subtree_cache
+                .contains_auth(disk_gen, contract, target_cp, expected_gen)
+        );
+        let anchor_cache = db
+            .inner
+            .get_or_load_v2_anchors(&snap.published.disk, snap.jump_table.as_deref())
+            .unwrap();
+        let l3_overrides = collect_l3_overrides(&snap);
+        let stats = prewarm_merkle_working_set_on_snap(
+            &snap,
+            &anchor_cache,
+            &l3_overrides,
+            &[],
+            &[(contract, groups[0][0]), (contract, groups[4][0])],
+            true,
+            None,
+            None,
+        );
+        assert_eq!(stats.state_anchors_warmed, 0);
+        assert!(
+            stats.auth_buckets_warmed >= 1,
+            "warm_storage_auth_only must warm auth buckets on deep multi-level contracts"
+        );
+        assert!(
+            snap.hot_subtree_cache
+                .contains_auth(disk_gen, contract, target_cp, expected_gen),
+            "target D=4 bucket must transition to authenticated after Wave-1"
+        );
 
         drop(snap);
         db.shutdown().unwrap();

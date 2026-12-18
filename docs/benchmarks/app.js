@@ -92,11 +92,7 @@
   function clientColor(client) {
     const c = String(client || "").toLowerCase();
     if (c === "ethrex") return "var(--edb-direct)";
-    if (c === "nethermind") return "var(--x-blue)";
-    if (c === "reth") return "var(--mdbx-bar)";
-    if (c === "besu") return "var(--rocks-bar)";
-    if (c === "erigon") return "var(--redb-bar)";
-    return "var(--kv-bar)";
+    return "var(--fg-3)";
   }
 
   function makeTierBadge(tier) {
@@ -586,16 +582,21 @@
     if (saved === "light" || saved === "dark") {
       root.setAttribute("data-theme", saved);
     }
+    const isLightActive = () => {
+      const attr = root.getAttribute("data-theme");
+      if (attr === "light") return true;
+      if (attr === "dark") return false;
+      return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches);
+    };
     const btn = document.getElementById("theme-toggle");
     const syncLabel = () => {
       if (!btn) return;
-      const isLight = root.getAttribute("data-theme") === "light";
-      btn.setAttribute("aria-label", isLight ? "Switch to dark theme" : "Switch to light theme");
+      btn.setAttribute("aria-label", isLightActive() ? "Switch to dark theme" : "Switch to light theme");
     };
     syncLabel();
     if (btn) {
       btn.addEventListener("click", () => {
-        const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
+        const next = isLightActive() ? "dark" : "light";
         root.setAttribute("data-theme", next);
         safeStorageSet("ethrexdb-theme", next);
         syncLabel();

@@ -95,23 +95,77 @@
   --x-header-bg:    rgba(11, 15, 22, 0.72);
   --x-ghost-bg:     rgba(5, 7, 10, 0.5);
   --x-stats-bg:     radial-gradient(circle at 1px 1px, rgba(255, 255, 255, 0.06) 1px, transparent 1px), var(--ink-950);
-  --x-hero-glow:    radial-gradient(ellipse 55% 65% at 85% 0%, rgba(58, 142, 255, 0.14), transparent 70%),
-                    radial-gradient(ellipse 40% 50% at 15% 100%, rgba(42, 232, 154, 0.06), transparent 65%);
+  --x-hero-glow:    none;
   --x-show-dark:    block;
   --x-show-light:   none;
 
-  /* — Benchmark SVG chart series — */
-  --edb-direct: var(--status-ok);
-  --edb-buf:    var(--voltage-400);
-  --rocks-bar:  #9b87f5;
-  --mdbx-bar:   var(--status-warn);
-  --redb-bar:   #f472b6;
+  /* — Benchmark SVG chart series (strict ethrex.xyz palette: Emerald + Volt Blue + neutral Ink) — */
+  --edb-direct: var(--x-ok-text);
+  --edb-buf:    var(--x-blue);
+  --rocks-bar:  var(--ink-400);
+  --mdbx-bar:   var(--ink-500);
+  --redb-bar:   var(--ink-600);
   --kv-bar:     var(--ink-500);
 
   --gutter: 80px;
 }
 
 /* ---------- Light theme (paper) ---------- */
+/* Declared twice matching ethrex.xyz: once for OS preference (no override set),
+   once for the explicit toggle. Keep both blocks identical. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+
+    --bg:          var(--ink-50);
+    --bg-surface:  var(--ink-0);
+    --bg-card:     var(--ink-0);
+    --bg-elevated: var(--ink-0);
+    --bg-hover:    var(--ink-100);
+    --fg-1: var(--ink-1000);
+    --fg-2: #2a323f;
+    --fg-3: #5a6577;
+    --fg-4: #8893a4;
+    --border-1: #d8dde5;
+    --border-2: #ebeef2;
+    --border-focus: var(--voltage-600);
+    --code-bg:      #f5f7fa;
+    --code-border:  #e3e8ef;
+    --code-fg:      var(--ink-1000);
+    --code-comment: #535d6e;
+    --hairline-top: none;
+
+    --x-track:      var(--ink-100);
+    --x-dim:        var(--ink-200);
+    --x-dim2:       var(--ink-300);
+    --x-strong:     var(--ink-1000);
+    --x-ok:         #12a46a;
+    --x-ok-text:    #047857;
+    --x-warn-text:  #92400e;
+    --x-blue:       var(--voltage-600);
+    --x-link:       var(--voltage-600);
+    --x-link-hover: var(--voltage-700);
+    --x-link-ul:    var(--voltage-200);
+    --x-cta:          var(--voltage-600);
+    --x-cta-fg:       #ffffff;
+    --x-cta-hover:    var(--voltage-500);
+    --x-cta-hover-fg: #ffffff;
+    --x-header-bg:    rgba(247, 248, 250, 0.82);
+    --x-ghost-bg:     rgba(255, 255, 255, 0.75);
+    --x-stats-bg:     radial-gradient(circle at 1px 1px, rgba(10, 15, 28, 0.12) 1px, transparent 1px), #ffffff;
+    --x-hero-glow:    none;
+    --x-show-dark:    none;
+    --x-show-light:   block;
+
+    --edb-direct: var(--x-ok-text);
+    --edb-buf:    var(--x-blue);
+    --rocks-bar:  var(--ink-500);
+    --mdbx-bar:   var(--ink-400);
+    --redb-bar:   var(--ink-300);
+    --kv-bar:     var(--ink-500);
+  }
+}
+
 :root[data-theme="light"] {
   color-scheme: light;
 
@@ -149,19 +203,18 @@
   --x-cta-hover:    var(--voltage-500);
   --x-cta-hover-fg: #ffffff;
   --x-header-bg:    rgba(247, 248, 250, 0.82);
-  --x-ghost-bg:     rgba(255, 255, 255, 0.78);
+  --x-ghost-bg:     rgba(255, 255, 255, 0.75);
   --x-stats-bg:     radial-gradient(circle at 1px 1px, rgba(10, 15, 28, 0.12) 1px, transparent 1px), #ffffff;
-  --x-hero-glow:    radial-gradient(ellipse 55% 65% at 85% 0%, rgba(18, 85, 189, 0.08), transparent 70%),
-                    radial-gradient(ellipse 40% 50% at 15% 100%, rgba(18, 164, 106, 0.06), transparent 65%);
+  --x-hero-glow:    none;
   --x-show-dark:    none;
   --x-show-light:   block;
 
-  --edb-direct: #12a46a;
-  --edb-buf:    var(--voltage-600);
-  --rocks-bar:  #6d28d9;
-  --mdbx-bar:   #d97706;
-  --redb-bar:   #be185d;
-  --kv-bar:     #64748b;
+  --edb-direct: var(--x-ok-text);
+  --edb-buf:    var(--x-blue);
+  --rocks-bar:  var(--ink-500);
+  --mdbx-bar:   var(--ink-400);
+  --redb-bar:   var(--ink-300);
+  --kv-bar:     var(--ink-500);
 }
 
 /* ============================================================

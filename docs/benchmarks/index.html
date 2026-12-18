@@ -27,7 +27,7 @@
     href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2305070a'/%3E%3Cpath d='M16 4L27 10.5L16 17L5 10.5L16 4Z' fill='%233a8eff'/%3E%3Cpath d='M5 16L16 22.5L27 16' fill='none' stroke='%232ae89a' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M5 21.5L16 28L27 21.5' fill='none' stroke='%236cb4ff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
   />
 
-  <!-- Apply saved theme override before first paint; dark (#05070a) is the default matching ethrex.xyz. -->
+  <!-- Apply a saved theme override before first paint. With no override the OS preference drives the theme via CSS (matching ethrex.xyz). -->
   <script>
     try {
       var t = localStorage.getItem("ethrexdb-theme");
@@ -43,7 +43,7 @@
     href="https://fonts.googleapis.com/css2?family=Red+Hat+Display:ital,wght@0,300..900;1,300..900&family=JetBrains+Mono:wght@400..700&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=20261218b" />
 </head>
 <body>
   <header class="site-header">
@@ -457,6 +457,6 @@
     </a>
   </footer>
 
-  <script src="./app.js" defer></script>
+  <script src="./app.js?v=20261218b" defer></script>
 </body>
 </html>

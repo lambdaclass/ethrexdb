@@ -16,9 +16,13 @@
 //!   hardware-accelerated CRC32C checksum and `sync_data()`.
 //! - **Identity-bound fail-closed header (`EDBJRNL1`, 80 B):** Bound to `(db_uuid, genesis_hash)`
 //!   so a journal belonging to another database or chain can never attach.
-//! - **Crash & torn-tail recovery:** Any partial or corrupted tail record left by mid-append power
-//!   loss / `SIGKILL` is cleanly truncated on writable reopen (and safely ignored without writing
-//!   in read-only mode), preserving every previously synced block.
+//! - **Crash & torn-tail recovery (fail-closed on mid-file bit-rot):** Partial or corrupted
+//!   *final* records left by mid-append power loss / `SIGKILL` are cleanly truncated on writable
+//!   reopen (and safely ignored without writing in read-only mode), while mid-file corruption
+//!   followed by valid CRC-checked records **fails closed** with [`JournalError::CorruptRecord`]
+//!   instead of silently truncating synced blocks.
+//! - **Fail-closed writer tainting:** Any ambiguous `sync_data()` / post-rename failure taints the
+//!   writer ([`JournalError::Tainted`]) so subsequent appends cannot overwrite misaligned offsets.
 //! - **Reorg-safe rollback markers:** Appending a synced `Rollback` record ensures rolled-back
 //!   blocks can never resurrect after a crash.
 //! - **Atomic lock-preserving pruning:** Once `Database::durable_head()` advances,
@@ -31,7 +35,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -82,6 +86,8 @@ pub enum JournalError {
     NotAttached,
     #[error("block journal was opened read-only")]
     ReadOnly,
+    #[error("block journal writer tainted after ambiguous sync/rename failure; reopen to recover")]
+    Tainted,
     #[error("block journal header is corrupt: {0}")]
     CorruptHeader(String),
     #[error("block journal record at offset {offset} is corrupt: {reason}")]
@@ -116,6 +122,10 @@ pub enum JournalError {
         target_number: u64,
         target_hash: H256,
     },
+    #[error(
+        "L2 commit diverged at block {block_number}: journal append failed ({reason}) and database overlay could not be rolled back"
+    )]
+    CommitDiverged { block_number: u64, reason: String },
 }
 
 /// Single active block entry stored in the [`BlockJournal`].
@@ -168,6 +178,7 @@ pub struct BlockJournal {
     path: PathBuf,
     identity: JournalIdentity,
     read_only: bool,
+    tainted: AtomicBool,
     state: Mutex<JournalState>,
     appends: AtomicU64,
     rollbacks: AtomicU64,
@@ -177,18 +188,25 @@ pub struct BlockJournal {
 }
 
 impl BlockJournal {
-    /// Open an existing `ethrexdb.journal` sidecar or create a new one bound to `identity`.
+    /// Open an existing `ethrexdb.journal` sidecar or create a new one bound to `identity` with
+    /// initial `base_block_number = 0`.
     ///
-    /// Acquires a non-blocking exclusive `flock(LOCK_EX | LOCK_NB)`, validates the 80-byte
-    /// CRC32C header against `(db_uuid, genesis_hash)`, replays all valid records, and cleanly
-    /// truncates any torn crash tail before syncing.
+    /// Acquires a non-blocking exclusive `flock(LOCK_EX | LOCK_NB)`, cleans up any orphaned `.tmp`
+    /// only *after* acquiring the lock, validates the 80-byte CRC32C header against `(db_uuid,
+    /// genesis_hash)`, replays all valid records (failing closed on mid-file corruption), and
+    /// cleanly truncates any torn crash tail before syncing.
     pub fn open_or_create(path: &Path, identity: JournalIdentity) -> Result<Self> {
-        // Best-effort cleanup of any stale `.tmp` file from an interrupted prune before rename.
-        let tmp_path = temp_path_for(path);
-        if tmp_path.exists() {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
+        Self::open_or_create_at_base(path, identity, 0)
+    }
 
+    /// Open an existing `ethrexdb.journal` sidecar or create a new one whose initial header records
+    /// `initial_base_block_number` (e.g. `db.durable_head().block.number` when enabling L2 mode on
+    /// an already-synced database). Ignored when opening an existing non-empty journal.
+    pub fn open_or_create_at_base(
+        path: &Path,
+        identity: JournalIdentity,
+        initial_base_block_number: u64,
+    ) -> Result<Self> {
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -197,7 +215,15 @@ impl BlockJournal {
             .open(path)
             .map_err(|e| DbError::Io(IoError::Os(e)))?;
 
+        // Acquire exclusive `flock` FIRST so a second process can NEVER delete an active writer's
+        // in-flight `<path>.tmp` file during `prune_through`!
         lock_exclusive(&file).map_err(DbError::Io)?;
+
+        // Safe to clean up any stale `.tmp` left by an interrupted prune now that we own the lock.
+        let tmp_path = temp_path_for(path);
+        if tmp_path.exists() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
 
         let mut file_len = file
             .metadata()
@@ -205,13 +231,13 @@ impl BlockJournal {
             .len();
 
         let (base_block_number, entries, total_records, truncated_tail_bytes) = if file_len == 0 {
-            let hdr = encode_header(identity, 0);
+            let hdr = encode_header(identity, initial_base_block_number);
             file.write_all(&hdr)
                 .map_err(|e| DbError::Io(IoError::Os(e)))?;
             file.sync_all().map_err(|e| DbError::Io(IoError::Os(e)))?;
             sync_parent_dir(path).map_err(DbError::Io)?;
             file_len = JOURNAL_HEADER_LEN as u64;
-            (0u64, Vec::new(), 0u64, 0u64)
+            (initial_base_block_number, Vec::new(), 0u64, 0u64)
         } else {
             let base = validate_header(&mut file, identity)?;
             let scan = scan_records(&mut file, file_len, base, false)?;
@@ -235,6 +261,7 @@ impl BlockJournal {
             path: path.to_path_buf(),
             identity,
             read_only: false,
+            tainted: AtomicBool::new(false),
             state: Mutex::new(JournalState {
                 file,
                 write_offset: file_len,
@@ -282,6 +309,7 @@ impl BlockJournal {
             path: path.to_path_buf(),
             identity,
             read_only: true,
+            tainted: AtomicBool::new(false),
             state: Mutex::new(JournalState {
                 file,
                 write_offset: file_len,
@@ -313,6 +341,50 @@ impl BlockJournal {
         self.read_only
     }
 
+    #[inline]
+    pub fn is_tainted(&self) -> bool {
+        self.tainted.load(Ordering::Acquire)
+    }
+
+    fn check_writable(&self) -> Result<()> {
+        if self.read_only {
+            return Err(JournalError::ReadOnly.into());
+        }
+        if self.tainted.load(Ordering::Acquire) {
+            return Err(JournalError::Tainted.into());
+        }
+        Ok(())
+    }
+
+    /// Pre-validate that appending `(block_number, parent_hash, payload_len)` will satisfy
+    /// writability, taint, size, and strict chain-continuity invariants *before* mutating
+    /// `Database`.
+    pub fn validate_next_block(
+        &self,
+        block_number: u64,
+        parent_hash: H256,
+        payload_len: usize,
+    ) -> Result<()> {
+        self.check_writable()?;
+        if payload_len > MAX_JOURNAL_PAYLOAD_LEN {
+            return Err(JournalError::PayloadTooLarge { len: payload_len }.into());
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        check_next_block_continuity(&st.entries, st.base_block_number, block_number, parent_hash)
+    }
+
+    /// Pre-validate a rollback target against active journal entries *before* mutating `Database`.
+    ///
+    /// Returns `Ok(true)` if at least one active journal entry will be truncated (requiring a
+    /// synced `Rollback` record), `Ok(false)` if the target is already the active tip or the
+    /// journal is already empty at/above `target_head` (no-op), or `Err` if invalid.
+    pub fn validate_rollback_target(&self, target_head: BlockId) -> Result<bool> {
+        self.check_writable()?;
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let new_len = compute_rollback_len(&st.entries, st.base_block_number, target_head)?;
+        Ok(new_len < st.entries.len())
+    }
+
     /// Append a sequenced/committed L2 block payload to the journal and immediately call
     /// `fdatasync` (`sync_data`) so the entry survives `SIGKILL` and power loss before a soft
     /// confirmation is returned to callers.
@@ -338,34 +410,13 @@ impl BlockJournal {
         payload: &[u8],
         sync: bool,
     ) -> Result<()> {
-        if self.read_only {
-            return Err(JournalError::ReadOnly.into());
-        }
+        self.check_writable()?;
         if payload.len() > MAX_JOURNAL_PAYLOAD_LEN {
             return Err(JournalError::PayloadTooLarge { len: payload.len() }.into());
         }
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tip) = st.entries.last() {
-            let expected_num = tip.block.number.saturating_add(1);
-            if block.number != expected_num || parent_hash != tip.block.hash {
-                return Err(JournalError::ContinuityError {
-                    expected_number: tip.block.number,
-                    expected_hash: tip.block.hash,
-                    got_number: block.number,
-                    got_parent: parent_hash,
-                }
-                .into());
-            }
-        } else if block.number <= st.base_block_number && st.base_block_number > 0 {
-            return Err(JournalError::ContinuityError {
-                expected_number: st.base_block_number,
-                expected_hash: H256::ZERO,
-                got_number: block.number,
-                got_parent: parent_hash,
-            }
-            .into());
-        }
+        check_next_block_continuity(&st.entries, st.base_block_number, block.number, parent_hash)?;
 
         let rec = encode_block_record(block, parent_hash, payload);
         let start_off = st.write_offset;
@@ -373,15 +424,20 @@ impl BlockJournal {
             .seek(SeekFrom::Start(start_off))
             .map_err(|e| DbError::Io(IoError::Os(e)))?;
         if let Err(err) = st.file.write_all(&rec) {
-            // Best-effort roll back partial write so subsequent appends stay aligned.
-            let _ = st.file.set_len(start_off);
-            let _ = st.file.seek(SeekFrom::Start(start_off));
+            // Try to roll back partial write cleanly; if cleanup fails, taint fail-closed.
+            if st.file.set_len(start_off).is_err()
+                || st.file.sync_all().is_err()
+                || st.file.seek(SeekFrom::Start(start_off)).is_err()
+            {
+                self.tainted.store(true, Ordering::Release);
+            }
             return Err(DbError::Io(IoError::Os(err)));
         }
-        if sync {
-            st.file
-                .sync_data()
-                .map_err(|e| DbError::Io(IoError::Os(e)))?;
+        if sync && let Err(err) = st.file.sync_data() {
+            // Record bytes are already written to the OS file; taint fail-closed so subsequent
+            // appends cannot overwrite from a stale `write_offset`.
+            self.tainted.store(true, Ordering::Release);
+            return Err(DbError::Io(IoError::Os(err)));
         }
 
         st.write_offset = start_off + rec.len() as u64;
@@ -400,24 +456,26 @@ impl BlockJournal {
 
     /// Flush and `sync_data()` all previously written un-synced journal records.
     pub fn sync(&self) -> Result<()> {
-        if self.read_only {
-            return Err(JournalError::ReadOnly.into());
-        }
+        self.check_writable()?;
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.file
-            .sync_data()
-            .map_err(|e| DbError::Io(IoError::Os(e)))?;
+        if let Err(err) = st.file.sync_data() {
+            self.tainted.store(true, Ordering::Release);
+            return Err(DbError::Io(IoError::Os(err)));
+        }
         Ok(())
     }
 
     /// Persist a synced `Rollback` marker truncating active journal entries back to `target_head`
     /// so rolled-back blocks can never resurrect after a subsequent crash.
     pub fn record_rollback(&self, target_head: BlockId) -> Result<()> {
-        if self.read_only {
-            return Err(JournalError::ReadOnly.into());
-        }
+        self.check_writable()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let new_len = compute_rollback_len(&st.entries, st.base_block_number, target_head)?;
+        if new_len == st.entries.len() {
+            // Target is already the current tip (or journal is already empty at/below base):
+            // idempotent no-op without writing a redundant marker.
+            return Ok(());
+        }
 
         let rec = encode_rollback_record(target_head);
         let start_off = st.write_offset;
@@ -425,13 +483,18 @@ impl BlockJournal {
             .seek(SeekFrom::Start(start_off))
             .map_err(|e| DbError::Io(IoError::Os(e)))?;
         if let Err(err) = st.file.write_all(&rec) {
-            let _ = st.file.set_len(start_off);
-            let _ = st.file.seek(SeekFrom::Start(start_off));
+            if st.file.set_len(start_off).is_err()
+                || st.file.sync_all().is_err()
+                || st.file.seek(SeekFrom::Start(start_off)).is_err()
+            {
+                self.tainted.store(true, Ordering::Release);
+            }
             return Err(DbError::Io(IoError::Os(err)));
         }
-        st.file
-            .sync_data()
-            .map_err(|e| DbError::Io(IoError::Os(e)))?;
+        if let Err(err) = st.file.sync_data() {
+            self.tainted.store(true, Ordering::Release);
+            return Err(DbError::Io(IoError::Os(err)));
+        }
 
         st.write_offset = start_off + rec.len() as u64;
         st.total_records_in_file += 1;
@@ -498,9 +561,7 @@ impl BlockJournal {
     ///
     /// Returns the number of pruned active entries.
     pub fn prune_through(&self, durable: BlockId) -> Result<usize> {
-        if self.read_only {
-            return Err(JournalError::ReadOnly.into());
-        }
+        self.check_writable()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
         // Validate hash consistency if `durable` itself is present in the journal.
@@ -540,31 +601,52 @@ impl BlockJournal {
 
         // Lock the replacement inode BEFORE atomic rename so no second writer can slip in
         // between rename and swapping the file handle.
-        lock_exclusive(&tmp_file).map_err(DbError::Io)?;
+        if let Err(err) = lock_exclusive(&tmp_file) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(DbError::Io(err));
+        }
 
         let mut new_offset: u64 = JOURNAL_HEADER_LEN as u64;
-        {
+        let write_res: std::io::Result<()> = (|| {
             let mut bw = BufWriter::with_capacity(256 * 1024, &mut tmp_file);
             let hdr = encode_header(self.identity, new_base);
-            bw.write_all(&hdr)
-                .map_err(|e| DbError::Io(IoError::Os(e)))?;
+            bw.write_all(&hdr)?;
             for entry in &retained {
                 let rec = encode_block_record(entry.block, entry.parent_hash, &entry.payload);
-                bw.write_all(&rec)
-                    .map_err(|e| DbError::Io(IoError::Os(e)))?;
+                bw.write_all(&rec)?;
                 new_offset += rec.len() as u64;
             }
-            bw.flush().map_err(|e| DbError::Io(IoError::Os(e)))?;
+            bw.flush()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res.and_then(|()| tmp_file.sync_all()) {
+            let _ = rustix::fs::flock(&tmp_file, rustix::fs::FlockOperation::Unlock);
+            drop(tmp_file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(DbError::Io(IoError::Os(err)));
         }
-        tmp_file
-            .sync_all()
-            .map_err(|e| DbError::Io(IoError::Os(e)))?;
-        std::fs::rename(&tmp_path, &self.path).map_err(|e| DbError::Io(IoError::Os(e)))?;
-        sync_parent_dir(&self.path).map_err(DbError::Io)?;
 
-        tmp_file
-            .seek(SeekFrom::Start(new_offset))
-            .map_err(|e| DbError::Io(IoError::Os(e)))?;
+        if let Err(err) = std::fs::rename(&tmp_path, &self.path) {
+            let _ = rustix::fs::flock(&tmp_file, rustix::fs::FlockOperation::Unlock);
+            drop(tmp_file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(DbError::Io(IoError::Os(err)));
+        }
+        if let Err(err) = sync_parent_dir(&self.path) {
+            // Rename already happened; swap handle and taint fail-closed so operator reopens cleanly.
+            let old_file = std::mem::replace(&mut st.file, tmp_file);
+            let _ = rustix::fs::flock(&old_file, rustix::fs::FlockOperation::Unlock);
+            drop(old_file);
+            self.tainted.store(true, Ordering::Release);
+            return Err(DbError::Io(err));
+        }
+        if let Err(err) = tmp_file.seek(SeekFrom::Start(new_offset)) {
+            let old_file = std::mem::replace(&mut st.file, tmp_file);
+            let _ = rustix::fs::flock(&old_file, rustix::fs::FlockOperation::Unlock);
+            drop(old_file);
+            self.tainted.store(true, Ordering::Release);
+            return Err(DbError::Io(IoError::Os(err)));
+        }
 
         let new_payload_bytes: u64 = retained.iter().map(|e| e.payload.len() as u64).sum();
         let old_file = std::mem::replace(&mut st.file, tmp_file);
@@ -611,23 +693,30 @@ impl BlockJournal {
         }
     }
 
-    /// Strictly verify the journal header and every record's CRC32C directly from disk.
-    /// Unlike `open_or_create`, fails closed on any trailing garbage or corruption.
+    /// Strictly verify the journal header and every record's CRC32C directly from the locked file
+    /// inode (`st.file`). Unlike `open_or_create`, fails closed on any trailing garbage or
+    /// corruption.
     pub fn scrub(&self) -> Result<JournalScrubReport> {
-        let _st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut scan_file = File::open(&self.path).map_err(|e| DbError::Io(IoError::Os(e)))?;
-        let file_len = scan_file
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_offset = st.write_offset;
+        let file_len = st
+            .file
             .metadata()
             .map_err(|e| DbError::Io(IoError::Os(e)))?
             .len();
-        let base = validate_header(&mut scan_file, self.identity)?;
-        let scan = scan_records(&mut scan_file, file_len, base, true)?;
-        Ok(JournalScrubReport {
-            records_verified: scan.records_seen,
-            active_entries: scan.entries.len(),
-            bytes_verified: scan.valid_end,
-            file_len,
-        })
+        let res = (|| {
+            let base = validate_header(&mut st.file, self.identity)?;
+            let scan = scan_records(&mut st.file, file_len, base, true)?;
+            Ok(JournalScrubReport {
+                records_verified: scan.records_seen,
+                active_entries: scan.entries.len(),
+                bytes_verified: scan.valid_end,
+                file_len,
+            })
+        })();
+        // Always restore write cursor on the locked handle before releasing the mutex.
+        let _ = st.file.seek(SeekFrom::Start(saved_offset));
+        res
     }
 }
 
@@ -643,6 +732,35 @@ fn temp_path_for(path: &Path) -> PathBuf {
     let mut os: OsString = path.as_os_str().to_os_string();
     os.push(".tmp");
     PathBuf::from(os)
+}
+
+fn check_next_block_continuity(
+    entries: &[JournalEntry],
+    base_block_number: u64,
+    block_number: u64,
+    parent_hash: H256,
+) -> Result<()> {
+    if let Some(tip) = entries.last() {
+        let expected_num = tip.block.number.saturating_add(1);
+        if block_number != expected_num || parent_hash != tip.block.hash {
+            return Err(JournalError::ContinuityError {
+                expected_number: tip.block.number,
+                expected_hash: tip.block.hash,
+                got_number: block_number,
+                got_parent: parent_hash,
+            }
+            .into());
+        }
+    } else if block_number <= base_block_number && base_block_number > 0 {
+        return Err(JournalError::ContinuityError {
+            expected_number: base_block_number,
+            expected_hash: H256::ZERO,
+            got_number: block_number,
+            got_parent: parent_hash,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn encode_header(identity: JournalIdentity, base_block_number: u64) -> [u8; JOURNAL_HEADER_LEN] {
@@ -777,6 +895,53 @@ fn compute_rollback_len(
     .into())
 }
 
+/// Detect whether any valid CRC32C-verified `JREC` record exists strictly after `search_from` in
+/// `file`. Used during crash recovery to distinguish genuine EOF torn tails (recoverable by
+/// truncation) from mid-file disk bit-rot (which MUST fail closed instead of silently deleting
+/// subsequent synced blocks).
+fn has_subsequent_valid_record(file: &mut File, search_from: u64, file_len: u64) -> bool {
+    if search_from.saturating_add(RECORD_HEADER_LEN as u64) > file_len {
+        return false;
+    }
+    let remaining_len = (file_len - search_from) as usize;
+    // Cap scan window to 128 MiB to stay bounded on corrupted multi-GiB files.
+    let scan_len = remaining_len.min(128 * 1024 * 1024);
+    if file.seek(SeekFrom::Start(search_from)).is_err() {
+        return false;
+    }
+    let mut tail = vec![0u8; scan_len];
+    if file.read_exact(&mut tail).is_err() {
+        return false;
+    }
+
+    let mut pos = 0usize;
+    while pos + RECORD_HEADER_LEN <= tail.len() {
+        if &tail[pos..pos + 4] == RECORD_MAGIC {
+            let kind = tail[pos + 4];
+            let reserved_ok = tail[pos + 5..pos + 8] == [0, 0, 0];
+            let kind_ok = kind == RECORD_KIND_BLOCK || kind == RECORD_KIND_ROLLBACK;
+            let payload_len =
+                u32::from_le_bytes(tail[pos + 112..pos + 116].try_into().unwrap()) as usize;
+            let payload_ok = payload_len <= MAX_JOURNAL_PAYLOAD_LEN
+                && (kind != RECORD_KIND_ROLLBACK || payload_len == 0)
+                && pos + RECORD_HEADER_LEN + payload_len <= tail.len();
+            if reserved_ok && kind_ok && payload_ok {
+                let stored_crc = u32::from_le_bytes(tail[pos + 116..pos + 120].try_into().unwrap());
+                let mut crc = crc32c::crc32c(&tail[pos..pos + 116]);
+                crc = crc32c::crc32c_append(
+                    crc,
+                    &tail[pos + RECORD_HEADER_LEN..pos + RECORD_HEADER_LEN + payload_len],
+                );
+                if stored_crc == crc {
+                    return true;
+                }
+            }
+        }
+        pos += 1;
+    }
+    false
+}
+
 struct ScanResult {
     entries: Vec<JournalEntry>,
     valid_end: u64,
@@ -816,23 +981,17 @@ fn scan_records(
             break;
         }
         if &hdr[0..4] != RECORD_MAGIC {
-            if strict {
-                return Err(JournalError::CorruptRecord {
-                    offset,
-                    reason: "invalid record magic".into(),
-                }
-                .into());
+            let reason = "invalid record magic".to_string();
+            if strict || has_subsequent_valid_record(reader.get_mut(), offset + 1, file_len) {
+                return Err(JournalError::CorruptRecord { offset, reason }.into());
             }
             break;
         }
         let kind = hdr[4];
         if hdr[5..8] != [0, 0, 0] {
-            if strict {
-                return Err(JournalError::CorruptRecord {
-                    offset,
-                    reason: "non-zero reserved record header bytes".into(),
-                }
-                .into());
+            let reason = "non-zero reserved record header bytes".to_string();
+            if strict || has_subsequent_valid_record(reader.get_mut(), offset + 4, file_len) {
+                return Err(JournalError::CorruptRecord { offset, reason }.into());
             }
             break;
         }
@@ -847,25 +1006,18 @@ fn scan_records(
         let stored_crc = u32::from_le_bytes(hdr[116..120].try_into().unwrap());
 
         if payload_len > MAX_JOURNAL_PAYLOAD_LEN {
-            if strict {
-                return Err(JournalError::CorruptRecord {
-                    offset,
-                    reason: format!("payload length {payload_len} exceeds cap"),
-                }
-                .into());
+            let reason = format!("payload length {payload_len} exceeds cap");
+            if strict || has_subsequent_valid_record(reader.get_mut(), offset + 4, file_len) {
+                return Err(JournalError::CorruptRecord { offset, reason }.into());
             }
             break;
         }
         let total_rec_len = (RECORD_HEADER_LEN + payload_len) as u64;
         if remaining < total_rec_len {
-            if strict {
-                return Err(JournalError::CorruptRecord {
-                    offset,
-                    reason: format!(
-                        "truncated record payload (need {total_rec_len}, remaining {remaining})"
-                    ),
-                }
-                .into());
+            let reason =
+                format!("truncated record payload (need {total_rec_len}, remaining {remaining})");
+            if strict || has_subsequent_valid_record(reader.get_mut(), offset + 4, file_len) {
+                return Err(JournalError::CorruptRecord { offset, reason }.into());
             }
             break;
         }
@@ -883,14 +1035,16 @@ fn scan_records(
         let mut computed_crc = crc32c::crc32c(&hdr[..116]);
         computed_crc = crc32c::crc32c_append(computed_crc, &payload);
         if stored_crc != computed_crc {
-            if strict {
-                return Err(JournalError::CorruptRecord {
-                    offset,
-                    reason: format!(
-                        "record CRC32C mismatch: stored 0x{stored_crc:08x}, computed 0x{computed_crc:08x}"
-                    ),
-                }
-                .into());
+            let reason = format!(
+                "record CRC32C mismatch: stored 0x{stored_crc:08x}, computed 0x{computed_crc:08x}"
+            );
+            // If bytes exist after this full-length record, this is mid-file corruption (NOT a
+            // torn write of the final record at EOF) -> fail closed!
+            if strict
+                || offset + total_rec_len < file_len
+                || has_subsequent_valid_record(reader.get_mut(), offset + 4, file_len)
+            {
+                return Err(JournalError::CorruptRecord { offset, reason }.into());
             }
             break;
         }
@@ -904,6 +1058,12 @@ fn scan_records(
 
         match kind {
             RECORD_KIND_BLOCK => {
+                check_next_block_continuity(
+                    &entries,
+                    base_block_number,
+                    block.number,
+                    parent_hash,
+                )?;
                 entries.push(JournalEntry {
                     block,
                     parent_hash,
@@ -912,12 +1072,9 @@ fn scan_records(
             }
             RECORD_KIND_ROLLBACK => {
                 if payload_len != 0 {
-                    if strict {
-                        return Err(JournalError::CorruptRecord {
-                            offset,
-                            reason: "non-empty payload in rollback record".into(),
-                        }
-                        .into());
+                    let reason = "non-empty payload in rollback record".to_string();
+                    if strict || offset + total_rec_len < file_len {
+                        return Err(JournalError::CorruptRecord { offset, reason }.into());
                     }
                     break;
                 }
@@ -925,12 +1082,12 @@ fn scan_records(
                 entries.truncate(new_len);
             }
             other => {
-                if strict {
-                    return Err(JournalError::CorruptRecord {
-                        offset,
-                        reason: format!("unknown record kind {other}"),
-                    }
-                    .into());
+                let reason = format!("unknown record kind {other}");
+                if strict
+                    || offset + total_rec_len < file_len
+                    || has_subsequent_valid_record(reader.get_mut(), offset + 4, file_len)
+                {
+                    return Err(JournalError::CorruptRecord { offset, reason }.into());
                 }
                 break;
             }

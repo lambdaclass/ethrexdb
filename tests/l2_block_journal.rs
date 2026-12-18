@@ -736,16 +736,20 @@ fn l2_real_os_sigkill_zero_data_loss() {
         }
         assert_eq!(store.database().durable_head().block.number, 0);
 
-        // Record the expected preconfirmed state_root in the ready file, sync, then wait to be SIGKILLed!
+        // Atomically publish the expected preconfirmed state_root via `.tmp` + `rename` so the
+        // parent can NEVER observe a 0-byte `ready_path` before all 32 bytes are synced!
         {
+            let ready_tmp = format!("{ready_path}.tmp");
             let mut f = OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
-                .open(&ready_path)
+                .open(&ready_tmp)
                 .unwrap();
             f.write_all(parent.state_root.as_bytes()).unwrap();
             f.sync_all().unwrap();
+            drop(f);
+            std::fs::rename(&ready_tmp, &ready_path).unwrap();
         }
         loop {
             std::thread::sleep(Duration::from_secs(60));
@@ -857,4 +861,288 @@ fn l2_real_os_sigkill_zero_data_loss() {
         expected_root
     );
     post.shutdown().unwrap();
+}
+
+#[test]
+fn l2_failed_second_writer_does_not_delete_active_tmp_file() {
+    let dir = tempdir().unwrap();
+    let jpath = dir.path().join("lock_race.journal");
+    let tmp_path = dir.path().join("lock_race.journal.tmp");
+    let id = JournalIdentity {
+        db_uuid: [0x22; 16],
+        genesis_hash: genesis_block("race").hash,
+    };
+
+    let _writer1 = BlockJournal::open_or_create(&jpath, id).unwrap();
+    // Simulate writer1 having an in-flight `.tmp` file during `prune_through`.
+    std::fs::write(&tmp_path, b"active-prune-tmp-payload").unwrap();
+
+    // A second writer attempting open_or_create must fail with FileLocked WITHOUT deleting `.tmp`!
+    let err = BlockJournal::open_or_create(&jpath, id).err().unwrap();
+    assert!(
+        matches!(err, DbError::Io(ethrexdb::IoError::FileLocked)),
+        "expected FileLocked, got {err:?}"
+    );
+    assert!(
+        tmp_path.exists(),
+        "second writer must NEVER delete active writer's .tmp before acquiring flock!"
+    );
+    assert_eq!(
+        std::fs::read(&tmp_path).unwrap(),
+        b"active-prune-tmp-payload"
+    );
+}
+
+#[test]
+fn l2_mid_file_bit_rot_fails_closed_instead_of_truncating_synced_blocks() {
+    let dir = tempdir().unwrap();
+    let base_jpath = dir.path().join("bitrot_base.journal");
+    let id = JournalIdentity {
+        db_uuid: [0x33; 16],
+        genesis_hash: genesis_block("bitrot").hash,
+    };
+
+    // Write 6 valid synced blocks (each record = 120 B header + 16 B payload = 136 B).
+    {
+        let j = BlockJournal::open_or_create(&base_jpath, id).unwrap();
+        let mut prev_hash = genesis_block("bitrot").hash;
+        for num in 1..=6u64 {
+            let b = BlockId {
+                number: num,
+                hash: block_hash("bitrot", num),
+                state_root: H256::ZERO,
+            };
+            j.append_block(b, prev_hash, &encode_l2_payload(num, 0))
+                .unwrap();
+            prev_hash = b.hash;
+        }
+    }
+
+    let original = std::fs::read(&base_jpath).unwrap();
+    // Header is 80 B; record #1 is [80..216); record #2 is [216..352).
+    let rec2_off = 80usize + 136usize;
+
+    // 1. Payload bit-flip in record #2 (CRC mismatch with records #3..#6 still valid after it).
+    // 2. Magic bit-flip in record #2 (`JREC` corrupted).
+    // 3. `payload_len` bit-flip in record #2 (looks oversized / truncated).
+    let corruption_offsets = [
+        ("payload bit-flip", rec2_off + 124),
+        ("magic bit-flip", rec2_off),
+        ("payload_len bit-flip", rec2_off + 114),
+    ];
+
+    for (label, flip_pos) in corruption_offsets {
+        let p = dir.path().join(format!("bitrot_{flip_pos}.journal"));
+        let mut mutated = original.clone();
+        mutated[flip_pos] ^= 0x01;
+        std::fs::write(&p, &mutated).unwrap();
+
+        let err = BlockJournal::open_or_create(&p, id)
+            .err()
+            .unwrap_or_else(|| {
+                panic!(
+                    "mid-file {label} MUST fail closed instead of silently truncating synced blocks"
+                )
+            });
+        assert!(
+            matches!(
+                err,
+                DbError::BlockJournal(JournalError::CorruptRecord { .. })
+            ),
+            "expected CorruptRecord for {label}, got {err:?}"
+        );
+        // File must NOT have been truncated on fail-closed open.
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().len(),
+            original.len() as u64,
+            "file must remain untouched after fail-closed {label}"
+        );
+    }
+
+    // By contrast, flipping a bit in the VERY LAST record (#6) at EOF is a genuine torn tail
+    // and cleanly recovers blocks #1..#5!
+    let eof_path = dir.path().join("bitrot_eof_last_rec.journal");
+    let mut eof_mutated = original.clone();
+    let last_pos = eof_mutated.len() - 1;
+    eof_mutated[last_pos] ^= 0x01;
+    std::fs::write(&eof_path, &eof_mutated).unwrap();
+
+    let recovered = BlockJournal::open_or_create(&eof_path, id).unwrap();
+    assert_eq!(recovered.entries().len(), 5);
+    assert_eq!(recovered.stats().truncated_tail_bytes, 136);
+    assert_eq!(recovered.scrub().unwrap().active_entries, 5);
+}
+
+#[test]
+fn l2_commit_prevalidates_journal_continuity_before_mutating_db() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("l2_preval.dat");
+    let genesis = genesis_block("preval");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .checkpoint_lag(0)
+        .async_checkpoint(false);
+
+    let store = create_l2_store(&db_path, cfg, genesis);
+    // Block 1 via L2 (db=1, journal=1).
+    let r1 = store
+        .commit_l2_account_updates(
+            genesis,
+            1,
+            block_hash("preval", 1),
+            &deterministic_updates_for_payload(1, 0),
+            &encode_l2_payload(1, 0),
+        )
+        .unwrap();
+
+    // Advance DB to block 2 via non-L2 path (simulating caller desync: db=2, journal=1).
+    let r2 = store
+        .apply_account_updates_v2(
+            r1.visible.block,
+            2,
+            block_hash("preval", 2),
+            &deterministic_updates_for_payload(2, 0),
+        )
+        .unwrap();
+    assert_eq!(store.database().head_block(), r2.visible.block);
+
+    // Now attempting commit_l2 for block 3 MUST fail closed BEFORE mutating Database!
+    let err = store
+        .commit_l2_account_updates(
+            r2.visible.block,
+            3,
+            block_hash("preval", 3),
+            &deterministic_updates_for_payload(3, 0),
+            &encode_l2_payload(3, 0),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        DbError::BlockJournal(JournalError::ContinuityError { .. })
+    ));
+    // Database head MUST remain at block 2 (untouched, not even checkpointed to 3!).
+    assert_eq!(store.database().head_block(), r2.visible.block);
+    assert_eq!(store.database().durable_head().block, r2.visible.block);
+}
+
+#[test]
+fn l2_non_genesis_attach_and_zero_depth_rollback_noop() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("l2_nongenesis.dat");
+    let journal_path = default_journal_path(&db_path);
+    let genesis = genesis_block("nongenesis");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .ring_capacity(32)
+        .checkpoint_lag(32)
+        .auto_checkpoint(false);
+
+    let store = {
+        let s = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+        let db = Arc::new(Database::create_v6(s, cfg, genesis).unwrap());
+        EthrexStateStore::new(db)
+    };
+
+    // Advance and checkpoint 5 blocks in L1 mode BEFORE ever attaching a journal.
+    let mut parent = genesis;
+    for num in 1..=5u64 {
+        let r = store
+            .apply_account_updates_v2(
+                parent,
+                num,
+                block_hash("nongenesis", num),
+                &deterministic_updates_for_payload(num, 0),
+            )
+            .unwrap();
+        parent = r.visible.block;
+    }
+    store.checkpoint_through(parent.hash).unwrap();
+    assert_eq!(store.database().durable_head().block.number, 5);
+
+    // Attach brand-new journal at durable block 5: base_block_number MUST initialize to 5!
+    let stats = store.attach_block_journal(&journal_path).unwrap();
+    assert_eq!(stats.base_block_number, 5);
+
+    // 0-depth rollbacks at block 5 must succeed as clean no-ops (0 rollback records written).
+    assert_eq!(store.rollback_l2(0).unwrap(), parent);
+    assert_eq!(store.rollback_l2_to_block(parent).unwrap(), parent);
+    assert_eq!(store.block_journal_stats().unwrap().rollbacks, 0);
+
+    // Commit blocks 6..=8 via L2.
+    let mut blocks = vec![parent];
+    for num in 6..=8u64 {
+        let r = store
+            .commit_l2_account_updates(
+                *blocks.last().unwrap(),
+                num,
+                block_hash("nongenesis", num),
+                &deterministic_updates_for_payload(num, 0),
+                &encode_l2_payload(num, 0),
+            )
+            .unwrap();
+        blocks.push(r.visible.block);
+    }
+
+    // 0-depth rollback at tip (block 8) must also be a clean no-op.
+    assert_eq!(store.rollback_l2(0).unwrap(), blocks[3]);
+    assert_eq!(store.rollback_l2_to_block(blocks[3]).unwrap(), blocks[3]);
+    assert_eq!(store.block_journal_stats().unwrap().rollbacks, 0);
+
+    // Invalid rollback target must fail BEFORE mutating DB head!
+    let forged = BlockId {
+        number: 6,
+        hash: keccak256(b"forged-parent"),
+        state_root: H256::ZERO,
+    };
+    let err = store.rollback_l2_to_block(forged).unwrap_err();
+    assert!(matches!(
+        err,
+        DbError::BlockJournal(JournalError::InvalidRollbackTarget { .. })
+    ));
+    assert_eq!(store.database().head_block(), blocks[3]);
+
+    // Real rollback of 2 blocks (8 -> 6) updates both DB and journal coherently.
+    assert_eq!(store.rollback_l2(2).unwrap(), blocks[1]);
+    assert_eq!(store.database().head_block(), blocks[1]);
+    assert_eq!(store.block_journal().unwrap().entries().len(), 1);
+    assert_eq!(store.block_journal_stats().unwrap().rollbacks, 1);
+
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn l2_read_only_scrub_verifies_locked_inode_across_rename() {
+    let dir = tempdir().unwrap();
+    let jpath = dir.path().join("ro_scrub.journal");
+    let id = JournalIdentity {
+        db_uuid: [0x44; 16],
+        genesis_hash: genesis_block("roscrub").hash,
+    };
+
+    // Create journal with 4 blocks (inode A).
+    {
+        let j = BlockJournal::open_or_create(&jpath, id).unwrap();
+        let mut prev = genesis_block("roscrub").hash;
+        for num in 1..=4u64 {
+            let b = BlockId {
+                number: num,
+                hash: block_hash("roscrub", num),
+                state_root: H256::ZERO,
+            };
+            j.append_block(b, prev, &encode_l2_payload(num, 0)).unwrap();
+            prev = b.hash;
+        }
+    }
+
+    // Mount read-only on inode A.
+    let ro = BlockJournal::open_read_only(&jpath, id).unwrap();
+    assert_eq!(ro.entries().len(), 4);
+
+    // Replace the directory entry at `jpath` with garbage (new inode B).
+    let replacement = dir.path().join("ro_scrub.replacement");
+    std::fs::write(&replacement, b"completely-different-inode").unwrap();
+    std::fs::rename(&replacement, &jpath).unwrap();
+
+    // `ro.scrub()` MUST scrub the locked inode A (4 valid entries), NOT reopen the replaced path!
+    let report = ro.scrub().expect("scrub locked inode A");
+    assert_eq!(report.active_entries, 4);
+    assert_eq!(report.records_verified, 4);
 }

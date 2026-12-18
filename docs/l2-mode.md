@@ -17,8 +17,9 @@ EthrexDB solves this with an **opt-in, crash-safe logical block journal sidecar*
 3. **Fail-closed identity & crash safety:**
    - The 80-byte `EDBJRNL1` header binds the journal to `(db_uuid, genesis_hash)` with CRC32C—attaching a journal from another DB/chain fails closed (`JournalError::IdentityMismatch`).
    - Exclusive `flock` on writable open, shared `flock` on `open_read_only` (zero disk writes).
-   - Torn tails from mid-append `SIGKILL` / power loss are cleanly truncated on writable reopen.
-   - Synced `Rollback` records (`rollback_l2` / `rollback_l2_to_block`) ensure rolled-back blocks never resurrect on crash.
+   - Torn EOF tails from mid-append `SIGKILL` / power loss are cleanly truncated on writable reopen, while mid-file bit-rot followed by valid CRC-checked records fails closed (`JournalError::CorruptRecord`) instead of silently dropping synced blocks.
+   - Ambiguous `sync_data()` or post-rename failures taint the journal writer fail-closed (`JournalError::Tainted`), matching `DbError::WriterTainted`.
+   - `commit_l2_*` and `rollback_l2*` pre-validate journal continuity and rollback targets *before* mutating `Database`, and synced `Rollback` records ensure rolled-back blocks never resurrect on crash.
    - `prune_block_journal()` atomically compacts entries `<= durable_head()` via `<path>.tmp` + exclusive `flock` before `rename` + `sync_all` + parent-directory `fsync`.
 
 ## Usage Pattern

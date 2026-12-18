@@ -776,6 +776,7 @@ impl EthrexStateStore {
     /// Has zero impact on L1 performance when unattached or when calling standard L1 commit/read
     /// methods. Fails closed if the backing database was opened read-only.
     pub fn attach_block_journal(&self, path: &Path) -> Result<BlockJournalStats> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.db.is_read_only() {
             return Err(JournalError::ReadOnly.into());
         }
@@ -794,12 +795,8 @@ impl EthrexStateStore {
         // `journal` can end strictly behind `durable.number`. Auto-pruning through `durable`
         // verifies no fork mismatch and advances `base_block_number = durable.number` so the next
         // L2 commit (`durable.number + 1`) never wedges with `ContinuityError`.
-        if journal
-            .head()
-            .map_or(journal.stats().base_block_number < durable.number, |h| {
-                h.number < durable.number
-            })
-        {
+        let (base, head_num) = journal.base_and_head_number();
+        if head_num.map_or(base < durable.number, |h| h < durable.number) {
             journal.prune_through(durable)?;
         }
         let stats = journal.stats();
@@ -810,6 +807,7 @@ impl EthrexStateStore {
     /// Attach an existing L2 [`BlockJournal`] sidecar strictly read-only (`O_RDONLY` +
     /// `flock(LOCK_SH | LOCK_NB)`), verifying `(db_uuid, genesis_hash)` without mutating disk.
     pub fn attach_block_journal_read_only(&self, path: &Path) -> Result<BlockJournalStats> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let identity = JournalIdentity {
             db_uuid: self.db.db_uuid(),
             genesis_hash: self.db.genesis_hash(),
@@ -823,6 +821,7 @@ impl EthrexStateStore {
     /// Detach the currently attached L2 [`BlockJournal`] (if any), syncing pending writes if
     /// writable.
     pub fn detach_block_journal(&self) -> Result<()> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(journal) = self.block_journal.swap(None)
             && !journal.is_read_only()
         {
@@ -858,6 +857,7 @@ impl EthrexStateStore {
     /// `Database::durable_head()`. Safe to call periodically (e.g. off the block-production
     /// critical path or after an L1 batch submission).
     pub fn prune_block_journal(&self) -> Result<usize> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(journal) = self.block_journal.load_full() else {
             return Err(JournalError::NotAttached.into());
         };
@@ -1315,12 +1315,15 @@ impl EthrexStateStore {
     pub fn shutdown(&self) -> Result<()> {
         let _ = self.flush_code_slab();
         self.db.shutdown()?;
-        if let Some(journal) = self.block_journal.load_full()
-            && !journal.is_read_only()
-            && !journal.is_tainted()
-        {
-            let durable = self.db.durable_head().block;
-            journal.prune_through(durable)?;
+        if self.block_journal.load().is_some() {
+            let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(journal) = self.block_journal.load_full()
+                && !journal.is_read_only()
+                && !journal.is_tainted()
+            {
+                let durable = self.db.durable_head().block;
+                journal.prune_through(durable)?;
+            }
         }
         Ok(())
     }
@@ -2013,11 +2016,14 @@ impl EthrexStateStore {
         {
             return match self.db.rollback_if_head(receipt.visible.block) {
                 Ok(true) => Err(err),
-                Ok(false) | Err(_) => Err(JournalError::CommitDiverged {
-                    block_number: receipt.visible.block.number,
-                    reason: err.to_string(),
+                Ok(false) | Err(_) => {
+                    journal.mark_tainted();
+                    Err(JournalError::CommitDiverged {
+                        block_number: receipt.visible.block.number,
+                        reason: err.to_string(),
+                    }
+                    .into())
                 }
-                .into()),
             };
         }
         Ok(receipt)
@@ -2046,11 +2052,14 @@ impl EthrexStateStore {
         {
             return match self.db.rollback_if_head(receipt.visible.block) {
                 Ok(true) => Err(err),
-                Ok(false) | Err(_) => Err(JournalError::CommitDiverged {
-                    block_number: receipt.visible.block.number,
-                    reason: err.to_string(),
+                Ok(false) | Err(_) => {
+                    journal.mark_tainted();
+                    Err(JournalError::CommitDiverged {
+                        block_number: receipt.visible.block.number,
+                        reason: err.to_string(),
+                    }
+                    .into())
                 }
-                .into()),
             };
         }
         Ok(receipt)
@@ -2115,8 +2124,9 @@ impl EthrexStateStore {
         };
 
         let new_head = self.db.rollback(depth)?;
-        if needs_record {
-            journal.record_rollback(new_head)?;
+        if needs_record && let Err(err) = journal.record_rollback(new_head) {
+            journal.mark_tainted();
+            return Err(err);
         }
         Ok(new_head)
     }
@@ -2135,8 +2145,9 @@ impl EthrexStateStore {
             return Ok(expected_parent);
         }
         let new_head = self.db.rollback_to_block(expected_parent)?;
-        if needs_record {
-            journal.record_rollback(new_head)?;
+        if needs_record && let Err(err) = journal.record_rollback(new_head) {
+            journal.mark_tainted();
+            return Err(err);
         }
         Ok(new_head)
     }

@@ -2074,7 +2074,7 @@ fn protocol_anchor_block_journal_lock_taint_and_prune_ordering() {
     );
     let spec = "BlockJournalCrashAndReorg.tla (PreconfirmedBlocksNeverLost + PruneNeverDropsUncheckpointedBlocks + MidFileBitRotFailsClosed)";
 
-    // 1. open_or_create_at_base MUST acquire exclusive flock BEFORE deleting any stale `.tmp`.
+    // 1. open_or_create_at_base MUST acquire exclusive flock and verify inode BEFORE deleting `.tmp`.
     let open_body = extract_fn_body(
         &bj_src,
         "pub fn open_or_create_at_base(",
@@ -2083,13 +2083,27 @@ fn protocol_anchor_block_journal_lock_taint_and_prune_ordering() {
     assert_ordered(
         &open_body,
         "lock_exclusive(&file)",
+        "verify_locked_inode_matches_path(&file, path)",
+        "BlockJournal::open_or_create_at_base",
+        spec,
+    );
+    assert_ordered(
+        &open_body,
+        "verify_locked_inode_matches_path(&file, path)",
         "remove_file(&tmp_path)",
         "BlockJournal::open_or_create_at_base",
         spec,
     );
 
-    // 2. prune_through MUST lock `.tmp` BEFORE `sync_all()` BEFORE `rename()` BEFORE `sync_parent_dir()`.
+    // 2. prune_through MUST use symlink-safe create_new(true) + lock `.tmp` BEFORE `sync_all()` BEFORE `rename()` BEFORE `sync_parent_dir()`.
     let prune_body = extract_fn_body(&bj_src, "pub fn prune_through(", "src/block_journal.rs");
+    assert_ordered(
+        &prune_body,
+        ".create_new(true)",
+        "lock_exclusive(&tmp_file)",
+        "BlockJournal::prune_through",
+        spec,
+    );
     assert_ordered(
         &prune_body,
         "lock_exclusive(&tmp_file)",
@@ -2112,9 +2126,22 @@ fn protocol_anchor_block_journal_lock_taint_and_prune_ordering() {
         spec,
     );
 
-    // 3. Per-record CRC32C MUST be keyed with `identity.db_uuid` (calldata forgery & splice defense).
+    // 3. Per-record CRC32C and 64-bit Keccak header MAC MUST be keyed with `identity.db_uuid`.
     let crc_body = extract_fn_body(&bj_src, "fn record_crc32c(", "src/block_journal.rs");
     find_anchor(&crc_body, "identity.db_uuid", "block_journal::record_crc32c", spec);
+    let mac_body = extract_fn_body(&bj_src, "fn record_header_mac(", "src/block_journal.rs");
+    find_anchor(
+        &mac_body,
+        "identity.db_uuid",
+        "block_journal::record_header_mac",
+        spec,
+    );
+    find_anchor(
+        &mac_body,
+        "identity.genesis_hash",
+        "block_journal::record_header_mac",
+        spec,
+    );
 
     // 4. commit_l2_block MUST pre-validate journal continuity BEFORE mutating Database and append AFTER.
     let commit_body = extract_fn_body(
@@ -2176,6 +2203,20 @@ fn protocol_anchor_block_journal_lock_taint_and_prune_ordering() {
         "journal.prune_through(durable)",
         "self.block_journal.store(Some(journal))",
         "EthrexStateStore::attach_block_journal",
+        spec,
+    );
+
+    // 7. prune_block_journal MUST serialize under `l2_op_lock` BEFORE calling `prune_through`.
+    let prune_adapter_body = extract_fn_body(
+        &adapter_src,
+        "pub fn prune_block_journal(",
+        "src/ethrex_adapter.rs",
+    );
+    assert_ordered(
+        &prune_adapter_body,
+        "self.l2_op_lock.lock()",
+        "journal.prune_through(durable)",
+        "EthrexStateStore::prune_block_journal",
         spec,
     );
 }

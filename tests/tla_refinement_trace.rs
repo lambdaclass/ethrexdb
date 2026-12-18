@@ -2503,8 +2503,8 @@ fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec() {
 
     let mut raw = std::fs::read(&crash_j).unwrap();
     let orig_len = raw.len();
-    // Flip 1 bit inside record #1's payload (while record #2 remains valid after it).
-    raw[80 + 124] ^= 0x01;
+    // Flip 1 bit inside record #1's payload (80 B file header + 128 B record header + 4 B).
+    raw[80 + 128 + 4] ^= 0x01;
     std::fs::write(&crash_j, &raw).unwrap();
     let err = BlockJournal::open_or_create(&crash_j, identity)
         .err()

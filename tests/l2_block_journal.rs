@@ -902,7 +902,7 @@ fn l2_mid_file_bit_rot_fails_closed_instead_of_truncating_synced_blocks() {
         genesis_hash: genesis_block("bitrot").hash,
     };
 
-    // Write 6 valid synced blocks (each record = 120 B header + 16 B payload = 136 B).
+    // Write 6 valid synced blocks (each record = 128 B header + 16 B payload = 144 B).
     {
         let j = BlockJournal::open_or_create(&base_jpath, id).unwrap();
         let mut prev_hash = genesis_block("bitrot").hash;
@@ -919,16 +919,18 @@ fn l2_mid_file_bit_rot_fails_closed_instead_of_truncating_synced_blocks() {
     }
 
     let original = std::fs::read(&base_jpath).unwrap();
-    // Header is 80 B; record #1 is [80..216); record #2 is [216..352).
-    let rec2_off = 80usize + 136usize;
+    // Header is 80 B; record #1 is [80..224); record #2 is [224..368).
+    let rec2_off = 80usize + 144usize;
 
     // 1. Payload bit-flip in record #2 (CRC mismatch with records #3..#6 still valid after it).
     // 2. Magic bit-flip in record #2 (`JREC` corrupted).
     // 3. `payload_len` bit-flip in record #2 (looks oversized / truncated).
+    // 4. Keyed header MAC bit-flip in record #2 (even with valid CRC32C).
     let corruption_offsets = [
-        ("payload bit-flip", rec2_off + 124),
+        ("payload bit-flip", rec2_off + 132),
         ("magic bit-flip", rec2_off),
         ("payload_len bit-flip", rec2_off + 114),
+        ("header MAC bit-flip", rec2_off + 124),
     ];
 
     for (label, flip_pos) in corruption_offsets {
@@ -969,7 +971,7 @@ fn l2_mid_file_bit_rot_fails_closed_instead_of_truncating_synced_blocks() {
 
     let recovered = BlockJournal::open_or_create(&eof_path, id).unwrap();
     assert_eq!(recovered.entries().len(), 5);
-    assert_eq!(recovered.stats().truncated_tail_bytes, 136);
+    assert_eq!(recovered.stats().truncated_tail_bytes, 144);
     assert_eq!(recovered.scrub().unwrap().active_entries, 5);
 }
 
@@ -1175,7 +1177,7 @@ fn l2_adversarial_calldata_jrec_in_torn_eof_does_not_dos_recovery() {
     // 2. Construct an attacker-crafted JREC record (without knowing the private db_uuid)
     //    embedded inside a truncated EOF block #4 payload (simulating power loss mid-append
     //    of a block containing adversarial L2 tx calldata).
-    let mut forged_rec = [0u8; 120];
+    let mut forged_rec = [0u8; 128];
     forged_rec[0..4].copy_from_slice(b"JREC");
     forged_rec[4] = 1; // Block
     forged_rec[8..16].copy_from_slice(&99u64.to_le_bytes());
@@ -1192,6 +1194,7 @@ fn l2_adversarial_calldata_jrec_in_torn_eof_does_not_dos_recovery() {
     torn_block4.extend_from_slice(H256::ZERO.as_bytes());
     torn_block4.extend_from_slice(&4096u32.to_le_bytes()); // declared 4096 B, truncated mid-write
     torn_block4.extend_from_slice(&0u32.to_le_bytes());
+    torn_block4.extend_from_slice(&[0u8; 8]); // mac
     torn_block4.extend_from_slice(&forged_rec); // attacker calldata containing unkeyed JREC!
 
     {
@@ -1291,4 +1294,360 @@ fn l2_attach_reconciles_journal_behind_durable_head_after_mid_commit_checkpoint_
         .expect("block 3 must commit cleanly after Case-3 auto-reconciliation");
     assert_eq!(r3.visible.block.number, 3);
     reopened.shutdown().unwrap();
+}
+
+#[test]
+fn l2_adversarial_quadratic_jrec_flood_in_torn_payload_recovers_fast() {
+    // Regression for O(L^2) CPU DoS + 32-bit CRC false-positive DoS:
+    // Pack 5,000 crafted fake `JREC` headers (each claiming a 1 MiB payload) inside a 6 MiB
+    // torn EOF record. Without pre-payload 64-bit keyed Keccak MAC verification, recovery would
+    // hash ~5 GiB of CRC32C! With keyed MAC + bounded streaming chunks, recovery finishes in ms.
+    let dir = tempdir().unwrap();
+    let jpath = dir.path().join("dos_flood.journal");
+    let genesis = genesis_block("dos");
+    let id = JournalIdentity {
+        db_uuid: [0x77; 16],
+        genesis_hash: genesis.hash,
+    };
+
+    {
+        let j = BlockJournal::open_or_create(&jpath, id).unwrap();
+        let mut prev = genesis.hash;
+        for num in 1..=3u64 {
+            let b = BlockId {
+                number: num,
+                hash: block_hash("dos", num),
+                state_root: H256::ZERO,
+            };
+            j.append_block(b, prev, &encode_l2_payload(num, 0)).unwrap();
+            prev = b.hash;
+        }
+    }
+    let valid_len = std::fs::metadata(&jpath).unwrap().len();
+
+    // Build a 6 MiB torn tail stuffed with 5,000 fake JREC headers claiming 1 MiB payloads each.
+    let mut flood = vec![0u8; 6 * 1024 * 1024];
+    for i in 0..5_000usize {
+        let off = i * 512;
+        flood[off..off + 4].copy_from_slice(b"JREC");
+        flood[off + 4] = 1; // Block
+        flood[off + 5..off + 8].copy_from_slice(&[0, 0, 0]);
+        flood[off + 8..off + 16].copy_from_slice(&((i + 10) as u64).to_le_bytes());
+        flood[off + 112..off + 116].copy_from_slice(&(1024u32 * 1024).to_le_bytes());
+    }
+    {
+        let mut f = OpenOptions::new().append(true).open(&jpath).unwrap();
+        f.write_all(&flood).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let t0 = std::time::Instant::now();
+    let recovered = BlockJournal::open_or_create(&jpath, id)
+        .expect("quadratic JREC flood must recover cleanly without DoS");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_secs() < 5,
+        "quadratic JREC flood recovery took too long: {elapsed:?}"
+    );
+    assert_eq!(recovered.entries().len(), 3);
+    assert_eq!(std::fs::metadata(&jpath).unwrap().len(), valid_len);
+    assert_eq!(recovered.scrub().unwrap().active_entries, 3);
+}
+
+#[test]
+fn l2_mid_file_bit_rot_across_4mib_streaming_chunk_boundary_fails_closed() {
+    // Verify streaming 4 MiB overlapping chunk scan in `has_subsequent_valid_record` detects a
+    // valid record strictly beyond the 4 MiB chunk boundary when record #1 is bit-rotted.
+    let dir = tempdir().unwrap();
+    let jpath = dir.path().join("chunk_boundary.journal");
+    let genesis = genesis_block("chunk4m");
+    let id = JournalIdentity {
+        db_uuid: [0x66; 16],
+        genesis_hash: genesis.hash,
+    };
+
+    // Make record #1's payload slightly over 4 MiB so record #2 lands past the first 4 MiB chunk.
+    let big_payload = vec![0xA5u8; 4 * 1024 * 1024 + 32];
+    {
+        let j = BlockJournal::open_or_create(&jpath, id).unwrap();
+        let b1 = BlockId {
+            number: 1,
+            hash: block_hash("chunk4m", 1),
+            state_root: H256::ZERO,
+        };
+        let b2 = BlockId {
+            number: 2,
+            hash: block_hash("chunk4m", 2),
+            state_root: H256::ZERO,
+        };
+        j.append_block(b1, genesis.hash, &big_payload).unwrap();
+        j.append_block(b2, b1.hash, &encode_l2_payload(2, 0))
+            .unwrap();
+    }
+
+    let orig_len = std::fs::metadata(&jpath).unwrap().len();
+    // Corrupt record #1's magic byte (`offset = 80`) so `has_subsequent_valid_record` must scan
+    // past the 4 MiB chunk boundary to find valid record #2.
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut f = OpenOptions::new().read(true).write(true).open(&jpath).unwrap();
+        f.seek(SeekFrom::Start(80)).unwrap();
+        f.write_all(&[0xFF]).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let err = BlockJournal::open_or_create(&jpath, id)
+        .err()
+        .expect("mid-file bit-rot before >4 MiB valid record #2 MUST fail closed");
+    assert!(matches!(
+        err,
+        DbError::BlockJournal(JournalError::CorruptRecord { .. })
+    ));
+    assert_eq!(
+        std::fs::metadata(&jpath).unwrap().len(),
+        orig_len,
+        "must not truncate synced record #2 beyond 4 MiB boundary"
+    );
+}
+
+#[test]
+fn l2_rejects_block_number_gap_on_empty_journal_and_u64_max_overflow() {
+    let dir = tempdir().unwrap();
+    let genesis = genesis_block("gap");
+    let id = JournalIdentity {
+        db_uuid: [0x88; 16],
+        genesis_hash: genesis.hash,
+    };
+
+    // 1. Empty journal at base = 0 MUST reject block 2 (skipping block 1).
+    let p0 = dir.path().join("gap0.journal");
+    let j0 = BlockJournal::open_or_create_at_base(&p0, id, 0).unwrap();
+    let b2 = BlockId {
+        number: 2,
+        hash: block_hash("gap", 2),
+        state_root: H256::ZERO,
+    };
+    let err = j0.append_block(b2, genesis.hash, b"skip1").unwrap_err();
+    assert!(matches!(
+        err,
+        DbError::BlockJournal(JournalError::ContinuityError { .. })
+    ));
+
+    // 2. Empty journal at base = 10 MUST reject block 12 and accept block 11.
+    let p10 = dir.path().join("gap10.journal");
+    let j10 = BlockJournal::open_or_create_at_base(&p10, id, 10).unwrap();
+    let b12 = BlockId {
+        number: 12,
+        hash: block_hash("gap", 12),
+        state_root: H256::ZERO,
+    };
+    assert!(matches!(
+        j10.append_block(b12, block_hash("gap", 11), b"skip11")
+            .unwrap_err(),
+        DbError::BlockJournal(JournalError::ContinuityError { .. })
+    ));
+    let b11 = BlockId {
+        number: 11,
+        hash: block_hash("gap", 11),
+        state_root: H256::ZERO,
+    };
+    j10.append_block(b11, block_hash("gap", 10), b"ok11")
+        .unwrap();
+
+    // 3. Base = u64::MAX MUST reject any append without wrapping/saturating.
+    let pmax = dir.path().join("gapmax.journal");
+    let jmax = BlockJournal::open_or_create_at_base(&pmax, id, u64::MAX).unwrap();
+    let bmax = BlockId {
+        number: u64::MAX,
+        hash: block_hash("gap", u64::MAX),
+        state_root: H256::ZERO,
+    };
+    assert!(matches!(
+        jmax.append_block(bmax, H256::ZERO, b"overflow")
+            .unwrap_err(),
+        DbError::BlockJournal(JournalError::ContinuityError { .. })
+    ));
+}
+
+#[test]
+fn l2_prune_symlink_tmp_defense_and_0o600_permissions() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    let dir = tempdir().unwrap();
+    let jpath = dir.path().join("sym.journal");
+    let tmp_path = dir.path().join("sym.journal.tmp");
+    let victim_path = dir.path().join("victim.txt");
+    std::fs::write(&victim_path, b"DO_NOT_OVERWRITE").unwrap();
+
+    let genesis = genesis_block("sym");
+    let id = JournalIdentity {
+        db_uuid: [0x99; 16],
+        genesis_hash: genesis.hash,
+    };
+
+    let j = BlockJournal::open_or_create(&jpath, id).unwrap();
+    let mode_initial = std::fs::metadata(&jpath).unwrap().mode() & 0o777;
+    assert_eq!(
+        mode_initial, 0o600,
+        "new journal file must be created with 0o600 permissions"
+    );
+
+    let b1 = BlockId {
+        number: 1,
+        hash: block_hash("sym", 1),
+        state_root: H256::ZERO,
+    };
+    let b2 = BlockId {
+        number: 2,
+        hash: block_hash("sym", 2),
+        state_root: H256::ZERO,
+    };
+    j.append_block_bytes(b1, genesis.hash, bytes::Bytes::from_static(b"blk1-bytes"))
+        .unwrap();
+    j.append_block_bytes(b2, b1.hash, bytes::Bytes::from_static(b"blk2-bytes"))
+        .unwrap();
+
+    // Plant an adversarial symlink at `<path>.tmp` pointing to `victim.txt`.
+    symlink(&victim_path, &tmp_path).unwrap();
+
+    let pruned = j.prune_through(b1).expect("prune must unlink symlink and succeed");
+    assert_eq!(pruned, 1);
+    assert_eq!(
+        std::fs::read(&victim_path).unwrap(),
+        b"DO_NOT_OVERWRITE",
+        "prune_through MUST NEVER follow a pre-planted .tmp symlink"
+    );
+    let mode_after_prune = std::fs::metadata(&jpath).unwrap().mode() & 0o777;
+    assert_eq!(
+        mode_after_prune, 0o600,
+        "pruned journal file must retain 0o600 permissions"
+    );
+    assert_eq!(j.entries().len(), 1);
+    assert_eq!(j.entries()[0].payload.as_ref(), b"blk2-bytes");
+    assert_eq!(j.scrub().unwrap().active_entries, 1);
+}
+
+#[test]
+fn l2_concurrent_commit_and_prune_serialized_no_divergence() {
+    // Regression for concurrent `prune_block_journal` racing mid-`commit_l2_block` while
+    // `AsyncCheckpoint` promotes durable_head: both MUST serialize under `l2_op_lock` so
+    // a healthy node NEVER hits `ContinuityError` or `CommitDiverged`.
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("concurrent_prune.dat");
+    let genesis = genesis_block("cprune");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .checkpoint_lag(1)
+        .async_checkpoint(true);
+    let store = create_l2_store(&db_path, cfg, genesis);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let pruner_store = store.clone();
+    let pruner_stop = Arc::clone(&stop);
+    let pruner = std::thread::spawn(move || {
+        let mut total_pruned = 0usize;
+        while !pruner_stop.load(Ordering::Acquire) {
+            total_pruned += pruner_store
+                .prune_block_journal()
+                .expect("concurrent prune_block_journal must never error");
+            std::thread::yield_now();
+        }
+        total_pruned
+    });
+
+    let mut parent = genesis;
+    for num in 1..=35u64 {
+        let r = store
+            .commit_l2_account_updates(
+                parent,
+                num,
+                block_hash("cprune", num),
+                &deterministic_updates_for_payload(num, 0),
+                &encode_l2_payload(num, 0),
+            )
+            .unwrap_or_else(|e| panic!("commit {num} failed under concurrent pruning: {e:?}"));
+        parent = r.visible.block;
+    }
+
+    stop.store(true, Ordering::Release);
+    let _total_pruned = pruner.join().unwrap();
+    let scrub = store.scrub_block_journal().unwrap().unwrap();
+    assert_eq!(scrub.active_entries, store.block_journal_stats().unwrap().entries);
+    store.shutdown().unwrap();
+    drop(store);
+
+    // Reopen and verify durable + pending journal replay reaches exact block 35 `parent`!
+    let reopened = open_l2_store(&db_path, cfg);
+    let pending = reopened.pending_journal_blocks().unwrap();
+    let mut rec_head = reopened.database().head_block();
+    for entry in &pending {
+        let (num, fork) = decode_l2_payload(&entry.payload);
+        let r = reopened
+            .apply_account_updates_v2(
+                rec_head,
+                entry.block.number,
+                entry.block.hash,
+                &deterministic_updates_for_payload(num, fork),
+            )
+            .unwrap();
+        assert_eq!(r.visible.block.state_root, entry.block.state_root);
+        rec_head = r.visible.block;
+    }
+    assert_eq!(rec_head, parent);
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn l2_flock_rename_inode_swap_race_keeps_active_writer_exclusive() {
+    // Stress concurrent opener attempts against rapid `prune_through` atomic renames to verify
+    // `verify_locked_inode_matches_path` closes the POSIX `flock`+`rename` ghost-inode window.
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempdir().unwrap();
+    let jpath = dir.path().join("inode_race.journal");
+    let genesis = genesis_block("inode");
+    let id = JournalIdentity {
+        db_uuid: [0x5A; 16],
+        genesis_hash: genesis.hash,
+    };
+
+    let writer = BlockJournal::open_or_create(&jpath, id).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let attacker_path = jpath.clone();
+    let attacker_stop = Arc::clone(&stop);
+    let attacker = std::thread::spawn(move || {
+        while !attacker_stop.load(Ordering::Acquire) {
+            if let Ok(rogue) = BlockJournal::open_or_create(&attacker_path, id) {
+                panic!(
+                    "second writer MUST NEVER acquire journal during active prune_through rename! stats={:?}",
+                    rogue.stats()
+                );
+            }
+            if let Ok(ro) = BlockJournal::open_read_only(&attacker_path, id) {
+                panic!(
+                    "read-only opener MUST NEVER acquire shared lock while exclusive writer owns journal! stats={:?}",
+                    ro.stats()
+                );
+            }
+        }
+    });
+
+    let mut prev = genesis.hash;
+    for num in 1..=25u64 {
+        let b = BlockId {
+            number: num,
+            hash: block_hash("inode", num),
+            state_root: H256::ZERO,
+        };
+        writer
+            .append_block(b, prev, &encode_l2_payload(num, 0))
+            .unwrap();
+        writer.prune_through(b).unwrap();
+        prev = b.hash;
+    }
+
+    stop.store(true, Ordering::Release);
+    attacker.join().unwrap();
+    assert_eq!(writer.scrub().unwrap().active_entries, 0);
 }

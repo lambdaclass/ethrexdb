@@ -121,6 +121,8 @@ pub enum DbError {
     Bulk(#[from] BulkError),
     #[error("leaf directory error: {0}")]
     LeafDir(#[from] LeafDirError),
+    #[error("block journal error: {0}")]
+    BlockJournal(#[from] crate::block_journal::JournalError),
     #[error("storage filter build error: {0}")]
     StorageFilter(String),
     #[error("storage filter build cancelled")]
@@ -703,6 +705,27 @@ impl Config {
             async_checkpoint: true,
             checkpoint_lag: Some(16),
             max_pending_sealed: 32,
+            ..Default::default()
+        }
+    }
+
+    /// Convenience preset for L2 sequencers and fast-block rollup nodes paired with an opt-in
+    /// [`crate::BlockJournal`] (`.journal`) logical WAL.
+    ///
+    /// Keeps CoW checkpoints off the critical path (`async_checkpoint = true`) so per-block write
+    /// amplification stays amortized, while tightening `checkpoint_lag` (`8`) and `ring_capacity`
+    /// (`32`) to keep post-crash EVM replay latency tightly bounded without impacting L1 defaults.
+    pub fn recommended_l2(total_cache_bytes: usize) -> Self {
+        Self {
+            cache_bytes: total_cache_bytes,
+            row_cache_bytes: 0,
+            owner_gen_cache_bytes: 0,
+            pin_upper_branches: true,
+            preallocate_page_frames: total_cache_bytes >= 512 * 1024 * 1024,
+            ring_capacity: 32,
+            async_checkpoint: true,
+            checkpoint_lag: Some(8),
+            max_pending_sealed: 16,
             ..Default::default()
         }
     }
@@ -9373,6 +9396,18 @@ impl Database {
             generation: disk.generation,
             block: disk.block,
         }
+    }
+
+    /// Immutable 16-byte database UUID stored in `RootPage` (lock-free).
+    #[inline]
+    pub fn db_uuid(&self) -> [u8; 16] {
+        self.inner.db_uuid
+    }
+
+    /// Immutable genesis block hash stored in `RootPage` (lock-free).
+    #[inline]
+    pub fn genesis_hash(&self) -> H256 {
+        self.inner.genesis_hash
     }
 
     /// Configure automatic background sibling compaction when the background checkpoint worker is

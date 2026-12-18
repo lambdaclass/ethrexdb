@@ -2365,3 +2365,445 @@ fn tla_exhaustive_bfs_leaf_dir_and_hot_bucket_coherence() {
         "wipe_gen_separated_states={wipe_gen_separated_states}"
     );
 }
+
+// ============================================================================
+// Model 8: specs/BlockJournalCrashAndReorg.tla (Exact 1-to-1 Safety + Liveness)
+// ============================================================================
+
+const BJ_MAX_BLOCKS: usize = 3;
+const BJ_MAX_FORKS: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SmallSeq {
+    len: u8,
+    elems: [u8; BJ_MAX_BLOCKS],
+}
+
+impl SmallSeq {
+    const fn empty() -> Self {
+        Self {
+            len: 0,
+            elems: [0; BJ_MAX_BLOCKS],
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.elems[..self.len as usize]
+    }
+
+    fn append(mut self, v: u8) -> Self {
+        self.elems[self.len as usize] = v;
+        self.len += 1;
+        self
+    }
+
+    fn prefix(self, n: usize) -> Self {
+        let mut out = Self::empty();
+        out.len = n as u8;
+        out.elems[..n].copy_from_slice(&self.elems[..n]);
+        out
+    }
+
+    fn suffix_from(self, start: usize) -> Self {
+        let mut out = Self::empty();
+        let count = (self.len as usize).saturating_sub(start);
+        out.len = count as u8;
+        out.elems[..count].copy_from_slice(&self.elems[start..start + count]);
+        out
+    }
+
+    fn concat(mut self, other: Self) -> Self {
+        let a = self.len as usize;
+        let b = other.len as usize;
+        self.elems[a..a + b].copy_from_slice(&other.elems[..b]);
+        self.len = (a + b) as u8;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum BjPendingOp {
+    None,
+    Commit,
+    Rollback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BlockJournalState {
+    db_durable: SmallSeq,
+    db_visible: SmallSeq,
+    journal_base: u8,
+    journal_entries: SmallSeq,
+    ack_chain: SmallSeq,
+    pending_op: BjPendingOp,
+    pending_val: u8,
+    torn_tail: bool,
+    corrupt_idx: u8,
+    tainted: bool,
+    tmp_prune_base: i8,
+    crashed: bool,
+}
+
+impl BlockJournalState {
+    fn init() -> Self {
+        Self {
+            db_durable: SmallSeq::empty(),
+            db_visible: SmallSeq::empty(),
+            journal_base: 0,
+            journal_entries: SmallSeq::empty(),
+            ack_chain: SmallSeq::empty(),
+            pending_op: BjPendingOp::None,
+            pending_val: 0,
+            torn_tail: false,
+            corrupt_idx: 0,
+            tainted: false,
+            tmp_prune_base: -1,
+            crashed: false,
+        }
+    }
+
+    fn check_invariants(&self) {
+        let dur = self.db_durable.as_slice();
+        let vis = self.db_visible.as_slice();
+        let jent = self.journal_entries.as_slice();
+        let ack = self.ack_chain.as_slice();
+        let jbase = self.journal_base as usize;
+
+        // 1. PreconfirmedBlocksNeverLost
+        let safe_len = if self.pending_op == BjPendingOp::Rollback {
+            ack.len() - self.pending_val as usize
+        } else {
+            ack.len()
+        };
+        let rec = if jbase + jent.len() >= dur.len() {
+            self.db_durable
+                .concat(self.journal_entries.suffix_from(dur.len() - jbase))
+        } else {
+            self.db_durable
+        };
+        let rec_slice = rec.as_slice();
+        assert!(
+            jbase <= dur.len()
+                && rec_slice.len() >= safe_len
+                && rec_slice[..safe_len] == ack[..safe_len],
+            "PreconfirmedBlocksNeverLost violated: {self:?}"
+        );
+        if !self.crashed && self.pending_op == BjPendingOp::None {
+            assert!(
+                jbase + jent.len() == ack.len() && jent == &ack[jbase..],
+                "PreconfirmedBlocksNeverLost (quiescent journal alignment) violated: {self:?}"
+            );
+        }
+
+        // 2. VisibleStateMatchesAckChain
+        if !self.crashed && self.pending_op == BjPendingOp::None {
+            assert!(
+                vis == ack && !self.torn_tail && self.corrupt_idx == 0,
+                "VisibleStateMatchesAckChain violated: {self:?}"
+            );
+        }
+
+        // 3. PruneNeverDropsUncheckpointedBlocks
+        assert!(jbase <= dur.len());
+        if self.tmp_prune_base >= 0 {
+            let tb = self.tmp_prune_base as usize;
+            assert!(
+                tb > jbase && tb <= dur.len(),
+                "PruneNeverDropsUncheckpointedBlocks violated: {self:?}"
+            );
+        }
+
+        // 4. MidFileBitRotFailsClosed
+        if self.corrupt_idx > 0 {
+            assert!(
+                self.crashed
+                    && (self.corrupt_idx as usize) < jent.len()
+                    && jbase + jent.len() == ack.len(),
+                "MidFileBitRotFailsClosed violated: {self:?}"
+            );
+        }
+    }
+
+    fn successors(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        let dur_len = self.db_durable.len as usize;
+        let vis_len = self.db_visible.len as usize;
+        let jbase = self.journal_base as usize;
+        let jent_len = self.journal_entries.len as usize;
+        let ack_len = self.ack_chain.len as usize;
+
+        // 1. BeginCommitL2(fork)
+        if !self.crashed
+            && !self.tainted
+            && !self.torn_tail
+            && self.corrupt_idx == 0
+            && self.tmp_prune_base == -1
+            && self.pending_op == BjPendingOp::None
+            && vis_len < BJ_MAX_BLOCKS
+            && vis_len == jbase + jent_len
+        {
+            for f in 1..=BJ_MAX_FORKS {
+                let mut n = *self;
+                n.db_visible = n.db_visible.append(f);
+                n.pending_op = BjPendingOp::Commit;
+                n.pending_val = f;
+                out.push(n);
+            }
+        }
+
+        // 2. FinishCommitL2
+        if !self.crashed && !self.tainted && self.pending_op == BjPendingOp::Commit {
+            let mut n = *self;
+            n.journal_entries = n.journal_entries.append(self.pending_val);
+            n.ack_chain = n.ack_chain.append(self.pending_val);
+            n.pending_op = BjPendingOp::None;
+            n.pending_val = 0;
+            out.push(n);
+        }
+
+        // 3. AbortCommitL2SyncFault
+        if !self.crashed && !self.tainted && self.pending_op == BjPendingOp::Commit {
+            let mut n = *self;
+            if vis_len > dur_len {
+                n.db_visible = n.db_visible.prefix(vis_len - 1);
+            }
+            n.tainted = true;
+            out.push(n);
+        }
+
+        // 4. BeginRollbackL2(depth)
+        if !self.crashed
+            && !self.tainted
+            && !self.torn_tail
+            && self.corrupt_idx == 0
+            && self.tmp_prune_base == -1
+            && self.pending_op == BjPendingOp::None
+        {
+            for d in 1..=BJ_MAX_BLOCKS {
+                if d <= vis_len - dur_len {
+                    let mut n = *self;
+                    n.db_visible = n.db_visible.prefix(vis_len - d);
+                    n.pending_op = BjPendingOp::Rollback;
+                    n.pending_val = d as u8;
+                    out.push(n);
+                }
+            }
+        }
+
+        // 5. FinishRollbackL2
+        if !self.crashed && !self.tainted && self.pending_op == BjPendingOp::Rollback {
+            let d = self.pending_val as usize;
+            let mut n = *self;
+            n.journal_entries = n.journal_entries.prefix(jent_len - d);
+            n.ack_chain = n.ack_chain.prefix(ack_len - d);
+            n.pending_op = BjPendingOp::None;
+            n.pending_val = 0;
+            out.push(n);
+        }
+
+        // 6. AsyncCheckpoint (may race mid-commit while pending_op == Commit!)
+        if !self.crashed && dur_len < vis_len {
+            let mut n = *self;
+            n.db_durable = n.db_visible.prefix(dur_len + 1);
+            out.push(n);
+        }
+
+        // 7. StagePruneTmp
+        if !self.crashed
+            && !self.tainted
+            && !self.torn_tail
+            && self.corrupt_idx == 0
+            && self.tmp_prune_base == -1
+            && self.pending_op == BjPendingOp::None
+            && jbase < dur_len
+        {
+            let mut n = *self;
+            n.tmp_prune_base = dur_len as i8;
+            out.push(n);
+        }
+
+        // 8. AtomicRenamePrune
+        if !self.crashed
+            && !self.tainted
+            && !self.torn_tail
+            && self.corrupt_idx == 0
+            && self.tmp_prune_base > self.journal_base as i8
+            && (self.tmp_prune_base as usize) <= dur_len
+            && self.pending_op == BjPendingOp::None
+        {
+            let tb = self.tmp_prune_base as usize;
+            let drop_n = tb - jbase;
+            let mut n = *self;
+            n.journal_base = tb as u8;
+            n.journal_entries = n.journal_entries.suffix_from(drop_n);
+            n.tmp_prune_base = -1;
+            out.push(n);
+        }
+
+        // 9. InjectMidFileBitRot(idx)
+        if !self.crashed
+            && self.corrupt_idx == 0
+            && self.pending_op == BjPendingOp::None
+            && jent_len >= 2
+        {
+            for idx in 1..=BJ_MAX_BLOCKS {
+                if idx < jent_len {
+                    let mut n = *self;
+                    n.db_visible = n.db_durable;
+                    n.corrupt_idx = idx as u8;
+                    n.tainted = false;
+                    n.tmp_prune_base = -1;
+                    n.crashed = true;
+                    out.push(n);
+                }
+            }
+        }
+
+        // 10. PowerCut(persistPending, injectTear)
+        if !self.crashed {
+            for persist_pending in [false, true] {
+                if self.pending_op == BjPendingOp::None && persist_pending {
+                    continue;
+                }
+                for inject_tear in [false, true] {
+                    let mut n = *self;
+                    let new_jent = match (self.pending_op, persist_pending) {
+                        (BjPendingOp::Commit, true) => n.journal_entries.append(self.pending_val),
+                        (BjPendingOp::Rollback, true) => {
+                            n.journal_entries.prefix(jent_len - self.pending_val as usize)
+                        }
+                        _ => n.journal_entries,
+                    };
+                    let new_ack = match (self.pending_op, persist_pending) {
+                        (BjPendingOp::Commit, true) => n.ack_chain.append(self.pending_val),
+                        (BjPendingOp::Commit, false) if dur_len > ack_len => n.db_durable,
+                        (BjPendingOp::Rollback, true) => {
+                            n.ack_chain.prefix(ack_len - self.pending_val as usize)
+                        }
+                        _ => n.ack_chain,
+                    };
+                    n.db_visible = n.db_durable;
+                    n.journal_entries = new_jent;
+                    n.ack_chain = new_ack;
+                    n.pending_op = BjPendingOp::None;
+                    n.pending_val = 0;
+                    n.torn_tail = n.torn_tail || inject_tear;
+                    n.tainted = false;
+                    n.tmp_prune_base = -1;
+                    n.crashed = true;
+                    out.push(n);
+                }
+            }
+        }
+
+        // 11. Recover (normal crash recovery — strictly disabled on mid-file corruption!)
+        if self.crashed && self.corrupt_idx == 0 {
+            let mut n = *self;
+            if jbase + jent_len < dur_len {
+                // Case-3 auto-reconciliation (`attach_block_journal` -> `prune_through(durable)`).
+                n.journal_base = dur_len as u8;
+                n.journal_entries = SmallSeq::empty();
+                n.db_visible = n.db_durable;
+            } else {
+                let pending_start = dur_len - jbase;
+                n.db_visible = n
+                    .db_durable
+                    .concat(n.journal_entries.suffix_from(pending_start));
+            }
+            n.torn_tail = false;
+            n.tainted = false;
+            n.tmp_prune_base = -1;
+            n.crashed = false;
+            out.push(n);
+        }
+
+        // 12. OperatorRestore (external recovery after fail-closed mid-file bit-rot)
+        if self.crashed && self.corrupt_idx > 0 {
+            let pending_start = dur_len - jbase;
+            let mut n = *self;
+            n.db_visible = n
+                .db_durable
+                .concat(n.journal_entries.suffix_from(pending_start));
+            n.torn_tail = false;
+            n.corrupt_idx = 0;
+            n.tainted = false;
+            n.tmp_prune_base = -1;
+            n.crashed = false;
+            out.push(n);
+        }
+
+        out
+    }
+}
+
+#[test]
+fn tla_exhaustive_bfs_block_journal_crash_and_reorg() {
+    let init = BlockJournalState::init();
+    let mut visited: HashSet<BlockJournalState> = HashSet::new();
+    let mut queue: VecDeque<BlockJournalState> = VecDeque::new();
+    let mut edges: Vec<(BlockJournalState, Vec<BlockJournalState>)> = Vec::new();
+    visited.insert(init);
+    queue.push_back(init);
+
+    let mut generated: usize = 1;
+    let mut mid_rot_states = 0usize;
+    let mut torn_states = 0usize;
+    let mut pruned_states = 0usize;
+    let mut case3_states = 0usize;
+    let mut mid_op_states = 0usize;
+    while let Some(st) = queue.pop_front() {
+        st.check_invariants();
+        if st.corrupt_idx > 0 {
+            mid_rot_states += 1;
+        }
+        if st.torn_tail {
+            torn_states += 1;
+        }
+        if st.journal_base > 0 {
+            pruned_states += 1;
+        }
+        if st.pending_op != BjPendingOp::None {
+            mid_op_states += 1;
+        }
+        if st.crashed
+            && st.corrupt_idx == 0
+            && (st.journal_base as usize + st.journal_entries.len as usize)
+                < st.db_durable.len as usize
+        {
+            case3_states += 1;
+        }
+        let nexts = st.successors();
+        assert!(!nexts.is_empty(), "deadlock in BlockJournalState: {st:?}");
+        generated += nexts.len();
+        for &nxt in &nexts {
+            if visited.insert(nxt) {
+                queue.push_back(nxt);
+            }
+        }
+        edges.push((st, nexts));
+    }
+
+    assert_always_eventually_good(
+        &edges,
+        |s| {
+            !s.crashed
+                && s.pending_op == BjPendingOp::None
+                && !s.tainted
+                && !s.torn_tail
+                && s.corrupt_idx == 0
+        },
+        "BlockJournalCrashAndReorg (AlwaysEventuallyRecovered)",
+    );
+    // Exact 1-to-1 generated-edge and distinct-state parity with Java TLC!
+    assert_eq!(generated, 3_035, "generated state count diverged from TLC");
+    assert_eq!(
+        visited.len(),
+        889,
+        "distinct state count diverged from TLC"
+    );
+    assert!(mid_rot_states > 0);
+    assert!(torn_states > 0);
+    assert!(pruned_states > 0);
+    assert!(mid_op_states > 0);
+    assert_eq!(case3_states, 68, "expected 68 Case-3 mid-commit crash states");
+}

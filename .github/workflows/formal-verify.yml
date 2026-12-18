@@ -60,11 +60,11 @@ jobs:
               exit 1
             fi
           }
-          assert_min_passed "root_drift_guard" 14 cargo test --release --test soundness_drift_guard
+          assert_min_passed "root_drift_guard" 15 cargo test --release --test soundness_drift_guard
           assert_min_passed "s0_drift_guard" 5 cargo test --locked --manifest-path soundness/Cargo.toml --release --test s0_drift_guard
           assert_min_passed "yellow_paper_kat" 1 cargo test --locked --manifest-path soundness/Cargo.toml --release --lib
-          assert_min_passed "root_tla_bfs" 7 cargo test --release --test tla_model_check
-          assert_min_passed "root_tla_refinement" 8 cargo test --release --test tla_refinement_trace
+          assert_min_passed "root_tla_bfs" 8 cargo test --release --test tla_model_check
+          assert_min_passed "root_tla_refinement" 9 cargo test --release --test tla_refinement_trace
           assert_min_passed "s0_m58_bfs_liveness" 3 cargo test --locked --manifest-path soundness/Cargo.toml --release --test m58_bfs_liveness
           assert_min_passed "s0_m58_refinement_trace" 3 cargo test --locked --manifest-path soundness/Cargo.toml --release --test m58_refinement_trace
           assert_min_passed "merkle_plans" 3 cargo test --locked --manifest-path soundness/Cargo.toml --release --test merkle_plans
@@ -103,7 +103,7 @@ jobs:
           grep -q "VOPR PASS: 100 runs (80 steps/seed, async_ckpt=true, format=v6)" "$VOPR_LOG"
 
   tla-tlc-model-check:
-    name: TLA+ TLC Formal Model Checking (All 8 Specs / 10 Configs + Exact State Counts + 9 TLC Planted Kills)
+    name: TLA+ TLC Formal Model Checking (All 9 Specs / 11 Configs + Exact State Counts + 9 TLC Planted Kills)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -116,7 +116,7 @@ jobs:
           curl -fsSL -o /tmp/tla2tools.jar \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
           echo "${TLA2TOOLS_SHA256}  /tmp/tla2tools.jar" | sha256sum -c -
-      - name: Run TLC on all 8 specs / 10 .cfg files with isolated -metadir and exact state-count assertions
+      - name: Run TLC on all 9 specs / 11 .cfg files with isolated -metadir and exact state-count assertions
         run: |
           set -euo pipefail
           expected_tlc_counts() {
@@ -128,6 +128,7 @@ jobs:
               StorageFilterAndWipeCoherence) echo "318833 93752" ;;
               CodeSlabCrashRecovery)         echo "1973 306" ;;
               LeafDirAndHotBucketCoherence)  echo "2620226 376546" ;;
+              BlockJournalCrashAndReorg)     echo "3035 889" ;;
               M58BaseDeltaReorg)             echo "8138326 1576341" ;;
               M58BaseDeltaReorgAutoSeal)     echo "5094150 1072325" ;;
               M58BaseDeltaReorgRetireCap)    echo "7048358 1366229" ;;
@@ -152,7 +153,7 @@ jobs:
             read -r exp_gen exp_dist <<<"$(expected_tlc_counts "$stem")"
             CFG_COUNT=$((CFG_COUNT + 1))
             log_file="$TLC_TMP/${stem}.log"
-            echo "=== TLC [$CFG_COUNT/10]: $spec ($cfg) ==="
+            echo "=== TLC [$CFG_COUNT/11]: $spec ($cfg) ==="
             java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
               -workers auto -metadir "$TLC_TMP/$stem" -config "$cfg" "$spec" | tee "$log_file"
             grep -q "Model checking completed. No error has been found." "$log_file"
@@ -164,9 +165,9 @@ jobs:
             TOTAL_GEN=$((TOTAL_GEN + got_gen))
             TOTAL_DIST=$((TOTAL_DIST + got_dist))
           done
-          test "$CFG_COUNT" -eq 10
-          test "$TOTAL_GEN" -eq 23274552
-          test "$TOTAL_DIST" -eq 4495528
+          test "$CFG_COUNT" -eq 11
+          test "$TOTAL_GEN" -eq 23277587
+          test "$TOTAL_DIST" -eq 4496417
       - name: Run Real Java TLC Planted-Bug Mutation Kills (Clean Baseline + 5A–5I)
         run: |
           TLA2TOOLS_JAR=/tmp/tla2tools.jar ./soundness/planted/run_planted_kills.sh --tlc-only

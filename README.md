@@ -178,6 +178,7 @@ cargo run --release --locked --bin ethrexdb-sim -- \
 
 - **[Interactive Benchmark Report](https://lambdaclass.github.io/ethrexdb/)** — Full charts, hardware specs, and raw JSON ([`docs/benchmarks/`](./docs/benchmarks/)).
 - **[Architecture](./ARCHITECTURE.md)** — File format, S3-FIFO slab cache, snapshots, checkpoints, and recovery.
+- **[L2 Sequencer Mode](./docs/l2-mode.md)** — Opt-in zero-L1-overhead logical `BlockJournal` WAL and `Config::recommended_l2`.
 - **[Private State Branches](./docs/state-branches.md)** — Speculative execution and local forks without mutating canonical state.
 - **[Prepared Reads Guide](./docs/prepared-reads.md)** — When read preparation helps and Mainnet replay protocol.
 - **[Live Reads & Filters](./docs/live-reads.md)** — POSIX / `io_uring` batch reads and cancellable filter rebuilds.

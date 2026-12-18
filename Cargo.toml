@@ -60,3 +60,6 @@ path = "src/bin/ethrexdb-migrate.rs"
 [[bin]]
 name = "ethrexdb-lidx"
 path = "src/bin/ethrexdb-lidx.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

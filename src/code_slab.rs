@@ -1151,6 +1151,34 @@ fn encode_data_header() -> [u8; DATA_HEADER_LEN] {
     hdr
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DataHeaderError {
+    MagicMismatch,
+    UnsupportedVersion(u32),
+    CrcMismatch { stored: u32, computed: u32 },
+}
+
+fn validate_data_header_bytes(
+    hdr: &[u8; DATA_HEADER_LEN],
+) -> std::result::Result<(), DataHeaderError> {
+    if &hdr[0..8] != DATA_MAGIC {
+        return Err(DataHeaderError::MagicMismatch);
+    }
+    let ver = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    if ver != DATA_VERSION {
+        return Err(DataHeaderError::UnsupportedVersion(ver));
+    }
+    let stored_crc = u32::from_le_bytes(hdr[60..64].try_into().unwrap());
+    let computed_crc = crc32c::crc32c(&hdr[0..60]);
+    if stored_crc != computed_crc {
+        return Err(DataHeaderError::CrcMismatch {
+            stored: stored_crc,
+            computed: computed_crc,
+        });
+    }
+    Ok(())
+}
+
 fn validate_data_header(file: &mut File) -> Result<()> {
     file.seek(SeekFrom::Start(0))
         .map_err(|e| DbError::Io(IoError::Os(e)))?;
@@ -1163,25 +1191,80 @@ fn validate_data_header(file: &mut File) -> Result<()> {
         }
         return Err(DbError::Io(IoError::Os(err)));
     }
-    if &hdr[0..8] != DATA_MAGIC {
-        return Err(DbError::Io(IoError::Injected(
-            "code slab magic mismatch".into(),
-        )));
-    }
-    let ver = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-    if ver != DATA_VERSION {
-        return Err(DbError::Io(IoError::Injected(format!(
+    validate_data_header_bytes(&hdr).map_err(|e| match e {
+        DataHeaderError::MagicMismatch => {
+            DbError::Io(IoError::Injected("code slab magic mismatch".into()))
+        }
+        DataHeaderError::UnsupportedVersion(ver) => DbError::Io(IoError::Injected(format!(
             "unsupported code slab version {ver}"
-        ))));
+        ))),
+        DataHeaderError::CrcMismatch { stored, computed } => DbError::Io(IoError::Injected(
+            format!("code slab header CRC32C mismatch: stored {stored:#010x} != computed {computed:#010x}"),
+        )),
+    })
+}
+
+#[inline]
+fn parse_record_header_bytes(
+    rec_hdr: &[u8; RECORD_HEADER_LEN],
+    remaining: u64,
+) -> Option<(H256, u32, u32)> {
+    let code_hash = H256(rec_hdr[0..32].try_into().unwrap());
+    let len = u32::from_le_bytes(rec_hdr[32..36].try_into().unwrap());
+    let stored_crc = u32::from_le_bytes(rec_hdr[36..40].try_into().unwrap());
+    if (len as usize) > MAX_BYTECODE_LEN || (RECORD_HEADER_LEN as u64 + len as u64) > remaining {
+        return None;
     }
-    let stored_crc = u32::from_le_bytes(hdr[60..64].try_into().unwrap());
-    let computed_crc = crc32c::crc32c(&hdr[0..60]);
-    if stored_crc != computed_crc {
-        return Err(DbError::Io(IoError::Injected(format!(
-            "code slab header CRC32C mismatch: stored {stored_crc:#010x} != computed {computed_crc:#010x}"
-        ))));
+    Some((code_hash, len, stored_crc))
+}
+
+#[inline]
+fn validate_index_header_bytes(
+    hdr: &[u8; IDX_HEADER_LEN],
+    idx_file_len: u64,
+    expected_data_len: u64,
+) -> Option<usize> {
+    if idx_file_len < (IDX_HEADER_LEN + 4) as u64 {
+        return None;
     }
-    Ok(())
+    if &hdr[0..8] != IDX_MAGIC {
+        return None;
+    }
+    if u32::from_le_bytes(hdr[8..12].try_into().ok()?) != IDX_VERSION {
+        return None;
+    }
+    let data_len = u64::from_le_bytes(hdr[16..24].try_into().ok()?);
+    if data_len < DATA_HEADER_LEN as u64 || data_len != expected_data_len {
+        return None;
+    }
+    let count_u64 = u64::from_le_bytes(hdr[24..32].try_into().ok()?);
+    let expected_idx_len = count_u64
+        .checked_mul(IDX_ENTRY_LEN as u64)?
+        .checked_add((IDX_HEADER_LEN + 4) as u64)?;
+    if idx_file_len != expected_idx_len {
+        return None;
+    }
+    usize::try_from(count_u64).ok()
+}
+
+#[inline]
+fn parse_index_entry_bytes(
+    entry: &[u8; IDX_ENTRY_LEN],
+    expected_data_len: u64,
+) -> Option<(H256, CodeLoc)> {
+    let h = H256(entry[0..32].try_into().unwrap());
+    let offset = u64::from_le_bytes(entry[32..40].try_into().ok()?);
+    let len = u32::from_le_bytes(entry[40..44].try_into().ok()?);
+    if (len as usize) > MAX_BYTECODE_LEN || offset < DATA_HEADER_LEN as u64 {
+        return None;
+    }
+    let rec_end = offset
+        .checked_add(RECORD_HEADER_LEN as u64)?
+        .checked_add(len as u64)?;
+    if rec_end > expected_data_len {
+        return None;
+    }
+    Some((h, CodeLoc { offset, len }))
 }
 
 #[inline]
@@ -1381,11 +1464,8 @@ fn scan_and_recover_data_file_sharded(
             }
             break;
         }
-        let code_hash = H256(rec_hdr[0..32].try_into().unwrap());
-        let len = u32::from_le_bytes(rec_hdr[32..36].try_into().unwrap());
-        let stored_crc = u32::from_le_bytes(rec_hdr[36..40].try_into().unwrap());
-        let len_usize = len as usize;
-        if len_usize > MAX_BYTECODE_LEN || (RECORD_HEADER_LEN as u64 + len as u64) > remaining {
+        let Some((code_hash, len, stored_crc)) = parse_record_header_bytes(&rec_hdr, remaining)
+        else {
             if let Some(committed) = min_committed_end
                 && offset < committed
             {
@@ -1395,7 +1475,8 @@ fn scan_and_recover_data_file_sharded(
             }
             corrupt_stop = Some(None);
             break;
-        }
+        };
+        let len_usize = len as usize;
         payload.resize(len_usize, 0);
         if let Err(err) = br.read_exact(&mut payload) {
             if err.kind() != std::io::ErrorKind::UnexpectedEof {
@@ -1610,30 +1691,7 @@ fn try_load_index_file_sharded(
     if !read_exact_or_eof(&mut br, &mut hdr)? {
         return Ok(None);
     }
-    if &hdr[0..8] != IDX_MAGIC {
-        return Ok(None);
-    }
-    if u32::from_le_bytes(hdr[8..12].try_into().unwrap()) != IDX_VERSION {
-        return Ok(None);
-    }
-    let data_len = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-    if data_len < DATA_HEADER_LEN as u64 {
-        return Ok(None);
-    }
-    if data_len != expected_data_len {
-        return Ok(None);
-    }
-    let count_u64 = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
-    let Some(expected_idx_len) = count_u64
-        .checked_mul(IDX_ENTRY_LEN as u64)
-        .and_then(|n| n.checked_add((IDX_HEADER_LEN + 4) as u64))
-    else {
-        return Ok(None);
-    };
-    if idx_file_len != expected_idx_len {
-        return Ok(None);
-    }
-    let Ok(count) = usize::try_from(count_u64) else {
+    let Some(count) = validate_index_header_bytes(&hdr, idx_file_len, expected_data_len) else {
         return Ok(None);
     };
 
@@ -1647,22 +1705,10 @@ fn try_load_index_file_sharded(
             return Ok(None);
         }
         crc = crc32c::crc32c_append(crc, &entry);
-        let h = H256(entry[0..32].try_into().unwrap());
-        let offset = u64::from_le_bytes(entry[32..40].try_into().unwrap());
-        let len = u32::from_le_bytes(entry[40..44].try_into().unwrap());
-        if (len as usize) > MAX_BYTECODE_LEN || offset < DATA_HEADER_LEN as u64 {
-            return Ok(None);
-        }
-        let Some(rec_end) = offset
-            .checked_add(RECORD_HEADER_LEN as u64)
-            .and_then(|o| o.checked_add(len as u64))
-        else {
+        let Some((h, loc)) = parse_index_entry_bytes(&entry, expected_data_len) else {
             return Ok(None);
         };
-        if rec_end > expected_data_len {
-            return Ok(None);
-        }
-        shards[CodeSlab::shard_idx(h)].insert(h, CodeLoc { offset, len });
+        shards[CodeSlab::shard_idx(h)].insert(h, loc);
     }
     let mut footer = [0u8; 4];
     if !read_exact_or_eof(&mut br, &mut footer)? {
@@ -1704,5 +1750,78 @@ mod code_slab_len_tests {
             0,
             "get_len must serve purely from RAM index without disk reads"
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `.code` 64-byte header encoding round-trips through `validate_data_header_bytes`
+    /// and catches EVERY single-bit flip across all 512 bits using exact Castagnoli CRC32C.
+    #[kani::proof]
+    #[kani::stub(crc32c::crc32c, crate::page::crc32c_sw)]
+    #[kani::stub(crc32c::crc32c_append, crate::page::crc32c_append_sw)]
+    fn kani_code_slab_data_header_roundtrip_and_bitflip() {
+        let valid = encode_data_header();
+        assert!(validate_data_header_bytes(&valid).is_ok());
+
+        // Single-bit corruption anywhere in the 64-byte header must be rejected fail-closed.
+        let byte_idx: usize = kani::any();
+        let bit_idx: u8 = kani::any();
+        kani::assume(byte_idx < DATA_HEADER_LEN && bit_idx < 8);
+        let mut corrupted = valid;
+        corrupted[byte_idx] ^= 1u8 << bit_idx;
+        assert!(validate_data_header_bytes(&corrupted).is_err());
+    }
+
+    /// Proves `validate_data_header_bytes` never panics on arbitrary symbolic 64-byte headers.
+    #[kani::proof]
+    #[kani::stub(crc32c::crc32c, crate::page::crc32c_nondet_stub)]
+    #[kani::stub(crc32c::crc32c_append, crate::page::crc32c_append_nondet_stub)]
+    fn kani_code_slab_data_header_malformed_never_panics() {
+        let arbitrary: [u8; DATA_HEADER_LEN] = kani::any();
+        let _ = validate_data_header_bytes(&arbitrary);
+    }
+
+    /// Proves `.code` 40-byte record header parsing never overflows length/remaining arithmetic
+    /// and rejects oversized or truncated records fail-closed for all symbolic inputs.
+    #[kani::proof]
+    fn kani_code_slab_record_header_bounds() {
+        let rec_hdr: [u8; RECORD_HEADER_LEN] = kani::any();
+        let remaining: u64 = kani::any();
+
+        if let Some((_hash, len, _crc)) = parse_record_header_bytes(&rec_hdr, remaining) {
+            assert!((len as usize) <= MAX_BYTECODE_LEN);
+            assert!(
+                (RECORD_HEADER_LEN as u128) + (len as u128) <= (remaining as u128),
+                "accepted record must fit within remaining file bytes without overflow"
+            );
+        }
+    }
+
+    /// Proves `.cidx` index header & 44-byte entry parsing never integer-overflows entry count,
+    /// file size, or record-end bounds for all symbolic 64-bit offsets and lengths.
+    #[kani::proof]
+    fn kani_code_slab_index_header_and_entry_bounds() {
+        let hdr: [u8; IDX_HEADER_LEN] = kani::any();
+        let idx_file_len: u64 = kani::any();
+        let expected_data_len: u64 = kani::any();
+
+        if let Some(count) = validate_index_header_bytes(&hdr, idx_file_len, expected_data_len) {
+            assert!(expected_data_len >= DATA_HEADER_LEN as u64);
+            let exact_len = (count as u128) * (IDX_ENTRY_LEN as u128)
+                + ((IDX_HEADER_LEN + 4) as u128);
+            assert_eq!(exact_len, idx_file_len as u128);
+        }
+
+        let entry: [u8; IDX_ENTRY_LEN] = kani::any();
+        if let Some((_hash, loc)) = parse_index_entry_bytes(&entry, expected_data_len) {
+            assert!(loc.offset >= DATA_HEADER_LEN as u64);
+            assert!((loc.len as usize) <= MAX_BYTECODE_LEN);
+            let rec_end =
+                (loc.offset as u128) + (RECORD_HEADER_LEN as u128) + (loc.len as u128);
+            assert!(rec_end <= expected_data_len as u128);
+        }
     }
 }

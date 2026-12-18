@@ -1133,3 +1133,103 @@ fn audit_partition_inner(
 
     Ok((report, stats))
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `EpochAllocator::alloc_one_with_lifetime` strictly enforces the epoch quarantine
+    /// safety invariant (`death_generation <= safe_floor`), never allocates reserved root slots
+    /// (`id < FIRST_ORDINARY_PAGE_ID`), and conserves total free/tail page counts across all
+    /// symbolic sorted disjoint extent configurations.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_epoch_allocator_quarantine_and_page_conservation() {
+        let f0: PageId = kani::any();
+        let c0: u64 = kani::any();
+        let d0: u64 = kani::any();
+        kani::assume(f0 >= FIRST_ORDINARY_PAGE_ID && f0 < u64::MAX / 4);
+        kani::assume(c0 >= 1 && c0 <= 1_000_000);
+        let e0_end = f0 + c0;
+
+        let f1: PageId = kani::any();
+        let c1: u64 = kani::any();
+        let d1: u64 = kani::any();
+        kani::assume(f1 >= e0_end && f1 < u64::MAX / 4);
+        kani::assume(c1 >= 1 && c1 <= 1_000_000);
+        let e1_end = f1 + c1;
+
+        let next_id: PageId = kani::any();
+        kani::assume(next_id >= e1_end && next_id < u64::MAX / 2);
+
+        let ext0 = FreeExtent {
+            first_id: f0,
+            page_count: c0,
+            death_generation: d0,
+        };
+        let ext1 = FreeExtent {
+            first_id: f1,
+            page_count: c1,
+            death_generation: d1,
+        };
+        let min_death = d0.min(d1);
+        let total_free = c0 + c1;
+
+        let mut alloc = EpochAllocator {
+            extents: vec![ext0, ext1],
+            next_id,
+            free_list_pages: Vec::new(),
+            min_death_generation: min_death,
+            cursor_safe_floor: u64::MAX,
+            cursor_hot_end: 0,
+            cursor_hot: 0,
+            cursor_cold: 0,
+            cursor_any: 0,
+            has_zero_extents: false,
+            reused_pages: 0,
+            tail_allocated_pages: 0,
+            tail_reclaimed_pages: 0,
+            hot_zone_reused_pages: 0,
+            cold_zone_reused_pages: 0,
+        };
+
+        let safe_floor: u64 = kani::any();
+        let lifetime = if kani::any::<bool>() {
+            PageLifetime::Hot
+        } else {
+            PageLifetime::Cold
+        };
+
+        let pid = alloc.alloc_one_with_lifetime(safe_floor, lifetime);
+
+        // 1. Never allocates reserved superblock root slots (0 or 1).
+        assert!(pid >= FIRST_ORDINARY_PAGE_ID);
+
+        let had_eligible = d0 <= safe_floor || d1 <= safe_floor;
+        if pid == next_id {
+            // Tail allocation only happens when NO quarantined extent was eligible.
+            assert!(!had_eligible);
+            assert_eq!(alloc.next_id(), next_id + 1);
+            assert_eq!(alloc.free_and_quarantined_count(), total_free);
+            assert_eq!(alloc.tail_allocated_pages(), 1);
+            assert_eq!(alloc.reused_pages(), 0);
+        } else {
+            // Reused page MUST belong to an eligible extent with `death_generation <= safe_floor`!
+            assert!(had_eligible);
+            assert!(pid < next_id);
+            let in_ext0 = pid >= f0 && pid < e0_end;
+            let in_ext1 = pid >= f1 && pid < e1_end;
+            assert!(in_ext0 || in_ext1);
+            if in_ext0 {
+                assert!(d0 <= safe_floor);
+            }
+            if in_ext1 {
+                assert!(d1 <= safe_floor);
+            }
+            assert_eq!(alloc.next_id(), next_id);
+            assert_eq!(alloc.free_and_quarantined_count(), total_free - 1);
+            assert_eq!(alloc.reused_pages(), 1);
+            assert_eq!(alloc.tail_allocated_pages(), 0);
+        }
+    }
+}

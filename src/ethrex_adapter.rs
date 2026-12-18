@@ -730,6 +730,19 @@ impl EthrexStateStore {
         Ok(stats)
     }
 
+    /// Attach an existing `ethrexdb.code` bytecode sidecar strictly read-only (`O_RDONLY` +
+    /// `flock(LOCK_SH | LOCK_NB)`).
+    pub fn attach_code_slab_read_only(
+        &self,
+        path: &Path,
+        cache_bytes: usize,
+    ) -> Result<CodeSlabStats> {
+        let slab = Arc::new(CodeSlab::open_read_only(path, cache_bytes)?);
+        let stats = slab.stats();
+        self.code_slab.store(Some(slab));
+        Ok(stats)
+    }
+
     /// Detach the currently attached bytecode sidecar (if any), flushing its `.cidx` index first.
     pub fn detach_code_slab(&self) -> Result<()> {
         if let Some(slab) = self.code_slab.swap(None) {

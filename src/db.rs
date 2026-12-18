@@ -2038,6 +2038,7 @@ struct DbInner {
     auto_compact_max_merges: AtomicUsize,
     /// On-disk format major version (`FORMAT_MAJOR` = 1, `FORMAT_MAJOR_V2` = 2 inline-Merkle).
     format_major: u16,
+    read_only: bool,
     /// Immutable database UUID & genesis block hash (allows lock-free `snapshot_to_file` without
     /// taking `checkpoint_lock`).
     db_uuid: [u8; 16],
@@ -3603,10 +3604,24 @@ impl Database {
         store: Arc<dyn PageStore>,
         cache: Arc<S3FifoPageCache>,
         ring: ReorgRing,
+        config: Config,
+        ckpt: CheckpointState,
+        lease: Arc<StoreLease>,
+        format_major: u16,
+    ) -> Result<Self> {
+        Self::from_parts_with_mode(store, cache, ring, config, ckpt, lease, format_major, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts_with_mode(
+        store: Arc<dyn PageStore>,
+        cache: Arc<S3FifoPageCache>,
+        ring: ReorgRing,
         mut config: Config,
         ckpt: CheckpointState,
         lease: Arc<StoreLease>,
         format_major: u16,
+        read_only: bool,
     ) -> Result<Self> {
         // Codex Astra P2 #6: Normalize public `max_pending_sealed == 0` so async auto-checkpoint
         // backpressure can never spin indefinitely when callers construct `Config` via struct literal.
@@ -3729,6 +3744,7 @@ impl Database {
             auto_compact_min_fill_pct: AtomicU8::new(0),
             auto_compact_max_merges: AtomicUsize::new(256),
             format_major,
+            read_only,
             db_uuid,
             genesis_hash,
             ring: Arc::new(ring),
@@ -3754,7 +3770,7 @@ impl Database {
             soundness_post_precompute_lidx_hook: Mutex::new(None),
         });
 
-        let ckpt_actor = if config.async_checkpoint {
+        let ckpt_actor = if !read_only && config.async_checkpoint {
             let actor = CheckpointActor {
                 inner: Arc::clone(&inner),
             }
@@ -6668,6 +6684,211 @@ impl Database {
         Self::from_parts(store, cache, ring, config, ckpt, lease, format_major)
     }
 
+    /// Open an existing database file strictly read-only with ZERO writes, ZERO `fdatasync`s,
+    /// ZERO background checkpoint threads, and ZERO free-list scans.
+    ///
+    /// Pair this with `PosixFileStore::open_read_only_shared_lock` or
+    /// `IoUringDirectStore::open_read_only_shared_lock` so concurrent readers share the file under
+    /// `flock(LOCK_SH | LOCK_NB)` while failing closed if a live writer holds `LOCK_EX`.
+    ///
+    /// Supports `begin_read`, `begin_branch` (private CoW forks with real inline Merkle roots &
+    /// proofs), `.lidx`, `.sflt`, and `verify_*`. All mutating methods fail closed with
+    /// `PermissionDenied`.
+    pub fn open_read_only(store: Arc<dyn PageStore>, mut config: Config) -> Result<Self> {
+        config.auto_checkpoint = false;
+        config.async_checkpoint = false;
+
+        let lease = StoreLease::try_acquire(store.instance_id())?;
+        let file_len = store.len_bytes()?;
+        if file_len < (2 * PAGE_SIZE) as u64 {
+            return Err(DbError::NoValidRoot);
+        }
+
+        let batch = store.read_pages(&[0, 1])?;
+        let mut decoded_slots: [Option<(RootPage, u16, Arc<AlignedPage>)>; 2] = [None, None];
+        for (slot, outcome) in batch.outcomes.into_iter().enumerate() {
+            let page = outcome?;
+            match RootPage::decode_with_major(&page, slot as u64) {
+                Ok((root, major)) => {
+                    let req_bytes = root.next_id.saturating_mul(PAGE_SIZE as u64);
+                    if file_len >= req_bytes {
+                        decoded_slots[slot] = Some((root, major, page));
+                    }
+                }
+                Err(
+                    e @ (PageError::UnsupportedFeatures(_) | PageError::UnsupportedVersion { .. }),
+                ) => {
+                    return Err(DbError::Page(e));
+                }
+                Err(_) => {}
+            }
+        }
+
+        let (winner, format_major, valid_slot_gens, valid_slot_next_ids) = match decoded_slots {
+            [None, None] => return Err(DbError::NoValidRoot),
+            [Some((r0, m0, _)), None] => (
+                r0,
+                m0,
+                [Some(r0.generation), None],
+                [Some(r0.next_id), None],
+            ),
+            [None, Some((r1, m1, _))] => (
+                r1,
+                m1,
+                [None, Some(r1.generation)],
+                [None, Some(r1.next_id)],
+            ),
+            [Some((r0, m0, _)), Some((r1, m1, _))] => {
+                if r0.db_uuid != r1.db_uuid {
+                    return Err(DbError::UuidMismatch);
+                }
+                let (win, maj) = if r1.generation > r0.generation {
+                    (r1, m1)
+                } else {
+                    (r0, m0)
+                };
+                (
+                    win,
+                    maj,
+                    [Some(r0.generation), Some(r1.generation)],
+                    [Some(r0.next_id), Some(r1.next_id)],
+                )
+            }
+        };
+
+        let root_tree_batch = store.read_pages(&[winner.physical_root.id])?;
+        let root_tree_page = root_tree_batch.outcomes.into_iter().next().unwrap()?;
+        let root_level = if format_major >= FORMAT_MAJOR_V3 {
+            FanOutPageView::decode(
+                &root_tree_page,
+                Some(winner.physical_root),
+                Some(winner.next_id),
+            )?
+            .header
+            .tree_level
+        } else {
+            KvPageView::decode(
+                &root_tree_page,
+                Some(winner.physical_root),
+                None,
+                Some(winner.next_id),
+            )?
+            .header
+            .tree_level
+        };
+        let merkle_root_loaded = if format_major >= FORMAT_MAJOR_V4 {
+            let mbatch = store.read_pages(&[winner.merkle_root.id])?;
+            let mpage = mbatch.outcomes.into_iter().next().unwrap()?;
+            let mlevel = FanOutPageView::decode(
+                &mpage,
+                Some(winner.merkle_root),
+                Some(winner.next_id),
+            )?
+            .header
+            .tree_level;
+            Some((mpage, mlevel))
+        } else {
+            None
+        };
+
+        // Read-only databases never allocate pages, so skip walking the on-disk free-list chain.
+        let allocator = EpochAllocator::new(winner.next_id);
+
+        let (eff_page_bytes, _, _, _) = config.effective_all_cache_budgets();
+        let cache = Arc::new(S3FifoPageCache::with_full_options(
+            eff_page_bytes,
+            config.pin_upper_branches,
+            config.preallocate_page_frames,
+        ));
+        cache.insert_arc(
+            crate::cache::CacheKey {
+                instance_id: store.instance_id(),
+                page_id: winner.physical_root.id,
+                birth_generation: winner.physical_root.birth_generation,
+            },
+            root_tree_page,
+            root_level,
+        );
+        if let Some((mpage, mlevel)) = merkle_root_loaded {
+            cache.insert_arc(
+                crate::cache::CacheKey {
+                    instance_id: store.instance_id(),
+                    page_id: winner.merkle_root.id,
+                    birth_generation: winner.merkle_root.birth_generation,
+                },
+                mpage,
+                mlevel,
+            );
+        }
+        let disk_ver = Arc::new(DiskVersion {
+            generation: winner.generation,
+            block: BlockId {
+                number: winner.block_number,
+                hash: winner.block_hash,
+                state_root: winner.state_root,
+            },
+            physical_root: winner.physical_root,
+            merkle_root: winner.merkle_root,
+            free_list_head: winner.free_list_head,
+            next_id: winner.next_id,
+        });
+        let live_versions = vec![Arc::downgrade(&disk_ver)];
+        let ring = ReorgRing::new(
+            disk_ver,
+            config.effective_checkpoint_lag(),
+            config.overlay_budget_bytes,
+        );
+
+        let lidx_disabled = std::env::var("ETHREXDB_LIDX")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"));
+        if !lidx_disabled {
+            let candidate_path: Option<PathBuf> = std::env::var("ETHREXDB_LIDX_PATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .or_else(|| store.backing_path().map(default_lidx_path));
+            if let Some(lidx_path) = candidate_path {
+                let expected_id = LeafDirIdentity::from_root_page(&winner);
+                if let Ok(Some(dir)) = LeafDirectory::load_from_path(&lidx_path, expected_id) {
+                    ring.set_leaf_dir(Some(Arc::new(PublishedLeafDir::new(Arc::new(dir)))));
+                    cache.set_lidx_active(true);
+                }
+            }
+        }
+
+        let ckpt = CheckpointState {
+            db_uuid: winner.db_uuid,
+            genesis_hash: winner.genesis_hash,
+            allocator,
+            valid_slot_gens,
+            valid_slot_next_ids,
+            live_versions,
+            filter_build: Weak::new(),
+            tainted: false,
+            last_metrics: MutationMetrics::default(),
+            total_checkpoints: 0,
+        };
+
+        Self::from_parts_with_mode(store, cache, ring, config, ckpt, lease, format_major, true)
+    }
+
+    #[inline]
+    pub fn is_read_only(&self) -> bool {
+        self.inner.read_only
+    }
+
+    #[inline]
+    fn ensure_writable(&self) -> Result<()> {
+        if self.inner.read_only {
+            return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "database opened read-only",
+            ))));
+        }
+        Ok(())
+    }
+
     /// Return the on-disk format major version (`1` = v1, `2` = v2 inline-Merkle, `3` = v3
     /// Paprika `FanOutPage` + compact `BranchV3` inline-Merkle).
     #[inline]
@@ -6979,6 +7200,7 @@ impl Database {
     /// A checkpoint can make the saved generation stale before this call returns.
     /// Loading such a file returns `Ok(None)`. Returns false if no filter is active.
     pub fn save_storage_filter(&self, path: &std::path::Path) -> Result<bool> {
+        self.ensure_writable()?;
         self.with_filter_for_save(|filter, generation, root, state_root| {
             filter.save_to_file_bound(path, generation, root, Some(state_root))
         })
@@ -7092,6 +7314,7 @@ impl Database {
     /// sidecar that would be rejected immediately on reopen; call `build_leaf_directory()` first
     /// to refresh it for the current head).
     pub fn save_leaf_directory(&self, path: &Path) -> Result<bool> {
+        self.ensure_writable()?;
         let _ckpt = self.inner.checkpoint_lock.lock().unwrap();
         let pub_snap = self.inner.ring.load();
         let Some(ref pld) = pub_snap.lidx else {
@@ -7554,6 +7777,7 @@ impl Database {
     /// retention (`K=64` or `checkpoint_lag`), applying bounded backpressure only when the sealed
     /// backlog reaches `max_pending_sealed` or `overlay_budget_bytes`.
     pub fn commit_block(&self, diff: StateDiff) -> Result<Visible> {
+        self.ensure_writable()?;
         self.commit_block_inner(diff, true)
     }
 
@@ -7562,6 +7786,7 @@ impl Database {
     /// sibling-subtree parent walks while still enforcing storage incarnations, wipe barriers,
     /// zero-slot deletions, and root-node hash checks.
     pub fn commit_block_prevalidated(&self, diff: StateDiff) -> Result<Visible> {
+        self.ensure_writable()?;
         self.commit_block_inner(diff, false)
     }
 
@@ -7791,6 +8016,7 @@ impl Database {
     /// Paper `storage_root` and the exact block `state_root` directly from co-located 4 KiB pages
     /// + compact `Tag 4`/`Tag 5` `SplitBranch16` anchors, and publishes atomically into the ring.
     pub fn commit_flat_v2(&self, update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
+        self.ensure_writable()?;
         self.commit_flat_v2_inner(update, None, None)
     }
 
@@ -7809,6 +8035,7 @@ impl Database {
         block_number: u64,
         block_hash: H256,
     ) -> Result<V2BlockCommitSession<'_>> {
+        self.ensure_writable()?;
         Self::begin_v2_block_session_with_handle(
             DbHandle::Borrowed(self),
             parent,
@@ -7825,6 +8052,7 @@ impl Database {
         block_number: u64,
         block_hash: H256,
     ) -> Result<V2BlockCommitSession<'static>> {
+        self.ensure_writable()?;
         Self::begin_v2_block_session_with_handle(
             DbHandle::Owned(Arc::clone(self)),
             parent,
@@ -7941,6 +8169,7 @@ impl Database {
         mut spec_bundle: Option<SpeculativeBundle>,
         mut preindexed: Option<PreIndexedBlockUpdate>,
     ) -> Result<V2CommitReceipt> {
+        self.ensure_writable()?;
         if self.inner.format_major < FORMAT_MAJOR_V2 {
             return Err(DbError::Page(PageError::UnsupportedVersion {
                 major: self.inner.format_major,
@@ -8700,6 +8929,7 @@ impl Database {
     ///
     /// Disk I/O always executes OUTSIDE `pub_lock` so concurrent readers and `rollback()` never stall.
     pub fn checkpoint_through(&self, block: H256) -> Result<Durable> {
+        self.ensure_writable()?;
         if !self.inner.config.async_checkpoint {
             return self.checkpoint_through_sync(block);
         }
@@ -8932,6 +9162,7 @@ impl Database {
 
     /// `O(1)` rollback of `depth` blocks within the unsealed reorg window.
     pub fn rollback(&self, depth: usize) -> Result<BlockId> {
+        self.ensure_writable()?;
         let _pub_guard = self.inner.lock_pub()?;
         let mut coord = self.inner.lock_coord()?;
         if coord.is_closing() {
@@ -8964,6 +9195,7 @@ impl Database {
     /// in the ring but rolling back to it would discard a sealed overlay (`target_tip <
     /// rollback_floor`), or [`DbError::ParentMismatch`] if it is not in the active window.
     pub fn rollback_to_block(&self, expected_parent: BlockId) -> Result<BlockId> {
+        self.ensure_writable()?;
         let _pub_guard = self.inner.lock_pub()?;
         let mut coord = self.inner.lock_coord()?;
         if coord.is_closing() {
@@ -9027,6 +9259,7 @@ impl Database {
     /// With `checkpoint_lag == 0` and synchronous auto-checkpointing, the block becomes durable
     /// before commit returns, in which case `rollback_if_head` sees `tip == 0` and returns `false`.
     pub fn rollback_if_head(&self, expected_head: BlockId) -> Result<bool> {
+        self.ensure_writable()?;
         let _pub_guard = self.inner.lock_pub()?;
         let mut coord = self.inner.lock_coord()?;
         if coord.is_closing() {
@@ -9127,6 +9360,7 @@ impl Database {
         target_fill_pct: u8,
         max_merges: usize,
     ) -> Result<CompactionReport> {
+        self.ensure_writable()?;
         let mut ckpt = self.inner.lock_ckpt()?;
         if ckpt.tainted {
             return Err(DbError::WriterTainted);

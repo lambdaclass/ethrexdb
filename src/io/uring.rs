@@ -14,7 +14,7 @@ use io_uring::{IoUring, opcode, squeue, types};
 use rustix::fs::{AtFlags, OFlags, StatxFlags, statx};
 
 use crate::cache::PageFramePool;
-use crate::io::posix::{ensure_file_len_preallocated, lock_exclusive, sync_parent_dir};
+use crate::io::posix::{ensure_file_len_preallocated, lock_exclusive, lock_shared, sync_parent_dir};
 use crate::io::{
     InFlightPageTable, IoError, IoStatsSnapshot, IoTelemetry, PageStore, ReadBatch,
     SingleFlightAcquire, WritePage, next_instance_id, page_offset,
@@ -591,6 +591,34 @@ impl IoUringDirectStore {
         let path = path.as_ref();
         let file = open_uring_file(path, false, direct_io)?;
         lock_exclusive(&file)?;
+        let dio_align = if direct_io {
+            verify_direct_alignment(&file)?
+        } else {
+            verify_buffered_alignment(&file)?
+        };
+        Self::from_file(
+            file,
+            path.to_path_buf(),
+            true,
+            direct_io,
+            dio_align,
+            queue_depth,
+            worker_count,
+        )
+    }
+
+    /// Open an existing database file strictly read-only with Linux `io_uring` under a non-blocking
+    /// shared `flock(LOCK_SH | LOCK_NB)`. Multiple concurrent readers can share the file safely while
+    /// failing closed with `IoError::FileLocked` if a live writer holds `LOCK_EX`.
+    pub fn open_read_only_shared_lock(
+        path: impl AsRef<Path>,
+        queue_depth: usize,
+        worker_count: usize,
+        direct_io: bool,
+    ) -> Result<Self, IoError> {
+        let path = path.as_ref();
+        let file = open_uring_file_readonly(path, direct_io)?;
+        lock_shared(&file)?;
         let dio_align = if direct_io {
             verify_direct_alignment(&file)?
         } else {

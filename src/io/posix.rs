@@ -147,6 +147,27 @@ impl PosixFileStore {
         })
     }
 
+    /// Open an existing database file strictly read-only (`O_RDONLY`) under a non-blocking shared
+    /// `flock(LOCK_SH | LOCK_NB)`. Multiple readers can mount the same file concurrently with zero
+    /// copies, while any live writer holding `LOCK_EX` fails closed immediately with
+    /// `IoError::FileLocked`.
+    pub fn open_read_only_shared_lock(path: impl AsRef<Path>) -> Result<Self, IoError> {
+        let path = path.as_ref();
+        let file = OpenOptions::new().read(true).open(path)?;
+        lock_shared(&file)?;
+        let cur_len = file.metadata()?.len();
+        Ok(Self {
+            file: Arc::new(file),
+            path: path.to_path_buf(),
+            instance_id: next_instance_id(),
+            logical_len: AtomicU64::new(cur_len),
+            prealloc_len: AtomicU64::new(cur_len),
+            len_lock: Mutex::new(()),
+            telemetry: IoTelemetry::default(),
+            frame_pool: ArcSwapOption::empty(),
+        })
+    }
+
     /// Open an existing database file strictly read-only (zero writes, no exclusive flock),
     /// suitable for offline read-only sidecar builders like `ethrexdb-lidx`.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, IoError> {
@@ -231,6 +252,17 @@ pub(crate) fn ensure_file_len_preallocated(
 
 pub(crate) fn lock_exclusive(file: &File) -> Result<(), IoError> {
     flock(file, FlockOperation::NonBlockingLockExclusive).map_err(|err| {
+        let io_err = std::io::Error::from(err);
+        if io_err.kind() == ErrorKind::WouldBlock {
+            IoError::FileLocked
+        } else {
+            IoError::Os(io_err)
+        }
+    })
+}
+
+pub(crate) fn lock_shared(file: &File) -> Result<(), IoError> {
+    flock(file, FlockOperation::NonBlockingLockShared).map_err(|err| {
         let io_err = std::io::Error::from(err);
         if io_err.kind() == ErrorKind::WouldBlock {
             IoError::FileLocked

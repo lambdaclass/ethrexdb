@@ -31,7 +31,7 @@ use bytes::Bytes;
 use crate::cache::{FastBuildHasher, StripedCounter};
 use crate::db::{DbError, Result};
 use crate::io::IoError;
-use crate::io::posix::{lock_exclusive, sync_parent_dir};
+use crate::io::posix::{lock_exclusive, lock_shared, sync_parent_dir};
 use crate::key::{EMPTY_KECCAK_HASH, H256, keccak256};
 
 const DATA_MAGIC: &[u8; 8] = b"EDBCODE1";
@@ -240,6 +240,7 @@ pub struct CodeSlab {
     path: PathBuf,
     index_path: PathBuf,
     read_file: File,
+    read_only: bool,
     writer: Mutex<WriteState>,
     index: [RwLock<HashMap<H256, CodeLoc, FastBuildHasher>>; CACHE_SHARDS],
     cache: [RwLock<SieveCodeShard>; CACHE_SHARDS],
@@ -354,6 +355,7 @@ impl CodeSlab {
             path: path.to_path_buf(),
             index_path,
             read_file,
+            read_only: false,
             writer: Mutex::new(WriteState {
                 file,
                 write_offset: file_len,
@@ -373,6 +375,73 @@ impl CodeSlab {
     }
 
     #[inline]
+    /// Open an existing `ethrexdb.code` sidecar strictly read-only (`O_RDONLY`) under a
+    /// non-blocking shared `flock(LOCK_SH | LOCK_NB)`. Never creates, truncates, or writes `.cidx`.
+    pub fn open_read_only(path: &Path, cache_bytes: usize) -> Result<Self> {
+        let index_path = Self::index_path_for(path);
+        let mut file = OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|e| DbError::Io(IoError::Os(e)))?;
+
+        lock_shared(&file).map_err(DbError::Io)?;
+
+        let file_len = file
+            .metadata()
+            .map_err(|e| DbError::Io(IoError::Os(e)))?
+            .len();
+
+        let mut recovered_from_scan = false;
+        let mut truncated_tail_bytes = 0u64;
+        let index_shards = if file_len == 0 {
+            std::array::from_fn(|_| HashMap::with_hasher(FastBuildHasher))
+        } else {
+            validate_data_header(&mut file)?;
+            if let Some(loaded) = try_load_index_file_sharded(&index_path, file_len) {
+                loaded
+            } else {
+                recovered_from_scan = true;
+                let (scanned, valid_end) = scan_and_recover_data_file_sharded(&mut file, file_len)?;
+                truncated_tail_bytes = file_len.saturating_sub(valid_end);
+                scanned
+            }
+        };
+
+        let read_file = file
+            .try_clone()
+            .map_err(|e| DbError::Io(IoError::Os(e)))?;
+        let per_shard = cache_bytes / CACHE_SHARDS;
+        let cache = std::array::from_fn(|_| RwLock::new(SieveCodeShard::new(per_shard)));
+        let index = index_shards.map(RwLock::new);
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            index_path,
+            read_file,
+            read_only: true,
+            writer: Mutex::new(WriteState {
+                file,
+                write_offset: file_len,
+                dirty_since_index_save: false,
+            }),
+            index,
+            cache,
+            cache_budget_bytes: per_shard * CACHE_SHARDS,
+            recovered_from_scan: AtomicBool::new(recovered_from_scan),
+            truncated_tail_bytes: AtomicU64::new(truncated_tail_bytes),
+            cache_hits: StripedCounter::new(),
+            cache_misses: StripedCounter::new(),
+            disk_reads: StripedCounter::new(),
+            puts: AtomicU64::new(0),
+            dedup_skips: AtomicU64::new(0),
+        })
+    }
+
+    #[inline]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -594,6 +663,12 @@ impl CodeSlab {
     /// Returns `Ok(true)` if newly written, `Ok(false)` if already present (O(1) deduplication)
     /// or empty.
     pub fn put(&self, code_hash: H256, bytecode: &[u8]) -> Result<bool> {
+        if self.read_only {
+            return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "CodeSlab opened read-only",
+            ))));
+        }
         if bytecode.len() > MAX_BYTECODE_LEN {
             return Err(DbError::Io(IoError::Injected(format!(
                 "bytecode len {} exceeds MAX_BYTECODE_LEN ({MAX_BYTECODE_LEN})",
@@ -664,6 +739,12 @@ impl CodeSlab {
     /// Append a batch of `(code_hash, bytecode)` pairs in one buffered write, deduplicating
     /// already-stored hashes and verifying every `keccak256`. Returns count of newly written codes.
     pub fn put_batch(&self, items: &[(H256, &[u8])]) -> Result<usize> {
+        if self.read_only {
+            return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "CodeSlab opened read-only",
+            ))));
+        }
         if items.is_empty() {
             return Ok(0);
         }
@@ -776,6 +857,12 @@ impl CodeSlab {
         B: AsRef<[u8]>,
         DbError: From<E>,
     {
+        if self.read_only {
+            return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "CodeSlab opened read-only",
+            ))));
+        }
         let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let mut idx_guards: Vec<_> = self
             .index
@@ -839,6 +926,9 @@ impl CodeSlab {
 
     /// Fsync `ethrexdb.code` and atomically persist `<path>.cidx` so subsequent opens are instant.
     pub fn sync_and_save_index(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
         let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         ws.file.sync_all().map_err(|e| DbError::Io(IoError::Os(e)))?;
         let idx_guards: Vec<_> = self

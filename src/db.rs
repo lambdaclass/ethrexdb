@@ -10425,7 +10425,29 @@ impl Database {
         path: &Path,
         max_pages: usize,
         cancel: Option<&AtomicBool>,
+        on_yield: F,
+    ) -> Result<SaveHintsOutcome>
+    where
+        F: FnMut() -> bool,
+    {
+        #[cfg(test)]
+        {
+            self.save_hot_page_hints_inner_impl(path, max_pages, cancel, on_yield, None, None)
+        }
+        #[cfg(not(test))]
+        {
+            self.save_hot_page_hints_inner_impl(path, max_pages, cancel, on_yield)
+        }
+    }
+
+    fn save_hot_page_hints_inner_impl<F>(
+        &self,
+        path: &Path,
+        max_pages: usize,
+        cancel: Option<&AtomicBool>,
         mut on_yield: F,
+        #[cfg(test)] before_pub_lock_hook: Option<&mut dyn FnMut()>,
+        #[cfg(test)] under_lock_epoch_cancelled: Option<&AtomicBool>,
     ) -> Result<SaveHintsOutcome>
     where
         F: FnMut() -> bool,
@@ -10679,6 +10701,14 @@ impl Database {
                 return Ok(SaveHintsOutcome::Cancelled);
             }
 
+            // Test-only rendezvous strictly AFTER the final pre-lock `should_stop()` and strictly
+            // BEFORE `hot_pages_save.try_lock()` so regression tests deterministically exercise
+            // the authoritative under-lock `is_cancelled()` check below.
+            #[cfg(test)]
+            if let Some(hook) = before_pub_lock_hook {
+                hook();
+            }
+
             // Acquire `hot_pages_save` ONLY for final atomic publication (zero callbacks or
             // `PageStore` trait calls inside!).
             let _save_guard = if cancel.is_some() {
@@ -10702,6 +10732,13 @@ impl Database {
             // Final authoritative check under `hot_pages_save` (synchronized with `shutdown()`
             // and `hot_pages_epoch`!) right before validation & atomic rename!
             if is_cancelled() {
+                #[cfg(test)]
+                if let Some(flag) = under_lock_epoch_cancelled
+                    && observed_epoch
+                        .is_some_and(|e| self.inner.hot_pages_epoch.load(Ordering::Acquire) != e)
+                {
+                    flag.store(true, Ordering::Release);
+                }
                 tmp_guard
                     .cleanup()
                     .map_err(|e| DbError::Io(IoError::from(e)))?;
@@ -10767,6 +10804,13 @@ impl Database {
                     std::io::Error::from(err),
                     tmp_guard.cleanup(),
                 ));
+            }
+            if cancel.is_none() {
+                // Advance `hot_pages_epoch` immediately after atomic publication while still
+                // holding `hot_pages_save` so NO periodic cancellable save that started before
+                // this authoritative publication completed can ever pass its under-lock
+                // `is_cancelled()` check and overwrite this file (even if `fsync` later errors).
+                self.inner.hot_pages_epoch.fetch_add(1, Ordering::AcqRel);
             }
             let unlink_res = if need_unlink_after_link {
                 tmp_guard.cleanup()
@@ -10856,6 +10900,11 @@ impl Database {
                 return Ok(SaveHintsOutcome::Cancelled);
             }
 
+            #[cfg(test)]
+            if let Some(hook) = before_pub_lock_hook {
+                hook();
+            }
+
             let _save_guard = if cancel.is_some() {
                 match self.inner.hot_pages_save.try_lock() {
                     Ok(g) => g,
@@ -10875,6 +10924,13 @@ impl Database {
             };
 
             if is_cancelled() {
+                #[cfg(test)]
+                if let Some(flag) = under_lock_epoch_cancelled
+                    && observed_epoch
+                        .is_some_and(|e| self.inner.hot_pages_epoch.load(Ordering::Acquire) != e)
+                {
+                    flag.store(true, Ordering::Release);
+                }
                 tmp_guard
                     .cleanup()
                     .map_err(|e| DbError::Io(IoError::from(e)))?;
@@ -10891,6 +10947,12 @@ impl Database {
             }
             if let Err(err) = std::fs::rename(&tmp_path, path) {
                 return Err(combine_cleanup_err(err, tmp_guard.cleanup()));
+            }
+            if cancel.is_none() {
+                // Advance `hot_pages_epoch` immediately after atomic rename while still holding
+                // `hot_pages_save` so NO periodic cancellable save that started before this
+                // authoritative publication completed can ever overwrite this file.
+                self.inner.hot_pages_epoch.fetch_add(1, Ordering::AcqRel);
             }
             tmp_guard.active = false;
             crate::io::posix::sync_parent_dir(path)?;
@@ -11707,6 +11769,11 @@ impl Database {
 
     /// Clear both userspace caches (for cold-cache benchmark isolation).
     pub fn clear_cache(&self) {
+        // Invalidate the warm-streak epoch BEFORE clearing pages so no concurrent session
+        // can observe `is_warm_pref_skip_active == true` on an already-emptied cold cache,
+        // then advance once more after clearing so any transient sample recorded mid-clear
+        // cannot survive into subsequent blocks.
+        self.inner.reset_warm_streak();
         self.inner.cache.clear();
         self.inner.cache.reset_stats();
         self.inner.row_cache.clear();
@@ -40284,6 +40351,177 @@ mod hot_page_cache_rehydration_tests {
         assert!(warm2.pages_admitted > 0);
         assert!(!warm2.stopped_early);
         db2.shutdown().unwrap();
+    }
+
+    #[test]
+    fn s9_overlapping_periodic_hint_save_cancels_after_authoritative_save() {
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("s9_overlap_hints.db");
+        let hints_path = dir.path().join("s9_overlap_hints.hotpages");
+        let store = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+        let cfg = Config {
+            cache_bytes: 8 * 1024 * 1024,
+            checkpoint_lag: Some(8),
+            auto_checkpoint: false,
+            async_checkpoint: false,
+            ..Config::default()
+        };
+        let genesis = BlockId {
+            number: 0,
+            hash: keccak256(b"s9_overlap_hints_genesis"),
+            state_root: EMPTY_TRIE_HASH,
+        };
+        let db = Arc::new(Database::create_v6(store, cfg, genesis).unwrap());
+        let mk_acct =
+            |i: u64| AccountHash(keccak256(&[&b"s9_acct"[..], &i.to_le_bytes()].concat()));
+        let parent = db.head_block();
+        let accounts: Vec<_> = (0u64..16)
+            .map(|i| {
+                (
+                    mk_acct(i + 1),
+                    Some(AccountState {
+                        nonce: 1,
+                        balance: U256::from_u64(1000 + i),
+                        ..AccountState::default()
+                    }),
+                )
+            })
+            .collect();
+        let r = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent,
+                block_number: 1,
+                block_hash: keccak256(b"s9-overlap-1"),
+                accounts,
+                storage: Vec::new(),
+                wiped_storages: Vec::new(),
+            })
+            .unwrap();
+        db.checkpoint_through(r.visible.block.hash).unwrap();
+
+        let wait_timeout = Duration::from_secs(10);
+
+        // Helper checking whether a temporary hint file is currently present in `dir`.
+        let has_tmp_file = |dir_path: &Path| -> bool {
+            std::fs::read_dir(dir_path).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp.")
+            })
+        };
+
+        // Case A (pre-prep yield) & Case B (strictly AFTER the final pre-lock `should_stop()` and
+        // immediately BEFORE `hot_pages_save.try_lock()`, exercising the authoritative under-lock
+        // `is_cancelled()` check with a positive `under_lock_epoch_cancelled` witness!):
+        // Both use disconnect-aware bounded `sync_channel`s so any error/panic fails fast and
+        // NEVER hangs CI!
+        for pause_before_pub_lock in [false, true] {
+            let (auth_entered_tx, auth_entered_rx) = sync_channel::<()>(1);
+            let (periodic_captured_tx, periodic_captured_rx) = sync_channel::<()>(1);
+            let (auth_done_tx, auth_done_rx) = sync_channel::<()>(1);
+
+            let db_auth = Arc::clone(&db);
+            let hp_auth = hints_path.clone();
+            let auth_thread = std::thread::spawn(move || -> Result<(SaveHintsOutcome, Vec<u8>)> {
+                let mut paused = false;
+                let res = db_auth.save_hot_page_hints_inner(&hp_auth, 4096, None, || {
+                    if !paused {
+                        paused = true;
+                        let _ = auth_entered_tx.send(());
+                        if periodic_captured_rx.recv_timeout(wait_timeout).is_err() {
+                            return false;
+                        }
+                    }
+                    true
+                })?;
+                let auth_bytes = std::fs::read(&hp_auth).map_err(IoError::from)?;
+                let _ = auth_done_tx.send(());
+                Ok((res, auth_bytes))
+            });
+
+            // Wait until authoritative save has bumped `hot_pages_epoch` at entry.
+            auth_entered_rx
+                .recv_timeout(wait_timeout)
+                .expect("authoritative saver entered on_yield");
+
+            let cancel = AtomicBool::new(false);
+            let under_lock_cancelled = AtomicBool::new(false);
+            let mut periodic_paused = false;
+            let mut periodic_saw_tmp = false;
+            let dir_path = dir.path();
+
+            let periodic_res = if pause_before_pub_lock {
+                let mut hook = || {
+                    periodic_paused = true;
+                    periodic_saw_tmp = has_tmp_file(dir_path);
+                    let _ = periodic_captured_tx.send(());
+                    // Wait until authoritative saver completes publication & releases `hot_pages_save`
+                    // so `try_lock()` SUCCEEDS and reaches the under-lock `is_cancelled()` check!
+                    let _ = auth_done_rx.recv_timeout(wait_timeout);
+                };
+                db.save_hot_page_hints_inner_impl(
+                    &hints_path,
+                    4096,
+                    Some(&cancel),
+                    || true,
+                    Some(&mut hook),
+                    Some(&under_lock_cancelled),
+                )
+                .unwrap()
+            } else {
+                db.save_hot_page_hints_inner(&hints_path, 4096, Some(&cancel), || {
+                    if !periodic_paused {
+                        periodic_paused = true;
+                        let _ = periodic_captured_tx.send(());
+                        let _ = auth_done_rx.recv_timeout(wait_timeout);
+                    }
+                    true
+                })
+                .unwrap()
+            };
+
+            // Always join authoritative worker before checking assertions so any panic surfaces.
+            let (auth_res, auth_bytes) = auth_thread
+                .join()
+                .expect("authoritative saver thread must not panic")
+                .expect("authoritative saver must succeed");
+
+            assert!(periodic_paused, "periodic saver must hit pause point");
+            if pause_before_pub_lock {
+                assert!(
+                    periodic_saw_tmp,
+                    "Case B must pause after temp-file write and sync"
+                );
+                assert!(
+                    under_lock_cancelled.load(Ordering::Acquire),
+                    "Case B MUST acquire hot_pages_save.try_lock() and reject via the authoritative under-lock epoch check!"
+                );
+            }
+            assert!(
+                matches!(auth_res, SaveHintsOutcome::Saved(n) if n > 0),
+                "authoritative save must succeed, got {auth_res:?}"
+            );
+            assert_eq!(
+                periodic_res,
+                SaveHintsOutcome::Cancelled,
+                "overlapping periodic save (pause_before_pub_lock={pause_before_pub_lock}) MUST cancel instead of overwriting!"
+            );
+            assert_eq!(
+                std::fs::read(&hints_path).unwrap(),
+                auth_bytes,
+                "authoritative hint file must remain byte-for-byte untouched"
+            );
+            for entry in std::fs::read_dir(dir.path()).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(!name.contains(".tmp."), "leaked temporary file: {name}");
+            }
+        }
+        db.shutdown().unwrap();
     }
 
     #[test]

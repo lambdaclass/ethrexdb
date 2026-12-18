@@ -168,3 +168,98 @@ fn read_only_db_blocks_v2_session_compaction_and_sidecar_saves() {
     assert!(!dir.path().join("nope.sflt").exists());
     assert!(!dir.path().join("nope.lidx").exists());
 }
+
+#[test]
+fn read_only_shared_lock_concurrent_handoff_and_snapshot_outliving_db() {
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dat = dir.path().join("ethrexdb_handoff.dat");
+    let addr = [0x99u8; 20];
+    {
+        let store = Arc::new(PosixFileStore::create_new(&dat).expect("create db"));
+        let genesis = BlockId {
+            number: 0,
+            hash: H256::ZERO,
+            state_root: EMPTY_TRIE_HASH,
+        };
+        let db = Database::create_v6(store, Config::default(), genesis).expect("create_v6");
+        let updates = vec![EthrexAccountUpdate {
+            address: addr,
+            removed: false,
+            info: Some(AccountState {
+                nonce: 3,
+                balance: U256::from_u64(42_000),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            }),
+            removed_storage: false,
+            added_storage: Vec::new(),
+        }];
+        let b1 = H256([0x33u8; 32]);
+        let flat = build_flat_block_update_from_account_updates(genesis, 1, b1, &updates);
+        db.commit_flat_v2(flat).expect("commit block 1");
+        db.checkpoint_through(b1).expect("checkpoint block 1");
+        db.shutdown().expect("shutdown");
+    }
+
+    // Spawn 2 concurrent read-only openers that each capture a `ReadSnapshot` and DROP their
+    // `Database` while keeping the `ReadSnapshot` alive; verify `LOCK_SH` remains held until the
+    // very last `ReadSnapshot` drops, blocking exclusive writers throughout, and then hands off
+    // cleanly to an exclusive writer!
+    let wait = Duration::from_secs(10);
+    let (r1_ready_tx, r1_ready_rx) = sync_channel::<()>(1);
+    let (r2_ready_tx, r2_ready_rx) = sync_channel::<()>(1);
+    let (r1_drop_tx, r1_drop_rx) = sync_channel::<()>(1);
+    let (r2_drop_tx, r2_drop_rx) = sync_channel::<()>(1);
+
+    let dat1 = dat.clone();
+    let t1 = std::thread::spawn(move || {
+        let store = Arc::new(PosixFileStore::open_read_only_shared_lock(&dat1).unwrap());
+        let db = Database::open_read_only(store, Config::default()).unwrap();
+        let snap = db.begin_read(At::Head).unwrap();
+        // Drop `Database` BEFORE releasing `ReadSnapshot`: `snap` still holds `Arc<PageStore>` +
+        // `Arc<StoreLease>`, so `LOCK_SH` must stay held!
+        drop(db);
+        let acct = snap.account(ethrexdb::AccountHash(keccak256(&addr))).unwrap();
+        assert_eq!(acct.unwrap().nonce, 3);
+        let _ = r1_ready_tx.send(());
+        r1_drop_rx.recv_timeout(wait).expect("r1 drop signal");
+        drop(snap);
+    });
+
+    let dat2 = dat.clone();
+    let t2 = std::thread::spawn(move || {
+        let store = Arc::new(PosixFileStore::open_read_only_shared_lock(&dat2).unwrap());
+        let db = Database::open_read_only(store, Config::default()).unwrap();
+        let snap = db.begin_read(At::Head).unwrap();
+        drop(db);
+        let acct = snap.account(ethrexdb::AccountHash(keccak256(&addr))).unwrap();
+        assert_eq!(acct.unwrap().nonce, 3);
+        let _ = r2_ready_tx.send(());
+        r2_drop_rx.recv_timeout(wait).expect("r2 drop signal");
+        drop(snap);
+    });
+
+    r1_ready_rx.recv_timeout(wait).expect("r1 ready");
+    r2_ready_rx.recv_timeout(wait).expect("r2 ready");
+
+    // While BOTH snapshots outlive their dropped Databases, exclusive writer MUST fail closed!
+    assert!(matches!(PosixFileStore::open(&dat), Err(IoError::FileLocked)));
+
+    // Drop reader 1's snapshot; reader 2's snapshot STILL holds LOCK_SH -> writer still blocked!
+    let _ = r1_drop_tx.send(());
+    t1.join().expect("t1 join");
+    assert!(matches!(PosixFileStore::open(&dat), Err(IoError::FileLocked)));
+
+    // Drop the last reader's snapshot -> writer MUST now acquire LOCK_EX cleanly!
+    let _ = r2_drop_tx.send(());
+    t2.join().expect("t2 join");
+    let writer = PosixFileStore::open(&dat).expect("writer acquires LOCK_EX after last snapshot");
+    assert!(matches!(
+        PosixFileStore::open_read_only_shared_lock(&dat),
+        Err(IoError::FileLocked)
+    ));
+    drop(writer);
+}

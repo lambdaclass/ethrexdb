@@ -1,0 +1,74 @@
+name: Kani Rust MIR Formal Proofs (S7)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/verify_kani.sh'
+      - '.github/workflows/kani.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/verify_kani.sh'
+      - '.github/workflows/kani.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  KANI_VERSION: "0.68.0"
+
+jobs:
+  kani-mir-proofs:
+    name: Kani MIR Bounded Proofs (32 Harnesses + Planted-Bug Kills)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Kani verifier and pinned nightly toolchain (v${{ env.KANI_VERSION }})
+        id: kani-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+            ~/.rustup/toolchains
+          key: kani-${{ runner.os }}-v${{ env.KANI_VERSION }}-v2
+
+      - name: Install pinned kani-verifier v${{ env.KANI_VERSION }}
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked kani-verifier --version "${KANI_VERSION}"
+
+      - name: Verify or initialize Kani toolchain symlink
+        run: |
+          if [[ ! -x "${HOME}/.kani/kani-${KANI_VERSION}/toolchain/bin/rustc" ]]; then
+            cargo kani setup
+          fi
+          cargo kani --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: kani-v${{ env.KANI_VERSION }}
+
+      - name: Run full EthrexDB Kani Rust MIR proof suite (>= 32 harnesses)
+        env:
+          KANI_JOBS: "4"
+          KANI_HARNESS_TIMEOUT: "360s"
+        run: ./scripts/verify_kani.sh
+
+      - name: Run Kani planted-bug negative verification (S7-A & S7-B)
+        env:
+          KANI_HARNESS_TIMEOUT: "240s"
+        run: ./scripts/verify_kani.sh --planted-check

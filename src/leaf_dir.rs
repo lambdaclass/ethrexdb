@@ -253,8 +253,10 @@ impl RetiredLeafSet {
         if to_add.is_empty() {
             return RetireUpdate::Unchanged;
         }
-        to_add.sort_unstable();
-        to_add.dedup();
+        if to_add.len() > 1 {
+            to_add.sort_unstable();
+            to_add.dedup();
+        }
         if to_add.len() > remaining_budget {
             return RetireUpdate::CapExceeded;
         }
@@ -1233,67 +1235,19 @@ impl LeafDirectory {
         if !read_exact_or_eof(&mut reader, &mut header)? {
             return Ok(None);
         }
-        if &header[0..8] != LIDX_MAGIC_V1 {
+        let Some(parsed_hdr) = parse_lidx_header_bytes(&header, file_len, expected) else {
             return Ok(None);
-        }
-        let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
-        let flags = u32::from_le_bytes(header[12..16].try_into().unwrap());
-        if version != LIDX_VERSION_V1 || (flags & !LIDX_FLAG_HAS_FANOUT_MASK) != 0 {
-            return Ok(None);
-        }
-
-        let mut db_uuid = [0u8; 16];
-        db_uuid.copy_from_slice(&header[16..32]);
-        let snapshot_gen = u64::from_le_bytes(header[32..40].try_into().unwrap());
-        let root_id = u64::from_le_bytes(header[40..48].try_into().unwrap());
-        let root_birth = u64::from_le_bytes(header[48..56].try_into().unwrap());
-        let max_page_id = u64::from_le_bytes(header[56..64].try_into().unwrap());
-        let base_birth_gen = u64::from_le_bytes(header[64..72].try_into().unwrap());
-        let base_entries_len = u32::from_le_bytes(header[72..76].try_into().unwrap()) as usize;
-        let multi_owners_len = u32::from_le_bytes(header[76..80].try_into().unwrap()) as usize;
-        let multi_slot_entries_len =
-            u32::from_le_bytes(header[80..84].try_into().unwrap()) as usize;
-        let overrides_len = u32::from_le_bytes(header[84..88].try_into().unwrap()) as usize;
-        let total_leaf_count = u64::from_le_bytes(header[88..96].try_into().unwrap());
-        let mut state_root = [0u8; 32];
-        state_root.copy_from_slice(&header[96..128]);
-        let mut block_hash = [0u8; 32];
-        block_hash.copy_from_slice(&header[128..160]);
-
-        let expected_max_page_id = expected.next_id.saturating_sub(1);
-        if db_uuid != expected.db_uuid
-            || snapshot_gen != expected.snapshot_gen
-            || root_id != expected.physical_root.id
-            || root_birth != expected.physical_root.birth_generation
-            || max_page_id != expected_max_page_id
-            || state_root != *expected.state_root.as_bytes()
-            || block_hash != *expected.block_hash.as_bytes()
-        {
-            return Ok(None);
-        }
-
-        // Bound all header counts strictly against the actual DB page count AND hard memory caps
-        // BEFORE allocating any tables (prevents sparse-file OOM DoS!).
-        let page_bound = expected.next_id.min(MAX_LIDX_ENTRIES as u64) as usize;
-        let max_base_or_slot = page_bound.saturating_mul(2).min(MAX_LIDX_ENTRIES);
-        if base_entries_len > max_base_or_slot
-            || multi_owners_len > page_bound
-            || multi_slot_entries_len > max_base_or_slot
-            || overrides_len > page_bound
-            || total_leaf_count > expected.next_id
-        {
-            return Ok(None);
-        }
-
-        let expected_len = compute_expected_lidx_file_len(
+        };
+        let ParsedLidxHeader {
+            snapshot_gen,
+            max_page_id,
+            base_birth_gen,
             base_entries_len,
             multi_owners_len,
             multi_slot_entries_len,
             overrides_len,
-        );
-        if expected_len != Some(file_len) {
-            return Ok(None);
-        }
+            total_leaf_count,
+        } = parsed_hdr;
 
         let mut crc = crc32c::crc32c(&header);
 
@@ -1965,6 +1919,95 @@ fn finalize_parts(
 // Serialization / Deserialization helpers
 // ============================================================================
 
+struct ParsedLidxHeader {
+    snapshot_gen: u64,
+    max_page_id: u64,
+    base_birth_gen: u64,
+    base_entries_len: usize,
+    multi_owners_len: usize,
+    multi_slot_entries_len: usize,
+    overrides_len: usize,
+    total_leaf_count: u64,
+}
+
+fn parse_lidx_header_bytes(
+    header: &[u8; LIDX_HEADER_LEN],
+    file_len: u64,
+    expected: LeafDirIdentity,
+) -> Option<ParsedLidxHeader> {
+    if &header[0..8] != LIDX_MAGIC_V1 {
+        return None;
+    }
+    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    let flags = u32::from_le_bytes(header[12..16].try_into().unwrap());
+    if version != LIDX_VERSION_V1 || (flags & !LIDX_FLAG_HAS_FANOUT_MASK) != 0 {
+        return None;
+    }
+
+    let mut db_uuid = [0u8; 16];
+    db_uuid.copy_from_slice(&header[16..32]);
+    let snapshot_gen = u64::from_le_bytes(header[32..40].try_into().unwrap());
+    let root_id = u64::from_le_bytes(header[40..48].try_into().unwrap());
+    let root_birth = u64::from_le_bytes(header[48..56].try_into().unwrap());
+    let max_page_id = u64::from_le_bytes(header[56..64].try_into().unwrap());
+    let base_birth_gen = u64::from_le_bytes(header[64..72].try_into().unwrap());
+    let base_entries_len = u32::from_le_bytes(header[72..76].try_into().unwrap()) as usize;
+    let multi_owners_len = u32::from_le_bytes(header[76..80].try_into().unwrap()) as usize;
+    let multi_slot_entries_len = u32::from_le_bytes(header[80..84].try_into().unwrap()) as usize;
+    let overrides_len = u32::from_le_bytes(header[84..88].try_into().unwrap()) as usize;
+    let total_leaf_count = u64::from_le_bytes(header[88..96].try_into().unwrap());
+    let mut state_root = [0u8; 32];
+    state_root.copy_from_slice(&header[96..128]);
+    let mut block_hash = [0u8; 32];
+    block_hash.copy_from_slice(&header[128..160]);
+
+    let expected_max_page_id = expected.next_id.saturating_sub(1);
+    if db_uuid != expected.db_uuid
+        || snapshot_gen != expected.snapshot_gen
+        || root_id != expected.physical_root.id
+        || root_birth != expected.physical_root.birth_generation
+        || max_page_id != expected_max_page_id
+        || state_root != *expected.state_root.as_bytes()
+        || block_hash != *expected.block_hash.as_bytes()
+    {
+        return None;
+    }
+
+    // Bound all header counts strictly against the actual DB page count AND hard memory caps
+    // BEFORE allocating any tables (prevents sparse-file OOM DoS!).
+    let page_bound = expected.next_id.min(MAX_LIDX_ENTRIES as u64) as usize;
+    let max_base_or_slot = page_bound.saturating_mul(2).min(MAX_LIDX_ENTRIES);
+    if base_entries_len > max_base_or_slot
+        || multi_owners_len > page_bound
+        || multi_slot_entries_len > max_base_or_slot
+        || overrides_len > page_bound
+        || total_leaf_count > expected.next_id
+    {
+        return None;
+    }
+
+    let expected_len = compute_expected_lidx_file_len(
+        base_entries_len,
+        multi_owners_len,
+        multi_slot_entries_len,
+        overrides_len,
+    );
+    if expected_len != Some(file_len) {
+        return None;
+    }
+
+    Some(ParsedLidxHeader {
+        snapshot_gen,
+        max_page_id,
+        base_birth_gen,
+        base_entries_len,
+        multi_owners_len,
+        multi_slot_entries_len,
+        overrides_len,
+        total_leaf_count,
+    })
+}
+
 fn compute_expected_lidx_file_len(
     base_entries_len: usize,
     multi_owners_len: usize,
@@ -2297,6 +2340,184 @@ mod search_tests {
                 let want = entries.partition_point(|e| e.key_mid32 <= probe);
                 assert_eq!(got, want, "len={} probe={probe:#x}", entries.len());
             }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `LeafDirectory::partition_point_mid32` linear fast-path (`len <= 8`) is bit-for-bit
+    /// identical to `slice.partition_point(|e| e.key_mid32 <= target)` for ALL symbolic sorted
+    /// slices of length `0..=8` and ALL symbolic `u32` targets.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn kani_partition_point_mid32_linear_equivalence() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+
+        let mut entries = [CompactLeafEntry {
+            key_mid32: 0,
+            page_id: 0,
+        }; 8];
+        let mut prev = 0u32;
+        for i in 0..len {
+            let v: u32 = kani::any();
+            if i > 0 {
+                kani::assume(v >= prev);
+            }
+            entries[i].key_mid32 = v;
+            entries[i].page_id = i as u32 + 2;
+            prev = v;
+        }
+        let target: u32 = kani::any();
+        let slice = &entries[..len];
+
+        let got = LeafDirectory::partition_point_mid32(slice, target);
+        let want = slice.partition_point(|e| e.key_mid32 <= target);
+        assert_eq!(got, want);
+    }
+
+    /// Proves `LeafDirectory::partition_point_mid32` interpolation + exponential gallop +
+    /// sub-slice binary-search refinement (`len = 20`, reaching BOTH the `hi - lo <= 8` linear
+    /// tail AND the `hi - lo > 8` `partition_point` binary-search branch from upward & downward
+    /// gallops) is bit-for-bit identical to `slice.partition_point(|e| e.key_mid32 <= target)`
+    /// across ALL symbolic sorted 20-entry slices and ALL 2^32 `u32` targets.
+    /// (Note: the `len >= 512` 2-level coarse-bin interpolation branch lies above this bounded size.)
+    #[kani::proof]
+    #[kani::unwind(22)]
+    fn kani_partition_point_mid32_gallop_equivalence() {
+        let mut entries = [CompactLeafEntry {
+            key_mid32: 0,
+            page_id: 0,
+        }; 20];
+        let mut prev = 0u32;
+        for i in 0..20 {
+            let v: u32 = kani::any();
+            if i > 0 {
+                kani::assume(v >= prev);
+            }
+            entries[i].key_mid32 = v;
+            entries[i].page_id = i as u32 + 2;
+            prev = v;
+        }
+        let target: u32 = kani::any();
+
+        let got = LeafDirectory::partition_point_mid32(&entries, target);
+        let want = entries.partition_point(|e| e.key_mid32 <= target);
+        assert_eq!(got, want);
+        assert!(got <= 20);
+        if got > 0 {
+            assert!(entries[got - 1].key_mid32 <= target);
+        }
+        if got < 20 {
+            assert!(entries[got].key_mid32 > target);
+        }
+        // Explicitly verify reachability of inputs whose gallop window exceeds 8 entries
+        // (`hi - lo > 8` binary-search refinement at line 904), both upward and downward.
+        kani::cover!(
+            entries[0].key_mid32 == 0
+                && entries[19].key_mid32 == u32::MAX
+                && target < (u32::MAX / 20)
+                && entries[8].key_mid32 <= target
+                && got == 12
+        );
+        kani::cover!(
+            entries[0].key_mid32 == 0
+                && entries[19].key_mid32 == u32::MAX
+                && target > u32::MAX - (u32::MAX / 20)
+                && entries[11].key_mid32 > target
+                && got == 8
+        );
+    }
+
+    /// Proves `LeafDirectory::fast_cmp_32` (`as_chunks::<8>` 4×u64 big-endian compare) is
+    /// mathematically identical to lexicographic `[u8; 32]::cmp` for ALL 2^512 input pairs.
+    #[kani::proof]
+    fn kani_fast_cmp_32_exact_equivalence() {
+        let a: [u8; 32] = kani::any();
+        let b: [u8; 32] = kani::any();
+        assert_eq!(LeafDirectory::fast_cmp_32(&a, &b), a.cmp(&b));
+    }
+
+    /// Proves `.lidx` expected file length arithmetic & 160-byte header validation never overflow
+    /// or panic and enforce exact OOM/file-length bounds for all symbolic inputs.
+    #[kani::proof]
+    fn kani_lidx_header_and_file_len_bounds() {
+        let base: usize = kani::any();
+        let multi_owners: usize = kani::any();
+        let multi_slots: usize = kani::any();
+        let overrides: usize = kani::any();
+        let exact_u128 = (LIDX_PREFIX_LEN as u128)
+            + 2 * ((LIDX_BUCKETS as u128) * 4)
+            + (base as u128) * 8
+            + (multi_owners as u128) * 40
+            + (multi_slots as u128) * 8
+            + (overrides as u128) * 12
+            + (LIDX_TRAILER_LEN as u128);
+        match compute_expected_lidx_file_len(base, multi_owners, multi_slots, overrides) {
+            Some(got) => assert_eq!(got as u128, exact_u128),
+            None => assert!(exact_u128 > u64::MAX as u128),
+        }
+
+        let hdr: [u8; LIDX_HEADER_LEN] = kani::any();
+        let file_len: u64 = kani::any();
+        let expected = LeafDirIdentity {
+            db_uuid: kani::any(),
+            snapshot_gen: kani::any(),
+            physical_root: PageRef::new(kani::any(), kani::any()),
+            next_id: kani::any(),
+            state_root: H256(kani::any()),
+            block_hash: H256(kani::any()),
+        };
+        if let Some(parsed) = parse_lidx_header_bytes(&hdr, file_len, expected) {
+            assert!(parsed.base_entries_len <= MAX_LIDX_ENTRIES);
+            assert!(parsed.multi_owners_len <= MAX_LIDX_ENTRIES);
+            assert!(parsed.multi_slot_entries_len <= MAX_LIDX_ENTRIES);
+            assert!(parsed.overrides_len <= MAX_LIDX_ENTRIES);
+            assert!(parsed.total_leaf_count <= expected.next_id);
+            assert_eq!(
+                compute_expected_lidx_file_len(
+                    parsed.base_entries_len,
+                    parsed.multi_owners_len,
+                    parsed.multi_slot_entries_len,
+                    parsed.overrides_len,
+                ),
+                Some(file_len)
+            );
+        }
+    }
+
+    /// Proves `RetiredLeafSet::contains` bit-indexing across ALL 2^32 `pid: u32` values never
+    /// panics or OOB-indexes and matches exact `(chunk_idx, word_idx, bit_mask)` semantics, and
+    /// that `RetiredLeafSet::advance` fails closed with `CapExceeded` when `max_retired == 0`
+    /// and ignores `pid > max_page_id` with `Unchanged`.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_retired_leaf_set_bit_indexing_and_guards() {
+        let mut words = [0u64; RETIRED_CHUNK_WORDS];
+        let set_pid: u32 = kani::any();
+        kani::assume((set_pid as usize) < RETIRED_CHUNK_WORDS * 64);
+        let w_idx = (set_pid as usize) >> 6;
+        let bit_mask = 1u64 << (set_pid & 63);
+        words[w_idx] = bit_mask;
+
+        let set = RetiredLeafSet {
+            chunks: vec![Some(Arc::new(words))],
+            retired_count: 1,
+        };
+        let probe: u32 = kani::any();
+        assert_eq!(set.contains(probe), probe == set_pid);
+
+        // Guard checks on `advance` without allocating new chunk arrays:
+        let empty = RetiredLeafSet::empty();
+        let pid: u64 = kani::any();
+        let max_page_id: u64 = kani::any();
+        match empty.advance(&[pid], max_page_id, 0) {
+            RetireUpdate::Unchanged => assert!(pid > max_page_id.min(u32::MAX as u64)),
+            RetireUpdate::CapExceeded => assert!(pid <= max_page_id.min(u32::MAX as u64)),
+            RetireUpdate::Updated(_) => panic!("max_retired == 0 must never update"),
         }
     }
 }

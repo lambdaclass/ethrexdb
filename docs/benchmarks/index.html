@@ -1,302 +1,460 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>EthrexDB Benchmarks — Reproducible Storage &amp; Mainnet Evaluation</title>
-  <meta name="description" content="Honest, reproducible benchmarks comparing EthrexDB v6 against RocksDB, MDBX (signet-libmdbx), and redb on Ethereum-shaped workloads, 496 GiB Mainnet replay, disk/memory footprint, live Eth PandaOps Labs data, and formal verification.">
-  <link rel="stylesheet" href="./styles.css">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ethrexdb · An Ethereum-native database, written in Rust</title>
+  <meta
+    name="description"
+    content="EthrexDB v6 is an Ethereum-native authenticated storage engine written in Rust by LambdaClass. Live benchmarks, 148.29 GiB Mainnet state, io_uring O_DIRECT batches, and formal verification in Lean 4 and TLA+."
+  />
+  <meta name="author" content="LambdaClass" />
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#05070a" />
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f8fa" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="ethrexdb" />
+  <meta property="og:url" content="https://lambdaclass.github.io/ethrexdb/" />
+  <meta property="og:title" content="ethrexdb · An Ethereum-native database, written in Rust" />
+  <meta
+    property="og:description"
+    content="Inline Ethereum MPT, Copy-on-Write 4 KiB pages, io_uring O_DIRECT batches, 148.29 GiB live Mainnet state, and Lean 4 + TLA+ formal soundness."
+  />
+
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2305070a'/%3E%3Cpath d='M16 4L27 10.5L16 17L5 10.5L16 4Z' fill='%233a8eff'/%3E%3Cpath d='M5 16L16 22.5L27 16' fill='none' stroke='%232ae89a' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M5 21.5L16 28L27 21.5' fill='none' stroke='%236cb4ff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
+  />
+
+  <!-- Apply saved theme override before first paint; dark (#05070a) is the default matching ethrex.xyz. -->
+  <script>
+    try {
+      var t = localStorage.getItem("ethrexdb-theme");
+      if (t === "light" || t === "dark") {
+        document.documentElement.setAttribute("data-theme", t);
+      }
+    } catch (e) {}
+  </script>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Red+Hat+Display:ital,wght@0,300..900;1,300..900&family=JetBrains+Mono:wght@400..700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <header class="site-header">
-    <div class="container header-inner">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true">EDB</span>
-        <div>
-          <h1 class="brand-title">EthrexDB Benchmarks</h1>
-          <p class="brand-sub">Reproducible Ethereum State Storage Evaluation</p>
-        </div>
-      </div>
-      <nav class="top-nav" aria-label="Primary">
-        <a href="#suite-a">Engine Comparison</a>
-        <a href="#suite-b">Mainnet Replay</a>
-        <a href="#suite-c">Footprint</a>
-        <a href="#suite-d">Live Mainnet</a>
-        <a href="#suite-e">Verification</a>
-        <a href="#reproduce">Reproduce</a>
-        <a class="btn-outline" href="./results.json" download="ethrexdb-benchmark-results.json">Download JSON</a>
-        <button id="theme-toggle" class="btn-ghost" type="button" aria-label="Toggle color theme">Theme</button>
-      </nav>
+    <a class="brand" href="#top" aria-label="ethrexdb home">
+      <svg class="brand-icon" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true">
+        <path d="M16 3.5L27.5 10.2L16 16.9L4.5 10.2L16 3.5Z" fill="var(--x-blue)" />
+        <path
+          d="M4.5 16L16 22.7L27.5 16"
+          fill="none"
+          stroke="var(--x-ok)"
+          stroke-width="2.4"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+        <path
+          d="M4.5 21.8L16 28.5L27.5 21.8"
+          fill="none"
+          stroke="var(--voltage-300)"
+          stroke-width="2.1"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      </svg>
+      <span>ethrexdb</span>
+    </a>
+
+    <nav class="site-nav" aria-label="Primary">
+      <a href="#suite-a">Benchmarks</a>
+      <a href="#suite-b">Mainnet</a>
+      <a href="#suite-c">Footprint</a>
+      <a href="#suite-e">Soundness</a>
+      <a href="#reproduce">Reproduce</a>
+      <a href="https://ethrex.xyz/" target="_blank" rel="noopener">ethrex ↗</a>
+      <a href="https://github.com/lambdaclass/ethrexdb" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+
+    <div class="header-right">
+      <span class="chain-status"><i class="pulse" aria-hidden="true"></i>v6 · pure Rust</span>
+      <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch to light theme">
+        <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+        </svg>
+        <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"></path>
+        </svg>
+      </button>
+      <a class="btn btn-primary btn-sm" href="./results.json" download="ethrexdb-benchmark-results.json">Download JSON</a>
+      <button class="nav-toggle" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="mobile-nav">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <path d="M4 7h16M4 12h16M4 17h16"></path>
+        </svg>
+      </button>
     </div>
+
+    <nav class="mobile-nav" id="mobile-nav" aria-label="Mobile">
+      <a href="#suite-a">Benchmarks</a>
+      <a href="#suite-b">Mainnet</a>
+      <a href="#suite-c">Footprint</a>
+      <a href="#suite-e">Soundness</a>
+      <a href="#reproduce">Reproduce</a>
+      <a href="https://ethrex.xyz/" target="_blank" rel="noopener">ethrex ↗</a>
+      <a href="https://github.com/lambdaclass/ethrexdb" target="_blank" rel="noopener">GitHub ↗</a>
+      <a class="btn btn-primary" href="./results.json" download="ethrexdb-benchmark-results.json">Download JSON</a>
+    </nav>
   </header>
 
-  <main class="container">
+  <main id="top">
+    <!-- Hero -->
     <section class="hero">
-      <div class="hero-copy">
-        <span class="eyebrow" id="hero-commit-badge">EthrexDB v6 · Loading benchmark metadata...</span>
-        <h2>Honest, Reproducible Ethereum State Benchmarks</h2>
-        <p class="lead">
-          Every chart and table on this page is rendered directly from committed raw JSON backed by
-          in-repository evidence. We explicitly separate <strong>authenticated Ethereum MPT state</strong>
-          from <strong>unauthenticated raw key-value engines</strong> and report both where EthrexDB wins
-          and where memory-mapped or LSM raw KV stores hold an edge.
-        </p>
-      </div>
-      <div class="kpi-grid" id="kpi-grid" aria-live="polite"></div>
-    </section>
-
-    <section class="callout callout-honesty" aria-labelledby="honesty-title">
-      <h3 id="honesty-title">Semantic Separation &amp; Honest Tradeoffs</h3>
-      <div class="two-col">
-        <div>
-          <h4>What each engine actually does</h4>
-          <ul>
-            <li>
-              <span class="badge badge-auth">Authenticated MPT</span>
-              <strong>EthrexDB v6</strong> stores flat accounts &amp; storage slots <em>and</em>
-              computes canonical Ethereum Yellow Paper <code>state_root</code> and per-contract
-              <code>storage_root</code> hashes during bulk load and on every durable block commit
-              (self-checked via <code>verify_inline_merkle_v2</code>; independent Yellow Paper trie
-              differential checks live in <code>soundness/</code>).
-            </li>
-            <li>
-              <span class="badge badge-kv">Raw KV Only</span>
-              <strong>RocksDB</strong>, <strong>MDBX</strong> (<code>signet-libmdbx</code>, a fork of
-              <code>reth-libmdbx</code>), and <strong>redb</strong> store flat key-value bytes only —
-              they perform zero MPT hashing and store zero Merkle trie nodes in Suite A.
-            </li>
-          </ul>
-        </div>
-        <div>
-          <h4>Where each architecture wins (computed from raw JSON)</h4>
-          <ul id="tradeoffs-list">
-            <li>Loading verified tradeoff summary from <code>results.json</code>...</li>
-          </ul>
+      <div class="hero-glow" aria-hidden="true"></div>
+      <div class="section-inner hero-inner">
+        <div class="hero-copy">
+          <span class="hero-badge" id="hero-commit-badge">Loading benchmark metadata…</span>
+          <h1>An Ethereum-native database, written in Rust.</h1>
+          <p class="lede">
+            Inline Merkle Patricia Trie, Copy-on-Write 4 KiB pages, resident <code>.lidx</code> / <code>.sflt</code> sidecars, and Linux <code>io_uring</code> <code>O_DIRECT</code> batches. Every metric below is rendered directly from raw benchmark artifacts — keeping authenticated MPT engines clearly separated from raw key-value stores.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="#suite-a">Explore Benchmarks ↓</a>
+            <a class="btn btn-ghost" href="https://github.com/lambdaclass/ethrexdb" target="_blank" rel="noopener">View on GitHub ↗</a>
+          </div>
+          <span class="hint">
+            Powering <a class="link" href="https://ethrex.xyz/" target="_blank" rel="noopener">ethrex.xyz ↗</a> ·
+            <a class="link" href="https://github.com/lambdaclass/ethrexdb/blob/main/benchmarks/README.md" target="_blank" rel="noopener">Benchmark harness ↗</a> ·
+            <a class="link" href="./results.json" target="_blank" rel="noopener">Raw results.json ↗</a>
+          </span>
         </div>
       </div>
     </section>
 
-    <!-- SUITE A -->
-    <section id="suite-a" class="panel">
-      <div class="section-head">
-        <div>
-          <span class="section-tag">Suite A · Controlled Single-Machine Storage Benchmark</span>
-          <h3>EthrexDB v6 vs RocksDB vs MDBX vs redb</h3>
-          <p class="muted" id="suite-a-subtitle">Loading dataset &amp; hardware details...</p>
-        </div>
-        <div class="parity-pill" id="parity-pill">Checking parity...</div>
-      </div>
+    <!-- Dotted 4-KPI Stat Strip (matching ethrex.xyz) -->
+    <section class="stats" id="kpi-grid" aria-label="Headline benchmark metrics"></section>
 
-      <div class="tabs" id="suite-a-tabs" role="tablist" aria-label="Suite A workloads"></div>
-      <div class="workload-desc" id="suite-a-desc"></div>
-
-      <div class="chart-card">
-        <div class="chart-head">
-          <h4 id="suite-a-chart-title">Latency &amp; Throughput</h4>
-          <div class="metric-toggle" id="suite-a-metric-toggle"></div>
-        </div>
-        <div id="suite-a-chart" class="svg-chart-wrap"></div>
-      </div>
-
-      <div class="table-wrap">
-        <table class="data-table" id="suite-a-table">
-          <thead id="suite-a-thead"></thead>
-          <tbody id="suite-a-tbody"></tbody>
-        </table>
-      </div>
-
-      <details class="methodology-details">
-        <summary>Engine configurations &amp; fairness notes (click to expand)</summary>
-        <div id="suite-a-tuning" class="tuning-grid"></div>
-      </details>
-    </section>
-
-    <!-- SUITE B -->
-    <section id="suite-b" class="panel">
-      <div class="section-head">
-        <div>
-          <span class="section-tag">Suite B · Authenticated Real Ethereum Mainnet Replay</span>
-          <h3>128 Real Mainnet Blocks on 496 GiB State (435.64M Accounts, 1.703B Slots)</h3>
-          <p class="muted" id="suite-b-subtitle">
-            Exact paired averages from committed repository CSVs (<code>docs/merkle-drain.csv</code>,
-            <code>release</code> series, 4 alternating pairs, 100 steady blocks after 28-block warmup).
-            All runs compute and verify canonical Mainnet state roots.
+    <!-- Semantic Separation & Honest Tradeoffs -->
+    <section class="band" id="honesty">
+      <div class="section-inner">
+        <div class="band-head">
+          <div class="band-intro">
+            <span class="eyebrow">METHODOLOGY &amp; FAIRNESS</span>
+            <h2 class="mid">Semantic separation &amp; honest tradeoffs</h2>
+          </div>
+          <p class="band-aside">
+            Storage comparisons are only useful when they state what work each engine actually performs and where competitors win.
           </p>
         </div>
-      </div>
 
-      <div class="two-col">
-        <div class="chart-card">
-          <h4>EthrexDB Breakdown: Execution vs Exposed Merkle Drain (ms/block)</h4>
-          <p class="muted small">Lower is better. 4,096 MiB EthrexDB cache budget (<code>docs/merkle-drain.csv</code>, <code>release/single</code>).</p>
-          <div id="suite-b-breakdown-chart" class="svg-chart-wrap"></div>
-        </div>
-        <div class="chart-card">
-          <h4>Paired Mainnet Replay: EthrexDB vs Ethrex RocksDB (ms/block)</h4>
-          <p class="muted small">Exact paired runs from <code>docs/merkle-drain.csv</code> (4 GiB RocksDB on 6t; 12 GiB RocksDB on 16t).</p>
-          <div id="suite-b-vs-rocks-chart" class="svg-chart-wrap"></div>
-        </div>
-      </div>
+        <div class="two-col">
+          <div class="card callout-card">
+            <div class="callout-card-head">
+              <span class="eyebrow">SEMANTIC TIERS</span>
+              <div class="tier-badges">
+                <span class="badge badge-auth">Authenticated MPT</span>
+                <span class="badge badge-kv">Raw KV</span>
+              </div>
+            </div>
+            <h3>What each benchmark measures</h3>
+            <ul class="detail-list">
+              <li>
+                <strong>Authenticated MPT (EthrexDB v6):</strong> Bulk load and durable block commits compute canonical Ethereum Yellow Paper <code>state_root</code> and per-contract <code>storage_root</code> hashes, build <code>.lidx</code> / <code>.sflt</code> sidecars, self-verify inline Merkle invariants, and publish double-sync CoW root headers.
+              </li>
+              <li>
+                <strong>Raw KV (RocksDB 0.24, MDBX, redb 5.0.1):</strong> Store unauthenticated flat key-value pairs with no trie computation or cryptographic root verification. On Ethereum execution clients, flat KV engines pay an additional external MPT layer on top.
+              </li>
+            </ul>
+          </div>
 
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Profile</th>
-              <th>Engine &amp; Cache</th>
-              <th class="num">Steady Mean</th>
-              <th class="num">Exec</th>
-              <th class="num">Merkle Drain</th>
-              <th class="num">p50</th>
-              <th class="num">p95</th>
-              <th class="num">p99</th>
-              <th class="num">Max RSS (GiB)</th>
-            </tr>
-          </thead>
-          <tbody id="suite-b-tbody"></tbody>
-        </table>
+          <div class="card callout-card callout-accent">
+            <div class="callout-card-head">
+              <span class="eyebrow">RAW SUITE A NUMBERS</span>
+              <span class="micro">DYNAMICALLY COMPUTED</span>
+            </div>
+            <h3>Where each engine leads</h3>
+            <ul class="detail-list" id="tradeoffs-list"></ul>
+          </div>
+        </div>
       </div>
-      <p class="muted small" style="margin-top:10px" id="suite-b-footnote"></p>
     </section>
 
-    <!-- SUITE C -->
-    <section id="suite-c" class="panel">
-      <div class="section-head">
-        <div>
-          <span class="section-tag">Suite C · Measured Mainnet Footprint &amp; Memory</span>
-          <h3>Live-State Disk &amp; Peak Process Memory (All Units Normalized to GiB)</h3>
-          <p class="muted">
-            Direct Ethrex measurements from committed repository evidence (<code>README.md</code>,
-            <code>docs/merkle-drain.csv</code>) alongside Suite A's 8.4M-key disk &amp; ingest numbers.
-          </p>
+    <!-- Suite A -->
+    <section class="band" id="suite-a">
+      <div class="section-inner">
+        <div class="band-head">
+          <div class="band-intro">
+            <span class="eyebrow">SUITE A · ENGINE COMPARISON</span>
+            <h2 class="mid">EthrexDB v6 vs RocksDB vs MDBX vs redb</h2>
+            <p class="band-sub" id="suite-a-subtitle">Loading Suite A results…</p>
+          </div>
+          <div class="band-actions">
+            <span class="parity-pill" id="parity-pill">Verifying parity…</span>
+          </div>
         </div>
-      </div>
 
-      <div class="two-col">
-        <div class="chart-card">
-          <h4>Mainnet Live-State Disk Footprint (GiB, 435.64M accts / 1.703B slots)</h4>
-          <p class="muted small">EthrexDB <code>.dat</code> excludes 401 MiB <code>.lidx</code>, optional filter, bytecode, and block history (<code>README.md</code>).</p>
-          <div id="suite-c-disk-chart" class="svg-chart-wrap"></div>
-        </div>
-        <div class="chart-card">
-          <h4>Peak Process RSS During Paired Mainnet Replay (GiB = MiB / 1024)</h4>
-          <p class="muted small">Maximum per-run process RSS from <code>docs/merkle-drain.csv</code> (<code>release</code> series).</p>
-          <div id="suite-c-ram-chart" class="svg-chart-wrap"></div>
-        </div>
-      </div>
+        <div class="tabs" id="suite-a-tabs" role="tablist" aria-label="Suite A workloads"></div>
+        <div class="workload-desc" id="suite-a-desc"></div>
 
-      <div class="snapshot-cards" id="suite-c-cards"></div>
-    </section>
-
-    <!-- SUITE D -->
-    <section id="suite-d" class="panel">
-      <div class="section-head">
-        <div>
-          <span class="section-tag">Suite D · Live Ethereum Mainnet Telemetry</span>
-          <h3>Live Eth PandaOps Labs <code>engine_newPayload</code> Latency</h3>
-          <p class="muted" id="suite-d-status">Fetching live 1-hour Mainnet data from lab.ethpandaops.io...</p>
-        </div>
-        <div class="live-actions">
-          <button id="labs-refresh-btn" class="btn-outline" type="button">Refresh Live Data</button>
-          <a class="btn-ghost" href="https://lab.ethpandaops.io" target="_blank" rel="noopener noreferrer">Open Labs</a>
-        </div>
-      </div>
-
-      <div class="two-col">
-        <div class="chart-card">
+        <div class="card chart-card">
           <div class="chart-head">
-            <h4>SIGMA (6c / 32 GiB · eip7870-block-builder)</h4>
-            <span class="small muted" id="sigma-meta"></span>
+            <h3 id="suite-a-chart-title">Chart</h3>
+            <div class="metric-toggle" id="suite-a-metric-toggle"></div>
           </div>
-          <div id="sigma-chart" class="svg-chart-wrap"></div>
-          <div class="table-wrap compact">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Client</th>
-                  <th class="num">Samples</th>
-                  <th class="num">Mean</th>
-                  <th class="num">p50</th>
-                  <th class="num">p95</th>
-                </tr>
-              </thead>
-              <tbody id="sigma-tbody"></tbody>
-            </table>
+          <div id="suite-a-chart" class="svg-chart-wrap"></div>
+        </div>
+
+        <div class="card table-wrap">
+          <table class="data-table" id="suite-a-table">
+            <thead id="suite-a-thead"></thead>
+            <tbody id="suite-a-tbody"></tbody>
+          </table>
+        </div>
+
+        <details class="card methodology-details">
+          <summary>Engine configurations &amp; fair-tuning disclosures (all 5 engine runs)</summary>
+          <div id="suite-a-tuning" class="tuning-grid"></div>
+        </details>
+      </div>
+    </section>
+
+    <!-- Suite B -->
+    <section class="band" id="suite-b">
+      <div class="section-inner">
+        <div class="band-head">
+          <div class="band-intro">
+            <span class="eyebrow">SUITE B · MAINNET BLOCK REPLAY (496 GiB SNAPSHOT)</span>
+            <h2 class="mid">End-to-end Ethereum block execution &amp; Merkle drain</h2>
+            <p class="band-sub">
+              Paired 4-round alternating Mainnet replay (435.64M accounts, 1.703B storage slots, blocks 26,539,878..=26,540,005; 100 steady blocks after 28-block warmup) directly from <code>docs/merkle-drain.csv</code>.
+            </p>
           </div>
         </div>
 
-        <div class="chart-card">
-          <div class="chart-head">
-            <h4>UTILITY (16c / 64 GiB · eip7870-block-builder)</h4>
-            <span class="small muted" id="utility-meta"></span>
+        <div class="two-col">
+          <div class="card chart-card">
+            <div class="chart-head">
+              <h3>EthrexDB v6: EVM Execution + Merkle Drain</h3>
+              <span class="micro">MS / BLOCK</span>
+            </div>
+            <div id="suite-b-breakdown-chart" class="svg-chart-wrap"></div>
           </div>
-          <div id="utility-chart" class="svg-chart-wrap"></div>
-          <div class="table-wrap compact">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Client</th>
-                  <th class="num">Samples</th>
-                  <th class="num">Mean</th>
-                  <th class="num">p50</th>
-                  <th class="num">p95</th>
-                </tr>
-              </thead>
-              <tbody id="utility-tbody"></tbody>
-            </table>
+          <div class="card chart-card">
+            <div class="chart-head">
+              <h3>Paired Mainnet Replay: EthrexDB vs RocksDB</h3>
+              <span class="micro">STEADY MEAN (MS)</span>
+            </div>
+            <div id="suite-b-vs-rocks-chart" class="svg-chart-wrap"></div>
+          </div>
+        </div>
+
+        <div class="card table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Profile</th>
+                <th>Engine &amp; Cache</th>
+                <th class="num">Steady Mean</th>
+                <th class="num">EVM Exec</th>
+                <th class="num">Merkle Drain</th>
+                <th class="num">p50</th>
+                <th class="num">p95</th>
+                <th class="num">p99</th>
+                <th class="num">Peak RSS</th>
+              </tr>
+            </thead>
+            <tbody id="suite-b-tbody"></tbody>
+          </table>
+        </div>
+        <p class="footnote" id="suite-b-footnote"></p>
+      </div>
+    </section>
+
+    <!-- Suite C -->
+    <section class="band" id="suite-c">
+      <div class="section-inner">
+        <div class="band-head">
+          <div class="band-intro">
+            <span class="eyebrow">SUITE C · FOOTPRINT</span>
+            <h2 class="mid">Mainnet live-state disk &amp; bounded replay RAM</h2>
+            <p class="band-sub">
+              Same 435.64M-account / 1.703B-slot Mainnet snapshot on disk (<code>.dat</code> live state only) plus peak process RSS across all four paired replay profiles.
+            </p>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card chart-card">
+            <div class="chart-head">
+              <h3>Mainnet Live-State Disk Footprint (GiB)</h3>
+              <span class="micro">LOWER IS BETTER</span>
+            </div>
+            <div id="suite-c-disk-chart" class="svg-chart-wrap"></div>
+          </div>
+          <div class="card chart-card">
+            <div class="chart-head">
+              <h3>Mainnet Replay Peak RSS (GiB)</h3>
+              <span class="micro">LOWER IS BETTER</span>
+            </div>
+            <div id="suite-c-ram-chart" class="svg-chart-wrap"></div>
+          </div>
+        </div>
+
+        <div class="snapshot-cards" id="suite-c-cards"></div>
+      </div>
+    </section>
+
+    <!-- Suite D -->
+    <section class="band" id="suite-d">
+      <div class="section-inner">
+        <div class="band-head">
+          <div class="band-intro">
+            <span class="eyebrow">SUITE D · LIVE MAINNET (ETH PANDAOPS LABS)</span>
+            <h2 class="mid">Production <code>engine_newPayload</code> latency on Ethereum Mainnet</h2>
+            <p class="band-sub">
+              Independent third-party telemetry from Eth PandaOps Labs (<code>eip7870-block-builder</code>). Fetched live on page load with automatic verified snapshot fallback.
+            </p>
+          </div>
+          <div class="labs-controls">
+            <div class="labs-status-row">
+              <span class="labs-badge" id="suite-d-badge">
+                <i class="pulse" aria-hidden="true"></i>
+                <span id="suite-d-badge-text">LOADING</span>
+              </span>
+              <button id="labs-refresh-btn" class="copy-btn" type="button">Refresh</button>
+              <a
+                class="copy-btn"
+                href="https://lab.ethpandaops.io/ethereum/execution/payloads"
+                target="_blank"
+                rel="noopener"
+              >lab.ethpandaops.io ↗</a>
+            </div>
+            <p class="labs-meta" id="suite-d-status">Fetching live 1-hour Mainnet telemetry…</p>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card labs-card">
+            <div class="labs-card-head">
+              <h3>SIGMA</h3>
+              <span class="micro" id="sigma-meta">32 GiB RAM · constrained</span>
+            </div>
+            <div id="sigma-chart" class="svg-chart-wrap"></div>
+            <div class="table-wrap compact">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Client</th>
+                    <th class="num">Samples</th>
+                    <th class="num">Mean</th>
+                    <th class="num">p50</th>
+                    <th class="num">p95</th>
+                  </tr>
+                </thead>
+                <tbody id="sigma-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card labs-card">
+            <div class="labs-card-head">
+              <h3>UTILITY</h3>
+              <span class="micro" id="utility-meta">64 GiB RAM · builder</span>
+            </div>
+            <div id="utility-chart" class="svg-chart-wrap"></div>
+            <div class="table-wrap compact">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Client</th>
+                    <th class="num">Samples</th>
+                    <th class="num">Mean</th>
+                    <th class="num">p50</th>
+                    <th class="num">p95</th>
+                  </tr>
+                </thead>
+                <tbody id="utility-tbody"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- SUITE E -->
-    <section id="suite-e" class="panel">
-      <div class="section-head">
-        <div>
-          <span class="section-tag">Suite E · Formal Verification &amp; Soundness</span>
-          <h3>CI-Enforced Proofs, Model Checking &amp; Deterministic Fault Injection</h3>
-          <p class="muted">
-            Every metric below is enforced in GitHub Actions on every PR (<code>.github/workflows/formal-verify.yml</code>).
-          </p>
+    <!-- Suite E -->
+    <section class="band" id="suite-e">
+      <div class="section-inner">
+        <div class="band-head">
+          <div class="band-intro">
+            <span class="eyebrow">SUITE E · SOUNDNESS &amp; FORMAL VERIFICATION</span>
+            <h2 class="mid">Zero-axiom Lean 4 proofs, TLA+ TLC, and deterministic simulation</h2>
+            <p class="band-sub">
+              Every PR enforces formal verification, planted-bug mutation kills, crash-prefix testing, and async swarm VOPR.
+              <a class="link" href="https://github.com/lambdaclass/ethrexdb/blob/main/soundness/verification.md" target="_blank" rel="noopener">Read soundness/verification.md ↗</a>
+            </p>
+          </div>
         </div>
-        <a class="btn-outline" href="https://github.com/lambdaclass/ethrexdb/blob/main/soundness/verification.md" target="_blank" rel="noopener noreferrer">Verification Docs</a>
+        <div class="verification-grid" id="suite-e-grid"></div>
       </div>
-
-      <div class="verification-grid" id="suite-e-grid"></div>
     </section>
 
-    <!-- REPRODUCE -->
-    <section id="reproduce" class="panel">
-      <div class="section-head">
-        <div>
-          <span class="section-tag">100% Reproducible</span>
-          <h3>Hardware, Provenance &amp; Copy-Paste Reproduce Commands</h3>
+    <!-- Reproduce -->
+    <section class="band band-repro" id="reproduce">
+      <div class="section-inner">
+        <div class="band-head">
+          <div class="band-intro">
+            <span class="eyebrow">REPRODUCE</span>
+            <h2 class="mid">Hardware provenance &amp; local reproduction</h2>
+            <p class="band-sub">
+              The isolated comparison harness lives in <code>benchmarks/</code> with its own pinned <code>Cargo.lock</code> so the production <code>ethrexdb</code> crate stays zero-bloat.
+            </p>
+          </div>
         </div>
-        <a class="btn-outline" href="./results.json" download="ethrexdb-benchmark-results.json">Download Raw results.json</a>
-      </div>
 
-      <div class="two-col">
-        <div class="meta-card">
-          <h4>Recorded Run Provenance</h4>
-          <dl class="meta-dl" id="provenance-dl"></dl>
-        </div>
-        <div class="meta-card">
-          <h4>Run Locally From Source</h4>
-          <pre class="code-block"><code id="repro-commands"></code></pre>
+        <div class="two-col">
+          <div class="card meta-card">
+            <span class="eyebrow">RUN PROVENANCE</span>
+            <h3>Hardware &amp; Methodology</h3>
+            <dl id="provenance-dl" class="meta-dl"></dl>
+          </div>
+          <div class="card meta-card">
+            <div class="meta-card-head">
+              <div>
+                <span class="eyebrow">ISOLATED HARNESS</span>
+                <h3>Reproduce Suite A Locally</h3>
+              </div>
+              <button id="repro-copy-btn" class="copy-btn" type="button">copy</button>
+            </div>
+            <pre class="code-block"><code id="repro-commands">Loading commands…</code></pre>
+          </div>
         </div>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
-    <div class="container footer-inner">
-      <span>EthrexDB — MIT OR Apache-2.0 · Built by LambdaClass</span>
-      <span>
-        <a href="https://github.com/lambdaclass/ethrexdb" target="_blank" rel="noopener noreferrer">GitHub</a> ·
-        <a href="https://github.com/lambdaclass/ethrexdb/blob/main/benchmarks/README.md" target="_blank" rel="noopener noreferrer">Benchmark Harness</a> ·
-        <a href="./results.json">Raw JSON</a>
-      </span>
+    <div class="brand-sm">
+      <svg viewBox="0 0 32 32" width="20" height="20" aria-hidden="true">
+        <path d="M16 3.5L27.5 10.2L16 16.9L4.5 10.2L16 3.5Z" fill="var(--x-blue)" />
+        <path d="M4.5 16L16 22.7L27.5 16" fill="none" stroke="var(--x-ok)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+        <path d="M4.5 21.8L16 28.5L27.5 21.8" fill="none" stroke="var(--voltage-300)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+      <span>ethrexdb · MIT / Apache-2.0</span>
     </div>
+    <nav aria-label="Footer">
+      <a href="https://ethrex.xyz/" target="_blank" rel="noopener">ethrex.xyz ↗</a>
+      <a href="https://github.com/lambdaclass/ethrexdb" target="_blank" rel="noopener">GitHub ↗</a>
+      <a href="https://github.com/lambdaclass/ethrexdb/tree/main/benchmarks" target="_blank" rel="noopener">Harness ↗</a>
+      <a href="https://github.com/lambdaclass/ethrexdb/blob/main/soundness/verification.md" target="_blank" rel="noopener">Soundness ↗</a>
+      <a href="./results.json" target="_blank" rel="noopener">results.json</a>
+    </nav>
+    <a class="by" href="https://lambdaclass.com" target="_blank" rel="noopener">
+      <span>Built by LambdaClass ↗</span>
+    </a>
   </footer>
 
   <script src="./app.js" defer></script>

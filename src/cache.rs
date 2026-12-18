@@ -1162,6 +1162,12 @@ static NEXT_CACHE_GEN: AtomicU64 = AtomicU64::new(1);
 /// Conservative per-frame memory overhead (page + Arc + meta + HashMap + queues + ghost key).
 const BYTES_PER_FRAME_BUDGET: usize = PAGE_SIZE + 256;
 
+/// Maximum frame slots scanned per `RwLock::read()` acquisition when collecting hot-page hints.
+/// Each lock hold only copies active slot metadata into a pre-allocated scratch buffer (zero
+/// `HashSet` or bucket reallocations under the shard read lock) so live page admissions stay
+/// responsive during periodic background hint persistence.
+const HOT_HINT_LOCK_CHUNK: usize = 2_048;
+
 impl S3FifoPageCache {
     /// Construct a cache with upper-branch pinning enabled by default.
     pub fn new(cache_bytes: usize) -> Self {
@@ -1796,119 +1802,320 @@ impl S3FifoPageCache {
     /// 3. `main` (S3-FIFO multi-hit leaves, highest frequency first)
     /// 4. `small` (only if total is still below `max_pages`, highest frequency first)
     ///
-    /// Takes only brief per-shard shared read locks so live readers are never blocked, and
-    /// bounds temporary bucket accumulation directly by `max_pages`.
+    /// Scans stable per-shard slot indices in bounded (`<= 2,048`-slot) non-allocating read-lock
+    /// copies into reusable scratch storage, then deduplicates and buckets outside the lock so
+    /// live readers and writers are never stalled and continuously resident pages are never
+    /// skipped by concurrent S3-FIFO/Clock rotations.
     pub fn collect_hot_page_hints(
         &self,
         instance_id: u64,
         max_pages: usize,
     ) -> HotPageHintSnapshot {
+        self.collect_hot_page_hints_inner(
+            instance_id,
+            max_pages,
+            None,
+            || true,
+            HOT_HINT_LOCK_CHUNK,
+        )
+        .unwrap_or_default()
+    }
+
+    /// Cancellable variant of [`Self::collect_hot_page_hints`] that checks `cancel` (before and
+    /// after invoking `on_chunk_yield()`) outside shard read locks between shards, every
+    /// `<= 2,048` frame slots, and during final snapshot assembly.
+    ///
+    /// Returns `None` immediately when `cancel` is set or `on_chunk_yield()` returns `false`.
+    pub fn collect_hot_page_hints_cancellable<F>(
+        &self,
+        instance_id: u64,
+        max_pages: usize,
+        cancel: &AtomicBool,
+        on_chunk_yield: F,
+    ) -> Option<HotPageHintSnapshot>
+    where
+        F: FnMut() -> bool,
+    {
+        self.collect_hot_page_hints_inner(
+            instance_id,
+            max_pages,
+            Some(cancel),
+            on_chunk_yield,
+            HOT_HINT_LOCK_CHUNK,
+        )
+    }
+
+    fn collect_hot_page_hints_inner<F>(
+        &self,
+        instance_id: u64,
+        max_pages: usize,
+        cancel: Option<&AtomicBool>,
+        mut on_chunk_yield: F,
+        chunk_size: usize,
+    ) -> Option<HotPageHintSnapshot>
+    where
+        F: FnMut() -> bool,
+    {
+        #[derive(Clone, Copy)]
+        struct SlotHintSample {
+            page_id: PageId,
+            birth_generation: u64,
+            level: u8,
+            queue: QueueKind,
+            freq: u8,
+        }
+
+        let chunk_size = chunk_size.max(1);
+        let is_cancelled =
+            |cancel: Option<&AtomicBool>| cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        let should_stop = |cancel: Option<&AtomicBool>, on_yield: &mut F| -> bool {
+            if is_cancelled(cancel) {
+                return true;
+            }
+            if !on_yield() {
+                return true;
+            }
+            is_cancelled(cancel)
+        };
+
+        if should_stop(cancel, &mut on_chunk_yield) {
+            return None;
+        }
         if self.shards.is_empty() || max_pages == 0 {
-            return HotPageHintSnapshot::default();
+            return Some(HotPageHintSnapshot::default());
         }
         let mut upper_l2_plus: Vec<(PageId, u64)> = Vec::new();
         let mut upper_l1: Vec<(PageId, u64)> = Vec::new();
         let mut pinned_leaves_by_freq: [Vec<(PageId, u64)>; 4] = Default::default();
         let mut main_by_freq: [Vec<(PageId, u64)>; 4] = Default::default();
         let mut small_by_freq: [Vec<(PageId, u64)>; 4] = Default::default();
+        // Fixed-capacity reusable scratch buffer populated under `shard_lock.read()` so ZERO
+        // HashSet/Vec allocations or rehashing ever occur while holding a shard read lock.
+        let mut chunk_scratch: Vec<SlotHintSample> = Vec::with_capacity(chunk_size);
+        // Per-shard dedup set used ONLY when a shard spans > 1 chunk (so an evicted & re-admitted
+        // page landing in a later slot index cannot appear twice). Keys are strictly disjoint
+        // across shards, so clearing between shards keeps peak RAM <= 1/shard_count of cache.
+        let mut shard_seen: HashSet<(PageId, u64), FastBuildHasher> =
+            HashSet::with_hasher(FastBuildHasher);
 
         for shard_lock in &self.shards {
             if upper_l2_plus.len() >= max_pages {
                 break;
             }
-            let shard = shard_lock.read().unwrap();
-            for &slot in &shard.pinned_upper {
-                let meta = shard.meta[slot];
-                if meta.key.instance_id == instance_id && meta.key.page_id >= 2 {
-                    let entry = (meta.key.page_id, meta.key.birth_generation);
-                    if meta.level >= 2 {
-                        if upper_l2_plus.len() < max_pages {
-                            upper_l2_plus.push(entry);
+            let mut offset = 0usize;
+            let mut multi_chunk = false;
+            loop {
+                if should_stop(cancel, &mut on_chunk_yield) {
+                    return None;
+                }
+                chunk_scratch.clear();
+                let reached_end = {
+                    let shard = shard_lock.read().unwrap();
+                    let len = shard.slot_count;
+                    if offset >= len {
+                        true
+                    } else {
+                        let end = (offset + chunk_size).min(len);
+                        if offset == 0 && end < len {
+                            multi_chunk = true;
                         }
-                    } else if upper_l2_plus.len() + upper_l1.len() < max_pages {
-                        upper_l1.push(entry);
+                        for slot in offset..end {
+                            let meta = shard.meta[slot];
+                            if meta.queue != QueueKind::Free
+                                && meta.key.instance_id == instance_id
+                                && meta.key.page_id >= 2
+                            {
+                                chunk_scratch.push(SlotHintSample {
+                                    page_id: meta.key.page_id,
+                                    birth_generation: meta.key.birth_generation,
+                                    level: meta.level,
+                                    queue: meta.queue,
+                                    freq: shard.freqs[slot].load(Ordering::Relaxed).min(3),
+                                });
+                            }
+                        }
+                        offset = end;
+                        offset >= len
                     }
-                }
-            }
+                };
 
-            let upper_count = upper_l2_plus.len() + upper_l1.len();
-            if upper_count >= max_pages {
-                continue;
-            }
-            let rem_after_upper = max_pages - upper_count;
-            for &slot in &shard.pinned_leaves {
-                let meta = shard.meta[slot];
-                if meta.key.instance_id == instance_id && meta.key.page_id >= 2 {
-                    let f = (shard.freqs[slot].load(Ordering::Relaxed) as usize).min(3);
-                    let higher: usize = pinned_leaves_by_freq[(f + 1)..]
-                        .iter()
-                        .map(Vec::len)
-                        .sum();
-                    if higher + pinned_leaves_by_freq[f].len() < rem_after_upper {
-                        pinned_leaves_by_freq[f]
-                            .push((meta.key.page_id, meta.key.birth_generation));
-                    }
+                if offset == chunk_size && multi_chunk {
+                    shard_seen.clear();
                 }
-            }
 
-            let pinned_leaves_count: usize = pinned_leaves_by_freq.iter().map(Vec::len).sum();
-            let rem_after_pleaves = rem_after_upper.saturating_sub(pinned_leaves_count);
-            if rem_after_pleaves == 0 {
-                continue;
-            }
-            for &slot in &shard.main {
-                let meta = shard.meta[slot];
-                if meta.key.instance_id == instance_id && meta.key.page_id >= 2 {
-                    let f = (shard.freqs[slot].load(Ordering::Relaxed) as usize).min(3);
-                    let higher: usize = main_by_freq[(f + 1)..].iter().map(Vec::len).sum();
-                    if higher + main_by_freq[f].len() < rem_after_pleaves {
-                        main_by_freq[f].push((meta.key.page_id, meta.key.birth_generation));
+                // Bucket & deduplicate strictly OUTSIDE the shard read lock!
+                for sample in &chunk_scratch {
+                    let entry = (sample.page_id, sample.birth_generation);
+                    match sample.queue {
+                        QueueKind::Free => {}
+                        QueueKind::PinnedUpper => {
+                            if sample.level >= 2 {
+                                if upper_l2_plus.len() < max_pages
+                                    && (!multi_chunk || shard_seen.insert(entry))
+                                {
+                                    upper_l2_plus.push(entry);
+                                }
+                            } else if upper_l2_plus.len() + upper_l1.len() < max_pages
+                                && (!multi_chunk || shard_seen.insert(entry))
+                            {
+                                upper_l1.push(entry);
+                            }
+                        }
+                        QueueKind::PinnedLeaf => {
+                            let rem_after_upper =
+                                max_pages.saturating_sub(upper_l2_plus.len() + upper_l1.len());
+                            if rem_after_upper > 0 {
+                                let f = sample.freq as usize;
+                                let higher: usize = pinned_leaves_by_freq[(f + 1)..]
+                                    .iter()
+                                    .map(Vec::len)
+                                    .sum();
+                                if higher + pinned_leaves_by_freq[f].len() < rem_after_upper
+                                    && (!multi_chunk || shard_seen.insert(entry))
+                                {
+                                    pinned_leaves_by_freq[f].push(entry);
+                                }
+                            }
+                        }
+                        QueueKind::Main => {
+                            let rem_after_upper =
+                                max_pages.saturating_sub(upper_l2_plus.len() + upper_l1.len());
+                            let pinned_leaves_count: usize =
+                                pinned_leaves_by_freq.iter().map(Vec::len).sum();
+                            let rem_after_pleaves =
+                                rem_after_upper.saturating_sub(pinned_leaves_count);
+                            if rem_after_pleaves > 0 {
+                                let f = sample.freq as usize;
+                                let higher: usize =
+                                    main_by_freq[(f + 1)..].iter().map(Vec::len).sum();
+                                if higher + main_by_freq[f].len() < rem_after_pleaves
+                                    && (!multi_chunk || shard_seen.insert(entry))
+                                {
+                                    main_by_freq[f].push(entry);
+                                }
+                            }
+                        }
+                        QueueKind::Small => {
+                            let rem_after_upper =
+                                max_pages.saturating_sub(upper_l2_plus.len() + upper_l1.len());
+                            let pinned_leaves_count: usize =
+                                pinned_leaves_by_freq.iter().map(Vec::len).sum();
+                            let main_count: usize = main_by_freq.iter().map(Vec::len).sum();
+                            let rem_after_main = rem_after_upper
+                                .saturating_sub(pinned_leaves_count)
+                                .saturating_sub(main_count);
+                            if rem_after_main > 0 {
+                                let f = sample.freq as usize;
+                                let higher: usize =
+                                    small_by_freq[(f + 1)..].iter().map(Vec::len).sum();
+                                if higher + small_by_freq[f].len() < rem_after_main
+                                    && (!multi_chunk || shard_seen.insert(entry))
+                                {
+                                    small_by_freq[f].push(entry);
+                                }
+                            }
+                        }
                     }
                 }
-            }
 
-            let main_count: usize = main_by_freq.iter().map(Vec::len).sum();
-            let rem_after_main = rem_after_pleaves.saturating_sub(main_count);
-            if rem_after_main == 0 {
-                continue;
-            }
-            for &slot in &shard.small {
-                let meta = shard.meta[slot];
-                if meta.key.instance_id == instance_id && meta.key.page_id >= 2 {
-                    let f = (shard.freqs[slot].load(Ordering::Relaxed) as usize).min(3);
-                    let higher: usize = small_by_freq[(f + 1)..].iter().map(Vec::len).sum();
-                    if higher + small_by_freq[f].len() < rem_after_main {
-                        small_by_freq[f].push((meta.key.page_id, meta.key.birth_generation));
-                    }
+                if reached_end || upper_l2_plus.len() >= max_pages {
+                    break;
                 }
             }
+        }
+
+        if should_stop(cancel, &mut on_chunk_yield) {
+            return None;
         }
 
         let mut remaining = max_pages;
         let mut out = HotPageHintSnapshot::default();
 
-        let take_into =
-            |src: Vec<(PageId, u64)>, dst: &mut Vec<(PageId, u64)>, rem: &mut usize| {
-                if *rem == 0 || src.is_empty() {
-                    return;
+        let mut take_buckets = |buckets: Vec<Vec<(PageId, u64)>>,
+                                dst: &mut Vec<(PageId, u64)>,
+                                rem: &mut usize|
+         -> bool {
+            if *rem == 0 {
+                return true;
+            }
+            let total_avail: usize = buckets.iter().map(Vec::len).sum();
+            let target_len = total_avail.min(*rem);
+            if target_len == 0 {
+                return true;
+            }
+            // Fast O(1) ownership transfer when a single non-empty bucket covers the whole tier.
+            let non_empty_count = buckets.iter().filter(|b| !b.is_empty()).count();
+            if non_empty_count == 1 {
+                let only = buckets
+                    .into_iter()
+                    .find(|b| !b.is_empty())
+                    .expect("counted one non-empty bucket");
+                if only.len() <= *rem {
+                    *rem -= only.len();
+                    *dst = only;
+                    return true;
+                }
+                dst.reserve_exact(target_len);
+                for chunk in only[..target_len].chunks(chunk_size) {
+                    if should_stop(cancel, &mut on_chunk_yield) {
+                        return false;
+                    }
+                    dst.extend_from_slice(chunk);
+                }
+                *rem -= target_len;
+                return true;
+            }
+            // Preallocate exact final capacity so chunked copies never trigger mid-loop
+            // full-vector reallocations.
+            dst.reserve_exact(target_len);
+            for src in buckets {
+                if *rem == 0 {
+                    break;
+                }
+                if src.is_empty() {
+                    continue;
                 }
                 let take = src.len().min(*rem);
-                dst.extend_from_slice(&src[..take]);
+                for chunk in src[..take].chunks(chunk_size) {
+                    if should_stop(cancel, &mut on_chunk_yield) {
+                        return false;
+                    }
+                    dst.extend_from_slice(chunk);
+                }
                 *rem -= take;
-            };
+            }
+            true
+        };
 
-        take_into(upper_l2_plus, &mut out.pinned_upper, &mut remaining);
-        take_into(upper_l1, &mut out.pinned_upper, &mut remaining);
-        for bucket in pinned_leaves_by_freq.into_iter().rev() {
-            take_into(bucket, &mut out.pinned_leaves, &mut remaining);
+        if !take_buckets(
+            vec![upper_l2_plus, upper_l1],
+            &mut out.pinned_upper,
+            &mut remaining,
+        ) {
+            return None;
         }
-        for bucket in main_by_freq.into_iter().rev() {
-            take_into(bucket, &mut out.main, &mut remaining);
+        if !take_buckets(
+            pinned_leaves_by_freq.into_iter().rev().collect(),
+            &mut out.pinned_leaves,
+            &mut remaining,
+        ) {
+            return None;
         }
-        for bucket in small_by_freq.into_iter().rev() {
-            take_into(bucket, &mut out.small, &mut remaining);
+        if !take_buckets(
+            main_by_freq.into_iter().rev().collect(),
+            &mut out.main,
+            &mut remaining,
+        ) {
+            return None;
         }
-        out
+        if !take_buckets(
+            small_by_freq.into_iter().rev().collect(),
+            &mut out.small,
+            &mut remaining,
+        ) {
+            return None;
+        }
+        Some(out)
     }
 
     /// Globally unique cache generation token that advances on every construction and [`Self::clear`]
@@ -2065,6 +2272,249 @@ mod tests {
         assert_eq!(admitted, fresh.capacity_frames() - 1);
         assert!(fresh.contains(live_key), "warming must never evict live pages");
         assert_eq!(fresh.stats().evictions, 0);
+    }
+
+    #[test]
+    fn collect_hot_page_hints_chunked_dedup_and_cancellation() {
+        // 1. Single-shard cache (15 frames) forces true same-shard multi-chunk continuation
+        //    with `chunk_size = 2` (8 chunks inside shard 0!) and proves continuously resident
+        //    high-priority pages are NEVER skipped even under concurrent S3-FIFO/Clock rotations!
+        let single_shard_cache =
+            S3FifoPageCache::with_options(15 * BYTES_PER_FRAME_BUDGET, true);
+        assert_eq!(single_shard_cache.shards.len(), 1);
+        let page = Arc::new(AlignedPage::zeroed());
+
+        // Populate 2 upper L2, 1 upper L1, 2 pinned leaves, 8 main leaves, and 2 small leaves
+        // inside shard 0.
+        for pid in 2u64..4 {
+            single_shard_cache.insert_arc(
+                CacheKey {
+                    instance_id: 1,
+                    page_id: pid,
+                    birth_generation: 0,
+                },
+                Arc::clone(&page),
+                2,
+            );
+        }
+        single_shard_cache.insert_arc(
+            CacheKey {
+                instance_id: 1,
+                page_id: 4,
+                birth_generation: 0,
+            },
+            Arc::clone(&page),
+            1,
+        );
+        for pid in 5u64..7 {
+            single_shard_cache.insert_arc_pinned_leaf(
+                CacheKey {
+                    instance_id: 1,
+                    page_id: pid,
+                    birth_generation: 1,
+                },
+                Arc::clone(&page),
+            );
+        }
+        let mut main_keys = Vec::new();
+        for pid in 10u64..18 {
+            let k = CacheKey {
+                instance_id: 1,
+                page_id: pid,
+                birth_generation: 2,
+            };
+            assert!(single_shard_cache.insert_arc_warmed(k, Arc::clone(&page), 0, false, true));
+            // Bump freq on pid 17 to 3 so it must always be preserved in main!
+            if pid == 17 {
+                for _ in 0..4 {
+                    assert!(single_shard_cache.get_with(k, |_| ()).is_some());
+                }
+            }
+            main_keys.push(k);
+        }
+        for pid in 20u64..22 {
+            let k = CacheKey {
+                instance_id: 1,
+                page_id: pid,
+                birth_generation: 2,
+            };
+            single_shard_cache.insert_arc(k, Arc::clone(&page), 0);
+            // Bump freq on every small entry so the next eviction promotes small -> main and
+            // triggers a real Clock rotation inside `main`!
+            assert!(single_shard_cache.get_with(k, |_| ()).is_some());
+        }
+        // Give the front of `main` freq >= 1 so `evict_main` actually rotates `main`!
+        let main_front_before = *single_shard_cache.shards[0]
+            .read()
+            .unwrap()
+            .main
+            .front()
+            .expect("non-empty main queue");
+        let main_front_key = single_shard_cache.shards[0].read().unwrap().meta[main_front_before].key;
+        assert!(single_shard_cache.get_with(main_front_key, |_| ()).is_some());
+
+        let unchunked = single_shard_cache.collect_hot_page_hints(1, 64);
+        let cancel = AtomicBool::new(false);
+        let mut yields = 0usize;
+        let mut main_rotated = false;
+        let chunked = single_shard_cache
+            .collect_hot_page_hints_inner(
+                1,
+                64,
+                Some(&cancel),
+                || {
+                    yields += 1;
+                    // Trigger an eviction + real `main` Clock rotation mid-shard on chunk #2!
+                    // Continuously resident freq-3 page (pid=17) must NEVER be skipped!
+                    if yields == 3 {
+                        for extra_pid in 99u64..103 {
+                            let evict_trigger = CacheKey {
+                                instance_id: 1,
+                                page_id: extra_pid,
+                                birth_generation: 9,
+                            };
+                            single_shard_cache.insert_arc(evict_trigger, Arc::clone(&page), 0);
+                        }
+                        let shard = single_shard_cache.shards[0].read().unwrap();
+                        let main_front_after = *shard
+                            .main
+                            .front()
+                            .expect("non-empty main queue after rotation");
+                        // True Clock rotation: `main_front_before` moved off the front while
+                        // remaining resident inside `main` with its frequency decremented to 0!
+                        main_rotated = main_front_after != main_front_before
+                            && shard.main.contains(&main_front_before)
+                            && shard.freqs[main_front_before].load(Ordering::Relaxed) == 0;
+                        drop(shard);
+                        let _ = single_shard_cache.get_with(main_keys[7], |_| ());
+                    }
+                    true
+                },
+                2,
+            )
+            .expect("multi-chunk same-shard scan must succeed");
+        assert!(
+            main_rotated,
+            "expected mid-shard insertions to rotate `main` queue"
+        );
+        assert!(
+            yields >= 8,
+            "expected >= 8 yields across single-shard chunks, got {yields}"
+        );
+        assert_eq!(chunked.pinned_upper, unchunked.pinned_upper);
+        assert_eq!(chunked.pinned_leaves, unchunked.pinned_leaves);
+        assert!(
+            chunked.main.contains(&(17, 2)),
+            "continuously resident freq-3 page must NEVER be skipped by mid-shard rotation"
+        );
+        let mut uniq_single: HashSet<(PageId, u64), FastBuildHasher> =
+            HashSet::with_hasher(FastBuildHasher);
+        for entry in chunked
+            .pinned_upper
+            .iter()
+            .chain(chunked.pinned_leaves.iter())
+            .chain(chunked.main.iter())
+            .chain(chunked.small.iter())
+        {
+            assert!(uniq_single.insert(*entry), "duplicate entry {entry:?}");
+        }
+
+        // Mid-shard cancellation stops INSIDE shard 0 (before reaching chunk 8)!
+        let mut mid_shard_calls = 0usize;
+        assert!(
+            single_shard_cache
+                .collect_hot_page_hints_inner(
+                    1,
+                    64,
+                    Some(&cancel),
+                    || {
+                        mid_shard_calls += 1;
+                        mid_shard_calls < 3
+                    },
+                    2,
+                )
+                .is_none()
+        );
+        assert_eq!(mid_shard_calls, 3);
+
+        // Pre-set cancel returns None immediately with 0 yields.
+        let pre_cancel = AtomicBool::new(true);
+        let mut pre_yields = 0usize;
+        assert!(
+            single_shard_cache
+                .collect_hot_page_hints_cancellable(1, 64, &pre_cancel, || {
+                    pre_yields += 1;
+                    true
+                })
+                .is_none()
+        );
+        assert_eq!(pre_yields, 0);
+
+        // Cancellation set DURING on_chunk_yield (even when returning true!) is observed immediately!
+        let during_cancel = AtomicBool::new(false);
+        let mut during_calls = 0usize;
+        assert!(
+            single_shard_cache
+                .collect_hot_page_hints_inner(
+                    1,
+                    64,
+                    Some(&during_cancel),
+                    || {
+                        during_calls += 1;
+                        if during_calls == 2 {
+                            during_cancel.store(true, Ordering::Release);
+                        }
+                        true
+                    },
+                    2,
+                )
+                .is_none()
+        );
+        assert_eq!(during_calls, 2);
+
+        // 2. Concurrent multi-thread mutation stress across multi-chunk single shard produces
+        //    zero panics and zero duplicate `(page_id, birth_generation)` pairs!
+        let stress_cache = Arc::new(single_shard_cache);
+        let stop = Arc::new(AtomicBool::new(false));
+        let w_cache = Arc::clone(&stress_cache);
+        let w_stop = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            let p = Arc::new(AlignedPage::zeroed());
+            let mut birth_gen = 3u64;
+            while !w_stop.load(Ordering::Relaxed) {
+                for pid in 10u64..40 {
+                    let k = CacheKey {
+                        instance_id: 1,
+                        page_id: pid,
+                        birth_generation: birth_gen % 4,
+                    };
+                    w_cache.insert_arc(k, Arc::clone(&p), 0);
+                    let _ = w_cache.get_with(k, |_| ());
+                }
+                birth_gen = birth_gen.wrapping_add(1);
+            }
+        });
+        for _ in 0..16 {
+            let snap = stress_cache
+                .collect_hot_page_hints_inner(1, 64, Some(&cancel), || true, 2)
+                .expect("concurrent chunked scan must succeed");
+            let mut uniq: HashSet<(PageId, u64), FastBuildHasher> =
+                HashSet::with_hasher(FastBuildHasher);
+            for entry in snap
+                .pinned_upper
+                .iter()
+                .chain(snap.pinned_leaves.iter())
+                .chain(snap.main.iter())
+                .chain(snap.small.iter())
+            {
+                assert!(
+                    uniq.insert(*entry),
+                    "chunked scan must never emit duplicate hint {entry:?}"
+                );
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
     }
 
     #[test]

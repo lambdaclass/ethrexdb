@@ -92,7 +92,7 @@
   function clientColor(client) {
     const c = String(client || "").toLowerCase();
     if (c === "ethrex") return "var(--edb-direct)";
-    if (c === "nethermind") return "var(--accent)";
+    if (c === "nethermind") return "var(--x-blue)";
     if (c === "reth") return "var(--mdbx-bar)";
     if (c === "besu") return "var(--rocks-bar)";
     if (c === "erigon") return "var(--redb-bar)";
@@ -120,8 +120,8 @@
     const valueW = opts.valueWidth || 140;
     const barMaxW = Math.max(120, width - labelW - valueW - 24);
     const rowH = 34;
-    const topPad = 10;
-    const height = topPad + items.length * rowH + 14;
+    const topPad = 8;
+    const height = topPad + items.length * rowH + 10;
     const maxVal = Math.max(
       ...items.map((d) => Math.max(0, Number(d.value) || 0)),
       1e-9
@@ -142,11 +142,12 @@
         svgEl(
           "text",
           {
-            x: labelW - 10,
+            x: labelW - 12,
             y: y + 18,
             "text-anchor": "end",
-            fill: "var(--text)",
-            "font-size": "11.5",
+            fill: item.highlight ? "var(--x-strong)" : "var(--fg-2)",
+            "font-family": "var(--font-body)",
+            "font-size": "12",
             "font-weight": item.highlight ? "700" : "500",
           },
           item.label
@@ -156,24 +157,22 @@
       svg.appendChild(
         svgEl("rect", {
           x: labelW,
-          y: y + 5,
+          y: y + 6,
           width: barMaxW,
-          height: 18,
-          rx: 5,
-          fill: "var(--surface)",
-          stroke: "var(--border)",
-          "stroke-width": "1",
+          height: 16,
+          rx: 3,
+          fill: "var(--x-track)",
         })
       );
 
       svg.appendChild(
         svgEl("rect", {
           x: labelW,
-          y: y + 5,
+          y: y + 6,
           width: barW.toFixed(1),
-          height: 18,
-          rx: 5,
-          fill: item.color || "var(--accent)",
+          height: 16,
+          rx: 3,
+          fill: item.color || "var(--x-blue)",
           opacity: item.highlight ? "1" : "0.86",
         })
       );
@@ -184,9 +183,10 @@
           {
             x: labelW + barMaxW + 10,
             y: y + 18,
-            fill: "var(--text)",
+            fill: item.highlight ? "var(--x-strong)" : "var(--fg-2)",
+            "font-family": "var(--font-mono)",
             "font-size": "11.5",
-            "font-weight": "700",
+            "font-weight": item.highlight ? "700" : "500",
           },
           item.valueText
         )
@@ -200,11 +200,11 @@
     clear(container);
     const width = 560;
     const labelW = 158;
-    const valueW = 88;
+    const valueW = 92;
     const barMaxW = width - labelW - valueW - 18;
     const rowH = 38;
-    const topPad = 26;
-    const height = topPad + rows.length * rowH + 14;
+    const topPad = 28;
+    const height = topPad + rows.length * rowH + 10;
     const maxVal = Math.max(...rows.map((r) => r.total_ms), 1);
 
     const svg = svgEl("svg", {
@@ -214,7 +214,7 @@
     });
 
     const legend = [
-      { label: "EVM Exec", color: "var(--accent)", x: labelW },
+      { label: "EVM Exec", color: "var(--x-blue)", x: labelW },
       { label: "Merkle Drain", color: "var(--edb-direct)", x: labelW + 96 },
       { label: "Store / Overhead", color: "var(--kv-bar)", x: labelW + 204 },
     ];
@@ -225,7 +225,13 @@
       svg.appendChild(
         svgEl(
           "text",
-          { x: lg.x + 15, y: 15, fill: "var(--muted)", "font-size": "11" },
+          {
+            x: lg.x + 15,
+            y: 15,
+            fill: "var(--fg-3)",
+            "font-family": "var(--font-mono)",
+            "font-size": "10.5",
+          },
           lg.label
         )
       );
@@ -245,8 +251,9 @@
             x: labelW - 10,
             y: y + 18,
             "text-anchor": "end",
-            fill: "var(--text)",
-            "font-size": "11.5",
+            fill: "var(--fg-1)",
+            "font-family": "var(--font-body)",
+            "font-size": "12",
             "font-weight": "600",
           },
           r.label
@@ -256,12 +263,11 @@
       svg.appendChild(
         svgEl("rect", {
           x: labelW,
-          y: y + 5,
+          y: y + 6,
           width: barMaxW,
-          height: 18,
-          rx: 4,
-          fill: "var(--surface)",
-          stroke: "var(--border)",
+          height: 16,
+          rx: 3,
+          fill: "var(--x-track)",
         })
       );
 
@@ -269,20 +275,20 @@
       svg.appendChild(
         svgEl("rect", {
           x: cx.toFixed(1),
-          y: y + 5,
+          y: y + 6,
           width: execW.toFixed(1),
-          height: 18,
-          rx: 3,
-          fill: "var(--accent)",
+          height: 16,
+          rx: 2,
+          fill: "var(--x-blue)",
         })
       );
       cx += execW;
       svg.appendChild(
         svgEl("rect", {
           x: cx.toFixed(1),
-          y: y + 5,
+          y: y + 6,
           width: drainW.toFixed(1),
-          height: 18,
+          height: 16,
           fill: "var(--edb-direct)",
         })
       );
@@ -291,9 +297,9 @@
         svg.appendChild(
           svgEl("rect", {
             x: cx.toFixed(1),
-            y: y + 5,
+            y: y + 6,
             width: remW.toFixed(1),
-            height: 18,
+            height: 16,
             fill: "var(--kv-bar)",
           })
         );
@@ -305,7 +311,8 @@
           {
             x: labelW + barMaxW + 8,
             y: y + 18,
-            fill: "var(--text)",
+            fill: "var(--x-strong)",
+            "font-family": "var(--font-mono)",
             "font-size": "11.5",
             "font-weight": "700",
           },
@@ -321,11 +328,11 @@
     clear(container);
     const width = 560;
     const labelW = 132;
-    const valueW = 132;
+    const valueW = 136;
     const barMaxW = width - labelW - valueW - 18;
     const groupH = 48;
-    const topPad = 26;
-    const height = topPad + pairs.length * groupH + 10;
+    const topPad = 28;
+    const height = topPad + pairs.length * groupH + 8;
     const maxVal = Math.max(
       ...pairs.flatMap((p) => [p.ethrexdb_ms, p.rocksdb_ms]),
       1
@@ -341,13 +348,33 @@
       svgEl("rect", { x: labelW, y: 6, width: 10, height: 10, rx: 2, fill: "var(--edb-direct)" })
     );
     svg.appendChild(
-      svgEl("text", { x: labelW + 15, y: 15, fill: "var(--muted)", "font-size": "11" }, "EthrexDB (4 GiB)")
+      svgEl(
+        "text",
+        {
+          x: labelW + 15,
+          y: 15,
+          fill: "var(--fg-3)",
+          "font-family": "var(--font-mono)",
+          "font-size": "10.5",
+        },
+        "EthrexDB (4 GiB)"
+      )
     );
     svg.appendChild(
-      svgEl("rect", { x: labelW + 135, y: 6, width: 10, height: 10, rx: 2, fill: "var(--rocks-bar)" })
+      svgEl("rect", { x: labelW + 140, y: 6, width: 10, height: 10, rx: 2, fill: "var(--rocks-bar)" })
     );
     svg.appendChild(
-      svgEl("text", { x: labelW + 150, y: 15, fill: "var(--muted)", "font-size": "11" }, "RocksDB (4–12 GiB)")
+      svgEl(
+        "text",
+        {
+          x: labelW + 155,
+          y: 15,
+          fill: "var(--fg-3)",
+          "font-family": "var(--font-mono)",
+          "font-size": "10.5",
+        },
+        "RocksDB (4–12 GiB)"
+      )
     );
 
     pairs.forEach((p, idx) => {
@@ -362,8 +389,9 @@
             x: labelW - 10,
             y: y + 22,
             "text-anchor": "end",
-            fill: "var(--text)",
-            "font-size": "11.5",
+            fill: "var(--fg-1)",
+            "font-family": "var(--font-body)",
+            "font-size": "12",
             "font-weight": "600",
           },
           p.label
@@ -376,7 +404,7 @@
           y: y + 4,
           width: wEdb.toFixed(1),
           height: 14,
-          rx: 3,
+          rx: 2,
           fill: "var(--edb-direct)",
         })
       );
@@ -386,7 +414,8 @@
           {
             x: labelW + wEdb + 6,
             y: y + 15,
-            fill: "var(--text)",
+            fill: "var(--x-strong)",
+            "font-family": "var(--font-mono)",
             "font-size": "11",
             "font-weight": "700",
           },
@@ -400,15 +429,21 @@
           y: y + 22,
           width: wRdb.toFixed(1),
           height: 14,
-          rx: 3,
+          rx: 2,
           fill: "var(--rocks-bar)",
-          opacity: "0.85",
+          opacity: "0.86",
         })
       );
       svg.appendChild(
         svgEl(
           "text",
-          { x: labelW + wRdb + 6, y: y + 33, fill: "var(--muted)", "font-size": "11" },
+          {
+            x: labelW + wRdb + 6,
+            y: y + 33,
+            fill: "var(--fg-3)",
+            "font-family": "var(--font-mono)",
+            "font-size": "11",
+          },
           fmtFloat(p.rocksdb_ms, 2) + " ms (" + p.rocksdb_cache + ")"
         )
       );
@@ -547,18 +582,80 @@
 
   function initTheme() {
     const root = document.documentElement;
-    const saved = safeStorageGet("edb-bench-theme");
+    const saved = safeStorageGet("ethrexdb-theme");
     if (saved === "light" || saved === "dark") {
       root.setAttribute("data-theme", saved);
     }
     const btn = document.getElementById("theme-toggle");
+    const syncLabel = () => {
+      if (!btn) return;
+      const isLight = root.getAttribute("data-theme") === "light";
+      btn.setAttribute("aria-label", isLight ? "Switch to dark theme" : "Switch to light theme");
+    };
+    syncLabel();
     if (btn) {
       btn.addEventListener("click", () => {
-        const cur = root.getAttribute("data-theme") === "light" ? "dark" : "light";
-        root.setAttribute("data-theme", cur);
-        safeStorageSet("edb-bench-theme", cur);
+        const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
+        root.setAttribute("data-theme", next);
+        safeStorageSet("ethrexdb-theme", next);
+        syncLabel();
       });
     }
+  }
+
+  function initMobileNav() {
+    const toggle = document.querySelector(".nav-toggle");
+    const drawer = document.getElementById("mobile-nav");
+    if (!toggle || !drawer) return;
+
+    const closeNav = () => {
+      drawer.classList.remove("open");
+      toggle.setAttribute("aria-expanded", "false");
+      toggle.setAttribute("aria-label", "Open menu");
+    };
+
+    toggle.addEventListener("click", () => {
+      const open = drawer.classList.toggle("open");
+      toggle.setAttribute("aria-expanded", String(open));
+      toggle.setAttribute("aria-label", open ? "Close menu" : "Open menu");
+    });
+
+    drawer.querySelectorAll("a").forEach((a) => a.addEventListener("click", closeNav));
+
+    document.addEventListener("click", (e) => {
+      if (drawer.classList.contains("open") && !e.target.closest(".site-header")) {
+        closeNav();
+      }
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && drawer.classList.contains("open")) {
+        closeNav();
+        toggle.focus();
+      }
+    });
+  }
+
+  function initCopyButtons() {
+    const copyBtn = document.getElementById("repro-copy-btn");
+    const codeEl = document.getElementById("repro-commands");
+    if (!copyBtn || !codeEl) return;
+
+    copyBtn.addEventListener("click", () => {
+      const text = codeEl.textContent || "";
+      if (!text || !navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+        return;
+      }
+      navigator.clipboard.writeText(text).then(
+        () => {
+          copyBtn.textContent = "copied";
+          setTimeout(() => {
+            copyBtn.textContent = "copy";
+          }, 1600);
+        },
+        () => {}
+      );
+    });
   }
 
   function renderHeroAndHonesty(data) {
@@ -568,89 +665,98 @@
     const se = data.suite_e;
 
     document.getElementById("hero-commit-badge").textContent =
-      "EthrexDB v6 (" +
+      "ETHREXDB V6 (" +
       sa.ethrexdb_commit +
       ") · " +
       sa.hardware.cpu_model +
       " · " +
       fmtInt(sa.dataset.num_slots) +
-      " Slots & 496 GiB Mainnet";
+      " SLOTS & 496 GiB MAINNET";
 
     const byId = Object.fromEntries(sa.engines.map((e) => [e.metadata.id, e]));
     const edbDir = byId["ethrexdb-v6-direct"];
     const edbBuf = byId["ethrexdb-v6-buffered"];
     const rdb = byId["rocksdb"];
     const mdbx = byId["mdbx"];
-    const redb = byId["redb"];
 
-    const warm16 = sb.ethrexdb_profiles.find((p) => p.id === "ccd16");
+    const diskReductionPct =
+      (1 - sc.ethrexdb_live_state_gib / sc.rocksdb_live_state_gib) * 100;
+    const rssValues = sb.ethrexdb_profiles.map((p) => p.max_rss_gib);
+    const minRss = Math.min(...rssValues);
+    const maxRss = Math.max(...rssValues);
+
+    const batchDirOps = edbDir.reads.cold_batch_storage.ops_per_sec;
+    const batchVsRocks = batchDirOps / rdb.reads.cold_batch_storage.ops_per_sec;
+    const batchVsMdbx = batchDirOps / mdbx.reads.cold_batch_storage.ops_per_sec;
+
+    const coldMissOps = edbDir.reads.cold_missing_storage.ops_per_sec;
+    const warmMissOps = edbBuf.reads.warm_missing_storage.ops_per_sec;
+
+    const voprItem = se.matrix.find((m) => String(m.title).toLowerCase().includes("vopr"));
+    const voprMatch = voprItem ? String(voprItem.stat).match(/\d+/) : null;
+    const voprHeadline = voprMatch ? voprMatch[0] + "/" + voprMatch[0] : (voprItem ? voprItem.stat : fmtInt(se.tlc_generated_states));
+    const mutItem = se.matrix.find((m) => String(m.title).toLowerCase().includes("mutation"));
+    const mutLabel = mutItem ? mutItem.stat : "0 violations";
 
     const kpis = [
       {
-        label: "Mainnet 16t Warm (Paired CSV)",
-        value: fmtFloat(warm16.steady_ms, 2) + " ms",
-        note:
-          "496 GiB state · exec " +
-          fmtFloat(warm16.exec_ms, 2) +
-          " ms · drain " +
-          fmtFloat(warm16.drain_ms, 2) +
-          " ms · " +
-          fmtFloat(warm16.max_rss_gib, 2) +
+        eyebrow: "LIVE MAINNET STATE",
+        big: fmtFloat(sc.ethrexdb_live_state_gib, 0) + " GiB",
+        label: "Live-state .dat footprint",
+        detail:
+          "−" +
+          fmtFloat(diskReductionPct, 1) +
+          "% vs RocksDB (" +
+          fmtFloat(sc.rocksdb_live_state_gib, 1) +
+          " GiB) · " +
+          fmtFloat(minRss, 2) +
+          "–" +
+          fmtFloat(maxRss, 2) +
           " GiB RSS",
       },
       {
-        label: "Mainnet Live-State Disk",
-        value: fmtFloat(sc.ethrexdb_live_state_gib, 2) + " GiB",
-        note:
-          "−68.5% vs Ethrex RocksDB (" +
-          fmtFloat(sc.rocksdb_live_state_gib, 2) +
-          " GiB) · live .dat only",
-      },
-      {
-        label: "Cold " + sa.config.batch_size + "-Key Batch (io_uring)",
-        value: fmtInt(edbDir.reads.cold_batch_storage.ops_per_sec) + " ops/s",
-        note:
-          fmtFloat(
-            edbDir.reads.cold_batch_storage.ops_per_sec / rdb.reads.cold_batch_storage.ops_per_sec,
-            1
-          ) +
+        eyebrow: "COLD NVME " + sa.config.batch_size + "-KEY BATCH",
+        big: fmtInt(Math.round(batchDirOps / 1000)) + "k",
+        label: "keys/s via io_uring O_DIRECT",
+        detail:
+          fmtFloat(batchVsRocks, 1) +
           "× RocksDB · " +
-          fmtFloat(
-            edbDir.reads.cold_batch_storage.ops_per_sec / redb.reads.cold_batch_storage.ops_per_sec,
-            1
-          ) +
-          "× redb (" +
+          fmtFloat(batchVsMdbx, 1) +
+          "× MDBX · " +
           fmtFloat(edbDir.reads.cold_batch_storage.p50_batch_ms, 2) +
-          " ms/batch p50)",
+          " ms p50",
       },
       {
-        label: "Cold Missing Slot (.sflt)",
-        value: fmtFloat(edbDir.reads.cold_missing_storage.p50_us, 2) + " µs p50",
-        note:
-          fmtInt(edbDir.reads.cold_missing_storage.ops_per_sec) +
-          " ops/s vs RocksDB " +
-          fmtInt(rdb.reads.cold_missing_storage.ops_per_sec) +
-          " · MDBX " +
-          fmtInt(mdbx.reads.cold_missing_storage.ops_per_sec),
+        eyebrow: "EMPTY-SLOT RAM MISSES",
+        big: fmtFloat(coldMissOps / 1e6, 1) + "M–" + fmtFloat(warmMissOps / 1e6, 1) + "M/s",
+        label: ".sflt Ribbon filter lookups",
+        detail:
+          fmtFloat(edbDir.reads.cold_missing_storage.p50_us, 2) +
+          " µs p50 · zero-I/O negative slot proofs",
       },
       {
-        label: "CI Formal Verification",
-        value: fmtInt(se.tlc_generated_states) + " TLC states",
-        note: "Lean 4.32.1 CoW proof · 13 planted-bug kills · 340-run VOPR",
+        eyebrow: "FORMAL SOUNDNESS",
+        big: voprHeadline,
+        label: "VOPR + Lean 4 + TLA+",
+        detail:
+          fmtInt(se.tlc_generated_states) +
+          " TLC states · 0 axioms · " +
+          mutLabel,
       },
     ];
 
     const grid = document.getElementById("kpi-grid");
     clear(grid);
     for (const k of kpis) {
-      const card = el("div", { class: "kpi-card" });
-      card.appendChild(el("div", { class: "kpi-label" }, k.label));
-      card.appendChild(el("div", { class: "kpi-value" }, k.value));
-      card.appendChild(el("div", { class: "kpi-note" }, k.note));
+      const card = el("div", { class: "stat" });
+      card.appendChild(el("span", { class: "eyebrow" }, k.eyebrow));
+      card.appendChild(el("div", { class: "big" }, k.big));
+      card.appendChild(el("div", { class: "label" }, k.label));
+      card.appendChild(el("div", { class: "detail" }, k.detail));
       grid.appendChild(card);
     }
 
-    // Dynamically computed tradeoffs from Suite A raw numbers
+    // Dynamically computed tradeoffs from Suite A & Suite C raw numbers
     const bestWarmOs = [...sa.engines].sort(
       (a, b) => b.reads.os_uniform_storage.ops_per_sec - a.reads.os_uniform_storage.ops_per_sec
     )[0];
@@ -664,51 +770,65 @@
     const list = document.getElementById("tradeoffs-list");
     clear(list);
     const items = [
-      "Where EthrexDB v6 leads: Cold NVMe " +
-        sa.config.batch_size +
-        "-key batches (" +
-        fmtInt(edbDir.reads.cold_batch_storage.ops_per_sec) +
-        " ops/s, " +
-        fmtFloat(
-          edbDir.reads.cold_batch_storage.ops_per_sec / rdb.reads.cold_batch_storage.ops_per_sec,
-          1
-        ) +
-        "× RocksDB batched_multi_get_cf), cold non-existent misses via .sflt Ribbon (" +
-        fmtInt(edbDir.reads.cold_missing_storage.ops_per_sec) +
-        " ops/s vs MDBX " +
-        fmtInt(mdbx.reads.cold_missing_storage.ops_per_sec) +
-        " ops/s), parallel authenticated bulk load (" +
-        fmtFloat(edbBuf.load.total_load_ms / 1000, 2) +
-        " s including MPT state_root + sidecars), and real Mainnet live-state disk (148.29 GiB vs 470.11 GiB RocksDB).",
-      "Where " +
-        bestWarmOs.metadata.display_name +
-        " leads: Pure unauthenticated warm/OS-cached reads (" +
-        fmtInt(bestWarmZipf.reads.warm_zipf_storage.ops_per_sec) +
-        " ops/s Zipfian SLOAD on " +
-        bestWarmZipf.metadata.display_name +
-        "; " +
-        fmtInt(bestWarmOs.reads.os_uniform_storage.ops_per_sec) +
-        " ops/s OS-cached uniform vs EthrexDB buffered " +
-        fmtInt(edbBuf.reads.os_uniform_storage.ops_per_sec) +
-        " ops/s) because mmap dereferences virtual memory directly — at the cost of higher RSS (" +
-        fmtFloat(bestWarmOs.reads.os_uniform_storage.peak_rss_mib, 1) +
-        " MiB vs " +
-        fmtFloat(edbBuf.reads.os_uniform_storage.peak_rss_mib, 1) +
-        " MiB) and no built-in MPT.",
-      "Where " +
-        bestWrite.metadata.display_name +
-        " leads: Unauthenticated durable raw-KV single-block commits (" +
-        fmtFloat(bestWrite.writes.mean_block_ms, 2) +
-        " ms/block, " +
-        fmtFloat(bestWrite.writes.write_amplification, 2) +
-        "× OS write amp via sequential WAL append) vs CoW/B-tree page rewrites and EthrexDB's full Ethereum MPT state_root recomputation (" +
-        fmtFloat(edbDir.writes.mean_block_ms, 2) +
-        " ms/block, " +
-        fmtFloat(edbDir.writes.write_amplification, 2) +
-        "× WA).",
+      {
+        lead: "Where EthrexDB v6 leads: ",
+        body:
+          "Cold NVMe " +
+          sa.config.batch_size +
+          "-key batches (" +
+          fmtInt(batchDirOps) +
+          " keys/s, " +
+          fmtFloat(batchVsRocks, 1) +
+          "× RocksDB batched_multi_get_cf, " +
+          fmtFloat(batchVsMdbx, 1) +
+          "× MDBX), cold non-existent misses via .sflt Ribbon (" +
+          fmtInt(coldMissOps) +
+          " ops/s vs MDBX " +
+          fmtInt(mdbx.reads.cold_missing_storage.ops_per_sec) +
+          " ops/s), parallel authenticated bulk load (" +
+          fmtFloat(edbBuf.load.total_load_ms / 1000, 2) +
+          " s incl. MPT state_root + sidecars), and Mainnet live-state disk (" +
+          fmtFloat(sc.ethrexdb_live_state_gib, 2) +
+          " GiB vs " +
+          fmtFloat(sc.rocksdb_live_state_gib, 2) +
+          " GiB RocksDB).",
+      },
+      {
+        lead: "Where " + bestWarmOs.metadata.display_name + " leads: ",
+        body:
+          "Pure unauthenticated warm/OS-cached reads (" +
+          fmtInt(bestWarmZipf.reads.warm_zipf_storage.ops_per_sec) +
+          " ops/s Zipfian SLOAD on " +
+          bestWarmZipf.metadata.display_name +
+          "; " +
+          fmtInt(bestWarmOs.reads.os_uniform_storage.ops_per_sec) +
+          " ops/s OS-cached uniform vs EthrexDB buffered " +
+          fmtInt(edbBuf.reads.os_uniform_storage.ops_per_sec) +
+          " ops/s) because mmap dereferences virtual memory directly — at the cost of higher RSS (" +
+          fmtFloat(bestWarmOs.reads.os_uniform_storage.peak_rss_mib, 1) +
+          " MiB vs " +
+          fmtFloat(edbBuf.reads.os_uniform_storage.peak_rss_mib, 1) +
+          " MiB) and no built-in MPT.",
+      },
+      {
+        lead: "Where " + bestWrite.metadata.display_name + " leads: ",
+        body:
+          "Unauthenticated durable raw-KV single-block commits (" +
+          fmtFloat(bestWrite.writes.mean_block_ms, 2) +
+          " ms/block, " +
+          fmtFloat(bestWrite.writes.write_amplification, 2) +
+          "× OS write amp via sequential WAL append) vs CoW/B-tree page rewrites and EthrexDB's full Ethereum MPT state_root recomputation (" +
+          fmtFloat(edbDir.writes.mean_block_ms, 2) +
+          " ms/block, " +
+          fmtFloat(edbDir.writes.write_amplification, 2) +
+          "× WA).",
+      },
     ];
-    for (const text of items) {
-      list.appendChild(el("li", null, text));
+    for (const item of items) {
+      const li = el("li");
+      li.appendChild(el("strong", null, item.lead));
+      li.appendChild(document.createTextNode(item.body));
+      list.appendChild(li);
     }
   }
 
@@ -720,12 +840,11 @@
       fmtInt(sa.dataset.num_slots) +
       " storage slots (" +
       fmtMiB(sa.dataset.logical_total_bytes) +
-      " logical KV, > 6× the 128 MiB L3 cache) · " +
+      " logical KV, > 6× L3 cache) · " +
       sa.config.warm_cache_mib +
       " MiB warm / " +
       sa.config.cold_cache_mib +
-      " MiB cold data cache · " +
-      "Shared pre-sorted fixture · Process-isolated VmHWM & /proc/self/io write amplification.";
+      " MiB cold data cache · Shared pre-sorted fixture · Process-isolated VmHWM & /proc/self/io write amplification.";
 
     const pill = document.getElementById("parity-pill");
     pill.textContent = sa.parity_verified
@@ -771,27 +890,27 @@
       let metricChoices = [];
       if (activeWorkload.kind === "read") {
         metricChoices = [
-          { key: "ops_per_sec", label: "Throughput (ops/s, higher = better)" },
-          { key: "p50_us", label: "p50 Latency (µs, lower = better)" },
-          { key: "p99_us", label: "p99 Latency (µs, lower = better)" },
+          { key: "ops_per_sec", label: "Throughput (ops/s)" },
+          { key: "p50_us", label: "p50 (µs)" },
+          { key: "p99_us", label: "p99 (µs)" },
         ];
       } else if (activeWorkload.kind === "batch") {
         metricChoices = [
-          { key: "ops_per_sec", label: "Throughput (keys/s, higher = better)" },
-          { key: "p50_batch_ms", label: "Batch p50 (ms/batch, lower = better)" },
-          { key: "p99_batch_ms", label: "Batch p99 (ms/batch, lower = better)" },
+          { key: "ops_per_sec", label: "Throughput (keys/s)" },
+          { key: "p50_batch_ms", label: "Batch p50 (ms)" },
+          { key: "p99_batch_ms", label: "Batch p99 (ms)" },
         ];
       } else if (activeWorkload.kind === "load") {
         metricChoices = [
-          { key: "total_load_ms", label: "Total Load Time (ms, lower = better)" },
-          { key: "disk_alloc_mib", label: "Allocated Disk (MiB, lower = better)" },
-          { key: "write_amplification", label: "OS Write Amp (×, lower = better)" },
+          { key: "total_load_ms", label: "Total Load (s)" },
+          { key: "disk_alloc_mib", label: "Allocated Disk (MiB)" },
+          { key: "write_amplification", label: "OS Write Amp (×)" },
         ];
       } else {
         metricChoices = [
-          { key: "mean_block_ms", label: "Mean Block Commit (ms, lower = better)" },
-          { key: "p99_block_ms", label: "p99 Block Commit (ms, lower = better)" },
-          { key: "write_amplification", label: "OS Write Amp (×, lower = better)" },
+          { key: "mean_block_ms", label: "Mean Commit (ms)" },
+          { key: "p99_block_ms", label: "p99 Commit (ms)" },
+          { key: "write_amplification", label: "OS Write Amp (×)" },
         ];
       }
 
@@ -1036,9 +1155,11 @@
     for (const eng of sa.engines) {
       const card = el("div", { class: "tuning-card" });
       card.appendChild(el("h5", null, eng.metadata.display_name));
-      card.appendChild(makeTierBadge(eng.metadata.semantic_tier));
-      card.appendChild(el("p", { class: "muted small", style: "margin-top:6px" }, eng.metadata.storage_model));
-      card.appendChild(el("p", { class: "small", style: "margin:6px 0 0" }, eng.metadata.tuning_notes));
+      const badgeRow = el("div");
+      badgeRow.appendChild(makeTierBadge(eng.metadata.semantic_tier));
+      card.appendChild(badgeRow);
+      card.appendChild(el("p", { class: "muted small" }, eng.metadata.storage_model));
+      card.appendChild(el("p", { class: "small" }, eng.metadata.tuning_notes));
       tuningWrap.appendChild(card);
     }
 
@@ -1124,10 +1245,10 @@
     const cards = document.getElementById("suite-c-cards");
     clear(cards);
     for (const c of dynamicHighlights) {
-      const box = el("div", { class: "snapshot-card" });
+      const box = el("div", { class: "card snapshot-card" });
       box.appendChild(el("h4", null, c.title));
-      box.appendChild(el("div", { class: "kpi-value" }, c.value));
-      box.appendChild(el("p", { class: "muted small", style: "margin-top:6px" }, c.detail));
+      box.appendChild(el("div", { class: "snapshot-val" }, c.value));
+      box.appendChild(el("p", null, c.detail));
       cards.appendChild(box);
     }
   }
@@ -1163,6 +1284,19 @@
     }
   }
 
+  function setLabsBadge(mode, label) {
+    const badge = document.getElementById("suite-d-badge");
+    const text = document.getElementById("suite-d-badge-text");
+    if (!badge || !text) return;
+    badge.classList.remove("is-live", "is-fallback");
+    if (mode === "live") {
+      badge.classList.add("is-live");
+    } else if (mode === "fallback") {
+      badge.classList.add("is-fallback");
+    }
+    text.textContent = label;
+  }
+
   function computePercentile(sorted, p) {
     if (!sorted.length) return 0;
     const idx = Math.min(
@@ -1184,7 +1318,8 @@
     labsActiveController = ctrl;
 
     const statusEl = document.getElementById("suite-d-status");
-    statusEl.textContent = "Fetching live 1-hour Mainnet telemetry from lab.ethpandaops.io...";
+    statusEl.textContent = "Fetching live 1-hour Mainnet telemetry from lab.ethpandaops.io…";
+    setLabsBadge("loading", "LOADING");
 
     const timer = setTimeout(() => ctrl.abort(), 12000);
     try {
@@ -1268,6 +1403,7 @@
       }
 
       const partial = sigma.length === 0 || utility.length === 0;
+      setLabsBadge("live", partial ? "LIVE (PARTIAL)" : "LIVE");
       statusEl.textContent = partial
         ? "Partial live response from lab.ethpandaops.io (" +
           nowUtc +
@@ -1285,6 +1421,7 @@
         fallback.clusters.utility,
         "Snapshot · " + fallback.captured_at_utc
       );
+      setLabsBadge("fallback", "SNAPSHOT");
       statusEl.textContent =
         "Showing verified snapshot captured " +
         fallback.captured_at_utc +
@@ -1300,13 +1437,16 @@
   function renderSuiteE(se) {
     const grid = document.getElementById("suite-e-grid");
     clear(grid);
-    for (const item of se.matrix) {
-      const card = el("div", { class: "verify-card" });
+    se.matrix.forEach((item, idx) => {
+      const card = el("div", { class: "card verify-card" });
+      const head = el("div", { class: "verify-head" });
+      head.appendChild(el("span", { class: "eyebrow" }, String(idx + 1).padStart(2, "0")));
+      head.appendChild(el("span", { class: "verify-tag" }, item.stat));
+      card.appendChild(head);
       card.appendChild(el("h4", null, item.title));
-      card.appendChild(el("div", { class: "verify-stat" }, item.stat));
-      card.appendChild(el("p", { class: "muted small" }, item.detail));
+      card.appendChild(el("p", null, item.detail));
       grid.appendChild(card);
-    }
+    });
   }
 
   function renderProvenance(data) {
@@ -1375,6 +1515,8 @@
 
   async function boot() {
     initTheme();
+    initMobileNav();
+    initCopyButtons();
     const resp = await fetch("./results.json", { cache: "no-store" });
     if (!resp.ok) {
       throw new Error("Failed to load results.json: HTTP " + resp.status);

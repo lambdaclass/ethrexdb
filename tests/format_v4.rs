@@ -112,6 +112,7 @@ fn format_v4_root_page_and_compact_wire_tag5_roundtrip_and_rejections() {
             }
         }
     });
+    let children = ethrexdb::merkle_v2::SplitChildren16::from_array(children);
     let child_heap_bytes = SubtreeSummary::compute_children_heap_bytes(&children);
     let s16 = SubtreeSummary::SplitBranch16 {
         branch_path: parent_path,

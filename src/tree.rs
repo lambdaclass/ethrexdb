@@ -3679,15 +3679,28 @@ fn eval_lidx_key_group<const PREFETCH_ONLY: bool, F>(
     F: FnMut(usize, Result<Option<&[u8]>, TreeError>),
 {
     if PREFETCH_ONLY {
-        let first = view.key_at(0);
-        let last = view.key_at(view.len() - 1);
-        for &(_, pos) in group {
+        if group.len() == 1 {
+            let pos = group[0].1;
             let k = &keys[pos];
-            if first <= *k && *k <= last {
+            if view.cmp_key_at(0, k) != std::cmp::Ordering::Greater
+                && view.cmp_key_at(view.len() - 1, k) != std::cmp::Ordering::Less
+            {
                 *lidx_hits += 1;
             } else {
                 fallback_positions.push(pos);
                 *lidx_fallbacks += 1;
+            }
+        } else {
+            let first = view.key_at(0);
+            let last = view.key_at(view.len() - 1);
+            for &(_, pos) in group {
+                let k = &keys[pos];
+                if first <= *k && *k <= last {
+                    *lidx_hits += 1;
+                } else {
+                    fallback_positions.push(pos);
+                    *lidx_fallbacks += 1;
+                }
             }
         }
         return;
@@ -8581,12 +8594,19 @@ where
     if !is_valid_lidx_leaf_view(view, expected_ref, snapshot_gen, 2) {
         return false;
     }
+    if !ACCOUNT_ONLY {
+        if view.cmp_key_at(0, &lo) == std::cmp::Ordering::Less
+            && view.cmp_key_at(view.len() - 1, &hi) == std::cmp::Ordering::Greater
+        {
+            on_leaf(view);
+            return true;
+        }
+        return false;
+    }
     let first = view.key_at(0);
     let last = view.key_at(view.len() - 1);
     if first < lo && hi < last {
-        if !ACCOUNT_ONLY
-            || crate::page::interval_can_contain_flat_account(Some(&first), Some(&last))
-        {
+        if crate::page::interval_can_contain_flat_account(Some(&first), Some(&last)) {
             on_leaf(view);
         }
         return true;
@@ -10676,15 +10696,28 @@ pub(crate) fn probe_keys_hybrid_lidx_slice(
                     }
                     return;
                 }
-                let first = view.key_at(0);
-                let last = view.key_at(view.len() - 1);
-                for item in group {
-                    if first <= item.2 && item.2 <= last {
+                if group.len() == 1 {
+                    let item = &group[0];
+                    if view.cmp_key_at(0, &item.2) != std::cmp::Ordering::Greater
+                        && view.cmp_key_at(view.len() - 1, &item.2) != std::cmp::Ordering::Less
+                    {
                         resolved.push((item.1, Some(expected_ref)));
                         hits += 1;
                     } else {
                         fallback_positions.push(item.1);
                         fallbacks += 1;
+                    }
+                } else {
+                    let first = view.key_at(0);
+                    let last = view.key_at(view.len() - 1);
+                    for item in group {
+                        if first <= item.2 && item.2 <= last {
+                            resolved.push((item.1, Some(expected_ref)));
+                            hits += 1;
+                        } else {
+                            fallback_positions.push(item.1);
+                            fallbacks += 1;
+                        }
                     }
                 }
             });
@@ -11375,16 +11408,30 @@ pub(crate) fn probe_keys_leaves_lidx(
                     }
                     return;
                 }
-                let first = view.key_at(0);
-                let last = view.key_at(view.len() - 1);
-                for &(_, pos) in group {
+                if group.len() == 1 {
+                    let pos = group[0].1;
                     let k = &keys[pos];
-                    if first <= *k && *k <= last {
+                    if view.cmp_key_at(0, k) != std::cmp::Ordering::Greater
+                        && view.cmp_key_at(view.len() - 1, k) != std::cmp::Ordering::Less
+                    {
                         out_leaves[pos] = Some(expected_ref);
                         hits += 1;
                     } else {
                         fallback_positions.push(pos);
                         fallbacks += 1;
+                    }
+                } else {
+                    let first = view.key_at(0);
+                    let last = view.key_at(view.len() - 1);
+                    for &(_, pos) in group {
+                        let k = &keys[pos];
+                        if first <= *k && *k <= last {
+                            out_leaves[pos] = Some(expected_ref);
+                            hits += 1;
+                        } else {
+                            fallback_positions.push(pos);
+                            fallbacks += 1;
+                        }
                     }
                 }
             });

@@ -2,8 +2,8 @@
 //! All pieces belong to the same pinned parent. No worker waits on another worker.
 
 use super::{
-    AccountHash, AnchorDeltaVec, CompactAnchorPrefix, NibblePath, PrefetchedStorageAnchors,
-    SpeculativeStorageChildEntry, SubtreeSummary, U256,
+    AccountHash, AnchorDeltaVec, CompactAnchorPrefix, InlineChild, NibblePath,
+    PrefetchedStorageAnchors, SpeculativeStorageChildEntry, SplitChildren16, SubtreeSummary, U256,
 };
 
 type Mutation = (NibblePath, Option<U256>);
@@ -12,7 +12,7 @@ type Mutation = (NibblePath, Option<U256>);
 pub(super) struct SplitBranch {
     pub parent: usize,
     pub prefix: NibblePath,
-    pub children: Box<[SubtreeSummary; 16]>,
+    pub children: SplitChildren16,
 }
 
 pub(super) struct StorageChild {
@@ -31,15 +31,17 @@ impl StorageChild {
         acct: AccountHash,
         generation: u64,
         depth: usize,
-        child: &SubtreeSummary,
+        parent_children: &SplitChildren16,
+        nib: usize,
         mutations: &[Mutation],
     ) -> Self {
+        let child = &parent_children[nib];
         Self {
             parent,
             acct,
             generation,
             prefix: mutations[0].0.slice(0, depth),
-            known: (!child.is_split()).then(|| child.clone()),
+            known: (!child.is_split()).then(|| parent_children.get_summary(nib)),
             colocated: child.is_colocated_split(),
             mutations: mutations.to_vec(),
         }
@@ -66,10 +68,10 @@ pub(super) struct StoragePlan<'a> {
 impl<'a> StoragePlan<'a> {
     fn interior(
         &self,
-        child: &SubtreeSummary,
+        child: &InlineChild,
         path: &NibblePath,
         depth: usize,
-    ) -> Option<&'a [SubtreeSummary; 16]> {
+    ) -> Option<&'a SplitChildren16> {
         if !child.is_split() || child.is_colocated_split() {
             return None;
         }
@@ -81,7 +83,7 @@ impl<'a> StoragePlan<'a> {
         branch.inline_children()
     }
 
-    pub fn d3(&self, child: &SubtreeSummary, sub: &[Mutation]) -> Option<&'a [SubtreeSummary; 16]> {
+    pub fn d3(&self, child: &InlineChild, sub: &[Mutation]) -> Option<&'a SplitChildren16> {
         if sub.len() < self.threshold || sub.first()?.0.get(2) == sub.last()?.0.get(2) {
             return None;
         }
@@ -92,10 +94,10 @@ impl<'a> StoragePlan<'a> {
     /// may still fan out one level deeper if writes concentrate under it.
     pub fn d2(
         &self,
-        child: &SubtreeSummary,
+        child: &InlineChild,
         sub: &[Mutation],
         can_reuse: bool,
-    ) -> Option<&'a [SubtreeSummary; 16]> {
+    ) -> Option<&'a SplitChildren16> {
         if sub.len() < 8 && !(can_reuse && sub.len() >= 2) {
             return None;
         }
@@ -116,7 +118,7 @@ impl<'a> StoragePlan<'a> {
         &self,
         prior: &SpeculativeStorageChildEntry,
         sub: &[Mutation],
-        children: &mut [SubtreeSummary; 16],
+        children: &mut SplitChildren16,
         anchors: &mut AnchorDeltaVec,
     ) -> u16 {
         if prior.expected_gen != self.generation {
@@ -133,7 +135,8 @@ impl<'a> StoragePlan<'a> {
             old = &old[start..];
             let len = old.partition_point(|(key, _)| key.get(1) == nib);
             if old[..len] == *group {
-                children[nib as usize] = previous[nib as usize].clone();
+                let n = nib as usize;
+                children.set_slot(n, previous.get_summary(n));
                 mask |= 1 << nib;
             }
             old = &old[len..];

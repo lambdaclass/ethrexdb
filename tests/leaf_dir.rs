@@ -1753,7 +1753,7 @@ fn m58_w3_coloc_deep_anchor_cache_wipe_reorg_and_checkpoint_isolation() {
         ethrexdb::merkle_v2::SubtreeSummary::SplitBranch16 {
             branch_path: ethrexdb::key::CompactPath::empty(),
             branch_ref: ethrexdb::merkle_v2::MptChildRef::Hash(H256([tag; 32])),
-            children: Arc::new(kids),
+            children: Arc::new(ethrexdb::merkle_v2::SplitChildren16::from_array(kids)),
             child_heap_bytes: 0,
         }
     };

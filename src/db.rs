@@ -63,13 +63,14 @@ use crate::leaf_dir::{
 };
 use crate::merkle_v2::{
     ADAPTIVE_STATE_SPLIT_THRESHOLD, ADAPTIVE_STORAGE_SPLIT_THRESHOLD, AccountProofV2,
-    DEFAULT_STATE_ANCHOR_DEPTH, MAX_ADAPTIVE_DEPTH, SmallRlp, StorageBucketAuth, StorageProofV2,
-    SubtreeSummary, V2DeepAnchorStats, V2StateAnchorCache, V6_STATE_MAX_ADAPTIVE_DEPTH,
-    V6_STATE_SPLIT_THRESHOLD, V6_STORAGE_MAX_ADAPTIVE_DEPTH, V6_STORAGE_SPLIT_THRESHOLD,
-    bucket_index_from_path, build_mpt_proof_from_sorted_flat,
+    DEFAULT_STATE_ANCHOR_DEPTH, InlineChild, MAX_ADAPTIVE_DEPTH, SmallRlp, SplitChildren16,
+    StorageBucketAuth, StorageProofV2, SubtreeSummary, V2DeepAnchorStats, V2StateAnchorCache,
+    V6_STATE_MAX_ADAPTIVE_DEPTH, V6_STATE_SPLIT_THRESHOLD, V6_STORAGE_MAX_ADAPTIVE_DEPTH,
+    V6_STORAGE_SPLIT_THRESHOLD, bucket_index_from_path, build_mpt_proof_from_sorted_flat,
     build_mpt_proof_with_level3_and_split_chain, build_mpt_proof_with_split_chain,
     combine_auth_with_dirty_children, combine_bucket_summaries_to_root, combine_children,
-    combine_children_v6_colocated, combine_state_auth_with_dirty_children,
+    combine_children_v6_colocated, combine_split_children16, combine_split_children16_batch,
+    combine_split_children16_v6_colocated, combine_state_auth_with_dirty_children,
     compute_root_from_sorted_slots, compute_state_bucket_auth, compute_storage_bucket_auth,
     compute_summary_from_sorted_accounts, compute_summary_from_sorted_slots,
     prefix_from_bucket_index,
@@ -286,10 +287,27 @@ pub struct WarmStats {
     pub stopped_early: bool,
 }
 
+/// Outcome returned by [`Database::save_hot_page_hints_cancellable`] and
+/// [`Database::save_hot_page_hints_with_yield`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveHintsOutcome {
+    /// Atomically persisted `n` hot-page hints (`0` when `max_pages == 0` or the cache has
+    /// no resident pages, leaving any existing hints file unmodified).
+    Saved(usize),
+    /// Stopped cooperatively because `cancel` was set, database shutdown began, an authoritative
+    /// [`Database::save_hot_page_hints`] superseded this periodic save, another saver was already
+    /// in final atomic publication, or the yield callback returned `false`. Any existing hints
+    /// file at `path` is untouched and any temporary file created by this call has been removed.
+    Cancelled,
+}
+
 const HOT_PAGES_MAGIC: [u8; 8] = *b"EDBHOT01";
 const HOT_PAGES_VERSION: u32 = 1;
 const HOT_PAGES_HEADER_LEN: usize = 72;
 const HOT_PAGES_ENTRY_LEN: usize = 16;
+/// Chunk size (`4,096` entries = `64 KiB`) for cooperative cancellation/yield checks during
+/// hot-page hint CRC32C hashing and temp-file writes.
+const HOT_PAGES_CHUNK_ENTRIES: usize = 4_096;
 /// Hard safety cap on hint entries per sidecar (`8M` entries = `128 MiB` file, covering `32+ GiB`
 /// page caches while bounding sidecar load allocation).
 pub const MAX_HOT_PAGES_HINT_ENTRIES: usize = 8 * 1024 * 1024;
@@ -2023,6 +2041,13 @@ struct DbInner {
     storage_filter: ArcSwap<Option<Arc<StorageSlotFilter>>>,
     // Serialize sidecar writers only. Checkpoints never acquire this mutex.
     storage_filter_save: Mutex<()>,
+    // Serialize final atomic publication of hot-page hint sidecars only (NEVER held across
+    // cache scans, temp-file writes, or user `on_yield()` callbacks).
+    hot_pages_save: Mutex<()>,
+    // Monotonic epoch bumped whenever an authoritative non-cancellable `save_hot_page_hints`
+    // begins, invalidating any older in-flight periodic cancellable save so it can never
+    // overwrite a newer graceful-shutdown snapshot.
+    hot_pages_epoch: AtomicU64,
     /// Milestone 18 #4: Bounded `~48 KiB` heavy-hitter table tracking contracts suffering the most
     /// empty (`0`) durable `SLOAD` misses for Dynamic L3-Resident (`40–64 MiB`) Top-K Ribbon builds!
     empty_sload_tracker: Arc<EmptySloadTracker>,
@@ -3753,6 +3778,8 @@ impl Database {
             warm_streak_state: AtomicU64::new(0),
             storage_filter: ArcSwap::from_pointee(None),
             storage_filter_save: Mutex::new(()),
+            hot_pages_save: Mutex::new(()),
+            hot_pages_epoch: AtomicU64::new(0),
             empty_sload_tracker: Arc::new(EmptySloadTracker::new()),
             jump_table: ArcSwap::from_pointee((initial_jump, None)),
             merkle_jump_table: ArcSwap::from_pointee((initial_merkle_jump, None)),
@@ -3946,7 +3973,19 @@ impl Database {
                 .wait(coord)
                 .unwrap_or_else(|e| e.into_inner());
         }
+        drop(coord);
 
+        // Drain any in-flight hot-page hint final publication (which only holds `hot_pages_save`
+        // across validate + renameat/linkat + dir fsync and NEVER across user callbacks). Since
+        // `tip_index_closed` is already `true`, no periodic cancellable save can publish after
+        // this barrier returns.
+        drop(self.inner.hot_pages_save.lock());
+
+        let mut coord = self
+            .inner
+            .coord_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let terminal_err = if let Some(ref err) = coord.last_error {
             Some(clone_db_err(err))
         } else if coord.tainted || worker_panicked {
@@ -10359,7 +10398,89 @@ impl Database {
     /// unavailable). Returns `Ok(0)` without modifying any existing file if the cache has no
     /// resident pages or `max_pages == 0`.
     pub fn save_hot_page_hints(&self, path: &Path, max_pages: usize) -> Result<usize> {
-        use std::io::{BufWriter, Write};
+        match self.save_hot_page_hints_inner(path, max_pages, None, || true)? {
+            SaveHintsOutcome::Saved(n) => Ok(n),
+            SaveHintsOutcome::Cancelled => unreachable!("non-cancellable save cannot cancel"),
+        }
+    }
+
+    /// Cancellable variant of [`Self::save_hot_page_hints`] for periodic background checkpointing
+    /// (e.g. every ~15 min for `SIGKILL` resilience). Checks `cancel` and database shutdown
+    /// cooperatively across bounded shard-snapshot chunks, CRC32C hashing, `64 KiB` temp-file
+    /// writes, and immediately before atomic publication (`renameat`/`linkat`).
+    ///
+    /// When cancelled, cleans up any temporary file before returning `Ok(SaveHintsOutcome::Cancelled)`
+    /// and leaves any previously published hints file at `path` intact.
+    pub fn save_hot_page_hints_cancellable(
+        &self,
+        path: &Path,
+        max_pages: usize,
+        cancel: &AtomicBool,
+    ) -> Result<SaveHintsOutcome> {
+        self.save_hot_page_hints_with_yield(path, max_pages, cancel, || true)
+    }
+
+    /// Variant of [`Self::save_hot_page_hints_cancellable`] invoking `on_yield()` cooperatively
+    /// outside cache locks between bounded shard-snapshot chunks, CRC chunks, and `64 KiB` write
+    /// chunks so periodic saves can pause during foreground `engine_newPayload` execution
+    /// (returning `true` to continue or `false` to cancel cleanly).
+    pub fn save_hot_page_hints_with_yield<F>(
+        &self,
+        path: &Path,
+        max_pages: usize,
+        cancel: &AtomicBool,
+        on_yield: F,
+    ) -> Result<SaveHintsOutcome>
+    where
+        F: FnMut() -> bool,
+    {
+        self.save_hot_page_hints_inner(path, max_pages, Some(cancel), on_yield)
+    }
+
+    fn save_hot_page_hints_inner<F>(
+        &self,
+        path: &Path,
+        max_pages: usize,
+        cancel: Option<&AtomicBool>,
+        mut on_yield: F,
+    ) -> Result<SaveHintsOutcome>
+    where
+        F: FnMut() -> bool,
+    {
+        use std::io::Write;
+        use std::sync::TryLockError;
+
+        // Authoritative non-cancellable saves advance `hot_pages_epoch` immediately so any
+        // older in-flight periodic save cancels and can NEVER overwrite a newer graceful save.
+        let observed_epoch = if cancel.is_some() {
+            Some(self.inner.hot_pages_epoch.load(Ordering::Acquire))
+        } else {
+            self.inner.hot_pages_epoch.fetch_add(1, Ordering::AcqRel);
+            None
+        };
+
+        let is_cancelled = || -> bool {
+            let Some(c) = cancel else {
+                return false;
+            };
+            c.load(Ordering::Acquire)
+                || self.inner.tip_index_closed.load(Ordering::Acquire)
+                || observed_epoch
+                    .is_some_and(|e| self.inner.hot_pages_epoch.load(Ordering::Acquire) != e)
+        };
+        let should_stop = |on_yield: &mut F| -> bool {
+            if is_cancelled() {
+                return true;
+            }
+            if !on_yield() {
+                return true;
+            }
+            is_cancelled()
+        };
+
+        if should_stop(&mut on_yield) {
+            return Ok(SaveHintsOutcome::Cancelled);
+        }
 
         let file_name = path.file_name().ok_or_else(|| {
             DbError::Io(IoError::Os(std::io::Error::new(
@@ -10373,6 +10494,11 @@ impl Database {
             .unwrap_or_else(|| Path::new("."));
 
         #[cfg(unix)]
+        let live_file_id = self.inner.store.backing_file_id();
+        #[cfg(not(unix))]
+        let backing_path = self.inner.store.backing_path().map(Path::to_path_buf);
+
+        #[cfg(unix)]
         let (dir_fd, initial_existed) = {
             use rustix::fs::{Mode, OFlags, open};
             let fd = open(
@@ -10381,16 +10507,12 @@ impl Database {
                 Mode::empty(),
             )
             .map_err(|e| DbError::Io(IoError::from(std::io::Error::from(e))))?;
-            let existed = validate_hot_pages_target_in_dir(
-                &fd,
-                file_name,
-                self.inner.store.backing_file_id(),
-            )
-            .map_err(|e| DbError::Io(IoError::from(e)))?;
+            let existed = validate_hot_pages_target_in_dir(&fd, file_name, live_file_id)
+                .map_err(|e| DbError::Io(IoError::from(e)))?;
             (fd, existed)
         };
         #[cfg(not(unix))]
-        if path_aliases_backing_db(path, self.inner.store.backing_path()) {
+        if path_aliases_backing_db(path, backing_path.as_deref()) {
             return Err(DbError::Io(IoError::Os(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "hot-pages hint path aliases backing database file",
@@ -10399,15 +10521,27 @@ impl Database {
 
         let clamped_max = max_pages.min(MAX_HOT_PAGES_HINT_ENTRIES);
         if clamped_max == 0 || self.inner.cache.capacity_frames() == 0 {
-            return Ok(0);
+            return Ok(SaveHintsOutcome::Saved(0));
         }
-        let hints = self
-            .inner
-            .cache
-            .collect_hot_page_hints(self.inner.store.instance_id(), clamped_max);
+
+        let hints = if let Some(cancel_flag) = cancel {
+            let Some(collected) = self.inner.cache.collect_hot_page_hints_cancellable(
+                self.inner.store.instance_id(),
+                clamped_max,
+                cancel_flag,
+                || !should_stop(&mut on_yield),
+            ) else {
+                return Ok(SaveHintsOutcome::Cancelled);
+            };
+            collected
+        } else {
+            self.inner
+                .cache
+                .collect_hot_page_hints(self.inner.store.instance_id(), clamped_max)
+        };
         let total = hints.total_len();
         if total == 0 {
-            return Ok(0);
+            return Ok(SaveHintsOutcome::Saved(0));
         }
 
         let tiers: [&[(PageId, u64)]; 4] = [
@@ -10416,13 +10550,20 @@ impl Database {
             &hints.main,
             &hints.small,
         ];
+        let mut chunk_buf: Vec<u8> =
+            Vec::with_capacity(total.min(HOT_PAGES_CHUNK_ENTRIES) * HOT_PAGES_ENTRY_LEN);
         let mut payload_crc = 0u32;
         for tier in tiers {
-            for &(pid, birth_gen) in tier {
-                let mut rec = [0u8; HOT_PAGES_ENTRY_LEN];
-                rec[0..8].copy_from_slice(&pid.to_le_bytes());
-                rec[8..16].copy_from_slice(&birth_gen.to_le_bytes());
-                payload_crc = crc32c::crc32c_append(payload_crc, &rec);
+            for chunk in tier.chunks(HOT_PAGES_CHUNK_ENTRIES) {
+                if should_stop(&mut on_yield) {
+                    return Ok(SaveHintsOutcome::Cancelled);
+                }
+                chunk_buf.clear();
+                for &(pid, birth_gen) in chunk {
+                    chunk_buf.extend_from_slice(&pid.to_le_bytes());
+                    chunk_buf.extend_from_slice(&birth_gen.to_le_bytes());
+                }
+                payload_crc = crc32c::crc32c_append(payload_crc, &chunk_buf);
             }
         }
 
@@ -10439,29 +10580,88 @@ impl Database {
         let header_crc = crc32c::crc32c(&hdr[..68]);
         hdr[68..72].copy_from_slice(&header_crc.to_le_bytes());
 
+        if should_stop(&mut on_yield) {
+            return Ok(SaveHintsOutcome::Cancelled);
+        }
+
         let file_name_str = file_name.to_str().unwrap_or("ethrexdb.hotpages");
         let tmp_name = format!(".{file_name_str}.tmp.{}", uuid::Uuid::new_v4());
 
-        let write_payload = |file: std::fs::File| -> std::io::Result<()> {
-            let mut writer = BufWriter::with_capacity(1024 * 1024, file);
-            writer.write_all(&hdr)?;
+        enum WritePayloadOutcome {
+            Written,
+            Cancelled,
+        }
+
+        let write_payload = |file: &mut std::fs::File,
+                             chunk_buf: &mut Vec<u8>,
+                             on_yield: &mut F|
+         -> std::io::Result<WritePayloadOutcome> {
+            file.write_all(&hdr)?;
             for tier in tiers {
-                for &(pid, birth_gen) in tier {
-                    let mut rec = [0u8; HOT_PAGES_ENTRY_LEN];
-                    rec[0..8].copy_from_slice(&pid.to_le_bytes());
-                    rec[8..16].copy_from_slice(&birth_gen.to_le_bytes());
-                    writer.write_all(&rec)?;
+                for chunk in tier.chunks(HOT_PAGES_CHUNK_ENTRIES) {
+                    if should_stop(on_yield) {
+                        return Ok(WritePayloadOutcome::Cancelled);
+                    }
+                    chunk_buf.clear();
+                    for &(pid, birth_gen) in chunk {
+                        chunk_buf.extend_from_slice(&pid.to_le_bytes());
+                        chunk_buf.extend_from_slice(&birth_gen.to_le_bytes());
+                    }
+                    file.write_all(chunk_buf)?;
                 }
             }
-            writer.flush()?;
-            let file = writer.into_inner().map_err(|e| e.into_error())?;
+            if should_stop(on_yield) {
+                return Ok(WritePayloadOutcome::Cancelled);
+            }
             file.sync_data()?;
-            Ok(())
+            Ok(WritePayloadOutcome::Written)
         };
 
         #[cfg(unix)]
         {
             use rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, renameat, unlinkat};
+
+            struct UnixTmpFileGuard<'a> {
+                dir_fd: &'a rustix::fd::OwnedFd,
+                tmp_name: &'a str,
+                active: bool,
+            }
+            impl UnixTmpFileGuard<'_> {
+                fn cleanup(&mut self) -> std::io::Result<()> {
+                    if !self.active {
+                        return Ok(());
+                    }
+                    match unlinkat(self.dir_fd, self.tmp_name, AtFlags::empty()) {
+                        Ok(()) | Err(rustix::io::Errno::NOENT) => {
+                            self.active = false;
+                            Ok(())
+                        }
+                        Err(errno) => Err(std::io::Error::from(errno)),
+                    }
+                }
+            }
+            impl Drop for UnixTmpFileGuard<'_> {
+                fn drop(&mut self) {
+                    if self.active {
+                        let _ = unlinkat(self.dir_fd, self.tmp_name, AtFlags::empty());
+                    }
+                }
+            }
+
+            let combine_cleanup_err = |primary: std::io::Error,
+                                       cleanup: std::io::Result<()>|
+             -> DbError {
+                match cleanup {
+                    Ok(()) => DbError::Io(IoError::from(primary)),
+                    Err(cleanup_err) => DbError::Io(IoError::Os(std::io::Error::new(
+                        primary.kind(),
+                        format!("{primary} (temp file cleanup also failed: {cleanup_err})"),
+                    ))),
+                }
+            };
+
+            // Prepare and sync the uniquely-named temp file strictly OUTSIDE `hot_pages_save` so
+            // user `on_yield()` callbacks can NEVER deadlock or block a graceful shutdown save!
             let tmp_fd = openat(
                 &dir_fd,
                 &tmp_name,
@@ -10469,24 +10669,73 @@ impl Database {
                 Mode::from_raw_mode(0o600),
             )
             .map_err(|e| DbError::Io(IoError::from(std::io::Error::from(e))))?;
-            let tmp_file = std::fs::File::from(tmp_fd);
-            if let Err(err) = write_payload(tmp_file) {
-                let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
-                return Err(DbError::Io(IoError::from(err)));
+            // Declared before `tmp_file` so `tmp_file` closes before `unlinkat` on unwind.
+            let mut tmp_guard = UnixTmpFileGuard {
+                dir_fd: &dir_fd,
+                tmp_name: &tmp_name,
+                active: true,
+            };
+            let write_res = {
+                let mut tmp_file = std::fs::File::from(tmp_fd);
+                write_payload(&mut tmp_file, &mut chunk_buf, &mut on_yield)
+            };
+            match write_res {
+                Ok(WritePayloadOutcome::Written) => {}
+                Ok(WritePayloadOutcome::Cancelled) => {
+                    tmp_guard
+                        .cleanup()
+                        .map_err(|e| DbError::Io(IoError::from(e)))?;
+                    return Ok(SaveHintsOutcome::Cancelled);
+                }
+                Err(err) => return Err(combine_cleanup_err(err, tmp_guard.cleanup())),
             }
+            if should_stop(&mut on_yield) {
+                tmp_guard
+                    .cleanup()
+                    .map_err(|e| DbError::Io(IoError::from(e)))?;
+                return Ok(SaveHintsOutcome::Cancelled);
+            }
+
+            // Acquire `hot_pages_save` ONLY for final atomic publication (zero callbacks or
+            // `PageStore` trait calls inside!).
+            let _save_guard = if cancel.is_some() {
+                match self.inner.hot_pages_save.try_lock() {
+                    Ok(g) => g,
+                    Err(TryLockError::Poisoned(p)) => p.into_inner(),
+                    Err(TryLockError::WouldBlock) => {
+                        tmp_guard
+                            .cleanup()
+                            .map_err(|e| DbError::Io(IoError::from(e)))?;
+                        return Ok(SaveHintsOutcome::Cancelled);
+                    }
+                }
+            } else {
+                self.inner
+                    .hot_pages_save
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+            };
+
+            // Final authoritative check under `hot_pages_save` (synchronized with `shutdown()`
+            // and `hot_pages_epoch`!) right before validation & atomic rename!
+            if is_cancelled() {
+                tmp_guard
+                    .cleanup()
+                    .map_err(|e| DbError::Io(IoError::from(e)))?;
+                return Ok(SaveHintsOutcome::Cancelled);
+            }
+
             // Re-validate the exact target slot inside `dir_fd` right before publication!
             let target_existed = match validate_hot_pages_target_in_dir(
                 &dir_fd,
                 file_name,
-                self.inner.store.backing_file_id(),
+                live_file_id,
             ) {
                 Ok(existed) => existed,
-                Err(err) => {
-                    let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
-                    return Err(DbError::Io(IoError::from(err)));
-                }
+                Err(err) => return Err(combine_cleanup_err(err, tmp_guard.cleanup())),
             };
             let must_not_replace = !initial_existed || !target_existed;
+            let mut need_unlink_after_link = false;
             let pub_res = if must_not_replace {
                 #[cfg(target_os = "linux")]
                 let res = match rustix::fs::renameat_with(
@@ -10510,7 +10759,7 @@ impl Database {
                             AtFlags::empty(),
                         )
                         .map(|()| {
-                            let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+                            need_unlink_after_link = true;
                         })
                     }
                     Err(errno) => Err(errno),
@@ -10524,37 +10773,145 @@ impl Database {
                     AtFlags::empty(),
                 )
                 .map(|()| {
-                    let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+                    need_unlink_after_link = true;
                 });
                 res
             } else {
                 renameat(&dir_fd, &tmp_name, &dir_fd, file_name)
             };
             if let Err(err) = pub_res {
-                let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
-                return Err(DbError::Io(IoError::from(std::io::Error::from(err))));
+                return Err(combine_cleanup_err(
+                    std::io::Error::from(err),
+                    tmp_guard.cleanup(),
+                ));
             }
-            fsync(&dir_fd).map_err(|e| DbError::Io(IoError::from(std::io::Error::from(e))))?;
-            Ok(total)
+            let unlink_res = if need_unlink_after_link {
+                tmp_guard.cleanup()
+            } else {
+                tmp_guard.active = false;
+                Ok(())
+            };
+            let fsync_res = fsync(&dir_fd).map_err(std::io::Error::from);
+            match (fsync_res, unlink_res) {
+                (Ok(()), Ok(())) => Ok(SaveHintsOutcome::Saved(total)),
+                (Err(err), cleanup) => Err(combine_cleanup_err(err, cleanup)),
+                (Ok(()), Err(err)) => Err(DbError::Io(IoError::from(err))),
+            }
         }
         #[cfg(not(unix))]
         {
+            struct PathTmpFileGuard<'a> {
+                tmp_path: &'a Path,
+                active: bool,
+            }
+            impl PathTmpFileGuard<'_> {
+                fn cleanup(&mut self) -> std::io::Result<()> {
+                    if !self.active {
+                        return Ok(());
+                    }
+                    match std::fs::remove_file(self.tmp_path) {
+                        Ok(()) => {
+                            self.active = false;
+                            Ok(())
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            self.active = false;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+            impl Drop for PathTmpFileGuard<'_> {
+                fn drop(&mut self) {
+                    if self.active {
+                        let _ = std::fs::remove_file(self.tmp_path);
+                    }
+                }
+            }
+
+            let combine_cleanup_err = |primary: std::io::Error,
+                                       cleanup: std::io::Result<()>|
+             -> DbError {
+                match cleanup {
+                    Ok(()) => DbError::Io(IoError::from(primary)),
+                    Err(cleanup_err) => DbError::Io(IoError::Os(std::io::Error::new(
+                        primary.kind(),
+                        format!("{primary} (temp file cleanup also failed: {cleanup_err})"),
+                    ))),
+                }
+            };
+
             let tmp_path = parent.join(&tmp_name);
-            let tmp_file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .map_err(|e| DbError::Io(IoError::from(e)))?;
-            if let Err(err) = write_payload(tmp_file) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(DbError::Io(IoError::from(err)));
+            let mut tmp_guard = PathTmpFileGuard {
+                tmp_path: &tmp_path,
+                active: false,
+            };
+            let write_res = {
+                let mut tmp_file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)
+                    .map_err(|e| DbError::Io(IoError::from(e)))?;
+                tmp_guard.active = true;
+                write_payload(&mut tmp_file, &mut chunk_buf, &mut on_yield)
+            };
+            match write_res {
+                Ok(WritePayloadOutcome::Written) => {}
+                Ok(WritePayloadOutcome::Cancelled) => {
+                    tmp_guard
+                        .cleanup()
+                        .map_err(|e| DbError::Io(IoError::from(e)))?;
+                    return Ok(SaveHintsOutcome::Cancelled);
+                }
+                Err(err) => return Err(combine_cleanup_err(err, tmp_guard.cleanup())),
+            }
+            if should_stop(&mut on_yield) {
+                tmp_guard
+                    .cleanup()
+                    .map_err(|e| DbError::Io(IoError::from(e)))?;
+                return Ok(SaveHintsOutcome::Cancelled);
+            }
+
+            let _save_guard = if cancel.is_some() {
+                match self.inner.hot_pages_save.try_lock() {
+                    Ok(g) => g,
+                    Err(TryLockError::Poisoned(p)) => p.into_inner(),
+                    Err(TryLockError::WouldBlock) => {
+                        tmp_guard
+                            .cleanup()
+                            .map_err(|e| DbError::Io(IoError::from(e)))?;
+                        return Ok(SaveHintsOutcome::Cancelled);
+                    }
+                }
+            } else {
+                self.inner
+                    .hot_pages_save
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+            };
+
+            if is_cancelled() {
+                tmp_guard
+                    .cleanup()
+                    .map_err(|e| DbError::Io(IoError::from(e)))?;
+                return Ok(SaveHintsOutcome::Cancelled);
+            }
+            if path_aliases_backing_db(path, backing_path.as_deref()) {
+                return Err(combine_cleanup_err(
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "hot-pages hint path aliases backing database file",
+                    ),
+                    tmp_guard.cleanup(),
+                ));
             }
             if let Err(err) = std::fs::rename(&tmp_path, path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(DbError::Io(IoError::from(err)));
+                return Err(combine_cleanup_err(err, tmp_guard.cleanup()));
             }
+            tmp_guard.active = false;
             crate::io::posix::sync_parent_dir(path)?;
-            Ok(total)
+            Ok(SaveHintsOutcome::Saved(total))
         }
     }
 
@@ -12206,7 +12563,7 @@ impl ReadSnapshot {
         // Walk recursive `SplitBranch16` anchors (`D = 3 -> 4 -> 5 -> 6`) so `eth_getProof` scans
         // AT MOST one unsplit `<= 20`-account leaf sub-bucket (1 page even at 300M mainnet!) — or
         // ZERO pages when the target nibble hits `Empty` or `SingleLeaf`!
-        let mut state_split_chain: Vec<(usize, Arc<[SubtreeSummary; 16]>)> = Vec::new();
+        let mut state_split_chain: Vec<(usize, Arc<SplitChildren16>)> = Vec::new();
         let mut scan_prefix = b3_prefix;
         let mut need_state_scan = true;
         let mut cur_summary = level3[b3_idx].clone();
@@ -12217,7 +12574,9 @@ impl ReadSnapshot {
             let child = &children_arc[nib];
             scan_prefix = push_nibble(scan_prefix, nib as u8);
             match child {
-                SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. } => {
+                InlineChild::Empty
+                | InlineChild::SingleLeafInline { .. }
+                | InlineChild::SingleLeafHeap { .. } => {
                     need_state_scan = false;
                     break;
                 }
@@ -12327,7 +12686,7 @@ impl ReadSnapshot {
                         // at most ONE leaf sub-bucket even on 10M-slot mega-contracts!
                         for &slot in slots {
                             let sp = NibblePath::from_h256(&slot.0);
-                            let mut st_chain: Vec<(usize, Arc<[SubtreeSummary; 16]>)> = Vec::new();
+                            let mut st_chain: Vec<(usize, Arc<SplitChildren16>)> = Vec::new();
                             let mut cur_s = root_anchor.clone();
                             let mut s_prefix = NibblePath::empty();
                             let mut need_slot_scan = true;
@@ -12340,11 +12699,12 @@ impl ReadSnapshot {
                                 let child = &ch_arc[nib];
                                 s_prefix = push_nibble(s_prefix, nib as u8);
                                 match child {
-                                    SubtreeSummary::Empty => {
+                                    InlineChild::Empty => {
                                         need_slot_scan = false;
                                         break;
                                     }
-                                    SubtreeSummary::SingleLeaf { key, .. } => {
+                                    InlineChild::SingleLeafInline { key, .. }
+                                    | InlineChild::SingleLeafHeap { key } => {
                                         need_slot_scan = false;
                                         if key.to_nibble_path() == sp {
                                             value = self.storage(account, slot)?.unwrap_or(U256::ZERO);
@@ -17782,7 +18142,7 @@ fn load_colocated_storage_leaf_bundle(
             return Ok((None, 0u16, Vec::new()));
         }
         let start_i = view.lower_bound(&anchor_key);
-        if start_i >= len || view.key_at(start_i) != anchor_key {
+        if start_i >= len || view.cmp_key_at(start_i, &anchor_key) != std::cmp::Ordering::Equal {
             return Ok((None, 0u16, Vec::new()));
         }
         let decoded: Result<Option<(u64, SubtreeSummary)>> = view.with_value_at(start_i, |b| {
@@ -17804,9 +18164,7 @@ fn load_colocated_storage_leaf_bundle(
                 && !owner_wiped_in_overlays(snap, acct);
             for &(nib, child_prefix, _, _) in dirty_slices {
                 let ch = &inline[nib];
-                if !ch.is_split()
-                    && !matches!(ch, SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. })
-                {
+                if !ch.is_split() && !ch.is_empty_or_single_leaf() {
                     if hot_check
                         && let Some(child_cp) =
                             CompactAnchorPrefix::from_nibble_path(&child_prefix)
@@ -17908,7 +18266,7 @@ fn load_colocated_state_leaf_bundle(
             return Ok((None, 0u16, Vec::new()));
         }
         let start_i = view.lower_bound(&anchor_key);
-        if start_i >= len || view.key_at(start_i) != anchor_key {
+        if start_i >= len || view.cmp_key_at(start_i, &anchor_key) != std::cmp::Ordering::Equal {
             return Ok((None, 0u16, Vec::new()));
         }
         let (anchor, local_slots) = view.decode_state_anchor_at(start_i).map_err(DbError::from)?;
@@ -17919,7 +18277,7 @@ fn load_colocated_state_leaf_bundle(
             let hot_state_on = snap.hot_state_cache.is_enabled();
             for &(nib, child_prefix, start, end) in dirty_slices {
                 let ch = &inline[nib];
-                if let SubtreeSummary::HashedSingleLeaf { key, .. } = ch {
+                if let InlineChild::HashedSingleLeaf { key, .. } = ch {
                     // Direct single-key overwrite/delete does not need old AccountState at all!
                     if end - start == 1 && sorted_muts[start].0 == key.to_nibble_path() {
                         continue;
@@ -17929,9 +18287,7 @@ fn load_colocated_state_leaf_bundle(
                     }
                     continue;
                 }
-                if !ch.is_split()
-                    && !matches!(ch, SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. })
-                {
+                if !ch.is_split() && !ch.is_empty_or_single_leaf() {
                     if hot_state_on
                         && let Some(child_cp) =
                             CompactAnchorPrefix::from_nibble_path(&child_prefix)
@@ -20265,7 +20621,7 @@ fn batch_prefetch_storage_anchors_guided_with_coloc(
             if child_is_merkle_split && d + 1 < max_d {
                 next_active.push((acct, expected_gen, sp));
             } else {
-                if child_ref.is_some_and(SubtreeSummary::is_colocated_split)
+                if child_ref.is_some_and(InlineChild::is_colocated_split)
                     && let Some(ref mut coloc) = out_coloc_keys
                     && let Ok(k) = DbKey::storage_merkle_anchor(acct, sp.slice(0, d + 1))
                 {
@@ -20276,7 +20632,7 @@ fn batch_prefetch_storage_anchors_guided_with_coloc(
                     let leaf_prefix_opt = match child_ref {
                         // Direct in-RAM `Empty` delta application is Format v6-only; keep scanning
                         // on v4/v5 and on `SingleLeaf` (which can split on `>= 20` mutations).
-                        Some(SubtreeSummary::Empty) if is_v6 => None,
+                        Some(InlineChild::Empty) if is_v6 => None,
                         Some(c) if c.is_colocated_split() => {
                             Some((sp.slice(0, (d + 2).min(64)), None))
                         }
@@ -22946,10 +23302,8 @@ fn update_storage_prefix_adaptive(
                             let disk_gen = snap.published.disk.generation;
                             let hot_on = snap.hot_subtree_cache.is_enabled();
                             let all_fast = slices[..slen].iter().all(|&(nib, child_prefix, _, _)| {
-                                matches!(
-                                    ch[nib],
-                                    SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
-                                ) || ch[nib].is_split()
+                                ch[nib].is_empty_or_single_leaf()
+                                    || ch[nib].is_split()
                                     || (hot_on
                                         && CompactAnchorPrefix::from_nibble_path(&child_prefix)
                                             .is_some_and(|ccp| {
@@ -23055,17 +23409,13 @@ fn update_storage_prefix_adaptive(
                     &mut ch,
                 )?;
             }
-            for c in &mut ch {
-                if matches!(c, SubtreeSummary::SplitBranch16 { .. }) {
-                    *c = if is_v6 {
-                        c.compact_child_v6()
-                    } else {
-                        c.compact_child()
-                    };
-                }
-            }
-            let hb = SubtreeSummary::compute_children_heap_bytes(&ch);
-            (Arc::new(ch), hb, true)
+            let ch16 = if is_v6 {
+                SplitChildren16::from_array_v6(ch)
+            } else {
+                SplitChildren16::from_array(ch)
+            };
+            let hb = SubtreeSummary::compute_children_heap_bytes(&ch16);
+            (Arc::new(ch16), hb, true)
         };
 
         // When descending through a wide interior split (`dirty_len >= 4`) on the demand path,
@@ -23164,10 +23514,7 @@ fn update_storage_prefix_adaptive(
                         continue;
                     }
                     if !children_arc[nib].is_split()
-                        && !matches!(
-                            children_arc[nib],
-                            SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
-                        )
+                        && !children_arc[nib].is_empty_or_single_leaf()
                         && let Some(child_cp) =
                             CompactAnchorPrefix::from_nibble_path(&child_prefix)
                         && !hot_subtree_covers(snap, acct, child_cp, expected_gen)
@@ -23227,12 +23574,18 @@ fn update_storage_prefix_adaptive(
                 continue;
             }
             let child_colocated = children[nib].is_colocated_split();
-            let child_known = if let Some(ref resolved_opt) = batched_merkle_known[nib] {
-                Some(resolved_opt.as_ref())
-            } else if !upgraded_from_legacy && !children[nib].is_split() {
-                Some(Some(&children[nib]))
+            let child_known_owned = if batched_merkle_known[nib].is_none()
+                && !upgraded_from_legacy
+                && !children[nib].is_split()
+            {
+                Some(children.get_summary(nib))
             } else {
                 None
+            };
+            let child_known = if let Some(ref resolved_opt) = batched_merkle_known[nib] {
+                Some(resolved_opt.as_ref())
+            } else {
+                child_known_owned.as_ref().map(Some)
             };
             let updated = update_storage_prefix_adaptive(
                 snap,
@@ -23270,7 +23623,7 @@ fn update_storage_prefix_adaptive(
             }
         }
 
-        let combined = combine_children(prefix, children);
+        let combined = combine_split_children16(prefix, children);
         Ok(emit_split16_transition_arc(
             snap,
             prefix,
@@ -23513,9 +23866,10 @@ fn update_state_prefix_adaptive(
                             let all_fast =
                                 slices[..slen].iter().all(|&(nib, child_prefix, st, en)| {
                                     match &ch[nib] {
-                                        SubtreeSummary::Empty
-                                        | SubtreeSummary::SingleLeaf { .. } => true,
-                                        SubtreeSummary::HashedSingleLeaf { key, .. } => {
+                                        InlineChild::Empty
+                                        | InlineChild::SingleLeafInline { .. }
+                                        | InlineChild::SingleLeafHeap { .. } => true,
+                                        InlineChild::HashedSingleLeaf { key, .. } => {
                                             en - st == 1
                                                 && sorted_muts[st].0 == key.to_nibble_path()
                                         }
@@ -23609,17 +23963,13 @@ fn update_state_prefix_adaptive(
             if !clean_siblings.is_empty() {
                 lookup_state_anchors_batch_v2(snap, &clean_siblings, &mut ch)?;
             }
-            for c in &mut ch {
-                if matches!(c, SubtreeSummary::SplitBranch16 { .. }) {
-                    *c = if is_v6 {
-                        c.compact_child_v6()
-                    } else {
-                        c.compact_child()
-                    };
-                }
-            }
-            let hb = SubtreeSummary::compute_children_heap_bytes(&ch);
-            (Arc::new(ch), hb, true)
+            let ch16 = if is_v6 {
+                SplitChildren16::from_array_v6(ch)
+            } else {
+                SplitChildren16::from_array(ch)
+            };
+            let hb = SubtreeSummary::compute_children_heap_bytes(&ch16);
+            (Arc::new(ch16), hb, true)
         };
 
         let children = Arc::make_mut(&mut children_arc);
@@ -23658,15 +24008,12 @@ fn update_state_prefix_adaptive(
                 continue;
             }
             let child_colocated = children[nib].is_colocated_split();
-            let child_known = if !upgraded_from_legacy && !children[nib].is_split() {
-                Some(&children[nib])
-            } else {
-                None
-            };
+            let child_known_owned = (!upgraded_from_legacy && !children[nib].is_split())
+                .then(|| children.get_summary(nib));
             let updated = update_state_prefix_adaptive(
                 snap,
                 child_prefix,
-                child_known,
+                child_known_owned.as_ref(),
                 child_colocated,
                 &sorted_muts[start..end],
                 prefetched,
@@ -23705,19 +24052,19 @@ fn update_state_prefix_adaptive(
             let mut any_child_split = false;
             let mut any_hashed_leaf = false;
             for ch in children.iter() {
-                if !matches!(ch, SubtreeSummary::Empty) {
+                if !ch.is_empty() {
                     non_empty_count += 1;
                     if ch.is_split() {
                         any_child_split = true;
                     }
-                    if matches!(ch, SubtreeSummary::HashedSingleLeaf { .. }) {
+                    if ch.is_hashed_single_leaf() {
                         any_hashed_leaf = true;
                     }
                 }
             }
             if any_hashed_leaf && (non_empty_count <= 1 || any_child_split) {
                 for nib in 0..16usize {
-                    if let SubtreeSummary::HashedSingleLeaf { key, .. } = children[nib] {
+                    if let InlineChild::HashedSingleLeaf { key, .. } = children[nib] {
                         let acct_hash = AccountHash(
                             key.to_nibble_path()
                                 .prefix_h256()
@@ -23748,15 +24095,9 @@ fn update_state_prefix_adaptive(
             for &(nib, _, _, _) in &dirty_slices[..dirty_len] {
                 dirty_mask |= 1u16 << nib;
             }
-            let comb = combine_children_v6_colocated(prefix, children, dirty_mask);
-            // `combine_children_v6_colocated` may demote dirty `SingleLeaf` children into
-            // zero-heap `HashedSingleLeaf`; refresh `child_heap_bytes` when non-zero.
-            if child_heap_bytes != 0 {
-                child_heap_bytes = SubtreeSummary::compute_children_heap_bytes(children);
-            }
-            comb
+            combine_split_children16_v6_colocated(prefix, children, &mut child_heap_bytes, dirty_mask)
         } else {
-            combine_children(prefix, children)
+            combine_split_children16(prefix, children)
         };
         Ok(emit_split16_transition_arc(
             snap,
@@ -24004,7 +24345,7 @@ fn emit_split16_transition_arc(
     prefix: NibblePath,
     was_colocated: Option<bool>,
     combined: SubtreeSummary,
-    children: Arc<[SubtreeSummary; 16]>,
+    children: Arc<SplitChildren16>,
     child_heap_bytes: u16,
     is_state: bool,
     out_anchors: &mut AnchorDeltaVec,
@@ -24070,66 +24411,21 @@ fn emit_split16_transition(
     prefix: NibblePath,
     was_colocated: Option<bool>,
     combined: SubtreeSummary,
-    children: [SubtreeSummary; 16],
+    children: SplitChildren16,
     is_state: bool,
     out_anchors: &mut AnchorDeltaVec,
 ) -> SubtreeSummary {
-    let is_v6 = snap.is_format_v6();
-    let cp = CompactAnchorPrefix::from_path_prefix(&prefix, prefix.len());
-    match combined {
-        SubtreeSummary::BranchAt { .. }
-        | SubtreeSummary::SplitBranchAt { .. }
-        | SubtreeSummary::CoLocatedSplitBranchAt { .. }
-        | SubtreeSummary::SplitBranch16 { .. } => {
-            let split16 = if is_v6 {
-                combined.into_split16_v6_owned(children)
-            } else {
-                combined.into_split16_owned(children)
-            };
-            let now_colocated = is_v6
-                && split16.is_leaf_split()
-                && (!is_state || prefix.len() > DEFAULT_STATE_ANCHOR_DEPTH);
-            debug_assert!(
-                now_colocated || !split16.has_hashed_single_leaf(),
-                "HashedSingleLeaf MUST NEVER enter non-colocated merkle_root anchors"
-            );
-            if let Some(prev_col) = was_colocated
-                && prev_col != now_colocated
-            {
-                out_anchors.push(AnchorDelta {
-                    prefix: cp,
-                    colocated: prev_col,
-                    summary: None,
-                });
-            }
-            out_anchors.push(AnchorDelta {
-                prefix: cp,
-                colocated: now_colocated,
-                summary: Some(split16.clone()),
-            });
-            split16
-        }
-        SubtreeSummary::Empty
-        | SubtreeSummary::SingleLeaf { .. }
-        | SubtreeSummary::HashedSingleLeaf { .. } => {
-            let del_col = was_colocated.unwrap_or(false);
-            if is_state && prefix.len() == DEFAULT_STATE_ANCHOR_DEPTH {
-                out_anchors.push(AnchorDelta {
-                    prefix: cp,
-                    colocated: false,
-                    summary: (!matches!(combined, SubtreeSummary::Empty))
-                        .then(|| combined.clone()),
-                });
-            } else {
-                out_anchors.push(AnchorDelta {
-                    prefix: cp,
-                    colocated: del_col,
-                    summary: None,
-                });
-            }
-            combined
-        }
-    }
+    let child_heap_bytes = children.heap_bytes_u16();
+    emit_split16_transition_arc(
+        snap,
+        prefix,
+        was_colocated,
+        combined,
+        Arc::new(children),
+        child_heap_bytes,
+        is_state,
+        out_anchors,
+    )
 }
 
 /// Exact speculative contract storage-root result keyed by `AccountHash`, guarded by exact
@@ -25196,7 +25492,7 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                                 let c1 = d1sum
                                     .inline_children()
                                     .map(|ch1| &ch1[sp.get(1) as usize]);
-                                if c1.is_some_and(SubtreeSummary::is_colocated_split) {
+                                if c1.is_some_and(InlineChild::is_colocated_split) {
                                     if sess.prefetched_storage_anchors.insert((acct, p2))
                                         && let Ok(k2) =
                                             DbKey::storage_merkle_anchor(acct, sp.slice(0, 2))
@@ -25205,7 +25501,7 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                                     }
                                     (false, false)
                                 } else {
-                                    (false, c1.is_some_and(SubtreeSummary::is_split))
+                                    (false, c1.is_some_and(InlineChild::is_split))
                                 }
                             }
                             None => (true, !is_v6),
@@ -25427,7 +25723,7 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
                                 }
                             } else if c0.is_split() {
                                 deep_stor_seeds.push((acct, g, sp));
-                            } else if !(snap.is_format_v6() && matches!(c0, SubtreeSummary::Empty)) {
+                            } else if !(snap.is_format_v6() && c0.is_empty()) {
                                 let cp1 = CompactAnchorPrefix::from_path_prefix(&sp, 1);
                                 if seen_unsplit.insert((acct, cp1))
                                     && !hot_subtree_covers(&snap, acct, cp1, g)
@@ -25601,8 +25897,7 @@ impl ActorHandler<SessionPrefetchStorage> for V2PrefetchActor {
                             }
                         } else if ch[nib].is_split() {
                             seeds.push((acct, g, sp));
-                        } else if !(snap.is_format_v6() && matches!(ch[nib], SubtreeSummary::Empty))
-                        {
+                        } else if !(snap.is_format_v6() && ch[nib].is_empty()) {
                             let cp1 = CompactAnchorPrefix::from_path_prefix(&sp, 1);
                             if seen_unsplit.insert((acct, cp1))
                                 && !hot_subtree_covers(&snap, acct, cp1, g)
@@ -26292,7 +26587,7 @@ fn prewarm_merkle_working_set_on_snap(
             for &sp in slot_paths {
                 let c0 = &ch0[sp.get(0) as usize];
                 if !c0.is_split() {
-                    if !matches!(c0, SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }) {
+                    if !c0.is_empty_or_single_leaf() {
                         let cp1 = CompactAnchorPrefix::from_path_prefix(&sp, 1);
                         if seen_auth.insert((acct, cp1)) {
                             auth_targets.push((acct, cp1, expected_gen));
@@ -26399,7 +26694,7 @@ fn prewarm_merkle_working_set_on_snap(
                 let next_nib = sp.get(d) as usize;
                 let child = &ch[next_nib];
                 if !child.is_split() {
-                    if !matches!(child, SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }) {
+                    if !child.is_empty_or_single_leaf() {
                         let leaf_cp = CompactAnchorPrefix::from_path_prefix(&sp, d + 1);
                         if seen_auth.insert((acct, leaf_cp)) {
                             auth_targets.push((acct, leaf_cp, expected_gen));
@@ -26496,7 +26791,7 @@ fn prewarm_merkle_working_set_on_snap(
                     let nib = sp.get(d) as usize;
                     let c = &ch[nib];
                     if !c.is_split()
-                        && !matches!(c, SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. })
+                        && !c.is_empty_or_single_leaf()
                         && let Some(child_cp) = coloc_cp.push(nib as u8)
                     {
                         if seen_auth.insert((acct, child_cp)) {
@@ -28203,7 +28498,7 @@ fn target_speculative_state_prefix(
         let c3 = p.get(3) as usize;
         let p4 = p.slice(0, 4);
         let was_colocated = children[c3].is_colocated_split();
-        let known4 = (!children[c3].is_split()).then(|| children[c3].clone());
+        let known4 = (!children[c3].is_split()).then(|| children.get_summary(c3));
         (p4, known4, was_colocated)
     } else {
         (p.slice(0, DEFAULT_STATE_ANCHOR_DEPTH), Some(cur3.clone()), false)
@@ -28356,21 +28651,44 @@ impl V2SessionPrefetchHandle {
         let take_accts = accounts.len().min(allowed);
         let take_slots = slots.len().min(allowed - take_accts);
         let mut hashed_accts: Vec<AccountHash> = Vec::with_capacity(take_accts);
-        for (i, a) in accounts[..take_accts].iter().enumerate() {
-            if (i & 63) == 0 && self.cancelled.load(Ordering::Acquire) {
+        let mut pos = 0usize;
+        while pos < take_accts {
+            if (pos & 63) == 0 && self.cancelled.load(Ordering::Acquire) {
                 return;
             }
-            hashed_accts.push(AccountHash(crate::key::keccak256(a)));
+            let chunk_end = (pos + 8).min(take_accts);
+            let n = chunk_end - pos;
+            let mut refs: [&[u8]; 8] = [&[]; 8];
+            for (j, a) in accounts[pos..chunk_end].iter().enumerate() {
+                refs[j] = a.as_slice();
+            }
+            let mut out = [H256::ZERO; 8];
+            crate::keccak_simd::keccak256_batch(&refs[..n], &mut out[..n]);
+            for h in &out[..n] {
+                hashed_accts.push(AccountHash(*h));
+            }
+            pos = chunk_end;
         }
         let mut hashed_slots: Vec<(AccountHash, SlotHash)> = Vec::with_capacity(take_slots);
-        for (i, (a, s)) in slots[..take_slots].iter().enumerate() {
-            if (i & 63) == 0 && self.cancelled.load(Ordering::Acquire) {
+        let mut spos = 0usize;
+        while spos < take_slots {
+            if (spos & 63) == 0 && self.cancelled.load(Ordering::Acquire) {
                 return;
             }
-            hashed_slots.push((
-                AccountHash(crate::key::keccak256(a)),
-                SlotHash(crate::key::keccak256(&s.0)),
-            ));
+            // Batch 4 `(address20, slot32)` pairs = 8 independent Keccak-256 hashes per AVX-512 call!
+            let chunk_end = (spos + 4).min(take_slots);
+            let n = chunk_end - spos;
+            let mut refs: [&[u8]; 8] = [&[]; 8];
+            for (j, (a, s)) in slots[spos..chunk_end].iter().enumerate() {
+                refs[2 * j] = a.as_slice();
+                refs[2 * j + 1] = s.0.as_slice();
+            }
+            let mut out = [H256::ZERO; 8];
+            crate::keccak_simd::keccak256_batch(&refs[..2 * n], &mut out[..2 * n]);
+            for j in 0..n {
+                hashed_slots.push((AccountHash(out[2 * j]), SlotHash(out[2 * j + 1])));
+            }
+            spos = chunk_end;
         }
         if self.cancelled.load(Ordering::Acquire) {
             return;
@@ -28920,7 +29238,7 @@ fn publish_spec_state_and_precombine(
         sorted_bucket_muts.extend(e.sorted_muts);
         anchors.extend(e.anchors);
     }
-    let combined = combine_children(prefix3, children);
+    let combined = combine_split_children16(prefix3, children);
     let final_summary = emit_split16_transition_arc(
         snap,
         prefix3,
@@ -29013,7 +29331,7 @@ struct ParallelSplitContractState {
     a_seq: u64,
     remaining: AtomicUsize,
     failed: AtomicBool,
-    accum: Mutex<(Box<[SubtreeSummary; 16]>, AnchorDeltaVec)>,
+    accum: Mutex<(SplitChildren16, AnchorDeltaVec)>,
     state_cont: Mutex<Option<ContractStateContinuation>>,
 }
 
@@ -29037,7 +29355,7 @@ impl ParallelSplitContractState {
                 }
                 {
                     let mut acc = self.accum.lock().unwrap_or_else(|e| e.into_inner());
-                    acc.0[nib] = entry.summary;
+                    acc.0.set_compact_slot(nib, entry.summary, snap.is_format_v6());
                     acc.1.extend(entry.anchors);
                 }
             }
@@ -29050,12 +29368,9 @@ impl ParallelSplitContractState {
             let mut computed_sr = None;
             if !self.failed.load(Ordering::Acquire) {
                 let mut acc = self.accum.lock().unwrap_or_else(|e| e.into_inner());
-                let (ref mut children_box, ref mut local_anchors) = *acc;
-                let children = std::mem::replace(
-                    &mut **children_box,
-                    std::array::from_fn(|_| SubtreeSummary::Empty),
-                );
-                let combined = combine_children(NibblePath::empty(), &children);
+                let (ref mut children_slot, ref mut local_anchors) = *acc;
+                let children = std::mem::take(children_slot);
+                let combined = combine_split_children16(NibblePath::empty(), &children);
                 let final_summary = emit_split16_transition(
                     snap,
                     NibblePath::empty(),
@@ -29254,7 +29569,8 @@ fn run_speculative_storage_job(
         .as_ref()
         .and_then(SubtreeSummary::inline_children)
     {
-        let mut children = Box::new(inline.clone());
+        let is_v6 = snap.is_format_v6();
+        let mut children = inline.clone();
         let mut local_anchors = Vec::new();
         let mut cursor = 0usize;
         let n = sorted_muts.len();
@@ -29283,7 +29599,7 @@ fn run_speculative_storage_job(
                     .get(&(account, nib as u8))
                     .filter(|e| e.expected_gen == new_gen && e.sorted_sub_muts == sub)
                 {
-                    children[nib] = hit.summary.clone();
+                    children.set_compact_slot(nib, hit.summary.clone(), is_v6);
                     local_anchors.extend(hit.anchors.iter().cloned());
                 } else {
                     if children[nib].is_colocated_split() {
@@ -29299,10 +29615,7 @@ fn run_speculative_storage_job(
                         for &(sp, _) in sub {
                             deep_stor_seeds.push((account, new_gen, sp));
                         }
-                    } else if cache_on
-                        && !(snap.is_format_v6()
-                            && matches!(children[nib], SubtreeSummary::Empty))
-                    {
+                    } else if cache_on && !(is_v6 && children[nib].is_empty()) {
                         let cp1 = CompactAnchorPrefix::from_bucket_index(nib, 1);
                         if !hot_subtree_covers(&snap, account, cp1, new_gen) {
                             leaf_ranges.push(storage_prefix_bounds(
@@ -29380,13 +29693,13 @@ fn run_speculative_storage_job(
                 missed_nibs[1..]
                     .iter()
                     .map(|&(nib, start, end)| {
-                        let known = (!children[nib].is_split()).then(|| children[nib].clone());
+                        let known = (!children[nib].is_split()).then(|| children.get_summary(nib));
                         let col = children[nib].is_colocated_split();
                         (nib, sorted_muts[start..end].to_vec(), known, col)
                     })
                     .collect();
             let first_sub = sorted_muts[first.1..first.2].to_vec();
-            let first_known = (!children[first.0].is_split()).then(|| children[first.0].clone());
+            let first_known = (!children[first.0].is_split()).then(|| children.get_summary(first.0));
             let first_col = children[first.0].is_colocated_split();
 
             let shared = Arc::new(ParallelSplitContractState {
@@ -29506,7 +29819,7 @@ fn run_speculative_storage_job(
             }
             let sub = &sorted_muts[start..end];
             let child_prefix = push_nibble(NibblePath::empty(), nib as u8);
-            let child_known = (!children[nib].is_split()).then_some(&children[nib]);
+            let child_known_owned = (!children[nib].is_split()).then(|| children.get_summary(nib));
             let child_col = children[nib].is_colocated_split();
             let mut child_anchors = Vec::new();
             let Ok(summary) = update_storage_prefix_adaptive(
@@ -29514,7 +29827,7 @@ fn run_speculative_storage_job(
                 account,
                 new_gen,
                 child_prefix,
-                child_known.map(Some),
+                child_known_owned.as_ref().map(Some),
                 child_col,
                 sub,
                 prefetched_stor.as_deref(),
@@ -29527,7 +29840,7 @@ fn run_speculative_storage_job(
                 }
                 return;
             };
-            children[nib] = summary.clone();
+            children.set_compact_slot(nib, summary.clone(), is_v6);
             local_anchors.extend(child_anchors.iter().cloned());
             let mut wr = wr_arc.lock().unwrap_or_else(|e| e.into_inner());
             wr.storage_children.insert(
@@ -29540,13 +29853,13 @@ fn run_speculative_storage_job(
                 },
             );
         }
-        let combined = combine_children(NibblePath::empty(), &children);
+        let combined = combine_split_children16(NibblePath::empty(), &children);
         let final_summary = emit_split16_transition(
             &snap,
             NibblePath::empty(),
             Some(root_was_colocated),
             combined,
-            *children,
+            children,
             false,
             &mut local_anchors,
         );
@@ -30982,7 +31295,7 @@ fn build_v2_inline_merkle_overlay(
         PartialSplit16 {
             b_idx: usize,
             prefix3: NibblePath,
-            children: Arc<[SubtreeSummary; 16]>,
+            children: Arc<SplitChildren16>,
             child_heap_bytes: u16,
             hit_anchors: AnchorDeltaVec,
             missed_slices: Vec<(usize, NibblePath, BucketAccountMuts)>,
@@ -31037,12 +31350,12 @@ fn build_v2_inline_merkle_overlay(
                 for (nib, prefix4, sub_muts) in missed_slices {
                     let updated = {
                         let cur_child = &children[nib];
-                        let child_known = (!cur_child.is_split()).then_some(cur_child);
+                        let child_known = (!cur_child.is_split()).then(|| children.get_summary(nib));
                         let child_colocated = cur_child.is_colocated_split();
                         update_state_prefix_adaptive(
                             snap_ref,
                             prefix4,
-                            child_known,
+                            child_known.as_ref(),
                             child_colocated,
                             &sub_muts,
                             pref_ref,
@@ -31058,7 +31371,7 @@ fn build_v2_inline_merkle_overlay(
                         is_v6,
                     );
                 }
-                let combined = combine_children(prefix3, &children);
+                let combined = combine_split_children16(prefix3, &children);
                 let final_summary = emit_split16_transition_arc(
                     snap_ref,
                     prefix3,
@@ -31179,11 +31492,7 @@ fn build_v2_inline_merkle_overlay(
                                     let child_slot = &children[nib];
                                     if !child_slot.is_split() {
                                         if emit_state_leaves
-                                            && !matches!(
-                                                child_slot,
-                                                SubtreeSummary::Empty
-                                                    | SubtreeSummary::SingleLeaf { .. }
-                                            )
+                                            && !child_slot.is_empty_or_single_leaf()
                                             && !hot_state_covers(
                                                 snap,
                                                 CompactAnchorPrefix::from_path_prefix(&prefix4, 4),
@@ -31229,10 +31538,7 @@ fn build_v2_inline_merkle_overlay(
                         let nib = p.get(3) as usize;
                         if !inline[nib].is_split() {
                             if emit_state_leaves
-                                && !matches!(
-                                    inline[nib],
-                                    SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
-                                )
+                                && !inline[nib].is_empty_or_single_leaf()
                                 && (seen_n & (1u16 << nib)) == 0
                             {
                                 seen_n |= 1u16 << nib;
@@ -31302,10 +31608,7 @@ fn build_v2_inline_merkle_overlay(
                 let leaf_depth: Option<usize> =
                     if let Some(ch4) = s4_ref.and_then(SubtreeSummary::inline_children) {
                         if !ch4[nib4].is_split() {
-                            if matches!(
-                                ch4[nib4],
-                                SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
-                            ) {
+                            if ch4[nib4].is_empty_or_single_leaf() {
                                 None
                             } else {
                                 Some(5)
@@ -32571,13 +32874,13 @@ fn build_v2_inline_merkle_overlay(
                     .and_then(|(g, s)| (*g == expected_gen).then_some(s))
                     .and_then(SubtreeSummary::inline_children)
                     .map(|ch| &ch[sp.get(fetched_d) as usize]);
-                if cur_child.is_some_and(SubtreeSummary::is_colocated_split) {
+                if cur_child.is_some_and(InlineChild::is_colocated_split) {
                     if let Ok(k) = DbKey::storage_merkle_anchor(acct, sp.slice(0, fetched_d + 1)) {
                         v6_coloc_phys_keys.push(k);
                     }
                     continue;
                 }
-                let cur_split = cur_child.is_some_and(SubtreeSummary::is_split);
+                let cur_split = cur_child.is_some_and(InlineChild::is_split);
                 if !cur_split || fetched_d + 1 >= MAX_ADAPTIVE_DEPTH {
                     continue;
                 }
@@ -32603,13 +32906,13 @@ fn build_v2_inline_merkle_overlay(
                     .and_then(|o| o.as_ref())
                     .and_then(SubtreeSummary::inline_children)
                     .map(|ch4| &ch4[p.get(4) as usize]);
-                if c4.is_some_and(SubtreeSummary::is_colocated_split) {
+                if c4.is_some_and(InlineChild::is_colocated_split) {
                     if let Ok(k) = DbKey::state_merkle_anchor(p.slice(0, 5)) {
                         v6_coloc_phys_keys.push(k);
                     }
                     continue;
                 }
-                if !c4.is_some_and(SubtreeSummary::is_split) {
+                if !c4.is_some_and(InlineChild::is_split) {
                     continue;
                 }
                 let cp5 = CompactAnchorPrefix::from_path_prefix(&p, 5);
@@ -32943,7 +33246,7 @@ fn build_v2_inline_merkle_overlay(
                                 return Some(Ok(None));
                             }
                             let idx = view.lower_bound(&k);
-                            if idx >= len || view.key_at(idx) != k {
+                            if idx >= len || view.cmp_key_at(idx, &k) != std::cmp::Ordering::Equal {
                                 return Some(Ok(None));
                             }
                             Some(view.with_value_at(idx, |b| {
@@ -33239,7 +33542,7 @@ fn build_v2_inline_merkle_overlay(
             new_gen: u64,
             acct_state: AccountState,
             root_was_colocated: bool,
-            children: Box<[SubtreeSummary; 16]>,
+            children: SplitChildren16,
         }
 
         use storage_plan::{SplitBranch, StorageChild, StoragePlan};
@@ -33344,24 +33647,19 @@ fn build_v2_inline_merkle_overlay(
                 let split = split && storage_limit != Some(soundness::StorageLimit::Whole);
                 if split {
                     let c_idx = split_accums.len();
-                    let mut children = Box::new(inline.clone());
+                    let mut children = inline.clone();
                     let mut hit_anchors: AnchorDeltaVec = Vec::new();
                     for sub in storage_plan::groups(&item.sorted_muts, 0) {
                         let nib = sub[0].0.get(0) as usize;
                         let cached = prior(nib);
                         if let Some(hit) = cached.filter(|h| h.sorted_sub_muts == sub) {
                             telemetry.stor_nibble_hits += 1;
-                            children[nib] = hit.summary.clone();
+                            children.set_compact_slot(nib, hit.summary.clone(), is_v6);
                             hit_anchors.extend(hit.anchors.iter().cloned());
                             continue;
                         }
                         if !children[nib].is_split() {
-                            if do_leaf_prefetch
-                                && !matches!(
-                                    children[nib],
-                                    SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
-                                )
-                            {
+                            if do_leaf_prefetch && !children[nib].is_empty_or_single_leaf() {
                                 let cp1 = CompactAnchorPrefix::from_bucket_index(nib, 1);
                                 if !hot_subtree_covers(snap, item.acct, cp1, item.new_gen) {
                                     let p1 = push_nibble(NibblePath::empty(), nib as u8);
@@ -33393,7 +33691,7 @@ fn build_v2_inline_merkle_overlay(
                             && !children[nib].is_colocated_split()
                             && (!v4_preloaded || do_leaf_prefetch);
                         if let Some(inline) = plan.d2(&children[nib], sub, cached.is_some()) {
-                            let mut d2 = Box::new(inline.clone());
+                            let mut d2 = inline.clone();
                             let hits = cached.map_or(0, |h| {
                                 plan.reuse(h, sub, &mut d2, &mut hit_anchors)
                             });
@@ -33415,20 +33713,20 @@ fn build_v2_inline_merkle_overlay(
                                         let nib3 = part[0].0.get(2) as usize;
                                         flat_tasks.push(FlatStorageTask::Child(Box::new(
                                             StorageChild::new(
-                                                d2_idx, item.acct, item.new_gen, 3, &d3[nib3], part,
+                                                d2_idx, item.acct, item.new_gen, 3, d3, nib3, part,
                                             ),
                                         )));
                                     }
                                     d2_nodes.push(SplitBranch {
                                         parent: d1_idx,
                                         prefix: group[0].0.slice(0, 2),
-                                        children: Box::new(d3.clone()),
+                                        children: d3.clone(),
                                     });
                                     telemetry.stor_d3_splits += 1;
                                 } else {
                                     flat_tasks.push(FlatStorageTask::Child(Box::new(
                                         StorageChild::new(
-                                            d1_idx, item.acct, item.new_gen, 2, &d2[nib2], group,
+                                            d1_idx, item.acct, item.new_gen, 2, &d2, nib2, group,
                                         ),
                                     )));
                                 }
@@ -33445,7 +33743,7 @@ fn build_v2_inline_merkle_overlay(
                                 );
                             }
                             flat_tasks.push(FlatStorageTask::Child(Box::new(StorageChild::new(
-                                c_idx, item.acct, item.new_gen, 1, &children[nib], sub,
+                                c_idx, item.acct, item.new_gen, 1, &children, nib, sub,
                             ))));
                         }
                     }
@@ -33475,10 +33773,7 @@ fn build_v2_inline_merkle_overlay(
                         let nib = sp.get(0) as usize;
                         if !inline[nib].is_split() {
                             if do_leaf_prefetch
-                                && !matches!(
-                                    inline[nib],
-                                    SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
-                                )
+                                && !inline[nib].is_empty_or_single_leaf()
                                 && (seen_unsplit & (1u16 << nib)) == 0
                             {
                                 seen_unsplit |= 1u16 << nib;
@@ -33592,11 +33887,7 @@ fn build_v2_inline_merkle_overlay(
                                 if let Some(ch) = sum_opt.and_then(SubtreeSummary::inline_children)
                                 {
                                     if !ch[next_nib].is_split() {
-                                        if matches!(
-                                            ch[next_nib],
-                                            SubtreeSummary::Empty
-                                                | SubtreeSummary::SingleLeaf { .. }
-                                        ) {
+                                        if ch[next_nib].is_empty_or_single_leaf() {
                                             leaf_depth = None;
                                         } else {
                                             leaf_depth = Some(d + 1);
@@ -33677,10 +33968,7 @@ fn build_v2_inline_merkle_overlay(
                                 };
                             if let Some(ch) = sum_opt.and_then(SubtreeSummary::inline_children) {
                                 if !ch[next_nib].is_split() {
-                                    if matches!(
-                                        ch[next_nib],
-                                        SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
-                                    ) {
+                                    if ch[next_nib].is_empty_or_single_leaf() {
                                         leaf_depth = None;
                                     } else {
                                         leaf_depth = Some(d + 1);
@@ -33961,15 +34249,21 @@ fn build_v2_inline_merkle_overlay(
                     let nib = prefix.get(prefix.len() - 1) as usize;
                     let c_idx = match prefix.len() {
                         1 => {
-                            split_accums[parent].children[nib] = summary;
+                            split_accums[parent]
+                                .children
+                                .set_compact_slot(nib, summary, is_v6);
                             parent
                         }
                         2 => {
-                            d1_nodes[parent].children[nib] = summary;
+                            d1_nodes[parent]
+                                .children
+                                .set_compact_slot(nib, summary, is_v6);
                             d1_nodes[parent].parent
                         }
                         3 => {
-                            d2_nodes[parent].children[nib] = summary;
+                            d2_nodes[parent]
+                                .children
+                                .set_compact_slot(nib, summary, is_v6);
                             d1_nodes[d2_nodes[parent].parent].parent
                         }
                         _ => unreachable!("only D=1..3 storage tasks are scheduled"),
@@ -33993,27 +34287,31 @@ fn build_v2_inline_merkle_overlay(
             };
             let mut batched = Vec::new();
             if nodes.len() >= 2 {
-                let groups: Vec<(NibblePath, [&SubtreeSummary; 16])> = nodes
+                let groups: Vec<(NibblePath, &SplitChildren16)> = nodes
                     .iter()
-                    .map(|node| (node.prefix, node.children.each_ref()))
+                    .map(|node| (node.prefix, &node.children))
                     .collect();
-                crate::merkle_v2::combine_child_refs_batch(&groups, &mut batched);
+                combine_split_children16_batch(&groups, &mut batched);
             }
             let mut combined = batched.into_iter();
             for node in nodes {
                 let hash = combined
                     .next()
-                    .unwrap_or_else(|| combine_children(node.prefix, &node.children));
+                    .unwrap_or_else(|| combine_split_children16(node.prefix, &node.children));
                 let mut anchors = Vec::new();
                 let summary = emit_split16_transition(
-                    snap, node.prefix, Some(false), hash, *node.children, false, &mut anchors,
+                    snap, node.prefix, Some(false), hash, node.children, false, &mut anchors,
                 );
                 let nib = node.prefix.get(depth - 1) as usize;
                 let c_idx = if depth == 2 {
-                    d1_nodes[node.parent].children[nib] = summary;
+                    d1_nodes[node.parent]
+                        .children
+                        .set_compact_slot(nib, summary, is_v6);
                     d1_nodes[node.parent].parent
                 } else {
-                    split_accums[node.parent].children[nib] = summary;
+                    split_accums[node.parent]
+                        .children
+                        .set_compact_slot(nib, summary, is_v6);
                     node.parent
                 };
                 if !anchors.is_empty() {
@@ -34024,31 +34322,28 @@ fn build_v2_inline_merkle_overlay(
             }
         }
 
-        // Finalize split mega-contracts: batch-combine via AVX-512/AVX2 `combine_child_refs_batch`
-        // whenever `>= 2` mega-contracts finalize in the same block!
+        // Finalize split mega-contracts: batch-combine via AVX-512/AVX2
+        // `combine_split_children16_batch` whenever `>= 2` mega-contracts finalize in the same block!
         let mut batched_combined: Vec<SubtreeSummary> = Vec::new();
         if split_accums.len() >= 2 {
-            let groups: Vec<(NibblePath, [&SubtreeSummary; 16])> = split_accums
+            let groups: Vec<(NibblePath, &SplitChildren16)> = split_accums
                 .iter()
-                .map(|acc| {
-                    let refs: [&SubtreeSummary; 16] = std::array::from_fn(|i| &acc.children[i]);
-                    (NibblePath::empty(), refs)
-                })
+                .map(|acc| (NibblePath::empty(), &acc.children))
                 .collect();
-            crate::merkle_v2::combine_child_refs_batch(&groups, &mut batched_combined);
+            combine_split_children16_batch(&groups, &mut batched_combined);
         }
         let mut combined_iter = batched_combined.into_iter();
         for mut acc in split_accums {
             let combined = combined_iter
                 .next()
-                .unwrap_or_else(|| combine_children(NibblePath::empty(), &acc.children));
+                .unwrap_or_else(|| combine_split_children16(NibblePath::empty(), &acc.children));
             let mut root_anchors = Vec::new();
             let final_summary = emit_split16_transition(
                 snap,
                 NibblePath::empty(),
                 Some(acc.root_was_colocated),
                 combined,
-                *acc.children,
+                acc.children,
                 false,
                 &mut root_anchors,
             );
@@ -34394,10 +34689,7 @@ fn build_v2_inline_merkle_overlay(
                     let leaf_depth: Option<usize> =
                         if let Some(ch4) = s4_ref.and_then(SubtreeSummary::inline_children) {
                             if !ch4[nib4].is_split() {
-                                if matches!(
-                                    ch4[nib4],
-                                    SubtreeSummary::Empty | SubtreeSummary::SingleLeaf { .. }
-                                ) {
+                                if ch4[nib4].is_empty_or_single_leaf() {
                                     None
                                 } else {
                                     Some(5)
@@ -37480,6 +37772,394 @@ mod hot_page_cache_rehydration_tests {
                 );
             }
         }
+        db2.shutdown().unwrap();
+    }
+
+    #[test]
+    fn cancellable_hot_page_hints_atomicity_cleanup_and_concurrency() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cancellable_hints.dat");
+        let hints_path = default_hot_pages_path(&db_path);
+        let fresh_hints_path = dir.path().join("fresh.hotpages");
+        let store = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+        let cfg = Config {
+            cache_bytes: 8 * 1024 * 1024,
+            checkpoint_lag: Some(8),
+            auto_checkpoint: false,
+            async_checkpoint: false,
+            ..Config::default()
+        };
+        let genesis = BlockId {
+            number: 0,
+            hash: keccak256(b"cancel_hints_genesis"),
+            state_root: EMPTY_TRIE_HASH,
+        };
+        let db = Arc::new(Database::create_v6(store, cfg, genesis).unwrap());
+
+        let mk_acct = |i: u64| AccountHash(keccak256(&[&b"ch_acct"[..], &i.to_le_bytes()].concat()));
+        let mk_slot = |i: u64| SlotHash(keccak256(&[&b"ch_slot"[..], &i.to_le_bytes()].concat()));
+        let mut parent = db.head_block();
+        for blk in 1u64..=4 {
+            let mut accounts = Vec::new();
+            let mut storage = Vec::new();
+            for i in 0u64..32 {
+                let id = blk * 100 + i;
+                let a = mk_acct(id);
+                accounts.push((
+                    a,
+                    Some(AccountState {
+                        nonce: blk,
+                        balance: U256::from_u64(id * 7),
+                        ..AccountState::default()
+                    }),
+                ));
+                storage.push((
+                    a,
+                    vec![
+                        (mk_slot(id * 2), Some(U256::from_u64(id + 1))),
+                        (mk_slot(id * 2 + 1), Some(U256::from_u64(id + 2))),
+                    ],
+                ));
+            }
+            let r = db
+                .commit_flat_v2(FlatBlockUpdate {
+                    parent,
+                    block_number: blk,
+                    block_hash: keccak256(&[b'c', blk as u8]),
+                    accounts,
+                    storage,
+                    wiped_storages: Vec::new(),
+                })
+                .unwrap();
+            parent = r.visible.block;
+        }
+        db.checkpoint_through(parent.hash).unwrap();
+        {
+            let snap = db.begin_read(At::Head).unwrap();
+            for i in 0u64..32 {
+                let id = 100 + i;
+                assert!(snap.get_account_direct(mk_acct(id)).unwrap().is_some());
+                assert!(
+                    snap.get_storage_direct(mk_acct(id), mk_slot(id * 2))
+                        .unwrap()
+                        .is_some()
+                );
+            }
+        }
+
+        let assert_no_tmp_files = |dir_path: &Path| {
+            for entry in std::fs::read_dir(dir_path).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.contains(".tmp."),
+                    "leaked temporary hot-pages file in {}: {name}",
+                    dir_path.display()
+                );
+            }
+        };
+
+        // 1. Initial save via cancellable API succeeds and records total yield points.
+        let cancel = AtomicBool::new(false);
+        let mut total_yields = 0usize;
+        let saved_v1 = db
+            .save_hot_page_hints_with_yield(&hints_path, 4096, &cancel, || {
+                total_yields += 1;
+                true
+            })
+            .unwrap();
+        let saved_n = match saved_v1 {
+            SaveHintsOutcome::Saved(n) => n,
+            SaveHintsOutcome::Cancelled => panic!("uncancelled save must succeed"),
+        };
+        assert!(saved_n > 0, "expected resident hints saved");
+        assert!(
+            total_yields >= 5,
+            "expected yield checks across scan/crc/write/publish, got {total_yields}"
+        );
+        assert_no_tmp_files(dir.path());
+        let v1_bytes = std::fs::read(&hints_path).unwrap();
+
+        // 2. Pre-cancelled save returns Cancelled immediately without modifying `hints_path`.
+        let pre_cancel = AtomicBool::new(true);
+        assert_eq!(
+            db.save_hot_page_hints_cancellable(&hints_path, 4096, &pre_cancel)
+                .unwrap(),
+            SaveHintsOutcome::Cancelled
+        );
+        assert_eq!(std::fs::read(&hints_path).unwrap(), v1_bytes);
+        assert_no_tmp_files(dir.path());
+
+        // 3. Exhaustively cancel at EVERY SINGLE yield checkpoint `1..=total_yields` (pre-scan,
+        //    mid-scan, mid-CRC, mid-write, pre-sync, and post-sync pre-rename) on BOTH an
+        //    existing valid file AND a fresh non-existent target path!
+        for cancel_at in 1..=total_yields {
+            let mut count = 0usize;
+            let res_existing = db
+                .save_hot_page_hints_with_yield(&hints_path, 4096, &cancel, || {
+                    count += 1;
+                    count < cancel_at
+                })
+                .unwrap();
+            assert_eq!(
+                res_existing,
+                SaveHintsOutcome::Cancelled,
+                "existing-file save must cancel at yield #{cancel_at}"
+            );
+            assert_eq!(
+                std::fs::read(&hints_path).unwrap(),
+                v1_bytes,
+                "existing valid hints file must remain bit-identical after cancel at #{cancel_at}"
+            );
+            assert_no_tmp_files(dir.path());
+
+            let mut fresh_count = 0usize;
+            let res_fresh = db
+                .save_hot_page_hints_with_yield(&fresh_hints_path, 4096, &cancel, || {
+                    fresh_count += 1;
+                    fresh_count < cancel_at
+                })
+                .unwrap();
+            assert_eq!(
+                res_fresh,
+                SaveHintsOutcome::Cancelled,
+                "fresh-file save must cancel at yield #{cancel_at}"
+            );
+            assert!(
+                !fresh_hints_path.exists(),
+                "cancelled fresh save must never publish destination at #{cancel_at}"
+            );
+            assert_no_tmp_files(dir.path());
+        }
+
+        // 4. Verify `warm_cache_from_hints_with_yield` loads the untouched v1 file cleanly!
+        db.clear_cache();
+        let warm_v1 = db
+            .warm_cache_from_hints_with_yield(&hints_path, 8 * 1024 * 1024, &cancel, || true)
+            .unwrap();
+        assert_eq!(warm_v1.hints_total, saved_n);
+        assert!(warm_v1.pages_admitted > 0);
+        assert!(!warm_v1.stopped_early);
+
+        let has_tmp_file = |dir_path: &Path| -> bool {
+            std::fs::read_dir(dir_path).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp.")
+            })
+        };
+
+        // 5. Re-entrant callback (P1 regression): calling `save_hot_page_hints` directly inside
+        //    `on_yield()` on the SAME thread (after temp-file creation!) must NEVER deadlock,
+        //    must publish the authoritative snapshot, and must cause the outer periodic save to
+        //    cleanly cancel with 0 leaked tmps!
+        let mut reentrant_fired = false;
+        let reentrant_res = db
+            .save_hot_page_hints_with_yield(&hints_path, 4096, &cancel, || {
+                if !reentrant_fired && has_tmp_file(dir.path()) {
+                    reentrant_fired = true;
+                    let auth_n = db.save_hot_page_hints(&hints_path, 4096).unwrap();
+                    assert!(auth_n > 0);
+                }
+                true
+            })
+            .unwrap();
+        assert!(reentrant_fired);
+        assert_eq!(reentrant_res, SaveHintsOutcome::Cancelled);
+        assert_no_tmp_files(dir.path());
+
+        // 6. Deterministic barrier test (P2 stale-overwrite prevention): periodic saver captures
+        //    older snapshot A and pauses right after temp-file creation while an authoritative
+        //    `save_hot_page_hints` publishes newer snapshot B; periodic saver must cancel and
+        //    leave snapshot B 100% intact with 0 leaked temp files!
+        {
+            let entered_pause = Arc::new(std::sync::Barrier::new(2));
+            let release_pause = Arc::new(std::sync::Barrier::new(2));
+            let b_db = Arc::clone(&db);
+            let b_path = hints_path.clone();
+            let b_dir = dir.path().to_path_buf();
+            let b_entered = Arc::clone(&entered_pause);
+            let b_release = Arc::clone(&release_pause);
+            let periodic = std::thread::spawn(move || {
+                let c = AtomicBool::new(false);
+                let mut paused = false;
+                b_db.save_hot_page_hints_with_yield(&b_path, 4096, &c, || {
+                    if !paused && has_tmp_file(&b_dir) {
+                        paused = true;
+                        b_entered.wait();
+                        b_release.wait();
+                    }
+                    true
+                })
+            });
+            entered_pause.wait();
+            // Authoritative save completes while periodic saver is paused after temp-file write!
+            let auth_saved = db.save_hot_page_hints(&hints_path, 1).unwrap();
+            assert_eq!(auth_saved, 1);
+            let auth_bytes = std::fs::read(&hints_path).unwrap();
+            release_pause.wait();
+            assert_eq!(
+                periodic.join().unwrap().unwrap(),
+                SaveHintsOutcome::Cancelled,
+                "older periodic snapshot must be superseded by authoritative save"
+            );
+            assert_eq!(
+                std::fs::read(&hints_path).unwrap(),
+                auth_bytes,
+                "authoritative snapshot B must NOT be overwritten by older periodic snapshot A"
+            );
+            assert_no_tmp_files(dir.path());
+        }
+
+        // 7. Callback panic-unwind cleanup test: a panic after temp-file creation must leave
+        //    zero `.tmp.*` files and keep the previously published hints file intact!
+        let before_panic_bytes = std::fs::read(&hints_path).unwrap();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = db.save_hot_page_hints_with_yield(&hints_path, 4096, &cancel, || {
+                if has_tmp_file(dir.path()) {
+                    panic!("simulated callback panic after temp file creation");
+                }
+                true
+            });
+        }));
+        assert!(panic_res.is_err(), "expected simulated callback panic");
+        assert_eq!(std::fs::read(&hints_path).unwrap(), before_panic_bytes);
+        assert_no_tmp_files(dir.path());
+
+        // 8. Concurrent reads, commits, periodic cancellable saves, and authoritative saves.
+        let stop = Arc::new(AtomicBool::new(false));
+        let periodic_saved = Arc::new(AtomicUsize::new(0));
+        let r_db = Arc::clone(&db);
+        let r_stop = Arc::clone(&stop);
+        let reader_thread = std::thread::spawn(move || {
+            while !r_stop.load(Ordering::Relaxed) {
+                let snap = r_db.begin_read(At::Head).unwrap();
+                for i in 0u64..16 {
+                    let id = 100 + i;
+                    let _ = snap.get_account_direct(mk_acct(id)).unwrap();
+                    let _ = snap.get_storage_direct(mk_acct(id), mk_slot(id * 2)).unwrap();
+                }
+            }
+        });
+
+        let s_db = Arc::clone(&db);
+        let s_path = hints_path.clone();
+        let s_stop = Arc::clone(&stop);
+        let s_saved = Arc::clone(&periodic_saved);
+        let periodic_saver = std::thread::spawn(move || {
+            while !s_stop.load(Ordering::Relaxed) {
+                let res = s_db
+                    .save_hot_page_hints_cancellable(&s_path, 4096, &s_stop)
+                    .unwrap();
+                if matches!(res, SaveHintsOutcome::Saved(n) if n > 0) {
+                    s_saved.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        // Wait until periodic saver completes at least 1 real save under concurrent load.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while periodic_saved.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            periodic_saved.load(Ordering::Relaxed) >= 1,
+            "periodic cancellable saver must complete at least one save under concurrent reads"
+        );
+
+        // Commit additional blocks while reader + periodic saver run concurrently.
+        for blk in 5u64..=8 {
+            let mut accounts = Vec::new();
+            for i in 0u64..16 {
+                let id = 100 + i;
+                accounts.push((
+                    mk_acct(id),
+                    Some(AccountState {
+                        nonce: blk,
+                        balance: U256::from_u64(blk * 1000 + id),
+                        ..AccountState::default()
+                    }),
+                ));
+            }
+            let r = db
+                .commit_flat_v2(FlatBlockUpdate {
+                    parent,
+                    block_number: blk,
+                    block_hash: keccak256(&[b'd', blk as u8]),
+                    accounts,
+                    storage: Vec::new(),
+                    wiped_storages: Vec::new(),
+                })
+                .unwrap();
+            parent = r.visible.block;
+            let _ = db.save_hot_page_hints(&hints_path, 4096).unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        reader_thread.join().unwrap();
+        periodic_saver.join().unwrap();
+        assert_no_tmp_files(dir.path());
+
+        // 9. Direct publication-mutex contention & shutdown-barrier tests:
+        //    (a) Holding `hot_pages_save` causes a concurrent cancellable save to return
+        //        `Cancelled` cleanly with 0 leaked temp files (never blocking shutdown!).
+        //    (b) Holding `hot_pages_save` while `db.shutdown()` runs proves `shutdown()` waits
+        //        at the publication fence so zero post-shutdown publications can occur!
+        let final_bytes = std::fs::read(&hints_path).unwrap();
+        {
+            let pub_guard = db.inner.hot_pages_save.lock().unwrap();
+            assert_eq!(
+                db.save_hot_page_hints_cancellable(&hints_path, 4096, &cancel)
+                    .unwrap(),
+                SaveHintsOutcome::Cancelled,
+                "cancellable save must not block when publication mutex is held"
+            );
+            assert_no_tmp_files(dir.path());
+            assert_eq!(std::fs::read(&hints_path).unwrap(), final_bytes);
+
+            let shutdown_done = Arc::new(AtomicBool::new(false));
+            let sd_db = Arc::clone(&db);
+            let sd_done = Arc::clone(&shutdown_done);
+            let sd_thread = std::thread::spawn(move || {
+                sd_db.shutdown().unwrap();
+                sd_done.store(true, Ordering::Release);
+            });
+            // Wait until `shutdown_inner` has set `tip_index_closed = true` and reached the
+            // `hot_pages_save` barrier!
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !db.inner.tip_index_closed.load(Ordering::Acquire)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+            assert!(db.inner.tip_index_closed.load(Ordering::Acquire));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            assert!(
+                !shutdown_done.load(Ordering::Acquire),
+                "shutdown() must block on hot_pages_save until active publication completes"
+            );
+            drop(pub_guard);
+            sd_thread.join().unwrap();
+            assert!(shutdown_done.load(Ordering::Acquire));
+        }
+        assert_eq!(
+            db.save_hot_page_hints_cancellable(&hints_path, 4096, &cancel)
+                .unwrap(),
+            SaveHintsOutcome::Cancelled
+        );
+        assert_eq!(std::fs::read(&hints_path).unwrap(), final_bytes);
+        assert_no_tmp_files(dir.path());
+
+        // 10. Reopen DB and verify the concurrently saved hints file rehydrates cleanly!
+        drop(db);
+        let store2 = Arc::new(PosixFileStore::open(&db_path).unwrap());
+        let db2 = Database::open(store2, cfg).unwrap();
+        let warm2 = db2
+            .warm_cache_from_hints_with_yield(&hints_path, 8 * 1024 * 1024, &cancel, || true)
+            .unwrap();
+        assert!(warm2.hints_total > 0);
+        assert!(warm2.pages_admitted > 0);
+        assert!(!warm2.stopped_early);
         db2.shutdown().unwrap();
     }
 }

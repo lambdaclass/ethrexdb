@@ -194,6 +194,7 @@ fn format_v6_codec_storage_anchor_loc_and_colocated_summary_roundtrip() {
         branch_path: ethrexdb::CompactPath::from_nibbles(&[0xA, 0xB, 0xC, 0x9]).unwrap(),
         branch_ref: MptChildRef::Hash(H256([0x88; 32])),
     };
+    let children = ethrexdb::merkle_v2::SplitChildren16::from_array(children);
     let child_heap_bytes = SubtreeSummary::compute_children_heap_bytes(&children);
     let parent = SubtreeSummary::SplitBranch16 {
         branch_path: ethrexdb::CompactPath::from_nibbles(&[0xA, 0xB, 0xC]).unwrap(),
@@ -1133,6 +1134,7 @@ fn milestone26b_astra_p2_hardening_regression() {
         branch_path: ethrexdb::CompactPath::from_nibbles(&[1, 2, 3, 0]).unwrap(),
         branch_ref: MptChildRef::Hash(keccak256(b"m26b-ch0")),
     };
+    let ch = ethrexdb::merkle_v2::SplitChildren16::from_array(ch);
     let child_heap_bytes = SubtreeSummary::compute_children_heap_bytes(&ch);
     let parent_split = SubtreeSummary::SplitBranch16 {
         branch_path: ethrexdb::CompactPath::from_nibbles(&[1, 2, 3]).unwrap(),
@@ -4538,6 +4540,7 @@ fn milestone45_small_rlp_stack_decode_owned_unwrap_and_v5_key_at() {
         key: ethrexdb::CompactPath::from_h256(&keccak256(b"m45-acct-leaf")),
         value_rlp: SmallRlp::from_vec(vec![0xF8; 88]),
     };
+    let children = ethrexdb::merkle_v2::SplitChildren16::from_array(children);
     let child_heap_bytes = SubtreeSummary::compute_children_heap_bytes(&children);
     let s16 = SubtreeSummary::SplitBranch16 {
         branch_path: ethrexdb::CompactPath::empty(),
@@ -4550,7 +4553,10 @@ fn milestone45_small_rlp_stack_decode_owned_unwrap_and_v5_key_at() {
         assert_eq!(dec, s16);
         let unwrapped = dec.into_inline_children_owned().expect("SplitBranch16 children");
         assert_eq!(unwrapped[0], s_leaf);
-        assert_eq!(unwrapped[1].encode(), s16.inline_children().unwrap()[1].encode());
+        assert_eq!(
+            unwrapped[1].encode(),
+            s16.inline_children().unwrap().get_summary(1).encode()
+        );
     }
 
     // 3. DataV5 `key_at` exact parity across BOTH even-prefix (owner_dict + non-dict) AND
@@ -6152,12 +6158,15 @@ fn milestone51_compact_anchor_prefix_and_o1_heap_bytes() {
         key: ethrexdb::CompactPath::from_h256(&keccak256(b"m51-heap-15")),
         value_rlp: SmallRlp::from_vec(vec![0xCC; 96]),
     };
-    let expected_child_heap = 72 + 96;
+    let heap_box_bytes = std::mem::size_of::<[Option<Arc<[u8]>>; 16]>();
+    let expected_child_heap = heap_box_bytes + 72 + 96;
+    let children16 = ethrexdb::merkle_v2::SplitChildren16::from_array(children.clone());
     assert_eq!(
-        SubtreeSummary::compute_children_heap_bytes(&children),
+        SubtreeSummary::compute_children_heap_bytes(&children16),
         expected_child_heap as u16
     );
-    let expected_total_heap = 16 + 16 * std::mem::size_of::<SubtreeSummary>() + expected_child_heap;
+    let expected_total_heap =
+        16 + std::mem::size_of::<ethrexdb::merkle_v2::SplitChildren16>() + expected_child_heap;
     let base_branch = SubtreeSummary::BranchAt {
         branch_path: ethrexdb::CompactPath::from_nibbles(&[0x1, 0x2, 0x3]).unwrap(),
         branch_ref: MptChildRef::Hash(keccak256(b"m51-branch")),
@@ -6179,7 +6188,7 @@ fn milestone51_compact_anchor_prefix_and_o1_heap_bytes() {
     }
 
     // Overflow sentinel parity: two 40,000-byte synthetic leaves (> u16::MAX) still report
-    // exact 80,000 child bytes via `u16::MAX` sentinel fallback!
+    // exact 80,000 child bytes + heap_rlps Box via `u16::MAX` sentinel fallback!
     let mut big_children: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
     big_children[0] = SubtreeSummary::SingleLeaf {
         key: ethrexdb::CompactPath::from_h256(&keccak256(b"m51-big-0")),
@@ -6192,7 +6201,7 @@ fn milestone51_compact_anchor_prefix_and_o1_heap_bytes() {
     let big_s16 = base_branch.into_split16_owned(big_children);
     assert_eq!(
         big_s16.heap_bytes(),
-        16 + 16 * std::mem::size_of::<SubtreeSummary>() + 80_000
+        16 + std::mem::size_of::<ethrexdb::merkle_v2::SplitChildren16>() + heap_box_bytes + 80_000
     );
 
     // 4. End-to-end Format v6 + v4 session/overlay/checkpoint/reopen parity exercising
@@ -10209,7 +10218,7 @@ fn page_local_35b_singleton_refs_codex_regression_suite() {
         let empty_split = SubtreeSummary::SplitBranch16 {
             branch_path: CompactPath::from_nibble_path(&prefix).unwrap(),
             branch_ref: MptChildRef::Hash(keccak256(b"empty-split")),
-            children: Arc::new(std::array::from_fn(|_| SubtreeSummary::Empty)),
+            children: Arc::new(ethrexdb::merkle_v2::SplitChildren16::empty()),
             child_heap_bytes: 0,
         };
         let root_ref = PageRef::new(2, 1);
@@ -10301,11 +10310,13 @@ fn page_local_35b_singleton_refs_codex_regression_suite() {
             key: CompactPath::from_packed_checked(&k1, 64).unwrap(),
             value_rlp: SmallRlp::from_slice(&acct1.encode_rlp()),
         };
+        let children = ethrexdb::merkle_v2::SplitChildren16::from_array(children);
+        let child_heap_bytes = SubtreeSummary::compute_children_heap_bytes(&children);
         let split16 = SubtreeSummary::SplitBranch16 {
             branch_path: CompactPath::from_nibble_path(&prefix).unwrap(),
             branch_ref: MptChildRef::Hash(keccak256(b"oversized-branch")),
             children: Arc::new(children),
-            child_heap_bytes: 3_825,
+            child_heap_bytes,
         };
         let anc_bytes = split16.encode_v4();
         let root_ref = PageRef::new(2, 1);

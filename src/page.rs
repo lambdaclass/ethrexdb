@@ -882,6 +882,23 @@ impl ParsedBranch {
             (0usize, n)
         };
 
+        // Branchless linear count over the narrowed `<= 16`-entry bracket (`<= 1..2` cache lines):
+        // eliminates unpredictable binary-search branches on 99.9% of calls (distinct 64-bit
+        // heads) and narrows exact 64-bit ties directly to `[lo + lt, lo + lt + eq)`.
+        if hi - lo <= 16 {
+            let mut lt = 0usize;
+            let mut eq = 0usize;
+            for &k in &self.fast_keys[lo..hi] {
+                lt += usize::from(k < target_u64);
+                eq += usize::from(k == target_u64);
+            }
+            if eq == 0 {
+                return lo + lt;
+            }
+            lo += lt;
+            hi = lo + eq;
+        }
+
         let b = &page.0;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -1189,35 +1206,35 @@ fn load_be_u64(s: &[u8]) -> u64 {
 }
 
 /// Compare two equal-length byte slices using word-wide big-endian integer compares to avoid
-/// `memcmp` function-call overhead on short and medium key suffixes.
+/// `memcmp` function-call overhead on short, medium, and 32–64 byte key suffixes.
 #[inline]
 fn fast_cmp_equal_len_bytes(a: &[u8], b: &[u8]) -> Ordering {
     debug_assert_eq!(a.len(), b.len());
-    let len = a.len();
-    if len >= 8 {
-        let aw = load_be_u64(a);
-        let bw = load_be_u64(b);
+    let (ac, ar) = a.as_chunks::<8>();
+    let (bc, br) = b.as_chunks::<8>();
+    for (aw_bytes, bw_bytes) in ac.iter().zip(bc.iter()) {
+        let aw = u64::from_be_bytes(*aw_bytes);
+        let bw = u64::from_be_bytes(*bw_bytes);
         if aw != bw {
             return aw.cmp(&bw);
         }
-        return a[8..].cmp(&b[8..]);
     }
-    if len >= 4 {
-        let aw = u32::from_be_bytes(a[..4].try_into().unwrap());
-        let bw = u32::from_be_bytes(b[..4].try_into().unwrap());
+    let rem = ar.len();
+    if rem >= 4 {
+        let aw = u32::from_be_bytes(ar[..4].try_into().unwrap());
+        let bw = u32::from_be_bytes(br[..4].try_into().unwrap());
         if aw != bw {
             return aw.cmp(&bw);
         }
-        return a[4..].cmp(&b[4..]);
+        return ar[4..].cmp(&br[4..]);
     }
-    match len {
+    match rem {
         0 => Ordering::Equal,
-        1 => a[0].cmp(&b[0]),
-        2 => u16::from_be_bytes(a[..2].try_into().unwrap())
-            .cmp(&u16::from_be_bytes(b[..2].try_into().unwrap())),
-        3 => u16::from_be_bytes(a[..2].try_into().unwrap())
-            .cmp(&u16::from_be_bytes(b[..2].try_into().unwrap()))
-            .then_with(|| a[2].cmp(&b[2])),
+        1 => ar[0].cmp(&br[0]),
+        2 => u16::from_be_bytes([ar[0], ar[1]]).cmp(&u16::from_be_bytes([br[0], br[1]])),
+        3 => u16::from_be_bytes([ar[0], ar[1]])
+            .cmp(&u16::from_be_bytes([br[0], br[1]]))
+            .then_with(|| ar[2].cmp(&br[2])),
         _ => unreachable!(),
     }
 }
@@ -7930,7 +7947,7 @@ mod local_singleton_unit_tests {
         for nib in 0..10usize {
             assert!(matches!(
                 ch[nib],
-                SubtreeSummary::HashedSingleLeaf { child_depth: 7, .. }
+                crate::merkle_v2::InlineChild::HashedSingleLeaf { child_depth: 7, .. }
             ));
             let slot_idx = local_slots[nib].expect("slot_idx");
             assert_eq!(
@@ -7940,10 +7957,10 @@ mod local_singleton_unit_tests {
         }
         assert_eq!(
             fast_sum.heap_bytes(),
-            16 + std::mem::size_of::<[SubtreeSummary; 16]>()
+            16 + std::mem::size_of::<crate::merkle_v2::SplitChildren16>()
         );
         assert_eq!(
-            combine_children(prefix, ch).to_root_hash(),
+            crate::merkle_v2::combine_split_children16(prefix, ch).to_root_hash(),
             split16.to_root_hash()
         );
         // Fallible public encoder reports error instead of panicking on HashedSingleLeaf!
@@ -7978,7 +7995,8 @@ mod local_singleton_unit_tests {
         assert!(mis_slots[0].is_none());
         assert!(matches!(
             mis_sum.inline_children().unwrap()[0],
-            SubtreeSummary::SingleLeaf { .. }
+            crate::merkle_v2::InlineChild::SingleLeafInline { .. }
+                | crate::merkle_v2::InlineChild::SingleLeafHeap { .. }
         ));
         assert!(mis_slots[1].is_some());
 
@@ -8444,6 +8462,43 @@ mod local_singleton_unit_tests {
                         assert!(expected_found.is_none());
                         assert!(!expected_interior, "false BoundaryMiss for {p:?}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parsed_branch_child_index_matches_linear_with_fast_key_ties() {
+        // Construct branch pages with 3, 16, and 40 keys including identical 8-byte prefixes
+        // (same `fast_key` u64, differing in trailing bytes) to stress both the <=16 branchless
+        // scan and the >16 binary search + tie refinement!
+        for count in [3usize, 16, 40] {
+            let mut entries: Vec<(DbKey, PageRef)> = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut h = [0u8; 32];
+                // Group every 4 keys under the same 8-byte prefix to force fast_key ties!
+                let grp = (i / 4) as u64;
+                h[0..8].copy_from_slice(&(grp * 0x0100_0000_0000_0001).to_be_bytes());
+                h[31] = ((i % 4) as u8) * 16 + 4;
+                let k = DbKey::flat_account(AccountHash(H256(h)));
+                entries.push((k, PageRef::new((i + 10) as u64, 1)));
+            }
+            let pref = PageRef::new(999, 1);
+            let leftmost = PageRef::new(5, 1);
+            let page = encode_branch_page(1, pref, leftmost, &entries).unwrap();
+            let view = KvPageView::decode(&page, Some(pref), Some(PageKind::Branch), Some(1000)).unwrap();
+            let parsed = view.to_parsed_branch().unwrap();
+
+            for i in 0..count {
+                let mut h = [0u8; 32];
+                let grp = (i / 4) as u64;
+                h[0..8].copy_from_slice(&(grp * 0x0100_0000_0000_0001).to_be_bytes());
+                for delta in [-1i16, 0, 1, 7] {
+                    h[31] = (((i % 4) as i16) * 16 + 4 + delta).clamp(0, 255) as u8;
+                    let probe = DbKey::flat_account(AccountHash(H256(h)));
+                    let got = parsed.child_index(&page, &probe);
+                    let want = entries.partition_point(|(k, _)| k <= &probe);
+                    assert_eq!(got, want, "count={count} i={i} delta={delta}");
                 }
             }
         }

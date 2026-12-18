@@ -283,6 +283,507 @@ impl From<&[u8]> for SmallRlp {
     }
 }
 
+/// 100% `Copy` compact child summary stored inline inside [`SplitChildren16`] (zero `Drop` glue!).
+///
+/// Eliminates both `core::array::try_from_fn::<NeverShortCircuit<SubtreeSummary>, 16>` on
+/// `Arc::make_mut` AND the 16-element `Arc<[SubtreeSummary; 16]>::drop_slow` loop on the main
+/// execution thread: cloning `[InlineChild; 16]` lowers to a single contiguous `1,168 B` `memcpy`,
+/// and dropping a `SplitChildren16` with `heap_rlps == None` (100% of storage anchors and >95% of
+/// Format v6 state anchors) is a single null-pointer check!
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum InlineChild {
+    #[default]
+    Empty,
+    SingleLeafInline {
+        key: CompactPath,
+        len: u8,
+        bytes: [u8; SmallRlp::INLINE_CAP],
+    },
+    /// Key stored inline; RLP bytes (`> 38 B`) live in `SplitChildren16::heap_rlps[nib]`.
+    SingleLeafHeap {
+        key: CompactPath,
+    },
+    HashedSingleLeaf {
+        key: CompactPath,
+        leaf_hash: H256,
+        child_depth: u8,
+    },
+    BranchAt {
+        branch_path: CompactPath,
+        branch_ref: MptChildRef,
+    },
+    SplitBranchAt {
+        branch_path: CompactPath,
+        branch_ref: MptChildRef,
+    },
+    CoLocatedSplitBranchAt {
+        branch_path: CompactPath,
+        branch_ref: MptChildRef,
+    },
+}
+
+impl InlineChild {
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline(always)]
+    pub fn is_single_leaf(&self) -> bool {
+        matches!(
+            self,
+            Self::SingleLeafInline { .. } | Self::SingleLeafHeap { .. }
+        )
+    }
+
+    #[inline(always)]
+    pub fn is_empty_or_single_leaf(&self) -> bool {
+        matches!(
+            self,
+            Self::Empty | Self::SingleLeafInline { .. } | Self::SingleLeafHeap { .. }
+        )
+    }
+
+    #[inline(always)]
+    pub fn is_hashed_single_leaf(&self) -> bool {
+        matches!(self, Self::HashedSingleLeaf { .. })
+    }
+
+    #[inline(always)]
+    pub fn hashed_single_leaf_key(&self) -> Option<CompactPath> {
+        match self {
+            Self::HashedSingleLeaf { key, .. } => Some(*key),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_split(&self) -> bool {
+        matches!(
+            self,
+            Self::SplitBranchAt { .. } | Self::CoLocatedSplitBranchAt { .. }
+        )
+    }
+
+    #[inline(always)]
+    pub fn is_colocated_split(&self) -> bool {
+        matches!(self, Self::CoLocatedSplitBranchAt { .. })
+    }
+}
+
+type HeapRlpSlots = [Option<Arc<[u8]>>; 16];
+
+/// Compact `Copy`-backed 16-child container for [`SubtreeSummary::SplitBranch16`].
+///
+/// Keeps all 16 inline child descriptors in a `Copy` `[InlineChild; 16]` array (`1,168 B`, zero
+/// `Drop` glue) and lazily allocates `heap_rlps` ONLY when at least one child is a `SingleLeaf`
+/// whose RLP exceeds `SmallRlp::INLINE_CAP` (`38 B`) — so `heap_rlps` is `None` for 100% of
+/// storage anchors and >95% of Format v6 state anchors!
+#[derive(Debug)]
+pub struct SplitChildren16 {
+    slots: [InlineChild; 16],
+    heap_rlps: Option<Box<HeapRlpSlots>>,
+    heap_count: u8,
+}
+
+const _: () = {
+    assert!(!std::mem::needs_drop::<[InlineChild; 16]>());
+    assert!(std::mem::size_of::<InlineChild>() <= 74);
+    assert!(std::mem::size_of::<SplitChildren16>() <= 1200);
+};
+
+impl Default for SplitChildren16 {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            slots: [InlineChild::Empty; 16],
+            heap_rlps: None,
+            heap_count: 0,
+        }
+    }
+}
+
+impl Clone for SplitChildren16 {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            slots: self.slots,
+            heap_rlps: self.heap_rlps.clone(),
+            heap_count: self.heap_count,
+        }
+    }
+}
+
+impl PartialEq for SplitChildren16 {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        if self.slots != other.slots || self.heap_count != other.heap_count {
+            return false;
+        }
+        if self.heap_count == 0 {
+            return true;
+        }
+        match (&self.heap_rlps, &other.heap_rlps) {
+            (Some(a), Some(b)) => {
+                for i in 0..16 {
+                    if matches!(self.slots[i], InlineChild::SingleLeafHeap { .. })
+                        && a[i].as_deref() != b[i].as_deref()
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SplitChildren16 {}
+
+impl std::ops::Index<usize> for SplitChildren16 {
+    type Output = InlineChild;
+
+    #[inline(always)]
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.slots[index]
+    }
+}
+
+impl From<[SubtreeSummary; 16]> for SplitChildren16 {
+    #[inline]
+    fn from(arr: [SubtreeSummary; 16]) -> Self {
+        Self::from_array(arr)
+    }
+}
+
+impl SplitChildren16 {
+    #[inline]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn from_array(arr: [SubtreeSummary; 16]) -> Self {
+        let mut out = Self::default();
+        for (i, child) in arr.into_iter().enumerate() {
+            out.set_slot(i, child.into_compact_child());
+        }
+        out
+    }
+
+    #[inline]
+    pub fn from_array_v6(arr: [SubtreeSummary; 16]) -> Self {
+        let mut out = Self::default();
+        for (i, child) in arr.into_iter().enumerate() {
+            out.set_slot(i, child.into_compact_child_v6());
+        }
+        out
+    }
+
+    #[inline]
+    pub fn from_slice_ref(arr: &[SubtreeSummary; 16], is_v6: bool) -> Self {
+        let mut out = Self::default();
+        for (i, child) in arr.iter().enumerate() {
+            let compacted = if is_v6 {
+                child.compact_child_v6()
+            } else {
+                child.compact_child()
+            };
+            out.set_slot(i, compacted);
+        }
+        out
+    }
+
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, InlineChild> {
+        self.slots.iter()
+    }
+
+    #[inline]
+    pub fn is_leaf_split(&self) -> bool {
+        self.slots.iter().all(|c| !c.is_split())
+    }
+
+    #[inline]
+    pub fn has_hashed_single_leaf(&self) -> bool {
+        self.slots.iter().any(InlineChild::is_hashed_single_leaf)
+    }
+
+    const HEAP_RLPS_BOX_BYTES: usize = std::mem::size_of::<HeapRlpSlots>();
+
+    #[inline]
+    pub fn heap_bytes_sum(&self) -> usize {
+        if self.heap_count == 0 {
+            return 0;
+        }
+        let Some(ref rlps) = self.heap_rlps else {
+            return 0;
+        };
+        let mut sum = Self::HEAP_RLPS_BOX_BYTES;
+        for arc in rlps.iter().flatten() {
+            sum += arc.len();
+        }
+        sum
+    }
+
+    #[inline]
+    pub fn heap_bytes_u16(&self) -> u16 {
+        self.heap_bytes_sum().min(u16::MAX as usize) as u16
+    }
+
+    #[inline]
+    pub fn rlp_slice_at(&self, nib: usize) -> Option<&[u8]> {
+        match &self.slots[nib] {
+            InlineChild::SingleLeafInline { len, bytes, .. } => Some(&bytes[..*len as usize]),
+            InlineChild::SingleLeafHeap { .. } => self
+                .heap_rlps
+                .as_deref()
+                .and_then(|arr| arr[nib].as_deref()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn get_summary(&self, nib: usize) -> SubtreeSummary {
+        match self.slots[nib] {
+            InlineChild::Empty => SubtreeSummary::Empty,
+            InlineChild::SingleLeafInline { key, len, bytes } => SubtreeSummary::SingleLeaf {
+                key,
+                value_rlp: SmallRlp(SmallRlpRepr::Inline { len, bytes }),
+            },
+            InlineChild::SingleLeafHeap { key } => {
+                let arc = self
+                    .heap_rlps
+                    .as_deref()
+                    .and_then(|arr| arr[nib].as_ref())
+                    .expect("SingleLeafHeap invariant: heap_rlps[nib] is Some");
+                SubtreeSummary::SingleLeaf {
+                    key,
+                    value_rlp: SmallRlp(SmallRlpRepr::Heap(Arc::clone(arc))),
+                }
+            }
+            InlineChild::HashedSingleLeaf {
+                key,
+                leaf_hash,
+                child_depth,
+            } => SubtreeSummary::HashedSingleLeaf {
+                key,
+                leaf_hash,
+                child_depth,
+            },
+            InlineChild::BranchAt {
+                branch_path,
+                branch_ref,
+            } => SubtreeSummary::BranchAt {
+                branch_path,
+                branch_ref,
+            },
+            InlineChild::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            } => SubtreeSummary::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            },
+            InlineChild::CoLocatedSplitBranchAt {
+                branch_path,
+                branch_ref,
+            } => SubtreeSummary::CoLocatedSplitBranchAt {
+                branch_path,
+                branch_ref,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn to_summary_array(&self) -> [SubtreeSummary; 16] {
+        std::array::from_fn(|i| self.get_summary(i))
+    }
+
+    /// Install an already-compacted child at `nib`, returning `(old_heap_bytes, new_heap_bytes)`.
+    #[inline]
+    pub fn set_slot(&mut self, nib: usize, child: SubtreeSummary) -> (usize, usize) {
+        let had_box = self.heap_rlps.is_some();
+        let mut old_b = if matches!(self.slots[nib], InlineChild::SingleLeafHeap { .. }) {
+            let b = self
+                .heap_rlps
+                .as_mut()
+                .and_then(|arr| arr[nib].take())
+                .map_or(0, |a| a.len());
+            self.heap_count = self.heap_count.saturating_sub(1);
+            b
+        } else {
+            0
+        };
+
+        let mut new_b = 0usize;
+        self.slots[nib] = match child {
+            SubtreeSummary::Empty => InlineChild::Empty,
+            SubtreeSummary::SingleLeaf { key, value_rlp } => match value_rlp.0 {
+                SmallRlpRepr::Inline { len, bytes } => {
+                    InlineChild::SingleLeafInline { key, len, bytes }
+                }
+                SmallRlpRepr::Heap(arc) => {
+                    new_b = arc.len();
+                    let arr = self
+                        .heap_rlps
+                        .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+                    arr[nib] = Some(arc);
+                    self.heap_count += 1;
+                    InlineChild::SingleLeafHeap { key }
+                }
+            },
+            SubtreeSummary::HashedSingleLeaf {
+                key,
+                leaf_hash,
+                child_depth,
+            } => InlineChild::HashedSingleLeaf {
+                key,
+                leaf_hash,
+                child_depth,
+            },
+            SubtreeSummary::BranchAt {
+                branch_path,
+                branch_ref,
+            } => InlineChild::BranchAt {
+                branch_path,
+                branch_ref,
+            },
+            SubtreeSummary::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            } => InlineChild::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            },
+            SubtreeSummary::CoLocatedSplitBranchAt {
+                branch_path,
+                branch_ref,
+            } => InlineChild::CoLocatedSplitBranchAt {
+                branch_path,
+                branch_ref,
+            },
+            SubtreeSummary::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                ..
+            } => InlineChild::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            },
+        };
+
+        if self.heap_count == 0 && self.heap_rlps.is_some() {
+            self.heap_rlps = None;
+        }
+        let has_box = self.heap_rlps.is_some();
+        if had_box && !has_box {
+            old_b += Self::HEAP_RLPS_BOX_BYTES;
+        } else if !had_box && has_box {
+            new_b += Self::HEAP_RLPS_BOX_BYTES;
+        }
+        (old_b, new_b)
+    }
+
+    /// Compact `child` (using Format v6 co-located compaction when `is_v6`) and install at `nib`.
+    #[inline]
+    pub fn set_compact_slot(&mut self, nib: usize, child: SubtreeSummary, is_v6: bool) {
+        let compacted = if is_v6 {
+            child.into_compact_child_v6()
+        } else {
+            child.into_compact_child()
+        };
+        let _ = self.set_slot(nib, compacted);
+    }
+
+    /// Fast O(1) slot copy from another [`SplitChildren16`] (used by speculative reuse).
+    #[inline]
+    pub fn copy_slot_from(&mut self, nib: usize, src: &Self) {
+        if matches!(self.slots[nib], InlineChild::SingleLeafHeap { .. }) {
+            if let Some(ref mut arr) = self.heap_rlps {
+                arr[nib] = None;
+            }
+            self.heap_count = self.heap_count.saturating_sub(1);
+        }
+        let s = src.slots[nib];
+        self.slots[nib] = s;
+        if matches!(s, InlineChild::SingleLeafHeap { .. }) {
+            let arc = src
+                .heap_rlps
+                .as_deref()
+                .and_then(|arr| arr[nib].as_ref())
+                .expect("SingleLeafHeap invariant");
+            let arr = self
+                .heap_rlps
+                .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+            arr[nib] = Some(Arc::clone(arc));
+            self.heap_count += 1;
+        } else if self.heap_count == 0 && self.heap_rlps.is_some() {
+            self.heap_rlps = None;
+        }
+    }
+
+    #[inline]
+    fn set_inline_slot(&mut self, nib: usize, slot: InlineChild) {
+        debug_assert!(!matches!(slot, InlineChild::SingleLeafHeap { .. }));
+        if matches!(self.slots[nib], InlineChild::SingleLeafHeap { .. }) {
+            if let Some(ref mut arr) = self.heap_rlps {
+                arr[nib] = None;
+            }
+            self.heap_count = self.heap_count.saturating_sub(1);
+            if self.heap_count == 0 {
+                self.heap_rlps = None;
+            }
+        }
+        self.slots[nib] = slot;
+    }
+
+    #[inline]
+    pub(crate) fn convert_single_leaf_to_hashed(
+        &mut self,
+        nib: usize,
+        leaf_hash: H256,
+        child_depth: u8,
+        child_heap_bytes: Option<&mut u16>,
+    ) {
+        let key = match self.slots[nib] {
+            InlineChild::SingleLeafInline { key, .. } | InlineChild::SingleLeafHeap { key } => key,
+            _ => return,
+        };
+        let had_box = self.heap_rlps.is_some();
+        let mut old_b = if matches!(self.slots[nib], InlineChild::SingleLeafHeap { .. }) {
+            let b = self
+                .heap_rlps
+                .as_mut()
+                .and_then(|arr| arr[nib].take())
+                .map_or(0, |a| a.len());
+            self.heap_count = self.heap_count.saturating_sub(1);
+            if self.heap_count == 0 {
+                self.heap_rlps = None;
+            }
+            b
+        } else {
+            0
+        };
+        if had_box && self.heap_rlps.is_none() {
+            old_b += Self::HEAP_RLPS_BOX_BYTES;
+        }
+        if let Some(hb) = child_heap_bytes
+            && *hb != u16::MAX
+            && old_b > 0
+        {
+            *hb = (*hb as usize).saturating_sub(old_b) as u16;
+        }
+        self.slots[nib] = InlineChild::HashedSingleLeaf {
+            key,
+            leaf_hash,
+            child_depth,
+        };
+    }
+}
+
 /// Exact, closed-form monoidal Merkle summary for ALL flat keys sharing a prefix `p`.
 ///
 /// Combining 16 child `SubtreeSummary` values at prefix `p` produces the exact parent
@@ -341,7 +842,7 @@ pub enum SubtreeSummary {
     SplitBranch16 {
         branch_path: CompactPath,
         branch_ref: MptChildRef,
-        children: Arc<[SubtreeSummary; 16]>,
+        children: Arc<SplitChildren16>,
         /// Milestone 51: Precomputed sum of child `SmallRlp::Heap` bytes (packed into existing
         /// alignment padding so `size_of::<SubtreeSummary>()` stays `<= 80 B`!) enabling O(1)
         /// zero-deref `SubtreeSummary::heap_bytes()` without chasing 16 children per anchor!
@@ -451,13 +952,13 @@ impl SubtreeSummary {
     #[inline]
     pub fn is_leaf_split(&self) -> bool {
         match self {
-            Self::SplitBranch16 { children, .. } => children.iter().all(|c| !c.is_split()),
+            Self::SplitBranch16 { children, .. } => children.is_leaf_split(),
             _ => false,
         }
     }
 
     #[inline]
-    pub fn inline_children(&self) -> Option<&[SubtreeSummary; 16]> {
+    pub fn inline_children(&self) -> Option<&SplitChildren16> {
         match self {
             Self::SplitBranch16 { children, .. } => Some(children),
             _ => None,
@@ -465,17 +966,16 @@ impl SubtreeSummary {
     }
 
     #[inline]
-    pub fn inline_children_arc(&self) -> Option<Arc<[SubtreeSummary; 16]>> {
+    pub fn inline_children_arc(&self) -> Option<Arc<SplitChildren16>> {
         match self {
             Self::SplitBranch16 { children, .. } => Some(Arc::clone(children)),
             _ => None,
         }
     }
 
-    /// Borrow the `Arc<[SubtreeSummary; 16]>` and its precomputed `child_heap_bytes` without
-    /// cloning the 1,280-byte child array.
+    /// Borrow the `Arc<SplitChildren16>` and its precomputed `child_heap_bytes` without cloning.
     #[inline]
-    pub fn inline_children_with_heap(&self) -> Option<(&Arc<[SubtreeSummary; 16]>, u16)> {
+    pub fn inline_children_with_heap(&self) -> Option<(&Arc<SplitChildren16>, u16)> {
         match self {
             Self::SplitBranch16 {
                 children,
@@ -486,10 +986,10 @@ impl SubtreeSummary {
         }
     }
 
-    /// Extract `(Arc<[SubtreeSummary; 16]>, child_heap_bytes)` by value for in-place
-    /// `Arc::make_mut` mutation with ZERO stack-copy and ZERO `free`+`malloc` when uniquely owned.
+    /// Extract `(Arc<SplitChildren16>, child_heap_bytes)` by value for in-place `Arc::make_mut`
+    /// mutation with ZERO `try_from_fn` and ZERO `free`+`malloc` when uniquely owned.
     #[inline]
-    pub fn into_inline_children_arc(self) -> Option<(Arc<[SubtreeSummary; 16]>, u16)> {
+    pub fn into_inline_children_arc(self) -> Option<(Arc<SplitChildren16>, u16)> {
         match self {
             Self::SplitBranch16 {
                 children,
@@ -504,7 +1004,7 @@ impl SubtreeSummary {
     /// incrementally in O(1) without rescanning all 16 children.
     #[inline]
     pub fn set_split16_child(
-        children: &mut [SubtreeSummary; 16],
+        children: &mut SplitChildren16,
         child_heap_bytes: &mut u16,
         nib: usize,
         new_child: SubtreeSummary,
@@ -515,32 +1015,20 @@ impl SubtreeSummary {
         } else {
             new_child.into_compact_child()
         };
-        let old_b = match &children[nib] {
-            Self::SingleLeaf { value_rlp, .. } => value_rlp.heap_bytes(),
-            _ => 0,
-        };
-        let new_b = match &compacted {
-            Self::SingleLeaf { value_rlp, .. } => value_rlp.heap_bytes(),
-            _ => 0,
-        };
+        let (old_b, new_b) = children.set_slot(nib, compacted);
         if *child_heap_bytes != u16::MAX {
             let updated = (*child_heap_bytes as usize)
                 .saturating_sub(old_b)
                 .saturating_add(new_b);
             *child_heap_bytes = updated.min(u16::MAX as usize) as u16;
         }
-        children[nib] = compacted;
     }
 
-    /// Milestone 45: Move all 16 inline children out of `Arc<[SubtreeSummary; 16]>` in-place when
-    /// uniquely owned (`strong_count == 1`, e.g., freshly decoded co-located or disk anchors!),
-    /// falling back to cloning only when shared with a live cache entry.
+    /// Extract all 16 inline children as an owned `[SubtreeSummary; 16]`.
     #[inline]
     pub fn into_inline_children_owned(self) -> Option<[SubtreeSummary; 16]> {
         match self {
-            Self::SplitBranch16 { children, .. } => {
-                Some(Arc::try_unwrap(children).unwrap_or_else(|a| (*a).clone()))
-            }
+            Self::SplitBranch16 { children, .. } => Some(children.to_summary_array()),
             _ => None,
         }
     }
@@ -649,15 +1137,14 @@ impl SubtreeSummary {
     /// Wrap a combined `BranchAt`/`SplitBranchAt`/`CoLocatedSplitBranchAt`/`SplitBranch16` with
     /// its 16 compact direct child summaries into a `SplitBranch16`.
     pub fn into_split16(self, children: &[SubtreeSummary; 16]) -> Self {
-        let compact: Arc<[SubtreeSummary; 16]> =
-            Arc::new(std::array::from_fn(|i| children[i].compact_child()));
+        let compact = Arc::new(SplitChildren16::from_slice_ref(children, false));
         self.into_split16_with_arc(compact)
     }
 
     /// Zero-clone owned variant of [`into_split16`], moving all 16 children without cloning
     /// `SingleLeaf.value_rlp` heap buffers.
     pub fn into_split16_owned(self, children: [SubtreeSummary; 16]) -> Self {
-        let compact: Arc<[SubtreeSummary; 16]> = Arc::new(children.map(Self::into_compact_child));
+        let compact = Arc::new(SplitChildren16::from_array(children));
         self.into_split16_with_arc(compact)
     }
 
@@ -665,26 +1152,18 @@ impl SubtreeSummary {
     /// [`Self::CoLocatedSplitBranchAt`] (`physical_root`) and interior-split children as
     /// [`Self::SplitBranchAt`] (`merkle_root`).
     pub fn into_split16_v6(self, children: &[SubtreeSummary; 16]) -> Self {
-        let compact: Arc<[SubtreeSummary; 16]> =
-            Arc::new(std::array::from_fn(|i| children[i].compact_child_v6()));
+        let compact = Arc::new(SplitChildren16::from_slice_ref(children, true));
         self.into_split16_with_arc(compact)
     }
 
-    /// Precompute the total `SmallRlp::Heap` byte weight of 16 inline children (called once at
-    /// `SplitBranch16` creation/decode while all 16 children are already hot in L1 registers).
+    /// Precompute the total `SmallRlp::Heap` byte weight of 16 inline children.
     #[inline]
-    pub fn compute_children_heap_bytes(children: &[SubtreeSummary; 16]) -> u16 {
-        let mut sum = 0usize;
-        for c in children {
-            if let Self::SingleLeaf { value_rlp, .. } = c {
-                sum += value_rlp.heap_bytes();
-            }
-        }
-        sum.min(u16::MAX as usize) as u16
+    pub fn compute_children_heap_bytes(children: &SplitChildren16) -> u16 {
+        children.heap_bytes_u16()
     }
 
     /// Milestone 50 + 51: O(1) zero-deref exact owned heap bytes held by this `SubtreeSummary`
-    /// (`SmallRlp` boxed account RLPs + `Arc<[SubtreeSummary; 16]>` child array + precomputed
+    /// (`SmallRlp` boxed account RLPs + `Arc<SplitChildren16>` child array + precomputed
     /// `child_heap_bytes`, with ZERO `Arc` pointer chase inside `pub_maps`/`stor_maps`!
     /// Uses `u16::MAX` as an overflow sentinel falling back to exact child scan for synthetic
     /// >64 KiB payloads).
@@ -698,18 +1177,12 @@ impl SubtreeSummary {
                 ..
             } => {
                 let extra = if *child_heap_bytes == u16::MAX {
-                    children
-                        .iter()
-                        .map(|c| match c {
-                            Self::SingleLeaf { value_rlp, .. } => value_rlp.heap_bytes(),
-                            _ => 0,
-                        })
-                        .sum()
+                    children.heap_bytes_sum()
                 } else {
                     *child_heap_bytes as usize
                 };
-                // 16-byte ArcInner header + `size_of::<[SubtreeSummary; 16]>()` (1,280 B)
-                16 + std::mem::size_of::<[SubtreeSummary; 16]>() + extra
+                // 16-byte ArcInner header + `size_of::<SplitChildren16>()`
+                16 + std::mem::size_of::<SplitChildren16>() + extra
             }
             Self::Empty
             | Self::HashedSingleLeaf { .. }
@@ -720,25 +1193,17 @@ impl SubtreeSummary {
     }
 
     /// Zero-clone owned Format v6 variant of [`into_split16_v6`], moving all 16 children in-place.
-    pub fn into_split16_v6_owned(self, mut children: [SubtreeSummary; 16]) -> Self {
-        // Unchanged siblings are already compact. Only a freshly materialized
-        // split needs its routing tag recomputed before we publish this anchor.
-        for child in &mut children {
-            if matches!(child, Self::SplitBranch16 { .. }) {
-                *child = child.compact_child_v6();
-            }
-        }
-        self.into_split16_with_arc(Arc::new(children))
+    pub fn into_split16_v6_owned(self, children: [SubtreeSummary; 16]) -> Self {
+        let compact = Arc::new(SplitChildren16::from_array_v6(children));
+        self.into_split16_with_arc(compact)
     }
 
     /// Wrap a combined `BranchAt`/`SplitBranchAt`/`CoLocatedSplitBranchAt`/`SplitBranch16` with
-    /// an already-compacted `Arc<[SubtreeSummary; 16]>` and incrementally maintained
-    /// `child_heap_bytes` — ZERO 16-child compaction scan, ZERO `compute_children_heap_bytes`,
-    /// and ZERO `1,280 B` stack-to-heap copy!
+    /// an already-compacted `Arc<SplitChildren16>` and incrementally maintained `child_heap_bytes`.
     #[inline]
     pub fn into_split16_arc_with_heap(
         self,
-        compact: Arc<[SubtreeSummary; 16]>,
+        compact: Arc<SplitChildren16>,
         child_heap_bytes: u16,
     ) -> Self {
         debug_assert!(
@@ -773,7 +1238,7 @@ impl SubtreeSummary {
         }
     }
 
-    fn into_split16_with_arc(self, compact: Arc<[SubtreeSummary; 16]>) -> Self {
+    fn into_split16_with_arc(self, compact: Arc<SplitChildren16>) -> Self {
         match self {
             Self::BranchAt {
                 branch_path,
@@ -884,8 +1349,8 @@ impl SubtreeSummary {
                         out.push(0xffu8);
                     }
                 }
-                for ch in children.iter() {
-                    let enc = ch.compact_child().encode();
+                for i in 0..16 {
+                    let enc = children.get_summary(i).encode();
                     out.extend_from_slice(&(enc.len() as u16).to_le_bytes());
                     out.extend_from_slice(&enc);
                 }
@@ -929,9 +1394,7 @@ impl SubtreeSummary {
     pub(crate) fn has_hashed_single_leaf(&self) -> bool {
         match self {
             Self::HashedSingleLeaf { .. } => true,
-            Self::SplitBranch16 { children, .. } => children
-                .iter()
-                .any(|c| matches!(c, Self::HashedSingleLeaf { .. })),
+            Self::SplitBranch16 { children, .. } => children.has_hashed_single_leaf(),
             _ => false,
         }
     }
@@ -984,34 +1447,29 @@ impl SubtreeSummary {
                     let mut expected_path = *branch_path;
                     expected_path.push(i as u8).expect("depth < 64");
                     match ch {
-                        Self::Empty => out.push(0u8),
-                        Self::BranchAt {
+                        InlineChild::Empty => out.push(0u8),
+                        InlineChild::BranchAt {
                             branch_path: cp,
                             branch_ref: MptChildRef::Hash(h),
                         } if cp.len() == child_depth && *cp == expected_path => {
                             out.push(1u8);
                             out.extend_from_slice(h.as_bytes());
                         }
-                        Self::SplitBranchAt {
+                        InlineChild::SplitBranchAt {
                             branch_path: cp,
                             branch_ref: MptChildRef::Hash(h),
-                        }
-                        | Self::SplitBranch16 {
-                            branch_path: cp,
-                            branch_ref: MptChildRef::Hash(h),
-                            ..
                         } if cp.len() == child_depth && *cp == expected_path => {
                             out.push(2u8);
                             out.extend_from_slice(h.as_bytes());
                         }
-                        Self::CoLocatedSplitBranchAt {
+                        InlineChild::CoLocatedSplitBranchAt {
                             branch_path: cp,
                             branch_ref: MptChildRef::Hash(h),
                         } if cp.len() == child_depth && *cp == expected_path => {
                             out.push(4u8);
                             out.extend_from_slice(h.as_bytes());
                         }
-                        Self::HashedSingleLeaf {
+                        InlineChild::HashedSingleLeaf {
                             key,
                             leaf_hash,
                             child_depth: d,
@@ -1020,9 +1478,9 @@ impl SubtreeSummary {
                             out.extend_from_slice(key.packed_bytes());
                             out.extend_from_slice(leaf_hash.as_bytes());
                         }
-                        other => {
+                        _ => {
                             out.push(3u8);
-                            let enc = other.compact_child().encode();
+                            let enc = children.get_summary(i).encode();
                             out.extend_from_slice(&(enc.len() as u16).to_le_bytes());
                             out.extend_from_slice(&enc);
                         }
@@ -1148,8 +1606,8 @@ impl SubtreeSummary {
                     if branch_path.len() >= 64 {
                         return Err(CodecError::MalformedRlp("SplitBranch16 v4 depth >= 64"));
                     }
-                    let mut arr: [SubtreeSummary; 16] = std::array::from_fn(|_| Self::Empty);
-                    for (idx, slot) in arr.iter_mut().enumerate() {
+                    let mut children = SplitChildren16::empty();
+                    for idx in 0..16usize {
                         let i = idx as u8;
                         if pos >= input.len() {
                             return Err(CodecError::Truncated {
@@ -1180,22 +1638,23 @@ impl SubtreeSummary {
                                 cpath
                                     .push(i)
                                     .map_err(|_| CodecError::MalformedRlp("v4 child path overflow"))?;
-                                *slot = if ctag == 1 {
-                                    Self::BranchAt {
+                                let slot_val = if ctag == 1 {
+                                    InlineChild::BranchAt {
                                         branch_path: cpath,
                                         branch_ref: MptChildRef::Hash(H256(h)),
                                     }
                                 } else if ctag == 2 {
-                                    Self::SplitBranchAt {
+                                    InlineChild::SplitBranchAt {
                                         branch_path: cpath,
                                         branch_ref: MptChildRef::Hash(H256(h)),
                                     }
                                 } else {
-                                    Self::CoLocatedSplitBranchAt {
+                                    InlineChild::CoLocatedSplitBranchAt {
                                         branch_path: cpath,
                                         branch_ref: MptChildRef::Hash(H256(h)),
                                     }
                                 };
+                                children.set_inline_slot(idx, slot_val);
                             }
                             3 => {
                                 if pos + 2 > input.len() {
@@ -1219,7 +1678,8 @@ impl SubtreeSummary {
                                         "nested SplitBranch16 child forbidden",
                                     ));
                                 }
-                                *slot = Self::decode_for_format(child_slice, allow_v6)?;
+                                let decoded = Self::decode_for_format(child_slice, allow_v6)?;
+                                children.set_slot(idx, decoded);
                                 pos += clen;
                             }
                             _ => {
@@ -1232,19 +1692,19 @@ impl SubtreeSummary {
                     if input.len() > pos {
                         return Err(CodecError::TrailingBytes(input.len() - pos));
                     }
-                    let child_heap_bytes = Self::compute_children_heap_bytes(&arr);
+                    let child_heap_bytes = children.heap_bytes_u16();
                     Ok(Self::SplitBranch16 {
                         branch_path,
                         branch_ref,
-                        children: Arc::new(arr),
+                        children: Arc::new(children),
                         child_heap_bytes,
                     })
                 } else if kind_tag == 4 {
                     if branch_path.len() >= 64 {
                         return Err(CodecError::MalformedRlp("SplitBranch16 depth >= 64"));
                     }
-                    let mut arr: [SubtreeSummary; 16] = std::array::from_fn(|_| Self::Empty);
-                    for slot in &mut arr {
+                    let mut children = SplitChildren16::empty();
+                    for idx in 0..16usize {
                         if pos + 2 > input.len() {
                             return Err(CodecError::Truncated {
                                 expected: pos + 2,
@@ -1265,17 +1725,18 @@ impl SubtreeSummary {
                                 "nested SplitBranch16 child forbidden",
                             ));
                         }
-                        *slot = Self::decode_for_format(child_slice, allow_v6)?;
+                        let decoded = Self::decode_for_format(child_slice, allow_v6)?;
+                        children.set_slot(idx, decoded);
                         pos += clen;
                     }
                     if input.len() > pos {
                         return Err(CodecError::TrailingBytes(input.len() - pos));
                     }
-                    let child_heap_bytes = Self::compute_children_heap_bytes(&arr);
+                    let child_heap_bytes = children.heap_bytes_u16();
                     Ok(Self::SplitBranch16 {
                         branch_path,
                         branch_ref,
-                        children: Arc::new(arr),
+                        children: Arc::new(children),
                         child_heap_bytes,
                     })
                 } else {
@@ -1334,9 +1795,60 @@ impl SubtreeSummary {
             ));
         }
         for (idx, child) in children.iter().enumerate() {
-            Self::validate_split16_child_prefix(anchor_path, idx as u8, child)?;
+            Self::validate_inline_child_prefix(anchor_path, idx as u8, child)?;
         }
         Ok(())
+    }
+
+    fn validate_inline_child_prefix(
+        branch_path: &CompactPath,
+        nib: u8,
+        child: &InlineChild,
+    ) -> Result<(), CodecError> {
+        let plen = branch_path.len();
+        let child_depth = plen + 1;
+        let check_path = |cp: &CompactPath, exact_64: bool| -> Result<(), CodecError> {
+            if exact_64 {
+                if cp.len() != 64 {
+                    return Err(CodecError::MalformedRlp("SplitBranch16 leaf key len != 64"));
+                }
+            } else if cp.len() < child_depth || cp.len() > 64 {
+                return Err(CodecError::MalformedRlp("SplitBranch16 child path len invalid"));
+            }
+            let full = plen / 2;
+            let bp = branch_path.packed_bytes();
+            let cpb = cp.packed_bytes();
+            if cpb[..full] != bp[..full]
+                || ((plen & 1) == 1 && (cpb[full] & 0xf0) != (bp[full] & 0xf0))
+            {
+                return Err(CodecError::MalformedRlp("SplitBranch16 child prefix mismatch"));
+            }
+            if cp.get(plen) != nib {
+                return Err(CodecError::MalformedRlp("SplitBranch16 child nibble mismatch"));
+            }
+            Ok(())
+        };
+        match child {
+            InlineChild::Empty => Ok(()),
+            InlineChild::SingleLeafInline { key, .. } | InlineChild::SingleLeafHeap { key } => {
+                check_path(key, true)
+            }
+            InlineChild::HashedSingleLeaf {
+                key,
+                child_depth: d,
+                ..
+            } => {
+                if *d as usize != child_depth {
+                    return Err(CodecError::MalformedRlp(
+                        "SplitBranch16 HashedSingleLeaf depth mismatch",
+                    ));
+                }
+                check_path(key, true)
+            }
+            InlineChild::BranchAt { branch_path: cp, .. }
+            | InlineChild::SplitBranchAt { branch_path: cp, .. }
+            | InlineChild::CoLocatedSplitBranchAt { branch_path: cp, .. } => check_path(cp, false),
+        }
     }
 
     /// Validate that a decoded `SplitBranch16` child at nibble `nib` extends `branch_path || nib`
@@ -1473,10 +1985,10 @@ impl SubtreeSummary {
         };
 
         let child_depth = (plen + 1) as u8;
-        let mut arr: [SubtreeSummary; 16] = std::array::from_fn(|_| Self::Empty);
+        let mut children = SplitChildren16::empty();
         let mut local_slots = [None; 16];
         let mut any_local = false;
-        for idx in 0..16usize {
+        for (idx, local_slot) in local_slots.iter_mut().enumerate() {
             let i = idx as u8;
             if pos >= input.len() {
                 return Err(CodecError::Truncated {
@@ -1502,22 +2014,23 @@ impl SubtreeSummary {
                     cpath
                         .push(i)
                         .map_err(|_| CodecError::MalformedRlp("v4 child path overflow"))?;
-                    arr[idx] = if ctag == 1 {
-                        Self::BranchAt {
+                    let slot_val = if ctag == 1 {
+                        InlineChild::BranchAt {
                             branch_path: cpath,
                             branch_ref: MptChildRef::Hash(H256(h)),
                         }
                     } else if ctag == 2 {
-                        Self::SplitBranchAt {
+                        InlineChild::SplitBranchAt {
                             branch_path: cpath,
                             branch_ref: MptChildRef::Hash(H256(h)),
                         }
                     } else {
-                        Self::CoLocatedSplitBranchAt {
+                        InlineChild::CoLocatedSplitBranchAt {
                             branch_path: cpath,
                             branch_ref: MptChildRef::Hash(H256(h)),
                         }
                     };
+                    children.set_inline_slot(idx, slot_val);
                 }
                 3 => {
                     if pos + 2 > input.len() {
@@ -1542,7 +2055,7 @@ impl SubtreeSummary {
                     }
                     let decoded_child = Self::decode_for_format(child_slice, true)?;
                     Self::validate_split16_child_prefix(&branch_path, i, &decoded_child)?;
-                    arr[idx] = decoded_child;
+                    children.set_slot(idx, decoded_child);
                     pos += clen;
                 }
                 SPLIT16_CTAG_LOCAL_SINGLETON => {
@@ -1557,14 +2070,14 @@ impl SubtreeSummary {
                     h.copy_from_slice(&input[pos + 2..pos + 34]);
                     pos += 34;
                     let key = resolve_slot_key(slot_idx)?;
-                    let leaf = Self::HashedSingleLeaf {
+                    let leaf = InlineChild::HashedSingleLeaf {
                         key,
                         leaf_hash: H256(h),
                         child_depth,
                     };
-                    Self::validate_split16_child_prefix(&branch_path, i, &leaf)?;
-                    arr[idx] = leaf;
-                    local_slots[idx] = Some(slot_idx);
+                    Self::validate_inline_child_prefix(&branch_path, i, &leaf)?;
+                    children.set_inline_slot(idx, leaf);
+                    *local_slot = Some(slot_idx);
                     any_local = true;
                 }
                 _ => {
@@ -1582,12 +2095,12 @@ impl SubtreeSummary {
                 "page-local singleton flag set without any ctag=5 child",
             ));
         }
-        let child_heap_bytes = Self::compute_children_heap_bytes(&arr);
+        let child_heap_bytes = children.heap_bytes_u16();
         Ok((
             Self::SplitBranch16 {
                 branch_path,
                 branch_ref,
-                children: Arc::new(arr),
+                children: Arc::new(children),
                 child_heap_bytes,
             },
             local_slots,
@@ -1848,7 +2361,11 @@ fn resolve_16_children_simd(
 }
 
 /// Batch-combine multiple `(prefix, 16 child summaries)` groups simultaneously via AVX-512/AVX2
-/// multi-lane Keccak-256 (hashes 8 × 532-byte MPT branch nodes in parallel!).
+/// multi-lane Keccak-256:
+/// 1. Pass 1 resolves all groups' children and batches ALL pending child leaf/extension RLPs
+///    across ALL groups together in 8-way AVX-512 `keccak256_batch` waves (eliminating per-group
+///    `pending_len == 1` `hash_single_v4` stalls!).
+/// 2. Pass 2 encodes and hashes 8 × 532-byte MPT branch nodes in parallel!
 pub(crate) fn combine_child_refs_batch(
     groups: &[(NibblePath, [&SubtreeSummary; 16])],
     out: &mut Vec<SubtreeSummary>,
@@ -1859,26 +2376,11 @@ pub(crate) fn combine_child_refs_batch(
         return;
     }
 
-    // Encode directly into a bounded batch. Empty and inline groups do not
-    // consume lanes. Preserve the original group index across sparse batches.
-    let mut arena = [[0u8; 544]; 8];
-    let mut pending = [(0usize, 0usize, 0usize); 8];
-    let mut count = 0;
-    let flush =
-        |arena: &[[u8; 544]; 8], pending: &[(usize, usize, usize)], out: &mut [SubtreeSummary]| {
-            let mut refs: [&[u8]; 8] = [&[]; 8];
-            for (lane, &(_, start, end)) in pending.iter().enumerate() {
-                refs[lane] = &arena[lane][start..end];
-            }
-            let mut hashes = [H256::ZERO; 8];
-            keccak256_batch(&refs[..pending.len()], &mut hashes[..pending.len()]);
-            for (&(idx, _, _), hash) in pending.iter().zip(hashes) {
-                out[idx] = SubtreeSummary::BranchAt {
-                    branch_path: CompactPath::from_mpt_path(groups[idx].0),
-                    branch_ref: MptChildRef::Hash(hash),
-                };
-            }
-        };
+    let mut active_branches: Vec<(usize, InlineBranchNode)> = Vec::with_capacity(groups.len());
+    let mut child_arena: Vec<u8> = Vec::new();
+    let mut child_pending: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut leaf_tmp = [0u8; 256];
+    let mut ext_tmp = [0u8; 96];
 
     for (g_idx, (prefix, children)) in groups.iter().enumerate() {
         let mut non_empty_count = 0usize;
@@ -1896,33 +2398,560 @@ pub(crate) fn combine_child_refs_batch(
             }
             _ => {
                 let child_depth = prefix.len() + 1;
-                let branch = resolve_16_children_simd(children, child_depth);
-                let buf = &mut arena[count];
-                let (start, end) = encode_branch_rlp_into(&branch.children, buf);
-                let len = end - start;
-                if len < 32 {
-                    let mut bytes = [0u8; 31];
-                    bytes[..len].copy_from_slice(&buf[start..end]);
-                    out[g_idx] = SubtreeSummary::BranchAt {
-                        branch_path: CompactPath::from_mpt_path(*prefix),
-                        branch_ref: MptChildRef::Inline {
-                            len: len as u8,
-                            bytes,
-                        },
-                    };
-                } else {
-                    pending[count] = (g_idx, start, end);
-                    count += 1;
-                    if count == pending.len() {
-                        flush(&arena, &pending, out);
-                        count = 0;
+                let b_idx = active_branches.len();
+                let mut branch = InlineBranchNode::default();
+                for (i, ch) in children.iter().enumerate() {
+                    match ch {
+                        SubtreeSummary::Empty => {}
+                        SubtreeSummary::SingleLeaf { key, value_rlp } => {
+                            if value_rlp.len() <= 200 {
+                                let rem = key.slice(child_depth, 64);
+                                let (start, end) =
+                                    encode_leaf_rlp_compact_into(&rem, value_rlp, &mut leaf_tmp);
+                                let len = end - start;
+                                if len < 32 {
+                                    let mut bytes = [0u8; 31];
+                                    bytes[..len].copy_from_slice(&leaf_tmp[start..end]);
+                                    branch.children[i] = MptChildRef::Inline {
+                                        len: len as u8,
+                                        bytes,
+                                    };
+                                } else {
+                                    let a_start = child_arena.len();
+                                    child_arena.extend_from_slice(&leaf_tmp[start..end]);
+                                    child_pending.push((b_idx, i, a_start, child_arena.len()));
+                                }
+                            } else {
+                                branch.children[i] = encode_leaf_compact_mpt_ref(
+                                    &key.slice(child_depth, 64),
+                                    value_rlp,
+                                );
+                            }
+                        }
+                        SubtreeSummary::HashedSingleLeaf {
+                            leaf_hash,
+                            child_depth: d,
+                            ..
+                        } => {
+                            debug_assert_eq!(
+                                *d as usize, child_depth,
+                                "HashedSingleLeaf depth mismatch in combine_child_refs_batch"
+                            );
+                            branch.children[i] = MptChildRef::Hash(*leaf_hash);
+                        }
+                        SubtreeSummary::BranchAt {
+                            branch_path,
+                            branch_ref,
+                        }
+                        | SubtreeSummary::SplitBranchAt {
+                            branch_path,
+                            branch_ref,
+                        }
+                        | SubtreeSummary::CoLocatedSplitBranchAt {
+                            branch_path,
+                            branch_ref,
+                        }
+                        | SubtreeSummary::SplitBranch16 {
+                            branch_path,
+                            branch_ref,
+                            ..
+                        } => {
+                            debug_assert!(branch_path.len() >= child_depth);
+                            if branch_path.len() == child_depth {
+                                branch.children[i] = *branch_ref;
+                            } else {
+                                let ext_nibbles = branch_path.slice(child_depth, branch_path.len());
+                                let (start, end) = encode_extension_rlp_compact_into(
+                                    &ext_nibbles,
+                                    *branch_ref,
+                                    &mut ext_tmp,
+                                );
+                                let len = end - start;
+                                if len < 32 {
+                                    let mut bytes = [0u8; 31];
+                                    bytes[..len].copy_from_slice(&ext_tmp[start..end]);
+                                    branch.children[i] = MptChildRef::Inline {
+                                        len: len as u8,
+                                        bytes,
+                                    };
+                                } else {
+                                    let a_start = child_arena.len();
+                                    child_arena.extend_from_slice(&ext_tmp[start..end]);
+                                    child_pending.push((b_idx, i, a_start, child_arena.len()));
+                                }
+                            }
+                        }
                     }
                 }
+                active_branches.push((g_idx, branch));
+            }
+        }
+    }
+
+    if !child_pending.is_empty() {
+        let mut refs: Vec<&[u8]> = Vec::with_capacity(child_pending.len());
+        for &(_, _, s, e) in &child_pending {
+            refs.push(&child_arena[s..e]);
+        }
+        let mut hashes = vec![H256::ZERO; child_pending.len()];
+        keccak256_batch(&refs, &mut hashes);
+        for (&(b_idx, nib, _, _), hash) in child_pending.iter().zip(hashes) {
+            active_branches[b_idx].1.children[nib] = MptChildRef::Hash(hash);
+        }
+    }
+
+    // Pass 2: Encode and hash 8 × 532-byte MPT branch nodes in parallel!
+    let mut arena = [[0u8; 544]; 8];
+    let mut pending = [(0usize, 0usize, 0usize); 8];
+    let mut count = 0usize;
+    let flush =
+        |arena: &[[u8; 544]; 8], pending: &[(usize, usize, usize)], out: &mut [SubtreeSummary]| {
+            let mut refs: [&[u8]; 8] = [&[]; 8];
+            for (lane, &(_, start, end)) in pending.iter().enumerate() {
+                refs[lane] = &arena[lane][start..end];
+            }
+            let mut hashes = [H256::ZERO; 8];
+            keccak256_batch(&refs[..pending.len()], &mut hashes[..pending.len()]);
+            for (&(idx, _, _), hash) in pending.iter().zip(hashes) {
+                out[idx] = SubtreeSummary::BranchAt {
+                    branch_path: CompactPath::from_mpt_path(groups[idx].0),
+                    branch_ref: MptChildRef::Hash(hash),
+                };
+            }
+        };
+
+    for (g_idx, branch) in &active_branches {
+        let buf = &mut arena[count];
+        let (start, end) = encode_branch_rlp_into(&branch.children, buf);
+        let len = end - start;
+        if len < 32 {
+            let mut bytes = [0u8; 31];
+            bytes[..len].copy_from_slice(&buf[start..end]);
+            out[*g_idx] = SubtreeSummary::BranchAt {
+                branch_path: CompactPath::from_mpt_path(groups[*g_idx].0),
+                branch_ref: MptChildRef::Inline {
+                    len: len as u8,
+                    bytes,
+                },
+            };
+        } else {
+            pending[count] = (*g_idx, start, end);
+            count += 1;
+            if count == pending.len() {
+                flush(&arena, &pending, out);
+                count = 0;
             }
         }
     }
     if count != 0 {
         flush(&arena, &pending[..count], out);
+    }
+}
+
+#[inline]
+fn resolve_split_children16_simd(
+    children: &SplitChildren16,
+    child_depth: usize,
+) -> InlineBranchNode {
+    let mut branch = InlineBranchNode::default();
+    let mut slabs = [[0u8; 256]; 16];
+    let mut pending_meta: [(usize, usize, usize); 16] = [(0, 0, 0); 16];
+    let mut pending_len = 0usize;
+
+    for (i, ch) in children.iter().enumerate() {
+        match ch {
+            InlineChild::Empty => {
+                branch.children[i] = MptChildRef::Empty;
+            }
+            InlineChild::SingleLeafInline { key, len, bytes } => {
+                let value_rlp = &bytes[..*len as usize];
+                let rem = key.slice(child_depth, 64);
+                let (start, end) =
+                    encode_leaf_rlp_compact_into(&rem, value_rlp, &mut slabs[pending_len]);
+                let enc_len = end - start;
+                if enc_len < 32 {
+                    let mut out_b = [0u8; 31];
+                    out_b[..enc_len].copy_from_slice(&slabs[pending_len][start..end]);
+                    branch.children[i] = MptChildRef::Inline {
+                        len: enc_len as u8,
+                        bytes: out_b,
+                    };
+                } else {
+                    pending_meta[pending_len] = (i, start, end);
+                    pending_len += 1;
+                }
+            }
+            InlineChild::SingleLeafHeap { key } => {
+                let value_rlp = children
+                    .rlp_slice_at(i)
+                    .expect("SingleLeafHeap invariant");
+                if value_rlp.len() <= 200 {
+                    let rem = key.slice(child_depth, 64);
+                    let (start, end) =
+                        encode_leaf_rlp_compact_into(&rem, value_rlp, &mut slabs[pending_len]);
+                    let enc_len = end - start;
+                    if enc_len < 32 {
+                        let mut out_b = [0u8; 31];
+                        out_b[..enc_len].copy_from_slice(&slabs[pending_len][start..end]);
+                        branch.children[i] = MptChildRef::Inline {
+                            len: enc_len as u8,
+                            bytes: out_b,
+                        };
+                    } else {
+                        pending_meta[pending_len] = (i, start, end);
+                        pending_len += 1;
+                    }
+                } else {
+                    branch.children[i] =
+                        encode_leaf_compact_mpt_ref(&key.slice(child_depth, 64), value_rlp);
+                }
+            }
+            InlineChild::HashedSingleLeaf {
+                leaf_hash,
+                child_depth: d,
+                ..
+            } => {
+                debug_assert_eq!(
+                    *d as usize, child_depth,
+                    "HashedSingleLeaf depth mismatch in resolve_split_children16_simd"
+                );
+                branch.children[i] = MptChildRef::Hash(*leaf_hash);
+            }
+            InlineChild::BranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | InlineChild::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | InlineChild::CoLocatedSplitBranchAt {
+                branch_path,
+                branch_ref,
+            } => {
+                debug_assert!(branch_path.len() >= child_depth);
+                if branch_path.len() == child_depth {
+                    branch.children[i] = *branch_ref;
+                } else {
+                    let ext_nibbles = branch_path.slice(child_depth, branch_path.len());
+                    let mut tmp = [0u8; 96];
+                    let (start, end) =
+                        encode_extension_rlp_compact_into(&ext_nibbles, *branch_ref, &mut tmp);
+                    let len = end - start;
+                    if len < 32 {
+                        let mut bytes = [0u8; 31];
+                        bytes[..len].copy_from_slice(&tmp[start..end]);
+                        branch.children[i] = MptChildRef::Inline {
+                            len: len as u8,
+                            bytes,
+                        };
+                    } else {
+                        slabs[pending_len][..len].copy_from_slice(&tmp[start..end]);
+                        pending_meta[pending_len] = (i, 0, len);
+                        pending_len += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if pending_len > 0 {
+        let mut refs: [&[u8]; 16] = [&[]; 16];
+        let mut hashes = [H256::ZERO; 16];
+        for idx in 0..pending_len {
+            let (_, start, end) = pending_meta[idx];
+            refs[idx] = &slabs[idx][start..end];
+        }
+        keccak256_batch(&refs[..pending_len], &mut hashes[..pending_len]);
+        for idx in 0..pending_len {
+            let (nib, _, _) = pending_meta[idx];
+            branch.children[nib] = MptChildRef::Hash(hashes[idx]);
+        }
+    }
+
+    branch
+}
+
+/// Zero-conversion [`combine_children`] operating directly on [`SplitChildren16`].
+pub(crate) fn combine_split_children16(
+    prefix: NibblePath,
+    children: &SplitChildren16,
+) -> SubtreeSummary {
+    let mut non_empty_count = 0usize;
+    let mut only_idx = 0usize;
+    for (i, ch) in children.iter().enumerate() {
+        if !ch.is_empty() {
+            non_empty_count += 1;
+            only_idx = i;
+        }
+    }
+    match non_empty_count {
+        0 => SubtreeSummary::Empty,
+        1 => children.get_summary(only_idx),
+        _ => {
+            let branch = resolve_split_children16_simd(children, prefix.len() + 1);
+            SubtreeSummary::BranchAt {
+                branch_path: CompactPath::from_mpt_path(prefix),
+                branch_ref: branch.compute_mpt_ref(),
+            }
+        }
+    }
+}
+
+/// Zero-conversion Format v6 co-located leaf-split variant of [`combine_split_children16`],
+/// converting freshly modified `SingleLeaf` children in `convert_mask` in-place into zero-heap
+/// `HashedSingleLeaf` while maintaining `child_heap_bytes` incrementally!
+pub(crate) fn combine_split_children16_v6_colocated(
+    prefix: NibblePath,
+    children: &mut SplitChildren16,
+    child_heap_bytes: &mut u16,
+    convert_mask: u16,
+) -> SubtreeSummary {
+    let mut non_empty_count = 0usize;
+    let mut only_idx = 0usize;
+    let mut any_split = false;
+    for (i, ch) in children.iter().enumerate() {
+        if !ch.is_empty() {
+            non_empty_count += 1;
+            only_idx = i;
+            if ch.is_split() {
+                any_split = true;
+            }
+        }
+    }
+    match non_empty_count {
+        0 => SubtreeSummary::Empty,
+        1 => children.get_summary(only_idx),
+        _ => {
+            let child_depth = prefix.len() + 1;
+            let branch = resolve_split_children16_simd(children, child_depth);
+            let branch_ref = branch.compute_mpt_ref();
+            if !any_split && child_depth <= 64 && convert_mask != 0 {
+                for i in 0..16 {
+                    if (convert_mask & (1u16 << i)) != 0
+                        && children[i].is_single_leaf()
+                        && let MptChildRef::Hash(h) = branch.children[i]
+                    {
+                        children.convert_single_leaf_to_hashed(
+                            i,
+                            h,
+                            child_depth as u8,
+                            Some(child_heap_bytes),
+                        );
+                    }
+                }
+            }
+            SubtreeSummary::BranchAt {
+                branch_path: CompactPath::from_mpt_path(prefix),
+                branch_ref,
+            }
+        }
+    }
+}
+
+/// Zero-conversion 2-pass SIMD batch variant of [`combine_split_children16`].
+pub(crate) fn combine_split_children16_batch(
+    groups: &[(NibblePath, &SplitChildren16)],
+    out: &mut Vec<SubtreeSummary>,
+) {
+    out.clear();
+    out.resize(groups.len(), SubtreeSummary::Empty);
+    if groups.is_empty() {
+        return;
+    }
+
+    let mut active_branches: Vec<(usize, InlineBranchNode)> = Vec::with_capacity(groups.len());
+    let mut child_arena: Vec<u8> = Vec::new();
+    let mut child_pending: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut leaf_tmp = [0u8; 256];
+    let mut ext_tmp = [0u8; 96];
+
+    for (g_idx, (prefix, children)) in groups.iter().enumerate() {
+        let mut non_empty_count = 0usize;
+        let mut only_idx = 0usize;
+        for (i, ch) in children.iter().enumerate() {
+            if !ch.is_empty() {
+                non_empty_count += 1;
+                only_idx = i;
+            }
+        }
+        match non_empty_count {
+            0 => {}
+            1 => {
+                out[g_idx] = children.get_summary(only_idx);
+            }
+            _ => {
+                let child_depth = prefix.len() + 1;
+                let b_idx = active_branches.len();
+                let mut branch = InlineBranchNode::default();
+                for (i, ch) in children.iter().enumerate() {
+                    match ch {
+                        InlineChild::Empty => {}
+                        InlineChild::SingleLeafInline { key, len, bytes } => {
+                            let value_rlp = &bytes[..*len as usize];
+                            let rem = key.slice(child_depth, 64);
+                            let (start, end) =
+                                encode_leaf_rlp_compact_into(&rem, value_rlp, &mut leaf_tmp);
+                            let rlp_len = end - start;
+                            if rlp_len < 32 {
+                                let mut ib = [0u8; 31];
+                                ib[..rlp_len].copy_from_slice(&leaf_tmp[start..end]);
+                                branch.children[i] = MptChildRef::Inline {
+                                    len: rlp_len as u8,
+                                    bytes: ib,
+                                };
+                            } else {
+                                let a_start = child_arena.len();
+                                child_arena.extend_from_slice(&leaf_tmp[start..end]);
+                                child_pending.push((b_idx, i, a_start, child_arena.len()));
+                            }
+                        }
+                        InlineChild::SingleLeafHeap { key } => {
+                            let value_rlp = children
+                                .rlp_slice_at(i)
+                                .expect("SingleLeafHeap invariant");
+                            if value_rlp.len() <= 200 {
+                                let rem = key.slice(child_depth, 64);
+                                let (start, end) =
+                                    encode_leaf_rlp_compact_into(&rem, value_rlp, &mut leaf_tmp);
+                                let rlp_len = end - start;
+                                if rlp_len < 32 {
+                                    let mut ib = [0u8; 31];
+                                    ib[..rlp_len].copy_from_slice(&leaf_tmp[start..end]);
+                                    branch.children[i] = MptChildRef::Inline {
+                                        len: rlp_len as u8,
+                                        bytes: ib,
+                                    };
+                                } else {
+                                    let a_start = child_arena.len();
+                                    child_arena.extend_from_slice(&leaf_tmp[start..end]);
+                                    child_pending.push((b_idx, i, a_start, child_arena.len()));
+                                }
+                            } else {
+                                branch.children[i] = encode_leaf_compact_mpt_ref(
+                                    &key.slice(child_depth, 64),
+                                    value_rlp,
+                                );
+                            }
+                        }
+                        InlineChild::HashedSingleLeaf {
+                            leaf_hash,
+                            child_depth: d,
+                            ..
+                        } => {
+                            debug_assert_eq!(
+                                *d as usize, child_depth,
+                                "HashedSingleLeaf depth mismatch in combine_split_children16_batch"
+                            );
+                            branch.children[i] = MptChildRef::Hash(*leaf_hash);
+                        }
+                        InlineChild::BranchAt {
+                            branch_path,
+                            branch_ref,
+                        }
+                        | InlineChild::SplitBranchAt {
+                            branch_path,
+                            branch_ref,
+                        }
+                        | InlineChild::CoLocatedSplitBranchAt {
+                            branch_path,
+                            branch_ref,
+                        } => {
+                            debug_assert!(branch_path.len() >= child_depth);
+                            if branch_path.len() == child_depth {
+                                branch.children[i] = *branch_ref;
+                            } else {
+                                let ext_nibbles = branch_path.slice(child_depth, branch_path.len());
+                                let (start, end) = encode_extension_rlp_compact_into(
+                                    &ext_nibbles,
+                                    *branch_ref,
+                                    &mut ext_tmp,
+                                );
+                                let rlp_len = end - start;
+                                if rlp_len < 32 {
+                                    let mut ib = [0u8; 31];
+                                    ib[..rlp_len].copy_from_slice(&ext_tmp[start..end]);
+                                    branch.children[i] = MptChildRef::Inline {
+                                        len: rlp_len as u8,
+                                        bytes: ib,
+                                    };
+                                } else {
+                                    let a_start = child_arena.len();
+                                    child_arena.extend_from_slice(&ext_tmp[start..end]);
+                                    child_pending.push((b_idx, i, a_start, child_arena.len()));
+                                }
+                            }
+                        }
+                    }
+                }
+                active_branches.push((g_idx, branch));
+            }
+        }
+    }
+
+    if !child_pending.is_empty() {
+        let mut refs: Vec<&[u8]> = Vec::with_capacity(child_pending.len());
+        for &(_, _, s, e) in &child_pending {
+            refs.push(&child_arena[s..e]);
+        }
+        let mut hashes = vec![H256::ZERO; child_pending.len()];
+        keccak256_batch(&refs, &mut hashes);
+        for (&(b_idx, nib, _, _), hash) in child_pending.iter().zip(hashes) {
+            active_branches[b_idx].1.children[nib] = MptChildRef::Hash(hash);
+        }
+    }
+
+    let mut bufs = [[0u8; 560]; 8];
+    let mut spans = [(0usize, 0usize); 8];
+    let mut hash_slots = [0usize; 8];
+    let mut idx = 0usize;
+    while idx < active_branches.len() {
+        let chunk_end = (idx + 8).min(active_branches.len());
+        let mut hash_cnt = 0usize;
+        for (slot, (g_idx, branch)) in active_branches[idx..chunk_end].iter().enumerate() {
+            let buf = &mut bufs[slot];
+            let mut pos = 3usize;
+            for child in &branch.children {
+                pos = child.write_rlp_item(buf, pos);
+            }
+            buf[pos] = 0x80;
+            pos += 1;
+            let payload_len = pos - 3;
+            let start = write_rlp_list_header_prefix(buf, 3, payload_len);
+            let len = pos - start;
+            if len < 32 {
+                let mut inline = [0u8; 31];
+                inline[..len].copy_from_slice(&buf[start..pos]);
+                out[*g_idx] = SubtreeSummary::BranchAt {
+                    branch_path: CompactPath::from_mpt_path(groups[*g_idx].0),
+                    branch_ref: MptChildRef::Inline {
+                        len: len as u8,
+                        bytes: inline,
+                    },
+                };
+            } else {
+                spans[hash_cnt] = (start, pos);
+                hash_slots[hash_cnt] = slot;
+                hash_cnt += 1;
+            }
+        }
+        if hash_cnt > 0 {
+            let mut slice_refs: [&[u8]; 8] = [&[]; 8];
+            for k in 0..hash_cnt {
+                let (s, e) = spans[k];
+                slice_refs[k] = &bufs[hash_slots[k]][s..e];
+            }
+            let mut hashes = [H256::ZERO; 8];
+            keccak256_batch(&slice_refs[..hash_cnt], &mut hashes[..hash_cnt]);
+            for k in 0..hash_cnt {
+                let g_idx = active_branches[idx + hash_slots[k]].0;
+                out[g_idx] = SubtreeSummary::BranchAt {
+                    branch_path: CompactPath::from_mpt_path(groups[g_idx].0),
+                    branch_ref: MptChildRef::Hash(hashes[k]),
+                };
+            }
+        }
+        idx = chunk_end;
     }
 }
 
@@ -2537,16 +3566,20 @@ fn compute_branch_ref_prehashed<'a, F: Fn(usize) -> &'a NibblePath>(
     compute_branch_ref_prehashed_inner(&key_at, leaf_refs, lo, hi, branch_depth)
 }
 
-/// Encode and hash a batch of pure-leaf child branches simultaneously via multi-lane AVX-512/AVX2
-/// `keccak256_batch` with right-sized `const CAP` stack slabs (`<= 4` -> 2.1 KiB vs 8.7 KiB!).
+/// Encode and hash a combined batch of pure-leaf child branches AND already-built deeper child
+/// `InlineBranchNode`s simultaneously via multi-lane AVX-512/AVX2 `keccak256_batch` with
+/// right-sized `const CAP` stack slabs (`<= 4` -> 2.1 KiB vs 8.7 KiB!), eliminating single-lane
+/// `hash_single_v4` calls on recursive child branches!
 #[inline(never)]
-fn hash_pure_leaf_child_branches_simd_cap<'a, const CAP: usize, F: Fn(usize) -> &'a NibblePath>(
+fn hash_child_branches_simd_cap<'a, const CAP: usize, F: Fn(usize) -> &'a NibblePath>(
     key_at: &F,
     leaf_refs: &[MptChildRef],
     pure_children: &[(usize, usize, usize, usize)],
+    deep_children: &[(usize, usize, usize, InlineBranchNode)],
     out_refs: &mut [MptChildRef; 16],
 ) {
-    debug_assert!(pure_children.len() <= CAP);
+    let total = pure_children.len() + deep_children.len();
+    debug_assert!(total <= CAP);
     let mut slabs = [[0u8; 544]; CAP];
     let mut pending_meta: [(usize, usize, usize); CAP] = [(0, 0, 0); CAP];
     let mut pending_len = 0usize;
@@ -2557,6 +3590,24 @@ fn hash_pure_leaf_child_branches_simd_cap<'a, const CAP: usize, F: Fn(usize) -> 
             let cnib = key_at(j).get(sub_lcp) as usize;
             child_branch.children[cnib] = leaf_ref;
         }
+        let (s, e) = encode_branch_rlp_into(&child_branch.children, &mut slabs[pending_len]);
+        let len = e - s;
+        if len < 32 {
+            let mut bytes = [0u8; 31];
+            bytes[..len].copy_from_slice(&slabs[pending_len][s..e]);
+            out_refs[slot_idx] = MptChildRef::Inline {
+                len: len as u8,
+                bytes,
+            };
+        } else {
+            pending_meta[pending_len] = (slot_idx, s, e);
+            pending_len += 1;
+        }
+    }
+
+    let base_slot = pure_children.len();
+    for (idx, (_, _, _, child_branch)) in deep_children.iter().enumerate() {
+        let slot_idx = base_slot + idx;
         let (s, e) = encode_branch_rlp_into(&child_branch.children, &mut slabs[pending_len]);
         let len = e - s;
         if len < 32 {
@@ -2588,16 +3639,29 @@ fn hash_pure_leaf_child_branches_simd_cap<'a, const CAP: usize, F: Fn(usize) -> 
 }
 
 #[inline]
-fn hash_pure_leaf_child_branches_simd<'a, F: Fn(usize) -> &'a NibblePath>(
+fn hash_child_branches_simd<'a, F: Fn(usize) -> &'a NibblePath>(
     key_at: &F,
     leaf_refs: &[MptChildRef],
     pure_children: &[(usize, usize, usize, usize)],
+    deep_children: &[(usize, usize, usize, InlineBranchNode)],
     out_refs: &mut [MptChildRef; 16],
 ) {
-    if pure_children.len() <= 4 {
-        hash_pure_leaf_child_branches_simd_cap::<4, _>(key_at, leaf_refs, pure_children, out_refs);
+    if pure_children.len() + deep_children.len() <= 4 {
+        hash_child_branches_simd_cap::<4, _>(
+            key_at,
+            leaf_refs,
+            pure_children,
+            deep_children,
+            out_refs,
+        );
     } else {
-        hash_pure_leaf_child_branches_simd_cap::<16, _>(key_at, leaf_refs, pure_children, out_refs);
+        hash_child_branches_simd_cap::<16, _>(
+            key_at,
+            leaf_refs,
+            pure_children,
+            deep_children,
+            out_refs,
+        );
     }
 }
 
@@ -2623,11 +3687,12 @@ fn compute_branch_node_prehashed_inner<'a, F: Fn(usize) -> &'a NibblePath>(
     let mut ext_meta: [(usize, usize, usize); 16] = [(0, 0, 0); 16];
     let mut ext_len = 0usize;
 
-    // Collect pure-leaf child branches (`count in 2..=16`, all distinct nibbles at `sub_lcp`) so
-    // we can batch-hash all of them in ONE AVX-512/AVX2 `keccak256_batch` call AFTER any deeper
-    // recursive calls unwind (zero stack amplification!).
+    // Collect BOTH pure-leaf child branches AND deeper recursive child `InlineBranchNode`s so we
+    // batch-hash ALL of them together in ONE AVX-512/AVX2 `keccak256_batch` call AFTER all deeper
+    // recursion unwinds (zero stack amplification, zero `hash_single_v4` on sibling branches!).
     let mut pure_children: [(usize, usize, usize, usize); 16] = [(0, 0, 0, 0); 16];
     let mut pure_len = 0usize;
+    let mut deep_children: Vec<(usize, usize, usize, InlineBranchNode)> = Vec::new();
 
     let mut i = lo;
     while i < hi {
@@ -2662,42 +3727,23 @@ fn compute_branch_node_prehashed_inner<'a, F: Fn(usize) -> &'a NibblePath>(
                 pure_children[pure_len] = (nib, start, i, sub_lcp);
                 pure_len += 1;
             } else {
-                let sub_branch =
-                    compute_branch_ref_prehashed_inner(key_at, leaf_refs, start, i, sub_lcp);
-                if sub_lcp > branch_depth + 1 {
-                    let shared = key_at(start).slice(branch_depth + 1, sub_lcp);
-                    let (s, e) =
-                        encode_extension_rlp_into(&shared, sub_branch, &mut ext_slabs[ext_len]);
-                    let len = e - s;
-                    if len < 32 {
-                        let mut bytes = [0u8; 31];
-                        bytes[..len].copy_from_slice(&ext_slabs[ext_len][s..e]);
-                        branch.children[nib] = MptChildRef::Inline {
-                            len: len as u8,
-                            bytes,
-                        };
-                    } else {
-                        ext_meta[ext_len] = (nib, s, e);
-                        ext_len += 1;
-                    }
-                } else {
-                    branch.children[nib] = sub_branch;
-                }
+                let sub_node =
+                    compute_branch_node_prehashed_inner(key_at, leaf_refs, start, i, sub_lcp);
+                deep_children.push((nib, start, sub_lcp, sub_node));
             }
         }
     }
 
-    if pure_len > 0 {
-        let mut pure_refs = [MptChildRef::Empty; 16];
-        hash_pure_leaf_child_branches_simd(
+    if pure_len > 0 || !deep_children.is_empty() {
+        let mut child_refs = [MptChildRef::Empty; 16];
+        hash_child_branches_simd(
             key_at,
             leaf_refs,
             &pure_children[..pure_len],
-            &mut pure_refs,
+            &deep_children,
+            &mut child_refs,
         );
-        for (slot_idx, &(nib, start, _end, sub_lcp)) in pure_children[..pure_len].iter().enumerate()
-        {
-            let sub_branch = pure_refs[slot_idx];
+        let mut attach = |nib: usize, start: usize, sub_lcp: usize, sub_branch: MptChildRef| {
             if sub_lcp > branch_depth + 1 {
                 let shared = key_at(start).slice(branch_depth + 1, sub_lcp);
                 let (s, e) =
@@ -2717,6 +3763,13 @@ fn compute_branch_node_prehashed_inner<'a, F: Fn(usize) -> &'a NibblePath>(
             } else {
                 branch.children[nib] = sub_branch;
             }
+        };
+        for (slot_idx, &(nib, start, _end, sub_lcp)) in pure_children[..pure_len].iter().enumerate()
+        {
+            attach(nib, start, sub_lcp, child_refs[slot_idx]);
+        }
+        for (idx, &(nib, start, sub_lcp, _)) in deep_children.iter().enumerate() {
+            attach(nib, start, sub_lcp, child_refs[pure_len + idx]);
         }
     }
 
@@ -5984,7 +7037,7 @@ pub fn build_mpt_proof_with_level3_anchors(
 /// leaf sub-bucket (`<= 20` rows = 1 single 4 KiB page even on 300M-account mainnet!).
 pub fn build_mpt_proof_with_level3_and_split_chain(
     level3: &[SubtreeSummary],
-    split_chain: &[(usize, Arc<[SubtreeSummary; 16]>)],
+    split_chain: &[(usize, Arc<SplitChildren16>)],
     target: &NibblePath,
     leaf_entries: &[(NibblePath, Vec<u8>)],
 ) -> Vec<Vec<u8>> {
@@ -6034,7 +7087,7 @@ pub fn build_mpt_proof_with_level3_and_split_chain(
 /// `SplitBranch16` inline-child chain (`D = 0..=5`, e.g., 10M-slot USDT/WETH mega-contract
 /// storage tries!) scanning ONLY the final unsplit leaf sub-bucket (`<= 20` slots = 1 single page!).
 pub fn build_mpt_proof_with_split_chain(
-    split_chain: &[(usize, Arc<[SubtreeSummary; 16]>)],
+    split_chain: &[(usize, Arc<SplitChildren16>)],
     target: &NibblePath,
     leaf_entries: &[(NibblePath, Vec<u8>)],
 ) -> Vec<Vec<u8>> {
@@ -6047,7 +7100,7 @@ pub fn build_mpt_proof_with_split_chain(
 }
 
 fn emit_split_chain_proof(
-    split_chain: &[(usize, Arc<[SubtreeSummary; 16]>)],
+    split_chain: &[(usize, Arc<SplitChildren16>)],
     idx: usize,
     entry_depth: usize,
     target: &NibblePath,
@@ -6063,7 +7116,8 @@ fn emit_split_chain_proof(
     }
 
     let (cur_depth, ref children_arc) = split_chain[idx];
-    let children: &[SubtreeSummary; 16] = children_arc.as_ref();
+    let children_owned = children_arc.to_summary_array();
+    let children: &[SubtreeSummary; 16] = &children_owned;
 
     let mut non_empty = 0usize;
     let mut only_nib = 0usize;
@@ -6196,7 +7250,7 @@ fn emit_upper_proof(
     b1: usize,
     b2: usize,
     b3: usize,
-    split_chain: &[(usize, Arc<[SubtreeSummary; 16]>)],
+    split_chain: &[(usize, Arc<SplitChildren16>)],
     target: &NibblePath,
     leaf_entries: &[(NibblePath, Vec<u8>)],
     is_root: bool,
@@ -7109,8 +8163,7 @@ mod tests {
         assert_eq!(inline_rlp.heap_bytes(), 0);
 
         let key = CompactPath::from_nibble_path(&NibblePath::from_h256(&H256([0x11; 32]))).unwrap();
-        let mut children: Arc<[SubtreeSummary; 16]> =
-            Arc::new(std::array::from_fn(|_| SubtreeSummary::Empty));
+        let mut children: Arc<SplitChildren16> = Arc::new(SplitChildren16::empty());
         let mut heap_bytes = SubtreeSummary::compute_children_heap_bytes(&children);
         assert_eq!(heap_bytes, 0);
 
@@ -7126,7 +8179,10 @@ mod tests {
             true,
         );
         assert_eq!(heap_bytes, SubtreeSummary::compute_children_heap_bytes(&children));
-        assert_eq!(heap_bytes, 128);
+        assert_eq!(
+            heap_bytes,
+            (128 + std::mem::size_of::<[Option<Arc<[u8]>>; 16]>()) as u16
+        );
 
         SubtreeSummary::set_split16_child(
             Arc::make_mut(&mut children),
@@ -7139,17 +8195,17 @@ mod tests {
             true,
         );
         assert_eq!(heap_bytes, SubtreeSummary::compute_children_heap_bytes(&children));
-        assert_eq!(heap_bytes, 128);
+        assert_eq!(
+            heap_bytes,
+            (128 + std::mem::size_of::<[Option<Arc<[u8]>>; 16]>()) as u16
+        );
 
         // Replace with a nested SplitBranch16 that compacts to CoLocatedSplitBranchAt (v6) / SplitBranchAt (v4).
         let nested_v6 = SubtreeSummary::BranchAt {
             branch_path: CompactPath::empty(),
             branch_ref: MptChildRef::Hash(H256([0x33; 32])),
         }
-        .into_split16_arc_with_heap(
-            Arc::new(std::array::from_fn(|_| SubtreeSummary::Empty)),
-            0,
-        );
+        .into_split16_arc_with_heap(Arc::new(SplitChildren16::empty()), 0);
         SubtreeSummary::set_split16_child(
             Arc::make_mut(&mut children),
             &mut heap_bytes,
@@ -7157,7 +8213,7 @@ mod tests {
             nested_v6.clone(),
             true,
         );
-        assert!(matches!(children[2], SubtreeSummary::CoLocatedSplitBranchAt { .. }));
+        assert!(matches!(children[2], InlineChild::CoLocatedSplitBranchAt { .. }));
         assert_eq!(heap_bytes, 0);
         assert_eq!(heap_bytes, SubtreeSummary::compute_children_heap_bytes(&children));
 
@@ -7168,7 +8224,7 @@ mod tests {
             nested_v6,
             false,
         );
-        assert!(matches!(children[3], SubtreeSummary::SplitBranchAt { .. }));
+        assert!(matches!(children[3], InlineChild::SplitBranchAt { .. }));
         assert_eq!(heap_bytes, 0);
 
         // Verify u16::MAX overflow sentinel is sticky and heap_bytes() falls back to exact sum.
@@ -7200,7 +8256,71 @@ mod tests {
         .into_split16_arc_with_heap(children, heap_bytes);
         assert_eq!(
             parent.heap_bytes(),
-            16 + std::mem::size_of::<[SubtreeSummary; 16]>()
+            16 + std::mem::size_of::<SplitChildren16>()
         );
+    }
+
+    #[test]
+    fn split_children16_clone_eq_convert_and_batch_combine_parity() {
+        let mk_key = |nib: u8, b: u8| {
+            let mut raw = [b; 32];
+            raw[0] = (nib << 4) | 0x05;
+            CompactPath::from_h256(&H256(raw))
+        };
+        let mut arr1: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+        arr1[0] = SubtreeSummary::SingleLeaf {
+            key: mk_key(0, 0x11),
+            value_rlp: SmallRlp::from_vec(vec![0xaa; 32]),
+        };
+        arr1[3] = SubtreeSummary::SingleLeaf {
+            key: mk_key(3, 0x22),
+            value_rlp: SmallRlp::from_vec(vec![0xbb; 96]),
+        };
+        arr1[7] = SubtreeSummary::BranchAt {
+            branch_path: CompactPath::from_nibbles(&[7, 1, 2]).unwrap(),
+            branch_ref: MptChildRef::Hash(H256([0x77; 32])),
+        };
+        let mut arr2: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+        arr2[1] = SubtreeSummary::SingleLeaf {
+            key: mk_key(1, 0x33),
+            value_rlp: SmallRlp::from_vec(vec![0xcc; 12]),
+        };
+        arr2[9] = SubtreeSummary::SingleLeaf {
+            key: mk_key(9, 0x44),
+            value_rlp: SmallRlp::from_vec(vec![0xdd; 110]),
+        };
+
+        let mut c1 = SplitChildren16::from_array(arr1.clone());
+        let c2 = SplitChildren16::from_array(arr2.clone());
+        assert_eq!(c1, c1.clone());
+        assert_ne!(c1, c2);
+
+        // Batch combine parity vs combine_children across multi-group + singleton + empty!
+        let empty = SplitChildren16::empty();
+        let mut single_arr: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+        single_arr[4] = arr1[0].clone();
+        let single = SplitChildren16::from_array(single_arr.clone());
+        let p = NibblePath::empty();
+        let mut batch_out = Vec::new();
+        combine_split_children16_batch(
+            &[(p, &c1), (p, &c2), (p, &empty), (p, &single)],
+            &mut batch_out,
+        );
+        assert_eq!(batch_out[0], combine_children(p, &arr1));
+        assert_eq!(batch_out[1], combine_children(p, &arr2));
+        assert_eq!(batch_out[2], SubtreeSummary::Empty);
+        assert_eq!(batch_out[3], combine_children(p, &single_arr));
+
+        // Converting the sole heap leaf to HashedSingleLeaf reclaims heap_rlps Box + exact heap_bytes.
+        let mut hb = c1.heap_bytes_u16();
+        assert_eq!(
+            hb as usize,
+            96 + std::mem::size_of::<HeapRlpSlots>()
+        );
+        let comb_v6 = combine_split_children16_v6_colocated(p, &mut c1, &mut hb, 1u16 << 3);
+        assert_eq!(comb_v6, combine_children(p, &arr1));
+        assert!(c1[3].is_hashed_single_leaf());
+        assert_eq!(hb, 0);
+        assert_eq!(c1.heap_bytes_u16(), 0);
     }
 }

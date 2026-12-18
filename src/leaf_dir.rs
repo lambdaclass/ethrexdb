@@ -833,6 +833,113 @@ impl LeafDirectory {
         (self.fanout_non_null_mask[idx >> 6] & (1u64 << (idx & 63))) != 0
     }
 
+    /// Exact `slice.partition_point(|e| e.key_mid32 <= target)` accelerated for uniformly
+    /// distributed Keccak-256 `key_mid32` prefixes via 1-step linear interpolation (plus slope
+    /// refinement for large multi-leaf contracts) and bounded exponential gallop (`O(log N)`
+    /// worst-case on arbitrary sorted inputs).
+    #[inline]
+    fn partition_point_mid32(slice: &[CompactLeafEntry], target: u32) -> usize {
+        let len = slice.len();
+        if len <= 8 {
+            let mut pos = 0usize;
+            for e in slice {
+                pos += usize::from(e.key_mid32 <= target);
+            }
+            return pos;
+        }
+
+        let mut est = (((target as u64) * (len as u64)) >> 32) as usize;
+        if est >= len {
+            est = len - 1;
+        }
+
+        let k0 = slice[est].key_mid32;
+        if len >= 512 && k0 != target {
+            let refined = if k0 < target {
+                let delta = ((((target - k0) as u64) * (len as u64)) >> 32) as usize;
+                est.saturating_add(delta).min(len - 1)
+            } else {
+                let delta = ((((k0 - target) as u64) * (len as u64)) >> 32) as usize;
+                est.saturating_sub(delta)
+            };
+            if refined != est {
+                let k1 = slice[refined].key_mid32;
+                if (k0 < target && k1 >= k0) || (k0 > target && k1 <= k0) {
+                    est = refined;
+                }
+            }
+        }
+
+        let (lo, hi) = if slice[est].key_mid32 <= target {
+            let mut lo = est + 1;
+            let mut step = 8usize;
+            let mut hi = lo.saturating_add(step).min(len);
+            while hi < len && slice[hi - 1].key_mid32 <= target {
+                lo = hi;
+                step <<= 1;
+                hi = lo.saturating_add(step).min(len);
+            }
+            (lo, hi)
+        } else {
+            let mut hi = est;
+            let mut step = 8usize;
+            let mut lo = hi.saturating_sub(step);
+            while lo > 0 && slice[lo].key_mid32 > target {
+                hi = lo;
+                step <<= 1;
+                lo = hi.saturating_sub(step);
+            }
+            (lo, hi)
+        };
+
+        if hi - lo <= 8 {
+            let mut pos = lo;
+            for e in &slice[lo..hi] {
+                pos += usize::from(e.key_mid32 <= target);
+            }
+            pos
+        } else {
+            lo + slice[lo..hi].partition_point(|e| e.key_mid32 <= target)
+        }
+    }
+
+    #[inline(always)]
+    fn fast_cmp_32(a: &[u8; 32], b: &[u8; 32]) -> std::cmp::Ordering {
+        let (ac, _) = a.as_chunks::<8>();
+        let (bc, _) = b.as_chunks::<8>();
+        for i in 0..4 {
+            let aw = u64::from_be_bytes(ac[i]);
+            let bw = u64::from_be_bytes(bc[i]);
+            if aw != bw {
+                return aw.cmp(&bw);
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    #[inline]
+    fn find_multi_owner<'a>(
+        owners: &'a [MultiOwnerSpan],
+        acct: &[u8; 32],
+    ) -> Option<&'a MultiOwnerSpan> {
+        if owners.len() <= 4 {
+            let target_head = u64::from_ne_bytes(acct[..8].try_into().unwrap());
+            for o in owners {
+                if u64::from_ne_bytes(o.acct[..8].try_into().unwrap()) == target_head
+                    && o.acct == *acct
+                {
+                    return Some(o);
+                }
+            }
+            None
+        } else {
+            owners
+                .binary_search_by(|o| Self::fast_cmp_32(&o.acct, acct))
+                .ok()
+                .map(|rel| &owners[rel])
+        }
+    }
+
     /// Lookup candidate `L0` leaf `PageRef` for `FlatAccount(acct)`.
     #[inline]
     pub fn lookup_account(&self, acct: &[u8; 32]) -> Option<PageRef> {
@@ -844,7 +951,7 @@ impl LeafDirectory {
         let start = self.base_buckets[bucket] as usize;
         let end = self.base_buckets[bucket + 1] as usize;
         let slice = &self.base_entries[start..end];
-        let pos = slice.partition_point(|e| e.key_mid32 <= target_mid32);
+        let pos = Self::partition_point_mid32(slice, target_mid32);
         let entry = if pos > 0 {
             slice[pos - 1]
         } else if start > 0 {
@@ -865,9 +972,8 @@ impl LeafDirectory {
         let m_start = self.multi_owner_buckets[bucket] as usize;
         let m_end = self.multi_owner_buckets[bucket + 1] as usize;
         if m_start < m_end
-            && let Ok(rel) = self.multi_owners[m_start..m_end].binary_search_by(|o| o.acct.cmp(acct))
+            && let Some(span) = Self::find_multi_owner(&self.multi_owners[m_start..m_end], acct)
         {
-            let span = &self.multi_owners[m_start + rel];
             let s_start = span.start as usize;
             let s_end = s_start + span.len as usize;
             let entries = &self.multi_slot_entries[s_start..s_end];
@@ -875,7 +981,7 @@ impl LeafDirectory {
                 return None;
             }
             let target_slot_mid32 = u32::from_be_bytes([slot[0], slot[1], slot[2], slot[3]]);
-            let pos = entries.partition_point(|e| e.key_mid32 <= target_slot_mid32);
+            let pos = Self::partition_point_mid32(entries, target_slot_mid32);
             if pos > 0 {
                 return Some(self.page_ref_for_id(entries[pos - 1].page_id));
             }
@@ -2129,4 +2235,68 @@ fn validate_structure(
         }
     }
     expected_span_start == multi_slot_entries.len()
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    fn mk_entries(keys: &[u32]) -> Vec<CompactLeafEntry> {
+        keys.iter()
+            .enumerate()
+            .map(|(i, &k)| CompactLeafEntry {
+                key_mid32: k,
+                page_id: i as u32,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn partition_point_mid32_matches_std_across_distributions() {
+        let mut datasets: Vec<Vec<u32>> = vec![
+            vec![],
+            vec![0],
+            vec![u32::MAX],
+            vec![10, 10, 10, 10, 10],
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8],
+        ];
+        // Uniform random-like Keccak distribution (len = 4096)
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut uniform = Vec::with_capacity(4096);
+        for _ in 0..4096 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            uniform.push((x >> 32) as u32);
+        }
+        uniform.sort_unstable();
+        datasets.push(uniform);
+
+        // Heavily skewed + duplicate-heavy distribution (len = 2048)
+        let mut skewed = Vec::with_capacity(2048);
+        for i in 0..1500u32 {
+            skewed.push(i / 8);
+        }
+        skewed.extend(std::iter::repeat_n(0x8000_0000, 200));
+        for i in 0..348u32 {
+            skewed.push(u32::MAX - 347 + i);
+        }
+        datasets.push(skewed);
+
+        for ds in &datasets {
+            let entries = mk_entries(ds);
+            let mut probes = vec![0u32, 1, 2, 10, 0x7fff_ffff, 0x8000_0000, 0x8000_0001, u32::MAX - 1, u32::MAX];
+            for &v in ds.iter().step_by((ds.len() / 64).max(1)) {
+                probes.push(v.saturating_sub(1));
+                probes.push(v);
+                probes.push(v.saturating_add(1));
+            }
+            for probe in probes {
+                let got = LeafDirectory::partition_point_mid32(&entries, probe);
+                let want = entries.partition_point(|e| e.key_mid32 <= probe);
+                assert_eq!(got, want, "len={} probe={probe:#x}", entries.len());
+            }
+        }
+    }
 }

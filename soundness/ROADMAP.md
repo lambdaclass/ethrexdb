@@ -14,6 +14,11 @@ Synced 1-to-1 with [`docs/research/soundness_roadmap.md`](../docs/research/sound
 | **S3** | Strict cgroup RAM-Cap (`16/32/64 GiB`, Swap Off) & `ENOSPC` Disk-Full 7-Day Soak | **PLANNED** | Fail-closed `DbError::WriterTainted` verified in unit/drift tests; 7-day soak pending |
 | **S4** | Automated Zero-Resync `vN ↔ vN+1` Upgrade/Rollback & Multi-CL Parity (Lighthouse, Prysm, Teku, Nimbus, Lodestar) | **PLANNED** | Format `v1..v6` differential matrix shipped; multi-CL soak pending |
 | **S5** | Public Soundness Dashboard JSON Feed | **PLANNED** | Telemetry schema pending |
+| **S6** | **Consensus MPT & Optimization-Independence Differential Fuzzer** (`SplitChildren16`, `OverlayTipIndex`, `KvPageView::decode`, `V6ShardedBulkSession`, `CodeSlab`, `StateBranch` vs independent Yellow Paper MPT oracle across `SELFDESTRUCT`/recreate, deep nibble collisions, reorgs, and `100k`-slot clear/rewrite bursts) | **PLANNED** | 24/7 continuous seed-farming + auto-shrinker |
+| **S7** | **Kani Code-Level Equivalence Proofs on Hot Paths** (`KvPageView::decode`, `LeafDirectory::partition_point_mid32`, exact-4 KiB slab refcounts/free-list, 8-way AVX-512 `keccak256_batch` vs scalar Keccak, `.sflt` & WAL framing) | **PLANNED** | Direct Rust MIR equivalence vs naive reference |
+| **S8** | **Exhaustive `fsync`-Barrier Power-Cut Image Replay (CrashMonkey / ALICE Style)** — record every `pwrite`/`fsync`/`fdatasync`/`renameat` across checkpoints, `V6ShardedBulkSession`, and hot-page hint writes (`save_hot_page_hints_cancellable`) and replay all legal crash disk images (dropped/reordered un-`fsync`ed writes + missing `fsync(dir_fd)`) | **PLANNED** | Zero-corruption durable-root recovery gate |
+| **S9** | **Nightly TSAN + Loom Exhaustive Interleaving Checks** on concurrent slab cache, `OverlayTipIndex`, hot-page hint publication, and read-only shared-lock handoffs | **PLANNED** | Nightly `-Z sanitizer=thread` + Loom schedules |
+| **S10** | **Adversarial Worst-Case Gas-Bomb Skew/Page-Split & 1-Bit Disk Bit-Rot Chaos Suite** — worst-case valid-block page-split/RSS/latency fuzzing + systematic 1-bit flip injection across `ethrexdb.dat`, `ethrexdb.code`, `.lidx`, `.sflt`, and `.hotpages` proving 100% fail-closed detection | **PLANNED** | Fail-closed integrity & bounded-RSS gate |
 
 ## Database testing priorities
 

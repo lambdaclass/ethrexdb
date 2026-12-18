@@ -41,6 +41,16 @@ Companion to the client-wide Soundness Tracker, covering `ethrexdb`-specific for
   - Automated `vN ↔ vN+1` upgrade & rollback tests on full 150 GiB Mainnet `ethrexdb` + continuous parity verification across Lighthouse, Prysm, Teku, Nimbus, and Lodestar.
 - [ ] **S5 — Public Soundness Dashboard JSON Feed**
   - Export machine-generated CI + Chaos Rig + Burn-In telemetry (`tla_states`, `drift_guard_status`, `vopr_cumulative_seeds`, `sigkill_powercut_cycles`, `verify_uring_passes`, `live_mainnet_blocks_verified`) to power the public Ethrex Soundness Dashboard.
+- [ ] **S6 — Consensus MPT & Optimization-Independence Differential Fuzzer (P0 Consensus Priority)**
+  - Run a continuous 24/7 differential fuzzer driving brutal multi-block sequences (`SELFDESTRUCT` + recreate same address with new storage, `100k`-slot contract clear/rewrite, deep 16-way nibble-prefix collisions, `SSTORE X -> Y -> X` resets, deep reorgs, `StateBranch` forks, and `V6ShardedBulkSession` bulk loads) through every optimized fast path (`SplitChildren16`, `OverlayTipIndex`, `KvPageView::decode`, `.lidx`, `.sflt`, `CodeSlab`) and asserting bit-identical `state_root` and `eth_getProof` parity against the independent Yellow Paper MPT oracle, with automatic seed minimization into `soundness/corpus/`.
+- [ ] **S7 — Kani Code-Level Equivalence Proofs on Hot Paths**
+  - Extend `soundness/kani/` beyond bounds/panic-freedom to prove mathematical bit-for-bit equivalence directly on compiled Rust MIR against simple reference implementations for `KvPageView::decode`, `LeafDirectory::partition_point_mid32`, exact-4 KiB slab frame refcount/free-list invariants, and 8-way AVX-512 `keccak256_batch` vs scalar Keccak-256.
+- [ ] **S8 — Exhaustive `fsync`-Barrier Power-Cut Image Replay (CrashMonkey / ALICE Style)**
+  - Record every `pwrite`/`fsync`/`fdatasync`/`renameat` across dual-slot checkpoints, `V6ShardedBulkSession` swaps, and `save_hot_page_hints_cancellable` atomic writes — then exhaustively generate legally-possible power-cut disk images (dropping/reordering arbitrary subsets of un-`fsync`ed writes and un-`fsync`ed directory entries) that `SIGKILL` alone cannot expose, verifying 100% clean recovery to an exact durable root.
+- [ ] **S9 — Nightly TSAN + Loom Exhaustive Interleaving Checks**
+  - Add nightly `-Z sanitizer=thread` runs across the crate + Loom exhaustive weak-memory interleaving schedules covering the exact-4 KiB slab `S3FifoPageCache`, `OverlayTipIndex`, `save_hot_page_hints_cancellable` epoch invalidation, and `open_read_only` shared-lock handoffs.
+- [ ] **S10 — Adversarial Gas-Bomb Page-Split/Skew & 1-Bit Disk Bit-Rot Chaos Suite**
+  - Fuzz valid Ethereum state-mutation patterns trying to maximize page splits, Merkle skew latency, `.sflt` false-positive rate, or peak RSS; and systematically flip 1 random bit across `ethrexdb.dat`, `ethrexdb.code`, `.lidx`, `.sflt`, and `.hotpages` proving **100% fail-closed detection** (never silently returning wrong account/storage values or an unverified root).
 
 ## Database testing priorities
 

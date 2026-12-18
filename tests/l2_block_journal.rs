@@ -1146,3 +1146,82 @@ fn l2_read_only_scrub_verifies_locked_inode_across_rename() {
     assert_eq!(report.active_entries, 4);
     assert_eq!(report.records_verified, 4);
 }
+
+#[test]
+fn l2_adversarial_calldata_jrec_in_torn_eof_does_not_dos_recovery() {
+    let dir = tempdir().unwrap();
+    let jpath = dir.path().join("adv_calldata.journal");
+    let id = JournalIdentity {
+        db_uuid: [0xAB; 16],
+        genesis_hash: genesis_block("adv").hash,
+    };
+
+    // 1. Write 3 real blocks.
+    {
+        let j = BlockJournal::open_or_create(&jpath, id).unwrap();
+        let mut prev = genesis_block("adv").hash;
+        for num in 1..=3u64 {
+            let b = BlockId {
+                number: num,
+                hash: block_hash("adv", num),
+                state_root: H256::ZERO,
+            };
+            j.append_block(b, prev, &encode_l2_payload(num, 0)).unwrap();
+            prev = b.hash;
+        }
+    }
+    let valid_len = std::fs::metadata(&jpath).unwrap().len();
+
+    // 2. Construct an attacker-crafted JREC record (without knowing the private db_uuid)
+    //    embedded inside a truncated EOF block #4 payload (simulating power loss mid-append
+    //    of a block containing adversarial L2 tx calldata).
+    let mut forged_rec = [0u8; 120];
+    forged_rec[0..4].copy_from_slice(b"JREC");
+    forged_rec[4] = 1; // Block
+    forged_rec[8..16].copy_from_slice(&99u64.to_le_bytes());
+    let unkeyed_crc = crc32c::crc32c(&forged_rec[..116]);
+    forged_rec[116..120].copy_from_slice(&unkeyed_crc.to_le_bytes());
+
+    let mut torn_block4 = Vec::new();
+    torn_block4.extend_from_slice(b"JREC");
+    torn_block4.push(1);
+    torn_block4.extend_from_slice(&[0u8; 3]);
+    torn_block4.extend_from_slice(&4u64.to_le_bytes());
+    torn_block4.extend_from_slice(block_hash("adv", 4).as_bytes());
+    torn_block4.extend_from_slice(block_hash("adv", 3).as_bytes());
+    torn_block4.extend_from_slice(H256::ZERO.as_bytes());
+    torn_block4.extend_from_slice(&4096u32.to_le_bytes()); // declared 4096 B, truncated mid-write
+    torn_block4.extend_from_slice(&0u32.to_le_bytes());
+    torn_block4.extend_from_slice(&forged_rec); // attacker calldata containing unkeyed JREC!
+
+    {
+        let mut f = OpenOptions::new().append(true).open(&jpath).unwrap();
+        f.write_all(&torn_block4).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    // 3. Reopen MUST recover cleanly (keyed CRC32C rejects the unkeyed forged JREC inside
+    //    calldata), truncating only the torn block #4 and preserving blocks 1..=3!
+    let recovered = BlockJournal::open_or_create(&jpath, id).expect("no DoS from calldata JREC");
+    assert_eq!(recovered.entries().len(), 3);
+    assert_eq!(std::fs::metadata(&jpath).unwrap().len(), valid_len);
+    assert_eq!(recovered.scrub().unwrap().active_entries, 3);
+}
+
+#[test]
+fn l2_rejects_genesis_block_zero_append() {
+    let dir = tempdir().unwrap();
+    let jpath = dir.path().join("zero_blk.journal");
+    let genesis = genesis_block("zero");
+    let id = JournalIdentity {
+        db_uuid: [0x55; 16],
+        genesis_hash: genesis.hash,
+    };
+
+    let j = BlockJournal::open_or_create(&jpath, id).unwrap();
+    let err = j.append_block(genesis, H256::ZERO, b"genesis").unwrap_err();
+    assert!(matches!(
+        err,
+        DbError::BlockJournal(JournalError::ContinuityError { .. })
+    ));
+}

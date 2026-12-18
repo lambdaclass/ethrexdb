@@ -240,7 +240,7 @@ impl BlockJournal {
             (initial_base_block_number, Vec::new(), 0u64, 0u64)
         } else {
             let base = validate_header(&mut file, identity)?;
-            let scan = scan_records(&mut file, file_len, base, false)?;
+            let scan = scan_records(&mut file, file_len, identity, base, false)?;
             let mut truncated = 0u64;
             if scan.valid_end < file_len {
                 truncated = file_len - scan.valid_end;
@@ -297,7 +297,7 @@ impl BlockJournal {
             return Err(JournalError::CorruptHeader("empty journal file".into()).into());
         } else {
             let base = validate_header(&mut file, identity)?;
-            let scan = scan_records(&mut file, file_len, base, false)?;
+            let scan = scan_records(&mut file, file_len, identity, base, false)?;
             let truncated = file_len.saturating_sub(scan.valid_end);
             (base, scan.entries, scan.records_seen, truncated)
         };
@@ -418,7 +418,7 @@ impl BlockJournal {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         check_next_block_continuity(&st.entries, st.base_block_number, block.number, parent_hash)?;
 
-        let rec = encode_block_record(block, parent_hash, payload);
+        let rec = encode_block_record(self.identity, block, parent_hash, payload);
         let start_off = st.write_offset;
         st.file
             .seek(SeekFrom::Start(start_off))
@@ -477,7 +477,7 @@ impl BlockJournal {
             return Ok(());
         }
 
-        let rec = encode_rollback_record(target_head);
+        let rec = encode_rollback_record(self.identity, target_head);
         let start_off = st.write_offset;
         st.file
             .seek(SeekFrom::Start(start_off))
@@ -612,7 +612,12 @@ impl BlockJournal {
             let hdr = encode_header(self.identity, new_base);
             bw.write_all(&hdr)?;
             for entry in &retained {
-                let rec = encode_block_record(entry.block, entry.parent_hash, &entry.payload);
+                let rec = encode_block_record(
+                    self.identity,
+                    entry.block,
+                    entry.parent_hash,
+                    &entry.payload,
+                );
                 bw.write_all(&rec)?;
                 new_offset += rec.len() as u64;
             }
@@ -706,7 +711,7 @@ impl BlockJournal {
             .len();
         let res = (|| {
             let base = validate_header(&mut st.file, self.identity)?;
-            let scan = scan_records(&mut st.file, file_len, base, true)?;
+            let scan = scan_records(&mut st.file, file_len, self.identity, base, true)?;
             Ok(JournalScrubReport {
                 records_verified: scan.records_seen,
                 active_entries: scan.entries.len(),
@@ -751,7 +756,7 @@ fn check_next_block_continuity(
             }
             .into());
         }
-    } else if block_number <= base_block_number && base_block_number > 0 {
+    } else if block_number == 0 || block_number <= base_block_number {
         return Err(JournalError::ContinuityError {
             expected_number: base_block_number,
             expected_hash: H256::ZERO,
@@ -828,7 +833,23 @@ fn validate_header(file: &mut File, expected: JournalIdentity) -> Result<u64> {
     Ok(u64::from_le_bytes(buf[64..72].try_into().unwrap()))
 }
 
-fn encode_block_record(block: BlockId, parent_hash: H256, payload: &[u8]) -> Vec<u8> {
+/// Compute domain-separated per-record CRC32C keyed by the private 16-byte `db_uuid` so:
+/// 1. Records spliced from another database's journal fail closed, and
+/// 2. Untrusted L2 transaction calldata inside a truncated EOF payload cannot forge a valid
+///    subsequent `JREC` record to DoS torn-tail recovery.
+#[inline]
+fn record_crc32c(identity: JournalIdentity, hdr_prefix_116: &[u8], payload: &[u8]) -> u32 {
+    let crc = crc32c::crc32c(&identity.db_uuid);
+    let crc = crc32c::crc32c_append(crc, hdr_prefix_116);
+    crc32c::crc32c_append(crc, payload)
+}
+
+fn encode_block_record(
+    identity: JournalIdentity,
+    block: BlockId,
+    parent_hash: H256,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(RECORD_HEADER_LEN + payload.len());
     out.extend_from_slice(RECORD_MAGIC);
     out.push(RECORD_KIND_BLOCK);
@@ -838,14 +859,16 @@ fn encode_block_record(block: BlockId, parent_hash: H256, payload: &[u8]) -> Vec
     out.extend_from_slice(parent_hash.as_bytes());
     out.extend_from_slice(block.state_root.as_bytes());
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    let mut crc = crc32c::crc32c(&out[..116]);
-    crc = crc32c::crc32c_append(crc, payload);
+    let crc = record_crc32c(identity, &out[..116], payload);
     out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(payload);
     out
 }
 
-fn encode_rollback_record(target_head: BlockId) -> [u8; RECORD_HEADER_LEN] {
+fn encode_rollback_record(
+    identity: JournalIdentity,
+    target_head: BlockId,
+) -> [u8; RECORD_HEADER_LEN] {
     let mut buf = [0u8; RECORD_HEADER_LEN];
     buf[0..4].copy_from_slice(RECORD_MAGIC);
     buf[4] = RECORD_KIND_ROLLBACK;
@@ -855,7 +878,7 @@ fn encode_rollback_record(target_head: BlockId) -> [u8; RECORD_HEADER_LEN] {
     // [48..80] parent_hash = 0
     buf[80..112].copy_from_slice(target_head.state_root.as_bytes());
     // [112..116] payload_len = 0
-    let crc = crc32c::crc32c(&buf[..116]);
+    let crc = record_crc32c(identity, &buf[..116], &[]);
     buf[116..120].copy_from_slice(&crc.to_le_bytes());
     buf
 }
@@ -899,7 +922,12 @@ fn compute_rollback_len(
 /// `file`. Used during crash recovery to distinguish genuine EOF torn tails (recoverable by
 /// truncation) from mid-file disk bit-rot (which MUST fail closed instead of silently deleting
 /// subsequent synced blocks).
-fn has_subsequent_valid_record(file: &mut File, search_from: u64, file_len: u64) -> bool {
+fn has_subsequent_valid_record(
+    file: &mut File,
+    identity: JournalIdentity,
+    search_from: u64,
+    file_len: u64,
+) -> bool {
     if search_from.saturating_add(RECORD_HEADER_LEN as u64) > file_len {
         return false;
     }
@@ -927,9 +955,9 @@ fn has_subsequent_valid_record(file: &mut File, search_from: u64, file_len: u64)
                 && pos + RECORD_HEADER_LEN + payload_len <= tail.len();
             if reserved_ok && kind_ok && payload_ok {
                 let stored_crc = u32::from_le_bytes(tail[pos + 116..pos + 120].try_into().unwrap());
-                let mut crc = crc32c::crc32c(&tail[pos..pos + 116]);
-                crc = crc32c::crc32c_append(
-                    crc,
+                let crc = record_crc32c(
+                    identity,
+                    &tail[pos..pos + 116],
                     &tail[pos + RECORD_HEADER_LEN..pos + RECORD_HEADER_LEN + payload_len],
                 );
                 if stored_crc == crc {
@@ -951,6 +979,7 @@ struct ScanResult {
 fn scan_records(
     file: &mut File,
     file_len: u64,
+    identity: JournalIdentity,
     base_block_number: u64,
     strict: bool,
 ) -> Result<ScanResult> {
@@ -982,7 +1011,9 @@ fn scan_records(
         }
         if &hdr[0..4] != RECORD_MAGIC {
             let reason = "invalid record magic".to_string();
-            if strict || has_subsequent_valid_record(reader.get_mut(), offset + 1, file_len) {
+            if strict
+                || has_subsequent_valid_record(reader.get_mut(), identity, offset + 1, file_len)
+            {
                 return Err(JournalError::CorruptRecord { offset, reason }.into());
             }
             break;
@@ -990,7 +1021,9 @@ fn scan_records(
         let kind = hdr[4];
         if hdr[5..8] != [0, 0, 0] {
             let reason = "non-zero reserved record header bytes".to_string();
-            if strict || has_subsequent_valid_record(reader.get_mut(), offset + 4, file_len) {
+            if strict
+                || has_subsequent_valid_record(reader.get_mut(), identity, offset + 4, file_len)
+            {
                 return Err(JournalError::CorruptRecord { offset, reason }.into());
             }
             break;
@@ -1007,7 +1040,9 @@ fn scan_records(
 
         if payload_len > MAX_JOURNAL_PAYLOAD_LEN {
             let reason = format!("payload length {payload_len} exceeds cap");
-            if strict || has_subsequent_valid_record(reader.get_mut(), offset + 4, file_len) {
+            if strict
+                || has_subsequent_valid_record(reader.get_mut(), identity, offset + 4, file_len)
+            {
                 return Err(JournalError::CorruptRecord { offset, reason }.into());
             }
             break;
@@ -1016,7 +1051,9 @@ fn scan_records(
         if remaining < total_rec_len {
             let reason =
                 format!("truncated record payload (need {total_rec_len}, remaining {remaining})");
-            if strict || has_subsequent_valid_record(reader.get_mut(), offset + 4, file_len) {
+            if strict
+                || has_subsequent_valid_record(reader.get_mut(), identity, offset + 4, file_len)
+            {
                 return Err(JournalError::CorruptRecord { offset, reason }.into());
             }
             break;
@@ -1032,8 +1069,7 @@ fn scan_records(
             break;
         }
 
-        let mut computed_crc = crc32c::crc32c(&hdr[..116]);
-        computed_crc = crc32c::crc32c_append(computed_crc, &payload);
+        let computed_crc = record_crc32c(identity, &hdr[..116], &payload);
         if stored_crc != computed_crc {
             let reason = format!(
                 "record CRC32C mismatch: stored 0x{stored_crc:08x}, computed 0x{computed_crc:08x}"
@@ -1042,7 +1078,7 @@ fn scan_records(
             // torn write of the final record at EOF) -> fail closed!
             if strict
                 || offset + total_rec_len < file_len
-                || has_subsequent_valid_record(reader.get_mut(), offset + 4, file_len)
+                || has_subsequent_valid_record(reader.get_mut(), identity, offset + 4, file_len)
             {
                 return Err(JournalError::CorruptRecord { offset, reason }.into());
             }
@@ -1085,7 +1121,7 @@ fn scan_records(
                 let reason = format!("unknown record kind {other}");
                 if strict
                     || offset + total_rec_len < file_len
-                    || has_subsequent_valid_record(reader.get_mut(), offset + 4, file_len)
+                    || has_subsequent_valid_record(reader.get_mut(), identity, offset + 4, file_len)
                 {
                     return Err(JournalError::CorruptRecord { offset, reason }.into());
                 }

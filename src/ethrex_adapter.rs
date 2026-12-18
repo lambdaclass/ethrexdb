@@ -18,8 +18,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
@@ -696,6 +696,9 @@ pub struct EthrexStateStore {
     db: Arc<Database>,
     code_slab: Arc<ArcSwapOption<CodeSlab>>,
     block_journal: Arc<ArcSwapOption<BlockJournal>>,
+    /// Serializes L2 `commit_l2_*` / `rollback_l2*` sequences across cloned store handles so
+    /// `validate -> db mutate -> journal append/rollback` never interleaves. Never acquired by L1.
+    l2_op_lock: Arc<Mutex<()>>,
 }
 
 impl EthrexStateStore {
@@ -705,6 +708,7 @@ impl EthrexStateStore {
             db,
             code_slab: Arc::new(ArcSwapOption::empty()),
             block_journal: Arc::new(ArcSwapOption::empty()),
+            l2_op_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -716,6 +720,7 @@ impl EthrexStateStore {
             db,
             code_slab: Arc::new(ArcSwapOption::new(code_slab)),
             block_journal: Arc::new(ArcSwapOption::empty()),
+            l2_op_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -1978,6 +1983,7 @@ impl EthrexStateStore {
         update: FlatBlockUpdate,
         raw_block_payload: &[u8],
     ) -> Result<V2CommitReceipt> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(journal) = self.block_journal.load_full() else {
             return Err(JournalError::NotAttached.into());
         };
@@ -2012,6 +2018,7 @@ impl EthrexStateStore {
         update: FlatBlockUpdate,
         raw_block_payload: &[u8],
     ) -> Result<V2CommitReceipt> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(journal) = self.block_journal.load_full() else {
             return Err(JournalError::NotAttached.into());
         };
@@ -2059,6 +2066,7 @@ impl EthrexStateStore {
     /// Pre-validates the rollback target against the journal *before* mutating `Database` so a
     /// rejected rollback never leaves `Database` and `BlockJournal` diverged.
     pub fn rollback_l2(&self, depth: usize) -> Result<BlockId> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(journal) = self.block_journal.load_full() else {
             return Err(JournalError::NotAttached.into());
         };
@@ -2103,6 +2111,7 @@ impl EthrexStateStore {
     ///
     /// Pre-validates `expected_parent` against the journal *before* mutating `Database`.
     pub fn rollback_l2_to_block(&self, expected_parent: BlockId) -> Result<BlockId> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(journal) = self.block_journal.load_full() else {
             return Err(JournalError::NotAttached.into());
         };

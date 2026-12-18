@@ -285,10 +285,27 @@ pub struct WarmStats {
     pub stopped_early: bool,
 }
 
+/// Outcome returned by [`Database::save_hot_page_hints_cancellable`] and
+/// [`Database::save_hot_page_hints_with_yield`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveHintsOutcome {
+    /// Atomically persisted `n` hot-page hints (`0` when `max_pages == 0` or the cache has
+    /// no resident pages, leaving any existing hints file unmodified).
+    Saved(usize),
+    /// Stopped cooperatively because `cancel` was set, database shutdown began, an authoritative
+    /// [`Database::save_hot_page_hints`] superseded this periodic save, another saver was already
+    /// in final atomic publication, or the yield callback returned `false`. Any existing hints
+    /// file at `path` is untouched and any temporary file created by this call has been removed.
+    Cancelled,
+}
+
 const HOT_PAGES_MAGIC: [u8; 8] = *b"EDBHOT01";
 const HOT_PAGES_VERSION: u32 = 1;
 const HOT_PAGES_HEADER_LEN: usize = 72;
 const HOT_PAGES_ENTRY_LEN: usize = 16;
+/// Chunk size (`4,096` entries = `64 KiB`) for cooperative cancellation/yield checks during
+/// hot-page hint CRC32C hashing and temp-file writes.
+const HOT_PAGES_CHUNK_ENTRIES: usize = 4_096;
 /// Hard safety cap on hint entries per sidecar (`8M` entries = `128 MiB` file, covering `32+ GiB`
 /// page caches while bounding sidecar load allocation).
 pub const MAX_HOT_PAGES_HINT_ENTRIES: usize = 8 * 1024 * 1024;
@@ -2001,6 +2018,13 @@ struct DbInner {
     storage_filter: ArcSwap<Option<Arc<StorageSlotFilter>>>,
     // Serialize sidecar writers only. Checkpoints never acquire this mutex.
     storage_filter_save: Mutex<()>,
+    // Serialize final atomic publication of hot-page hint sidecars only (NEVER held across
+    // cache scans, temp-file writes, or user `on_yield()` callbacks).
+    hot_pages_save: Mutex<()>,
+    // Monotonic epoch bumped whenever an authoritative non-cancellable `save_hot_page_hints`
+    // begins, invalidating any older in-flight periodic cancellable save so it can never
+    // overwrite a newer graceful-shutdown snapshot.
+    hot_pages_epoch: AtomicU64,
     /// Milestone 18 #4: Bounded `~48 KiB` heavy-hitter table tracking contracts suffering the most
     /// empty (`0`) durable `SLOAD` misses for Dynamic L3-Resident (`40–64 MiB`) Top-K Ribbon builds!
     empty_sload_tracker: Arc<EmptySloadTracker>,
@@ -3731,6 +3755,8 @@ impl Database {
             warm_streak_state: AtomicU64::new(0),
             storage_filter: ArcSwap::from_pointee(None),
             storage_filter_save: Mutex::new(()),
+            hot_pages_save: Mutex::new(()),
+            hot_pages_epoch: AtomicU64::new(0),
             empty_sload_tracker: Arc::new(EmptySloadTracker::new()),
             jump_table: ArcSwap::from_pointee((initial_jump, None)),
             merkle_jump_table: ArcSwap::from_pointee((initial_merkle_jump, None)),
@@ -3924,7 +3950,19 @@ impl Database {
                 .wait(coord)
                 .unwrap_or_else(|e| e.into_inner());
         }
+        drop(coord);
 
+        // Drain any in-flight hot-page hint final publication (which only holds `hot_pages_save`
+        // across validate + renameat/linkat + dir fsync and NEVER across user callbacks). Since
+        // `tip_index_closed` is already `true`, no periodic cancellable save can publish after
+        // this barrier returns.
+        drop(self.inner.hot_pages_save.lock());
+
+        let mut coord = self
+            .inner
+            .coord_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let terminal_err = if let Some(ref err) = coord.last_error {
             Some(clone_db_err(err))
         } else if coord.tainted || worker_panicked {
@@ -10325,7 +10363,89 @@ impl Database {
     /// unavailable). Returns `Ok(0)` without modifying any existing file if the cache has no
     /// resident pages or `max_pages == 0`.
     pub fn save_hot_page_hints(&self, path: &Path, max_pages: usize) -> Result<usize> {
-        use std::io::{BufWriter, Write};
+        match self.save_hot_page_hints_inner(path, max_pages, None, || true)? {
+            SaveHintsOutcome::Saved(n) => Ok(n),
+            SaveHintsOutcome::Cancelled => unreachable!("non-cancellable save cannot cancel"),
+        }
+    }
+
+    /// Cancellable variant of [`Self::save_hot_page_hints`] for periodic background checkpointing
+    /// (e.g. every ~15 min for `SIGKILL` resilience). Checks `cancel` and database shutdown
+    /// cooperatively across bounded shard-snapshot chunks, CRC32C hashing, `64 KiB` temp-file
+    /// writes, and immediately before atomic publication (`renameat`/`linkat`).
+    ///
+    /// When cancelled, cleans up any temporary file before returning `Ok(SaveHintsOutcome::Cancelled)`
+    /// and leaves any previously published hints file at `path` intact.
+    pub fn save_hot_page_hints_cancellable(
+        &self,
+        path: &Path,
+        max_pages: usize,
+        cancel: &AtomicBool,
+    ) -> Result<SaveHintsOutcome> {
+        self.save_hot_page_hints_with_yield(path, max_pages, cancel, || true)
+    }
+
+    /// Variant of [`Self::save_hot_page_hints_cancellable`] invoking `on_yield()` cooperatively
+    /// outside cache locks between bounded shard-snapshot chunks, CRC chunks, and `64 KiB` write
+    /// chunks so periodic saves can pause during foreground `engine_newPayload` execution
+    /// (returning `true` to continue or `false` to cancel cleanly).
+    pub fn save_hot_page_hints_with_yield<F>(
+        &self,
+        path: &Path,
+        max_pages: usize,
+        cancel: &AtomicBool,
+        on_yield: F,
+    ) -> Result<SaveHintsOutcome>
+    where
+        F: FnMut() -> bool,
+    {
+        self.save_hot_page_hints_inner(path, max_pages, Some(cancel), on_yield)
+    }
+
+    fn save_hot_page_hints_inner<F>(
+        &self,
+        path: &Path,
+        max_pages: usize,
+        cancel: Option<&AtomicBool>,
+        mut on_yield: F,
+    ) -> Result<SaveHintsOutcome>
+    where
+        F: FnMut() -> bool,
+    {
+        use std::io::Write;
+        use std::sync::TryLockError;
+
+        // Authoritative non-cancellable saves advance `hot_pages_epoch` immediately so any
+        // older in-flight periodic save cancels and can NEVER overwrite a newer graceful save.
+        let observed_epoch = if cancel.is_some() {
+            Some(self.inner.hot_pages_epoch.load(Ordering::Acquire))
+        } else {
+            self.inner.hot_pages_epoch.fetch_add(1, Ordering::AcqRel);
+            None
+        };
+
+        let is_cancelled = || -> bool {
+            let Some(c) = cancel else {
+                return false;
+            };
+            c.load(Ordering::Acquire)
+                || self.inner.tip_index_closed.load(Ordering::Acquire)
+                || observed_epoch
+                    .is_some_and(|e| self.inner.hot_pages_epoch.load(Ordering::Acquire) != e)
+        };
+        let should_stop = |on_yield: &mut F| -> bool {
+            if is_cancelled() {
+                return true;
+            }
+            if !on_yield() {
+                return true;
+            }
+            is_cancelled()
+        };
+
+        if should_stop(&mut on_yield) {
+            return Ok(SaveHintsOutcome::Cancelled);
+        }
 
         let file_name = path.file_name().ok_or_else(|| {
             DbError::Io(IoError::Os(std::io::Error::new(
@@ -10339,6 +10459,11 @@ impl Database {
             .unwrap_or_else(|| Path::new("."));
 
         #[cfg(unix)]
+        let live_file_id = self.inner.store.backing_file_id();
+        #[cfg(not(unix))]
+        let backing_path = self.inner.store.backing_path().map(Path::to_path_buf);
+
+        #[cfg(unix)]
         let (dir_fd, initial_existed) = {
             use rustix::fs::{Mode, OFlags, open};
             let fd = open(
@@ -10347,16 +10472,12 @@ impl Database {
                 Mode::empty(),
             )
             .map_err(|e| DbError::Io(IoError::from(std::io::Error::from(e))))?;
-            let existed = validate_hot_pages_target_in_dir(
-                &fd,
-                file_name,
-                self.inner.store.backing_file_id(),
-            )
-            .map_err(|e| DbError::Io(IoError::from(e)))?;
+            let existed = validate_hot_pages_target_in_dir(&fd, file_name, live_file_id)
+                .map_err(|e| DbError::Io(IoError::from(e)))?;
             (fd, existed)
         };
         #[cfg(not(unix))]
-        if path_aliases_backing_db(path, self.inner.store.backing_path()) {
+        if path_aliases_backing_db(path, backing_path.as_deref()) {
             return Err(DbError::Io(IoError::Os(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "hot-pages hint path aliases backing database file",
@@ -10365,15 +10486,27 @@ impl Database {
 
         let clamped_max = max_pages.min(MAX_HOT_PAGES_HINT_ENTRIES);
         if clamped_max == 0 || self.inner.cache.capacity_frames() == 0 {
-            return Ok(0);
+            return Ok(SaveHintsOutcome::Saved(0));
         }
-        let hints = self
-            .inner
-            .cache
-            .collect_hot_page_hints(self.inner.store.instance_id(), clamped_max);
+
+        let hints = if let Some(cancel_flag) = cancel {
+            let Some(collected) = self.inner.cache.collect_hot_page_hints_cancellable(
+                self.inner.store.instance_id(),
+                clamped_max,
+                cancel_flag,
+                || !should_stop(&mut on_yield),
+            ) else {
+                return Ok(SaveHintsOutcome::Cancelled);
+            };
+            collected
+        } else {
+            self.inner
+                .cache
+                .collect_hot_page_hints(self.inner.store.instance_id(), clamped_max)
+        };
         let total = hints.total_len();
         if total == 0 {
-            return Ok(0);
+            return Ok(SaveHintsOutcome::Saved(0));
         }
 
         let tiers: [&[(PageId, u64)]; 4] = [
@@ -10382,13 +10515,20 @@ impl Database {
             &hints.main,
             &hints.small,
         ];
+        let mut chunk_buf: Vec<u8> =
+            Vec::with_capacity(total.min(HOT_PAGES_CHUNK_ENTRIES) * HOT_PAGES_ENTRY_LEN);
         let mut payload_crc = 0u32;
         for tier in tiers {
-            for &(pid, birth_gen) in tier {
-                let mut rec = [0u8; HOT_PAGES_ENTRY_LEN];
-                rec[0..8].copy_from_slice(&pid.to_le_bytes());
-                rec[8..16].copy_from_slice(&birth_gen.to_le_bytes());
-                payload_crc = crc32c::crc32c_append(payload_crc, &rec);
+            for chunk in tier.chunks(HOT_PAGES_CHUNK_ENTRIES) {
+                if should_stop(&mut on_yield) {
+                    return Ok(SaveHintsOutcome::Cancelled);
+                }
+                chunk_buf.clear();
+                for &(pid, birth_gen) in chunk {
+                    chunk_buf.extend_from_slice(&pid.to_le_bytes());
+                    chunk_buf.extend_from_slice(&birth_gen.to_le_bytes());
+                }
+                payload_crc = crc32c::crc32c_append(payload_crc, &chunk_buf);
             }
         }
 
@@ -10405,29 +10545,88 @@ impl Database {
         let header_crc = crc32c::crc32c(&hdr[..68]);
         hdr[68..72].copy_from_slice(&header_crc.to_le_bytes());
 
+        if should_stop(&mut on_yield) {
+            return Ok(SaveHintsOutcome::Cancelled);
+        }
+
         let file_name_str = file_name.to_str().unwrap_or("ethrexdb.hotpages");
         let tmp_name = format!(".{file_name_str}.tmp.{}", uuid::Uuid::new_v4());
 
-        let write_payload = |file: std::fs::File| -> std::io::Result<()> {
-            let mut writer = BufWriter::with_capacity(1024 * 1024, file);
-            writer.write_all(&hdr)?;
+        enum WritePayloadOutcome {
+            Written,
+            Cancelled,
+        }
+
+        let write_payload = |file: &mut std::fs::File,
+                             chunk_buf: &mut Vec<u8>,
+                             on_yield: &mut F|
+         -> std::io::Result<WritePayloadOutcome> {
+            file.write_all(&hdr)?;
             for tier in tiers {
-                for &(pid, birth_gen) in tier {
-                    let mut rec = [0u8; HOT_PAGES_ENTRY_LEN];
-                    rec[0..8].copy_from_slice(&pid.to_le_bytes());
-                    rec[8..16].copy_from_slice(&birth_gen.to_le_bytes());
-                    writer.write_all(&rec)?;
+                for chunk in tier.chunks(HOT_PAGES_CHUNK_ENTRIES) {
+                    if should_stop(on_yield) {
+                        return Ok(WritePayloadOutcome::Cancelled);
+                    }
+                    chunk_buf.clear();
+                    for &(pid, birth_gen) in chunk {
+                        chunk_buf.extend_from_slice(&pid.to_le_bytes());
+                        chunk_buf.extend_from_slice(&birth_gen.to_le_bytes());
+                    }
+                    file.write_all(chunk_buf)?;
                 }
             }
-            writer.flush()?;
-            let file = writer.into_inner().map_err(|e| e.into_error())?;
+            if should_stop(on_yield) {
+                return Ok(WritePayloadOutcome::Cancelled);
+            }
             file.sync_data()?;
-            Ok(())
+            Ok(WritePayloadOutcome::Written)
         };
 
         #[cfg(unix)]
         {
             use rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, renameat, unlinkat};
+
+            struct UnixTmpFileGuard<'a> {
+                dir_fd: &'a rustix::fd::OwnedFd,
+                tmp_name: &'a str,
+                active: bool,
+            }
+            impl UnixTmpFileGuard<'_> {
+                fn cleanup(&mut self) -> std::io::Result<()> {
+                    if !self.active {
+                        return Ok(());
+                    }
+                    match unlinkat(self.dir_fd, self.tmp_name, AtFlags::empty()) {
+                        Ok(()) | Err(rustix::io::Errno::NOENT) => {
+                            self.active = false;
+                            Ok(())
+                        }
+                        Err(errno) => Err(std::io::Error::from(errno)),
+                    }
+                }
+            }
+            impl Drop for UnixTmpFileGuard<'_> {
+                fn drop(&mut self) {
+                    if self.active {
+                        let _ = unlinkat(self.dir_fd, self.tmp_name, AtFlags::empty());
+                    }
+                }
+            }
+
+            let combine_cleanup_err = |primary: std::io::Error,
+                                       cleanup: std::io::Result<()>|
+             -> DbError {
+                match cleanup {
+                    Ok(()) => DbError::Io(IoError::from(primary)),
+                    Err(cleanup_err) => DbError::Io(IoError::Os(std::io::Error::new(
+                        primary.kind(),
+                        format!("{primary} (temp file cleanup also failed: {cleanup_err})"),
+                    ))),
+                }
+            };
+
+            // Prepare and sync the uniquely-named temp file strictly OUTSIDE `hot_pages_save` so
+            // user `on_yield()` callbacks can NEVER deadlock or block a graceful shutdown save!
             let tmp_fd = openat(
                 &dir_fd,
                 &tmp_name,
@@ -10435,24 +10634,73 @@ impl Database {
                 Mode::from_raw_mode(0o600),
             )
             .map_err(|e| DbError::Io(IoError::from(std::io::Error::from(e))))?;
-            let tmp_file = std::fs::File::from(tmp_fd);
-            if let Err(err) = write_payload(tmp_file) {
-                let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
-                return Err(DbError::Io(IoError::from(err)));
+            // Declared before `tmp_file` so `tmp_file` closes before `unlinkat` on unwind.
+            let mut tmp_guard = UnixTmpFileGuard {
+                dir_fd: &dir_fd,
+                tmp_name: &tmp_name,
+                active: true,
+            };
+            let write_res = {
+                let mut tmp_file = std::fs::File::from(tmp_fd);
+                write_payload(&mut tmp_file, &mut chunk_buf, &mut on_yield)
+            };
+            match write_res {
+                Ok(WritePayloadOutcome::Written) => {}
+                Ok(WritePayloadOutcome::Cancelled) => {
+                    tmp_guard
+                        .cleanup()
+                        .map_err(|e| DbError::Io(IoError::from(e)))?;
+                    return Ok(SaveHintsOutcome::Cancelled);
+                }
+                Err(err) => return Err(combine_cleanup_err(err, tmp_guard.cleanup())),
             }
+            if should_stop(&mut on_yield) {
+                tmp_guard
+                    .cleanup()
+                    .map_err(|e| DbError::Io(IoError::from(e)))?;
+                return Ok(SaveHintsOutcome::Cancelled);
+            }
+
+            // Acquire `hot_pages_save` ONLY for final atomic publication (zero callbacks or
+            // `PageStore` trait calls inside!).
+            let _save_guard = if cancel.is_some() {
+                match self.inner.hot_pages_save.try_lock() {
+                    Ok(g) => g,
+                    Err(TryLockError::Poisoned(p)) => p.into_inner(),
+                    Err(TryLockError::WouldBlock) => {
+                        tmp_guard
+                            .cleanup()
+                            .map_err(|e| DbError::Io(IoError::from(e)))?;
+                        return Ok(SaveHintsOutcome::Cancelled);
+                    }
+                }
+            } else {
+                self.inner
+                    .hot_pages_save
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+            };
+
+            // Final authoritative check under `hot_pages_save` (synchronized with `shutdown()`
+            // and `hot_pages_epoch`!) right before validation & atomic rename!
+            if is_cancelled() {
+                tmp_guard
+                    .cleanup()
+                    .map_err(|e| DbError::Io(IoError::from(e)))?;
+                return Ok(SaveHintsOutcome::Cancelled);
+            }
+
             // Re-validate the exact target slot inside `dir_fd` right before publication!
             let target_existed = match validate_hot_pages_target_in_dir(
                 &dir_fd,
                 file_name,
-                self.inner.store.backing_file_id(),
+                live_file_id,
             ) {
                 Ok(existed) => existed,
-                Err(err) => {
-                    let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
-                    return Err(DbError::Io(IoError::from(err)));
-                }
+                Err(err) => return Err(combine_cleanup_err(err, tmp_guard.cleanup())),
             };
             let must_not_replace = !initial_existed || !target_existed;
+            let mut need_unlink_after_link = false;
             let pub_res = if must_not_replace {
                 #[cfg(target_os = "linux")]
                 let res = match rustix::fs::renameat_with(
@@ -10476,7 +10724,7 @@ impl Database {
                             AtFlags::empty(),
                         )
                         .map(|()| {
-                            let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+                            need_unlink_after_link = true;
                         })
                     }
                     Err(errno) => Err(errno),
@@ -10490,37 +10738,145 @@ impl Database {
                     AtFlags::empty(),
                 )
                 .map(|()| {
-                    let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+                    need_unlink_after_link = true;
                 });
                 res
             } else {
                 renameat(&dir_fd, &tmp_name, &dir_fd, file_name)
             };
             if let Err(err) = pub_res {
-                let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
-                return Err(DbError::Io(IoError::from(std::io::Error::from(err))));
+                return Err(combine_cleanup_err(
+                    std::io::Error::from(err),
+                    tmp_guard.cleanup(),
+                ));
             }
-            fsync(&dir_fd).map_err(|e| DbError::Io(IoError::from(std::io::Error::from(e))))?;
-            Ok(total)
+            let unlink_res = if need_unlink_after_link {
+                tmp_guard.cleanup()
+            } else {
+                tmp_guard.active = false;
+                Ok(())
+            };
+            let fsync_res = fsync(&dir_fd).map_err(std::io::Error::from);
+            match (fsync_res, unlink_res) {
+                (Ok(()), Ok(())) => Ok(SaveHintsOutcome::Saved(total)),
+                (Err(err), cleanup) => Err(combine_cleanup_err(err, cleanup)),
+                (Ok(()), Err(err)) => Err(DbError::Io(IoError::from(err))),
+            }
         }
         #[cfg(not(unix))]
         {
+            struct PathTmpFileGuard<'a> {
+                tmp_path: &'a Path,
+                active: bool,
+            }
+            impl PathTmpFileGuard<'_> {
+                fn cleanup(&mut self) -> std::io::Result<()> {
+                    if !self.active {
+                        return Ok(());
+                    }
+                    match std::fs::remove_file(self.tmp_path) {
+                        Ok(()) => {
+                            self.active = false;
+                            Ok(())
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            self.active = false;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+            impl Drop for PathTmpFileGuard<'_> {
+                fn drop(&mut self) {
+                    if self.active {
+                        let _ = std::fs::remove_file(self.tmp_path);
+                    }
+                }
+            }
+
+            let combine_cleanup_err = |primary: std::io::Error,
+                                       cleanup: std::io::Result<()>|
+             -> DbError {
+                match cleanup {
+                    Ok(()) => DbError::Io(IoError::from(primary)),
+                    Err(cleanup_err) => DbError::Io(IoError::Os(std::io::Error::new(
+                        primary.kind(),
+                        format!("{primary} (temp file cleanup also failed: {cleanup_err})"),
+                    ))),
+                }
+            };
+
             let tmp_path = parent.join(&tmp_name);
-            let tmp_file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .map_err(|e| DbError::Io(IoError::from(e)))?;
-            if let Err(err) = write_payload(tmp_file) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(DbError::Io(IoError::from(err)));
+            let mut tmp_guard = PathTmpFileGuard {
+                tmp_path: &tmp_path,
+                active: false,
+            };
+            let write_res = {
+                let mut tmp_file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)
+                    .map_err(|e| DbError::Io(IoError::from(e)))?;
+                tmp_guard.active = true;
+                write_payload(&mut tmp_file, &mut chunk_buf, &mut on_yield)
+            };
+            match write_res {
+                Ok(WritePayloadOutcome::Written) => {}
+                Ok(WritePayloadOutcome::Cancelled) => {
+                    tmp_guard
+                        .cleanup()
+                        .map_err(|e| DbError::Io(IoError::from(e)))?;
+                    return Ok(SaveHintsOutcome::Cancelled);
+                }
+                Err(err) => return Err(combine_cleanup_err(err, tmp_guard.cleanup())),
+            }
+            if should_stop(&mut on_yield) {
+                tmp_guard
+                    .cleanup()
+                    .map_err(|e| DbError::Io(IoError::from(e)))?;
+                return Ok(SaveHintsOutcome::Cancelled);
+            }
+
+            let _save_guard = if cancel.is_some() {
+                match self.inner.hot_pages_save.try_lock() {
+                    Ok(g) => g,
+                    Err(TryLockError::Poisoned(p)) => p.into_inner(),
+                    Err(TryLockError::WouldBlock) => {
+                        tmp_guard
+                            .cleanup()
+                            .map_err(|e| DbError::Io(IoError::from(e)))?;
+                        return Ok(SaveHintsOutcome::Cancelled);
+                    }
+                }
+            } else {
+                self.inner
+                    .hot_pages_save
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+            };
+
+            if is_cancelled() {
+                tmp_guard
+                    .cleanup()
+                    .map_err(|e| DbError::Io(IoError::from(e)))?;
+                return Ok(SaveHintsOutcome::Cancelled);
+            }
+            if path_aliases_backing_db(path, backing_path.as_deref()) {
+                return Err(combine_cleanup_err(
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "hot-pages hint path aliases backing database file",
+                    ),
+                    tmp_guard.cleanup(),
+                ));
             }
             if let Err(err) = std::fs::rename(&tmp_path, path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(DbError::Io(IoError::from(err)));
+                return Err(combine_cleanup_err(err, tmp_guard.cleanup()));
             }
+            tmp_guard.active = false;
             crate::io::posix::sync_parent_dir(path)?;
-            Ok(total)
+            Ok(SaveHintsOutcome::Saved(total))
         }
     }
 
@@ -37381,6 +37737,394 @@ mod hot_page_cache_rehydration_tests {
                 );
             }
         }
+        db2.shutdown().unwrap();
+    }
+
+    #[test]
+    fn cancellable_hot_page_hints_atomicity_cleanup_and_concurrency() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cancellable_hints.dat");
+        let hints_path = default_hot_pages_path(&db_path);
+        let fresh_hints_path = dir.path().join("fresh.hotpages");
+        let store = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+        let cfg = Config {
+            cache_bytes: 8 * 1024 * 1024,
+            checkpoint_lag: Some(8),
+            auto_checkpoint: false,
+            async_checkpoint: false,
+            ..Config::default()
+        };
+        let genesis = BlockId {
+            number: 0,
+            hash: keccak256(b"cancel_hints_genesis"),
+            state_root: EMPTY_TRIE_HASH,
+        };
+        let db = Arc::new(Database::create_v6(store, cfg, genesis).unwrap());
+
+        let mk_acct = |i: u64| AccountHash(keccak256(&[&b"ch_acct"[..], &i.to_le_bytes()].concat()));
+        let mk_slot = |i: u64| SlotHash(keccak256(&[&b"ch_slot"[..], &i.to_le_bytes()].concat()));
+        let mut parent = db.head_block();
+        for blk in 1u64..=4 {
+            let mut accounts = Vec::new();
+            let mut storage = Vec::new();
+            for i in 0u64..32 {
+                let id = blk * 100 + i;
+                let a = mk_acct(id);
+                accounts.push((
+                    a,
+                    Some(AccountState {
+                        nonce: blk,
+                        balance: U256::from_u64(id * 7),
+                        ..AccountState::default()
+                    }),
+                ));
+                storage.push((
+                    a,
+                    vec![
+                        (mk_slot(id * 2), Some(U256::from_u64(id + 1))),
+                        (mk_slot(id * 2 + 1), Some(U256::from_u64(id + 2))),
+                    ],
+                ));
+            }
+            let r = db
+                .commit_flat_v2(FlatBlockUpdate {
+                    parent,
+                    block_number: blk,
+                    block_hash: keccak256(&[b'c', blk as u8]),
+                    accounts,
+                    storage,
+                    wiped_storages: Vec::new(),
+                })
+                .unwrap();
+            parent = r.visible.block;
+        }
+        db.checkpoint_through(parent.hash).unwrap();
+        {
+            let snap = db.begin_read(At::Head).unwrap();
+            for i in 0u64..32 {
+                let id = 100 + i;
+                assert!(snap.get_account_direct(mk_acct(id)).unwrap().is_some());
+                assert!(
+                    snap.get_storage_direct(mk_acct(id), mk_slot(id * 2))
+                        .unwrap()
+                        .is_some()
+                );
+            }
+        }
+
+        let assert_no_tmp_files = |dir_path: &Path| {
+            for entry in std::fs::read_dir(dir_path).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.contains(".tmp."),
+                    "leaked temporary hot-pages file in {}: {name}",
+                    dir_path.display()
+                );
+            }
+        };
+
+        // 1. Initial save via cancellable API succeeds and records total yield points.
+        let cancel = AtomicBool::new(false);
+        let mut total_yields = 0usize;
+        let saved_v1 = db
+            .save_hot_page_hints_with_yield(&hints_path, 4096, &cancel, || {
+                total_yields += 1;
+                true
+            })
+            .unwrap();
+        let saved_n = match saved_v1 {
+            SaveHintsOutcome::Saved(n) => n,
+            SaveHintsOutcome::Cancelled => panic!("uncancelled save must succeed"),
+        };
+        assert!(saved_n > 0, "expected resident hints saved");
+        assert!(
+            total_yields >= 5,
+            "expected yield checks across scan/crc/write/publish, got {total_yields}"
+        );
+        assert_no_tmp_files(dir.path());
+        let v1_bytes = std::fs::read(&hints_path).unwrap();
+
+        // 2. Pre-cancelled save returns Cancelled immediately without modifying `hints_path`.
+        let pre_cancel = AtomicBool::new(true);
+        assert_eq!(
+            db.save_hot_page_hints_cancellable(&hints_path, 4096, &pre_cancel)
+                .unwrap(),
+            SaveHintsOutcome::Cancelled
+        );
+        assert_eq!(std::fs::read(&hints_path).unwrap(), v1_bytes);
+        assert_no_tmp_files(dir.path());
+
+        // 3. Exhaustively cancel at EVERY SINGLE yield checkpoint `1..=total_yields` (pre-scan,
+        //    mid-scan, mid-CRC, mid-write, pre-sync, and post-sync pre-rename) on BOTH an
+        //    existing valid file AND a fresh non-existent target path!
+        for cancel_at in 1..=total_yields {
+            let mut count = 0usize;
+            let res_existing = db
+                .save_hot_page_hints_with_yield(&hints_path, 4096, &cancel, || {
+                    count += 1;
+                    count < cancel_at
+                })
+                .unwrap();
+            assert_eq!(
+                res_existing,
+                SaveHintsOutcome::Cancelled,
+                "existing-file save must cancel at yield #{cancel_at}"
+            );
+            assert_eq!(
+                std::fs::read(&hints_path).unwrap(),
+                v1_bytes,
+                "existing valid hints file must remain bit-identical after cancel at #{cancel_at}"
+            );
+            assert_no_tmp_files(dir.path());
+
+            let mut fresh_count = 0usize;
+            let res_fresh = db
+                .save_hot_page_hints_with_yield(&fresh_hints_path, 4096, &cancel, || {
+                    fresh_count += 1;
+                    fresh_count < cancel_at
+                })
+                .unwrap();
+            assert_eq!(
+                res_fresh,
+                SaveHintsOutcome::Cancelled,
+                "fresh-file save must cancel at yield #{cancel_at}"
+            );
+            assert!(
+                !fresh_hints_path.exists(),
+                "cancelled fresh save must never publish destination at #{cancel_at}"
+            );
+            assert_no_tmp_files(dir.path());
+        }
+
+        // 4. Verify `warm_cache_from_hints_with_yield` loads the untouched v1 file cleanly!
+        db.clear_cache();
+        let warm_v1 = db
+            .warm_cache_from_hints_with_yield(&hints_path, 8 * 1024 * 1024, &cancel, || true)
+            .unwrap();
+        assert_eq!(warm_v1.hints_total, saved_n);
+        assert!(warm_v1.pages_admitted > 0);
+        assert!(!warm_v1.stopped_early);
+
+        let has_tmp_file = |dir_path: &Path| -> bool {
+            std::fs::read_dir(dir_path).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp.")
+            })
+        };
+
+        // 5. Re-entrant callback (P1 regression): calling `save_hot_page_hints` directly inside
+        //    `on_yield()` on the SAME thread (after temp-file creation!) must NEVER deadlock,
+        //    must publish the authoritative snapshot, and must cause the outer periodic save to
+        //    cleanly cancel with 0 leaked tmps!
+        let mut reentrant_fired = false;
+        let reentrant_res = db
+            .save_hot_page_hints_with_yield(&hints_path, 4096, &cancel, || {
+                if !reentrant_fired && has_tmp_file(dir.path()) {
+                    reentrant_fired = true;
+                    let auth_n = db.save_hot_page_hints(&hints_path, 4096).unwrap();
+                    assert!(auth_n > 0);
+                }
+                true
+            })
+            .unwrap();
+        assert!(reentrant_fired);
+        assert_eq!(reentrant_res, SaveHintsOutcome::Cancelled);
+        assert_no_tmp_files(dir.path());
+
+        // 6. Deterministic barrier test (P2 stale-overwrite prevention): periodic saver captures
+        //    older snapshot A and pauses right after temp-file creation while an authoritative
+        //    `save_hot_page_hints` publishes newer snapshot B; periodic saver must cancel and
+        //    leave snapshot B 100% intact with 0 leaked temp files!
+        {
+            let entered_pause = Arc::new(std::sync::Barrier::new(2));
+            let release_pause = Arc::new(std::sync::Barrier::new(2));
+            let b_db = Arc::clone(&db);
+            let b_path = hints_path.clone();
+            let b_dir = dir.path().to_path_buf();
+            let b_entered = Arc::clone(&entered_pause);
+            let b_release = Arc::clone(&release_pause);
+            let periodic = std::thread::spawn(move || {
+                let c = AtomicBool::new(false);
+                let mut paused = false;
+                b_db.save_hot_page_hints_with_yield(&b_path, 4096, &c, || {
+                    if !paused && has_tmp_file(&b_dir) {
+                        paused = true;
+                        b_entered.wait();
+                        b_release.wait();
+                    }
+                    true
+                })
+            });
+            entered_pause.wait();
+            // Authoritative save completes while periodic saver is paused after temp-file write!
+            let auth_saved = db.save_hot_page_hints(&hints_path, 1).unwrap();
+            assert_eq!(auth_saved, 1);
+            let auth_bytes = std::fs::read(&hints_path).unwrap();
+            release_pause.wait();
+            assert_eq!(
+                periodic.join().unwrap().unwrap(),
+                SaveHintsOutcome::Cancelled,
+                "older periodic snapshot must be superseded by authoritative save"
+            );
+            assert_eq!(
+                std::fs::read(&hints_path).unwrap(),
+                auth_bytes,
+                "authoritative snapshot B must NOT be overwritten by older periodic snapshot A"
+            );
+            assert_no_tmp_files(dir.path());
+        }
+
+        // 7. Callback panic-unwind cleanup test: a panic after temp-file creation must leave
+        //    zero `.tmp.*` files and keep the previously published hints file intact!
+        let before_panic_bytes = std::fs::read(&hints_path).unwrap();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = db.save_hot_page_hints_with_yield(&hints_path, 4096, &cancel, || {
+                if has_tmp_file(dir.path()) {
+                    panic!("simulated callback panic after temp file creation");
+                }
+                true
+            });
+        }));
+        assert!(panic_res.is_err(), "expected simulated callback panic");
+        assert_eq!(std::fs::read(&hints_path).unwrap(), before_panic_bytes);
+        assert_no_tmp_files(dir.path());
+
+        // 8. Concurrent reads, commits, periodic cancellable saves, and authoritative saves.
+        let stop = Arc::new(AtomicBool::new(false));
+        let periodic_saved = Arc::new(AtomicUsize::new(0));
+        let r_db = Arc::clone(&db);
+        let r_stop = Arc::clone(&stop);
+        let reader_thread = std::thread::spawn(move || {
+            while !r_stop.load(Ordering::Relaxed) {
+                let snap = r_db.begin_read(At::Head).unwrap();
+                for i in 0u64..16 {
+                    let id = 100 + i;
+                    let _ = snap.get_account_direct(mk_acct(id)).unwrap();
+                    let _ = snap.get_storage_direct(mk_acct(id), mk_slot(id * 2)).unwrap();
+                }
+            }
+        });
+
+        let s_db = Arc::clone(&db);
+        let s_path = hints_path.clone();
+        let s_stop = Arc::clone(&stop);
+        let s_saved = Arc::clone(&periodic_saved);
+        let periodic_saver = std::thread::spawn(move || {
+            while !s_stop.load(Ordering::Relaxed) {
+                let res = s_db
+                    .save_hot_page_hints_cancellable(&s_path, 4096, &s_stop)
+                    .unwrap();
+                if matches!(res, SaveHintsOutcome::Saved(n) if n > 0) {
+                    s_saved.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        // Wait until periodic saver completes at least 1 real save under concurrent load.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while periodic_saved.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            periodic_saved.load(Ordering::Relaxed) >= 1,
+            "periodic cancellable saver must complete at least one save under concurrent reads"
+        );
+
+        // Commit additional blocks while reader + periodic saver run concurrently.
+        for blk in 5u64..=8 {
+            let mut accounts = Vec::new();
+            for i in 0u64..16 {
+                let id = 100 + i;
+                accounts.push((
+                    mk_acct(id),
+                    Some(AccountState {
+                        nonce: blk,
+                        balance: U256::from_u64(blk * 1000 + id),
+                        ..AccountState::default()
+                    }),
+                ));
+            }
+            let r = db
+                .commit_flat_v2(FlatBlockUpdate {
+                    parent,
+                    block_number: blk,
+                    block_hash: keccak256(&[b'd', blk as u8]),
+                    accounts,
+                    storage: Vec::new(),
+                    wiped_storages: Vec::new(),
+                })
+                .unwrap();
+            parent = r.visible.block;
+            let _ = db.save_hot_page_hints(&hints_path, 4096).unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        reader_thread.join().unwrap();
+        periodic_saver.join().unwrap();
+        assert_no_tmp_files(dir.path());
+
+        // 9. Direct publication-mutex contention & shutdown-barrier tests:
+        //    (a) Holding `hot_pages_save` causes a concurrent cancellable save to return
+        //        `Cancelled` cleanly with 0 leaked temp files (never blocking shutdown!).
+        //    (b) Holding `hot_pages_save` while `db.shutdown()` runs proves `shutdown()` waits
+        //        at the publication fence so zero post-shutdown publications can occur!
+        let final_bytes = std::fs::read(&hints_path).unwrap();
+        {
+            let pub_guard = db.inner.hot_pages_save.lock().unwrap();
+            assert_eq!(
+                db.save_hot_page_hints_cancellable(&hints_path, 4096, &cancel)
+                    .unwrap(),
+                SaveHintsOutcome::Cancelled,
+                "cancellable save must not block when publication mutex is held"
+            );
+            assert_no_tmp_files(dir.path());
+            assert_eq!(std::fs::read(&hints_path).unwrap(), final_bytes);
+
+            let shutdown_done = Arc::new(AtomicBool::new(false));
+            let sd_db = Arc::clone(&db);
+            let sd_done = Arc::clone(&shutdown_done);
+            let sd_thread = std::thread::spawn(move || {
+                sd_db.shutdown().unwrap();
+                sd_done.store(true, Ordering::Release);
+            });
+            // Wait until `shutdown_inner` has set `tip_index_closed = true` and reached the
+            // `hot_pages_save` barrier!
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !db.inner.tip_index_closed.load(Ordering::Acquire)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+            assert!(db.inner.tip_index_closed.load(Ordering::Acquire));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            assert!(
+                !shutdown_done.load(Ordering::Acquire),
+                "shutdown() must block on hot_pages_save until active publication completes"
+            );
+            drop(pub_guard);
+            sd_thread.join().unwrap();
+            assert!(shutdown_done.load(Ordering::Acquire));
+        }
+        assert_eq!(
+            db.save_hot_page_hints_cancellable(&hints_path, 4096, &cancel)
+                .unwrap(),
+            SaveHintsOutcome::Cancelled
+        );
+        assert_eq!(std::fs::read(&hints_path).unwrap(), final_bytes);
+        assert_no_tmp_files(dir.path());
+
+        // 10. Reopen DB and verify the concurrently saved hints file rehydrates cleanly!
+        drop(db);
+        let store2 = Arc::new(PosixFileStore::open(&db_path).unwrap());
+        let db2 = Database::open(store2, cfg).unwrap();
+        let warm2 = db2
+            .warm_cache_from_hints_with_yield(&hints_path, 8 * 1024 * 1024, &cancel, || true)
+            .unwrap();
+        assert!(warm2.hints_total > 0);
+        assert!(warm2.pages_admitted > 0);
+        assert!(!warm2.stopped_early);
         db2.shutdown().unwrap();
     }
 }

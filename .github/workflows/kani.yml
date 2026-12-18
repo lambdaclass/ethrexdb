@@ -45,11 +45,13 @@ jobs:
             ~/.cargo/bin/kani
             ~/.kani
             ~/.rustup/toolchains
-          key: kani-${{ runner.os }}-v${{ env.KANI_VERSION }}-v2
+          key: kani-${{ runner.os }}-v${{ env.KANI_VERSION }}-v3
 
       - name: Install pinned kani-verifier v${{ env.KANI_VERSION }}
-        if: steps.kani-cache.outputs.cache-hit != 'true'
-        run: cargo install --locked kani-verifier --version "${KANI_VERSION}"
+        run: |
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier --version "${KANI_VERSION}"
+          fi
 
       - name: Verify or initialize Kani toolchain symlink
         run: |

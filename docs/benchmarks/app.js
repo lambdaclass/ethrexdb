@@ -696,6 +696,9 @@
     const voprItem = se.matrix.find((m) => String(m.title).toLowerCase().includes("vopr"));
     const voprMatch = voprItem ? String(voprItem.stat).match(/\d+/) : null;
     const voprHeadline = voprMatch ? voprMatch[0] + "/" + voprMatch[0] : (voprItem ? voprItem.stat : fmtInt(se.tlc_generated_states));
+    const kaniItem = se.matrix.find((m) => String(m.title).toLowerCase().includes("kani"));
+    const kaniMatch = kaniItem ? String(kaniItem.stat).match(/\d+\/\d+/) : null;
+    const kaniLabel = kaniMatch ? kaniMatch[0] + " Kani MIR" : "0 axioms";
     const mutItem = se.matrix.find((m) => String(m.title).toLowerCase().includes("mutation"));
     const mutLabel = mutItem ? mutItem.stat : "0 violations";
 
@@ -738,10 +741,12 @@
       {
         eyebrow: "FORMAL SOUNDNESS",
         big: voprHeadline,
-        label: "VOPR + Lean 4 + TLA+",
+        label: "VOPR · Lean 4 · TLA+ · Kani",
         detail:
           fmtInt(se.tlc_generated_states) +
-          " TLC states · 0 axioms · " +
+          " TLC states · " +
+          kaniLabel +
+          " · " +
           mutLabel,
       },
     ];

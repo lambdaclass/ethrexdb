@@ -6,7 +6,7 @@
   <title>ethrexdb · An Ethereum-native database, written in Rust</title>
   <meta
     name="description"
-    content="EthrexDB v6 is an Ethereum-native authenticated storage engine written in Rust by LambdaClass. Live benchmarks, 148.29 GiB Mainnet state, io_uring O_DIRECT batches, and formal verification in Lean 4 and TLA+."
+    content="EthrexDB v6 is an Ethereum-native authenticated storage engine written in Rust by LambdaClass. Live benchmarks, 148.29 GiB Mainnet state, io_uring O_DIRECT batches, and formal verification in Lean 4, TLA+, and Kani."
   />
   <meta name="author" content="LambdaClass" />
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#05070a" />
@@ -18,7 +18,7 @@
   <meta property="og:title" content="ethrexdb · An Ethereum-native database, written in Rust" />
   <meta
     property="og:description"
-    content="Inline Ethereum MPT, Copy-on-Write 4 KiB pages, io_uring O_DIRECT batches, 148.29 GiB live Mainnet state, and Lean 4 + TLA+ formal soundness."
+    content="Inline Ethereum MPT, Copy-on-Write 4 KiB pages, io_uring O_DIRECT batches, 148.29 GiB live Mainnet state, and Lean 4 + TLA+ + Kani formal soundness."
   />
 
   <link
@@ -391,9 +391,9 @@
         <div class="band-head">
           <div class="band-intro">
             <span class="eyebrow">SUITE E · SOUNDNESS &amp; FORMAL VERIFICATION</span>
-            <h2 class="mid">Zero-axiom Lean 4 proofs, TLA+ TLC, and deterministic simulation</h2>
+            <h2 class="mid">Zero-axiom Lean 4 proofs, TLA+ TLC, Kani Rust MIR, and chaos simulation</h2>
             <p class="band-sub">
-              Every PR enforces formal verification, planted-bug mutation kills, crash-prefix testing, and async swarm VOPR.
+              Every PR enforces formal verification, Kani Rust MIR bounded proofs, planted-bug mutation kills, CrashMonkey power-cut &amp; 1-bit bit-rot chaos, and async swarm VOPR.
               <a class="link" href="https://github.com/lambdaclass/ethrexdb/blob/main/soundness/verification.md" target="_blank" rel="noopener">Read soundness/verification.md ↗</a>
             </p>
           </div>

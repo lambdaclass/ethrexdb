@@ -112,6 +112,7 @@ cargo run --release --locked --bin ethrexdb-sim -- \
 ## Further reading
 
 - [Architecture](./ARCHITECTURE.md) covers the file format, cache, snapshots and checkpoints.
+- [L2 sequencer mode](./docs/l2-mode.md) covers the opt-in zero-L1-overhead logical `BlockJournal` WAL and `Config::recommended_l2`.
 - [Private state branches](./docs/state-branches.md) describes how to try candidate blocks without publishing them.
 - [Experiment log](./docs/logs/EXPERIMENT_LOG.md) records benchmark results and changes that were reverted.
 - [Performance roadmap](./ROADMAP.md#performance-priorities-for-full-nodes) lists open experiments and research papers.

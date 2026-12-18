@@ -24,6 +24,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 
+use crate::block_journal::{
+    BlockJournal, BlockJournalStats, JournalEntry, JournalError, JournalIdentity,
+    JournalScrubReport, MAX_JOURNAL_PAYLOAD_LEN,
+};
 use crate::bulk::{BulkConfig, BulkError, BulkLoadStats};
 use crate::code_slab::{CodeScrubReport, CodeSlab, CodeSlabStats};
 use crate::codec::{AccountState, rlp_decode_u256};
@@ -684,12 +688,14 @@ impl EthrexSessionPrefetchHandle {
     }
 }
 
-/// Live-state store facade wrapping `Arc<Database>` with `ethrex`-shaped read/write entry points
-/// and an optional content-addressed `ethrexdb.code` immutable bytecode sidecar.
+/// Live-state store facade wrapping `Arc<Database>` with `ethrex`-shaped read/write entry points,
+/// an optional content-addressed `ethrexdb.code` immutable bytecode sidecar, and an optional
+/// zero-L1-overhead L2 [`BlockJournal`] logical WAL sidecar.
 #[derive(Clone)]
 pub struct EthrexStateStore {
     db: Arc<Database>,
     code_slab: Arc<ArcSwapOption<CodeSlab>>,
+    block_journal: Arc<ArcSwapOption<BlockJournal>>,
 }
 
 impl EthrexStateStore {
@@ -698,6 +704,7 @@ impl EthrexStateStore {
         Self {
             db,
             code_slab: Arc::new(ArcSwapOption::empty()),
+            block_journal: Arc::new(ArcSwapOption::empty()),
         }
     }
 
@@ -708,6 +715,7 @@ impl EthrexStateStore {
         Self {
             db,
             code_slab: Arc::new(ArcSwapOption::new(code_slab)),
+            block_journal: Arc::new(ArcSwapOption::empty()),
         }
     }
 
@@ -755,6 +763,91 @@ impl EthrexStateStore {
     #[inline]
     pub fn code_slab(&self) -> Option<Arc<CodeSlab>> {
         self.code_slab.load_full()
+    }
+
+    /// Attach (or create) an optional L2 logical [`BlockJournal`] sidecar (`ethrexdb.journal`)
+    /// bound strictly to this database's `(db_uuid, genesis_hash)`.
+    ///
+    /// Has zero impact on L1 performance when unattached or when calling standard L1 commit/read
+    /// methods. Fails closed if the backing database was opened read-only.
+    pub fn attach_block_journal(&self, path: &Path) -> Result<BlockJournalStats> {
+        if self.db.is_read_only() {
+            return Err(JournalError::ReadOnly.into());
+        }
+        let identity = JournalIdentity {
+            db_uuid: self.db.db_uuid(),
+            genesis_hash: self.db.genesis_hash(),
+        };
+        let journal = Arc::new(BlockJournal::open_or_create(path, identity)?);
+        let stats = journal.stats();
+        self.block_journal.store(Some(journal));
+        Ok(stats)
+    }
+
+    /// Attach an existing L2 [`BlockJournal`] sidecar strictly read-only (`O_RDONLY` +
+    /// `flock(LOCK_SH | LOCK_NB)`), verifying `(db_uuid, genesis_hash)` without mutating disk.
+    pub fn attach_block_journal_read_only(&self, path: &Path) -> Result<BlockJournalStats> {
+        let identity = JournalIdentity {
+            db_uuid: self.db.db_uuid(),
+            genesis_hash: self.db.genesis_hash(),
+        };
+        let journal = Arc::new(BlockJournal::open_read_only(path, identity)?);
+        let stats = journal.stats();
+        self.block_journal.store(Some(journal));
+        Ok(stats)
+    }
+
+    /// Detach the currently attached L2 [`BlockJournal`] (if any), syncing pending writes if
+    /// writable.
+    pub fn detach_block_journal(&self) -> Result<()> {
+        if let Some(journal) = self.block_journal.swap(None)
+            && !journal.is_read_only()
+        {
+            journal.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Return a cloned handle to the currently attached [`BlockJournal`], if any.
+    #[inline]
+    pub fn block_journal(&self) -> Option<Arc<BlockJournal>> {
+        self.block_journal.load_full()
+    }
+
+    /// Return live telemetry for the attached [`BlockJournal`], if any.
+    #[inline]
+    pub fn block_journal_stats(&self) -> Option<BlockJournalStats> {
+        self.block_journal.load().as_deref().map(|j| j.stats())
+    }
+
+    /// Return the exact ordered list of journaled blocks newer than `Database::durable_head()`
+    /// that must be replayed on startup after an unclean shutdown / `SIGKILL` to recover 100% of
+    /// preconfirmed L2 blocks with zero data loss.
+    pub fn pending_journal_blocks(&self) -> Result<Vec<JournalEntry>> {
+        let Some(journal) = self.block_journal.load_full() else {
+            return Err(JournalError::NotAttached.into());
+        };
+        let durable = self.db.durable_head().block;
+        journal.pending_replay_after(durable)
+    }
+
+    /// Atomically compact the attached [`BlockJournal`] by discarding entries already covered by
+    /// `Database::durable_head()`. Safe to call periodically (e.g. off the block-production
+    /// critical path or after an L1 batch submission).
+    pub fn prune_block_journal(&self) -> Result<usize> {
+        let Some(journal) = self.block_journal.load_full() else {
+            return Err(JournalError::NotAttached.into());
+        };
+        let durable = self.db.durable_head().block;
+        journal.prune_through(durable)
+    }
+
+    /// Deep CRC32C integrity scrub of the attached [`BlockJournal`] directly from disk.
+    pub fn scrub_block_journal(&self) -> Result<Option<JournalScrubReport>> {
+        let Some(journal) = self.block_journal() else {
+            return Ok(None);
+        };
+        journal.scrub().map(Some)
     }
 
     /// Append one immutable contract bytecode to the attached `ethrexdb.code` sidecar (verifies
@@ -1198,7 +1291,15 @@ impl EthrexStateStore {
     #[inline]
     pub fn shutdown(&self) -> Result<()> {
         let _ = self.flush_code_slab();
-        self.db.shutdown()
+        let res = self.db.shutdown();
+        if res.is_ok()
+            && let Some(journal) = self.block_journal.load_full()
+            && !journal.is_read_only()
+        {
+            let durable = self.db.durable_head().block;
+            let _ = journal.prune_through(durable);
+        }
+        res
     }
 
     /// Return the on-disk format major version (`1..=5`).
@@ -1859,6 +1960,120 @@ impl EthrexStateStore {
             updates,
         );
         self.db.commit_flat_v2(flat)
+    }
+
+    /// L2 sequencer commit: applies `update` via Format v2–v6 Inline-Merkle (computing canonical
+    /// `state_root` and making the block `Visible` in the async `ReorgRing`), then durably appends
+    /// `raw_block_payload` to the attached [`BlockJournal`] with `fdatasync` before returning.
+    ///
+    /// Fail-closed: if the journal is not attached, read-only, rejects the payload, or fails to
+    /// sync, the in-RAM overlay is rolled back before returning `Err` so database head never
+    /// advances ahead of journaled preconfirmations.
+    pub fn commit_l2_block(
+        &self,
+        update: FlatBlockUpdate,
+        raw_block_payload: &[u8],
+    ) -> Result<V2CommitReceipt> {
+        let Some(journal) = self.block_journal.load_full() else {
+            return Err(JournalError::NotAttached.into());
+        };
+        if journal.is_read_only() {
+            return Err(JournalError::ReadOnly.into());
+        }
+        if raw_block_payload.len() > MAX_JOURNAL_PAYLOAD_LEN {
+            return Err(JournalError::PayloadTooLarge {
+                len: raw_block_payload.len(),
+            }
+            .into());
+        }
+        let parent_hash = update.parent.hash;
+        let receipt = self.db.commit_flat_v2(update)?;
+        if let Err(err) =
+            journal.append_block(receipt.visible.block, parent_hash, raw_block_payload)
+        {
+            let _ = self.db.rollback_if_head(receipt.visible.block);
+            return Err(err);
+        }
+        Ok(receipt)
+    }
+
+    /// L2 sequencer streaming-session commit: finishes an active [`V2BlockCommitSession`] (getting
+    /// full exec/Merkle overlap) and durably appends `raw_block_payload` to the attached
+    /// [`BlockJournal`] with `fdatasync`, rolling back fail-closed if journaling fails.
+    pub fn finish_l2_block_session(
+        &self,
+        session: V2BlockCommitSession<'_>,
+        update: FlatBlockUpdate,
+        raw_block_payload: &[u8],
+    ) -> Result<V2CommitReceipt> {
+        let Some(journal) = self.block_journal.load_full() else {
+            return Err(JournalError::NotAttached.into());
+        };
+        if journal.is_read_only() {
+            return Err(JournalError::ReadOnly.into());
+        }
+        if raw_block_payload.len() > MAX_JOURNAL_PAYLOAD_LEN {
+            return Err(JournalError::PayloadTooLarge {
+                len: raw_block_payload.len(),
+            }
+            .into());
+        }
+        let parent_hash = update.parent.hash;
+        let receipt = session.finish(update)?;
+        if let Err(err) =
+            journal.append_block(receipt.visible.block, parent_hash, raw_block_payload)
+        {
+            let _ = self.db.rollback_if_head(receipt.visible.block);
+            return Err(err);
+        }
+        Ok(receipt)
+    }
+
+    /// L2 convenience wrapper matching [`EthrexStateStore::apply_account_updates_v2`] that also
+    /// durably persists `raw_block_payload` in the attached [`BlockJournal`] before returning.
+    pub fn commit_l2_account_updates(
+        &self,
+        parent: BlockId,
+        block_number: u64,
+        block_hash: H256,
+        updates: &[EthrexAccountUpdate],
+        raw_block_payload: &[u8],
+    ) -> Result<V2CommitReceipt> {
+        let flat = build_flat_block_update_from_account_updates(
+            parent,
+            block_number,
+            block_hash,
+            updates,
+        );
+        self.commit_l2_block(flat, raw_block_payload)
+    }
+
+    /// Roll back `depth` uncheckpointed overlays in the database AND persist a synced rollback
+    /// marker to the attached [`BlockJournal`] so rolled-back blocks never resurrect on crash.
+    pub fn rollback_l2(&self, depth: usize) -> Result<BlockId> {
+        let Some(journal) = self.block_journal.load_full() else {
+            return Err(JournalError::NotAttached.into());
+        };
+        if journal.is_read_only() {
+            return Err(JournalError::ReadOnly.into());
+        }
+        let new_head = self.db.rollback(depth)?;
+        journal.record_rollback(new_head)?;
+        Ok(new_head)
+    }
+
+    /// Roll back uncheckpointed overlays to `expected_parent` AND persist a synced rollback marker
+    /// to the attached [`BlockJournal`].
+    pub fn rollback_l2_to_block(&self, expected_parent: BlockId) -> Result<BlockId> {
+        let Some(journal) = self.block_journal.load_full() else {
+            return Err(JournalError::NotAttached.into());
+        };
+        if journal.is_read_only() {
+            return Err(JournalError::ReadOnly.into());
+        }
+        let new_head = self.db.rollback_to_block(expected_parent)?;
+        journal.record_rollback(new_head)?;
+        Ok(new_head)
     }
 
     /// Translate an ordered slice of `EthrexAccountUpdate`s (plus optional merkleizer MPT nodes /

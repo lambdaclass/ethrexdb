@@ -3,6 +3,7 @@
 //! `ethrexdb` v0.4 — Ethereum-native 4 KiB CoW + Linux `io_uring` `O_DIRECT` live-state database.
 
 pub mod alloc;
+pub mod block_journal;
 pub mod bulk;
 pub mod cache;
 pub mod code_slab;
@@ -25,6 +26,11 @@ pub mod tree;
 
 pub use alloc::{
     AllocError, AuditReport, FIRST_ORDINARY_PAGE_ID, MIN_EPOCH_QUARANTINE_DISTANCE, PageLifetime,
+};
+pub use block_journal::{
+    BlockJournal, BlockJournalStats, JOURNAL_MAGIC_V1, JOURNAL_VERSION_V1, JournalEntry,
+    JournalError, JournalIdentity, JournalScrubReport, MAX_JOURNAL_PAYLOAD_LEN,
+    default_journal_path,
 };
 pub use bulk::{
     BulkConfig, BulkError, BulkLoadStats, BulkRecord, DEFAULT_BULK_BRANCH_FILL,

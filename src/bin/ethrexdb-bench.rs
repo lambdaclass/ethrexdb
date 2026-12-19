@@ -312,6 +312,8 @@ fn populate_database(path: &Path, args: &Args) -> Database {
         checkpoint_max_dirty_bytes: None,
         checkpoint_max_interval_ms: None,
         exec_spec_worker_cap: None,
+        max_durable_delta_runs: 0,
+        max_durable_delta_bytes: 0,
     };
 
     if args.bulk_load {
@@ -520,6 +522,8 @@ fn main() {
             checkpoint_max_dirty_bytes: None,
             checkpoint_max_interval_ms: None,
             exec_spec_worker_cap: None,
+            max_durable_delta_runs: 0,
+            max_durable_delta_bytes: 0,
         };
         Database::open(store, cfg).expect("open existing db")
     } else {
@@ -1238,6 +1242,8 @@ fn run_merkle_v2(db_path: &Path, args: &Args) {
         checkpoint_max_dirty_bytes: None,
         checkpoint_max_interval_ms: None,
         exec_spec_worker_cap: None,
+        max_durable_delta_runs: 0,
+        max_durable_delta_bytes: 0,
     };
     let bulk_cfg = BulkConfig {
         target_leaf_fill: args.target_fill,
@@ -1425,6 +1431,8 @@ fn run_gigagas_v2(db_path: &Path, args: &Args) {
         checkpoint_max_dirty_bytes: None,
         checkpoint_max_interval_ms: None,
         exec_spec_worker_cap: None,
+        max_durable_delta_runs: 0,
+        max_durable_delta_bytes: 0,
     };
     let bulk_cfg = BulkConfig {
         target_leaf_fill: args.target_fill,
@@ -1634,6 +1642,8 @@ fn run_session_v2(db_path: &Path, args: &Args) {
         checkpoint_max_dirty_bytes: None,
         checkpoint_max_interval_ms: None,
         exec_spec_worker_cap: None,
+        max_durable_delta_runs: 0,
+        max_durable_delta_bytes: 0,
     };
 
     let t_setup = Instant::now();
@@ -2637,6 +2647,8 @@ fn run_m14(db_path: &Path, args: &Args) {
         checkpoint_max_dirty_bytes: None,
         checkpoint_max_interval_ms: None,
         exec_spec_worker_cap: None,
+        max_durable_delta_runs: 0,
+        max_durable_delta_bytes: 0,
     };
     let store = open_store(args.backend, db_path, true, args.queue_depth, args.workers);
     let (db, _bstats, _root) = Database::bulk_load_v3_streaming(

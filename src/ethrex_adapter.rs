@@ -2008,10 +2008,18 @@ impl EthrexStateStore {
             }
         }
 
-        if path.try_exists().map_err(IoError::from)? {
+        let anchored_path = crate::delta_run::anchor_strict_output_path(path)?;
+        let path = anchored_path.as_path();
+        if crate::delta_run::path_entry_exists(path)?
+            || crate::delta_run::path_entry_exists(&crate::delta_run::manifest_path(path))?
+            || crate::delta_run::path_entry_exists(&crate::delta_run::pending_manifest_path(path))?
+        {
             return Err(DbError::Io(IoError::Os(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                format!("database file already exists: {}", path.display()),
+                format!(
+                    "database file or its delta-run manifest already exists: {}",
+                    path.display()
+                ),
             ))));
         }
 

@@ -1072,6 +1072,14 @@ impl StorageSlotFilter {
         self.disk_generation.store(new_gen, Ordering::Release);
     }
 
+    /// Advance the tracked disk generation when an activation root flip bumps `generation`
+    /// without mutating the underlying physical tree.
+    #[inline]
+    pub(crate) fn advance_generation(&self, new_gen: u64) {
+        fence(Ordering::Release);
+        self.disk_generation.store(new_gen, Ordering::Release);
+    }
+
     /// Publish memory barrier after `insert_build` completes.
     #[inline]
     pub fn finalize_build(&self) {

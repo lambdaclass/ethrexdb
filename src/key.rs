@@ -171,16 +171,14 @@ impl fmt::Display for U256 {
 
 /// Keccak-256 of an empty RLP string (`0x80`): empty Ethereum MPT root hash.
 pub const EMPTY_TRIE_HASH: H256 = H256([
-    0x56, 0xe8, 0x1f, 0x17, 0x1b, 0xcc, 0x55, 0xa6, 0xff, 0x83, 0x45, 0xe6, 0x92, 0xc0, 0xf8,
-    0x6e, 0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c, 0xad, 0xc0, 0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63,
-    0xb4, 0x21,
+    0x56, 0xe8, 0x1f, 0x17, 0x1b, 0xcc, 0x55, 0xa6, 0xff, 0x83, 0x45, 0xe6, 0x92, 0xc0, 0xf8, 0x6e,
+    0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c, 0xad, 0xc0, 0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63, 0xb4, 0x21,
 ]);
 
 /// Keccak-256 of empty bytes (`""`): empty Ethereum contract code hash.
 pub const EMPTY_KECCAK_HASH: H256 = H256([
-    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03,
-    0xc0, 0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85,
-    0xa4, 0x70,
+    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+    0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
 ]);
 
 /// Compute Ethereum Keccak-256 digest (uses runtime-dispatched AVX-512VL XMM `vpternlogq` +
@@ -252,7 +250,9 @@ pub enum KeyError {
     PathTooLong(usize),
     #[error("invalid nibble value: {0}")]
     InvalidNibble(u8),
-    #[error("invalid packed nibble length: expected {expected} bytes for {nibbles} nibbles, got {actual}")]
+    #[error(
+        "invalid packed nibble length: expected {expected} bytes for {nibbles} nibbles, got {actual}"
+    )]
     InvalidPackedLen {
         nibbles: usize,
         expected: usize,
@@ -340,11 +340,7 @@ impl NibblePath {
     pub fn get(&self, idx: usize) -> u8 {
         debug_assert!(idx < self.len as usize);
         let b = self.bytes[idx >> 1];
-        if (idx & 1) == 0 {
-            b >> 4
-        } else {
-            b & 0x0f
-        }
+        if (idx & 1) == 0 { b >> 4 } else { b & 0x0f }
     }
 
     #[inline]
@@ -492,6 +488,39 @@ impl NibblePath {
         }
     }
 
+    /// Write the packed nibble representation of `self[start..end]` directly into `dst`
+    /// without constructing a temporary zeroed 64-byte `NibblePath`.
+    ///
+    /// Caller must ensure `start <= end && end <= self.len()` and
+    /// `dst.len() == (end - start).div_ceil(2)`.
+    #[inline]
+    pub fn write_packed_slice(&self, start: usize, end: usize, dst: &mut [u8]) {
+        debug_assert!(start <= end && end <= self.len as usize);
+        let new_len = end - start;
+        let byte_count = new_len.div_ceil(2);
+        debug_assert_eq!(dst.len(), byte_count);
+        if new_len == 0 {
+            return;
+        }
+        if (start & 1) == 0 {
+            let byte_start = start >> 1;
+            dst.copy_from_slice(&self.bytes[byte_start..byte_start + byte_count]);
+            if (new_len & 1) == 1 {
+                dst[byte_count - 1] &= 0xf0;
+            }
+        } else {
+            let byte_start = start >> 1;
+            let full_pairs = new_len >> 1;
+            let src = &self.bytes[byte_start..];
+            for k in 0..full_pairs {
+                dst[k] = (src[k] << 4) | (src[k + 1] >> 4);
+            }
+            if (new_len & 1) == 1 {
+                dst[full_pairs] = src[full_pairs] << 4;
+            }
+        }
+    }
+
     /// Concatenate two independently packed nibble paths (handles odd prefix cleanly).
     pub fn concat(&self, suffix: &NibblePath) -> Result<Self, KeyError> {
         let total = self.len() + suffix.len();
@@ -512,14 +541,17 @@ impl NibblePath {
             out.len = total as u8;
             return Ok(out);
         }
-        for i in 0..suffix.len() {
-            let nib = suffix.get(i);
-            let dst = self.len as usize + i;
-            if (dst & 1) == 0 {
-                out.bytes[dst >> 1] = nib << 4;
-            } else {
-                out.bytes[dst >> 1] |= nib;
-            }
+        // `self.len` is odd: `out.bytes[start]` holds the high nibble (`xxx0`) and all subsequent
+        // bytes in `out.bytes` are zero. Shift `suffix.packed_bytes()` by 4 bits in one packed pass.
+        let start = self.len as usize >> 1;
+        let s_bytes = suffix.packed_bytes();
+        let mut carry = out.bytes[start] & 0xf0;
+        for (j, &sb) in s_bytes.iter().enumerate() {
+            out.bytes[start + j] = carry | (sb >> 4);
+            carry = sb << 4;
+        }
+        if (total & 1) == 1 {
+            out.bytes[start + s_bytes.len()] = carry;
         }
         out.len = total as u8;
         Ok(out)
@@ -532,11 +564,7 @@ impl NibblePath {
         while i < full_bytes {
             let diff = self.bytes[i] ^ other.bytes[i];
             if diff != 0 {
-                return if (diff & 0xf0) != 0 {
-                    i * 2
-                } else {
-                    i * 2 + 1
-                };
+                return if (diff & 0xf0) != 0 { i * 2 } else { i * 2 + 1 };
             }
             i += 1;
         }
@@ -661,7 +689,9 @@ pub struct DbKey {
 impl Ord for DbKey {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.path.cmp(&other.path).then_with(|| self.tag.cmp(&other.tag))
+        self.path
+            .cmp(&other.path)
+            .then_with(|| self.tag.cmp(&other.tag))
     }
 }
 
@@ -730,7 +760,10 @@ impl DbKey {
     }
 
     /// Format v2 compact storage inline-Merkle branch anchor (`A || prefix`, `prefix` in `0..=63` nibbles).
-    pub fn storage_merkle_anchor(account: AccountHash, prefix: NibblePath) -> Result<Self, KeyError> {
+    pub fn storage_merkle_anchor(
+        account: AccountHash,
+        prefix: NibblePath,
+    ) -> Result<Self, KeyError> {
         if prefix.len() > 63 {
             return Err(KeyError::InvalidTagPathLen {
                 tag: KeyTag::StorageMerkleAnchor,
@@ -910,11 +943,7 @@ impl CompactPath {
     pub fn get(&self, idx: usize) -> u8 {
         debug_assert!(idx < self.len as usize);
         let b = self.bytes[idx >> 1];
-        if (idx & 1) == 0 {
-            b >> 4
-        } else {
-            b & 0x0f
-        }
+        if (idx & 1) == 0 { b >> 4 } else { b & 0x0f }
     }
 
     #[inline]
@@ -1120,6 +1149,17 @@ impl CompactAnchorPrefix {
     }
 
     #[inline]
+    pub const fn from_raw_u32(raw: u32) -> Option<Self> {
+        let depth = (raw >> 28) as usize;
+        let idx = (raw & 0x0fff_ffff) as usize;
+        if depth > Self::MAX_LEN || idx >= (1usize << (depth * 4)) {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    #[inline]
     pub const fn len(self) -> usize {
         (self.0 >> 28) as usize
     }
@@ -1138,7 +1178,10 @@ impl CompactAnchorPrefix {
     /// Construct from `(idx, depth)` where `depth <= 7` and `idx < (1 << (depth * 4))`.
     #[inline]
     pub const fn from_bucket_index(idx: usize, depth: usize) -> Self {
-        assert!(depth <= Self::MAX_LEN, "CompactAnchorPrefix depth exceeds MAX_LEN (7)");
+        assert!(
+            depth <= Self::MAX_LEN,
+            "CompactAnchorPrefix depth exceeds MAX_LEN (7)"
+        );
         assert!(
             idx < (1usize << (depth * 4)),
             "CompactAnchorPrefix bucket_idx out of bounds for depth"
@@ -1293,6 +1336,70 @@ mod kani_proofs {
             }
             None => {
                 assert!(len >= CompactAnchorPrefix::MAX_LEN || extra > 15);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod concat_tests {
+    use super::*;
+
+    #[test]
+    fn nibble_path_concat_matches_reference_for_all_lengths_and_zeroes_tail() {
+        for a_len in 0..=MAX_NIBBLES {
+            let a_nibs: Vec<u8> = (0..a_len).map(|i| ((i * 7 + 3) & 0x0f) as u8).collect();
+            let a = NibblePath::from_nibbles(&a_nibs).unwrap();
+            for b_len in 0..=(MAX_NIBBLES - a_len) {
+                let b_nibs: Vec<u8> = (0..b_len).map(|i| ((i * 11 + 5) & 0x0f) as u8).collect();
+                let b = NibblePath::from_nibbles(&b_nibs).unwrap();
+                let got = a.concat(&b).unwrap();
+                let mut expected_nibs = a_nibs.clone();
+                expected_nibs.extend_from_slice(&b_nibs);
+                let expected = NibblePath::from_nibbles(&expected_nibs).unwrap();
+                assert_eq!(got, expected, "mismatch for a_len={a_len}, b_len={b_len}");
+                assert_eq!(
+                    got.bytes, expected.bytes,
+                    "dirty tail bytes for a_len={a_len}, b_len={b_len}"
+                );
+            }
+        }
+        let full = NibblePath::from_nibbles(&vec![0xau8; MAX_NIBBLES]).unwrap();
+        let one = NibblePath::from_nibbles(&[0x5]).unwrap();
+        assert_eq!(
+            full.concat(&one),
+            Err(KeyError::PathTooLong(MAX_NIBBLES + 1))
+        );
+    }
+
+    #[test]
+    fn packed_slice_all_offsets_and_lengths() {
+        for len in 0..=MAX_NIBBLES {
+            let nibs: Vec<u8> = (0..len).map(|i| ((i * 13 + 7) & 0x0f) as u8).collect();
+            let path = NibblePath::from_nibbles(&nibs).unwrap();
+            let step = if len > 32 { 7 } else { 1 };
+            let mut start = 0usize;
+            while start <= len {
+                let mut end = start;
+                while end <= len {
+                    let expected = path.slice(start, end);
+                    let byte_count = (end - start).div_ceil(2);
+                    let mut dst = vec![0xAAu8; byte_count];
+                    path.write_packed_slice(start, end, &mut dst);
+                    assert_eq!(
+                        dst.as_slice(),
+                        expected.packed_bytes(),
+                        "write_packed_slice mismatch for len={len}, start={start}, end={end}"
+                    );
+                    if end == len {
+                        break;
+                    }
+                    end = (end + step).min(len);
+                }
+                if start == len {
+                    break;
+                }
+                start = (start + step).min(len);
             }
         }
     }

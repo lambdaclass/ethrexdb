@@ -409,34 +409,36 @@ impl DeltaLeafOverlay {
                 HashSet::with_hasher(FastBuildHasher)
             };
 
-        // Pass 1 (M58 P2-6 fix): Compute pruned count & remaining add budget BEFORE copying
-        // `new_spans` into per-bucket staging vectors so a full overlay (`remaining_add_budget == 0`)
-        // allocates ZERO staging memory while still unconditionally pruning every retired PageId!
-        let mut bucket_needs_prune = [false; 256];
+        // Single-pass prune: retain surviving spans per bucket without rescanning or re-sorting
+        // already-sorted surviving subsequences. Untouched buckets share their existing `Arc`.
+        let mut pruned_vecs: [Option<Vec<DeltaLeafSpan>>; 256] = std::array::from_fn(|_| None);
         let mut pruned_total = 0usize;
         let mut any_pruned = false;
         if let Some(prev_overlay) = prev {
-            for (existing_opt, needs_prune) in prev_overlay
-                .buckets
-                .iter()
-                .zip(bucket_needs_prune.iter_mut())
-            {
-                if let Some(existing) = existing_opt.as_deref() {
-                    if retired_set.is_empty() {
-                        pruned_total += existing.len();
-                    } else {
-                        let mut kept = 0usize;
-                        for s in existing {
-                            if !retired_set.contains(&s.page_ref.id) {
-                                kept += 1;
-                            }
+            for (b, existing_opt) in prev_overlay.buckets.iter().enumerate() {
+                let Some(existing) = existing_opt.as_deref() else {
+                    continue;
+                };
+                if retired_set.is_empty() {
+                    pruned_total += existing.len();
+                    continue;
+                }
+                if let Some(first_hit) = existing
+                    .iter()
+                    .position(|s| retired_set.contains(&s.page_ref.id))
+                {
+                    any_pruned = true;
+                    let mut kept = Vec::with_capacity(existing.len().saturating_sub(1));
+                    kept.extend_from_slice(&existing[..first_hit]);
+                    for &s in &existing[first_hit + 1..] {
+                        if !retired_set.contains(&s.page_ref.id) {
+                            kept.push(s);
                         }
-                        if kept < existing.len() {
-                            *needs_prune = true;
-                            any_pruned = true;
-                        }
-                        pruned_total += kept;
                     }
+                    pruned_total += kept.len();
+                    pruned_vecs[b] = Some(kept);
+                } else {
+                    pruned_total += existing.len();
                 }
             }
         }
@@ -473,57 +475,76 @@ impl DeltaLeafOverlay {
         };
         let mut total_spans = 0usize;
 
-        for b in 0..256 {
-            let add_slice = &new_by_bucket[b];
-            let add_len = add_slice.len();
+        let span_cmp = |a: &DeltaLeafSpan, b: &DeltaLeafSpan| {
+            a.first_key
+                .cmp(&b.first_key)
+                .then_with(|| b.page_ref.birth_generation.cmp(&a.page_ref.birth_generation))
+        };
+        let push_non_overlapping = |clean: &mut Vec<DeltaLeafSpan>, span: DeltaLeafSpan| {
+            if let Some(last) = clean.last().copied()
+                && span.first_key <= last.last_key
+            {
+                if span.page_ref.birth_generation > last.page_ref.birth_generation {
+                    clean.pop();
+                    clean.push(span);
+                } else if span.page_ref.birth_generation == last.page_ref.birth_generation {
+                    clean.pop();
+                }
+                return;
+            }
+            clean.push(span);
+        };
 
-            if !bucket_needs_prune[b] && add_len == 0 {
+        for b in 0..256 {
+            let pruned_opt = pruned_vecs[b].take();
+            let add_vec = &mut new_by_bucket[b];
+
+            if pruned_opt.is_none() && add_vec.is_empty() {
                 if let Some(existing) = next_buckets[b].as_deref() {
                     total_spans += existing.len();
                 }
                 continue;
             }
 
-            let mut merged = Vec::with_capacity(
-                next_buckets[b].as_deref().map_or(0, Vec::len) + add_len,
-            );
-            if let Some(existing) = next_buckets[b].as_deref() {
-                for &s in existing {
-                    if !retired_set.contains(&s.page_ref.id) {
-                        merged.push(s);
-                    }
+            // Fast path: prune-only bucket (already strictly sorted & non-overlapping!).
+            if add_vec.is_empty() {
+                let kept = pruned_opt.unwrap();
+                if kept.is_empty() {
+                    next_buckets[b] = None;
+                } else {
+                    total_spans += kept.len();
+                    next_buckets[b] = Some(Arc::new(kept));
                 }
-            }
-            merged.extend_from_slice(add_slice);
-
-            if merged.is_empty() {
-                next_buckets[b] = None;
                 continue;
             }
 
-            merged.sort_unstable_by(|a, b| {
-                a.first_key
-                    .cmp(&b.first_key)
-                    .then_with(|| b.page_ref.birth_generation.cmp(&a.page_ref.birth_generation))
-            });
+            if add_vec.len() > 1 {
+                add_vec.sort_unstable_by(span_cmp);
+            }
+            let existing_slice: &[DeltaLeafSpan] = match pruned_opt.as_deref() {
+                Some(v) => v,
+                None => next_buckets[b].as_deref().map_or(&[], Vec::as_slice),
+            };
 
-            // Defensive non-overlap invariant guard: live B+ tree leaves are strictly disjoint.
-            // If two spans overlap, keep strictly the newer birth_generation (or drop both on
-            // equal birth_generation to fail closed).
-            let mut clean: Vec<DeltaLeafSpan> = Vec::with_capacity(merged.len());
-            for span in merged {
-                if let Some(last) = clean.last().copied()
-                    && span.first_key <= last.last_key
-                {
-                    if span.page_ref.birth_generation > last.page_ref.birth_generation {
-                        clean.pop();
-                        clean.push(span);
-                    } else if span.page_ref.birth_generation == last.page_ref.birth_generation {
-                        clean.pop();
-                    }
-                    continue;
+            let mut clean = Vec::with_capacity(existing_slice.len() + add_vec.len());
+            let mut i = 0usize;
+            let mut j = 0usize;
+            while i < existing_slice.len() && j < add_vec.len() {
+                if span_cmp(&existing_slice[i], &add_vec[j]) != std::cmp::Ordering::Greater {
+                    push_non_overlapping(&mut clean, existing_slice[i]);
+                    i += 1;
+                } else {
+                    push_non_overlapping(&mut clean, add_vec[j]);
+                    j += 1;
                 }
-                clean.push(span);
+            }
+            while i < existing_slice.len() {
+                push_non_overlapping(&mut clean, existing_slice[i]);
+                i += 1;
+            }
+            while j < add_vec.len() {
+                push_non_overlapping(&mut clean, add_vec[j]);
+                j += 1;
             }
 
             if clean.is_empty() {

@@ -470,6 +470,11 @@ impl HotRowCache {
     }
 
     #[inline]
+    pub fn storage_enabled(&self) -> bool {
+        !self.storage_shards.is_empty()
+    }
+
+    #[inline]
     fn og_shard_idx(&self, acct: &AccountHash) -> usize {
         let b = acct.as_bytes();
         let h = u64::from_le_bytes(b[0..8].try_into().unwrap())

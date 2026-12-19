@@ -1474,7 +1474,10 @@ impl SubtreeSummary {
                             key,
                             leaf_hash,
                             child_depth: d,
-                        } if allow_staging_refs && *d as usize == child_depth && key.len() == 64 => {
+                        } if allow_staging_refs
+                            && *d as usize == child_depth
+                            && key.len() == 64 =>
+                        {
                             out.push(SPLIT16_CTAG_STAGING_SINGLETON);
                             out.extend_from_slice(key.packed_bytes());
                             out.extend_from_slice(leaf_hash.as_bytes());
@@ -1487,6 +1490,16 @@ impl SubtreeSummary {
                         }
                     }
                 }
+            }
+            Self::HashedSingleLeaf {
+                key,
+                leaf_hash,
+                child_depth,
+            } if allow_staging_refs && key.len() == 64 => {
+                out.push(7u8);
+                out.push(*child_depth);
+                out.extend_from_slice(key.packed_bytes());
+                out.extend_from_slice(leaf_hash.as_bytes());
             }
             _ => {
                 out.extend_from_slice(&self.encode());
@@ -1512,8 +1525,23 @@ impl SubtreeSummary {
     }
 
     /// Format-aware decode: strictly rejects Format v6 placement markers (`wire tag 6`
-    /// `CoLocatedSplitBranchAt` and compact child `ctag = 4`) when `allow_v6 == false`.
+    /// `CoLocatedSplitBranchAt` and compact child `ctag = 4`) when `allow_v6 == false`, and
+    /// always rejects internal staging tags (`wire tag 7` and `ctag = 6`).
     pub fn decode_for_format(input: &[u8], allow_v6: bool) -> Result<Self, CodecError> {
+        Self::decode_for_format_inner(input, allow_v6, false)
+    }
+
+    /// Decode a Format v6 staging summary encoded by [`Self::encode_v4_staging`], accepting
+    /// validated `HashedSingleLeaf` staging tags (`ctag = 6` and top-level `wire tag 7`).
+    pub(crate) fn decode_v6_staging(input: &[u8]) -> Result<Self, CodecError> {
+        Self::decode_for_format_inner(input, true, true)
+    }
+
+    fn decode_for_format_inner(
+        input: &[u8],
+        allow_v6: bool,
+        allow_staging_refs: bool,
+    ) -> Result<Self, CodecError> {
         if input.is_empty() {
             return Err(CodecError::Truncated {
                 expected: 1,
@@ -1526,6 +1554,32 @@ impl SubtreeSummary {
                     return Err(CodecError::TrailingBytes(input.len() - 1));
                 }
                 Ok(Self::Empty)
+            }
+            7 if allow_staging_refs => {
+                if input.len() < 66 {
+                    return Err(CodecError::Truncated {
+                        expected: 66,
+                        actual: input.len(),
+                    });
+                }
+                if input.len() > 66 {
+                    return Err(CodecError::TrailingBytes(input.len() - 66));
+                }
+                let child_depth = input[1];
+                if child_depth > 64 {
+                    return Err(CodecError::MalformedRlp(
+                        "HashedSingleLeaf staging child_depth > 64",
+                    ));
+                }
+                let key = CompactPath::from_packed_checked(&input[2..34], 64)
+                    .map_err(|_| CodecError::MalformedRlp("invalid HashedSingleLeaf key"))?;
+                let mut leaf_hash = [0u8; 32];
+                leaf_hash.copy_from_slice(&input[34..66]);
+                Ok(Self::HashedSingleLeaf {
+                    key,
+                    leaf_hash: H256(leaf_hash),
+                    child_depth,
+                })
             }
             1 => {
                 if input.len() < 35 {
@@ -1679,9 +1733,51 @@ impl SubtreeSummary {
                                         "nested SplitBranch16 child forbidden",
                                     ));
                                 }
-                                let decoded = Self::decode_for_format(child_slice, allow_v6)?;
+                                let decoded = Self::decode_for_format_inner(
+                                    child_slice,
+                                    allow_v6,
+                                    false,
+                                )?;
                                 children.set_slot(idx, decoded);
                                 pos += clen;
+                            }
+                            SPLIT16_CTAG_STAGING_SINGLETON if allow_staging_refs => {
+                                if pos + 64 > input.len() {
+                                    return Err(CodecError::Truncated {
+                                        expected: pos + 64,
+                                        actual: input.len(),
+                                    });
+                                }
+                                let key = CompactPath::from_packed_checked(
+                                    &input[pos..pos + 32],
+                                    64,
+                                )
+                                .map_err(|_| {
+                                    CodecError::MalformedRlp(
+                                        "invalid SplitBranch16 staging singleton key",
+                                    )
+                                })?;
+                                let mut cpath = branch_path;
+                                cpath.push(i).map_err(|_| {
+                                    CodecError::MalformedRlp("staging child path overflow")
+                                })?;
+                                let child_depth = cpath.len();
+                                if key.common_prefix_len(&cpath) < child_depth {
+                                    return Err(CodecError::MalformedRlp(
+                                        "SplitBranch16 staging singleton key outside child bucket",
+                                    ));
+                                }
+                                let mut leaf_hash = [0u8; 32];
+                                leaf_hash.copy_from_slice(&input[pos + 32..pos + 64]);
+                                pos += 64;
+                                children.set_slot(
+                                    idx,
+                                    Self::HashedSingleLeaf {
+                                        key,
+                                        leaf_hash: H256(leaf_hash),
+                                        child_depth: child_depth as u8,
+                                    },
+                                );
                             }
                             _ => {
                                 return Err(CodecError::MalformedRlp(
@@ -2277,7 +2373,11 @@ impl SubtreeSummary {
 /// Encode `leaf` RLP `[hp(remaining_path, true), value_rlp]` into `dst[0..]` (must be at least
 /// `value_rlp.len() + 44` bytes), returning `(start, end)` slice bounds inside `dst`.
 #[inline]
-fn encode_leaf_rlp_into(remaining_path: &NibblePath, value_rlp: &[u8], dst: &mut [u8]) -> (usize, usize) {
+fn encode_leaf_rlp_into(
+    remaining_path: &NibblePath,
+    value_rlp: &[u8],
+    dst: &mut [u8],
+) -> (usize, usize) {
     let mut hp_buf = [0u8; 33];
     let hp = encode_hp_stack(remaining_path, true, &mut hp_buf);
     let mut pos = 3usize;
@@ -3731,7 +3831,8 @@ fn compute_summary_from_sorted_accounts_large(
                 sc.leaf_refs[entry_idx] = MptChildRef::Hash(h);
             }
         }
-        let branch_ref = compute_branch_ref_prehashed(n, |i| &entries[i].0, &sc.leaf_refs, 0, n, lcp);
+        let branch_ref =
+            compute_branch_ref_prehashed(n, |i| &entries[i].0, &sc.leaf_refs, 0, n, lcp);
         sc.maybe_shrink();
         SubtreeSummary::BranchAt {
             branch_path: CompactPath::from_mpt_path(branch_path),
@@ -3794,7 +3895,8 @@ fn compute_summary_from_sorted_slots_large(
                 sc.leaf_refs[entry_idx] = MptChildRef::Hash(h);
             }
         }
-        let branch_ref = compute_branch_ref_prehashed(n, |i| &entries[i].0, &sc.leaf_refs, 0, n, lcp);
+        let branch_ref =
+            compute_branch_ref_prehashed(n, |i| &entries[i].0, &sc.leaf_refs, 0, n, lcp);
         sc.maybe_shrink();
         SubtreeSummary::BranchAt {
             branch_path,
@@ -3815,7 +3917,9 @@ fn compute_summary_from_sorted_slots_large(
 /// rows without allocating per-account RLP `Vec<u8>`s on multi-account buckets, batch-hashing all
 /// leaves upfront via AVX-512/AVX2 multi-lane SIMD Keccak-256 (with thread-local reusable scratch
 /// arena for `> 64` buckets)!
-pub fn compute_summary_from_sorted_accounts(entries: &[(NibblePath, AccountState)]) -> SubtreeSummary {
+pub fn compute_summary_from_sorted_accounts(
+    entries: &[(NibblePath, AccountState)],
+) -> SubtreeSummary {
     match entries.len() {
         0 => SubtreeSummary::Empty,
         1 => SubtreeSummary::SingleLeaf {
@@ -3840,14 +3944,8 @@ pub fn compute_summary_from_sorted_accounts(entries: &[(NibblePath, AccountState
             let branch_path = CompactPath::from_mpt_path(entries[0].0.slice(0, lcp));
             let mut leaf_refs = [MptChildRef::Empty; 64];
             precompute_account_leaf_refs_simd_stack(entries, &mut leaf_refs[..n]);
-            let branch_ref = compute_branch_ref_prehashed(
-                n,
-                |i| &entries[i].0,
-                &leaf_refs[..n],
-                0,
-                n,
-                lcp,
-            );
+            let branch_ref =
+                compute_branch_ref_prehashed(n, |i| &entries[i].0, &leaf_refs[..n], 0, n, lcp);
             SubtreeSummary::BranchAt {
                 branch_path,
                 branch_ref,
@@ -4066,14 +4164,8 @@ pub fn compute_summary_from_sorted_slots(entries: &[(NibblePath, U256)]) -> Subt
             let branch_path = CompactPath::from_mpt_path(entries[0].0.slice(0, lcp));
             let mut leaf_refs = [MptChildRef::Empty; 64];
             precompute_slot_leaf_refs_simd_stack(entries, &mut leaf_refs[..n]);
-            let branch_ref = compute_branch_ref_prehashed(
-                n,
-                |i| &entries[i].0,
-                &leaf_refs[..n],
-                0,
-                n,
-                lcp,
-            );
+            let branch_ref =
+                compute_branch_ref_prehashed(n, |i| &entries[i].0, &leaf_refs[..n], 0, n, lcp);
             SubtreeSummary::BranchAt {
                 branch_path,
                 branch_ref,
@@ -5070,14 +5162,18 @@ pub fn bucket_index_from_path(path: &NibblePath, depth: usize) -> usize {
     idx
 }
 
-// ============================================================================
+// =====================================================================
 // Stack-only Yellow Paper Appendix C Hex-Prefix & RLP Node Encoders
-// ============================================================================
+// =====================================================================
 
 /// Encode `path` using Ethereum Yellow Paper Appendix C Hex-Prefix (HP) compact encoding
 /// into a 33-byte stack buffer (zero heap allocations).
 #[inline]
-fn encode_hp_compact_stack<'a>(path: &CompactPath, is_leaf: bool, buf: &'a mut [u8; 33]) -> &'a [u8] {
+fn encode_hp_compact_stack<'a>(
+    path: &CompactPath,
+    is_leaf: bool,
+    buf: &'a mut [u8; 33],
+) -> &'a [u8] {
     let n = path.len();
     let flag: u8 = if is_leaf { 2 } else { 0 };
     if (n & 1) == 1 {
@@ -5295,9 +5391,9 @@ pub fn encode_extension_rlp_vec(shared_path: &NibblePath, child: MptChildRef) ->
     buf[start..pos].to_vec()
 }
 
-// ============================================================================
+// =====================================================================
 // In-RAM Cached Upper State-Anchor Tree (`D = 3`, ~200 KiB, Dirty-Only Bubbling)
-// ============================================================================
+// =====================================================================
 
 /// Telemetry snapshot for [`V2DeepAnchorCache`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -5711,7 +5807,11 @@ impl HotContractPinTable {
                     }
                 }
                 if let Some((victim, victim_touches)) = coldest {
-                    if count >= victim_touches.saturating_mul(2).max(HOT_PINNED_PROMOTE_TOUCHES) {
+                    if count
+                        >= victim_touches
+                            .saturating_mul(2)
+                            .max(HOT_PINNED_PROMOTE_TOUCHES)
+                    {
                         self.pinned.remove(&victim);
                         if self.deep_pinned.remove(&victim) {
                             self.min_deep_pinned_touches = 0;
@@ -5945,20 +6045,24 @@ impl V2DeepAnchorCache {
 
         let (d5_shards, d5_capacity) = make_d5(d5_total);
         let (storage_shards, storage_capacity) = make_stor(stor_total);
-        let (coloc_state_shards, coloc_state_capacity, coloc_storage_shards, coloc_storage_capacity) =
-            if cache_bytes >= COLOC_DEEP_CACHE_MIN_BYTES {
-                let coloc_total = 65_536usize;
-                let base = coloc_total / DEEP_CLOCK_SHARDS;
-                let rem = coloc_total % DEEP_CLOCK_SHARDS;
-                let s_shards: ColocStateShardVec = (0..DEEP_CLOCK_SHARDS)
-                    .map(|i| RwLock::new(SieveAnchorShard::new((base + usize::from(i < rem)).max(1))))
-                    .collect();
-                let s_cap = s_shards.iter().map(|s| s.read().unwrap().cap).sum();
-                let (st_shards, st_cap) = make_stor(coloc_total);
-                (s_shards, s_cap, st_shards, st_cap)
-            } else {
-                (Vec::new(), 0, Vec::new(), 0)
-            };
+        let (
+            coloc_state_shards,
+            coloc_state_capacity,
+            coloc_storage_shards,
+            coloc_storage_capacity,
+        ) = if cache_bytes >= COLOC_DEEP_CACHE_MIN_BYTES {
+            let coloc_total = 65_536usize;
+            let base = coloc_total / DEEP_CLOCK_SHARDS;
+            let rem = coloc_total % DEEP_CLOCK_SHARDS;
+            let s_shards: ColocStateShardVec = (0..DEEP_CLOCK_SHARDS)
+                .map(|i| RwLock::new(SieveAnchorShard::new((base + usize::from(i < rem)).max(1))))
+                .collect();
+            let s_cap = s_shards.iter().map(|s| s.read().unwrap().cap).sum();
+            let (st_shards, st_cap) = make_stor(coloc_total);
+            (s_shards, s_cap, st_shards, st_cap)
+        } else {
+            (Vec::new(), 0, Vec::new(), 0)
+        };
         let (max_pinned_contracts, max_deep_pinned_contracts, default_max_pinned_entries) =
             if cache_bytes >= 3_500 * 1024 * 1024 {
                 (512, 64, 65_536)
@@ -6034,9 +6138,7 @@ impl V2DeepAnchorCache {
     fn storage_shard_idx(acct: AccountHash, prefix: CompactAnchorPrefix) -> usize {
         let a0 = u64::from_le_bytes(acct.0.0[0..8].try_into().unwrap());
         let p0 = prefix.raw_u32() as u64;
-        let h = a0
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ p0.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let h = a0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ p0.wrapping_mul(0xbf58_476d_1ce4_e5b9);
         ((h ^ (h >> 32)) as usize) & (DEEP_CLOCK_SHARDS - 1)
     }
 
@@ -6340,7 +6442,11 @@ impl V2DeepAnchorCache {
     }
 
     #[inline]
-    pub fn get_storage(&self, acct: AccountHash, prefix: NibblePath) -> Option<(u64, SubtreeSummary)> {
+    pub fn get_storage(
+        &self,
+        acct: AccountHash,
+        prefix: NibblePath,
+    ) -> Option<(u64, SubtreeSummary)> {
         let cp = CompactAnchorPrefix::from_nibble_path(&prefix)?;
         self.get_storage_compact(acct, cp)
     }
@@ -6598,7 +6704,12 @@ impl V2DeepAnchorCache {
         }
         let depth = prefix.len();
         if depth <= HOT_PINNED_DEEP_DEPTH {
-            let allowed = self.core.pinned_table.read().unwrap().max_pinned_depth(&acct);
+            let allowed = self
+                .core
+                .pinned_table
+                .read()
+                .unwrap()
+                .max_pinned_depth(&acct);
             if allowed.is_some_and(|d| depth <= d) {
                 match self.try_insert_pinned_single_tier(acct, prefix, owner_gen, summary) {
                     Ok(()) => return,
@@ -6763,7 +6874,9 @@ impl V2DeepAnchorCache {
 
             // 2. Apply dirty D=5 updates in place.
             for (b5, val) in d5_updates {
-                let mut sh = self.core.d5_shards[Self::d5_shard_idx(*b5)].write().unwrap();
+                let mut sh = self.core.d5_shards[Self::d5_shard_idx(*b5)]
+                    .write()
+                    .unwrap();
                 match val {
                     Some(s) => sh.insert(*b5, s.clone()),
                     None => sh.remove(b5),
@@ -6833,12 +6946,9 @@ impl V2DeepAnchorCache {
                 if in_pinned {
                     match val {
                         Some((g, s)) => {
-                            if let Err(returned) = self.try_insert_pinned_single_tier(
-                                *acct,
-                                *prefix,
-                                *g,
-                                s.clone(),
-                            ) {
+                            if let Err(returned) =
+                                self.try_insert_pinned_single_tier(*acct, *prefix, *g, s.clone())
+                            {
                                 self.core.storage_shards[Self::storage_shard_idx(*acct, *prefix)]
                                     .write()
                                     .unwrap()
@@ -6943,9 +7053,7 @@ impl V2DeepAnchorCache {
                 }
             }
 
-            self.core
-                .epoch_seq
-                .store(next_epoch * 2, Ordering::Release);
+            self.core.epoch_seq.store(next_epoch * 2, Ordering::Release);
             drop(_gate);
             return Self {
                 core: Arc::clone(&self.core),
@@ -6967,8 +7075,11 @@ impl V2DeepAnchorCache {
             D4AnchorStore::Bounded { capacity, .. } => {
                 let base = *capacity / DEEP_CLOCK_SHARDS;
                 let rem = *capacity % DEEP_CLOCK_SHARDS;
-                let shards: Vec<RwLock<SieveAnchorShard<u16, SubtreeSummary>>> = (0..DEEP_CLOCK_SHARDS)
-                    .map(|i| RwLock::new(SieveAnchorShard::new((base + usize::from(i < rem)).max(1))))
+                let shards: Vec<RwLock<SieveAnchorShard<u16, SubtreeSummary>>> = (0
+                    ..DEEP_CLOCK_SHARDS)
+                    .map(|i| {
+                        RwLock::new(SieveAnchorShard::new((base + usize::from(i < rem)).max(1)))
+                    })
                     .collect();
                 let actual_cap = shards.iter().map(|s| s.read().unwrap().cap).sum();
                 D4AnchorStore::Bounded {
@@ -6998,19 +7109,23 @@ impl V2DeepAnchorCache {
         };
         let (d5_shards, d5_capacity) = make_empty_d5(self.core.d5_capacity);
         let (storage_shards, storage_capacity) = make_empty_stor(self.core.storage_capacity);
-        let (coloc_state_shards, coloc_state_capacity, coloc_storage_shards, coloc_storage_capacity) =
-            if self.core.coloc_state_capacity > 0 {
-                let base = self.core.coloc_state_capacity / DEEP_CLOCK_SHARDS;
-                let rem = self.core.coloc_state_capacity % DEEP_CLOCK_SHARDS;
-                let s_shards: ColocStateShardVec = (0..DEEP_CLOCK_SHARDS)
-                    .map(|i| RwLock::new(SieveAnchorShard::new((base + usize::from(i < rem)).max(1))))
-                    .collect();
-                let s_cap = s_shards.iter().map(|s| s.read().unwrap().cap).sum();
-                let (st_shards, st_cap) = make_empty_stor(self.core.coloc_storage_capacity);
-                (s_shards, s_cap, st_shards, st_cap)
-            } else {
-                (Vec::new(), 0, Vec::new(), 0)
-            };
+        let (
+            coloc_state_shards,
+            coloc_state_capacity,
+            coloc_storage_shards,
+            coloc_storage_capacity,
+        ) = if self.core.coloc_state_capacity > 0 {
+            let base = self.core.coloc_state_capacity / DEEP_CLOCK_SHARDS;
+            let rem = self.core.coloc_state_capacity % DEEP_CLOCK_SHARDS;
+            let s_shards: ColocStateShardVec = (0..DEEP_CLOCK_SHARDS)
+                .map(|i| RwLock::new(SieveAnchorShard::new((base + usize::from(i < rem)).max(1))))
+                .collect();
+            let s_cap = s_shards.iter().map(|s| s.read().unwrap().cap).sum();
+            let (st_shards, st_cap) = make_empty_stor(self.core.coloc_storage_capacity);
+            (s_shards, s_cap, st_shards, st_cap)
+        } else {
+            (Vec::new(), 0, Vec::new(), 0)
+        };
         let pinned_shards =
             std::array::from_fn(|_| RwLock::new(HashMap::with_hasher(FastBuildHasher)));
 
@@ -7480,6 +7595,25 @@ impl V2StateAnchorCache {
         }
     }
 
+    /// Combines 4,096 depth-3 state anchors into the 16 depth-1 summaries (`0x0..=0xf`).
+    pub fn combine_level3_to_level1(level3: &[SubtreeSummary]) -> [SubtreeSummary; 16] {
+        debug_assert_eq!(level3.len(), 4096);
+        let l2: [SubtreeSummary; 256] = std::array::from_fn(|p2| {
+            let prefix = prefix_from_bucket_index(p2, 2);
+            let base = p2 * 16;
+            let children: &[SubtreeSummary; 16] =
+                level3[base..base + 16].try_into().expect("16 l3 children");
+            combine_children(prefix, children)
+        });
+        std::array::from_fn(|p1| {
+            let prefix = prefix_from_bucket_index(p1, 1);
+            let base = p1 * 16;
+            let children: &[SubtreeSummary; 16] =
+                l2[base..base + 16].try_into().expect("16 l2 children");
+            combine_children(prefix, children)
+        })
+    }
+
     /// Incrementally update this cache in-place after a checkpoint publishes `new_root`,
     /// rebubbling ONLY the modified `D = 3` buckets!
     pub fn apply_committed_updates(
@@ -7540,9 +7674,9 @@ impl V2StateAnchorCache {
     }
 }
 
-// ============================================================================
+// =====================================================================
 // On-Demand Yellow Paper Merkle Proof Generation & Independent Verification
-// ============================================================================
+// =====================================================================
 
 /// Error returned when verifying an Ethereum Yellow Paper MPT proof.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -8630,7 +8764,9 @@ mod tests {
     use super::*;
     use crate::cache::FastBuildHasher;
     use crate::page::PageRef;
-    use crate::{AccountHash, AccountState, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, U256, keccak256};
+    use crate::{
+        AccountHash, AccountState, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, U256, keccak256,
+    };
 
     /// Compare incremental upper levels with a full rebuild and with the older independent walk,
     /// over chains with deletions, empty deltas, repeated buckets and forks.
@@ -9735,19 +9871,20 @@ mod tests {
     #[test]
     fn milestone39_flattened_layered_root_matches_full_recomputation() {
         let mut base_l3 = vec![SubtreeSummary::Empty; 4096];
-        let make_acct = |tag: &str, nib0: u8, nib1: u8, nib2: u8, bal: u64| -> (NibblePath, AccountState) {
-            let mut raw = keccak256(tag.as_bytes()).0;
-            raw[0] = (nib0 << 4) | nib1;
-            raw[1] = (nib2 << 4) | (raw[1] & 0x0F);
-            let p = NibblePath::from_account(AccountHash(H256(raw)));
-            let st = AccountState {
-                nonce: bal,
-                balance: U256::from_u64(bal * 500),
-                storage_root: EMPTY_TRIE_HASH,
-                code_hash: EMPTY_KECCAK_HASH,
+        let make_acct =
+            |tag: &str, nib0: u8, nib1: u8, nib2: u8, bal: u64| -> (NibblePath, AccountState) {
+                let mut raw = keccak256(tag.as_bytes()).0;
+                raw[0] = (nib0 << 4) | nib1;
+                raw[1] = (nib2 << 4) | (raw[1] & 0x0F);
+                let p = NibblePath::from_account(AccountHash(H256(raw)));
+                let st = AccountState {
+                    nonce: bal,
+                    balance: U256::from_u64(bal * 500),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                };
+                (p, st)
             };
-            (p, st)
-        };
         let single = |p: NibblePath, st: AccountState| SubtreeSummary::SingleLeaf {
             key: CompactPath::from_mpt_path(p),
             value_rlp: SmallRlp::from_vec(st.encode_rlp()),
@@ -9858,7 +9995,8 @@ mod tests {
             }
             let actual = combine_auth_with_dirty_children(prefix, &auth, &compact, &dirty_updates);
             assert_eq!(
-                actual, expected,
+                actual,
+                expected,
                 "StorageBucketAuth mismatch at depth={depth}, base={}, muts={}",
                 base_sorted.len(),
                 muts.len()
@@ -9884,7 +10022,10 @@ mod tests {
         verify_case(
             p0,
             &base4,
-            &base4[1..].iter().map(|&(p, _)| (p, None)).collect::<Vec<_>>(),
+            &base4[1..]
+                .iter()
+                .map(|&(p, _)| (p, None))
+                .collect::<Vec<_>>(),
         );
 
         // 3. 1-slot collapse where surviving slot is DIRTY (delete 3, overwrite 1)
@@ -9902,10 +10043,22 @@ mod tests {
         // 4. All 4 base slots in ONE single nibble (shared deep extension) + add new nibble
         let p2 = &[0xa, 0xb][..];
         let single_nib_base = vec![
-            (mk_slot(p2, 0x5, &[0x9, 0x9, 0x9, 0x1], 10), U256::from_u64(10)),
-            (mk_slot(p2, 0x5, &[0x9, 0x9, 0x9, 0x2], 11), U256::from_u64(20)),
-            (mk_slot(p2, 0x5, &[0x9, 0x9, 0x9, 0x3], 12), U256::from_u64(30)),
-            (mk_slot(p2, 0x5, &[0x9, 0x9, 0x9, 0x4], 13), U256::from_u64(40)),
+            (
+                mk_slot(p2, 0x5, &[0x9, 0x9, 0x9, 0x1], 10),
+                U256::from_u64(10),
+            ),
+            (
+                mk_slot(p2, 0x5, &[0x9, 0x9, 0x9, 0x2], 11),
+                U256::from_u64(20),
+            ),
+            (
+                mk_slot(p2, 0x5, &[0x9, 0x9, 0x9, 0x3], 12),
+                U256::from_u64(30),
+            ),
+            (
+                mk_slot(p2, 0x5, &[0x9, 0x9, 0x9, 0x4], 13),
+                U256::from_u64(40),
+            ),
         ];
         // Add a slot in a different nibble (triggers clean nibble extension reuse!)
         verify_case(
@@ -10030,7 +10183,11 @@ mod tests {
             let mut idx = 0usize;
             while nibs.len() < 64 {
                 let byte = h.0[idx / 2];
-                let n = if idx.is_multiple_of(2) { byte >> 4 } else { byte & 0x0f };
+                let n = if idx.is_multiple_of(2) {
+                    byte >> 4
+                } else {
+                    byte & 0x0f
+                };
                 nibs.push(n);
                 idx += 1;
             }
@@ -10079,7 +10236,10 @@ mod tests {
                         expected_map.remove(&p);
                     }
                 }
-                dirty_nibs.entry(p.get(depth) as usize).or_default().push((p, v));
+                dirty_nibs
+                    .entry(p.get(depth) as usize)
+                    .or_default()
+                    .push((p, v));
             }
             let expected_vec: Vec<(NibblePath, AccountState)> = expected_map.into_iter().collect();
             let expected_summary = compute_summary_from_sorted_accounts(&expected_vec);
@@ -10109,7 +10269,8 @@ mod tests {
             let got_summary =
                 combine_state_auth_with_dirty_children(prefix, &auth, &compact, &dirty_updates);
             assert_eq!(
-                got_summary, expected_summary,
+                got_summary,
+                expected_summary,
                 "StateBucketAuth mismatch at depth={depth}, base={}, muts={}",
                 base.len(),
                 muts.len()
@@ -10217,6 +10378,81 @@ mod tests {
             }
             let muts: Vec<(NibblePath, Option<AccountState>)> = mut_map.into_iter().collect();
             verify_case(&pfx, &base, &muts);
+        }
+    }
+
+    #[test]
+    fn incremental_l2_l1_bubbling_matches_full_recompute_across_small_and_wide_deltas() {
+        let mk_summary = |seed: u64, bucket: usize| -> SubtreeSummary {
+            let mut key = [0u8; 32];
+            key[0] = ((bucket >> 4) & 0xff) as u8;
+            key[1] = (((bucket & 0x0f) << 4) | ((seed & 0x0f) as usize)) as u8;
+            key[24..32].copy_from_slice(&seed.to_be_bytes());
+            let st = AccountState {
+                nonce: seed,
+                balance: crate::key::U256::from_u64(seed * 1000),
+                storage_root: crate::key::EMPTY_TRIE_HASH,
+                code_hash: crate::key::keccak256(&[]),
+            };
+            SubtreeSummary::SingleLeaf {
+                key: CompactPath::from_h256(&H256(key)),
+                value_rlp: SmallRlp::from_vec(st.encode_rlp()),
+            }
+        };
+
+        let mut base_l3 = vec![SubtreeSummary::Empty; 4096];
+        for i in (0..4096).step_by(17) {
+            base_l3[i] = mk_summary(i as u64 + 1, i);
+        }
+        let cache = V2StateAnchorCache::from_level3(PageRef::new(0, 0), base_l3);
+        let mut base_ov: HashMap<usize, SubtreeSummary, crate::cache::FastBuildHasher> =
+            HashMap::with_hasher(crate::cache::FastBuildHasher);
+        let mut parent: Option<UpperLevels> = None;
+
+        let wide_delta: Vec<(usize, SubtreeSummary)> = (0..40)
+            .map(|i| {
+                let b = (i * 97) % 4096;
+                (b, mk_summary(5000 + i as u64, b))
+            })
+            .collect();
+        let steps: Vec<Vec<(usize, SubtreeSummary)>> = vec![
+            // Seed initial overrides (cold parent = None)
+            vec![
+                (0x012, mk_summary(10, 0x012)),
+                (0x789, mk_summary(11, 0x789)),
+            ],
+            // Small delta (<= 16 path) with overwrite + delete + duplicate bucket key (last-write-wins)
+            vec![
+                (0x012, mk_summary(20, 0x012)),
+                (0x012, mk_summary(21, 0x012)),
+                (0x789, SubtreeSummary::Empty),
+                (0x000, SubtreeSummary::Empty),
+            ],
+            // Empty delta reuse
+            vec![],
+            // Wide delta (> 16 HashMap path) spanning all 16 L1 groups
+            wide_delta,
+            // Follow-up single-bucket mutation touching one L1 group while other 15 carry prior overrides
+            vec![(0x013, mk_summary(999, 0x013))],
+        ];
+
+        for (step_idx, delta) in steps.into_iter().enumerate() {
+            let levels = |parent| {
+                cache.compute_upper_levels(
+                    || base_ov.iter().map(|(&bucket, summary)| (bucket, summary)),
+                    |bucket| base_ov.get(&bucket),
+                    &delta,
+                    parent,
+                )
+            };
+            let (exp, got) = (levels(None), levels(parent.take()));
+            assert_eq!(got.root, exp.root, "root mismatch at step {step_idx}");
+            assert_eq!(*got.level2, *exp.level2, "l2 mismatch at step {step_idx}");
+            assert_eq!(*got.level1, *exp.level1, "l1 mismatch at step {step_idx}");
+            for (b, s) in delta {
+                base_ov.insert(b, s);
+            }
+            parent = Some(got);
         }
     }
 

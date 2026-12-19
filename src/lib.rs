@@ -9,6 +9,7 @@ pub mod cache;
 pub mod code_slab;
 pub mod codec;
 pub mod db;
+pub(crate) mod delta_run;
 pub mod diff;
 pub mod ethrex_adapter;
 pub mod hot_subtree_cache;
@@ -42,18 +43,25 @@ pub use cache::{
     CacheStats, HotPageHintSnapshot, PageFramePool, PageFramePoolStats, S3FifoPageCache,
     UpperTreePinSnapshot,
 };
-pub use code_slab::{CodeScrubReport, CodeSlab, CodeSlabStats};
+pub use code_slab::{CodeScrubReport, CodeSlab, CodeSlabStats, VisitCodeSlabError};
 pub use codec::{AccountState, CodecError, NodeKind, NodeValue, StorageAnchorLoc};
 pub use db::{
-    AccountStorageDelta, At, Batch, BranchError, BranchLimits, BulkFlatAccount, Config, Database,
-    DbError, Durable, FlatBlockUpdate, MAX_HOT_PAGES_HINT_ENTRIES, MigrateReport, Mithril,
-    MithrilBlock, MithrilStats, PreparedProofsV2, PrewarmStats, ReadSnapshot, Result,
-    SaveHintsOutcome, ScrubRangeReport, ScrubReport, SimArenaLimits, SimChainError, SimChainStep,
-    SimStepRoots, SimulationMerkleArena, SnapshotReport, StateBranch,
-    V2BlockCommitSession, V2CommitReceipt, V2SessionPrefetchHandle, V2SessionTelemetry,
-    V6ShardedBulkSession, Visible, WarmBatchReport, WarmStats, default_hot_pages_path,
+    AccountStorageDelta, At, Batch, BranchError, BranchExecutor, BranchLimits, BulkFlatAccount,
+    CheckpointTimings, Config, Database, DbError, Durable, FlatBlockUpdate,
+    MAX_HOT_PAGES_HINT_ENTRIES, MigrateReport, Mithril, MithrilBlock, MithrilStats,
+    PreparedProofsV2, PrewarmStats, ReadSnapshot, Result, SaveHintsOutcome, ScrubRangeReport,
+    ScrubReport, SimArenaLimits, SimChainError, SimChainStep, SimStepRoots, SimulationMerkleArena,
+    SnapshotReport, StateBranch, StateBranchCursor, V2BlockCommitSession, V2CommitReceipt,
+    V2SessionPrefetchHandle, V2SessionTelemetry, V6ShardedBulkSession, Visible, WarmBatchReport,
+    WarmStats, default_hot_pages_path,
 };
-pub use diff::{DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key};
+pub use delta_run::{
+    MAX_MANIFEST_RUNS as MAX_DURABLE_DELTA_RUNS, cleanup_all_files as remove_delta_run_sidecars,
+    is_delta_sidecar_destination, is_owned_delta_sidecar_name,
+};
+pub use diff::{
+    DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key,
+};
 pub use ethrex_adapter::{
     AccountWithCode, Address, EthrexAccountUpdate, EthrexSessionPrefetchHandle, EthrexStateStore,
     EthrexStateView, EthrexTrieBatch, EthrexTrieDb, PreparedReadStats,
@@ -92,7 +100,7 @@ pub use page::{
     MAX_FORMAT_MAJOR, MAX_ROOT_SLOTS, PAGE_SIZE, PageError, PageId, PageKind, PageRef,
     ParsedBranch, ROOT_HEADER_LEN, ROOT_HEADER_LEN_V4, RootPage, SUPPORTED_FORMAT_MAJORS,
 };
-pub use ring::{BlockId, RingError};
+pub use ring::{BlockId, OverlayPressure, RingError};
 pub use row_cache::{HotRowCache, RowCacheStats};
 pub use storage_filter::{EmptySloadTracker, StorageFilterStats, StorageSlotFilter};
 pub use tree::{CompactionReport, MutationMetrics, TraversalStats, TreeError, TreeStats};

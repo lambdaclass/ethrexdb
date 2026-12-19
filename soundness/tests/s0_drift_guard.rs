@@ -22,15 +22,16 @@ use std::path::{Path, PathBuf};
 
 use ethrexdb_soundness::drift_guard_core::{
     M58_AUTO_SEAL_CFG, M58_MAIN_CFG, M58_RETIRE_CAP_CFG, check_active_unignored_test,
-    check_block_journal_protocol_anchors, check_checkpoint_two_barrier_and_taint,
-    check_code_slab_durability, check_code_slab_store_flush, check_internal_uncounted_reads,
-    check_m58_config_matches_cfg, check_m58_delta_prune_and_lookup,
-    check_m58_trace_projector_anchors, check_proof_anchor_guards, check_proof_row_order,
-    check_rebase_lidx_identity_guard, check_reorg_parent_linkage_and_rollback_floor,
-    check_soundness_tla_inventory, check_tla_basic_spec, check_tla_exact_def,
-    check_tla_exact_param_def, check_tla_fair_spec, check_tla_nontrivial_def,
-    check_tla_spec_parity, check_tla_vars_tuple_complete, check_upper_proof_cache,
-    find_unsafe_keyword_tokens, parse_cfg_all_constants, parse_cfg_clauses, sanitize_rust_code,
+    check_archive_primitives_protocol_anchors, check_block_journal_protocol_anchors,
+    check_checkpoint_two_barrier_and_taint, check_code_slab_durability,
+    check_code_slab_store_flush, check_internal_uncounted_reads, check_m58_config_matches_cfg,
+    check_m58_delta_prune_and_lookup, check_m58_trace_projector_anchors, check_proof_anchor_guards,
+    check_proof_row_order, check_rebase_lidx_identity_guard,
+    check_reorg_parent_linkage_and_rollback_floor, check_soundness_tla_inventory,
+    check_tla_basic_spec, check_tla_exact_def, check_tla_exact_param_def, check_tla_fair_spec,
+    check_tla_nontrivial_def, check_tla_spec_parity, check_tla_vars_tuple_complete,
+    check_upper_proof_cache, find_unsafe_keyword_tokens, parse_cfg_all_constants,
+    parse_cfg_clauses, sanitize_rust_code,
 };
 
 fn repo_root() -> PathBuf {
@@ -1089,6 +1090,9 @@ fn s0_production_protocol_anchors_lock() {
     let leaf_src = std::fs::read_to_string(root.join("src/leaf_dir.rs")).unwrap();
     let adapter_src = std::fs::read_to_string(root.join("src/ethrex_adapter.rs")).unwrap();
     let bj_src = std::fs::read_to_string(root.join("src/block_journal.rs")).unwrap();
+    let code_slab_src = std::fs::read_to_string(root.join("src/code_slab.rs")).unwrap();
+    let archive_tests_src =
+        std::fs::read_to_string(root.join("tests/archive_primitives.rs")).unwrap();
 
     check_checkpoint_two_barrier_and_taint(&db_src).unwrap();
     check_reorg_parent_linkage_and_rollback_floor(&db_src, &ring_src).unwrap();
@@ -1096,9 +1100,8 @@ fn s0_production_protocol_anchors_lock() {
     check_rebase_lidx_identity_guard(&ring_src).unwrap();
     check_internal_uncounted_reads(&db_src, &adapter_src).unwrap();
     check_block_journal_protocol_anchors(&bj_src, &adapter_src).unwrap();
-    let code_src = std::fs::read_to_string(root.join("src/code_slab.rs")).unwrap();
     let taint_src = std::fs::read_to_string(root.join("src/code_slab/taint.rs")).unwrap();
-    check_code_slab_durability(&code_src, &taint_src).unwrap();
+    check_code_slab_durability(&code_slab_src, &taint_src).unwrap();
     check_code_slab_store_flush(&adapter_src).unwrap();
     let proofs_src = std::fs::read_to_string(root.join("src/db/proofs.rs")).unwrap();
     let merkle_src = std::fs::read_to_string(root.join("src/merkle_v2.rs")).unwrap();
@@ -1106,6 +1109,25 @@ fn s0_production_protocol_anchors_lock() {
     let cache_src = std::fs::read_to_string(root.join("src/db/upper_cache.rs")).unwrap();
     check_upper_proof_cache(&db_src, &cache_src).unwrap();
     check_proof_row_order(&db_src, &merkle_src).unwrap();
+    check_archive_primitives_protocol_anchors(&db_src, &code_slab_src).unwrap();
+
+    for test_fn in [
+        "v6_prefix_scans_and_anchor_extraction_match_ground_truth_across_durable_overlays_and_wipes",
+        "code_slab_visit_all_streams_verified_bytecodes",
+        "code_slab_visit_all_rejects_corrupt_crc_hash_duplicate_and_truncation",
+        "v6_inline_storage_nested_split_routing_multi_overlay_and_non_v6_guard",
+        "v6_prefix_scans_exhaustive_lengths_and_sflt_lidx_equivalence",
+        "code_slab_visit_all_concurrent_append_reentrancy_and_stale_cidx",
+        "v6_merkle_anchors_reopen_cold_cache_and_routed_equivalence",
+    ] {
+        check_active_unignored_test(
+            &archive_tests_src,
+            test_fn,
+            &[],
+            "tests/archive_primitives.rs",
+        )
+        .unwrap();
+    }
 }
 
 #[test]

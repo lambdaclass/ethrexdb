@@ -8,9 +8,7 @@ use thiserror::Error;
 
 use crate::codec::{CodecError, FlatAccountRow, FlatStorageRow};
 use crate::keccak_simd::keccak256_batch;
-use crate::key::{
-    CompactPath, DbKey, H256, KeyError, KeyTag, MAX_NIBBLES, NibblePath, U256,
-};
+use crate::key::{CompactPath, DbKey, H256, KeyError, KeyTag, MAX_NIBBLES, NibblePath, U256};
 use crate::merkle_v2::{
     SPLIT16_CTAG_LOCAL_SINGLETON, SPLIT16_CTAG_STAGING_SINGLETON, SubtreeSummary,
     encode_leaf_rlp_from_packed_key, leaf_rlp_encoded_len,
@@ -54,9 +52,18 @@ pub const ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS: u32 = 1 << 0;
 /// header, followed by a contiguous fixed-stride sorted key-suffix array and compact value column
 /// (fixed-stride `0 B/entry` metadata or variable-stride `1 B/entry` + 32-entry `u16` checkpoints).
 pub const ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF: u32 = 1 << 1;
-/// All Format v6 `RootPage` `required_features` bits supported and emitted by this build.
+/// All baseline Format v6 `RootPage` `required_features` bits emitted on physical CoW checkpoints.
 pub const ROOT_FEATURES_V6_ALL: u32 =
     ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS | ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF;
+/// Format v6 `RootPage` `required_features` bit 2 indicating that durable folded delta-run
+/// sidecars (`.drun.manifest` + `.drun.<seq>.seg`) are authoritative above this `RootPage`.
+/// Older binaries reject this bit fail-closed with `PageError::UnsupportedFeatures`, and current
+/// openers fail closed if the matching `.drun.manifest` is missing or mismatched. Cleared on
+/// physical CoW materialization.
+pub const ROOT_FEATURE_V6_DELTA_RUNS_ACTIVE: u32 = 1 << 2;
+/// All Format v6 `RootPage` `required_features` bits accepted by this build.
+pub const ROOT_FEATURES_V6_SUPPORTED: u32 =
+    ROOT_FEATURES_V6_ALL | ROOT_FEATURE_V6_DELTA_RUNS_ACTIVE;
 /// Exhaustive canonical list of supported on-disk format major versions.
 pub const SUPPORTED_FORMAT_MAJORS: &[u16] = &[
     FORMAT_MAJOR,
@@ -312,7 +319,10 @@ pub enum PageError {
     #[error("invalid page kind: {0}")]
     InvalidKind(u8),
     #[error("unexpected page kind: expected {expected:?}, got {actual:?}")]
-    UnexpectedKind { expected: PageKind, actual: PageKind },
+    UnexpectedKind {
+        expected: PageKind,
+        actual: PageKind,
+    },
     #[error("invalid page shift: {0}")]
     InvalidPageShift(u8),
     #[error("invalid header length: {0}")]
@@ -336,7 +346,11 @@ pub enum PageError {
     #[error("page reference out of bounds: {page_ref:?} (next_id={next_id})")]
     PageRefOutOfBounds { page_ref: PageRef, next_id: PageId },
     #[error("invalid directory bounds: lo={lo}, hi={hi}, expected_lo={expected_lo}")]
-    InvalidDirectoryBounds { lo: u16, hi: u16, expected_lo: usize },
+    InvalidDirectoryBounds {
+        lo: u16,
+        hi: u16,
+        expected_lo: usize,
+    },
     #[error("invalid cell layout at slot {index}: offset={offset}, len={len}")]
     InvalidCellLayout { index: usize, offset: u16, len: u16 },
     #[error("keys not strictly increasing at slot {0}")]
@@ -426,11 +440,27 @@ impl RootPage {
     /// `FORMAT_MAJOR_V2` = v2 unified inline-Merkle, `FORMAT_MAJOR_V3` = v3 Paprika `FanOut` +
     /// compact `BranchV3`, `FORMAT_MAJOR_V4` = v4 dual-tree pure flat + pure compact Merkle).
     pub fn encode_with_major(&self, format_major: u16) -> Result<AlignedPage, PageError> {
+        self.encode_with_major_and_features(format_major, 0)
+    }
+
+    /// Encode with an explicit supported format major version and optional Format v6 extra
+    /// `required_features` bits (such as [`ROOT_FEATURE_V6_DELTA_RUNS_ACTIVE`]).
+    pub fn encode_with_major_and_features(
+        &self,
+        format_major: u16,
+        extra_features: u32,
+    ) -> Result<AlignedPage, PageError> {
         if !SUPPORTED_FORMAT_MAJORS.contains(&format_major) {
             return Err(PageError::UnsupportedVersion {
                 major: format_major,
                 minor: FORMAT_MINOR,
             });
+        }
+        if format_major < FORMAT_MAJOR_V6 && extra_features != 0 {
+            return Err(PageError::UnsupportedFeatures(extra_features));
+        }
+        if (extra_features & !ROOT_FEATURES_V6_SUPPORTED) != 0 {
+            return Err(PageError::UnsupportedFeatures(extra_features));
         }
         if self.next_id < 3 {
             return Err(PageError::InvalidNextId(self.next_id));
@@ -462,7 +492,7 @@ impl RootPage {
         // fail closed cleanly at open with `UnsupportedFeatures` rather than failing mid-read on
         // page-local singleton refs (`bit 0`) or columnar single-owner storage leaves (`bit 1`).
         let req_features: u32 = if format_major >= FORMAT_MAJOR_V6 {
-            ROOT_FEATURES_V6_ALL
+            ROOT_FEATURES_V6_ALL | extra_features
         } else {
             0
         };
@@ -495,6 +525,15 @@ impl RootPage {
         page: &AlignedPage,
         expected_slot: u64,
     ) -> Result<(Self, u16), PageError> {
+        Self::decode_with_major_and_features(page, expected_slot).map(|(r, m, _)| (r, m))
+    }
+
+    /// Decode and return `(RootPage, format_major, required_features)` supporting Format v1–v6
+    /// while rejecting unknown versions and unknown required feature bits.
+    pub fn decode_with_major_and_features(
+        page: &AlignedPage,
+        expected_slot: u64,
+    ) -> Result<(Self, u16, u32), PageError> {
         let b = &page.0;
         if &b[0..8] != ROOT_MAGIC {
             return Err(PageError::InvalidMagic);
@@ -520,7 +559,7 @@ impl RootPage {
         // looking like a corrupt fallback slot.
         let req_features = u32::from_le_bytes(b[20..24].try_into().unwrap());
         let supported_features = if major >= FORMAT_MAJOR_V6 {
-            ROOT_FEATURES_V6_ALL
+            ROOT_FEATURES_V6_SUPPORTED
         } else {
             0
         };
@@ -602,6 +641,7 @@ impl RootPage {
                 merkle_root,
             },
             major,
+            req_features,
         ))
     }
 }
@@ -1134,11 +1174,16 @@ impl ParsedBranch {
         };
         let tag = KeyTag::try_from(tag_byte).expect("validated cached branch tag");
         let suffix_bytes = suffix_nibbles.div_ceil(2);
-        let suffix =
-            NibblePath::from_packed_checked(&b[cell_offset..cell_offset + suffix_bytes], suffix_nibbles)
-                .expect("validated cached branch suffix");
+        let suffix = NibblePath::from_packed_checked(
+            &b[cell_offset..cell_offset + suffix_bytes],
+            suffix_nibbles,
+        )
+        .expect("validated cached branch suffix");
         DbKey {
-            path: self.prefix.concat(&suffix).expect("validated cached branch path"),
+            path: self
+                .prefix
+                .concat(&suffix)
+                .expect("validated cached branch path"),
             tag,
         }
     }
@@ -1452,6 +1497,17 @@ pub fn encode_data_v6_page(
     encode_data_page_with_flags(true, true, false, own_ref, entries)
 }
 
+/// Reusable worker-local scratch buffers for [`encode_data_v5_page_inner_with_scratch`] so
+/// checkpoint encoding workers avoid per-page `Vec` allocations across ~150k+ dirty pages.
+#[derive(Default)]
+pub(crate) struct EncodeDataV5Scratch {
+    /// Index into `entries` for each distinct multi-entry owner in the page's Owner Dictionary.
+    owner_entry_indices: Vec<usize>,
+    entry_owner_idx: Vec<Option<u8>>,
+    val_plans: Vec<(u8, usize, u16)>,
+    anchor_plans: Vec<AnchorLocalPlan>,
+}
+
 /// Internal `CowTx` / `bulk.rs` leaf encoder with explicit Format v5 / Format v6 columnar /
 /// internal staging flags. Public `encode_data_v5_page`, `encode_data_v6_page`, and
 /// `encode_data_page_for_format` strictly reject untrusted `ctag = 6` staging inputs!
@@ -1469,6 +1525,28 @@ pub(crate) fn encode_data_page_with_flags(
     }
 }
 
+/// Scratch-reusing variant of [`encode_data_page_with_flags`] for checkpoint encoding workers.
+pub(crate) fn encode_data_page_with_flags_scratch(
+    compact_v5: bool,
+    columnar_v6: bool,
+    allow_staging: bool,
+    own_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+    scratch: &mut EncodeDataV5Scratch,
+) -> Result<AlignedPage, PageError> {
+    if compact_v5 {
+        encode_data_v5_page_inner_with_scratch(
+            own_ref,
+            entries,
+            columnar_v6,
+            allow_staging,
+            scratch,
+        )
+    } else {
+        encode_data_page(own_ref, entries)
+    }
+}
+
 /// Internal `CowTx` encoder allowing verified internal staging `ctag = 6` (`HashedSingleLeaf`)
 /// references in co-located Format v6 `StateMerkleAnchor`s to convert directly to 35-byte
 /// `ctag = 5` refs without re-hashing. Public `encode_data_v5_page` / `encode_data_page_for_format`
@@ -1480,6 +1558,17 @@ pub(crate) fn encode_data_page_for_format_cow(
     entries: &[(DbKey, &[u8])],
 ) -> Result<AlignedPage, PageError> {
     encode_data_page_with_flags(compact_v5, columnar_v6, true, own_ref, entries)
+}
+
+/// Scratch-reusing variant of [`encode_data_page_for_format_cow`] for checkpoint encoding workers.
+pub(crate) fn encode_data_page_for_format_cow_scratch(
+    compact_v5: bool,
+    columnar_v6: bool,
+    own_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+    scratch: &mut EncodeDataV5Scratch,
+) -> Result<AlignedPage, PageError> {
+    encode_data_page_with_flags_scratch(compact_v5, columnar_v6, true, own_ref, entries, scratch)
 }
 
 /// Checked exact encoded byte size for a Format v6 leaf page (`columnar_v6 = true`).
@@ -1500,7 +1589,9 @@ where
         }
         prev = Some(k);
     }
-    Ok(encoded_data_page_bytes_with_flags(true, true, count, get_entry))
+    Ok(encoded_data_page_bytes_with_flags(
+        true, true, count, get_entry,
+    ))
 }
 
 /// Exact encoded byte size for a `DataPage` (`compact_v5 = false`) or Format v5 prefix-compressed
@@ -1538,9 +1629,7 @@ where
         // Header + 1-byte `owner_count = 0`.
         return ORDINARY_HEADER_LEN + 1;
     }
-    if columnar_v6
-        && let Some(plan) = columnar_storage_plan(count, &get_entry)
-    {
+    if columnar_v6 && let Some(plan) = columnar_storage_plan(count, &get_entry) {
         return plan.total_bytes;
     }
     let first = get_entry(0).0;
@@ -1580,8 +1669,7 @@ where
                 }
             }
             let run_len = j - i;
-            let use_dict =
-                run_len >= 2 && owner_count < 255 && last_dict_acct != Some(acct_bytes);
+            let use_dict = run_len >= 2 && owner_count < 255 && last_dict_acct != Some(acct_bytes);
             if use_dict {
                 owner_count += 1;
                 last_dict_acct = Some(acct_bytes);
@@ -1600,9 +1688,7 @@ where
         } else {
             let key_cell_bytes = (k.path.len() - prefix_len).div_ceil(2);
             let val_cell_bytes = if k.tag == KeyTag::StateMerkleAnchor {
-                if let Some(plan) =
-                    v5_plan_state_anchor_local_refs(i, k, v, count, &get_entry)
-                {
+                if let Some(plan) = v5_plan_state_anchor_local_refs(i, k, v, count, &get_entry) {
                     plan.encoded_len
                 } else {
                     v.len()
@@ -1675,7 +1761,10 @@ fn v5_encoded_value_meta(tag: KeyTag, val: &[u8]) -> (u8, usize) {
             if sgen == 1 {
                 (DATA_V5_FLAG_GEN_DEFAULT_1, val.len() - 8)
             } else {
-                (DATA_V5_FLAG_GEN_VARINT, varint_u64_len(sgen) + (val.len() - 8))
+                (
+                    DATA_V5_FLAG_GEN_VARINT,
+                    varint_u64_len(sgen) + (val.len() - 8),
+                )
             }
         }
         KeyTag::FlatStorage if (9..=40).contains(&val.len()) => {
@@ -1749,7 +1838,9 @@ fn cmp_dbkey_to_flat_account(k: &DbKey, acct_bytes: &[u8; 32]) -> Ordering {
             .then_with(|| (k.tag as u8).cmp(&(KeyTag::FlatAccount as u8)))
     } else if k_len > 64 {
         // 64..=128 nibbles: compare first 32 bytes; if equal, `k_len > 64` is Greater!
-        k_bytes[..32].cmp(acct_bytes.as_slice()).then(Ordering::Greater)
+        k_bytes[..32]
+            .cmp(acct_bytes.as_slice())
+            .then(Ordering::Greater)
     } else {
         // `< 64` nibbles (e.g. StateMerkleAnchor): compare common `k_len` nibbles; if equal, Less!
         cmp_packed_nibbles_common(k_bytes, acct_bytes, k_len).then(Ordering::Less)
@@ -1824,11 +1915,8 @@ fn validate_split16_v5_wire_input(
     // branches, or `branch_path > anchor_path` for single-child extensions).
     let alen = anchor_path.len();
     if branch_path.len() < alen
-        || cmp_packed_nibbles_common(
-            branch_path.packed_bytes(),
-            anchor_path.packed_bytes(),
-            alen,
-        ) != Ordering::Equal
+        || cmp_packed_nibbles_common(branch_path.packed_bytes(), anchor_path.packed_bytes(), alen)
+            != Ordering::Equal
     {
         return false;
     }
@@ -1898,11 +1986,7 @@ fn validate_split16_v5_wire_input(
 /// depth invariants against `(parent_branch_path, nib)`, and strictly rejects nested `4 | 5` or
 /// unknown/truncated/trailing bytes with ZERO heap allocations.
 #[inline]
-fn validate_compact_child_wire(
-    child: &[u8],
-    parent_branch_path: &CompactPath,
-    nib: u8,
-) -> bool {
+fn validate_compact_child_wire(child: &[u8], parent_branch_path: &CompactPath, nib: u8) -> bool {
     let parent_len = parent_branch_path.len();
     if parent_len >= 64 {
         return false;
@@ -1978,7 +2062,11 @@ fn packed_prefix_matches_child_prefix(
 }
 
 #[inline]
-fn packed_key_matches_child_prefix(key_bytes: &[u8; 32], branch_path: &CompactPath, nib: u8) -> bool {
+fn packed_key_matches_child_prefix(
+    key_bytes: &[u8; 32],
+    branch_path: &CompactPath,
+    nib: u8,
+) -> bool {
     let plen = branch_path.len();
     let full_bytes = plen / 2;
     let bp = branch_path.packed_bytes();
@@ -2140,8 +2228,11 @@ where
     // Exact structural agreement with `validate_v5_local_ref_anchor`: `branch_path` MUST equal
     // `anchor_key.path` so child nibbles are unambiguously indexed at `anchor_key.path.len()`.
     if plen != anchor_key.path.len()
-        || cmp_packed_nibbles_common(branch_path.packed_bytes(), anchor_key.path.packed_bytes(), plen)
-            != Ordering::Equal
+        || cmp_packed_nibbles_common(
+            branch_path.packed_bytes(),
+            anchor_key.path.packed_bytes(),
+            plen,
+        ) != Ordering::Equal
     {
         return None;
     }
@@ -2196,10 +2287,7 @@ where
                     return None;
                 }
                 let mut compressed = false;
-                if child_slice.len() >= 35
-                    && child_slice[0] == 1
-                    && clen + 3 > 35
-                {
+                if child_slice.len() >= 35 && child_slice[0] == 1 && clen + 3 > 35 {
                     let rlp_len = u16::from_le_bytes([child_slice[33], child_slice[34]]) as usize;
                     if 35 + rlp_len == child_slice.len()
                         && leaf_rlp_encoded_len(child_depth, rlp_len) >= 32
@@ -2989,6 +3077,23 @@ fn encode_data_v5_page_inner(
     columnar_v6: bool,
     allow_staging: bool,
 ) -> Result<AlignedPage, PageError> {
+    let mut scratch = EncodeDataV5Scratch::default();
+    encode_data_v5_page_inner_with_scratch(
+        own_ref,
+        entries,
+        columnar_v6,
+        allow_staging,
+        &mut scratch,
+    )
+}
+
+fn encode_data_v5_page_inner_with_scratch(
+    own_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+    columnar_v6: bool,
+    allow_staging: bool,
+    scratch: &mut EncodeDataV5Scratch,
+) -> Result<AlignedPage, PageError> {
     if own_ref.id < 2 {
         return Err(PageError::InvalidPageRef(own_ref));
     }
@@ -3021,8 +3126,14 @@ fn encode_data_v5_page_inner(
     } else {
         0
     };
-    let mut owners: Vec<NibblePath> = Vec::new();
-    let mut entry_owner_idx: Vec<Option<u8>> = vec![None; n];
+    scratch.owner_entry_indices.clear();
+    scratch.entry_owner_idx.clear();
+    scratch.entry_owner_idx.resize(n, None);
+    scratch.val_plans.clear();
+    scratch
+        .val_plans
+        .reserve(n.saturating_sub(scratch.val_plans.capacity()));
+    scratch.anchor_plans.clear();
     if can_use_dict {
         let mut last_dict_acct: Option<[u8; 32]> = None;
         let mut i = 0usize;
@@ -3041,11 +3152,14 @@ fn encode_data_v5_page_inner(
                         break;
                     }
                 }
-                if j - i >= 2 && owners.len() < 255 && last_dict_acct != Some(acct_bytes) {
-                    let oidx = owners.len() as u8;
-                    owners.push(k.path.slice(prefix_len, 64));
+                if j - i >= 2
+                    && scratch.owner_entry_indices.len() < 255
+                    && last_dict_acct != Some(acct_bytes)
+                {
+                    let oidx = scratch.owner_entry_indices.len() as u8;
+                    scratch.owner_entry_indices.push(i);
                     last_dict_acct = Some(acct_bytes);
-                    for slot in &mut entry_owner_idx[i..j] {
+                    for slot in &mut scratch.entry_owner_idx[i..j] {
                         *slot = Some(oidx);
                     }
                 }
@@ -3057,18 +3171,16 @@ fn encode_data_v5_page_inner(
     }
 
     let owner_dict_start = prefix_end + 1;
-    let dir_start = owner_dict_start + owners.len() * owner_suffix_bytes;
+    let dir_start = owner_dict_start + scratch.owner_entry_indices.len() * owner_suffix_bytes;
     let lo = dir_start + n * DATA_V5_SLOT_BYTES;
 
     let mut total_cells = 0usize;
     // Compact per-entry plan (`16 B`/entry vs `560 B`/entry inline `Option<AnchorLocalPlan>`):
     // `plan_idx == u16::MAX` means no local-ref plan; `anchor_plans` stays empty (0 B alloc!) on
     // pure flat pages and holds only 1–2 entries on co-located state pages.
-    let mut val_plans: Vec<(u8, usize, u16)> = Vec::with_capacity(n);
-    let mut anchor_plans: Vec<AnchorLocalPlan> = Vec::new();
     let get_entry = |idx: usize| entries[idx];
     for (idx, (k, v)) in entries.iter().enumerate() {
-        let key_cell_bytes = if entry_owner_idx[idx].is_some() {
+        let key_cell_bytes = if scratch.entry_owner_idx[idx].is_some() {
             if k.tag == KeyTag::FlatAccount { 0 } else { 32 }
         } else {
             (k.path.len() - prefix_len).div_ceil(2)
@@ -3093,9 +3205,11 @@ fn encode_data_v5_page_inner(
                 }
                 if plan.any_local {
                     let vlen = plan.encoded_len;
-                    let plan_idx = anchor_plans.len() as u16;
-                    anchor_plans.push(plan);
-                    val_plans.push((DATA_V5_FLAG_ANCHOR_LOCAL_REFS, vlen, plan_idx));
+                    let plan_idx = scratch.anchor_plans.len() as u16;
+                    scratch.anchor_plans.push(plan);
+                    scratch
+                        .val_plans
+                        .push((DATA_V5_FLAG_ANCHOR_LOCAL_REFS, vlen, plan_idx));
                     total_cells += key_cell_bytes + vlen;
                     continue;
                 }
@@ -3107,11 +3221,11 @@ fn encode_data_v5_page_inner(
                     len: v.len().min(u16::MAX as usize) as u16,
                 });
             }
-            val_plans.push((0u8, v.len(), u16::MAX));
+            scratch.val_plans.push((0u8, v.len(), u16::MAX));
             total_cells += key_cell_bytes + v.len();
         } else {
             let (vflags, vlen) = v5_encoded_value_meta(k.tag, v);
-            val_plans.push((vflags, vlen, u16::MAX));
+            scratch.val_plans.push((vflags, vlen, u16::MAX));
             total_cells += key_cell_bytes + vlen;
         }
     }
@@ -3124,15 +3238,22 @@ fn encode_data_v5_page_inner(
     let mut page = AlignedPage::zeroed();
     let b = &mut page.0;
     b[ORDINARY_HEADER_LEN..prefix_end].copy_from_slice(prefix_bytes);
-    b[prefix_end] = owners.len() as u8;
-    for (oidx, ow) in owners.iter().enumerate() {
+    b[prefix_end] = scratch.owner_entry_indices.len() as u8;
+    for (oidx, &entry_idx) in scratch.owner_entry_indices.iter().enumerate() {
         let dst_off = owner_dict_start + oidx * owner_suffix_bytes;
-        b[dst_off..dst_off + owner_suffix_bytes].copy_from_slice(ow.packed_bytes());
+        entries[entry_idx].0.path.write_packed_slice(
+            prefix_len,
+            64,
+            &mut b[dst_off..dst_off + owner_suffix_bytes],
+        );
     }
 
     let mut cursor = PAGE_SIZE;
-    for (i, ((k, v), (vflags, vlen, plan_idx))) in entries.iter().zip(val_plans).enumerate() {
-        let (aux_byte, owner_flag, key_cell_bytes) = if let Some(oidx) = entry_owner_idx[i] {
+    for (i, ((k, v), &(vflags, vlen, plan_idx))) in
+        entries.iter().zip(scratch.val_plans.iter()).enumerate()
+    {
+        let (aux_byte, owner_flag, key_cell_bytes) = if let Some(oidx) = scratch.entry_owner_idx[i]
+        {
             let kbytes = if k.tag == KeyTag::FlatAccount { 0 } else { 32 };
             (oidx, DATA_V5_FLAG_OWNER_DICT, kbytes)
         } else {
@@ -3153,13 +3274,16 @@ fn encode_data_v5_page_inner(
                 b[cursor..cursor + 32].copy_from_slice(&k.path.packed_bytes()[32..64]);
             }
         } else if key_cell_bytes > 0 {
-            let suffix = k.path.slice(prefix_len, k.path.len());
-            b[cursor..cursor + key_cell_bytes].copy_from_slice(suffix.packed_bytes());
+            k.path.write_packed_slice(
+                prefix_len,
+                k.path.len(),
+                &mut b[cursor..cursor + key_cell_bytes],
+            );
         }
         if plan_idx != u16::MAX {
             encode_v5_state_anchor_with_plan(
                 v,
-                &anchor_plans[plan_idx as usize],
+                &scratch.anchor_plans[plan_idx as usize],
                 entries,
                 &mut b[cursor + key_cell_bytes..cursor + cell_len],
             );
@@ -4772,7 +4896,8 @@ impl<'a> KvPageView<'a> {
         let prefix_len = header.prefix_nibbles as usize;
         let prefix_bytes_len = prefix_len.div_ceil(2);
         let prefix_end = ORDINARY_HEADER_LEN + prefix_bytes_len;
-        let prefix = NibblePath::from_packed_checked(&page.0[ORDINARY_HEADER_LEN..prefix_end], prefix_len)?;
+        let prefix =
+            NibblePath::from_packed_checked(&page.0[ORDINARY_HEADER_LEN..prefix_end], prefix_len)?;
         if header.kind == PageKind::DataV5 {
             let owner_count = page.0[prefix_end];
             if owner_count == DATA_V5_OWNER_COUNT_COLUMNAR && prefix_len > 60 {
@@ -5180,7 +5305,8 @@ impl<'a> KvPageView<'a> {
         let prefix_end = ORDINARY_HEADER_LEN + prefix_bytes_len;
 
         let b = &page.0;
-        let prefix = NibblePath::from_packed_checked(&b[ORDINARY_HEADER_LEN..prefix_end], prefix_len)?;
+        let prefix =
+            NibblePath::from_packed_checked(&b[ORDINARY_HEADER_LEN..prefix_end], prefix_len)?;
 
         let (dir_start, owner_count, owner_dict_start, owner_suffix_bytes) = if is_data_v5 {
             if prefix_end >= PAGE_SIZE {
@@ -5456,7 +5582,8 @@ impl<'a> KvPageView<'a> {
         let p_bytes = (self.header.prefix_nibbles as usize) >> 1;
         let k_off = col.keys_start as usize + idx * (col.key_stride as usize);
         let mut full_bytes = [0u8; 64];
-        full_bytes[..p_bytes].copy_from_slice(&b[ORDINARY_HEADER_LEN..ORDINARY_HEADER_LEN + p_bytes]);
+        full_bytes[..p_bytes]
+            .copy_from_slice(&b[ORDINARY_HEADER_LEN..ORDINARY_HEADER_LEN + p_bytes]);
         full_bytes[p_bytes..64].copy_from_slice(&b[k_off..k_off + col.key_stride as usize]);
         DbKey {
             path: NibblePath::from_bytes_64(full_bytes),
@@ -5537,9 +5664,11 @@ impl<'a> KvPageView<'a> {
         let (cell_offset, cell_bytes, suffix_nibbles, tag_byte) = self.slot_raw(idx);
         let tag = KeyTag::try_from(tag_byte).unwrap();
         let suffix_bytes = suffix_nibbles.div_ceil(2);
-        let suffix =
-            NibblePath::from_packed_checked(&b[cell_offset..cell_offset + suffix_bytes], suffix_nibbles)
-                .unwrap();
+        let suffix = NibblePath::from_packed_checked(
+            &b[cell_offset..cell_offset + suffix_bytes],
+            suffix_nibbles,
+        )
+        .unwrap();
         let path = self.prefix.concat(&suffix).unwrap();
         let value = &b[cell_offset + suffix_bytes..cell_offset + cell_bytes];
         (DbKey { path, tag }, value)
@@ -5943,9 +6072,8 @@ impl<'a> KvPageView<'a> {
                     let stored_h: [u8; 32] = raw[pos + 3..pos + 35].try_into().unwrap();
                     pos += 35;
                     let target_key = self.key_at(slot_idx);
-                    let key_bytes: [u8; 32] = target_key.path.packed_bytes()[..32]
-                        .try_into()
-                        .unwrap();
+                    let key_bytes: [u8; 32] =
+                        target_key.path.packed_bytes()[..32].try_into().unwrap();
                     let mut rlp_buf = [0u8; 112];
                     let rlp_len = self
                         .with_value_at(slot_idx, |v| {
@@ -6016,8 +6144,7 @@ impl<'a> KvPageView<'a> {
         let n = self.len();
         for i in 0..n {
             let (cell_offset, cell_bytes, aux_byte, meta) = self.slot_v5_raw(i);
-            let has_gen_flag =
-                (meta & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) != 0;
+            let has_gen_flag = (meta & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) != 0;
             if has_gen_flag || (meta & DATA_V5_FLAG_ANCHOR_LOCAL_REFS) == 0 {
                 continue;
             }
@@ -6045,8 +6172,7 @@ impl<'a> KvPageView<'a> {
         if self.header.kind == PageKind::DataV5 && self.columnar.is_none() {
             let b = &self.page.0;
             let (cell_offset, cell_bytes, aux_byte, meta) = self.slot_v5_raw(idx);
-            let has_gen_flag =
-                (meta & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) != 0;
+            let has_gen_flag = (meta & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) != 0;
             if !has_gen_flag && (meta & DATA_V5_FLAG_ANCHOR_LOCAL_REFS) != 0 {
                 let key_cell_bytes = (aux_byte as usize).div_ceil(2);
                 let raw_val = &b[cell_offset + key_cell_bytes..cell_offset + cell_bytes];
@@ -6585,7 +6711,13 @@ impl<'a> KvPageView<'a> {
     /// Contiguous fixed-stride binary search on a Format v6 Columnar Single-Owner Storage Leaf
     /// over `[start, n)` for `lower_bound` (`is_upper = false`) or `upper_bound_from` (`is_upper = true`).
     #[inline]
-    fn col_bound_from(&self, col: ColumnarMeta, start: usize, target: &DbKey, is_upper: bool) -> usize {
+    fn col_bound_from(
+        &self,
+        col: ColumnarMeta,
+        start: usize,
+        target: &DbKey,
+        is_upper: bool,
+    ) -> usize {
         let n = self.header.entry_count as usize;
         let start = start.min(n);
         if start >= n {
@@ -7083,8 +7215,7 @@ impl<'a> KvPageView<'a> {
                         let body_len = (m & 0x3f) as usize;
                         let tz = b[v_off] as usize;
                         let total = body_len + tz;
-                        u[32 - total..32 - tz]
-                            .copy_from_slice(&b[v_off + 1..v_off + 1 + body_len]);
+                        u[32 - total..32 - tz].copy_from_slice(&b[v_off + 1..v_off + 1 + body_len]);
                         v_off += 1 + body_len;
                     }
                     slot_bytes[slot_p_bytes..].copy_from_slice(&b[k_off..k_off + stride]);
@@ -7274,7 +7405,9 @@ impl<'a> KvPageView<'a> {
         for idx in 0..n {
             let (cell_offset, cell_bytes, suffix_nibbles, _) = self.slot_raw(idx);
             let suffix_bytes = suffix_nibbles.div_ceil(2);
-            fast_keys.push(pack_first_u64_be(&b[cell_offset..cell_offset + suffix_bytes]));
+            fast_keys.push(pack_first_u64_be(
+                &b[cell_offset..cell_offset + suffix_bytes],
+            ));
             let raw_ref = &b[cell_offset + suffix_bytes..cell_offset + cell_bytes];
             children.push(if compact_v3 {
                 PageRef::decode_48(raw_ref)
@@ -7363,8 +7496,7 @@ impl<'a> KvPageView<'a> {
         let mut any_staged = false;
         for i in 0..n {
             let (cell_offset, cell_bytes, aux_byte, meta) = self.slot_v5_raw(i);
-            let has_gen_flag =
-                (meta & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) != 0;
+            let has_gen_flag = (meta & (DATA_V5_FLAG_GEN_DEFAULT_1 | DATA_V5_FLAG_GEN_VARINT)) != 0;
             if !has_gen_flag && (meta & DATA_V5_FLAG_ANCHOR_LOCAL_REFS) != 0 {
                 let key_cell_bytes = (aux_byte as usize).div_ceil(2);
                 let raw_val = &b[cell_offset + key_cell_bytes..cell_offset + cell_bytes];
@@ -7389,7 +7521,8 @@ impl<'a> KvPageView<'a> {
             let ks = col.keys_start as usize;
             let sgen_bytes = col.storage_gen.to_le_bytes();
             let mut key_buf = [0u8; 64];
-            key_buf[..p_bytes].copy_from_slice(&b[ORDINARY_HEADER_LEN..ORDINARY_HEADER_LEN + p_bytes]);
+            key_buf[..p_bytes]
+                .copy_from_slice(&b[ORDINARY_HEADER_LEN..ORDINARY_HEADER_LEN + p_bytes]);
             let mut out = Vec::with_capacity(n);
             let mut v_pos = self.header.hi as usize;
             if col.val_stride > 0 {
@@ -7935,7 +8068,9 @@ pub(crate) fn crc32c_sw(data: &[u8]) -> u32 {
 mod local_singleton_unit_tests {
     use super::*;
     use crate::codec::{AccountState, FlatAccountRow, StorageAnchorLoc};
-    use crate::key::{AccountHash, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, NibblePath, U256, keccak256};
+    use crate::key::{
+        AccountHash, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, NibblePath, U256, keccak256,
+    };
     use crate::merkle_v2::{SubtreeSummary, combine_children};
 
     #[test]
@@ -7983,7 +8118,9 @@ mod local_singleton_unit_tests {
         let page = encode_data_v5_page(pref, &refs).unwrap();
         let view = KvPageView::decode(&page, Some(pref), None, Some(100)).unwrap();
 
-        let (fast_sum, local_slots) = view.decode_state_anchor_at(0).expect("verified fast decode");
+        let (fast_sum, local_slots) = view
+            .decode_state_anchor_at(0)
+            .expect("verified fast decode");
         let ch = fast_sum.inline_children().expect("SplitBranch16");
         for nib in 0..10usize {
             assert!(matches!(
@@ -8055,6 +8192,138 @@ mod local_singleton_unit_tests {
             "decode_state_anchor_at MUST fail closed on CRC-valid corrupted singleton leaf_hash!"
         );
         let _ = cell_off;
+    }
+
+    #[test]
+    fn encode_data_v5_scratch_reuse_matches_fresh_across_dict_columnar_and_errors() {
+        use crate::codec::{FlatAccountRow, FlatStorageRow, StorageAnchorLoc};
+        use crate::key::{AccountHash, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, SlotHash, U256};
+
+        let pref = PageRef::new(77, 3);
+        let mut scratch = EncodeDataV5Scratch::default();
+
+        // 1. Dictionary-format mixed account + storage page (odd and even prefix lengths).
+        let mut acct_a = [0x12u8; 32];
+        acct_a[31] = 0x01;
+        let mut acct_b = [0x12u8; 32];
+        acct_b[31] = 0x02;
+        let a_hash = AccountHash(H256(acct_a));
+        let b_hash = AccountHash(H256(acct_b));
+        let acct_row = FlatAccountRow {
+            storage_generation: 5,
+            account: AccountState {
+                nonce: 7,
+                balance: U256::from_u64(1_000_000),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            },
+        }
+        .encode_v6(StorageAnchorLoc::Inline);
+        let slot_val = FlatStorageRow {
+            storage_generation: 5,
+            value: U256::from_u64(0xdead_beef),
+        }
+        .encode()
+        .unwrap();
+        let mut dict_entries = vec![
+            (DbKey::flat_account(a_hash), acct_row.clone()),
+            (
+                DbKey::flat_storage(a_hash, SlotHash(H256([0x01; 32]))),
+                slot_val.clone(),
+            ),
+            (
+                DbKey::flat_storage(a_hash, SlotHash(H256([0x02; 32]))),
+                slot_val.clone(),
+            ),
+            (DbKey::flat_account(b_hash), acct_row.clone()),
+            (
+                DbKey::flat_storage(b_hash, SlotHash(H256([0x03; 32]))),
+                slot_val.clone(),
+            ),
+        ];
+        dict_entries.sort_by_key(|(k, _)| *k);
+        let dict_refs: Vec<(DbKey, &[u8])> = dict_entries
+            .iter()
+            .map(|(k, v)| (*k, v.as_slice()))
+            .collect();
+
+        // 2. Columnar single-owner uniform-generation storage page.
+        let mut col_entries = Vec::new();
+        for i in 0u8..12 {
+            let mut sh = [0u8; 32];
+            sh[0] = i;
+            sh[31] = i.wrapping_mul(3).wrapping_add(1);
+            col_entries.push((
+                DbKey::flat_storage(a_hash, SlotHash(H256(sh))),
+                FlatStorageRow {
+                    storage_generation: 1,
+                    value: U256::from_u64(u64::from(i) + 100),
+                }
+                .encode()
+                .unwrap(),
+            ));
+        }
+        col_entries.sort_by_key(|(k, _)| *k);
+        let col_refs: Vec<(DbKey, &[u8])> = col_entries
+            .iter()
+            .map(|(k, v)| (*k, v.as_slice()))
+            .collect();
+
+        // 3. Odd common-prefix page with single-entry owners (no owner dict).
+        let mut odd_entries = Vec::new();
+        for i in 0u8..4 {
+            let mut ah = [0xABu8; 32];
+            ah[1] = 0x50 | i;
+            odd_entries.push((DbKey::flat_account(AccountHash(H256(ah))), acct_row.clone()));
+        }
+        odd_entries.sort_by_key(|(k, _)| *k);
+        let odd_refs: Vec<(DbKey, &[u8])> = odd_entries
+            .iter()
+            .map(|(k, v)| (*k, v.as_slice()))
+            .collect();
+
+        // 4. Overflow case followed by valid reuse must leave no stale state.
+        let mut overflow_entries = Vec::new();
+        for i in 0u16..200 {
+            let mut sh = [0u8; 32];
+            sh[0] = (i >> 8) as u8;
+            sh[1] = (i & 0xff) as u8;
+            overflow_entries.push((
+                DbKey::flat_storage(b_hash, SlotHash(H256(sh))),
+                vec![0xCCu8; 40],
+            ));
+        }
+        overflow_entries.sort_by_key(|(k, _)| *k);
+        let overflow_refs: Vec<(DbKey, &[u8])> = overflow_entries
+            .iter()
+            .map(|(k, v)| (*k, v.as_slice()))
+            .collect();
+
+        for (case_idx, refs) in [
+            (0, dict_refs.as_slice()),
+            (1, col_refs.as_slice()),
+            (2, odd_refs.as_slice()),
+            (3, dict_refs.as_slice()),
+        ] {
+            let fresh = encode_data_v5_page_inner(pref, refs, true, false).unwrap();
+            let reused =
+                encode_data_v5_page_inner_with_scratch(pref, refs, true, false, &mut scratch)
+                    .unwrap();
+            assert_eq!(fresh.0, reused.0, "scratch mismatch on case {case_idx}");
+        }
+
+        // Trigger overflow error with shared scratch, then verify subsequent encodes stay byte-identical.
+        let err_fresh = encode_data_v5_page_inner(pref, &overflow_refs, true, false);
+        let err_reused =
+            encode_data_v5_page_inner_with_scratch(pref, &overflow_refs, true, false, &mut scratch);
+        assert!(matches!(err_fresh, Err(PageError::PageOverflow { .. })));
+        assert_eq!(err_fresh.unwrap_err(), err_reused.unwrap_err());
+
+        let after_err_fresh = encode_data_v5_page_inner(pref, &odd_refs, true, false).unwrap();
+        let after_err_reused =
+            encode_data_v5_page_inner_with_scratch(pref, &odd_refs, true, false, &mut scratch)
+                .unwrap();
+        assert_eq!(after_err_fresh.0, after_err_reused.0);
     }
 
     fn resign_ordinary_page(page: &mut AlignedPage) {

@@ -88,21 +88,28 @@ fn main() -> ExitCode {
         }
     };
 
-    let file_bytes = match store.len_bytes() {
-        Ok(n) => n,
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .async_checkpoint(false);
+    let db = match Database::open(Arc::clone(&store), cfg) {
+        Ok(db) => db,
         Err(e) => {
-            eprintln!("VERIFY FAILED (len_bytes): {e}");
+            eprintln!("VERIFY FAILED (Database::open): {e}");
             return ExitCode::FAILURE;
         }
     };
 
-    let cfg = Config::default()
-        .cache_bytes(16 * 1024 * 1024)
-        .async_checkpoint(false);
-    let db = match Database::open(store, cfg) {
-        Ok(db) => db,
+    if db.durable_delta_run_count() > 0
+        && let Err(e) = db.flush_durable_delta_runs()
+    {
+        eprintln!("VERIFY FAILED (flush_durable_delta_runs): {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let file_bytes = match store.len_bytes() {
+        Ok(n) => n,
         Err(e) => {
-            eprintln!("VERIFY FAILED (Database::open): {e}");
+            eprintln!("VERIFY FAILED (len_bytes): {e}");
             return ExitCode::FAILURE;
         }
     };

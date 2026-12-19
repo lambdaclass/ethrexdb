@@ -941,6 +941,21 @@ fn a_record_embedded_in_torn_bytecode_does_not_block_recovery() {
     }
 }
 
+/// Zeros that were never written still hash to all-zero bytecode, so a torn append can lose only
+/// its checksum. Without a watermark the same bytes can be bit-rot in a synced record.
+#[test]
+fn a_torn_record_that_only_lost_its_checksum_does_not_block_recovery() {
+    let zeros = [0u8; 5_000];
+    let mut tail = encoded(&zeros);
+    tail[36..].fill(0);
+    assert_tail_is_cut_only_past_a_watermark(
+        "checksum",
+        &tail,
+        &[keccak256(&zeros)],
+        "corrupt CodeSlab CRC32C on Keccak-verified record",
+    );
+}
+
 /// An interrupted `bulk_load` can leave more behind than the search for later records covers.
 #[test]
 fn a_large_torn_tail_does_not_block_recovery() {

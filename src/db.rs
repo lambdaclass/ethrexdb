@@ -20,7 +20,7 @@ mod storage_plan;
 mod upper_cache;
 use upper_cache::UpperProofCache;
 mod verify;
-pub use branch::{BranchError, BranchLimits, StateBranch};
+pub use branch::{BranchError, BranchExecutor, BranchLimits, StateBranch, StateBranchCursor};
 pub use sim_arena::{
     SimArenaLimits, SimChainError, SimChainStep, SimStepRoots, SimulationMerkleArena,
 };
@@ -96,15 +96,15 @@ use crate::page::{
     PageId, PageKind, PageRef, RootPage, fanout_bucket_for_key, page_kind_fast,
 };
 use crate::ring::{
-    BlockId, CommitOverlay, DiskVersion, OverlayBloom, OverlayHit, Published, ReorgRing, RingError,
-    estimate_state_anchor_map_bytes, estimate_storage_anchor_map_bytes, exceeds_budget,
-    fold_overlays_for_checkpoint, fold_overlays_for_checkpoint_v6,
-    lookup_account_anchor_loc_in_overlays, lookup_account_in_overlays,
-    lookup_state_anchor_colocated_in_overlays_with_bloom,
-    lookup_state_anchor_in_overlays_with_bloom_ref, lookup_state_node_in_overlays,
-    lookup_storage_anchor_colocated_in_overlays_with_bloom,
-    lookup_storage_anchor_in_overlays_with_bloom_ref, lookup_storage_node_in_overlays,
-    lookup_storage_slot_in_overlays,
+    BlockId, CheckpointDeltaV6, CommitOverlay, DiskVersion, OverlayBloom, OverlayHit, Published,
+    ReadLayers, ReclaimBatch, ReorgRing, RingError, SealedPrefix, estimate_state_anchor_map_bytes,
+    estimate_storage_anchor_map_bytes, exceeds_budget, fold_checkpoint_delta_v6,
+    fold_overlays_for_checkpoint, lookup_account_anchor_loc_in_layers, lookup_account_in_layers,
+    lookup_state_anchor_colocated_in_layers_with_bloom,
+    lookup_state_anchor_in_layers_with_bloom_ref, lookup_state_node_in_layers,
+    lookup_storage_anchor_colocated_in_layers_with_bloom,
+    lookup_storage_anchor_in_layers_with_bloom_ref, lookup_storage_node_in_layers,
+    lookup_storage_slot_in_layers,
 };
 use crate::row_cache::{HotRowCache, RowCacheStats};
 use crate::storage_filter::{
@@ -594,6 +594,13 @@ pub struct Config {
     /// - `Some(0)`: disables exec-phase worker throttling completely (`cap = num_workers`).
     /// - `Some(n)`: fixes the exec-phase worker cap to `n.clamp(1, num_workers)`.
     pub exec_spec_worker_cap: Option<usize>,
+    /// Maximum number of durable folded delta-run segments (`.drun.<seq>.seg`) accumulated on disk
+    /// between full physical CoW B+tree materializations during historical FullSync (`0` = disabled,
+    /// materializing every checkpoint directly into `ethrexdb.dat`).
+    pub max_durable_delta_runs: usize,
+    /// Maximum aggregate in-RAM bytes retained across durable folded delta-run super-chunks before
+    /// forcing a full physical CoW materialization (default `2 GiB`).
+    pub max_durable_delta_bytes: usize,
 }
 
 impl Default for Config {
@@ -617,6 +624,8 @@ impl Default for Config {
             checkpoint_max_dirty_bytes: None,
             checkpoint_max_interval_ms: None,
             exec_spec_worker_cap: None,
+            max_durable_delta_runs: 0,
+            max_durable_delta_bytes: 2 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -740,6 +749,16 @@ impl Config {
     /// Override (or disable via `Some(0)`) the exec-phase speculative worker cap on `V2WorkerPool`.
     pub fn exec_spec_worker_cap(mut self, cap: Option<usize>) -> Self {
         self.exec_spec_worker_cap = cap;
+        self
+    }
+
+    pub fn max_durable_delta_runs(mut self, max_runs: usize) -> Self {
+        self.max_durable_delta_runs = max_runs.min(crate::delta_run::MAX_MANIFEST_RUNS);
+        self
+    }
+
+    pub fn max_durable_delta_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_durable_delta_bytes = max_bytes;
         self
     }
 
@@ -874,6 +893,8 @@ struct CheckpointState {
     tainted: bool,
     last_metrics: MutationMetrics,
     total_checkpoints: u64,
+    delta_runs: Vec<crate::delta_run::DeltaRunEntry>,
+    delta_next_seq: u64,
 }
 
 impl CheckpointState {
@@ -2100,11 +2121,55 @@ impl Drop for V2WorkerPool {
     }
 }
 
+/// Per-phase microsecond breakdown and counters for the most recently completed durable checkpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointTimings {
+    pub target_block: u64,
+    pub blocks: u64,
+    pub flat_ops: usize,
+    pub merkle_ops: usize,
+    pub dirty_pages: usize,
+    pub fl_pages: usize,
+    pub fold_us: u64,
+    pub prefetch_us: u64,
+    pub flat_mutate_us: u64,
+    pub merkle_mutate_us: u64,
+    pub fl_finalize_us: u64,
+    pub write_pages_us: u64,
+    pub sync1_us: u64,
+    pub root_write_us: u64,
+    pub sync2_us: u64,
+    pub cache_admit_us: u64,
+    pub row_cache_us: u64,
+    pub anchor_cache_us: u64,
+    pub rebase_us: u64,
+    pub total_us: u64,
+    pub cover_folded: usize,
+    pub cover_raw: usize,
+    pub flat_mutate_only_us: u64,
+    pub flat_encode_us: u64,
+    pub flat_drop_us: u64,
+    pub wb_kicks: u64,
+    pub wb_us: u64,
+    pub cadm_admitted: usize,
+    pub cadm_snap_rebuilds: u32,
+    pub ring_peak_layers: usize,
+    pub ring_peak_bytes: usize,
+}
+
 type JumpTableSlots = (Option<Arc<PrefixJumpTable>>, Option<Arc<PrefixJumpTable>>);
 type V2AnchorCacheSlots = (Option<Arc<V2StateAnchorCache>>, Option<Arc<V2StateAnchorCache>>);
 
 struct DbInner {
     store: Arc<dyn PageStore>,
+    /// Effective filesystem path for sidecar files (`.drun.*`), initialized from
+    /// `store.backing_path()` and updated via `Database::set_sidecar_base_path` after an atomic
+    /// staging-to-live rename.
+    sidecar_base_path: arc_swap::ArcSwapOption<std::path::PathBuf>,
+    /// Read-write lock serializing auxiliary sidecar/export destination checks + writes (shared
+    /// read lock) against `set_sidecar_base_path` / `relocate_backing_file` (exclusive write lock)
+    /// without blocking ordinary checkpoints during `.sflt` serialization.
+    sidecar_relocate_lock: std::sync::RwLock<()>,
     cache: Arc<S3FifoPageCache>,
     row_cache: Arc<HotRowCache>,
     hot_subtree_cache: Arc<HotStorageBucketCache>,
@@ -2201,8 +2266,10 @@ struct DbInner {
     caller_cvar: Condvar,
     /// Lock-free / poison-free telemetry counters.
     total_checkpoints: AtomicU64,
+    durable_delta_runs_count: AtomicUsize,
     allocator_reused_pages: AtomicU64,
     last_metrics: Mutex<MutationMetrics>,
+    last_checkpoint_timings: Mutex<CheckpointTimings>,
     #[cfg(feature = "soundness-test-hooks")]
     soundness_ckpt_in_flight_len: AtomicUsize,
     #[cfg(feature = "soundness-test-hooks")]
@@ -2599,8 +2666,8 @@ impl DbInner {
         let mut wiped_owners: HashSet<AccountHash, FastBuildHasher> =
             HashSet::with_hasher(FastBuildHasher);
         let mut storage_updates: HashMap<
-            (AccountHash, CompactAnchorPrefix),
-            Option<(u64, SubtreeSummary)>,
+            AccountHash,
+            HashMap<CompactAnchorPrefix, Option<(u64, SubtreeSummary)>, FastBuildHasher>,
             FastBuildHasher,
         > = HashMap::with_hasher(FastBuildHasher);
         let mut coloc_state_updates: HashMap<
@@ -2609,8 +2676,8 @@ impl DbInner {
             FastBuildHasher,
         > = HashMap::with_hasher(FastBuildHasher);
         let mut coloc_storage_updates: HashMap<
-            (AccountHash, CompactAnchorPrefix),
-            Option<(u64, SubtreeSummary)>,
+            AccountHash,
+            HashMap<CompactAnchorPrefix, Option<(u64, SubtreeSummary)>, FastBuildHasher>,
             FastBuildHasher,
         > = HashMap::with_hasher(FastBuildHasher);
         let track_deep = base_cache.deep.is_some();
@@ -2642,37 +2709,36 @@ impl DbInner {
                 }
             }
             if track_deep {
-                let has_deleted_accts = ov.accounts.values().any(Option::is_none);
-                if !ov.wiped_owners.is_empty() || has_deleted_accts {
-                    for &owner in ov.wiped_owners.keys() {
-                        wiped_owners.insert(owner);
-                    }
-                    if has_deleted_accts {
-                        for (&acct, row) in &ov.accounts {
-                            if row.is_none() {
-                                wiped_owners.insert(acct);
-                            }
-                        }
-                    }
-                    storage_updates.retain(|(acct, _), _| {
-                        !ov.wiped_owners.contains_key(acct)
-                            && !matches!(ov.accounts.get(acct), Some(None))
-                    });
+                for &owner in ov.wiped_owners.keys() {
+                    wiped_owners.insert(owner);
+                    storage_updates.remove(&owner);
                     if track_coloc {
-                        coloc_storage_updates.retain(|(acct, _), _| {
-                            !ov.wiped_owners.contains_key(acct)
-                                && !matches!(ov.accounts.get(acct), Some(None))
-                        });
+                        coloc_storage_updates.remove(&owner);
+                    }
+                }
+                for (&acct, row) in &ov.accounts {
+                    if row.is_none() {
+                        wiped_owners.insert(acct);
+                        storage_updates.remove(&acct);
+                        if track_coloc {
+                            coloc_storage_updates.remove(&acct);
+                        }
                     }
                 }
                 for (&(acct, prefix), val_opt) in &ov.storage_anchors {
                     if prefix.len() < MAX_ADAPTIVE_DEPTH {
-                        storage_updates.insert((acct, prefix), val_opt.clone());
+                        storage_updates
+                            .entry(acct)
+                            .or_insert_with(|| HashMap::with_hasher(FastBuildHasher))
+                            .insert(prefix, val_opt.clone());
                     }
                 }
                 if track_coloc {
                     for (&(acct, prefix), val_opt) in &ov.storage_anchors_colocated {
-                        coloc_storage_updates.insert((acct, prefix), val_opt.clone());
+                        coloc_storage_updates
+                            .entry(acct)
+                            .or_insert_with(|| HashMap::with_hasher(FastBuildHasher))
+                            .insert(prefix, val_opt.clone());
                     }
                 }
             }
@@ -2680,12 +2746,24 @@ impl DbInner {
         let flat_l3: Vec<(usize, SubtreeSummary)> = l3_updates.into_iter().collect();
         let flat_d4: Vec<(usize, Option<SubtreeSummary>)> = d4_updates.into_iter().collect();
         let flat_d5: Vec<(u32, Option<SubtreeSummary>)> = d5_updates.into_iter().collect();
-        let flat_stor: Vec<crate::merkle_v2::StorageAnchorUpdate> =
-            storage_updates.into_iter().collect();
+        let flat_stor: Vec<crate::merkle_v2::StorageAnchorUpdate> = storage_updates
+            .into_iter()
+            .flat_map(|(acct, prefixes)| {
+                prefixes
+                    .into_iter()
+                    .map(move |(prefix, val)| ((acct, prefix), val))
+            })
+            .collect();
         let flat_coloc_state: Vec<(CompactAnchorPrefix, Option<SubtreeSummary>)> =
             coloc_state_updates.into_iter().collect();
-        let flat_coloc_stor: Vec<crate::merkle_v2::StorageAnchorUpdate> =
-            coloc_storage_updates.into_iter().collect();
+        let flat_coloc_stor: Vec<crate::merkle_v2::StorageAnchorUpdate> = coloc_storage_updates
+            .into_iter()
+            .flat_map(|(acct, prefixes)| {
+                prefixes
+                    .into_iter()
+                    .map(move |(prefix, val)| ((acct, prefix), val))
+            })
+            .collect();
         let new_arc = Arc::new(base_cache.with_checkpoint_updates_coloc(
             new_root,
             &flat_l3,
@@ -2708,6 +2786,44 @@ impl DbInner {
         }
     }
 
+    fn update_v2_anchors_from_delta(
+        &self,
+        base_root: PageRef,
+        new_root: PageRef,
+        delta: &CheckpointDeltaV6,
+        sampled_base_cache: Option<Arc<V2StateAnchorCache>>,
+    ) {
+        if self.format_major < FORMAT_MAJOR_V2 {
+            return;
+        }
+        // Only advance the EXACT base-cache `Arc` sampled before `fold_checkpoint_delta_v6`.
+        // If no cache existed at fold time (`sampled_base_cache == None`), `delta` intentionally
+        // omitted D4/D5/storage-cache updates; a cache installed concurrently by a branch opened
+        // at `base_root` MUST NOT be re-stamped to `new_root` with empty deep updates!
+        let Some(base_cache) = sampled_base_cache else {
+            return;
+        };
+        debug_assert_eq!(base_cache.physical_root, base_root);
+        let new_arc = Arc::new(base_cache.with_checkpoint_updates_coloc(
+            new_root,
+            &delta.l3_updates,
+            &delta.d4_updates,
+            &delta.d5_updates,
+            &delta.wiped_set,
+            &delta.stor_anc_cache_updates,
+            &delta.coloc_state_updates,
+            &delta.coloc_stor_updates,
+        ));
+        {
+            let _w = self
+                .v2_anchor_write_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.v2_anchor_cache
+                .store(Arc::new((Some(new_arc), Some(base_cache))));
+        }
+    }
+
     fn lock_ckpt(&self) -> Result<MutexGuard<'_, CheckpointState>> {
         self.checkpoint_lock
             .lock()
@@ -2722,6 +2838,435 @@ impl DbInner {
         self.coord_lock.lock().map_err(|_| DbError::WriterTainted)
     }
 
+    fn effective_sidecar_path(&self) -> Option<std::path::PathBuf> {
+        self.sidecar_base_path
+            .load_full()
+            .map(|p| p.as_ref().clone())
+    }
+
+    fn should_use_delta_run(&self, ckpt: &CheckpointState, sealed: &SealedPrefix) -> bool {
+        let max_runs = self
+            .config
+            .max_durable_delta_runs
+            .min(crate::delta_run::MAX_MANIFEST_RUNS);
+        self.format_major >= FORMAT_MAJOR_V6
+            && max_runs > 0
+            && self.effective_sidecar_path().is_some()
+            && sealed.raw_overlays.len() > sealed.durable_prefix_len
+            && ckpt.delta_runs.len() < max_runs
+            && ckpt.delta_next_seq < u64::MAX
+            && self.ring.load().durable_prefix_bytes < self.config.max_durable_delta_bytes
+    }
+
+    /// Dispatch a checkpoint through either the fast sequential durable delta-run path (when
+    /// enabled and within budget) or the full 4-step physical CoW B+tree materialization path.
+    fn run_checkpoint_locked_dispatch(
+        &self,
+        ckpt: &mut CheckpointState,
+        sealed: SealedPrefix,
+        force_physical: bool,
+    ) -> Result<Durable> {
+        if !force_physical && self.should_use_delta_run(ckpt, &sealed) {
+            self.run_delta_run_checkpoint_locked(ckpt, sealed)
+        } else {
+            self.run_durable_checkpoint_locked(ckpt, sealed)
+        }
+    }
+
+    /// Persist a newly sealed un-durable suffix (`overlays[durable_prefix_len..sealed_end]`) as
+    /// one CRC32C-verified sequential `.drun.<seq>.seg` super-chunk + atomic `.drun.manifest`
+    /// without touching `ethrexdb.dat`'s CoW B+trees (`~20×` less physical I/O during historical
+    /// FullSync).
+    fn run_delta_run_checkpoint_locked(
+        &self,
+        ckpt: &mut CheckpointState,
+        sealed: SealedPrefix,
+    ) -> Result<Durable> {
+        let ckpt_t0 = std::time::Instant::now();
+        let db_path = self
+            .effective_sidecar_path()
+            .ok_or(DbError::WriterTainted)?;
+        let SealedPrefix {
+            base_disk,
+            durable_prefix_len,
+            raw_overlays: sealed_overlays,
+            read_layers: sealed_cover,
+            cover_folded,
+            cover_raw,
+        } = sealed;
+        let sealed_end = sealed_overlays.len();
+        debug_assert!(sealed_end > durable_prefix_len);
+        let new_layers = &sealed_cover[durable_prefix_len..];
+        let prev_durable_block = if durable_prefix_len > 0 {
+            sealed_overlays[durable_prefix_len - 1].block
+        } else {
+            base_disk.block
+        };
+        let target_block = sealed_overlays.last().unwrap().block;
+        let blocks_in_ckpt = (sealed_end - durable_prefix_len) as u64;
+
+        // Delta-run manifests require strictly advancing block heights across run boundaries.
+        // If a caller committed a synthetic/reorg block with `block_number <= prev_durable_block`,
+        // fall back directly to physical CoW materialization so we never publish an unreopenable run.
+        if target_block.number <= prev_durable_block.number {
+            return self.run_durable_checkpoint_locked(
+                ckpt,
+                SealedPrefix {
+                    base_disk,
+                    durable_prefix_len,
+                    raw_overlays: sealed_overlays,
+                    read_layers: sealed_cover,
+                    cover_folded,
+                    cover_raw,
+                },
+            );
+        }
+
+        let t_fold = std::time::Instant::now();
+        let folded_new = Arc::new(crate::ring::fold_overlays_to_chunk_owned(new_layers));
+        let fold_us = t_fold.elapsed().as_micros() as u64;
+
+        // Validate projected retained memory and segment format limits BEFORE writing any file.
+        // If this folded run would exceed `max_durable_delta_bytes`, `MAX_MANIFEST_RUNS`, or
+        // `MAX_SEG_ENTRIES`, cleanly fall back to full physical materialization so we never
+        // publish an unreadable segment or exceed the configured recovery memory budget.
+        let prev_durable_bytes = if durable_prefix_len > 0 {
+            sealed_overlays[0].approx_bytes
+        } else {
+            0
+        };
+        let projected_bytes = prev_durable_bytes.saturating_add(folded_new.approx_bytes);
+        let max_runs = self
+            .config
+            .max_durable_delta_runs
+            .min(crate::delta_run::MAX_MANIFEST_RUNS);
+        let seg_within_limits = folded_new.accounts.len() <= crate::delta_run::MAX_SEG_ENTRIES
+            && folded_new.storage_slots.len() <= crate::delta_run::MAX_SEG_ENTRIES
+            && folded_new.wiped_owners.len() <= crate::delta_run::MAX_SEG_ENTRIES
+            && folded_new.state_anchors.len() <= crate::delta_run::MAX_SEG_ENTRIES
+            && folded_new.state_anchors_colocated.len() <= crate::delta_run::MAX_SEG_ENTRIES
+            && folded_new.storage_anchors.len() <= crate::delta_run::MAX_SEG_ENTRIES
+            && folded_new.storage_anchors_colocated.len() <= crate::delta_run::MAX_SEG_ENTRIES;
+        if ckpt.delta_runs.len() >= max_runs
+            || projected_bytes > self.config.max_durable_delta_bytes
+            || !seg_within_limits
+        {
+            drop(folded_new);
+            return self.run_durable_checkpoint_locked(
+                ckpt,
+                SealedPrefix {
+                    base_disk,
+                    durable_prefix_len,
+                    raw_overlays: sealed_overlays,
+                    read_layers: sealed_cover,
+                    cover_folded,
+                    cover_raw,
+                },
+            );
+        }
+
+        let activating_first_run = ckpt.delta_runs.is_empty();
+        if activating_first_run {
+            // Ensure no stale sidecar manifest lingers from a prior failed cleanup before
+            // staging a new `0 -> 1` pending activation.
+            crate::delta_run::cleanup_all_files(&db_path)?;
+        }
+        let manifest_base_gen = if activating_first_run {
+            base_disk
+                .generation
+                .checked_add(1)
+                .ok_or(DbError::WriterTainted)?
+        } else {
+            base_disk.generation
+        };
+        let seq = ckpt.delta_next_seq;
+        let next_seq = seq.checked_add(1).ok_or(DbError::WriterTainted)?;
+
+        let t_write = std::time::Instant::now();
+        // Overlap incremental `.drun.<seq>.seg` disk write + fdatasync with low-RAM flat-map
+        // coalescing into the single durable accumulator (`overlays[0]`) so durable read depth
+        // stays O(1) (`durable_prefix_len == 1`) with bounded RAM and zero extra wall-clock cost.
+        let (entry_res, merged_res) = if durable_prefix_len > 0 {
+            let prev_durable = Arc::clone(&sealed_overlays[0]);
+            let folded_ref = Arc::clone(&folded_new);
+            let db_path_ref = &db_path;
+            let uuid = ckpt.db_uuid;
+            std::thread::scope(|s| {
+                let merge_handle = s.spawn(move || {
+                    Arc::new(crate::ring::merge_durable_overlays_low_ram(
+                        &prev_durable,
+                        &folded_ref,
+                    ))
+                });
+                let write_res = crate::delta_run::write_segment_atomic(
+                    db_path_ref,
+                    uuid,
+                    manifest_base_gen,
+                    seq,
+                    &folded_new,
+                );
+                let merged = merge_handle.join().map_err(|_| DbError::WriterTainted);
+                (write_res, merged)
+            })
+        } else {
+            let write_res = crate::delta_run::write_segment_atomic(
+                &db_path,
+                ckpt.db_uuid,
+                manifest_base_gen,
+                seq,
+                &folded_new,
+            );
+            (write_res, Ok(Arc::clone(&folded_new)))
+        };
+        let merged_durable = merged_res?;
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(crate::delta_run::SegmentWriteError::TooLarge) => {
+                drop(merged_durable);
+                drop(folded_new);
+                return self.run_durable_checkpoint_locked(
+                    ckpt,
+                    SealedPrefix {
+                        base_disk,
+                        durable_prefix_len,
+                        raw_overlays: sealed_overlays,
+                        read_layers: sealed_cover,
+                        cover_folded,
+                        cover_raw,
+                    },
+                );
+            }
+            Err(crate::delta_run::SegmentWriteError::Other(err)) => return Err(err),
+        };
+        let write_pages_us = t_write.elapsed().as_micros() as u64;
+
+        let mut next_runs = ckpt.delta_runs.clone();
+        next_runs.push(entry);
+        let manifest = crate::delta_run::DeltaRunManifest {
+            db_uuid: ckpt.db_uuid,
+            base_generation: manifest_base_gen,
+            base_physical_root: base_disk.physical_root,
+            base_merkle_root: base_disk.merkle_root,
+            durable_block: target_block,
+            next_seq,
+            runs: next_runs.clone(),
+        };
+        let t_sync1 = std::time::Instant::now();
+        // On `0 -> 1` activation, stage the manifest as `.drun.manifest.pending` BEFORE flipping
+        // `RootPage` with `ROOT_FEATURE_V6_DELTA_RUNS_ACTIVE`, and promote `.pending -> .manifest`
+        // only AFTER `RootPage` is durable. That cleanly distinguishes an uncommitted activation
+        // (`.pending` only) from a later corrupt/zeroed activation root slot (`.manifest` exists).
+        let manifest_write_res = if activating_first_run {
+            crate::delta_run::write_pending_manifest_atomic(&db_path, &manifest)
+        } else {
+            crate::delta_run::write_manifest_atomic(&db_path, &manifest)
+        };
+        if let Err(err) = manifest_write_res {
+            match err {
+                crate::delta_run::ManifestWriteError::PreRename(db_err) => {
+                    return Err(db_err);
+                }
+                crate::delta_run::ManifestWriteError::PostRenameSync(db_err) => {
+                    ckpt.tainted = true;
+                    ckpt.delta_next_seq = next_seq;
+                    if let Ok(mut coord) = self.coord_lock.lock() {
+                        coord.tainted = true;
+                    }
+                    self.caller_cvar.notify_all();
+                    return Err(db_err);
+                }
+            }
+        }
+        let sync1_us = t_sync1.elapsed().as_micros() as u64;
+
+        // On `0 -> 1` delta-run activation, flip the alternating `RootPage` slot with the
+        // required `ROOT_FEATURE_V6_DELTA_RUNS_ACTIVE` bit so older binaries refuse to open the
+        // database without applying sidecar runs, and current binaries fail closed if the
+        // manifest is missing or relocated; then promote `.drun.manifest.pending -> .drun.manifest`.
+        let (activated_disk, root_write_us, sync2_us) = if activating_first_run {
+            let root_slot = manifest_base_gen & 1;
+            let root_page = RootPage {
+                generation: manifest_base_gen,
+                db_uuid: ckpt.db_uuid,
+                genesis_hash: ckpt.genesis_hash,
+                block_number: base_disk.block.number,
+                block_hash: base_disk.block.hash,
+                state_root: base_disk.block.state_root,
+                physical_root: base_disk.physical_root,
+                free_list_head: base_disk.free_list_head,
+                next_id: base_disk.next_id,
+                merkle_root: base_disk.merkle_root,
+            };
+            let encoded_root = root_page.encode_with_major_and_features(
+                self.format_major,
+                crate::page::ROOT_FEATURE_V6_DELTA_RUNS_ACTIVE,
+            )?;
+            let t_rw = std::time::Instant::now();
+            if let Err(err) = self.store.write_pages(&[WritePage {
+                id: root_slot,
+                data: &encoded_root,
+            }]) {
+                ckpt.tainted = true;
+                ckpt.delta_next_seq = next_seq;
+                if let Ok(mut coord) = self.coord_lock.lock() {
+                    coord.tainted = true;
+                }
+                self.caller_cvar.notify_all();
+                return Err(err.into());
+            }
+            let rw_us = t_rw.elapsed().as_micros() as u64;
+            let t_s2 = std::time::Instant::now();
+            if let Err(err) = self.store.sync_data() {
+                ckpt.tainted = true;
+                ckpt.delta_next_seq = next_seq;
+                if let Ok(mut coord) = self.coord_lock.lock() {
+                    coord.tainted = true;
+                }
+                self.caller_cvar.notify_all();
+                return Err(err.into());
+            }
+            if let Err(err) = crate::delta_run::promote_pending_manifest(&db_path) {
+                ckpt.tainted = true;
+                ckpt.delta_next_seq = next_seq;
+                if let Ok(mut coord) = self.coord_lock.lock() {
+                    coord.tainted = true;
+                }
+                self.caller_cvar.notify_all();
+                return Err(err);
+            }
+            let s2_us = t_s2.elapsed().as_micros() as u64;
+            let new_disk = Arc::new(DiskVersion {
+                generation: manifest_base_gen,
+                block: base_disk.block,
+                physical_root: base_disk.physical_root,
+                merkle_root: base_disk.merkle_root,
+                free_list_head: base_disk.free_list_head,
+                next_id: base_disk.next_id,
+            });
+            ckpt.live_versions.push(Arc::downgrade(&new_disk));
+            ckpt.valid_slot_gens[root_slot as usize] = Some(manifest_base_gen);
+            ckpt.valid_slot_next_ids[root_slot as usize] = Some(base_disk.next_id);
+            ckpt.valid_slot_blocks[root_slot as usize] = Some(base_disk.block);
+            self.durable_fallback
+                .store(Arc::new(ckpt.compute_durable_fallback(base_disk.block)));
+            if let Some(ref filter) = **self.storage_filter.load() {
+                filter.advance_generation(manifest_base_gen);
+            }
+            (Some(new_disk), rw_us, s2_us)
+        } else {
+            (None, 0, 0)
+        };
+
+        ckpt.delta_runs = next_runs;
+        ckpt.delta_next_seq = next_seq;
+        ckpt.total_checkpoints = ckpt.total_checkpoints.saturating_add(1);
+        self.total_checkpoints
+            .store(ckpt.total_checkpoints, Ordering::Relaxed);
+        self.durable_delta_runs_count
+            .store(ckpt.delta_runs.len(), Ordering::Release);
+
+        let durable = Durable {
+            generation: manifest_base_gen,
+            block: target_block,
+        };
+        let last_ov = sealed_overlays.last().unwrap();
+        let tip_pair = (last_ov.parent, target_block);
+        let t_rebase = std::time::Instant::now();
+        let retired = {
+            let _pub_guard = self.pub_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut coord = self.coord_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut persisted = HashSet::with_capacity(sealed_end - durable_prefix_len);
+            for ov in &sealed_overlays[durable_prefix_len..] {
+                let h = ov.block.hash;
+                persisted.insert(h);
+                coord.record_durable(h, durable);
+            }
+            coord.durable_tip_parent = Some(tip_pair);
+            coord.complete_persisted_waiters(&persisted, durable);
+            if coord
+                .requested_sealed_hash
+                .is_some_and(|req| persisted.contains(&req))
+            {
+                coord.requested_sealed_hash = None;
+            }
+            if coord
+                .pending_sync_auto_seal
+                .is_some_and(|req| persisted.contains(&req))
+            {
+                coord.pending_sync_auto_seal = None;
+            }
+            let pre_snap = self.ring.load();
+            let ring_peak_layers = pre_snap.tip;
+            let ring_peak_bytes = pre_snap.active_bytes;
+            drop(pre_snap);
+
+            let retired = self.ring.compact_durable_run(
+                Arc::clone(&merged_durable),
+                durable_prefix_len,
+                sealed_end,
+                activated_disk,
+            );
+            self.tip_l3_cache.store(None);
+            #[cfg(feature = "soundness-test-hooks")]
+            self.soundness_ckpt_in_flight_len
+                .store(0, Ordering::Release);
+            if coord.pending_sync_auto_seal.is_none() {
+                coord.last_error = None;
+            }
+            coord.paused_on_error = None;
+            let rebase_us = t_rebase.elapsed().as_micros() as u64;
+            if let Ok(mut lt) = self.last_checkpoint_timings.lock() {
+                *lt = CheckpointTimings {
+                    target_block: target_block.number,
+                    blocks: blocks_in_ckpt,
+                    flat_ops: folded_new.accounts.len() + folded_new.storage_slots.len(),
+                    merkle_ops: folded_new.state_anchors.len()
+                        + folded_new.state_anchors_colocated.len()
+                        + folded_new.storage_anchors.len()
+                        + folded_new.storage_anchors_colocated.len(),
+                    dirty_pages: 0,
+                    fl_pages: 0,
+                    fold_us,
+                    prefetch_us: 0,
+                    flat_mutate_us: 0,
+                    merkle_mutate_us: 0,
+                    fl_finalize_us: 0,
+                    write_pages_us,
+                    sync1_us,
+                    root_write_us,
+                    sync2_us,
+                    cache_admit_us: 0,
+                    row_cache_us: 0,
+                    anchor_cache_us: 0,
+                    rebase_us,
+                    total_us: ckpt_t0.elapsed().as_micros() as u64,
+                    cover_folded,
+                    cover_raw,
+                    flat_mutate_only_us: 0,
+                    flat_encode_us: 0,
+                    flat_drop_us: 0,
+                    wb_kicks: 0,
+                    wb_us: 0,
+                    cadm_admitted: 0,
+                    cadm_snap_rebuilds: 0,
+                    ring_peak_layers,
+                    ring_peak_bytes,
+                };
+            }
+            self.caller_cvar.notify_all();
+            retired
+        };
+        self.upper_proofs.clear();
+
+        let est_overlay_bytes: usize = retired.iter().map(|o| o.approx_bytes).sum();
+        self.ring.defer_reclaim(ReclaimBatch {
+            overlays: retired,
+            page_batches: Vec::new(),
+            est_bytes: est_overlay_bytes,
+        });
+        Ok(durable)
+    }
+
     /// Execute a single durable checkpoint of `sealed_overlays` on top of `base_disk` using the
     /// strict 4-step double-buffered CoW commit protocol (ARCHITECTURE.md §5).
     ///
@@ -2729,10 +3274,19 @@ impl DbInner {
     fn run_durable_checkpoint_locked(
         &self,
         ckpt: &mut CheckpointState,
-        base_disk: Arc<DiskVersion>,
-        sealed_overlays: Vec<Arc<CommitOverlay>>,
+        sealed: SealedPrefix,
     ) -> Result<Durable> {
+        let ckpt_t0 = std::time::Instant::now();
+        let SealedPrefix {
+            base_disk,
+            durable_prefix_len: _,
+            raw_overlays: sealed_overlays,
+            read_layers: sealed_cover,
+            cover_folded,
+            cover_raw,
+        } = sealed;
         let target_block = sealed_overlays.last().unwrap().block;
+        let blocks_in_ckpt = sealed_overlays.len() as u64;
         let new_gen = base_disk
             .generation
             .checked_add(1)
@@ -2748,24 +3302,63 @@ impl DbInner {
         // In Format v4/v5 (`format_major >= FORMAT_MAJOR_V4`), partition ops into `physical_root`
         // and `merkle_root`. Format v6 additionally routes co-located leaf-split `Tag 4`/`Tag 5`
         // anchors + 2-bit `StorageAnchorLoc` `FlatAccount` hints into `physical_root` and strictly
-        // upper anchors into `merkle_root` via `fold_overlays_for_checkpoint_v6`.
+        // upper anchors into `merkle_root` via single-pass `fold_checkpoint_delta_v6`.
         let compact_v5 = self.format_major >= FORMAT_MAJOR_V5;
+        let flat_ops_count: usize;
+        let merkle_ops_count: usize;
+        let fold_us: u64;
+        let prefetch_us: u64;
+        let flat_mutate_us: u64;
+        let mut flat_mutate_only_us: u64 = 0;
+        let mut flat_encode_us: u64 = 0;
+        let mut flat_drop_us: u64 = 0;
+        let merkle_mutate_us: u64;
+        let mut v6_delta: Option<CheckpointDeltaV6> = None;
+        let mut v6_sampled_anchor_cache: Option<Arc<V2StateAnchorCache>> = None;
         let (
             _wiped_owners,
             new_physical_root,
             new_merkle_root,
-            mut all_dirty_pages,
+            flat_page_batches,
+            merkle_page_batches,
             all_retired_pages,
             flat_retired_len,
             flat_new_leaf_spans,
             metrics,
-            merkle_dirty_start,
         ) =
             if self.format_major >= FORMAT_MAJOR_V4 {
+                let t_fold = std::time::Instant::now();
                 let (wiped_owners, flat_ops, merkle_ops) = if self.format_major >= FORMAT_MAJOR_V6 {
-                    fold_overlays_for_checkpoint_v6(&sealed_overlays)
+                    let (track_deep, track_coloc) = {
+                        let guard = self.v2_anchor_cache.load();
+                        let base_cache = guard
+                            .0
+                            .as_ref()
+                            .filter(|c| c.physical_root == base_disk.physical_root)
+                            .or_else(|| {
+                                guard
+                                    .1
+                                    .as_ref()
+                                    .filter(|c| c.physical_root == base_disk.physical_root)
+                            })
+                            .cloned();
+                        let td = base_cache.as_ref().is_some_and(|c| c.deep.is_some());
+                        let tc = base_cache
+                            .as_ref()
+                            .and_then(|c| c.deep.as_ref())
+                            .is_some_and(|d| d.coloc_enabled());
+                        v6_sampled_anchor_cache = base_cache;
+                        (td, tc)
+                    };
+                    let mut delta =
+                        fold_checkpoint_delta_v6(&sealed_cover, track_deep, track_coloc);
+                    let w = std::mem::take(&mut delta.wiped_owners);
+                    let f = std::mem::take(&mut delta.flat_ops);
+                    let m = std::mem::take(&mut delta.merkle_ops);
+                    v6_delta = Some(delta);
+                    (w, f, m)
                 } else {
-                    let (w, sorted_ops) = fold_overlays_for_checkpoint(&sealed_overlays, true);
+                    let (w, sorted_ops) = fold_overlays_for_checkpoint(&sealed_cover, true);
                     let mut f_ops = Vec::with_capacity(sorted_ops.len());
                     let mut m_ops = Vec::with_capacity(sorted_ops.len() / 2);
                     for (k, op) in sorted_ops {
@@ -2777,34 +3370,49 @@ impl DbInner {
                     }
                     (w, f_ops, m_ops)
                 };
+                fold_us = t_fold.elapsed().as_micros() as u64;
+                flat_ops_count = flat_ops.len();
+                merkle_ops_count = merkle_ops.len();
+                let t_prefetch = std::time::Instant::now();
                 if self.cache.capacity_frames() > 0 {
+                    let base_jt = self.try_load_jump_table(&base_disk);
+                    let base_lidx = self
+                        .ring
+                        .load()
+                        .lidx
+                        .clone()
+                        .filter(|p| p.bound_physical_root() == base_disk.physical_root);
                     if !flat_ops.is_empty() {
                         let op_keys: Vec<DbKey> = flat_ops.iter().map(|(k, _)| *k).collect();
-                        let _ = tree::prefetch_keys(
+                        let _ = tree::prefetch_keys_with_jump_and_lidx(
                             base_disk.physical_root,
                             base_disk.next_id,
                             &op_keys,
                             self.store.as_ref(),
                             &self.cache,
+                            base_jt.as_deref(),
+                            base_lidx.as_deref(),
                         );
                     }
                     if !merkle_ops.is_empty() {
+                        let base_mjt = self.try_load_merkle_jump_table(&base_disk);
                         let op_keys: Vec<DbKey> = merkle_ops.iter().map(|(k, _)| *k).collect();
-                        let _ = tree::multi_get_with_jump_pinned(
+                        let _ = tree::prefetch_keys_with_jump_pinned(
                             base_disk.merkle_root,
                             base_disk.next_id,
                             &op_keys,
                             self.store.as_ref(),
                             &self.cache,
-                            None,
+                            base_mjt.as_deref(),
                             self.format_major >= FORMAT_MAJOR_V6,
-                            |_, _| {},
                         );
                     }
                 }
+                prefetch_us = t_prefetch.elapsed().as_micros() as u64;
+                let t_flat = std::time::Instant::now();
                 let flat_out = if !flat_ops.is_empty() || !wiped_owners.is_empty() {
                     let is_v6 = self.format_major >= FORMAT_MAJOR_V6;
-                    tree::apply_mutations_for_checkpoint(
+                    tree::apply_mutations_for_checkpoint_batched(
                         base_disk.physical_root,
                         base_disk.next_id,
                         &wiped_owners,
@@ -2820,16 +3428,15 @@ impl DbInner {
                         is_v6,
                     )?
                 } else {
-                    tree::TreeCommitOutput {
-                        new_root: base_disk.physical_root,
-                        dirty_pages: Vec::new(),
-                        retired_pages: Vec::new(),
-                        new_leaf_spans: Vec::new(),
-                        metrics: MutationMetrics::default(),
-                    }
+                    tree::CheckpointTreeOutput::empty(base_disk.physical_root)
                 };
+                flat_mutate_us = t_flat.elapsed().as_micros() as u64;
+                flat_mutate_only_us = flat_out.mutate_only_us;
+                flat_encode_us = flat_out.encode_us;
+                flat_drop_us = flat_out.drop_us;
+                let t_merkle = std::time::Instant::now();
                 let merkle_out = if !merkle_ops.is_empty() || !wiped_owners.is_empty() {
-                    tree::apply_mutations_for_format_pinned(
+                    tree::apply_mutations_for_checkpoint_batched(
                         base_disk.merkle_root,
                         base_disk.next_id,
                         &wiped_owners,
@@ -2840,20 +3447,14 @@ impl DbInner {
                         new_gen,
                         safe_floor,
                         compact_v5,
+                        false,
                         self.format_major >= FORMAT_MAJOR_V6,
+                        false,
                     )?
                 } else {
-                    tree::TreeCommitOutput {
-                        new_root: base_disk.merkle_root,
-                        dirty_pages: Vec::new(),
-                        retired_pages: Vec::new(),
-                        new_leaf_spans: Vec::new(),
-                        metrics: MutationMetrics::default(),
-                    }
+                    tree::CheckpointTreeOutput::empty(base_disk.merkle_root)
                 };
-                let mut dirty = flat_out.dirty_pages;
-                let merkle_start = dirty.len();
-                dirty.extend(merkle_out.dirty_pages);
+                merkle_mutate_us = t_merkle.elapsed().as_micros() as u64;
                 let mut retired = flat_out.retired_pages;
                 let flat_retired_len = retired.len();
                 retired.extend(merkle_out.retired_pages);
@@ -2874,18 +3475,23 @@ impl DbInner {
                     wiped_owners,
                     flat_out.new_root,
                     merkle_out.new_root,
-                    dirty,
+                    flat_out.page_batches,
+                    merkle_out.page_batches,
                     retired,
                     flat_retired_len,
                     flat_out.new_leaf_spans,
                     combined_metrics,
-                    merkle_start,
                 )
             } else {
+                let t_fold = std::time::Instant::now();
                 let (wiped_owners, sorted_ops) =
-                    fold_overlays_for_checkpoint(&sealed_overlays, false);
+                    fold_overlays_for_checkpoint(&sealed_cover, false);
+                fold_us = t_fold.elapsed().as_micros() as u64;
+                flat_ops_count = sorted_ops.len();
+                merkle_ops_count = 0;
                 // Prefetch all mutation target pages into S3FifoPageCache in a single batched traversal
                 // so CoW mutations avoid serial 1-page O_DIRECT reads!
+                let t_prefetch = std::time::Instant::now();
                 if self.cache.capacity_frames() > 0 && !sorted_ops.is_empty() {
                     let op_keys: Vec<DbKey> = sorted_ops.iter().map(|(k, _)| *k).collect();
                     let _ = tree::multi_get(
@@ -2896,6 +3502,8 @@ impl DbInner {
                         &self.cache,
                     );
                 }
+                prefetch_us = t_prefetch.elapsed().as_micros() as u64;
+                let t_flat = std::time::Instant::now();
                 let tree_out = tree::apply_mutations(
                     base_disk.physical_root,
                     base_disk.next_id,
@@ -2907,38 +3515,78 @@ impl DbInner {
                     new_gen,
                     safe_floor,
                 )?;
-                let n_dirty = tree_out.dirty_pages.len();
+                flat_mutate_us = t_flat.elapsed().as_micros() as u64;
+                merkle_mutate_us = 0;
                 let flat_retired_len = tree_out.retired_pages.len();
+                let flat_batches = if tree_out.dirty_pages.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![tree_out.dirty_pages]
+                };
                 (
                     wiped_owners,
                     tree_out.new_root,
                     PageRef::NULL,
-                    tree_out.dirty_pages,
+                    flat_batches,
+                    Vec::new(),
                     tree_out.retired_pages,
                     flat_retired_len,
                     tree_out.new_leaf_spans,
                     tree_out.metrics,
-                    n_dirty,
                 )
             };
+        let t_fl = std::time::Instant::now();
         let (fl_pages, fl_head) =
             next_alloc.finalize_checkpoint(&all_retired_pages, new_gen, safe_floor)?;
         let new_next_id = next_alloc.next_id();
         self.store.ensure_len(new_next_id)?;
+        let fl_finalize_us = t_fl.elapsed().as_micros() as u64;
 
-        // Step 2: Write all dirty ordinary pages + new free-list pages, then sync_data (Barrier 1).
-        let mut writes: Vec<WritePage<'_>> =
-            Vec::with_capacity(all_dirty_pages.len() + fl_pages.len());
-        for (pid, page) in &all_dirty_pages {
-            writes.push(WritePage { id: *pid, data: page });
+        let flat_dirty_count: usize = flat_page_batches.iter().map(Vec::len).sum();
+        let merkle_dirty_count: usize = merkle_page_batches.iter().map(Vec::len).sum();
+        let dirty_page_count = flat_dirty_count + merkle_dirty_count;
+        let fl_page_count = fl_pages.len();
+
+        // Step 2: Write all dirty ordinary pages + new free-list pages in ascending page-ID order
+        // so `io_uring` merges maximum contiguous runs into single `pwritev`/SQE submissions,
+        // then sync_data (Barrier 1).
+        let t_write = std::time::Instant::now();
+        let io_before_write = self.store.stats();
+        {
+            let mut writes: Vec<WritePage<'_>> =
+                Vec::with_capacity(dirty_page_count + fl_pages.len());
+            for batch in &flat_page_batches {
+                for (pid, page) in batch {
+                    writes.push(WritePage { id: *pid, data: page });
+                }
+            }
+            for batch in &merkle_page_batches {
+                for (pid, page) in batch {
+                    writes.push(WritePage { id: *pid, data: page });
+                }
+            }
+            for (pid, page) in &fl_pages {
+                writes.push(WritePage { id: *pid, data: page });
+            }
+            writes.sort_unstable_by_key(|p| p.id);
+            debug_assert!(writes.windows(2).all(|w| w[0].id < w[1].id));
+            self.store.write_pages(&writes)?;
         }
-        for (pid, page) in &fl_pages {
-            writes.push(WritePage { id: *pid, data: page });
-        }
-        self.store.write_pages(&writes)?;
+        let io_after_write = self.store.stats();
+        let wb_kicks = io_after_write
+            .writeback_kicks
+            .saturating_sub(io_before_write.writeback_kicks);
+        let wb_us = io_after_write
+            .writeback_total_ns
+            .saturating_sub(io_before_write.writeback_total_ns)
+            / 1_000;
+        let write_pages_us = t_write.elapsed().as_micros() as u64;
+        let t_sync1 = std::time::Instant::now();
         self.store.sync_data()?;
+        let sync1_us = t_sync1.elapsed().as_micros() as u64;
 
         // Step 3: Encode and write new RootPage to slot `(g + 1) % 2`.
+        let t_root = std::time::Instant::now();
         let root_slot = new_gen % 2;
         let root_page = RootPage {
             generation: new_gen,
@@ -2960,184 +3608,313 @@ impl DbInner {
             ckpt.tainted = true;
             return Err(err.into());
         }
+        let root_write_us = t_root.elapsed().as_micros() as u64;
 
         // Step 4: Second durability barrier (Barrier 2).
+        let t_sync2 = std::time::Instant::now();
         if let Err(err) = self.store.sync_data() {
             ckpt.tainted = true;
             return Err(err.into());
         }
+        let sync2_us = t_sync2.elapsed().as_micros() as u64;
+        let t_cache_admit = std::time::Instant::now();
 
         // Pre-admit newly committed CoW Branch/BranchV3/FanOut pages (always), ALL Format v4
-        // merkle anchor DataPages (up to 512), and up to 256 hot dirty flat DataPages into
-        // S3FifoPageCache so reads and commits immediately after a checkpoint flip suffer zero
-        // cold re-reads or redundant CRC32C checks!
+        // merkle anchor DataPages (up to 512 / 8192 in v6), and up to 256 hot dirty flat DataPages
+        // into S3FifoPageCache by borrowing `page_batches` and reusing `PageFramePool` frames.
+        // Consolidates `UpperTreePinSnapshot` refresh to once per checkpoint batch and leaves
+        // unadmitted page-batch vectors intact for post-publication background reclamation.
+        let mut cadm_admitted = 0usize;
+        let mut cadm_snap_rebuilds = 0u32;
         if self.cache.capacity_frames() > 0 {
             let instance_id = self.store.instance_id();
             let is_v6 = self.format_major >= FORMAT_MAJOR_V6;
             let merkle_leaf_cap = if is_v6 { 8_192 } else { 512 };
             let mut flat_leaves_admitted = 0usize;
             let mut merkle_leaves_admitted = 0usize;
-            for (idx, (pid, page)) in all_dirty_pages.drain(..).enumerate() {
-                let kind = page.0[4];
-                if kind == PageKind::Branch as u8
-                    || kind == PageKind::BranchV3 as u8
-                    || kind == PageKind::FanOut as u8
-                {
-                    let level = page.0[6];
-                    self.cache.insert(
-                        crate::cache::CacheKey {
-                            instance_id,
-                            page_id: pid,
-                            birth_generation: new_gen,
-                        },
-                        &page,
-                        level,
-                    );
-                } else if kind == PageKind::Data as u8 || kind == PageKind::DataV5 as u8 {
-                    let is_merkle_leaf = idx >= merkle_dirty_start;
-                    let admit = if is_merkle_leaf {
-                        if merkle_leaves_admitted < merkle_leaf_cap {
-                            merkle_leaves_admitted += 1;
-                            true
-                        } else {
-                            false
-                        }
-                    } else if flat_leaves_admitted < 256 {
-                        flat_leaves_admitted += 1;
-                        true
-                    } else {
-                        false
-                    };
-                    if admit {
-                        let ckey = crate::cache::CacheKey {
-                            instance_id,
-                            page_id: pid,
-                            birth_generation: new_gen,
-                        };
-                        if is_merkle_leaf && is_v6 {
-                            self.cache.insert_pinned_leaf(ckey, &page);
-                        } else {
-                            self.cache.insert(ckey, &page, 0);
+            let mut needs_upper_refresh = false;
+            let mut admit_batches =
+                |batches: &[Vec<(PageId, AlignedPage)>], is_merkle_tree: bool| {
+                    for batch in batches {
+                        for (pid, page) in batch {
+                            let kind = page.0[4];
+                            if kind == PageKind::Branch as u8
+                                || kind == PageKind::BranchV3 as u8
+                                || kind == PageKind::FanOut as u8
+                            {
+                                let level = page.0[6];
+                                let ckey = crate::cache::CacheKey {
+                                    instance_id,
+                                    page_id: *pid,
+                                    birth_generation: new_gen,
+                                };
+                                if self
+                                    .cache
+                                    .insert_ref_deferred_refresh(ckey, page, level, false)
+                                {
+                                    needs_upper_refresh = true;
+                                }
+                                cadm_admitted += 1;
+                            } else if kind == PageKind::Data as u8
+                                || kind == PageKind::DataV5 as u8
+                            {
+                                let admit = if is_merkle_tree {
+                                    if merkle_leaves_admitted < merkle_leaf_cap {
+                                        merkle_leaves_admitted += 1;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else if flat_leaves_admitted < 256 {
+                                    flat_leaves_admitted += 1;
+                                    true
+                                } else {
+                                    false
+                                };
+                                if admit {
+                                    let ckey = crate::cache::CacheKey {
+                                        instance_id,
+                                        page_id: *pid,
+                                        birth_generation: new_gen,
+                                    };
+                                    self.cache.insert_ref_deferred_refresh(
+                                        ckey,
+                                        page,
+                                        0,
+                                        is_merkle_tree && is_v6,
+                                    );
+                                    cadm_admitted += 1;
+                                }
+                            }
                         }
                     }
-                }
+                };
+            admit_batches(&flat_page_batches, false);
+            admit_batches(&merkle_page_batches, true);
+            if needs_upper_refresh {
+                self.cache.refresh_upper_pin_if_needed();
+                cadm_snap_rebuilds = 1;
             }
         }
+
+        let cache_admit_us = t_cache_admit.elapsed().as_micros() as u64;
+        let t_row_cache = std::time::Instant::now();
 
         // CkptStep1UpdateFilter (`StorageFilterAndWipeCoherence.tla`): monotonically insert all
         // newly-written durable slots and release-publish `new_gen` BEFORE advancing `HotRowCache`
         // seqlock, hot mini-bucket caches, or publishing `new_disk`.
-        let written_slots = || {
-            sealed_overlays.iter().flat_map(|ov| {
-                ov.storage_slots
-                    .iter()
-                    .filter_map(|(&(acct, slot), v)| v.is_some().then_some((acct, slot)))
-            })
-        };
-        if let Some(ref filter) = **self.storage_filter.load() {
-            filter.insert_batch_and_advance(new_gen, written_slots());
-        }
-        // Deletes and wipes only introduce harmless false positives. Every
-        // surviving insertion must be visible to the builder before publication.
-        if let Some(delta) = ckpt.filter_build.upgrade() {
-            delta.record(written_slots());
-        }
+        if let Some(ref delta) = v6_delta {
+            let written_slots = || {
+                delta.storage_by_owner.iter().flat_map(|(&acct, slots)| {
+                    slots
+                        .iter()
+                        .filter_map(move |(&slot, v)| v.is_some().then_some((acct, slot)))
+                })
+            };
+            if let Some(ref filter) = **self.storage_filter.load() {
+                filter.insert_batch_and_advance(new_gen, written_slots());
+            }
+            if let Some(fdelta) = ckpt.filter_build.upgrade() {
+                fdelta.record(written_slots());
+            }
 
-        // CkptStep2BeginSeqlock (`StorageFilterAndWipeCoherence.tla`): advance the hot-row &
-        // OwnerGen cache generation atomically, invalidating dirty keys AND writing-through the
-        // final net accounts, `OwnerGen`s, and surviving storage slots from `sealed_overlays`
-        // directly at `new_gen` BEFORE publishing `new_disk` — keeping freshly mutated hot state
-        // warm in `HotRowCache` across checkpoint flips (zero misses!).
-        if self.row_cache.is_enabled() {
-            let dirty_accounts = sealed_overlays.iter().flat_map(|ov| {
-                ov.accounts
+            if self.row_cache.is_enabled() {
+                let dirty_accounts = delta
+                    .accounts
                     .keys()
                     .copied()
-                    .chain(ov.wiped_owners.keys().copied())
-            });
-            let dirty_slots = sealed_overlays
-                .iter()
-                .flat_map(|ov| ov.storage_slots.keys().copied());
-            let wiped_owners = sealed_overlays.iter().flat_map(|ov| {
-                ov.wiped_owners.keys().copied().chain(
-                    ov.accounts
-                        .iter()
-                        .filter_map(|(&acct, row)| row.is_none().then_some(acct)),
-                )
-            });
-            self.row_cache.advance_generation_with_wipes(
-                new_gen,
-                dirty_accounts,
-                dirty_slots,
-                wiped_owners,
-            );
+                    .chain(delta.wiped_set.iter().copied());
+                let dirty_slots = delta
+                    .storage_by_owner
+                    .iter()
+                    .flat_map(|(&acct, slots)| slots.keys().map(move |&slot| (acct, slot)));
+                self.row_cache.advance_generation_with_wipes(
+                    new_gen,
+                    dirty_accounts,
+                    dirty_slots,
+                    delta.wiped_set.iter().copied(),
+                );
 
-            if let Some(net_idx) = crate::ring::NetFlatOverlay::from_overlays(&sealed_overlays) {
-                for (&acct, &row_opt) in &net_idx.accounts {
+                let include_storage = self.row_cache.storage_enabled();
+                for (&acct, &(row_opt, loc)) in &delta.accounts {
                     self.row_cache.insert_owner_gen(
                         new_gen,
                         acct,
                         row_opt.map(|r| r.storage_generation),
                     );
-                    let row_loc_opt = row_opt.map(|r| {
-                        let loc = net_idx
-                            .account_anchor_locs
-                            .get(&acct)
-                            .copied()
-                            .unwrap_or(StorageAnchorLoc::Unknown);
-                        (r, loc)
-                    });
                     self.row_cache
-                        .insert_account_with_loc(new_gen, acct, row_loc_opt);
+                        .insert_account_with_loc(new_gen, acct, row_opt.map(|r| (r, loc)));
                 }
-                for (&(acct, slot), &srow_opt) in &net_idx.storage_slots {
-                    match srow_opt {
-                        Some(srow) => {
-                            self.row_cache.insert_storage(
-                                new_gen,
-                                acct,
-                                srow.storage_generation,
-                                slot,
-                                Some(srow.value),
-                            );
-                        }
-                        None => {
-                            if let Some(Some(owner_row)) = net_idx.accounts.get(&acct) {
-                                self.row_cache.insert_storage(
-                                    new_gen,
-                                    acct,
-                                    owner_row.storage_generation,
-                                    slot,
-                                    None,
-                                );
+                if include_storage {
+                    for (&acct, slots) in &delta.storage_by_owner {
+                        let owner_gen = delta
+                            .accounts
+                            .get(&acct)
+                            .and_then(|(opt, _)| opt.map(|row| row.storage_generation));
+                        for (&slot, &srow_opt) in slots {
+                            match srow_opt {
+                                Some(srow) => {
+                                    self.row_cache.insert_storage(
+                                        new_gen,
+                                        acct,
+                                        srow.storage_generation,
+                                        slot,
+                                        Some(srow.value),
+                                    );
+                                }
+                                None => {
+                                    if let Some(gen_val) = owner_gen {
+                                        self.row_cache
+                                            .insert_storage(new_gen, acct, gen_val, slot, None);
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        if self.hot_subtree_cache.is_enabled() {
-            let dirty_slots = sealed_overlays
-                .iter()
-                .flat_map(|ov| ov.storage_slots.keys().copied());
-            let wiped_owners = sealed_overlays.iter().flat_map(|ov| {
-                ov.wiped_owners.keys().copied().chain(
-                    ov.accounts
+            if self.hot_subtree_cache.is_enabled() {
+                let dirty_slots = delta
+                    .storage_by_owner
+                    .iter()
+                    .flat_map(|(&acct, slots)| slots.keys().map(move |&slot| (acct, slot)));
+                self.hot_subtree_cache.advance_epoch(
+                    new_gen,
+                    dirty_slots,
+                    delta.wiped_set.iter().copied(),
+                );
+            }
+            if self.hot_state_cache.is_enabled() {
+                self.hot_state_cache
+                    .advance_epoch(new_gen, delta.accounts.keys().copied());
+            }
+        } else {
+            let written_slots = || {
+                sealed_cover.iter().flat_map(|ov| {
+                    ov.storage_slots
                         .iter()
-                        .filter_map(|(&acct, row)| row.is_none().then_some(acct)),
-                )
-            });
-            self.hot_subtree_cache
-                .advance_epoch(new_gen, dirty_slots, wiped_owners);
-        }
-        if self.hot_state_cache.is_enabled() {
-            let dirty_accts = sealed_overlays
-                .iter()
-                .flat_map(|ov| ov.accounts.keys().copied());
-            self.hot_state_cache.advance_epoch(new_gen, dirty_accts);
+                        .filter_map(|(&(acct, slot), v)| v.is_some().then_some((acct, slot)))
+                })
+            };
+            if let Some(ref filter) = **self.storage_filter.load() {
+                filter.insert_batch_and_advance(new_gen, written_slots());
+            }
+            // Deletes and wipes only introduce harmless false positives. Every
+            // surviving insertion must be visible to the builder before publication.
+            if let Some(delta) = ckpt.filter_build.upgrade() {
+                delta.record(written_slots());
+            }
+
+            // CkptStep2BeginSeqlock (`StorageFilterAndWipeCoherence.tla`): advance the hot-row &
+            // OwnerGen cache generation atomically, invalidating dirty keys AND writing-through the
+            // final net accounts, `OwnerGen`s, and surviving storage slots from `sealed_cover`
+            // directly at `new_gen` BEFORE publishing `new_disk` — keeping freshly mutated hot state
+            // warm in `HotRowCache` across checkpoint flips (zero misses!).
+            if self.row_cache.is_enabled() {
+                let dirty_accounts = sealed_cover.iter().flat_map(|ov| {
+                    ov.accounts
+                        .keys()
+                        .copied()
+                        .chain(ov.wiped_owners.keys().copied())
+                });
+                let dirty_slots = sealed_cover
+                    .iter()
+                    .flat_map(|ov| ov.storage_slots.keys().copied());
+                let wiped_owners = sealed_cover.iter().flat_map(|ov| {
+                    ov.wiped_owners.keys().copied().chain(
+                        ov.accounts
+                            .iter()
+                            .filter_map(|(&acct, row)| row.is_none().then_some(acct)),
+                    )
+                });
+                self.row_cache.advance_generation_with_wipes(
+                    new_gen,
+                    dirty_accounts,
+                    dirty_slots,
+                    wiped_owners,
+                );
+
+                let include_storage = self.row_cache.storage_enabled();
+                if let Some(net_idx) =
+                    crate::ring::NetFlatOverlay::from_overlays(&sealed_cover, include_storage)
+                {
+                    for (&acct, &row_opt) in &net_idx.accounts {
+                        self.row_cache.insert_owner_gen(
+                            new_gen,
+                            acct,
+                            row_opt.map(|r| r.storage_generation),
+                        );
+                        let row_loc_opt = row_opt.map(|r| {
+                            let loc = net_idx
+                                .account_anchor_locs
+                                .get(&acct)
+                                .copied()
+                                .unwrap_or(StorageAnchorLoc::Unknown);
+                            (r, loc)
+                        });
+                        self.row_cache
+                            .insert_account_with_loc(new_gen, acct, row_loc_opt);
+                    }
+                    if include_storage {
+                        for (&acct, slots) in &net_idx.storage_slots {
+                            let owner_gen = net_idx
+                                .accounts
+                                .get(&acct)
+                                .and_then(|opt| opt.map(|row| row.storage_generation));
+                            for (&slot, &srow_opt) in slots {
+                                match srow_opt {
+                                    Some(srow) => {
+                                        self.row_cache.insert_storage(
+                                            new_gen,
+                                            acct,
+                                            srow.storage_generation,
+                                            slot,
+                                            Some(srow.value),
+                                        );
+                                    }
+                                    None => {
+                                        if let Some(gen_val) = owner_gen {
+                                            self.row_cache.insert_storage(
+                                                new_gen,
+                                                acct,
+                                                gen_val,
+                                                slot,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if self.hot_subtree_cache.is_enabled() {
+                let dirty_slots = sealed_cover
+                    .iter()
+                    .flat_map(|ov| ov.storage_slots.keys().copied());
+                let wiped_owners = sealed_cover.iter().flat_map(|ov| {
+                    ov.wiped_owners.keys().copied().chain(
+                        ov.accounts
+                            .iter()
+                            .filter_map(|(&acct, row)| row.is_none().then_some(acct)),
+                    )
+                });
+                self.hot_subtree_cache
+                    .advance_epoch(new_gen, dirty_slots, wiped_owners);
+            }
+            if self.hot_state_cache.is_enabled() {
+                let dirty_accts = sealed_cover
+                    .iter()
+                    .flat_map(|ov| ov.accounts.keys().copied());
+                self.hot_state_cache.advance_epoch(new_gen, dirty_accts);
+            }
         }
         self.reset_warm_streak();
+        let row_cache_us = t_row_cache.elapsed().as_micros() as u64;
+        let t_anchor_cache = std::time::Instant::now();
 
         // Publish durable version and rebase current active suffix atomically with waiter &
         // durable_blocks completion under strict lock order: checkpoint_lock -> pub_lock -> coord_lock.
@@ -3150,11 +3927,22 @@ impl DbInner {
             next_id: new_next_id,
         });
         self.refresh_jump_table(&new_disk);
-        self.update_v2_anchors_on_checkpoint(
-            base_disk.physical_root,
-            new_disk.physical_root,
-            &sealed_overlays,
-        );
+        if let Some(ref delta) = v6_delta {
+            self.update_v2_anchors_from_delta(
+                base_disk.physical_root,
+                new_disk.physical_root,
+                delta,
+                v6_sampled_anchor_cache,
+            );
+        } else {
+            self.update_v2_anchors_on_checkpoint(
+                base_disk.physical_root,
+                new_disk.physical_root,
+                &sealed_cover,
+            );
+        }
+        let anchor_cache_us = t_anchor_cache.elapsed().as_micros() as u64;
+        let t_rebase = std::time::Instant::now();
         let receipt = Durable {
             generation: new_gen,
             block: target_block,
@@ -3233,6 +4021,25 @@ impl DbInner {
                 ));
             }
         }
+        // Retire any superseded durable delta-run sidecars AFTER the new unflagged RootPage is
+        // synced to disk and BEFORE acknowledging waiters or allowing a subsequent activation.
+        if !ckpt.delta_runs.is_empty() {
+            let cleanup_res = if let Some(db_path) = self.effective_sidecar_path() {
+                crate::delta_run::cleanup_all_files(&db_path)
+            } else {
+                Ok(())
+            };
+            if let Err(err) = cleanup_res {
+                ckpt.tainted = true;
+                if let Ok(mut coord) = self.coord_lock.lock() {
+                    coord.tainted = true;
+                }
+                self.caller_cvar.notify_all();
+                return Err(err);
+            }
+            ckpt.delta_runs.clear();
+            self.durable_delta_runs_count.store(0, Ordering::Release);
+        }
         let lidx_changed = {
             let _pub_guard = self.lock_pub()?;
             let mut coord = self.lock_coord()?;
@@ -3253,6 +4060,10 @@ impl DbInner {
             {
                 coord.pending_sync_auto_seal = None;
             }
+            let pre_rebase_snap = self.ring.load();
+            let ring_peak_layers = pre_rebase_snap.tip;
+            let ring_peak_bytes = pre_rebase_snap.active_bytes;
+            drop(pre_rebase_snap);
             let has_lidx = self.ring.rebase_after_checkpoint(
                 Arc::clone(&new_disk),
                 sealed_overlays.len(),
@@ -3270,6 +4081,42 @@ impl DbInner {
                 coord.last_error = None;
             }
             coord.paused_on_error = None;
+            let rebase_us_now = t_rebase.elapsed().as_micros() as u64;
+            if let Ok(mut lt) = self.last_checkpoint_timings.lock() {
+                *lt = CheckpointTimings {
+                    target_block: target_block.number,
+                    blocks: blocks_in_ckpt,
+                    flat_ops: flat_ops_count,
+                    merkle_ops: merkle_ops_count,
+                    dirty_pages: dirty_page_count,
+                    fl_pages: fl_page_count,
+                    fold_us,
+                    prefetch_us,
+                    flat_mutate_us,
+                    merkle_mutate_us,
+                    fl_finalize_us,
+                    write_pages_us,
+                    sync1_us,
+                    root_write_us,
+                    sync2_us,
+                    cache_admit_us,
+                    row_cache_us,
+                    anchor_cache_us,
+                    rebase_us: rebase_us_now,
+                    total_us: ckpt_t0.elapsed().as_micros() as u64,
+                    cover_folded,
+                    cover_raw,
+                    flat_mutate_only_us,
+                    flat_encode_us,
+                    flat_drop_us,
+                    wb_kicks,
+                    wb_us,
+                    cadm_admitted,
+                    cadm_snap_rebuilds,
+                    ring_peak_layers,
+                    ring_peak_bytes,
+                };
+            }
             self.caller_cvar.notify_all();
             changed
         };
@@ -3277,6 +4124,29 @@ impl DbInner {
         if lidx_changed {
             self.cache.apply_lidx_policy();
         }
+        // Hand heavy sealed overlays and folded covers to `ethrexdb-reclaim` first (priority over
+        // optional page-batch reclamation), strictly AFTER publication and outside
+        // `pub_lock`/`coord_lock` (never retaining `Published` or `DiskVersion` pins).
+        let mut reclaim_overlays = sealed_overlays;
+        reclaim_overlays.extend(sealed_cover);
+        let est_overlay_bytes: usize = reclaim_overlays.iter().map(|o| o.approx_bytes).sum();
+        self.ring.defer_reclaim(ReclaimBatch {
+            overlays: reclaim_overlays,
+            page_batches: Vec::new(),
+            est_bytes: est_overlay_bytes,
+        });
+        let mut reclaim_pages = flat_page_batches;
+        reclaim_pages.extend(merkle_page_batches);
+        let est_page_bytes: usize = reclaim_pages
+            .iter()
+            .map(|b| b.capacity() * std::mem::size_of::<(PageId, AlignedPage)>())
+            .sum();
+        self.ring.defer_reclaim(ReclaimBatch {
+            overlays: Vec::new(),
+            page_batches: reclaim_pages,
+            est_bytes: est_page_bytes,
+        });
+        drop(v6_delta);
 
         Ok(receipt)
     }
@@ -3373,17 +4243,13 @@ impl DbInner {
                                 };
                                 self.ring.snapshot_sealed_through(latest_target)
                             };
-                            sealed_opt.map(|(base_disk, sealed_overlays)| {
+                            sealed_opt.map(|sealed| {
                                 #[cfg(feature = "soundness-test-hooks")]
                                 self.soundness_ckpt_in_flight_len
-                                    .store(sealed_overlays.len(), Ordering::Release);
+                                    .store(sealed.raw_overlays.len(), Ordering::Release);
                                 let captured: HashSet<H256> =
-                                    sealed_overlays.iter().map(|o| o.block.hash).collect();
-                                let res = self.run_durable_checkpoint_locked(
-                                    &mut ckpt,
-                                    base_disk,
-                                    sealed_overlays,
-                                );
+                                    sealed.raw_overlays.iter().map(|o| o.block.hash).collect();
+                                let res = self.run_checkpoint_locked_dispatch(&mut ckpt, sealed, false);
                                 (res, ckpt.tainted, captured)
                             })
                         }
@@ -3435,7 +4301,7 @@ impl DbInner {
                     let periodic_check = ckpt.total_checkpoints == 1
                         || ckpt.total_checkpoints.is_multiple_of(8)
                         || ckpt.last_metrics.retired_pages >= 32;
-                    if !is_closing && periodic_check {
+                    if !is_closing && periodic_check && ckpt.delta_runs.is_empty() {
                         let target_fill = (min_fill.saturating_add(25)).clamp(70, 90);
                         if self
                             .compact_underfilled_locked(
@@ -3467,6 +4333,12 @@ impl DbInner {
         max_merges: usize,
         only_if_below_fill: Option<f64>,
     ) -> Result<CompactionReport> {
+        if !ckpt.delta_runs.is_empty() {
+            return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot compact physical pages while durable delta runs are active",
+            ))));
+        }
         let base_disk = self.ring.load().disk.clone();
         let stats_before = tree::collect_tree_stats(
             base_disk.physical_root,
@@ -3773,11 +4645,13 @@ impl Database {
         config.max_pending_sealed = config.max_pending_sealed.max(1);
         config.checkpoint_batch_blocks = config.checkpoint_batch_blocks.max(1);
         store.attach_frame_pool(cache.frame_pool());
-        let initial_disk = ring.load().disk.clone();
+        let initial_pub = ring.load();
+        let initial_disk = initial_pub.disk.clone();
         let initial_durable = Durable {
             generation: initial_disk.generation,
-            block: initial_disk.block,
+            block: initial_pub.durable_block(),
         };
+        let initial_delta_runs = ckpt.delta_runs.len();
         let initial_metrics = ckpt.last_metrics;
         let initial_reused = ckpt.allocator.reused_pages();
         let (_, eff_row_bytes, eff_og_bytes, eff_hot_subtree_bytes) =
@@ -3818,11 +4692,18 @@ impl Database {
         };
         let v2_pool = if format_major >= FORMAT_MAJOR_V2 {
             // Milestone 17: Leave 1 core for EVM Core 0 on 6-core `mask6t` (`5` workers) while
-            // scaling up to `16` workers on 16–32 core `ccd16` / `UTILITY` machines!
+            // scaling up to `16` workers on 16–32 core `ccd16` / `UTILITY` machines.
+            // `ETHREXDB_CPU_WORKERS` allows multi-process callers (such as era-parallel workers)
+            // to cap the per-process worker pool without oversubscribing CPU cores.
             let avail = std::thread::available_parallelism()
                 .map(usize::from)
                 .unwrap_or(4);
-            let n = avail.saturating_sub(1).clamp(2, 16);
+            let default_n = avail.saturating_sub(1).clamp(2, 16);
+            let n = std::env::var("ETHREXDB_CPU_WORKERS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .map(|v| v.clamp(2, 16).min(default_n))
+                .unwrap_or(default_n);
             Some(Arc::new(V2WorkerPool::new(
                 n,
                 avail,
@@ -3873,8 +4754,13 @@ impl Database {
         }
         let initial_fallback = ckpt.compute_durable_fallback(initial_durable.block);
         let tip_l2_cache = Arc::new(arc_swap::ArcSwapOption::empty());
+        let initial_sidecar_path = store
+            .current_backing_path()
+            .map(|p| Arc::new(crate::delta_run::anchor_sidecar_base_path(&p)));
         let inner = Arc::new(DbInner {
             store,
+            sidecar_base_path: arc_swap::ArcSwapOption::new(initial_sidecar_path),
+            sidecar_relocate_lock: std::sync::RwLock::new(()),
             cache,
             row_cache,
             hot_subtree_cache,
@@ -3915,8 +4801,10 @@ impl Database {
             ckpt_actor: OnceLock::new(),
             caller_cvar: Condvar::new(),
             total_checkpoints: AtomicU64::new(0),
+            durable_delta_runs_count: AtomicUsize::new(initial_delta_runs),
             allocator_reused_pages: AtomicU64::new(initial_reused),
             last_metrics: Mutex::new(initial_metrics),
+            last_checkpoint_timings: Mutex::new(CheckpointTimings::default()),
             #[cfg(feature = "soundness-test-hooks")]
             soundness_ckpt_in_flight_len: AtomicUsize::new(0),
             #[cfg(feature = "soundness-test-hooks")]
@@ -4224,6 +5112,8 @@ impl Database {
             tainted: false,
             last_metrics: built.metrics,
             total_checkpoints: 0,
+            delta_runs: Vec::new(),
+            delta_next_seq: 0,
         };
 
         Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR)
@@ -4317,6 +5207,8 @@ impl Database {
             tainted: false,
             last_metrics: built.metrics,
             total_checkpoints: 0,
+            delta_runs: Vec::new(),
+            delta_next_seq: 0,
         };
 
         Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V2)
@@ -4411,6 +5303,8 @@ impl Database {
             tainted: false,
             last_metrics: built.metrics,
             total_checkpoints: 0,
+            delta_runs: Vec::new(),
+            delta_next_seq: 0,
         };
 
         Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V3)
@@ -4547,6 +5441,8 @@ impl Database {
                 ..MutationMetrics::default()
             },
             total_checkpoints: 0,
+            delta_runs: Vec::new(),
+            delta_next_seq: 0,
         };
 
         Self::from_parts(store, cache, ring, config, ckpt, lease, format_major)
@@ -6158,6 +7054,8 @@ impl Database {
                 ..MutationMetrics::default()
             },
             total_checkpoints: 0,
+            delta_runs: Vec::new(),
+            delta_next_seq: 0,
         };
 
         let db = Self::from_parts(store, cache, ring, config, ckpt, lease, format_major)?;
@@ -6354,6 +7252,8 @@ impl Database {
                 ..MutationMetrics::default()
             },
             total_checkpoints: 0,
+            delta_runs: Vec::new(),
+            delta_next_seq: 0,
         };
 
         let db = Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V3)?;
@@ -6518,6 +7418,8 @@ impl Database {
                 ..MutationMetrics::default()
             },
             total_checkpoints: 0,
+            delta_runs: Vec::new(),
+            delta_next_seq: 0,
         };
 
         let db = Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V2)?;
@@ -6657,6 +7559,8 @@ impl Database {
                 ..MutationMetrics::default()
             },
             total_checkpoints: 0,
+            delta_runs: Vec::new(),
+            delta_next_seq: 0,
         };
 
         let db = Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR)?;
@@ -6696,16 +7600,16 @@ impl Database {
         }
 
         let batch = store.read_pages(&[0, 1])?;
-        let mut decoded_slots: [Option<(RootPage, u16, Arc<AlignedPage>)>; 2] = [None, None];
+        let mut decoded_slots: [Option<(RootPage, u16, u32, Arc<AlignedPage>)>; 2] = [None, None];
         for (slot, outcome) in batch.outcomes.into_iter().enumerate() {
             // Propagate slot I/O errors immediately: never fall back to an older generation
             // because the newer root slot suffered a transient/permanent read error.
             let page = outcome?;
-            match RootPage::decode_with_major(&page, slot as u64) {
-                Ok((root, major)) => {
+            match RootPage::decode_with_major_and_features(&page, slot as u64) {
+                Ok((root, major, features)) => {
                     let req_bytes = root.next_id.saturating_mul(PAGE_SIZE as u64);
                     if file_len >= req_bytes {
-                        decoded_slots[slot] = Some((root, major, page));
+                        decoded_slots[slot] = Some((root, major, features, page));
                     }
                 }
                 Err(
@@ -6727,40 +7631,44 @@ impl Database {
         let (
             winner,
             format_major,
+            winner_features,
             winning_raw_page,
             valid_slot_gens,
             valid_slot_next_ids,
             valid_slot_blocks,
         ) = match decoded_slots {
             [None, None] => return Err(DbError::NoValidRoot),
-            [Some((r0, m0, p0)), None] => (
+            [Some((r0, m0, f0, p0)), None] => (
                 r0,
                 m0,
+                f0,
                 p0,
                 [Some(r0.generation), None],
                 [Some(r0.next_id), None],
                 [Some(root_block(&r0)), None],
             ),
-            [None, Some((r1, m1, p1))] => (
+            [None, Some((r1, m1, f1, p1))] => (
                 r1,
                 m1,
+                f1,
                 p1,
                 [None, Some(r1.generation)],
                 [None, Some(r1.next_id)],
                 [None, Some(root_block(&r1))],
             ),
-            [Some((r0, m0, p0)), Some((r1, m1, p1))] => {
+            [Some((r0, m0, f0, p0)), Some((r1, m1, f1, p1))] => {
                 if r0.db_uuid != r1.db_uuid {
                     return Err(DbError::UuidMismatch);
                 }
-                let (win, maj, raw_p) = if r1.generation > r0.generation {
-                    (r1, m1, p1)
+                let (win, maj, feat, raw_p) = if r1.generation > r0.generation {
+                    (r1, m1, f1, p1)
                 } else {
-                    (r0, m0, p0)
+                    (r0, m0, f0, p0)
                 };
                 (
                     win,
                     maj,
+                    feat,
                     raw_p,
                     [Some(r0.generation), Some(r1.generation)],
                     [Some(r0.next_id), Some(r1.next_id)],
@@ -6876,12 +7784,13 @@ impl Database {
         let lidx_disabled = std::env::var("ETHREXDB_LIDX")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"));
+        let store_path = store.current_backing_path();
         if !lidx_disabled {
             let candidate_path: Option<PathBuf> = std::env::var("ETHREXDB_LIDX_PATH")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
-                .or_else(|| store.backing_path().map(default_lidx_path));
+                .or_else(|| store_path.as_deref().map(default_lidx_path));
             if let Some(lidx_path) = candidate_path {
                 let t0 = std::time::Instant::now();
                 let expected_id = LeafDirIdentity::from_root_page(&winner);
@@ -6904,6 +7813,14 @@ impl Database {
             }
         }
 
+        let (recovered_delta_runs, recovered_delta_next_seq) = Self::recover_delta_runs_for_open(
+            store_path.as_deref(),
+            &winner,
+            winner_features,
+            &ring,
+            false,
+        )?;
+
         let ckpt = CheckpointState {
             db_uuid: winner.db_uuid,
             genesis_hash: winner.genesis_hash,
@@ -6916,9 +7833,181 @@ impl Database {
             tainted: false,
             last_metrics: MutationMetrics::default(),
             total_checkpoints: 0,
+            delta_runs: recovered_delta_runs,
+            delta_next_seq: recovered_delta_next_seq,
         };
 
         Self::from_parts(store, cache, ring, config, ckpt, lease, format_major)
+    }
+
+    /// Unified fail-closed recovery and chain validation for durable folded delta-run sidecars
+    /// shared identically by both `Database::open` (RW) and `Database::open_read_only` (RO).
+    fn recover_delta_runs_for_open(
+        db_path: Option<&Path>,
+        winner: &RootPage,
+        winner_features: u32,
+        ring: &ReorgRing,
+        read_only: bool,
+    ) -> Result<(Vec<crate::delta_run::DeltaRunEntry>, u64)> {
+        let runs_required =
+            (winner_features & crate::page::ROOT_FEATURE_V6_DELTA_RUNS_ACTIVE) != 0;
+        let Some(db_path) = db_path else {
+            if runs_required {
+                return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "root requires durable delta-run sidecar manifest, but backing path is unavailable",
+                ))));
+            }
+            return Ok((Vec::new(), 0));
+        };
+
+        let manifest_opt = crate::delta_run::read_manifest_if_present(db_path)?;
+        if runs_required {
+            let (manifest, from_pending) = match manifest_opt {
+                Some(m) if m.base_generation == winner.generation => (m, false),
+                Some(m) if m.base_generation < winner.generation => {
+                    // If a strictly older superseded manifest somehow lingered alongside a valid
+                    // `.pending` manifest for `winner.generation`, recover and promote `.pending`.
+                    match crate::delta_run::read_pending_manifest_if_present(db_path)? {
+                        Some(p) => (p, true),
+                        None => (m, false),
+                    }
+                }
+                Some(m) => (m, false),
+                None => match crate::delta_run::read_pending_manifest_if_present(db_path)? {
+                    Some(m) => (m, true),
+                    None => {
+                        return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "root requires durable delta-run sidecar manifest, but manifest is missing",
+                        ))));
+                    }
+                },
+            };
+            if manifest.db_uuid != winner.db_uuid
+                || manifest.base_generation != winner.generation
+                || manifest.base_physical_root != winner.physical_root
+                || manifest.base_merkle_root != winner.merkle_root
+            {
+                return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "delta run manifest does not match EthrexDB durable root identity",
+                ))));
+            }
+            // Incrementally load, chain-validate, and fold segments into a single durable
+            // accumulator so peak restart RAM stays bounded to O(accumulator + 1 segment).
+            let mut expected_parent = BlockId {
+                number: winner.block_number,
+                hash: winner.block_hash,
+                state_root: winner.state_root,
+            };
+            let mut acc: Option<Arc<CommitOverlay>> = None;
+            for entry in &manifest.runs {
+                let ov = crate::delta_run::load_segment(
+                    db_path,
+                    winner.db_uuid,
+                    winner.generation,
+                    entry,
+                )?;
+                if ov.parent != expected_parent || ov.block.number <= expected_parent.number {
+                    return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "delta run segment chain discontinuity or non-advancing block height",
+                    ))));
+                }
+                expected_parent = ov.block;
+                let ov_arc = Arc::new(ov);
+                acc = Some(match acc {
+                    None => ov_arc,
+                    Some(prev) => Arc::new(crate::ring::merge_durable_overlays_low_ram(
+                        &prev, &ov_arc,
+                    )),
+                });
+            }
+            if expected_parent != manifest.durable_block {
+                return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "delta run chain endpoint disagrees with manifest durable_block",
+                ))));
+            }
+            let merged = acc.ok_or_else(|| {
+                DbError::Io(IoError::Os(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "delta run manifest contains no runs",
+                )))
+            })?;
+            ring.install_recovered_durable_accumulator(merged);
+            if !read_only {
+                if from_pending {
+                    // Complete the interrupted step-4 promotion (includes parent-dir fsync).
+                    crate::delta_run::promote_pending_manifest(db_path)?;
+                } else {
+                    // Establish parent-directory durability for recovered sidecars before
+                    // advertising `durable_head()` after a crash in the post-rename sync window.
+                    crate::delta_run::sync_parent_dir(db_path)?;
+                }
+            }
+            return Ok((manifest.runs, manifest.next_seq));
+        }
+
+        // `ROOT_FEATURE_V6_DELTA_RUNS_ACTIVE` is NOT set on the winning RootPage.
+        // 1. If a promoted `.drun.manifest` exists, it is ONLY stale if a strictly newer unflagged
+        //    physical checkpoint superseded it (`winner.generation > manifest.base_generation`).
+        //    Any promoted `.drun.manifest` at `>= winner.generation` (including after a zeroed or
+        //    corrupted activation root slot) fails closed and preserves all files on disk.
+        if let Some(manifest) = manifest_opt {
+            if manifest.db_uuid != winner.db_uuid {
+                return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stale delta run manifest UUID does not match EthrexDB database UUID",
+                ))));
+            }
+            if winner.generation <= manifest.base_generation {
+                return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unexpected delta run manifest present without active root feature flag",
+                ))));
+            }
+            if !read_only {
+                crate::delta_run::cleanup_all_files(db_path)?;
+            }
+            return Ok((Vec::new(), 0));
+        }
+
+        // 2. If `.drun.manifest` is absent and `.drun.manifest.pending` exists, a `0 -> 1`
+        //    activation was interrupted before its `RootPage` flip became visible (never
+        //    acknowledged). Verify UUID and base identity before discarding uncommitted sidecars.
+        if let Some(pending) = crate::delta_run::read_pending_manifest_if_present(db_path)? {
+            if pending.db_uuid != winner.db_uuid {
+                return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "pending delta run manifest UUID does not match EthrexDB database UUID",
+                ))));
+            }
+            let superseded = winner.generation > pending.base_generation;
+            let uncommitted_activation = pending.base_generation
+                == winner.generation.saturating_add(1)
+                && pending.base_physical_root == winner.physical_root
+                && pending.base_merkle_root == winner.merkle_root
+                && pending.runs.len() == 1;
+            if !superseded && !uncommitted_activation {
+                return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unexpected pending delta run manifest does not match uncommitted activation",
+                ))));
+            }
+            if !read_only {
+                crate::delta_run::cleanup_all_files(db_path)?;
+            }
+            return Ok((Vec::new(), 0));
+        }
+
+        if !read_only {
+            // Clean up any orphaned segment/temp files left from a crash before manifest staging
+            // while preserving unrelated files in the directory.
+            crate::delta_run::cleanup_all_files(db_path)?;
+        }
+        Ok((Vec::new(), 0))
     }
 
     /// Open an existing database file strictly read-only with ZERO writes, ZERO `fdatasync`s,
@@ -6944,14 +8033,14 @@ impl Database {
         }
 
         let batch = store.read_pages(&[0, 1])?;
-        let mut decoded_slots: [Option<(RootPage, u16, Arc<AlignedPage>)>; 2] = [None, None];
+        let mut decoded_slots: [Option<(RootPage, u16, u32, Arc<AlignedPage>)>; 2] = [None, None];
         for (slot, outcome) in batch.outcomes.into_iter().enumerate() {
             let page = outcome?;
-            match RootPage::decode_with_major(&page, slot as u64) {
-                Ok((root, major)) => {
+            match RootPage::decode_with_major_and_features(&page, slot as u64) {
+                Ok((root, major, features)) => {
                     let req_bytes = root.next_id.saturating_mul(PAGE_SIZE as u64);
                     if file_len >= req_bytes {
-                        decoded_slots[slot] = Some((root, major, page));
+                        decoded_slots[slot] = Some((root, major, features, page));
                     }
                 }
                 Err(
@@ -6968,41 +8057,50 @@ impl Database {
             hash: r.block_hash,
             state_root: r.state_root,
         };
-        let (winner, format_major, valid_slot_gens, valid_slot_next_ids, valid_slot_blocks) =
-            match decoded_slots {
-                [None, None] => return Err(DbError::NoValidRoot),
-                [Some((r0, m0, _)), None] => (
-                    r0,
-                    m0,
-                    [Some(r0.generation), None],
-                    [Some(r0.next_id), None],
-                    [Some(root_block(&r0)), None],
-                ),
-                [None, Some((r1, m1, _))] => (
-                    r1,
-                    m1,
-                    [None, Some(r1.generation)],
-                    [None, Some(r1.next_id)],
-                    [None, Some(root_block(&r1))],
-                ),
-                [Some((r0, m0, _)), Some((r1, m1, _))] => {
-                    if r0.db_uuid != r1.db_uuid {
-                        return Err(DbError::UuidMismatch);
-                    }
-                    let (win, maj) = if r1.generation > r0.generation {
-                        (r1, m1)
-                    } else {
-                        (r0, m0)
-                    };
-                    (
-                        win,
-                        maj,
-                        [Some(r0.generation), Some(r1.generation)],
-                        [Some(r0.next_id), Some(r1.next_id)],
-                        [Some(root_block(&r0)), Some(root_block(&r1))],
-                    )
+        let (
+            winner,
+            format_major,
+            winner_features,
+            valid_slot_gens,
+            valid_slot_next_ids,
+            valid_slot_blocks,
+        ) = match decoded_slots {
+            [None, None] => return Err(DbError::NoValidRoot),
+            [Some((r0, m0, f0, _)), None] => (
+                r0,
+                m0,
+                f0,
+                [Some(r0.generation), None],
+                [Some(r0.next_id), None],
+                [Some(root_block(&r0)), None],
+            ),
+            [None, Some((r1, m1, f1, _))] => (
+                r1,
+                m1,
+                f1,
+                [None, Some(r1.generation)],
+                [None, Some(r1.next_id)],
+                [None, Some(root_block(&r1))],
+            ),
+            [Some((r0, m0, f0, _)), Some((r1, m1, f1, _))] => {
+                if r0.db_uuid != r1.db_uuid {
+                    return Err(DbError::UuidMismatch);
                 }
-            };
+                let (win, maj, feat) = if r1.generation > r0.generation {
+                    (r1, m1, f1)
+                } else {
+                    (r0, m0, f0)
+                };
+                (
+                    win,
+                    maj,
+                    feat,
+                    [Some(r0.generation), Some(r1.generation)],
+                    [Some(r0.next_id), Some(r1.next_id)],
+                    [Some(root_block(&r0)), Some(root_block(&r1))],
+                )
+            }
+        };
 
         let root_tree_batch = store.read_pages(&[winner.physical_root.id])?;
         let root_tree_page = root_tree_batch.outcomes.into_iter().next().unwrap()?;
@@ -7095,12 +8193,13 @@ impl Database {
         let lidx_disabled = std::env::var("ETHREXDB_LIDX")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"));
+        let store_path = store.current_backing_path();
         if !lidx_disabled {
             let candidate_path: Option<PathBuf> = std::env::var("ETHREXDB_LIDX_PATH")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
-                .or_else(|| store.backing_path().map(default_lidx_path));
+                .or_else(|| store_path.as_deref().map(default_lidx_path));
             if let Some(lidx_path) = candidate_path {
                 let expected_id = LeafDirIdentity::from_root_page(&winner);
                 if let Ok(Some(dir)) = LeafDirectory::load_from_path(&lidx_path, expected_id) {
@@ -7109,6 +8208,14 @@ impl Database {
                 }
             }
         }
+
+        let (recovered_delta_runs, recovered_delta_next_seq) = Self::recover_delta_runs_for_open(
+            store_path.as_deref(),
+            &winner,
+            winner_features,
+            &ring,
+            true,
+        )?;
 
         let ckpt = CheckpointState {
             db_uuid: winner.db_uuid,
@@ -7122,6 +8229,8 @@ impl Database {
             tainted: false,
             last_metrics: MutationMetrics::default(),
             total_checkpoints: 0,
+            delta_runs: recovered_delta_runs,
+            delta_next_seq: recovered_delta_next_seq,
         };
 
         Self::from_parts_with_mode(store, cache, ring, config, ckpt, lease, format_major, true)
@@ -7454,10 +8563,51 @@ impl Database {
     /// caller, but holds no checkpoint lock during encoding, file sync or rename.
     /// A checkpoint can make the saved generation stale before this call returns.
     /// Loading such a file returns `Ok(None)`. Returns false if no filter is active.
+    fn ensure_not_delta_sidecar_destination(&self, path: &Path) -> Result<()> {
+        if let Some(sidecar_base) = self.inner.effective_sidecar_path() {
+            if path == sidecar_base
+                || crate::delta_run::is_delta_sidecar_destination(&sidecar_base, path)
+            {
+                return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "destination path targets the backing database or a durable delta-run sidecar file",
+                ))));
+            }
+        }
+        if let Some(backing) = self.inner.store.current_backing_path() {
+            if path == backing || crate::delta_run::is_delta_sidecar_destination(&backing, path) {
+                return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "destination path targets the backing database or a durable delta-run sidecar file",
+                ))));
+            }
+        }
+        #[cfg(unix)]
+        if let Some(backing_id) = self.inner.store.backing_file_id()
+            && let Ok(meta) = std::fs::metadata(path)
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) == backing_id {
+                return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "destination path aliases the live backing database file",
+                ))));
+            }
+        }
+        Ok(())
+    }
+
     pub fn save_storage_filter(&self, path: &std::path::Path) -> Result<bool> {
         self.ensure_writable()?;
+        let abs_path = crate::delta_run::anchor_strict_output_path(path)?;
+        let _reloc = self
+            .inner
+            .sidecar_relocate_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        self.ensure_not_delta_sidecar_destination(&abs_path)?;
         self.with_filter_for_save(|filter, generation, root, state_root| {
-            filter.save_to_file_bound(path, generation, root, Some(state_root))
+            filter.save_to_file_bound(&abs_path, generation, root, Some(state_root))
         })
     }
 
@@ -7465,7 +8615,11 @@ impl Database {
         &self,
         save: impl FnOnce(&StorageSlotFilter, u64, PageRef, H256) -> std::result::Result<(), IoError>,
     ) -> Result<bool> {
-        let _writer = self.inner.storage_filter_save.lock().unwrap_or_else(|p| p.into_inner());
+        let _writer = self
+            .inner
+            .storage_filter_save
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let (filter, generation, root, state_root) = {
             let _ckpt = self.inner.lock_ckpt()?;
             let head = self.inner.ring.load();
@@ -7476,7 +8630,12 @@ impl Database {
             if filter.disk_generation() != disk.generation {
                 return Err(DbError::StorageFilter("filter generation mismatch".into()));
             }
-            (filter, disk.generation, disk.physical_root, disk.block.state_root)
+            (
+                filter,
+                disk.generation,
+                disk.physical_root,
+                disk.block.state_root,
+            )
         };
         save(&filter, generation, root, state_root)?;
         Ok(true)
@@ -7570,7 +8729,14 @@ impl Database {
     /// to refresh it for the current head).
     pub fn save_leaf_directory(&self, path: &Path) -> Result<bool> {
         self.ensure_writable()?;
-        let _ckpt = self.inner.checkpoint_lock.lock().unwrap();
+        let abs_path = crate::delta_run::anchor_strict_output_path(path)?;
+        let _reloc = self
+            .inner
+            .sidecar_relocate_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ckpt = self.inner.lock_ckpt()?;
+        self.ensure_not_delta_sidecar_destination(&abs_path)?;
         let pub_snap = self.inner.ring.load();
         let Some(ref pld) = pub_snap.lidx else {
             return Ok(false);
@@ -7580,7 +8746,7 @@ impl Database {
         {
             return Ok(false);
         }
-        pld.dir.save_to_path(path)?;
+        pld.dir.save_to_path(&abs_path)?;
         Ok(true)
     }
 
@@ -7992,11 +9158,12 @@ impl Database {
                 return Ok(());
             }
 
-            let count_pressured = cur.rollback_floor >= max_sealed;
+            let count_pressured =
+                cur.rollback_floor.saturating_sub(cur.durable_prefix_len) >= max_sealed;
             let bytes_pressured = match required_bytes_for_new {
                 Some(new_bytes) => {
                     exceeds_budget(cur.projected_overlay_bytes(new_bytes), budget)
-                        && cur.rollback_floor > 0
+                        && cur.rollback_floor > cur.durable_prefix_len
                 }
                 _ => false,
             };
@@ -8007,7 +9174,7 @@ impl Database {
 
             // Ensure the worker has a target covering the current sealed prefix; only wake the
             // worker condvar (never broadcast `caller_cvar`, avoiding producer-to-producer storms).
-            if cur.rollback_floor > 0 {
+            if cur.rollback_floor > cur.durable_prefix_len {
                 let newest_sealed = cur.overlays[cur.rollback_floor - 1].block.hash;
                 let prev_target = coord.requested_sealed_hash;
                 coord.advance_requested_target(&cur.overlays[..cur.rollback_floor], newest_sealed);
@@ -8127,7 +9294,9 @@ impl Database {
                 }
 
                 let head_inc = cur.head_incarnation();
-                if async_auto && cur.rollback_floor >= max_sealed {
+                if async_auto
+                    && cur.rollback_floor.saturating_sub(cur.durable_prefix_len) >= max_sealed
+                {
                     (None, Some(None))
                 } else if let Some((norm_parent, norm_inc, ref overlay, ref pre_wide)) =
                     cached_norm
@@ -8173,7 +9342,8 @@ impl Database {
                                 );
                                 self.inner.wake_ckpt_actor();
                             }
-                            self.inner.ring.load().rollback_floor > 0
+                            let now = self.inner.ring.load();
+                            now.rollback_floor > now.durable_prefix_len
                         } else {
                             false
                         };
@@ -8194,7 +9364,7 @@ impl Database {
 
                         if async_auto {
                             let updated = self.inner.ring.load();
-                            if updated.rollback_floor > 0 {
+                            if updated.rollback_floor > updated.durable_prefix_len {
                                 let newest_sealed =
                                     updated.overlays[updated.rollback_floor - 1].block.hash;
                                 coord.advance_requested_target(
@@ -8518,7 +9688,9 @@ impl Database {
             if cur.head_block() == update.parent
                 && cur.head_incarnation() == b_inc
                 && bundle.snap.block() == update.parent
-                && !(async_auto && cur.rollback_floor >= self.inner.config.max_pending_sealed)
+                && !(async_auto
+                    && cur.rollback_floor.saturating_sub(cur.durable_prefix_len)
+                        >= self.inner.config.max_pending_sealed)
             {
                 let b_snap = bundle.snap.clone();
                 let b_anchor_cache = Arc::clone(&bundle.anchor_cache);
@@ -8538,6 +9710,7 @@ impl Database {
                         Some(&b_l3),
                         parent_upper.as_ref().map(|e| &e.upper),
                         self.inner.v2_pool.as_deref(),
+                        None,
                         Some(bundle),
                         preindexed.take(),
                         warm_streak_snap,
@@ -8603,7 +9776,10 @@ impl Database {
                 }
 
                 let head_inc = cur.head_incarnation();
-                if async_auto && cur.rollback_floor >= self.inner.config.max_pending_sealed {
+                if async_auto
+                    && cur.rollback_floor.saturating_sub(cur.durable_prefix_len)
+                        >= self.inner.config.max_pending_sealed
+                {
                     (None, Some(None))
                 } else if let Some((norm_parent, norm_inc, ref overlay, _, _, _, _, _, _, _)) =
                     cached_build
@@ -8648,7 +9824,8 @@ impl Database {
                                 );
                                 self.inner.wake_ckpt_actor();
                             }
-                            self.inner.ring.load().rollback_floor > 0
+                            let now = self.inner.ring.load();
+                            now.rollback_floor > now.durable_prefix_len
                         } else {
                             false
                         };
@@ -8685,7 +9862,7 @@ impl Database {
 
                         if async_auto {
                             let updated = self.inner.ring.load();
-                            if updated.rollback_floor > 0 {
+                            if updated.rollback_floor > updated.durable_prefix_len {
                                 let newest_sealed =
                                     updated.overlays[updated.rollback_floor - 1].block.hash;
                                 coord.advance_requested_target(
@@ -8782,6 +9959,7 @@ impl Database {
                         None,
                         parent_upper.as_ref().map(|e| &e.upper),
                         self.inner.v2_pool.as_deref(),
+                        None,
                         usable_spec,
                         usable_preindexed,
                         warm_streak_snap,
@@ -8945,6 +10123,87 @@ impl Database {
         );
     }
 
+    /// Materialize any active durable delta runs while already holding `checkpoint_lock` and
+    /// `SyncInFlightGuard`, propagating any taint/error identically to explicit checkpoints.
+    fn materialize_durable_prefix_locked(&self, ckpt: &mut CheckpointState) -> Result<Option<Durable>> {
+        if ckpt.tainted {
+            return Err(DbError::WriterTainted);
+        }
+        let sealed_opt = {
+            let _pub_guard = self.inner.lock_pub()?;
+            self.inner.ring.snapshot_durable_prefix()
+        };
+        let Some(sealed) = sealed_opt else {
+            return Ok(None);
+        };
+        let res = self.inner.run_durable_checkpoint_locked(ckpt, sealed);
+        match res {
+            Ok(durable) => {
+                if let Ok(mut coord) = self.inner.coord_lock.lock()
+                    && !coord.tainted
+                    && coord.pending_sync_auto_seal.is_none()
+                {
+                    coord.last_error = None;
+                }
+                Ok(Some(durable))
+            }
+            Err(err) => {
+                let mut coord = self
+                    .inner
+                    .coord_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if ckpt.tainted {
+                    coord.tainted = true;
+                }
+                coord.last_error = Some(clone_db_err(&err));
+                self.inner.caller_cvar.notify_all();
+                Err(err)
+            }
+        }
+    }
+
+    /// Acquire `checkpoint_lock`, materialize any active durable delta runs on writable handles
+    /// (or fail closed on read-only handles), and pin the resulting physical `Arc<DiskVersion>`
+    /// atomically under the same lock so physical tree scans, backups, migrations, and verifiers
+    /// always observe the exact logical durable head.
+    fn pin_materialized_disk_under_lock(
+        &self,
+    ) -> Result<(MutexGuard<'_, CheckpointState>, Arc<DiskVersion>)> {
+        if self.inner.read_only {
+            let ckpt = self.inner.lock_ckpt()?;
+            let snap = self.inner.ring.load();
+            if !ckpt.delta_runs.is_empty() || snap.durable_prefix_len > 0 {
+                return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "operation requires materialized physical tree; database opened read-only with active durable delta runs",
+                ))));
+            }
+            return Ok((ckpt, Arc::clone(&snap.disk)));
+        }
+        let _sync_guard = {
+            let _pub_guard = self.inner.lock_pub()?;
+            let mut coord = self.inner.lock_coord()?;
+            if coord.is_closing() {
+                return Err(DbError::Shutdown);
+            }
+            if coord.tainted {
+                return Err(DbError::WriterTainted);
+            }
+            let tid = std::thread::current().id();
+            coord.sync_in_flight += 1;
+            coord.sync_owner_tids.push(tid);
+            SyncInFlightGuard {
+                inner: &self.inner,
+                tid,
+            }
+        };
+        let mut ckpt = self.inner.lock_ckpt()?;
+        let _ = self.materialize_durable_prefix_locked(&mut ckpt)?;
+        let disk = Arc::clone(&self.inner.ring.load().disk);
+        Ok((ckpt, disk))
+    }
+
     /// Constant-RAM (`O(height)`) streaming in-order scan over every durable `(DbKey, &[u8])`
     /// entry in the latest checkpointed tree (zero per-entry heap allocations, 64-page batched
     /// read-ahead — safe for 500 GB+ mainnet backups, snap-sync serving, and integrity audits).
@@ -8952,7 +10211,8 @@ impl Database {
     where
         F: FnMut(DbKey, &[u8]) -> Result<()>,
     {
-        let disk = self.inner.ring.load().disk.clone();
+        let (ckpt, disk) = self.pin_materialized_disk_under_lock()?;
+        drop(ckpt);
         tree::visit_all_entries_streaming(
             disk.physical_root,
             disk.next_id,
@@ -8967,7 +10227,8 @@ impl Database {
     where
         F: FnMut(DbKey, &[u8]) -> Result<()>,
     {
-        let disk = self.inner.ring.load().disk.clone();
+        let (ckpt, disk) = self.pin_materialized_disk_under_lock()?;
+        drop(ckpt);
         if disk.merkle_root.id == 0 {
             return Ok(());
         }
@@ -8988,7 +10249,8 @@ impl Database {
     /// hash slots of one large contract. Other roots require a single ordered
     /// stream because one contract can span multiple subtrees.
     pub fn verify_inline_merkle_v2(&self) -> Result<H256> {
-        let disk = self.inner.ring.load().disk.clone();
+        let (ckpt, disk) = self.pin_materialized_disk_under_lock()?;
+        drop(ckpt);
         self.verify_inline_merkle_v2_on_disk(&disk)
     }
 
@@ -9290,10 +10552,10 @@ impl Database {
             }
 
             let cur = self.inner.ring.load();
-            if cur.disk.block.hash == block {
+            if cur.durable_block().hash == block || cur.disk.block.hash == block {
                 return Ok(Durable {
                     generation: cur.disk.generation,
-                    block: cur.disk.block,
+                    block: cur.durable_block(),
                 });
             }
             if let Some(&receipt) = coord.durable_blocks.get(&block) {
@@ -9306,7 +10568,7 @@ impl Database {
                 let cur_now = self.inner.ring.load();
                 return Ok(Durable {
                     generation: cur_now.disk.generation,
-                    block: cur_now.disk.block,
+                    block: cur_now.durable_block(),
                 });
             };
 
@@ -9391,10 +10653,10 @@ impl Database {
             let _pub_guard = self.inner.lock_pub()?;
             let coord = self.inner.lock_coord()?;
             let cur = self.inner.ring.load();
-            if cur.disk.block.hash == block {
+            if cur.durable_block().hash == block || cur.disk.block.hash == block {
                 return Ok(Durable {
                     generation: cur.disk.generation,
-                    block: cur.disk.block,
+                    block: cur.durable_block(),
                 });
             }
             if let Some(&receipt) = coord.durable_blocks.get(&block) {
@@ -9404,17 +10666,17 @@ impl Database {
             self.inner.ring.seal_through(block)?
         };
 
-        let Some((base_disk, sealed_overlays)) = sealed_work else {
+        let Some(sealed) = sealed_work else {
             let cur = self.inner.ring.load();
             return Ok(Durable {
                 generation: cur.disk.generation,
-                block: cur.disk.block,
+                block: cur.durable_block(),
             });
         };
 
         let res = self
             .inner
-            .run_durable_checkpoint_locked(&mut ckpt, base_disk, sealed_overlays);
+            .run_checkpoint_locked_dispatch(&mut ckpt, sealed, false);
         if let Err(ref err) = res {
             let mut coord = self
                 .inner
@@ -9637,10 +10899,11 @@ impl Database {
     /// disk base or any active overlay in `overlays[..tip]`).
     pub fn has_state_root(&self, state_root: H256) -> bool {
         let cur = self.inner.ring.load();
-        cur.disk.block.state_root == state_root
-            || cur.overlays[..cur.tip]
-                .iter()
-                .any(|o| o.block.state_root == state_root)
+        cur.overlays[..cur.tip]
+            .iter()
+            .rev()
+            .any(|o| o.block.state_root == state_root)
+            || cur.disk.block.state_root == state_root
     }
 
     /// Returns `true` iff `state_root` can be extended immediately (is the active head) or after
@@ -9657,8 +10920,44 @@ impl Database {
         let start = cur.rollback_floor.saturating_sub(1);
         cur.overlays[start..cur.tip]
             .iter()
+            .rev()
             .any(|o| o.block.state_root == state_root)
             || (cur.rollback_floor == 0 && cur.disk.block.state_root == state_root)
+    }
+
+    /// Lock-free snapshot of active speculative overlay ring occupancy and byte pressure.
+    #[inline]
+    pub fn overlay_pressure(&self) -> crate::ring::OverlayPressure {
+        let cur = self.inner.ring.load();
+        let chunks_total = cur.chunks.len();
+        let chunks_ready = cur
+            .chunks
+            .iter()
+            .filter(|c| c.slot.ready.get().is_some())
+            .count();
+        crate::ring::OverlayPressure {
+            active_layers: cur.tip.saturating_sub(cur.durable_prefix_len),
+            sealed_layers: cur.rollback_floor.saturating_sub(cur.durable_prefix_len),
+            max_window: self.inner.ring.max_window(),
+            active_bytes: cur.unsealed_overlay_bytes(),
+            budget_bytes: self.inner.ring.overlay_budget_bytes(),
+            durable_block_number: cur.durable_block().number,
+            head_block_number: cur.head_block().number,
+            chunks_ready,
+            chunks_total,
+            chunk_bytes: self.inner.ring.live_chunk_bytes(),
+            reclaim_pending_bytes: self.inner.ring.reclaim_pending_bytes(),
+        }
+    }
+
+    /// Per-phase timing breakdown for the most recently completed durable checkpoint.
+    #[inline]
+    pub fn last_checkpoint_timings(&self) -> CheckpointTimings {
+        self.inner
+            .last_checkpoint_timings
+            .lock()
+            .map(|t| *t)
+            .unwrap_or_default()
     }
 
     /// Current head Ethereum state root.
@@ -9673,10 +10972,208 @@ impl Database {
 
     /// Latest acknowledged durable checkpoint receipt.
     pub fn durable_head(&self) -> Durable {
-        let disk = &self.inner.ring.load().disk;
+        let cur = self.inner.ring.load();
         Durable {
-            generation: disk.generation,
-            block: disk.block,
+            generation: cur.disk.generation,
+            block: cur.durable_block(),
+        }
+    }
+
+    /// Number of durable folded delta-run segments currently layered above `ethrexdb.dat`.
+    #[inline]
+    pub fn durable_delta_run_count(&self) -> usize {
+        self.inner.durable_delta_runs_count.load(Ordering::Acquire)
+    }
+
+    /// Atomically materialize any active durable delta runs, link the backing database file to
+    /// `new_path` without replacing an existing file (`hard_link`), fsync the destination parent
+    /// directory, anchor and publish the new sidecar base path, and unlink the old path + fsync
+    /// its parent directory under ONE uninterrupted `SyncInFlightGuard` + `sidecar_relocate_lock`
+    /// + `checkpoint_lock`.
+    ///
+    /// If `hard_link` or the destination parent-directory fsync fails, the destination is rolled
+    /// back (if created) and the original backing file and sidecar path remain intact and
+    /// writable. If unlinking the old path or syncing its parent fails after the new path is
+    /// published, the writer is tainted fail-closed.
+    pub fn relocate_backing_file(&self, new_path: std::path::PathBuf) -> Result<()> {
+        self.ensure_writable()?;
+        if !self.inner.store.supports_backing_path_update() {
+            return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "backing PageStore does not support live path relocation",
+            ))));
+        }
+        let _sync_guard = {
+            let _pub_guard = self.inner.lock_pub()?;
+            let mut coord = self.inner.lock_coord()?;
+            if coord.is_closing() {
+                return Err(DbError::Shutdown);
+            }
+            if coord.tainted {
+                return Err(DbError::WriterTainted);
+            }
+            let tid = std::thread::current().id();
+            coord.sync_in_flight += 1;
+            coord.sync_owner_tids.push(tid);
+            SyncInFlightGuard {
+                inner: &self.inner,
+                tid,
+            }
+        };
+        let _reloc = self
+            .inner
+            .sidecar_relocate_lock
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ckpt = self.inner.lock_ckpt()?;
+        let _ = self.materialize_durable_prefix_locked(&mut ckpt)?;
+        let old_path = self.inner.effective_sidecar_path().ok_or_else(|| {
+            DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot relocate database without a backing filesystem path",
+            )))
+        })?;
+        let old_meta =
+            std::fs::symlink_metadata(&old_path).map_err(|e| DbError::Io(IoError::Os(e)))?;
+        if !old_meta.file_type().is_file() {
+            return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "cannot relocate backing file through symlink or non-regular file: {}",
+                    old_path.display()
+                ),
+            ))));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Some(expected_id) = self.inner.store.backing_file_id() else {
+                return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "cannot verify live backing file identity for relocation",
+                ))));
+            };
+            if (old_meta.dev(), old_meta.ino()) != expected_id {
+                return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "source path {} no longer refers to the open backing database inode",
+                        old_path.display()
+                    ),
+                ))));
+            }
+        }
+        let abs_new = crate::delta_run::anchor_strict_output_path(&new_path)?;
+        if crate::delta_run::is_delta_sidecar_destination(&old_path, &abs_new) {
+            return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "relocation destination collides with delta-run sidecar namespace: {}",
+                    abs_new.display()
+                ),
+            ))));
+        }
+        let manifest_exists =
+            crate::delta_run::path_entry_exists(&crate::delta_run::manifest_path(&abs_new))?;
+        let pending_exists = crate::delta_run::path_entry_exists(
+            &crate::delta_run::pending_manifest_path(&abs_new),
+        )?;
+        if manifest_exists || pending_exists {
+            return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "relocation destination already has delta-run sidecar manifest: {}",
+                    abs_new.display()
+                ),
+            ))));
+        }
+        // Use kernel-atomic no-replace `hard_link` so concurrent relocations to the same
+        // destination fail atomically with `AlreadyExists` instead of clobbering a live file.
+        std::fs::hard_link(&old_path, &abs_new).map_err(|e| DbError::Io(IoError::Os(e)))?;
+        if let Err(err) = crate::delta_run::sync_parent_dir(&abs_new) {
+            let rollback_res = std::fs::remove_file(&abs_new)
+                .map_err(|e| DbError::Io(IoError::Os(e)))
+                .and_then(|()| crate::delta_run::sync_parent_dir(&abs_new));
+            if rollback_res.is_err() {
+                ckpt.tainted = true;
+                if let Ok(mut coord) = self.inner.coord_lock.lock() {
+                    coord.tainted = true;
+                    coord.last_error = Some(clone_db_err(&err));
+                }
+                self.inner.caller_cvar.notify_all();
+            }
+            return Err(err);
+        }
+        self.inner
+            .sidecar_base_path
+            .store(Some(Arc::new(abs_new.clone())));
+        self.inner.store.set_backing_path(abs_new.clone());
+        if let Err(err) = std::fs::remove_file(&old_path)
+            .map_err(|e| DbError::Io(IoError::Os(e)))
+            .and_then(|()| crate::delta_run::sync_parent_dir(&old_path))
+        {
+            ckpt.tainted = true;
+            if let Ok(mut coord) = self.inner.coord_lock.lock() {
+                coord.tainted = true;
+                coord.last_error = Some(clone_db_err(&err));
+            }
+            self.inner.caller_cvar.notify_all();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Update the filesystem path used for sidecar files (such as `.drun.*` delta runs) after
+    /// atomically renaming an already-open backing file (e.g. staging-to-live pivot swap).
+    ///
+    /// Serializes with `checkpoint_lock` and `sidecar_relocate_lock`, anchors the path to its
+    /// canonicalized parent directory, and refuses relocation while durable delta runs are active.
+    pub fn set_sidecar_base_path(&self, path: std::path::PathBuf) -> Result<()> {
+        let _reloc = self
+            .inner
+            .sidecar_relocate_lock
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let ckpt = self.inner.lock_ckpt()?;
+        if !ckpt.delta_runs.is_empty() || self.inner.ring.load().durable_prefix_len > 0 {
+            return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot rebind sidecar base path while durable delta runs are active; call flush_durable_delta_runs first",
+            ))));
+        }
+        let anchored = crate::delta_run::anchor_sidecar_base_path(&path);
+        self.inner
+            .sidecar_base_path
+            .store(Some(Arc::new(anchored.clone())));
+        self.inner.store.set_backing_path(anchored);
+        Ok(())
+    }
+
+    /// Force full physical CoW B+tree materialization of all accumulated durable folded delta runs
+    /// into `ethrexdb.dat`, cleaning up `.drun.*` sidecar files upon atomic `RootPage` flip.
+    pub fn flush_durable_delta_runs(&self) -> Result<Durable> {
+        self.ensure_writable()?;
+        let _sync_guard = {
+            let _pub_guard = self.inner.lock_pub()?;
+            let mut coord = self.inner.lock_coord()?;
+            if coord.is_closing() {
+                return Err(DbError::Shutdown);
+            }
+            if coord.tainted {
+                return Err(DbError::WriterTainted);
+            }
+            let tid = std::thread::current().id();
+            coord.sync_in_flight += 1;
+            coord.sync_owner_tids.push(tid);
+            SyncInFlightGuard {
+                inner: &self.inner,
+                tid,
+            }
+        };
+        let mut ckpt = self.inner.lock_ckpt()?;
+        match self.materialize_durable_prefix_locked(&mut ckpt)? {
+            Some(durable) => Ok(durable),
+            None => Ok(self.durable_head()),
         }
     }
 
@@ -9754,16 +11251,27 @@ impl Database {
         max_merges: usize,
     ) -> Result<CompactionReport> {
         self.ensure_writable()?;
-        let mut ckpt = self.inner.lock_ckpt()?;
-        if ckpt.tainted {
-            return Err(DbError::WriterTainted);
-        }
-        {
-            let coord = self.inner.lock_coord()?;
+        let _sync_guard = {
+            let _pub_guard = self.inner.lock_pub()?;
+            let mut coord = self.inner.lock_coord()?;
             if coord.is_closing() {
                 return Err(DbError::Shutdown);
             }
-        }
+            if coord.tainted {
+                return Err(DbError::WriterTainted);
+            }
+            let tid = std::thread::current().id();
+            coord.sync_in_flight += 1;
+            coord.sync_owner_tids.push(tid);
+            SyncInFlightGuard {
+                inner: &self.inner,
+                tid,
+            }
+        };
+        let mut ckpt = self.inner.lock_ckpt()?;
+        // Materialize any durable delta runs under this SAME uninterrupted `checkpoint_lock`
+        // so compaction can never advance `generation` past active sidecar runs.
+        let _ = self.materialize_durable_prefix_locked(&mut ckpt)?;
         self.inner
             .compact_underfilled_locked(&mut ckpt, target_fill_pct, max_merges, None)
     }
@@ -9778,8 +11286,7 @@ impl Database {
     /// 4. On Format v2–v4, streams `verify_inline_merkle_v2()` to prove canonical Yellow Paper
     ///    `state_root` and per-contract `storage_root` agreement directly from disk!
     pub fn scrub_all_pages(&self) -> Result<ScrubReport> {
-        let ckpt = self.inner.lock_ckpt()?;
-        let disk = self.inner.ring.load().disk.clone();
+        let (ckpt, disk) = self.pin_materialized_disk_under_lock()?;
         let active_slot = disk.generation & 1;
         let alt_slot = active_slot ^ 1;
 
@@ -10138,8 +11645,7 @@ impl Database {
 
     /// Verify full `[2, next_id)` page ownership partition on the latest durable root.
     pub fn audit_allocator(&self) -> Result<AuditReport> {
-        let ckpt = self.inner.lock_ckpt()?;
-        let disk = self.inner.ring.load().disk.clone();
+        let (ckpt, disk) = self.pin_materialized_disk_under_lock()?;
         let root = RootPage {
             generation: disk.generation,
             db_uuid: ckpt.db_uuid,
@@ -10158,8 +11664,7 @@ impl Database {
     /// Milestone 21: Single-pass parallel `[2, next_id)` allocator partition audit + `TreeStats`
     /// collection (used by `ethrexdb-verify` to avoid scanning `physical_root` twice!).
     pub fn audit_allocator_and_stats(&self) -> Result<(AuditReport, TreeStats)> {
-        let ckpt = self.inner.lock_ckpt()?;
-        let disk = self.inner.ring.load().disk.clone();
+        let (ckpt, disk) = self.pin_materialized_disk_under_lock()?;
         let root = RootPage {
             generation: disk.generation,
             db_uuid: ckpt.db_uuid,
@@ -10188,21 +11693,35 @@ impl Database {
     pub fn snapshot_to_file(&self, dst_path: impl AsRef<Path>) -> Result<SnapshotReport> {
         const CHUNK_PAGES: u64 = 256; // 1 MiB coalesced ascending read/write batches
 
-        let dst_path = dst_path.as_ref();
+        let abs_dst = crate::delta_run::anchor_strict_output_path(dst_path.as_ref())?;
+        let dst_path = abs_dst.as_path();
+        let _reloc = self
+            .inner
+            .sidecar_relocate_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        self.ensure_not_delta_sidecar_destination(dst_path)?;
         // Hold both the exclusive store lease and the pinned `Arc<DiskVersion>` for the entire
         // stream so neither page reclamation nor tail truncation can invalidate `[2, next_id)`.
-        if dst_path.exists() {
+        let dst_exists = crate::delta_run::path_entry_exists(dst_path)?;
+        let manifest_exists =
+            crate::delta_run::path_entry_exists(&crate::delta_run::manifest_path(dst_path))?;
+        let pending_exists = crate::delta_run::path_entry_exists(
+            &crate::delta_run::pending_manifest_path(dst_path),
+        )?;
+        if dst_exists || manifest_exists || pending_exists {
             return Err(DbError::Io(IoError::Os(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!(
-                    "snapshot destination already exists (refusing to overwrite): {}",
+                    "snapshot destination or its delta-run manifest already exists (refusing to overwrite): {}",
                     dst_path.display()
                 ),
             ))));
         }
 
         let _lease = Arc::clone(&self.inner.lease);
-        let pinned_disk = Arc::clone(&self.inner.ring.load().disk);
+        let (ckpt_pin, pinned_disk) = self.pin_materialized_disk_under_lock()?;
+        drop(ckpt_pin);
 
         let root = RootPage {
             generation: pinned_disk.generation,
@@ -10820,6 +12339,16 @@ impl Database {
             return Ok(SaveHintsOutcome::Cancelled);
         }
 
+        self.ensure_writable()?;
+        let abs_path = crate::delta_run::anchor_strict_output_path(path)?;
+        let path = abs_path.as_path();
+        let _reloc = self
+            .inner
+            .sidecar_relocate_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        self.ensure_not_delta_sidecar_destination(path)?;
+
         let file_name = path.file_name().ok_or_else(|| {
             DbError::Io(IoError::Os(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -10850,7 +12379,7 @@ impl Database {
             (fd, existed)
         };
         #[cfg(not(unix))]
-        if path_aliases_backing_db(path, backing_path.as_deref()) {
+        if path_aliases_backing_db(path, self.inner.store.current_backing_path().as_deref()) {
             return Err(DbError::Io(IoError::Os(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "hot-pages hint path aliases backing database file",
@@ -11698,6 +13227,12 @@ impl Database {
         }
 
         let dst_path = dst_path.as_ref();
+        let _reloc = self
+            .inner
+            .sidecar_relocate_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        self.ensure_not_delta_sidecar_destination(dst_path)?;
         if dst_path.exists() {
             return Err(DbError::Io(IoError::Os(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -11708,7 +13243,8 @@ impl Database {
             ))));
         }
         let _lease = Arc::clone(&self.inner.lease);
-        let pinned_disk = Arc::clone(&self.inner.ring.load().disk);
+        let (ckpt_pin, pinned_disk) = self.pin_materialized_disk_under_lock()?;
+        drop(ckpt_pin);
         let source_bytes = pinned_disk
             .next_id
             .checked_mul(PAGE_SIZE as u64)
@@ -11878,7 +13414,8 @@ impl Database {
         const BATCH_PAGES: usize = 256;
 
         let _lease = Arc::clone(&self.inner.lease);
-        let pinned_disk = Arc::clone(&self.inner.ring.load().disk);
+        let (ckpt_pin, pinned_disk) = self.pin_materialized_disk_under_lock()?;
+        drop(ckpt_pin);
         let next_id = pinned_disk.next_id;
 
         if count == 0 || start_page >= next_id {
@@ -12192,7 +13729,8 @@ impl Database {
 
     /// Number of currently sealed overlays awaiting durable checkpoint completion.
     pub fn pending_sealed_count(&self) -> usize {
-        self.inner.ring.load().rollback_floor
+        let cur = self.inner.ring.load();
+        cur.rollback_floor.saturating_sub(cur.durable_prefix_len)
     }
 
     /// Active overlay count in the reorg ring (sealed + unsealed).
@@ -12457,6 +13995,20 @@ impl ReadSnapshot {
         }
     }
 
+    /// Zero-allocation exact non-overlapping cover of `overlays[..overlay_end]` using ready
+    /// immutable folded read chunks wherever available and raw overlays elsewhere.
+    #[inline]
+    pub(crate) fn read_layers(&self) -> ReadLayers<'_> {
+        self.read_layers_in(0..self.overlay_end)
+    }
+
+    /// [`Self::read_layers`] of a part of the visible overlays.
+    #[inline]
+    fn read_layers_in(&self, range: std::ops::Range<usize>) -> ReadLayers<'_> {
+        debug_assert!(range.end <= self.overlay_end);
+        ReadLayers::new(&self.published.overlays, &self.published.chunks, range)
+    }
+
     #[inline]
     fn tip_index_parts(
         &self,
@@ -12503,7 +14055,11 @@ impl ReadSnapshot {
             }
             return OverlayHit::Fallthrough;
         }
-        lookup_state_anchor_in_overlays_with_bloom_ref(overlays, self.cumulative_bloom(), prefix)
+        lookup_state_anchor_in_layers_with_bloom_ref(
+            self.read_layers(),
+            self.cumulative_bloom(),
+            prefix,
+        )
     }
 
     #[inline]
@@ -12546,8 +14102,8 @@ impl ReadSnapshot {
             }
             return OverlayHit::Fallthrough;
         }
-        lookup_state_anchor_colocated_in_overlays_with_bloom(
-            overlays,
+        lookup_state_anchor_colocated_in_layers_with_bloom(
+            self.read_layers(),
             self.cumulative_bloom(),
             prefix,
         )
@@ -12597,8 +14153,8 @@ impl ReadSnapshot {
             }
             return OverlayHit::Fallthrough;
         }
-        lookup_storage_anchor_in_overlays_with_bloom_ref(
-            overlays,
+        lookup_storage_anchor_in_layers_with_bloom_ref(
+            self.read_layers(),
             self.cumulative_bloom(),
             account,
             prefix,
@@ -12661,8 +14217,8 @@ impl ReadSnapshot {
             }
             return OverlayHit::Fallthrough;
         }
-        lookup_storage_anchor_colocated_in_overlays_with_bloom(
-            overlays,
+        lookup_storage_anchor_colocated_in_layers_with_bloom(
+            self.read_layers(),
             self.cumulative_bloom(),
             account,
             prefix,
@@ -12679,7 +14235,8 @@ impl ReadSnapshot {
             let mut end = self.overlay_end;
             if let Some(ref wide) = self.published.wide_flat_bloom {
                 end = end.min(self.published.wide_flat_bloom_len);
-                let private = lookup_account_in_overlays(&self.overlays()[end..], a);
+                let private =
+                    lookup_account_in_layers(self.read_layers_in(end..self.overlay_end), a);
                 if matches!(private, OverlayHit::Resolved(_)) {
                     return private;
                 }
@@ -12717,9 +14274,9 @@ impl ReadSnapshot {
                 }
                 return OverlayHit::Fallthrough;
             }
-            return lookup_account_in_overlays(&self.overlays()[..end], a);
+            return lookup_account_in_layers(self.read_layers_in(0..end), a);
         }
-        lookup_account_in_overlays(self.overlays(), a)
+        lookup_account_in_layers(self.read_layers(), a)
     }
 
     #[inline]
@@ -12733,7 +14290,8 @@ impl ReadSnapshot {
             let mut end = self.overlay_end;
             if self.published.wide_flat_bloom.is_some() {
                 end = end.min(self.published.wide_flat_bloom_len);
-                let private = lookup_storage_slot_in_overlays(&self.overlays()[end..], a, s);
+                let private =
+                    lookup_storage_slot_in_layers(self.read_layers_in(end..self.overlay_end), a, s);
                 if matches!(private, OverlayHit::Resolved(_)) {
                     return private;
                 }
@@ -12797,9 +14355,9 @@ impl ReadSnapshot {
                 }
                 return OverlayHit::Fallthrough;
             }
-            return lookup_storage_slot_in_overlays(&self.overlays()[..end], a, s);
+            return lookup_storage_slot_in_layers(self.read_layers_in(0..end), a, s);
         }
-        lookup_storage_slot_in_overlays(self.overlays(), a, s)
+        lookup_storage_slot_in_layers(self.read_layers(), a, s)
     }
 
     #[inline]
@@ -12833,26 +14391,32 @@ impl ReadSnapshot {
         self.published.lidx.as_ref()
     }
 
-    /// Snapshot the durable head `(disk_gen, durable_block, physical_root, merkle_root, next_id)`,
-    /// active pinned overlay `(parent, block)` chain, and `rollback_floor` from ONE MVCC boundary.
+    /// Snapshot the logical durable head `(disk_gen, durable_block, physical_root, merkle_root,
+    /// next_id)`, speculative active pinned overlay `(parent, block)` suffix, and `rollback_floor`
+    /// relative to that speculative suffix from ONE MVCC boundary.
     #[allow(clippy::type_complexity)]
     pub fn ring_snapshot_info(
         &self,
     ) -> (u64, BlockId, PageRef, PageRef, u64, Vec<(BlockId, BlockId)>, usize) {
         let disk = &self.published.disk;
-        let chain = self
-            .overlays()
+        let dlen = self.published.durable_prefix_len.min(self.overlay_end);
+        let durable_block = if dlen > 0 {
+            self.published.overlays[dlen - 1].block
+        } else {
+            disk.block
+        };
+        let chain = self.overlays()[dlen..]
             .iter()
             .map(|o| (o.parent, o.block))
             .collect();
-        let floor = if self.overlay_end == self.published.tip {
-            self.published.rollback_floor
-        } else {
-            self.published.rollback_floor.min(self.overlay_end)
-        };
+        let floor = self
+            .published
+            .rollback_floor
+            .min(self.overlay_end)
+            .saturating_sub(dlen);
         (
             disk.generation,
-            disk.block,
+            durable_block,
             disk.physical_root,
             disk.merkle_root,
             disk.next_id,
@@ -12870,7 +14434,7 @@ impl ReadSnapshot {
     {
         let mut overlay_accounts: HashMap<AccountHash, Option<AccountState>, FastBuildHasher> =
             HashMap::with_hasher(FastBuildHasher);
-        for layer in self.overlays() {
+        for layer in self.read_layers() {
             for (&acct, row_opt) in &layer.accounts {
                 overlay_accounts.insert(acct, row_opt.map(|r| r.account));
             }
@@ -12905,6 +14469,555 @@ impl ReadSnapshot {
             on_account(acct, st)?;
         }
         Ok(())
+    }
+
+    /// Visit every live `(AccountHash, AccountState)` whose 64-nibble account hash starts with
+    /// `prefix` in strictly ascending key order at this pinned MVCC snapshot (streaming durable
+    /// disk pages merged on the fly with bounded overlay deltas, including overwrites and
+    /// deletions, with immediate early-stop on callback error).
+    pub fn visit_accounts_prefix<F>(
+        &self,
+        prefix: NibblePath,
+        mut on_account: F,
+    ) -> Result<()>
+    where
+        F: FnMut(AccountHash, AccountState) -> Result<()>,
+    {
+        if prefix.len() > 64 {
+            return Err(DbError::Codec(CodecError::MalformedRlp(
+                "account prefix length exceeds 64 nibbles",
+            )));
+        }
+        // Collect ONLY the bounded overlay mutations matching `prefix` into an ordered map, then
+        // stream durable B+ tree pages in O(height) RAM merged against the overlay map.
+        let mut ov_muts: std::collections::BTreeMap<AccountHash, Option<AccountState>> =
+            std::collections::BTreeMap::new();
+        if self.format_major < FORMAT_MAJOR_V2 {
+            for layer in self.overlays() {
+                for (&acct, row_opt) in &layer.accounts {
+                    if NibblePath::from_account(acct).starts_with(&prefix) {
+                        ov_muts.insert(acct, row_opt.map(|r| r.account));
+                    }
+                }
+            }
+        } else {
+            for layer in self.read_layers() {
+                for &(p, st_opt) in layer.accounts_in_prefix(&prefix) {
+                    let acct = AccountHash(p.prefix_h256().expect("64-nibble flat account path"));
+                    ov_muts.insert(acct, st_opt);
+                }
+            }
+        }
+
+        let (lo, hi) = bucket_account_bounds(prefix);
+        let is_v6 = self.is_format_v6();
+        let mut ov_iter = ov_muts.into_iter().peekable();
+        tree::visit_range_entries_streaming::<true, DbError, _>(
+            self.published.disk.physical_root,
+            self.published.disk.next_id,
+            lo,
+            hi,
+            self.store.as_ref(),
+            |key, val| {
+                let (row, _) = FlatAccountRow::decode_for_format(val, is_v6)?;
+                let disk_acct = AccountHash(
+                    key.path
+                        .prefix_h256()
+                        .expect("64-nibble flat account path"),
+                );
+                while let Some(&(ov_acct, _)) = ov_iter.peek() {
+                    if ov_acct < disk_acct {
+                        let (k, st_opt) = ov_iter.next().unwrap();
+                        if let Some(st) = st_opt {
+                            on_account(k, st)?;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if ov_iter.peek().is_some_and(|&(ov_acct, _)| ov_acct == disk_acct) {
+                    let (k, st_opt) = ov_iter.next().unwrap();
+                    if let Some(st) = st_opt {
+                        on_account(k, st)?;
+                    }
+                } else {
+                    on_account(disk_acct, row.account)?;
+                }
+                Ok(())
+            },
+        )?;
+        for (ov_acct, st_opt) in ov_iter {
+            if let Some(st) = st_opt {
+                on_account(ov_acct, st)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Visit every live `(SlotHash, U256)` of `account` whose 64-nibble slot hash starts with
+    /// `prefix` in strictly ascending key order at this pinned MVCC snapshot (streaming durable
+    /// disk pages merged on the fly with bounded overlay deltas, with immediate early-stop).
+    ///
+    /// Enforces `account`'s active `storage_generation` and empty `storage_root` check so
+    /// stale pre-wipe slots from prior contract incarnations can never leak.
+    pub fn visit_storage_prefix<F>(
+        &self,
+        account: AccountHash,
+        prefix: NibblePath,
+        mut on_slot: F,
+    ) -> Result<()>
+    where
+        F: FnMut(SlotHash, U256) -> Result<()>,
+    {
+        if prefix.len() > 64 {
+            return Err(DbError::Codec(CodecError::MalformedRlp(
+                "storage prefix length exceeds 64 nibbles",
+            )));
+        }
+        let Some(row) = self.account_row(account)? else {
+            return Ok(());
+        };
+        if row.account.storage_root == EMPTY_TRIE_HASH {
+            return Ok(());
+        }
+        let active_gen = row.storage_generation;
+        let mut wiped_in_overlay = false;
+        let mut ov_muts: std::collections::BTreeMap<SlotHash, Option<U256>> =
+            std::collections::BTreeMap::new();
+        if self.format_major < FORMAT_MAJOR_V2 {
+            for layer in self.overlays() {
+                if layer.wiped_owners.contains_key(&account)
+                    || matches!(layer.accounts.get(&account), Some(None))
+                {
+                    wiped_in_overlay = true;
+                    ov_muts.clear();
+                }
+                for (&(owner, slot), slot_opt) in &layer.storage_slots {
+                    if owner != account {
+                        continue;
+                    }
+                    if !NibblePath::from_h256(&slot.0).starts_with(&prefix) {
+                        continue;
+                    }
+                    match slot_opt {
+                        Some(sr) if sr.storage_generation == active_gen && sr.value != U256::ZERO => {
+                            ov_muts.insert(slot, Some(sr.value));
+                        }
+                        Some(sr) if sr.storage_generation == active_gen => {
+                            ov_muts.insert(slot, None);
+                        }
+                        None => {
+                            ov_muts.insert(slot, None);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else {
+            for layer in self.read_layers() {
+                if layer.wiped_owners.contains_key(&account)
+                    || matches!(layer.accounts.get(&account), Some(None))
+                {
+                    wiped_in_overlay = true;
+                    ov_muts.clear();
+                }
+                for &(sp, row_opt) in layer.storage_in_prefix(account, &prefix) {
+                    let slot = SlotHash(sp.prefix_h256().expect("64-nibble flat storage path"));
+                    match row_opt {
+                        Some(r) if r.storage_generation == active_gen && r.value != U256::ZERO => {
+                            ov_muts.insert(slot, Some(r.value));
+                        }
+                        _ => {
+                            ov_muts.insert(slot, None);
+                        }
+                    }
+                }
+            }
+        }
+
+        if wiped_in_overlay {
+            for (slot, val_opt) in ov_muts {
+                if let Some(val) = val_opt {
+                    on_slot(slot, val)?;
+                }
+            }
+            return Ok(());
+        }
+
+        let (lo, hi) = storage_prefix_bounds(account, prefix);
+        let mut ov_iter = ov_muts.into_iter().peekable();
+        tree::visit_range_entries_streaming::<false, DbError, _>(
+            self.published.disk.physical_root,
+            self.published.disk.next_id,
+            lo,
+            hi,
+            self.store.as_ref(),
+            |key, val| {
+                if key.tag != KeyTag::FlatStorage {
+                    return Ok(());
+                }
+                let srow = FlatStorageRow::decode(val)?;
+                if srow.storage_generation != active_gen || srow.value == U256::ZERO {
+                    return Ok(());
+                }
+                let disk_slot = SlotHash(
+                    key.path
+                        .slice(64, 128)
+                        .prefix_h256()
+                        .expect("64-nibble flat storage path"),
+                );
+                while let Some(&(ov_slot, _)) = ov_iter.peek() {
+                    if ov_slot < disk_slot {
+                        let (k, val_opt) = ov_iter.next().unwrap();
+                        if let Some(v) = val_opt {
+                            on_slot(k, v)?;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if ov_iter.peek().is_some_and(|&(ov_slot, _)| ov_slot == disk_slot) {
+                    let (k, val_opt) = ov_iter.next().unwrap();
+                    if let Some(v) = val_opt {
+                        on_slot(k, v)?;
+                    }
+                } else {
+                    on_slot(disk_slot, srow.value)?;
+                }
+                Ok(())
+            },
+        )?;
+        for (ov_slot, val_opt) in ov_iter {
+            if let Some(v) = val_opt {
+                on_slot(ov_slot, v)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn require_format_v6(&self, op: &str) -> Result<()> {
+        if !self.is_format_v6() {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "{op} requires Format v6 (current format major: {})",
+                self.format_major
+            ))));
+        }
+        Ok(())
+    }
+
+    fn materialize_state_summary(&self, summary: SubtreeSummary) -> Result<SubtreeSummary> {
+        match summary {
+            SubtreeSummary::HashedSingleLeaf { key, .. } => {
+                let acct_hash = AccountHash(
+                    key.to_nibble_path()
+                        .prefix_h256()
+                        .expect("64-nibble account key"),
+                );
+                let acct = self.account(acct_hash)?.ok_or_else(|| {
+                    DbError::Io(IoError::Injected(format!(
+                        "missing account {acct_hash:?} while materializing HashedSingleLeaf"
+                    )))
+                })?;
+                let mut rlp_buf = [0u8; 112];
+                let rlp = acct.encode_rlp_stack(&mut rlp_buf);
+                Ok(SubtreeSummary::SingleLeaf {
+                    key,
+                    value_rlp: SmallRlp::from_slice(rlp),
+                })
+            }
+            SubtreeSummary::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                children,
+                child_heap_bytes,
+            } => {
+                if !children.has_hashed_single_leaf() {
+                    return Ok(SubtreeSummary::SplitBranch16 {
+                        branch_path,
+                        branch_ref,
+                        children,
+                        child_heap_bytes,
+                    });
+                }
+                let mut mat_children = (*children).clone();
+                for nib in 0..16 {
+                    if let SubtreeSummary::HashedSingleLeaf { key, .. } =
+                        mat_children.get_summary(nib)
+                    {
+                        let acct_hash = AccountHash(
+                            key.to_nibble_path()
+                                .prefix_h256()
+                                .expect("64-nibble account key"),
+                        );
+                        let acct = self.account(acct_hash)?.ok_or_else(|| {
+                            DbError::Io(IoError::Injected(format!(
+                                "missing account {acct_hash:?} while materializing SplitBranch16 child"
+                            )))
+                        })?;
+                        let mut rlp_buf = [0u8; 112];
+                        let rlp = acct.encode_rlp_stack(&mut rlp_buf);
+                        mat_children.set_slot(
+                            nib,
+                            SubtreeSummary::SingleLeaf {
+                                key,
+                                value_rlp: SmallRlp::from_slice(rlp),
+                            },
+                        );
+                    }
+                }
+                let new_heap = mat_children.heap_bytes_u16();
+                Ok(SubtreeSummary::SplitBranch16 {
+                    branch_path,
+                    branch_ref,
+                    children: Arc::new(mat_children),
+                    child_heap_bytes: new_heap,
+                })
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn materialize_storage_summary(
+        &self,
+        account: AccountHash,
+        summary: SubtreeSummary,
+    ) -> Result<SubtreeSummary> {
+        match summary {
+            SubtreeSummary::HashedSingleLeaf { key, .. } => {
+                let slot_hash = SlotHash(
+                    key.to_nibble_path()
+                        .prefix_h256()
+                        .expect("64-nibble slot key"),
+                );
+                let val = self.storage(account, slot_hash)?.ok_or_else(|| {
+                    DbError::Io(IoError::Injected(format!(
+                        "missing storage slot {slot_hash:?} for {account:?} while materializing HashedSingleLeaf"
+                    )))
+                })?;
+                let mut buf = [0u8; 33];
+                let rlp = rlp_encode_u256_stack(&val, &mut buf);
+                Ok(SubtreeSummary::SingleLeaf {
+                    key,
+                    value_rlp: SmallRlp::from_slice(rlp),
+                })
+            }
+            SubtreeSummary::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                children,
+                child_heap_bytes,
+            } => {
+                if !children.has_hashed_single_leaf() {
+                    return Ok(SubtreeSummary::SplitBranch16 {
+                        branch_path,
+                        branch_ref,
+                        children,
+                        child_heap_bytes,
+                    });
+                }
+                let mut mat_children = (*children).clone();
+                for nib in 0..16 {
+                    if let SubtreeSummary::HashedSingleLeaf { key, .. } =
+                        mat_children.get_summary(nib)
+                    {
+                        let slot_hash = SlotHash(
+                            key.to_nibble_path()
+                                .prefix_h256()
+                                .expect("64-nibble slot key"),
+                        );
+                        let val = self.storage(account, slot_hash)?.ok_or_else(|| {
+                            DbError::Io(IoError::Injected(format!(
+                                "missing storage slot {slot_hash:?} for {account:?} while materializing SplitBranch16 child"
+                            )))
+                        })?;
+                        let mut buf = [0u8; 33];
+                        let rlp = rlp_encode_u256_stack(&val, &mut buf);
+                        mat_children.set_slot(
+                            nib,
+                            SubtreeSummary::SingleLeaf {
+                                key,
+                                value_rlp: SmallRlp::from_slice(rlp),
+                            },
+                        );
+                    }
+                }
+                let new_heap = mat_children.heap_bytes_u16();
+                Ok(SubtreeSummary::SplitBranch16 {
+                    branch_path,
+                    branch_ref,
+                    children: Arc::new(mat_children),
+                    child_heap_bytes: new_heap,
+                })
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Return the 16 depth-1 state `SubtreeSummary` anchors (`0x0..=0xf`) visible at this
+    /// pinned Format v6 snapshot.
+    ///
+    /// Reuses the exact depth-1 array cached on the topmost pinned `CommitOverlay` (or durable
+    /// `V2StateAnchorCache` when reading directly at the durable head), falling back to combining
+    /// `state_level3_anchors_v6()` only when uncached, and materializes any `HashedSingleLeaf`
+    /// children so every returned entry is directly encodable.
+    pub fn state_level1_anchors_v6(&self) -> Result<[SubtreeSummary; 16]> {
+        self.require_format_v6("state_level1_anchors_v6")?;
+        let raw: [SubtreeSummary; 16] = if let Some(top) = self.overlays().last() {
+            if let Some(ref l1) = top.state_level1 {
+                (**l1).clone()
+            } else {
+                let l3 = self.state_level3_anchors_v6()?;
+                V2StateAnchorCache::combine_level3_to_level1(&l3)
+            }
+        } else if let Some(ref cached) = self.v2_anchors
+            && cached.physical_root == self.published.disk.physical_root
+        {
+            cached.level1.clone()
+        } else {
+            let l3 = self.state_level3_anchors_v6()?;
+            V2StateAnchorCache::combine_level3_to_level1(&l3)
+        };
+        let mut out: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
+        for (dst, src) in out.iter_mut().zip(raw.into_iter()) {
+            *dst = self.materialize_state_summary(src)?;
+        }
+        Ok(out)
+    }
+
+    /// Return all 4,096 depth-3 state `SubtreeSummary` anchors (`0x000..=0xfff`) visible at this
+    /// pinned Format v6 snapshot (reusing cached durable anchors plus pinned overlay mutations).
+    pub fn state_level3_anchors_v6(&self) -> Result<Vec<SubtreeSummary>> {
+        self.require_format_v6("state_level3_anchors_v6")?;
+        if let Some(ref cached) = self.v2_anchors
+            && cached.physical_root == self.published.disk.physical_root
+        {
+            let mut l3 = cached.level3.clone();
+            for layer in self.overlays() {
+                if !layer.state_anchors_l3.is_empty() {
+                    for (b_idx, summary) in &layer.state_anchors_l3 {
+                        l3[*b_idx] = summary.clone();
+                    }
+                } else {
+                    for (&prefix, val_opt) in &layer.state_anchors {
+                        if prefix.len() == DEFAULT_STATE_ANCHOR_DEPTH {
+                            let b_idx = prefix.bucket_index();
+                            l3[b_idx] = val_opt.clone().unwrap_or(SubtreeSummary::Empty);
+                        }
+                    }
+                }
+            }
+            return Ok(l3);
+        }
+        load_state_bucket_anchors_v2(self, DEFAULT_STATE_ANCHOR_DEPTH)
+    }
+
+    /// Look up an adaptive state `SubtreeSummary` anchor at `prefix` (`len >= 3`) in this pinned
+    /// Format v6 snapshot, routing to co-located `physical_root` when `colocated == true` or
+    /// `merkle_root` when `colocated == false`. Any internal `HashedSingleLeaf` children are
+    /// materialized into canonical `SingleLeaf` entries so the returned summary is directly
+    /// encodable with `try_encode_v4()`.
+    pub fn state_anchor_at_prefix_routed_v6(
+        &self,
+        prefix: NibblePath,
+        colocated: bool,
+    ) -> Result<Option<SubtreeSummary>> {
+        self.require_format_v6("state_anchor_at_prefix_routed_v6")?;
+        match lookup_state_anchor_v2_routed(self, prefix, colocated, None)? {
+            Some(s) => self.materialize_state_summary(s).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Look up the root (`prefix = empty`) storage `SubtreeSummary` anchor for `account` at its
+    /// active `storage_generation` in this pinned Format v6 snapshot, returning `Ok(Some(Empty))`
+    /// for empty storage tries, `Ok(Some(summary))` for both split and inline non-empty storage
+    /// tries, and `Ok(None)` when the account does not exist.
+    pub fn storage_root_anchor_v6(&self, account: AccountHash) -> Result<Option<SubtreeSummary>> {
+        self.require_format_v6("storage_root_anchor_v6")?;
+        let Some((row, loc)) = self.account_row_with_loc(account)? else {
+            return Ok(None);
+        };
+        if row.account.storage_root == EMPTY_TRIE_HASH {
+            return Ok(Some(SubtreeSummary::Empty));
+        }
+        let found = match loc {
+            StorageAnchorLoc::Inline => None,
+            StorageAnchorLoc::CoLocated => lookup_storage_anchor_v2_routed(
+                self,
+                account,
+                row.storage_generation,
+                NibblePath::empty(),
+                true,
+                None,
+            )?,
+            StorageAnchorLoc::MerkleTree => lookup_storage_anchor_v2_routed(
+                self,
+                account,
+                row.storage_generation,
+                NibblePath::empty(),
+                false,
+                None,
+            )?,
+            StorageAnchorLoc::Unknown => match lookup_storage_anchor_v2_routed(
+                self,
+                account,
+                row.storage_generation,
+                NibblePath::empty(),
+                true,
+                None,
+            )? {
+                Some(a) => Some(a),
+                None => lookup_storage_anchor_v2_routed(
+                    self,
+                    account,
+                    row.storage_generation,
+                    NibblePath::empty(),
+                    false,
+                    None,
+                )?,
+            },
+        };
+        match found {
+            Some(s) => self.materialize_storage_summary(account, s).map(Some),
+            None => {
+                let entries = scan_account_storage_prefix_sorted_v2(
+                    self,
+                    account,
+                    row.storage_generation,
+                    NibblePath::empty(),
+                )?;
+                Ok(Some(compute_summary_from_sorted_slots(&entries)))
+            }
+        }
+    }
+
+    /// Look up a deeper adaptive storage `SubtreeSummary` anchor for `account` at `prefix` and
+    /// its active `storage_generation` in this pinned Format v6 snapshot, routing to co-located
+    /// `physical_root` vs `merkle_root`.
+    pub fn storage_anchor_at_prefix_routed_v6(
+        &self,
+        account: AccountHash,
+        prefix: NibblePath,
+        colocated: bool,
+    ) -> Result<Option<SubtreeSummary>> {
+        self.require_format_v6("storage_anchor_at_prefix_routed_v6")?;
+        let Some(row) = self.account_row(account)? else {
+            return Ok(None);
+        };
+        if row.account.storage_root == EMPTY_TRIE_HASH {
+            return Ok(Some(SubtreeSummary::Empty));
+        }
+        match lookup_storage_anchor_v2_routed(
+            self,
+            account,
+            row.storage_generation,
+            prefix,
+            colocated,
+            None,
+        )? {
+            Some(s) => self.materialize_storage_summary(account, s).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Lookup a single flat account state.
@@ -13294,8 +15407,8 @@ impl ReadSnapshot {
             OverlayHit::Resolved(None) => Ok(None),
             OverlayHit::Resolved(Some(row)) => {
                 let loc = if self.is_format_v6() {
-                    match lookup_account_anchor_loc_in_overlays(
-                        self.overlays(),
+                    match lookup_account_anchor_loc_in_layers(
+                        self.read_layers(),
                         self.published.bloom.as_deref(),
                         a,
                     ) {
@@ -13567,7 +15680,7 @@ impl ReadSnapshot {
             NodeKey::State(path) => {
                 let db_key =
                     DbKey::state_node(*path).map_err(|e| DbError::Diff(DiffError::Key(e)))?;
-                match lookup_state_node_in_overlays(self.overlays(), path) {
+                match lookup_state_node_in_layers(self.read_layers(), path) {
                     OverlayHit::Resolved(Some(node)) => Ok(f(Some(node.rlp.as_ref()))),
                     OverlayHit::Resolved(None) => Ok(f(None)),
                     OverlayHit::Fallthrough => tree::point_get_with_jump_unlocked(
@@ -13592,7 +15705,7 @@ impl ReadSnapshot {
                 let db_key = DbKey::storage_node(*account, *path)
                     .map_err(|e| DbError::Diff(DiffError::Key(e)))?;
                 let is_root = path.is_empty();
-                match lookup_storage_node_in_overlays(self.overlays(), *account, path) {
+                match lookup_storage_node_in_layers(self.read_layers(), *account, path) {
                     OverlayHit::Resolved(None) if !is_root => Ok(f(None)),
                     OverlayHit::Resolved(opt) => {
                         if !is_root {
@@ -14441,7 +16554,7 @@ impl ReadSnapshot {
                 continue;
             }
             if matches!(
-                lookup_account_in_overlays(self.overlays(), acct),
+                lookup_account_in_layers(self.read_layers(), acct),
                 OverlayHit::Fallthrough
             ) && (!row_cache_on || self.row_cache.get_account(disk_gen, acct).is_none())
             {
@@ -14452,7 +16565,7 @@ impl ReadSnapshot {
         for &(owner, slot) in storage {
             let mut known_owner_gen: Option<Option<u64>> = None;
             if seen_owners.insert(owner) {
-                match lookup_account_in_overlays(self.overlays(), owner) {
+                match lookup_account_in_layers(self.read_layers(), owner) {
                     OverlayHit::Resolved(opt) => {
                         known_owner_gen = Some(opt.map(|r| r.storage_generation));
                     }
@@ -14475,7 +16588,7 @@ impl ReadSnapshot {
                 continue;
             }
             if matches!(
-                lookup_storage_slot_in_overlays(self.overlays(), owner, slot),
+                lookup_storage_slot_in_layers(self.read_layers(), owner, slot),
                 OverlayHit::Fallthrough
             ) {
                 if let Some(ref f) = self.storage_filter
@@ -14500,7 +16613,7 @@ impl ReadSnapshot {
             match key {
                 NodeKey::State(path) => {
                     if matches!(
-                        lookup_state_node_in_overlays(self.overlays(), path),
+                        lookup_state_node_in_layers(self.read_layers(), path),
                         OverlayHit::Fallthrough
                     ) && let Ok(k) = DbKey::state_node(*path)
                     {
@@ -14510,7 +16623,7 @@ impl ReadSnapshot {
                 NodeKey::Storage { account, path } => {
                     if seen_owners.insert(*account)
                         && matches!(
-                            lookup_account_in_overlays(self.overlays(), *account),
+                            lookup_account_in_layers(self.read_layers(), *account),
                             OverlayHit::Fallthrough
                         )
                         && (!row_cache_on
@@ -14519,7 +16632,7 @@ impl ReadSnapshot {
                         disk_keys.push(DbKey::flat_account(*account));
                     }
                     if matches!(
-                        lookup_storage_node_in_overlays(self.overlays(), *account, path),
+                        lookup_storage_node_in_layers(self.read_layers(), *account, path),
                         OverlayHit::Fallthrough
                     ) && let Ok(k) = DbKey::storage_node(*account, *path)
                     {
@@ -14601,7 +16714,7 @@ impl ReadSnapshot {
                             continue;
                         }
                     };
-                    match lookup_state_node_in_overlays(self.overlays(), path) {
+                    match lookup_state_node_in_layers(self.read_layers(), path) {
                         OverlayHit::Resolved(opt) => {
                             node_states.push(NodeState::Immediate(Ok(opt.map(|n| n.rlp))));
                         }
@@ -14626,7 +16739,7 @@ impl ReadSnapshot {
                     if !overlay_owners.contains_key(account)
                         && !disk_owner_index.contains_key(account)
                     {
-                        match lookup_account_in_overlays(self.overlays(), *account) {
+                        match lookup_account_in_layers(self.read_layers(), *account) {
                             OverlayHit::Resolved(opt) => {
                                 overlay_owners.insert(*account, opt);
                             }
@@ -14645,7 +16758,7 @@ impl ReadSnapshot {
                         }
                     }
                     let is_root = path.is_empty();
-                    match lookup_storage_node_in_overlays(self.overlays(), *account, path) {
+                    match lookup_storage_node_in_layers(self.read_layers(), *account, path) {
                         OverlayHit::Resolved(opt) => {
                             node_states.push(NodeState::OverlayStorageNode {
                                 owner: *account,
@@ -14943,14 +17056,14 @@ impl ReadSnapshot {
 
         let ensure_owner =
             |owner: AccountHash,
-             overlays: &[Arc<CommitOverlay>],
+             layers: ReadLayers<'_>,
              row_cache: &HotRowCache,
              overlay_owners: &mut HashMap<AccountHash, Option<FlatAccountRow>, FastBuildHasher>,
              disk_owner_index: &mut HashMap<AccountHash, usize, FastBuildHasher>,
              disk_keys: &mut Vec<DbKey>,
              disk_kinds: &mut Vec<TrieDiskKind>| {
                 if !overlay_owners.contains_key(&owner) && !disk_owner_index.contains_key(&owner) {
-                    match lookup_account_in_overlays(overlays, owner) {
+                    match lookup_account_in_layers(layers, owner) {
                         OverlayHit::Resolved(opt) => {
                             overlay_owners.insert(owner, opt);
                         }
@@ -14987,7 +17100,7 @@ impl ReadSnapshot {
 
             match translated {
                 TranslatedEthrexKey::FlatAccount(acct) => {
-                    match lookup_account_in_overlays(self.overlays(), acct) {
+                    match lookup_account_in_layers(self.read_layers(), acct) {
                         OverlayHit::Resolved(opt) => {
                             let encoded = opt.map(|r| Bytes::from(r.account.encode_rlp()));
                             states.push(EntryState::Immediate(Ok(encoded)));
@@ -15010,7 +17123,7 @@ impl ReadSnapshot {
                 TranslatedEthrexKey::FlatStorage { account, slot } => {
                     ensure_owner(
                         account,
-                        self.overlays(),
+                        self.read_layers(),
                         &self.row_cache,
                         &mut overlay_owners,
                         &mut disk_owner_index,
@@ -15021,7 +17134,7 @@ impl ReadSnapshot {
                         states.push(EntryState::Immediate(Ok(None)));
                         continue;
                     }
-                    match lookup_storage_slot_in_overlays(self.overlays(), account, slot) {
+                    match lookup_storage_slot_in_layers(self.read_layers(), account, slot) {
                         OverlayHit::Resolved(None) => states.push(EntryState::Immediate(Ok(None))),
                         OverlayHit::Resolved(Some(row)) => {
                             states.push(EntryState::OverlayFlatStorage {
@@ -15069,7 +17182,7 @@ impl ReadSnapshot {
                             continue;
                         }
                     };
-                    match lookup_state_node_in_overlays(self.overlays(), &path) {
+                    match lookup_state_node_in_layers(self.read_layers(), &path) {
                         OverlayHit::Resolved(opt) => {
                             states.push(EntryState::Immediate(Ok(opt.map(|n| n.rlp))));
                         }
@@ -15092,14 +17205,14 @@ impl ReadSnapshot {
                         }
                     };
                     let is_root = path.is_empty();
-                    match lookup_storage_node_in_overlays(self.overlays(), account, &path) {
+                    match lookup_storage_node_in_layers(self.read_layers(), account, &path) {
                         OverlayHit::Resolved(None) if !is_root => {
                             states.push(EntryState::Immediate(Ok(None)));
                         }
                         OverlayHit::Resolved(opt) => {
                             ensure_owner(
                                 account,
-                                self.overlays(),
+                                self.read_layers(),
                                 &self.row_cache,
                                 &mut overlay_owners,
                                 &mut disk_owner_index,
@@ -15115,7 +17228,7 @@ impl ReadSnapshot {
                         OverlayHit::Fallthrough => {
                             ensure_owner(
                                 account,
-                                self.overlays(),
+                                self.read_layers(),
                                 &self.row_cache,
                                 &mut overlay_owners,
                                 &mut disk_owner_index,
@@ -15485,7 +17598,7 @@ impl ParentStateView for ReadSnapshot {
         &self,
         path: &NibblePath,
     ) -> std::result::Result<Option<NodeValue>, DiffError> {
-        match lookup_state_node_in_overlays(self.overlays(), path) {
+        match lookup_state_node_in_layers(self.read_layers(), path) {
             OverlayHit::Resolved(opt) => Ok(opt),
             OverlayHit::Fallthrough => {
                 let key = DbKey::state_node(*path)?;
@@ -15514,7 +17627,7 @@ impl ParentStateView for ReadSnapshot {
         let Some(owner) = self.parent_account(account)? else {
             return Ok(None);
         };
-        match lookup_storage_node_in_overlays(self.overlays(), account, path) {
+        match lookup_storage_node_in_layers(self.read_layers(), account, path) {
             OverlayHit::Resolved(opt) => Ok(opt.filter(|r| r.storage_generation == owner.storage_generation)),
             OverlayHit::Fallthrough => {
                 let key = DbKey::storage_node(account, *path)?;
@@ -18480,14 +20593,14 @@ fn mask_overlays(mask: [u64; 4]) -> impl Iterator<Item = usize> {
 /// Visit, oldest first, the overlays that can hold storage rows of `acct` under `prefix`, and return
 /// whether one of them wiped the owner.
 ///
-/// After a wipe only the last wiping overlay and newer ones are visited, and durable rows do not
-/// count. That overlay may hold slots recreated after its wipe, so it is always visited. Overlays
-/// without such rows can be visited too.
+/// `visit(layer, true)` is a wipe: what was visited before does not count, nor do durable rows. That
+/// overlay may hold slots recreated after its wipe, so its own rows do. Overlays without such rows
+/// can be visited too.
 fn for_each_owner_overlay<'a>(
     snap: &'a ReadSnapshot,
     acct: AccountHash,
     prefix: &NibblePath,
-    mut visit: impl FnMut(&'a CommitOverlay),
+    mut visit: impl FnMut(&'a CommitOverlay, bool),
 ) -> bool {
     let overlays = snap.overlays();
     if overlays.is_empty()
@@ -18497,35 +20610,32 @@ fn for_each_owner_overlay<'a>(
     {
         return false;
     }
-    let (indexed, tail_start, tail_bloom) = match snap.tip_index_parts() {
-        Some((tip_idx, base_len, tail_bloom)) => (Some(tip_idx), base_len, tail_bloom),
-        None => (None, 0, None),
-    };
-    let tail: &[Arc<CommitOverlay>] =
-        if tail_bloom.is_none_or(|b| b.might_contain_storage_owner(acct)) {
-            &overlays[tail_start..]
-        } else {
-            &[]
-        };
-    let last_wipe = tail
-        .iter()
-        .rposition(|layer| layer_wipes_owner(layer, acct))
-        .map(|i| tail_start + i)
-        .or_else(|| indexed?.wiped_overlay_idx(acct));
-    let first = last_wipe.unwrap_or(0);
-    if first < tail_start {
-        let mask = indexed.and_then(|idx| idx.storage_owner_prefix_mask(acct, prefix));
-        let newer = mask_overlays(mask.unwrap_or_default()).filter(|&i| Some(i) > last_wipe);
-        for i in last_wipe.into_iter().chain(newer) {
-            visit(&overlays[i]);
+    let mut wiped = false;
+    let mut tail_start = 0;
+    if let Some((tip_idx, base_len, tail_bloom)) = snap.tip_index_parts() {
+        let last_wipe = tip_idx.wiped_overlay_idx(acct);
+        if let Some(i) = last_wipe {
+            wiped = true;
+            visit(&overlays[i], true);
         }
+        let mask = tip_idx.storage_owner_prefix_mask(acct, prefix);
+        for i in mask_overlays(mask.unwrap_or_default()).filter(|&i| Some(i) > last_wipe) {
+            visit(&overlays[i], false);
+        }
+        if tail_bloom.is_some_and(|b| !b.might_contain_storage_owner(acct)) {
+            return wiped;
+        }
+        tail_start = base_len;
     }
-    for layer in &tail[first.saturating_sub(tail_start).min(tail.len())..] {
+    // A folded chunk can become ready between two walks and shift the layers, so walk them once.
+    for layer in snap.read_layers_in(tail_start..overlays.len()) {
         if layer.bloom.might_contain_storage_owner(acct) {
-            visit(layer);
+            let wipes = layer_wipes_owner(layer, acct);
+            wiped |= wipes;
+            visit(layer, wipes);
         }
     }
-    last_wipe.is_some()
+    wiped
 }
 
 /// Collect the newest live overlay row of every slot under `(acct, prefix)` into `rows`, and clear
@@ -18539,7 +20649,10 @@ fn collect_storage_overlay_rows(
     rows: &mut HashMap<NibblePath, Option<U256>, FastBuildHasher>,
 ) {
     rows.clear();
-    let wiped = for_each_owner_overlay(snap, acct, prefix, |layer| {
+    let wiped = for_each_owner_overlay(snap, acct, prefix, |layer, wipes| {
+        if wipes {
+            rows.clear();
+        }
         for &(sp, row_opt) in layer.storage_in_prefix(acct, prefix) {
             let live = row_opt.filter(|r| r.storage_generation == expected_gen);
             rows.insert(sp, live.map(|r| r.value));
@@ -18562,14 +20675,14 @@ fn collect_state_overlay_rows(
         rows.extend(layer.accounts_in_prefix(prefix).iter().copied());
     };
     if prefix.len() < 3 {
-        overlays.iter().for_each(|layer| add(layer));
+        snap.read_layers().for_each(add);
         return;
     }
     let b3 = bucket_index_from_path(prefix, 3);
     if snap.cumulative_bloom().is_some_and(|b| !b.has_dirty_state_b3(b3)) {
         return;
     }
-    let mut tail = overlays;
+    let mut tail_start = 0;
     if let Some((tip_idx, base_len, tail_bloom)) = snap.tip_index_parts() {
         let mask = if prefix.len() >= 4 {
             tip_idx.state_b4_mask(bucket_index_from_path(prefix, 4))
@@ -18577,12 +20690,12 @@ fn collect_state_overlay_rows(
             tip_idx.state_b3_mask(b3)
         };
         mask_overlays(mask).for_each(|i| add(&overlays[i]));
-        tail = &overlays[base_len..];
         if tail_bloom.is_some_and(|b| !b.has_dirty_state_b3(b3)) {
             return;
         }
+        tail_start = base_len;
     }
-    for layer in tail {
+    for layer in snap.read_layers_in(tail_start..overlays.len()) {
         if layer.bloom.has_dirty_state_b3(b3) {
             add(layer);
         }
@@ -18991,8 +21104,8 @@ fn hot_subtree_covers(
 
 #[inline]
 fn owner_wiped_in_overlays(snap: &ReadSnapshot, acct: AccountHash) -> bool {
-    let overlays = snap.overlays();
-    if overlays.is_empty() {
+    let layers = snap.read_layers();
+    if layers.is_empty() {
         return false;
     }
     if let Some(cum) = snap.cumulative_bloom()
@@ -19000,7 +21113,7 @@ fn owner_wiped_in_overlays(snap: &ReadSnapshot, acct: AccountHash) -> bool {
     {
         return false;
     }
-    for layer in overlays {
+    for layer in layers {
         if layer.bloom.might_contain_wiped(acct)
             && (layer.wiped_owners.contains_key(&acct)
                 || matches!(layer.accounts.get(&acct), Some(None)))
@@ -19226,7 +21339,7 @@ fn collect_eff_muts_no_wipe(
             }
         }
     } else {
-        for layer in overlays {
+        for layer in snap.read_layers() {
             if !layer.bloom.might_contain_storage_owner(acct) {
                 continue;
             }
@@ -27672,8 +29785,8 @@ impl ActorHandler<SessionPrefetchTouchedWithSlots> for V2PrefetchActor {
             let p2 = CompactAnchorPrefix::from_path_prefix(&sp, 2);
 
             if is_v6 {
-                let known_loc = match lookup_account_anchor_loc_in_overlays(
-                    sess.snap.overlays(),
+                let known_loc = match lookup_account_anchor_loc_in_layers(
+                    sess.snap.read_layers(),
                     cum_bloom,
                     acct,
                 ) {
@@ -30893,12 +33006,29 @@ impl ActorHandler<StopV2Session> for V2SessionActor {
 // Keep one index per pool. The scratch slot never owns a snapshot or the pool itself.
 type L3Scratch = Arc<Mutex<Box<[usize]>>>;
 
+enum L3Positions {
+    Empty,
+    Shared(Arc<[usize; crate::ring::L3_BUCKET_COUNT]>),
+    Owned(Box<[usize]>),
+}
+
+impl L3Positions {
+    #[inline]
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Empty => &[],
+            Self::Shared(arc) => arc.as_slice(),
+            Self::Owned(boxed) => boxed,
+        }
+    }
+}
+
 /// The pinned overlay array owns all the summaries. Each nonzero index identifies
 /// a layer and an entry in that layer, so dropping a session never has to release
 /// thousands of cloned summaries. The index only covers the selected snapshot tip.
 struct L3Overrides {
     layers: Arc<[Arc<CommitOverlay>]>,
-    positions: Box<[usize]>,
+    positions: L3Positions,
     scratch: Option<L3Scratch>,
     /// Private branches read these instead of `positions`.
     branch: Option<(Arc<L3BaseIndex>, L3Delta)>,
@@ -30921,10 +33051,19 @@ impl L3BaseIndex {
         let layers = snap.overlays();
         let mut positions = vec![0u32; if layers.is_empty() { 0 } else { L3Overrides::BUCKETS }];
         let mut fits = true;
-        for_each_l3_position(layers, |bucket, pos| match u32::try_from(pos) {
+        let mut set = |bucket, pos| match u32::try_from(pos) {
             Ok(pos) => positions[bucket] = pos,
             Err(_) => fits = false,
-        });
+        };
+        match &snap.published.l3_positions {
+            // The ring keeps the positions of the canonical tip up to date.
+            Some(tip) if snap.overlay_end == snap.published.tip && !layers.is_empty() => {
+                tip.iter()
+                    .enumerate()
+                    .for_each(|(bucket, &pos)| set(bucket, pos));
+            }
+            _ => for_each_l3_position(layers, set),
+        }
         fits.then(|| Self {
             layers: Arc::clone(&snap.published.overlays),
             positions: positions.into(),
@@ -30965,23 +33104,24 @@ fn merge_l3_delta(delta: &mut L3Delta, newer: &[(usize, SubtreeSummary)]) -> boo
 
 impl Drop for L3Overrides {
     fn drop(&mut self) {
-        if !self.positions.is_empty()
+        if let L3Positions::Owned(ref mut owned) = self.positions
+            && !owned.is_empty()
             && let Some(scratch) = &self.scratch
             && let Ok(mut slot) = scratch.try_lock()
             && slot.is_empty()
         {
-            *slot = std::mem::take(&mut self.positions);
+            *slot = std::mem::take(owned);
         }
     }
 }
 
 impl L3Overrides {
-    const BUCKETS: usize = 1 << (DEFAULT_STATE_ANCHOR_DEPTH * 4);
+    const BUCKETS: usize = crate::ring::L3_BUCKET_COUNT;
 
     fn for_branch(base: &Arc<L3BaseIndex>, delta: &L3Delta) -> Self {
         Self {
             layers: Arc::clone(&base.layers),
-            positions: Box::default(),
+            positions: L3Positions::Empty,
             scratch: None,
             branch: Some((Arc::clone(base), Arc::clone(delta))),
         }
@@ -30995,14 +33135,18 @@ impl L3Overrides {
                 Err(_) => base.get(bucket),
             };
         }
-        l3_summary_at(&self.layers, *self.positions.get(bucket)?, bucket)
+        l3_summary_at(
+            &self.layers,
+            *self.positions.as_slice().get(bucket)?,
+            bucket,
+        )
     }
 
     fn iter(&self) -> impl Iterator<Item = (usize, &SubtreeSummary)> {
         let buckets = match &self.branch {
             Some((base, delta)) if base.positions.is_empty() && delta.is_empty() => 0,
             Some(_) => Self::BUCKETS,
-            None => self.positions.len(),
+            None => self.positions.as_slice().len(),
         };
         (0..buckets).filter_map(|b| self.get(&b).map(|summary| (b, summary)))
     }
@@ -31056,9 +33200,25 @@ fn collect_l3_overrides(snap: &ReadSnapshot) -> L3Overrides {
 
 fn index_l3_overrides(snap: &ReadSnapshot, scratch: Option<L3Scratch>) -> L3Overrides {
     let layers = snap.overlays();
-    let mut positions = if layers.is_empty() {
-        Box::default()
-    } else if let Some(slot) = &scratch
+    if layers.is_empty() {
+        return L3Overrides {
+            layers: Arc::clone(&snap.published.overlays),
+            positions: L3Positions::Empty,
+            scratch,
+            branch: None,
+        };
+    }
+    if snap.overlay_end == snap.published.tip
+        && let Some(shared) = &snap.published.l3_positions
+    {
+        return L3Overrides {
+            layers: Arc::clone(&snap.published.overlays),
+            positions: L3Positions::Shared(Arc::clone(shared)),
+            scratch: None,
+            branch: None,
+        };
+    }
+    let mut positions = if let Some(slot) = &scratch
         && let Ok(mut slot) = slot.try_lock()
         && !slot.is_empty()
     {
@@ -31072,7 +33232,7 @@ fn index_l3_overrides(snap: &ReadSnapshot, scratch: Option<L3Scratch>) -> L3Over
     for_each_l3_position(layers, |bucket, pos| positions[bucket] = pos);
     L3Overrides {
         layers: Arc::clone(&snap.published.overlays),
-        positions,
+        positions: L3Positions::Owned(positions),
         scratch,
         branch: None,
     }
@@ -31768,9 +33928,11 @@ impl<'a> V2BlockCommitSession<'a> {
         const PARALLEL_PREINDEX_IDLE_MIN_ITEMS: usize = 512;
         let async_auto = self.db.inner.config.auto_checkpoint
             && self.db.inner.config.async_checkpoint;
-        let backpressured = async_auto
-            && self.db.inner.ring.load().rollback_floor
-                >= self.db.inner.config.max_pending_sealed;
+        let backpressured = async_auto && {
+            let cur = self.db.inner.ring.load();
+            cur.rollback_floor.saturating_sub(cur.durable_prefix_len)
+                >= self.db.inner.config.max_pending_sealed
+        };
         let total_slot_writes: usize = update.storage.iter().map(|(_, s)| s.len()).sum();
         let acct_and_wipe_items = update
             .accounts
@@ -33490,8 +35652,8 @@ fn parent_accounts_batch_with_pool(
             OverlayHit::Resolved(None) => out[i] = None,
             OverlayHit::Resolved(Some(row)) => {
                 let loc = if is_v6 {
-                    match lookup_account_anchor_loc_in_overlays(
-                        snap.overlays(),
+                    match lookup_account_anchor_loc_in_layers(
+                        snap.read_layers(),
                         snap.published.bloom.as_deref(),
                         acct,
                     ) {
@@ -33743,8 +35905,8 @@ impl PreIndexedBlockUpdate {
                     OverlayHit::Resolved(None) => Some(None),
                     OverlayHit::Resolved(Some(row)) => {
                         let loc = if is_v6 {
-                            match lookup_account_anchor_loc_in_overlays(
-                                snap.overlays(),
+                            match lookup_account_anchor_loc_in_layers(
+                                snap.read_layers(),
                                 snap.published.bloom.as_deref(),
                                 acct,
                             ) {
@@ -34056,6 +36218,7 @@ fn build_v2_inline_merkle_overlay(
     preloaded_l3: Option<&L3Overrides>,
     parent_upper: Option<&UpperLevels>,
     v2_pool: Option<&V2WorkerPool>,
+    branch_state_executor: Option<&BranchExecutor>,
     mut spec_bundle: Option<&mut SpeculativeBundle>,
     preindexed: Option<PreIndexedBlockUpdate>,
     warm_streak_snapshot: (u64, u32),
@@ -34279,10 +36442,16 @@ fn build_v2_inline_merkle_overlay(
                         acct_sorted_rows.push((sp, row_opt));
                     }
                     if !acct_sorted_rows.is_empty() {
+                        let mut nibble01_mask = [0u64; 4];
+                        for &top in &prefix_u64 {
+                            let d2 = (top >> 56) as usize;
+                            nibble01_mask[d2 >> 6] |= 1u64 << (d2 & 63);
+                        }
                         storage_by_account.insert(
                             acct,
                             crate::ring::AccountStorageSorted {
                                 nibble0_mask,
+                                nibble01_mask,
                                 prefix_u64,
                                 entries: acct_sorted_rows,
                             },
@@ -37886,76 +40055,81 @@ fn build_v2_inline_merkle_overlay(
     }
 
     // Milestone 37 + 38: LPT-sorted dynamic work-stealing on the remaining post-storage `D = 3`
-    // state buckets (usually only ~5–30 buckets containing `storage_work` contracts!).
-    let recomputed: Result<Vec<BucketResult>> =
-        if pending_tasks.len() >= 2 && let Some(pool) = v2_pool {
-            pending_tasks.sort_unstable_by_key(|t| std::cmp::Reverse(t.work_weight()));
-            let snap_c = snap.clone();
-            let pref_c = prefetched_state_anchors.clone();
-            let coloc_state_c = coloc_state_leaf_refs_arc.clone();
-            let max_c = pending_tasks.len().min(pool.total_parallelism());
-            pool.map_batch_steal(pending_tasks, max_c, move |task| {
-                exec_state_task(&snap_c, pref_c.as_deref(), coloc_state_c.as_deref(), task)
-            })
-        } else if batch_prefixes && pending_tasks.len() >= 2 {
-            let mut done: Vec<(usize, BucketResult)> = Vec::with_capacity(pending_tasks.len());
-            let mut updates = Vec::with_capacity(pending_tasks.len());
-            for (i, task) in pending_tasks.into_iter().enumerate() {
-                match task {
-                    StateBucketTask::Full {
-                        b_idx,
-                        cur_summary,
-                        bucket_muts,
-                    } => updates.push((i, b_idx, cur_summary, bucket_muts)),
-                    partial => {
-                        let updated = exec_state_task(
-                            snap,
-                            prefetched_state_anchors.as_deref(),
-                            coloc_state_leaf_refs_arc.as_deref(),
-                            partial,
-                        )?;
-                        done.push((i, updated));
-                    }
-                }
-            }
-            for buckets in updates.chunks(SERIAL_PREFIX_BATCH) {
-                #[cfg(test)]
-                BUILD_PROBE.with_borrow_mut(|probe| probe.state_batches += 1);
-                let reqs: Vec<StatePrefixBatchReq<'_>> = buckets
-                    .iter()
-                    .map(|(_, b_idx, cur_summary, bucket_muts)| StatePrefixBatchReq {
-                        prefix: prefix_from_bucket_index(*b_idx, DEFAULT_STATE_ANCHOR_DEPTH),
-                        known_summary: Some(cur_summary),
-                        was_colocated: false,
-                        sorted_muts: bucket_muts,
-                    })
-                    .collect();
-                let updated = update_state_prefixes_v6_batched(
-                    snap,
-                    &reqs,
-                    prefetched_state_anchors.as_deref(),
-                    coloc_state_leaf_refs_arc.as_deref(),
-                );
-                for ((i, b_idx, _, _), res) in buckets.iter().zip(updated) {
-                    let (summary, anchors) = res?;
-                    done.push((*i, (*b_idx, summary, anchors)));
-                }
-            }
-            done.sort_unstable_by_key(|(i, _)| *i);
-            Ok(done.into_iter().map(|(_, updated)| updated).collect())
-        } else {
-            pending_tasks
-                .into_iter()
-                .map(|task| {
-                    exec_state_task(
+    // state buckets (usually only ~5–30 buckets containing `storage_work` contracts, or wide
+    // pre-Byzantium state fanouts via an isolated `BranchExecutor`).
+    let state_task_pool: Option<&V2WorkerPool> = match (v2_pool, branch_state_executor) {
+        (Some(pool), _) if pending_tasks.len() >= 2 => Some(pool),
+        (None, Some(exec)) if pending_tasks.len() >= exec.min_dirty_buckets => Some(&exec.pool),
+        _ => None,
+    };
+    let recomputed: Result<Vec<BucketResult>> = if let Some(pool) = state_task_pool {
+        pending_tasks.sort_unstable_by_key(|t| std::cmp::Reverse(t.work_weight()));
+        let snap_c = snap.clone();
+        let pref_c = prefetched_state_anchors.clone();
+        let coloc_state_c = coloc_state_leaf_refs_arc.clone();
+        let max_c = pending_tasks.len().min(pool.total_parallelism());
+        pool.map_batch_steal(pending_tasks, max_c, move |task| {
+            exec_state_task(&snap_c, pref_c.as_deref(), coloc_state_c.as_deref(), task)
+        })
+    } else if batch_prefixes && pending_tasks.len() >= 2 {
+        let mut done: Vec<(usize, BucketResult)> = Vec::with_capacity(pending_tasks.len());
+        let mut updates = Vec::with_capacity(pending_tasks.len());
+        for (i, task) in pending_tasks.into_iter().enumerate() {
+            match task {
+                StateBucketTask::Full {
+                    b_idx,
+                    cur_summary,
+                    bucket_muts,
+                } => updates.push((i, b_idx, cur_summary, bucket_muts)),
+                partial => {
+                    let updated = exec_state_task(
                         snap,
                         prefetched_state_anchors.as_deref(),
                         coloc_state_leaf_refs_arc.as_deref(),
-                        task,
-                    )
+                        partial,
+                    )?;
+                    done.push((i, updated));
+                }
+            }
+        }
+        for buckets in updates.chunks(SERIAL_PREFIX_BATCH) {
+            #[cfg(test)]
+            BUILD_PROBE.with_borrow_mut(|probe| probe.state_batches += 1);
+            let reqs: Vec<StatePrefixBatchReq<'_>> = buckets
+                .iter()
+                .map(|(_, b_idx, cur_summary, bucket_muts)| StatePrefixBatchReq {
+                    prefix: prefix_from_bucket_index(*b_idx, DEFAULT_STATE_ANCHOR_DEPTH),
+                    known_summary: Some(cur_summary),
+                    was_colocated: false,
+                    sorted_muts: bucket_muts,
                 })
-                .collect()
-        };
+                .collect();
+            let updated = update_state_prefixes_v6_batched(
+                snap,
+                &reqs,
+                prefetched_state_anchors.as_deref(),
+                coloc_state_leaf_refs_arc.as_deref(),
+            );
+            for ((i, b_idx, _, _), res) in buckets.iter().zip(updated) {
+                let (summary, anchors) = res?;
+                done.push((*i, (*b_idx, summary, anchors)));
+            }
+        }
+        done.sort_unstable_by_key(|(i, _)| *i);
+        Ok(done.into_iter().map(|(_, updated)| updated).collect())
+    } else {
+        pending_tasks
+            .into_iter()
+            .map(|task| {
+                exec_state_task(
+                    snap,
+                    prefetched_state_anchors.as_deref(),
+                    coloc_state_leaf_refs_arc.as_deref(),
+                    task,
+                )
+            })
+            .collect()
+    };
     let recomputed = recomputed?;
     let io_reads_after_leaf = snap.store.stats().read_pages_completed;
     let session_io_start = spec_bundle
@@ -38240,8 +40414,10 @@ fn build_v2_inline_merkle_overlay(
         accounts_d2_offsets,
         storage_by_account,
         state_anchors_l3,
+        state_level1: Some(Arc::clone(&next_upper.level1)),
         bloom,
         approx_bytes: 0,
+        chunk_lease: None,
     };
     overlay.approx_bytes =
         overlay.estimate_bytes_with_precomputed(state_anchor_bytes, stor_anchor_bytes);
@@ -39405,28 +41581,52 @@ mod pr2_audit_regression_tests {
         let historical = index_l3_overrides(&old, Some(Arc::clone(&scratch)));
         let deleted = index_l3_overrides(&live, Some(Arc::clone(&scratch)));
         assert!(scratch.lock().unwrap().is_empty());
+        assert!(matches!(historical.positions, L3Positions::Owned(_)));
+        assert!(matches!(deleted.positions, L3Positions::Shared(_)));
         assert!(matches!(
             historical.get(&key),
             Some(SubtreeSummary::SingleLeaf { .. })
         ));
         assert_eq!(deleted.get(&key), Some(&SubtreeSummary::Empty));
         db.rollback_to_block(first).unwrap();
-        apply(Some(AccountState {
+        let second = apply(Some(AccountState {
             nonce: 2,
             ..Default::default()
         }));
-        let ptr = deleted.positions.as_ptr();
-        drop(deleted);
+        let _third = apply(Some(AccountState {
+            nonce: 3,
+            ..Default::default()
+        }));
+        // Dropping an Owned historical index returns its buffer to `scratch`, which is reused
+        // and cleared by the next historical snapshot read (`overlay_end < tip`).
+        let hist_ptr = historical.positions.as_slice().as_ptr();
+        let hist_val = historical.get(&key).cloned();
+        drop(historical);
         let unused = (key + 1) % L3Overrides::BUCKETS;
         scratch.lock().unwrap()[unused] = usize::MAX;
-        let replacement = index_l3_overrides(&db.begin_read(At::Head).unwrap(), Some(scratch));
-        assert_eq!(ptr, replacement.positions.as_ptr());
-        assert_eq!(replacement.get(&unused), None);
-        assert_ne!(historical.get(&key), replacement.get(&key));
+        let second_snap = db.begin_read(At::BlockHash(second.hash)).unwrap();
+        let reused = index_l3_overrides(&second_snap, Some(Arc::clone(&scratch)));
+        assert_eq!(hist_ptr, reused.positions.as_slice().as_ptr());
+        assert_eq!(reused.get(&unused), None);
+        assert_ne!(hist_val.as_ref(), reused.get(&key));
+
+        // Tip reads reuse the incrementally maintained `Published::l3_positions` in O(1),
+        // including after rollback and re-apply, and match `deleted` on the pinned old snapshot.
+        let tip = index_l3_overrides(&db.begin_read(At::Head).unwrap(), Some(scratch));
+        assert!(matches!(tip.positions, L3Positions::Shared(_)));
+        assert_eq!(tip.get(&unused), None);
+        assert_ne!(reused.get(&key), tip.get(&key));
         assert_eq!(
             collect_l3_overrides(&live).get(&key),
             Some(&SubtreeSummary::Empty)
         );
+        // Checkpoint partial prefix and verify shifted `Published::l3_positions` stays exact.
+        db.checkpoint_through(second.hash).unwrap();
+        let post_ckpt_snap = db.begin_read(At::Head).unwrap();
+        let post_ckpt = collect_l3_overrides(&post_ckpt_snap);
+        assert!(matches!(post_ckpt.positions, L3Positions::Shared(_)));
+        assert_eq!(post_ckpt.get(&key), tip.get(&key));
+        assert_eq!(post_ckpt.get(&unused), None);
     }
 
     #[test]
@@ -40218,6 +42418,111 @@ mod pr2_audit_regression_tests {
                 "corrupt account spill CRC32C must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn v6_anchor_cache_mid_checkpoint_install_never_advances_stale_d4() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("anchor_race.dat");
+        let cfg = Config::default()
+            .cache_bytes(4 * 1024 * 1024)
+            .row_cache_bytes(0)
+            .auto_checkpoint(false)
+            .async_checkpoint(false);
+        let store = Arc::new(crate::PosixFileStore::create_new(&db_path).expect("create store"));
+        let (db, _, _) = Database::bulk_load_v6_streaming(
+            store,
+            cfg.clone(),
+            0,
+            H256::ZERO,
+            crate::bulk::BulkConfig::default(),
+            std::iter::empty::<std::result::Result<(AccountHash, AccountState, Vec<(SlotHash, U256)>), crate::bulk::BulkError>>(),
+        )
+        .expect("create v6");
+
+        let mut raw_a = [0u8; 32];
+        raw_a[0] = 0x12;
+        raw_a[1] = 0x34;
+        raw_a[31] = 0x01;
+        let acct_a = AccountHash(H256(raw_a));
+        let h1 = keccak256(b"race-b1");
+        db.commit_flat_v2(FlatBlockUpdate {
+            parent: db.head_block(),
+            block_number: 1,
+            block_hash: h1,
+            accounts: vec![(
+                acct_a,
+                Some(AccountState {
+                    nonce: 1,
+                    balance: U256::from_u64(100),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                }),
+            )],
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .expect("b1");
+        db.checkpoint_through(h1).expect("ckpt b1");
+        let base_root = db.inner.ring.load().disk.physical_root;
+
+        let h2 = keccak256(b"race-b2");
+        let res2 = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: db.head_block(),
+                block_number: 2,
+                block_hash: h2,
+                accounts: vec![(
+                    acct_a,
+                    Some(AccountState {
+                        nonce: 2,
+                        balance: U256::from_u64(250),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                )],
+                storage: Vec::new(),
+                wiped_storages: Vec::new(),
+            })
+            .expect("b2");
+
+        let empty_delta = CheckpointDeltaV6 {
+            wiped_owners: Vec::new(),
+            flat_ops: Vec::new(),
+            merkle_ops: Vec::new(),
+            l3_updates: Vec::new(),
+            d4_updates: Vec::new(),
+            d5_updates: Vec::new(),
+            wiped_set: HashSet::with_hasher(FastBuildHasher),
+            stor_anc_cache_updates: Vec::new(),
+            coloc_state_updates: Vec::new(),
+            coloc_stor_updates: Vec::new(),
+            accounts: HashMap::with_hasher(FastBuildHasher),
+            storage_by_owner: HashMap::with_hasher(FastBuildHasher),
+        };
+        db.inner.v2_anchor_cache.store(Arc::new((None, None)));
+        let _branch = db
+            .begin_branch(At::BlockHash(h1), BranchLimits::default())
+            .expect("open branch at durable block");
+        let new_fake_root = PageRef {
+            id: base_root.id + 999,
+            birth_generation: base_root.birth_generation + 1,
+        };
+        db.inner
+            .update_v2_anchors_from_delta(base_root, new_fake_root, &empty_delta, None);
+        let after = db.inner.v2_anchor_cache.load();
+        assert!(
+            after.0.as_ref().is_none_or(|c| c.physical_root != new_fake_root),
+            "cache installed mid-checkpoint must never be stamped to new_root with empty D4 updates"
+        );
+        drop(_branch);
+
+        db.checkpoint_through(h2).expect("ckpt b2");
+        drop(db);
+        let cold_store = Arc::new(crate::PosixFileStore::open(&db_path).expect("reopen store"));
+        let cold = Database::open(cold_store, cfg).expect("cold reopen");
+        assert_eq!(cold.head_block().state_root, res2.state_root);
+        assert_eq!(cold.verify_inline_merkle_v2().expect("verify"), res2.state_root);
     }
 
     #[test]

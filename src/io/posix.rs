@@ -25,6 +25,7 @@ use crate::page::{AlignedPage, PAGE_SIZE, PageId};
 pub struct PosixFileStore {
     file: Arc<File>,
     path: PathBuf,
+    relocated_path: ArcSwapOption<PathBuf>,
     instance_id: u64,
     logical_len: AtomicU64,
     prealloc_len: AtomicU64,
@@ -37,23 +38,24 @@ impl PosixFileStore {
     /// Create a brand-new database file exclusively (fails if it already exists)
     /// and synchronize the parent directory.
     pub fn create_new(path: impl AsRef<Path>) -> Result<Self, IoError> {
-        let path = path.as_ref();
+        let path = crate::delta_run::anchor_sidecar_base_path(path.as_ref());
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
-            .open(path)?;
+            .open(&path)?;
         lock_exclusive(&file)?;
-        sync_parent_dir(path)?;
+        sync_parent_dir(&path)?;
         Ok(Self {
             file: Arc::new(file),
-            path: path.to_path_buf(),
+            path,
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(0),
             prealloc_len: AtomicU64::new(0),
             len_lock: Mutex::new(()),
             telemetry: IoTelemetry::default(),
             frame_pool: ArcSwapOption::empty(),
+            relocated_path: ArcSwapOption::empty(),
         })
     }
 
@@ -65,16 +67,18 @@ impl PosixFileStore {
         staging_path: &Path,
         final_path: PathBuf,
     ) -> Result<Self, IoError> {
+        let staging_path = crate::delta_run::anchor_sidecar_base_path(staging_path);
+        let final_path = crate::delta_run::anchor_sidecar_base_path(&final_path);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
-            .open(staging_path)?;
+            .open(&staging_path)?;
         // Never unlink before acquiring the exclusive lock.
         lock_exclusive(&file)?;
-        if let Err(err) = sync_parent_dir(staging_path) {
+        if let Err(err) = sync_parent_dir(&staging_path) {
             drop(file);
-            let _ = std::fs::remove_file(staging_path);
+            let _ = std::fs::remove_file(&staging_path);
             return Err(err);
         }
         Ok(Self {
@@ -86,6 +90,7 @@ impl PosixFileStore {
             len_lock: Mutex::new(()),
             telemetry: IoTelemetry::default(),
             frame_pool: ArcSwapOption::empty(),
+            relocated_path: ArcSwapOption::empty(),
         })
     }
 
@@ -94,7 +99,7 @@ impl PosixFileStore {
     where
         F: FnOnce(&Self) -> Result<(), IoError>,
     {
-        let path = path.as_ref();
+        let path = crate::delta_run::anchor_sidecar_base_path(path.as_ref());
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let file_name = path
             .file_name()
@@ -111,39 +116,41 @@ impl PosixFileStore {
         lock_exclusive(&file)?;
         let store = Self {
             file: Arc::new(file),
-            path: path.to_path_buf(),
+            path: path.clone(),
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(0),
             prealloc_len: AtomicU64::new(0),
             len_lock: Mutex::new(()),
             telemetry: IoTelemetry::default(),
             frame_pool: ArcSwapOption::empty(),
+            relocated_path: ArcSwapOption::empty(),
         };
         if let Err(err) = init(&store) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(err);
         }
         store.sync_data()?;
-        std::fs::rename(&tmp_path, path)?;
-        sync_parent_dir(path)?;
+        std::fs::rename(&tmp_path, &path)?;
+        sync_parent_dir(&path)?;
         Ok(store)
     }
 
     /// Open an existing database file (never creates or truncates) under exclusive `flock`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, IoError> {
-        let path = path.as_ref();
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let path = crate::delta_run::anchor_sidecar_base_path(path.as_ref());
+        let file = OpenOptions::new().read(true).write(true).open(&path)?;
         lock_exclusive(&file)?;
         let cur_len = file.metadata()?.len();
         Ok(Self {
             file: Arc::new(file),
-            path: path.to_path_buf(),
+            path,
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(cur_len),
             prealloc_len: AtomicU64::new(cur_len),
             len_lock: Mutex::new(()),
             telemetry: IoTelemetry::default(),
             frame_pool: ArcSwapOption::empty(),
+            relocated_path: ArcSwapOption::empty(),
         })
     }
 
@@ -152,37 +159,39 @@ impl PosixFileStore {
     /// copies, while any live writer holding `LOCK_EX` fails closed immediately with
     /// `IoError::FileLocked`.
     pub fn open_read_only_shared_lock(path: impl AsRef<Path>) -> Result<Self, IoError> {
-        let path = path.as_ref();
-        let file = OpenOptions::new().read(true).open(path)?;
+        let path = crate::delta_run::anchor_sidecar_base_path(path.as_ref());
+        let file = OpenOptions::new().read(true).open(&path)?;
         lock_shared(&file)?;
         let cur_len = file.metadata()?.len();
         Ok(Self {
             file: Arc::new(file),
-            path: path.to_path_buf(),
+            path,
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(cur_len),
             prealloc_len: AtomicU64::new(cur_len),
             len_lock: Mutex::new(()),
             telemetry: IoTelemetry::default(),
             frame_pool: ArcSwapOption::empty(),
+            relocated_path: ArcSwapOption::empty(),
         })
     }
 
     /// Open an existing database file strictly read-only (zero writes, no exclusive flock),
     /// suitable for offline read-only sidecar builders like `ethrexdb-lidx`.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, IoError> {
-        let path = path.as_ref();
-        let file = OpenOptions::new().read(true).open(path)?;
+        let path = crate::delta_run::anchor_sidecar_base_path(path.as_ref());
+        let file = OpenOptions::new().read(true).open(&path)?;
         let cur_len = file.metadata()?.len();
         Ok(Self {
             file: Arc::new(file),
-            path: path.to_path_buf(),
+            path,
             instance_id: next_instance_id(),
             logical_len: AtomicU64::new(cur_len),
             prealloc_len: AtomicU64::new(cur_len),
             len_lock: Mutex::new(()),
             telemetry: IoTelemetry::default(),
             frame_pool: ArcSwapOption::empty(),
+            relocated_path: ArcSwapOption::empty(),
         })
     }
 }
@@ -627,6 +636,24 @@ impl PageStore for PosixFileStore {
 
     fn backing_path(&self) -> Option<&Path> {
         Some(&self.path)
+    }
+
+    fn current_backing_path(&self) -> Option<PathBuf> {
+        Some(
+            self.relocated_path
+                .load()
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| self.path.clone()),
+        )
+    }
+
+    fn supports_backing_path_update(&self) -> bool {
+        true
+    }
+
+    fn set_backing_path(&self, path: PathBuf) {
+        self.relocated_path.store(Some(Arc::new(path)));
     }
 
     fn backing_file_id(&self) -> Option<(u64, u64)> {

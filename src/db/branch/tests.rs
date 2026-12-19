@@ -6,7 +6,7 @@ use super::super::*;
 use super::{BranchError, BranchLimits, BranchState, StateBranch, base_upper_levels};
 use crate::keccak256;
 use crate::merkle_v2::verify_mpt_proof;
-use crate::ring::WideFlatOverlayBloom;
+use crate::ring::{WideFlatOverlayBloom, sum_overlay_bytes};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 
@@ -333,7 +333,10 @@ fn with_overlays(snap: &ReadSnapshot, overlays: Vec<Arc<CommitOverlay>>) -> Read
     let mut snap = snap.clone();
     published.tip = overlays.len();
     published.overlay_incarnations = vec![0; overlays.len()].into();
+    published.active_bytes = sum_overlay_bytes(overlays.iter().map(|o| o.approx_bytes));
     published.overlays = overlays.into();
+    published.l3_positions = None;
+    published.chunks = Arc::default();
     snap.overlay_end = published.tip;
     snap.published = Arc::new(published);
     snap
@@ -677,6 +680,7 @@ fn build(branch: &StateBranch, update: &FlatBlockUpdate, demand: bool) -> V2Over
         anchors,
         Some(&l3),
         Some(&state.upper),
+        None,
         None,
         None,
         None,

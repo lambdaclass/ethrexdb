@@ -10,7 +10,8 @@ set -euo pipefail
 #   3. Un-Bypassable Model-Implementation Drift Guard (root 15/15 + S0 5/5) + Yellow Paper KAT (1/1)
 #   4. Real Java TLA+ TLC Model Checking (9/9 specs, 11/11 .cfg runs, parsed exact state counts!)
 #   5. Rust Exhaustive BFS (9/9 + 3/3 M58) & Live Refinement Traces (10/10 + 3/3 M58)
-#   6. S0 CodeSlab Oracle (2/2), EL Reorg Glue (3/3) & Planted-Bug Kill Suite (6 Rust + 14 TLC)
+#   6. S0 CodeSlab Oracle (2/2), Archive Primitives (7/7), Snapshot Filter (2/2), EL Reorg Glue (3/3)
+#      & Planted-Bug Kill Suite (7 Rust + 14 TLC)
 #   7. Phase 3 Soundness Fortress (4/4: SIGKILL, DataV5/.lidx corruption, MVCC isolation)
 #   8. Async Swarm VOPR Soak (340 DISJOINT runs: --format all 40x80 + --format v6 100x80 offset)
 #
@@ -177,9 +178,13 @@ assert_min_passed "merkle_plans" 3 \
 assert_min_passed "checkpoint_power" 5 \
     cargo test --locked --manifest-path soundness/Cargo.toml --release --test checkpoint_power
 
-echo "=== [6/8] S0 CodeSlab Oracle (2/2), EL Reorg Glue (3/3) & Planted-Bug Kill Suite ==="
+echo "=== [6/8] S0 CodeSlab Oracle (2/2), Archive Primitives (7/7), Snapshot Filter (2/2), EL Reorg Glue (3/3) & Planted-Bug Kill Suite ==="
 assert_min_passed "s0_codeslab_completeness" 2 \
     cargo test --locked --manifest-path soundness/Cargo.toml --release --test codeslab_completeness
+assert_min_passed "archive_primitives" 7 \
+    cargo test --release --test archive_primitives
+assert_min_passed "snapshot_filter" 2 \
+    cargo test --release --test snapshot_filter
 assert_min_passed "s0_el_reorg_glue" 3 \
     cargo test --locked --manifest-path soundness/Cargo.toml --release --test el_reorg_glue_contract
 if [[ "${SKIP_TLC:-0}" == "1" ]]; then

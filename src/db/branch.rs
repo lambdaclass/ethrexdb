@@ -1,12 +1,39 @@
 //! Private, authenticated continuations of a pinned canonical snapshot.
 use super::{
     At, BlockId, CachedTipL3, CommitOverlay, Database, DbError, DiffError, FlatBlockUpdate, H256,
-    L3BaseIndex, L3Delta, L3Overrides, OverlayBloom, ReadSnapshot, UpperLevels,
+    L3BaseIndex, L3Delta, L3Overrides, OverlayBloom, ReadSnapshot, UpperLevels, V2WorkerPool,
     build_v2_inline_merkle_overlay, collect_l3_overrides, merge_l3_delta,
 };
 use crate::page::{FORMAT_MAJOR_V2, FORMAT_MINOR, PageError};
+use crate::ring::sum_overlay_bytes;
 use std::sync::Arc;
 use thiserror::Error;
+
+/// Isolated, reusable worker pool for parallel state-bucket Merkleization on private
+/// [`StateBranchCursor`] applications. Completely separate from the canonical writer's pool,
+/// speculative bundles, and warm-streak heuristics.
+#[derive(Clone)]
+pub struct BranchExecutor {
+    pub(super) pool: Arc<V2WorkerPool>,
+    pub(super) min_dirty_buckets: usize,
+}
+
+impl BranchExecutor {
+    /// Creates a bounded private branch executor with `workers` background threads (clamped to
+    /// `1..=16`) that engages parallel state-bucket Merkleization whenever a private application
+    /// touches at least `min_dirty_buckets` distinct depth-3 state buckets.
+    pub fn new(workers: usize, min_dirty_buckets: usize) -> Self {
+        let workers = workers.clamp(1, 16);
+        Self {
+            pool: Arc::new(V2WorkerPool::new(workers, workers, Some(0), false)),
+            min_dirty_buckets: min_dirty_buckets.max(2),
+        }
+    }
+
+    pub fn worker_count(&self) -> usize {
+        self.pool.num_workers
+    }
+}
 
 /// Admission limits along one branch, excluding the shared canonical prefix.
 /// These are not a process memory limit. Callers must also bound live siblings.
@@ -211,7 +238,7 @@ impl StateBranch {
 
     /// `demand_only` lets a small delta resolve Merkle anchors on demand. The result is the same.
     fn apply_with(&self, update: &FlatBlockUpdate, demand_only: bool) -> Result<Self, BranchError> {
-        let delta = self.0.build(update, demand_only)?;
+        let delta = self.0.build(update, demand_only, None)?;
         let mut state = BranchState::clone(&self.0);
         state.push(delta);
         Ok(Self(Arc::new(state)))
@@ -223,9 +250,22 @@ impl StateBranch {
     /// Prefer this for a linear chain of blocks. The first delta copies the filters shared with the
     /// canonical head, and later ones reuse those copies while no fork or snapshot holds them.
     pub fn apply_mut(&mut self, update: &FlatBlockUpdate) -> Result<(), BranchError> {
-        let delta = self.0.build(update, true)?;
+        self.apply_mut_with(update, None)
+    }
+
+    fn apply_mut_with(
+        &mut self,
+        update: &FlatBlockUpdate,
+        executor: Option<&BranchExecutor>,
+    ) -> Result<(), BranchError> {
+        let delta = self.0.build(update, true, executor)?;
         Arc::make_mut(&mut self.0).push(delta);
         Ok(())
+    }
+
+    /// Converts this branch into a [`StateBranchCursor`] that advances in place.
+    pub fn into_cursor(self) -> Result<StateBranchCursor, BranchError> {
+        Ok(StateBranchCursor { current: self })
     }
 }
 
@@ -244,6 +284,7 @@ impl BranchState {
         &self,
         update: &FlatBlockUpdate,
         demand_only: bool,
+        executor: Option<&BranchExecutor>,
     ) -> Result<BuiltDelta, BranchError> {
         let snap = &self.snapshot;
         let parent = snap.block();
@@ -270,8 +311,8 @@ impl BranchState {
             .v2_anchors
             .as_deref()
             .ok_or(DbError::StateUnavailable)?;
-        // Candidate parallelism is caller-controlled. Do not enqueue work on
-        // the canonical writer's worker pool, reuse its speculative session,
+        // Candidate parallelism is caller-controlled via `executor` (an isolated pool).
+        // Never enqueue work on the canonical writer's worker pool, reuse its speculative session,
         // or read/update canonical warm-streak heuristics.
         let l3 = self
             .l3_base
@@ -284,6 +325,7 @@ impl BranchState {
             l3.as_ref(),
             Some(&self.upper),
             None,
+            executor,
             None,
             None,
             (0, 0),
@@ -322,6 +364,12 @@ impl BranchState {
             published.tip_index = None;
             published.tip_index_base_len = 0;
             published.tip_tail_bloom = None;
+            let bytes = |end: usize| {
+                sum_overlay_bytes(published.overlays[..end].iter().map(|o| o.approx_bytes))
+            };
+            let durable = published.durable_prefix_len.min(end);
+            (published.durable_prefix_bytes, published.active_bytes) = (bytes(durable), bytes(end));
+            published.durable_prefix_len = durable;
         }
         if published.bloom.is_none() {
             published.bloom = OverlayBloom::from_overlays(&published.overlays[..end]);
@@ -333,9 +381,17 @@ impl BranchState {
         }
         // The canonical wide Bloom stays as it is. Lookups scan the private layers beyond its
         // length first.
+        let added = overlay.approx_bytes;
         push_overlay(&mut published.overlays, end, Arc::new(overlay));
         published.tip = published.overlays.len();
-        published.rollback_floor = 0;
+        // A branch keeps the durable prefix and nothing else sealed. The folded chunks and the tip
+        // positions describe canonical overlays only.
+        published.rollback_floor = published.durable_prefix_len;
+        published.active_bytes = published.active_bytes.saturating_add(added);
+        published.l3_positions = None;
+        if !published.chunks.is_empty() {
+            published.chunks = Arc::default();
+        }
         published.overlay_incarnations = vec![0; published.tip].into();
         snap.overlay_end = published.tip;
         self.upper = delta.upper;
@@ -356,6 +412,41 @@ fn push_overlay(overlays: &mut Arc<[Arc<CommitOverlay>]>, end: usize, overlay: A
             .collect(),
         None => overlays[..end].iter().cloned().chain(last).collect(),
     };
+}
+
+/// Mutable sequential cursor over a private [`StateBranch`]. Each application advances the branch
+/// in place and can dispatch wide state-bucket Merkleization to an isolated [`BranchExecutor`].
+///
+/// Failed applications leave the cursor unmodified.
+pub struct StateBranchCursor {
+    current: StateBranch,
+}
+
+impl StateBranchCursor {
+    pub fn branch(&self) -> &StateBranch {
+        &self.current
+    }
+
+    pub fn block(&self) -> BlockId {
+        self.current.block()
+    }
+
+    pub fn state_root(&self) -> H256 {
+        self.current.state_root()
+    }
+
+    pub fn apply(&mut self, update: &FlatBlockUpdate) -> Result<H256, BranchError> {
+        self.apply_with_executor(update, None)
+    }
+
+    pub fn apply_with_executor(
+        &mut self,
+        update: &FlatBlockUpdate,
+        executor: Option<&BranchExecutor>,
+    ) -> Result<H256, BranchError> {
+        self.current.apply_mut_with(update, executor)?;
+        Ok(self.state_root())
+    }
 }
 
 #[cfg(test)]

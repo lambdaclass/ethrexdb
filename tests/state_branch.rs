@@ -916,3 +916,212 @@ fn legacy_database_rejects_branch_setup() {
         ))
     ));
 }
+
+#[test]
+fn state_branch_cursor_and_parallel_executor_match_immutable_and_canonical_bit_for_bit() {
+    let empty_code_hash = keccak256(&[]);
+    let db = database();
+    // Seed 240 accounts across many distinct D=3 state buckets on both durable disk and an
+    // unsealed ring overlay so `collect_l3_overrides` starts non-empty.
+    let seed_accounts: Vec<(AccountHash, Option<AccountState>)> = (0u64..120)
+        .map(|i| {
+            let h = AccountHash(keccak256(&i.to_be_bytes()));
+            (
+                h,
+                Some(AccountState {
+                    nonce: i,
+                    balance: U256::from_u64(i + 1),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: empty_code_hash,
+                }),
+            )
+        })
+        .collect();
+    let b1 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: genesis(),
+            block_number: 1,
+            block_hash: keccak256(b"b1"),
+            accounts: seed_accounts,
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap()
+        .visible
+        .block;
+    db.checkpoint_through(b1.hash).unwrap();
+
+    // Unsealed canonical overlay on top of durable head (exercises initial L3 collection).
+    let b2_accounts: Vec<(AccountHash, Option<AccountState>)> = (120u64..200)
+        .map(|i| {
+            let h = AccountHash(keccak256(&i.to_be_bytes()));
+            (
+                h,
+                Some(AccountState {
+                    nonce: i,
+                    balance: U256::from_u64(i * 10),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: empty_code_hash,
+                }),
+            )
+        })
+        .collect();
+    let b2 = db
+        .commit_flat_v2(FlatBlockUpdate {
+            parent: b1,
+            block_number: 2,
+            block_hash: keccak256(b"b2"),
+            accounts: b2_accounts,
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap()
+        .visible
+        .block;
+
+    let limits = BranchLimits {
+        max_depth: 16,
+        max_overlay_bytes: 64 * 1024 * 1024,
+    };
+    let mut imm = db.begin_branch(At::Head, limits).unwrap();
+    let mut seq_cursor = db
+        .begin_branch(At::Head, limits)
+        .unwrap()
+        .into_cursor()
+        .unwrap();
+    let mut par_cursor = db
+        .begin_branch(At::Head, limits)
+        .unwrap()
+        .into_cursor()
+        .unwrap();
+    let executor = ethrexdb::BranchExecutor::new(4, 8);
+
+    // Build 5 sequential steps: wide 300-account fanout (Shanghai DoS style), overwrites,
+    // explicit empty-account deletions (`SubtreeSummary::Empty` tombstones), storage + wipe,
+    // and failed parent mismatch (must leave cursor unchanged).
+    let wide_create: Vec<(AccountHash, Option<AccountState>)> = (1000u64..1300)
+        .map(|i| {
+            let h = AccountHash(keccak256(&i.to_be_bytes()));
+            (
+                h,
+                Some(AccountState {
+                    nonce: 0,
+                    balance: U256::ZERO,
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: empty_code_hash,
+                }),
+            )
+        })
+        .collect();
+    let wide_delete: Vec<(AccountHash, Option<AccountState>)> = (1000u64..1200)
+        .map(|i| (AccountHash(keccak256(&i.to_be_bytes())), None))
+        .collect();
+    let contract_h = AccountHash(keccak256(b"cursor-contract"));
+    let steps: Vec<(
+        Vec<(AccountHash, Option<AccountState>)>,
+        Vec<(AccountHash, Vec<(ethrexdb::SlotHash, Option<U256>)>)>,
+        Vec<AccountHash>,
+    )> = vec![
+        (wide_create, Vec::new(), Vec::new()),
+        (
+            vec![(
+                contract_h,
+                Some(AccountState {
+                    nonce: 1,
+                    balance: U256::from_u64(42),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: empty_code_hash,
+                }),
+            )],
+            vec![(contract_h, vec![(slot(1), Some(U256::from_u64(99)))])],
+            Vec::new(),
+        ),
+        (wide_delete, Vec::new(), Vec::new()),
+        (
+            vec![(
+                contract_h,
+                Some(AccountState {
+                    nonce: 2,
+                    balance: U256::from_u64(100),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: empty_code_hash,
+                }),
+            )],
+            vec![(contract_h, vec![(slot(2), Some(U256::from_u64(777)))])],
+            vec![contract_h],
+        ),
+        (
+            vec![(AccountHash(keccak256(&120u64.to_be_bytes())), None)],
+            Vec::new(),
+            Vec::new(),
+        ),
+    ];
+
+    for (idx, (accounts, storage, wiped_storages)) in steps.into_iter().enumerate() {
+        let upd = FlatBlockUpdate {
+            parent: imm.block(),
+            block_number: 3,
+            block_hash: ethrexdb::H256::ZERO,
+            accounts,
+            storage,
+            wiped_storages,
+        };
+        imm = imm.apply(&upd).unwrap();
+        let seq_root = seq_cursor.apply(&upd).unwrap();
+        let par_root = par_cursor
+            .apply_with_executor(&upd, Some(&executor))
+            .unwrap();
+        assert_eq!(
+            seq_root,
+            imm.state_root(),
+            "seq cursor root mismatch at step {idx}"
+        );
+        assert_eq!(
+            par_root,
+            imm.state_root(),
+            "par cursor root mismatch at step {idx}"
+        );
+        assert_eq!(seq_cursor.block(), imm.block());
+        assert_eq!(par_cursor.block(), imm.block());
+    }
+
+    // Failed application must leave cursor state & l3_overrides completely intact.
+    let bad_upd = FlatBlockUpdate {
+        parent: b1,
+        block_number: 3,
+        block_hash: ethrexdb::H256::ZERO,
+        accounts: vec![(contract_h, None)],
+        storage: Vec::new(),
+        wiped_storages: Vec::new(),
+    };
+    assert!(
+        par_cursor
+            .apply_with_executor(&bad_upd, Some(&executor))
+            .is_err()
+    );
+    assert_eq!(par_cursor.state_root(), imm.state_root());
+    // Follow-up valid application still matches immutable branch bit-for-bit.
+    let final_upd = FlatBlockUpdate {
+        parent: imm.block(),
+        block_number: 3,
+        block_hash: ethrexdb::H256::ZERO,
+        accounts: vec![(
+            AccountHash(keccak256(b"post-err")),
+            Some(AccountState {
+                nonce: 9,
+                balance: U256::from_u64(9),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: empty_code_hash,
+            }),
+        )],
+        storage: Vec::new(),
+        wiped_storages: Vec::new(),
+    };
+    imm = imm.apply(&final_upd).unwrap();
+    let par_after = par_cursor
+        .apply_with_executor(&final_upd, Some(&executor))
+        .unwrap();
+    assert_eq!(par_after, imm.state_root());
+    // Canonical head must remain completely untouched at b2.
+    assert_eq!(db.head_block(), b2);
+}

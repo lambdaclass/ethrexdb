@@ -2394,6 +2394,13 @@ pub mod drift_guard_core {
             "fn run_durable_checkpoint_locked(",
             &["self.ring.rebase_after_checkpoint(", "self.upper_proofs.clear()"],
         )?;
+        check_db(
+            "fn run_delta_run_checkpoint_locked(",
+            &[
+                "self.ring.compact_durable_run(",
+                "self.upper_proofs.clear()",
+            ],
+        )?;
         check_db("pub fn clear_cache(", &["self.inner.upper_proofs.clear()"])?;
         check_sequence(
             &compact_rust_tokens(&db_src),
@@ -2546,7 +2553,7 @@ pub mod drift_guard_core {
         check_ordered(
             &delta_adv,
             "let remaining_add_budget = max_spans.saturating_sub(pruned_total)",
-            "merged.extend_from_slice(add_slice)",
+            "push_non_overlapping(&mut clean, add_vec[j])",
             "DeltaLeafOverlay::advance",
         )?;
 
@@ -2706,7 +2713,7 @@ pub mod drift_guard_core {
 
     /// Lock every critical-section protocol anchor for the opt-in L2 `BlockJournal`
     /// (`src/block_journal.rs` + `src/ethrex_adapter.rs`), shared 1-to-1 between
-    /// `s0_drift_guard.rs` and `planted_bug_kills.rs` (`6A–6F`).
+    /// `s0_drift_guard.rs` and `planted_bug_kills.rs` (`8A–8F`).
     pub fn check_block_journal_protocol_anchors(
         bj_src_raw: &str,
         adapter_src_raw: &str,
@@ -2932,6 +2939,129 @@ pub mod drift_guard_core {
             "EthrexStateStore::prune_block_journal",
         )?;
 
+        Ok(())
+    }
+
+    /// Lock production protocol invariants for the Format v6 archive snapshot primitives
+    /// (`visit_accounts_prefix`, `visit_storage_prefix`, `*_v6` anchor extractors, and
+    /// `CodeSlab::visit_all`) so regressions in prefix bounds, wipe/generation isolation,
+    /// format guards, anchor materialization, or bounded verified CodeSlab streaming fail
+    /// structural drift checks immediately.
+    pub fn check_archive_primitives_protocol_anchors(
+        db_src_raw: &str,
+        code_slab_src_raw: &str,
+    ) -> Result<(), String> {
+        let db_src = sanitize_rust_code(db_src_raw);
+        let cs_src = sanitize_rust_code(code_slab_src_raw);
+
+        let acct_body =
+            extract_fn_body(&db_src, "pub fn visit_accounts_prefix<", "src/db.rs")?;
+        check_ordered(
+            &acct_body,
+            "prefix.len() > 64",
+            "tree::visit_range_entries_streaming::<true,",
+            "ReadSnapshot::visit_accounts_prefix",
+        )?;
+        find_anchor(
+            &acct_body,
+            "for layer in self.overlays()",
+            "ReadSnapshot::visit_accounts_prefix",
+        )?;
+
+        let stor_body =
+            extract_fn_body(&db_src, "pub fn visit_storage_prefix<", "src/db.rs")?;
+        check_ordered(
+            &stor_body,
+            "prefix.len() > 64",
+            "self.account_row(account)?",
+            "ReadSnapshot::visit_storage_prefix",
+        )?;
+        check_ordered(
+            &stor_body,
+            "row.account.storage_root == EMPTY_TRIE_HASH",
+            "tree::visit_range_entries_streaming::<false,",
+            "ReadSnapshot::visit_storage_prefix",
+        )?;
+        let v1_wipe_pos = find_anchor(
+            &stor_body,
+            "for layer in self.overlays()",
+            "ReadSnapshot::visit_storage_prefix (v1)",
+        )?;
+        let v2_wipe_pos = find_anchor(
+            &stor_body,
+            "for layer in self.read_layers()",
+            "ReadSnapshot::visit_storage_prefix (v2+)",
+        )?;
+        check_ordered(
+            &stor_body[v1_wipe_pos..v2_wipe_pos],
+            "layer.wiped_owners.contains_key(&account)",
+            "ov_muts.clear()",
+            "ReadSnapshot::visit_storage_prefix (v1)",
+        )?;
+        check_ordered(
+            &stor_body[v2_wipe_pos..],
+            "layer.wiped_owners.contains_key(&account)",
+            "ov_muts.clear()",
+            "ReadSnapshot::visit_storage_prefix (v2+)",
+        )?;
+
+        for (sig, label) in [
+            ("pub fn state_level3_anchors_v6(", "state_level3_anchors_v6"),
+            (
+                "pub fn state_anchor_at_prefix_routed_v6(",
+                "state_anchor_at_prefix_routed_v6",
+            ),
+            ("pub fn storage_root_anchor_v6(", "storage_root_anchor_v6"),
+            (
+                "pub fn storage_anchor_at_prefix_routed_v6(",
+                "storage_anchor_at_prefix_routed_v6",
+            ),
+        ] {
+            let body = extract_fn_body(&db_src, sig, "src/db.rs")?;
+            find_anchor(&body, "self.require_format_v6(", label)?;
+        }
+        let state_routed = extract_fn_body(
+            &db_src,
+            "pub fn state_anchor_at_prefix_routed_v6(",
+            "src/db.rs",
+        )?;
+        find_anchor(
+            &state_routed,
+            "self.materialize_state_summary(",
+            "state_anchor_at_prefix_routed_v6",
+        )?;
+        let stor_root = extract_fn_body(&db_src, "pub fn storage_root_anchor_v6(", "src/db.rs")?;
+        find_anchor(
+            &stor_root,
+            "self.materialize_storage_summary(",
+            "storage_root_anchor_v6",
+        )?;
+
+        let visit_body = extract_fn_body(&cs_src, "pub fn visit_all<", "src/code_slab.rs")?;
+        check_ordered(
+            &visit_body,
+            "ws.write_offset",
+            ".take(snapshot_len - DATA_HEADER_LEN as u64)",
+            "CodeSlab::visit_all",
+        )?;
+        check_ordered(
+            &visit_body,
+            "compute_record_crc(",
+            "computed_crc != stored_crc",
+            "CodeSlab::visit_all",
+        )?;
+        check_ordered(
+            &visit_body,
+            "computed_crc != stored_crc",
+            "keccak256(&payload)",
+            "CodeSlab::visit_all",
+        )?;
+        check_ordered(
+            &visit_body,
+            "keccak256(&payload)",
+            "visit(code_hash, &payload)",
+            "CodeSlab::visit_all",
+        )?;
         Ok(())
     }
 

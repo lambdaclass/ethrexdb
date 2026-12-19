@@ -84,6 +84,13 @@ pub struct CodeScrubReport {
     pub data_file_len: u64,
 }
 
+/// Error returned by [`CodeSlab::visit_all`].
+#[derive(Debug)]
+pub enum VisitCodeSlabError<E> {
+    Db(DbError),
+    Callback(E),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CodeLoc {
     offset: u64,
@@ -597,6 +604,10 @@ pub struct CodeSlab {
     dedup_skips: AtomicU64,
     index_saves: AtomicU64,
 }
+
+/// Visitor callback invoked for each CRC32C- and Keccak-verified `(code_hash, bytecode)` entry
+/// streamed by [`CodeSlab::visit_all`].
+pub type CodeSlabVisitCallback<'a, E> = &'a mut dyn FnMut(H256, &[u8]) -> std::result::Result<(), E>;
 
 impl CodeSlab {
     /// Deterministic compile-time fingerprint of `CodeSlab` & `.cidx` format constants.
@@ -1631,6 +1642,149 @@ impl CodeSlab {
         })
     }
 
+    /// Sequentially stream every verified `(code_hash, bytecode)` record currently committed to
+    /// the append-only slab up to the snapshot `write_offset`.
+    ///
+    /// Reads exclusively from the already-open slab descriptor via a private positional cursor
+    /// strictly bounded by `snapshot_len`, never reopening `self.path` and never reading bytes
+    /// `>= snapshot_len`. Verifies each record's length bounds, CRC32C checksum,
+    /// `keccak256(payload) == code_hash`, and indexed `(offset, len)` alignment before invoking
+    /// `visit` (with no internal locks held during the callback).
+    ///
+    /// Later copies of a record are verified but not streamed again. Fails if an indexed record is
+    /// not in the file, so every bytecode of the snapshot is streamed once or the call fails.
+    pub fn visit_all<E>(
+        &self,
+        visit: CodeSlabVisitCallback<'_, E>,
+    ) -> std::result::Result<u64, VisitCodeSlabError<E>> {
+        let snapshot_len = {
+            let ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            ws.write_offset
+        };
+        let actual_len = self
+            .read_file
+            .metadata()
+            .map_err(|e| VisitCodeSlabError::Db(DbError::Io(IoError::Os(e))))?
+            .len();
+        if actual_len < snapshot_len {
+            return Err(VisitCodeSlabError::Db(DbError::Io(IoError::Injected(
+                format!(
+                    "code slab file truncated: disk {actual_len} < snapshot_len {snapshot_len}"
+                ),
+            ))));
+        }
+        if snapshot_len < DATA_HEADER_LEN as u64 {
+            return Err(VisitCodeSlabError::Db(DbError::Io(IoError::Injected(
+                format!(
+                    "code slab snapshot shorter than header: {snapshot_len} < {DATA_HEADER_LEN}"
+                ),
+            ))));
+        }
+
+        let read_from = |pos| FileAtReader {
+            file: &self.read_file,
+            pos,
+        };
+        validate_data_header(&mut read_from(0)).map_err(VisitCodeSlabError::Db)?;
+
+        // Read strictly within [DATA_HEADER_LEN, snapshot_len), so the buffer never holds bytes of
+        // concurrent appends.
+        let records = read_from(DATA_HEADER_LEN as u64).take(snapshot_len - DATA_HEADER_LEN as u64);
+        let mut br = BufReader::with_capacity(1024 * 1024, records);
+        let mut offset = DATA_HEADER_LEN as u64;
+        let mut rec_hdr = [0u8; RECORD_HEADER_LEN];
+        let mut payload = Vec::new();
+        let mut count = 0u64;
+
+        while offset < snapshot_len {
+            let remaining = snapshot_len - offset;
+            if remaining < RECORD_HEADER_LEN as u64 {
+                return Err(VisitCodeSlabError::Db(DbError::Io(IoError::Injected(
+                    format!("code slab truncated record header at offset {offset}"),
+                ))));
+            }
+            br.read_exact(&mut rec_hdr)
+                .map_err(|e| VisitCodeSlabError::Db(DbError::Io(IoError::Os(e))))?;
+            let code_hash = H256(rec_hdr[0..32].try_into().unwrap());
+            let len = u32::from_le_bytes(rec_hdr[32..36].try_into().unwrap());
+            let stored_crc = u32::from_le_bytes(rec_hdr[36..40].try_into().unwrap());
+            let len_usize = len as usize;
+            if len_usize > MAX_BYTECODE_LEN
+                || (RECORD_HEADER_LEN as u64 + len as u64) > remaining
+            {
+                return Err(VisitCodeSlabError::Db(DbError::Io(IoError::Injected(
+                    format!("code slab corrupt record length {len} at offset {offset}"),
+                ))));
+            }
+            payload.resize(len_usize, 0);
+            br.read_exact(&mut payload)
+                .map_err(|e| VisitCodeSlabError::Db(DbError::Io(IoError::Os(e))))?;
+            let computed_crc = compute_record_crc(code_hash, len, &payload);
+            if computed_crc != stored_crc {
+                return Err(VisitCodeSlabError::Db(DbError::Io(IoError::Injected(
+                    format!(
+                        "code slab CRC32C mismatch at offset {offset}: stored {stored_crc:#010x} != computed {computed_crc:#010x}"
+                    ),
+                ))));
+            }
+            let actual_hash = keccak256(&payload);
+            if actual_hash != code_hash {
+                return Err(VisitCodeSlabError::Db(DbError::Io(IoError::Injected(
+                    format!(
+                        "code slab keccak256 mismatch at offset {offset}: header {code_hash:?} != actual {actual_hash:?}"
+                    ),
+                ))));
+            }
+            // Verify index alignment briefly before releasing the shard lock so duplicated or
+            // displaced equal-length records cannot silently replace another committed bytecode.
+            let indexed_loc = {
+                let idx = self.index[Self::shard_idx(code_hash)]
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                idx.get(&code_hash).copied()
+            };
+            match indexed_loc {
+                Some(loc) if loc.offset == offset && loc.len == len => {
+                    visit(code_hash, &payload).map_err(VisitCodeSlabError::Callback)?;
+                    count += 1;
+                }
+                Some(loc) if loc.offset < offset && loc.len == len => {}
+                Some(loc) => {
+                    return Err(VisitCodeSlabError::Db(DbError::Io(IoError::Injected(
+                        format!(
+                            "code slab index mismatch for {code_hash:?}: index=({},{}) disk=({offset},{len})",
+                            loc.offset, loc.len
+                        ),
+                    ))));
+                }
+                None => {
+                    return Err(VisitCodeSlabError::Db(DbError::Io(IoError::Injected(
+                        format!("code slab unindexed record {code_hash:?} at offset {offset}"),
+                    ))));
+                }
+            }
+            offset += RECORD_HEADER_LEN as u64 + len as u64;
+        }
+        // Appends index their records before they release the writer, so the index already held
+        // every record below `snapshot_len` when that was read.
+        let indexed: u64 = (self.index_read_guards().iter())
+            .map(|shard| {
+                shard
+                    .values()
+                    .filter(|loc| loc.offset < snapshot_len)
+                    .count() as u64
+            })
+            .sum();
+        if count != indexed {
+            return Err(VisitCodeSlabError::Db(DbError::Io(IoError::Injected(
+                format!(
+                    "code slab index mismatch: {indexed} indexed bytecodes, {count} at their indexed offset"
+                ),
+            ))));
+        }
+        Ok(count)
+    }
+
     /// Live counters and memory usage snapshot.
     pub fn stats(&self) -> CodeSlabStats {
         let data_bytes = self
@@ -2148,13 +2302,23 @@ fn scan_records<R: Read>(
             }
             break;
         }
+        let next_offset = offset + RECORD_HEADER_LEN as u64 + len as u64;
         let computed_crc = compute_record_crc(code_hash, len, &payload);
-        if computed_crc != stored_crc || keccak256(&payload) != code_hash {
+        let keccak_ok = keccak256(&payload) == code_hash;
+        if computed_crc != stored_crc || !keccak_ok {
             if let Some(committed) = min_committed_end
                 && offset < committed
             {
                 return Err(DbError::Io(IoError::Injected(format!(
                     "code slab interior corruption at offset {offset} before committed index watermark {committed}"
+                ))));
+            }
+            if keccak_ok && min_committed_end.is_none() {
+                // Keccak256 matches the payload and only the CRC32C field is damaged. Without a
+                // watermark this can be bit-rot in a synced record, so refuse to cut it off. Past
+                // a watermark nothing was acknowledged, and a torn append can look like this.
+                return Err(DbError::Io(IoError::Injected(format!(
+                    "corrupt CodeSlab CRC32C on Keccak-verified record at offset {offset} (next_offset {next_offset}, file_len {file_len}); refusing destructive truncation"
                 ))));
             }
             corrupt_stop = Some(Some(len));
@@ -2163,7 +2327,7 @@ fn scan_records<R: Read>(
         shards[CodeSlab::shard_idx(code_hash)]
             .entry(code_hash)
             .or_insert(CodeLoc { offset, len });
-        offset += RECORD_HEADER_LEN as u64 + len as u64;
+        offset = next_offset;
     }
     Ok((shards, offset, corrupt_stop))
 }
@@ -3069,6 +3233,37 @@ mod tests {
             std::fs::metadata(&path).unwrap().len(),
             DATA_HEADER_LEN as u64
         );
+    }
+
+    #[test]
+    fn a_failed_rollback_refuses_later_writes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ethrexdb.code");
+        let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+        let (h0, b0) = code(0);
+        let (h1, b1) = code(1);
+        assert!(slab.put(h0, &b0).unwrap());
+
+        // Writes to this handle fail, and its file is shorter than `write_offset`, so the
+        // rollback cannot restore the length either.
+        let short = dir.path().join("short");
+        std::fs::write(&short, b"").unwrap();
+        let read_only = File::open(&short).unwrap();
+        let data = std::mem::replace(
+            &mut slab.writer.lock().unwrap().file,
+            DataFile::new(read_only),
+        );
+        assert!(slab.put(h1, &b1).is_err());
+        slab.writer.lock().unwrap().file = data;
+
+        let tainted = |r: Result<()>| matches!(r, Err(DbError::WriterTainted));
+        assert!(tainted(slab.put(h1, &b1).map(drop)));
+        assert!(tainted(slab.put_batch(&[(h1, &b1)]).map(drop)));
+        let load = slab.bulk_load([Ok::<_, DbError>((h1, b1.clone()))]);
+        assert!(tainted(load.map(drop)));
+        assert!(tainted(slab.sync_and_save_index()));
+        assert_eq!(slab.get(h0).unwrap().unwrap().as_ref(), b0.as_slice());
+        assert!(!slab.contains(h1));
     }
 
     #[test]

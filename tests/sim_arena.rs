@@ -6,8 +6,8 @@ use ethrexdb::merkle_v2::{compute_root_from_sorted_accounts, compute_root_from_s
 use ethrexdb::{
     AccountHash, AccountState, At, BlockId, BranchError, BranchLimits, Config, Database, DbError,
     DiffError, EMPTY_TRIE_HASH, FaultInjectingMemoryStore, FlatBlockUpdate, H256, InjectedFault,
-    NibblePath, PathUpdate, SimArenaLimits, SimChainError, SimChainStep, SimStepRoots,
-    SimulationMerkleArena, SlotHash, StateBranch, StateDiff, U256, keccak256,
+    NibblePath, PathUpdate, PosixFileStore, SimArenaLimits, SimChainError, SimChainStep,
+    SimStepRoots, SimulationMerkleArena, SlotHash, StateBranch, StateDiff, U256, keccak256,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -549,6 +549,48 @@ fn every_kind_of_base_snapshot_matches() {
             }
         }
     }
+}
+
+/// Checkpoints folded into a durable run and overlays folded into read chunks stand in for the raw
+/// ones below every base, with wipes on both sides of the run.
+#[test]
+fn folded_runs_and_read_chunks_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = PosixFileStore::create_new(dir.path().join("state.dat")).unwrap();
+    let config = config().max_durable_delta_runs(2);
+    let db = Database::create_v6(Arc::new(store), config, genesis()).unwrap();
+    let mut world = World::default();
+    let mut history = vec![(commit(&db, &mut world, &seed()), world.clone())];
+    for block in 1..=96 {
+        let mut ops = filler(block);
+        if block % 13 == 0 {
+            ops[1] = Op::Wipe(block % 3, vec![(1, 1), (block % 90, 2)]);
+        }
+        history.push((commit(&db, &mut world, &ops), world.clone()));
+    }
+    let chain = transitions(4);
+    for sealed in [20usize, 40] {
+        // Block 20 leaves with the first run and block 40 joins it, so both folds are used.
+        db.checkpoint_through(history[sealed].0.hash).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let pressure = loop {
+            let pressure = db.overlay_pressure();
+            if pressure.chunks_ready > 0 {
+                break pressure;
+            }
+            assert!(std::time::Instant::now() < deadline, "no chunk was folded");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(pressure.durable_block_number, history[sealed].0.number);
+        assert_eq!(db.begin_read(At::Head).unwrap().disk_generation(), 1);
+        run(&db, At::Head, &world, &chain);
+        for at in [sealed, sealed + 1, 70, 90] {
+            let (block, world) = &history[at];
+            run(&db, At::BlockHash(block.hash), world, &chain);
+        }
+    }
+    assert_eq!(db.rollback(10).unwrap(), history[86].0);
+    run(&db, At::Head, &history[86].1, &chain);
 }
 
 #[test]

@@ -1208,7 +1208,7 @@
       {
         "title": "Planted-Bug Mutation Kills",
         "stat": "16 / 16 Killed",
-        "detail": "9 real Java TLC mutation kills (5A\u20135I), 5 Rust planted-bug suites, plus 2 Kani CBMC overflow kills (S7-A & S7-B) executed in CI to verify invariants are never vacuous."
+        "detail": "9 real Java TLC mutation kills (5A\u20135I), 6 Rust planted-bug suites, plus 2 Kani CBMC overflow kills (S7-A & S7-B) executed in CI to verify invariants are never vacuous."
       },
       {
         "title": "Async Swarm VOPR Soak",

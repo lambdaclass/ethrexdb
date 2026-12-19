@@ -34,8 +34,11 @@ impl<'a> AccountStorage<'a> {
     /// `generation` is the storage generation in the account's row at `snap`.
     pub(super) fn new(snap: &'a ReadSnapshot, account: AccountHash, generation: u64) -> Self {
         let mut layers = Vec::new();
-        let wiped = for_each_owner_overlay(snap, account, &NibblePath::empty(), |layer| {
-            layers.push(layer)
+        let wiped = for_each_owner_overlay(snap, account, &NibblePath::empty(), |layer, wipes| {
+            if wipes {
+                layers.clear();
+            }
+            layers.push(layer);
         });
         let by_index = layers.len() > TIP_INDEX_STRIDE && snap.tip_index_parts().is_some();
         let rows = layers

@@ -39,8 +39,177 @@ pub const RECOMMENDED_ETHREX_WORKERS: usize = 4;
 /// Maximum number of threads that get dedicated zero-contention `SINGLE_ISSUER` rings per store.
 const MAX_FAST_THREAD_SLOTS: usize = 64;
 
-/// Maximum contiguous ascending pages merged into a single `ReadFixed`/`WriteFixed` SQE (128 KiB).
-const MAX_COALESCE_PAGES: usize = 32;
+/// Maximum contiguous ascending pages merged into a single `ReadFixed` SQE (128 KiB).
+const MAX_READ_COALESCE_PAGES: usize = 32;
+
+/// Default maximum contiguous ascending pages merged into a single `WriteFixed` SQE (256 KiB).
+const DEFAULT_WRITE_COALESCE_PAGES: usize = 64;
+
+/// Minimum ordinary-page write batch size to enable advisory buffered writeback overlap.
+const BUFFERED_WRITEBACK_MIN_PAGES: usize = 1024;
+
+/// Default accumulated buffered write payload (16 MiB) before issuing an advisory
+/// `sync_file_range(SYNC_FILE_RANGE_WRITE)` kick to overlap NVMe writeback with page copies.
+const DEFAULT_BUFFERED_WRITEBACK_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum byte gap between ascending completed runs before splitting the writeback span.
+const BUFFERED_WRITEBACK_MAX_GAP_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum contiguous span covered by one advisory `sync_file_range` kick (64 MiB).
+const BUFFERED_WRITEBACK_MAX_SPAN_BYTES: u64 = 64 * 1024 * 1024;
+
+#[inline]
+fn write_coalesce_pages() -> usize {
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("ETHREXDB_WRITE_COALESCE_PAGES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 256))
+            .unwrap_or(DEFAULT_WRITE_COALESCE_PAGES)
+    })
+}
+
+#[inline]
+fn buffered_writeback_threshold_bytes() -> u64 {
+    static CACHED: OnceLock<u64> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("ETHREXDB_BUFFERED_WRITEBACK_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mib| mib.saturating_mul(1024 * 1024))
+            .unwrap_or(DEFAULT_BUFFERED_WRITEBACK_BYTES)
+    })
+}
+
+/// Accumulates completed ascending byte spans in buffered `write_pages()` batches and issues
+/// advisory `sync_file_range(SYNC_FILE_RANGE_WRITE)` writeback kicks to overlap NVMe flushing
+/// with subsequent page copies. Never replaces the mandatory `sync_data()` durability barriers.
+struct BufferedWriteback {
+    start_offset: u64,
+    end_offset: u64,
+    dirty_bytes: u64,
+    threshold_bytes: u64,
+    enabled: bool,
+}
+
+impl BufferedWriteback {
+    #[inline]
+    fn new(enabled: bool, threshold_bytes: u64) -> Self {
+        Self {
+            start_offset: 0,
+            end_offset: 0,
+            dirty_bytes: 0,
+            threshold_bytes,
+            enabled: enabled && threshold_bytes > 0,
+        }
+    }
+
+    #[inline]
+    #[allow(unsafe_code)]
+    fn kick(&mut self, raw_fd: i32, telemetry: &IoTelemetry) -> Result<(), IoError> {
+        if !self.enabled || self.dirty_bytes == 0 || self.end_offset <= self.start_offset {
+            self.dirty_bytes = 0;
+            return Ok(());
+        }
+        let len = self.end_offset - self.start_offset;
+        let dirty = self.dirty_bytes;
+        let start_off = self.start_offset;
+        self.start_offset = 0;
+        self.end_offset = 0;
+        self.dirty_bytes = 0;
+
+        let t0 = Instant::now();
+        // SAFETY: `raw_fd` is an open file descriptor owned by `self.file` for the duration of
+        // `write_pages`; `SYNC_FILE_RANGE_WRITE` is a non-blocking/advisory writeback initiation
+        // over already-completed buffered page ranges and never weakens Barrier 1 / Barrier 2.
+        let rc = unsafe {
+            libc::sync_file_range(
+                raw_fd,
+                start_off as libc::off64_t,
+                len as libc::off64_t,
+                libc::SYNC_FILE_RANGE_WRITE,
+            )
+        };
+        if rc == 0 {
+            telemetry.writeback_kicks.fetch_add(1, Ordering::Relaxed);
+            telemetry
+                .writeback_bytes
+                .fetch_add(dirty, Ordering::Relaxed);
+            telemetry
+                .writeback_total_ns
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(
+                libc::ENOSYS
+                | libc::EOPNOTSUPP
+                | libc::EINVAL
+                | libc::ESPIPE
+                | libc::EPERM
+                | libc::EACCES,
+            ) => {
+                // Filesystem, kernel, or seccomp policy does not permit advisory sync_file_range:
+                // disable advisory kicks cleanly and rely solely on mandatory Barrier 1 / Barrier 2 `sync_data()`.
+                self.enabled = false;
+                Ok(())
+            }
+            Some(libc::ENOSPC) => Err(IoError::NoSpace),
+            _ => Err(IoError::Os(err)),
+        }
+    }
+
+    #[inline]
+    fn record_completed_run(
+        &mut self,
+        raw_fd: i32,
+        offset: u64,
+        bytes: u64,
+        telemetry: &IoTelemetry,
+    ) -> Result<(), IoError> {
+        if !self.enabled || bytes == 0 {
+            return Ok(());
+        }
+        let run_end = offset.saturating_add(bytes);
+        if self.dirty_bytes == 0 {
+            self.start_offset = offset;
+            self.end_offset = run_end;
+            self.dirty_bytes = bytes;
+        } else {
+            let backwards = offset < self.end_offset;
+            let gap = offset.saturating_sub(self.end_offset);
+            let new_span = run_end.saturating_sub(self.start_offset);
+            if backwards
+                || gap > BUFFERED_WRITEBACK_MAX_GAP_BYTES
+                || new_span > BUFFERED_WRITEBACK_MAX_SPAN_BYTES
+            {
+                if self.dirty_bytes >= self.threshold_bytes / 4 {
+                    self.kick(raw_fd, telemetry)?;
+                }
+                self.start_offset = offset;
+                self.end_offset = run_end;
+                self.dirty_bytes = bytes;
+            } else {
+                self.end_offset = self.end_offset.max(run_end);
+                self.dirty_bytes = self.dirty_bytes.saturating_add(bytes);
+            }
+        }
+        if self.dirty_bytes >= self.threshold_bytes {
+            self.kick(raw_fd, telemetry)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn finish(&mut self, raw_fd: i32, telemetry: &IoTelemetry) -> Result<(), IoError> {
+        if self.enabled && self.dirty_bytes >= self.threshold_bytes / 4 {
+            self.kick(raw_fd, telemetry)?;
+        }
+        Ok(())
+    }
+}
 
 /// Maximum bounded attempts when cancelling/reaping kernel-accepted SQEs after a fatal enter error.
 const MAX_DRAIN_ATTEMPTS: usize = 16;
@@ -249,9 +418,8 @@ impl UringWorker {
 
         // Allocate the 4,096-byte-aligned DMA slab directly on the heap (zero over-aligned stack
         // locals!). SAFETY: `DmaPage([u8; PAGE_SIZE])` is plain POD bytes; all-zeros is valid.
-        let mut pool: Box<[DmaPage]> = unsafe {
-            Box::<[DmaPage]>::new_zeroed_slice(depth as usize).assume_init()
-        };
+        let mut pool: Box<[DmaPage]> =
+            unsafe { Box::<[DmaPage]>::new_zeroed_slice(depth as usize).assume_init() };
         assert_eq!(
             pool.as_ptr() as usize % PAGE_SIZE,
             0,
@@ -493,6 +661,7 @@ pub struct IoUringDirectStore {
     instance_id: u64,
     telemetry: IoTelemetry,
     frame_pool: ArcSwapOption<PageFramePool>,
+    relocated_path: ArcSwapOption<PathBuf>,
     inflight: InFlightPageTable,
 }
 
@@ -544,19 +713,21 @@ impl IoUringDirectStore {
         queue_depth: usize,
         worker_count: usize,
     ) -> Result<Self, IoError> {
-        let file = open_uring_file(staging_path, true, false)?;
+        let staging_path = crate::delta_run::anchor_sidecar_base_path(staging_path);
+        let final_path = crate::delta_run::anchor_sidecar_base_path(&final_path);
+        let file = open_uring_file(&staging_path, true, false)?;
         // Never unlink before acquiring the exclusive lock.
         lock_exclusive(&file)?;
         let res = (|| -> Result<usize, IoError> {
             let dio_align = verify_buffered_alignment(&file)?;
-            sync_parent_dir(staging_path)?;
+            sync_parent_dir(&staging_path)?;
             Ok(dio_align)
         })();
         let dio_align = match res {
             Ok(a) => a,
             Err(err) => {
                 drop(file);
-                let _ = std::fs::remove_file(staging_path);
+                let _ = std::fs::remove_file(&staging_path);
                 return Err(err);
             }
         };
@@ -571,7 +742,7 @@ impl IoUringDirectStore {
         ) {
             Ok(store) => Ok(store),
             Err(err) => {
-                let _ = std::fs::remove_file(staging_path);
+                let _ = std::fs::remove_file(&staging_path);
                 Err(err)
             }
         }
@@ -588,8 +759,8 @@ impl IoUringDirectStore {
         worker_count: usize,
         direct_io: bool,
     ) -> Result<Self, IoError> {
-        let path = path.as_ref();
-        let file = open_uring_file(path, false, direct_io)?;
+        let path = crate::delta_run::anchor_sidecar_base_path(path.as_ref());
+        let file = open_uring_file(&path, false, direct_io)?;
         lock_exclusive(&file)?;
         let dio_align = if direct_io {
             verify_direct_alignment(&file)?
@@ -598,7 +769,7 @@ impl IoUringDirectStore {
         };
         Self::from_file(
             file,
-            path.to_path_buf(),
+            path,
             true,
             direct_io,
             dio_align,
@@ -616,8 +787,8 @@ impl IoUringDirectStore {
         worker_count: usize,
         direct_io: bool,
     ) -> Result<Self, IoError> {
-        let path = path.as_ref();
-        let file = open_uring_file_readonly(path, direct_io)?;
+        let path = crate::delta_run::anchor_sidecar_base_path(path.as_ref());
+        let file = open_uring_file_readonly(&path, direct_io)?;
         lock_shared(&file)?;
         let dio_align = if direct_io {
             verify_direct_alignment(&file)?
@@ -626,7 +797,7 @@ impl IoUringDirectStore {
         };
         Self::from_file(
             file,
-            path.to_path_buf(),
+            path,
             true,
             direct_io,
             dio_align,
@@ -643,8 +814,8 @@ impl IoUringDirectStore {
         worker_count: usize,
         direct_io: bool,
     ) -> Result<Self, IoError> {
-        let path = path.as_ref();
-        let file = open_uring_file_readonly(path, direct_io)?;
+        let path = crate::delta_run::anchor_sidecar_base_path(path.as_ref());
+        let file = open_uring_file_readonly(&path, direct_io)?;
         let dio_align = if direct_io {
             verify_direct_alignment(&file)?
         } else {
@@ -652,7 +823,7 @@ impl IoUringDirectStore {
         };
         Self::from_file(
             file,
-            path.to_path_buf(),
+            path,
             false,
             direct_io,
             dio_align,
@@ -668,18 +839,18 @@ impl IoUringDirectStore {
         worker_count: usize,
         direct_io: bool,
     ) -> Result<Self, IoError> {
-        let path = path.as_ref();
-        let file = open_uring_file(path, true, direct_io)?;
+        let path = crate::delta_run::anchor_sidecar_base_path(path.as_ref());
+        let file = open_uring_file(&path, true, direct_io)?;
         lock_exclusive(&file)?;
         let dio_align = if direct_io {
             verify_direct_alignment(&file)?
         } else {
             verify_buffered_alignment(&file)?
         };
-        sync_parent_dir(path)?;
+        sync_parent_dir(&path)?;
         Self::from_file(
             file,
-            path.to_path_buf(),
+            path,
             true,
             direct_io,
             dio_align,
@@ -752,6 +923,7 @@ impl IoUringDirectStore {
             instance_id: next_instance_id(),
             telemetry: IoTelemetry::default(),
             frame_pool: ArcSwapOption::empty(),
+            relocated_path: ArcSwapOption::empty(),
             inflight: InFlightPageTable::new(),
         })
     }
@@ -1115,7 +1287,10 @@ impl IoUringDirectStore {
             let pool_box = worker.pool.as_mut().expect("active worker owns pool");
             (pool_box.as_mut_ptr(), pool_box.len())
         };
-        assert!(pool_len >= 1, "io_uring 1-page direct read needs >= 1 DMA slot");
+        assert!(
+            pool_len >= 1,
+            "io_uring 1-page direct read needs >= 1 DMA slot"
+        );
 
         let mut done_bytes = 0usize;
         let mut unaligned_retries = 0u8;
@@ -1158,12 +1333,7 @@ impl IoUringDirectStore {
             let mut accepted_in_flight = 0usize;
             let mut cqe_res: Option<i32> = None;
             while queued_sqes + accepted_in_flight > 0 {
-                match submit_and_wait_retry(
-                    &mut worker.ring,
-                    1,
-                    &self.telemetry,
-                    !first_submit,
-                ) {
+                match submit_and_wait_retry(&mut worker.ring, 1, &self.telemetry, !first_submit) {
                     Ok(submitted) => {
                         let newly_accepted = submitted.min(queued_sqes);
                         queued_sqes -= newly_accepted;
@@ -1330,7 +1500,7 @@ impl IoUringDirectStore {
                     let start_offset =
                         page_offset(chunk[slot].0).expect("validated during acquire_batch");
                     let mut count = 1usize;
-                    while slot + count < n && count < MAX_COALESCE_PAGES {
+                    while slot + count < n && count < MAX_READ_COALESCE_PAGES {
                         let prev = chunk[slot + count - 1].0;
                         let next = chunk[slot + count].0;
                         if next == prev.wrapping_add(1) {
@@ -1660,10 +1830,7 @@ impl IoUringDirectStore {
                             while resub_pos < added {
                                 let pushed_now = {
                                     let UringWorker {
-                                        ring,
-                                        runs,
-                                        resubs,
-                                        ..
+                                        ring, runs, resubs, ..
                                     } = reap_guard.worker;
                                     let mut sq = ring.submission();
                                     let mut count = 0usize;
@@ -1926,6 +2093,11 @@ impl PageStore for IoUringDirectStore {
         let dio_align = self.dio_align;
         let use_fixed_fd = worker.use_fixed_fd;
         let use_fixed_buf = worker.use_fixed_buf;
+        let write_coalesce = write_coalesce_pages().min(cap);
+        let mut writeback = BufferedWriteback::new(
+            !self.direct_io && pages.len() >= BUFFERED_WRITEBACK_MIN_PAGES,
+            buffered_writeback_threshold_bytes(),
+        );
 
         for chunk in pages.chunks(cap) {
             let n = chunk.len();
@@ -1942,13 +2114,13 @@ impl PageStore for IoUringDirectStore {
                 }
             }
 
-            // Coalesce ascending contiguous runs (up to 128 KiB) — turns bulk/checkpoint writes
-            // of 512 sequential pages into just 16 `WriteFixed` SQEs in 1 enter!
+            // Coalesce ascending contiguous runs (default up to 256 KiB) — turns bulk/checkpoint
+            // writes of sequential pages into fewer `WriteFixed` SQEs per `io_uring_enter`.
             let mut slot = 0usize;
             while slot < n {
                 let start_offset = page_offset(chunk[slot].id)?;
                 let mut count = 1usize;
-                while slot + count < n && count < MAX_COALESCE_PAGES {
+                while slot + count < n && count < write_coalesce {
                     let prev = chunk[slot + count - 1].id;
                     let next = chunk[slot + count].id;
                     if next == prev.wrapping_add(1) && page_offset(next).is_ok() {
@@ -2020,12 +2192,8 @@ impl PageStore for IoUringDirectStore {
             let mut first_submit = true;
             while queued_sqes + accepted_in_flight > 0 {
                 let want = queued_sqes + accepted_in_flight;
-                match submit_and_wait_retry(
-                    &mut worker.ring,
-                    want,
-                    &self.telemetry,
-                    !first_submit,
-                ) {
+                match submit_and_wait_retry(&mut worker.ring, want, &self.telemetry, !first_submit)
+                {
                     Ok(submitted) => {
                         let newly_accepted = submitted.min(queued_sqes);
                         queued_sqes -= newly_accepted;
@@ -2135,12 +2303,8 @@ impl PageStore for IoUringDirectStore {
                         };
                         queued_sqes += pushed_now;
                         if resub_pos < added {
-                            match submit_and_wait_retry(
-                                &mut worker.ring,
-                                0,
-                                &self.telemetry,
-                                true,
-                            ) {
+                            match submit_and_wait_retry(&mut worker.ring, 0, &self.telemetry, true)
+                            {
                                 Ok(submitted) => {
                                     let newly_accepted = submitted.min(queued_sqes);
                                     queued_sqes -= newly_accepted;
@@ -2167,7 +2331,22 @@ impl PageStore for IoUringDirectStore {
             if let Some(err) = first_err {
                 return Err(err);
             }
+
+            // Advisory buffered writeback initiation over completed ordinary runs so NVMe
+            // flushing overlaps with subsequent page copies; Barrier 1 `sync_data()` remains
+            // mandatory before any RootPage write.
+            if writeback.enabled {
+                for run in &worker.runs {
+                    writeback.record_completed_run(
+                        raw_fd,
+                        run.start_offset,
+                        (run.count * PAGE_SIZE) as u64,
+                        &self.telemetry,
+                    )?;
+                }
+            }
         }
+        writeback.finish(raw_fd, &self.telemetry)?;
         Ok(())
     }
 
@@ -2260,6 +2439,24 @@ impl PageStore for IoUringDirectStore {
         Some(&self.path)
     }
 
+    fn current_backing_path(&self) -> Option<PathBuf> {
+        Some(
+            self.relocated_path
+                .load()
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| self.path.clone()),
+        )
+    }
+
+    fn supports_backing_path_update(&self) -> bool {
+        true
+    }
+
+    fn set_backing_path(&self, path: PathBuf) {
+        self.relocated_path.store(Some(Arc::new(path)));
+    }
+
     fn backing_file_id(&self) -> Option<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
         self.file.metadata().ok().map(|m| (m.dev(), m.ino()))
@@ -2321,9 +2518,7 @@ pub(crate) fn lower_background_thread_priority_and_yield_core0() {
 
 #[cfg(test)]
 mod priority_tests {
-    use super::{
-        clear_lowest_cpu_in_mask, lower_background_thread_priority_and_yield_core0_inner,
-    };
+    use super::{clear_lowest_cpu_in_mask, lower_background_thread_priority_and_yield_core0_inner};
 
     #[test]
     #[allow(unsafe_code)]

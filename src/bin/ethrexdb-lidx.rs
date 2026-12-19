@@ -143,9 +143,14 @@ fn main() -> ExitCode {
     };
     let lidx_path = out_path.unwrap_or_else(|| default_lidx_path(&db_path));
 
-    if !verify_only && paths_alias_same_file(&db_path, &lidx_path) {
+    let canonical_db_path = std::fs::canonicalize(&db_path).unwrap_or_else(|_| db_path.clone());
+    if !verify_only
+        && (paths_alias_same_file(&db_path, &lidx_path)
+            || ethrexdb::is_delta_sidecar_destination(&db_path, &lidx_path)
+            || ethrexdb::is_delta_sidecar_destination(&canonical_db_path, &lidx_path))
+    {
         eprintln!(
-            "ERROR: output sidecar path {} aliases input database {}",
+            "ERROR: output sidecar path {} aliases input database or its durable delta-run sidecar {}",
             lidx_path.display(),
             db_path.display()
         );

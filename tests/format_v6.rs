@@ -9087,7 +9087,9 @@ fn page_local_35b_singleton_refs_corrupt_adversarial_fail_closed() {
             0u32,
             ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS,
             ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF,
+            ethrexdb::page::ROOT_FEATURE_V6_DELTA_RUNS_ACTIVE,
             ROOT_FEATURES_V6_ALL,
+            ethrexdb::page::ROOT_FEATURES_V6_SUPPORTED,
         ] {
             let mut p_ok = p_v6.clone();
             p_ok.0[20..24].copy_from_slice(&feat.to_le_bytes());
@@ -9098,19 +9100,21 @@ fn page_local_35b_singleton_refs_corrupt_adversarial_fail_closed() {
                 (rp, FORMAT_MAJOR_V6)
             );
         }
-        // Unknown feature bit 2 (`4`) on v6 MUST fail closed!
-        p_v6.0[20..24].copy_from_slice(&4u32.to_le_bytes());
+        // Unknown feature bit 3 (`8`) on v6 MUST fail closed!
+        p_v6.0[20..24].copy_from_slice(&8u32.to_le_bytes());
         let crc_bad = page_crc32c(&p_v6.0, 16);
         p_v6.0[16..20].copy_from_slice(&crc_bad.to_le_bytes());
         assert_eq!(
             RootPage::decode_with_major(&p_v6, 0),
-            Err(PageError::UnsupportedFeatures(4))
+            Err(PageError::UnsupportedFeatures(8))
         );
         // Feature bits on Format v5 MUST fail closed!
         for bad_v5_feat in [
             ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS,
             ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF,
+            ethrexdb::page::ROOT_FEATURE_V6_DELTA_RUNS_ACTIVE,
             ROOT_FEATURES_V6_ALL,
+            ethrexdb::page::ROOT_FEATURES_V6_SUPPORTED,
         ] {
             let mut p_v5 = rp.encode_with_major(FORMAT_MAJOR_V5).unwrap();
             p_v5.0[20..24].copy_from_slice(&bad_v5_feat.to_le_bytes());

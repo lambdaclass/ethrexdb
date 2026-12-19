@@ -121,6 +121,9 @@ pub struct IoTelemetry {
     pub uring_extra_enters: AtomicU64,
     pub uring_fixed_sqes: AtomicU64,
     pub uring_coalesced_pages: AtomicU64,
+    pub writeback_kicks: AtomicU64,
+    pub writeback_bytes: AtomicU64,
+    pub writeback_total_ns: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -140,6 +143,9 @@ pub struct IoStatsSnapshot {
     pub uring_extra_enters: u64,
     pub uring_fixed_sqes: u64,
     pub uring_coalesced_pages: u64,
+    pub writeback_kicks: u64,
+    pub writeback_bytes: u64,
+    pub writeback_total_ns: u64,
 }
 
 impl IoTelemetry {
@@ -187,6 +193,9 @@ impl IoTelemetry {
             uring_extra_enters: self.uring_extra_enters.load(Ordering::Relaxed),
             uring_fixed_sqes: self.uring_fixed_sqes.load(Ordering::Relaxed),
             uring_coalesced_pages: self.uring_coalesced_pages.load(Ordering::Relaxed),
+            writeback_kicks: self.writeback_kicks.load(Ordering::Relaxed),
+            writeback_bytes: self.writeback_bytes.load(Ordering::Relaxed),
+            writeback_total_ns: self.writeback_total_ns.load(Ordering::Relaxed),
         }
     }
 
@@ -206,6 +215,9 @@ impl IoTelemetry {
         self.uring_extra_enters.store(0, Ordering::Relaxed);
         self.uring_fixed_sqes.store(0, Ordering::Relaxed);
         self.uring_coalesced_pages.store(0, Ordering::Relaxed);
+        self.writeback_kicks.store(0, Ordering::Relaxed);
+        self.writeback_bytes.store(0, Ordering::Relaxed);
+        self.writeback_total_ns.store(0, Ordering::Relaxed);
     }
 }
 
@@ -304,6 +316,21 @@ pub trait PageStore: Send + Sync {
         None
     }
 
+    /// Current live filesystem path of the backing database file, reflecting any atomic
+    /// `Database::relocate_backing_file` or `Database::set_sidecar_base_path` update even when
+    /// the same `Arc<dyn PageStore>` is reused across reopen.
+    fn current_backing_path(&self) -> Option<std::path::PathBuf> {
+        self.backing_path().map(std::path::Path::to_path_buf)
+    }
+
+    /// Returns `true` iff `set_backing_path` actually updates `current_backing_path` on this store.
+    fn supports_backing_path_update(&self) -> bool {
+        false
+    }
+
+    /// Update the live filesystem path recorded on this store after relocating the backing file.
+    fn set_backing_path(&self, _path: std::path::PathBuf) {}
+
     /// Optional `(dev, ino)` file identity obtained directly from the live open database file
     /// descriptor (`fstat`), immune to working-directory changes and symlink retargeting.
     fn backing_file_id(&self) -> Option<(u64, u64)> {
@@ -318,7 +345,9 @@ pub trait PageStore: Send + Sync {
 const INFLIGHT_SHARDS: usize = 64;
 
 #[inline]
-fn clone_read_outcome(outcome: &Result<Arc<AlignedPage>, IoError>) -> Result<Arc<AlignedPage>, IoError> {
+fn clone_read_outcome(
+    outcome: &Result<Arc<AlignedPage>, IoError>,
+) -> Result<Arc<AlignedPage>, IoError> {
     match outcome {
         Ok(page) => Ok(Arc::clone(page)),
         Err(err) => Err(err.clone_kind()),
@@ -882,7 +911,9 @@ mod inflight_tests {
             let lead = std::thread::spawn(move || {
                 let mut g = match t.acquire_single(7) {
                     SingleFlightAcquire::Lead(g) => g,
-                    SingleFlightAcquire::Wait(_) | SingleFlightAcquire::Bypass => panic!("must lead"),
+                    SingleFlightAcquire::Wait(_) | SingleFlightAcquire::Bypass => {
+                        panic!("must lead")
+                    }
                 };
                 b1.wait();
                 b2.wait();

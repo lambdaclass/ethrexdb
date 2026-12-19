@@ -473,6 +473,9 @@ struct Shard {
     /// Dedicated protected FIFO/Clock queue for pinned upper-tree `BranchPage`s (`level >= 1`).
     /// Cold `physical_root` leaf scans (`level == 0`) NEVER evict frames from `pinned_upper`.
     pinned_upper: VecDeque<usize>,
+    /// Compact side index of `level >= 2` slots currently resident in `pinned_upper` so
+    /// `refresh_upper_pin_snapshot` visits only upper branches instead of scanning `level == 1` frames.
+    pinned_l2_plus: Vec<usize>,
     /// Exact count of `level == 1` frames currently resident in `pinned_upper` (distinct from
     /// `level_counts[1]`, which also counts `level == 1` frames that fell through to S3-FIFO).
     pinned_level1: usize,
@@ -568,6 +571,7 @@ impl Shard {
                 small: VecDeque::with_capacity(small_cap),
                 main: VecDeque::with_capacity(main_cap),
                 pinned_upper: VecDeque::with_capacity(upper_pin_cap),
+                pinned_l2_plus: Vec::new(),
                 pinned_level1: 0,
                 pinned_leaves: VecDeque::new(),
                 upper_pin_cap,
@@ -593,6 +597,7 @@ impl Shard {
             small: VecDeque::new(),
             main: VecDeque::new(),
             pinned_upper: VecDeque::new(),
+            pinned_l2_plus: Vec::new(),
             pinned_level1: 0,
             pinned_leaves: VecDeque::new(),
             upper_pin_cap,
@@ -634,8 +639,14 @@ impl Shard {
         self.index.remove(&old.key);
         let lvl = (old.level as usize).min(7);
         self.level_counts[lvl] = self.level_counts[lvl].saturating_sub(1);
-        if old.queue == QueueKind::PinnedUpper && old.level == 1 {
-            self.pinned_level1 = self.pinned_level1.saturating_sub(1);
+        if old.queue == QueueKind::PinnedUpper {
+            if old.level == 1 {
+                self.pinned_level1 = self.pinned_level1.saturating_sub(1);
+            } else if old.level >= 2
+                && let Some(pos) = self.pinned_l2_plus.iter().position(|&s| s == slot)
+            {
+                self.pinned_l2_plus.swap_remove(pos);
+            }
         }
         self.meta[slot].queue = QueueKind::Free;
         self.branches[slot] = None;
@@ -848,6 +859,8 @@ impl Shard {
                     self.pinned_upper.push_back(slot);
                     if level == 1 {
                         self.pinned_level1 += 1;
+                    } else if level >= 2 {
+                        self.pinned_l2_plus.push(slot);
                     }
                     // Clear any stale ghost record so a resident key is never simultaneously in `ghost_set`.
                     self.ghost_set.remove(&key);
@@ -995,6 +1008,8 @@ impl Shard {
             self.pinned_upper.push_back(slot);
             if level == 1 {
                 self.pinned_level1 += 1;
+            } else if level >= 2 {
+                self.pinned_l2_plus.push(slot);
             }
             (QueueKind::PinnedUpper, 3u8, parsed_branch)
         } else if level == 0
@@ -1055,6 +1070,7 @@ impl Shard {
         self.small.clear();
         self.main.clear();
         self.pinned_upper.clear();
+        self.pinned_l2_plus.clear();
         self.pinned_level1 = 0;
         self.pinned_leaves.clear();
         self.ghost_queue.clear();
@@ -1146,11 +1162,14 @@ pub struct S3FifoPageCache {
     /// Milestone 24: Lock-free read-mostly snapshot of `level >= 2` upper-tree pages (`FanOutPage`
     /// + L2/L3 `BranchV3`), rebuilt once per checkpoint / upper admission batch.
     upper_pin_snapshot: ArcSwapOption<UpperTreePinSnapshot>,
-    /// Serializes `refresh_upper_pin_snapshot` against `clear()` (always acquired BEFORE any
-    /// shard lock) so an in-flight snapshot rebuild can never resurrect entries after `clear()`.
+    /// Serializes `upper_pin_snapshot` publication against `clear()` so a reader can never
+    /// observe a stale pre-clear snapshot after `clear()` returns. Never acquired on hot reads.
     upper_pin_lock: Mutex<()>,
     upper_pin_dirty: AtomicUsize,
     upper_pin_refreshing: AtomicBool,
+    /// Monotonic epoch incremented around `clear()` so a concurrent `refresh_upper_pin_snapshot`
+    /// that began before `clear()` cannot publish pre-clear page references afterward.
+    clear_epoch: AtomicU64,
     preallocate_frames: bool,
     budget_bytes: usize,
     capacity_frames: usize,
@@ -1207,6 +1226,7 @@ impl S3FifoPageCache {
                 upper_pin_lock: Mutex::new(()),
                 upper_pin_dirty: AtomicUsize::new(0),
                 upper_pin_refreshing: AtomicBool::new(false),
+                clear_epoch: AtomicU64::new(0),
                 preallocate_frames,
                 budget_bytes: cache_bytes,
                 capacity_frames: 0,
@@ -1295,6 +1315,7 @@ impl S3FifoPageCache {
             upper_pin_lock: Mutex::new(()),
             upper_pin_dirty: AtomicUsize::new(0),
             upper_pin_refreshing: AtomicBool::new(false),
+            clear_epoch: AtomicU64::new(0),
             preallocate_frames,
             budget_bytes: cache_bytes,
             capacity_frames: total_frames,
@@ -1444,12 +1465,16 @@ impl S3FifoPageCache {
     /// Milestone 24: Rebuild the lock-free `UpperTreePinSnapshot` from all currently resident
     /// `level >= 2` upper-tree pages (`FanOutPage` + L2/L3 `BranchV3`, capped at `8,192` pages).
     pub fn refresh_upper_pin_snapshot(&self) -> usize {
-        let _pub_guard = self.upper_pin_lock.lock().unwrap();
+        self.refresh_upper_pin_snapshot_with_hook(|| ())
+    }
+
+    fn refresh_upper_pin_snapshot_with_hook<F: FnOnce()>(&self, before_publish: F) -> usize {
         if self.shards.is_empty() || !self.pin_upper_branches {
             self.upper_pin_snapshot.store(None);
             return 0;
         }
         const MAX_UPPER_SNAPSHOT_ENTRIES: usize = 8_192;
+        let epoch_before = self.clear_epoch.load(Ordering::Acquire);
         let prev_guard = self.upper_pin_snapshot.load();
         let prev_snap = prev_guard.as_deref();
         let mut entries: UpperPinMap = HashMap::with_hasher(FastBuildHasher);
@@ -1459,7 +1484,7 @@ impl S3FifoPageCache {
             if !has_l2_plus {
                 continue;
             }
-            for &slot in &shard.pinned_upper {
+            for &slot in &shard.pinned_l2_plus {
                 if entries.len() >= MAX_UPPER_SNAPSHOT_ENTRIES {
                     break;
                 }
@@ -1478,6 +1503,11 @@ impl S3FifoPageCache {
             if entries.len() >= MAX_UPPER_SNAPSHOT_ENTRIES {
                 break;
             }
+        }
+        before_publish();
+        let _pub_guard = self.upper_pin_lock.lock().unwrap();
+        if self.clear_epoch.load(Ordering::Acquire) != epoch_before {
+            return 0;
         }
         let count = entries.len();
         if count == 0 {
@@ -1739,6 +1769,51 @@ impl S3FifoPageCache {
     #[inline]
     pub(crate) fn refresh_upper_pin_if_needed(&self) {
         self.maybe_refresh_upper_pin_snapshot();
+    }
+
+    /// Borrowed-page batch admission helper for checkpoint `cache_admit`: copies the verified page
+    /// directly into the shard's exact-4 KiB slab (zero `Arc` allocation) and defers the
+    /// `UpperTreePinSnapshot` rebuild so the caller refreshes it once per checkpoint batch.
+    ///
+    /// Returns `true` if a `level >= 2` upper branch was admitted and the caller should invoke
+    /// [`Self::refresh_upper_pin_if_needed`] once after the batch completes.
+    pub(crate) fn insert_ref_deferred_refresh(
+        &self,
+        key: CacheKey,
+        page: &AlignedPage,
+        level: u8,
+        pinned_leaf: bool,
+    ) -> bool {
+        if self.shards.is_empty() {
+            return false;
+        }
+        let parsed_branch = if !pinned_leaf && level >= 1 {
+            KvPageView::from_verified_cached(page)
+                .ok()
+                .and_then(|v| v.to_parsed_branch())
+                .map(Arc::new)
+        } else {
+            None
+        };
+        {
+            let mut shard = self.shards[self.shard_idx(key)].write().unwrap();
+            shard.insert_bytes(
+                key,
+                page,
+                parsed_branch,
+                level,
+                pinned_leaf,
+                &self.evictions,
+                &self.promotions,
+                &self.ghost_hits,
+            );
+        }
+        if !pinned_leaf && level >= 2 && self.pin_upper_branches {
+            self.upper_pin_dirty.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
     }
 
     /// Direct zero-`Arc` admission of a verified committed page with its tree level (`0` = data,
@@ -2143,6 +2218,7 @@ impl S3FifoPageCache {
     /// their pre-faulted slab chunks; lazy caches release slab chunks immediately.
     pub fn clear(&self) {
         let _pub_guard = self.upper_pin_lock.lock().unwrap();
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         let next_gen = NEXT_CACHE_GEN.fetch_add(1, Ordering::Relaxed);
         self.cache_gen.store(next_gen, Ordering::Release);
         self.upper_pin_snapshot.store(None);
@@ -2150,6 +2226,8 @@ impl S3FifoPageCache {
         for shard in &self.shards {
             shard.write().unwrap().clear(self.preallocate_frames);
         }
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+        self.upper_pin_snapshot.store(None);
     }
 
     /// Reset telemetry counters without clearing cached frames.
@@ -2193,6 +2271,93 @@ impl S3FifoPageCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(id: u64) -> CacheKey {
+        CacheKey {
+            instance_id: 12,
+            page_id: id,
+            birth_generation: 1,
+        }
+    }
+
+    fn page() -> Arc<AlignedPage> {
+        Arc::new(AlignedPage::zeroed())
+    }
+
+    #[test]
+    fn pinned_l2_plus_index_tracks_inserts_evictions_and_clear() {
+        let cache = S3FifoPageCache::with_options(64 * BYTES_PER_FRAME_BUDGET, true);
+        // Mix level 1 and level 2+ pages across shards.
+        for id in 0..40 {
+            cache.insert_arc(key(id), page(), 1);
+        }
+        for id in 100..112 {
+            cache.insert_arc(key(id), page(), 2);
+        }
+        for id in 200..204 {
+            cache.insert_arc(key(id), page(), 3);
+        }
+        let count = cache.refresh_upper_pin_snapshot();
+        assert_eq!(
+            count, 16,
+            "snapshot must contain exactly the 16 level>=2 pages"
+        );
+        for id in 100..112 {
+            assert!(cache.get_upper_pin_with(key(id), |_, _| ()).is_some());
+        }
+        for id in 200..204 {
+            assert!(cache.get_upper_pin_with(key(id), |_, _| ()).is_some());
+        }
+        for id in 0..40 {
+            assert!(cache.get_upper_pin_with(key(id), |_, _| ()).is_none());
+        }
+        cache.clear();
+        assert_eq!(cache.refresh_upper_pin_snapshot(), 0);
+        assert!(cache.get_upper_pin_with(key(100), |_, _| ()).is_none());
+    }
+
+    #[test]
+    fn clear_serializes_with_concurrent_refresh_so_readers_never_see_pre_clear_snapshot() {
+        let cache = Arc::new(S3FifoPageCache::with_options(
+            64 * BYTES_PER_FRAME_BUDGET,
+            true,
+        ));
+        let k = key(1000);
+        cache.insert_arc(k, page(), 2);
+
+        // Deterministically pause the refresher AFTER it has captured `k` from the shards and
+        // right BEFORE it acquires `upper_pin_publish_lock`, run `clear()` to completion on this
+        // thread, and then release the refresher to verify it cannot publish the stale snapshot.
+        let captured = Arc::new(std::sync::Barrier::new(2));
+        let cleared = Arc::new(std::sync::Barrier::new(2));
+        let c_ref = Arc::clone(&cache);
+        let cap_ref = Arc::clone(&captured);
+        let clr_ref = Arc::clone(&cleared);
+        let refresher = std::thread::spawn(move || {
+            c_ref.refresh_upper_pin_snapshot_with_hook(|| {
+                cap_ref.wait();
+                clr_ref.wait();
+            })
+        });
+
+        captured.wait();
+        cache.clear();
+        assert!(
+            cache.get_upper_pin_with(k, |_, _| ()).is_none(),
+            "pre-clear key must not be visible immediately after clear()"
+        );
+        cleared.wait();
+        let published = refresher.join().unwrap();
+        assert_eq!(
+            published, 0,
+            "stale refresh started before clear() must abort publication"
+        );
+        assert!(
+            cache.get_upper_pin_with(k, |_, _| ()).is_none(),
+            "pre-clear key must never reappear after stale refresh finishes"
+        );
+        assert_eq!(cache.upper_pin_snapshot_len(), 0);
+    }
 
     #[test]
     fn cache_gen_is_globally_unique_across_instances_and_clears() {
@@ -2765,5 +2930,31 @@ mod tests {
             shard4.ghost_set.contains_key(&ka),
             "expiring an older ghost tombstone must NOT invalidate a newer ghost entry for the same key!"
         );
+    }
+
+    #[test]
+    fn warmed_level2_upper_branch_published_in_upper_pin_snapshot() {
+        let cache = S3FifoPageCache::with_full_options(256 * BYTES_PER_FRAME_BUDGET, true, true);
+        let k_l1 = CacheKey {
+            instance_id: 9,
+            page_id: 101,
+            birth_generation: 1,
+        };
+        let k_l2 = CacheKey {
+            instance_id: 9,
+            page_id: 202,
+            birth_generation: 2,
+        };
+        let mut p_l1 = AlignedPage::zeroed();
+        p_l1.0[0] = 0x11;
+        let mut p_l2 = AlignedPage::zeroed();
+        p_l2.0[0] = 0x22;
+
+        assert!(cache.insert_arc_warmed(k_l1, Arc::new(p_l1), 1, false, false));
+        assert!(cache.insert_arc_warmed(k_l2, Arc::new(p_l2), 2, false, false));
+
+        assert_eq!(cache.refresh_upper_pin_snapshot(), 1);
+        assert_eq!(cache.get_upper_pin_with(k_l2, |p, _| p.0[0]), Some(0x22));
+        assert!(cache.get_upper_pin_with(k_l1, |_, _| ()).is_none());
     }
 }

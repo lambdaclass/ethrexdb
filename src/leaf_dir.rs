@@ -476,9 +476,11 @@ impl DeltaLeafOverlay {
         let mut total_spans = 0usize;
 
         let span_cmp = |a: &DeltaLeafSpan, b: &DeltaLeafSpan| {
-            a.first_key
-                .cmp(&b.first_key)
-                .then_with(|| b.page_ref.birth_generation.cmp(&a.page_ref.birth_generation))
+            a.first_key.cmp(&b.first_key).then_with(|| {
+                b.page_ref
+                    .birth_generation
+                    .cmp(&a.page_ref.birth_generation)
+            })
         };
         let push_non_overlapping = |clean: &mut Vec<DeltaLeafSpan>, span: DeltaLeafSpan| {
             if let Some(last) = clean.last().copied()

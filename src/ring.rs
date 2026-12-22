@@ -1398,6 +1398,14 @@ impl OverlayBloom {
     }
 }
 
+/// Storage anchors grouped by owner, so a wipe or delete barrier drops an owner's anchors at once.
+/// `S` is [`SubtreeSummary`] or a borrow of it.
+pub(crate) type StorageAnchorsByOwner<S> = HashMap<
+    AccountHash,
+    HashMap<CompactAnchorPrefix, Option<(u64, S)>, FastBuildHasher>,
+    FastBuildHasher,
+>;
+
 /// Net flat-state snapshot folded off the critical path in `finalize_checkpoint` for `HotRowCache`
 /// write-through at `new_gen`.
 type NetFlatStorageSlots = HashMap<
@@ -1814,16 +1822,10 @@ pub(crate) fn fold_overlays_to_chunk_owned(overlays: &[Arc<CommitOverlay>]) -> C
         HashMap<NibblePath, Option<StorageNodeRow>, FastBuildHasher>,
         FastBuildHasher,
     > = HashMap::with_hasher(FastBuildHasher);
-    let mut storage_anchors_by_owner: HashMap<
-        AccountHash,
-        HashMap<CompactAnchorPrefix, Option<(u64, SubtreeSummary)>, FastBuildHasher>,
-        FastBuildHasher,
-    > = HashMap::with_hasher(FastBuildHasher);
-    let mut storage_coloc_by_owner: HashMap<
-        AccountHash,
-        HashMap<CompactAnchorPrefix, Option<(u64, SubtreeSummary)>, FastBuildHasher>,
-        FastBuildHasher,
-    > = HashMap::with_hasher(FastBuildHasher);
+    let mut storage_anchors_by_owner: StorageAnchorsByOwner<SubtreeSummary> =
+        HashMap::with_hasher(FastBuildHasher);
+    let mut storage_coloc_by_owner: StorageAnchorsByOwner<SubtreeSummary> =
+        HashMap::with_hasher(FastBuildHasher);
 
     let mut state_anchors: HashMap<CompactAnchorPrefix, Option<SubtreeSummary>, FastBuildHasher> =
         HashMap::with_hasher(FastBuildHasher);
@@ -2154,8 +2156,8 @@ impl ChunkFolderWorker {
                     // working scratch BEFORE allocating, so temporary headroom pressure skips
                     // cheaply and permanently oversized spans transition to `CHUNK_SKIPPED`.
                     let mut sum_approx: usize = 0;
-                    let mut rebuilt_index_overhead: usize = std::mem::size_of::<CommitOverlay>()
-                        + std::mem::size_of::<[u32; 257]>();
+                    let mut rebuilt_index_overhead: usize =
+                        std::mem::size_of::<CommitOverlay>() + std::mem::size_of::<[u32; 257]>();
                     for ov in &job.sources {
                         sum_approx = sum_approx.saturating_add(ov.approx_bytes);
                         if ov.accounts_sorted.is_empty() && !ov.accounts.is_empty() {
@@ -2176,7 +2178,11 @@ impl ChunkFolderWorker {
                     // Reserve the full `folded_upper` (guaranteed >= `folded.approx_bytes`) so
                     // `publish_folded_with_pre_lease` never needs a post-fold extra charge and
                     // immediately refunds any deduplication savings on publish.
-                    if !try_reserve_chunk_budget(&live_chunk_bytes, folded_upper, chunk_budget_bytes) {
+                    if !try_reserve_chunk_budget(
+                        &live_chunk_bytes,
+                        folded_upper,
+                        chunk_budget_bytes,
+                    ) {
                         continue;
                     }
                     let pre_lease = ChunkByteLease {
@@ -2184,17 +2190,21 @@ impl ChunkFolderWorker {
                         bytes: folded_upper,
                     };
                     let folded = fold_overlays_to_chunk_owned(&job.sources);
-                    if Arc::strong_count(&job.guard.slot) > 1
+                    let published = Arc::strong_count(&job.guard.slot) > 1
                         && job.guard.slot.publish_folded_with_pre_lease(
                             folded,
                             pre_lease,
                             &live_chunk_bytes,
                             chunk_budget_bytes,
-                        )
-                    {
-                        job.guard.published = true;
-                    } else if job.guard.slot.state.load(std::sync::atomic::Ordering::Acquire)
-                        == CHUNK_SKIPPED
+                        );
+                    // A slot marked skipped is settled too, so the guard must not reset it to idle.
+                    if published
+                        || job
+                            .guard
+                            .slot
+                            .state
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            == CHUNK_SKIPPED
                     {
                         job.guard.published = true;
                     }
@@ -3327,7 +3337,10 @@ impl ReorgRing {
         let removed = sealed_end - 1;
         let new_tip = cur.tip - removed;
         let new_durable_len = 1;
-        let new_floor = cur.rollback_floor.saturating_sub(removed).max(new_durable_len);
+        let new_floor = cur
+            .rollback_floor
+            .saturating_sub(removed)
+            .max(new_durable_len);
 
         let mut next_overlays = Vec::with_capacity(new_tip);
         let folded_bytes = merged_durable.approx_bytes;
@@ -3364,9 +3377,9 @@ impl ReorgRing {
         };
 
         let next_lidx = if let Some(ref nd) = new_disk {
-            cur.lidx
-                .as_ref()
-                .and_then(|prev| prev.advance_for_checkpoint(nd.generation, nd.physical_root, &[], &[]))
+            cur.lidx.as_ref().and_then(|prev| {
+                prev.advance_for_checkpoint(nd.generation, nd.physical_root, &[], &[])
+            })
         } else {
             cur.lidx.clone()
         };
@@ -3923,7 +3936,7 @@ fn remove_staged_storage_range(ops: &mut BTreeMap<DbKey, TreeOp>, owner: Account
     if ops.range(&lo..=&hi).next().is_none() {
         return;
     }
-    let to_remove: Vec<DbKey> = ops.range(lo..=hi).map(|(k, _)| k.clone()).collect();
+    let to_remove: Vec<DbKey> = ops.range(lo..=hi).map(|(k, _)| *k).collect();
     for k in to_remove {
         ops.remove(&k);
     }
@@ -3943,11 +3956,8 @@ pub fn fold_overlays_for_checkpoint(
     let mut ops: BTreeMap<DbKey, TreeOp> = BTreeMap::new();
     let mut state_anc: HashMap<CompactAnchorPrefix, Option<&SubtreeSummary>, FastBuildHasher> =
         HashMap::with_hasher(FastBuildHasher);
-    let mut stor_anc: HashMap<
-        AccountHash,
-        HashMap<CompactAnchorPrefix, Option<(u64, &SubtreeSummary)>, FastBuildHasher>,
-        FastBuildHasher,
-    > = HashMap::with_hasher(FastBuildHasher);
+    let mut stor_anc: StorageAnchorsByOwner<&SubtreeSummary> =
+        HashMap::with_hasher(FastBuildHasher);
 
     for layer in overlays {
         debug_assert!(
@@ -4117,13 +4127,20 @@ pub(crate) struct CheckpointDeltaV6 {
     pub merkle_ops: Vec<(DbKey, TreeOp)>,
 }
 
+/// Sort checkpoint ops by key.
+// `sort_unstable_by_key` would copy the 66-byte `DbKey` out of both ops on every comparison.
+#[allow(clippy::unnecessary_sort_by)]
+fn sort_db_ops(ops: &mut [(DbKey, TreeOp)]) {
+    ops.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+}
+
 /// Parallel 17-bucket radix sort by `DbKey` (`path` first nibble `None -> 0`, `0..16 -> 1..=16`,
 /// then `DbKey::cmp`) using `std::thread::scope` with zero external pool dependencies.
 fn sort_db_ops_parallel(ops: Vec<(DbKey, TreeOp)>) -> Vec<(DbKey, TreeOp)> {
     let total = ops.len();
     if total < 4_096 {
         let mut ops = ops;
-        ops.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        sort_db_ops(&mut ops);
         return ops;
     }
     let mut buckets: [Vec<(DbKey, TreeOp)>; 17] = std::array::from_fn(|i| {
@@ -4158,7 +4175,7 @@ fn sort_db_ops_parallel(ops: Vec<(DbKey, TreeOp)>) -> Vec<(DbKey, TreeOp)> {
                     }
                     let mut b = bucket_refs[idx].lock().unwrap_or_else(|e| e.into_inner());
                     if b.len() > 1 {
-                        b.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                        sort_db_ops(&mut b);
                     }
                 }
             });
@@ -4199,16 +4216,10 @@ pub(crate) fn fold_checkpoint_delta_v6(
         Option<&SubtreeSummary>,
         FastBuildHasher,
     > = HashMap::with_hasher(FastBuildHasher);
-    let mut stor_anc: HashMap<
-        AccountHash,
-        HashMap<CompactAnchorPrefix, Option<(u64, &SubtreeSummary)>, FastBuildHasher>,
-        FastBuildHasher,
-    > = HashMap::with_hasher(FastBuildHasher);
-    let mut stor_anc_coloc: HashMap<
-        AccountHash,
-        HashMap<CompactAnchorPrefix, Option<(u64, &SubtreeSummary)>, FastBuildHasher>,
-        FastBuildHasher,
-    > = HashMap::with_hasher(FastBuildHasher);
+    let mut stor_anc: StorageAnchorsByOwner<&SubtreeSummary> =
+        HashMap::with_hasher(FastBuildHasher);
+    let mut stor_anc_coloc: StorageAnchorsByOwner<&SubtreeSummary> =
+        HashMap::with_hasher(FastBuildHasher);
     let mut l3_map: HashMap<usize, Option<&SubtreeSummary>, FastBuildHasher> =
         HashMap::with_hasher(FastBuildHasher);
 
@@ -4415,8 +4426,8 @@ pub(crate) fn fold_checkpoint_delta_v6(
             (f_sorted, m_sorted)
         })
     } else {
-        flat_ops.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        merkle_ops.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        sort_db_ops(&mut flat_ops);
+        sort_db_ops(&mut merkle_ops);
         (flat_ops, merkle_ops)
     };
 
@@ -4955,7 +4966,7 @@ mod prefix_index_tests {
             // Write slots across accounts
             for s_idx in 0..3 {
                 let s = slots[(num as usize + s_idx) % slots.len()];
-                let val = if (num + s_idx as u64) % 5 == 0 {
+                let val = if (num + s_idx as u64).is_multiple_of(5) {
                     None
                 } else {
                     Some(FlatStorageRow {
@@ -5044,7 +5055,7 @@ mod prefix_index_tests {
             // Upper vs co-located anchor migration (delete in one tree, insert in the other)
             let sp = sprefixes[(num as usize) % sprefixes.len()];
             let stp = stor_prefixes[(num as usize) % stor_prefixes.len()];
-            if num % 2 == 0 {
+            if num.is_multiple_of(2) {
                 ov.state_anchors.insert(sp, Some(mk_summary(100 + num)));
                 ov.state_anchors_colocated.insert(sp, None);
                 ov.storage_anchors
@@ -5072,7 +5083,7 @@ mod prefix_index_tests {
             let raw = &published.overlays[..cut];
             let layers = || ReadLayers::new(&published.overlays, &published.chunks, 0..cut);
             let cum_bloom = (cut == published.tip)
-                .then(|| published.bloom.as_deref())
+                .then_some(published.bloom.as_deref())
                 .flatten();
 
             for &a in &accts {

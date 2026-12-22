@@ -31,7 +31,9 @@ use std::sync::Arc;
 
 use ethrexdb::alloc::EpochAllocator;
 use ethrexdb::codec::FlatAccountRow;
-use ethrexdb::page::{AlignedPage, KvPageView, PAGE_SIZE, PageKind, PageRef, RootPage, page_crc32c};
+use ethrexdb::page::{
+    AlignedPage, KvPageView, PAGE_SIZE, PageKind, PageRef, RootPage, page_crc32c,
+};
 use ethrexdb::{
     AccountHash, AccountState, At, BlockId, BlockJournal, Config, Database, DbError, DiffError,
     EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, EthrexAccountUpdate, EthrexStateStore,
@@ -5581,7 +5583,9 @@ fn planted_bug_7_archive_primitives_drift_guard_kills_protocol_mutations() {
     // 7B: Drop EMPTY_TRIE_HASH short-circuit in visit_storage_prefix
     let mut m_7b = db_src.clone();
     let p = m_7b.find("pub fn visit_storage_prefix<").unwrap();
-    let rel = m_7b[p..].find("row.account.storage_root == EMPTY_TRIE_HASH").unwrap();
+    let rel = m_7b[p..]
+        .find("row.account.storage_root == EMPTY_TRIE_HASH")
+        .unwrap();
     m_7b.replace_range(
         p + rel..p + rel + "row.account.storage_root == EMPTY_TRIE_HASH".len(),
         "false",
@@ -5594,7 +5598,9 @@ fn planted_bug_7_archive_primitives_drift_guard_kills_protocol_mutations() {
     // 7C: Drop wiped_owners clear in visit_storage_prefix
     let mut m_7c = db_src.clone();
     let p = m_7c.find("pub fn visit_storage_prefix<").unwrap();
-    let rel = m_7c[p..].find("layer.wiped_owners.contains_key(&account)").unwrap();
+    let rel = m_7c[p..]
+        .find("layer.wiped_owners.contains_key(&account)")
+        .unwrap();
     m_7c.replace_range(
         p + rel..p + rel + "layer.wiped_owners.contains_key(&account)".len(),
         "false",
@@ -5608,7 +5614,10 @@ fn planted_bug_7_archive_primitives_drift_guard_kills_protocol_mutations() {
     let mut m_7d = db_src.clone();
     let p = m_7d.find("pub fn state_level3_anchors_v6(").unwrap();
     let rel = m_7d[p..].find("self.require_format_v6(").unwrap();
-    m_7d.replace_range(p + rel..p + rel + "self.require_format_v6(".len(), "let _ = (");
+    m_7d.replace_range(
+        p + rel..p + rel + "self.require_format_v6(".len(),
+        "let _ = (",
+    );
     assert!(
         check_archive_primitives_protocol_anchors(&m_7d, &cs_src).is_err(),
         "PLANTED BUG 7D survived: dropped require_format_v6 in state_level3_anchors_v6"
@@ -5616,7 +5625,9 @@ fn planted_bug_7_archive_primitives_drift_guard_kills_protocol_mutations() {
 
     // 7E: Drop HashedSingleLeaf materialization in state_anchor_at_prefix_routed_v6
     let mut m_7e = db_src.clone();
-    let p = m_7e.find("pub fn state_anchor_at_prefix_routed_v6(").unwrap();
+    let p = m_7e
+        .find("pub fn state_anchor_at_prefix_routed_v6(")
+        .unwrap();
     let rel = m_7e[p..].find("self.materialize_state_summary(").unwrap();
     m_7e.replace_range(
         p + rel..p + rel + "self.materialize_state_summary(".len(),

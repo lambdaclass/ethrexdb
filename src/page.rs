@@ -8225,7 +8225,7 @@ mod local_singleton_unit_tests {
         }
         .encode()
         .unwrap();
-        let mut dict_entries = vec![
+        let mut dict_entries = [
             (DbKey::flat_account(a_hash), acct_row.clone()),
             (
                 DbKey::flat_storage(a_hash, SlotHash(H256([0x01; 32]))),

@@ -46,7 +46,7 @@ use crate::codec::{FlatAccountRow, FlatStorageRow, StorageAnchorLoc};
 use crate::db::{DbError, Result};
 use crate::io::IoError;
 use crate::key::{AccountHash, CompactAnchorPrefix, H256, SlotHash};
-use crate::merkle_v2::SubtreeSummary;
+use crate::merkle_v2::{StorageAnchorKey, StorageAnchorVal, SubtreeSummary};
 use crate::page::PageRef;
 use crate::ring::{BlockId, CommitOverlay, OverlayBloom};
 
@@ -314,8 +314,11 @@ fn checked_map_with_capacity<K: Eq + std::hash::Hash, V>(
         )));
     }
     let mut map = HashMap::with_hasher(FastBuildHasher);
-    map.try_reserve(count)
-        .map_err(|_| corrupt(format!("delta run {label} allocation failed for {count} entries")))?;
+    map.try_reserve(count).map_err(|_| {
+        corrupt(format!(
+            "delta run {label} allocation failed for {count} entries"
+        ))
+    })?;
     Ok(map)
 }
 
@@ -676,55 +679,55 @@ pub(crate) fn decode_segment(
     }
 
     // 5. state_anchors & state_anchors_colocated
-    let mut decode_state_anc =
-        |label: &str| -> Result<HashMap<CompactAnchorPrefix, Option<SubtreeSummary>, FastBuildHasher>> {
-            let n = read_u32(&mut cur, label)? as usize;
-            let mut map = checked_map_with_capacity(n, cur.len(), 5, label)?;
-            for _ in 0..n {
-                let raw = read_u32(&mut cur, label)?;
-                let prefix = CompactAnchorPrefix::from_raw_u32(raw)
-                    .ok_or_else(|| corrupt(format!("delta run invalid prefix in {label}")))?;
-                match read_u8(&mut cur, label)? {
-                    0 => {
-                        map.insert(prefix, None);
-                    }
-                    1 => {
-                        let s = decode_summary(&mut cur, label)?;
-                        map.insert(prefix, Some(s));
-                    }
-                    tag => return Err(corrupt(format!("delta run invalid tag {tag} in {label}"))),
-                }
-            }
-            Ok(map)
-        };
-    let state_anchors = decode_state_anc("state_anchors")?;
-    let state_anchors_colocated = decode_state_anc("state_anchors_colocated")?;
-
-    // 6. storage_anchors & storage_anchors_colocated
-    let mut decode_stor_anc = |label: &str| -> Result<
-        HashMap<(AccountHash, CompactAnchorPrefix), Option<(u64, SubtreeSummary)>, FastBuildHasher>,
+    let mut decode_state_anc = |label: &str| -> Result<
+        HashMap<CompactAnchorPrefix, Option<SubtreeSummary>, FastBuildHasher>,
     > {
         let n = read_u32(&mut cur, label)? as usize;
-        let mut map = checked_map_with_capacity(n, cur.len(), 37, label)?;
+        let mut map = checked_map_with_capacity(n, cur.len(), 5, label)?;
         for _ in 0..n {
-            let acct = AccountHash(read_h256(&mut cur, label)?);
             let raw = read_u32(&mut cur, label)?;
             let prefix = CompactAnchorPrefix::from_raw_u32(raw)
                 .ok_or_else(|| corrupt(format!("delta run invalid prefix in {label}")))?;
             match read_u8(&mut cur, label)? {
                 0 => {
-                    map.insert((acct, prefix), None);
+                    map.insert(prefix, None);
                 }
                 1 => {
-                    let sgen = read_u64(&mut cur, label)?;
                     let s = decode_summary(&mut cur, label)?;
-                    map.insert((acct, prefix), Some((sgen, s)));
+                    map.insert(prefix, Some(s));
                 }
                 tag => return Err(corrupt(format!("delta run invalid tag {tag} in {label}"))),
             }
         }
         Ok(map)
     };
+    let state_anchors = decode_state_anc("state_anchors")?;
+    let state_anchors_colocated = decode_state_anc("state_anchors_colocated")?;
+
+    // 6. storage_anchors & storage_anchors_colocated
+    let mut decode_stor_anc =
+        |label: &str| -> Result<HashMap<StorageAnchorKey, StorageAnchorVal, FastBuildHasher>> {
+            let n = read_u32(&mut cur, label)? as usize;
+            let mut map = checked_map_with_capacity(n, cur.len(), 37, label)?;
+            for _ in 0..n {
+                let acct = AccountHash(read_h256(&mut cur, label)?);
+                let raw = read_u32(&mut cur, label)?;
+                let prefix = CompactAnchorPrefix::from_raw_u32(raw)
+                    .ok_or_else(|| corrupt(format!("delta run invalid prefix in {label}")))?;
+                match read_u8(&mut cur, label)? {
+                    0 => {
+                        map.insert((acct, prefix), None);
+                    }
+                    1 => {
+                        let sgen = read_u64(&mut cur, label)?;
+                        let s = decode_summary(&mut cur, label)?;
+                        map.insert((acct, prefix), Some((sgen, s)));
+                    }
+                    tag => return Err(corrupt(format!("delta run invalid tag {tag} in {label}"))),
+                }
+            }
+            Ok(map)
+        };
     let storage_anchors = decode_stor_anc("storage_anchors")?;
     let storage_anchors_colocated = decode_stor_anc("storage_anchors_colocated")?;
 
@@ -901,9 +904,13 @@ pub(crate) fn decode_manifest(bytes: &[u8]) -> Result<DeltaRunManifest> {
             "delta run manifest run count {n} outside 1..={MAX_MANIFEST_RUNS}"
         )));
     }
-    let min_bytes = n.checked_mul(92).ok_or_else(|| corrupt("manifest size overflow"))?;
+    let min_bytes = n
+        .checked_mul(92)
+        .ok_or_else(|| corrupt("manifest size overflow"))?;
     if cur.len() != min_bytes {
-        return Err(corrupt("delta run manifest length disagrees with run count"));
+        return Err(corrupt(
+            "delta run manifest length disagrees with run count",
+        ));
     }
     let mut runs: Vec<DeltaRunEntry> = Vec::new();
     runs.try_reserve(n)

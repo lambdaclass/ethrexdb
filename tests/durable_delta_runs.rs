@@ -40,12 +40,14 @@ fn block_hash(n: u64) -> H256 {
     H256(b)
 }
 
+type StorageUpdates = Vec<(AccountHash, Vec<(SlotHash, Option<U256>)>)>;
+
 fn apply_block(
     db: &Database,
     parent: BlockId,
     num: u64,
     accounts: Vec<(AccountHash, Option<AccountState>)>,
-    storage: Vec<(AccountHash, Vec<(SlotHash, Option<U256>)>)>,
+    storage: StorageUpdates,
     wiped: Vec<AccountHash>,
 ) -> BlockId {
     let upd = FlatBlockUpdate {
@@ -84,7 +86,7 @@ fn durable_delta_runs_parity_crash_recovery_materialization_and_tamper() {
 
     let db_delta = Database::create_v6(
         Arc::new(PosixFileStore::create_new(&delta_path).unwrap()),
-        delta_cfg.clone(),
+        delta_cfg,
         genesis,
     )
     .unwrap();
@@ -123,8 +125,24 @@ fn durable_delta_runs_parity_crash_recovery_materialization_and_tamper() {
                 (a2, Some(make_account((n + 1) as u8, n + 1, n * 200))),
             ];
             let stors = vec![
-                (a1, vec![(s1, Some(U256::from(n * 10 + 1))), (s2, Some(U256::from(n * 10 + 2)))]),
-                (a2, vec![(s1, if n % 3 == 0 { None } else { Some(U256::from(n * 10 + 3)) })]),
+                (
+                    a1,
+                    vec![
+                        (s1, Some(U256::from(n * 10 + 1))),
+                        (s2, Some(U256::from(n * 10 + 2))),
+                    ],
+                ),
+                (
+                    a2,
+                    vec![(
+                        s1,
+                        if n % 3 == 0 {
+                            None
+                        } else {
+                            Some(U256::from(n * 10 + 3))
+                        },
+                    )],
+                ),
             ];
             expected_accounts.insert(a1, Some(n));
             expected_accounts.insert(a2, Some(n + 1));
@@ -132,7 +150,14 @@ fn durable_delta_runs_parity_crash_recovery_materialization_and_tamper() {
             expected_slots.insert((a1, s2), Some(n * 10 + 2));
             expected_slots.insert((a2, s1), if n % 3 == 0 { None } else { Some(n * 10 + 3) });
 
-            parent_d = apply_block(&db_delta, parent_d, n, accts.clone(), stors.clone(), wiped.clone());
+            parent_d = apply_block(
+                &db_delta,
+                parent_d,
+                n,
+                accts.clone(),
+                stors.clone(),
+                wiped.clone(),
+            );
             parent_r = apply_block(&db_ref, parent_r, n, accts, stors, wiped);
             assert_eq!(parent_d, parent_r, "state root parity failed at block {n}");
         }
@@ -173,7 +198,10 @@ fn durable_delta_runs_parity_crash_recovery_materialization_and_tamper() {
         let sr = db_ref.begin_read(At::Head).unwrap();
         assert_eq!(sd.block(), sr.block());
         for &a in expected_accounts.keys() {
-            assert_eq!(sd.get_account_direct(a).unwrap(), sr.get_account_direct(a).unwrap());
+            assert_eq!(
+                sd.get_account_direct(a).unwrap(),
+                sr.get_account_direct(a).unwrap()
+            );
             let slots: Vec<SlotHash> = expected_slots
                 .keys()
                 .filter(|(oa, _)| *oa == a)
@@ -201,7 +229,7 @@ fn durable_delta_runs_parity_crash_recovery_materialization_and_tamper() {
     {
         let db_ro = Database::open_read_only(
             Arc::new(PosixFileStore::open_read_only(&delta_path).unwrap()),
-            delta_cfg.clone(),
+            delta_cfg,
         )
         .unwrap();
         assert_eq!(db_ro.durable_head().block, parent_d);
@@ -209,13 +237,16 @@ fn durable_delta_runs_parity_crash_recovery_materialization_and_tamper() {
         let s_ro = db_ro.begin_read(At::Head).unwrap();
         let sr = db_ref.begin_read(At::Head).unwrap();
         for &a in expected_accounts.keys() {
-            assert_eq!(s_ro.get_account_direct(a).unwrap(), sr.get_account_direct(a).unwrap());
+            assert_eq!(
+                s_ro.get_account_direct(a).unwrap(),
+                sr.get_account_direct(a).unwrap()
+            );
         }
     }
 
     let db_reopened = Database::open(
         Arc::new(PosixFileStore::open(&delta_path).unwrap()),
-        delta_cfg.clone(),
+        delta_cfg,
     )
     .unwrap();
     assert_eq!(db_reopened.durable_head().block, parent_d);
@@ -244,7 +275,10 @@ fn durable_delta_runs_parity_crash_recovery_materialization_and_tamper() {
     assert_eq!(parent_d, parent_r);
 
     let dur_mat = db_reopened.checkpoint_through(parent_d.hash).unwrap();
-    assert_eq!(dur_mat.generation, 2, "expected physical materialization to bump gen to 2");
+    assert_eq!(
+        dur_mat.generation, 2,
+        "expected physical materialization to bump gen to 2"
+    );
     assert_eq!(db_reopened.durable_delta_run_count(), 0);
     assert!(
         !dir.path().join("delta.dat.drun.manifest").exists(),
@@ -301,7 +335,7 @@ fn durable_delta_runs_async_checkpoint_and_explicit_flush() {
 
     let db = Database::create_v6(
         Arc::new(PosixFileStore::create_new(&db_path).unwrap()),
-        cfg.clone(),
+        cfg,
         genesis,
     )
     .unwrap();
@@ -381,7 +415,7 @@ fn durable_delta_runs_colocated_split_singleton_and_security_invariants() {
 
     let db = Database::create_v6(
         Arc::new(PosixFileStore::create_new(&db_path).unwrap()),
-        cfg.clone(),
+        cfg,
         genesis,
     )
     .unwrap();
@@ -432,7 +466,7 @@ fn durable_delta_runs_colocated_split_singleton_and_security_invariants() {
     {
         let db_ro = Database::open_read_only(
             Arc::new(PosixFileStore::open_read_only(&db_path).unwrap()),
-            cfg.clone(),
+            cfg,
         )
         .unwrap();
         assert_eq!(db_ro.durable_head().block, b2);
@@ -449,7 +483,11 @@ fn durable_delta_runs_colocated_split_singleton_and_security_invariants() {
 
         // RO handle must refuse physical-only operations & hint writes while delta runs exist.
         assert!(db_ro.verify_inline_merkle_v2().is_err());
-        assert!(db_ro.snapshot_to_file(dir.path().join("ro_snap.dat")).is_err());
+        assert!(
+            db_ro
+                .snapshot_to_file(dir.path().join("ro_snap.dat"))
+                .is_err()
+        );
         assert!(
             db_ro
                 .save_hot_page_hints(&dir.path().join("ro.hotpages"), 16)
@@ -464,20 +502,19 @@ fn durable_delta_runs_colocated_split_singleton_and_security_invariants() {
     assert!(
         Database::open_read_only(
             Arc::new(PosixFileStore::open_read_only(&db_path).unwrap()),
-            cfg.clone(),
+            cfg,
         )
         .is_err(),
         "RO open must fail closed when required manifest is missing"
     );
     assert!(
-        Database::open(Arc::new(PosixFileStore::open(&db_path).unwrap()), cfg.clone()).is_err(),
+        Database::open(Arc::new(PosixFileStore::open(&db_path).unwrap()), cfg).is_err(),
         "RW open must fail closed when required manifest is missing"
     );
     fs::write(&manifest_path, &saved_manifest).unwrap();
 
     // Reopen RW, run compaction (must materialize cleanly), verify state root & backup preserved!
-    let db_rw =
-        Database::open(Arc::new(PosixFileStore::open(&db_path).unwrap()), cfg.clone()).unwrap();
+    let db_rw = Database::open(Arc::new(PosixFileStore::open(&db_path).unwrap()), cfg).unwrap();
     assert_eq!(db_rw.durable_head().block, b2);
     let _ = db_rw.compact_underfilled_pages(80, 16).unwrap();
     assert_eq!(db_rw.durable_delta_run_count(), 0);
@@ -554,7 +591,7 @@ fn durable_delta_runs_non_advancing_height_corrupt_activation_and_aux_writer_gua
 
     let db = Database::create_v6(
         Arc::new(PosixFileStore::create_new(&db_path).unwrap()),
-        cfg.clone(),
+        cfg,
         genesis,
     )
     .unwrap();
@@ -611,7 +648,7 @@ fn durable_delta_runs_non_advancing_height_corrupt_activation_and_aux_writer_gua
     assert!(
         Database::open_read_only(
             Arc::new(PosixFileStore::open_read_only(&db_path).unwrap()),
-            cfg.clone(),
+            cfg,
         )
         .is_err(),
         "RO open must fail closed when activation root slot is corrupt"
@@ -647,7 +684,7 @@ fn durable_delta_runs_decreasing_height_over_active_run_reopens_cleanly() {
 
     let db = Database::create_v6(
         Arc::new(PosixFileStore::create_new(&db_path).unwrap()),
-        cfg.clone(),
+        cfg,
         genesis,
     )
     .unwrap();
@@ -684,7 +721,7 @@ fn durable_delta_runs_decreasing_height_over_active_run_reopens_cleanly() {
 
     let ro = Database::open_read_only(
         Arc::new(PosixFileStore::open_read_only(&db_path).unwrap()),
-        cfg.clone(),
+        cfg,
     )
     .unwrap();
     assert_eq!(ro.durable_head().block, b9);
@@ -712,7 +749,7 @@ fn durable_delta_runs_zeroed_activation_slot_fails_closed_after_ack() {
 
     let db = Database::create_v6(
         Arc::new(PosixFileStore::create_new(&db_path).unwrap()),
-        cfg.clone(),
+        cfg,
         genesis,
     )
     .unwrap();
@@ -739,7 +776,7 @@ fn durable_delta_runs_zeroed_activation_slot_fails_closed_after_ack() {
     assert!(
         Database::open_read_only(
             Arc::new(PosixFileStore::open_read_only(&db_path).unwrap()),
-            cfg.clone(),
+            cfg,
         )
         .is_err(),
         "RO open must fail closed when acknowledged activation slot 1 is zeroed"
@@ -753,9 +790,7 @@ fn durable_delta_runs_zeroed_activation_slot_fails_closed_after_ack() {
         "promoted manifest must be preserved on fail-closed open"
     );
     assert!(
-        dir.path()
-            .join("zero_slot1.dat.drun.00000000.seg")
-            .exists(),
+        dir.path().join("zero_slot1.dat.drun.00000000.seg").exists(),
         "segment must be preserved on fail-closed open"
     );
 }
@@ -778,7 +813,7 @@ fn durable_delta_runs_pending_manifest_crash_windows_and_snapshot_reopen() {
     // Part A: Crash between step 3 (RootPage ACTIVE written) and step 4 (.pending -> .manifest).
     let db = Database::create_v6(
         Arc::new(PosixFileStore::create_new(&db_path).unwrap()),
-        cfg.clone(),
+        cfg,
         genesis,
     )
     .unwrap();
@@ -802,7 +837,7 @@ fn durable_delta_runs_pending_manifest_crash_windows_and_snapshot_reopen() {
     {
         let ro = Database::open_read_only(
             Arc::new(PosixFileStore::open_read_only(&db_path).unwrap()),
-            cfg.clone(),
+            cfg,
         )
         .unwrap();
         assert_eq!(ro.durable_head().block, b1);
@@ -810,7 +845,7 @@ fn durable_delta_runs_pending_manifest_crash_windows_and_snapshot_reopen() {
         assert!(ppath.exists() && !mpath.exists());
     }
     // RW recovers cleanly from `.pending` AND promotes `.pending -> .manifest`.
-    let rw = Database::open(Arc::new(PosixFileStore::open(&db_path).unwrap()), cfg.clone()).unwrap();
+    let rw = Database::open(Arc::new(PosixFileStore::open(&db_path).unwrap()), cfg).unwrap();
     assert_eq!(rw.durable_head().block, b1);
     assert_eq!(rw.durable_delta_run_count(), 1);
     assert!(mpath.exists() && !ppath.exists());
@@ -832,7 +867,7 @@ fn durable_delta_runs_pending_manifest_crash_windows_and_snapshot_reopen() {
     );
     let _ = rw.checkpoint_through(b2.hash).unwrap(); // gen 3 activation
     let _ = rw.flush_durable_delta_runs().unwrap(); // gen 4 physical (even); snapshot at odd gen 5 below
-    let mut cfg_phys = cfg.clone();
+    let mut cfg_phys = cfg;
     cfg_phys.max_durable_delta_runs = 0;
     drop(rw);
     let rw_phys =
@@ -846,7 +881,11 @@ fn durable_delta_runs_pending_manifest_crash_windows_and_snapshot_reopen() {
         vec![],
     );
     let dur3 = rw_phys.checkpoint_through(b3.hash).unwrap();
-    assert_eq!(dur3.generation % 2, 1, "snapshot should sit in odd slot 1 with slot 0 zeroed");
+    assert_eq!(
+        dur3.generation % 2,
+        1,
+        "snapshot should sit in odd slot 1 with slot 0 zeroed"
+    );
     rw_phys.snapshot_to_file(&snap_path).unwrap();
     drop(rw_phys);
 
@@ -859,7 +898,7 @@ fn durable_delta_runs_pending_manifest_crash_windows_and_snapshot_reopen() {
         "snapshot_to_file at odd generation leaves slot 0 all-zeroes"
     );
     let scratch_db =
-        Database::open(Arc::new(PosixFileStore::open(&snap_path).unwrap()), cfg.clone()).unwrap();
+        Database::open(Arc::new(PosixFileStore::open(&snap_path).unwrap()), cfg).unwrap();
     let b4 = apply_block(
         &scratch_db,
         b3,
@@ -882,18 +921,21 @@ fn durable_delta_runs_pending_manifest_crash_windows_and_snapshot_reopen() {
     {
         let ro = Database::open_read_only(
             Arc::new(PosixFileStore::open_read_only(&snap_path).unwrap()),
-            cfg.clone(),
+            cfg,
         )
         .unwrap();
         assert_eq!(ro.durable_head().block, b3);
         assert_eq!(ro.durable_delta_run_count(), 0);
     }
     // RW must open cleanly at `b3` and clean up `.pending` + `.seg`.
-    let rw_snap =
-        Database::open(Arc::new(PosixFileStore::open(&snap_path).unwrap()), cfg).unwrap();
+    let rw_snap = Database::open(Arc::new(PosixFileStore::open(&snap_path).unwrap()), cfg).unwrap();
     assert_eq!(rw_snap.durable_head().block, b3);
     assert_eq!(rw_snap.durable_delta_run_count(), 0);
-    assert!(!dir.path().join("snap_gen1.dat.drun.manifest.pending").exists());
+    assert!(
+        !dir.path()
+            .join("snap_gen1.dat.drun.manifest.pending")
+            .exists()
+    );
     assert!(!dir.path().join("snap_gen1.dat.drun.00000000.seg").exists());
 }
 
@@ -918,7 +960,7 @@ fn durable_delta_runs_relocate_backing_file_atomic_no_replace() {
 
     let store: Arc<dyn ethrexdb::io::PageStore> =
         Arc::new(PosixFileStore::create_new(&src_path).unwrap());
-    let db = Database::create_v6(Arc::clone(&store), cfg.clone(), genesis).unwrap();
+    let db = Database::create_v6(Arc::clone(&store), cfg, genesis).unwrap();
     let b1 = apply_block(
         &db,
         genesis,
@@ -949,7 +991,7 @@ fn durable_delta_runs_relocate_backing_file_atomic_no_replace() {
     assert!(dst_path.exists());
     drop(db);
 
-    let db_reused = Database::open(Arc::clone(&store), cfg.clone()).unwrap();
+    let db_reused = Database::open(Arc::clone(&store), cfg).unwrap();
     let b2 = apply_block(
         &db_reused,
         b1,
@@ -994,7 +1036,7 @@ fn durable_delta_runs_relocate_backing_file_atomic_no_replace() {
         .unwrap();
         let bulk_err = ethrexdb::EthrexStateStore::bulk_load_v6_streaming_bounded_path(
             &bulk_sym,
-            cfg.clone(),
+            cfg,
             0,
             block_hash(0),
             None,
@@ -1023,8 +1065,7 @@ fn durable_delta_runs_relocate_backing_file_atomic_no_replace() {
     drop(db_reused);
     drop(store);
 
-    let reopened =
-        Database::open(Arc::new(PosixFileStore::open(&dst_path).unwrap()), cfg).unwrap();
+    let reopened = Database::open(Arc::new(PosixFileStore::open(&dst_path).unwrap()), cfg).unwrap();
     assert_eq!(reopened.durable_head().block, b2);
     assert_eq!(reopened.durable_delta_run_count(), 1);
 }

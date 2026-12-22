@@ -607,7 +607,8 @@ pub struct CodeSlab {
 
 /// Visitor callback invoked for each CRC32C- and Keccak-verified `(code_hash, bytecode)` entry
 /// streamed by [`CodeSlab::visit_all`].
-pub type CodeSlabVisitCallback<'a, E> = &'a mut dyn FnMut(H256, &[u8]) -> std::result::Result<(), E>;
+pub type CodeSlabVisitCallback<'a, E> =
+    &'a mut dyn FnMut(H256, &[u8]) -> std::result::Result<(), E>;
 
 impl CodeSlab {
     /// Deterministic compile-time fingerprint of `CodeSlab` & `.cidx` format constants.
@@ -1709,9 +1710,7 @@ impl CodeSlab {
             let len = u32::from_le_bytes(rec_hdr[32..36].try_into().unwrap());
             let stored_crc = u32::from_le_bytes(rec_hdr[36..40].try_into().unwrap());
             let len_usize = len as usize;
-            if len_usize > MAX_BYTECODE_LEN
-                || (RECORD_HEADER_LEN as u64 + len as u64) > remaining
-            {
+            if len_usize > MAX_BYTECODE_LEN || (RECORD_HEADER_LEN as u64 + len as u64) > remaining {
                 return Err(VisitCodeSlabError::Db(DbError::Io(IoError::Injected(
                     format!("code slab corrupt record length {len} at offset {offset}"),
                 ))));

@@ -878,6 +878,9 @@ impl Config {
     }
 }
 
+/// Decoded root slot: `(root, format major, feature bits, raw page)`.
+type DecodedRootSlot = (RootPage, u16, u32, Arc<AlignedPage>);
+
 #[cfg(feature = "soundness-test-hooks")]
 type LidxCaptureHook = Arc<dyn Fn((u64, u64, PageRef, u64, usize, usize)) + Send + Sync>;
 
@@ -2665,21 +2668,15 @@ impl DbInner {
             HashMap::with_hasher(FastBuildHasher);
         let mut wiped_owners: HashSet<AccountHash, FastBuildHasher> =
             HashSet::with_hasher(FastBuildHasher);
-        let mut storage_updates: HashMap<
-            AccountHash,
-            HashMap<CompactAnchorPrefix, Option<(u64, SubtreeSummary)>, FastBuildHasher>,
-            FastBuildHasher,
-        > = HashMap::with_hasher(FastBuildHasher);
+        let mut storage_updates: crate::ring::StorageAnchorsByOwner<SubtreeSummary> =
+            HashMap::with_hasher(FastBuildHasher);
         let mut coloc_state_updates: HashMap<
             CompactAnchorPrefix,
             Option<SubtreeSummary>,
             FastBuildHasher,
         > = HashMap::with_hasher(FastBuildHasher);
-        let mut coloc_storage_updates: HashMap<
-            AccountHash,
-            HashMap<CompactAnchorPrefix, Option<(u64, SubtreeSummary)>, FastBuildHasher>,
-            FastBuildHasher,
-        > = HashMap::with_hasher(FastBuildHasher);
+        let mut coloc_storage_updates: crate::ring::StorageAnchorsByOwner<SubtreeSummary> =
+            HashMap::with_hasher(FastBuildHasher);
         let track_deep = base_cache.deep.is_some();
         let track_coloc = base_cache.deep.as_ref().is_some_and(|d| d.coloc_enabled());
 
@@ -3557,16 +3554,25 @@ impl DbInner {
                 Vec::with_capacity(dirty_page_count + fl_pages.len());
             for batch in &flat_page_batches {
                 for (pid, page) in batch {
-                    writes.push(WritePage { id: *pid, data: page });
+                    writes.push(WritePage {
+                        id: *pid,
+                        data: page,
+                    });
                 }
             }
             for batch in &merkle_page_batches {
                 for (pid, page) in batch {
-                    writes.push(WritePage { id: *pid, data: page });
+                    writes.push(WritePage {
+                        id: *pid,
+                        data: page,
+                    });
                 }
             }
             for (pid, page) in &fl_pages {
-                writes.push(WritePage { id: *pid, data: page });
+                writes.push(WritePage {
+                    id: *pid,
+                    data: page,
+                });
             }
             writes.sort_unstable_by_key(|p| p.id);
             debug_assert!(writes.windows(2).all(|w| w[0].id < w[1].id));
@@ -3875,13 +3881,8 @@ impl DbInner {
                                     }
                                     None => {
                                         if let Some(gen_val) = owner_gen {
-                                            self.row_cache.insert_storage(
-                                                new_gen,
-                                                acct,
-                                                gen_val,
-                                                slot,
-                                                None,
-                                            );
+                                            self.row_cache
+                                                .insert_storage(new_gen, acct, gen_val, slot, None);
                                         }
                                     }
                                 }
@@ -6854,7 +6855,6 @@ fn verify_stitched_fanouts_on_disk(
 }
 
 impl Database {
-
     fn bulk_load_dual_streaming_with_major<I, E>(
         store: Arc<dyn PageStore>,
         config: Config,
@@ -7600,7 +7600,7 @@ impl Database {
         }
 
         let batch = store.read_pages(&[0, 1])?;
-        let mut decoded_slots: [Option<(RootPage, u16, u32, Arc<AlignedPage>)>; 2] = [None, None];
+        let mut decoded_slots: [Option<DecodedRootSlot>; 2] = [None, None];
         for (slot, outcome) in batch.outcomes.into_iter().enumerate() {
             // Propagate slot I/O errors immediately: never fall back to an older generation
             // because the newer root slot suffered a transient/permanent read error.
@@ -7849,8 +7849,7 @@ impl Database {
         ring: &ReorgRing,
         read_only: bool,
     ) -> Result<(Vec<crate::delta_run::DeltaRunEntry>, u64)> {
-        let runs_required =
-            (winner_features & crate::page::ROOT_FEATURE_V6_DELTA_RUNS_ACTIVE) != 0;
+        let runs_required = (winner_features & crate::page::ROOT_FEATURE_V6_DELTA_RUNS_ACTIVE) != 0;
         let Some(db_path) = db_path else {
             if runs_required {
                 return Err(DbError::Io(IoError::Os(std::io::Error::new(
@@ -7919,9 +7918,9 @@ impl Database {
                 let ov_arc = Arc::new(ov);
                 acc = Some(match acc {
                     None => ov_arc,
-                    Some(prev) => Arc::new(crate::ring::merge_durable_overlays_low_ram(
-                        &prev, &ov_arc,
-                    )),
+                    Some(prev) => {
+                        Arc::new(crate::ring::merge_durable_overlays_low_ram(&prev, &ov_arc))
+                    }
                 });
             }
             if expected_parent != manifest.durable_block {
@@ -8033,7 +8032,7 @@ impl Database {
         }
 
         let batch = store.read_pages(&[0, 1])?;
-        let mut decoded_slots: [Option<(RootPage, u16, u32, Arc<AlignedPage>)>; 2] = [None, None];
+        let mut decoded_slots: [Option<DecodedRootSlot>; 2] = [None, None];
         for (slot, outcome) in batch.outcomes.into_iter().enumerate() {
             let page = outcome?;
             match RootPage::decode_with_major_and_features(&page, slot as u64) {
@@ -8564,23 +8563,22 @@ impl Database {
     /// A checkpoint can make the saved generation stale before this call returns.
     /// Loading such a file returns `Ok(None)`. Returns false if no filter is active.
     fn ensure_not_delta_sidecar_destination(&self, path: &Path) -> Result<()> {
-        if let Some(sidecar_base) = self.inner.effective_sidecar_path() {
-            if path == sidecar_base
-                || crate::delta_run::is_delta_sidecar_destination(&sidecar_base, path)
-            {
-                return Err(DbError::Io(IoError::Os(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "destination path targets the backing database or a durable delta-run sidecar file",
-                ))));
-            }
+        if let Some(sidecar_base) = self.inner.effective_sidecar_path()
+            && (path == sidecar_base
+                || crate::delta_run::is_delta_sidecar_destination(&sidecar_base, path))
+        {
+            return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination path targets the backing database or a durable delta-run sidecar file",
+            ))));
         }
-        if let Some(backing) = self.inner.store.current_backing_path() {
-            if path == backing || crate::delta_run::is_delta_sidecar_destination(&backing, path) {
-                return Err(DbError::Io(IoError::Os(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "destination path targets the backing database or a durable delta-run sidecar file",
-                ))));
-            }
+        if let Some(backing) = self.inner.store.current_backing_path()
+            && (path == backing || crate::delta_run::is_delta_sidecar_destination(&backing, path))
+        {
+            return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination path targets the backing database or a durable delta-run sidecar file",
+            ))));
         }
         #[cfg(unix)]
         if let Some(backing_id) = self.inner.store.backing_file_id()
@@ -10125,7 +10123,10 @@ impl Database {
 
     /// Materialize any active durable delta runs while already holding `checkpoint_lock` and
     /// `SyncInFlightGuard`, propagating any taint/error identically to explicit checkpoints.
-    fn materialize_durable_prefix_locked(&self, ckpt: &mut CheckpointState) -> Result<Option<Durable>> {
+    fn materialize_durable_prefix_locked(
+        &self,
+        ckpt: &mut CheckpointState,
+    ) -> Result<Option<Durable>> {
         if ckpt.tainted {
             return Err(DbError::WriterTainted);
         }
@@ -14397,7 +14398,15 @@ impl ReadSnapshot {
     #[allow(clippy::type_complexity)]
     pub fn ring_snapshot_info(
         &self,
-    ) -> (u64, BlockId, PageRef, PageRef, u64, Vec<(BlockId, BlockId)>, usize) {
+    ) -> (
+        u64,
+        BlockId,
+        PageRef,
+        PageRef,
+        u64,
+        Vec<(BlockId, BlockId)>,
+        usize,
+    ) {
         let disk = &self.published.disk;
         let dlen = self.published.durable_prefix_len.min(self.overlay_end);
         let durable_block = if dlen > 0 {
@@ -14475,11 +14484,7 @@ impl ReadSnapshot {
     /// `prefix` in strictly ascending key order at this pinned MVCC snapshot (streaming durable
     /// disk pages merged on the fly with bounded overlay deltas, including overwrites and
     /// deletions, with immediate early-stop on callback error).
-    pub fn visit_accounts_prefix<F>(
-        &self,
-        prefix: NibblePath,
-        mut on_account: F,
-    ) -> Result<()>
+    pub fn visit_accounts_prefix<F>(&self, prefix: NibblePath, mut on_account: F) -> Result<()>
     where
         F: FnMut(AccountHash, AccountState) -> Result<()>,
     {
@@ -14520,11 +14525,8 @@ impl ReadSnapshot {
             self.store.as_ref(),
             |key, val| {
                 let (row, _) = FlatAccountRow::decode_for_format(val, is_v6)?;
-                let disk_acct = AccountHash(
-                    key.path
-                        .prefix_h256()
-                        .expect("64-nibble flat account path"),
-                );
+                let disk_acct =
+                    AccountHash(key.path.prefix_h256().expect("64-nibble flat account path"));
                 while let Some(&(ov_acct, _)) = ov_iter.peek() {
                     if ov_acct < disk_acct {
                         let (k, st_opt) = ov_iter.next().unwrap();
@@ -14535,7 +14537,10 @@ impl ReadSnapshot {
                         break;
                     }
                 }
-                if ov_iter.peek().is_some_and(|&(ov_acct, _)| ov_acct == disk_acct) {
+                if ov_iter
+                    .peek()
+                    .is_some_and(|&(ov_acct, _)| ov_acct == disk_acct)
+                {
                     let (k, st_opt) = ov_iter.next().unwrap();
                     if let Some(st) = st_opt {
                         on_account(k, st)?;
@@ -14600,7 +14605,9 @@ impl ReadSnapshot {
                         continue;
                     }
                     match slot_opt {
-                        Some(sr) if sr.storage_generation == active_gen && sr.value != U256::ZERO => {
+                        Some(sr)
+                            if sr.storage_generation == active_gen && sr.value != U256::ZERO =>
+                        {
                             ov_muts.insert(slot, Some(sr.value));
                         }
                         Some(sr) if sr.storage_generation == active_gen => {
@@ -14676,7 +14683,10 @@ impl ReadSnapshot {
                         break;
                     }
                 }
-                if ov_iter.peek().is_some_and(|&(ov_slot, _)| ov_slot == disk_slot) {
+                if ov_iter
+                    .peek()
+                    .is_some_and(|&(ov_slot, _)| ov_slot == disk_slot)
+                {
                     let (k, val_opt) = ov_iter.next().unwrap();
                     if let Some(v) = val_opt {
                         on_slot(k, v)?;
@@ -14878,7 +14888,7 @@ impl ReadSnapshot {
             V2StateAnchorCache::combine_level3_to_level1(&l3)
         };
         let mut out: [SubtreeSummary; 16] = std::array::from_fn(|_| SubtreeSummary::Empty);
-        for (dst, src) in out.iter_mut().zip(raw.into_iter()) {
+        for (dst, src) in out.iter_mut().zip(raw) {
             *dst = self.materialize_state_summary(src)?;
         }
         Ok(out)
@@ -42432,11 +42442,16 @@ mod pr2_audit_regression_tests {
         let store = Arc::new(crate::PosixFileStore::create_new(&db_path).expect("create store"));
         let (db, _, _) = Database::bulk_load_v6_streaming(
             store,
-            cfg.clone(),
+            cfg,
             0,
             H256::ZERO,
             crate::bulk::BulkConfig::default(),
-            std::iter::empty::<std::result::Result<(AccountHash, AccountState, Vec<(SlotHash, U256)>), crate::bulk::BulkError>>(),
+            std::iter::empty::<
+                std::result::Result<
+                    (AccountHash, AccountState, Vec<(SlotHash, U256)>),
+                    crate::bulk::BulkError,
+                >,
+            >(),
         )
         .expect("create v6");
 
@@ -42512,7 +42527,10 @@ mod pr2_audit_regression_tests {
             .update_v2_anchors_from_delta(base_root, new_fake_root, &empty_delta, None);
         let after = db.inner.v2_anchor_cache.load();
         assert!(
-            after.0.as_ref().is_none_or(|c| c.physical_root != new_fake_root),
+            after
+                .0
+                .as_ref()
+                .is_none_or(|c| c.physical_root != new_fake_root),
             "cache installed mid-checkpoint must never be stamped to new_root with empty D4 updates"
         );
         drop(_branch);
@@ -42522,7 +42540,10 @@ mod pr2_audit_regression_tests {
         let cold_store = Arc::new(crate::PosixFileStore::open(&db_path).expect("reopen store"));
         let cold = Database::open(cold_store, cfg).expect("cold reopen");
         assert_eq!(cold.head_block().state_root, res2.state_root);
-        assert_eq!(cold.verify_inline_merkle_v2().expect("verify"), res2.state_root);
+        assert_eq!(
+            cold.verify_inline_merkle_v2().expect("verify"),
+            res2.state_root
+        );
     }
 
     #[test]

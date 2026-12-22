@@ -2291,17 +2291,14 @@ where
     let cache_enabled = ctx.cache_enabled();
 
     // Preserve 0-I/O cache hit on the live key when the peer leaf is retired.
-    if let Some(LidxLeafProbe::Resolved(v_live)) =
-        ctx.cache.get_with(
-            ctx.ckey(r_live),
-            |page| match KvPageView::from_verified_cached_checked(page, r_live) {
+    if let Some(LidxLeafProbe::Resolved(v_live)) = ctx.cache.get_with(ctx.ckey(r_live), |page| {
+        match KvPageView::from_verified_cached_checked(page, r_live) {
                 Ok(view) => {
                     probe_lidx_leaf_view(&view, r_live, snapshot_gen, key_live, &mut on_live)
                 }
                 Err(_) => LidxLeafProbe::Fallback,
-            },
-        )
-    {
+            }
+    }) {
         pld.dir.record_hit();
         pld.dir.record_fallback();
         let (peer_ref, peer_lvl) = ctx.start_for_key(key_peer);
@@ -13591,8 +13588,8 @@ where
         .map_err(TreeError::Io)
         .map_err(E::from)?;
 
-    let mut stack: Vec<(Vec<(PageRef, u8, Option<DbKey>, Option<DbKey>)>, usize)> =
-        Vec::with_capacity(8);
+    type ChildRange = (PageRef, u8, Option<DbKey>, Option<DbKey>);
+    let mut stack: Vec<(Vec<ChildRange>, usize)> = Vec::with_capacity(8);
 
     if page_kind_fast(&root_page) == Some(PageKind::FanOut) {
         let fview = FanOutPageView::decode(&root_page, Some(physical_root), Some(max_next_id))
@@ -13648,7 +13645,7 @@ where
             stack.pop();
             continue;
         }
-        let (next_ref, exp_lvl, p_lo, p_hi) = children[*cursor].clone();
+        let (next_ref, exp_lvl, p_lo, p_hi) = children[*cursor];
         *cursor += 1;
 
         if exp_lvl == 0 {

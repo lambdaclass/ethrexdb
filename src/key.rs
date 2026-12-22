@@ -1364,7 +1364,7 @@ mod concat_tests {
                 );
             }
         }
-        let full = NibblePath::from_nibbles(&vec![0xau8; MAX_NIBBLES]).unwrap();
+        let full = NibblePath::from_nibbles(&[0xau8; MAX_NIBBLES]).unwrap();
         let one = NibblePath::from_nibbles(&[0x5]).unwrap();
         assert_eq!(
             full.concat(&one),

@@ -2954,8 +2954,7 @@ pub mod drift_guard_core {
         let db_src = sanitize_rust_code(db_src_raw);
         let cs_src = sanitize_rust_code(code_slab_src_raw);
 
-        let acct_body =
-            extract_fn_body(&db_src, "pub fn visit_accounts_prefix<", "src/db.rs")?;
+        let acct_body = extract_fn_body(&db_src, "pub fn visit_accounts_prefix<", "src/db.rs")?;
         check_ordered(
             &acct_body,
             "prefix.len() > 64",
@@ -2968,8 +2967,7 @@ pub mod drift_guard_core {
             "ReadSnapshot::visit_accounts_prefix",
         )?;
 
-        let stor_body =
-            extract_fn_body(&db_src, "pub fn visit_storage_prefix<", "src/db.rs")?;
+        let stor_body = extract_fn_body(&db_src, "pub fn visit_storage_prefix<", "src/db.rs")?;
         check_ordered(
             &stor_body,
             "prefix.len() > 64",

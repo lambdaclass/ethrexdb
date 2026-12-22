@@ -218,10 +218,7 @@ fn v6_prefix_scans_and_anchor_extraction_match_ground_truth_across_durable_overl
         assert_eq!(snap1.state_root(), root1);
 
         // Refresh updated storage roots in expected_accounts.
-        expected_accounts.insert(
-            big_contract,
-            snap1.account(big_contract).unwrap().unwrap(),
-        );
+        expected_accounts.insert(big_contract, snap1.account(big_contract).unwrap().unwrap());
         expected_accounts.insert(
             wiped_contract,
             snap1.account(wiped_contract).unwrap().unwrap(),
@@ -348,20 +345,28 @@ fn v6_prefix_scans_and_anchor_extraction_match_ground_truth_across_durable_overl
             .expect("absent storage scan");
         assert!(absent_slots.is_empty());
         assert_eq!(
-            snap1.storage_root_anchor_v6(del_acct).expect("absent anchor"),
+            snap1
+                .storage_root_anchor_v6(del_acct)
+                .expect("absent anchor"),
             None
         );
 
         // Empty-storage account returns `Some(SubtreeSummary::Empty)`.
         assert_eq!(
-            snap1.storage_root_anchor_v6(mod_acct).expect("empty anchor"),
+            snap1
+                .storage_root_anchor_v6(mod_acct)
+                .expect("empty anchor"),
             Some(SubtreeSummary::Empty)
         );
     }
 
     // Verify prefix length > 64 is rejected cleanly.
     let too_long = NibblePath::from_packed_checked(&[0u8; 33], 65).expect("65 nibbles");
-    assert!(snap0.visit_accounts_prefix(too_long, |_, _| Ok(())).is_err());
+    assert!(
+        snap0
+            .visit_accounts_prefix(too_long, |_, _| Ok(()))
+            .is_err()
+    );
     assert!(
         snap0
             .visit_storage_prefix(big_contract, too_long, |_, _| Ok(()))
@@ -451,7 +456,13 @@ fn code_slab_visit_all_rejects_corrupt_crc_hash_duplicate_and_truncation() {
         f.write_all(&crc_bytes).unwrap();
         f.sync_all().unwrap();
         let mut called = 0u64;
-        assert!(slab.visit_all::<()>(&mut |_, _| { called += 1; Ok(()) }).is_err());
+        assert!(
+            slab.visit_all::<()>(&mut |_, _| {
+                called += 1;
+                Ok(())
+            })
+            .is_err()
+        );
         assert_eq!(called, 0);
     }
 
@@ -468,13 +479,22 @@ fn code_slab_visit_all_rejects_corrupt_crc_hash_duplicate_and_truncation() {
         let mut crc = crc32c::crc32c(&h1.0);
         crc = crc32c::crc32c_append(crc, &4u32.to_le_bytes());
         crc = crc32c::crc32c_append(crc, &forged_payload);
-        let mut f = std::fs::OpenOptions::new().write(true).open(&slab_path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&slab_path)
+            .unwrap();
         f.seek(SeekFrom::Start(64 + 36)).unwrap();
         f.write_all(&crc.to_le_bytes()).unwrap();
         f.write_all(&forged_payload).unwrap();
         f.sync_all().unwrap();
         let mut called = 0u64;
-        assert!(slab.visit_all::<()>(&mut |_, _| { called += 1; Ok(()) }).is_err());
+        assert!(
+            slab.visit_all::<()>(&mut |_, _| {
+                called += 1;
+                Ok(())
+            })
+            .is_err()
+        );
         assert_eq!(called, 0);
     }
 
@@ -490,12 +510,21 @@ fn code_slab_visit_all_rejects_corrupt_crc_hash_duplicate_and_truncation() {
         let raw = std::fs::read(&slab_path).unwrap();
         let rec_size = 40 + 4;
         let rec_b = raw[64 + rec_size..64 + 2 * rec_size].to_vec();
-        let mut f = std::fs::OpenOptions::new().write(true).open(&slab_path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&slab_path)
+            .unwrap();
         f.seek(SeekFrom::Start(64)).unwrap();
         f.write_all(&rec_b).unwrap();
         f.sync_all().unwrap();
         let mut called = 0u64;
-        assert!(slab.visit_all::<()>(&mut |_, _| { called += 1; Ok(()) }).is_err());
+        assert!(
+            slab.visit_all::<()>(&mut |_, _| {
+                called += 1;
+                Ok(())
+            })
+            .is_err()
+        );
         assert_eq!(called, 0);
     }
 
@@ -506,7 +535,10 @@ fn code_slab_visit_all_rejects_corrupt_crc_hash_duplicate_and_truncation() {
         let slab = ethrexdb::CodeSlab::open_or_create(&slab_path, 64 * 1024).expect("open");
         let c1 = vec![0x60, 0x03, 0x00, 0x00];
         slab.put(keccak256(&c1), &c1).expect("put");
-        let f = std::fs::OpenOptions::new().write(true).open(&slab_path).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&slab_path)
+            .unwrap();
         f.set_len(80).unwrap();
         f.sync_all().unwrap();
         assert!(slab.visit_all::<()>(&mut |_, _| Ok(())).is_err());
@@ -591,7 +623,11 @@ fn v6_inline_storage_nested_split_routing_multi_overlay_and_non_v6_guard() {
         .expect("nested root present");
     assert_eq!(
         nested_root.to_root_hash(),
-        snap0.account(nested_contract).unwrap().unwrap().storage_root
+        snap0
+            .account(nested_contract)
+            .unwrap()
+            .unwrap()
+            .storage_root
     );
     assert!(nested_root.try_encode_v4().is_ok());
     let children = nested_root.inline_children().expect("nested root split");
@@ -699,7 +735,11 @@ fn v6_inline_storage_nested_split_routing_multi_overlay_and_non_v6_guard() {
     .expect("create_v4");
     let snap_v4 = db_v4.begin_read(At::Head).expect("snap_v4");
     assert!(snap_v4.state_level3_anchors_v6().is_err());
-    assert!(snap_v4.state_anchor_at_prefix_routed_v6(nibble_prefix(&[0, 0, 0]), false).is_err());
+    assert!(
+        snap_v4
+            .state_anchor_at_prefix_routed_v6(nibble_prefix(&[0, 0, 0]), false)
+            .is_err()
+    );
     assert!(snap_v4.storage_root_anchor_v6(inline_contract).is_err());
     assert!(
         snap_v4
@@ -865,7 +905,10 @@ fn v6_prefix_scans_exhaustive_lengths_and_sflt_lidx_equivalence() {
             storage: vec![
                 (
                     contract_a,
-                    vec![(del_slot_a, None), (ov_slot_a, Some(U256::from_u64(424242)))],
+                    vec![
+                        (del_slot_a, None),
+                        (ov_slot_a, Some(U256::from_u64(424242))),
+                    ],
                 ),
                 (contract_b, b_new_slots),
             ],
@@ -900,7 +943,10 @@ fn v6_prefix_scans_exhaustive_lengths_and_sflt_lidx_equivalence() {
             })
             .expect("visit_accounts_prefix");
             for w in got.windows(2) {
-                assert!(w[0].0 < w[1].0, "{label}: account order violated at len {len}");
+                assert!(
+                    w[0].0 < w[1].0,
+                    "{label}: account order violated at len {len}"
+                );
             }
             let exp: Vec<(AccountHash, AccountState)> = ref_accounts
                 .iter()
@@ -921,7 +967,10 @@ fn v6_prefix_scans_exhaustive_lengths_and_sflt_lidx_equivalence() {
             })
             .expect("visit_storage_prefix");
             for w in got.windows(2) {
-                assert!(w[0].0 < w[1].0, "{label}: storage order violated at len {len}");
+                assert!(
+                    w[0].0 < w[1].0,
+                    "{label}: storage order violated at len {len}"
+                );
             }
             let exp: Vec<(SlotHash, U256)> = b_map_post_wipe
                 .iter()
@@ -934,7 +983,11 @@ fn v6_prefix_scans_exhaustive_lengths_and_sflt_lidx_equivalence() {
         // 2. Old wiped-only slots MUST be absent both in point reads and prefix scans.
         for i in 8..24u64 {
             let old_s = test_slot(&format!("b-slot-{i}"));
-            assert_eq!(snap.storage(contract_b, old_s).unwrap(), None, "{label}: stale slot {i}");
+            assert_eq!(
+                snap.storage(contract_b, old_s).unwrap(),
+                None,
+                "{label}: stale slot {i}"
+            );
         }
         // 3. Missing account yields empty storage scan.
         let mut missing_seen = 0usize;
@@ -943,7 +996,10 @@ fn v6_prefix_scans_exhaustive_lengths_and_sflt_lidx_equivalence() {
             Ok(())
         })
         .unwrap();
-        assert_eq!(missing_seen, 0, "{label}: missing account must emit 0 slots");
+        assert_eq!(
+            missing_seen, 0,
+            "{label}: missing account must emit 0 slots"
+        );
 
         // 4. Early callback error propagation stops immediately.
         let mut visits = 0usize;
@@ -951,7 +1007,10 @@ fn v6_prefix_scans_exhaustive_lengths_and_sflt_lidx_equivalence() {
             visits += 1;
             Err(DbError::Io(IoError::Injected("stop-early".into())))
         });
-        assert!(stop_err.is_err() && visits == 1, "{label}: callback error must abort immediately");
+        assert!(
+            stop_err.is_err() && visits == 1,
+            "{label}: callback error must abort immediately"
+        );
 
         // 5. v6 Merkle anchors reconstruct exact state root.
         let l3 = snap.state_level3_anchors_v6().expect("l3 anchors");
@@ -976,7 +1035,9 @@ fn v6_prefix_scans_exhaustive_lengths_and_sflt_lidx_equivalence() {
     assert!(fstats.is_ribbon);
     assert!(db.save_storage_filter(&sflt_path).expect("save sflt"));
     db.build_leaf_directory().expect("build lidx");
-    let snap2_sflt = db.begin_read(At::BlockHash(h2)).expect("snap2 with sflt+lidx");
+    let snap2_sflt = db
+        .begin_read(At::BlockHash(h2))
+        .expect("snap2 with sflt+lidx");
     check_snapshot_against_ref(&snap2_sflt, "live-sflt-and-lidx");
     drop(snap2_sflt);
     drop(snap2);
@@ -1030,7 +1091,10 @@ fn code_slab_visit_all_concurrent_append_reentrancy_and_stale_cidx() {
     let count1 = slab
         .visit_all(&mut |hash, bytes| -> std::result::Result<(), String> {
             // Reentrant read must succeed without deadlocking.
-            assert_eq!(slab.get(h1).map_err(|e| e.to_string())?.as_deref(), Some(c1.as_slice()));
+            assert_eq!(
+                slab.get(h1).map_err(|e| e.to_string())?.as_deref(),
+                Some(c1.as_slice())
+            );
             if !appended_inside {
                 appended_inside = true;
                 slab.put_batch(&[(h3, c3.as_slice())])
@@ -1053,7 +1117,10 @@ fn code_slab_visit_all_concurrent_append_reentrancy_and_stale_cidx() {
         })
         .expect("visit_all after append");
     assert_eq!(count2, 3);
-    assert_eq!(seen_pass2, vec![(h1, c1.clone()), (h2, c2.clone()), (h3, c3.clone())]);
+    assert_eq!(
+        seen_pass2,
+        vec![(h1, c1.clone()), (h2, c2.clone()), (h3, c3.clone())]
+    );
     drop(slab);
 
     // Overwrite .cidx with the stale valid .cidx from before c3, reopen, and verify recovery + visit_all!
@@ -1066,7 +1133,8 @@ fn code_slab_visit_all_concurrent_append_reentrancy_and_stale_cidx() {
         std::io::Write::write_all(&mut f, &stale_cidx_bytes).expect("write stale cidx");
         f.sync_all().expect("sync stale cidx");
     }
-    let reopened = CodeSlab::open_or_create(&code_path, 1024 * 1024).expect("reopen with stale cidx");
+    let reopened =
+        CodeSlab::open_or_create(&code_path, 1024 * 1024).expect("reopen with stale cidx");
     let mut seen_reopen = Vec::new();
     let count_reopen = reopened
         .visit_all(&mut |hash, bytes| -> std::result::Result<(), String> {
@@ -1135,9 +1203,14 @@ fn v6_merkle_anchors_reopen_cold_cache_and_routed_equivalence() {
 
     let warm_snap = db.begin_read(At::BlockHash(h0)).expect("warm snap");
     let warm_l3 = warm_snap.state_level3_anchors_v6().expect("warm l3");
-    let warm_storage_root = warm_snap.storage_root_anchor_v6(big).expect("warm storage root");
+    let warm_storage_root = warm_snap
+        .storage_root_anchor_v6(big)
+        .expect("warm storage root");
     let warm_routed_state = warm_snap
-        .state_anchor_at_prefix_routed_v6(prefix_from_bucket_index(0x123, DEFAULT_STATE_ANCHOR_DEPTH), false)
+        .state_anchor_at_prefix_routed_v6(
+            prefix_from_bucket_index(0x123, DEFAULT_STATE_ANCHOR_DEPTH),
+            false,
+        )
         .expect("warm routed state");
     assert_eq!(
         combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &warm_l3),
@@ -1151,9 +1224,14 @@ fn v6_merkle_anchors_reopen_cold_cache_and_routed_equivalence() {
     let db_cold = Database::open(store_cold, make_cfg(0)).expect("open cold");
     let cold_snap = db_cold.begin_read(At::BlockHash(h0)).expect("cold snap");
     let cold_l3 = cold_snap.state_level3_anchors_v6().expect("cold l3");
-    let cold_storage_root = cold_snap.storage_root_anchor_v6(big).expect("cold storage root");
+    let cold_storage_root = cold_snap
+        .storage_root_anchor_v6(big)
+        .expect("cold storage root");
     let cold_routed_state = cold_snap
-        .state_anchor_at_prefix_routed_v6(prefix_from_bucket_index(0x123, DEFAULT_STATE_ANCHOR_DEPTH), false)
+        .state_anchor_at_prefix_routed_v6(
+            prefix_from_bucket_index(0x123, DEFAULT_STATE_ANCHOR_DEPTH),
+            false,
+        )
         .expect("cold routed state");
     assert_eq!(cold_l3, warm_l3);
     assert_eq!(cold_storage_root, warm_storage_root);
@@ -1199,7 +1277,11 @@ fn v6_merkle_anchors_reopen_cold_cache_and_routed_equivalence() {
             wiped_storages: Vec::new(),
         })
         .expect("commit b1");
-    verify_l1_eq_l3(&db_cold.begin_read(At::BlockHash(h1)).unwrap(), r1.state_root, "block-1");
+    verify_l1_eq_l3(
+        &db_cold.begin_read(At::BlockHash(h1)).unwrap(),
+        r1.state_root,
+        "block-1",
+    );
 
     // Empty block 2 shares parent state root and level1.
     let h2 = keccak256(b"l1-block-2-empty");
@@ -1214,12 +1296,24 @@ fn v6_merkle_anchors_reopen_cold_cache_and_routed_equivalence() {
         })
         .expect("commit empty b2");
     assert_eq!(r2.state_root, r1.state_root);
-    verify_l1_eq_l3(&db_cold.begin_read(At::BlockHash(h2)).unwrap(), r2.state_root, "block-2-empty");
+    verify_l1_eq_l3(
+        &db_cold.begin_read(At::BlockHash(h2)).unwrap(),
+        r2.state_root,
+        "block-2-empty",
+    );
 
     // Checkpoint through block 1, then roll back block 2 and commit competing block 2b at the same height.
     db_cold.checkpoint_through(h1).expect("checkpoint h1");
-    verify_l1_eq_l3(&db_cold.begin_read(At::BlockHash(h1)).unwrap(), r1.state_root, "block-1-durable");
-    verify_l1_eq_l3(&db_cold.begin_read(At::BlockHash(h2)).unwrap(), r2.state_root, "block-2-after-ckpt");
+    verify_l1_eq_l3(
+        &db_cold.begin_read(At::BlockHash(h1)).unwrap(),
+        r1.state_root,
+        "block-1-durable",
+    );
+    verify_l1_eq_l3(
+        &db_cold.begin_read(At::BlockHash(h2)).unwrap(),
+        r2.state_root,
+        "block-2-after-ckpt",
+    );
 
     db_cold
         .rollback_to_block(BlockId {
@@ -1249,7 +1343,11 @@ fn v6_merkle_anchors_reopen_cold_cache_and_routed_equivalence() {
         })
         .expect("commit competing b2b");
     assert_ne!(r2b.state_root, r2.state_root);
-    verify_l1_eq_l3(&db_cold.begin_read(At::BlockHash(h2b)).unwrap(), r2b.state_root, "block-2b-competing");
+    verify_l1_eq_l3(
+        &db_cold.begin_read(At::BlockHash(h2b)).unwrap(),
+        r2b.state_root,
+        "block-2b-competing",
+    );
 }
 
 #[test]
@@ -1271,7 +1369,10 @@ fn code_slab_bulk_load_error_rolls_back_index_and_offset() {
         Ok::<_, ethrexdb::DbError>((wrong_hash, c2.clone())),
     ]);
     assert!(err.is_err(), "mismatched code hash must abort bulk_load");
-    assert!(slab.get(h1).expect("get h1").is_none(), "rolled-back h1 must not be indexed");
+    assert!(
+        slab.get(h1).expect("get h1").is_none(),
+        "rolled-back h1 must not be indexed"
+    );
     assert_eq!(
         std::fs::metadata(&slab_path).expect("stat slab").len(),
         64,
@@ -1279,8 +1380,13 @@ fn code_slab_bulk_load_error_rolls_back_index_and_offset() {
     );
 
     // Subsequent put_batch must NOT deduplicate h1 and must persist cleanly at the original offset.
-    let added = slab.put_batch(&[(h1, c1.as_slice()), (h2, c2.as_slice())]).expect("put_batch");
-    assert_eq!(added, 2, "h1 must not be skipped as already indexed after failed bulk_load");
+    let added = slab
+        .put_batch(&[(h1, c1.as_slice()), (h2, c2.as_slice())])
+        .expect("put_batch");
+    assert_eq!(
+        added, 2,
+        "h1 must not be skipped as already indexed after failed bulk_load"
+    );
     slab.sync_and_save_index().expect("sync");
 
     let mut visited = Vec::new();
@@ -1290,15 +1396,23 @@ fn code_slab_bulk_load_error_rolls_back_index_and_offset() {
     })
     .expect("visit_all");
     assert_eq!(visited.len(), 2);
-    assert_eq!(slab.get(h1).expect("get h1").as_deref(), Some(c1.as_slice()));
-    assert_eq!(slab.get(h2).expect("get h2").as_deref(), Some(c2.as_slice()));
+    assert_eq!(
+        slab.get(h1).expect("get h1").as_deref(),
+        Some(c1.as_slice())
+    );
+    assert_eq!(
+        slab.get(h2).expect("get h2").as_deref(),
+        Some(c2.as_slice())
+    );
 
     // Interior corruption on record 1 while valid record 2 follows MUST fail recovery instead of
     // silently truncating record 2!
     drop(slab);
     let cidx_path = dir.path().join("bulk_fail.code.cidx");
     let _ = std::fs::remove_file(&cidx_path);
-    let original_len = std::fs::metadata(&slab_path).expect("stat before corrupt").len();
+    let original_len = std::fs::metadata(&slab_path)
+        .expect("stat before corrupt")
+        .len();
     {
         use std::io::{Read, Seek, SeekFrom, Write};
         let mut f = std::fs::OpenOptions::new()
@@ -1320,7 +1434,9 @@ fn code_slab_bulk_load_error_rolls_back_index_and_offset() {
         "interior record corruption with valid trailing records must fail closed instead of truncating"
     );
     assert_eq!(
-        std::fs::metadata(&slab_path).expect("stat after refused recovery").len(),
+        std::fs::metadata(&slab_path)
+            .expect("stat after refused recovery")
+            .len(),
         original_len,
         "refused interior corruption recovery must preserve the file intact"
     );
@@ -1338,14 +1454,19 @@ fn code_slab_bulk_load_error_rolls_back_index_and_offset() {
         // Restore record 1's CRC first, then corrupt only its length field.
         let p = dir.path().join(format!("bad_len_{label}.code"));
         let s = ethrexdb::CodeSlab::open_or_create(&p, 64 * 1024).unwrap();
-        s.put_batch(&[(h1, c1.as_slice()), (h2, c2.as_slice())]).unwrap();
+        s.put_batch(&[(h1, c1.as_slice()), (h2, c2.as_slice())])
+            .unwrap();
         s.sync_and_save_index().unwrap();
         drop(s);
         let _ = std::fs::remove_file(ethrexdb::CodeSlab::index_path_for(&p));
         let len_before = std::fs::metadata(&p).unwrap().len();
         {
             use std::io::{Seek, SeekFrom, Write};
-            let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&p).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&p)
+                .unwrap();
             f.seek(SeekFrom::Start(64 + 32)).unwrap();
             f.write_all(&bad_len.to_le_bytes()).unwrap();
             f.sync_all().unwrap();
@@ -1374,7 +1495,11 @@ fn code_slab_bulk_load_error_rolls_back_index_and_offset() {
         let _ = std::fs::remove_file(ethrexdb::CodeSlab::index_path_for(&p));
         {
             use std::io::{Read, Seek, SeekFrom, Write};
-            let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&p).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&p)
+                .unwrap();
             let mut crc_bytes = [0u8; 4];
             f.seek(SeekFrom::Start(64 + 36)).unwrap();
             f.read_exact(&mut crc_bytes).unwrap();
@@ -1478,7 +1603,9 @@ fn visit_accounts_and_storage_prefix_stream_early_stop() {
         0,
         H256::ZERO,
         BulkConfig::default(),
-        std::iter::empty::<std::result::Result<(AccountHash, AccountState, Vec<(SlotHash, U256)>), BulkError>>(),
+        std::iter::empty::<
+            std::result::Result<(AccountHash, AccountState, Vec<(SlotHash, U256)>), BulkError>,
+        >(),
     )
     .expect("create v6");
     let empty_code_hash = keccak256(&[]);
@@ -1545,7 +1672,10 @@ fn visit_accounts_and_storage_prefix_stream_early_stop() {
                 code_hash: empty_code_hash,
             }),
         )],
-        storage: vec![(target_acct, vec![(SlotHash(H256([0x00; 32])), Some(U256::from_u64(888)))])],
+        storage: vec![(
+            target_acct,
+            vec![(SlotHash(H256([0x00; 32])), Some(U256::from_u64(888)))],
+        )],
         wiped_storages: Vec::new(),
     })
     .expect("commit b2");
@@ -1557,7 +1687,9 @@ fn visit_accounts_and_storage_prefix_stream_early_stop() {
     let res = snap.visit_accounts_prefix(empty_prefix, |_a, _st| {
         seen_accts += 1;
         if seen_accts == 2 {
-            return Err(ethrexdb::DbError::Io(ethrexdb::IoError::Injected("stop".to_string())));
+            return Err(ethrexdb::DbError::Io(ethrexdb::IoError::Injected(
+                "stop".to_string(),
+            )));
         }
         Ok(())
     });
@@ -1569,7 +1701,9 @@ fn visit_accounts_and_storage_prefix_stream_early_stop() {
     let res = snap.visit_storage_prefix(target_acct, empty_prefix, |_s, _v| {
         seen_slots += 1;
         if seen_slots == 3 {
-            return Err(ethrexdb::DbError::Io(ethrexdb::IoError::Injected("stop".to_string())));
+            return Err(ethrexdb::DbError::Io(ethrexdb::IoError::Injected(
+                "stop".to_string(),
+            )));
         }
         Ok(())
     });

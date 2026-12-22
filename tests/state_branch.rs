@@ -1017,11 +1017,13 @@ fn state_branch_cursor_and_parallel_executor_match_immutable_and_canonical_bit_f
         .map(|i| (AccountHash(keccak256(&i.to_be_bytes())), None))
         .collect();
     let contract_h = AccountHash(keccak256(b"cursor-contract"));
-    let steps: Vec<(
+    type StorageUpdates = Vec<(AccountHash, Vec<(ethrexdb::SlotHash, Option<U256>)>)>;
+    type Step = (
         Vec<(AccountHash, Option<AccountState>)>,
-        Vec<(AccountHash, Vec<(ethrexdb::SlotHash, Option<U256>)>)>,
+        StorageUpdates,
         Vec<AccountHash>,
-    )> = vec![
+    );
+    let steps: Vec<Step> = vec![
         (wide_create, Vec::new(), Vec::new()),
         (
             vec![(

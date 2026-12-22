@@ -23,6 +23,12 @@
 //!    exact double-buffered root-slot parity `[None, Some(1)]` (`src/db.rs`, `src/alloc.rs`)**.
 //! 9. **S9 — `open_read_only` shared-lock (`LOCK_SH`) / exclusive-writer (`LOCK_EX`) + `StoreLease`
 //!    handoff across `ReadSnapshot` lifetimes (`src/db.rs`, `src/io/posix.rs`)**.
+//! 10. **S9 — `PreparedProofsV2` lazily encoded branch nodes (`OnceLock`) and snapshot pin across a
+//!     checkpoint that rebases the ring and recycles pages (`src/db/proofs.rs`,
+//!     `src/merkle_v2.rs`)**.
+//! 11. **S9 — `CodeSlab::bulk_load` publication after sync and in all index shards at once, with a
+//!     concurrent reader, a source that reads the slab and a competing `put`
+//!     (`src/code_slab.rs`)**.
 
 use loom::sync::atomic::{AtomicU64, Ordering};
 use loom::sync::{Arc, Mutex};
@@ -2540,4 +2546,427 @@ fn loom_s9_read_only_shared_lock_and_store_lease_handoff() {
         duplicate_lease_rejected.get() > 0,
         "positive witness: StoreLease must reject duplicate owner while ReadSnapshot holds lease"
     );
+}
+
+/// S9 Proof 7 (`src/db/proofs.rs`, `UpperStateTrie::branch_rlps` in `src/merkle_v2.rs`):
+///
+/// Default CI bound: `preemption_bound = Some(3)` (override via `LOOM_MAX_PREEMPTIONS`).
+///
+/// Models one `PreparedProofsV2` of generation 1 shared by two provers while a checkpointer
+/// publishes generation 2 and recycles generation 1's page once nothing pins it:
+/// - each prover takes the shared upper branch node from a `OnceLock`-style cell, encoding it on
+///   first use, then reads its leaf page from "disk",
+/// - the branch payload is written and read with `Relaxed`, so only the cell's `Release` /
+///   `Acquire` pair makes it visible,
+/// - dropping the last clone of the prepared proofs releases the generation's pin.
+///
+/// Proves across all interleavings:
+/// 1. The node is encoded exactly once and never observed half written.
+/// 2. A prover never reads a recycled page, whether or not generation 2 is already published.
+/// 3. The page is recycled in some interleavings and kept back by the pin in others.
+#[test]
+fn loom_s9_prepared_proofs_lazy_nodes_and_snapshot_pin_across_checkpoint() {
+    use loom::sync::atomic::AtomicUsize;
+
+    const ANCHOR: u64 = 7;
+    const LEAF: u64 = 11;
+    const RECYCLED: u64 = 99;
+
+    /// `OnceLock` over a two-word payload.
+    struct LazyNode {
+        ready: AtomicUsize,
+        init: Mutex<()>,
+        words: [AtomicU64; 2],
+        encodings: AtomicUsize,
+    }
+
+    impl LazyNode {
+        fn get_or_init(&self, anchor: u64) -> [u64; 2] {
+            if self.ready.load(Ordering::Acquire) == 0 {
+                let _guard = self.init.lock().unwrap();
+                if self.ready.load(Ordering::Acquire) == 0 {
+                    self.encodings.fetch_add(1, Ordering::Relaxed);
+                    self.words[0].store(anchor, Ordering::Relaxed);
+                    self.words[1].store(anchor * 2, Ordering::Relaxed);
+                    self.ready.store(1, Ordering::Release);
+                }
+            }
+            [
+                self.words[0].load(Ordering::Relaxed),
+                self.words[1].load(Ordering::Relaxed),
+            ]
+        }
+    }
+
+    /// The pin a `ReadSnapshot` holds on its `DiskVersion`.
+    struct VersionPin(Arc<AtomicUsize>);
+
+    impl Drop for VersionPin {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    struct Prepared {
+        anchor: u64,
+        node: LazyNode,
+        page: usize,
+        _pin: VersionPin,
+    }
+
+    let recycled = Witness::new();
+    let held_back = Witness::new();
+    let proved_after_publish = Witness::new();
+
+    let builder = s9_loom_builder(Some(3));
+    {
+        let (recycled, held_back) = (recycled.clone(), held_back.clone());
+        let proved_after_publish = proved_after_publish.clone();
+        builder.check(move || {
+            let pages = Arc::new([AtomicU64::new(LEAF), AtomicU64::new(0)]);
+            // `(generation, page)` of the published version, and the pins on generation 1.
+            let published = Arc::new(Mutex::new((1u64, 0usize)));
+            let gen1_pins = Arc::new(AtomicUsize::new(1));
+
+            let page = published.lock().unwrap().1;
+            let prepared = Arc::new(Prepared {
+                anchor: ANCHOR,
+                node: LazyNode {
+                    ready: AtomicUsize::new(0),
+                    init: Mutex::new(()),
+                    words: [AtomicU64::new(0), AtomicU64::new(0)],
+                    encodings: AtomicUsize::new(0),
+                },
+                page,
+                _pin: VersionPin(gen1_pins.clone()),
+            });
+
+            let provers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (prepared, pages) = (prepared.clone(), pages.clone());
+                    let published = published.clone();
+                    let proved_after_publish = proved_after_publish.clone();
+                    thread::spawn(move || {
+                        let node = prepared.node.get_or_init(prepared.anchor);
+                        assert_eq!(node, [ANCHOR, ANCHOR * 2], "torn or foreign branch node");
+                        if published.lock().unwrap().0 == 2 {
+                            proved_after_publish.inc();
+                        }
+                        let leaf = pages[prepared.page].load(Ordering::Acquire);
+                        assert_eq!(leaf, LEAF, "proof read a recycled page");
+                        assert_eq!(prepared.node.encodings.load(Ordering::Relaxed), 1);
+                    })
+                })
+                .collect();
+            drop(prepared);
+
+            let checkpointer = {
+                let (pages, published) = (pages.clone(), published.clone());
+                let gen1_pins = gen1_pins.clone();
+                let (recycled, held_back) = (recycled.clone(), held_back.clone());
+                thread::spawn(move || {
+                    pages[1].store(LEAF + 1, Ordering::Release);
+                    *published.lock().unwrap() = (2, 1);
+                    // No new pin on generation 1 can appear once it is no longer published.
+                    if gen1_pins.load(Ordering::Acquire) == 0 {
+                        pages[0].store(RECYCLED, Ordering::Release);
+                        recycled.inc();
+                    } else {
+                        held_back.inc();
+                    }
+                })
+            };
+            for prover in provers {
+                prover.join().unwrap();
+            }
+            checkpointer.join().unwrap();
+            assert_eq!(gen1_pins.load(Ordering::Acquire), 0, "leaked snapshot pin");
+        });
+    }
+    assert!(
+        recycled.get() > 0,
+        "the page must be recycled once unpinned"
+    );
+    assert!(held_back.get() > 0, "the pin must hold the page back");
+    assert!(
+        proved_after_publish.get() > 0,
+        "a prover must run after generation 2 is published"
+    );
+}
+
+/// How the modelled `bulk_load` ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadEnd {
+    Commits,
+    SyncFails,
+    /// Planted bug: records are indexed as they are written, before the sync.
+    PublishesEarly,
+    /// Planted bug: synced records are indexed one shard at a time, each lock released before the
+    /// next is taken.
+    PublishesShardByShard,
+}
+
+/// How the modelled reader looks up the two records of a load, which sit in different shards.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadReader {
+    /// One after the other, as separate `CodeSlab::get` calls.
+    Gets([usize; 2]),
+    /// Under both shard locks at once, as `CodeSlab::index_read_guards` does.
+    BothShards,
+}
+
+/// S9 Proof 8 (`CodeSlab::bulk_load`, `put` and `get` in `src/code_slab.rs`):
+///
+/// Default CI bound: `preemption_bound = Some(3)` (override via `LOOM_MAX_PREEMPTIONS`).
+///
+/// The loader holds the writer lock throughout, looks each record up under a shard's read lock,
+/// writes and syncs both records and only then indexes them, under the write locks of both their
+/// shards. Its source reads the slab from inside the load. Meanwhile one thread reads and another
+/// appends a record of its own.
+///
+/// Record bytes and the synced length are written with `Relaxed`, so a reader sees them only
+/// through the shard lock that published their offset.
+///
+/// Visibility is all or nothing: a reader holding both shards finds both records or neither, and
+/// one that finds either record finds the other afterwards.
+fn run_bulk_load_model(end: LoadEnd, reads: LoadReader) {
+    use loom::sync::RwLock;
+
+    const OLD: usize = 0;
+    let bytes_of = |code: usize| 100 + code as u64;
+
+    struct Writer {
+        write_offset: usize,
+        tainted: bool,
+    }
+
+    struct Slab {
+        writer: Mutex<Writer>,
+        /// Shard `i` maps code `i` to its record's offset.
+        index: [RwLock<Option<usize>>; 4],
+        records: [AtomicU64; 4],
+        synced_len: AtomicU64,
+    }
+
+    impl Slab {
+        /// `CodeSlab::get`: shard read lock, then the file, never the writer lock.
+        fn get(&self, code: usize) -> Option<(usize, u64)> {
+            let offset = (*self.index[code].read().unwrap())?;
+            Some((offset, self.records[offset].load(Ordering::Relaxed)))
+        }
+    }
+
+    let read_during_load = Witness::new();
+    let saw_loaded = Witness::new();
+    let saw_nothing = Witness::new();
+    let put_before = Witness::new();
+    let put_after = Witness::new();
+    let put_refused = Witness::new();
+
+    let builder = s9_loom_builder(Some(3));
+    {
+        let read_during_load = read_during_load.clone();
+        let (saw_loaded, saw_nothing) = (saw_loaded.clone(), saw_nothing.clone());
+        let (put_before, put_after) = (put_before.clone(), put_after.clone());
+        let put_refused = put_refused.clone();
+        builder.check(move || {
+            let slab = Arc::new(Slab {
+                writer: Mutex::new(Writer {
+                    write_offset: 1,
+                    tainted: false,
+                }),
+                index: [
+                    RwLock::new(Some(0)),
+                    RwLock::new(None),
+                    RwLock::new(None),
+                    RwLock::new(None),
+                ],
+                records: [
+                    AtomicU64::new(bytes_of(OLD)),
+                    AtomicU64::new(0),
+                    AtomicU64::new(0),
+                    AtomicU64::new(0),
+                ],
+                synced_len: AtomicU64::new(1),
+            });
+
+            let loader = {
+                let slab = slab.clone();
+                let read_during_load = read_during_load.clone();
+                thread::spawn(move || {
+                    let mut ws = slab.writer.lock().unwrap();
+                    let start = ws.write_offset;
+                    let mut staged = Vec::new();
+                    for code in [1usize, 2] {
+                        // The source reads the slab it is loading into.
+                        assert_eq!(slab.get(OLD), Some((0, bytes_of(OLD))));
+                        read_during_load.inc();
+                        assert!(slab.index[code].read().unwrap().is_none());
+                        let offset = start + staged.len();
+                        slab.records[offset].store(bytes_of(code), Ordering::Relaxed);
+                        if end == LoadEnd::PublishesEarly {
+                            *slab.index[code].write().unwrap() = Some(offset);
+                        }
+                        staged.push((code, offset));
+                    }
+                    if end == LoadEnd::SyncFails {
+                        for &(_, offset) in &staged {
+                            slab.records[offset].store(0, Ordering::Relaxed);
+                        }
+                        ws.tainted = true;
+                        return;
+                    }
+                    ws.write_offset = start + staged.len();
+                    slab.synced_len
+                        .store(ws.write_offset as u64, Ordering::Relaxed);
+                    if end == LoadEnd::PublishesShardByShard {
+                        for (code, offset) in staged {
+                            *slab.index[code].write().unwrap() = Some(offset);
+                        }
+                        return;
+                    }
+                    // `index_write_guards`: every touched shard, in ascending order.
+                    let mut guards: Vec<_> = staged
+                        .iter()
+                        .map(|&(code, _)| slab.index[code].write().unwrap())
+                        .collect();
+                    for (guard, (_, offset)) in guards.iter_mut().zip(staged) {
+                        **guard = Some(offset);
+                    }
+                    // The first shard is released first, like the elements of an array.
+                    guards.into_iter().for_each(drop);
+                })
+            };
+
+            let reader = {
+                let slab = slab.clone();
+                let saw_loaded = saw_loaded.clone();
+                let saw_nothing = saw_nothing.clone();
+                thread::spawn(move || {
+                    let check = |code: usize, found: Option<(usize, u64)>| {
+                        let Some((offset, bytes)) = found else {
+                            return false;
+                        };
+                        assert_eq!(bytes, bytes_of(code), "read a record before its bytes");
+                        assert!(
+                            (offset as u64) < slab.synced_len.load(Ordering::Relaxed),
+                            "read a record before it was synced"
+                        );
+                        true
+                    };
+                    let [first, second] = match reads {
+                        LoadReader::Gets(codes) => codes.map(|code| check(code, slab.get(code))),
+                        LoadReader::BothShards => {
+                            let guards = [1usize, 2].map(|code| slab.index[code].read().unwrap());
+                            let found = [1usize, 2].map(|code| {
+                                let offset = *guards[code - 1];
+                                offset.map(|o| (o, slab.records[o].load(Ordering::Relaxed)))
+                            });
+                            assert_eq!(
+                                found[0].is_some(),
+                                found[1].is_some(),
+                                "a load is visible in part"
+                            );
+                            [check(1, found[0]), check(2, found[1])]
+                        }
+                    };
+                    assert!(!first || second, "a load is visible in part");
+                    if first {
+                        saw_loaded.inc();
+                    } else {
+                        saw_nothing.inc();
+                    }
+                    assert!(check(OLD, slab.get(OLD)), "a stored record disappeared");
+                })
+            };
+
+            let putter = {
+                let slab = slab.clone();
+                let (put_before, put_after) = (put_before.clone(), put_after.clone());
+                let put_refused = put_refused.clone();
+                thread::spawn(move || {
+                    let mut ws = slab.writer.lock().unwrap();
+                    if ws.tainted {
+                        put_refused.inc();
+                        return;
+                    }
+                    let offset = ws.write_offset;
+                    assert!(offset == 1 || offset == 3, "append inside a running load");
+                    if offset == 1 {
+                        put_before.inc();
+                    } else {
+                        put_after.inc();
+                    }
+                    slab.records[offset].store(bytes_of(3), Ordering::Relaxed);
+                    ws.write_offset = offset + 1;
+                    *slab.index[3].write().unwrap() = Some(offset);
+                })
+            };
+
+            loader.join().unwrap();
+            reader.join().unwrap();
+            putter.join().unwrap();
+
+            let loaded = [slab.get(1), slab.get(2)];
+            if end == LoadEnd::SyncFails {
+                assert_eq!(loaded, [None, None], "a failed load indexes nothing");
+            } else {
+                let offsets: Vec<usize> = (0..4).map(|c| slab.get(c).unwrap().0).collect();
+                let mut distinct = offsets.clone();
+                distinct.sort_unstable();
+                assert_eq!(distinct, [0, 1, 2, 3], "records overlap: {offsets:?}");
+                for code in 0..4 {
+                    assert_eq!(slab.get(code).unwrap().1, bytes_of(code));
+                }
+            }
+        });
+    }
+    assert!(read_during_load.get() > 0);
+    assert!(put_before.get() > 0, "a put must win the writer lock first");
+    assert!(saw_nothing.get() > 0, "a reader must run before the load");
+    if end == LoadEnd::SyncFails {
+        assert_eq!(saw_loaded.get(), 0);
+        assert!(
+            put_refused.get() > 0,
+            "a put after the failed sync is refused"
+        );
+    } else {
+        assert!(saw_loaded.get() > 0, "a reader must see loaded records");
+        assert!(put_after.get() > 0, "a put must follow the load");
+    }
+}
+
+#[test]
+fn loom_s9_code_slab_bulk_load_publishes_synced_records_at_once() {
+    run_bulk_load_model(LoadEnd::Commits, LoadReader::BothShards);
+}
+
+#[test]
+fn loom_s9_code_slab_bulk_load_is_whole_for_readers_in_either_order() {
+    for codes in [[1, 2], [2, 1]] {
+        run_bulk_load_model(LoadEnd::Commits, LoadReader::Gets(codes));
+    }
+}
+
+#[test]
+fn loom_s9_code_slab_bulk_load_with_a_failed_sync_publishes_nothing() {
+    run_bulk_load_model(LoadEnd::SyncFails, LoadReader::BothShards);
+}
+
+#[test]
+#[should_panic(expected = "read a record before")]
+fn loom_s9_code_slab_model_catches_early_publication() {
+    run_bulk_load_model(LoadEnd::PublishesEarly, LoadReader::Gets([2, 1]));
+}
+
+#[test]
+#[should_panic(expected = "a load is visible in part")]
+fn loom_s9_code_slab_model_catches_shard_by_shard_publication_across_both_shards() {
+    run_bulk_load_model(LoadEnd::PublishesShardByShard, LoadReader::BothShards);
+}
+
+#[test]
+#[should_panic(expected = "a load is visible in part")]
+fn loom_s9_code_slab_model_catches_shard_by_shard_publication_across_gets() {
+    run_bulk_load_model(LoadEnd::PublishesShardByShard, LoadReader::Gets([1, 2]));
 }

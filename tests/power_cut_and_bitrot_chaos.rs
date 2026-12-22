@@ -2432,6 +2432,93 @@ fn s10_bitrot_format_v6_internal_branch_leaf_merkle_and_freelist_pages() {
     );
 }
 
+/// Power cuts around a failed `CodeSlab` bulk load and the short append that follows it.
+///
+/// Rollback cuts the failed load off the data file and syncs that cut, so the file as it stands
+/// after rollback is what a power cut can at worst return to. Every image between it and the
+/// finished append must open with all synced bytecode. The control image shows what the sync
+/// rules out: the cut undone under the new append leaves intact records of the failed load
+/// behind a torn one, which recovery refuses.
+#[test]
+fn s8_code_slab_failed_bulk_load_then_short_append_power_cuts() {
+    let small = |i: u8| {
+        let bytes = vec![i; 200 + i as usize];
+        (keccak256(&bytes), bytes)
+    };
+    let big = |i: u8| {
+        let bytes = vec![i; 700 * 1024];
+        (keccak256(&bytes), bytes)
+    };
+    let (synced, appended) = (small(1), small(2));
+
+    for source_panics in [false, true] {
+        let dir = tempdir().expect("tempdir");
+        let code_path = dir.path().join("ethrexdb.code");
+        let slab = CodeSlab::open_or_create(&code_path, 0).expect("create");
+        slab.put(synced.0, &synced.1).expect("put");
+        slab.sync_and_save_index().expect("sync");
+        let cidx = std::fs::read(slab.index_path()).expect("read .cidx");
+        let clean = std::fs::read(&code_path).expect("read data");
+
+        let mut failed_load_image = Vec::new();
+        let items = (3..6u8).map(|i| Ok(big(i))).chain(std::iter::from_fn(|| {
+            // What reached the file before the source failed.
+            failed_load_image = std::fs::read(&code_path).expect("read data mid-load");
+            if source_panics {
+                panic!("bytecode source failed");
+            }
+            Some(Err(ethrexdb::DbError::StateUnavailable))
+        }));
+        let load = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slab.bulk_load(items)));
+        assert!(!matches!(load, Ok(Ok(_))), "the load must fail");
+        assert!(failed_load_image.len() > clean.len() + 1024 * 1024);
+        let durable = std::fs::read(&code_path).expect("read data after rollback");
+        assert_eq!(durable, clean, "rollback restores the synced file");
+
+        slab.put(appended.0, &appended.1).expect("short append");
+        let finished = std::fs::read(&code_path).expect("read data after append");
+        drop(slab);
+
+        let open_image = |image: &[u8]| {
+            let sub = tempdir().expect("image dir");
+            let path = sub.path().join("ethrexdb.code");
+            std::fs::write(&path, image).unwrap();
+            std::fs::write(CodeSlab::index_path_for(&path), &cidx).unwrap();
+            CodeSlab::open_or_create(&path, 0).map(|slab| (sub, slab))
+        };
+        // Every cut through the 40-byte record header, then a sample of the payload.
+        let payload_at = durable.len() + 40;
+        let cuts = (durable.len()..payload_at)
+            .chain((payload_at..finished.len()).step_by(16))
+            .chain([finished.len() - 1, finished.len()]);
+        for len in cuts {
+            // The length can reach the disk before the bytes do.
+            let mut unwritten = finished[..len].to_vec();
+            unwritten[durable.len()..].fill(0);
+            for (kind, image) in [("torn", &finished[..len]), ("zeroed", &unwritten[..])] {
+                let (_sub, slab) = open_image(image).unwrap_or_else(|e| {
+                    panic!("panic={source_panics} {kind} append of {len} bytes: {e}")
+                });
+                assert_eq!(
+                    slab.get(synced.0).expect("synced code").as_deref(),
+                    Some(synced.1.as_slice())
+                );
+                let complete = kind == "torn" && len == finished.len();
+                assert_eq!(slab.contains(appended.0), complete, "{kind} at {len}");
+                slab.scrub_all().expect("scrub");
+            }
+        }
+
+        let mut cut_undone = failed_load_image.clone();
+        let torn_at = finished.len() - 1;
+        cut_undone[durable.len()..torn_at].copy_from_slice(&finished[durable.len()..torn_at]);
+        assert!(
+            open_image(&cut_undone).is_err(),
+            "without the synced cut this image could follow the append"
+        );
+    }
+}
+
 #[test]
 fn s10_bitrot_codeslab_cidx_and_interior_recovery_safety() {
     let dir = tempdir().expect("tempdir");

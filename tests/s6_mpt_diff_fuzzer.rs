@@ -43,16 +43,20 @@
 //!    `StorageAnchorLoc` layouts (`Inline`, `CoLocated`, `MerkleTree`), all 4 exclusion reasons
 //!    (`EmptyRoot`, `BranchEmptySlot`, `ExtensionDivergence`, `LeafKeyMismatch`), deleted live
 //!    slots under surviving owners, deleted & resurrected accounts, and `>= 1,000` non-empty-root
-//!    independently verified proofs.
+//!    independently verified proofs. Every proof of tests 2, 3 and 5 must also come out byte for
+//!    byte from a fresh `PreparedProofsV2`, singly and in batches with repeated slots, and get the
+//!    same answer from the production `verify_mpt_proof`.
+//! 6. `PreparedProofsV2` kept across later commits, reorgs that orphan its block, background
+//!    checkpoints, compaction and cache clears, still proving its own state to the oracle.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ethrexdb::key::KeyTag;
 use ethrexdb::{
-    AccountHash, AccountState, At, BlockId, BranchLimits, Config, Database, EMPTY_KECCAK_HASH,
-    EMPTY_TRIE_HASH, FlatBlockUpdate, H256, PosixFileStore, ReadSnapshot, SlotHash,
-    StorageAnchorLoc, U256,
+    AccountHash, AccountProofV2, AccountState, At, BlockId, BranchLimits, Config, Database,
+    EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, FlatBlockUpdate, H256, NibblePath, PosixFileStore,
+    PreparedProofsV2, ReadSnapshot, SlotHash, StorageAnchorLoc, U256, verify_mpt_proof,
 };
 use tiny_keccak::{Hasher, Keccak};
 
@@ -1398,6 +1402,72 @@ fn assert_get_proof_v6_verified_by_oracle(
         "[{ctx}] snap.state_root() != oracle.state_root()"
     );
     let proof = snap.get_proof_v6(acct, slots).expect("get_proof_v6");
+    let prepared = snap.prepare_proofs_v2().expect("prepare_proofs_v2");
+    assert_prepared_matches(&prepared, &proof, slots, ctx);
+    assert_proof_verified_by_oracle(&proof, oracle, acct, slots, ctx)
+}
+
+/// `prepared` returns `proof` byte for byte for the same request, alone and in a batch, and for
+/// the same slots reversed and repeated.
+fn assert_prepared_matches(
+    prepared: &PreparedProofsV2,
+    proof: &AccountProofV2,
+    slots: &[SlotHash],
+    ctx: &str,
+) {
+    let acct = proof.account;
+    assert_eq!(
+        &prepared.prove_account(acct, slots).expect("prove_account"),
+        proof,
+        "[{ctx}] prove_account differs from get_proof_v6"
+    );
+    let order: Vec<usize> = (0..slots.len()).rev().chain(0..slots.len()).collect();
+    let repeated: Vec<SlotHash> = order.iter().map(|&i| slots[i]).collect();
+    let batch = prepared
+        .prove_many(&[(acct, &repeated), (acct, &[]), (acct, slots)])
+        .expect("prove_many");
+    assert_eq!(batch.len(), 3);
+    assert_eq!(&batch[2], proof, "[{ctx}] prove_many differs");
+    assert!(batch[1].storage_proofs.is_empty());
+    for with_repeats in &batch[..2] {
+        assert_eq!(with_repeats.account_proof, proof.account_proof, "[{ctx}]");
+        assert_eq!(with_repeats.state, proof.state, "[{ctx}]");
+    }
+    assert_eq!(batch[0].storage_proofs.len(), order.len());
+    for (got, &i) in batch[0].storage_proofs.iter().zip(&order) {
+        assert_eq!(*got, proof.storage_proofs[i], "[{ctx}] repeated slot {i}");
+    }
+}
+
+/// The production verifier reaches the same answer as the standalone one.
+fn assert_production_verifier_agrees(
+    root: H256,
+    key: H256,
+    proof: &[Vec<u8>],
+    outcome: &ProofOutcome,
+    ctx: &str,
+) {
+    let expected = match outcome {
+        ProofOutcome::Included(rlp) => Some(rlp.clone()),
+        ProofOutcome::Excluded(_) => None,
+    };
+    assert_eq!(
+        verify_mpt_proof(root, &NibblePath::from_h256(&key), proof),
+        Ok(expected),
+        "[{ctx}] verify_mpt_proof disagrees for {key:?}"
+    );
+}
+
+/// Verify `proof` of `(acct, slots)` against the state in `oracle`, sharing no trie code with
+/// the prover.
+fn assert_proof_verified_by_oracle(
+    proof: &AccountProofV2,
+    oracle: &YpWorldState,
+    acct: AccountHash,
+    slots: &[SlotHash],
+    ctx: &str,
+) -> (ProofOutcome, Vec<(SlotHash, ProofOutcome)>) {
+    let expected_state_root = oracle.state_root();
 
     // 1. Independently verify account inclusion / non-inclusion proof against `expected_state_root`.
     let acct_outcome =
@@ -1405,6 +1475,13 @@ fn assert_get_proof_v6_verified_by_oracle(
             .unwrap_or_else(|e| {
                 panic!("[{ctx}] account proof verification failed for {acct:?}: {e}")
             });
+    assert_production_verifier_agrees(
+        expected_state_root,
+        acct.0,
+        &proof.account_proof,
+        &acct_outcome,
+        ctx,
+    );
 
     let expected_acct = oracle.accounts.get(&acct.0.0);
     match expected_acct {
@@ -1456,6 +1533,13 @@ fn assert_get_proof_v6_verified_by_oracle(
                         "[{ctx}] storage proof verification failed for ({acct:?}, {slot:?}): {e}"
                     )
                 });
+        assert_production_verifier_agrees(
+            expected_storage_root,
+            slot.0,
+            &sp.proof,
+            &slot_outcome,
+            ctx,
+        );
         let exp_val_be = expected_acct.and_then(|a| a.storage.get(&slot.0.0).copied());
         match exp_val_be {
             Some(v_be) => {
@@ -4275,5 +4359,163 @@ fn s6_diff_fuzz_get_proof_v6_inclusion_and_exclusion_matrix() {
 
     drop(child_branch);
     drop(base_branch);
+    db.shutdown().unwrap();
+}
+
+// ============================================================================
+// Test 6: `PreparedProofsV2` Kept While The Database Moves On
+// ============================================================================
+
+#[test]
+fn s6_diff_fuzz_prepared_proofs_outlive_commits_reorgs_checkpoints_and_compaction() {
+    /// Proofs prepared at some height and the oracle's copy of that state.
+    struct Kept {
+        block: BlockId,
+        prepared: PreparedProofsV2,
+        oracle: YpWorldState,
+    }
+
+    let mut rng = SplitMix64::new(0x56_4EE9_7001);
+    let accounts_pool = build_adversarial_accounts(&mut rng);
+    let slots_pool = build_adversarial_slots(&mut rng);
+    let universe = FuzzUniverse {
+        accounts: &accounts_pool,
+        slots: &slots_pool,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = PosixFileStore::create_new(dir.path().join("s6_prepared.dat")).unwrap();
+    let cfg = Config {
+        cache_bytes: 4 * 1024 * 1024,
+        checkpoint_lag: Some(3),
+        auto_checkpoint: true,
+        async_checkpoint: true,
+        ..Config::default()
+    };
+    let genesis = BlockId {
+        number: 0,
+        hash: H256([0x9E; 32]),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let db = Database::create_v6(Arc::new(store), cfg, genesis).unwrap();
+    let mut history: Vec<(BlockId, YpWorldState)> = vec![(genesis, YpWorldState::default())];
+    let mut kept: Vec<Kept> = Vec::new();
+    // Accounts that fill neighbouring pages. Many are deleted later, so compaction has work.
+    let filler: Vec<AccountHash> = (0..500)
+        .map(|_| {
+            let mut h = rng.next_bytes32();
+            h[0] = 0xC7;
+            AccountHash(H256(h))
+        })
+        .collect();
+    let (mut verified, mut orphaned, mut reorgs, mut merges) = (0usize, 0usize, 0usize, 0u64);
+
+    // Live, deleted and never-seen accounts and slots, with repeats.
+    let request = |rng: &mut SplitMix64| -> (AccountHash, Vec<SlotHash>) {
+        let mut acct = accounts_pool[rng.gen_range(accounts_pool.len())];
+        if rng.gen_bool(1, 6) {
+            acct.0.0[31] ^= 0x5A;
+        }
+        let mut slots: Vec<SlotHash> = (0..rng.gen_range(24))
+            .map(|_| slots_pool[rng.gen_range(slots_pool.len())])
+            .collect();
+        for slot in &mut slots {
+            if rng.gen_bool(1, 8) {
+                slot.0.0[rng.gen_range(32)] ^= 0x21;
+            }
+        }
+        (acct, slots)
+    };
+    let verify = |kept: &Kept, requests: &[(AccountHash, Vec<SlotHash>)], ctx: &str| {
+        assert_eq!(
+            kept.prepared.state_root(),
+            kept.oracle.state_root(),
+            "{ctx}"
+        );
+        let batch: Vec<(AccountHash, &[SlotHash])> =
+            requests.iter().map(|(a, s)| (*a, s.as_slice())).collect();
+        let proofs = kept.prepared.prove_many(&batch).expect("prove_many");
+        assert_eq!(proofs.len(), requests.len());
+        for ((acct, slots), proof) in requests.iter().zip(&proofs) {
+            assert_eq!(proof.account, *acct);
+            assert_prepared_matches(&kept.prepared, proof, slots, ctx);
+            assert_proof_verified_by_oracle(proof, &kept.oracle, *acct, slots, ctx);
+        }
+        proofs.len()
+    };
+
+    for step in 0u64..90 {
+        // Roll back unsealed blocks. Proofs prepared on them keep answering for the orphans.
+        let unsealed = db.unsealed_overlay_count();
+        if unsealed > 0 && rng.gen_bool(1, 4) {
+            let depth = 1 + rng.gen_range(unsealed);
+            let head = db.rollback(depth).expect("rollback unsealed blocks");
+            history.truncate(history.len() - depth);
+            assert_eq!(head, history.last().unwrap().0);
+            reorgs += 1;
+        }
+        let (parent, state) = history.last().unwrap().clone();
+        let number = parent.number + 1;
+        let salt = 0x9E00_0000 + step;
+        let (mut update, _) =
+            gen_adversarial_block(&mut rng, parent, number, salt, &universe, &state, 12);
+        if history.len() == 1 {
+            let new = filler.iter().map(|&a| (a, Some(AccountState::default())));
+            update.accounts.extend(new);
+        } else if step >= 30 && state.accounts.contains_key(&filler[0].0.0) {
+            update
+                .accounts
+                .extend(filler[..200].iter().map(|&a| (a, None)));
+        }
+        let mut next = state;
+        next.apply_flat_update(&update);
+        let receipt = db.commit_flat_v2(update).expect("commit_flat_v2");
+        let block = receipt.visible.block;
+        assert_eq!(block.state_root, next.state_root(), "step {step}");
+        history.push((block, next.clone()));
+
+        if step.is_multiple_of(5) {
+            let snap = db.begin_read(At::Head).unwrap();
+            kept.push(Kept {
+                block,
+                prepared: snap.prepare_proofs_v2().expect("prepare_proofs_v2"),
+                oracle: next,
+            });
+        }
+        if step.is_multiple_of(9) {
+            let report = db.compact_underfilled_pages(95, 64).expect("compact");
+            merges += report.pages_merged;
+        }
+        if step.is_multiple_of(13) {
+            db.clear_cache();
+        }
+        // The newest one and one picked at random.
+        for i in [kept.len() - 1, rng.gen_range(kept.len())] {
+            let requests: Vec<_> = (0..3).map(|_| request(&mut rng)).collect();
+            let ctx = format!("step {step}, kept at block {}", kept[i].block.number);
+            verified += verify(&kept[i], &requests, &ctx);
+        }
+    }
+
+    db.checkpoint_through(db.head_block().hash).unwrap();
+    let report = db.compact_underfilled_pages(95, 256).expect("compact");
+    merges += report.pages_merged;
+    db.clear_cache();
+    for k in &kept {
+        let ctx = format!("final, kept at block {}", k.block.number);
+        let requests: Vec<_> = accounts_pool
+            .iter()
+            .map(|&acct| (acct, slots_pool.clone()))
+            .collect();
+        verified += verify(k, &requests, &ctx);
+        orphaned += usize::from(!history.iter().any(|(block, _)| *block == k.block));
+    }
+    assert!(verified >= 1_000, "verified {verified} proofs");
+    assert!(orphaned >= 2, "{orphaned} kept proofs outlived their block");
+    assert!(
+        reorgs >= 10 && merges > 0,
+        "{reorgs} reorgs, {merges} merges"
+    );
+    assert!(db.total_checkpoints() >= 10);
+    drop(kept);
     db.shutdown().unwrap();
 }

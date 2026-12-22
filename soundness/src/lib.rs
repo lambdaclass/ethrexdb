@@ -1700,6 +1700,468 @@ pub mod drift_guard_core {
         }
     }
 
+    /// Every anchor of `steps` occurs in `body`, each one after the previous.
+    pub fn check_sequence(body: &str, steps: &[&str], protocol: &str) -> Result<(), String> {
+        let mut from = 0usize;
+        for step in steps {
+            let needle = compact_rust_tokens(step);
+            let at = body[from..].find(&needle).ok_or_else(|| {
+                format!("PROTOCOL ANCHOR MISSING in {protocol}: `{step}`, in the order {steps:?}")
+            })?;
+            from += at + needle.len();
+        }
+        Ok(())
+    }
+
+    /// `CodeSlab` publishes `.cidx` and in-memory records only over synced data, publishes a bulk
+    /// load in every shard at once, keeps only the `.cidx` it saved or loaded itself, and once the
+    /// data file is in doubt refuses to write it and to open it again
+    /// (`CodeSlabCrashRecovery.tla`).
+    pub fn check_code_slab_durability(
+        code_src_raw: &str,
+        taint_src_raw: &str,
+    ) -> Result<(), String> {
+        let src = sanitize_rust_code(code_src_raw);
+        let body = |marker: &str| extract_fn_body(&src, marker, "src/code_slab.rs");
+        let check = |marker: &str, steps: &[&str]| check_sequence(&body(marker)?, steps, marker);
+
+        // The clean and the dirty path both sync, so each half is checked on its own.
+        let sync = body("pub fn sync_and_save_index(")?;
+        let proto = "CodeSlab::sync_and_save_index";
+        let marker = compact_rust_tokens("ws.dirty_since_index_save = true;");
+        let Some((clean, dirty)) = sync.split_once(&marker) else {
+            return Err(format!("{proto} never marks the writer dirty"));
+        };
+        check_sequence(
+            clean,
+            &[
+                "ws.ensure_untainted()?",
+                "!ws.dirty_since_index_save && self.index_is_current(&ws)?",
+                "!ws.data_synced_since_open",
+                "self.run_step(&mut ws, WriteState::sync_data).map_err(os_error)?",
+                "sync_parent_dir(&self.index_path)",
+                "ws.data_synced_since_open = true",
+                "return Ok(())",
+            ],
+            &format!("{proto} (clean path)"),
+        )?;
+        check_sequence(
+            dirty,
+            &[
+                "self.run_step(&mut ws, WriteState::trim_to_write_offset)?",
+                "self.run_step(&mut ws, WriteState::sync_data).map_err(os_error)?",
+                "ws.data_synced_since_open = true",
+                "save_index_file_sharded(",
+                "ws.expected_cidx = Some(saved)",
+                "ws.dirty_since_index_save = false;",
+            ],
+            &format!("{proto} (dirty path)"),
+        )?;
+        let cleared = compact_rust_tokens("ws.dirty_since_index_save = false");
+        if sync.matches(&cleared).count() != 1 {
+            return Err(format!("{proto} must clear the dirty flag exactly once"));
+        }
+
+        // Which `.cidx` the clean path accepts.
+        check(
+            "fn index_is_current(",
+            &[
+                "let Some(expected) = &ws.expected_cidx else",
+                "ws.file.len()",
+                "ws.write_offset",
+                "validate_cidx_binding(",
+                "expected",
+            ],
+        )?;
+        check(
+            "fn validate_cidx_binding(",
+            &[
+                "symlink_metadata(index_path)",
+                "m.is_file()",
+                "file.read_exact(&mut hdr)",
+                "SeekFrom::End(",
+                "file.read_exact(&mut trailer)",
+                "CidxIdentity::new(u32::from_le_bytes(trailer), &meta) == *expected",
+                "&& validate_index_header_bytes(",
+            ],
+        )?;
+        check(
+            "fn new(crc32c: u32",
+            &["crc32c", "file_len: meta.len()", "(meta.dev(), meta.ino())"],
+        )?;
+        check(
+            "fn try_load_index_file_sharded(",
+            &["stored_crc != crc", "CidxIdentity::new(crc, &meta)"],
+        )?;
+        check(
+            "fn save_index_file_sharded(",
+            &[
+                "m.is_dir()",
+                "return Err(index_path_is_directory())",
+                ".sync_all()",
+                "CidxIdentity::new(crc, &tmp_file.metadata()",
+                "std::fs::rename(",
+                "sync_parent_dir(index_path)",
+                "Ok(saved)",
+            ],
+        )?;
+
+        // Every way the data file can come into doubt, and what follows from it.
+        check(
+            "fn ensure_untainted(",
+            &["if self.data_tainted", "DbError::WriterTainted"],
+        )?;
+        check(
+            "fn sync_data(",
+            &[
+                "self.file.sync_all()",
+                "if synced.is_err()",
+                "self.data_tainted = true",
+            ],
+        )?;
+        check(
+            "fn trim_to_write_offset(",
+            &[
+                "len < self.write_offset",
+                "self.data_tainted = true",
+                "self.file.set_len(self.write_offset)",
+                "self.file.sync_all()",
+                "self.data_tainted = true",
+            ],
+        )?;
+        check(
+            "fn roll_back_append(",
+            &["self.trim_to_write_offset()", "self.data_tainted = true"],
+        )?;
+        check(
+            "fn append(&mut self",
+            &[
+                "self.write_offset.checked_add(",
+                "self.dirty_since_index_save = true",
+                "self.trim_to_write_offset()?",
+                "self.file.write_all(records)",
+                "self.roll_back_append()",
+                "self.write_offset = end",
+            ],
+        )?;
+        check(
+            "fn run_step<",
+            &["step(ws)", "if ws.data_tainted", "self.mark_tainted(ws)"],
+        )?;
+        check(
+            "fn mark_tainted(",
+            &[
+                "ws.data_tainted = true",
+                "self.data_tainted.swap(true, Ordering::Release)",
+                "taint::mark(&self.data_path)",
+            ],
+        )?;
+        check(
+            "fn refuse_if_tainted(",
+            &[
+                "self.data_tainted.load(Ordering::Acquire)",
+                "DbError::WriterTainted",
+            ],
+        )?;
+        check(
+            "fn drop(&mut self) { if self.armed",
+            &["self.slab.run_step(self.ws, WriteState::roll_back_append)"],
+        )?;
+        check(
+            "pub fn scrub_all(",
+            &[
+                "actual_len < expected_len && !self.read_only",
+                "self.mark_tainted(&mut ws)",
+                "return Err(",
+            ],
+        )?;
+        for marker in ["pub fn put(", "pub fn put_batch("] {
+            check(
+                marker,
+                &[
+                    "self.refuse_if_tainted()?",
+                    ".contains_key(",
+                    "ws.ensure_untainted()?",
+                    "self.run_step(&mut ws, |ws| ws.append(",
+                    ".insert(",
+                ],
+            )
+            .or_else(|e| {
+                // `put_batch` takes the writer lock before it looks anything up.
+                check(
+                    marker,
+                    &[
+                        "self.refuse_if_tainted()?",
+                        "ws.ensure_untainted()?",
+                        ".contains_key(",
+                        "self.run_step(&mut ws, |ws| ws.append(",
+                        "self.index_write_guards(touched_mask)",
+                        ".insert(",
+                    ],
+                )
+                .map_err(|_| e)
+            })?;
+        }
+
+        // A bulk load is synced first and then indexed in all its shards at once.
+        let load = body("pub fn bulk_load<")?;
+        check_sequence(
+            &load,
+            &[
+                "ws.ensure_untainted()?",
+                "ws.dirty_since_index_save = true",
+                "self.run_step(&mut ws, WriteState::trim_to_write_offset)?",
+                "BulkLoadRollback {",
+                "for item in iter",
+                "bw.flush()",
+                "self.run_step(rollback.ws, WriteState::sync_data).map_err(os_error)?",
+                "rollback.ws.write_offset = cur_off",
+                "rollback.armed = false",
+                "self.index_write_guards(touched_mask)",
+                "shard.extend(new)",
+                "self.puts.fetch_add(",
+                "self.dedup_skips.fetch_add(",
+                "drop(guards)",
+                "save_index_file_sharded(",
+                "ws.expected_cidx = Some(saved)",
+                "ws.dirty_since_index_save = false",
+            ],
+            "CodeSlab::bulk_load",
+        )?;
+        if load.contains(".write()") {
+            return Err("CodeSlab::bulk_load locks a shard outside index_write_guards".into());
+        }
+        check(
+            "fn index_write_guards(",
+            &[
+                "std::array::from_fn(|s|",
+                "touched & (1u16 << s) != 0",
+                "self.index[s].write()",
+            ],
+        )?;
+
+        // The record of a failure, from the sync that failed to the open it refuses.
+        let open = body("pub fn open_or_create(")?;
+        check_sequence(
+            &open,
+            &[
+                "lock_exclusive(&file)",
+                "taint::ensure_unmarked(&data_path)?",
+                ".metadata()",
+                "sync_opened_data(&file, &data_path)?",
+                "scan_and_recover_data_file_sharded(",
+                "sync_opened_data(&file, &data_path)?",
+                "save_index_file_sharded(",
+            ],
+            "CodeSlab::open_or_create",
+        )?;
+        if open.contains("sync_all()") {
+            return Err("CodeSlab::open_or_create must record a failed data sync".into());
+        }
+        check(
+            "pub fn open_read_only(",
+            &[
+                "lock_shared(&file)",
+                "taint::ensure_unmarked(&data_path)?",
+                ".metadata()",
+            ],
+        )?;
+        check(
+            "fn sync_opened_data(",
+            &["file.sync_all()", "taint::mark(data_path)", "os_error(e)"],
+        )?;
+        check(
+            "pub fn acknowledge_writeback_recovery(",
+            &["lock_exclusive(file)", "taint::clear(&data_path)"],
+        )?;
+        // Dropping cached pages is a hint, so opening must not depend on it.
+        check(
+            "fn scan_and_recover_data_file_sharded(",
+            &["let _ = rustix::fs::fadvise(", "scan_records("],
+        )?;
+
+        let taint = sanitize_rust_code(taint_src_raw);
+        for (marker, steps) in [
+            (
+                "fn mark(",
+                &[
+                    "MARKED",
+                    ".insert(data_path.to_path_buf())",
+                    "OpenOptions::new()",
+                    "file.sync_all()",
+                    "sync_parent_dir(&marker)",
+                ][..],
+            ),
+            (
+                "fn ensure_unmarked(",
+                &[
+                    ".contains(data_path)",
+                    "return Err(DbError::WriterTainted)",
+                    "symlink_metadata(marker_path(data_path))",
+                    "Ok(_) => Err(DbError::WriterTainted)",
+                    "Err(e) => Err(os_error(e))",
+                ],
+            ),
+            (
+                "fn clear(",
+                &[
+                    "std::fs::remove_file(&marker)",
+                    "sync_parent_dir(&marker)",
+                    ".remove(data_path)",
+                ],
+            ),
+        ] {
+            check_sequence(
+                &extract_fn_body(&taint, marker, "src/code_slab/taint.rs")?,
+                steps,
+                &format!("taint::{marker}"),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Proofs are built only on a format with anchors, only when those anchors commit to the
+    /// snapshot's state root, only from decoded anchors whose paths were validated, and returned
+    /// only once they lead from their root to the value reported with them.
+    pub fn check_proof_anchor_guards(
+        db_src_raw: &str,
+        proofs_src_raw: &str,
+        merkle_src_raw: &str,
+    ) -> Result<(), String> {
+        let db_src = sanitize_rust_code(db_src_raw);
+        let proofs_src = sanitize_rust_code(proofs_src_raw);
+        let merkle_src = sanitize_rust_code(merkle_src_raw);
+        let check_db = |marker: &str, steps: &[&str]| {
+            check_sequence(
+                &extract_fn_body(&db_src, marker, "src/db.rs")?,
+                steps,
+                marker,
+            )
+        };
+        check_db(
+            "fn upper_state_trie_v2(",
+            &[
+                "if self.format_major < FORMAT_MAJOR_V2",
+                "return Err(PageError::UnsupportedVersion",
+                "UpperStateTrie::new(self.state_level3_anchors_v2()?)?",
+                "if upper.root_hash() != self.state_root()",
+                "return Err(DiffError::StateRootMismatch",
+                "Ok(upper)",
+            ],
+        )?;
+        check_db(
+            "pub fn get_proof_v2(",
+            &["self.prove_v2(&self.upper_state_trie_v2()?, account, slots)"],
+        )?;
+        check_sequence(
+            &extract_fn_body(&proofs_src, "fn new(", "src/db/proofs.rs")?,
+            &["snapshot.upper_state_trie_v2()?"],
+            "PreparedProofsV2::new",
+        )?;
+        check_sequence(
+            &extract_fn_body(&proofs_src, "pub fn prove_account(", "src/db/proofs.rs")?,
+            &["self.snapshot.prove_v2(&self.upper, account, slots)"],
+            "PreparedProofsV2::prove_account",
+        )?;
+        for (marker, decode) in [
+            ("fn decode_state_anchor(", "SubtreeSummary::decode("),
+            (
+                "fn decode_storage_anchor(",
+                "SubtreeSummary::decode_storage(",
+            ),
+        ] {
+            check_db(marker, &[decode, "anchor.validate_for_anchor(", "Ok("])?;
+            let uses = compact_rust_tokens(&db_src)
+                .matches(&compact_rust_tokens(decode))
+                .count();
+            if uses != 1 {
+                return Err(format!(
+                    "src/db.rs calls `{decode}` {uses} times; anchors must go through `{marker}`"
+                ));
+            }
+        }
+
+        // The account proof is checked before anything is read under the row's storage root.
+        check_db(
+            "fn prove_v2(",
+            &[
+                "self.account_proof_v2(upper, account)?",
+                "self.account_row_with_loc(account)?",
+                "let path = NibblePath::from_account(account)",
+                "let stored = acct_row.map(|r| r.account.encode_rlp_stack(&mut rlp))",
+                "account_proof.check(self.state_root(), &path, stored)",
+                "ProofFault::Root(actual) => DbError::from(DiffError::StateRootMismatch",
+                "})?;",
+                "self.storage_proofs_v2(",
+            ],
+        )?;
+        check_db(
+            "fn checked_storage_proof(",
+            &[
+                "row.account.storage_root",
+                "proof.check(",
+                "&NibblePath::from_h256(&slot.0)",
+                "(!value.is_zero()).then(|| rlp_encode_u256_stack(&value, &mut rlp))",
+                "ProofFault::Root(actual) => DbError::from(DiffError::StorageRootMismatch",
+                "})?;",
+                "Ok(StorageProofV2 { slot, value, proof })",
+            ],
+        )?;
+        for marker in ["fn storage_proofs_v2(", "fn split_storage_proofs_v2("] {
+            check_db(marker, &["checked_storage_proof("])?;
+        }
+        // One is the checked constructor, the other answers for an empty storage trie.
+        let literals = compact_rust_tokens(&db_src)
+            .matches("StorageProofV2 {")
+            .count();
+        if literals != 2 {
+            return Err(format!(
+                "src/db.rs builds StorageProofV2 in {literals} places; storage proofs must come \
+                 from checked_storage_proof"
+            ));
+        }
+        check_sequence(
+            &extract_fn_body(&merkle_src, "pub(crate) fn check(", "src/merkle_v2.rs")?,
+            &[
+                "walk_mpt_proof(root, target,",
+                "if walk.nodes_used != nodes.len()",
+                "return Err(ProofFault::Inconsistent(",
+                "if walk.value != expected",
+                "return Err(ProofFault::Inconsistent(",
+                "Ok(self.into_rlps())",
+            ],
+            "UncheckedProof::check",
+        )?;
+        check_sequence(
+            &extract_fn_body(&merkle_src, "fn walk_mpt_proof<", "src/merkle_v2.rs")?,
+            &[
+                "hash.unwrap_or_else(|| keccak256(raw))",
+                "if actual != expected_hash",
+                "return Err(ProofError::HashMismatch",
+            ],
+            "walk_mpt_proof",
+        )?;
+        // A node's hash is always computed from its own bytes, and unchecked nodes stay in the
+        // module.
+        let merkle = compact_rust_tokens(&merkle_src);
+        for anchor in [
+            "impl EncodedNode { fn new(rlp: Vec<u8>) -> Self { Self { node_ref: MptChildRef::from_node_rlp(&rlp), rlp, } }",
+            "pub(crate) struct UncheckedProof(Vec<EncodedNode>);",
+        ] {
+            if !merkle.contains(&compact_rust_tokens(anchor)) {
+                return Err(format!("src/merkle_v2.rs: `{anchor}` changed"));
+            }
+        }
+        // The struct itself is the one place that spells out its fields.
+        if merkle.contains(&compact_rust_tokens("pub(crate) fn into_rlps("))
+            || merkle.matches("EncodedNode { rlp").count() != 1
+            || merkle.contains("EncodedNode { node_ref")
+        {
+            return Err("src/merkle_v2.rs lets unchecked proof nodes out".into());
+        }
+        Ok(())
+    }
+
     /// Verify `#[test] fn <name>()` exists, has NO `#[ignore]`, NO `#[cfg(...)]`, and NO
     /// `#[cfg_attr(...)]` conditional disabling attributes, and has a non-empty body containing
     /// `required_body_tokens`.

@@ -632,15 +632,30 @@ const TLA_SPEC_REGISTRY: &[SpecRegistryEntry] = &[
             "SyncedCodesNeverLost",
             "CidxBindingSoundness",
             "RecoveryPrefixLinearizable",
+            "CleanSkipOnlyWhenSyncedAndClean",
+            "TaintedNeverPublishesCidx",
+            "LostPagesStayClosed",
+            "RefusalIsExplained",
         ],
-        properties: &[],
+        properties: &["OpenNeverBelowWatermark"],
         next_actions: &[
             "AppendCode",
+            "FailedAppendRollback",
+            "FailedAppendTaint",
+            "SyncAndSaveClean",
             "SyncData",
+            "SyncDataFails",
             "WriteAndSyncTmpCidx",
             "AtomicRenameCidx",
-            "Crash",
+            "IndexSaveFails",
+            "DamageCidx",
+            "PowerCut",
+            "ProcessRestart",
+            "ProcessRestartAfterTaint",
             "Recover",
+            "RecoverSyncFails",
+            "RefuseOpen",
+            "AcknowledgeRecovery",
         ],
     },
     SpecRegistryEntry {
@@ -1767,14 +1782,137 @@ fn protocol_anchor_allocator_floor_and_code_slab_atomic_recovery() {
     // 2. CodeSlab::sync_and_save_index MUST sync data BEFORE writing `.cidx`, and
     //    `save_index_file_sharded` MUST sync `.cidx.tmp` BEFORE atomic `rename` BEFORE `sync_parent_dir`!
     let sync_body = extract_fn_body(&code_src, "pub fn sync_and_save_index(", "src/code_slab.rs");
-    let spec_code = "CodeSlabCrashRecovery.tla (SyncedCodesNeverLost + CidxBindingSoundness)";
+    let spec_code = "CodeSlabCrashRecovery.tla (SyncedCodesNeverLost + CidxBindingSoundness + \
+                     CleanSkipOnlyWhenSyncedAndClean + TaintedNeverPublishesCidx + \
+                     LostPagesStayClosed)";
+    let sync_proto = "CodeSlab::sync_and_save_index";
+    // The clean path has a data sync of its own, so the dirty path is checked from its marker on.
+    let dirty_marker = "ws.dirty_since_index_save = true;";
+    let dirty_at = find_anchor(&sync_body, dirty_marker, sync_proto, spec_code);
+    let (clean_path, dirty_path) = sync_body.split_at(dirty_at);
     assert_ordered(
-        &sync_body,
-        "ws.file.sync_all()",
-        "save_index_file_sharded(",
-        "CodeSlab::sync_and_save_index",
+        clean_path,
+        "ws.ensure_untainted()?",
+        "!ws.dirty_since_index_save && self.index_is_current(&ws)?",
+        sync_proto,
         spec_code,
     );
+    let data_sync = "self.run_step(&mut ws, WriteState::sync_data).map_err(os_error)?";
+    for (path, publish) in [
+        (clean_path, "ws.data_synced_since_open = true;"),
+        (dirty_path, "save_index_file_sharded("),
+    ] {
+        assert_ordered(path, data_sync, publish, sync_proto, spec_code);
+    }
+    assert_ordered(
+        dirty_path,
+        "self.run_step(&mut ws, WriteState::trim_to_write_offset)?",
+        data_sync,
+        sync_proto,
+        spec_code,
+    );
+    assert_ordered(
+        dirty_path,
+        "save_index_file_sharded(",
+        "ws.dirty_since_index_save = false;",
+        sync_proto,
+        spec_code,
+    );
+    assert!(
+        !clean_path.contains(&compact_rust_tokens("ws.dirty_since_index_save = false")),
+        "{sync_proto} must not clear the dirty flag before saving the index"
+    );
+
+    // A cut must be synced before anything is appended over it, and a file in doubt stays closed.
+    let trim_body = extract_fn_body(&code_src, "fn trim_to_write_offset(", "src/code_slab.rs");
+    let trim_proto = "WriteState::trim_to_write_offset";
+    assert_ordered(
+        &trim_body,
+        "len < self.write_offset",
+        "self.data_tainted = true",
+        trim_proto,
+        spec_code,
+    );
+    assert_ordered(
+        &trim_body,
+        "self.file.set_len(self.write_offset)",
+        "self.file.sync_all()",
+        trim_proto,
+        spec_code,
+    );
+    let failed_cut = find_nth_anchor(
+        &trim_body,
+        "self.data_tainted = true",
+        1,
+        trim_proto,
+        spec_code,
+    );
+    assert!(find_anchor(&trim_body, "self.file.sync_all()", trim_proto, spec_code) < failed_cut);
+    for writer in ["pub fn put(", "pub fn put_batch(", "pub fn bulk_load<"] {
+        let body = extract_fn_body(&code_src, writer, "src/code_slab.rs");
+        find_anchor(&body, "ws.ensure_untainted()?", writer, spec_code);
+    }
+    // Whatever leaves the file in doubt goes on record, and the next open looks for it.
+    for (function, before, after) in [
+        (
+            "fn sync_data(",
+            "self.file.sync_all()",
+            "self.data_tainted = true",
+        ),
+        ("fn run_step<", "step(ws)", "self.mark_tainted(ws)"),
+        (
+            "fn mark_tainted(",
+            "ws.data_tainted = true",
+            "taint::mark(&self.data_path)",
+        ),
+        (
+            "pub fn scrub_all(",
+            "actual_len < expected_len",
+            "self.mark_tainted(&mut ws)",
+        ),
+        (
+            "pub fn open_or_create(",
+            "lock_exclusive(&file)",
+            "taint::ensure_unmarked(&data_path)?",
+        ),
+        (
+            "pub fn open_or_create(",
+            "taint::ensure_unmarked(&data_path)?",
+            "scan_and_recover_data_file_sharded(",
+        ),
+        (
+            "pub fn open_read_only(",
+            "taint::ensure_unmarked(&data_path)?",
+            "scan_and_recover_data_file_sharded(",
+        ),
+        // A clean sync keeps only the `.cidx` this slab saved or loaded.
+        (
+            "fn validate_cidx_binding(",
+            "m.is_file()",
+            "CidxIdentity::new(u32::from_le_bytes(trailer), &meta) == *expected",
+        ),
+    ] {
+        let body = extract_fn_body(&code_src, function, "src/code_slab.rs");
+        assert_ordered(&body, before, after, function, spec_code);
+    }
+
+    // A bulk load is synced, then indexed under the locks of all its shards.
+    let load_body = extract_fn_body(&code_src, "pub fn bulk_load<", "src/code_slab.rs");
+    let load_steps = [
+        "self.run_step(rollback.ws, WriteState::sync_data).map_err(os_error)?",
+        "self.index_write_guards(touched_mask)",
+        "shard.extend(new)",
+        "drop(guards)",
+    ];
+    for pair in load_steps.windows(2) {
+        assert_ordered(
+            &load_body,
+            pair[0],
+            pair[1],
+            "CodeSlab::bulk_load",
+            spec_code,
+        );
+    }
 
     let save_idx_body = extract_fn_body(
         &code_src,
@@ -1801,6 +1939,68 @@ fn protocol_anchor_allocator_floor_and_code_slab_atomic_recovery() {
         "sync_parent_dir(",
         "code_slab::save_index_file_sharded",
         spec_code,
+    );
+}
+
+#[test]
+fn protocol_anchor_proofs_require_anchors_for_the_state_root() {
+    let read = |path: &str| {
+        sanitize_rust_code(
+            &std::fs::read_to_string(workspace_root().join(path))
+                .unwrap_or_else(|e| panic!("read {path}: {e}")),
+        )
+    };
+    let db_src = read("src/db.rs");
+    let proofs_src = read("src/db/proofs.rs");
+    let hint = "a proof must verify against the state root of its snapshot";
+
+    let upper = extract_fn_body(&db_src, "fn upper_state_trie_v2(", "src/db.rs");
+    let proto = "ReadSnapshot::upper_state_trie_v2";
+    let steps = [
+        "self.format_major < FORMAT_MAJOR_V2",
+        "PageError::UnsupportedVersion",
+        "UpperStateTrie::new(self.state_level3_anchors_v2()?)?",
+        "upper.root_hash() != self.state_root()",
+        "DiffError::StateRootMismatch",
+        "Ok(upper)",
+    ];
+    for pair in steps.windows(2) {
+        assert_ordered(&upper, pair[0], pair[1], proto, hint);
+    }
+    // Both ways to build a proof go through it.
+    let single = extract_fn_body(&db_src, "pub fn get_proof_v2(", "src/db.rs");
+    find_anchor(
+        &single,
+        "self.upper_state_trie_v2()?",
+        "ReadSnapshot::get_proof_v2",
+        hint,
+    );
+    let account = extract_fn_body(&db_src, "fn prove_v2(", "src/db.rs");
+    assert_ordered(
+        &account,
+        "let stored = acct_row.map(|r| r.account.encode_rlp_stack(&mut rlp))",
+        "account_proof.check(self.state_root(), &path, stored)",
+        "ReadSnapshot::prove_v2",
+        hint,
+    );
+    let storage = extract_fn_body(&db_src, "fn checked_storage_proof(", "src/db.rs");
+    assert_ordered(
+        &storage,
+        "proof.check(",
+        "Ok(StorageProofV2",
+        "checked_storage_proof",
+        hint,
+    );
+    for builder in ["fn storage_proofs_v2(", "fn split_storage_proofs_v2("] {
+        let body = extract_fn_body(&db_src, builder, "src/db.rs");
+        find_anchor(&body, "checked_storage_proof(", builder, hint);
+    }
+    let prepared = extract_fn_body(&proofs_src, "fn new(", "src/db/proofs.rs");
+    find_anchor(
+        &prepared,
+        "snapshot.upper_state_trie_v2()?",
+        "PreparedProofsV2::new",
+        hint,
     );
 }
 

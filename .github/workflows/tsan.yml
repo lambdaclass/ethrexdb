@@ -37,7 +37,7 @@ jobs:
         with:
           key: tsan-${{ env.TSAN_NIGHTLY_TOOLCHAIN }}
 
-      - name: Run ThreadSanitizer across concurrent MVCC, async checkpoint, io_uring, CodeSlab, Merkle v2, and v6 suites
+      - name: Run ThreadSanitizer across concurrent MVCC, async checkpoint, io_uring, CodeSlab, prepared proofs, Merkle v2, and v6 suites
         env:
           RUSTFLAGS: "-Z sanitizer=thread"
           TSAN_OPTIONS: "halt_on_error=1 second_deadlock_stack=1"
@@ -58,4 +58,7 @@ jobs:
             --test milestone17 \
             --test milestone25 \
             --test parallel_v6_bulk \
+            --test prepared_proofs \
+            --test code_slab_index \
+            --test overlay_accounting \
             --test soundness_fortress

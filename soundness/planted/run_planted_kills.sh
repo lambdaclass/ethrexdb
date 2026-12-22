@@ -9,9 +9,10 @@ set -euo pipefail
 #   ./soundness/planted/run_planted_kills.sh --tlc-only   # Real Java TLC baseline + 9 mutants only
 #
 # Proves our soundness oracles actively CATCH injected bugs and never silently pass:
-#   1. Rust oracle planted-bug suite in `soundness/tests/planted_bug_kills.rs` (4 suites covering
+#   1. Rust oracle planted-bug suite in `soundness/tests/planted_bug_kills.rs` (5 suites covering
 #      real shared Drift Guard core 1A-1K, decoded-field forged-CRC Merkle/proof 2A-2C, Reorg DB
-#      + strict executable TLA+ trace 3A-3U, isolated reverse CodeSlab oracle 4A-4C).
+#      + strict executable TLA+ trace 3A-3U, isolated reverse CodeSlab oracle 4A-4C, source
+#      mutations of the CodeSlab write path and the proof path 6A-6K).
 #   2. Real Java TLC clean baseline + 9 planted-bug kills (5A floor, 5B stale delta, 5C corrupt
 #      checkpoint value, 5D reversed checkpoint fold order, 5E reversed overlay lookup order,
 #      5F wrong-fork durableHash promotion, 5G rollback mutating sealed prefix fork, 5H promotion
@@ -39,17 +40,17 @@ if [[ "$MODE" != "tlc-only" ]]; then
     trap 'rm -f "$OUT_FILE"' EXIT
     cargo test --locked --manifest-path soundness/Cargo.toml --release --test planted_bug_kills -- --nocapture | tee "$OUT_FILE"
     PASSED="$(grep -oE '[0-9]+ passed' "$OUT_FILE" | tail -n 1 | awk '{print $1}')"
-    if [[ "${PASSED:-0}" -lt 4 ]]; then
-        echo "ERROR: Expected at least 4 executed planted-bug Rust tests, saw '${PASSED:-0}'!" >&2
+    if [[ "${PASSED:-0}" -lt 5 ]]; then
+        echo "ERROR: Expected at least 5 executed planted-bug Rust tests, saw '${PASSED:-0}'!" >&2
         exit 1
     fi
-    echo "  [VERIFIED] Rust planted-bug suites executed & passed: $PASSED/4 (100% kill rate)"
+    echo "  [VERIFIED] Rust planted-bug suites executed & passed: $PASSED/5 (100% kill rate)"
     rm -f "$OUT_FILE"
     trap - EXIT
 fi
 
 if [[ "$MODE" == "rust-only" ]]; then
-    echo "ALL RUST PLANTED-BUG MUTATION GATES KILLED ($PASSED/4 Rust suites = 100% KILL RATE)!"
+    echo "ALL RUST PLANTED-BUG MUTATION GATES KILLED ($PASSED/5 Rust suites = 100% KILL RATE)!"
     exit 0
 fi
 
@@ -338,5 +339,5 @@ run_tlc_expect_kill \
 if [[ "$MODE" == "tlc-only" ]]; then
     echo "ALL TLC PLANTED-BUG MUTATION GATES KILLED (Clean Baseline + 9/9 TLC Mutants 5A-5I = 100% KILL RATE)!"
 else
-    echo "ALL PLANTED-BUG MUTATION GATES KILLED (4/4 Rust Suites + Clean Baseline + 9/9 TLC Mutants 5A-5I = 100% KILL RATE)!"
+    echo "ALL PLANTED-BUG MUTATION GATES KILLED (5/5 Rust Suites + Clean Baseline + 9/9 TLC Mutants 5A-5I = 100% KILL RATE)!"
 fi

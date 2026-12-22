@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ use ethrexdb::alloc::audit_partition;
 use ethrexdb::codec::{FlatAccountRow, FlatStorageRow};
 use ethrexdb::sim::SimRng;
 use ethrexdb::{
-    AccountHash, AccountState, At, BlockId, CodeSlab, Config, Database, EMPTY_KECCAK_HASH,
+    AccountHash, AccountState, At, BlockId, CodeSlab, Config, Database, DbError, EMPTY_KECCAK_HASH,
     EMPTY_TRIE_HASH, FaultInjectingMemoryStore, FlatBlockUpdate, H256, KeyTag, MAX_ROOT_SLOTS,
     PAGE_SIZE, PageStore, RootPage, SlotHash, StorageSlotFilter, U256, keccak256,
 };
@@ -56,11 +56,22 @@ const TLA_NEXT_ACTION_REGISTRY: &[(&str, &[&str])] = &[
         "CodeSlabCrashRecovery",
         &[
             "AppendCode",
+            "FailedAppendRollback",
+            "FailedAppendTaint",
+            "SyncAndSaveClean",
             "SyncData",
+            "SyncDataFails",
             "WriteAndSyncTmpCidx",
             "AtomicRenameCidx",
-            "Crash",
+            "IndexSaveFails",
+            "DamageCidx",
+            "PowerCut",
+            "ProcessRestart",
+            "ProcessRestartAfterTaint",
             "Recover",
+            "RecoverSyncFails",
+            "RefuseOpen",
+            "AcknowledgeRecovery",
         ],
     ),
     (
@@ -395,8 +406,8 @@ fn tla_spec_to_code_structural_drift_guard() {
         }
     }
     assert_eq!(
-        total_invariants, 26,
-        "expected exact 26 verified TLA+ invariants across 7 specs, got {total_invariants}"
+        total_invariants, 30,
+        "expected exact 30 verified TLA+ invariants across 7 specs, got {total_invariants}"
     );
 }
 
@@ -1911,6 +1922,285 @@ fn refinement_trace_code_slab_crash_recovery_matches_tla_spec() {
         }
     }
     assert!(prev.cidx_exists);
+}
+
+/// The writer half of `CodeSlabCrashRecovery.tla`: `dirty`, `tainted`, the published `.cidx` and
+/// the acknowledged watermark. `total` is `durableCount + pendingCount`.
+#[derive(Clone, Copy, Debug)]
+struct CodeSlabWriterModel {
+    durable_count: u64,
+    total: u64,
+    cidx_valid: bool,
+    cidx_bound_count: u64,
+    synced_watermark: u64,
+    dirty: bool,
+}
+
+/// Drives a real `CodeSlab` through a seeded sequence of `CodeSlabCrashRecovery.tla` actions,
+/// failures included, and checks its files and answers against the model after each one.
+#[test]
+fn refinement_trace_code_slab_writer_state_matches_tla_spec() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("writer.code");
+    let idx = CodeSlab::index_path_for(&path);
+    let mut idx_tmp = idx.clone().into_os_string();
+    idx_tmp.push(".tmp");
+
+    let code = |i: u64| {
+        let bytes = format!("writer-trace-code-{i}").repeat(4).into_bytes();
+        (keccak256(&bytes), bytes)
+    };
+    let mut slab = CodeSlab::open_or_create(&path, 0).unwrap();
+    let mut model = CodeSlabWriterModel {
+        durable_count: 0,
+        total: 0,
+        cidx_valid: true,
+        cidx_bound_count: 0,
+        synced_watermark: 0,
+        dirty: false,
+    };
+    let mut next_code = 0u64;
+    let mut stored: Vec<(H256, Vec<u8>)> = Vec::new();
+    let mut taken: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut rng = SimRng::new(0xC0DE_51AB);
+
+    for step in 0..700 {
+        let action = match rng.next_u64() % 19 {
+            0..=4 => "AppendCode",
+            5..=6 => "FailedAppendRollback",
+            7..=10 => "SyncAndSave",
+            11 => "IndexSaveFails",
+            12..=13 => "DamageCidx",
+            14 => "SyncDataFails",
+            15 => "ProcessRestart",
+            16 => "RefuseOpen",
+            _ => "PowerCut",
+        };
+        let saves_before = slab.index_saves();
+        match action {
+            "AppendCode" => {
+                let (h, bytes) = code(next_code);
+                next_code += 1;
+                assert!(slab.put(h, &bytes).unwrap());
+                stored.push((h, bytes));
+                model.total += 1;
+                model.dirty = true;
+            }
+            "FailedAppendRollback" => {
+                let items = [Ok(code(u64::MAX)), Err(DbError::StateUnavailable)];
+                assert!(slab.bulk_load(items).is_err());
+                model.durable_count = model.total;
+                model.dirty = true;
+            }
+            "SyncAndSave" => {
+                // `SyncAndSaveClean`, or `SyncData`, `WriteAndSyncTmpCidx`, `AtomicRenameCidx`.
+                let current = model.cidx_valid && model.cidx_bound_count == model.total;
+                let nothing_to_save = !model.dirty && current;
+                slab.sync_and_save_index().unwrap();
+                assert_eq!(
+                    slab.index_saves(),
+                    saves_before + u64::from(!nothing_to_save),
+                    "step {step}: {model:?}"
+                );
+                *taken
+                    .entry(if nothing_to_save {
+                        "SyncAndSaveClean"
+                    } else {
+                        "AtomicRenameCidx"
+                    })
+                    .or_default() += 1;
+                model.cidx_valid = true;
+                model.cidx_bound_count = model.total;
+                model.durable_count = model.total;
+                model.synced_watermark = model.total;
+                model.dirty = false;
+            }
+            "IndexSaveFails" => {
+                // A directory where `.cidx.tmp` goes fails the save before its rename.
+                if model.dirty {
+                    std::fs::create_dir(&idx_tmp).unwrap();
+                    assert!(slab.sync_and_save_index().is_err());
+                    std::fs::remove_dir(&idx_tmp).unwrap();
+                    assert_eq!(slab.index_saves(), saves_before);
+                }
+            }
+            "DamageCidx" => {
+                match (model.cidx_valid, rng.next_u64() % 3) {
+                    (false, _) => {}
+                    (true, 0) => std::fs::remove_file(&idx).unwrap(),
+                    (true, 1) => std::fs::write(&idx, b"not an index").unwrap(),
+                    (true, _) => {
+                        let mut bytes = std::fs::read(&idx).unwrap();
+                        bytes[20] ^= 0x80;
+                        std::fs::write(&idx, bytes).unwrap();
+                    }
+                }
+                model.cidx_valid = false;
+            }
+            "SyncDataFails" => {
+                // Shortening the file under the writer fails its next sync the same way: the
+                // records can no longer be made durable, and nothing is written from then on.
+                let data = std::fs::read(&path).unwrap();
+                let index = std::fs::read(&idx).ok();
+                let short = OpenOptions::new().write(true).open(&path).unwrap();
+                short.set_len(data.len() as u64 - 1).unwrap();
+                assert!(slab.sync_and_save_index().is_err());
+                std::fs::write(&path, &data).unwrap();
+                let (h, bytes) = code(u64::MAX - 1);
+                for refused in [
+                    slab.sync_and_save_index(),
+                    slab.put(h, &bytes).map(|_| ()),
+                    slab.put_batch(&[(h, bytes.as_slice())]).map(|_| ()),
+                    slab.bulk_load([Ok::<_, DbError>((h, bytes.clone()))])
+                        .map(|_| ()),
+                ] {
+                    assert!(matches!(refused, Err(DbError::WriterTainted)));
+                }
+                // TaintedNeverPublishesCidx
+                assert_eq!(std::fs::read(&idx).ok(), index);
+                assert_eq!(std::fs::read(&path).unwrap(), data);
+                // ProcessRestartAfterTaint -> RefuseOpen
+                drop(slab);
+                for _ in 0..2 {
+                    for opened in [
+                        CodeSlab::open_or_create(&path, 0),
+                        CodeSlab::open_read_only(&path, 0),
+                    ] {
+                        assert!(matches!(opened, Err(DbError::WriterTainted)), "step {step}");
+                    }
+                }
+                assert_eq!(std::fs::read(&idx).ok(), index);
+                assert_eq!(std::fs::read(&path).unwrap(), data);
+                // AcknowledgeRecovery -> Recover
+                CodeSlab::acknowledge_writeback_recovery(&path).unwrap();
+                slab = CodeSlab::open_or_create(&path, 0).unwrap();
+                model.durable_count = model.total;
+                model.cidx_valid = true;
+                model.cidx_bound_count = model.total;
+                model.dirty = false;
+            }
+            "ProcessRestart" => {
+                // The page cache keeps the records that were never synced.
+                drop(slab);
+                let loads = model.cidx_valid && model.cidx_bound_count == model.total;
+                slab = CodeSlab::open_or_create(&path, 0).unwrap();
+                assert_eq!(slab.stats().recovered_from_scan, !loads, "step {step}");
+                if !loads {
+                    model.durable_count = model.total;
+                }
+                model.cidx_valid = true;
+                model.cidx_bound_count = model.total;
+                model.dirty = false;
+            }
+            "RefuseOpen" => {
+                // A build that saved `.cidx` before syncing the data, then a power cut.
+                if !model.cidx_valid || model.cidx_bound_count == 0 {
+                    continue;
+                }
+                drop(slab);
+                let data = std::fs::read(&path).unwrap();
+                let index = std::fs::read(&idx).unwrap();
+                let keep = rng.next_u64() % model.cidx_bound_count;
+                let end: usize = 64
+                    + stored[..keep as usize]
+                        .iter()
+                        .map(|(_, bytes)| 40 + bytes.len())
+                        .sum::<usize>();
+                std::fs::write(&path, &data[..end]).unwrap();
+                for _ in 0..2 {
+                    for opened in [
+                        CodeSlab::open_or_create(&path, 0),
+                        CodeSlab::open_read_only(&path, 0),
+                    ] {
+                        // Not a writeback failure: there is nothing to acknowledge.
+                        assert!(matches!(opened, Err(DbError::Io(_))), "step {step}");
+                    }
+                }
+                assert_eq!(std::fs::read(&path).unwrap(), &data[..end]);
+                assert_eq!(std::fs::read(&idx).unwrap(), index);
+                assert!(!CodeSlab::taint_path_for(&path).exists());
+                // The operator restores the data file.
+                std::fs::write(&path, &data).unwrap();
+                slab = CodeSlab::open_or_create(&path, 0).unwrap();
+                model.durable_count = model.total;
+                model.cidx_bound_count = model.total;
+                model.dirty = false;
+            }
+            _ => {
+                // PowerCut(keepPending, injectTear, corruptCidx, loseMark) -> Recover
+                drop(slab);
+                let pending = model.total - model.durable_count;
+                let keep = model.durable_count + rng.next_u64() % (pending + 1);
+                let mut end = 64;
+                for (_, bytes) in &stored[..keep as usize] {
+                    end += 40 + bytes.len() as u64;
+                }
+                let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+                file.set_len(end).unwrap();
+                let torn = rng.next_u64().is_multiple_of(2);
+                if torn {
+                    file.seek(SeekFrom::Start(end)).unwrap();
+                    file.write_all(&[0xCC; 17]).unwrap();
+                }
+                drop(file);
+                stored.truncate(keep as usize);
+                let loads = model.cidx_valid && !torn && model.cidx_bound_count == keep;
+                slab = CodeSlab::open_or_create(&path, 0).unwrap();
+                assert_eq!(slab.stats().recovered_from_scan, !loads, "step {step}");
+                assert_eq!(slab.stats().truncated_tail_bytes, if torn { 17 } else { 0 });
+                model.durable_count = keep;
+                model.total = keep;
+                model.cidx_valid = true;
+                model.cidx_bound_count = keep;
+                model.dirty = false;
+            }
+        }
+        *taken.entry(action).or_default() += 1;
+
+        // Project the real files and index onto the spec's variables.
+        let context = format!("step {step} after {action}: {model:?}");
+        assert_eq!(slab.stats().num_codes, model.total, "{context}");
+        assert_eq!(stored.len() as u64, model.total, "{context}");
+        // SyncedCodesNeverLost
+        assert!(model.durable_count >= model.synced_watermark, "{context}");
+        // CidxBindingSoundness
+        if model.cidx_valid {
+            let bytes = std::fs::read(&idx).unwrap();
+            let field = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            assert_eq!(field(24), model.cidx_bound_count, "{context}");
+            let covered = &stored[..(model.cidx_bound_count.min(model.total)) as usize];
+            if model.cidx_bound_count <= model.total {
+                let end: usize = 64 + covered.iter().map(|(_, b)| 40 + b.len()).sum::<usize>();
+                assert_eq!(field(16), end as u64, "{context}");
+            }
+        }
+        // CleanSkipOnlyWhenSyncedAndClean
+        if !model.dirty {
+            assert_eq!(model.cidx_bound_count, model.total, "{context}");
+        }
+        if step % 25 == 0 {
+            // RecoveryPrefixLinearizable
+            for (h, bytes) in &stored {
+                assert_eq!(slab.get(*h).unwrap().as_deref(), Some(bytes.as_slice()));
+            }
+            assert_eq!(slab.scrub_all().unwrap().records_verified, model.total);
+        }
+    }
+    for action in [
+        "AppendCode",
+        "FailedAppendRollback",
+        "SyncAndSaveClean",
+        "AtomicRenameCidx",
+        "IndexSaveFails",
+        "DamageCidx",
+        "SyncDataFails",
+        "ProcessRestart",
+        "RefuseOpen",
+        "PowerCut",
+    ] {
+        let times = taken.get(action).copied().unwrap_or(0);
+        assert!(times >= 10, "{action} was taken {times} times");
+    }
 }
 
 // ============================================================================

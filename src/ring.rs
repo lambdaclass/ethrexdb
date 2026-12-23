@@ -699,14 +699,17 @@ pub const TIP_INDEX_MAX_OVERLAYS: usize = 256;
 /// Eliminates `O(N_overlays)` reverse scans across 64–255 overlays for:
 /// - `state_anchors` / `state_anchors_colocated` (`CompactAnchorPrefix -> latest overlay_idx`)
 /// - `storage_anchors` / `storage_anchors_colocated` (`(AccountHash, CompactAnchorPrefix) -> latest overlay_idx`)
-/// - `collect_eff_acct_muts` & `lookup_account_fast` (`state_b3_bits[b3]`: exact 256-bit overlay mask)
-/// - `collect_eff_muts_no_wipe` & `lookup_storage_slot_fast` (`storage_owner_bits`,
+/// - Account lookups and state prefix merges (`state_b3_bits[b3]`, `state_b4_bits[b4]`: exact
+///   256-bit overlay masks at `D=3` and `D=4`)
+/// - Slot lookups and storage prefix merges (`storage_owner_bits`,
 ///   `storage_owner_nib0_bits`, `storage_owner_nib01_bits`, `storage_owner_nib012_bits`:
 ///   exact 256-bit overlay masks at `D=0..=3`)
 /// - Wipe/delete barriers (`wiped_owners`: latest overlay index where an owner was wiped or deleted).
 #[derive(Clone, Debug)]
 pub struct OverlayTipIndex {
     pub(crate) state_b3_bits: Box<[[u64; 4]; 4096]>,
+    /// 2 MiB. Only the background refresh and the checkpoint worker build or clone it.
+    pub(crate) state_b4_bits: Box<[[u64; 4]; 65536]>,
     pub(crate) storage_owner_bits: HashMap<AccountHash, [u64; 4], FastBuildHasher>,
     pub(crate) storage_owner_nib0_bits: HashMap<(AccountHash, u8), [u64; 4], FastBuildHasher>,
     pub(crate) storage_owner_nib01_bits: HashMap<(AccountHash, u8), [u64; 4], FastBuildHasher>,
@@ -726,6 +729,10 @@ impl Default for OverlayTipIndex {
                 .into_boxed_slice()
                 .try_into()
                 .expect("4096 state b3 buckets"),
+            state_b4_bits: vec![[0u64; 4]; 65536]
+                .into_boxed_slice()
+                .try_into()
+                .expect("65536 state b4 buckets"),
             storage_owner_bits: HashMap::with_hasher(FastBuildHasher),
             storage_owner_nib0_bits: HashMap::with_hasher(FastBuildHasher),
             storage_owner_nib01_bits: HashMap::with_hasher(FastBuildHasher),
@@ -751,6 +758,12 @@ pub(crate) fn account_b3_index(a: AccountHash) -> usize {
     ((b[0] as usize) << 4) | ((b[1] as usize) >> 4)
 }
 
+#[inline]
+pub(crate) fn account_b4_index(a: AccountHash) -> usize {
+    let b = a.0.as_bytes();
+    ((b[0] as usize) << 8) | (b[1] as usize)
+}
+
 impl OverlayTipIndex {
     /// Fold a single overlay at exact ring position `idx < TIP_INDEX_MAX_OVERLAYS` into this index.
     pub fn add_overlay(&mut self, idx: usize, overlay: &CommitOverlay) {
@@ -764,6 +777,7 @@ impl OverlayTipIndex {
         for (&acct, row_opt) in &overlay.accounts {
             let b3 = account_b3_index(acct);
             self.state_b3_bits[b3][word] |= bit;
+            self.state_b4_bits[account_b4_index(acct)][word] |= bit;
             if row_opt.is_none() {
                 self.wiped_owners.insert(acct, idx_u16);
             }
@@ -872,6 +886,11 @@ impl OverlayTipIndex {
     #[inline]
     pub fn state_b3_mask(&self, b3: usize) -> [u64; 4] {
         self.state_b3_bits[b3]
+    }
+
+    #[inline]
+    pub fn state_b4_mask(&self, b4: usize) -> [u64; 4] {
+        self.state_b4_bits[b4]
     }
 
     #[inline]
@@ -1415,9 +1434,13 @@ pub struct Published {
     pub rollback_floor: usize,
     /// L1-resident cumulative Bloom filter covering `overlays[..tip]` (~1.5 ns negative check!).
     pub bloom: Option<Arc<OverlayBloom>>,
-    /// Wide cumulative flat-state Bloom covering `overlays[..tip]` (`160 KiB` per retained
-    /// publication or private branch) preventing saturation across 16–255 overlays.
+    /// Wide cumulative flat-state Bloom covering `overlays[..wide_flat_bloom_len]` (`160 KiB` per
+    /// retained publication) preventing saturation across 16–255 overlays.
     pub wide_flat_bloom: Option<Arc<WideFlatOverlayBloom>>,
+    /// Overlay prefix covered by `wide_flat_bloom`, or `0` without one. Canonical publications
+    /// cover `tip`. Private branches share the Bloom of their canonical prefix, so readers must
+    /// resolve `overlays[wide_flat_bloom_len..tip]` before trusting a negative.
+    pub wide_flat_bloom_len: usize,
     /// O(1) cumulative overlay tip index covering `overlays[..tip_index_base_len]` (rebuilt
     /// incrementally outside `pub_lock` every [`TIP_INDEX_STRIDE`] blocks and on checkpoint rebase).
     pub tip_index: Option<Arc<OverlayTipIndex>>,
@@ -1545,6 +1568,7 @@ impl ReorgRing {
             rollback_floor: 0,
             bloom: None,
             wide_flat_bloom: None,
+            wide_flat_bloom_len: 0,
             tip_index: None,
             tip_index_base_len: 0,
             tip_tail_bloom: None,
@@ -1664,6 +1688,7 @@ impl ReorgRing {
             rollback_floor: new_floor,
             bloom: Some(Arc::new(next_bloom)),
             wide_flat_bloom: Some(next_wide_bloom),
+            wide_flat_bloom_len: new_tip,
             tip_index: next_tip_index,
             tip_index_base_len: next_tip_base_len,
             tip_tail_bloom: next_tip_tail_bloom,
@@ -1703,6 +1728,7 @@ impl ReorgRing {
             rollback_floor: cur.rollback_floor,
             bloom: cur.bloom.clone(),
             wide_flat_bloom: cur.wide_flat_bloom.clone(),
+            wide_flat_bloom_len: cur.wide_flat_bloom_len,
             tip_index: Some(next_tip),
             tip_index_base_len: target_len,
             tip_tail_bloom: tail_bloom,
@@ -1743,6 +1769,7 @@ impl ReorgRing {
             tip: new_tip,
             rollback_floor: cur.rollback_floor,
             bloom: OverlayBloom::from_overlays(&cur.overlays[..new_tip]),
+            wide_flat_bloom_len: wide_flat_bloom.as_ref().map_or(0, |_| new_tip),
             wide_flat_bloom,
             tip_index,
             tip_index_base_len,
@@ -1779,6 +1806,7 @@ impl ReorgRing {
                 rollback_floor: new_floor,
                 bloom: cur.bloom.clone(),
                 wide_flat_bloom: cur.wide_flat_bloom.clone(),
+                wide_flat_bloom_len: cur.wide_flat_bloom_len,
                 tip_index: cur.tip_index.clone(),
                 tip_index_base_len: cur.tip_index_base_len,
                 tip_tail_bloom: cur.tip_tail_bloom.clone(),
@@ -1886,6 +1914,7 @@ impl ReorgRing {
         let next = Published {
             disk: new_disk,
             bloom: OverlayBloom::from_overlays(&remaining_overlays),
+            wide_flat_bloom_len: wide_flat_bloom.as_ref().map_or(0, |_| remaining_tip),
             wide_flat_bloom,
             tip_index,
             tip_index_base_len,
@@ -1913,6 +1942,7 @@ impl ReorgRing {
             rollback_floor: cur.rollback_floor,
             bloom: cur.bloom.clone(),
             wide_flat_bloom: cur.wide_flat_bloom.clone(),
+            wide_flat_bloom_len: cur.wide_flat_bloom_len,
             tip_index: cur.tip_index.clone(),
             tip_index_base_len: cur.tip_index_base_len,
             tip_tail_bloom: cur.tip_tail_bloom.clone(),
@@ -1933,6 +1963,7 @@ impl ReorgRing {
             rollback_floor: cur.rollback_floor,
             bloom: cur.bloom.clone(),
             wide_flat_bloom: cur.wide_flat_bloom.clone(),
+            wide_flat_bloom_len: cur.wide_flat_bloom_len,
             tip_index: cur.tip_index.clone(),
             tip_index_base_len: cur.tip_index_base_len,
             tip_tail_bloom: cur.tip_tail_bloom.clone(),

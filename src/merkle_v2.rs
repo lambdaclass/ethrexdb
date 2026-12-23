@@ -3257,6 +3257,252 @@ pub(crate) fn combine_split_children16_batch(
     }
 }
 
+/// A child as the branch above it references it.
+pub(crate) enum ChildView<'a> {
+    Empty,
+    Leaf {
+        key: &'a CompactPath,
+        value_rlp: &'a [u8],
+    },
+    /// A leaf whose hash is only valid at `child_depth`.
+    HashedLeaf { leaf_hash: H256, child_depth: u8 },
+    Branch {
+        branch_path: &'a CompactPath,
+        branch_ref: MptChildRef,
+    },
+}
+
+impl SubtreeSummary {
+    pub(crate) fn view(&self) -> ChildView<'_> {
+        match self {
+            Self::Empty => ChildView::Empty,
+            Self::SingleLeaf { key, value_rlp } => ChildView::Leaf { key, value_rlp },
+            &Self::HashedSingleLeaf {
+                leaf_hash,
+                child_depth,
+                ..
+            } => ChildView::HashedLeaf {
+                leaf_hash,
+                child_depth,
+            },
+            Self::BranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | Self::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | Self::CoLocatedSplitBranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | Self::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                ..
+            } => ChildView::Branch {
+                branch_path,
+                branch_ref: *branch_ref,
+            },
+        }
+    }
+}
+
+impl SplitChildren16 {
+    pub(crate) fn view(&self, nib: usize) -> ChildView<'_> {
+        match &self.slots[nib] {
+            InlineChild::Empty => ChildView::Empty,
+            InlineChild::SingleLeafInline { key, .. } | InlineChild::SingleLeafHeap { key } => {
+                let value_rlp = self.rlp_slice_at(nib).expect("SingleLeafHeap invariant");
+                ChildView::Leaf { key, value_rlp }
+            }
+            &InlineChild::HashedSingleLeaf {
+                leaf_hash,
+                child_depth,
+                ..
+            } => ChildView::HashedLeaf {
+                leaf_hash,
+                child_depth,
+            },
+            InlineChild::BranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | InlineChild::SplitBranchAt {
+                branch_path,
+                branch_ref,
+            }
+            | InlineChild::CoLocatedSplitBranchAt {
+                branch_path,
+                branch_ref,
+            } => ChildView::Branch {
+                branch_path,
+                branch_ref: *branch_ref,
+            },
+        }
+    }
+}
+
+/// References to the 16 children of a node, kept between updates so that [`refresh_branches`] only
+/// encodes and hashes the children that changed.
+#[derive(Clone, Debug)]
+pub(crate) struct BranchRefs {
+    /// `None` until the node is first hashed as a branch.
+    refs: Option<Box<InlineBranchNode>>,
+    /// Children that changed since `refs` was computed. Only a refresh clears it. A node that is
+    /// left with less than two children is not refreshed, so its changes stay marked until it is a
+    /// branch again.
+    stale: u16,
+}
+
+impl Default for BranchRefs {
+    fn default() -> Self {
+        Self {
+            refs: None,
+            stale: u16::MAX,
+        }
+    }
+}
+
+impl BranchRefs {
+    pub(crate) const HEAP_BYTES: usize = std::mem::size_of::<InlineBranchNode>();
+
+    /// Record that the child at `nib` changed.
+    pub(crate) fn mark(&mut self, nib: usize) {
+        self.stale |= 1 << nib;
+    }
+
+    /// Bit set of the children that are not empty. Asks `is_empty` only about stale ones.
+    pub(crate) fn live(&self, is_empty: impl Fn(usize) -> bool) -> u16 {
+        (0..16).fold(0, |live, nib| {
+            let empty = match &self.refs {
+                Some(node) if self.stale >> nib & 1 == 0 => node.children[nib].is_empty(),
+                _ => is_empty(nib),
+            };
+            live | u16::from(!empty) << nib
+        })
+    }
+
+    /// The reference to the child at `nib`, or `None` if it is stale.
+    #[cfg(test)]
+    pub(crate) fn fresh(&self, nib: usize) -> Option<MptChildRef> {
+        let node = self.refs.as_ref()?;
+        (self.stale >> nib & 1 == 0).then(|| node.children[nib])
+    }
+}
+
+/// Encoded nodes to be hashed together, each for one slot.
+struct NodeBatch<T> {
+    rlp: Vec<u8>,
+    nodes: Vec<(T, std::ops::Range<usize>)>,
+}
+
+impl<T> NodeBatch<T> {
+    fn new() -> Self {
+        Self {
+            rlp: Vec::new(),
+            nodes: Vec::new(),
+        }
+    }
+
+    /// Returns the reference to `node` if it is embedded in its parent. Otherwise queues it.
+    fn push(&mut self, slot: T, node: &[u8]) -> Option<MptChildRef> {
+        if node.len() < 32 {
+            return Some(MptChildRef::from_node_rlp(node));
+        }
+        let start = self.rlp.len();
+        self.rlp.extend_from_slice(node);
+        self.nodes.push((slot, start..self.rlp.len()));
+        None
+    }
+
+    fn hash(self) -> impl Iterator<Item = (T, MptChildRef)> {
+        let inputs: Vec<&[u8]> = self.nodes.iter().map(|n| &self.rlp[n.1.clone()]).collect();
+        let mut hashes = vec![H256::ZERO; inputs.len()];
+        keccak256_batch(&inputs, &mut hashes);
+        let slots = self.nodes.into_iter().map(|n| n.0);
+        slots.zip(hashes.into_iter().map(MptChildRef::Hash))
+    }
+}
+
+/// Bring the references of every branch up to date and return the reference to each branch itself.
+///
+/// Every item is a node with at least two children: the depth of these children, the references
+/// kept for them, and a view of the child at a nibble, which is only called for stale ones. The
+/// result is the `branch_ref` that [`combine_split_children16`] computes from all 16 children. The
+/// stale children of all branches are hashed in one batch, and the branches in another.
+pub(crate) fn refresh_branches<'a, 'c, C: Fn(usize) -> ChildView<'c>>(
+    branches: impl Iterator<Item = (usize, &'a mut BranchRefs, C)>,
+) -> Vec<MptChildRef> {
+    let mut nodes: Vec<&mut InlineBranchNode> = Vec::new();
+    let mut batch = NodeBatch::new();
+    let mut leaf_buf = [0u8; 256];
+    let mut extension_buf = [0u8; 96];
+    for (child_depth, BranchRefs { refs, stale }, child) in branches {
+        let node = refs.get_or_insert_default();
+        let mut left = std::mem::take(stale);
+        while left != 0 {
+            let nib = left.trailing_zeros() as usize;
+            left &= left - 1;
+            let mut push = |rlp: &[u8]| batch.push((nodes.len(), nib), rlp);
+            let child_ref = match child(nib) {
+                ChildView::Empty => Some(MptChildRef::Empty),
+                ChildView::HashedLeaf {
+                    leaf_hash,
+                    child_depth: hashed_at,
+                } => {
+                    debug_assert_eq!(usize::from(hashed_at), child_depth);
+                    Some(MptChildRef::Hash(leaf_hash))
+                }
+                ChildView::Leaf { key, value_rlp } => {
+                    let path = key.slice(child_depth, 64);
+                    // As in the other combine functions, 200 bytes always fit in the buffer.
+                    if value_rlp.len() <= 200 {
+                        let (start, end) =
+                            encode_leaf_rlp_compact_into(&path, value_rlp, &mut leaf_buf);
+                        push(&leaf_buf[start..end])
+                    } else {
+                        Some(encode_leaf_compact_mpt_ref(&path, value_rlp))
+                    }
+                }
+                ChildView::Branch {
+                    branch_path,
+                    branch_ref,
+                } => {
+                    let path = branch_path.slice(child_depth, branch_path.len());
+                    if path.is_empty() {
+                        Some(branch_ref)
+                    } else {
+                        let (start, end) =
+                            encode_extension_rlp_compact_into(&path, branch_ref, &mut extension_buf);
+                        push(&extension_buf[start..end])
+                    }
+                }
+            };
+            // A queued child gets its reference below.
+            node.children[nib] = child_ref.unwrap_or_default();
+        }
+        nodes.push(node);
+    }
+    for ((branch, nib), child_ref) in batch.hash() {
+        nodes[branch].children[nib] = child_ref;
+    }
+
+    let mut batch = NodeBatch::new();
+    let mut branch_buf = [0u8; 544];
+    let mut out: Vec<MptChildRef> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let (start, end) = encode_branch_rlp_into(&node.children, &mut branch_buf);
+        let embedded = batch.push(out.len(), &branch_buf[start..end]);
+        out.push(embedded.unwrap_or_default());
+    }
+    for (branch, branch_ref) in batch.hash() {
+        out[branch] = branch_ref;
+    }
+    out
+}
+
 /// Combine 16 child [`SubtreeSummary`] values located at nibbles `0..16` immediately below
 /// `prefix` into the exact [`SubtreeSummary`] for `prefix`.
 pub fn combine_children(prefix: NibblePath, children: &[SubtreeSummary; 16]) -> SubtreeSummary {
@@ -6884,6 +7130,15 @@ impl V2DeepAnchorCache {
     }
 }
 
+/// State-trie summaries above the `D = 3` buckets for one exact `root`. Immutable and shared, so a
+/// child block re-hashes only the ancestors of its own dirty buckets.
+#[derive(Clone, Debug)]
+pub(crate) struct UpperLevels {
+    pub(crate) root: H256,
+    pub(crate) level2: Arc<[SubtreeSummary; 256]>,
+    pub(crate) level1: Arc<[SubtreeSummary; 16]>,
+}
+
 /// In-RAM cache of the `4,096` `D = 3` state-trie bucket summaries, their precomputed upper
 /// parent levels (`D = 2` [256], `D = 1` [16], `D = 0` [1]), AND Milestone 9's lazy
 /// checkpoint-coherent deep anchor cache (`D = 4` `Tag 4`, hot `D = 5` `Tag 4`, and hot
@@ -7126,118 +7381,130 @@ impl V2StateAnchorCache {
         combine_children(NibblePath::empty(), &l1_final).to_root_hash()
     }
 
-    /// Milestone 46: Incremental `D = 2` state-root bubbling using the previous tip block's
-    /// cached `parent_l2: Option<&[SubtreeSummary; 256]>`!
-    /// - On linear tip progression (`parent_l2 = Some(prev_l2)`), re-hashes ONLY `D = 2` buckets
-    ///   dirtied by THIS block's `delta_updates` (`~55` vs `~250` = **4.5× fewer Keccak-256 hashes
-    ///   on Core 0!**) while bubbling `D = 1 -> D = 0` over `base_overrides ∪ delta_updates`.
-    /// - On checkpoint flip / reorg / restart (`parent_l2 = None`), rebuilds all dirty `D = 2`
-    ///   buckets from `self.level2` and returns the fresh `Arc<[SubtreeSummary; 256]>` for the
-    ///   next block!
+    /// Incremental state-root computation reusing the previous tip block's cached `D = 2` level.
+    /// - `parent_l2 = Some(prev_l2)` re-hashes only the ancestors of `delta_updates`.
+    /// - `parent_l2 = None` (checkpoint flip, reorg, restart) rebuilds every overridden ancestor
+    ///   and returns the fresh `D = 2` level for the next block.
     pub fn compute_root_and_l2_with_parent<S: std::hash::BuildHasher>(
         &self,
         base_overrides: &HashMap<usize, SubtreeSummary, S>,
         delta_updates: &[(usize, SubtreeSummary)],
         parent_l2: Option<(H256, &Arc<[SubtreeSummary; 256]>)>,
     ) -> (H256, Arc<[SubtreeSummary; 256]>) {
-        self.compute_root_and_l2_from_iter(
-            base_overrides
-                .iter()
-                .map(|(&bucket, summary)| (bucket, summary)),
+        let parent = parent_l2.map(|(root, level2)| UpperLevels {
+            root,
+            level2: Arc::clone(level2),
+            level1: Arc::new(std::array::from_fn(|p1| {
+                let children: [&SubtreeSummary; 16] = std::array::from_fn(|c| &level2[p1 * 16 + c]);
+                combine_child_refs(prefix_from_bucket_index(p1, 1), &children)
+            })),
+        });
+        let upper = self.compute_upper_levels(
+            || base_overrides.iter().map(|(&bucket, summary)| (bucket, summary)),
+            |bucket| base_overrides.get(&bucket),
             delta_updates,
-            parent_l2,
-        )
+            parent,
+        );
+        (upper.root, upper.level2)
     }
 
-    pub(crate) fn compute_root_and_l2_from_iter<'a>(
-        &self,
-        base_overrides: impl Iterator<Item = (usize, &'a SubtreeSummary)>,
-        delta_updates: &[(usize, SubtreeSummary)],
-        parent_l2: Option<(H256, &Arc<[SubtreeSummary; 256]>)>,
-    ) -> (H256, Arc<[SubtreeSummary; 256]>) {
-        if delta_updates.is_empty()
-            && let Some((prev_root, prev_l2)) = parent_l2
-        {
-            return (prev_root, Arc::clone(prev_l2));
-        }
-        let mut l2_next: [SubtreeSummary; 256] = match parent_l2 {
-            Some((_, prev)) => (**prev).clone(),
-            None => std::array::from_fn(|i| self.level2[i].clone()),
+    /// Compute the levels above `D = 3` for `self`, overridden by the base, overridden by
+    /// `delta_updates` (the last entry wins when a bucket repeats).
+    ///
+    /// `base_iter` and `base_get` are two views of the same overrides. `parent` must hold the
+    /// levels of `self` plus that base. With a parent, only the ancestors of `delta_updates` are
+    /// re-hashed and `base_iter` is never called. Its levels are updated in place unless shared.
+    pub(crate) fn compute_upper_levels<'a, I: Iterator<Item = (usize, &'a SubtreeSummary)>>(
+        &'a self,
+        base_iter: impl FnOnce() -> I,
+        base_get: impl Fn(usize) -> Option<&'a SubtreeSummary>,
+        delta_updates: &'a [(usize, SubtreeSummary)],
+        parent: Option<UpperLevels>,
+    ) -> UpperLevels {
+        let parent = match parent {
+            Some(parent) if delta_updates.is_empty() => return parent,
+            parent => parent,
         };
-        let mut base_overrides = base_overrides.peekable();
-        if delta_updates.is_empty() && base_overrides.peek().is_none() {
-            return (self.root.to_root_hash(), Arc::new(l2_next));
-        }
-        let mut l3_eff: [Option<&SubtreeSummary>; 4096] = [None; 4096];
-        let mut dirty_l2_bits = [0u64; 4];
-        let mut dirty_l1_mask: u16 = 0;
-        let has_parent_l2 = parent_l2.is_some();
-        for (b, s) in base_overrides {
-            l3_eff[b] = Some(s);
-            let p2 = b >> 4;
-            dirty_l1_mask |= 1u16 << (p2 >> 4);
-            if !has_parent_l2 {
-                dirty_l2_bits[p2 >> 6] |= 1u64 << (p2 & 63);
-            }
-        }
-        for (b, s) in delta_updates {
-            l3_eff[*b] = Some(s);
-            let p2 = *b >> 4;
-            dirty_l1_mask |= 1u16 << (p2 >> 4);
-            dirty_l2_bits[p2 >> 6] |= 1u64 << (p2 & 63);
-        }
-
         let mut l2_indices: Vec<usize> = Vec::with_capacity(64);
         let mut l2_groups: Vec<(NibblePath, [&SubtreeSummary; 16])> = Vec::with_capacity(64);
-        for (word_idx, &word) in dirty_l2_bits.iter().enumerate() {
-            let mut bits = word;
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let p2 = (word_idx << 6) | tz;
-                let prefix = prefix_from_bucket_index(p2, 2);
-                let base = p2 * 16;
-                let children: [&SubtreeSummary; 16] = std::array::from_fn(|c| {
-                    let idx = base + c;
-                    l3_eff[idx].unwrap_or(&self.level3[idx])
+        let (mut level2, mut level1) = if let Some(parent) = parent {
+            // The stable sort keeps repeated buckets in order, so the last one is stored last.
+            let mut delta: Vec<(usize, &SubtreeSummary)> =
+                delta_updates.iter().map(|(b, s)| (*b, s)).collect();
+            delta.sort_by_key(|&(b, _)| b);
+            for group in delta.chunk_by(|a, b| a.0 >> 4 == b.0 >> 4) {
+                let p2 = group[0].0 >> 4;
+                let mut children: [&SubtreeSummary; 16] = std::array::from_fn(|c| {
+                    let idx = p2 * 16 + c;
+                    base_get(idx).unwrap_or(&self.level3[idx])
                 });
+                for &(b, summary) in group {
+                    children[b & 15] = summary;
+                }
                 l2_indices.push(p2);
-                l2_groups.push((prefix, children));
+                l2_groups.push((prefix_from_bucket_index(p2, 2), children));
             }
-        }
+            (parent.level2, parent.level1)
+        } else {
+            let mut l3_eff: [Option<&SubtreeSummary>; 4096] = [None; 4096];
+            let mut dirty_l2_bits = [0u64; 4];
+            for (b, summary) in base_iter().chain(delta_updates.iter().map(|(b, s)| (*b, s))) {
+                l3_eff[b] = Some(summary);
+                let p2 = b >> 4;
+                dirty_l2_bits[p2 >> 6] |= 1u64 << (p2 & 63);
+            }
+            for (word_idx, &word) in dirty_l2_bits.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let p2 = (word_idx << 6) | bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let children: [&SubtreeSummary; 16] = std::array::from_fn(|c| {
+                        let idx = p2 * 16 + c;
+                        l3_eff[idx].unwrap_or(&self.level3[idx])
+                    });
+                    l2_indices.push(p2);
+                    l2_groups.push((prefix_from_bucket_index(p2, 2), children));
+                }
+            }
+            (
+                Arc::new(std::array::from_fn(|i| self.level2[i].clone())),
+                Arc::new(self.level1.clone()),
+            )
+        };
+
+        let mut dirty_l1_mask: u16 = 0;
         if !l2_groups.is_empty() {
+            let next = Arc::make_mut(&mut level2);
             let mut l2_results = Vec::with_capacity(l2_groups.len());
             combine_child_refs_batch(&l2_groups, &mut l2_results);
             for (p2, summary) in l2_indices.into_iter().zip(l2_results) {
-                l2_next[p2] = summary;
+                next[p2] = summary;
+                dirty_l1_mask |= 1u16 << (p2 >> 4);
             }
         }
 
-        let mut l1_final = self.level1.clone();
-        let mut l1_indices: Vec<usize> = Vec::with_capacity(16);
-        let mut l1_groups: Vec<(NibblePath, [&SubtreeSummary; 16])> = Vec::with_capacity(16);
-        let mut l1_bits = dirty_l1_mask;
-        while l1_bits != 0 {
-            let p1 = l1_bits.trailing_zeros() as usize;
-            l1_bits &= l1_bits - 1;
-            let prefix = prefix_from_bucket_index(p1, 1);
-            let base = p1 * 16;
-            let children: [&SubtreeSummary; 16] = std::array::from_fn(|c| &l2_next[base + c]);
-            l1_indices.push(p1);
-            l1_groups.push((prefix, children));
-        }
-        if !l1_groups.is_empty() {
+        if dirty_l1_mask != 0 {
+            let dirty_l1: Vec<usize> = (0..16).filter(|p1| dirty_l1_mask >> p1 & 1 != 0).collect();
+            let l1_groups: Vec<(NibblePath, [&SubtreeSummary; 16])> = dirty_l1
+                .iter()
+                .map(|&p1| {
+                    let children = std::array::from_fn(|c| &level2[p1 * 16 + c]);
+                    (prefix_from_bucket_index(p1, 1), children)
+                })
+                .collect();
             let mut l1_results = Vec::with_capacity(l1_groups.len());
             combine_child_refs_batch(&l1_groups, &mut l1_results);
-            for (p1, summary) in l1_indices.into_iter().zip(l1_results) {
-                l1_final[p1] = summary;
+            let next = Arc::make_mut(&mut level1);
+            for (p1, summary) in dirty_l1.into_iter().zip(l1_results) {
+                next[p1] = summary;
             }
         }
 
-        (
-            combine_children(NibblePath::empty(), &l1_final).to_root_hash(),
-            Arc::new(l2_next),
-        )
+        UpperLevels {
+            root: combine_children(NibblePath::empty(), &level1).to_root_hash(),
+            level2,
+            level1,
+        }
     }
 
     /// Incrementally update this cache in-place after a checkpoint publishes `new_root`,
@@ -8274,6 +8541,202 @@ mod tests {
     use crate::cache::FastBuildHasher;
     use crate::page::PageRef;
     use crate::{AccountHash, AccountState, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, U256, keccak256};
+
+    /// Compare incremental upper levels with a full rebuild and with the older independent walk,
+    /// over chains with deletions, empty deltas, repeated buckets and forks.
+    #[test]
+    fn incremental_upper_levels_match_full_rebuilds() {
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % bound) as usize
+        };
+        let summary = |bucket: usize, tag: usize| {
+            if tag.is_multiple_of(4) {
+                return SubtreeSummary::Empty;
+            }
+            let mut key = keccak256(&tag.to_be_bytes()).0;
+            key[0] = (bucket >> 4) as u8;
+            key[1] = ((bucket << 4) as u8) | (key[1] & 0x0f);
+            let account = AccountState { nonce: tag as u64, ..Default::default() };
+            SubtreeSummary::SingleLeaf {
+                key: CompactPath::from_h256(&H256(key)),
+                value_rlp: SmallRlp::from_vec(account.encode_rlp()),
+            }
+        };
+        let mut l3 = vec![SubtreeSummary::Empty; 4096];
+        for _ in 0..200 {
+            let bucket = next(4096);
+            l3[bucket] = summary(bucket, next(1 << 30));
+        }
+        let cache = V2StateAnchorCache::from_level3(PageRef::new(0, 0), l3);
+        type Base = HashMap<usize, SubtreeSummary, FastBuildHasher>;
+        let mut chain: Vec<(Base, Option<UpperLevels>)> = vec![(Base::default(), None)];
+        let mut repeated = 0;
+        for step in 0..60 {
+            // Mostly extend the newest state, sometimes fork an older one.
+            let parent = if step % 7 == 6 { next(chain.len() as u64) } else { chain.len() - 1 };
+            let (mut base, upper) = chain[parent].clone();
+            let mut delta: Vec<(usize, SubtreeSummary)> = Vec::new();
+            for _ in 0..[0, 1, 5, 40][next(4)] {
+                let bucket = if next(3) == 0 { next(32) } else { next(4096) };
+                repeated += usize::from(delta.iter().any(|(b, _)| *b == bucket));
+                delta.push((bucket, summary(bucket, next(1 << 30))));
+            }
+            let levels = |parent: Option<&UpperLevels>| {
+                cache.compute_upper_levels(
+                    || base.iter().map(|(&b, s)| (b, s)),
+                    |b| base.get(&b),
+                    &delta,
+                    parent.cloned(),
+                )
+            };
+            let full = levels(None);
+            assert_eq!(full.root, cache.compute_root_with_layered_overrides(&base, &delta));
+            let got = levels(upper.as_ref());
+            assert_eq!(got.root, full.root, "step {step}");
+            assert_eq!(got.level2, full.level2, "step {step}");
+            assert_eq!(got.level1, full.level1, "step {step}");
+            base.extend(delta);
+            chain.push((base, Some(got)));
+        }
+        assert!(repeated > 0);
+    }
+
+    /// Keep the references of a few nodes over random changes of their children, and compare them
+    /// with a combine of all 16. The nodes sit where leaves are embedded, and where they are hashed.
+    #[test]
+    fn refreshed_branches_match_full_combines() {
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % bound as u64) as usize
+        };
+        struct Tracked {
+            prefix: NibblePath,
+            children: SplitChildren16,
+            refs: BranchRefs,
+            /// The children marked since the last refresh.
+            marked: u16,
+            collapsed: bool,
+        }
+        let seed = NibblePath::from_h256(&keccak256(b"prefix"));
+        let mut nodes: Vec<Tracked> = [0, 2, 3, 7, 30, 59, 61]
+            .map(|len| Tracked {
+                prefix: seed.slice(0, len),
+                children: SplitChildren16::default(),
+                refs: BranchRefs::default(),
+                marked: u16::MAX,
+                collapsed: false,
+            })
+            .into();
+        let (mut kinds, mut regrown, mut partial) = ([0usize; 9], 0, 0);
+        for round in 0..3_000u32 {
+            for node in &mut nodes {
+                let depth = node.prefix.len() + 1;
+                // Alternate between filling nodes and emptying them, which leaves few children.
+                let draining = round / 40 % 2 == 1;
+                for _ in 0..next(4) {
+                    let nib = next(16);
+                    let kind = if draining && next(8) != 0 { 0 } else { next(9) };
+                    let tail = NibblePath::from_h256(&keccak256(&next(1 << 30).to_be_bytes()));
+                    let mut path: Vec<u8> = (0..depth - 1).map(|i| node.prefix.get(i)).collect();
+                    path.push(nib as u8);
+                    path.extend((depth..64).map(|i| tail.get(i)));
+                    let path = CompactPath::from_nibbles(&path).unwrap();
+                    let deeper = path.slice(0, depth + next(64 - depth));
+                    let hash = MptChildRef::Hash(keccak256(&[nib as u8, kind as u8]));
+                    let small = MptChildRef::from_node_rlp(&[0xc2, nib as u8, 0x80]);
+                    let leaf = |len: usize| SubtreeSummary::SingleLeaf {
+                        key: path,
+                        value_rlp: SmallRlp::from_vec(vec![nib as u8 + 1; len]),
+                    };
+                    let child = match kind {
+                        0 => SubtreeSummary::Empty,
+                        1 => leaf(1),
+                        2 => leaf(33),
+                        3 => leaf(100),
+                        4 => leaf(250),
+                        5 => SubtreeSummary::HashedSingleLeaf {
+                            key: path,
+                            leaf_hash: keccak256(&[nib as u8, 5, 5]),
+                            child_depth: depth as u8,
+                        },
+                        6 => SubtreeSummary::BranchAt {
+                            branch_path: path.slice(0, depth),
+                            branch_ref: hash,
+                        },
+                        7 => SubtreeSummary::SplitBranchAt {
+                            branch_path: deeper,
+                            branch_ref: hash,
+                        },
+                        _ => SubtreeSummary::CoLocatedSplitBranchAt {
+                            branch_path: deeper,
+                            branch_ref: small,
+                        },
+                    };
+                    kinds[kind] += 1;
+                    node.children.set_compact_slot(nib, child, false);
+                    node.refs.mark(nib);
+                    node.marked |= 1 << nib;
+                }
+            }
+
+            let mut expected = Vec::new();
+            for node in &mut nodes {
+                let (children, marked) = (&node.children, node.marked);
+                let live = node.refs.live(|nib| {
+                    assert!(marked >> nib & 1 != 0, "asked about a child that did not change");
+                    children[nib].is_empty()
+                });
+                let count = (0..16).filter(|&nib| !children[nib].is_empty()).count();
+                assert_eq!(live.count_ones() as usize, count);
+                if count >= 2 {
+                    regrown += usize::from(node.collapsed);
+                    expected.push(combine_split_children16(node.prefix, children));
+                } else {
+                    node.collapsed = node.marked != u16::MAX;
+                }
+            }
+            let live = |n: &Tracked| n.children.iter().filter(|c| !c.is_empty()).count();
+            let branches = nodes.iter_mut().filter(|n| live(n) >= 2);
+            let got = refresh_branches(branches.map(|node| {
+                let (children, marked) = (&node.children, std::mem::take(&mut node.marked));
+                node.collapsed = false;
+                partial += usize::from(marked.count_ones() < 16);
+                let child = move |nib: usize| {
+                    assert!(marked >> nib & 1 != 0, "encoded a child that did not change");
+                    children.view(nib)
+                };
+                (node.prefix.len() + 1, &mut node.refs, child)
+            }));
+            assert_eq!(got.len(), expected.len());
+            for (got, expected) in got.into_iter().zip(expected) {
+                let SubtreeSummary::BranchAt { branch_ref, .. } = expected else {
+                    panic!("two children always make a branch");
+                };
+                assert_eq!(got, branch_ref, "round {round}");
+            }
+            for node in nodes.iter().filter(|n| n.marked == 0) {
+                let depth = node.prefix.len() + 1;
+                let summaries = node.children.to_summary_array();
+                for (nib, child) in summaries.iter().enumerate() {
+                    assert_eq!(node.refs.fresh(nib), Some(child.to_child_ref(depth)));
+                }
+                // The upper levels of the state trie pass summaries instead of slots.
+                let mut refs = BranchRefs::default();
+                let child = |nib: usize| summaries[nib].view();
+                refresh_branches(std::iter::once((depth, &mut refs, child)));
+                assert_eq!(refs.refs, node.refs.refs);
+            }
+        }
+        assert!(kinds.iter().all(|&n| n > 500), "{kinds:?}");
+        assert!(regrown > 100 && partial > 5_000, "{regrown} {partial}");
+    }
 
     /// Keys with chosen leading nibbles, so tries can collapse at any upper level.
     fn key_with_nibbles(seed: u64, nibbles: &[u8]) -> H256 {

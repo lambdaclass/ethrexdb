@@ -2070,8 +2070,7 @@ mod tests {
             fail_at_offset: 16,
         };
         let err = validate_header(&mut r_vh_eio, file_len, id)
-            .err()
-            .expect("validate_header EIO must propagate DbError::Io");
+            .expect_err("validate_header EIO must propagate DbError::Io");
         assert!(matches!(err, DbError::Io(IoError::Os(_))));
     }
 
@@ -2117,8 +2116,7 @@ mod tests {
         let raw = encode_header(id, 0, wrong_base);
         let mut cur = Cursor::new(raw.to_vec());
         let err = validate_header(&mut cur, JOURNAL_HEADER_LEN as u64, id)
-            .err()
-            .expect("CRC-valid header with base_block_number == 0 and wrong hash must fail closed");
+            .expect_err("CRC-valid header with base_block_number == 0 and wrong hash must fail closed");
         assert!(matches!(
             err,
             DbError::BlockJournal(JournalError::CorruptHeader(_))

@@ -419,8 +419,8 @@ fn tla_spec_to_code_structural_drift_guard() {
         }
     }
     assert_eq!(
-        total_invariants, 31,
-        "expected exact 31 verified TLA+ invariants across 8 specs, got {total_invariants}"
+        total_invariants, 32,
+        "expected exact 32 verified TLA+ invariants across 8 specs, got {total_invariants}"
     );
 }
 

@@ -150,7 +150,7 @@ elif [[ -n "$JAVA_EXE" && -x "$JAVA_EXE" && -n "$TLA_JAR" && -f "$TLA_JAR" ]]; t
         TOTAL_GEN=$((TOTAL_GEN + got_gen))
         TOTAL_DIST=$((TOTAL_DIST + got_dist))
     done
-    if [[ "$CFG_COUNT" -ne 11 || "$TOTAL_GEN" -ne 23280123 || "$TOTAL_DIST" -ne 4496993 ]]; then
+    if [[ "$CFG_COUNT" -ne 11 || "$TOTAL_GEN" -ne 23306731 || "$TOTAL_DIST" -ne 4503989 ]]; then
         echo "ERROR: TLC aggregate mismatch: cfgs=$CFG_COUNT gen=$TOTAL_GEN dist=$TOTAL_DIST" >&2
         exit 1
     fi

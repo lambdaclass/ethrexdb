@@ -1870,6 +1870,34 @@ fn protocol_anchor_allocator_floor_and_code_slab_atomic_recovery() {
             "actual_len < expected_len",
             "self.mark_tainted(&mut ws)",
         ),
+        // A scrub reads the locked file, whatever is at its path by now.
+        (
+            "pub fn scrub_all(",
+            "self.read_file.metadata()",
+            "file: &self.read_file",
+        ),
+        // Every name of a data file leads to the same `.cidx`.
+        (
+            "pub fn open_or_create(",
+            "let data_path = taint::resolve(path)?",
+            "let index_path = Self::index_path_for(&data_path)",
+        ),
+        (
+            "pub fn open_read_only(",
+            "let data_path = taint::resolve(path)?",
+            "let index_path = Self::index_path_for(&data_path)",
+        ),
+        // A corrupt tail is searched for later records only without a watermark below it.
+        (
+            "fn scan_and_recover_data_file_sharded(",
+            "min_committed_end.is_some_and(|committed| offset >= committed)",
+            "if let Some(corrupt_rec_len) = corrupt_stop && !past_watermark",
+        ),
+        (
+            "fn scan_and_recover_data_file_sharded(",
+            "if let Some(corrupt_rec_len) = corrupt_stop && !past_watermark",
+            "check_subsequent_records(",
+        ),
         (
             "pub fn open_or_create(",
             "lock_exclusive(&file)",
@@ -1893,6 +1921,32 @@ fn protocol_anchor_allocator_floor_and_code_slab_atomic_recovery() {
         ),
     ] {
         let body = extract_fn_body(&code_src, function, "src/code_slab.rs");
+        assert_ordered(&body, before, after, function, spec_code);
+    }
+
+    // Bytecode is durable before a checkpoint of the store persists state that refers to it.
+    let adapter_src = sanitize_rust_code(
+        &std::fs::read_to_string(workspace_root().join("src/ethrex_adapter.rs"))
+            .expect("read src/ethrex_adapter.rs"),
+    );
+    for (function, before, after) in [
+        (
+            "pub fn checkpoint_through(",
+            "self.flush_code_slab()?;",
+            "self.db.checkpoint_through(block_hash)",
+        ),
+        (
+            "pub fn shutdown(",
+            "let code_res = self.flush_code_slab();",
+            "let db_res = self.db.shutdown();",
+        ),
+        (
+            "pub fn shutdown(",
+            "let db_res = self.db.shutdown();",
+            "db_res.and(code_res)",
+        ),
+    ] {
+        let body = extract_fn_body(&adapter_src, function, "src/ethrex_adapter.rs");
         assert_ordered(&body, before, after, function, spec_code);
     }
 

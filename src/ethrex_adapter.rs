@@ -730,6 +730,15 @@ impl EthrexStateStore {
 
     /// Attach (or create) an optional content-addressed `ethrexdb.code` bytecode sidecar so
     /// `ethrex` can drop its cold RocksDB `CODE` CF without touching `ethrexdb.dat`.
+    ///
+    /// # Durability order
+    ///
+    /// Bytecode must be durable before a checkpoint persists state that refers to it.
+    /// [`Self::checkpoint_through`] and [`Self::shutdown`] flush the attached slab first. The
+    /// automatic checkpoints of [`Database`] ([`crate::Config::auto_checkpoint`]), and calls made
+    /// on [`Self::database`] directly, do not know about the slab. With those, call
+    /// [`Self::flush_code_slab`] after storing new bytecode and **before** committing the block
+    /// that refers to it. Otherwise a power cut can leave durable accounts without their code.
     pub fn attach_code_slab(&self, path: &Path, cache_bytes: usize) -> Result<CodeSlabStats> {
         let slab = Arc::new(CodeSlab::open_or_create(path, cache_bytes)?);
         let stats = slab.stats();
@@ -766,6 +775,10 @@ impl EthrexStateStore {
 
     /// Append one immutable contract bytecode to the attached `ethrexdb.code` sidecar (verifies
     /// `keccak256(bytecode) == code_hash` and deduplicates in O(1)).
+    ///
+    /// The bytecode is not durable yet. With automatic checkpoints, call
+    /// [`Self::flush_code_slab`] before committing a block that refers to it (see
+    /// [`Self::attach_code_slab`]).
     pub fn put_code(&self, code_hash: H256, bytecode: &[u8]) -> Result<bool> {
         let guard = self.code_slab.load();
         let Some(slab) = guard.as_deref() else {
@@ -777,6 +790,9 @@ impl EthrexStateStore {
     }
 
     /// Append a batch of immutable contract bytecodes to the attached `ethrexdb.code` sidecar.
+    ///
+    /// They are not durable yet. With automatic checkpoints, call [`Self::flush_code_slab`] before
+    /// committing a block that refers to them (see [`Self::attach_code_slab`]).
     pub fn put_codes_batch(&self, items: &[(H256, &[u8])]) -> Result<usize> {
         let guard = self.code_slab.load();
         let Some(slab) = guard.as_deref() else {
@@ -1167,8 +1183,16 @@ impl EthrexStateStore {
         self.db.leaf_directory_stats()
     }
 
+    /// Flush the attached [`CodeSlab`], then checkpoint through `block_hash` as
+    /// [`Database::checkpoint_through`] does, so that durable state never refers to bytecode that
+    /// was not synced. If the flush fails, nothing is checkpointed.
+    ///
+    /// Automatic checkpoints skip the flush: with them enabled, call [`Self::flush_code_slab`]
+    /// before committing a block that refers to new bytecode. The flush waits for a running
+    /// [`Self::bulk_load_codes`], whose source must not call this.
     #[inline]
     pub fn checkpoint_through(&self, block_hash: H256) -> Result<Durable> {
+        self.flush_code_slab()?;
         self.db.checkpoint_through(block_hash)
     }
 
@@ -1220,10 +1244,14 @@ impl EthrexStateStore {
         self.db.wait_idle()
     }
 
+    /// Flush the attached [`CodeSlab`] and shut the database down as [`Database::shutdown`] does.
+    /// The database is shut down even if the flush fails, and its error is returned before the
+    /// one of the flush.
     #[inline]
     pub fn shutdown(&self) -> Result<()> {
-        let _ = self.flush_code_slab();
-        self.db.shutdown()
+        let code_res = self.flush_code_slab();
+        let db_res = self.db.shutdown();
+        db_res.and(code_res)
     }
 
     /// Return the on-disk format major version (`1..=5`).

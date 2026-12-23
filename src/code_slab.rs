@@ -505,8 +505,8 @@ impl WriteState {
     /// indexed records.
     ///
     /// The cut is synced before returning. Otherwise a power cut could bring back the old tail
-    /// under later, shorter appends, and recovery would find intact records of the discarded
-    /// append beyond a torn one and refuse to open the file.
+    /// under later, shorter appends, and recovery without a valid `.cidx` would find intact
+    /// records of the discarded append beyond a torn one and refuse to open the file.
     fn trim_to_write_offset(&mut self) -> std::result::Result<(), TrimError> {
         let len = self.file.len().map_err(TrimError::Data)?;
         if len < self.write_offset {
@@ -622,7 +622,9 @@ impl CodeSlab {
         h
     }
 
-    /// Default `.cidx` sidecar index path for `data_path` (e.g. `ethrexdb.code` -> `ethrexdb.code.cidx`).
+    /// `.cidx` sidecar index of `data_path` (`ethrexdb.code` -> `ethrexdb.code.cidx`). A slab
+    /// opened through a symlink keeps it next to the file the symlink leads to, like
+    /// [`Self::taint_path_for`], so that every name of the file shares one watermark.
     pub fn index_path_for(data_path: &Path) -> PathBuf {
         let mut os = data_path.as_os_str().to_os_string();
         os.push(".cidx");
@@ -634,11 +636,17 @@ impl CodeSlab {
     /// Automatically loads `<path>.cidx` when valid and matching the data file length, or falls
     /// back to a sequential CRC32C + Keccak recovery scan (truncating any torn crash tail cleanly).
     ///
+    /// A corrupt record below the length a valid `.cidx` covers is an error. Past that length the
+    /// file is cut at the first corrupt record, whatever follows it. This takes the `.cidx` for the
+    /// last one saved, so that no [`Self::sync_and_save_index`] succeeded for the records cut off,
+    /// though their data may have been synced before an index save that failed. An older `.cidx`
+    /// put back in its place, as from a backup, breaks that assumption. Without a valid `.cidx`
+    /// the file is cut only if no intact record can follow.
+    ///
     /// Fails with [`DbError::WriterTainted`] after a writeback failure on this file, whichever
     /// slab or process saw it: the page cache can still hold records the disk lost, and a scan
     /// would index them. See [`Self::acknowledge_writeback_recovery`].
     pub fn open_or_create(path: &Path, cache_bytes: usize) -> Result<Self> {
-        let index_path = Self::index_path_for(path);
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -653,6 +661,7 @@ impl CodeSlab {
         // Checked under the lock: a slab that fails records it before letting go of the file.
         let data_path = taint::resolve(path)?;
         taint::ensure_unmarked(&data_path)?;
+        let index_path = Self::index_path_for(&data_path);
 
         let mut file_len = file
             .metadata()
@@ -677,7 +686,7 @@ impl CodeSlab {
             file.write_all(&hdr)
                 .map_err(|e| DbError::Io(IoError::Os(e)))?;
             sync_opened_data(&file, &data_path)?;
-            sync_parent_dir(path).map_err(DbError::Io)?;
+            sync_parent_dir(&data_path).map_err(DbError::Io)?;
             file_len = DATA_HEADER_LEN as u64;
             let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
                 index_shards.iter().collect();
@@ -758,7 +767,6 @@ impl CodeSlab {
     /// non-blocking shared `flock(LOCK_SH | LOCK_NB)`. Never creates, truncates, or writes `.cidx`.
     /// Refuses a file with a recorded writeback failure, as [`Self::open_or_create`] does.
     pub fn open_read_only(path: &Path, cache_bytes: usize) -> Result<Self> {
-        let index_path = Self::index_path_for(path);
         let mut file = OpenOptions::new()
             .read(true)
             .open(path)
@@ -767,6 +775,7 @@ impl CodeSlab {
         lock_shared(&file).map_err(DbError::Io)?;
         let data_path = taint::resolve(path)?;
         taint::ensure_unmarked(&data_path)?;
+        let index_path = Self::index_path_for(&data_path);
 
         let file_len = file
             .metadata()
@@ -842,6 +851,12 @@ impl CodeSlab {
     /// opened through a symlink keeps it next to the file the symlink leads to.
     pub fn taint_path_for(data_path: &Path) -> PathBuf {
         taint::marker_path(data_path)
+    }
+
+    /// How often this process failed to write or sync a [`Self::taint_path_for`] marker. Each time
+    /// is also reported on stderr. Other processes may then open a file this one refuses.
+    pub fn taint_marker_write_errors() -> u64 {
+        taint::marker_write_errors()
     }
 
     /// Let the data file at `path` be opened again after a writeback failure.
@@ -1515,13 +1530,15 @@ impl CodeSlab {
     ///    record at every indexed offset. A second valid copy of an indexed bytecode is accepted,
     ///    as it is by the recovery scan, which indexes the first copy.
     ///
+    /// It reads the file this slab holds open and locked, also after another one took its path.
+    ///
     /// A data file shorter than its records also stops every later write, as in
     /// [`Self::sync_and_save_index`]: an append would leave a hole over the missing ones.
     pub fn scrub_all(&self) -> Result<CodeScrubReport> {
         let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let expected_len = ws.write_offset;
-        let mut scan_file = File::open(&self.path).map_err(|e| DbError::Io(IoError::Os(e)))?;
-        let actual_len = scan_file
+        let actual_len = self
+            .read_file
             .metadata()
             .map_err(|e| DbError::Io(IoError::Os(e)))?
             .len();
@@ -1533,11 +1550,17 @@ impl CodeSlab {
                 "code slab file length mismatch: disk {actual_len} != writer offset {expected_len}"
             ))));
         }
-        validate_data_header(&mut scan_file)?;
+        let mut br = BufReader::with_capacity(
+            1024 * 1024,
+            FileAtReader {
+                file: &self.read_file,
+                pos: 0,
+            },
+        );
+        validate_data_header(&mut br)?;
 
         let idx_guards = self.index_read_guards();
         let total_indexed: u64 = idx_guards.iter().map(|g| g.len() as u64).sum();
-        let mut br = BufReader::with_capacity(1024 * 1024, scan_file);
         let mut offset = DATA_HEADER_LEN as u64;
         let mut rec_hdr = [0u8; RECORD_HEADER_LEN];
         let mut payload = Vec::new();
@@ -1722,11 +1745,24 @@ fn validate_data_header_bytes(
     Ok(())
 }
 
-fn validate_data_header(file: &mut File) -> Result<()> {
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| DbError::Io(IoError::Os(e)))?;
+/// Reads `file` from `pos` on, leaving alone the offset it shares with the writer's handle.
+struct FileAtReader<'a> {
+    file: &'a File,
+    pos: u64,
+}
+
+impl Read for FileAtReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read_at(buf, self.pos)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+/// Check the data header at the start of `reader`, leaving it at the first record.
+fn validate_data_header<R: Read>(reader: &mut R) -> Result<()> {
     let mut hdr = [0u8; DATA_HEADER_LEN];
-    if let Err(err) = file.read_exact(&mut hdr) {
+    if let Err(err) = reader.read_exact(&mut hdr) {
         if err.kind() == std::io::ErrorKind::UnexpectedEof {
             return Err(DbError::Io(IoError::Injected(
                 "code slab file shorter than 64-byte header".into(),
@@ -2014,7 +2050,15 @@ fn scan_and_recover_data_file_sharded(
         file_len,
         min_committed_end,
     )?;
-    if let Some(corrupt_rec_len) = corrupt_stop {
+    // `scan_records` verified every record below a `.cidx` watermark. If that `.cidx` is the last
+    // one saved, no sync was acknowledged past it, and corruption there is what a crash left of an
+    // append. Its bytes prove nothing: the payload is contract code, whose author can embed an
+    // intact record in it. Only without a watermark does the tail itself have to show that no
+    // acknowledged record follows.
+    let past_watermark = min_committed_end.is_some_and(|committed| offset >= committed);
+    if let Some(corrupt_rec_len) = corrupt_stop
+        && !past_watermark
+    {
         match check_subsequent_records(file, offset, corrupt_rec_len, file_len)? {
             ResyncOutcome::NoSubsequentRecord => {}
             ResyncOutcome::FoundIntactRecord => {
@@ -2822,6 +2866,48 @@ mod tests {
         assert!(!path.exists() && !marker.exists());
         std::fs::write(&path, backup).unwrap();
         assert!(CodeSlab::open_or_create(&path, 0).unwrap().contains(h1));
+    }
+
+    /// One test, because the count is shared by the whole process.
+    #[test]
+    fn a_marker_that_cannot_be_persisted_is_counted() {
+        let dir = tempdir().unwrap();
+        let dir_path = dir.path().canonicalize().unwrap();
+        let errors = CodeSlab::taint_marker_write_errors;
+        let before = errors();
+        let marked = |path: &Path| {
+            let refused = matches!(taint::ensure_unmarked(path), Err(DbError::WriterTainted));
+            refused && taint::forget_in_process(path)
+        };
+
+        // Writing the marker works, and finding it already there is as good.
+        let path = dir_path.join("ethrexdb.code");
+        for _ in 0..2 {
+            taint::mark(&path);
+            assert!(marked(&path) && CodeSlab::taint_path_for(&path).is_file());
+        }
+        assert_eq!(errors(), before);
+
+        // Without a directory to hold it, neither the marker nor the directory can be synced.
+        let path = dir_path.join("missing").join("ethrexdb.code");
+        taint::mark(&path);
+        assert_eq!(errors(), before + 2);
+        assert!(!CodeSlab::taint_path_for(&path).exists());
+        assert!(marked(&path), "this process still refuses the file");
+
+        // The marker is there, but its directory cannot be opened for the sync.
+        #[cfg(unix)]
+        {
+            let path = dir_path.join("unsynced.code");
+            let _mode = DirMode::set(&dir_path, 0o300);
+            if File::open(&dir_path).is_ok() {
+                eprintln!("skipped: a privileged user can open the directory regardless");
+                return;
+            }
+            taint::mark(&path);
+            assert_eq!(errors(), before + 3);
+            assert!(marked(&path) && CodeSlab::taint_path_for(&path).is_file());
+        }
     }
 
     #[test]

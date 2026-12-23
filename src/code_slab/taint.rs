@@ -8,13 +8,15 @@
 //! dropped, so a marked file stays closed until the caller confirms that they are gone.
 //!
 //! The record is kept twice: in memory for this process, and as `<data file>.taint` for every
-//! other one. The marker is written to storage that just failed, so it is best effort.
+//! other one. The marker is written to storage that just failed, so it is best effort: a failure
+//! to write it is counted and reported on stderr.
 
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::os_error;
 use crate::db::{DbError, Result};
@@ -26,6 +28,23 @@ const MARKER_TEXT: &[u8] = b"A write to this code slab may not have reached the 
 
 /// Marked data files, by [`resolve`]d path.
 static MARKED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Failures to write or sync a marker since the process started.
+static TAINT_MARKER_WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn marker_write_errors() -> u64 {
+    TAINT_MARKER_WRITE_ERRORS.load(Ordering::Relaxed)
+}
+
+fn report_marker_error(marker: &Path, err: &dyn std::fmt::Display) {
+    TAINT_MARKER_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+    // `eprintln!` panics if stderr cannot be written, and this can run while unwinding.
+    let _ = writeln!(
+        std::io::stderr(),
+        "ethrexdb: CRITICAL: failed to persist code slab taint marker {}: {err}",
+        marker.display()
+    );
+}
 
 pub(super) fn marker_path(data_path: &Path) -> PathBuf {
     let mut os = data_path.as_os_str().to_os_string();
@@ -61,7 +80,7 @@ pub(super) fn mark(data_path: &Path) {
     let marker = marker_path(data_path);
     // The marker counts as soon as it exists, whatever becomes of its text or its sync, so
     // anything already there does as well and is left alone.
-    let _ = OpenOptions::new()
+    let written = OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&marker)
@@ -69,7 +88,14 @@ pub(super) fn mark(data_path: &Path) {
             file.write_all(MARKER_TEXT)?;
             file.sync_all()
         });
-    let _ = sync_parent_dir(&marker);
+    if let Err(e) = written
+        && e.kind() != ErrorKind::AlreadyExists
+    {
+        report_marker_error(&marker, &e);
+    }
+    if let Err(e) = sync_parent_dir(&marker) {
+        report_marker_error(&marker, &e);
+    }
 }
 
 /// Fails with [`DbError::WriterTainted`] while `data_path` is marked. Anything at the marker's

@@ -1,15 +1,20 @@
 #![forbid(unsafe_code)]
 
-//! `.cidx` persistence and the state a slab is left in when an append, load or sync fails.
+//! `.cidx` persistence, recovery past its watermark, the state a slab is left in when an append,
+//! load or sync fails, and what `EthrexStateStore` does with that state.
 
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use ethrexdb::io::IoError;
-use ethrexdb::{CodeSlab, DbError, H256, keccak256};
+use ethrexdb::{
+    AccountHash, AccountState, BlockId, CodeSlab, Config, Database, DbError, EMPTY_TRIE_HASH,
+    EthrexStateStore, FlatBlockUpdate, H256, PosixFileStore, U256, keccak256,
+};
 use tempfile::tempdir;
 
 fn code(i: u32) -> (H256, Vec<u8>) {
@@ -20,6 +25,26 @@ fn code(i: u32) -> (H256, Vec<u8>) {
 
 fn saves(slab: &CodeSlab) -> u64 {
     slab.index_saves()
+}
+
+/// A record as the data file format defines it: hash, length, CRC32C of all the rest, bytecode.
+fn encoded(bytes: &[u8]) -> Vec<u8> {
+    let mut record = keccak256(bytes).0.to_vec();
+    record.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    let crc = crc32c::crc32c_append(crc32c::crc32c(&record), bytes);
+    record.extend_from_slice(&crc.to_le_bytes());
+    record.extend_from_slice(bytes);
+    record
+}
+
+fn shorten(path: &Path, bytes: u64) {
+    let file = OpenOptions::new().write(true).open(path).unwrap();
+    let len = file.metadata().unwrap().len();
+    file.set_len(len - bytes).unwrap();
+}
+
+fn error_of<T>(result: Result<T, DbError>) -> String {
+    result.map(|_| ()).unwrap_err().to_string()
 }
 
 #[test]
@@ -833,4 +858,337 @@ fn a_bulk_load_becomes_visible_in_all_shards_at_once() {
         }
     });
     assert_eq!(slab.stats().num_codes, LOADS as u64 * u64::from(RECORDS));
+}
+
+/// Opens `tail` after one synced record, with the `.cidx` that covers that record and without it.
+/// With it the tail is cut off, and none of `absent` is found. Without it the file is refused
+/// with `refusal` and left as it was.
+fn assert_tail_is_cut_only_past_a_watermark(
+    context: &str,
+    tail: &[u8],
+    absent: &[H256],
+    refusal: &str,
+) {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("ethrexdb.code");
+    let idx = CodeSlab::index_path_for(&path);
+    let (h, bytes) = code(1);
+    {
+        let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+        slab.put(h, &bytes).unwrap();
+        slab.sync_and_save_index().unwrap();
+    }
+    let synced = std::fs::read(&path).unwrap();
+    let index = std::fs::read(&idx).unwrap();
+    let crashed = [synced.as_slice(), tail].concat();
+    std::fs::write(&path, &crashed).unwrap();
+
+    std::fs::remove_file(&idx).unwrap();
+    for opened in [
+        CodeSlab::open_or_create(&path, 0),
+        CodeSlab::open_read_only(&path, 0),
+    ] {
+        let error = error_of(opened);
+        assert!(error.contains(refusal), "{context}: {error}");
+    }
+    assert!(std::fs::read(&path).unwrap() == crashed, "{context}");
+    assert!(!idx.exists(), "{context}");
+
+    std::fs::write(&idx, &index).unwrap();
+    let check = |slab: &CodeSlab| {
+        let stats = slab.stats();
+        assert!(stats.recovered_from_scan, "{context}");
+        assert_eq!(stats.truncated_tail_bytes, tail.len() as u64, "{context}");
+        assert_eq!(stats.num_codes, 1, "{context}");
+        assert_eq!(slab.get(h).unwrap().as_deref(), Some(bytes.as_slice()));
+        assert!(!absent.iter().any(|h| slab.contains(*h)), "{context}");
+    };
+    // A read-only open leaves the tail in the file.
+    check(&CodeSlab::open_read_only(&path, 0).unwrap_or_else(|e| panic!("{context}: {e}")));
+    assert!(std::fs::read(&path).unwrap() == crashed, "{context}");
+    let slab = CodeSlab::open_or_create(&path, 0).unwrap_or_else(|e| panic!("{context}: {e}"));
+    check(&slab);
+    assert!(std::fs::read(&path).unwrap() == synced, "{context}");
+    assert!(std::fs::read(&idx).unwrap() == index, "{context}");
+    slab.scrub_all().unwrap();
+}
+
+/// Anyone can deploy a contract whose bytecode holds an intact record. A crash that tears the
+/// append of that contract must not keep the slab closed, nor index the embedded record.
+#[test]
+fn a_record_embedded_in_torn_bytecode_does_not_block_recovery() {
+    let tiny = [0x60u8, 0x00];
+    let contract = [vec![0x5B; 100], encoded(&tiny), vec![0x5B; 5_000]].concat();
+    let record = encoded(&contract);
+    let (later, later_bytes) = code(2);
+
+    let torn = record[..record.len() - 4_096].to_vec();
+    let mut unwritten_page = record.clone();
+    unwritten_page[4_500..].fill(0);
+    // Pages reach the disk in any order, so a later record can be whole behind a torn one.
+    let out_of_order = [unwritten_page.clone(), encoded(&later_bytes)].concat();
+    for (context, tail) in [
+        ("torn", torn),
+        ("unwritten page", unwritten_page),
+        ("later record whole", out_of_order),
+    ] {
+        assert_tail_is_cut_only_past_a_watermark(
+            context,
+            &tail,
+            &[keccak256(&tiny), keccak256(&contract), later],
+            "followed by intact committed records",
+        );
+    }
+}
+
+/// An interrupted `bulk_load` can leave more behind than the search for later records covers.
+#[test]
+fn a_large_torn_tail_does_not_block_recovery() {
+    let codes: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 700 * 1024]).collect();
+    let mut tail: Vec<u8> = codes.iter().flat_map(|bytes| encoded(bytes)).collect();
+    assert!(tail.len() > 2 * 1024 * 1024 + 40);
+    // The length of the first record is lost, and with it the place of the next one.
+    tail[..4_096].fill(0);
+    let hashes: Vec<H256> = codes.iter().map(|bytes| keccak256(bytes)).collect();
+    assert_tail_is_cut_only_past_a_watermark(
+        "bulk load",
+        &tail,
+        &hashes,
+        "remaining tail too large to prove safe tail truncation",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn every_name_of_a_data_file_shares_one_index() {
+    let dir = tempdir().unwrap();
+    let (real_dir, link_dir) = (dir.path().join("real"), dir.path().join("link"));
+    std::fs::create_dir(&real_dir).unwrap();
+    std::fs::create_dir(&link_dir).unwrap();
+    let real = real_dir.join("ethrexdb.code");
+    let alias = link_dir.join("alias.code");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let idx = CodeSlab::index_path_for(&real);
+
+    // The first open creates the file through the link. Each name then continues where the other
+    // one stopped, from the saved index.
+    let codes: Vec<(H256, Vec<u8>)> = (0..4).map(code).collect();
+    let mut ends = Vec::new();
+    for (i, (h, bytes)) in codes.iter().enumerate() {
+        let path = if i % 2 == 0 { &alias } else { &real };
+        let slab = CodeSlab::open_or_create(path, 0).unwrap();
+        assert!(!slab.stats().recovered_from_scan, "code {i}");
+        assert_eq!(slab.stats().num_codes, i as u64);
+        slab.put(*h, bytes).unwrap();
+        slab.sync_and_save_index().unwrap();
+        ends.push(slab.stats().data_bytes);
+        assert_eq!(slab.index_path(), idx.canonicalize().unwrap());
+    }
+    let names = |dir: &Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&real_dir), ["ethrexdb.code", "ethrexdb.code.cidx"]);
+    assert_eq!(names(&link_dir), ["alias.code"]);
+
+    // Cut at a record boundary, only the watermark shows that synced records are missing.
+    let full = std::fs::read(&real).unwrap();
+    for len in [0, ends[1], ends[2]] {
+        std::fs::write(&real, &full[..len as usize]).unwrap();
+        for path in [&real, &alias] {
+            for opened in [
+                CodeSlab::open_or_create(path, 0),
+                CodeSlab::open_read_only(path, 0),
+            ] {
+                let error = error_of(opened);
+                assert!(
+                    error.contains("below committed index watermark"),
+                    "{path:?} at {len}: {error}"
+                );
+            }
+        }
+        assert_eq!(std::fs::metadata(&real).unwrap().len(), len);
+    }
+    std::fs::write(&real, &full).unwrap();
+    for path in [&real, &alias] {
+        let slab = CodeSlab::open_read_only(path, 0).unwrap();
+        assert!(!slab.stats().recovered_from_scan);
+        assert_eq!(slab.stats().num_codes, 4);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_scrub_reads_the_file_the_slab_holds_not_the_one_at_its_path() {
+    for replacement in ["shorter", "same length", "none"] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ethrexdb.code");
+        let moved = dir.path().join("moved.code");
+        let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+        for i in 0..2 {
+            let (h, bytes) = code(i);
+            slab.put(h, &bytes).unwrap();
+        }
+        slab.sync_and_save_index().unwrap();
+        let live = std::fs::read(&path).unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        match replacement {
+            "shorter" => std::fs::write(&path, &live[..live.len() - 1]).unwrap(),
+            "same length" => std::fs::write(&path, vec![0xAB; live.len()]).unwrap(),
+            _ => {}
+        }
+
+        // The slab's own file is intact, so nothing is reported and the slab stays usable.
+        let report = slab
+            .scrub_all()
+            .unwrap_or_else(|e| panic!("{replacement}: {e}"));
+        assert_eq!(report.records_verified, 2, "{replacement}");
+        assert_eq!(report.data_file_len, live.len() as u64, "{replacement}");
+        let (h, bytes) = code(2);
+        slab.put(h, &bytes)
+            .unwrap_or_else(|e| panic!("{replacement}: {e}"));
+        assert_eq!(slab.scrub_all().unwrap().records_verified, 3);
+
+        // Damage to the slab's own file is found, also with an intact copy at its path.
+        let intact = std::fs::read(&moved).unwrap();
+        std::fs::write(&path, &intact).unwrap();
+        let mut damaged = intact.clone();
+        damaged[64 + 40 + 10] ^= 1;
+        std::fs::write(&moved, &damaged).unwrap();
+        let error = error_of(slab.scrub_all());
+        assert!(
+            error.contains("scrub CRC32C mismatch at offset 64"),
+            "{error}"
+        );
+        std::fs::write(&moved, &intact).unwrap();
+        slab.scrub_all().unwrap();
+        shorten(&moved, 1);
+        assert!(error_of(slab.scrub_all()).contains("file length mismatch"));
+        let (h, bytes) = code(3);
+        assert!(matches!(slab.put(h, &bytes), Err(DbError::WriterTainted)));
+    }
+}
+
+/// A store with automatic checkpoints off and an empty bytecode sidecar at the returned path.
+fn store_in(dir: &Path) -> (EthrexStateStore, PathBuf, BlockId) {
+    let genesis = BlockId {
+        number: 0,
+        hash: keccak256(b"code-slab-store-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let config = Config::default()
+        .auto_checkpoint(false)
+        .async_checkpoint(false)
+        .cache_bytes(1024 * 1024);
+    let file = Arc::new(PosixFileStore::create_new(dir.join("ethrexdb.dat")).unwrap());
+    let db = Database::create_v6(file, config, genesis).unwrap();
+    let store = EthrexStateStore::new(Arc::new(db));
+    let path = dir.join("ethrexdb.code");
+    store.attach_code_slab(&path, 0).unwrap();
+    (store, path, genesis)
+}
+
+/// Store bytecode `i` and commit a block with an account that refers to it.
+fn commit_contract(store: &EthrexStateStore, parent: BlockId, i: u32) -> BlockId {
+    let (code_hash, bytes) = code(i);
+    assert!(store.put_code(code_hash, &bytes).unwrap());
+    let account = AccountState {
+        nonce: 1,
+        balance: U256::ZERO,
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash,
+    };
+    store
+        .database()
+        .commit_flat_v2(FlatBlockUpdate {
+            parent,
+            block_number: parent.number + 1,
+            block_hash: keccak256(&(parent.number + 1).to_le_bytes()),
+            accounts: vec![(AccountHash(code_hash), Some(account))],
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        })
+        .unwrap()
+        .visible
+        .block
+}
+
+#[test]
+fn a_store_checkpoint_flushes_the_code_slab_first() {
+    let dir = tempdir().unwrap();
+    let (store, path, genesis) = store_in(dir.path());
+    let slab = store.code_slab().unwrap();
+    let idx = CodeSlab::index_path_for(&path);
+    let watermark = || u64::from_le_bytes(std::fs::read(&idx).unwrap()[16..24].try_into().unwrap());
+
+    let b1 = commit_contract(&store, genesis, 1);
+    assert_eq!((saves(&slab), watermark()), (1, 64));
+    assert_eq!(store.checkpoint_through(b1.hash).unwrap().block, b1);
+    assert_eq!((saves(&slab), watermark()), (2, slab.stats().data_bytes));
+
+    // The slab is flushed even if the database then refuses the checkpoint.
+    let b2 = commit_contract(&store, b1, 2);
+    assert!(store.checkpoint_through(keccak256(b"unknown")).is_err());
+    assert_eq!((saves(&slab), watermark()), (3, slab.stats().data_bytes));
+    assert_eq!(store.database().durable_head().block, b1);
+    // Nothing new to flush.
+    assert_eq!(store.checkpoint_through(b2.hash).unwrap().block, b2);
+    assert_eq!(saves(&slab), 3);
+
+    // Bytecode that cannot be made durable holds back the state that refers to it.
+    let b3 = commit_contract(&store, b2, 3);
+    let covered = watermark();
+    shorten(&path, 1);
+    assert!(matches!(
+        store.checkpoint_through(b3.hash),
+        Err(DbError::Io(_))
+    ));
+    for _ in 0..2 {
+        assert_eq!(store.database().durable_head().block, b2);
+        assert_eq!(watermark(), covered);
+        assert!(matches!(
+            store.checkpoint_through(b3.hash),
+            Err(DbError::WriterTainted)
+        ));
+    }
+    // Only the slab held it back.
+    let durable = store.database().checkpoint_through(b3.hash).unwrap();
+    assert_eq!(durable.block, b3);
+}
+
+#[test]
+fn a_store_shutdown_reports_a_code_slab_it_cannot_flush() {
+    for tainted_before in [false, true] {
+        let dir = tempdir().unwrap();
+        let (store, path, genesis) = store_in(dir.path());
+        commit_contract(&store, genesis, 1);
+        shorten(&path, 1);
+        if tainted_before {
+            assert!(store.flush_code_slab().is_err());
+        }
+        let result = store.shutdown();
+        if tainted_before {
+            assert!(matches!(result, Err(DbError::WriterTainted)), "{result:?}");
+        } else {
+            assert!(matches!(result, Err(DbError::Io(_))), "{result:?}");
+        }
+        // The database was shut down all the same.
+        assert!(matches!(
+            store.database().checkpoint_through(genesis.hash),
+            Err(DbError::Shutdown)
+        ));
+        store.database().shutdown().unwrap();
+    }
+
+    let dir = tempdir().unwrap();
+    let (store, path, genesis) = store_in(dir.path());
+    commit_contract(&store, genesis, 1);
+    store.shutdown().unwrap();
+    drop(store);
+    let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+    assert!(!slab.stats().recovered_from_scan && slab.contains(code(1).0));
 }

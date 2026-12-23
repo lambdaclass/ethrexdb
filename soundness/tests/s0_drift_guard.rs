@@ -23,12 +23,13 @@ use std::path::{Path, PathBuf};
 use ethrexdb_soundness::drift_guard_core::{
     M58_AUTO_SEAL_CFG, M58_MAIN_CFG, M58_RETIRE_CAP_CFG, check_active_unignored_test,
     check_checkpoint_two_barrier_and_taint, check_code_slab_durability,
-    check_internal_uncounted_reads, check_m58_config_matches_cfg, check_m58_delta_prune_and_lookup,
-    check_m58_trace_projector_anchors, check_proof_anchor_guards, check_rebase_lidx_identity_guard,
-    check_reorg_parent_linkage_and_rollback_floor, check_soundness_tla_inventory,
-    check_tla_basic_spec, check_tla_exact_def, check_tla_exact_param_def, check_tla_fair_spec,
-    check_tla_nontrivial_def, check_tla_spec_parity, check_tla_vars_tuple_complete,
-    find_unsafe_keyword_tokens, parse_cfg_all_constants, parse_cfg_clauses, sanitize_rust_code,
+    check_code_slab_store_flush, check_internal_uncounted_reads, check_m58_config_matches_cfg,
+    check_m58_delta_prune_and_lookup, check_m58_trace_projector_anchors, check_proof_anchor_guards,
+    check_rebase_lidx_identity_guard, check_reorg_parent_linkage_and_rollback_floor,
+    check_soundness_tla_inventory, check_tla_basic_spec, check_tla_exact_def,
+    check_tla_exact_param_def, check_tla_fair_spec, check_tla_nontrivial_def,
+    check_tla_spec_parity, check_tla_vars_tuple_complete, find_unsafe_keyword_tokens,
+    parse_cfg_all_constants, parse_cfg_clauses, sanitize_rust_code,
 };
 
 fn repo_root() -> PathBuf {
@@ -1019,6 +1020,7 @@ fn s0_production_protocol_anchors_lock() {
     let code_src = std::fs::read_to_string(root.join("src/code_slab.rs")).unwrap();
     let taint_src = std::fs::read_to_string(root.join("src/code_slab/taint.rs")).unwrap();
     check_code_slab_durability(&code_src, &taint_src).unwrap();
+    check_code_slab_store_flush(&adapter_src).unwrap();
     let proofs_src = std::fs::read_to_string(root.join("src/db/proofs.rs")).unwrap();
     let merkle_src = std::fs::read_to_string(root.join("src/merkle_v2.rs")).unwrap();
     check_proof_anchor_guards(&db_src, &proofs_src, &merkle_src).unwrap();

@@ -260,6 +260,9 @@ ProcessRestartAfterTaint(leftover) ==
 \* Recovery (`CodeSlab::open_or_create`):
 \*   - If `.cidx` is valid AND bound to the exact data length AND `~tornTail` -> instant O(N) load!
 \*   - Otherwise -> streaming CRC32C+Keccak scan, truncate torn tail, sync, atomically rebuild `.cidx`!
+\* The tail has no contents here. Production cuts any tail past the length a valid `.cidx` covers.
+\* Without a valid `.cidx` it also refuses a tail that holds an intact record or is too large to
+\* search for one, which this model leaves out.
 Recover ==
     /\ crashed
     /\ ~taintMarked

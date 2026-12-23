@@ -1715,8 +1715,9 @@ pub mod drift_guard_core {
 
     /// `CodeSlab` publishes `.cidx` and in-memory records only over synced data, publishes a bulk
     /// load in every shard at once, keeps only the `.cidx` it saved or loaded itself, and once the
-    /// data file is in doubt refuses to write it and to open it again
-    /// (`CodeSlabCrashRecovery.tla`).
+    /// data file is in doubt refuses to write it and to open it again. Recovery cuts any corrupt
+    /// tail past a valid `.cidx`, all names of a data file share one `.cidx`, and a scrub reads the
+    /// file that is locked (`CodeSlabCrashRecovery.tla`).
     pub fn check_code_slab_durability(
         code_src_raw: &str,
         taint_src_raw: &str,
@@ -1870,10 +1871,17 @@ pub mod drift_guard_core {
         check(
             "pub fn scrub_all(",
             &[
+                "self.read_file.metadata()",
                 "actual_len < expected_len && !self.read_only",
                 "self.mark_tainted(&mut ws)",
                 "return Err(",
+                "FileAtReader { file: &self.read_file, pos: 0, }",
+                "validate_data_header(&mut br)?",
             ],
+        )?;
+        check(
+            "fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>",
+            &["self.file.read_at(buf, self.pos)?", "self.pos += n as u64"],
         )?;
         for marker in ["pub fn put(", "pub fn put_batch("] {
             check(
@@ -1946,9 +1954,12 @@ pub mod drift_guard_core {
             &open,
             &[
                 "lock_exclusive(&file)",
+                "let data_path = taint::resolve(path)?",
                 "taint::ensure_unmarked(&data_path)?",
+                "let index_path = Self::index_path_for(&data_path)",
                 ".metadata()",
                 "sync_opened_data(&file, &data_path)?",
+                "sync_parent_dir(&data_path)",
                 "scan_and_recover_data_file_sharded(",
                 "sync_opened_data(&file, &data_path)?",
                 "save_index_file_sharded(",
@@ -1962,7 +1973,9 @@ pub mod drift_guard_core {
             "pub fn open_read_only(",
             &[
                 "lock_shared(&file)",
+                "let data_path = taint::resolve(path)?",
                 "taint::ensure_unmarked(&data_path)?",
+                "let index_path = Self::index_path_for(&data_path)",
                 ".metadata()",
             ],
         )?;
@@ -1974,10 +1987,19 @@ pub mod drift_guard_core {
             "pub fn acknowledge_writeback_recovery(",
             &["lock_exclusive(file)", "taint::clear(&data_path)"],
         )?;
-        // Dropping cached pages is a hint, so opening must not depend on it.
+        // Dropping cached pages is a hint, so opening must not depend on it. What follows a corrupt
+        // record matters only without a watermark, and then it can only refuse the file.
         check(
             "fn scan_and_recover_data_file_sharded(",
-            &["let _ = rustix::fs::fadvise(", "scan_records("],
+            &[
+                "let _ = rustix::fs::fadvise(",
+                "scan_records(",
+                "min_committed_end.is_some_and(|committed| offset >= committed)",
+                "if let Some(corrupt_rec_len) = corrupt_stop && !past_watermark",
+                "check_subsequent_records(",
+                "ResyncOutcome::FoundIntactRecord => { return Err(",
+                "ResyncOutcome::Inconclusive => { return Err(",
+            ],
         )?;
 
         let taint = sanitize_rust_code(taint_src_raw);
@@ -1989,8 +2011,18 @@ pub mod drift_guard_core {
                     ".insert(data_path.to_path_buf())",
                     "OpenOptions::new()",
                     "file.sync_all()",
+                    "e.kind() != ErrorKind::AlreadyExists",
+                    "report_marker_error(&marker, &e)",
                     "sync_parent_dir(&marker)",
+                    "report_marker_error(&marker, &e)",
                 ][..],
+            ),
+            (
+                "fn report_marker_error(",
+                &[
+                    "TAINT_MARKER_WRITE_ERRORS.fetch_add(1",
+                    "writeln!(std::io::stderr()",
+                ],
             ),
             (
                 "fn ensure_unmarked(",
@@ -2015,6 +2047,40 @@ pub mod drift_guard_core {
                 &extract_fn_body(&taint, marker, "src/code_slab/taint.rs")?,
                 steps,
                 &format!("taint::{marker}"),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `EthrexStateStore` makes bytecode durable before the state that refers to it, and reports a
+    /// slab it cannot flush after shutting the database down.
+    pub fn check_code_slab_store_flush(adapter_src_raw: &str) -> Result<(), String> {
+        let src = sanitize_rust_code(adapter_src_raw);
+        for (marker, steps) in [
+            (
+                "pub fn checkpoint_through(",
+                &[
+                    "self.flush_code_slab()?;",
+                    "self.db.checkpoint_through(block_hash)",
+                ][..],
+            ),
+            (
+                "pub fn shutdown(",
+                &[
+                    "let code_res = self.flush_code_slab();",
+                    "let db_res = self.db.shutdown();",
+                    "db_res.and(code_res)",
+                ],
+            ),
+            (
+                "pub fn flush_code_slab(",
+                &["self.code_slab.load()", "slab.sync_and_save_index()?"],
+            ),
+        ] {
+            check_sequence(
+                &extract_fn_body(&src, marker, "src/ethrex_adapter.rs")?,
+                steps,
+                &format!("EthrexStateStore::{marker}"),
             )?;
         }
         Ok(())

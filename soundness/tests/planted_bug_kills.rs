@@ -14,10 +14,10 @@
 //! - **Gates 4A–4C (Exhaustive Reverse `CodeSlab` Oracle):** Proves isolated clean fixtures
 //!   catch missing overlay-only code (ZERO candidate hint!), missing durable code, and single-bit
 //!   on-disk bytecode corruption (`CodeCompletenessViolation::ScrubError`)!
-//! - **Gates 6A–6K (Source mutations of `CodeSlab` and the proof path):** Removes or reorders the
-//!   syncs, taint latches, failure records, shard locks, anchor and proof checks the drift guard
-//!   locks, and compiles `upper_branch_index`, `dedup_slots` and `validate_cidx_binding` with a
-//!   planted bug against checks of their behavior.
+//! - **Gates 6A–6M (Source mutations of `CodeSlab`, its store and the proof path):** Removes or
+//!   reorders the syncs, taint latches, failure records, shard locks, recovery rules, flushes,
+//!   anchor and proof checks the drift guard locks, and compiles `upper_branch_index`,
+//!   `dedup_slots` and `validate_cidx_binding` with a planted bug against checks of their behavior.
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -39,13 +39,13 @@ use ethrexdb_soundness::codeslab_oracle::{
 use ethrexdb_soundness::drift_guard_core::{
     CfgConstValue, CfgSetElem, M58_MAIN_CFG, check_active_unignored_test,
     check_checkpoint_two_barrier_and_taint, check_code_slab_durability,
-    check_internal_uncounted_reads, check_m58_config_matches_cfg, check_m58_delta_prune_and_lookup,
-    check_m58_trace_projector_anchors, check_proof_anchor_guards, check_rebase_lidx_identity_guard,
-    check_reorg_parent_linkage_and_rollback_floor, check_soundness_tla_inventory,
-    check_tla_basic_spec, check_tla_exact_def, check_tla_exact_param_def, check_tla_fair_spec,
-    check_tla_nontrivial_def, check_tla_spec_parity, check_tla_vars_tuple_complete,
-    extract_fn_body, find_anchor, find_unsafe_keyword_tokens, parse_cfg_all_constants,
-    strip_rust_comments_keep_strings,
+    check_code_slab_store_flush, check_internal_uncounted_reads, check_m58_config_matches_cfg,
+    check_m58_delta_prune_and_lookup, check_m58_trace_projector_anchors, check_proof_anchor_guards,
+    check_rebase_lidx_identity_guard, check_reorg_parent_linkage_and_rollback_floor,
+    check_soundness_tla_inventory, check_tla_basic_spec, check_tla_exact_def,
+    check_tla_exact_param_def, check_tla_fair_spec, check_tla_nontrivial_def,
+    check_tla_spec_parity, check_tla_vars_tuple_complete, extract_fn_body, find_anchor,
+    find_unsafe_keyword_tokens, parse_cfg_all_constants, strip_rust_comments_keep_strings,
 };
 use ethrexdb_soundness::m58_trace::{
     PrecomputedLidxMeta, ProjectedM58State, check_invariants, check_next_step,
@@ -4411,6 +4411,64 @@ fn planted_bug_6_code_slab_and_proof_source_mutations() {
             0,
             "rustix::fs::fadvise(&*file, 0, None, rustix::fs::Advice::DontNeed).unwrap();",
         ),
+        // 6L: a crash tail past the watermark blocks recovery, corruption without one is cut off,
+        // a second name of the file misses the watermark, or a scrub reads another file.
+        (
+            "6L tail past the watermark searched",
+            "fn scan_and_recover_data_file_sharded(",
+            "&& !past_watermark",
+            0,
+            "",
+        ),
+        (
+            "6L tail without a watermark not searched",
+            "fn scan_and_recover_data_file_sharded(",
+            "min_committed_end.is_some_and(",
+            0,
+            "min_committed_end.is_none_or(",
+        ),
+        (
+            "6L intact record after the corrupt one ignored",
+            "fn scan_and_recover_data_file_sharded(",
+            "ResyncOutcome::NoSubsequentRecord => {}\n            ResyncOutcome::FoundIntactRecord => {",
+            0,
+            "ResyncOutcome::NoSubsequentRecord | ResyncOutcome::FoundIntactRecord => {}\n            _ if false => {",
+        ),
+        (
+            "6L index next to the link",
+            open,
+            "Self::index_path_for(&data_path)",
+            0,
+            "Self::index_path_for(path)",
+        ),
+        (
+            "6L read-only index next to the link",
+            "pub fn open_read_only(",
+            "Self::index_path_for(&data_path)",
+            0,
+            "Self::index_path_for(path)",
+        ),
+        (
+            "6L directory of the link synced",
+            open,
+            "sync_parent_dir(&data_path)",
+            0,
+            "sync_parent_dir(path)",
+        ),
+        (
+            "6L length of the file at the path",
+            "pub fn scrub_all(",
+            "self\n            .read_file\n            .metadata()",
+            0,
+            "std::fs::metadata(&self.path)",
+        ),
+        (
+            "6L scrub of the file at the path",
+            "pub fn scrub_all(",
+            "file: &self.read_file,",
+            0,
+            "file: Box::leak(Box::new(File::open(&self.path).unwrap())),",
+        ),
     ];
     for &(gate, function, old, nth, new) in slab_mutations {
         // 6D disarms twice, which only the count of anchors in order can miss, so drop the original.
@@ -4445,7 +4503,19 @@ fn planted_bug_6_code_slab_and_proof_source_mutations() {
         (
             "6J marker not synced",
             "fn mark(",
-            "let _ = sync_parent_dir(&marker);",
+            "sync_parent_dir(&marker)",
+            "Ok::<(), std::io::Error>(())",
+        ),
+        (
+            "6J lost marker not reported",
+            "fn mark(",
+            "report_marker_error(&marker, &e);",
+            "",
+        ),
+        (
+            "6J lost marker not counted",
+            "fn report_marker_error(",
+            "TAINT_MARKER_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);",
             "",
         ),
     ] {
@@ -4461,6 +4531,50 @@ fn planted_bug_6_code_slab_and_proof_source_mutations() {
         check_code_slab_durability(&cleared_once, &taint_src).is_err(),
         "PLANTED BUG 6B (dirty flag cleared only before the save) SURVIVED!"
     );
+
+    // 6M: a checkpoint through the store runs before the slab is flushed or after that failed, or
+    // a shutdown hides the failure or leaves the database running.
+    let adapter_src = read("src/ethrex_adapter.rs");
+    check_code_slab_store_flush(&adapter_src).unwrap();
+    let (checkpoint, shutdown) = ("pub fn checkpoint_through(", "pub fn shutdown(");
+    for (gate, function, old, new) in [
+        (
+            "6M checkpoint without a flush",
+            checkpoint,
+            "self.flush_code_slab()?;",
+            "",
+        ),
+        (
+            "6M checkpoint after a failed flush",
+            checkpoint,
+            "self.flush_code_slab()?;",
+            "let _ = self.flush_code_slab();",
+        ),
+        (
+            "6M checkpoint before the flush",
+            checkpoint,
+            "self.flush_code_slab()?;\n        self.db.checkpoint_through(block_hash)",
+            "let durable = self.db.checkpoint_through(block_hash)?;\n        self.flush_code_slab()?;\n        Ok(durable)",
+        ),
+        (
+            "6M failed flush hidden by shutdown",
+            shutdown,
+            "db_res.and(code_res)",
+            "db_res",
+        ),
+        (
+            "6M database left running",
+            shutdown,
+            "self.flush_code_slab();",
+            "self.flush_code_slab()?;",
+        ),
+    ] {
+        let mutated = mutate_in_fn(&adapter_src, function, old, 0, new);
+        assert!(
+            check_code_slab_store_flush(&mutated).is_err(),
+            "PLANTED BUG {gate} SURVIVED!"
+        );
+    }
 
     // 6E: a proof over a format without anchors, over anchors of another state, or over an
     // anchor that was never validated.

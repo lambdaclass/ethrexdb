@@ -39,7 +39,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cache::FastBuildHasher;
 use crate::codec::{FlatAccountRow, FlatStorageRow, StorageAnchorLoc};
@@ -63,8 +62,6 @@ pub(crate) const MAX_SEG_ENTRIES: usize = 64_000_000;
 const MAX_SEG_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum manifest file size accepted before allocating a read buffer (`4 MiB`).
 const MAX_MANIFEST_FILE_BYTES: u64 = 4 * 1024 * 1024;
-
-static TEMP_FILE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Distinguishes pre-publication manifest write errors (prior manifest untouched, retryable) from
 /// post-rename directory-sync errors (publication state ambiguous on disk, writer must taint).
@@ -117,9 +114,12 @@ pub(crate) fn segment_path(db_path: &Path, seq: u64) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// A temporary path beside `target` that no earlier process used: the process id repeats across
+/// container restarts (it is always 1 there), so the nonce is random, written in decimal digits
+/// as [`is_owned_delta_sidecar_name`] expects.
 fn unique_temp_path(target: &Path) -> PathBuf {
     let pid = std::process::id();
-    let nonce = TEMP_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nonce = uuid::Uuid::new_v4().as_u128();
     let mut os = OsString::from(target.as_os_str());
     os.push(format!(".tmp.{pid}.{nonce}"));
     PathBuf::from(os)
@@ -1122,29 +1122,51 @@ pub fn cleanup_all_files(db_path: &Path) -> Result<()> {
             Err(e) => return Err(io_err(e)),
         }
     }
-    if let Some(base_name) = db_path.file_name() {
-        let parent = resolve_parent_dir(db_path);
-        match fs::read_dir(parent) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry.map_err(io_err)?;
-                    if is_owned_delta_sidecar_name(base_name, &entry.file_name()) {
-                        match fs::remove_file(entry.path()) {
-                            Ok(()) => removed_any = true,
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(e) => return Err(io_err(e)),
-                        }
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_err(e)),
-        }
-        if removed_any {
-            sync_parent_dir(&mpath)?;
-        }
+    removed_any |= remove_owned_sidecars(db_path, |_| true)?;
+    if removed_any {
+        sync_parent_dir(&mpath)?;
     }
     Ok(())
+}
+
+/// Removes the temporary files a crash left while writing a segment or a manifest, and nothing
+/// else. No manifest references one, so they only take space.
+///
+/// Only for a writable open, which holds the exclusive lock on the database file: nobody else
+/// can be writing one of them.
+pub(crate) fn cleanup_stale_temp_files(db_path: &Path) -> Result<()> {
+    let is_temp = |suffix: &[u8]| suffix.windows(5).any(|window| window == b".tmp.");
+    if remove_owned_sidecars(db_path, is_temp)? {
+        sync_parent_dir(db_path)?;
+    }
+    Ok(())
+}
+
+/// Removes the sidecar files of `db_path` that `select` picks by what follows the database's
+/// file name in theirs, and returns whether there was any.
+fn remove_owned_sidecars(db_path: &Path, select: impl Fn(&[u8]) -> bool) -> Result<bool> {
+    let Some(base_name) = db_path.file_name() else {
+        return Ok(false);
+    };
+    let entries = match fs::read_dir(resolve_parent_dir(db_path)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io_err(e)),
+    };
+    let mut removed_any = false;
+    for entry in entries {
+        let entry = entry.map_err(io_err)?;
+        let name = entry.file_name();
+        let suffix = name.as_encoded_bytes().get(base_name.len()..);
+        if is_owned_delta_sidecar_name(base_name, &name) && suffix.is_some_and(&select) {
+            match fs::remove_file(entry.path()) {
+                Ok(()) => removed_any = true,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+    }
+    Ok(removed_any)
 }
 
 #[cfg(test)]
@@ -1217,6 +1239,58 @@ mod tests {
         ov.build_range_indexes();
         ov.approx_bytes = ov.estimate_bytes();
         ov
+    }
+
+    #[test]
+    fn temp_paths_never_repeat_across_processes_with_the_same_pid() {
+        let target = Path::new("/data/ethrexdb.dat.drun.00000001.seg");
+        let name = unique_temp_path(target);
+        let nonce = |path: &Path| {
+            let name = path.to_str().expect("utf-8").to_string();
+            name.rsplit_once('.')
+                .expect("nonce")
+                .1
+                .parse::<u128>()
+                .expect("decimal")
+        };
+        // A counter starts over with the process, so its first values collide with the files an
+        // earlier process with the same id left. A random nonce is far outside that range.
+        assert!(nonce(&name) > u128::from(u64::MAX));
+        assert_ne!(nonce(&name), nonce(&unique_temp_path(target)));
+        assert!(is_owned_delta_sidecar_name(
+            OsStr::new("ethrexdb.dat"),
+            name.file_name().expect("name")
+        ));
+    }
+
+    #[test]
+    fn stale_temp_cleanup_removes_only_the_temp_files_of_this_database() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("ethrexdb.dat");
+        let stale = [
+            "ethrexdb.dat.drun.00000003.seg.tmp.1.0",
+            "ethrexdb.dat.drun.manifest.tmp.1.1",
+            "ethrexdb.dat.drun.manifest.pending.tmp.7.340282366920938463463374607431768211455",
+        ];
+        let kept = [
+            "ethrexdb.dat",
+            "ethrexdb.dat.drun.00000003.seg",
+            "ethrexdb.dat.drun.manifest",
+            "ethrexdb.dat.drun.manifest.pending",
+            "ethrexdb.dat.drun.manifest.tmp.backup",
+            "other.dat.drun.00000003.seg.tmp.1.0",
+            "operator.tmp.1.0",
+        ];
+        for name in stale.iter().chain(&kept) {
+            fs::write(dir.path().join(name), b"x").expect("write");
+        }
+        cleanup_stale_temp_files(&db_path).expect("cleanup");
+        for name in stale {
+            assert!(!dir.path().join(name).exists(), "{name} was left behind");
+        }
+        for name in kept {
+            assert!(dir.path().join(name).exists(), "{name} was removed");
+        }
     }
 
     #[test]

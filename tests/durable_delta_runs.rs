@@ -732,6 +732,83 @@ fn durable_delta_runs_decreasing_height_over_active_run_reopens_cleanly() {
     assert_eq!(rw.verify_inline_merkle_v2().unwrap(), b9.state_root);
 }
 
+/// A process killed while writing a segment leaves its temporary file, and in a container the next
+/// process has the same id. The next run must still be written, on every restart.
+#[test]
+fn durable_delta_runs_continue_after_a_crash_left_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("temp_files.dat");
+    let genesis = BlockId {
+        number: 0,
+        hash: block_hash(0),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .async_checkpoint(false)
+        .auto_checkpoint(false)
+        .max_durable_delta_runs(4);
+    let block = |db: &Database, parent, number: u64| {
+        let account = u8::try_from(number).unwrap();
+        apply_block(
+            db,
+            parent,
+            number,
+            vec![(acct_hash(account), Some(make_account(account, number, 100)))],
+            vec![],
+            vec![],
+        )
+    };
+
+    let db = Database::create_v6(
+        Arc::new(PosixFileStore::create_new(&db_path).unwrap()),
+        cfg,
+        genesis,
+    )
+    .unwrap();
+    let b1 = block(&db, genesis, 1);
+    db.checkpoint_through(b1.hash).unwrap();
+    assert_eq!(db.durable_delta_run_count(), 1);
+    drop(db);
+
+    // The names a counter starting over in each process would pick again.
+    let pid = std::process::id();
+    let mut left = Vec::new();
+    for nonce in 0..64 {
+        for target in ["00000001.seg", "manifest"] {
+            let name = format!("temp_files.dat.drun.{target}.tmp.{pid}.{nonce}");
+            fs::write(dir.path().join(&name), b"partial").unwrap();
+            left.push(name);
+        }
+    }
+
+    let ro = Database::open_read_only(
+        Arc::new(PosixFileStore::open_read_only(&db_path).unwrap()),
+        cfg,
+    )
+    .unwrap();
+    assert_eq!(ro.durable_head().block, b1);
+    drop(ro);
+    assert!(
+        left.iter().all(|name| dir.path().join(name).exists()),
+        "a read-only open deleted files"
+    );
+
+    let db = Database::open(Arc::new(PosixFileStore::open(&db_path).unwrap()), cfg).unwrap();
+    assert!(
+        left.iter().all(|name| !dir.path().join(name).exists()),
+        "a writable open left stale temporary files"
+    );
+    let b2 = block(&db, b1, 2);
+    db.checkpoint_through(b2.hash).unwrap();
+    assert_eq!(db.durable_delta_run_count(), 2);
+    drop(db);
+
+    let db = Database::open(Arc::new(PosixFileStore::open(&db_path).unwrap()), cfg).unwrap();
+    assert_eq!(db.durable_head().block, b2);
+    assert_eq!(db.verify_inline_merkle_v2().unwrap(), b2.state_root);
+}
+
 #[test]
 fn durable_delta_runs_zeroed_activation_slot_fails_closed_after_ack() {
     let dir = tempfile::tempdir().unwrap();

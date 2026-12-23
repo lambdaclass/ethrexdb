@@ -7937,6 +7937,7 @@ impl Database {
             })?;
             ring.install_recovered_durable_accumulator(merged);
             if !read_only {
+                crate::delta_run::cleanup_stale_temp_files(db_path)?;
                 if from_pending {
                     // Complete the interrupted step-4 promotion (includes parent-dir fsync).
                     crate::delta_run::promote_pending_manifest(db_path)?;

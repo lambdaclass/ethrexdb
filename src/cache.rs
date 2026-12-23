@@ -483,8 +483,9 @@ struct Shard {
     pinned_leaves: VecDeque<usize>,
     upper_pin_cap: usize,
     pinned_leaf_floor: usize,
-    ghost_queue: VecDeque<CacheKey>,
-    ghost_set: HashSet<CacheKey, FastBuildHasher>,
+    ghost_queue: VecDeque<(CacheKey, u64)>,
+    ghost_set: HashMap<CacheKey, u64, FastBuildHasher>,
+    ghost_seq: u64,
     ghost_cap: usize,
     level_counts: [u64; 8],
 }
@@ -572,7 +573,8 @@ impl Shard {
                 upper_pin_cap,
                 pinned_leaf_floor,
                 ghost_queue: VecDeque::with_capacity(ghost_cap),
-                ghost_set: HashSet::with_capacity_and_hasher(ghost_cap, FastBuildHasher),
+                ghost_set: HashMap::with_capacity_and_hasher(ghost_cap, FastBuildHasher),
+                ghost_seq: 0,
                 ghost_cap,
                 level_counts: [0; 8],
             };
@@ -596,7 +598,8 @@ impl Shard {
             upper_pin_cap,
             pinned_leaf_floor,
             ghost_queue: VecDeque::new(),
-            ghost_set: HashSet::with_hasher(FastBuildHasher),
+            ghost_set: HashMap::with_hasher(FastBuildHasher),
+            ghost_seq: 0,
             ghost_cap,
             level_counts: [0; 8],
         }
@@ -709,16 +712,20 @@ impl Shard {
     }
 
     fn push_ghost(&mut self, key: CacheKey) {
-        if self.ghost_cap == 0 || self.ghost_set.contains(&key) {
+        if self.ghost_cap == 0 || self.ghost_set.contains_key(&key) {
             return;
         }
         while self.ghost_queue.len() >= self.ghost_cap {
-            if let Some(old) = self.ghost_queue.pop_front() {
+            if let Some((old, old_seq)) = self.ghost_queue.pop_front()
+                && self.ghost_set.get(&old) == Some(&old_seq)
+            {
                 self.ghost_set.remove(&old);
             }
         }
-        self.ghost_queue.push_back(key);
-        self.ghost_set.insert(key);
+        self.ghost_seq = self.ghost_seq.wrapping_add(1);
+        let seq = self.ghost_seq;
+        self.ghost_queue.push_back((key, seq));
+        self.ghost_set.insert(key, seq);
     }
 
     fn evict_small(
@@ -842,6 +849,8 @@ impl Shard {
                     if level == 1 {
                         self.pinned_level1 += 1;
                     }
+                    // Clear any stale ghost record so a resident key is never simultaneously in `ghost_set`.
+                    self.ghost_set.remove(&key);
                     self.index.insert(key, slot);
                     let lvl = (level as usize).min(7);
                     self.level_counts[lvl] += 1;
@@ -889,6 +898,8 @@ impl Shard {
                     queue: QueueKind::PinnedLeaf,
                 };
                 self.pinned_leaves.push_back(slot);
+                // Clear any stale ghost record so a resident key is never simultaneously in `ghost_set`.
+                self.ghost_set.remove(&key);
                 self.index.insert(key, slot);
                 self.level_counts[0] += 1;
                 return;
@@ -896,7 +907,7 @@ impl Shard {
         }
 
         // Standard S3-FIFO admission for leaf pages (`level == 0`) or unpinned mode.
-        let in_ghost = self.ghost_set.remove(&key);
+        let in_ghost = self.ghost_set.remove(&key).is_some();
         if in_ghost {
             ghost_hits.fetch_add(1, Ordering::Relaxed);
         }
@@ -1008,6 +1019,8 @@ impl Shard {
         self.branches[slot] = store_branch;
         self.freqs[slot].store(init_freq, Ordering::Relaxed);
         self.meta[slot] = FrameMeta { key, level, queue };
+        // Clear any stale ghost record so a warmed resident key is never simultaneously in `ghost_set`.
+        self.ghost_set.remove(&key);
         self.index.insert(key, slot);
         let lvl = (level as usize).min(7);
         self.level_counts[lvl] += 1;
@@ -2656,5 +2669,101 @@ mod tests {
         let phys_idemp: usize = idemp.shards.iter().map(|s| s.lock().unwrap().len()).sum();
         assert_eq!(phys_idemp, 16);
         assert_eq!(idemp.stats().available_frames, 16);
+    }
+
+    #[test]
+    fn s9_pinned_and_warmed_admission_clears_stale_ghost_membership() {
+        let ev = AtomicU64::new(0);
+        let pr = AtomicU64::new(0);
+        let gh = AtomicU64::new(0);
+        let page = AlignedPage::zeroed();
+        let mk_key = |pid: u64| CacheKey {
+            instance_id: 1,
+            page_id: pid,
+            birth_generation: 1,
+        };
+
+        // 1. PinnedLeaf re-admission of a ghost-evicted key must clear `ghost_set`.
+        let mut shard = Shard::new(2, 1, false);
+        let ka = mk_key(1);
+        let kb = mk_key(2);
+        let kc = mk_key(3);
+        shard.insert_bytes(ka, &page, None, 0, false, &ev, &pr, &gh);
+        shard.insert_bytes(kb, &page, None, 0, false, &ev, &pr, &gh);
+        shard.insert_bytes(kc, &page, None, 0, false, &ev, &pr, &gh);
+        assert!(shard.ghost_set.contains_key(&ka), "ka should have evicted to ghost");
+        assert!(!shard.index.contains_key(&ka));
+        shard.insert_bytes(ka, &page, None, 0, true, &ev, &pr, &gh);
+        assert!(shard.index.contains_key(&ka));
+        assert!(
+            !shard.ghost_set.contains_key(&ka),
+            "PinnedLeaf admission must clear stale ghost membership for resident key"
+        );
+
+        // 2. PinnedUpper re-admission of a ghost-evicted key must clear `ghost_set`.
+        let mut shard2 = Shard::new(2, 1, false);
+        shard2.insert_bytes(ka, &page, None, 0, false, &ev, &pr, &gh);
+        shard2.insert_bytes(kb, &page, None, 0, false, &ev, &pr, &gh);
+        shard2.insert_bytes(kc, &page, None, 0, false, &ev, &pr, &gh);
+        assert!(shard2.ghost_set.contains_key(&ka));
+        shard2.insert_bytes(ka, &page, None, 2, false, &ev, &pr, &gh);
+        assert!(shard2.index.contains_key(&ka));
+        assert!(
+            !shard2.ghost_set.contains_key(&ka),
+            "PinnedUpper admission must clear stale ghost membership for resident key"
+        );
+
+        // 3. Warmed admission (`insert_warmed_bytes`) of a key still in `ghost_set` must clear it.
+        let mut shard3 = Shard::new(3, 1, false);
+        shard3.insert_bytes(ka, &page, None, 0, false, &ev, &pr, &gh);
+        shard3.insert_bytes(kb, &page, None, 0, false, &ev, &pr, &gh);
+        shard3.insert_bytes(kc, &page, None, 0, false, &ev, &pr, &gh);
+        // Push ka into ghost by filling and evicting it, then release a slot so warmed admission fits.
+        let kd = mk_key(4);
+        shard3.insert_bytes(kd, &page, None, 0, false, &ev, &pr, &gh);
+        assert!(shard3.ghost_set.contains_key(&ka));
+        let freed = shard3.evict_small(1, &ev, &pr).or_else(|| shard3.evict_main(&ev)).unwrap();
+        shard3.free_slots.push(freed);
+        assert!(shard3.insert_warmed_bytes(ka, &page, None, 0, false, true));
+        assert!(shard3.index.contains_key(&ka));
+        assert!(
+            !shard3.ghost_set.contains_key(&ka),
+            "insert_warmed_bytes must clear stale ghost membership for resident key"
+        );
+
+        // 4. Generation-tagged ghost queue must never let an older tombstone expire a newer ghost
+        //    entry for the same key (P2-05 regression).
+        let mut shard4 = Shard::new(4, 1, false);
+        let ke = mk_key(5);
+        let kf = mk_key(6);
+        let kg = mk_key(7);
+        let kh = mk_key(8);
+        for k in [ka, kb, kc, kd, ke] {
+            shard4.insert_bytes(k, &page, None, 0, false, &ev, &pr, &gh);
+        }
+        assert!(shard4.ghost_set.contains_key(&ka));
+        // Re-admit `ka` as pinned (leaves older tombstone `(ka, seq1)` in `ghost_queue`), replace
+        // it with pinned `kf`, then reinsert `ka` ordinarily and evict it to ghost again as `seq2`.
+        shard4.insert_bytes(ka, &page, None, 0, true, &ev, &pr, &gh);
+        assert!(!shard4.ghost_set.contains_key(&ka));
+        shard4.insert_bytes(kf, &page, None, 0, true, &ev, &pr, &gh);
+        shard4.insert_bytes(ka, &page, None, 0, false, &ev, &pr, &gh);
+        // Hit remaining resident leaves so `ka` (freq=0 in small) is evicted to ghost with newer seq.
+        for k in [kd, ke] {
+            if let Some(&slot) = shard4.index.get(&k) {
+                shard4.freqs[slot].store(2, Ordering::Relaxed);
+            }
+        }
+        shard4.insert_bytes(kg, &page, None, 0, false, &ev, &pr, &gh);
+        assert!(
+            shard4.ghost_set.contains_key(&ka),
+            "ka should be re-recorded in ghost_set with newer sequence"
+        );
+        // Expiring the older `(ka, seq1)` tombstone from `ghost_queue` must NOT erase `(ka, seq2)`!
+        shard4.insert_bytes(kh, &page, None, 0, false, &ev, &pr, &gh);
+        assert!(
+            shard4.ghost_set.contains_key(&ka),
+            "expiring an older ghost tombstone must NOT invalidate a newer ghost entry for the same key!"
+        );
     }
 }

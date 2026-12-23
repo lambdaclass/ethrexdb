@@ -1,0 +1,61 @@
+name: Nightly ThreadSanitizer (TSAN) Concurrency Verification
+
+on:
+  schedule:
+    # Run daily at 03:30 UTC to catch any data races across multi-threaded suites.
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned nightly toolchain with `rust-src` for `-Z sanitizer=thread -Z build-std`.
+  TSAN_NIGHTLY_TOOLCHAIN: nightly-2026-12-03
+
+jobs:
+  tsan:
+    name: ThreadSanitizer (-Z sanitizer=thread -Z build-std) Multi-Threaded Suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.TSAN_NIGHTLY_TOOLCHAIN }}
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: tsan-${{ env.TSAN_NIGHTLY_TOOLCHAIN }}
+
+      - name: Run ThreadSanitizer across concurrent MVCC, async checkpoint, io_uring, CodeSlab, Merkle v2, and v6 suites
+        env:
+          RUSTFLAGS: "-Z sanitizer=thread"
+          TSAN_OPTIONS: "halt_on_error=1 second_deadlock_stack=1"
+        run: |
+          set -euo pipefail
+          cargo "+${TSAN_NIGHTLY_TOOLCHAIN}" test --release --locked \
+            -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --lib \
+            --test async_ckpt \
+            --test jepsen_mvcc \
+            --test read_only_shared_lock \
+            --test state_branch \
+            --test uring_audit \
+            --test bounded_bulk_and_reorg \
+            --test leaf_dir \
+            --test merkle_v2 \
+            --test milestone17 \
+            --test milestone25 \
+            --test parallel_v6_bulk \
+            --test soundness_fortress

@@ -167,14 +167,18 @@ impl AccountState {
 
     /// Decode canonical full Ethereum `AccountState` RLP list.
     pub fn decode_rlp(input: &[u8]) -> Result<Self, CodecError> {
-        let items = rlp_decode_list(input)?;
-        if items.len() != 4 {
-            return Err(CodecError::MalformedRlp("AccountState must have 4 fields"));
-        }
-        let nonce = rlp_decode_u64(items[0])?;
-        let balance = rlp_decode_u256(items[1])?;
-        let storage_root = rlp_decode_h256(items[2])?;
-        let code_hash = rlp_decode_h256(items[3])?;
+        let [raw_nonce, raw_balance, raw_storage_root, raw_code_hash] =
+            rlp_decode_list_fixed::<4>(input)
+                .map_err(|e| match e {
+                    CodecError::MalformedRlp("RLP list item count mismatch") => {
+                        CodecError::MalformedRlp("AccountState must have 4 fields")
+                    }
+                    other => other,
+                })?;
+        let nonce = rlp_decode_u64(raw_nonce)?;
+        let balance = rlp_decode_u256(raw_balance)?;
+        let storage_root = rlp_decode_h256(raw_storage_root)?;
+        let code_hash = rlp_decode_h256(raw_code_hash)?;
         Ok(Self {
             nonce,
             balance,
@@ -747,7 +751,9 @@ pub fn rlp_split_item(input: &[u8]) -> Result<(&[u8], &[u8]), CodecError> {
         if str_len <= 55 {
             return Err(CodecError::MalformedRlp("non-canonical long string length"));
         }
-        1 + len_of_len + str_len
+        (1 + len_of_len)
+            .checked_add(str_len)
+            .ok_or(CodecError::MalformedRlp("RLP string length overflow"))?
     } else if b <= 0xf7 {
         let list_len = (b - 0xc0) as usize;
         1 + list_len
@@ -757,7 +763,9 @@ pub fn rlp_split_item(input: &[u8]) -> Result<(&[u8], &[u8]), CodecError> {
         if list_len <= 55 {
             return Err(CodecError::MalformedRlp("non-canonical long list length"));
         }
-        1 + len_of_len + list_len
+        (1 + len_of_len)
+            .checked_add(list_len)
+            .ok_or(CodecError::MalformedRlp("RLP list length overflow"))?
     };
     if input.len() < total_len {
         return Err(CodecError::MalformedRlp("truncated RLP item"));
@@ -766,7 +774,10 @@ pub fn rlp_split_item(input: &[u8]) -> Result<(&[u8], &[u8]), CodecError> {
 }
 
 fn read_be_len(input: &[u8], start: usize, len_of_len: usize) -> Result<usize, CodecError> {
-    if len_of_len == 0 || len_of_len > 8 || input.len() < start + len_of_len {
+    if len_of_len == 0
+        || len_of_len > std::mem::size_of::<usize>()
+        || input.len() < start.saturating_add(len_of_len)
+    {
         return Err(CodecError::MalformedRlp("invalid RLP length-of-length"));
     }
     let slice = &input[start..start + len_of_len];
@@ -774,17 +785,16 @@ fn read_be_len(input: &[u8], start: usize, len_of_len: usize) -> Result<usize, C
         return Err(CodecError::MalformedRlp("leading zero in RLP length"));
     }
     let mut val = 0usize;
-    for &byte in slice {
-        val = val
-            .checked_shl(8)
-            .and_then(|v| v.checked_add(byte as usize))
-            .ok_or(CodecError::MalformedRlp("RLP length overflow"))?;
+    for &byte in slice.iter().take(8) {
+        if val > (usize::MAX >> 8) {
+            return Err(CodecError::MalformedRlp("RLP length overflow"));
+        }
+        val = (val << 8) | (byte as usize);
     }
     Ok(val)
 }
 
-/// Decode an RLP list into raw encoded element slices (each keeping its own RLP header).
-pub fn rlp_decode_list(input: &[u8]) -> Result<Vec<&[u8]>, CodecError> {
+fn parse_rlp_list_payload(input: &[u8]) -> Result<&[u8], CodecError> {
     if input.is_empty() {
         return Err(CodecError::MalformedRlp("empty RLP list"));
     }
@@ -801,10 +811,37 @@ pub fn rlp_decode_list(input: &[u8]) -> Result<Vec<&[u8]>, CodecError> {
     } else {
         return Err(CodecError::MalformedRlp("expected RLP list"));
     };
-    if input.len() != header_len + payload_len {
+    let total_len = header_len
+        .checked_add(payload_len)
+        .ok_or(CodecError::MalformedRlp("RLP list length overflow"))?;
+    if input.len() != total_len {
         return Err(CodecError::MalformedRlp("RLP list length mismatch"));
     }
-    let mut rem = &input[header_len..];
+    Ok(&input[header_len..])
+}
+
+/// Zero-allocation fixed-arity RLP list decoder (faster for fixed-field Ethereum structures such
+/// as 4-field `AccountState`, and eliminates dynamic `Vec` growth).
+fn rlp_decode_list_fixed<const N: usize>(input: &[u8]) -> Result<[&[u8]; N], CodecError> {
+    let mut rem = parse_rlp_list_payload(input)?;
+    let mut items = [&[][..]; N];
+    for slot in &mut items {
+        if rem.is_empty() {
+            return Err(CodecError::MalformedRlp("RLP list item count mismatch"));
+        }
+        let (item, rest) = rlp_split_item(rem)?;
+        *slot = item;
+        rem = rest;
+    }
+    if !rem.is_empty() {
+        return Err(CodecError::MalformedRlp("RLP list item count mismatch"));
+    }
+    Ok(items)
+}
+
+/// Decode an RLP list into raw encoded element slices (each keeping its own RLP header).
+pub fn rlp_decode_list(input: &[u8]) -> Result<Vec<&[u8]>, CodecError> {
+    let mut rem = parse_rlp_list_payload(input)?;
     let mut items = Vec::new();
     while !rem.is_empty() {
         let (item, rest) = rlp_split_item(rem)?;
@@ -926,4 +963,294 @@ pub fn encode_hp_compact(nibbles: &[u8], is_leaf: bool) -> Vec<u8> {
         idx += 2;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test for the real integer-overflow bug found during S7 Kani verification:
+    /// 8-byte RLP length headers `[0xbf, 0xff; 8]` and `[0xff, 0xff; 8]` previously overflowed
+    /// `1 + len_of_len + str_len/list_len` in `rlp_split_item` and `header_len + payload_len` in
+    /// `rlp_decode_list` (panicking in debug / wrapping silently to `8 <= input.len()` in release!).
+    #[test]
+    fn rlp_rejects_u64_max_length_headers_without_overflow_or_wraparound() {
+        let max_str = [0xbf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        assert!(rlp_split_item(&max_str).is_err());
+
+        let max_list = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        assert!(rlp_split_item(&max_list).is_err());
+        assert!(rlp_decode_list(&max_list).is_err());
+        assert!(AccountState::decode_rlp(&max_list).is_err());
+
+        // Also check 0xfffffffffffffff7 where header_len (9) + payload_len wraps to 0 in release.
+        let wrap_exact = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf7];
+        assert!(rlp_split_item(&wrap_exact).is_err());
+        assert!(rlp_decode_list(&wrap_exact).is_err());
+        assert!(AccountState::decode_rlp(&wrap_exact).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `rlp_encode_u64` -> `rlp_decode_u64` round-trips bit-for-bit across ALL `2^64`
+    /// `u64` values (covering zero `0x80`, single-byte `<0x80`, `>=0x80`, and 2..=8-byte ints).
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn kani_rlp_u64_roundtrip() {
+        let v: u64 = kani::any();
+        let mut enc = Vec::with_capacity(9);
+        rlp_encode_u64(v, &mut enc);
+        assert!((1..=9).contains(&enc.len()));
+        assert_eq!(rlp_decode_u64(&enc), Ok(v));
+    }
+
+    /// Proves zero-allocation `rlp_encode_u256_stack` -> `rlp_decode_u256` round-trips
+    /// bit-for-bit across ALL `2^256` possible `U256` values with canonical length `1..=33`.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn kani_rlp_u256_stack_roundtrip() {
+        let v = U256(kani::any());
+        let mut buf = [0u8; 33];
+        let enc = rlp_encode_u256_stack(&v, &mut buf);
+        assert!((1..=33).contains(&enc.len()));
+        assert_eq!(rlp_decode_u256(enc), Ok(v));
+    }
+
+    /// Proves `AccountState::encode_rlp_stack` never overflows its 112-byte stack buffer across
+    /// ALL 4 RLP length regimes (`0`, `<0x80`, `>=0x80`, full-width `u64` / `U256`), always
+    /// produces canonical framing `70..=110` bytes with header `[0xf8, len - 2]`, and passes
+    /// `parse_rlp_list_payload` cleanly.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn kani_account_state_encode_rlp_stack_framing() {
+        let nonce: u64 = match kani::any::<u8>() & 3 {
+            0 => 0,
+            1 => {
+                let b: u8 = kani::any();
+                kani::assume(b > 0 && b < 0x80);
+                b as u64
+            }
+            2 => {
+                let b: u8 = kani::any();
+                kani::assume(b >= 0x80);
+                b as u64
+            }
+            _ => {
+                let v: u64 = kani::any();
+                kani::assume(v >= 0x0100_0000_0000_0000);
+                v
+            }
+        };
+        let balance = match kani::any::<u8>() & 3 {
+            0 => U256::ZERO,
+            1 => {
+                let b: u8 = kani::any();
+                kani::assume(b > 0 && b < 0x80);
+                U256::from_u64(b as u64)
+            }
+            2 => {
+                let b: u8 = kani::any();
+                kani::assume(b >= 0x80);
+                U256::from_u64(b as u64)
+            }
+            _ => {
+                let mut full: [u8; 32] = kani::any();
+                let msb: u8 = kani::any();
+                kani::assume(msb != 0);
+                full[0] = msb;
+                U256(full)
+            }
+        };
+        let acct = AccountState {
+            nonce,
+            balance,
+            storage_root: H256(kani::any()),
+            code_hash: H256(kani::any()),
+        };
+        let mut buf = [0u8; 112];
+        let encoded = acct.encode_rlp_stack(&mut buf);
+        assert!((70..=110).contains(&encoded.len()));
+        assert_eq!(encoded[0], 0xf8);
+        assert_eq!(encoded[1] as usize + 2, encoded.len());
+        let payload = parse_rlp_list_payload(encoded).expect("canonical list header must parse");
+        assert_eq!(payload.len(), encoded.len() - 2);
+    }
+
+    /// Proves `rlp_split_item`, `parse_rlp_list_payload`, `rlp_decode_bytes`, `rlp_decode_u64`,
+    /// `rlp_decode_u256`, and `rlp_decode_h256` never panic, OOB-slice, or wrap around on
+    /// arbitrary symbolic malformed byte slices up to 10 bytes (specifically exercising 8-byte
+    /// `len_of_len` headers `[0xbf, 0xff; 8]` and `[0xff, 0xff; 8]`).
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn kani_rlp_decode_primitives_malformed_never_panics() {
+        let len: usize = kani::any();
+        kani::assume(len <= 10);
+        let raw: [u8; 10] = kani::any();
+        let slice = &raw[..len];
+        let _ = rlp_split_item(slice);
+        let _ = parse_rlp_list_payload(slice);
+        let _ = rlp_decode_bytes(slice);
+        let _ = rlp_decode_u64(slice);
+        let _ = rlp_decode_u256(slice);
+        let _ = rlp_decode_h256(slice);
+    }
+
+    /// Proves `StorageAnchorLoc` flag packing bijection and `AccountState::decode_slim` /
+    /// `decode_slim_v6` exact canonical decoding & fail-closed rejection (rejecting v6 loc bits
+    /// in v1–v5 `decode_slim`, rejecting non-`Unknown` loc bits on empty storage, rejecting leading
+    /// zeros in nonce/balance, and rejecting explicit `EMPTY_TRIE_HASH` / `EMPTY_KECCAK_HASH`).
+    #[kani::proof]
+    fn kani_account_state_slim_v6_flags_and_decode_invariants() {
+        let loc_bits: u8 = kani::any();
+        kani::assume(loc_bits < 4);
+        let loc = StorageAnchorLoc::from_flags(loc_bits << 2);
+        assert_eq!(loc.to_flag_bits(), loc_bits << 2);
+
+        // Minimal 3-byte empty account `[flags, nonce_len=0, bal_len=0]` with v6 loc bits:
+        // must fail closed whenever `loc != Unknown` (empty storage cannot carry a loc hint).
+        let empty_buf = [loc.to_flag_bits(), 0, 0];
+        if loc == StorageAnchorLoc::Unknown {
+            let (acct, dec_loc) =
+                AccountState::decode_slim_v6(&empty_buf).expect("canonical empty account");
+            assert_eq!(acct.nonce, 0);
+            assert_eq!(acct.balance, U256::ZERO);
+            assert_eq!(acct.storage_root, EMPTY_TRIE_HASH);
+            assert_eq!(acct.code_hash, EMPTY_KECCAK_HASH);
+            assert_eq!(dec_loc, StorageAnchorLoc::Unknown);
+        } else {
+            assert!(AccountState::decode_slim_v6(&empty_buf).is_err());
+            assert!(AccountState::decode_slim(&empty_buf).is_err());
+        }
+
+        // Non-empty storage + code account `[0x03 | loc_bits, nonce_len=1, bal_len=1, n, b,
+        // storage_root(32), code_hash(32)]`: verifies exact field decoding AND fail-closed
+        // rejection of leading zeros, explicit `EMPTY_TRIE_HASH`, explicit `EMPTY_KECCAK_HASH`,
+        // and v1–v5 strict flag rejection.
+        let n: u8 = kani::any();
+        let b: u8 = kani::any();
+        let sr_is_default: bool = kani::any();
+        let ch_is_default: bool = kani::any();
+        let sr_byte: u8 = kani::any();
+        let ch_byte: u8 = kani::any();
+        let sr = if sr_is_default {
+            EMPTY_TRIE_HASH
+        } else {
+            H256([sr_byte; 32])
+        };
+        let ch = if ch_is_default {
+            EMPTY_KECCAK_HASH
+        } else {
+            H256([ch_byte; 32])
+        };
+        let mut buf = [0u8; 69];
+        buf[0] = 0x03 | loc.to_flag_bits();
+        buf[1] = 1;
+        buf[2] = 1;
+        buf[3] = n;
+        buf[4] = b;
+        buf[5..37].copy_from_slice(sr.as_bytes());
+        buf[37..69].copy_from_slice(ch.as_bytes());
+
+        match AccountState::decode_slim_v6(&buf) {
+            Ok((acct, dec_loc)) => {
+                assert_ne!(n, 0);
+                assert_ne!(b, 0);
+                assert!(!sr_is_default);
+                assert!(!ch_is_default);
+                assert_eq!(acct.nonce, n as u64);
+                assert_eq!(acct.balance, U256::from_u64(b as u64));
+                assert_eq!(acct.storage_root, sr);
+                assert_eq!(acct.code_hash, ch);
+                assert_eq!(dec_loc, loc);
+                // v1–v5 strict decoder must reject any non-zero v6 loc bits.
+                if loc != StorageAnchorLoc::Unknown {
+                    assert!(AccountState::decode_slim(&buf).is_err());
+                } else {
+                    assert_eq!(AccountState::decode_slim(&buf).unwrap(), acct);
+                }
+            }
+            Err(err) => {
+                assert!(n == 0 || b == 0 || sr_is_default || ch_is_default);
+                if n != 0 && b != 0 && sr_is_default {
+                    assert!(matches!(err, CodecError::ExplicitDefaultStorageRoot));
+                } else if n != 0 && b != 0 && !sr_is_default && ch_is_default {
+                    assert!(matches!(err, CodecError::ExplicitDefaultCodeHash));
+                }
+            }
+        }
+    }
+
+    /// Proves `AccountState::decode_slim` and `decode_slim_v6` never panic or OOB-slice on
+    /// arbitrary symbolic malformed byte slices up to 110 bytes.
+    #[kani::proof]
+    fn kani_account_state_slim_malformed_never_panics() {
+        let mal_len: usize = kani::any();
+        kani::assume(mal_len <= 110);
+        let raw: [u8; 110] = kani::any();
+        let _ = AccountState::decode_slim(&raw[..mal_len]);
+        let _ = AccountState::decode_slim_v6(&raw[..mal_len]);
+    }
+
+    /// Proves `NodeValue::decode_rlp_fast` never panics on arbitrary symbolic byte slices and
+    /// enforces all framing invariants (`len >= 35`, valid `NodeKind`, non-branch `child_bitmap == 0`,
+    /// `EmptyRoot => [0x80]`).
+    #[kani::proof]
+    fn kani_node_value_decode_rlp_fast_malformed_never_panics() {
+        let len: usize = kani::any();
+        kani::assume(len <= 64);
+        let raw: [u8; 64] = kani::any();
+        let slice = &raw[..len];
+        match NodeValue::decode_rlp_fast(slice) {
+            Ok(rlp) => {
+                assert!(len >= 35);
+                assert_eq!(rlp.len(), len - 35);
+                let kind = NodeKind::try_from(slice[0]).unwrap();
+                let bitmap = u16::from_le_bytes([slice[1], slice[2]]);
+                if kind != NodeKind::Branch {
+                    assert_eq!(bitmap, 0);
+                }
+                if kind == NodeKind::EmptyRoot {
+                    assert_eq!(rlp, &[0x80]);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Proves Ethereum Hex-Prefix (HP) compact path `encode_hp_compact` -> `decode_hp_compact`
+    /// round-trips bit-for-bit across empty (0), odd (1, 3), and even (2) nibble sequences.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_hp_compact_roundtrip() {
+        let n0: u8 = kani::any();
+        let n1: u8 = kani::any();
+        let n2: u8 = kani::any();
+        kani::assume(n0 < 16 && n1 < 16 && n2 < 16);
+        let nibbles = [n0, n1, n2];
+        let slice: &[u8] = match kani::any::<u8>() & 3 {
+            0 => &nibbles[..0],
+            1 => &nibbles[..1],
+            2 => &nibbles[..2],
+            _ => &nibbles[..3],
+        };
+        let is_leaf: bool = kani::any();
+        let encoded = encode_hp_compact(slice, is_leaf);
+        let (decoded, decoded_leaf) =
+            decode_hp_compact(&encoded).expect("canonical HP compact must decode");
+        assert_eq!(decoded.as_slice(), slice);
+        assert_eq!(decoded_leaf, is_leaf);
+    }
+
+    /// Proves `decode_hp_compact` never panics or OOB-slices on arbitrary malformed byte slices.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_hp_compact_malformed_never_panics() {
+        let mal_len: usize = kani::any();
+        kani::assume(mal_len <= 6);
+        let raw: [u8; 6] = kani::any();
+        let _ = decode_hp_compact(&raw[..mal_len]);
+    }
 }

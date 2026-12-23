@@ -673,14 +673,17 @@ pub const TIP_INDEX_MAX_OVERLAYS: usize = 256;
 /// - `state_anchors` / `state_anchors_colocated` (`CompactAnchorPrefix -> latest overlay_idx`)
 /// - `storage_anchors` / `storage_anchors_colocated` (`(AccountHash, CompactAnchorPrefix) -> latest overlay_idx`)
 /// - `collect_eff_acct_muts` & `lookup_account_fast` (`state_b3_bits[b3]`: exact 256-bit overlay mask)
-/// - `collect_eff_muts_no_wipe` & `lookup_storage_slot_fast` (`storage_owner_bits`, `storage_owner_nib0_bits`:
-///   exact 256-bit overlay masks)
+/// - `collect_eff_muts_no_wipe` & `lookup_storage_slot_fast` (`storage_owner_bits`,
+///   `storage_owner_nib0_bits`, `storage_owner_nib01_bits`, `storage_owner_nib012_bits`:
+///   exact 256-bit overlay masks at `D=0..=3`)
 /// - Wipe/delete barriers (`wiped_owners`: latest overlay index where an owner was wiped or deleted).
 #[derive(Clone, Debug)]
 pub struct OverlayTipIndex {
     pub(crate) state_b3_bits: Box<[[u64; 4]; 4096]>,
     pub(crate) storage_owner_bits: HashMap<AccountHash, [u64; 4], FastBuildHasher>,
     pub(crate) storage_owner_nib0_bits: HashMap<(AccountHash, u8), [u64; 4], FastBuildHasher>,
+    pub(crate) storage_owner_nib01_bits: HashMap<(AccountHash, u8), [u64; 4], FastBuildHasher>,
+    pub(crate) storage_owner_nib012_bits: HashMap<(AccountHash, u16), [u64; 4], FastBuildHasher>,
     pub(crate) state_anchors: HashMap<CompactAnchorPrefix, u16, FastBuildHasher>,
     pub(crate) state_anchors_colocated: HashMap<CompactAnchorPrefix, u16, FastBuildHasher>,
     pub(crate) storage_anchors: HashMap<(AccountHash, CompactAnchorPrefix), u16, FastBuildHasher>,
@@ -698,6 +701,8 @@ impl Default for OverlayTipIndex {
                 .expect("4096 state b3 buckets"),
             storage_owner_bits: HashMap::with_hasher(FastBuildHasher),
             storage_owner_nib0_bits: HashMap::with_hasher(FastBuildHasher),
+            storage_owner_nib01_bits: HashMap::with_hasher(FastBuildHasher),
+            storage_owner_nib012_bits: HashMap::with_hasher(FastBuildHasher),
             state_anchors: HashMap::with_hasher(FastBuildHasher),
             state_anchors_colocated: HashMap::with_hasher(FastBuildHasher),
             storage_anchors: HashMap::with_hasher(FastBuildHasher),
@@ -757,14 +762,53 @@ impl OverlayTipIndex {
                         idx,
                     );
                 }
+                let mut prev_b2 = u16::MAX;
+                let mut prev_b3 = u16::MAX;
+                for &top in &sorted.prefix_u64 {
+                    let b2 = (top >> 56) as u16;
+                    if b2 != prev_b2 {
+                        prev_b2 = b2;
+                        set_mask_bit(
+                            self.storage_owner_nib01_bits
+                                .entry((acct, b2 as u8))
+                                .or_insert([0; 4]),
+                            idx,
+                        );
+                    }
+                    let b3 = (top >> 52) as u16;
+                    if b3 != prev_b3 {
+                        prev_b3 = b3;
+                        set_mask_bit(
+                            self.storage_owner_nib012_bits
+                                .entry((acct, b3))
+                                .or_insert([0; 4]),
+                            idx,
+                        );
+                    }
+                }
             }
         } else if !overlay.storage_slots.is_empty() {
             for &(acct, slot) in overlay.storage_slots.keys() {
                 set_mask_bit(self.storage_owner_bits.entry(acct).or_insert([0; 4]), idx);
-                let nib0 = slot.0.as_bytes()[0] >> 4;
+                let b = slot.0.as_bytes();
+                let nib0 = b[0] >> 4;
+                let b2 = b[0];
+                let b3 = ((b[0] as u16) << 4) | ((b[1] as u16) >> 4);
                 set_mask_bit(
                     self.storage_owner_nib0_bits
                         .entry((acct, nib0))
+                        .or_insert([0; 4]),
+                    idx,
+                );
+                set_mask_bit(
+                    self.storage_owner_nib01_bits
+                        .entry((acct, b2))
+                        .or_insert([0; 4]),
+                    idx,
+                );
+                set_mask_bit(
+                    self.storage_owner_nib012_bits
+                        .entry((acct, b3))
                         .or_insert([0; 4]),
                     idx,
                 );
@@ -814,19 +858,30 @@ impl OverlayTipIndex {
         acct: AccountHash,
         prefix: &NibblePath,
     ) -> Option<[u64; 4]> {
-        if !prefix.is_empty() {
-            self.storage_owner_nib0_bits
+        match prefix.len() {
+            0 => self.storage_owner_bits.get(&acct).copied(),
+            1 => self
+                .storage_owner_nib0_bits
                 .get(&(acct, prefix.get(0)))
-                .copied()
-        } else {
-            self.storage_owner_bits.get(&acct).copied()
+                .copied(),
+            2 => {
+                let b2 = (prefix.get(0) << 4) | prefix.get(1);
+                self.storage_owner_nib01_bits.get(&(acct, b2)).copied()
+            }
+            _ => {
+                let b3 = ((prefix.get(0) as u16) << 8)
+                    | ((prefix.get(1) as u16) << 4)
+                    | (prefix.get(2) as u16);
+                self.storage_owner_nib012_bits.get(&(acct, b3)).copied()
+            }
         }
     }
 
     #[inline]
     pub fn storage_owner_slot_mask(&self, acct: AccountHash, slot: SlotHash) -> Option<[u64; 4]> {
-        let nib0 = slot.0.as_bytes()[0] >> 4;
-        self.storage_owner_nib0_bits.get(&(acct, nib0)).copied()
+        let b = slot.0.as_bytes();
+        let b3 = ((b[0] as u16) << 4) | ((b[1] as u16) >> 4);
+        self.storage_owner_nib012_bits.get(&(acct, b3)).copied()
     }
 
     #[inline]
@@ -3179,5 +3234,143 @@ mod prefix_index_tests {
         let post2 = ring.load();
         assert!(post2.tip_index.is_none());
         assert_eq!(post2.tip_index_base_len, 0);
+    }
+
+    #[test]
+    fn overlay_tip_index_d2_d3_prefix_and_slot_masks_match_linear_scans() {
+        let acct = AccountHash(keccak256(b"tip-d2-d3-acct"));
+        let mk_slot = |n0: u8, n1: u8, n2: u8, tag: u8| {
+            let mut b = keccak256(&[n0, n1, n2, tag]).0;
+            b[0] = (n0 << 4) | n1;
+            b[1] = (n2 << 4) | (b[1] & 0x0f);
+            SlotHash(H256(b))
+        };
+        let s_a = mk_slot(0x1, 0x2, 0x3, 1);
+        let s_b = mk_slot(0x1, 0x2, 0x4, 2);
+        let s_c = mk_slot(0x1, 0x5, 0x6, 3);
+        let s_miss = mk_slot(0x1, 0x2, 0xf, 9);
+
+        // Mix indexed (`storage_by_account`) AND unindexed (`storage_slots`-only) overlays!
+        let mut ov0 = empty_overlay();
+        ov0.storage_slots.insert(
+            (acct, s_a),
+            Some(FlatStorageRow {
+                storage_generation: 1,
+                value: U256::from_u64(11),
+            }),
+        );
+        ov0.build_range_indexes();
+
+        let mut ov1 = empty_overlay();
+        ov1.storage_slots.insert(
+            (acct, s_b),
+            Some(FlatStorageRow {
+                storage_generation: 1,
+                value: U256::from_u64(22),
+            }),
+        );
+        // Deliberately do NOT call `build_range_indexes()` on `ov1` to test the `storage_slots` fallback!
+
+        let mut ov2 = empty_overlay();
+        ov2.storage_slots.insert(
+            (acct, s_c),
+            Some(FlatStorageRow {
+                storage_generation: 1,
+                value: U256::from_u64(33),
+            }),
+        );
+        ov2.storage_slots.insert(
+            (acct, s_a),
+            Some(FlatStorageRow {
+                storage_generation: 1,
+                value: U256::from_u64(44),
+            }),
+        );
+        ov2.build_range_indexes();
+
+        let overlays = vec![Arc::new(ov0), Arc::new(ov1), Arc::new(ov2)];
+        let (base_len, tip_idx) = OverlayTipIndex::from_overlays(&overlays).unwrap();
+        assert_eq!(base_len, 3);
+
+        // D=0 matches all 3 overlays (bits 0,1,2 = 0b111)
+        assert_eq!(
+            tip_idx.storage_owner_prefix_mask(acct, &NibblePath::empty()),
+            Some([0b111, 0, 0, 0])
+        );
+        // D=1 `0x1` matches all 3 overlays
+        assert_eq!(
+            tip_idx.storage_owner_prefix_mask(acct, &NibblePath::from_nibbles(&[0x1]).unwrap()),
+            Some([0b111, 0, 0, 0])
+        );
+        // D=2 `0x12` matches all 3 overlays (ov0: 0x123, ov1: 0x124, ov2: 0x123)
+        assert_eq!(
+            tip_idx.storage_owner_prefix_mask(acct, &NibblePath::from_nibbles(&[0x1, 0x2]).unwrap()),
+            Some([0b111, 0, 0, 0])
+        );
+        // D=2 `0x15` matches ONLY overlay 2 (bit 2 = 0b100)
+        assert_eq!(
+            tip_idx.storage_owner_prefix_mask(acct, &NibblePath::from_nibbles(&[0x1, 0x5]).unwrap()),
+            Some([0b100, 0, 0, 0])
+        );
+        // D=3 `0x123` matches ONLY overlays 0 and 2 (0b101) — excludes overlay 1!
+        assert_eq!(
+            tip_idx.storage_owner_prefix_mask(
+                acct,
+                &NibblePath::from_nibbles(&[0x1, 0x2, 0x3]).unwrap()
+            ),
+            Some([0b101, 0, 0, 0])
+        );
+        // D=4 `0x124a` uses D=3 `0x124` -> matches ONLY overlay 1 (0b010)!
+        assert_eq!(
+            tip_idx.storage_owner_prefix_mask(
+                acct,
+                &NibblePath::from_nibbles(&[0x1, 0x2, 0x4, 0xa]).unwrap()
+            ),
+            Some([0b010, 0, 0, 0])
+        );
+        // Slot lookups use D=3: s_a -> 0b101, s_b -> 0b010, s_c -> 0b100, s_miss -> None!
+        assert_eq!(tip_idx.storage_owner_slot_mask(acct, s_a), Some([0b101, 0, 0, 0]));
+        assert_eq!(tip_idx.storage_owner_slot_mask(acct, s_b), Some([0b010, 0, 0, 0]));
+        assert_eq!(tip_idx.storage_owner_slot_mask(acct, s_c), Some([0b100, 0, 0, 0]));
+        assert_eq!(tip_idx.storage_owner_slot_mask(acct, s_miss), None);
+
+        // Verify exact 256-bit word boundaries (positions 0, 63, 64, 127, 128, 191, 192, 255)
+        // for D=2 and D=3 masks + tombstones!
+        let boundary_positions: &[usize] = &[0, 63, 64, 127, 128, 191, 192, 255];
+        let mut full_256: Vec<Arc<CommitOverlay>> = Vec::with_capacity(256);
+        let mut expected_b2 = [0u64; 4];
+        let mut expected_b3 = [0u64; 4];
+        for i in 0..256usize {
+            let mut ov = empty_overlay();
+            if boundary_positions.contains(&i) {
+                // Alternate live value & deletion tombstone (`None`) so both are indexed!
+                let val = (i % 2 == 0).then_some(FlatStorageRow {
+                    storage_generation: 1,
+                    value: U256::from_u64(i as u64 + 1),
+                });
+                ov.storage_slots.insert((acct, s_a), val);
+                if i % 3 != 0 {
+                    ov.build_range_indexes();
+                }
+                expected_b2[i >> 6] |= 1u64 << (i & 63);
+                expected_b3[i >> 6] |= 1u64 << (i & 63);
+            }
+            full_256.push(Arc::new(ov));
+        }
+        let (bl256, idx256) = OverlayTipIndex::from_overlays(&full_256).unwrap();
+        assert_eq!(bl256, 256);
+        assert_eq!(
+            idx256.storage_owner_prefix_mask(acct, &NibblePath::from_nibbles(&[0x1, 0x2]).unwrap()),
+            Some(expected_b2)
+        );
+        assert_eq!(
+            idx256.storage_owner_prefix_mask(
+                acct,
+                &NibblePath::from_nibbles(&[0x1, 0x2, 0x3]).unwrap()
+            ),
+            Some(expected_b3)
+        );
+        assert_eq!(idx256.storage_owner_slot_mask(acct, s_a), Some(expected_b3));
+        assert_eq!(idx256.storage_owner_slot_mask(acct, s_b), None);
     }
 }

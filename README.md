@@ -1,6 +1,7 @@
 # EthrexDB
 
 [![Verification and CI](https://github.com/lambdaclass/ethrexdb/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/lambdaclass/ethrexdb/actions/workflows/formal-verify.yml)
+[![Kani Rust MIR Proofs](https://github.com/lambdaclass/ethrexdb/actions/workflows/kani.yml/badge.svg)](https://github.com/lambdaclass/ethrexdb/actions/workflows/kani.yml)
 [![Benchmarks](https://img.shields.io/badge/benchmarks-live%20report-2ea44f)](https://lambdaclass.github.io/ethrexdb/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](./LICENSE-MIT)
 [![Rust 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
@@ -23,7 +24,7 @@
 | **Cold NVMe Batch Reads** | **166,121 keys/s** (`12.3×` RocksDB, `14.9×` MDBX) | 8.4M-key authenticated benchmark (`io_uring O_DIRECT`, `mincore(2)`-verified cold eviction) |
 | **Snap Sync Finalization** | **14.7–56.2 ms** (down from `130.4 s`, **2,300–8,870×** faster) | Streaming per-shard v6 bulk build (`V6ShardedBulkSession`) at `<= 4.88 GiB` peak RSS |
 | **Post-Restart Warmup** | **143–167 ms** (**48–56×** faster cold-cache recovery) | Atomic hot-page hint persistence + cooperative yielding rehydration (`SIGKILL`-safe) |
-| **Correctness & Safety** | **Lean 4 + TLA+ + 340-run VOPR + 4/4 planted kills** | `#![deny(unsafe_code)]` at crate root (narrow FFI/syscall wrappers only), crash-atomic dual-slot checkpoints |
+| **Correctness & Safety** | **Lean 4 + TLA+ + 32/32 Kani + 340-run VOPR + 15/15 kills** | `#![deny(unsafe_code)]` at crate root, 134 CrashMonkey power-cut images, 924 1-bit bit-rot flips (`0` silent corruptions) |
 
 ---
 
@@ -159,17 +160,21 @@ EthrexDB uses copy-on-write pages and alternating checksummed root slots:
 
 Every PR is gated by an automated soundness pipeline ([`soundness/verification.md`](./soundness/verification.md)):
 - **Memory-safe core:** `#![deny(unsafe_code)]` at the crate root (with isolated low-level wrappers only for Linux `io_uring` / POSIX syscalls and AVX-512 intrinsics).
-- **Lean 4 proofs** ([`soundness/proofs/`](./soundness/proofs/)) and **TLA+ specifications** ([`specs/`](./specs/)) covering core invariants, checkpoints, and state transitions.
+- **Lean 4 proofs** ([`soundness/proofs/`](./soundness/proofs/)) and **TLA+ specifications** ([`specs/`](./specs/) & [`soundness/tla/`](./soundness/tla/)) covering core invariants, checkpoints, and state transitions (`23,274,552` TLC states, `4,495,528` distinct states, `0` violations).
+- **Kani Rust MIR bounded proofs (`32/32` harnesses · `11,789` CBMC checks · `2/2` planted kills):** CI-enforced via [`.github/workflows/kani.yml`](./.github/workflows/kani.yml) and [`scripts/verify_kani.sh`](./scripts/verify_kani.sh) (`kani-verifier 0.68.0` / CBMC `6.11.0`) directly over compiled Rust MIR for `RootPage` & 4 KiB page framing, Castagnoli CRC32C single-bit flips, RLP/`SlimAccount`/HP codecs, `.lidx` gallop search, `CodeSlab`, and the epoch allocator — caught and fixed 2 real production overflow/underflow bugs.
+- **CrashMonkey `fsync`-barrier power-cut & 1-bit bit-rot chaos (`134` crash images · `924` live-page flips · `0` silent corruptions):** Deterministic ALICE/CrashMonkey power-cut simulator (dropped, reordered, and 512 B torn-sector writes across every `sync_data` barrier) and systematic 1-bit disk flips across `ethrexdb.dat`, `CodeSlab`, `.lidx`, `.sflt`, and `.hotpages` ([`tests/power_cut_and_bitrot_chaos.rs`](./tests/power_cut_and_bitrot_chaos.rs)), including hardened `CodeSlab` interior-corruption recovery.
 - **340-run deterministic Async Swarm VOPR soak:** Fault injection, torn writes, reorgs, and crash recovery across all formats (`340/340` pass).
-- **Planted-bug mutation kills:** Intentional invariant-breaking mutations verified to be caught `4/4` (`100%`) by the verification harness.
+- **Planted-bug mutation kills:** Intentional invariant-breaking mutations verified to be caught `15/15` (`9` Java TLC + `4` Rust + `2` Kani CBMC) to prove invariants are never vacuous.
 
 Run the core checks locally:
 
 ```sh
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --release --locked
+cargo test --release --locked --test power_cut_and_bitrot_chaos
 cargo run --release --locked --bin ethrexdb-sim -- \
   --format all --seeds 40 --steps 80 --async-ckpt --quiet
+./scripts/verify_kani.sh
 ```
 
 ---

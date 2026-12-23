@@ -1196,9 +1196,19 @@
         "detail": "8 TLA+ specs / 10 CI-enforced configs (4,495,528 distinct states, 0 violations) covering double-root allocator, async checkpoints, .lidx, .sflt, CodeSlab, and M58 base-delta reorgs."
       },
       {
+        "title": "Kani Rust MIR Bounded Proofs",
+        "stat": "32/32 Harnesses \u00b7 11,789 Checks",
+        "detail": "CI-enforced Kani 0.68.0 / CBMC 6.11.0 proofs (.github/workflows/kani.yml) directly over compiled Rust MIR for RootPage & 4 KiB page framing, CRC32C single-bit flips, RLP/SlimAccount/HP codecs, .lidx gallop search, CodeSlab, and epoch allocator — 2/2 planted kills (S7-A/S7-B) and 2 real production overflow/underflow bugs caught & fixed."
+      },
+      {
+        "title": "CrashMonkey Power-Cut & 1-Bit Bit-Rot Chaos",
+        "stat": "134 Images \u00b7 924 Flips \u00b7 0 Silent",
+        "detail": "Deterministic ALICE/CrashMonkey fsync-barrier power-cut simulator (134 crash images across dropped, reordered, and 512 B torn-sector writes) plus 924 systematic 1-bit disk flips across ethrexdb.dat, CodeSlab, .lidx, .sflt, and .hotpages (tests/power_cut_and_bitrot_chaos.rs) — 0 silent corruptions and hardened CodeSlab interior-corruption recovery."
+      },
+      {
         "title": "Planted-Bug Mutation Kills",
-        "stat": "13 / 13 Killed",
-        "detail": "9 real Java TLC mutation kills (5A\u20135I) plus 4 Rust planted-bug kills executed on every PR to verify invariants are never vacuous."
+        "stat": "15 / 15 Killed",
+        "detail": "9 real Java TLC mutation kills (5A\u20135I), 4 Rust planted-bug kills, plus 2 Kani CBMC overflow kills (S7-A & S7-B) executed in CI to verify invariants are never vacuous."
       },
       {
         "title": "Async Swarm VOPR Soak",
@@ -1211,7 +1221,7 @@
         "detail": "Replays live Rust execution observations against M58 TLA+ transition relations with TLC, plus negative mutation checks confirming altered traces fail."
       },
       {
-        "title": "Unsafe Policy & Crash Testing",
+        "title": "Unsafe Policy & Crash Prefix Testing",
         "stat": "#![deny(unsafe_code)]",
         "detail": "Production crate root uses #![deny(unsafe_code)] with scoped #[allow(unsafe_code)] confined to Linux io_uring/OS I/O interop (zero new unsafe in root src/; isolated benchmarks/src/sys.rs uses scoped Linux syscall helpers); 48 crash histories across 64 checkpoints testing every 208-byte root-header prefix at one publication and selected prefixes at others (soundness/verification.md), plus Loom and SIGKILL tests."
       }

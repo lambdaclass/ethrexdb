@@ -1220,3 +1220,80 @@ impl From<CompactAnchorPrefix> for NibblePath {
         p.to_nibble_path()
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `NibblePath::from_packed_checked` enforces canonical length & odd-nibble padding
+    /// without panicking, and `NibblePath::slice(start, end)` preserves exact nibble-by-nibble
+    /// values with zero trailing odd-nibble garbage.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn kani_nibble_path_packed_and_slice_equivalence() {
+        let nibble_len: usize = kani::any();
+        kani::assume(nibble_len <= 16);
+        let packed_len: usize = kani::any();
+        kani::assume(packed_len <= 10);
+        let raw: [u8; 10] = kani::any();
+
+        match NibblePath::from_packed_checked(&raw[..packed_len], nibble_len) {
+            Ok(path) => {
+                assert_eq!(path.len(), nibble_len);
+                assert_eq!(packed_len, nibble_len.div_ceil(2));
+                if (nibble_len & 1) == 1 {
+                    assert_eq!(raw[packed_len - 1] & 0x0f, 0);
+                }
+
+                // Verify `slice(start, end)` nibble-for-nibble for all valid subranges.
+                let start: usize = kani::any();
+                let end: usize = kani::any();
+                kani::assume(start <= end && end <= nibble_len);
+                let sliced = path.slice(start, end);
+                assert_eq!(sliced.len(), end - start);
+                for i in 0..(end - start) {
+                    assert_eq!(sliced.get(i), path.get(start + i));
+                }
+                if (sliced.len() & 1) == 1 {
+                    let last_byte = sliced.packed_bytes()[sliced.len().div_ceil(2) - 1];
+                    assert_eq!(last_byte & 0x0f, 0);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Proves `CompactAnchorPrefix` 32-bit packing/unpacking (`from_path_prefix`, `push`, `get`,
+    /// `to_nibble_path`) is bit-for-bit identical to `NibblePath` for ALL prefixes of length 0..=7.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn kani_compact_anchor_prefix_bijection() {
+        let len: usize = kani::any();
+        kani::assume(len <= CompactAnchorPrefix::MAX_LEN);
+        let mut nibbles = [0u8; 7];
+        for i in 0..len {
+            let n: u8 = kani::any();
+            kani::assume(n < 16);
+            nibbles[i] = n;
+        }
+        let path = NibblePath::from_nibbles(&nibbles[..len]).unwrap();
+        let compact = CompactAnchorPrefix::from_nibble_path(&path).unwrap();
+        assert_eq!(compact.len(), len);
+        for i in 0..len {
+            assert_eq!(compact.get(i), nibbles[i]);
+        }
+        assert_eq!(compact.to_nibble_path(), path);
+
+        let extra: u8 = kani::any();
+        match compact.push(extra) {
+            Some(pushed) => {
+                assert!(len < CompactAnchorPrefix::MAX_LEN && extra < 16);
+                assert_eq!(pushed.len(), len + 1);
+                assert_eq!(pushed.get(len), extra);
+            }
+            None => {
+                assert!(len >= CompactAnchorPrefix::MAX_LEN || extra > 15);
+            }
+        }
+    }
+}

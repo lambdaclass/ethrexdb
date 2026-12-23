@@ -169,6 +169,6 @@ jobs:
           test "$CFG_COUNT" -eq 11
           test "$TOTAL_GEN" -eq 23280123
           test "$TOTAL_DIST" -eq 4496993
-      - name: Run Real Java TLC Planted-Bug Mutation Kills (Clean Baseline + 5A–5I)
+      - name: Run Real Java TLC Planted-Bug Mutation Kills (Clean Baselines + 5A–5M)
         run: |
           TLA2TOOLS_JAR=/tmp/tla2tools.jar ./soundness/planted/run_planted_kills.sh --tlc-only

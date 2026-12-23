@@ -2002,6 +2002,209 @@ pub mod drift_guard_core {
         Ok(())
     }
 
+    /// Lock every critical-section protocol anchor for the opt-in L2 `BlockJournal`
+    /// (`src/block_journal.rs` + `src/ethrex_adapter.rs`), shared 1-to-1 between
+    /// `s0_drift_guard.rs` and `planted_bug_kills.rs` (`6A–6F`).
+    pub fn check_block_journal_protocol_anchors(
+        bj_src_raw: &str,
+        adapter_src_raw: &str,
+    ) -> Result<(), String> {
+        let bj_src = sanitize_rust_code(bj_src_raw);
+        let adapter_src = sanitize_rust_code(adapter_src_raw);
+
+        // 1. open_writable_inner: flock -> inode verify -> tmp cleanup -> lineage -> atomic rewrite.
+        let open_body =
+            extract_fn_body(&bj_src, "fn open_writable_inner(", "src/block_journal.rs")?;
+        check_ordered(
+            &open_body,
+            "lock_exclusive(&old_file)",
+            "verify_locked_inode_matches_path(&old_file, path)",
+            "BlockJournal::open_writable_inner",
+        )?;
+        check_ordered(
+            &open_body,
+            "verify_locked_inode_matches_path(&old_file, path)",
+            "remove_file(&tmp_path)",
+            "BlockJournal::open_writable_inner",
+        )?;
+        check_ordered(
+            &open_body,
+            "remove_file(&tmp_path)",
+            "check_lineage(base_number, base_hash, &entries, block)",
+            "BlockJournal::open_writable_inner",
+        )?;
+        check_ordered(
+            &open_body,
+            "check_lineage(base_number, base_hash, &entries, block)",
+            "write_compacted_journal(",
+            "BlockJournal::open_writable_inner",
+        )?;
+
+        // 2. write_compacted_journal: O_EXCL -> flock(.tmp) -> sync_all -> rename -> sync_parent_dir.
+        let compact_body =
+            extract_fn_body(&bj_src, "fn write_compacted_journal(", "src/block_journal.rs")?;
+        check_ordered(
+            &compact_body,
+            ".create_new(true)",
+            "lock_exclusive(&tmp_file)",
+            "block_journal::write_compacted_journal",
+        )?;
+        check_ordered(
+            &compact_body,
+            "lock_exclusive(&tmp_file)",
+            "tmp_file.sync_all()",
+            "block_journal::write_compacted_journal",
+        )?;
+        check_ordered(
+            &compact_body,
+            "tmp_file.sync_all()",
+            "std::fs::rename(",
+            "block_journal::write_compacted_journal",
+        )?;
+        check_ordered(
+            &compact_body,
+            "std::fs::rename(",
+            "sync_parent_dir(",
+            "block_journal::write_compacted_journal",
+        )?;
+
+        // 3. append_block_inner & record_rollback: fail-closed taint after sync_data() failure.
+        let append_body =
+            extract_fn_body(&bj_src, "fn append_block_inner(", "src/block_journal.rs")?;
+        check_ordered(
+            &append_body,
+            "write_header_and_payload(&mut st.file",
+            "st.file.sync_data()",
+            "BlockJournal::append_block_inner",
+        )?;
+        let append_sync_pos =
+            find_anchor(&append_body, "st.file.sync_data()", "BlockJournal::append_block_inner")?;
+        find_anchor(
+            &append_body[append_sync_pos..],
+            "self.tainted.store(true, Ordering::Release)",
+            "BlockJournal::append_block_inner (post-sync taint)",
+        )?;
+
+        let rec_rb_body =
+            extract_fn_body(&bj_src, "pub fn record_rollback(", "src/block_journal.rs")?;
+        let rb_sync_pos =
+            find_anchor(&rec_rb_body, "st.file.sync_data()", "BlockJournal::record_rollback")?;
+        find_anchor(
+            &rec_rb_body[rb_sync_pos..],
+            "self.tainted.store(true, Ordering::Release)",
+            "BlockJournal::record_rollback (post-sync taint)",
+        )?;
+
+        // 4. Adapter commit_l2_block_inner & finish_l2_block_session_inner: pre-validate + lineage BEFORE DB mutate.
+        let commit_body = extract_fn_body(
+            &adapter_src,
+            "fn commit_l2_block_inner(",
+            "src/ethrex_adapter.rs",
+        )?;
+        check_ordered(
+            &commit_body,
+            "journal.validate_next_block(",
+            "journal.verify_lineage(parent)",
+            "EthrexStateStore::commit_l2_block_inner",
+        )?;
+        check_ordered(
+            &commit_body,
+            "journal.verify_lineage(parent)",
+            "self.db.commit_flat_v2(",
+            "EthrexStateStore::commit_l2_block_inner",
+        )?;
+        check_ordered(
+            &commit_body,
+            "self.db.commit_flat_v2(",
+            "journal.append_block(",
+            "EthrexStateStore::commit_l2_block_inner",
+        )?;
+
+        let session_body = extract_fn_body(
+            &adapter_src,
+            "fn finish_l2_block_session_inner(",
+            "src/ethrex_adapter.rs",
+        )?;
+        check_ordered(
+            &session_body,
+            "journal.validate_next_block(",
+            "journal.verify_lineage(parent)",
+            "EthrexStateStore::finish_l2_block_session_inner",
+        )?;
+        check_ordered(
+            &session_body,
+            "journal.verify_lineage(parent)",
+            "session.finish(",
+            "EthrexStateStore::finish_l2_block_session_inner",
+        )?;
+        check_ordered(
+            &session_body,
+            "session.finish(",
+            "journal.append_block(",
+            "EthrexStateStore::finish_l2_block_session_inner",
+        )?;
+
+        // 5. attach_block_journal, checkpoint_through, prune_block_journal, shutdown fences.
+        let attach_body = extract_fn_body(
+            &adapter_src,
+            "pub fn attach_block_journal(",
+            "src/ethrex_adapter.rs",
+        )?;
+        check_ordered(
+            &attach_body,
+            "UnsafeCheckpointLag",
+            "BlockJournal::open_or_create_at_base_verified(",
+            "EthrexStateStore::attach_block_journal",
+        )?;
+        check_ordered(
+            &attach_body,
+            "BlockJournal::open_or_create_at_base_verified(",
+            "self.block_journal.store(Some(journal))",
+            "EthrexStateStore::attach_block_journal",
+        )?;
+
+        let ckpt_body = extract_fn_body(
+            &adapter_src,
+            "pub fn checkpoint_through(",
+            "src/ethrex_adapter.rs",
+        )?;
+        check_ordered(
+            &ckpt_body,
+            "self.l2_op_lock.lock()",
+            "self.db.seal_if_present(",
+            "EthrexStateStore::checkpoint_through",
+        )?;
+
+        let shutdown_body =
+            extract_fn_body(&adapter_src, "pub fn shutdown(", "src/ethrex_adapter.rs")?;
+        check_ordered(
+            &shutdown_body,
+            "self.l2_op_lock.lock()",
+            "self.db.shutdown()?",
+            "EthrexStateStore::shutdown",
+        )?;
+
+        let prune_body = extract_fn_body(
+            &adapter_src,
+            "pub fn prune_block_journal(",
+            "src/ethrex_adapter.rs",
+        )?;
+        check_ordered(
+            &prune_body,
+            "self.l2_op_lock.lock()",
+            "journal.verify_lineage(durable)",
+            "EthrexStateStore::prune_block_journal",
+        )?;
+        check_ordered(
+            &prune_body,
+            "journal.verify_lineage(durable)",
+            "journal.prune_through(fallback)",
+            "EthrexStateStore::prune_block_journal",
+        )?;
+
+        Ok(())
+    }
+
     /// Normalize a comment-stripped TLA+ operator body while **strictly preserving line breaks
     /// and relative column indentation** and **forbidding tab characters**!
     ///

@@ -22,13 +22,14 @@ use std::path::{Path, PathBuf};
 
 use ethrexdb_soundness::drift_guard_core::{
     M58_AUTO_SEAL_CFG, M58_MAIN_CFG, M58_RETIRE_CAP_CFG, check_active_unignored_test,
-    check_checkpoint_two_barrier_and_taint, check_internal_uncounted_reads,
-    check_m58_config_matches_cfg, check_m58_delta_prune_and_lookup,
-    check_m58_trace_projector_anchors, check_rebase_lidx_identity_guard,
-    check_reorg_parent_linkage_and_rollback_floor, check_soundness_tla_inventory,
-    check_tla_basic_spec, check_tla_exact_def, check_tla_exact_param_def, check_tla_fair_spec,
-    check_tla_nontrivial_def, check_tla_spec_parity, check_tla_vars_tuple_complete,
-    find_unsafe_keyword_tokens, parse_cfg_all_constants, parse_cfg_clauses, sanitize_rust_code,
+    check_block_journal_protocol_anchors, check_checkpoint_two_barrier_and_taint,
+    check_internal_uncounted_reads, check_m58_config_matches_cfg,
+    check_m58_delta_prune_and_lookup, check_m58_trace_projector_anchors,
+    check_rebase_lidx_identity_guard, check_reorg_parent_linkage_and_rollback_floor,
+    check_soundness_tla_inventory, check_tla_basic_spec, check_tla_exact_def,
+    check_tla_exact_param_def, check_tla_fair_spec, check_tla_nontrivial_def,
+    check_tla_spec_parity, check_tla_vars_tuple_complete, find_unsafe_keyword_tokens,
+    parse_cfg_all_constants, parse_cfg_clauses, sanitize_rust_code,
 };
 
 fn repo_root() -> PathBuf {
@@ -1031,12 +1032,14 @@ fn s0_production_protocol_anchors_lock() {
     let ring_src = std::fs::read_to_string(root.join("src/ring.rs")).unwrap();
     let leaf_src = std::fs::read_to_string(root.join("src/leaf_dir.rs")).unwrap();
     let adapter_src = std::fs::read_to_string(root.join("src/ethrex_adapter.rs")).unwrap();
+    let bj_src = std::fs::read_to_string(root.join("src/block_journal.rs")).unwrap();
 
     check_checkpoint_two_barrier_and_taint(&db_src).unwrap();
     check_reorg_parent_linkage_and_rollback_floor(&db_src, &ring_src).unwrap();
     check_m58_delta_prune_and_lookup(&leaf_src).unwrap();
     check_rebase_lidx_identity_guard(&ring_src).unwrap();
     check_internal_uncounted_reads(&db_src, &adapter_src).unwrap();
+    check_block_journal_protocol_anchors(&bj_src, &adapter_src).unwrap();
 }
 
 #[test]

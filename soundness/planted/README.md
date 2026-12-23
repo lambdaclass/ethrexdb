@@ -42,5 +42,5 @@ A soundness suite that passes on a healthy codebase is necessary, **not sufficie
 ```bash
 ./soundness/planted/run_planted_kills.sh             # Full Rust + Java TLC kills
 ./soundness/planted/run_planted_kills.sh --rust-only # Enforced-count Rust planted suite (run in Rust CI job!)
-./soundness/planted/run_planted_kills.sh --tlc-only  # Clean TLC baseline + 5A–5I (run in TLC CI job!)
+./soundness/planted/run_planted_kills.sh --tlc-only  # Clean TLC baselines + 5A–5M (run in TLC CI job!)
 ```

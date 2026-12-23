@@ -2424,8 +2424,8 @@ impl SmallSeq {
     fn packed_slots(n: usize) -> Self {
         let mut out = Self::empty();
         out.len = n as u8;
-        for i in 0..n {
-            out.elems[i] = i as u8;
+        for (i, slot) in out.elems.iter_mut().enumerate().take(n) {
+            *slot = i as u8;
         }
         out
     }

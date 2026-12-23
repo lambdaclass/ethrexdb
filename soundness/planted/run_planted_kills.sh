@@ -432,7 +432,7 @@ import sys
 src = open(sys.argv[1]).read()
 old = """RingHasSpace ==
     IF ~ringWrapped
-    THEN (writeSlot + 1 < RingSlots) \\/ (headSlot > 0)
+    THEN IF writeSlot + 1 < RingSlots THEN TRUE ELSE (headSlot > 0)
     ELSE (writeSlot + 1 < headSlot)"""
 new = "RingHasSpace == TRUE"
 assert old in src, "mutation target 5N not found"

@@ -101,7 +101,7 @@ NextSlot(s) == (s + 1) % RingSlots
 \* always keeps >= 1 free 4 KiB guard slot before `headSlot` whenever non-empty.
 RingHasSpace ==
     IF ~ringWrapped
-    THEN (writeSlot + 1 < RingSlots) \/ (headSlot > 0)
+    THEN IF writeSlot + 1 < RingSlots THEN TRUE ELSE (headSlot > 0)
     ELSE (writeSlot + 1 < headSlot)
 
 \* O(1) superblock head advancement matching `BlockJournal::prune_through`.

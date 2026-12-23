@@ -630,6 +630,7 @@ const TLA_SPEC_REGISTRY: &[SpecRegistryEntry] = &[
         refinement_test_fn: "fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec()",
         invariants: &[
             "PreconfirmedBlocksNeverLost",
+            "DurableJournalOverlapExact",
             "VisibleStateMatchesAckChain",
             "PruneNeverDropsUncheckpointedBlocks",
             "MidFileBitRotFailsClosed",
@@ -638,15 +639,20 @@ const TLA_SPEC_REGISTRY: &[SpecRegistryEntry] = &[
         next_actions: &[
             "BeginCommitL2",
             "FinishCommitL2",
+            "AbortCommitL2CleanWriteFault",
             "AbortCommitL2SyncFault",
             "BeginRollbackL2",
             "FinishRollbackL2",
+            "AbortRollbackL2SyncFault",
             "AsyncCheckpoint",
             "StagePruneTmp",
             "AtomicRenamePrune",
+            "FailPostRenameDirSync",
             "InjectMidFileBitRot",
             "PowerCut",
-            "Recover",
+            "Attach",
+            "ReplayOne",
+            "RollbackUnreplayed",
             "OperatorRestore",
         ],
     },
@@ -2074,54 +2080,83 @@ fn protocol_anchor_block_journal_lock_taint_and_prune_ordering() {
     );
     let spec = "BlockJournalCrashAndReorg.tla (PreconfirmedBlocksNeverLost + PruneNeverDropsUncheckpointedBlocks + MidFileBitRotFailsClosed)";
 
-    // 1. open_or_create_at_base MUST acquire exclusive flock and verify inode BEFORE deleting `.tmp`.
+    // 1. open_writable_inner MUST acquire exclusive flock and verify inode BEFORE deleting `.tmp` and rewriting atomically.
     let open_body = extract_fn_body(
         &bj_src,
-        "pub fn open_or_create_at_base(",
+        "fn open_writable_inner(",
         "src/block_journal.rs",
     );
     assert_ordered(
         &open_body,
-        "lock_exclusive(&file)",
-        "verify_locked_inode_matches_path(&file, path)",
-        "BlockJournal::open_or_create_at_base",
+        "lock_exclusive(&old_file)",
+        "verify_locked_inode_matches_path(&old_file, path)",
+        "BlockJournal::open_writable_inner",
         spec,
     );
     assert_ordered(
         &open_body,
-        "verify_locked_inode_matches_path(&file, path)",
+        "verify_locked_inode_matches_path(&old_file, path)",
         "remove_file(&tmp_path)",
-        "BlockJournal::open_or_create_at_base",
+        "BlockJournal::open_writable_inner",
+        spec,
+    );
+    assert_ordered(
+        &open_body,
+        "remove_file(&tmp_path)",
+        "check_lineage(",
+        "BlockJournal::open_writable_inner",
+        spec,
+    );
+    assert_ordered(
+        &open_body,
+        "check_lineage(",
+        "write_compacted_journal(",
+        "BlockJournal::open_writable_inner",
         spec,
     );
 
-    // 2. prune_through MUST use symlink-safe create_new(true) + lock `.tmp` BEFORE `sync_all()` BEFORE `rename()` BEFORE `sync_parent_dir()`.
+    // 2. write_compacted_journal MUST use symlink-safe create_new(true) + O_NOFOLLOW + lock `.tmp`
+    //    BEFORE `sync_all()` BEFORE `rename()` BEFORE `sync_parent_dir()`.
+    let compact_body = extract_fn_body(
+        &bj_src,
+        "fn write_compacted_journal(",
+        "src/block_journal.rs",
+    );
+    assert_ordered(
+        &compact_body,
+        ".create_new(true)",
+        "lock_exclusive(&tmp_file)",
+        "block_journal::write_compacted_journal",
+        spec,
+    );
+    assert_ordered(
+        &compact_body,
+        "lock_exclusive(&tmp_file)",
+        "tmp_file.sync_all()",
+        "block_journal::write_compacted_journal",
+        spec,
+    );
+    assert_ordered(
+        &compact_body,
+        "tmp_file.sync_all()",
+        "std::fs::rename(",
+        "block_journal::write_compacted_journal",
+        spec,
+    );
+    assert_ordered(
+        &compact_body,
+        "std::fs::rename(",
+        "sync_parent_dir(",
+        "block_journal::write_compacted_journal",
+        spec,
+    );
+
+    // 2b. prune_through MUST verify lineage BEFORE calling write_compacted_journal.
     let prune_body = extract_fn_body(&bj_src, "pub fn prune_through(", "src/block_journal.rs");
     assert_ordered(
         &prune_body,
-        ".create_new(true)",
-        "lock_exclusive(&tmp_file)",
-        "BlockJournal::prune_through",
-        spec,
-    );
-    assert_ordered(
-        &prune_body,
-        "lock_exclusive(&tmp_file)",
-        "tmp_file.sync_all()",
-        "BlockJournal::prune_through",
-        spec,
-    );
-    assert_ordered(
-        &prune_body,
-        "tmp_file.sync_all()",
-        "std::fs::rename(",
-        "BlockJournal::prune_through",
-        spec,
-    );
-    assert_ordered(
-        &prune_body,
-        "std::fs::rename(",
-        "sync_parent_dir(",
+        "verify_lineage_inner(&st, durable)",
+        "write_compacted_journal(",
         "BlockJournal::prune_through",
         spec,
     );
@@ -2143,28 +2178,122 @@ fn protocol_anchor_block_journal_lock_taint_and_prune_ordering() {
         spec,
     );
 
-    // 4. commit_l2_block MUST pre-validate journal continuity BEFORE mutating Database and append AFTER.
+    // 4. commit_l2_block_inner & finish_l2_block_session_inner MUST pre-validate journal continuity
+    //    AND parent state_root lineage BEFORE mutating Database and append AFTER.
     let commit_body = extract_fn_body(
         &adapter_src,
-        "pub fn commit_l2_block(",
+        "fn commit_l2_block_inner(",
         "src/ethrex_adapter.rs",
     );
     assert_ordered(
         &commit_body,
         "journal.validate_next_block(",
+        "journal.verify_lineage(parent)",
+        "EthrexStateStore::commit_l2_block_inner",
+        spec,
+    );
+    assert_ordered(
+        &commit_body,
+        "journal.verify_lineage(parent)",
         "self.db.commit_flat_v2(",
-        "EthrexStateStore::commit_l2_block",
+        "EthrexStateStore::commit_l2_block_inner",
         spec,
     );
     assert_ordered(
         &commit_body,
         "self.db.commit_flat_v2(",
         "journal.append_block(",
-        "EthrexStateStore::commit_l2_block",
+        "EthrexStateStore::commit_l2_block_inner",
         spec,
     );
 
-    // 5. rollback_l2_to_block MUST pre-validate journal rollback target BEFORE mutating Database.
+    let session_body = extract_fn_body(
+        &adapter_src,
+        "fn finish_l2_block_session_inner(",
+        "src/ethrex_adapter.rs",
+    );
+    assert_ordered(
+        &session_body,
+        "journal.validate_next_block(",
+        "journal.verify_lineage(parent)",
+        "EthrexStateStore::finish_l2_block_session_inner",
+        spec,
+    );
+    assert_ordered(
+        &session_body,
+        "journal.verify_lineage(parent)",
+        "session.finish(",
+        "EthrexStateStore::finish_l2_block_session_inner",
+        spec,
+    );
+    assert_ordered(
+        &session_body,
+        "session.finish(",
+        "journal.append_block(",
+        "EthrexStateStore::finish_l2_block_session_inner",
+        spec,
+    );
+
+    // 4b. append_block_inner & record_rollback MUST taint fail-closed on sync_data() failure.
+    let append_body = extract_fn_body(&bj_src, "fn append_block_inner(", "src/block_journal.rs");
+    assert_ordered(
+        &append_body,
+        "write_header_and_payload(&mut st.file",
+        "st.file.sync_data()",
+        "BlockJournal::append_block_inner",
+        spec,
+    );
+    let append_sync_tail = &append_body[find_anchor(
+        &append_body,
+        "st.file.sync_data()",
+        "BlockJournal::append_block_inner",
+        spec,
+    )..];
+    find_anchor(
+        append_sync_tail,
+        "self.tainted.store(true, Ordering::Release)",
+        "BlockJournal::append_block_inner (post-sync_data taint)",
+        spec,
+    );
+    let rec_rb_body = extract_fn_body(&bj_src, "pub fn record_rollback(", "src/block_journal.rs");
+    let rb_sync_tail = &rec_rb_body[find_anchor(
+        &rec_rb_body,
+        "st.file.sync_data()",
+        "BlockJournal::record_rollback",
+        spec,
+    )..];
+    find_anchor(
+        rb_sync_tail,
+        "self.tainted.store(true, Ordering::Release)",
+        "BlockJournal::record_rollback (post-sync_data taint)",
+        spec,
+    );
+
+    // 5. rollback_l2 and rollback_l2_to_block MUST pre-validate journal rollback target BEFORE
+    //    mutating Database and unconditionally record_rollback AFTER.
+    let rb_depth_body = extract_fn_body(&adapter_src, "pub fn rollback_l2(", "src/ethrex_adapter.rs");
+    assert_ordered(
+        &rb_depth_body,
+        "ReplayIncomplete",
+        "journal.validate_rollback_target(",
+        "EthrexStateStore::rollback_l2",
+        spec,
+    );
+    assert_ordered(
+        &rb_depth_body,
+        "journal.validate_rollback_target(",
+        "self.db.rollback(depth)",
+        "EthrexStateStore::rollback_l2",
+        spec,
+    );
+    assert_ordered(
+        &rb_depth_body,
+        "self.db.rollback(depth)",
+        "journal.record_rollback(",
+        "EthrexStateStore::rollback_l2",
+        spec,
+    );
+
     let rb_body = extract_fn_body(
         &adapter_src,
         "pub fn rollback_l2_to_block(",
@@ -2185,7 +2314,7 @@ fn protocol_anchor_block_journal_lock_taint_and_prune_ordering() {
         spec,
     );
 
-    // 6. attach_block_journal MUST reconcile Case-3 journals lagging durable_head BEFORE publishing handle.
+    // 6. attach_block_journal MUST reject checkpoint_lag == 0 and verify lineage BEFORE rewriting/publishing handle.
     let attach_body = extract_fn_body(
         &adapter_src,
         "pub fn attach_block_journal(",
@@ -2193,20 +2322,20 @@ fn protocol_anchor_block_journal_lock_taint_and_prune_ordering() {
     );
     assert_ordered(
         &attach_body,
-        "BlockJournal::open_or_create_at_base(",
-        "journal.prune_through(durable)",
+        "UnsafeCheckpointLag",
+        "BlockJournal::open_or_create_at_base_verified(",
         "EthrexStateStore::attach_block_journal",
         spec,
     );
     assert_ordered(
         &attach_body,
-        "journal.prune_through(durable)",
+        "BlockJournal::open_or_create_at_base_verified(",
         "self.block_journal.store(Some(journal))",
         "EthrexStateStore::attach_block_journal",
         spec,
     );
 
-    // 7. prune_block_journal MUST serialize under `l2_op_lock` BEFORE calling `prune_through`.
+    // 7. prune_block_journal (dual-RootPage safe) and checkpoint_through MUST serialize under `l2_op_lock`.
     let prune_adapter_body = extract_fn_body(
         &adapter_src,
         "pub fn prune_block_journal(",
@@ -2215,8 +2344,27 @@ fn protocol_anchor_block_journal_lock_taint_and_prune_ordering() {
     assert_ordered(
         &prune_adapter_body,
         "self.l2_op_lock.lock()",
-        "journal.prune_through(durable)",
+        "journal.verify_lineage(durable)",
         "EthrexStateStore::prune_block_journal",
+        spec,
+    );
+    assert_ordered(
+        &prune_adapter_body,
+        "journal.verify_lineage(durable)",
+        "journal.prune_through(fallback)",
+        "EthrexStateStore::prune_block_journal",
+        spec,
+    );
+    let ckpt_adapter_body = extract_fn_body(
+        &adapter_src,
+        "pub fn checkpoint_through(",
+        "src/ethrex_adapter.rs",
+    );
+    assert_ordered(
+        &ckpt_adapter_body,
+        "self.l2_op_lock.lock()",
+        "self.db.seal_if_present(",
+        "EthrexStateStore::checkpoint_through",
         spec,
     );
 }

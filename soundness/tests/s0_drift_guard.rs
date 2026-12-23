@@ -9,7 +9,7 @@
 //!    non-trivial `INVARIANT`s, `PROPERTY` definitions, `FairSpec` weak-fairness clauses, all 12
 //!    `Next` actions, ALL 9 `.cfg` constants (including actual reader string identities!), and
 //!    active un-ignored un-`#[cfg]`'d `#[test]` BFS & refinement functions.
-//! 2. Non-trivial `INVARIANT` definitions across ALL 8 `.tla` specs / 10 `.cfg` configs.
+//! 2. Non-trivial `INVARIANT` definitions across ALL 9 `.tla` specs / 11 `.cfg` configs.
 //! 3. Production protocol ordering anchors in `src/db.rs`, `src/ring.rs` (including the
 //!    `Arc::ptr_eq` stale-`.lidx` publication guard!), and `src/leaf_dir.rs`.
 //! 4. Comment- and string-stripped Rust token `unsafe` audit across every `.rs` file in `src/`
@@ -573,11 +573,11 @@ fn s0_all_specs_nontrivial_invariants_lock() {
         "expected exactly 11 TLC .cfg files across 9 specs"
     );
     assert_eq!(
-        total_invs, 42,
-        "expected exactly 42 non-trivial safety invariant entries across 11 .cfg files"
+        total_invs, 43,
+        "expected exactly 43 non-trivial safety invariant entries across 11 .cfg files"
     );
 
-    // Exact layout-preserving locks for ALL 31 invariants & temporal properties across ALL 8
+    // Exact layout-preserving locks for ALL 32 invariants & temporal properties across ALL 8
     // legacy `specs/*.tla` modules (closing unused-LET / vacuous-tautology weakenings across
     // 100% of all 9/9 TLA+ specs in the entire repository!).
     let legacy_locks: &[(&str, &[(&str, &str)])] = &[
@@ -605,24 +605,38 @@ fn s0_all_specs_nontrivial_invariants_lock() {
                     "PreconfirmedBlocksNeverLost",
                     r#"
     LET safeLen == IF pendingOp = "Rollback" THEN Len(ackChain) - pendingVal ELSE Len(ackChain)
-        rec == IF journalBase + Len(journalEntries) >= Len(dbDurable)
-               THEN dbDurable \o SubSeq(journalEntries, Len(dbDurable) - journalBase + 1, Len(journalEntries))
-               ELSE dbDurable
+        rec == dbDurable \o SubSeq(journalEntries, Len(dbDurable) - journalBase + 1, Len(journalEntries))
     IN /\ journalBase <= Len(dbDurable)
+       /\ Len(dbDurable) <= journalBase + Len(journalEntries)
        /\ Len(rec) >= safeLen
        /\ (\A i \in 1..safeLen : rec[i] = ackChain[i])
-       /\ ((~crashed /\ pendingOp = "None") =>
+       /\ (ambiguousCommit > 0 =>
+             /\ Len(rec) = Len(ackChain) + 1
+             /\ rec[Len(rec)] = ambiguousCommit)
+       /\ ((~crashed /\ pendingOp = "None" /\ ambiguousCommit = 0) =>
              /\ journalBase + Len(journalEntries) = Len(ackChain)
              /\ (\A i \in 1..Len(journalEntries) : journalEntries[i] = ackChain[journalBase + i]))
+"#,
+                ),
+                (
+                    "DurableJournalOverlapExact",
+                    r#"
+    /\ journalBase <= Len(dbDurable)
+    /\ Len(dbDurable) <= journalBase + Len(journalEntries)
+    /\ (\A i \in 1..(Len(dbDurable) - journalBase) : journalEntries[i] = dbDurable[journalBase + i])
 "#,
                 ),
                 (
                     "VisibleStateMatchesAckChain",
                     r#"
     (~crashed /\ pendingOp = "None") =>
-        /\ dbVisible = ackChain
         /\ ~tornTail
         /\ corruptIdx = 0
+        /\ Len(dbVisible) <= Len(ackChain)
+        /\ (\A i \in 1..Len(dbVisible) : dbVisible[i] = ackChain[i])
+        /\ ((Len(dbVisible) = journalBase + Len(journalEntries)) =>
+              /\ dbVisible = ackChain
+              /\ ambiguousCommit = 0)
 "#,
                 ),
                 (
@@ -638,7 +652,7 @@ fn s0_all_specs_nontrivial_invariants_lock() {
     corruptIdx > 0 =>
         /\ crashed
         /\ corruptIdx < Len(journalEntries)
-        /\ journalBase + Len(journalEntries) = Len(ackChain)
+        /\ journalBase + Len(journalEntries) = Len(ackChain) + (IF ambiguousCommit > 0 THEN 1 ELSE 0)
 "#,
                 ),
             ],
@@ -1141,8 +1155,8 @@ fn s0_workspace_lockfile_and_roadmap_sync_guard() {
         "1,072,325",
         "7,048,358",
         "1,366,229",
-        "23,277,587",
-        "4,496,417",
+        "23,280,123",
+        "4,496,993",
     ] {
         assert!(
             soundness_readme.contains(token),
@@ -1157,8 +1171,8 @@ fn s0_workspace_lockfile_and_roadmap_sync_guard() {
         "S3",
         "S4",
         "S5",
-        "23,277,587",
-        "4,496,417",
+        "23,280,123",
+        "4,496,993",
     ] {
         assert!(
             soundness_roadmap.contains(token) && docs_roadmap.contains(token),

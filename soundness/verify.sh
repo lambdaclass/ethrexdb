@@ -7,9 +7,9 @@ set -euo pipefail
 # executed-test counts and parsed exact TLC generated/distinct state counts:
 #   1. Clippy (-D warnings across root crate + --locked soundness/ crate)
 #   2. Strict AST-token `unsafe` boundary audit (0 unsafe outside src/io/uring.rs)
-#   3. Un-Bypassable Model-Implementation Drift Guard (root 14/14 + S0 5/5) + Yellow Paper KAT (1/1)
-#   4. Real Java TLA+ TLC Model Checking (8/8 specs, 10/10 .cfg runs, parsed exact state counts!)
-#   5. Rust Exhaustive BFS (7/7 + 3/3 M58) & Live Refinement Traces (8/8 + 3/3 M58)
+#   3. Un-Bypassable Model-Implementation Drift Guard (root 15/15 + S0 5/5) + Yellow Paper KAT (1/1)
+#   4. Real Java TLA+ TLC Model Checking (9/9 specs, 11/11 .cfg runs, parsed exact state counts!)
+#   5. Rust Exhaustive BFS (8/8 + 3/3 M58) & Live Refinement Traces (9/9 + 3/3 M58)
 #   6. S0 CodeSlab Oracle (2/2), EL Reorg Glue (3/3) & Planted-Bug Kill Suite (4 Rust + 9 TLC)
 #   7. Phase 3 Soundness Fortress (4/4: SIGKILL, DataV5/.lidx corruption, MVCC isolation)
 #   8. Async Swarm VOPR Soak (340 DISJOINT runs: --format all 40x80 + --format v6 100x80 offset)
@@ -89,7 +89,7 @@ expected_tlc_counts() {
         StorageFilterAndWipeCoherence) echo "318833 93752" ;;
         CodeSlabCrashRecovery)         echo "1973 306" ;;
         LeafDirAndHotBucketCoherence)  echo "2620226 376546" ;;
-        BlockJournalCrashAndReorg)     echo "3035 889" ;;
+        BlockJournalCrashAndReorg)     echo "5571 1465" ;;
         M58BaseDeltaReorg)             echo "8138326 1576341" ;;
         M58BaseDeltaReorgAutoSeal)     echo "5094150 1072325" ;;
         M58BaseDeltaReorgRetireCap)    echo "7048358 1366229" ;;
@@ -150,7 +150,7 @@ elif [[ -n "$JAVA_EXE" && -x "$JAVA_EXE" && -n "$TLA_JAR" && -f "$TLA_JAR" ]]; t
         TOTAL_GEN=$((TOTAL_GEN + got_gen))
         TOTAL_DIST=$((TOTAL_DIST + got_dist))
     done
-    if [[ "$CFG_COUNT" -ne 11 || "$TOTAL_GEN" -ne 23277587 || "$TOTAL_DIST" -ne 4496417 ]]; then
+    if [[ "$CFG_COUNT" -ne 11 || "$TOTAL_GEN" -ne 23280123 || "$TOTAL_DIST" -ne 4496993 ]]; then
         echo "ERROR: TLC aggregate mismatch: cfgs=$CFG_COUNT gen=$TOTAL_GEN dist=$TOTAL_DIST" >&2
         exit 1
     fi

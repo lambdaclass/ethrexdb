@@ -14,9 +14,9 @@ use std::time::Duration;
 use ethrexdb::{
     AccountHash, AccountState, At, BlockId, BlockJournal, Config, Database, DbError,
     EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, EthrexAccountUpdate, EthrexStateStore, FlatBlockUpdate,
-    H256, JournalError, JournalIdentity, MAX_JOURNAL_PAYLOAD_LEN, PosixFileStore, SlotHash, U256,
-    build_flat_block_update_from_account_updates, default_journal_path, hash_address, hash_slot,
-    keccak256,
+    H256, JOURNAL_HEADER_LEN, JournalError, JournalIdentity, MAX_JOURNAL_PAYLOAD_LEN,
+    PosixFileStore, SlotHash, U256, build_flat_block_update_from_account_updates,
+    default_journal_path, hash_address, hash_slot, keccak256,
 };
 use tempfile::tempdir;
 
@@ -141,11 +141,17 @@ fn l2_commit_and_clean_shutdown_prunes_journal() {
             .checkpoint_through(parent.hash)
             .expect("checkpoint through head");
         assert_eq!(durable.block, parent);
+        // Clean shutdown preserves dual-RootPage fallback entries (`fallback < 12`), while
+        // `prune_block_journal_to_durable_head` aggressively compacts all the way to 12.
+        let fallback = store.database().durable_fallback_head();
+        assert!(fallback.number < 12);
         store.shutdown().expect("clean shutdown");
-        root
+        (root, fallback.number)
     };
+    let (expected_root, fallback_num) = expected_root;
 
-    // After checkpoint + clean shutdown, all 12 blocks are durable and the journal was pruned cleanly.
+    // After checkpoint + clean shutdown, all 12 blocks are durable; dual-slot fallback entries
+    // (`fallback_num+1..=12`) are intentionally retained until the older RootPage slot advances.
     let reopened = open_l2_store(&db_path, cfg);
     assert_eq!(reopened.database().durable_head().block.number, 12);
     assert_eq!(reopened.database().state_root(), expected_root);
@@ -159,7 +165,20 @@ fn l2_commit_and_clean_shutdown_prunes_journal() {
         .scrub_block_journal()
         .expect("scrub")
         .expect("attached");
-    assert_eq!(scrub.active_entries, 0);
+    assert_eq!(scrub.active_entries, (12 - fallback_num) as usize);
+    // Aggressive prune through `durable_head` compacts to 0 active entries.
+    assert_eq!(
+        reopened.prune_block_journal_to_durable_head().unwrap(),
+        (12 - fallback_num) as usize
+    );
+    assert_eq!(
+        reopened
+            .scrub_block_journal()
+            .expect("scrub")
+            .expect("attached")
+            .active_entries,
+        0
+    );
     assert_eq!(
         reopened
             .database()
@@ -487,11 +506,19 @@ fn l2_prune_compacts_file_and_retains_uncheckpointed_tail() {
     }
 
     let size_before = std::fs::metadata(&journal_path).unwrap().len();
-    // Checkpoint strictly through block 6.
+    // Checkpoint #1 strictly through block 6 (slot 1 = 6, slot 0 = 0).
     let durable = store.checkpoint_through(blocks[6].hash).unwrap();
     assert_eq!(durable.block, blocks[6]);
+    // Dual-RootPage-safe prune retains 1..=6 while slot 0 is still at genesis (0).
+    assert_eq!(store.prune_block_journal().expect("dual-slot safe prune"), 0);
 
-    // Prune journal through durable head (block 6) -> retains blocks 7..=10.
+    // Checkpoint #2 through block 7 advances both RootPage slots (slot 0 = 7, slot 1 = 6) so
+    // `durable_fallback_head()` is now block 6 -> `prune_block_journal` safely prunes 1..=6!
+    let durable7 = store.checkpoint_through(blocks[7].hash).unwrap();
+    assert_eq!(durable7.block, blocks[7]);
+    assert_eq!(store.database().durable_fallback_head(), blocks[6]);
+
+    // Prune journal through dual-slot fallback (block 6) -> retains blocks 7..=10.
     let pruned = store.prune_block_journal().expect("prune journal");
     assert_eq!(pruned, 6);
 
@@ -506,10 +533,17 @@ fn l2_prune_compacts_file_and_retains_uncheckpointed_tail() {
     assert_eq!(stats.entries, 4);
     assert_eq!(stats.prunes, 1);
 
-    let pending = store.pending_journal_blocks().unwrap();
-    assert_eq!(pending.len(), 4);
-    assert_eq!(pending[0].block, blocks[7]);
-    assert_eq!(pending[3].block, blocks[10]);
+    // `pending_journal_blocks()` returns entries newer than `head_block()` (empty since DB head is 10).
+    assert!(store.pending_journal_blocks().unwrap().is_empty());
+    // Direct `pending_replay_after(blocks[6])` still sees blocks 7..=10.
+    let replay_after_6 = store
+        .block_journal()
+        .unwrap()
+        .pending_replay_after(blocks[6])
+        .unwrap();
+    assert_eq!(replay_after_6.len(), 4);
+    assert_eq!(replay_after_6[0].block, blocks[7]);
+    assert_eq!(replay_after_6[3].block, blocks[10]);
 
     let scrub = store.scrub_block_journal().unwrap().unwrap();
     assert_eq!(scrub.active_entries, 4);
@@ -919,8 +953,8 @@ fn l2_mid_file_bit_rot_fails_closed_instead_of_truncating_synced_blocks() {
     }
 
     let original = std::fs::read(&base_jpath).unwrap();
-    // Header is 80 B; record #1 is [80..224); record #2 is [224..368).
-    let rec2_off = 80usize + 144usize;
+    // Header is JOURNAL_HEADER_LEN (112 B); record #1 is [112..256); record #2 is [256..400).
+    let rec2_off = JOURNAL_HEADER_LEN + 144usize;
 
     // 1. Payload bit-flip in record #2 (CRC mismatch with records #3..#6 still valid after it).
     // 2. Magic bit-flip in record #2 (`JREC` corrupted).
@@ -981,7 +1015,7 @@ fn l2_commit_prevalidates_journal_continuity_before_mutating_db() {
     let db_path = dir.path().join("l2_preval.dat");
     let genesis = genesis_block("preval");
     let cfg = Config::recommended_l2(4 * 1024 * 1024)
-        .checkpoint_lag(0)
+        .checkpoint_lag(1)
         .async_checkpoint(false);
 
     let store = create_l2_store(&db_path, cfg, genesis);
@@ -1006,6 +1040,7 @@ fn l2_commit_prevalidates_journal_continuity_before_mutating_db() {
         )
         .unwrap();
     assert_eq!(store.database().head_block(), r2.visible.block);
+    let durable_before = store.database().durable_head().block;
 
     // Now attempting commit_l2 for block 3 MUST fail closed BEFORE mutating Database!
     let err = store
@@ -1021,9 +1056,9 @@ fn l2_commit_prevalidates_journal_continuity_before_mutating_db() {
         err,
         DbError::BlockJournal(JournalError::ContinuityError { .. })
     ));
-    // Database head MUST remain at block 2 (untouched, not even checkpointed to 3!).
+    // Database head and durable_head MUST remain completely untouched!
     assert_eq!(store.database().head_block(), r2.visible.block);
-    assert_eq!(store.database().durable_head().block, r2.visible.block);
+    assert_eq!(store.database().durable_head().block, durable_before);
 }
 
 #[test]
@@ -1230,69 +1265,71 @@ fn l2_rejects_genesis_block_zero_append() {
 }
 
 #[test]
-fn l2_attach_reconciles_journal_behind_durable_head_after_mid_commit_checkpoint_crash() {
-    // Regression for Case-3 bug discovered by 2-step `BlockJournalCrashAndReorg.tla`:
-    // Suppose block 1 was committed & checkpointed to `ethrexdb.dat` (`durable_head == 1`),
-    // while `ethrexdb.journal` crashed BEFORE syncing block 1 (`base == 0, entries == []`,
-    // or `entries == [1..N-1]` while `durable_head == N`).
-    // Reattaching `attach_block_journal` MUST auto-reconcile `base_block_number = durable.number`
-    // so the sequencer can immediately commit `durable.number + 1` without wedging!
+fn l2_attach_rejects_journal_behind_durable_head_fail_closed() {
+    // Regression for H4 + M2: with checkpoint_lag >= 1 and l2_op_lock-serialized checkpointing,
+    // an L2-only crash can never advance `ethrexdb.dat` past `ethrexdb.journal`. Any journal
+    // lagging `durable_head` indicates a missing payload / out-of-band DB advance, so
+    // `attach_block_journal` MUST fail closed with `JournalBehindDatabase` leaving the journal
+    // completely untouched (never silently wiping fork/payload evidence).
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("l2_case3.dat");
-    let genesis = genesis_block("case3");
+    let db_path = dir.path().join("l2_behind.dat");
+    let journal_path = default_journal_path(&db_path);
+    let genesis = genesis_block("behind");
     let cfg = Config::recommended_l2(4 * 1024 * 1024)
-        .checkpoint_lag(0)
+        .checkpoint_lag(1)
         .async_checkpoint(false);
 
-    // 1. Create DB + attach journal, commit block 1 via L2 (journal=[1], durable=1).
+    // 1. Create DB + attach journal, commit block 1 via L2 (journal=[1]), detach, then advance &
+    //    checkpoint block 2 directly in L1 mode so durable_head == 2 while journal ends at 1.
     let b2 = {
         let store = create_l2_store(&db_path, cfg, genesis);
         let r1 = store
             .commit_l2_account_updates(
                 genesis,
                 1,
-                block_hash("case3", 1),
+                block_hash("behind", 1),
                 &deterministic_updates_for_payload(1, 0),
                 &encode_l2_payload(1, 0),
             )
             .unwrap();
-        // Detach journal BEFORE simulating block 2 getting checkpointed to DB without reaching journal!
         store.detach_block_journal().unwrap();
         let r2 = store
             .apply_account_updates_v2(
                 r1.visible.block,
                 2,
-                block_hash("case3", 2),
+                block_hash("behind", 2),
                 &deterministic_updates_for_payload(2, 0),
             )
             .unwrap();
+        store.checkpoint_through(r2.visible.block.hash).unwrap();
         assert_eq!(store.database().durable_head().block.number, 2);
         store.shutdown().unwrap();
         r2.visible.block
     };
 
-    // 2. Reopen DB (durable_head == 2) and attach stale journal (which only has block 1!).
-    let reopened = open_l2_store(&db_path, cfg);
-    assert_eq!(reopened.database().durable_head().block, b2);
-    let stats = reopened.block_journal_stats().unwrap();
-    assert_eq!(
-        stats.base_block_number, 2,
-        "attach_block_journal must auto-advance base_block_number to durable_head"
-    );
-    assert_eq!(stats.entries, 0);
-    assert!(reopened.pending_journal_blocks().unwrap().is_empty());
+    let journal_bytes_before = std::fs::read(&journal_path).unwrap();
 
-    // 3. Sequencer MUST be able to commit block 3 immediately without ContinuityError!
-    let r3 = reopened
-        .commit_l2_account_updates(
-            b2,
-            3,
-            block_hash("case3", 3),
-            &deterministic_updates_for_payload(3, 0),
-            &encode_l2_payload(3, 0),
-        )
-        .expect("block 3 must commit cleanly after Case-3 auto-reconciliation");
-    assert_eq!(r3.visible.block.number, 3);
+    // 2. Reopen DB (durable_head == 2) and attempt to attach stale journal (ends at block 1).
+    let s = Arc::new(PosixFileStore::open(&db_path).unwrap());
+    let db = Arc::new(Database::open(s, cfg).unwrap());
+    let reopened = EthrexStateStore::new(db);
+    assert_eq!(reopened.database().durable_head().block, b2);
+    let err = reopened
+        .attach_block_journal(&journal_path)
+        .expect_err("attach_block_journal must fail closed when journal lags durable_head");
+    assert!(matches!(
+        err,
+        DbError::BlockJournal(JournalError::JournalBehindDatabase {
+            journal_head: 1,
+            db_block: 2
+        })
+    ));
+    assert!(reopened.block_journal().is_none());
+    assert_eq!(
+        std::fs::read(&journal_path).unwrap(),
+        journal_bytes_before,
+        "journal file must remain untouched on failed lineage check"
+    );
     reopened.shutdown().unwrap();
 }
 
@@ -1386,12 +1423,12 @@ fn l2_mid_file_bit_rot_across_4mib_streaming_chunk_boundary_fails_closed() {
     }
 
     let orig_len = std::fs::metadata(&jpath).unwrap().len();
-    // Corrupt record #1's magic byte (`offset = 80`) so `has_subsequent_valid_record` must scan
-    // past the 4 MiB chunk boundary to find valid record #2.
+    // Corrupt record #1's magic byte (`offset = JOURNAL_HEADER_LEN`) so `has_subsequent_valid_record`
+    // must scan past the 4 MiB chunk boundary to find valid record #2.
     {
         use std::io::{Seek, SeekFrom};
         let mut f = OpenOptions::new().read(true).write(true).open(&jpath).unwrap();
-        f.seek(SeekFrom::Start(80)).unwrap();
+        f.seek(SeekFrom::Start(JOURNAL_HEADER_LEN as u64)).unwrap();
         f.write_all(&[0xFF]).unwrap();
         f.sync_all().unwrap();
     }
@@ -1419,9 +1456,10 @@ fn l2_rejects_block_number_gap_on_empty_journal_and_u64_max_overflow() {
         genesis_hash: genesis.hash,
     };
 
-    // 1. Empty journal at base = 0 MUST reject block 2 (skipping block 1).
+    // 1. Empty journal at base = 0 MUST reject block 2 (skipping block 1) AND reject block 1 with
+    //    wrong parent_hash != genesis_hash.
     let p0 = dir.path().join("gap0.journal");
-    let j0 = BlockJournal::open_or_create_at_base(&p0, id, 0).unwrap();
+    let j0 = BlockJournal::open_or_create_at_base(&p0, id, genesis).unwrap();
     let b2 = BlockId {
         number: 2,
         hash: block_hash("gap", 2),
@@ -1432,10 +1470,26 @@ fn l2_rejects_block_number_gap_on_empty_journal_and_u64_max_overflow() {
         err,
         DbError::BlockJournal(JournalError::ContinuityError { .. })
     ));
+    let b1 = BlockId {
+        number: 1,
+        hash: block_hash("gap", 1),
+        state_root: H256::ZERO,
+    };
+    assert!(matches!(
+        j0.append_block(b1, keccak256(b"wrong-genesis"), b"bad-parent")
+            .unwrap_err(),
+        DbError::BlockJournal(JournalError::ContinuityError { .. })
+    ));
 
-    // 2. Empty journal at base = 10 MUST reject block 12 and accept block 11.
+    // 2. Empty journal at base = 10 MUST reject block 12, reject block 11 with wrong base hash,
+    //    and accept block 11 with exact base_block_hash.
+    let base10 = BlockId {
+        number: 10,
+        hash: block_hash("gap", 10),
+        state_root: H256::ZERO,
+    };
     let p10 = dir.path().join("gap10.journal");
-    let j10 = BlockJournal::open_or_create_at_base(&p10, id, 10).unwrap();
+    let j10 = BlockJournal::open_or_create_at_base(&p10, id, base10).unwrap();
     let b12 = BlockId {
         number: 12,
         hash: block_hash("gap", 12),
@@ -1451,12 +1505,44 @@ fn l2_rejects_block_number_gap_on_empty_journal_and_u64_max_overflow() {
         hash: block_hash("gap", 11),
         state_root: H256::ZERO,
     };
+    assert!(matches!(
+        j10.append_block(b11, keccak256(b"wrong-base10"), b"bad-parent")
+            .unwrap_err(),
+        DbError::BlockJournal(JournalError::ContinuityError { .. })
+    ));
     j10.append_block(b11, block_hash("gap", 10), b"ok11")
         .unwrap();
 
+    // Rollback strictly below base or to base with wrong hash MUST fail closed.
+    assert!(matches!(
+        j10.record_rollback(BlockId {
+            number: 9,
+            hash: block_hash("gap", 9),
+            state_root: H256::ZERO,
+        })
+        .unwrap_err(),
+        DbError::BlockJournal(JournalError::InvalidRollbackTarget { .. })
+    ));
+    assert!(matches!(
+        j10.record_rollback(BlockId {
+            number: 10,
+            hash: keccak256(b"wrong-base10"),
+            state_root: H256::ZERO,
+        })
+        .unwrap_err(),
+        DbError::BlockJournal(JournalError::InvalidRollbackTarget { .. })
+    ));
+    j10.record_rollback(base10).unwrap();
+    assert!(j10.entries().is_empty());
+
     // 3. Base = u64::MAX MUST reject any append without wrapping/saturating.
+    let base_max = BlockId {
+        number: u64::MAX,
+        hash: block_hash("gap", u64::MAX),
+        state_root: H256::ZERO,
+    };
     let pmax = dir.path().join("gapmax.journal");
-    let jmax = BlockJournal::open_or_create_at_base(&pmax, id, u64::MAX).unwrap();
+    let jmax = BlockJournal::open_or_create_at_base(&pmax, id, base_max).unwrap();
     let bmax = BlockId {
         number: u64::MAX,
         hash: block_hash("gap", u64::MAX),
@@ -1599,6 +1685,417 @@ fn l2_concurrent_commit_and_prune_serialized_no_divergence() {
 }
 
 #[test]
+fn l2_commit_rejects_divergent_replay_state_root_immediately() {
+    // Regression for M1: if replay produces a divergent `state_root` for block N (with matching
+    // block number and hash), `commit_l2_block` and `finish_l2_block_session` for block N+1 MUST
+    // reject immediately with `JournalError::ForkMismatch` BEFORE mutating `Database`.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("m1_replay_root.dat");
+    let genesis = genesis_block("m1-root");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .checkpoint_lag(16)
+        .auto_checkpoint(false);
+
+    let b1_real = {
+        let store = create_l2_store(&db_path, cfg, genesis);
+        let r1 = store
+            .commit_l2_account_updates(
+                genesis,
+                1,
+                block_hash("m1-root", 1),
+                &deterministic_updates_for_payload(1, 1),
+                &encode_l2_payload(1, 1),
+            )
+            .unwrap();
+        // Copy DB at durable=0 + journal with block 1 (before shutdown).
+        let crash_dir = dir.path().join("m1_crash");
+        std::fs::create_dir_all(&crash_dir).unwrap();
+        std::fs::copy(&db_path, crash_dir.join("m1_replay_root.dat")).unwrap();
+        std::fs::copy(
+            default_journal_path(&db_path),
+            default_journal_path(&crash_dir.join("m1_replay_root.dat")),
+        )
+        .unwrap();
+        store.shutdown().unwrap();
+        r1.visible.block
+    };
+
+    let crash_db = dir.path().join("m1_crash").join("m1_replay_root.dat");
+    let store = open_l2_store(&crash_db, cfg);
+    // Replay block 1 with WRONG updates (fork 2 instead of 1) while passing the SAME block hash!
+    let r1_diverged = store
+        .apply_account_updates_v2(
+            genesis,
+            1,
+            b1_real.hash,
+            &deterministic_updates_for_payload(1, 2),
+        )
+        .unwrap();
+    assert_ne!(r1_diverged.visible.block.state_root, b1_real.state_root);
+
+    // 1. `commit_l2_account_updates` for block 2 on the diverged parent MUST fail with ForkMismatch.
+    let err = store
+        .commit_l2_account_updates(
+            r1_diverged.visible.block,
+            2,
+            block_hash("m1-root", 2),
+            &deterministic_updates_for_payload(2, 1),
+            &encode_l2_payload(2, 1),
+        )
+        .expect_err("commit_l2_block must reject divergent parent state_root");
+    assert!(matches!(
+        err,
+        DbError::BlockJournal(JournalError::ForkMismatch { block_number: 1, .. })
+    ));
+    assert_eq!(
+        store.database().head_block(),
+        r1_diverged.visible.block,
+        "Database must not be mutated when parent state_root diverges"
+    );
+
+    // 2. `finish_l2_block_session` MUST also reject with ForkMismatch.
+    let b2_hash = block_hash("m1-root", 2);
+    let flat2 = build_flat_block_update_from_account_updates(
+        r1_diverged.visible.block,
+        2,
+        b2_hash,
+        &deterministic_updates_for_payload(2, 1),
+    );
+    let session = store
+        .begin_v2_block_session(r1_diverged.visible.block, 2, b2_hash)
+        .unwrap();
+    let err2 = store
+        .finish_l2_block_session(session, flat2, &encode_l2_payload(2, 1))
+        .expect_err("finish_l2_block_session must reject divergent parent state_root");
+    assert!(matches!(
+        err2,
+        DbError::BlockJournal(JournalError::ForkMismatch { block_number: 1, .. })
+    ));
+    assert_eq!(store.database().head_block(), r1_diverged.visible.block);
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn l2_dual_root_slot_corrupt_recovers_locally_from_journal_after_prune() {
+    // Regression for M3 (aerospace-grade dual-RootPage preservation):
+    // After two checkpoints (slot 1 = block 3, slot 0 = block 5) and `prune_block_journal()`,
+    // corrupting 1 bit in the NEWER 4 KiB RootPage slot (block 5) causes `Database::open` to fall
+    // back to the older RootPage slot (block 3), and `attach_existing_block_journal` +
+    // `pending_journal_blocks()` recovers blocks 4, 5, and 6 locally with ZERO data loss!
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("m3_dual_root.dat");
+    let jpath = default_journal_path(&db_path);
+    let genesis = genesis_block("m3-dual");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .checkpoint_lag(16)
+        .auto_checkpoint(false);
+
+    let (b3, b5, b6) = {
+        let store = create_l2_store(&db_path, cfg, genesis);
+        let mut chain = vec![genesis];
+        for num in 1..=6u64 {
+            let r = store
+                .commit_l2_account_updates(
+                    *chain.last().unwrap(),
+                    num,
+                    block_hash("m3-dual", num),
+                    &deterministic_updates_for_payload(num, 0),
+                    &encode_l2_payload(num, 0),
+                )
+                .unwrap();
+            chain.push(r.visible.block);
+        }
+        // Checkpoint #1 -> RootPage slot 1 = block 3 (gen 1); slot 0 = genesis (gen 0).
+        store.checkpoint_through(chain[3].hash).unwrap();
+        assert_eq!(store.database().durable_fallback_head(), genesis);
+        // Checkpoint #2 -> RootPage slot 0 = block 5 (gen 2); slot 1 = block 3 (gen 1).
+        store.checkpoint_through(chain[5].hash).unwrap();
+        assert_eq!(store.database().durable_fallback_head(), chain[3]);
+
+        // Dual-slot-safe prune discards blocks 1..=3 and retains 4, 5, 6!
+        assert_eq!(store.prune_block_journal().unwrap(), 3);
+        assert_eq!(store.block_journal_stats().unwrap().base_block_number, 3);
+        assert_eq!(store.block_journal_stats().unwrap().entries, 3);
+        store.shutdown().unwrap();
+        (chain[3], chain[5], chain[6])
+    };
+
+    // Corrupt 1 bit in RootPage slot 0 (offset 16 inside page 0, which holds gen 2 = block 5).
+    {
+        let mut f = OpenOptions::new().read(true).write(true).open(&db_path).unwrap();
+        let mut byte = [0u8; 1];
+        f.seek(SeekFrom::Start(16)).unwrap();
+        f.read_exact(&mut byte).unwrap();
+        byte[0] ^= 0x01;
+        f.seek(SeekFrom::Start(16)).unwrap();
+        f.write_all(&byte).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    // Reopen: Database falls back to RootPage slot 1 (block 3), and journal replays 4..=6!
+    let s = Arc::new(PosixFileStore::open(&db_path).unwrap());
+    let db = Arc::new(Database::open(s, cfg).unwrap());
+    assert_eq!(db.durable_head().block, b3);
+    assert_ne!(db.durable_head().block, b5);
+
+    let store = EthrexStateStore::new(db);
+    store.attach_existing_block_journal(&jpath).unwrap();
+    let pending = store.pending_journal_blocks().unwrap();
+    assert_eq!(pending.len(), 3);
+    assert_eq!(pending[0].block.number, 4);
+    assert_eq!(pending[2].block, b6);
+
+    let mut parent = store.database().head_block();
+    for entry in &pending {
+        let (num, fork) = decode_l2_payload(&entry.payload);
+        let r = store
+            .apply_account_updates_v2(
+                parent,
+                entry.block.number,
+                entry.block.hash,
+                &deterministic_updates_for_payload(num, fork),
+            )
+            .unwrap();
+        assert_eq!(r.visible.block.state_root, entry.block.state_root);
+        parent = r.visible.block;
+    }
+    assert_eq!(parent, b6);
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn l2_attach_streams_and_compacts_durable_prefix_and_enforces_ram_cap() {
+    // Regression for M4:
+    // 1. `set_max_payload_bytes` rejects appends exceeding the RAM cap with `CapacityExceeded`
+    //    before mutating disk, and resumes after pruning.
+    // 2. Restarting with an unpruned journal streams & compacts entries `<= durable_fallback_head`
+    //    during `attach_existing_block_journal` without retaining those durable payloads in RAM!
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("m4_ram_cap.dat");
+    let jpath = default_journal_path(&db_path);
+    let genesis = genesis_block("m4");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .checkpoint_lag(16)
+        .auto_checkpoint(false);
+
+    {
+        let store = create_l2_store(&db_path, cfg, genesis);
+        let journal = store.block_journal().unwrap();
+        journal.set_max_payload_bytes(2048);
+
+        let mut parent = genesis;
+        let big_payload = vec![0xABu8; 1024];
+        for num in 1..=2u64 {
+            let r = store
+                .commit_l2_account_updates(
+                    parent,
+                    num,
+                    block_hash("m4", num),
+                    &deterministic_updates_for_payload(num, 0),
+                    &big_payload,
+                )
+                .unwrap();
+            parent = r.visible.block;
+        }
+        // 3rd block would push payload_bytes to 3072 > 2048 -> CapacityExceeded!
+        let err = store
+            .commit_l2_account_updates(
+                parent,
+                3,
+                block_hash("m4", 3),
+                &deterministic_updates_for_payload(3, 0),
+                &big_payload,
+            )
+            .expect_err("must reject append exceeding max_payload_bytes");
+        assert!(matches!(
+            err,
+            DbError::BlockJournal(JournalError::CapacityExceeded {
+                current: 2048,
+                limit: 2048
+            })
+        ));
+        assert_eq!(store.database().head_block(), parent);
+
+        // Lift cap, commit blocks 3..=6, advance dual-RootPage fallback to block 4 WITHOUT pruning
+        // the journal on disk (snapshot before shutdown prunes).
+        journal.set_max_payload_bytes(0);
+        let mut chain = vec![parent];
+        for num in 3..=6u64 {
+            let r = store
+                .commit_l2_account_updates(
+                    *chain.last().unwrap(),
+                    num,
+                    block_hash("m4", num),
+                    &deterministic_updates_for_payload(num, 0),
+                    &big_payload,
+                )
+                .unwrap();
+            chain.push(r.visible.block);
+        }
+        // Checkpoint #1 -> block 4, Checkpoint #2 -> block 5 => durable_fallback_head == block 4.
+        store.checkpoint_through(chain[2].hash).unwrap();
+        store.checkpoint_through(chain[3].hash).unwrap();
+        assert_eq!(store.database().durable_fallback_head().number, 4);
+        assert_eq!(store.block_journal_stats().unwrap().entries, 6);
+
+        let crash_dir = dir.path().join("m4_restart");
+        std::fs::create_dir_all(&crash_dir).unwrap();
+        std::fs::copy(&db_path, crash_dir.join("m4_ram_cap.dat")).unwrap();
+        std::fs::copy(&jpath, default_journal_path(&crash_dir.join("m4_ram_cap.dat"))).unwrap();
+        store.shutdown().unwrap();
+    }
+
+    // Reopen: `attach_existing_block_journal` MUST compact base directly to 4 (`entries == 2`,
+    // `payload_bytes == 2048`), never keeping blocks 1..=4 in RAM!
+    let restart_db = dir.path().join("m4_restart").join("m4_ram_cap.dat");
+    let restart_j = default_journal_path(&restart_db);
+    let s = Arc::new(PosixFileStore::open(&restart_db).unwrap());
+    let db = Arc::new(Database::open(s, cfg).unwrap());
+    let store = EthrexStateStore::new(db);
+    let stats = store.attach_existing_block_journal(&restart_j).unwrap();
+    assert_eq!(stats.base_block_number, 4);
+    assert_eq!(stats.entries, 2);
+    assert_eq!(stats.payload_bytes, 2048);
+    assert_eq!(store.pending_journal_blocks().unwrap().len(), 1); // only block 6 > durable 5
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn l2_reattach_in_process_pending_blocks_and_l1_rollback_guard_and_nosync_shutdown() {
+    // Regression for L1, L2, L3:
+    // - L1: `pending_journal_blocks()` returns only entries `> head_block()` on in-process reattach.
+    // - L2: `shutdown()` calls `journal.sync()` even when `prune_through` returns 0 (nosync writes).
+    // - L3: `store.rollback` / `rollback_to_block` / `rollback_if_head` reject with
+    //       `RollbackBypassesJournal` while a writable BlockJournal is attached.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("l123.dat");
+    let jpath = default_journal_path(&db_path);
+    let genesis = genesis_block("l123");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .checkpoint_lag(16)
+        .auto_checkpoint(false);
+    let store = create_l2_store(&db_path, cfg, genesis);
+
+    let r1 = store
+        .commit_l2_account_updates(
+            genesis,
+            1,
+            block_hash("l123", 1),
+            &deterministic_updates_for_payload(1, 0),
+            &encode_l2_payload(1, 0),
+        )
+        .unwrap();
+    let r2 = store
+        .commit_l2_account_updates(
+            r1.visible.block,
+            2,
+            block_hash("l123", 2),
+            &deterministic_updates_for_payload(2, 0),
+            &encode_l2_payload(2, 0),
+        )
+        .unwrap();
+
+    // L3: L1 rollbacks MUST fail closed while a writable journal is attached!
+    assert!(matches!(
+        store.rollback(1).unwrap_err(),
+        DbError::BlockJournal(JournalError::RollbackBypassesJournal)
+    ));
+    assert!(matches!(
+        store.rollback_to_block(r1.visible.block).unwrap_err(),
+        DbError::BlockJournal(JournalError::RollbackBypassesJournal)
+    ));
+    assert!(matches!(
+        store.rollback_if_head(r2.visible.block).unwrap_err(),
+        DbError::BlockJournal(JournalError::RollbackBypassesJournal)
+    ));
+
+    // L1: Detach and reattach in-process while `head == 2 > durable == 0`:
+    // `pending_journal_blocks()` MUST return empty (NOT blocks 1..=2 that are already in RAM!).
+    store.detach_block_journal().unwrap();
+    store.attach_existing_block_journal(&jpath).unwrap();
+    assert_eq!(store.database().durable_head().block.number, 0);
+    assert_eq!(store.database().head_block().number, 2);
+    assert!(store.pending_journal_blocks().unwrap().is_empty());
+
+    // L2: Append a nosync entry directly and call `shutdown()` (prune returns 0 -> must still sync).
+    let b3 = BlockId {
+        number: 3,
+        hash: block_hash("l123", 3),
+        state_root: H256::ZERO,
+    };
+    store
+        .block_journal()
+        .unwrap()
+        .append_block_nosync(b3, r2.visible.block.hash, &encode_l2_payload(3, 0))
+        .unwrap();
+    store.shutdown().unwrap();
+    drop(store);
+
+    // Reopen and verify all 3 entries (including the nosync one) survived shutdown cleanly!
+    let reopened = open_l2_store(&db_path, cfg);
+    assert_eq!(reopened.pending_journal_blocks().unwrap().len(), 3);
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn l2_zero_copy_bytes_commit_and_concurrent_pread_scrub() {
+    // Regression for P1 & P2:
+    // - `commit_l2_block_bytes` and `finish_l2_block_session_bytes` accept `Bytes` zero-copy.
+    // - Concurrent `scrub_block_journal()` runs via `pread(2)` outside `self.state` mutex without
+    //   stalling commits or corrupting the writer's cursor.
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("p12_bytes_scrub.dat");
+    let genesis = genesis_block("p12");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .checkpoint_lag(4)
+        .async_checkpoint(true);
+    let store = create_l2_store(&db_path, cfg, genesis);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let scrub_store = store.clone();
+    let scrub_stop = Arc::clone(&stop);
+    let scrubber = std::thread::spawn(move || {
+        let mut scrubs = 0usize;
+        while !scrub_stop.load(Ordering::Acquire) {
+            let rep = scrub_store
+                .scrub_block_journal()
+                .expect("concurrent pread scrub must succeed")
+                .expect("journal attached");
+            assert_eq!(rep.bytes_verified, rep.file_len);
+            scrubs += 1;
+            std::thread::yield_now();
+        }
+        scrubs
+    });
+
+    let mut parent = genesis;
+    for num in 1..=24u64 {
+        let bhash = block_hash("p12", num);
+        let updates = deterministic_updates_for_payload(num, 0);
+        let payload = bytes::Bytes::from(encode_l2_payload(num, 0));
+        let flat = build_flat_block_update_from_account_updates(parent, num, bhash, &updates);
+        let receipt = if num % 2 == 0 {
+            let session = store.begin_v2_block_session(parent, num, bhash).unwrap();
+            store
+                .finish_l2_block_session_bytes(session, flat, payload)
+                .unwrap()
+        } else {
+            store.commit_l2_block_bytes(flat, payload).unwrap()
+        };
+        parent = receipt.visible.block;
+    }
+
+    stop.store(true, Ordering::Release);
+    let scrubs = scrubber.join().unwrap();
+    assert!(scrubs > 0, "concurrent pread scrubber must have executed");
+    let final_scrub = store.scrub_block_journal().unwrap().unwrap();
+    assert_eq!(final_scrub.bytes_verified, final_scrub.file_len);
+    store.shutdown().unwrap();
+}
+
+#[test]
 fn l2_flock_rename_inode_swap_race_keeps_active_writer_exclusive() {
     // Stress concurrent opener attempts against rapid `prune_through` atomic renames to verify
     // `verify_locked_inode_matches_path` closes the POSIX `flock`+`rename` ghost-inode window.
@@ -1650,4 +2147,750 @@ fn l2_flock_rename_inode_swap_race_keeps_active_writer_exclusive() {
     stop.store(true, Ordering::Release);
     attacker.join().unwrap();
     assert_eq!(writer.scrub().unwrap().active_entries, 0);
+}
+
+
+#[test]
+fn l2_rollback_to_block_at_db_head_truncates_unreplayed_journal_entries_and_rollback_depth_rejects_unreplayed() {
+    // Regression for H1:
+    // After a crash (or post-sync-fault detach/reattach) where `db.head == block 2` while the
+    // journal still holds unreplayed blocks `[3, 4]`:
+    // 1. `rollback_l2(0)` and `rollback_l2(1)` MUST reject with `ReplayIncomplete` without erasing
+    //    unreplayed journal blocks.
+    // 2. `rollback_l2_to_block(b2)` MUST still persist a synced `Rollback` marker to the journal
+    //    even though `db.head_block() == b2`, so blocks 3 and 4 never resurrect after a crash and
+    //    block 3' can commit cleanly!
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("l2_h1.dat");
+    let journal_path = default_journal_path(&db_path);
+    let genesis = genesis_block("h1");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .ring_capacity(32)
+        .checkpoint_lag(32)
+        .auto_checkpoint(false);
+
+    let b2 = {
+        let store = create_l2_store(&db_path, cfg, genesis);
+        let mut chain = vec![genesis];
+        for num in 1..=4u64 {
+            let r = store
+                .commit_l2_account_updates(
+                    *chain.last().unwrap(),
+                    num,
+                    block_hash("h1", num),
+                    &deterministic_updates_for_payload(num, 1),
+                    &encode_l2_payload(num, 1),
+                )
+                .unwrap();
+            chain.push(r.visible.block);
+        }
+        // Checkpoint strictly through block 2; blocks 3 & 4 live only in RAM + journal.
+        store.checkpoint_through(chain[2].hash).unwrap();
+        // Snapshot crashed files before Drop checkpoints.
+        let crash_dir = dir.path().join("crash_h1");
+        std::fs::create_dir_all(&crash_dir).unwrap();
+        std::fs::copy(&db_path, crash_dir.join("l2_h1.dat")).unwrap();
+        std::fs::copy(&journal_path, default_journal_path(&crash_dir.join("l2_h1.dat"))).unwrap();
+        store.shutdown().unwrap();
+        chain[2]
+    };
+
+    let crash_db = dir.path().join("crash_h1").join("l2_h1.dat");
+    let crash_j = default_journal_path(&crash_db);
+    {
+        let recovered = open_l2_store(&crash_db, cfg);
+        assert_eq!(recovered.database().head_block(), b2);
+        assert_eq!(recovered.pending_journal_blocks().unwrap().len(), 2);
+
+        // `rollback_l2(0)` and `rollback_l2(1)` MUST reject with ReplayIncomplete!
+        for depth in [0usize, 1] {
+            let err = recovered
+                .rollback_l2(depth)
+                .expect_err("rollback_l2 must refuse while unreplayed journal blocks exist");
+            assert!(matches!(
+                err,
+                DbError::BlockJournal(JournalError::ReplayIncomplete {
+                    db_head: 2,
+                    journal_head: 4
+                })
+            ));
+        }
+        assert_eq!(recovered.pending_journal_blocks().unwrap().len(), 2);
+
+        // `rollback_l2_to_block(b2)` explicitly targets b2 (even though db.head == b2!) and MUST
+        // write a synced Rollback marker truncating [3, 4] from the journal.
+        assert_eq!(recovered.rollback_l2_to_block(b2).unwrap(), b2);
+        assert_eq!(recovered.block_journal_stats().unwrap().rollbacks, 1);
+        assert!(recovered.pending_journal_blocks().unwrap().is_empty());
+
+        // Replacement fork block 3' commits cleanly with zero ContinuityError.
+        let r3_alt = recovered
+            .commit_l2_account_updates(
+                b2,
+                3,
+                block_hash("h1-alt", 3),
+                &deterministic_updates_for_payload(3, 2),
+                &encode_l2_payload(3, 2),
+            )
+            .expect("replacement block 3' must commit after rollback_l2_to_block(b2)");
+        assert_eq!(r3_alt.visible.block.number, 3);
+        recovered.detach_block_journal().unwrap();
+        recovered.shutdown().unwrap();
+    }
+
+    // Reopen again: old blocks 3 and 4 MUST NOT resurrect; only 3' is pending.
+    let post = open_l2_store(&crash_db, cfg);
+    let pending = post.pending_journal_blocks().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].block.hash, block_hash("h1-alt", 3));
+    assert_eq!(post.scrub_block_journal().unwrap().unwrap().active_entries, 3);
+    assert!(crash_j.exists());
+    post.shutdown().unwrap();
+}
+
+#[test]
+fn l2_base_ahead_of_durable_fails_closed_even_when_journal_is_empty() {
+    // Regression for H2:
+    // If the database opens at an older durable root (e.g., restored backup or RootPage fallback)
+    // while an empty pruned journal has `base_block_number > durable.number`, attach (rw & ro),
+    // `pending_replay_after`, and `prune_through` MUST all fail closed with `BaseAheadOfDurable`
+    // instead of silently returning `Ok(vec![])`!
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("l2_h2.dat");
+    let journal_path = default_journal_path(&db_path);
+    let genesis = genesis_block("h2");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .ring_capacity(32)
+        .checkpoint_lag(32)
+        .auto_checkpoint(false);
+
+    // 1. Create DB at block 2, save an older copy of `.dat` at block 2, then advance to block 3,
+    //    checkpoint block 3, and prune journal so journal is EMPTY at `base = 3`.
+    let old_db_path = dir.path().join("l2_h2_old.dat");
+    let (identity, b2) = {
+        let store = create_l2_store(&db_path, cfg, genesis);
+        let id = JournalIdentity {
+            db_uuid: store.database().db_uuid(),
+            genesis_hash: store.database().genesis_hash(),
+        };
+        let r1 = store
+            .commit_l2_account_updates(
+                genesis,
+                1,
+                block_hash("h2", 1),
+                &deterministic_updates_for_payload(1, 0),
+                &encode_l2_payload(1, 0),
+            )
+            .unwrap();
+        let r2 = store
+            .commit_l2_account_updates(
+                r1.visible.block,
+                2,
+                block_hash("h2", 2),
+                &deterministic_updates_for_payload(2, 0),
+                &encode_l2_payload(2, 0),
+            )
+            .unwrap();
+        store.checkpoint_through(r2.visible.block.hash).unwrap();
+        std::fs::copy(&db_path, &old_db_path).unwrap();
+
+        let r3 = store
+            .commit_l2_account_updates(
+                r2.visible.block,
+                3,
+                block_hash("h2", 3),
+                &deterministic_updates_for_payload(3, 0),
+                &encode_l2_payload(3, 0),
+            )
+            .unwrap();
+        store.checkpoint_through(r3.visible.block.hash).unwrap();
+        assert_eq!(store.prune_block_journal_to_durable_head().unwrap(), 3);
+        assert_eq!(store.block_journal_stats().unwrap().base_block_number, 3);
+        assert_eq!(store.block_journal_stats().unwrap().entries, 0);
+        store.shutdown().unwrap();
+        (id, r2.visible.block)
+    };
+
+    // Standalone BlockJournal checks on empty journal at base=3 against durable=2.
+    {
+        let j = BlockJournal::open_existing(&journal_path, identity).unwrap();
+        assert!(matches!(
+            j.pending_replay_after(b2).unwrap_err(),
+            DbError::BlockJournal(JournalError::BaseAheadOfDurable { base: 3, durable: 2 })
+        ));
+        assert!(matches!(
+            j.prune_through(b2).unwrap_err(),
+            DbError::BlockJournal(JournalError::BaseAheadOfDurable { base: 3, durable: 2 })
+        ));
+    }
+
+    // Attaching empty base=3 journal to older DB (durable=2) MUST fail closed (rw AND ro)!
+    let old_s = Arc::new(PosixFileStore::open(&old_db_path).unwrap());
+    let old_db = Arc::new(Database::open(old_s, cfg).unwrap());
+    let old_store = EthrexStateStore::new(old_db);
+    assert!(matches!(
+        old_store.attach_block_journal(&journal_path).unwrap_err(),
+        DbError::BlockJournal(JournalError::BaseAheadOfDurable { base: 3, durable: 2 })
+    ));
+    assert!(matches!(
+        old_store
+            .attach_existing_block_journal(&journal_path)
+            .unwrap_err(),
+        DbError::BlockJournal(JournalError::BaseAheadOfDurable { base: 3, durable: 2 })
+    ));
+    assert!(matches!(
+        old_store
+            .attach_block_journal_read_only(&journal_path)
+            .unwrap_err(),
+        DbError::BlockJournal(JournalError::BaseAheadOfDurable { base: 3, durable: 2 })
+    ));
+    old_store.shutdown().unwrap();
+}
+
+#[test]
+fn l2_writable_reopen_atomically_rewrites_and_compacts_inode() {
+    // Regression for H3:
+    // Writable reopen MUST unconditionally rewrite via atomic `.tmp` + `sync_all` + `rename` +
+    // `sync_parent_dir`, replacing the inode (closing Linux clean-page-cache writeback hazards)
+    // and compacting lone Rollback records while keeping `prunes == 0`.
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempdir().unwrap();
+    let jpath = dir.path().join("h3_rewrite.journal");
+    let genesis = genesis_block("h3");
+    let id = JournalIdentity {
+        db_uuid: [0xC3; 16],
+        genesis_hash: genesis.hash,
+    };
+
+    let (ino_before, len_with_rollback) = {
+        let j = BlockJournal::open_or_create(&jpath, id).unwrap();
+        let b1 = BlockId {
+            number: 1,
+            hash: block_hash("h3", 1),
+            state_root: H256::ZERO,
+        };
+        j.append_block(b1, genesis.hash, b"blk1").unwrap();
+        j.record_rollback(genesis).unwrap();
+        let meta = std::fs::symlink_metadata(&jpath).unwrap();
+        (meta.ino(), meta.len())
+    };
+    assert!(len_with_rollback > JOURNAL_HEADER_LEN as u64);
+
+    // Reopen writable: MUST replace inode and compact the 0-entry rollback marker down to header!
+    let j2 = BlockJournal::open_existing(&jpath, id).unwrap();
+    let meta_after = std::fs::symlink_metadata(&jpath).unwrap();
+    assert_ne!(
+        meta_after.ino(),
+        ino_before,
+        "writable reopen must atomically rewrite into a fresh synced inode"
+    );
+    assert_eq!(meta_after.len(), JOURNAL_HEADER_LEN as u64);
+    assert_eq!(j2.stats().prunes, 0);
+    assert_eq!(j2.stats().recovered_entries, 0);
+    assert_eq!(j2.stats().truncated_tail_bytes, 0);
+    assert_eq!(j2.scrub().unwrap().active_entries, 0);
+}
+
+#[test]
+fn l2_rejects_checkpoint_lag_zero_and_serializes_checkpoint_through() {
+    // Regression for H4:
+    // 1. `attach_block_journal` & `attach_existing_block_journal` MUST reject `checkpoint_lag == 0`
+    //    (even when `auto_checkpoint == false`) with `UnsafeCheckpointLag`.
+    // 2. Concurrent `checkpoint_through` + `commit_l2_*` through `EthrexStateStore` never promote
+    //    an un-journaled tip block and maintain strict lineage throughout.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("l2_h4_lag0.dat");
+    let jpath = default_journal_path(&db_path);
+    let genesis = genesis_block("h4");
+
+    for auto_ckpt in [true, false] {
+        let p = dir.path().join(format!("l2_h4_lag0_{auto_ckpt}.dat"));
+        let jp = default_journal_path(&p);
+        let cfg_bad = Config::recommended_l2(4 * 1024 * 1024)
+            .checkpoint_lag(0)
+            .auto_checkpoint(auto_ckpt);
+        let s = Arc::new(PosixFileStore::create_new(&p).unwrap());
+        let db = Arc::new(Database::create_v6(s, cfg_bad, genesis).unwrap());
+        let store = EthrexStateStore::new(db);
+        assert!(matches!(
+            store.attach_block_journal(&jp).unwrap_err(),
+            DbError::BlockJournal(JournalError::UnsafeCheckpointLag)
+        ));
+        assert!(matches!(
+            store.attach_existing_block_journal(&jp).unwrap_err(),
+            DbError::BlockJournal(JournalError::UnsafeCheckpointLag)
+        ));
+        assert!(!jp.exists(), "rejected attach must not create journal file");
+        store.shutdown().unwrap();
+    }
+
+    // With checkpoint_lag >= 1, concurrent `checkpoint_through` + `commit_l2_*` succeeds cleanly.
+    let cfg_ok = Config::recommended_l2(4 * 1024 * 1024)
+        .checkpoint_lag(2)
+        .async_checkpoint(true);
+    let store = create_l2_store(&db_path, cfg_ok, genesis);
+    let mut parent = genesis;
+    for num in 1..=12u64 {
+        let r = store
+            .commit_l2_account_updates(
+                parent,
+                num,
+                block_hash("h4", num),
+                &deterministic_updates_for_payload(num, 0),
+                &encode_l2_payload(num, 0),
+            )
+            .unwrap();
+        parent = r.visible.block;
+        if num % 3 == 0 {
+            let durable = store.checkpoint_through(parent.hash).unwrap();
+            assert_eq!(durable.block, parent);
+            let _ = store.prune_block_journal().unwrap();
+        }
+    }
+    assert!(jpath.exists());
+    let fallback_num = store.database().durable_fallback_head().number;
+    assert_eq!(
+        store.scrub_block_journal().unwrap().unwrap().active_entries,
+        (12 - fallback_num) as usize
+    );
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn l2_open_existing_and_symlink_and_unsealed_create_fail_closed() {
+    // Regression for M5:
+    // 1. `open_existing` / `attach_existing_block_journal` reject missing and 0-byte files.
+    // 2. `O_NOFOLLOW` rejects symlinks at the journal path on open/read-only.
+    // 3. `attach_block_journal` refuses creating a brand-new journal while unsealed overlays exist.
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let genesis = genesis_block("m5");
+    let id = JournalIdentity {
+        db_uuid: [0xD5; 16],
+        genesis_hash: genesis.hash,
+    };
+
+    // 1a. Missing file -> error (NotFound).
+    let missing = dir.path().join("does_not_exist.journal");
+    assert!(BlockJournal::open_existing(&missing, id).is_err());
+
+    // 1b. 0-byte file -> CorruptHeader.
+    let empty = dir.path().join("empty.journal");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(matches!(
+        BlockJournal::open_existing(&empty, id).err().unwrap(),
+        DbError::BlockJournal(JournalError::CorruptHeader(_))
+    ));
+
+    // 2. Symlink at journal path -> rejected by O_NOFOLLOW!
+    let real_j = dir.path().join("real.journal");
+    drop(BlockJournal::open_or_create(&real_j, id).unwrap());
+    let sym_j = dir.path().join("symlink.journal");
+    symlink(&real_j, &sym_j).unwrap();
+    assert!(BlockJournal::open_or_create(&sym_j, id).is_err());
+    assert!(BlockJournal::open_existing(&sym_j, id).is_err());
+    assert!(BlockJournal::open_read_only(&sym_j, id).is_err());
+
+    // 3. Brand-new journal creation rejected when DB has unsealed overlays (`head != durable`).
+    let db_path = dir.path().join("unsealed_create.dat");
+    let new_j = default_journal_path(&db_path);
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .checkpoint_lag(8)
+        .auto_checkpoint(false);
+    let s = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+    let db = Arc::new(Database::create_v6(s, cfg, genesis).unwrap());
+    let store = EthrexStateStore::new(db);
+    let _r1 = store
+        .apply_account_updates_v2(
+            genesis,
+            1,
+            block_hash("m5", 1),
+            &deterministic_updates_for_payload(1, 0),
+        )
+        .unwrap();
+    assert_eq!(store.database().durable_head().block.number, 0);
+    assert_eq!(store.database().head_block().number, 1);
+    assert!(matches!(
+        store.attach_block_journal(&new_j).unwrap_err(),
+        DbError::BlockJournal(JournalError::JournalBehindDatabase {
+            journal_head: 0,
+            db_block: 1
+        })
+    ));
+    assert!(!new_j.exists(), "must not create journal when head != durable");
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn l2_failed_attach_preserves_existing_journal_forensically_and_never_rewrites_empty_file() {
+    // Regression for M1:
+    // 1. If lineage verification fails on attach (`JournalBehindDatabase` / `ForkMismatch`), the
+    //    existing journal file MUST remain byte-for-byte and inode-identical (no compaction of
+    //    rollback markers and no stripping of torn tail bytes).
+    // 2. If a 0-byte file already exists at `journal_path` and DB has `head != durable`,
+    //    `attach_block_journal` MUST fail closed and leave the file at 0 bytes (NOT rewrite it
+    //    into a fresh 112-byte header that would mask corruption on subsequent `open_existing`).
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempdir().unwrap();
+    let genesis = genesis_block("m1");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .ring_capacity(32)
+        .checkpoint_lag(32)
+        .auto_checkpoint(false);
+
+    // Part 1: DB durable at block 2; foreign/lagging journal at block 1 with rollback + torn tail.
+    let db_path = dir.path().join("m1_forensic.dat");
+    let jpath = default_journal_path(&db_path);
+    let identity = {
+        let s = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+        let db = Arc::new(Database::create_v6(s, cfg, genesis).unwrap());
+        let id = JournalIdentity {
+            db_uuid: db.db_uuid(),
+            genesis_hash: db.genesis_hash(),
+        };
+        let store = EthrexStateStore::new(db);
+        let r1 = store
+            .apply_account_updates_v2(
+                genesis,
+                1,
+                block_hash("m1", 1),
+                &deterministic_updates_for_payload(1, 0),
+            )
+            .unwrap();
+        let r2 = store
+            .apply_account_updates_v2(
+                r1.visible.block,
+                2,
+                block_hash("m1", 2),
+                &deterministic_updates_for_payload(2, 0),
+            )
+            .unwrap();
+        store.checkpoint_through(r2.visible.block.hash).unwrap();
+        store.shutdown().unwrap();
+        id
+    };
+
+    // Build a lagging journal containing block 1, a rollback marker, and a 29-byte torn tail.
+    {
+        let j = BlockJournal::open_or_create_at_base(&jpath, identity, genesis).unwrap();
+        let b1 = BlockId {
+            number: 1,
+            hash: block_hash("m1", 1),
+            state_root: H256::ZERO,
+        };
+        j.append_block(b1, genesis.hash, b"b1").unwrap();
+        j.record_rollback(genesis).unwrap();
+        j.append_block(b1, genesis.hash, b"b1-replayed").unwrap();
+    }
+    {
+        let mut f = OpenOptions::new().append(true).open(&jpath).unwrap();
+        f.write_all(&[0xDEu8; 29]).unwrap();
+        f.sync_all().unwrap();
+    }
+    let orig_bytes = std::fs::read(&jpath).unwrap();
+    let orig_ino = std::fs::symlink_metadata(&jpath).unwrap().ino();
+
+    let s = Arc::new(PosixFileStore::open(&db_path).unwrap());
+    let db = Arc::new(Database::open(s, cfg).unwrap());
+    let store = EthrexStateStore::new(db);
+    assert!(matches!(
+        store.attach_block_journal(&jpath).unwrap_err(),
+        DbError::BlockJournal(JournalError::JournalBehindDatabase {
+            journal_head: 1,
+            db_block: 2
+        })
+    ));
+    assert_eq!(std::fs::read(&jpath).unwrap(), orig_bytes);
+    assert_eq!(std::fs::symlink_metadata(&jpath).unwrap().ino(), orig_ino);
+
+    assert!(matches!(
+        store.attach_existing_block_journal(&jpath).unwrap_err(),
+        DbError::BlockJournal(JournalError::JournalBehindDatabase {
+            journal_head: 1,
+            db_block: 2
+        })
+    ));
+    assert_eq!(std::fs::read(&jpath).unwrap(), orig_bytes);
+    assert_eq!(std::fs::symlink_metadata(&jpath).unwrap().ino(), orig_ino);
+    store.shutdown().unwrap();
+
+    // Part 2: pre-existing 0-byte journal file + unsealed head != durable.
+    let db2_path = dir.path().join("m1_empty.dat");
+    let j2_path = default_journal_path(&db2_path);
+    std::fs::write(&j2_path, b"").unwrap();
+    let empty_ino = std::fs::symlink_metadata(&j2_path).unwrap().ino();
+
+    let s2 = Arc::new(PosixFileStore::create_new(&db2_path).unwrap());
+    let db2 = Arc::new(Database::create_v6(s2, cfg, genesis).unwrap());
+    let store2 = EthrexStateStore::new(db2);
+    let _r1 = store2
+        .apply_account_updates_v2(
+            genesis,
+            1,
+            block_hash("m1-empty", 1),
+            &deterministic_updates_for_payload(1, 0),
+        )
+        .unwrap();
+    assert!(matches!(
+        store2.attach_block_journal(&j2_path).unwrap_err(),
+        DbError::BlockJournal(JournalError::JournalBehindDatabase {
+            journal_head: 0,
+            db_block: 1
+        })
+    ));
+    assert_eq!(
+        std::fs::symlink_metadata(&j2_path).unwrap().len(),
+        0,
+        "failed attach MUST leave pre-existing 0-byte file at 0 bytes"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&j2_path).unwrap().ino(),
+        empty_ino
+    );
+    assert!(matches!(
+        store2.attach_existing_block_journal(&j2_path).unwrap_err(),
+        DbError::BlockJournal(JournalError::CorruptHeader(_))
+    ));
+    store2.shutdown().unwrap();
+}
+
+#[test]
+fn l2_rejects_base_zero_with_non_genesis_hash() {
+    // Regression for L2: creating a journal at base 0 with `base.hash != identity.genesis_hash`
+    // MUST fail closed before creating any file on disk.
+    let dir = tempdir().unwrap();
+    let jpath = dir.path().join("l2_bad_base0.journal");
+    let genesis = genesis_block("l2");
+    let id = JournalIdentity {
+        db_uuid: [0xE2; 16],
+        genesis_hash: genesis.hash,
+    };
+    let bad_base = BlockId {
+        number: 0,
+        hash: keccak256(b"not-genesis-hash"),
+        state_root: H256::ZERO,
+    };
+    let err = BlockJournal::open_or_create_at_base(&jpath, id, bad_base)
+        .err()
+        .expect("base 0 with non-genesis hash must fail closed");
+    assert!(matches!(
+        err,
+        DbError::BlockJournal(JournalError::CorruptHeader(_))
+    ));
+    assert!(!jpath.exists(), "must not create file when base 0 hash mismatches");
+}
+
+#[test]
+fn l2_checkpoint_through_rejects_after_shutdown() {
+    // Regression for L3: `Database::seal_if_present` must reject shutdown/tainted databases
+    // before mutating `rollback_floor`.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("l3_shutdown.dat");
+    let genesis = genesis_block("l3");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .checkpoint_lag(8)
+        .auto_checkpoint(false);
+    let store = create_l2_store(&db_path, cfg, genesis);
+    let r1 = store
+        .commit_l2_account_updates(
+            genesis,
+            1,
+            block_hash("l3", 1),
+            &deterministic_updates_for_payload(1, 0),
+            &encode_l2_payload(1, 0),
+        )
+        .unwrap();
+    store.shutdown().unwrap();
+    let err = store
+        .checkpoint_through(r1.visible.block.hash)
+        .expect_err("checkpoint_through after shutdown must return DbError::Shutdown");
+    assert!(matches!(err, DbError::Shutdown));
+}
+
+#[test]
+fn l2_commit_parent_mismatch_does_not_rollback_or_taint_journal() {
+    // Regression for L4: if another caller advances the DB head (e.g. L1 API) so `commit_l2_*`
+    // hits `DbError::ParentMismatch`, `commit_l2_*` MUST return `ParentMismatch` directly without
+    // rolling back the unrelated DB head or tainting the journal.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("l4_parent_mismatch.dat");
+    let genesis = genesis_block("l4");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .checkpoint_lag(8)
+        .auto_checkpoint(false);
+    let store = create_l2_store(&db_path, cfg, genesis);
+
+    let r1 = store
+        .commit_l2_account_updates(
+            genesis,
+            1,
+            block_hash("l4", 1),
+            &deterministic_updates_for_payload(1, 0),
+            &encode_l2_payload(1, 0),
+        )
+        .unwrap();
+
+    // Advance DB head to block 2 via L1 API (journal remains at block 1).
+    let r2_l1 = store
+        .apply_account_updates_v2(
+            r1.visible.block,
+            2,
+            block_hash("l4-l1", 2),
+            &deterministic_updates_for_payload(2, 1),
+        )
+        .unwrap();
+    assert_eq!(store.database().head_block(), r2_l1.visible.block);
+
+    // Attempt `commit_l2_account_updates` for block 2 with parent = block 1: journal continuity
+    // passes (journal is at 1), while `db.commit_flat_v2` returns `ParentMismatch`.
+    let err = store
+        .commit_l2_account_updates(
+            r1.visible.block,
+            2,
+            block_hash("l4-stale", 2),
+            &deterministic_updates_for_payload(2, 2),
+            &encode_l2_payload(2, 2),
+        )
+        .expect_err("stale parent must return ParentMismatch");
+    assert!(matches!(err, DbError::ParentMismatch { .. }));
+    assert_eq!(
+        store.database().head_block(),
+        r2_l1.visible.block,
+        "ParentMismatch must NOT roll back the existing block 2 head"
+    );
+    let stats = store.block_journal_stats().unwrap();
+    assert!(
+        !store.block_journal().unwrap().is_tainted(),
+        "ParentMismatch must NOT taint the journal"
+    );
+    assert_eq!(stats.entries, 1);
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn l2_verify_lineage_checks_nonzero_state_root() {
+    // Regression for L5: `verify_lineage` must reject a mismatched non-zero `state_root` while
+    // still allowing `H256::ZERO` as a caller wildcard.
+    let dir = tempdir().unwrap();
+    let jpath = dir.path().join("l5_root.journal");
+    let genesis = genesis_block("l5");
+    let id = JournalIdentity {
+        db_uuid: [0xE5; 16],
+        genesis_hash: genesis.hash,
+    };
+    let j = BlockJournal::open_or_create_at_base(&jpath, id, genesis).unwrap();
+    let b1 = BlockId {
+        number: 1,
+        hash: block_hash("l5", 1),
+        state_root: keccak256(b"l5-root-1"),
+    };
+    j.append_block(b1, genesis.hash, b"blk1").unwrap();
+
+    j.verify_lineage(b1).unwrap();
+    j.verify_lineage(BlockId {
+        number: 1,
+        hash: b1.hash,
+        state_root: H256::ZERO,
+    })
+    .unwrap();
+    let err = j
+        .verify_lineage(BlockId {
+            number: 1,
+            hash: b1.hash,
+            state_root: keccak256(b"l5-wrong-root"),
+        })
+        .expect_err("mismatched non-zero state_root must fail lineage verification");
+    assert!(matches!(
+        err,
+        DbError::BlockJournal(JournalError::ForkMismatch { .. })
+    ));
+}
+
+#[test]
+fn l2_concurrent_checkpoint_through_and_commits_preserve_lineage() {
+    // Regression for L9 / H4: real multithreaded stress of `checkpoint_through` racing with
+    // `commit_l2_account_updates` and `prune_block_journal` under `async_checkpoint(true)` and
+    // `checkpoint_lag(2)`.
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("l9_concurrent_ckpt.dat");
+    let genesis = genesis_block("l9");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .checkpoint_lag(2)
+        .async_checkpoint(true);
+    let store = create_l2_store(&db_path, cfg, genesis);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let ckpt_store = store.clone();
+    let ckpt_stop = Arc::clone(&stop);
+    let checkpointer = std::thread::spawn(move || {
+        let mut checkpoints = 0usize;
+        while !ckpt_stop.load(Ordering::Acquire) {
+            let target = ckpt_store.database().head_block().hash;
+            ckpt_store
+                .checkpoint_through(target)
+                .expect("concurrent checkpoint_through must succeed without racing journal sync");
+            let _ = ckpt_store
+                .prune_block_journal()
+                .expect("concurrent prune_block_journal must succeed");
+            checkpoints += 1;
+            std::thread::yield_now();
+        }
+        checkpoints
+    });
+
+    let mut parent = genesis;
+    for num in 1..=35u64 {
+        let r = store
+            .commit_l2_account_updates(
+                parent,
+                num,
+                block_hash("l9", num),
+                &deterministic_updates_for_payload(num, 0),
+                &encode_l2_payload(num, 0),
+            )
+            .unwrap_or_else(|e| panic!("commit {num} failed under concurrent checkpoint_through: {e:?}"));
+        parent = r.visible.block;
+    }
+
+    stop.store(true, Ordering::Release);
+    let checkpoints = checkpointer.join().unwrap();
+    assert!(checkpoints > 0, "background checkpointer must have executed");
+
+    let scrub = store.scrub_block_journal().unwrap().unwrap();
+    assert_eq!(
+        scrub.active_entries,
+        store.block_journal_stats().unwrap().entries
+    );
+    store.shutdown().unwrap();
+    drop(store);
+
+    // Reopen via `attach_existing_block_journal` and replay to confirm exact tip parity.
+    let s = Arc::new(PosixFileStore::open(&db_path).unwrap());
+    let db = Arc::new(Database::open(s, cfg).unwrap());
+    let reopened = EthrexStateStore::new(db);
+    reopened
+        .attach_existing_block_journal(&default_journal_path(&db_path))
+        .unwrap();
+    let pending = reopened.pending_journal_blocks().unwrap();
+    let mut rec_head = reopened.database().head_block();
+    for entry in &pending {
+        let (num, fork) = decode_l2_payload(&entry.payload);
+        let r = reopened
+            .apply_account_updates_v2(
+                rec_head,
+                entry.block.number,
+                entry.block.hash,
+                &deterministic_updates_for_payload(num, fork),
+            )
+            .unwrap();
+        assert_eq!(r.visible.block.state_root, entry.block.state_root);
+        rec_head = r.visible.block;
+    }
+    assert_eq!(rec_head, parent);
+    reopened.shutdown().unwrap();
 }

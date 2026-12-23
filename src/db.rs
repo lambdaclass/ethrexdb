@@ -155,6 +155,9 @@ pub enum DbError {
 pub type Result<T> = std::result::Result<T, DbError>;
 pub type Batch<T> = Vec<Result<Option<T>>>;
 
+// Pin `DbError` size so optional sidecar errors (like `JournalError`) never bloat L1 `Result<T>`.
+const _: () = assert!(std::mem::size_of::<DbError>() <= 112);
+
 /// Target state selector for `Database::begin_read`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum At {
@@ -717,8 +720,9 @@ impl Config {
     /// [`crate::BlockJournal`] (`.journal`) logical WAL.
     ///
     /// Keeps CoW checkpoints off the critical path (`async_checkpoint = true`) so per-block write
-    /// amplification stays amortized, while tightening `checkpoint_lag` (`8`) and `ring_capacity`
-    /// (`32`) to keep post-crash EVM replay latency tightly bounded without impacting L1 defaults.
+    /// amplification stays amortized, while bounding the uncheckpointed replay window via
+    /// `checkpoint_lag` (`8`) + `max_pending_sealed` (`16`, ~24 blocks max) without impacting L1
+    /// defaults.
     pub fn recommended_l2(total_cache_bytes: usize) -> Self {
         Self {
             cache_bytes: total_cache_bytes,
@@ -810,6 +814,7 @@ struct CheckpointState {
     allocator: EpochAllocator,
     valid_slot_gens: [Option<u64>; 2],
     valid_slot_next_ids: [Option<u64>; 2],
+    valid_slot_blocks: [Option<BlockId>; 2],
     live_versions: Vec<Weak<DiskVersion>>,
     filter_build: Weak<FilterDelta>,
     tainted: bool,
@@ -818,6 +823,23 @@ struct CheckpointState {
 }
 
 impl CheckpointState {
+    /// Return the older (lowest-generation) durable [`BlockId`] still persisted across the two
+    /// double-buffered `RootPage` slots, so L2 journal pruning can preserve local recovery even if
+    /// the newer 4 KiB `RootPage` slot suffers single-page corruption and `Database::open` falls
+    /// back to the alternate slot.
+    fn compute_durable_fallback(&self, fallback: BlockId) -> BlockId {
+        let mut best: Option<(u64, BlockId)> = None;
+        for slot in 0..2 {
+            if let (Some(slot_gen), Some(blk)) =
+                (self.valid_slot_gens[slot], self.valid_slot_blocks[slot])
+                && best.is_none_or(|(best_gen, _)| slot_gen < best_gen)
+            {
+                best = Some((slot_gen, blk));
+            }
+        }
+        best.map_or(fallback, |(_, blk)| blk)
+    }
+
     fn compute_safe_floor(&mut self) -> u64 {
         let mut floor = u64::MAX;
         for g in self.valid_slot_gens.into_iter().flatten() {
@@ -2095,6 +2117,8 @@ struct DbInner {
     /// taking `checkpoint_lock`).
     db_uuid: [u8; 16],
     genesis_hash: H256,
+    /// Lowest-generation durable [`BlockId`] across both valid `RootPage` slots (lock-free).
+    durable_fallback: ArcSwap<BlockId>,
     ring: Arc<ReorgRing>,
     config: Config,
     /// Exclusive ownership lease for `store.instance_id()`, shared with every `ReadSnapshot`.
@@ -3078,12 +3102,15 @@ impl DbInner {
         ckpt.live_versions.push(Arc::downgrade(&new_disk));
         ckpt.valid_slot_gens[root_slot as usize] = Some(new_gen);
         ckpt.valid_slot_next_ids[root_slot as usize] = Some(new_next_id);
+        ckpt.valid_slot_blocks[root_slot as usize] = Some(target_block);
+        let durable_fallback = ckpt.compute_durable_fallback(target_block);
         let safe_truncate = ckpt.compute_safe_truncate_pages();
         let reused = next_alloc.reused_pages();
         ckpt.allocator = next_alloc;
         ckpt.last_metrics = metrics;
         ckpt.total_checkpoints += 1;
 
+        self.durable_fallback.store(Arc::new(durable_fallback));
         self.total_checkpoints
             .store(ckpt.total_checkpoints, Ordering::Relaxed);
         self.allocator_reused_pages.store(reused, Ordering::Relaxed);
@@ -3595,12 +3622,15 @@ impl DbInner {
         ckpt.live_versions.push(Arc::downgrade(&new_disk));
         ckpt.valid_slot_gens[root_slot as usize] = Some(new_gen);
         ckpt.valid_slot_next_ids[root_slot as usize] = Some(new_next_id);
+        ckpt.valid_slot_blocks[root_slot as usize] = Some(base_disk.block);
+        let durable_fallback = ckpt.compute_durable_fallback(base_disk.block);
         let safe_truncate = ckpt.compute_safe_truncate_pages();
         let reused = next_alloc.reused_pages();
         ckpt.allocator = next_alloc;
         ckpt.last_metrics = compact_metrics;
         ckpt.total_checkpoints += 1;
 
+        self.durable_fallback.store(Arc::new(durable_fallback));
         self.total_checkpoints
             .store(ckpt.total_checkpoints, Ordering::Relaxed);
         self.allocator_reused_pages.store(reused, Ordering::Relaxed);
@@ -3773,6 +3803,11 @@ impl Database {
             };
         let db_uuid = ckpt.db_uuid;
         let genesis_hash = ckpt.genesis_hash;
+        let mut ckpt = ckpt;
+        if ckpt.valid_slot_gens[0].is_some() && ckpt.valid_slot_blocks[0].is_none() {
+            ckpt.valid_slot_blocks[0] = Some(initial_durable.block);
+        }
+        let initial_fallback = ckpt.compute_durable_fallback(initial_durable.block);
         let inner = Arc::new(DbInner {
             store,
             cache,
@@ -3801,6 +3836,7 @@ impl Database {
             read_only,
             db_uuid,
             genesis_hash,
+            durable_fallback: ArcSwap::from_pointee(initial_fallback),
             ring: Arc::new(ring),
             config,
             lease,
@@ -4110,6 +4146,7 @@ impl Database {
             allocator,
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
+            valid_slot_blocks: [None, None],
             live_versions,
             filter_build: Weak::new(),
             tainted: false,
@@ -4197,6 +4234,7 @@ impl Database {
             allocator,
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
+            valid_slot_blocks: [None, None],
             live_versions,
             filter_build: Weak::new(),
             tainted: false,
@@ -4285,6 +4323,7 @@ impl Database {
             allocator,
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
+            valid_slot_blocks: [None, None],
             live_versions,
             filter_build: Weak::new(),
             tainted: false,
@@ -4412,6 +4451,7 @@ impl Database {
             allocator,
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
+            valid_slot_blocks: [None, None],
             live_versions,
             filter_build: Weak::new(),
             tainted: false,
@@ -6017,6 +6057,7 @@ impl Database {
             allocator,
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
+            valid_slot_blocks: [None, None],
             live_versions,
             filter_build: Weak::new(),
             tainted: false,
@@ -6207,6 +6248,7 @@ impl Database {
             allocator,
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
+            valid_slot_blocks: [None, None],
             live_versions,
             filter_build: Weak::new(),
             tainted: false,
@@ -6365,6 +6407,7 @@ impl Database {
             allocator,
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
+            valid_slot_blocks: [None, None],
             live_versions,
             filter_build: Weak::new(),
             tainted: false,
@@ -6498,6 +6541,7 @@ impl Database {
             allocator,
             valid_slot_gens: [Some(0), None],
             valid_slot_next_ids: [Some(next_id), None],
+            valid_slot_blocks: [None, None],
             live_versions,
             filter_build: Weak::new(),
             tainted: false,
@@ -6568,41 +6612,55 @@ impl Database {
             }
         }
 
-        let (winner, format_major, winning_raw_page, valid_slot_gens, valid_slot_next_ids) =
-            match decoded_slots {
-                [None, None] => return Err(DbError::NoValidRoot),
-                [Some((r0, m0, p0)), None] => (
-                    r0,
-                    m0,
-                    p0,
-                    [Some(r0.generation), None],
-                    [Some(r0.next_id), None],
-                ),
-                [None, Some((r1, m1, p1))] => (
-                    r1,
-                    m1,
-                    p1,
-                    [None, Some(r1.generation)],
-                    [None, Some(r1.next_id)],
-                ),
-                [Some((r0, m0, p0)), Some((r1, m1, p1))] => {
-                    if r0.db_uuid != r1.db_uuid {
-                        return Err(DbError::UuidMismatch);
-                    }
-                    let (win, maj, raw_p) = if r1.generation > r0.generation {
-                        (r1, m1, p1)
-                    } else {
-                        (r0, m0, p0)
-                    };
-                    (
-                        win,
-                        maj,
-                        raw_p,
-                        [Some(r0.generation), Some(r1.generation)],
-                        [Some(r0.next_id), Some(r1.next_id)],
-                    )
+        let root_block = |r: &RootPage| BlockId {
+            number: r.block_number,
+            hash: r.block_hash,
+            state_root: r.state_root,
+        };
+        let (
+            winner,
+            format_major,
+            winning_raw_page,
+            valid_slot_gens,
+            valid_slot_next_ids,
+            valid_slot_blocks,
+        ) = match decoded_slots {
+            [None, None] => return Err(DbError::NoValidRoot),
+            [Some((r0, m0, p0)), None] => (
+                r0,
+                m0,
+                p0,
+                [Some(r0.generation), None],
+                [Some(r0.next_id), None],
+                [Some(root_block(&r0)), None],
+            ),
+            [None, Some((r1, m1, p1))] => (
+                r1,
+                m1,
+                p1,
+                [None, Some(r1.generation)],
+                [None, Some(r1.next_id)],
+                [None, Some(root_block(&r1))],
+            ),
+            [Some((r0, m0, p0)), Some((r1, m1, p1))] => {
+                if r0.db_uuid != r1.db_uuid {
+                    return Err(DbError::UuidMismatch);
                 }
-            };
+                let (win, maj, raw_p) = if r1.generation > r0.generation {
+                    (r1, m1, p1)
+                } else {
+                    (r0, m0, p0)
+                };
+                (
+                    win,
+                    maj,
+                    raw_p,
+                    [Some(r0.generation), Some(r1.generation)],
+                    [Some(r0.next_id), Some(r1.next_id)],
+                    [Some(root_block(&r0)), Some(root_block(&r1))],
+                )
+            }
+        };
 
         // Verify physical root page (and Format v4 dedicated merkle_root) is readable and valid.
         let root_tree_batch = store.read_pages(&[winner.physical_root.id])?;
@@ -6740,6 +6798,7 @@ impl Database {
             allocator,
             valid_slot_gens,
             valid_slot_next_ids,
+            valid_slot_blocks,
             live_versions,
             filter_build: Weak::new(),
             tainted: false,
@@ -6790,37 +6849,46 @@ impl Database {
             }
         }
 
-        let (winner, format_major, valid_slot_gens, valid_slot_next_ids) = match decoded_slots {
-            [None, None] => return Err(DbError::NoValidRoot),
-            [Some((r0, m0, _)), None] => (
-                r0,
-                m0,
-                [Some(r0.generation), None],
-                [Some(r0.next_id), None],
-            ),
-            [None, Some((r1, m1, _))] => (
-                r1,
-                m1,
-                [None, Some(r1.generation)],
-                [None, Some(r1.next_id)],
-            ),
-            [Some((r0, m0, _)), Some((r1, m1, _))] => {
-                if r0.db_uuid != r1.db_uuid {
-                    return Err(DbError::UuidMismatch);
-                }
-                let (win, maj) = if r1.generation > r0.generation {
-                    (r1, m1)
-                } else {
-                    (r0, m0)
-                };
-                (
-                    win,
-                    maj,
-                    [Some(r0.generation), Some(r1.generation)],
-                    [Some(r0.next_id), Some(r1.next_id)],
-                )
-            }
+        let root_block = |r: &RootPage| BlockId {
+            number: r.block_number,
+            hash: r.block_hash,
+            state_root: r.state_root,
         };
+        let (winner, format_major, valid_slot_gens, valid_slot_next_ids, valid_slot_blocks) =
+            match decoded_slots {
+                [None, None] => return Err(DbError::NoValidRoot),
+                [Some((r0, m0, _)), None] => (
+                    r0,
+                    m0,
+                    [Some(r0.generation), None],
+                    [Some(r0.next_id), None],
+                    [Some(root_block(&r0)), None],
+                ),
+                [None, Some((r1, m1, _))] => (
+                    r1,
+                    m1,
+                    [None, Some(r1.generation)],
+                    [None, Some(r1.next_id)],
+                    [None, Some(root_block(&r1))],
+                ),
+                [Some((r0, m0, _)), Some((r1, m1, _))] => {
+                    if r0.db_uuid != r1.db_uuid {
+                        return Err(DbError::UuidMismatch);
+                    }
+                    let (win, maj) = if r1.generation > r0.generation {
+                        (r1, m1)
+                    } else {
+                        (r0, m0)
+                    };
+                    (
+                        win,
+                        maj,
+                        [Some(r0.generation), Some(r1.generation)],
+                        [Some(r0.next_id), Some(r1.next_id)],
+                        [Some(root_block(&r0)), Some(root_block(&r1))],
+                    )
+                }
+            };
 
         let root_tree_batch = store.read_pages(&[winner.physical_root.id])?;
         let root_tree_page = root_tree_batch.outcomes.into_iter().next().unwrap()?;
@@ -6929,6 +6997,7 @@ impl Database {
             allocator,
             valid_slot_gens,
             valid_slot_next_ids,
+            valid_slot_blocks,
             live_versions,
             filter_build: Weak::new(),
             tainted: false,
@@ -9428,6 +9497,43 @@ impl Database {
     #[inline]
     pub fn genesis_hash(&self) -> H256 {
         self.inner.genesis_hash
+    }
+
+    /// Lowest-generation durable [`BlockId`] across both valid double-buffered `RootPage` slots
+    /// (lock-free). Pruning an L2 [`crate::BlockJournal`] only through this block preserves local
+    /// crash recovery even if the newest 4 KiB `RootPage` slot suffers single-page corruption and
+    /// `Database::open` falls back to the alternate slot.
+    #[inline]
+    pub fn durable_fallback_head(&self) -> BlockId {
+        **self.inner.durable_fallback.load()
+    }
+
+    /// Effective checkpoint lag window (`ReorgRing::max_window()`). Used by `EthrexStateStore`
+    /// to reject `checkpoint_lag == 0` when attaching an L2 `BlockJournal`.
+    #[inline]
+    pub(crate) fn checkpoint_lag_window(&self) -> usize {
+        self.inner.ring.max_window()
+    }
+
+    /// Seal overlays through `block` iff `block` is currently an uncheckpointed overlay in the
+    /// ring (returning `Ok(true)` if sealed, `Ok(false)` if already durable or absent). Used by
+    /// `EthrexStateStore::checkpoint_through` under `l2_op_lock` so L2 commits can never race a
+    /// checkpoint onto an un-journaled tip while avoiding holding `l2_op_lock` across CoW I/O.
+    pub(crate) fn seal_if_present(&self, block: H256) -> Result<bool> {
+        self.ensure_writable()?;
+        let _pub_guard = self.inner.lock_pub()?;
+        let coord = self.inner.lock_coord()?;
+        if coord.is_closing() || coord.worker_exited {
+            return Err(DbError::Shutdown);
+        }
+        if coord.tainted {
+            return Err(DbError::WriterTainted);
+        }
+        match self.inner.ring.seal_only_through(block) {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) | Err(RingError::BlockNotFound(_)) => Ok(false),
+            Err(e) => Err(DbError::Ring(e)),
+        }
     }
 
     /// Configure automatic background sibling compaction when the background checkpoint worker is

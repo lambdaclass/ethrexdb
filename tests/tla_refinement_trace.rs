@@ -57,15 +57,20 @@ const TLA_NEXT_ACTION_REGISTRY: &[(&str, &[&str])] = &[
         &[
             "BeginCommitL2",
             "FinishCommitL2",
+            "AbortCommitL2CleanWriteFault",
             "AbortCommitL2SyncFault",
             "BeginRollbackL2",
             "FinishRollbackL2",
+            "AbortRollbackL2SyncFault",
             "AsyncCheckpoint",
             "StagePruneTmp",
             "AtomicRenamePrune",
+            "FailPostRenameDirSync",
             "InjectMidFileBitRot",
             "PowerCut",
-            "Recover",
+            "Attach",
+            "ReplayOne",
+            "RollbackUnreplayed",
             "OperatorRestore",
         ],
     ),
@@ -412,8 +417,8 @@ fn tla_spec_to_code_structural_drift_guard() {
         }
     }
     assert_eq!(
-        total_invariants, 30,
-        "expected exact 30 verified TLA+ invariants across 8 specs, got {total_invariants}"
+        total_invariants, 31,
+        "expected exact 31 verified TLA+ invariants across 8 specs, got {total_invariants}"
     );
 }
 
@@ -2322,15 +2327,15 @@ fn refinement_trace_leaf_dir_and_hot_bucket_coherence_matches_tla_spec() {
 /// Live Refinement Trace Validator #8 (`specs/BlockJournalCrashAndReorg.tla`):
 /// Projects REAL `EthrexStateStore` + `BlockJournal` (`ethrexdb.journal`) operations —
 /// `BeginCommitL2`/`FinishCommitL2`, `BeginRollbackL2`/`FinishRollbackL2` (competing fork),
-/// `AsyncCheckpoint`, `StagePruneTmp`/`AtomicRenamePrune`, `PowerCut` (with EOF torn tail
-/// and Case-3 mid-commit checkpoint race), `Recover` (auto-reconciliation + zero-data-loss
-/// replay), and `InjectMidFileBitRot` (fail-closed rejection) — directly onto
+/// `AsyncCheckpoint`, `StagePruneTmp`/`AtomicRenamePrune`, `PowerCut` (with EOF torn tail),
+/// `Recover` (zero-data-loss replay), `InjectMidFileBitRot` (fail-closed rejection), and
+/// fail-closed lineage rejection when the database advances past the journal — directly onto
 /// `BlockJournalCrashAndReorg.tla`!
 #[test]
 fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec() {
     use ethrexdb::{
-        BlockJournal, DbError, EthrexAccountUpdate, EthrexStateStore, JournalError,
-        JournalIdentity, PosixFileStore, default_journal_path,
+        BlockJournal, DbError, EthrexAccountUpdate, EthrexStateStore, JOURNAL_HEADER_LEN,
+        JournalError, JournalIdentity, PosixFileStore, default_journal_path,
     };
 
     let dir = tempdir().unwrap();
@@ -2430,11 +2435,13 @@ fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec() {
             assert_refinement(&store, &ack_chain, &format!("commit_f1_{num}"));
         }
 
-        // Action: AsyncCheckpoint (blocks 1..=2)
+        // Action: AsyncCheckpoint (blocks 1..=2, then 3) so dual-RootPage fallback advances to 2!
         store.checkpoint_through(ack_chain[1].0.hash).unwrap();
         assert_refinement(&store, &ack_chain, "async_ckpt_2");
+        store.checkpoint_through(ack_chain[2].0.hash).unwrap();
+        assert_refinement(&store, &ack_chain, "async_ckpt_3");
 
-        // Action: StagePruneTmp + AtomicRenamePrune (prunes blocks 1..=2, keeps 3..=4)
+        // Action: StagePruneTmp + AtomicRenamePrune (dual-RootPage-safe prune drops 1..=2, keeps 3..=4)
         let pruned = store.prune_block_journal().unwrap();
         assert_eq!(pruned, 2);
         assert_refinement(&store, &ack_chain, "prune_2");
@@ -2458,8 +2465,8 @@ fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec() {
         ack_chain.push((r4_f2.visible.block, 2));
         assert_refinement(&store, &ack_chain, "commit_f2_4");
 
-        // Snapshot crashed files (db durable at 2, journal pruned at base=2 with 3 & 4')
-        // BEFORE Drop checkpoints blocks 3..=4'.
+        // Snapshot crashed files (db durable at 3, fallback at 2, journal pruned at base=2 with 3 & 4')
+        // BEFORE Drop/shutdown checkpoints block 4'.
         let crash_dir = dir.path().join("crash_snap");
         std::fs::create_dir_all(&crash_dir).unwrap();
         std::fs::copy(&db_path, crash_dir.join("tla_refine_l2.dat")).unwrap();
@@ -2467,7 +2474,7 @@ fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec() {
         store.shutdown().unwrap();
     }
 
-    // Action: PowerCut(injectTear = TRUE) + Recover
+    // Action: PowerCut(injectTear = TRUE) + Attach + ReplayOne
     let crash_db = dir.path().join("crash_snap").join("tla_refine_l2.dat");
     let crash_j = default_journal_path(&crash_db);
     {
@@ -2478,12 +2485,13 @@ fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec() {
     let rec_s = Arc::new(PosixFileStore::open(&crash_db).unwrap());
     let rec_db = Arc::new(Database::open(rec_s, cfg).unwrap());
     let rec_store = EthrexStateStore::new(rec_db);
-    let rec_stats = rec_store.attach_block_journal(&crash_j).unwrap();
+    let rec_stats = rec_store.attach_existing_block_journal(&crash_j).unwrap();
     assert_eq!(rec_stats.truncated_tail_bytes, 37);
-    assert_eq!(rec_store.database().durable_head().block.number, 2);
+    assert_eq!(rec_store.database().durable_head().block.number, 3);
 
+    // Phase 2: ReplayOne (only block 4' > durable 3)
     let pending = rec_store.pending_journal_blocks().unwrap();
-    assert_eq!(pending.len(), 2);
+    assert_eq!(pending.len(), 1);
     let mut parent = rec_store.database().head_block();
     for entry in &pending {
         let num = u64::from_le_bytes(entry.payload[0..8].try_into().unwrap());
@@ -2494,7 +2502,7 @@ fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec() {
         assert_eq!(r.visible.block.state_root, entry.block.state_root);
         parent = r.visible.block;
     }
-    assert_refinement(&rec_store, &ack_chain, "post_recover");
+    assert_refinement(&rec_store, &ack_chain, "post_attach_and_replay_one");
 
     // Action: InjectMidFileBitRot -> MidFileBitRotFailsClosed (refuses to open or truncate!)
     rec_store.detach_block_journal().unwrap();
@@ -2503,8 +2511,8 @@ fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec() {
 
     let mut raw = std::fs::read(&crash_j).unwrap();
     let orig_len = raw.len();
-    // Flip 1 bit inside record #1's payload (80 B file header + 128 B record header + 4 B).
-    raw[80 + 128 + 4] ^= 0x01;
+    // Flip 1 bit inside record #1's payload (112 B file header + 128 B record header + 4 B).
+    raw[JOURNAL_HEADER_LEN + 128 + 4] ^= 0x01;
     std::fs::write(&crash_j, &raw).unwrap();
     let err = BlockJournal::open_or_create(&crash_j, identity)
         .err()
@@ -2519,47 +2527,58 @@ fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec() {
         "MidFileBitRotFailsClosed must NEVER truncate synced entries on mid-file corruption"
     );
 
-    // Action: BeginCommitL2 -> AsyncCheckpoint -> PowerCut(persistPending=FALSE) -> Recover (Case-3)
-    let case3_db = dir.path().join("tla_refine_case3.dat");
-    let case3_j = default_journal_path(&case3_db);
-    let mut case3_ack: Vec<(BlockId, u64)> = Vec::new();
+    // Lineage fail-closed guard: if the database advanced out-of-band past the journal's tip,
+    // `attach_block_journal` MUST fail closed with `JournalBehindDatabase` leaving the journal
+    // untouched (never silently wiping missing-payload evidence).
+    let behind_db = dir.path().join("tla_refine_behind.dat");
+    let behind_j = default_journal_path(&behind_db);
+    let mut behind_ack: Vec<(BlockId, u64)> = Vec::new();
     {
-        let s = Arc::new(PosixFileStore::create_new(&case3_db).unwrap());
+        let s = Arc::new(PosixFileStore::create_new(&behind_db).unwrap());
         let db = Arc::new(Database::create_v6(s, cfg, genesis).unwrap());
         let store = EthrexStateStore::new(db);
-        store.attach_block_journal(&case3_j).unwrap();
+        store.attach_block_journal(&behind_j).unwrap();
         let r1 = store
             .commit_l2_account_updates(
                 genesis,
                 1,
-                keccak256(b"l2-case3-1"),
+                keccak256(b"l2-behind-1"),
                 &make_updates(1, 1),
                 &encode_payload(1, 1),
             )
             .unwrap();
-        case3_ack.push((r1.visible.block, 1));
-        assert_refinement(&store, &case3_ack, "case3_commit_1");
-        // Simulate AsyncCheckpoint promoting in-flight block 2 into `ethrexdb.dat` BEFORE
-        // `journal.append_block` synced prior to PowerCut(persistPending = FALSE).
+        behind_ack.push((r1.visible.block, 1));
+        assert_refinement(&store, &behind_ack, "behind_commit_1");
         store.detach_block_journal().unwrap();
         let r2 = store
             .apply_account_updates_v2(
                 r1.visible.block,
                 2,
-                keccak256(b"l2-case3-2"),
+                keccak256(b"l2-behind-2"),
                 &make_updates(2, 1),
             )
             .unwrap();
         store.checkpoint_through(r2.visible.block.hash).unwrap();
-        case3_ack.push((r2.visible.block, 1));
         store.shutdown().unwrap();
     }
-    let c3_s = Arc::new(PosixFileStore::open(&case3_db).unwrap());
-    let c3_db = Arc::new(Database::open(c3_s, cfg).unwrap());
-    let c3_store = EthrexStateStore::new(c3_db);
-    let c3_stats = c3_store.attach_block_journal(&case3_j).unwrap();
-    assert_eq!(c3_stats.base_block_number, 2);
-    assert_eq!(c3_stats.entries, 0);
-    assert_refinement(&c3_store, &case3_ack, "case3_post_recover");
-    c3_store.shutdown().unwrap();
+    let orig_behind_bytes = std::fs::read(&behind_j).unwrap();
+    let b_s = Arc::new(PosixFileStore::open(&behind_db).unwrap());
+    let b_db = Arc::new(Database::open(b_s, cfg).unwrap());
+    let b_store = EthrexStateStore::new(b_db);
+    let err = b_store
+        .attach_block_journal(&behind_j)
+        .expect_err("journal lagging durable_head must fail closed");
+    assert!(matches!(
+        err,
+        DbError::BlockJournal(JournalError::JournalBehindDatabase {
+            journal_head: 1,
+            db_block: 2
+        })
+    ));
+    assert_eq!(
+        std::fs::read(&behind_j).unwrap(),
+        orig_behind_bytes,
+        "failed attach must leave journal contents intact"
+    );
+    b_store.shutdown().unwrap();
 }

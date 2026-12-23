@@ -2012,7 +2012,7 @@ pub mod drift_guard_core {
         let bj_src = sanitize_rust_code(bj_src_raw);
         let adapter_src = sanitize_rust_code(adapter_src_raw);
 
-        // 1. open_writable_inner: flock -> inode verify -> tmp cleanup -> lineage -> atomic rewrite.
+        // 1. open_writable_inner: flock -> inode verify -> tmp cleanup -> lineage -> re-dirty -> superblock sync.
         let open_body =
             extract_fn_body(&bj_src, "fn open_writable_inner(", "src/block_journal.rs")?;
         check_ordered(
@@ -2036,44 +2036,72 @@ pub mod drift_guard_core {
         check_ordered(
             &open_body,
             "check_lineage(base_number, base_hash, &entries, block)",
-            "write_compacted_journal(",
+            "redirty_circular_arc(",
+            "BlockJournal::open_writable_inner",
+        )?;
+        check_ordered(
+            &open_body,
+            "redirty_circular_arc(",
+            "write_superblock_slot(&old_file",
             "BlockJournal::open_writable_inner",
         )?;
 
-        // 2. write_compacted_journal: O_EXCL -> flock(.tmp) -> sync_all -> rename -> sync_parent_dir.
-        let compact_body =
-            extract_fn_body(&bj_src, "fn write_compacted_journal(", "src/block_journal.rs")?;
+        // 2. write_fresh_ring_file: O_EXCL -> flock(.tmp) -> sync_all -> rename -> sync_parent_dir.
+        let fresh_body =
+            extract_fn_body(&bj_src, "fn write_fresh_ring_file(", "src/block_journal.rs")?;
         check_ordered(
-            &compact_body,
+            &fresh_body,
             ".create_new(true)",
             "lock_exclusive(&tmp_file)",
-            "block_journal::write_compacted_journal",
+            "block_journal::write_fresh_ring_file",
         )?;
         check_ordered(
-            &compact_body,
+            &fresh_body,
             "lock_exclusive(&tmp_file)",
             "tmp_file.sync_all()",
-            "block_journal::write_compacted_journal",
+            "block_journal::write_fresh_ring_file",
         )?;
         check_ordered(
-            &compact_body,
+            &fresh_body,
             "tmp_file.sync_all()",
             "std::fs::rename(",
-            "block_journal::write_compacted_journal",
+            "block_journal::write_fresh_ring_file",
         )?;
         check_ordered(
-            &compact_body,
+            &fresh_body,
             "std::fs::rename(",
             "sync_parent_dir(",
-            "block_journal::write_compacted_journal",
+            "block_journal::write_fresh_ring_file",
         )?;
 
-        // 3. append_block_inner & record_rollback: fail-closed taint after sync_data() failure.
+        // 2b. prune_through: lineage -> alternating superblock write -> sync_data -> taint on error.
+        let prune_body =
+            extract_fn_body(&bj_src, "pub fn prune_through(", "src/block_journal.rs")?;
+        check_ordered(
+            &prune_body,
+            "verify_lineage_inner(&st, durable)",
+            "write_superblock_slot(&st.file",
+            "BlockJournal::prune_through",
+        )?;
+        check_ordered(
+            &prune_body,
+            "write_superblock_slot(&st.file",
+            "st.file.sync_data()",
+            "BlockJournal::prune_through",
+        )?;
+
+        // 3. append_block_inner & record_rollback: guard ring space before write + fail-closed taint after sync_data().
         let append_body =
             extract_fn_body(&bj_src, "fn append_block_inner(", "src/block_journal.rs")?;
         check_ordered(
             &append_body,
-            "write_header_and_payload(&mut st.file",
+            "self.ensure_ring_space(&mut st, rec_len)?",
+            "write_aligned_record_at(&st.file",
+            "BlockJournal::append_block_inner",
+        )?;
+        check_ordered(
+            &append_body,
+            "write_aligned_record_at(&st.file",
             "st.file.sync_data()",
             "BlockJournal::append_block_inner",
         )?;

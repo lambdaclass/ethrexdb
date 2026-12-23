@@ -1,35 +1,37 @@
-# L2 Sequencer Mode (`BlockJournal` + `Config::recommended_l2`)
+# L2 Sequencer Mode (`BlockJournal` + Checkpoint Pacing + `Config::recommended_l2`)
 
 EthrexDB's default L1 architecture uses a zero-WAL, 4 KiB Copy-on-Write (CoW) dual-root tree paired with an in-RAM `ReorgRing` and asynchronous background checkpoints (`async_checkpoint = true`). On L1 or L2 follower nodes, losing uncheckpointed overlays in RAM on `SIGKILL` or power loss causes zero data loss because the node simply replays the last few blocks from P2P / L1 DA / cold block storage.
 
 On an **L2 Sequencer** that issues low-latency soft confirmations / preconfirmations (e.g. 200 ms–2 s block times) *before* posting batches to L1, relying solely on in-RAM overlays without persisting sequenced blocks would risk losing or equivocating preconfirmed blocks on crash, while forcing synchronous CoW checkpoints on every block (`checkpoint_lag(0)` + `async_checkpoint(false)`) would pay unnecessary 4 KiB page write amplification on every block.
 
-## Design: Opt-in Logical Command WAL with Zero L1 Impact
+## Design: Pre-Zeroed 4 KiB-Aligned Recycled WAL Ring + Explicit Checkpoint Pacing
 
-EthrexDB solves this with an **opt-in, crash-safe logical block journal sidecar** (`src/block_journal.rs`, `ethrexdb.journal`):
+EthrexDB solves this with an **opt-in, crash-safe logical block journal sidecar** (`src/block_journal.rs`, `ethrexdb.dat.journal`) paired with **explicit CoW checkpoint pacing** (`Config::checkpoint_batch_blocks`, `Config::checkpoint_max_dirty_bytes`, `Config::checkpoint_max_interval_ms`):
 
 1. **Zero L1 hot-path impact:**
    - `BlockJournal` lives completely outside `Database`'s read, Merkle, cache, and CoW checkpoint hot paths (`S3FifoPageCache`, `HotRowCache`, `KvPageView`, `merkle_v2`, `ethrexdb.dat`).
-   - Standard L1 read and commit methods (`apply_account_updates_v2`, `apply_account_updates`, `begin_v2_block_session`, `state_view`) do not touch `BlockJournal` at all—0 extra instructions, 0 extra atomic loads, and 0 extra syscalls on L1 hot paths. `EthrexStateStore::checkpoint_through`, `rollback*`, and `shutdown` perform only one lock-free `ArcSwapOption` load when unattached (and `rollback*` rejects calls with `RollbackBypassesJournal` while a writable journal is attached so rolled-back blocks can never resurrect on crash).
-2. **Logical command WAL (~1× write amplification, sub-ms `fdatasync`):**
-   - Instead of logging multi-megabyte state diffs, `BlockJournal` persists the compact opaque block payload (e.g. RLP-encoded L2 block or ordered sequencer transactions) bound to `(block_number, block_hash, parent_hash, state_root)` with hardware CRC32C, a 64-bit keyed Keccak256 header MAC, vectored `writev(2)` I/O, and `sync_data()`.
-   - `ethrexdb.dat` stays on asynchronous background CoW checkpoints (`Config::recommended_l2`), amortizing page writes across multiple blocks while keeping the post-crash replay window bounded (`checkpoint_lag = 8` + `max_pending_sealed = 16`, ~24 blocks max). Zero-copy `Bytes` commit variants (`commit_l2_block_bytes`, `finish_l2_block_session_bytes`) avoid payload copies under `l2_op_lock`, and `scrub_block_journal()` runs via positional `pread(2)` outside the journal mutex so scrubbing never stalls commits.
-   - **Operational notes:**
-     - L2 RPC / preconfirmation responders MUST wait for `commit_l2_*` to return `Ok(receipt)` before serving or acknowledging preconfirmations (the overlay becomes visible to `At::Head` briefly before `fdatasync` completes).
-     - The checkpoint fence is per `EthrexStateStore` facade (and its clones): do not bypass it by calling `store.database().checkpoint_through()` directly, creating a second `EthrexStateStore::new(db)` on the same `Arc<Database>`, or mixing un-journaled L1 commits while a journal is attached.
-     - Monitor `BlockJournalStats::payload_bytes` (or set an explicit RAM cap via `BlockJournal::set_max_payload_bytes`) and call `prune_block_journal()` periodically (and run `scrub_block_journal()` off-peak). On restart, `attach_*` streams and compacts durable entries `<= durable_fallback_head()` without retaining their payloads in RAM, preventing restart OOM loops. Note that `prune_block_journal()` holds `l2_op_lock` across its atomic rewrite and `sync_all` (stalling concurrent commits while compacting), and both pruning and writable reopen require free disk space at least equal to the live journal size.
-     - Storage hardware assumption: records are packed sequentially without 4 KiB sector padding (~1× write amplification); production sequencers requiring strict power-loss durability should run on storage with power-loss protection (PLP) or atomic sector writes.
-     - Alert operators if `truncated_tail_bytes > 0` after restart (bit-rot in the very last record at EOF is indistinguishable from a torn append tail).
-     - Keep the data directory `0o700` so local unprivileged users cannot read `db_uuid` from `ethrexdb.dat`.
-     - Using `append_block_nosync` across multiple blocks may fail closed with `CorruptRecord` if a crash flushes records out of order.
-3. **Fail-closed identity, lineage, & crash safety:**
-   - The 112-byte `EDBJRNL1` header binds the journal to `(db_uuid, genesis_hash, base_block_number, base_block_hash)` with CRC32C, `0o600` permissions, and `O_NOFOLLOW`.
-   - `attach_block_journal` rejects `checkpoint_lag == 0` (`UnsafeCheckpointLag`) so in-flight commits can never be sealed before journaling, and fails closed on lineage mismatches (`BaseAheadOfDurable`, `JournalBehindDatabase`, `ForkMismatch`). On restarts where a journal must already exist, prefer `attach_existing_block_journal` so a missing or 0-byte journal fails closed.
+   - Standard L1 defaults (`checkpoint_batch_blocks = 1`, `checkpoint_max_dirty_bytes = None`, `checkpoint_max_interval_ms = None`) preserve 100% identical L1 sealing behavior with zero extra syscalls or allocations.
+   - Standard L1 read and commit methods (`apply_account_updates_v2`, `apply_account_updates`, `begin_v2_block_session`, `state_view`) do not touch `BlockJournal` at all. `EthrexStateStore::checkpoint_through`, `rollback*`, and `shutdown` perform only one lock-free `ArcSwapOption` load when unattached (and `rollback*` rejects calls with `RollbackBypassesJournal` while a writable journal is attached so rolled-back blocks can never resurrect on crash).
+2. **Pre-zeroed 4 KiB-aligned circular WAL ring (~3.5× faster `fdatasync`, O(1) prune, zero sector sharing):**
+   - On creation, `ethrexdb.dat.journal` writes two alternating 4 KiB superblocks (`[0..4096)` even `generation`, `[4096..8192)` odd `generation`) followed by a real pre-zeroed circular data ring (`16 MiB` default, never `fallocate`-only unwritten extents) so Linux `ext4` allocates initialized extents once up front.
+   - Normal block appends overwrite 4 KiB-aligned sectors in place via positional `pwrite(2)` + `sync_data()`, avoiding `ext4` `jbd2` file-extension metadata commits and cutting NVMe `fdatasync` latency from ~7.7 ms down to ~2.1 ms while eliminating cross-record 4 KiB sector sharing on non-PLP drives.
+   - Every record carries monotonic `(epoch, seq)` under a 64-bit keyed Keccak256 header MAC and domain-separated hardware CRC32C payload checksum. Circular wrap-around writes a synced 4 KiB `WRAP` barrier before wrapping to offset `8192` with `epoch + 1`, strictly enforcing a 4 KiB guard page before `head_offset` so live entries can never be overwritten (and growing atomically via `.tmp` + `rename` if unpruned live bytes ever fill the ring).
+   - `prune_block_journal()` advances `base` and `head_offset` in **O(1)** time by writing a single alternating 4 KiB superblock slot + `sync_data()` (~2.1 ms, zero payload rewrite, zero `.tmp` / `rename`, zero 2× disk amplification).
+3. **Explicit CoW checkpoint pacing (`Config::recommended_l2`):**
+   - Because `BlockJournal` guarantees per-block durability immediately on `commit_l2_*`, `Config::recommended_l2` batches CoW sealing via `checkpoint_batch_blocks = 32`, `checkpoint_max_dirty_bytes = Some(64 MiB)`, and `checkpoint_max_interval_ms = Some(30_000)` (with `checkpoint_lag = Some(8)`, `max_pending_sealed = 64`).
+   - Even at steady open-loop L2 sequencer cadences (`200 ms–2 s`/block), 32 blocks coalesce into a single CoW flush, amortizing `ethrexdb.dat` page write amplification across the entire batch (~40 blocks uncheckpointed in steady state; bounded to `<= lag + batch - 1 + max_pending_sealed = 103` under maximum backpressure).
+4. **Fail-closed identity, lineage, & crash safety:**
+   - Dual 4 KiB `EDBJRNL1` superblocks bind `(db_uuid, genesis_hash, generation, ring_capacity, base_block_number, base_block_hash, head_offset, head_epoch, head_seq)` under CRC32C + 64-bit keyed Keccak256 MAC, `0o600` permissions, and `O_NOFOLLOW`.
+   - `attach_block_journal` rejects `checkpoint_lag == 0` (`UnsafeCheckpointLag`) and fails closed on lineage mismatches (`BaseAheadOfDurable`, `JournalBehindDatabase`, `ForkMismatch`). Prefer `attach_existing_block_journal` on sequencer restarts.
    - Exclusive `flock` + `fstat == lstat` inode check on writable open, shared `flock` on `open_read_only` (zero disk writes).
-   - Every OS I/O error (`EIO`) during recovery propagates fail-closed without truncating. Torn EOF tails (bounded by one maximum record `128 B + 64 MiB`) are discarded on writable reopen via an unconditional atomic `.tmp` + `sync_all` + `rename` + `sync_parent_dir` rewrite (defeating Linux post-`fsync`-error clean page cache hazards), while mid-file bit-rot followed by any keyed-MAC-authenticated header or any MAC-valid malformed header fails closed (`JournalError::CorruptRecord`).
-   - Ambiguous `sync_data()` or post-rename failures taint the journal writer fail-closed (`JournalError::Tainted`), matching `DbError::WriterTainted`.
-   - `commit_l2_*` and `rollback_l2*` pre-validate journal continuity, parent `state_root` lineage, and rollback targets *before* mutating `Database`, and synced `Rollback` records ensure rolled-back blocks never resurrect on crash.
-   - `prune_block_journal()` verifies strict lineage and atomically compacts entries `<= durable_fallback_head()` (the older of the two double-buffered `RootPage` slots) via `O_CREAT|O_EXCL|O_NOFOLLOW` `<path>.tmp` + exclusive `flock` before `rename` + `sync_all` + parent-directory `fsync`, preserving local recovery even if the newest 4 KiB `RootPage` slot suffers single-page corruption. Call `prune_block_journal_to_durable_head()` only if you explicitly wish to prune through the newest `durable_head()`.
+   - Every OS I/O error (`EIO`) propagates fail-closed. Single-slot torn superblocks fall back to the intact alternate slot on open; writable reopen repairs the alternate slot, re-dirties active records in place (defeating Linux post-`fsync`-error clean page cache hazards), zeros any torn tail page, and calls `sync_all()`.
+   - A 4 KiB-aligned circular lookahead detects any mid-ring bit-rot (including full-sector zeroing) followed by a MAC-authenticated record with `(epoch, seq) > (exp_epoch, exp_seq)` while cleanly ignoring old recycled epochs (`epoch < exp_epoch`) and pruned prefixes (`seq < exp_seq`).
+   - Ambiguous `sync_data()` / superblock-sync / post-rename failures taint the writer fail-closed (`JournalError::Tainted`).
+   - `prune_block_journal()` prunes strictly through `durable_fallback_head()` (the older of the two double-buffered `RootPage` slots) so local recovery survives single-slot `RootPage` corruption.
+   - **Operational notes:**
+     - Wait for `commit_l2_*` to return `Ok(receipt)` before serving preconfirmations.
+     - Do not bypass `EthrexStateStore`'s `l2_op_lock` fence by calling `store.database().checkpoint_through()` directly or mixing un-journaled L1 commits while a journal is attached.
+     - Monitor `BlockJournalStats::payload_bytes` (or set `BlockJournal::set_max_payload_bytes`) and alert if `truncated_tail_bytes > 0` after restart. Keep the data directory `0o700`.
 
 ## Usage Pattern
 
@@ -44,8 +46,6 @@ let db_path = Path::new("/data/l2/ethrexdb.dat");
 let cfg = Config::recommended_l2(4 * 1024 * 1024 * 1024);
 
 // 1. Open database and attach the L2 logical block journal sidecar.
-//    Use `attach_block_journal` on first-time initialization, and `attach_existing_block_journal`
-//    on restarts so a missing or 0-byte journal fails closed.
 let store = Arc::new(PosixFileStore::open(db_path)?);
 let db = Arc::new(Database::open(store, cfg)?);
 let l2 = EthrexStateStore::new(db);
@@ -60,8 +60,7 @@ for entry in l2.pending_journal_blocks()? {
 
 // 3. Steady-state L2 block production (preconfirmation safe once `commit_l2_*` returns `Ok`):
 // let receipt = l2.commit_l2_account_updates(parent, num, bhash, &updates, &raw_block_bytes)?;
-// (or `l2.finish_l2_block_session(session, flat_update, &raw_block_bytes)?` for streaming Merkle)
 
-// 4. Periodic pruning (e.g. between blocks or after L1 batch submission; holds `l2_op_lock` across fsync):
+// 4. Periodic O(1) superblock pruning (~2 ms, zero payload rewrite):
 // l2.prune_block_journal()?;
 ```

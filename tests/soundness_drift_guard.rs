@@ -634,6 +634,7 @@ const TLA_SPEC_REGISTRY: &[SpecRegistryEntry] = &[
             "VisibleStateMatchesAckChain",
             "PruneNeverDropsUncheckpointedBlocks",
             "MidFileBitRotFailsClosed",
+            "RingNeverOverwritesLiveEntries",
         ],
         properties: &[],
         next_actions: &[
@@ -645,9 +646,11 @@ const TLA_SPEC_REGISTRY: &[SpecRegistryEntry] = &[
             "FinishRollbackL2",
             "AbortRollbackL2SyncFault",
             "AsyncCheckpoint",
-            "StagePruneTmp",
-            "AtomicRenamePrune",
-            "FailPostRenameDirSync",
+            "StagePruneSuperblock",
+            "SyncPruneSuperblock",
+            "FailPruneSuperblockSync",
+            "GrowRing",
+            "FailGrowPostRenameDirSync",
             "InjectMidFileBitRot",
             "PowerCut",
             "Attach",
@@ -2080,7 +2083,8 @@ fn protocol_anchor_block_journal_lock_taint_and_prune_ordering() {
     );
     let spec = "BlockJournalCrashAndReorg.tla (PreconfirmedBlocksNeverLost + PruneNeverDropsUncheckpointedBlocks + MidFileBitRotFailsClosed)";
 
-    // 1. open_writable_inner MUST acquire exclusive flock and verify inode BEFORE deleting `.tmp` and rewriting atomically.
+    // 1. open_writable_inner MUST acquire exclusive flock and verify inode BEFORE deleting `.tmp`,
+    //    checking lineage, re-dirtying active ring pages, and syncing superblocks.
     let open_body = extract_fn_body(
         &bj_src,
         "fn open_writable_inner(",
@@ -2103,60 +2107,74 @@ fn protocol_anchor_block_journal_lock_taint_and_prune_ordering() {
     assert_ordered(
         &open_body,
         "remove_file(&tmp_path)",
-        "check_lineage(",
+        "check_lineage(base_number, base_hash, &entries, block)",
         "BlockJournal::open_writable_inner",
         spec,
     );
     assert_ordered(
         &open_body,
-        "check_lineage(",
-        "write_compacted_journal(",
+        "check_lineage(base_number, base_hash, &entries, block)",
+        "redirty_circular_arc(",
+        "BlockJournal::open_writable_inner",
+        spec,
+    );
+    assert_ordered(
+        &open_body,
+        "redirty_circular_arc(",
+        "write_superblock_slot(&old_file",
         "BlockJournal::open_writable_inner",
         spec,
     );
 
-    // 2. write_compacted_journal MUST use symlink-safe create_new(true) + O_NOFOLLOW + lock `.tmp`
+    // 2. write_fresh_ring_file MUST use symlink-safe create_new(true) + O_NOFOLLOW + lock `.tmp`
     //    BEFORE `sync_all()` BEFORE `rename()` BEFORE `sync_parent_dir()`.
-    let compact_body = extract_fn_body(
+    let fresh_body = extract_fn_body(
         &bj_src,
-        "fn write_compacted_journal(",
+        "fn write_fresh_ring_file(",
         "src/block_journal.rs",
     );
     assert_ordered(
-        &compact_body,
+        &fresh_body,
         ".create_new(true)",
         "lock_exclusive(&tmp_file)",
-        "block_journal::write_compacted_journal",
+        "block_journal::write_fresh_ring_file",
         spec,
     );
     assert_ordered(
-        &compact_body,
+        &fresh_body,
         "lock_exclusive(&tmp_file)",
         "tmp_file.sync_all()",
-        "block_journal::write_compacted_journal",
+        "block_journal::write_fresh_ring_file",
         spec,
     );
     assert_ordered(
-        &compact_body,
+        &fresh_body,
         "tmp_file.sync_all()",
         "std::fs::rename(",
-        "block_journal::write_compacted_journal",
+        "block_journal::write_fresh_ring_file",
         spec,
     );
     assert_ordered(
-        &compact_body,
+        &fresh_body,
         "std::fs::rename(",
         "sync_parent_dir(",
-        "block_journal::write_compacted_journal",
+        "block_journal::write_fresh_ring_file",
         spec,
     );
 
-    // 2b. prune_through MUST verify lineage BEFORE calling write_compacted_journal.
+    // 2b. prune_through MUST verify lineage BEFORE flipping the alternating superblock + sync_data().
     let prune_body = extract_fn_body(&bj_src, "pub fn prune_through(", "src/block_journal.rs");
     assert_ordered(
         &prune_body,
         "verify_lineage_inner(&st, durable)",
-        "write_compacted_journal(",
+        "write_superblock_slot(&st.file",
+        "BlockJournal::prune_through",
+        spec,
+    );
+    assert_ordered(
+        &prune_body,
+        "write_superblock_slot(&st.file",
+        "st.file.sync_data()",
         "BlockJournal::prune_through",
         spec,
     );
@@ -2234,11 +2252,18 @@ fn protocol_anchor_block_journal_lock_taint_and_prune_ordering() {
         spec,
     );
 
-    // 4b. append_block_inner & record_rollback MUST taint fail-closed on sync_data() failure.
+    // 4b. append_block_inner & record_rollback MUST guard ring space BEFORE writing and taint fail-closed on sync_data() failure.
     let append_body = extract_fn_body(&bj_src, "fn append_block_inner(", "src/block_journal.rs");
     assert_ordered(
         &append_body,
-        "write_header_and_payload(&mut st.file",
+        "self.ensure_ring_space(&mut st, rec_len)?",
+        "write_aligned_record_at(&st.file",
+        "BlockJournal::append_block_inner",
+        spec,
+    );
+    assert_ordered(
+        &append_body,
+        "write_aligned_record_at(&st.file",
         "st.file.sync_data()",
         "BlockJournal::append_block_inner",
         spec,

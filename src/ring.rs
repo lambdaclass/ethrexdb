@@ -1471,6 +1471,13 @@ pub struct ReorgRing {
     published: ArcSwap<Published>,
     max_window: usize,
     overlay_budget_bytes: usize,
+    checkpoint_batch_blocks: usize,
+    checkpoint_max_dirty_bytes: usize,
+    checkpoint_max_interval_ns: u64,
+    created_at: std::time::Instant,
+    /// Elapsed nanoseconds since `created_at` (`+ 1`, `0` = none) when the oldest unsealed block
+    /// beyond `max_window` first became eligible for sealing. Accessed only under `pub_lock`.
+    batch_started_ns: std::sync::atomic::AtomicU64,
     next_incarnation: std::sync::atomic::AtomicU64,
 }
 
@@ -1498,8 +1505,29 @@ impl ReorgRing {
             published: ArcSwap::from_pointee(initial),
             max_window,
             overlay_budget_bytes,
+            checkpoint_batch_blocks: 1,
+            checkpoint_max_dirty_bytes: 0,
+            checkpoint_max_interval_ns: 0,
+            created_at: std::time::Instant::now(),
+            batch_started_ns: std::sync::atomic::AtomicU64::new(0),
             next_incarnation: std::sync::atomic::AtomicU64::new(1),
         }
+    }
+
+    /// Configure explicit CoW checkpoint batching/pacing triggers (`batch_blocks == 1` with no
+    /// byte/time overrides preserves exact L1 single-block sealing with zero extra overhead).
+    pub(crate) fn with_checkpoint_pacing(
+        mut self,
+        batch_blocks: usize,
+        max_dirty_bytes: Option<usize>,
+        max_interval_ms: Option<u64>,
+    ) -> Self {
+        self.checkpoint_batch_blocks = batch_blocks.max(1);
+        self.checkpoint_max_dirty_bytes = max_dirty_bytes.unwrap_or(0);
+        self.checkpoint_max_interval_ns = max_interval_ms
+            .map(|ms| ms.saturating_mul(1_000_000))
+            .unwrap_or(0);
+        self
     }
 
     #[inline]
@@ -1600,9 +1628,46 @@ impl ReorgRing {
         if new_tip > self.max_window {
             let need_seal = new_tip - self.max_window;
             if need_seal > new_floor {
-                new_floor = need_seal;
+                let unsealed_eligible = need_seal - new_floor;
+                let mut should_seal = unsealed_eligible >= self.checkpoint_batch_blocks;
+                if !should_seal && self.checkpoint_max_dirty_bytes > 0 {
+                    let unsealed_eligible_bytes: usize = next_vec[new_floor..need_seal]
+                        .iter()
+                        .map(|o| o.approx_bytes)
+                        .sum();
+                    should_seal = unsealed_eligible_bytes >= self.checkpoint_max_dirty_bytes;
+                }
+                if !should_seal && self.overlay_budget_bytes > 0 {
+                    // High-water safety valve: flush before hitting `overlay_budget_bytes` so
+                    // async backpressure has sealed blocks to drain instead of rejecting commits.
+                    should_seal = projected_bytes >= self.overlay_budget_bytes / 2;
+                }
+                if !should_seal && self.checkpoint_max_interval_ns > 0 {
+                    let now_ns = self
+                        .created_at
+                        .elapsed()
+                        .as_nanos()
+                        .min((u64::MAX - 1) as u128) as u64
+                        + 1;
+                    let started = self
+                        .batch_started_ns
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    if started == 0 {
+                        self.batch_started_ns
+                            .store(now_ns, std::sync::atomic::Ordering::Relaxed);
+                    } else if now_ns.saturating_sub(started) >= self.checkpoint_max_interval_ns {
+                        should_seal = true;
+                    }
+                }
+                if should_seal {
+                    new_floor = need_seal;
+                    self.batch_started_ns
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                }
             }
-            overflow_seal_hash = Some(next_vec[new_floor - 1].block.hash);
+            if new_floor > 0 {
+                overflow_seal_hash = Some(next_vec[new_floor - 1].block.hash);
+            }
         }
 
         let next = Published {
@@ -1700,8 +1765,29 @@ impl ReorgRing {
             overlay_incarnations: cur.overlay_incarnations.clone(),
         };
         let head = next.head_block();
+        if new_tip.saturating_sub(self.max_window) <= cur.rollback_floor {
+            self.batch_started_ns
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         self.published.store(Arc::new(next));
         Ok(head)
+    }
+
+    /// Force-seal all unsealed overlays beyond `max_window` (e.g. under `overlay_budget_bytes`
+    /// pressure when checkpoint pacing deferred sealing). Caller holds `pub_lock`.
+    pub(crate) fn seal_eligible_overflow(&self) -> Option<H256> {
+        let cur = self.published.load_full();
+        if cur.tip <= self.max_window {
+            return None;
+        }
+        let need_seal = cur.tip - self.max_window;
+        if need_seal <= cur.rollback_floor {
+            return (cur.rollback_floor > 0)
+                .then(|| cur.overlays[cur.rollback_floor - 1].block.hash);
+        }
+        let target = cur.overlays[need_seal - 1].block.hash;
+        let _ = self.seal_only_through(target);
+        Some(target)
     }
 
     /// Advance `rollback_floor` through `block_hash` without cloning the overlay slice.
@@ -1734,6 +1820,10 @@ impl ReorgRing {
                 disk_incarnation: cur.disk_incarnation,
                 overlay_incarnations: cur.overlay_incarnations.clone(),
             };
+            if cur.tip.saturating_sub(self.max_window) <= new_floor {
+                self.batch_started_ns
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+            }
             self.published.store(Arc::new(next));
         }
 
@@ -1845,6 +1935,10 @@ impl ReorgRing {
             disk_incarnation: next_disk_incarnation,
             overlay_incarnations: Arc::from(remaining_incarnations.into_boxed_slice()),
         };
+        if remaining_tip.saturating_sub(self.max_window) <= remaining_floor {
+            self.batch_started_ns
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         self.published.store(Arc::new(next));
         has_lidx
     }
@@ -3372,5 +3466,91 @@ mod prefix_index_tests {
         );
         assert_eq!(idx256.storage_owner_slot_mask(acct, s_a), Some(expected_b3));
         assert_eq!(idx256.storage_owner_slot_mask(acct, s_b), None);
+    }
+
+    #[test]
+    fn checkpoint_pacing_batches_by_blocks_dirty_bytes_and_interval() {
+        use crate::EMPTY_TRIE_HASH;
+        let disk0 = Arc::new(DiskVersion {
+            generation: 1,
+            block: BlockId {
+                number: 0,
+                hash: H256::ZERO,
+                state_root: EMPTY_TRIE_HASH,
+            },
+            physical_root: PageRef::new(2, 1),
+            merkle_root: PageRef::NULL,
+            free_list_head: PageRef::NULL,
+            next_id: 3,
+        });
+
+        let make_ov = |n: u64, approx_bytes: usize| -> Arc<CommitOverlay> {
+            let mut h = [0u8; 32];
+            h[0..8].copy_from_slice(&n.to_le_bytes());
+            let mut p = [0u8; 32];
+            p[0..8].copy_from_slice(&n.saturating_sub(1).to_le_bytes());
+            let mut ov = empty_overlay();
+            ov.block = BlockId {
+                number: n,
+                hash: H256::from_bytes(h),
+                state_root: H256::from_bytes(h),
+            };
+            ov.parent = if n == 1 {
+                disk0.block
+            } else {
+                BlockId {
+                    number: n - 1,
+                    hash: H256::from_bytes(p),
+                    state_root: H256::from_bytes(p),
+                }
+            };
+            ov.approx_bytes = approx_bytes;
+            Arc::new(ov)
+        };
+
+        // 1. Block-count batching (`max_window = 2`, `batch_blocks = 4`):
+        //    blocks 1..=5 stay unsealed (`rollback_floor == 0`), block 6 reaches 4 eligible blocks
+        //    and seals overlays[..4] in one batch while preserving `max_window = 2` unsealed!
+        let ring = ReorgRing::new(Arc::clone(&disk0), 2, 0).with_checkpoint_pacing(4, None, None);
+        for n in 1..=5u64 {
+            let (_, seal) = ring.append_overlay(make_ov(n, 1024), None).unwrap();
+            assert!(seal.is_none(), "block {n} must stay unsealed before batch=4");
+            assert_eq!(ring.load().rollback_floor, 0);
+        }
+        let (_, seal6) = ring.append_overlay(make_ov(6, 1024), None).unwrap();
+        assert!(seal6.is_some(), "block 6 must seal batch of 4");
+        assert_eq!(ring.load().rollback_floor, 4);
+        assert_eq!(ring.load().tip - ring.load().rollback_floor, 2);
+
+        // 2. Dirty-byte threshold triggers early seal before `batch_blocks` is reached:
+        let ring_bytes =
+            ReorgRing::new(Arc::clone(&disk0), 2, 0).with_checkpoint_pacing(32, Some(4096), None);
+        for n in 1..=3u64 {
+            let (_, seal) = ring_bytes.append_overlay(make_ov(n, 2048), None).unwrap();
+            assert!(seal.is_none(), "block {n} below 4096 dirty eligible bytes");
+        }
+        // Block 4 makes eligible prefix = overlays[0..2] = 4096 bytes -> triggers early seal!
+        let (_, seal4) = ring_bytes.append_overlay(make_ov(4, 2048), None).unwrap();
+        assert!(seal4.is_some());
+        assert_eq!(ring_bytes.load().rollback_floor, 2);
+
+        // 3. Max-interval threshold triggers early seal once wall-clock interval elapses:
+        let ring_time =
+            ReorgRing::new(Arc::clone(&disk0), 2, 0).with_checkpoint_pacing(32, None, Some(15));
+        for n in 1..=3u64 {
+            let (_, seal) = ring_time.append_overlay(make_ov(n, 128), None).unwrap();
+            assert!(seal.is_none());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let (_, seal4) = ring_time.append_overlay(make_ov(4, 128), None).unwrap();
+        assert!(seal4.is_some());
+        assert_eq!(ring_time.load().rollback_floor, 2);
+
+        // 4. L1 default (`batch = 1`) seals on every single block past `max_window`:
+        let ring_l1 = ReorgRing::new(Arc::clone(&disk0), 2, 0);
+        assert!(ring_l1.append_overlay(make_ov(1, 128), None).unwrap().1.is_none());
+        assert!(ring_l1.append_overlay(make_ov(2, 128), None).unwrap().1.is_none());
+        assert!(ring_l1.append_overlay(make_ov(3, 128), None).unwrap().1.is_some());
+        assert_eq!(ring_l1.load().rollback_floor, 1);
     }
 }

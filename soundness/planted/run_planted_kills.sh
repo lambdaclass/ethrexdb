@@ -365,15 +365,15 @@ run_tlc_expect_kill \
     "$M5J_DIR/BlockJournalCrashAndReorg.cfg" \
     "Invariant (PreconfirmedBlocksNeverLost|DurableJournalOverlapExact) is violated"
 
-# Mutation 5K: Stage `.journal.tmp` prune target past `Len(dbDurable)`!
+# Mutation 5K: Stage alternating superblock prune target past `Len(dbDurable)`!
 M5K_DIR="$TMP_DIR/m5k"
 mkdir -p "$M5K_DIR"
 cp specs/BlockJournalCrashAndReorg.cfg "$M5K_DIR/BlockJournalCrashAndReorg.cfg"
 python3 - <<'PY' specs/BlockJournalCrashAndReorg.tla "$M5K_DIR/BlockJournalCrashAndReorg.tla"
 import sys
 src = open(sys.argv[1]).read()
-old = "    /\\ tmpPruneBase' = Len(dbDurable)"
-new = "    /\\ tmpPruneBase' = Len(dbDurable) + 1"
+old = "    /\\ pendingSbBase' = Len(dbDurable)"
+new = "    /\\ pendingSbBase' = Len(dbDurable) + 1"
 assert old in src, "mutation target 5K not found"
 open(sys.argv[2], "w").write(src.replace(old, new, 1))
 PY
@@ -422,8 +422,30 @@ run_tlc_expect_kill \
     "$M5M_DIR/BlockJournalCrashAndReorg.cfg" \
     "Invariant VisibleStateMatchesAckChain is violated"
 
+# Mutation 5N: Drop guard-page check in `RingHasSpace`, allowing circular wrap to collide with
+# live entries at `headSlot`!
+M5N_DIR="$TMP_DIR/m5n"
+mkdir -p "$M5N_DIR"
+cp specs/BlockJournalCrashAndReorg.cfg "$M5N_DIR/BlockJournalCrashAndReorg.cfg"
+python3 - <<'PY' specs/BlockJournalCrashAndReorg.tla "$M5N_DIR/BlockJournalCrashAndReorg.tla"
+import sys
+src = open(sys.argv[1]).read()
+old = """RingHasSpace ==
+    IF ~ringWrapped
+    THEN (writeSlot + 1 < RingSlots) \\/ (headSlot > 0)
+    ELSE (writeSlot + 1 < headSlot)"""
+new = "RingHasSpace == TRUE"
+assert old in src, "mutation target 5N not found"
+open(sys.argv[2], "w").write(src.replace(old, new, 1))
+PY
+run_tlc_expect_kill \
+    "5N_bj_ring_overwrites_live_slot" \
+    "$M5N_DIR/BlockJournalCrashAndReorg.tla" \
+    "$M5N_DIR/BlockJournalCrashAndReorg.cfg" \
+    "Invariant RingNeverOverwritesLiveEntries is violated"
+
 if [[ "$MODE" == "tlc-only" ]]; then
-    echo "ALL TLC PLANTED-BUG MUTATION GATES KILLED (Clean Baselines + 13/13 TLC Mutants 5A-5M = 100% KILL RATE)!"
+    echo "ALL TLC PLANTED-BUG MUTATION GATES KILLED (Clean Baselines + 14/14 TLC Mutants 5A-5N = 100% KILL RATE)!"
 else
-    echo "ALL PLANTED-BUG MUTATION GATES KILLED (5/5 Rust Suites + Clean Baselines + 13/13 TLC Mutants 5A-5M = 100% KILL RATE)!"
+    echo "ALL PLANTED-BUG MUTATION GATES KILLED (5/5 Rust Suites + Clean Baselines + 14/14 TLC Mutants 5A-5N = 100% KILL RATE)!"
 fi

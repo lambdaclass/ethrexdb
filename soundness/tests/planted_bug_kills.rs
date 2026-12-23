@@ -4127,6 +4127,7 @@ fn planted_bug_5_block_journal_protocol_spec_and_runtime_kills() {
         "VisibleStateMatchesAckChain",
         "PruneNeverDropsUncheckpointedBlocks",
         "MidFileBitRotFailsClosed",
+        "RingNeverOverwritesLiveEntries",
     ];
     let expected_actions = [
         "BeginCommitL2",
@@ -4137,9 +4138,11 @@ fn planted_bug_5_block_journal_protocol_spec_and_runtime_kills() {
         "FinishRollbackL2",
         "AbortRollbackL2SyncFault",
         "AsyncCheckpoint",
-        "StagePruneTmp",
-        "AtomicRenamePrune",
-        "FailPostRenameDirSync",
+        "StagePruneSuperblock",
+        "SyncPruneSuperblock",
+        "FailPruneSuperblockSync",
+        "GrowRing",
+        "FailGrowPostRenameDirSync",
         "InjectMidFileBitRot",
         "PowerCut",
         "Attach",
@@ -4186,7 +4189,7 @@ fn planted_bug_5_block_journal_protocol_spec_and_runtime_kills() {
         "PLANTED BUG 6B SURVIVED: deleted UnsafeCheckpointLag guard in attach_block_journal!"
     );
 
-    // Gate 6C: Remove `check_lineage(base_number, base_hash, &entries, block)` before `write_compacted_journal(`.
+    // Gate 6C: Remove `check_lineage(base_number, base_hash, &entries, block)` before `redirty_circular_arc(`.
     let mut mut_6c = bj_src.clone();
     let pos_6c = mut_6c.find("fn open_writable_inner(").unwrap();
     let target_6c = "check_lineage(base_number, base_hash, &entries, block)";
@@ -4194,12 +4197,12 @@ fn planted_bug_5_block_journal_protocol_spec_and_runtime_kills() {
     mut_6c.replace_range(pos_6c + rel_6c..pos_6c + rel_6c + target_6c.len(), "Ok(())");
     assert!(
         check_block_journal_protocol_anchors(&mut_6c, &adapter_src).is_err(),
-        "PLANTED BUG 6C SURVIVED: bypassed check_lineage before atomic rewrite!"
+        "PLANTED BUG 6C SURVIVED: bypassed check_lineage before reopen durability sync!"
     );
 
-    // Gate 6D: Delete `tmp_file.sync_all()` before `rename` in `write_compacted_journal`.
+    // Gate 6D: Delete `tmp_file.sync_all()` before `rename` in `write_fresh_ring_file`.
     let mut mut_6d = bj_src.clone();
-    let pos_6d = mut_6d.find("fn write_compacted_journal(").unwrap();
+    let pos_6d = mut_6d.find("fn write_fresh_ring_file(").unwrap();
     let rel_6d = mut_6d[pos_6d..].find("tmp_file.sync_all()").unwrap();
     mut_6d.replace_range(
         pos_6d + rel_6d..pos_6d + rel_6d + "tmp_file.sync_all()".len(),
@@ -4208,6 +4211,17 @@ fn planted_bug_5_block_journal_protocol_spec_and_runtime_kills() {
     assert!(
         check_block_journal_protocol_anchors(&mut_6d, &adapter_src).is_err(),
         "PLANTED BUG 6D SURVIVED: deleted tmp_file.sync_all() before rename!"
+    );
+
+    // Gate 6D2: Remove `self.ensure_ring_space(&mut st, rec_len)?` before `write_aligned_record_at` in `append_block_inner`.
+    let mut mut_6d2 = bj_src.clone();
+    let pos_6d2 = mut_6d2.find("fn append_block_inner(").unwrap();
+    let target_6d2 = "self.ensure_ring_space(&mut st, rec_len)?;";
+    let rel_6d2 = mut_6d2[pos_6d2..].find(target_6d2).unwrap();
+    mut_6d2.replace_range(pos_6d2 + rel_6d2..pos_6d2 + rel_6d2 + target_6d2.len(), "// space guard removed");
+    assert!(
+        check_block_journal_protocol_anchors(&mut_6d2, &adapter_src).is_err(),
+        "PLANTED BUG 6D2 SURVIVED: deleted ensure_ring_space guard before record write!"
     );
 
     // Gate 6E: Delete post-`sync_data()` tainting inside `append_block_inner`.

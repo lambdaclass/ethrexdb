@@ -36,11 +36,13 @@ A soundness suite that passes on a healthy codebase is necessary, **not sufficie
 | 5G | Real Java TLC (`M58BaseDeltaReorg.tla`, after clean baseline PASS) | Flip retained sealed block's fork during `ReorgRollback(d)` when rolling back to `rollbackFloor > 0` | TLC exits non-zero (`Action property SealedPrefixImmutable is violated`) | KILLED |
 | 5H | Real Java TLC (`M58BaseDeltaReorg.tla`, after clean baseline PASS) | Zero `rollbackFloor'` during `AsyncCkptComplete` instead of `rollbackFloor - k` | TLC exits non-zero (`Action property DurablePromotionExact is violated`) | KILLED |
 | 5I | Real Java TLC (`M58BaseDeltaReorg.tla`, after clean baseline PASS) | Flip newly sealed block's fork during `ExplicitSeal(s)` at ring tip (`s = Len(ring)`) | TLC exits non-zero (`Action property SealedPrefixImmutable is violated`) | KILLED |
+| 5J–5N | Real Java TLC (`BlockJournalCrashAndReorg.tla`, after clean baseline PASS) | Checkpoint un-journaled tip (`5J`), stage superblock prune past `dbDurable` (`5K`), `Attach` ignoring mid-ring bit-rot (`5L`), `ReplayOne` corrupting fork (`5M`), drop `RingHasSpace` guard allowing circular wrap to collide with live slots (`5N`) | TLC exits non-zero (`PreconfirmedBlocksNeverLost` / `PruneNeverDropsUncheckpointedBlocks` / `VisibleStateMatchesAckChain` / `RingNeverOverwritesLiveEntries`) | KILLED |
+| 6A–6L | Shared `drift_guard_core::check_block_journal_protocol_anchors` + `BlockJournal` runtime | Bypass `verify_lineage`, `UnsafeCheckpointLag`, `check_lineage`, `tmp_file.sync_all`, `ensure_ring_space`, post-`sync_data` taint, `l2_op_lock`, or weaken TLA+ invariants/actions | Returns `Err` | KILLED |
 
 ## Running
 
 ```bash
 ./soundness/planted/run_planted_kills.sh             # Full Rust + Java TLC kills
 ./soundness/planted/run_planted_kills.sh --rust-only # Enforced-count Rust planted suite (run in Rust CI job!)
-./soundness/planted/run_planted_kills.sh --tlc-only  # Clean TLC baselines + 5A–5M (run in TLC CI job!)
+./soundness/planted/run_planted_kills.sh --tlc-only  # Clean TLC baselines + 5A–5N (run in TLC CI job!)
 ```

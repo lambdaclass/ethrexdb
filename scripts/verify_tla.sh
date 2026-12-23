@@ -64,7 +64,7 @@ expected_tlc_counts() {
         StorageFilterAndWipeCoherence) echo "318833 93752" ;;
         CodeSlabCrashRecovery)         echo "1973 306" ;;
         LeafDirAndHotBucketCoherence)  echo "2620226 376546" ;;
-        BlockJournalCrashAndReorg)     echo "5571 1465" ;;
+        BlockJournalCrashAndReorg)     echo "32179 8461" ;;
         M58BaseDeltaReorg)             echo "8138326 1576341" ;;
         M58BaseDeltaReorgAutoSeal)     echo "5094150 1072325" ;;
         M58BaseDeltaReorgRetireCap)    echo "7048358 1366229" ;;

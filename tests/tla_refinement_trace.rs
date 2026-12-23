@@ -63,9 +63,11 @@ const TLA_NEXT_ACTION_REGISTRY: &[(&str, &[&str])] = &[
             "FinishRollbackL2",
             "AbortRollbackL2SyncFault",
             "AsyncCheckpoint",
-            "StagePruneTmp",
-            "AtomicRenamePrune",
-            "FailPostRenameDirSync",
+            "StagePruneSuperblock",
+            "SyncPruneSuperblock",
+            "FailPruneSuperblockSync",
+            "GrowRing",
+            "FailGrowPostRenameDirSync",
             "InjectMidFileBitRot",
             "PowerCut",
             "Attach",
@@ -2334,9 +2336,10 @@ fn refinement_trace_leaf_dir_and_hot_bucket_coherence_matches_tla_spec() {
 #[test]
 fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec() {
     use ethrexdb::{
-        BlockJournal, DbError, EthrexAccountUpdate, EthrexStateStore, JOURNAL_HEADER_LEN,
+        BlockJournal, DbError, EthrexAccountUpdate, EthrexStateStore, JOURNAL_ALIGN,
         JournalError, JournalIdentity, PosixFileStore, default_journal_path,
     };
+    use std::os::unix::fs::FileExt;
 
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("tla_refine_l2.dat");
@@ -2477,16 +2480,20 @@ fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec() {
     // Action: PowerCut(injectTear = TRUE) + Attach + ReplayOne
     let crash_db = dir.path().join("crash_snap").join("tla_refine_l2.dat");
     let crash_j = default_journal_path(&crash_db);
+    let crash_write_off = BlockJournal::open_read_only(&crash_j, identity)
+        .unwrap()
+        .stats()
+        .write_offset;
     {
-        let mut f = OpenOptions::new().append(true).open(&crash_j).unwrap();
-        f.write_all(&[0xEEu8; 37]).unwrap();
+        let f = OpenOptions::new().read(true).write(true).open(&crash_j).unwrap();
+        f.write_all_at(&[0xEEu8; 37], crash_write_off).unwrap();
         f.sync_all().unwrap();
     }
     let rec_s = Arc::new(PosixFileStore::open(&crash_db).unwrap());
     let rec_db = Arc::new(Database::open(rec_s, cfg).unwrap());
     let rec_store = EthrexStateStore::new(rec_db);
     let rec_stats = rec_store.attach_existing_block_journal(&crash_j).unwrap();
-    assert_eq!(rec_stats.truncated_tail_bytes, 37);
+    assert_eq!(rec_stats.truncated_tail_bytes, JOURNAL_ALIGN as u64);
     assert_eq!(rec_store.database().durable_head().block.number, 3);
 
     // Phase 2: ReplayOne (only block 4' > durable 3)
@@ -2505,14 +2512,15 @@ fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec() {
     assert_refinement(&rec_store, &ack_chain, "post_attach_and_replay_one");
 
     // Action: InjectMidFileBitRot -> MidFileBitRotFailsClosed (refuses to open or truncate!)
+    let rec_head_off = rec_store.block_journal_stats().unwrap().head_offset as usize;
     rec_store.detach_block_journal().unwrap();
     rec_store.shutdown().unwrap();
     drop(rec_store);
 
     let mut raw = std::fs::read(&crash_j).unwrap();
     let orig_len = raw.len();
-    // Flip 1 bit inside record #1's payload (112 B file header + 128 B record header + 4 B).
-    raw[JOURNAL_HEADER_LEN + 128 + 4] ^= 0x01;
+    // Flip 1 bit inside the first active record's payload (`head_offset + 152 B header + 4 B`).
+    raw[rec_head_off + 152 + 4] ^= 0x01;
     std::fs::write(&crash_j, &raw).unwrap();
     let err = BlockJournal::open_or_create(&crash_j, identity)
         .err()

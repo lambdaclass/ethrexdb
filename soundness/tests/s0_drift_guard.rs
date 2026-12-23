@@ -574,8 +574,8 @@ fn s0_all_specs_nontrivial_invariants_lock() {
         "expected exactly 11 TLC .cfg files across 9 specs"
     );
     assert_eq!(
-        total_invs, 43,
-        "expected exactly 43 non-trivial safety invariant entries across 11 .cfg files"
+        total_invs, 44,
+        "expected exactly 44 non-trivial safety invariant entries across 11 .cfg files"
     );
 
     // Exact layout-preserving locks for ALL 32 invariants & temporal properties across ALL 8
@@ -644,7 +644,7 @@ fn s0_all_specs_nontrivial_invariants_lock() {
                     "PruneNeverDropsUncheckpointedBlocks",
                     r#"
     /\ journalBase <= Len(dbDurable)
-    /\ (tmpPruneBase >= 0 => (tmpPruneBase > journalBase /\ tmpPruneBase <= Len(dbDurable)))
+    /\ (pendingSbBase >= 0 => (pendingSbBase > journalBase /\ pendingSbBase <= Len(dbDurable)))
 "#,
                 ),
                 (
@@ -654,6 +654,23 @@ fn s0_all_specs_nontrivial_invariants_lock() {
         /\ crashed
         /\ corruptIdx < Len(journalEntries)
         /\ journalBase + Len(journalEntries) = Len(ackChain) + (IF ambiguousCommit > 0 THEN 1 ELSE 0)
+"#,
+                ),
+                (
+                    "RingNeverOverwritesLiveEntries",
+                    r#"
+    /\ headSlot \in 0..(RingSlots - 1)
+    /\ writeSlot \in 0..(RingSlots - 1)
+    /\ (~ringWrapped => headSlot <= writeSlot)
+    /\ (ringWrapped => writeSlot < headSlot)
+    /\ Len(entrySlots) = Len(journalEntries)
+    /\ (\A i \in 1..Len(entrySlots) :
+          /\ entrySlots[i] \in 0..(RingSlots - 1)
+          /\ IF ~ringWrapped
+             THEN entrySlots[i] >= headSlot /\ entrySlots[i] < writeSlot
+             ELSE (entrySlots[i] >= headSlot \/ entrySlots[i] < writeSlot))
+    /\ (\A i, j \in 1..Len(entrySlots) :
+          i < j => entrySlots[i] # entrySlots[j])
 "#,
                 ),
             ],
@@ -1158,8 +1175,8 @@ fn s0_workspace_lockfile_and_roadmap_sync_guard() {
         "1,072,325",
         "7,048,358",
         "1,366,229",
-        "23,280,123",
-        "4,496,993",
+        "23,306,731",
+        "4,503,989",
     ] {
         assert!(
             soundness_readme.contains(token),
@@ -1174,8 +1191,8 @@ fn s0_workspace_lockfile_and_roadmap_sync_guard() {
         "S3",
         "S4",
         "S5",
-        "23,280,123",
-        "4,496,993",
+        "23,306,731",
+        "4,503,989",
     ] {
         assert!(
             soundness_roadmap.contains(token) && docs_roadmap.contains(token),

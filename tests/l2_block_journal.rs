@@ -6,6 +6,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -14,9 +15,10 @@ use std::time::Duration;
 use ethrexdb::{
     AccountHash, AccountState, At, BlockId, BlockJournal, Config, Database, DbError,
     EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, EthrexAccountUpdate, EthrexStateStore, FlatBlockUpdate,
-    H256, JOURNAL_HEADER_LEN, JournalError, JournalIdentity, MAX_JOURNAL_PAYLOAD_LEN,
-    PosixFileStore, SlotHash, U256, build_flat_block_update_from_account_updates,
-    default_journal_path, hash_address, hash_slot, keccak256,
+    H256, JOURNAL_ALIGN, JOURNAL_HEADER_LEN, JournalError, JournalIdentity,
+    MAX_JOURNAL_PAYLOAD_LEN, MIN_JOURNAL_RING_CAPACITY, PosixFileStore, SUPERBLOCK_LEN, SlotHash,
+    U256, build_flat_block_update_from_account_updates, default_journal_path, hash_address,
+    hash_slot, keccak256,
 };
 use tempfile::tempdir;
 
@@ -334,9 +336,17 @@ fn l2_torn_tail_truncation_recovers_every_synced_block() {
     };
 
     let clean_len = std::fs::metadata(&journal_path).unwrap().len();
+    let write_off = BlockJournal::open_read_only(&journal_path, identity)
+        .unwrap()
+        .stats()
+        .write_offset;
+    assert_eq!(
+        write_off,
+        JOURNAL_HEADER_LEN as u64 + 5 * JOURNAL_ALIGN as u64
+    );
 
-    // Test multiple torn-tail shapes: short header (17 B), full corrupt header (120 B),
-    // and valid header + truncated payload + bit-flipped byte.
+    // Test multiple torn-tail shapes written in-place at `write_offset` inside the pre-zeroed
+    // 4 KiB-aligned ring: short header (17 B) and full corrupt header (145 B).
     let junk_cases: &[&[u8]] = &[
         &[
             0x4a, 0x52, 0x45, 0x43, 0x01, 0, 0, 0, 99, 0, 0, 0, 0, 0, 0, 0, 0xAA,
@@ -346,34 +356,32 @@ fn l2_torn_tail_truncation_recovers_every_synced_block() {
 
     for junk in junk_cases {
         {
-            let mut f = OpenOptions::new().append(true).open(&journal_path).unwrap();
-            f.write_all(junk).unwrap();
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&journal_path)
+                .unwrap();
+            f.write_all_at(junk, write_off).unwrap();
             f.sync_all().unwrap();
         }
-        assert_eq!(
-            std::fs::metadata(&journal_path).unwrap().len(),
-            clean_len + junk.len() as u64
-        );
+        assert_eq!(std::fs::metadata(&journal_path).unwrap().len(), clean_len);
 
         // Read-only open must tolerate the torn tail WITHOUT modifying disk!
         {
             let ro = BlockJournal::open_read_only(&journal_path, identity).unwrap();
             assert_eq!(ro.entries().len(), 5);
-            assert_eq!(ro.stats().truncated_tail_bytes, junk.len() as u64);
-            assert_eq!(
-                std::fs::metadata(&journal_path).unwrap().len(),
-                clean_len + junk.len() as u64
-            );
+            assert_eq!(ro.stats().truncated_tail_bytes, JOURNAL_ALIGN as u64);
+            assert_eq!(std::fs::metadata(&journal_path).unwrap().len(), clean_len);
         }
 
-        // Writable open must truncate the torn tail cleanly back to `clean_len`.
+        // Writable open must zero the torn tail page in place cleanly.
         {
             let rw = BlockJournal::open_or_create(&journal_path, identity).unwrap();
             assert_eq!(rw.entries().len(), 5);
             assert_eq!(rw.head(), Some(last_head));
-            assert_eq!(rw.stats().truncated_tail_bytes, junk.len() as u64);
+            assert_eq!(rw.stats().truncated_tail_bytes, JOURNAL_ALIGN as u64);
             assert_eq!(std::fs::metadata(&journal_path).unwrap().len(), clean_len);
-            let scrub = rw.scrub().expect("scrub after truncation");
+            let scrub = rw.scrub().expect("scrub after torn-page cleanup");
             assert_eq!(scrub.active_entries, 5);
             assert_eq!(scrub.file_len, clean_len);
         }
@@ -506,6 +514,9 @@ fn l2_prune_compacts_file_and_retains_uncheckpointed_tail() {
     }
 
     let size_before = std::fs::metadata(&journal_path).unwrap().len();
+    let payload_before = store.block_journal_stats().unwrap().payload_bytes;
+    let head_off_before = store.block_journal_stats().unwrap().head_offset;
+    let ino_before = std::fs::symlink_metadata(&journal_path).unwrap().ino();
     // Checkpoint #1 strictly through block 6 (slot 1 = 6, slot 0 = 0).
     let durable = store.checkpoint_through(blocks[6].hash).unwrap();
     assert_eq!(durable.block, blocks[6]);
@@ -518,17 +529,31 @@ fn l2_prune_compacts_file_and_retains_uncheckpointed_tail() {
     assert_eq!(durable7.block, blocks[7]);
     assert_eq!(store.database().durable_fallback_head(), blocks[6]);
 
-    // Prune journal through dual-slot fallback (block 6) -> retains blocks 7..=10.
+    // Prune journal through dual-slot fallback (block 6) in O(1) -> retains blocks 7..=10.
     let pruned = store.prune_block_journal().expect("prune journal");
     assert_eq!(pruned, 6);
 
     let size_after = std::fs::metadata(&journal_path).unwrap().len();
-    assert!(
-        size_after < size_before / 2,
-        "pruned journal ({size_after} B) should be less than half of pre-prune ({size_before} B)"
+    let ino_after = std::fs::symlink_metadata(&journal_path).unwrap().ino();
+    assert_eq!(
+        size_after, size_before,
+        "O(1) pre-zeroed ring prune keeps fixed file size"
+    );
+    assert_eq!(
+        ino_after, ino_before,
+        "O(1) ring prune updates alternating superblock in place without rename"
     );
 
     let stats = store.block_journal_stats().unwrap();
+    assert!(
+        stats.payload_bytes < payload_before / 2,
+        "pruned RAM payload bytes ({}) should be less than half of pre-prune ({payload_before})",
+        stats.payload_bytes
+    );
+    assert!(
+        stats.head_offset > head_off_before,
+        "O(1) ring prune must advance head_offset to reclaim pruned slots"
+    );
     assert_eq!(stats.base_block_number, 6);
     assert_eq!(stats.entries, 4);
     assert_eq!(stats.prunes, 1);
@@ -953,18 +978,18 @@ fn l2_mid_file_bit_rot_fails_closed_instead_of_truncating_synced_blocks() {
     }
 
     let original = std::fs::read(&base_jpath).unwrap();
-    // Header is JOURNAL_HEADER_LEN (112 B); record #1 is [112..256); record #2 is [256..400).
-    let rec2_off = JOURNAL_HEADER_LEN + 144usize;
+    // Header is JOURNAL_HEADER_LEN (8192 B); record #1 is [8192..12288); record #2 is [12288..16384).
+    let rec2_off = JOURNAL_HEADER_LEN + JOURNAL_ALIGN;
 
     // 1. Payload bit-flip in record #2 (CRC mismatch with records #3..#6 still valid after it).
     // 2. Magic bit-flip in record #2 (`JREC` corrupted).
     // 3. `payload_len` bit-flip in record #2 (looks oversized / truncated).
     // 4. Keyed header MAC bit-flip in record #2 (even with valid CRC32C).
     let corruption_offsets = [
-        ("payload bit-flip", rec2_off + 132),
+        ("payload bit-flip", rec2_off + 156),
         ("magic bit-flip", rec2_off),
-        ("payload_len bit-flip", rec2_off + 114),
-        ("header MAC bit-flip", rec2_off + 124),
+        ("payload_len bit-flip", rec2_off + 138),
+        ("header MAC bit-flip", rec2_off + 148),
     ];
 
     for (label, flip_pos) in corruption_offsets {
@@ -987,25 +1012,40 @@ fn l2_mid_file_bit_rot_fails_closed_instead_of_truncating_synced_blocks() {
             ),
             "expected CorruptRecord for {label}, got {err:?}"
         );
-        // File must NOT have been truncated on fail-closed open.
+        // File must NOT have been modified on fail-closed open.
         assert_eq!(
-            std::fs::metadata(&p).unwrap().len(),
-            original.len() as u64,
+            std::fs::read(&p).unwrap(),
+            mutated,
             "file must remain untouched after fail-closed {label}"
         );
     }
 
-    // By contrast, flipping a bit in the VERY LAST record (#6) at EOF is a genuine torn tail
+    // 5. Full 4 KiB sector-zeroing bit-rot of record #2 MUST ALSO fail closed!
+    {
+        let p = dir.path().join("bitrot_zeroed_rec2.journal");
+        let mut mutated = original.clone();
+        mutated[rec2_off..rec2_off + JOURNAL_ALIGN].fill(0);
+        std::fs::write(&p, &mutated).unwrap();
+        let err = BlockJournal::open_or_create(&p, id)
+            .err()
+            .expect("zeroed mid-ring record #2 followed by #3..#6 MUST fail closed");
+        assert!(matches!(
+            err,
+            DbError::BlockJournal(JournalError::CorruptRecord { .. })
+        ));
+    }
+
+    // By contrast, flipping a bit in the VERY LAST record (#6) is a genuine torn tail
     // and cleanly recovers blocks #1..#5!
     let eof_path = dir.path().join("bitrot_eof_last_rec.journal");
     let mut eof_mutated = original.clone();
-    let last_pos = eof_mutated.len() - 1;
-    eof_mutated[last_pos] ^= 0x01;
+    let rec6_off = JOURNAL_HEADER_LEN + 5 * JOURNAL_ALIGN;
+    eof_mutated[rec6_off + 156] ^= 0x01;
     std::fs::write(&eof_path, &eof_mutated).unwrap();
 
     let recovered = BlockJournal::open_or_create(&eof_path, id).unwrap();
     assert_eq!(recovered.entries().len(), 5);
-    assert_eq!(recovered.stats().truncated_tail_bytes, 144);
+    assert_eq!(recovered.stats().truncated_tail_bytes, JOURNAL_ALIGN as u64);
     assert_eq!(recovered.scrub().unwrap().active_entries, 5);
 }
 
@@ -1208,38 +1248,42 @@ fn l2_adversarial_calldata_jrec_in_torn_eof_does_not_dos_recovery() {
         }
     }
     let valid_len = std::fs::metadata(&jpath).unwrap().len();
+    let write_off = BlockJournal::open_read_only(&jpath, id)
+        .unwrap()
+        .stats()
+        .write_offset;
 
     // 2. Construct an attacker-crafted JREC record (without knowing the private db_uuid)
-    //    embedded inside a truncated EOF block #4 payload (simulating power loss mid-append
-    //    of a block containing adversarial L2 tx calldata).
-    let mut forged_rec = [0u8; 128];
+    //    embedded inside a truncated block #4 payload written at `write_offset` (including on a
+    //    4 KiB boundary!) simulating power loss mid-append of adversarial L2 tx calldata.
+    let mut forged_rec = [0u8; 152];
     forged_rec[0..4].copy_from_slice(b"JREC");
     forged_rec[4] = 1; // Block
-    forged_rec[8..16].copy_from_slice(&99u64.to_le_bytes());
-    let unkeyed_crc = crc32c::crc32c(&forged_rec[..116]);
-    forged_rec[116..120].copy_from_slice(&unkeyed_crc.to_le_bytes());
+    forged_rec[8..16].copy_from_slice(&1u64.to_le_bytes()); // epoch
+    forged_rec[16..24].copy_from_slice(&99u64.to_le_bytes()); // seq > 4
+    forged_rec[24..32].copy_from_slice(&98u64.to_le_bytes()); // forged synced_seq
+    let unkeyed_crc = crc32c::crc32c(&forged_rec[..140]);
+    forged_rec[140..144].copy_from_slice(&unkeyed_crc.to_le_bytes());
 
-    let mut torn_block4 = Vec::new();
-    torn_block4.extend_from_slice(b"JREC");
-    torn_block4.push(1);
-    torn_block4.extend_from_slice(&[0u8; 3]);
-    torn_block4.extend_from_slice(&4u64.to_le_bytes());
-    torn_block4.extend_from_slice(block_hash("adv", 4).as_bytes());
-    torn_block4.extend_from_slice(block_hash("adv", 3).as_bytes());
-    torn_block4.extend_from_slice(H256::ZERO.as_bytes());
-    torn_block4.extend_from_slice(&4096u32.to_le_bytes()); // declared 4096 B, truncated mid-write
-    torn_block4.extend_from_slice(&0u32.to_le_bytes());
-    torn_block4.extend_from_slice(&[0u8; 8]); // mac
-    torn_block4.extend_from_slice(&forged_rec); // attacker calldata containing unkeyed JREC!
+    let mut torn_block4 = vec![0u8; JOURNAL_ALIGN * 2];
+    torn_block4[0..4].copy_from_slice(b"JREC");
+    torn_block4[4] = 1;
+    torn_block4[8..16].copy_from_slice(&1u64.to_le_bytes());
+    torn_block4[16..24].copy_from_slice(&4u64.to_le_bytes());
+    torn_block4[24..32].copy_from_slice(&3u64.to_le_bytes());
+    torn_block4[32..40].copy_from_slice(&4u64.to_le_bytes());
+    torn_block4[136..140].copy_from_slice(&4096u32.to_le_bytes());
+    // Place forged JREC at the exact next 4 KiB slot boundary inside the torn payload!
+    torn_block4[JOURNAL_ALIGN..JOURNAL_ALIGN + 152].copy_from_slice(&forged_rec);
 
     {
-        let mut f = OpenOptions::new().append(true).open(&jpath).unwrap();
-        f.write_all(&torn_block4).unwrap();
+        let f = OpenOptions::new().read(true).write(true).open(&jpath).unwrap();
+        f.write_all_at(&torn_block4, write_off).unwrap();
         f.sync_all().unwrap();
     }
 
-    // 3. Reopen MUST recover cleanly (keyed CRC32C rejects the unkeyed forged JREC inside
-    //    calldata), truncating only the torn block #4 and preserving blocks 1..=3!
+    // 3. Reopen MUST recover cleanly (keyed 64-bit MAC rejects the forged JREC inside calldata),
+    //    discarding only the torn block #4 and preserving blocks 1..=3!
     let recovered = BlockJournal::open_or_create(&jpath, id).expect("no DoS from calldata JREC");
     assert_eq!(recovered.entries().len(), 3);
     assert_eq!(std::fs::metadata(&jpath).unwrap().len(), valid_len);
@@ -1361,20 +1405,27 @@ fn l2_adversarial_quadratic_jrec_flood_in_torn_payload_recovers_fast() {
         }
     }
     let valid_len = std::fs::metadata(&jpath).unwrap().len();
+    let write_off = BlockJournal::open_read_only(&jpath, id)
+        .unwrap()
+        .stats()
+        .write_offset;
 
-    // Build a 6 MiB torn tail stuffed with 5,000 fake JREC headers claiming 1 MiB payloads each.
+    // Build a 6 MiB torn tail stuffed with fake JREC headers on EVERY 4 KiB boundary claiming
+    // 1 MiB payloads each, written in place starting at `write_offset`.
     let mut flood = vec![0u8; 6 * 1024 * 1024];
-    for i in 0..5_000usize {
-        let off = i * 512;
+    for i in 0..(flood.len() / JOURNAL_ALIGN) {
+        let off = i * JOURNAL_ALIGN;
         flood[off..off + 4].copy_from_slice(b"JREC");
         flood[off + 4] = 1; // Block
         flood[off + 5..off + 8].copy_from_slice(&[0, 0, 0]);
-        flood[off + 8..off + 16].copy_from_slice(&((i + 10) as u64).to_le_bytes());
-        flood[off + 112..off + 116].copy_from_slice(&(1024u32 * 1024).to_le_bytes());
+        flood[off + 8..off + 16].copy_from_slice(&1u64.to_le_bytes());
+        flood[off + 16..off + 24].copy_from_slice(&((i + 10) as u64).to_le_bytes());
+        flood[off + 24..off + 32].copy_from_slice(&((i + 9) as u64).to_le_bytes());
+        flood[off + 136..off + 140].copy_from_slice(&(1024u32 * 1024).to_le_bytes());
     }
     {
-        let mut f = OpenOptions::new().append(true).open(&jpath).unwrap();
-        f.write_all(&flood).unwrap();
+        let f = OpenOptions::new().read(true).write(true).open(&jpath).unwrap();
+        f.write_all_at(&flood, write_off).unwrap();
         f.sync_all().unwrap();
     }
 
@@ -2063,7 +2114,11 @@ fn l2_zero_copy_bytes_commit_and_concurrent_pread_scrub() {
                 .scrub_block_journal()
                 .expect("concurrent pread scrub must succeed")
                 .expect("journal attached");
-            assert_eq!(rep.bytes_verified, rep.file_len);
+            assert_eq!(
+                rep.bytes_verified,
+                JOURNAL_HEADER_LEN as u64 + rep.records_verified * JOURNAL_ALIGN as u64
+            );
+            assert!(rep.bytes_verified <= rep.file_len);
             scrubs += 1;
             std::thread::yield_now();
         }
@@ -2091,7 +2146,11 @@ fn l2_zero_copy_bytes_commit_and_concurrent_pread_scrub() {
     let scrubs = scrubber.join().unwrap();
     assert!(scrubs > 0, "concurrent pread scrubber must have executed");
     let final_scrub = store.scrub_block_journal().unwrap().unwrap();
-    assert_eq!(final_scrub.bytes_verified, final_scrub.file_len);
+    assert_eq!(final_scrub.records_verified, 24);
+    assert_eq!(
+        final_scrub.bytes_verified,
+        JOURNAL_HEADER_LEN as u64 + 24 * JOURNAL_ALIGN as u64
+    );
     store.shutdown().unwrap();
 }
 
@@ -2363,7 +2422,7 @@ fn l2_writable_reopen_atomically_rewrites_and_compacts_inode() {
         genesis_hash: genesis.hash,
     };
 
-    let (ino_before, len_with_rollback) = {
+    let (ino_before, len_before, write_off_before) = {
         let j = BlockJournal::open_or_create(&jpath, id).unwrap();
         let b1 = BlockId {
             number: 1,
@@ -2373,23 +2432,30 @@ fn l2_writable_reopen_atomically_rewrites_and_compacts_inode() {
         j.append_block(b1, genesis.hash, b"blk1").unwrap();
         j.record_rollback(genesis).unwrap();
         let meta = std::fs::symlink_metadata(&jpath).unwrap();
-        (meta.ino(), meta.len())
+        (meta.ino(), meta.len(), j.stats().write_offset)
     };
-    assert!(len_with_rollback > JOURNAL_HEADER_LEN as u64);
+    assert_eq!(
+        write_off_before,
+        JOURNAL_HEADER_LEN as u64 + 2 * JOURNAL_ALIGN as u64
+    );
 
-    // Reopen writable: MUST replace inode and compact the 0-entry rollback marker down to header!
+    // Reopen writable: re-dirties active arc + advances alternating superblock + sync_all in
+    // place (preserving fixed pre-zeroed ring inode & size), recovering 0 active entries!
     let j2 = BlockJournal::open_existing(&jpath, id).unwrap();
     let meta_after = std::fs::symlink_metadata(&jpath).unwrap();
-    assert_ne!(
+    assert_eq!(
         meta_after.ino(),
         ino_before,
-        "writable reopen must atomically rewrite into a fresh synced inode"
+        "pre-zeroed ring reopen updates in place without rewriting 16 MiB"
     );
-    assert_eq!(meta_after.len(), JOURNAL_HEADER_LEN as u64);
+    assert_eq!(meta_after.len(), len_before);
     assert_eq!(j2.stats().prunes, 0);
     assert_eq!(j2.stats().recovered_entries, 0);
     assert_eq!(j2.stats().truncated_tail_bytes, 0);
     assert_eq!(j2.scrub().unwrap().active_entries, 0);
+    // O(1) prune reclaims the rolled-back ring slots back to `head_offset == write_offset`!
+    assert_eq!(j2.prune_through(genesis).unwrap(), 0);
+    assert_eq!(j2.stats().head_offset, j2.stats().write_offset);
 }
 
 #[test]
@@ -2573,8 +2639,9 @@ fn l2_failed_attach_preserves_existing_journal_forensically_and_never_rewrites_e
         id
     };
 
-    // Build a lagging journal containing block 1, a rollback marker, and a 29-byte torn tail.
-    {
+    // Build a lagging journal containing block 1, a rollback marker, and a 29-byte torn tail
+    // written in place at `write_offset`.
+    let write_off = {
         let j = BlockJournal::open_or_create_at_base(&jpath, identity, genesis).unwrap();
         let b1 = BlockId {
             number: 1,
@@ -2584,10 +2651,11 @@ fn l2_failed_attach_preserves_existing_journal_forensically_and_never_rewrites_e
         j.append_block(b1, genesis.hash, b"b1").unwrap();
         j.record_rollback(genesis).unwrap();
         j.append_block(b1, genesis.hash, b"b1-replayed").unwrap();
-    }
+        j.stats().write_offset
+    };
     {
-        let mut f = OpenOptions::new().append(true).open(&jpath).unwrap();
-        f.write_all(&[0xDEu8; 29]).unwrap();
+        let f = OpenOptions::new().read(true).write(true).open(&jpath).unwrap();
+        f.write_all_at(&[0xDEu8; 29], write_off).unwrap();
         f.sync_all().unwrap();
     }
     let orig_bytes = std::fs::read(&jpath).unwrap();
@@ -2893,4 +2961,142 @@ fn l2_concurrent_checkpoint_through_and_commits_preserve_lineage() {
     }
     assert_eq!(rec_head, parent);
     reopened.shutdown().unwrap();
+}
+
+#[test]
+fn l2_checkpoint_pacing_coalesces_cow_flushes_at_slow_cadence() {
+    // Verify that `checkpoint_batch_blocks = 8` holds overlays unsealed across blocks 1..=9
+    // (with `checkpoint_lag = 2`), then seals all 8 eligible blocks in ONE CoW checkpoint on
+    // block 10 — guaranteeing write-amplification savings even when blocks arrive slowly!
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("l2_pacing.dat");
+    let genesis = genesis_block("pacing");
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .checkpoint_lag(2)
+        .checkpoint_batch_blocks(8)
+        .checkpoint_max_dirty_bytes(None)
+        .checkpoint_max_interval_ms(None)
+        .async_checkpoint(false);
+    let store = create_l2_store(&db_path, cfg, genesis);
+
+    let mut parent = genesis;
+    for num in 1..=9u64 {
+        let r = store
+            .commit_l2_account_updates(
+                parent,
+                num,
+                block_hash("pacing", num),
+                &deterministic_updates_for_payload(num, 0),
+                &encode_l2_payload(num, 0),
+            )
+            .unwrap();
+        parent = r.visible.block;
+        assert_eq!(
+            store.database().durable_head().block.number,
+            0,
+            "block {num} must NOT flush CoW before 8 eligible blocks accumulate"
+        );
+    }
+    // Block 10 makes 8 blocks eligible (`10 - lag(2) = 8 >= batch(8)`) -> ONE CoW flush through 8!
+    let r10 = store
+        .commit_l2_account_updates(
+            parent,
+            10,
+            block_hash("pacing", 10),
+            &deterministic_updates_for_payload(10, 0),
+            &encode_l2_payload(10, 0),
+        )
+        .unwrap();
+    assert_eq!(store.database().durable_head().block.number, 8);
+    assert_eq!(store.database().head_block(), r10.visible.block);
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn l2_recycled_ring_wrap_ignores_old_epoch_and_detects_mid_ring_bitrot_after_wrap() {
+    // Verify that after multiple circular laps in a 64 KiB ring:
+    // 1. Intact old-epoch records sitting immediately after `write_offset` do NOT trigger false
+    //    positives on recovery or scrub.
+    // 2. Corrupting an active record that sits BEFORE a wrapped active record (in `epoch + 1` at
+    //    `JOURNAL_HEADER_LEN`) STILL fails closed with `CorruptRecord`!
+    // 3. Corrupting the active superblock slot falls back to the intact alternate slot cleanly.
+    let dir = tempdir().unwrap();
+    let jpath = dir.path().join("wrap_bitrot.journal");
+    let genesis = genesis_block("wraprot");
+    let id = JournalIdentity {
+        db_uuid: [0xE1; 16],
+        genesis_hash: genesis.hash,
+    };
+
+    let mut chain = vec![genesis];
+    {
+        let j = BlockJournal::open_or_create_at_base_with_capacity(
+            &jpath,
+            id,
+            genesis,
+            MIN_JOURNAL_RING_CAPACITY,
+        )
+        .unwrap();
+        // Push 22 blocks (64 KiB = 16 slots -> wraps into epoch 2!), pruning to keep ~4 active
+        // blocks straddling the wrap boundary!
+        for n in 1..=22u64 {
+            let parent = *chain.last().unwrap();
+            let blk = BlockId {
+                number: n,
+                hash: block_hash("wraprot", n),
+                state_root: H256::ZERO,
+            };
+            j.append_block(blk, parent.hash, &encode_l2_payload(n, 0))
+                .unwrap();
+            chain.push(blk);
+            if (5..=18).contains(&n) {
+                j.prune_through(chain[(n - 4) as usize]).unwrap();
+            }
+        }
+        let st = j.stats();
+        assert_eq!(st.growths, 0);
+        assert!(st.cur_epoch >= 2);
+        assert!(
+            st.write_offset < st.head_offset,
+            "active entries must straddle the circular wrap boundary (head={}, write={})",
+            st.head_offset,
+            st.write_offset
+        );
+        // Right after `write_offset` sits an old epoch-1 record -> scrub & reopen MUST succeed!
+        assert_eq!(j.scrub().unwrap().active_entries, st.entries);
+    }
+
+    // Reopen cleanly across the wrap boundary with old-epoch bytes right after `write_offset`.
+    let head_off = {
+        let j = BlockJournal::open_existing(&jpath, id).unwrap();
+        assert_eq!(j.head(), Some(*chain.last().unwrap()));
+        assert_eq!(j.stats().truncated_tail_bytes, 0);
+        j.stats().head_offset
+    };
+
+    // Corrupt the FIRST active record (`head_offset`, epoch 1) while newer active records exist
+    // after wrapping at `JOURNAL_HEADER_LEN` (epoch 2) -> MUST FAIL CLOSED (`CorruptRecord`)!
+    let mut raw = std::fs::read(&jpath).unwrap();
+    raw[head_off as usize + 156] ^= 0x01;
+    let corrupt_path = dir.path().join("wrap_bitrot_corrupt.journal");
+    std::fs::write(&corrupt_path, &raw).unwrap();
+    let err = BlockJournal::open_existing(&corrupt_path, id)
+        .err()
+        .expect("mid-ring bit-rot before wrap boundary must fail closed");
+    assert!(matches!(
+        err,
+        DbError::BlockJournal(JournalError::CorruptRecord { .. })
+    ));
+
+    // Also verify single-slot superblock corruption falls back cleanly to the alternate slot!
+    let mut sb_corrupt = std::fs::read(&jpath).unwrap();
+    let g0 = u64::from_le_bytes(sb_corrupt[64..72].try_into().unwrap());
+    let g1 = u64::from_le_bytes(sb_corrupt[SUPERBLOCK_LEN + 64..SUPERBLOCK_LEN + 72].try_into().unwrap());
+    let newer_off = if g1 > g0 { SUPERBLOCK_LEN } else { 0 };
+    sb_corrupt[newer_off + 10] ^= 0xFF;
+    let sb_path = dir.path().join("wrap_sb_fallback.journal");
+    std::fs::write(&sb_path, &sb_corrupt).unwrap();
+    let rec = BlockJournal::open_existing(&sb_path, id).unwrap();
+    assert_eq!(rec.head(), Some(*chain.last().unwrap()));
+    assert_eq!(rec.scrub().unwrap().active_entries, rec.entries().len());
 }

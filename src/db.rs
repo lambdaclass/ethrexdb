@@ -556,8 +556,22 @@ pub struct Config {
     /// immediately for off-critical-path background persistence.
     pub checkpoint_lag: Option<usize>,
     /// Maximum number of sealed-but-not-yet-durable overlays queued before `commit_block`
-    /// applies bounded backpressure (default 16).
+    /// applies bounded backpressure (default 32).
     pub max_pending_sealed: usize,
+    /// Minimum number of newly eligible blocks beyond `effective_checkpoint_lag()` before
+    /// auto-sealing them for a CoW checkpoint (default `1`, preserving exact L1 behavior).
+    /// Setting e.g. `32` in L2 mode with [`crate::BlockJournal`] coalesces 32 blocks into a
+    /// single CoW flush even at steady open-loop block cadences (`200 ms–2 s`/block).
+    pub checkpoint_batch_blocks: usize,
+    /// Optional byte threshold on unsealed overlays beyond `effective_checkpoint_lag()` that
+    /// triggers an early CoW checkpoint seal before `checkpoint_batch_blocks` is reached
+    /// (default `None`; `Some(0)` disables the byte trigger).
+    pub checkpoint_max_dirty_bytes: Option<usize>,
+    /// Optional wall-clock interval (in milliseconds) after the first unsealed block passes
+    /// `effective_checkpoint_lag()` before triggering an early CoW checkpoint seal even if
+    /// `checkpoint_batch_blocks` has not been reached (default `None`; `Some(0)` disables the
+    /// time trigger; evaluated on block append with zero background polling thread).
+    pub checkpoint_max_interval_ms: Option<u64>,
     /// Milestone 25: Optional explicit override for the exec-phase speculative worker cap inside
     /// `V2WorkerPool`:
     /// - `None` (default): gentle base cap (`(w * 2 / 3).clamp(4, 10)` on `>= 12`-core, `4..=8`
@@ -585,6 +599,9 @@ impl Default for Config {
             async_checkpoint: true,
             checkpoint_lag: None,
             max_pending_sealed: 32,
+            checkpoint_batch_blocks: 1,
+            checkpoint_max_dirty_bytes: None,
+            checkpoint_max_interval_ms: None,
             exec_spec_worker_cap: None,
         }
     }
@@ -687,6 +704,25 @@ impl Config {
         self
     }
 
+    /// Set the minimum batch of eligible blocks beyond `effective_checkpoint_lag()` coalesced
+    /// into each auto-sealed CoW checkpoint (clamped to `>= 1`; default `1`).
+    pub fn checkpoint_batch_blocks(mut self, blocks: usize) -> Self {
+        self.checkpoint_batch_blocks = blocks.max(1);
+        self
+    }
+
+    /// Set an optional dirty-byte threshold for early checkpoint sealing during batch pacing.
+    pub fn checkpoint_max_dirty_bytes(mut self, bytes: Option<usize>) -> Self {
+        self.checkpoint_max_dirty_bytes = bytes;
+        self
+    }
+
+    /// Set an optional max elapsed interval in milliseconds before sealing a partial pacing batch.
+    pub fn checkpoint_max_interval_ms(mut self, ms: Option<u64>) -> Self {
+        self.checkpoint_max_interval_ms = ms;
+        self
+    }
+
     /// Override (or disable via `Some(0)`) the exec-phase speculative worker cap on `V2WorkerPool`.
     pub fn exec_spec_worker_cap(mut self, cap: Option<usize>) -> Self {
         self.exec_spec_worker_cap = cap;
@@ -719,10 +755,11 @@ impl Config {
     /// Convenience preset for L2 sequencers and fast-block rollup nodes paired with an opt-in
     /// [`crate::BlockJournal`] (`.journal`) logical WAL.
     ///
-    /// Keeps CoW checkpoints off the critical path (`async_checkpoint = true`) so per-block write
-    /// amplification stays amortized, while bounding the uncheckpointed replay window via
-    /// `checkpoint_lag` (`8`) + `max_pending_sealed` (`16`, ~24 blocks max) without impacting L1
-    /// defaults.
+    /// Keeps CoW checkpoints off the critical path (`async_checkpoint = true`) and paces CoW
+    /// sealing into `32`-block / `64 MiB` / `30 s` batches so per-block write amplification stays
+    /// amortized even at steady open-loop block cadences (`200 ms–2 s`/block), while retaining
+    /// `checkpoint_lag = 8` for fast speculative reorgs (~40 blocks uncheckpointed in steady state;
+    /// bounded to `<= lag + batch - 1 + max_pending_sealed = 103` under maximum backpressure).
     pub fn recommended_l2(total_cache_bytes: usize) -> Self {
         Self {
             cache_bytes: total_cache_bytes,
@@ -730,10 +767,13 @@ impl Config {
             owner_gen_cache_bytes: 0,
             pin_upper_branches: true,
             preallocate_page_frames: total_cache_bytes >= 512 * 1024 * 1024,
-            ring_capacity: 32,
+            ring_capacity: 64,
             async_checkpoint: true,
             checkpoint_lag: Some(8),
-            max_pending_sealed: 16,
+            max_pending_sealed: 64,
+            checkpoint_batch_blocks: 32,
+            checkpoint_max_dirty_bytes: Some(64 * 1024 * 1024),
+            checkpoint_max_interval_ms: Some(30_000),
             ..Default::default()
         }
     }
@@ -3708,6 +3748,7 @@ impl Database {
         // Codex Astra P2 #6: Normalize public `max_pending_sealed == 0` so async auto-checkpoint
         // backpressure can never spin indefinitely when callers construct `Config` via struct literal.
         config.max_pending_sealed = config.max_pending_sealed.max(1);
+        config.checkpoint_batch_blocks = config.checkpoint_batch_blocks.max(1);
         store.attach_frame_pool(cache.frame_pool());
         let initial_disk = ring.load().disk.clone();
         let initial_durable = Durable {
@@ -4138,6 +4179,11 @@ impl Database {
             disk_ver,
             config.effective_checkpoint_lag(),
             config.overlay_budget_bytes,
+        )
+        .with_checkpoint_pacing(
+            config.checkpoint_batch_blocks,
+            config.checkpoint_max_dirty_bytes,
+            config.checkpoint_max_interval_ms,
         );
 
         let ckpt = CheckpointState {
@@ -4226,6 +4272,11 @@ impl Database {
             disk_ver,
             config.effective_checkpoint_lag(),
             config.overlay_budget_bytes,
+        )
+        .with_checkpoint_pacing(
+            config.checkpoint_batch_blocks,
+            config.checkpoint_max_dirty_bytes,
+            config.checkpoint_max_interval_ms,
         );
 
         let ckpt = CheckpointState {
@@ -4315,6 +4366,11 @@ impl Database {
             disk_ver,
             config.effective_checkpoint_lag(),
             config.overlay_budget_bytes,
+        )
+        .with_checkpoint_pacing(
+            config.checkpoint_batch_blocks,
+            config.checkpoint_max_dirty_bytes,
+            config.checkpoint_max_interval_ms,
         );
 
         let ckpt = CheckpointState {
@@ -4444,6 +4500,11 @@ impl Database {
             disk_ver,
             config.effective_checkpoint_lag(),
             config.overlay_budget_bytes,
+        )
+        .with_checkpoint_pacing(
+            config.checkpoint_batch_blocks,
+            config.checkpoint_max_dirty_bytes,
+            config.checkpoint_max_interval_ms,
         );
         let ckpt = CheckpointState {
             db_uuid,
@@ -6050,6 +6111,11 @@ impl Database {
             disk_ver,
             config.effective_checkpoint_lag(),
             config.overlay_budget_bytes,
+        )
+        .with_checkpoint_pacing(
+            config.checkpoint_batch_blocks,
+            config.checkpoint_max_dirty_bytes,
+            config.checkpoint_max_interval_ms,
         );
         let ckpt = CheckpointState {
             db_uuid,
@@ -6241,6 +6307,11 @@ impl Database {
             disk_ver,
             config.effective_checkpoint_lag(),
             config.overlay_budget_bytes,
+        )
+        .with_checkpoint_pacing(
+            config.checkpoint_batch_blocks,
+            config.checkpoint_max_dirty_bytes,
+            config.checkpoint_max_interval_ms,
         );
         let ckpt = CheckpointState {
             db_uuid,
@@ -6400,6 +6471,11 @@ impl Database {
             disk_ver,
             config.effective_checkpoint_lag(),
             config.overlay_budget_bytes,
+        )
+        .with_checkpoint_pacing(
+            config.checkpoint_batch_blocks,
+            config.checkpoint_max_dirty_bytes,
+            config.checkpoint_max_interval_ms,
         );
         let ckpt = CheckpointState {
             db_uuid,
@@ -6533,6 +6609,11 @@ impl Database {
             disk_ver,
             config.effective_checkpoint_lag(),
             config.overlay_budget_bytes,
+        )
+        .with_checkpoint_pacing(
+            config.checkpoint_batch_blocks,
+            config.checkpoint_max_dirty_bytes,
+            config.checkpoint_max_interval_ms,
         );
 
         let ckpt = CheckpointState {
@@ -6757,6 +6838,11 @@ impl Database {
             disk_ver,
             config.effective_checkpoint_lag(),
             config.overlay_budget_bytes,
+        )
+        .with_checkpoint_pacing(
+            config.checkpoint_batch_blocks,
+            config.checkpoint_max_dirty_bytes,
+            config.checkpoint_max_interval_ms,
         );
 
         // Milestone 57: Auto-load matching `<db_path>.lidx` (or `ETHREXDB_LIDX_PATH`) unless
@@ -6971,6 +7057,11 @@ impl Database {
             disk_ver,
             config.effective_checkpoint_lag(),
             config.overlay_budget_bytes,
+        )
+        .with_checkpoint_pacing(
+            config.checkpoint_batch_blocks,
+            config.checkpoint_max_dirty_bytes,
+            config.checkpoint_max_interval_ms,
         );
 
         let lidx_disabled = std::env::var("ETHREXDB_LIDX")
@@ -8021,11 +8112,43 @@ impl Database {
                         }));
                     }
                     let projected_bytes = cur.active_overlay_bytes() + overlay.approx_bytes;
-                    if async_auto
+                    if sync_auto
                         && budget > 0
                         && projected_bytes > budget
-                        && cur.rollback_floor > 0
+                        && cur.tip > self.inner.ring.max_window()
+                        && let Some(sh) = self.inner.ring.seal_eligible_overflow()
                     {
+                        let tid = std::thread::current().id();
+                        coord.sync_in_flight += 1;
+                        coord.sync_owner_tids.push(tid);
+                        coord.pending_sync_auto_seal = Some(sh);
+                        drop(coord);
+                        drop(_pub_guard);
+                        let _g = SyncInFlightGuard {
+                            inner: &self.inner,
+                            tid,
+                        };
+                        self.checkpoint_through_sync_registered(sh)?;
+                        continue;
+                    }
+                    let has_sealed_to_drain = if async_auto && budget > 0 && projected_bytes > budget
+                    {
+                        if cur.rollback_floor == 0
+                            && cur.tip > self.inner.ring.max_window()
+                            && let Some(sh) = self.inner.ring.seal_eligible_overflow()
+                        {
+                            let updated = self.inner.ring.load();
+                            coord.advance_requested_target(
+                                &updated.overlays[..updated.rollback_floor],
+                                sh,
+                            );
+                            self.inner.wake_ckpt_actor();
+                        }
+                        self.inner.ring.load().rollback_floor > 0
+                    } else {
+                        false
+                    };
+                    if has_sealed_to_drain {
                         (None, Some(Some(overlay.approx_bytes)))
                     } else {
                         // Admit overlay atomically while holding `pub_lock -> coord_lock`!
@@ -8462,11 +8585,43 @@ impl Database {
                         }));
                     }
                     let projected_bytes = cur.active_overlay_bytes() + overlay.approx_bytes;
-                    if async_auto
+                    if sync_auto
                         && budget > 0
                         && projected_bytes > budget
-                        && cur.rollback_floor > 0
+                        && cur.tip > self.inner.ring.max_window()
+                        && let Some(sh) = self.inner.ring.seal_eligible_overflow()
                     {
+                        let tid = std::thread::current().id();
+                        coord.sync_in_flight += 1;
+                        coord.sync_owner_tids.push(tid);
+                        coord.pending_sync_auto_seal = Some(sh);
+                        drop(coord);
+                        drop(_pub_guard);
+                        let _g = SyncInFlightGuard {
+                            inner: &self.inner,
+                            tid,
+                        };
+                        self.checkpoint_through_sync_registered(sh)?;
+                        continue;
+                    }
+                    let has_sealed_to_drain = if async_auto && budget > 0 && projected_bytes > budget
+                    {
+                        if cur.rollback_floor == 0
+                            && cur.tip > self.inner.ring.max_window()
+                            && let Some(sh) = self.inner.ring.seal_eligible_overflow()
+                        {
+                            let updated = self.inner.ring.load();
+                            coord.advance_requested_target(
+                                &updated.overlays[..updated.rollback_floor],
+                                sh,
+                            );
+                            self.inner.wake_ckpt_actor();
+                        }
+                        self.inner.ring.load().rollback_floor > 0
+                    } else {
+                        false
+                    };
+                    if has_sealed_to_drain {
                         (None, Some(Some(overlay.approx_bytes)))
                     } else {
                         let (

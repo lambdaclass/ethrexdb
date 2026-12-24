@@ -2109,15 +2109,22 @@ pub mod drift_guard_core {
             &[
                 "if self.format_major < FORMAT_MAJOR_V2",
                 "return Err(PageError::UnsupportedVersion",
-                "UpperStateTrie::new(self.state_level3_anchors_v2()?)?",
+                "let key = self.upper_trie_key()",
+                "self.upper_proofs.get(key, at_tip)",
+                "let level3 = self.state_level3_anchors_v2()?",
+                "UpperStateTrie::new(level3)?",
                 "if upper.root_hash() != self.state_root()",
                 "return Err(DiffError::StateRootMismatch",
-                "Ok(upper)",
+                "Some(key) => self.upper_proofs.insert(key, at_tip, upper)",
+                "None => upper",
             ],
         )?;
         check_db(
             "pub fn get_proof_v2(",
-            &["self.prove_v2(&self.upper_state_trie_v2()?, account, slots)"],
+            &[
+                "let upper = self.upper_state_trie_v2()?;",
+                "self.prove_v2(&upper, account, slots)",
+            ],
         )?;
         check_sequence(
             &extract_fn_body(&proofs_src, "fn new(", "src/db/proofs.rs")?,
@@ -2210,8 +2217,21 @@ pub mod drift_guard_core {
         // A node's hash is always computed from its own bytes, and unchecked nodes stay in the
         // module.
         let merkle = compact_rust_tokens(&merkle_src);
+        // The batch hashes the nodes themselves and hands the hashes out in the same order.
+        let batch = "fn batch(rlps: Vec<Vec<u8>>) -> impl Iterator<Item = Self> { \
+            let hashed: Vec<&[u8]> = rlps .iter() .map(Vec::as_slice) \
+            .filter(|rlp| rlp.len() >= 32) .collect(); \
+            let mut hashes = vec![H256::ZERO; hashed.len()]; \
+            keccak256_batch(&hashed, &mut hashes); \
+            let mut hashes = hashes.into_iter(); \
+            rlps.into_iter().map(move |rlp| { \
+            let hash = (rlp.len() >= 32).then(|| hashes.next()).flatten(); \
+            match hash { \
+            Some(hash) => Self { node_ref: MptChildRef::Hash(hash), rlp, }, \
+            None => Self::new(rlp), } }) }";
         for anchor in [
             "impl EncodedNode { fn new(rlp: Vec<u8>) -> Self { Self { node_ref: MptChildRef::from_node_rlp(&rlp), rlp, } }",
+            batch,
             "pub(crate) struct UncheckedProof(Vec<EncodedNode>);",
         ] {
             if !merkle.contains(&compact_rust_tokens(anchor)) {
@@ -2226,6 +2246,158 @@ pub mod drift_guard_core {
             return Err("src/merkle_v2.rs lets unchecked proof nodes out".into());
         }
         Ok(())
+    }
+
+    /// Rows only reach the proof builder in strictly ascending key order. It walks runs of equal
+    /// nibbles, which overrun a branch or never end for any other rows. The scans that read them
+    /// check the order across pages, which decoding a page cannot.
+    pub fn check_proof_row_order(db_src_raw: &str, merkle_src_raw: &str) -> Result<(), String> {
+        let db_src = sanitize_rust_code(db_src_raw);
+        let merkle_src = sanitize_rust_code(merkle_src_raw);
+        let leaves = "impl<'a, V: AsRef<[u8]>> ProofLeaves<'a, V> {";
+        check_sequence(
+            &extract_fn_body(&merkle_src, leaves, "src/merkle_v2.rs")?,
+            &[
+                "pub(crate) fn new(entries: &'a [(NibblePath, V)]) -> Result<Self, CodecError> { \
+                 if !strictly_ascending(entries) { return Err(CodecError::MalformedRlp(",
+                "precompute_flat_leaf_refs_simd(entries)",
+                "Ok(Self { entries, refs })",
+            ],
+            "ProofLeaves::new",
+        )?;
+        check_sequence(
+            &extract_fn_body(&merkle_src, "fn strictly_ascending<", "src/merkle_v2.rs")?,
+            &["rows.windows(2).all(|pair| pair[0].0 < pair[1].0)"],
+            "strictly_ascending",
+        )?;
+        // Nothing else puts one together, and its rows stay private to the module.
+        let merkle = compact_rust_tokens(&merkle_src);
+        let fields = "pub(crate) struct ProofLeaves<'a, V> { entries: &'a [(NibblePath, V)], \
+                      refs: Vec<MptChildRef>, }";
+        if merkle.matches("{ entries, refs }").count() != 1
+            || merkle.contains("ProofLeaves {")
+            || !merkle.contains(&compact_rust_tokens(fields))
+        {
+            return Err("src/merkle_v2.rs builds ProofLeaves without checking its rows".into());
+        }
+
+        let check_db = |marker: &str, steps: &[&str]| {
+            check_sequence(
+                &extract_fn_body(&db_src, marker, "src/db.rs")?,
+                steps,
+                marker,
+            )
+        };
+        let in_order = "if !comes_after(&mut last_key, key) { \
+                        decode_err = Some(ROWS_OUT_OF_ORDER.into()); return; }";
+        check_db(
+            "fn scan_durable_storage_prefix(",
+            &[
+                in_order,
+                "if key.tag != KeyTag::FlatStorage",
+                "base.push(",
+                "Some(e) => Err(e)",
+            ],
+        )?;
+        check_db(
+            "fn scan_state_bucket_sorted_v2(",
+            &[
+                in_order,
+                "base.push(",
+                "if let Some(e) = decode_err { return Err(e); }",
+            ],
+        )?;
+        check_db(
+            "fn comes_after<",
+            &["is_none_or(|last| *last < key)", "*last = Some(key)"],
+        )
+    }
+
+    /// A cached upper state trie is only served for the exact snapshot it was built from, private
+    /// branches never share one, and the cache is bounded and emptied when its keys die.
+    pub fn check_upper_proof_cache(db_src_raw: &str, cache_src_raw: &str) -> Result<(), String> {
+        let db_src = sanitize_rust_code(db_src_raw);
+        let cache_src = sanitize_rust_code(cache_src_raw);
+        let label = "src/db/upper_cache.rs";
+        let check_cache = |marker: &str, steps: &[&str]| {
+            check_sequence(&extract_fn_body(&cache_src, marker, label)?, steps, marker)
+        };
+        check_cache(
+            "fn upper_trie_key(",
+            &[
+                "let incarnation = self.incarnation()",
+                "if self.overlay_end > 0 && incarnation == 0 { return None; }",
+                "state_root: self.state_root()",
+                "physical_root: self.published.disk.physical_root",
+                "overlay_end: self.overlay_end",
+                "incarnation,",
+            ],
+        )?;
+        check_cache("fn get(", &["&& tip.key == *key", "self.get_recent("])?;
+        check_cache("fn get_recent(", &["|entry| entry.key == *key"])?;
+        check_cache(
+            "fn insert(",
+            &[
+                "let mut recent = self.lock_recent()",
+                "&& tip.key == key",
+                "self.get_recent(&mut recent, &key, at_tip)",
+                "(recent.len() > Self::RECENT).then(|| recent.pop_back())",
+            ],
+        )?;
+        let cache = compact_rust_tokens(&cache_src);
+        for anchor in [
+            "#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub(super) struct UpperTrieKey { \
+             state_root: H256, physical_root: PageRef, overlay_end: usize, incarnation: u64, }",
+            "const RECENT: usize = 8;",
+        ] {
+            if !cache.contains(&compact_rust_tokens(anchor)) {
+                return Err(format!("{label}: `{anchor}` changed"));
+            }
+        }
+
+        let check_db = |marker: &str, steps: &[&str]| {
+            check_sequence(
+                &extract_fn_body(&db_src, marker, "src/db.rs")?,
+                steps,
+                marker,
+            )
+        };
+        // Levels a commit left behind stand in for hashing only at the tip they belong to.
+        check_db(
+            "fn upper_state_trie_v2(",
+            &[
+                "key.is_some()",
+                "&& at_tip",
+                "&& tip.block == self.block()",
+                "&& tip.physical_root == self.published.disk.physical_root",
+                "&& tip.upper.root == self.state_root()",
+            ],
+        )?;
+        for marker in [
+            "pub fn rollback(",
+            "pub fn rollback_to_block(",
+            "pub fn rollback_if_head(",
+        ] {
+            check_db(
+                marker,
+                &["self.inner.ring.rollback(", "self.inner.upper_proofs.clear_tip()"],
+            )?;
+        }
+        // `commit_block` publishes no anchors, so there is no trie above its tip.
+        check_db(
+            "fn commit_block_inner(",
+            &[".append_overlay(", "self.inner.upper_proofs.clear_tip()"],
+        )?;
+        check_db(
+            "fn run_durable_checkpoint_locked(",
+            &["self.ring.rebase_after_checkpoint(", "self.upper_proofs.clear()"],
+        )?;
+        check_db("pub fn clear_cache(", &["self.inner.upper_proofs.clear()"])?;
+        check_sequence(
+            &compact_rust_tokens(&db_src),
+            &["self.ring.replace_disk_version(", "self.upper_proofs.clear()"],
+            "compaction",
+        )
     }
 
     /// Verify `#[test] fn <name>()` exists, has NO `#[ignore]`, NO `#[cfg(...)]`, and NO

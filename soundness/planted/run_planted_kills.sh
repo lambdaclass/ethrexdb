@@ -12,7 +12,7 @@ set -euo pipefail
 #   1. Rust oracle planted-bug suite in `soundness/tests/planted_bug_kills.rs` (5 suites covering
 #      real shared Drift Guard core 1A-1K, decoded-field forged-CRC Merkle/proof 2A-2C, Reorg DB
 #      + strict executable TLA+ trace 3A-3U, isolated reverse CodeSlab oracle 4A-4C, source
-#      mutations of the CodeSlab write path, its store and the proof path 6A-6M).
+#      mutations of the CodeSlab write path, its store and the proof path 6A-6O).
 #   2. Real Java TLC clean baseline + 9 planted-bug kills (5A floor, 5B stale delta, 5C corrupt
 #      checkpoint value, 5D reversed checkpoint fold order, 5E reversed overlay lookup order,
 #      5F wrong-fork durableHash promotion, 5G rollback mutating sealed prefix fork, 5H promotion

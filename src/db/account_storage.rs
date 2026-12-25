@@ -155,6 +155,9 @@ impl<'a> AccountStorage<'a> {
                 newest.insert(path, live.map(|row| row.value));
             }
         }
+        if newest.is_empty() {
+            return Ok(durable);
+        }
         let mut newest: Vec<_> = newest.into_iter().collect();
         newest.sort_unstable_by_key(|&(path, _)| path);
         Ok(merge_sorted_kv(durable, &newest))
@@ -205,10 +208,20 @@ impl ReadSnapshot {
         order.sort_unstable_by_key(|&i| keys[i]);
         let mut values = vec![None; keys.len()];
         for of_account in order.chunk_by(|&a, &b| keys[a].0 == keys[b].0) {
-            let slots: Vec<SlotHash> = of_account.iter().map(|&i| keys[i].1).collect();
-            let found = self.get_storage_for_account_batch(keys[of_account[0]].0, &slots)?;
-            for (&i, value) in of_account.iter().zip(found) {
-                values[i] = value;
+            let account = keys[of_account[0]].0;
+            if of_account.len() == 1 {
+                values[of_account[0]] = self.storage(account, keys[of_account[0]].1)?;
+                continue;
+            }
+            let Some(generation) = self.owner_storage_gen(account)? else {
+                continue;
+            };
+            let storage = AccountStorage::new(self, account, generation);
+            for repeats in of_account.chunk_by(|&a, &b| keys[a].1 == keys[b].1) {
+                let value = storage.slot(keys[repeats[0]].1)?;
+                for &i in repeats {
+                    values[i] = value;
+                }
             }
         }
         Ok(values)

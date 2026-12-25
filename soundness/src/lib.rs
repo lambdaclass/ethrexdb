@@ -2329,6 +2329,7 @@ pub mod drift_guard_core {
                 "if self.overlay_end > 0 && incarnation == 0 { return None; }",
                 "state_root: self.state_root()",
                 "physical_root: self.published.disk.physical_root",
+                "disk_generation: self.published.disk.generation",
                 "overlay_end: self.overlay_end",
                 "incarnation,",
             ],
@@ -2347,7 +2348,8 @@ pub mod drift_guard_core {
         let cache = compact_rust_tokens(&cache_src);
         for anchor in [
             "#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub(super) struct UpperTrieKey { \
-             state_root: H256, physical_root: PageRef, overlay_end: usize, incarnation: u64, }",
+             state_root: H256, physical_root: PageRef, disk_generation: u64, overlay_end: usize, \
+             incarnation: u64, }",
             "const RECENT: usize = 8;",
         ] {
             if !cache.contains(&compact_rust_tokens(anchor)) {

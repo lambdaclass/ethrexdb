@@ -116,6 +116,41 @@ fn snapshots_of_one_state_share_a_trie() {
 }
 
 #[test]
+fn pre_checkpoint_reader_does_not_displace_post_checkpoint_tip() {
+    let (db, blocks) = layered(config());
+    let pre_ckpt = head(&db);
+    assert!(pre_ckpt.incarnation() > 0);
+
+    // Checkpointing through head preserves `disk_incarnation` while advancing `disk_generation`
+    // and emptying the overlay slice.
+    db.checkpoint_through(db.head_block().hash).unwrap();
+    let post_ckpt = head(&db);
+    assert_eq!(post_ckpt.overlay_end, 0);
+    assert_eq!(post_ckpt.incarnation(), pre_ckpt.incarnation());
+    assert!(post_ckpt.published.disk.generation > pre_ckpt.published.disk.generation);
+
+    // Case 1: post-checkpoint tip inserts first, then lagging pre-checkpoint reader inserts.
+    let live_tip = upper(&post_ckpt);
+    assert!(Arc::ptr_eq(&live_tip, &tip_entry(&db).unwrap().trie));
+    let _old_trie = upper(&pre_ckpt);
+    assert!(
+        Arc::ptr_eq(&live_tip, &tip_entry(&db).unwrap().trie),
+        "pre-checkpoint reader displaced the post-checkpoint live tip"
+    );
+
+    // Case 2: lagging pre-checkpoint reader inserts first, then post-checkpoint tip replaces it.
+    db.clear_cache();
+    let old_trie = upper(&pre_ckpt);
+    assert!(Arc::ptr_eq(&old_trie, &tip_entry(&db).unwrap().trie));
+    let live_tip_2 = upper(&post_ckpt);
+    assert!(
+        Arc::ptr_eq(&live_tip_2, &tip_entry(&db).unwrap().trie),
+        "post-checkpoint live tip failed to replace pre-checkpoint tip"
+    );
+    check_proofs(&post_ckpt, &blocks.last().unwrap().1);
+}
+
+#[test]
 fn a_stale_trie_is_never_served() {
     let (db, blocks) = layered(config());
     let last = blocks.last().unwrap();

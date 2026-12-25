@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 pub(super) struct UpperTrieKey {
     state_root: H256,
     physical_root: PageRef,
+    disk_generation: u64,
     overlay_end: usize,
     incarnation: u64,
 }
@@ -30,6 +31,7 @@ impl ReadSnapshot {
         Some(UpperTrieKey {
             state_root: self.state_root(),
             physical_root: self.published.disk.physical_root,
+            disk_generation: self.published.disk.generation,
             overlay_end: self.overlay_end,
             incarnation,
         })
@@ -121,8 +123,12 @@ impl UpperProofCache {
             key,
             trie: Arc::clone(&trie),
         });
-        // A reader that pinned an older tip does not displace a newer one.
-        let newest = tip.is_none_or(|tip| tip.key.incarnation <= key.incarnation);
+        // A reader that pinned an older tip does not displace a newer one, including after a
+        // checkpoint-to-head preserves `incarnation` while advancing `disk_generation`.
+        let newest = tip.is_none_or(|tip| {
+            (tip.key.disk_generation, tip.key.incarnation)
+                <= (key.disk_generation, key.incarnation)
+        });
         let parked = if at_tip && newest {
             self.tip.swap(Some(entry))
         } else {
@@ -140,13 +146,19 @@ impl UpperProofCache {
 
     /// Forget the tip, after a rollback or a commit without anchors.
     pub(super) fn clear_tip(&self) {
-        self.tip.store(None);
+        let recent = self.lock_recent();
+        let old_tip = self.tip.swap(None);
+        drop(recent);
+        drop(old_tip);
     }
 
     /// Forget every trie, after the durable version changed and with it the key of each block.
     pub(super) fn clear(&self) {
-        self.clear_tip();
-        let dropped = std::mem::take(&mut *self.lock_recent());
+        let mut recent = self.lock_recent();
+        let old_tip = self.tip.swap(None);
+        let dropped = std::mem::take(&mut *recent);
+        drop(recent);
+        drop(old_tip);
         drop(dropped);
     }
 }

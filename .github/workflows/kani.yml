@@ -28,7 +28,7 @@ env:
 
 jobs:
   kani-mir-proofs:
-    name: Kani MIR Bounded Proofs (32 Harnesses + Planted-Bug Kills)
+    name: Kani MIR Bounded Proofs (39 Harnesses + Planted-Bug Kills)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -64,7 +64,7 @@ jobs:
         with:
           prefix-key: kani-v${{ env.KANI_VERSION }}
 
-      - name: Run full EthrexDB Kani Rust MIR proof suite (>= 32 harnesses)
+      - name: Run full EthrexDB Kani Rust MIR proof suite (>= 39 harnesses)
         env:
           KANI_JOBS: "4"
           KANI_HARNESS_TIMEOUT: "360s"

@@ -7,10 +7,10 @@ set -euo pipefail
 # executed-test counts and parsed exact TLC generated/distinct state counts:
 #   1. Clippy (-D warnings across root crate + --locked soundness/ crate)
 #   2. Strict AST-token `unsafe` boundary audit (0 unsafe outside src/io/uring.rs)
-#   3. Un-Bypassable Model-Implementation Drift Guard (root 14/14 + S0 5/5) + Yellow Paper KAT (1/1)
+#   3. Un-Bypassable Model-Implementation Drift Guard (root 15/15 + S0 5/5) + Yellow Paper KAT (1/1)
 #   4. Real Java TLA+ TLC Model Checking (8/8 specs, 10/10 .cfg runs, parsed exact state counts!)
-#   5. Rust Exhaustive BFS (7/7 + 3/3 M58) & Live Refinement Traces (8/8 + 3/3 M58)
-#   6. S0 CodeSlab Oracle (2/2), EL Reorg Glue (3/3) & Planted-Bug Kill Suite (4 Rust + 9 TLC)
+#   5. Rust Exhaustive BFS (8/8 + 3/3 M58) & Live Refinement Traces (9/9 + 3/3 M58)
+#   6. S0 CodeSlab Oracle (2/2), EL Reorg Glue (3/3) & Planted-Bug Kill Suite (5 Rust + 9 TLC)
 #   7. Phase 3 Soundness Fortress (4/4: SIGKILL, DataV5/.lidx corruption, MVCC isolation)
 #   8. Async Swarm VOPR Soak (340 DISJOINT runs: --format all 40x80 + --format v6 100x80 offset)
 #
@@ -87,7 +87,7 @@ expected_tlc_counts() {
         CompactionAndTailTruncate)     echo "1301 349" ;;
         FormatV4DualTreeCommit)        echo "48641 8968" ;;
         StorageFilterAndWipeCoherence) echo "318833 93752" ;;
-        CodeSlabCrashRecovery)         echo "1973 306" ;;
+        CodeSlabCrashRecovery)         echo "24622 1667" ;;
         LeafDirAndHotBucketCoherence)  echo "2620226 376546" ;;
         M58BaseDeltaReorg)             echo "8138326 1576341" ;;
         M58BaseDeltaReorgAutoSeal)     echo "5094150 1072325" ;;
@@ -116,8 +116,8 @@ echo "=== [2/8] Unsafe Boundary Audit (AST-token check via s0_drift_guard) ==="
 assert_min_passed "unsafe_audit" 1 \
     cargo test --locked --manifest-path soundness/Cargo.toml --release --test s0_drift_guard s0_ast_token_unsafe_boundary_audit
 
-echo "=== [3/8] Un-Bypassable Model-Implementation Drift Guard (Root 14/14 + S0 5/5) & Yellow Paper KAT ==="
-assert_min_passed "root_drift_guard" 14 cargo test --release --test soundness_drift_guard
+echo "=== [3/8] Un-Bypassable Model-Implementation Drift Guard (Root 15/15 + S0 5/5) & Yellow Paper KAT ==="
+assert_min_passed "root_drift_guard" 15 cargo test --release --test soundness_drift_guard
 assert_min_passed "s0_drift_guard" 5 cargo test --locked --manifest-path soundness/Cargo.toml --release --test s0_drift_guard
 assert_min_passed "yellow_paper_kat" 1 cargo test --locked --manifest-path soundness/Cargo.toml --release --lib
 
@@ -149,7 +149,7 @@ elif [[ -n "$JAVA_EXE" && -x "$JAVA_EXE" && -n "$TLA_JAR" && -f "$TLA_JAR" ]]; t
         TOTAL_GEN=$((TOTAL_GEN + got_gen))
         TOTAL_DIST=$((TOTAL_DIST + got_dist))
     done
-    if [[ "$CFG_COUNT" -ne 10 || "$TOTAL_GEN" -ne 23274552 || "$TOTAL_DIST" -ne 4495528 ]]; then
+    if [[ "$CFG_COUNT" -ne 10 || "$TOTAL_GEN" -ne 23297201 || "$TOTAL_DIST" -ne 4496889 ]]; then
         echo "ERROR: TLC aggregate mismatch: cfgs=$CFG_COUNT gen=$TOTAL_GEN dist=$TOTAL_DIST" >&2
         exit 1
     fi
@@ -161,9 +161,9 @@ else
     exit 1
 fi
 
-echo "=== [5/8] Rust Exhaustive BFS (7/7 + 3/3 M58) + Live Refinement Traces (8/8 + 3/3 M58) ==="
-assert_min_passed "root_tla_bfs" 7 cargo test --release --test tla_model_check
-assert_min_passed "root_tla_refinement" 8 cargo test --release --test tla_refinement_trace
+echo "=== [5/8] Rust Exhaustive BFS (8/8 + 3/3 M58) + Live Refinement Traces (9/9 + 3/3 M58) ==="
+assert_min_passed "root_tla_bfs" 8 cargo test --release --test tla_model_check
+assert_min_passed "root_tla_refinement" 9 cargo test --release --test tla_refinement_trace
 assert_min_passed "s0_m58_bfs_liveness" 3 \
     cargo test --locked --manifest-path soundness/Cargo.toml --release --test m58_bfs_liveness
 assert_min_passed "s0_m58_refinement_trace" 3 \

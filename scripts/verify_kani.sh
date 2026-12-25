@@ -4,13 +4,13 @@ set -euo pipefail
 # EthrexDB Milestone S7 — Code-Level Kani Rust MIR Formal Proofs Runner
 #
 # Usage:
-#   ./scripts/verify_kani.sh                  # Run all Kani MIR proof harnesses (requires >= 32 PASS, 0 FAIL)
+#   ./scripts/verify_kani.sh                  # Run all Kani MIR proof harnesses (requires >= 39 PASS, 0 FAIL)
 #   ./scripts/verify_kani.sh --planted-check  # Prove Kani kills 2 real planted arithmetic overflow bugs
 #   ./scripts/verify_kani.sh --all            # Run full proof suite + planted-bug negative verification
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MIN_HARNESSES=32
-MIN_COVER_PROPERTIES=2
+MIN_HARNESSES=39
+MIN_COVER_PROPERTIES=8
 KANI_JOBS="${KANI_JOBS:-4}"
 KANI_HARNESS_TIMEOUT="${KANI_HARNESS_TIMEOUT:-300s}"
 

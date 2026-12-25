@@ -16,13 +16,14 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use thiserror::Error;
 
 use crate::cache::{FastBuildHasher, StripedCounter};
 use crate::codec::{
-    AccountState, CodecError, rlp_decode_bytes, rlp_decode_list, rlp_encode_u256_stack,
+    AccountState, CodecError, parse_rlp_list_payload, rlp_decode_bytes, rlp_encode_u256_stack,
+    rlp_split_item,
 };
 use crate::keccak_simd::keccak256_batch;
 use crate::key::{
@@ -1763,6 +1764,71 @@ impl SubtreeSummary {
             }
             _ => Err(CodecError::MalformedRlp("unknown SubtreeSummary tag")),
         }
+    }
+
+    /// Check that every path in a summary persisted under `anchor` extends it, and that the
+    /// children of a `SplitBranch16` form the branch it describes.
+    ///
+    /// Recombination and proofs slice these paths at the anchor's depth, which panics on a
+    /// shorter one, so a decoded anchor has to pass this before it is used.
+    pub(crate) fn validate_for_anchor(&self, anchor: &NibblePath) -> Result<(), CodecError> {
+        let anchor = CompactPath::from_nibble_path(anchor)
+            .map_err(|_| CodecError::MalformedRlp("anchor path longer than 64 nibbles"))?;
+        let path = match self {
+            Self::Empty => return Ok(()),
+            Self::SplitBranch16 {
+                branch_path,
+                branch_ref,
+                children,
+                ..
+            } => {
+                self.validate_split16_for_anchor(&anchor)?;
+                let mut live = children.iter().filter(|c| !matches!(c, InlineChild::Empty));
+                let forms_branch = match (live.next(), live.next()) {
+                    (Some(_), Some(_)) => branch_path.len() == anchor.len(),
+                    // A lone child is the branch itself, further down.
+                    (
+                        Some(
+                            InlineChild::BranchAt {
+                                branch_path: path,
+                                branch_ref: node,
+                            }
+                            | InlineChild::SplitBranchAt {
+                                branch_path: path,
+                                branch_ref: node,
+                            }
+                            | InlineChild::CoLocatedSplitBranchAt {
+                                branch_path: path,
+                                branch_ref: node,
+                            },
+                        ),
+                        None,
+                    ) => path == branch_path && node == branch_ref,
+                    _ => false,
+                };
+                if !forms_branch {
+                    return Err(CodecError::MalformedRlp(
+                        "SplitBranch16 children do not form its branch",
+                    ));
+                }
+                return Ok(());
+            }
+            Self::SingleLeaf { key, .. } | Self::HashedSingleLeaf { key, .. } => {
+                if key.len() != 64 {
+                    return Err(CodecError::MalformedRlp("anchor leaf key len != 64"));
+                }
+                key
+            }
+            Self::BranchAt { branch_path, .. }
+            | Self::SplitBranchAt { branch_path, .. }
+            | Self::CoLocatedSplitBranchAt { branch_path, .. } => branch_path,
+        };
+        if path.common_prefix_len(&anchor) < anchor.len() {
+            return Err(CodecError::MalformedRlp(
+                "anchor summary path does not extend its anchor",
+            ));
+        }
+        Ok(())
     }
 
     /// Validate all 16 decoded `SplitBranch16` children against `anchor_path` (called when
@@ -7282,12 +7348,97 @@ pub fn build_mpt_proof_from_sorted_flat(
     entries: &[(NibblePath, Vec<u8>)],
     target: &NibblePath,
 ) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    if entries.is_empty() {
-        return out;
+    prove_in_sorted_flat(entries, target).into_rlps()
+}
+
+/// [`build_mpt_proof_from_sorted_flat`] for callers that check the proof.
+pub(crate) fn prove_in_sorted_flat(
+    entries: &[(NibblePath, Vec<u8>)],
+    target: &NibblePath,
+) -> UncheckedProof {
+    let mut out = UncheckedProof::default();
+    if !entries.is_empty() {
+        build_proof_recursive(entries, 0, target, true, &mut out.0);
     }
-    build_proof_recursive(entries, 0, target, true, &mut out);
     out
+}
+
+/// An encoded trie node and the reference its parent holds, computed once from these very bytes.
+#[derive(Clone)]
+pub(crate) struct EncodedNode {
+    rlp: Vec<u8>,
+    node_ref: MptChildRef,
+}
+
+impl EncodedNode {
+    fn new(rlp: Vec<u8>) -> Self {
+        Self {
+            node_ref: MptChildRef::from_node_rlp(&rlp),
+            rlp,
+        }
+    }
+
+    /// Whether the node is a proof node of its own. One shorter than 32 bytes is embedded in its
+    /// parent, unless it is the root.
+    fn stands_alone(&self, is_root: bool) -> bool {
+        is_root || self.rlp.len() >= 32
+    }
+}
+
+/// A proof as built from anchors and rows that may disagree. [`Self::check`] is how other modules
+/// get at its nodes.
+#[derive(Default)]
+pub(crate) struct UncheckedProof(Vec<EncodedNode>);
+
+/// Why a built proof must not be returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProofFault {
+    /// Its first node hashes to this instead of the root it was built for.
+    Root(H256),
+    /// It leads elsewhere than from that root to the value reported with it.
+    Inconsistent(&'static str),
+}
+
+impl UncheckedProof {
+    fn into_rlps(self) -> Vec<Vec<u8>> {
+        self.0.into_iter().map(|node| node.rlp).collect()
+    }
+
+    /// The nodes, once they lead from `root` to `target` and establish exactly `expected`: that
+    /// RLP value, or absence. This is the walk of [`verify_mpt_proof`], with node hashes reused
+    /// from encoding, and it allows no node past the proof's end.
+    pub(crate) fn check(
+        self,
+        root: H256,
+        target: &NibblePath,
+        expected: Option<&[u8]>,
+    ) -> Result<Vec<Vec<u8>>, ProofFault> {
+        let nodes = &self.0;
+        let walk = walk_mpt_proof(root, target, |step| {
+            let node = nodes.get(step)?;
+            let hash = match node.node_ref {
+                MptChildRef::Hash(hash) => Some(hash),
+                MptChildRef::Empty | MptChildRef::Inline { .. } => None,
+            };
+            Some((node.rlp.as_slice(), hash))
+        })
+        .map_err(|e| match e {
+            ProofError::EmptyProof(_) => ProofFault::Root(EMPTY_TRIE_HASH),
+            ProofError::HashMismatch {
+                step: 0, actual, ..
+            } => ProofFault::Root(actual),
+            _ => ProofFault::Inconsistent("Merkle anchors and rows do not form one trie"),
+        })?;
+        if walk.nodes_used != nodes.len() {
+            return Err(ProofFault::Inconsistent("proof has nodes past its end"));
+        }
+        if walk.value != expected {
+            return Err(ProofFault::Inconsistent(
+                "stored row differs from the value its proof commits to",
+            ));
+        }
+        Ok(self.into_rlps())
+    }
 }
 
 fn build_proof_recursive(
@@ -7295,15 +7446,18 @@ fn build_proof_recursive(
     depth: usize,
     target: &NibblePath,
     is_root: bool,
-    out: &mut Vec<Vec<u8>>,
+    out: &mut Vec<EncodedNode>,
 ) -> MptChildRef {
     if entries.len() == 1 {
-        let leaf_rlp = encode_leaf_rlp_vec(&entries[0].0.slice(depth, 64), &entries[0].1);
-        let child_ref = MptChildRef::from_node_rlp(&leaf_rlp);
-        if is_root || leaf_rlp.len() >= 32 {
-            out.push(leaf_rlp);
+        let leaf = EncodedNode::new(encode_leaf_rlp_vec(
+            &entries[0].0.slice(depth, 64),
+            &entries[0].1,
+        ));
+        let leaf_ref = leaf.node_ref;
+        if leaf.stands_alone(is_root) {
+            out.push(leaf);
         }
-        return child_ref;
+        return leaf_ref;
     }
 
     let lcp = entries[0]
@@ -7313,7 +7467,7 @@ fn build_proof_recursive(
     let target_matches_prefix = (depth..lcp).all(|i| target.get(i) == entries[0].0.get(i));
 
     let mut branch = InlineBranchNode::default();
-    let mut sub_proof_nodes: Vec<Vec<u8>> = Vec::new();
+    let mut sub_proof_nodes: Vec<EncodedNode> = Vec::new();
     let target_nib = if target_matches_prefix && lcp < 64 {
         Some(target.get(lcp) as usize)
     } else {
@@ -7348,25 +7502,28 @@ fn build_proof_recursive(
         }
     }
 
-    let branch_rlp = encode_branch_rlp_vec(&branch.children);
-    let branch_ref = MptChildRef::from_node_rlp(&branch_rlp);
+    let branch = EncodedNode::new(encode_branch_rlp_vec(&branch.children));
+    let branch_ref = branch.node_ref;
 
     if lcp > depth {
-        let ext_rlp = encode_extension_rlp_vec(&entries[0].0.slice(depth, lcp), branch_ref);
-        let ext_ref = MptChildRef::from_node_rlp(&ext_rlp);
-        if is_root || ext_rlp.len() >= 32 {
-            out.push(ext_rlp);
+        let ext = EncodedNode::new(encode_extension_rlp_vec(
+            &entries[0].0.slice(depth, lcp),
+            branch_ref,
+        ));
+        let ext_ref = ext.node_ref;
+        if ext.stands_alone(is_root) {
+            out.push(ext);
         }
         if target_matches_prefix {
-            if branch_rlp.len() >= 32 {
-                out.push(branch_rlp);
+            if branch.stands_alone(false) {
+                out.push(branch);
             }
             out.extend(sub_proof_nodes);
         }
         ext_ref
     } else {
-        if is_root || branch_rlp.len() >= 32 {
-            out.push(branch_rlp);
+        if branch.stands_alone(is_root) {
+            out.push(branch);
         }
         out.extend(sub_proof_nodes);
         branch_ref
@@ -7377,6 +7534,10 @@ fn build_proof_recursive(
 /// anchor tree (`level3` 4,096 summaries) with the single target bucket's sorted flat entries!
 ///
 /// Only scans **1 single bucket** (~1–2 co-located 4 KiB pages) instead of the entire state trie!
+///
+/// # Panics
+///
+/// If `level3` does not hold exactly 4,096 summaries.
 pub fn build_mpt_proof_with_level3_anchors(
     level3: &[SubtreeSummary],
     target: &NibblePath,
@@ -7388,17 +7549,75 @@ pub fn build_mpt_proof_with_level3_anchors(
 /// Build an on-demand Ethereum Yellow Paper MPT proof for `target` combining `level3` (`D = 0..2`)
 /// with a recursive `SplitBranch16` inline-child chain (`D = 3..=5`) and ONLY the final unsplit
 /// leaf sub-bucket (`<= 20` rows = 1 single 4 KiB page even on 300M-account mainnet!).
+///
+/// Returns an empty proof, which verifies against no root but the empty one, when the anchors
+/// and `leaf_entries` do not describe one trie.
+///
+/// # Panics
+///
+/// If `level3` does not hold exactly 4,096 summaries.
 pub fn build_mpt_proof_with_level3_and_split_chain(
     level3: &[SubtreeSummary],
     split_chain: &[(usize, Arc<SplitChildren16>)],
     target: &NibblePath,
     leaf_entries: &[(NibblePath, Vec<u8>)],
 ) -> Vec<Vec<u8>> {
-    debug_assert_eq!(level3.len(), 4096);
+    assert_eq!(
+        level3.len(),
+        LEVEL3_BUCKETS,
+        "level3 must hold one summary per depth-three bucket"
+    );
+    let (level2, level1) = upper_levels(level3);
+    prove_through_upper_levels(
+        &level1,
+        &level2,
+        level3,
+        split_chain,
+        target,
+        leaf_entries,
+        None,
+    )
+    .unwrap_or_default()
+    .into_rlps()
+}
+
+/// Depth-three buckets of the state trie.
+const LEVEL3_BUCKETS: usize = 4096;
+
+fn prove_through_upper_levels(
+    level1: &[SubtreeSummary; 16],
+    level2: &[SubtreeSummary],
+    level3: &[SubtreeSummary],
+    split_chain: &[(usize, Arc<SplitChildren16>)],
+    target: &NibblePath,
+    leaf_entries: &[(NibblePath, Vec<u8>)],
+    shared: Option<&[OnceLock<EncodedNode>]>,
+) -> Result<UncheckedProof, CodecError> {
     let b3 = bucket_index_from_path(target, 3);
     let b2 = b3 >> 4;
     let b1 = b2 >> 4;
+    let mut out = UncheckedProof::default();
+    emit_upper_proof(
+        level1,
+        level2,
+        level3,
+        0,
+        0,
+        b1,
+        b2,
+        b3,
+        split_chain,
+        target,
+        leaf_entries,
+        true,
+        shared,
+        &mut out.0,
+    )?;
+    Ok(out)
+}
 
+/// Combine the 4,096 depth-three summaries into the 256 depth-two and 16 depth-one summaries.
+fn upper_levels(level3: &[SubtreeSummary]) -> (Vec<SubtreeSummary>, [SubtreeSummary; 16]) {
     let mut level2 = Vec::with_capacity(256);
     for p2 in 0..256 {
         let prefix = prefix_from_bucket_index(p2, 2);
@@ -7411,47 +7630,143 @@ pub fn build_mpt_proof_with_level3_and_split_chain(
         let ch: &[SubtreeSummary; 16] = level2[p1 * 16..(p1 + 1) * 16].try_into().unwrap();
         *slot = combine_children(prefix, ch);
     }
+    (level2, level1)
+}
 
-    let mut out = Vec::new();
-    let root_summary = combine_children(NibblePath::empty(), &level1);
-    if matches!(root_summary, SubtreeSummary::Empty) {
-        return out;
+/// Branch nodes above the depth-three anchors: the root, 16 at depth one, 256 at depth two.
+const UPPER_BRANCHES: usize = 1 + 16 + 256;
+
+#[inline]
+fn upper_branch_index(depth: usize, idx: usize) -> usize {
+    match depth {
+        0 => 0,
+        1 => 1 + idx,
+        _ => 17 + idx,
+    }
+}
+
+/// The branch node whose 16 children sit at `child_depth`.
+fn encode_branch_over(children: &[SubtreeSummary; 16], child_depth: usize) -> EncodedNode {
+    let mut branch = InlineBranchNode::default();
+    for (i, ch) in children.iter().enumerate() {
+        branch.children[i] = ch.to_child_ref(child_depth);
+    }
+    EncodedNode::new(encode_branch_rlp_vec(&branch.children))
+}
+
+/// The state trie above the 4,096 depth-three anchors of one state.
+///
+/// Levels one and two are combined once at construction. Proofs are byte-identical to
+/// [`build_mpt_proof_with_level3_and_split_chain`] over the same `level3`.
+pub(crate) struct UpperStateTrie {
+    level3: Vec<SubtreeSummary>,
+    level2: Vec<SubtreeSummary>,
+    level1: [SubtreeSummary; 16],
+    root_hash: H256,
+    /// Upper branch nodes by [`upper_branch_index`], each encoded and hashed the first time a
+    /// proof passes through it. Absent for a trie that serves a single proof.
+    shared: Option<Vec<OnceLock<EncodedNode>>>,
+}
+
+impl UpperStateTrie {
+    pub(crate) fn new(level3: Vec<SubtreeSummary>) -> Result<Self, CodecError> {
+        if level3.len() != LEVEL3_BUCKETS {
+            return Err(CodecError::MalformedRlp(
+                "state trie needs one summary per depth-three bucket",
+            ));
+        }
+        let (level2, level1) = upper_levels(&level3);
+        let root_hash = combine_children(NibblePath::empty(), &level1).to_root_hash();
+        Ok(Self {
+            level3,
+            level2,
+            level1,
+            root_hash,
+            shared: None,
+        })
     }
 
-    emit_upper_proof(
-        &level1,
-        &level2,
-        level3,
-        0,
-        0,
-        b1,
-        b2,
-        b3,
-        split_chain,
-        target,
-        leaf_entries,
-        true,
-        &mut out,
-    );
-    out
+    /// Keep each upper branch node once a proof has used it, for tries that serve many proofs.
+    pub(crate) fn sharing_nodes(mut self) -> Self {
+        self.shared = Some((0..UPPER_BRANCHES).map(|_| OnceLock::new()).collect());
+        self
+    }
+
+    #[inline]
+    pub(crate) fn level3(&self) -> &[SubtreeSummary] {
+        &self.level3
+    }
+
+    /// State root these anchors commit to.
+    #[inline]
+    pub(crate) fn root_hash(&self) -> H256 {
+        self.root_hash
+    }
+
+    /// Proof for `target` through these upper levels, then `split_chain` and `leaf_entries`.
+    pub(crate) fn prove(
+        &self,
+        split_chain: &[(usize, Arc<SplitChildren16>)],
+        target: &NibblePath,
+        leaf_entries: &[(NibblePath, Vec<u8>)],
+    ) -> Result<UncheckedProof, CodecError> {
+        prove_through_upper_levels(
+            &self.level1,
+            &self.level2,
+            &self.level3,
+            split_chain,
+            target,
+            leaf_entries,
+            self.shared.as_deref(),
+        )
+    }
 }
+
+/// Split-chain branch nodes of one storage trie, keyed by the node's prefix.
+pub(crate) type SharedSplitNodes = HashMap<NibblePath, EncodedNode, FastBuildHasher>;
 
 /// Build an on-demand Ethereum Yellow Paper MPT proof from root (`depth = 0`) down a recursive
 /// `SplitBranch16` inline-child chain (`D = 0..=5`, e.g., 10M-slot USDT/WETH mega-contract
 /// storage tries!) scanning ONLY the final unsplit leaf sub-bucket (`<= 20` slots = 1 single page!).
+///
+/// Returns an empty proof, which verifies against no root but the empty one, when `split_chain`
+/// and `leaf_entries` do not describe one trie.
 pub fn build_mpt_proof_with_split_chain(
     split_chain: &[(usize, Arc<SplitChildren16>)],
     target: &NibblePath,
     leaf_entries: &[(NibblePath, Vec<u8>)],
 ) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    if split_chain.is_empty() && leaf_entries.is_empty() {
-        return out;
-    }
-    emit_split_chain_proof(split_chain, 0, 0, target, leaf_entries, true, &mut out);
-    out
+    prove_through_split_chain(split_chain, target, leaf_entries, None)
+        .unwrap_or_default()
+        .into_rlps()
 }
 
+/// Fallible [`build_mpt_proof_with_split_chain`]. Proofs in one trie can pass the same `shared`,
+/// so each split-chain branch node is encoded once.
+pub(crate) fn prove_through_split_chain(
+    split_chain: &[(usize, Arc<SplitChildren16>)],
+    target: &NibblePath,
+    leaf_entries: &[(NibblePath, Vec<u8>)],
+    shared: Option<&mut SharedSplitNodes>,
+) -> Result<UncheckedProof, CodecError> {
+    let mut out = UncheckedProof::default();
+    if split_chain.is_empty() && leaf_entries.is_empty() {
+        return Ok(out);
+    }
+    emit_split_chain_proof(
+        split_chain,
+        0,
+        0,
+        target,
+        leaf_entries,
+        true,
+        shared,
+        &mut out.0,
+    )?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_split_chain_proof(
     split_chain: &[(usize, Arc<SplitChildren16>)],
     idx: usize,
@@ -7459,138 +7774,149 @@ fn emit_split_chain_proof(
     target: &NibblePath,
     leaf_entries: &[(NibblePath, Vec<u8>)],
     is_root: bool,
-    out: &mut Vec<Vec<u8>>,
-) {
+    mut shared: Option<&mut SharedSplitNodes>,
+    out: &mut Vec<EncodedNode>,
+) -> Result<(), CodecError> {
     if idx >= split_chain.len() {
-        if !leaf_entries.is_empty() {
-            build_proof_recursive(leaf_entries, entry_depth, target, is_root, out);
+        // Callers only descend into a non-empty subtree.
+        if leaf_entries.is_empty() {
+            return Err(CodecError::MalformedRlp(
+                "Merkle anchor covers keys but no row was found under it",
+            ));
         }
-        return;
+        build_proof_recursive(leaf_entries, entry_depth, target, is_root, out);
+        return Ok(());
     }
 
-    let (cur_depth, ref children_arc) = split_chain[idx];
-    let children_owned = children_arc.to_summary_array();
-    let children: &[SubtreeSummary; 16] = &children_owned;
-
+    let (cur_depth, ref children) = split_chain[idx];
     let mut non_empty = 0usize;
     let mut only_nib = 0usize;
     for (i, ch) in children.iter().enumerate() {
-        if !matches!(ch, SubtreeSummary::Empty) {
+        if !matches!(ch, InlineChild::Empty) {
             non_empty += 1;
             only_nib = i;
         }
     }
     if non_empty == 0 {
-        return;
+        return Err(CodecError::MalformedRlp(
+            "SplitBranch16 anchor without children",
+        ));
     }
 
     let target_nib = target.get(cur_depth) as usize;
 
     if non_empty == 1 {
+        // The branch sits deeper than this anchor, so no node is emitted at this depth.
+        let only = children.get_summary(only_nib);
+        if matches!(
+            only,
+            SubtreeSummary::SingleLeaf { .. } | SubtreeSummary::HashedSingleLeaf { .. }
+        ) {
+            return Err(CodecError::MalformedRlp(
+                "SplitBranch16 anchor over a single leaf",
+            ));
+        }
         if only_nib == target_nib {
-            match &children[only_nib] {
-                SubtreeSummary::SingleLeaf { key, value_rlp } => {
-                    let leaf_rlp =
-                        encode_leaf_rlp_vec(&key.slice(entry_depth, 64).to_nibble_path(), value_rlp);
-                    if is_root || leaf_rlp.len() >= 32 {
-                        out.push(leaf_rlp);
-                    }
-                }
-                _ => {
-                    emit_split_chain_proof(
-                        split_chain,
-                        idx + 1,
-                        entry_depth,
-                        target,
-                        leaf_entries,
-                        is_root,
-                        out,
-                    );
-                }
-            }
-        } else {
-            match &children[only_nib] {
-                SubtreeSummary::SingleLeaf { key, value_rlp } => {
-                    let leaf_rlp =
-                        encode_leaf_rlp_vec(&key.slice(entry_depth, 64).to_nibble_path(), value_rlp);
-                    if is_root || leaf_rlp.len() >= 32 {
-                        out.push(leaf_rlp);
-                    }
-                }
-                SubtreeSummary::BranchAt {
-                    branch_path,
-                    branch_ref,
-                }
-                | SubtreeSummary::SplitBranchAt {
-                    branch_path,
-                    branch_ref,
-                }
-                | SubtreeSummary::CoLocatedSplitBranchAt {
-                    branch_path,
-                    branch_ref,
-                }
-                | SubtreeSummary::SplitBranch16 {
-                    branch_path,
-                    branch_ref,
-                    ..
-                } => {
-                    if branch_path.len() > entry_depth {
-                        let ext_rlp = encode_extension_rlp_vec(
-                            &branch_path.slice(entry_depth, branch_path.len()).to_nibble_path(),
-                            *branch_ref,
-                        );
-                        if is_root || ext_rlp.len() >= 32 {
-                            out.push(ext_rlp);
-                        }
-                    }
-                }
-                SubtreeSummary::Empty | SubtreeSummary::HashedSingleLeaf { .. } => {}
-            }
-        }
-        return;
-    }
-
-    let child_depth = cur_depth + 1;
-    let mut branch = InlineBranchNode::default();
-    for (i, ch) in children.iter().enumerate() {
-        branch.children[i] = ch.to_child_ref(child_depth);
-    }
-    let branch_rlp = encode_branch_rlp_vec(&branch.children);
-    let branch_ref = MptChildRef::from_node_rlp(&branch_rlp);
-
-    if cur_depth > entry_depth {
-        let ext_rlp = encode_extension_rlp_vec(&target.slice(entry_depth, cur_depth), branch_ref);
-        if is_root || ext_rlp.len() >= 32 {
-            out.push(ext_rlp);
-        }
-        if branch_rlp.len() >= 32 {
-            out.push(branch_rlp);
-        }
-    } else if is_root || branch_rlp.len() >= 32 {
-        out.push(branch_rlp);
-    }
-
-    match &children[target_nib] {
-        SubtreeSummary::Empty => {}
-        SubtreeSummary::SingleLeaf { key, value_rlp } => {
-            let leaf_rlp =
-                encode_leaf_rlp_vec(&key.slice(child_depth, 64).to_nibble_path(), value_rlp);
-            if leaf_rlp.len() >= 32 {
-                out.push(leaf_rlp);
-            }
-        }
-        _ => {
-            emit_split_chain_proof(
+            return emit_split_chain_proof(
                 split_chain,
                 idx + 1,
-                child_depth,
+                entry_depth,
                 target,
                 leaf_entries,
-                false,
+                is_root,
+                shared,
                 out,
             );
         }
+        return emit_last_node(&only, entry_depth, is_root, out);
     }
+
+    let child_depth = cur_depth + 1;
+    let encode = || encode_branch_over(&children.to_summary_array(), child_depth);
+    let branch = match shared.as_deref_mut() {
+        Some(nodes) => nodes
+            .entry(target.slice(0, cur_depth))
+            .or_insert_with(encode)
+            .clone(),
+        None => encode(),
+    };
+
+    if cur_depth > entry_depth {
+        let ext = EncodedNode::new(encode_extension_rlp_vec(
+            &target.slice(entry_depth, cur_depth),
+            branch.node_ref,
+        ));
+        if ext.stands_alone(is_root) {
+            out.push(ext);
+        }
+        if branch.stands_alone(false) {
+            out.push(branch);
+        }
+    } else if branch.stands_alone(is_root) {
+        out.push(branch);
+    }
+
+    match children.get_summary(target_nib) {
+        SubtreeSummary::Empty => Ok(()),
+        leaf @ SubtreeSummary::SingleLeaf { .. } => emit_last_node(&leaf, child_depth, false, out),
+        _ => emit_split_chain_proof(
+            split_chain,
+            idx + 1,
+            child_depth,
+            target,
+            leaf_entries,
+            false,
+            shared,
+            out,
+        ),
+    }
+}
+
+/// Emit the leaf or extension node of `summary`, the last node of a proof whose target is that
+/// leaf or leaves the trie there. Nodes shorter than 32 bytes are embedded in their parent.
+fn emit_last_node(
+    summary: &SubtreeSummary,
+    entry_depth: usize,
+    is_root: bool,
+    out: &mut Vec<EncodedNode>,
+) -> Result<(), CodecError> {
+    let node = match summary {
+        SubtreeSummary::SingleLeaf { key, value_rlp } => {
+            encode_leaf_rlp_vec(&key.slice(entry_depth, 64).to_nibble_path(), value_rlp)
+        }
+        SubtreeSummary::BranchAt {
+            branch_path,
+            branch_ref,
+        }
+        | SubtreeSummary::SplitBranchAt {
+            branch_path,
+            branch_ref,
+        }
+        | SubtreeSummary::CoLocatedSplitBranchAt {
+            branch_path,
+            branch_ref,
+        }
+        | SubtreeSummary::SplitBranch16 {
+            branch_path,
+            branch_ref,
+            ..
+        } if branch_path.len() > entry_depth => encode_extension_rlp_vec(
+            &branch_path
+                .slice(entry_depth, branch_path.len())
+                .to_nibble_path(),
+            *branch_ref,
+        ),
+        _ => {
+            return Err(CodecError::MalformedRlp(
+                "Merkle anchor holds no leaf or extension to end the proof with",
+            ));
+        }
+    };
+    let node = EncodedNode::new(node);
+    if node.stands_alone(is_root) {
+        out.push(node);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7607,15 +7933,17 @@ fn emit_upper_proof(
     target: &NibblePath,
     leaf_entries: &[(NibblePath, Vec<u8>)],
     is_root: bool,
-    out: &mut Vec<Vec<u8>>,
-) {
-    let children_slice: &[SubtreeSummary] = match cur_depth {
-        0 => level1,
-        1 => &level2[cur_idx * 16..(cur_idx + 1) * 16],
-        2 => &level3[cur_idx * 16..(cur_idx + 1) * 16],
-        _ => unreachable!(),
+    shared: Option<&[OnceLock<EncodedNode>]>,
+    out: &mut Vec<EncodedNode>,
+) -> Result<(), CodecError> {
+    let level = match cur_depth {
+        0 => &level1[..],
+        1 => level2,
+        _ => level3,
     };
-    let children: &[SubtreeSummary; 16] = children_slice.try_into().unwrap();
+    let Some(children) = level.as_chunks::<16>().0.get(cur_idx) else {
+        return Err(CodecError::MalformedRlp("state trie level too short"));
+    };
 
     let mut non_empty = 0usize;
     let mut only_nib = 0usize;
@@ -7625,8 +7953,9 @@ fn emit_upper_proof(
             only_nib = i;
         }
     }
+    // Only the root of an empty trie has no children: deeper calls follow a non-empty child.
     if non_empty == 0 {
-        return;
+        return Ok(());
     }
     if non_empty == 1 {
         let next_idx = cur_idx * 16 + only_nib;
@@ -7637,7 +7966,7 @@ fn emit_upper_proof(
             _ => false,
         };
         if cur_depth < 2 && on_target_path {
-            emit_upper_proof(
+            return emit_upper_proof(
                 level1,
                 level2,
                 level3,
@@ -7650,182 +7979,121 @@ fn emit_upper_proof(
                 target,
                 leaf_entries,
                 is_root,
+                shared,
                 out,
             );
-        } else if cur_depth == 2 && on_target_path {
-            let start_depth = if is_root { 0 } else { cur_depth };
-            emit_split_chain_proof(split_chain, 0, start_depth, target, leaf_entries, is_root, out);
-        } else {
-            let start_depth = if is_root { 0 } else { cur_depth };
-            match &children[only_nib] {
-                SubtreeSummary::SingleLeaf { key, value_rlp } => {
-                    let leaf_rlp =
-                        encode_leaf_rlp_vec(&key.slice(start_depth, 64).to_nibble_path(), value_rlp);
-                    if is_root || leaf_rlp.len() >= 32 {
-                        out.push(leaf_rlp);
-                    }
-                }
-                SubtreeSummary::BranchAt {
-                    branch_path,
-                    branch_ref,
-                }
-                | SubtreeSummary::SplitBranchAt {
-                    branch_path,
-                    branch_ref,
-                }
-                | SubtreeSummary::CoLocatedSplitBranchAt {
-                    branch_path,
-                    branch_ref,
-                }
-                | SubtreeSummary::SplitBranch16 {
-                    branch_path,
-                    branch_ref,
-                    ..
-                } => {
-                    if branch_path.len() > start_depth {
-                        let ext_rlp = encode_extension_rlp_vec(
-                            &branch_path.slice(start_depth, branch_path.len()).to_nibble_path(),
-                            *branch_ref,
-                        );
-                        if is_root || ext_rlp.len() >= 32 {
-                            out.push(ext_rlp);
-                        }
-                    }
-                }
-                SubtreeSummary::Empty | SubtreeSummary::HashedSingleLeaf { .. } => {}
-            }
         }
-        return;
+        let start_depth = if is_root { 0 } else { cur_depth };
+        if cur_depth == 2 && on_target_path {
+            return emit_split_chain_proof(
+                split_chain,
+                0,
+                start_depth,
+                target,
+                leaf_entries,
+                is_root,
+                None,
+                out,
+            );
+        }
+        return emit_last_node(&children[only_nib], start_depth, is_root, out);
     }
 
     let branch_prefix = prefix_from_bucket_index(cur_idx, cur_depth);
     let child_depth = cur_depth + 1;
-    let mut branch = InlineBranchNode::default();
-    for (i, ch) in children.iter().enumerate() {
-        branch.children[i] = ch.to_child_ref(child_depth);
-    }
-    let branch_rlp = encode_branch_rlp_vec(&branch.children);
-    let branch_ref = MptChildRef::from_node_rlp(&branch_rlp);
+    let branch = match shared {
+        Some(nodes) => nodes[upper_branch_index(cur_depth, cur_idx)]
+            .get_or_init(|| encode_branch_over(children, child_depth))
+            .clone(),
+        None => encode_branch_over(children, child_depth),
+    };
 
     if is_root && cur_depth > 0 {
-        let ext_rlp = encode_extension_rlp_vec(&branch_prefix, branch_ref);
-        out.push(ext_rlp);
-        if branch_rlp.len() >= 32 {
-            out.push(branch_rlp);
+        out.push(EncodedNode::new(encode_extension_rlp_vec(
+            &branch_prefix,
+            branch.node_ref,
+        )));
+        if branch.stands_alone(false) {
+            out.push(branch);
         }
-    } else if is_root || branch_rlp.len() >= 32 {
-        out.push(branch_rlp);
+    } else if branch.stands_alone(is_root) {
+        out.push(branch);
     }
 
     let target_nib = target.get(cur_depth) as usize;
-    if matches!(children[target_nib], SubtreeSummary::Empty) {
-        return;
+    let child = &children[target_nib];
+    if matches!(child, SubtreeSummary::Empty) {
+        return Ok(());
     }
 
     let next_idx = cur_idx * 16 + target_nib;
-    if cur_depth < 2 {
-        match &children[target_nib] {
-            SubtreeSummary::SingleLeaf { key, value_rlp } => {
-                let leaf_rlp =
-                    encode_leaf_rlp_vec(&key.slice(child_depth, 64).to_nibble_path(), value_rlp);
-                if leaf_rlp.len() >= 32 {
-                    out.push(leaf_rlp);
-                }
-            }
-            SubtreeSummary::HashedSingleLeaf { .. } => {
-                unreachable!("HashedSingleLeaf cannot appear at depth < 3 in emit_upper_proof");
-            }
-            SubtreeSummary::BranchAt { branch_path, .. }
-            | SubtreeSummary::SplitBranchAt { branch_path, .. }
-            | SubtreeSummary::CoLocatedSplitBranchAt { branch_path, .. }
-            | SubtreeSummary::SplitBranch16 { branch_path, .. } => {
-                if branch_path.len() == child_depth {
-                    emit_upper_proof(
-                        level1,
-                        level2,
-                        level3,
-                        cur_depth + 1,
-                        next_idx,
-                        b1,
-                        b2,
-                        b3,
-                        split_chain,
-                        target,
-                        leaf_entries,
-                        false,
-                        out,
-                    );
-                } else {
-                    let bp_np = branch_path.to_nibble_path();
-                    let bp3 = bucket_index_from_path(&bp_np, branch_path.len().min(3));
-                    if branch_path.len() >= 3 && bp3 == b3 {
-                        emit_split_chain_proof(
-                            split_chain,
-                            0,
-                            child_depth,
-                            target,
-                            leaf_entries,
-                            false,
-                            out,
-                        );
-                    } else if branch_path.len() < 3 {
-                        let target_matches_ext = (child_depth..branch_path.len())
-                            .all(|i| target.get(i) == branch_path.get(i));
-                        let sub_b2 = bucket_index_from_path(&bp_np, 2);
-                        let sub_branch_ref = match &children[target_nib] {
-                            SubtreeSummary::BranchAt { branch_ref, .. }
-                            | SubtreeSummary::SplitBranchAt { branch_ref, .. }
-                            | SubtreeSummary::CoLocatedSplitBranchAt { branch_ref, .. }
-                            | SubtreeSummary::SplitBranch16 { branch_ref, .. } => *branch_ref,
-                            _ => unreachable!(),
-                        };
-                        let ext_rlp = encode_extension_rlp_vec(
-                            &branch_path.slice(child_depth, branch_path.len()).to_nibble_path(),
-                            sub_branch_ref,
-                        );
-                        if ext_rlp.len() >= 32 {
-                            out.push(ext_rlp);
-                        }
-                        if target_matches_ext {
-                            emit_upper_proof(
-                                level1,
-                                level2,
-                                level3,
-                                2,
-                                sub_b2,
-                                b1,
-                                b2,
-                                b3,
-                                split_chain,
-                                target,
-                                leaf_entries,
-                                false,
-                                out,
-                            );
-                        }
-                    } else {
-                        let sub_branch_ref = match &children[target_nib] {
-                            SubtreeSummary::BranchAt { branch_ref, .. }
-                            | SubtreeSummary::SplitBranchAt { branch_ref, .. }
-                            | SubtreeSummary::CoLocatedSplitBranchAt { branch_ref, .. }
-                            | SubtreeSummary::SplitBranch16 { branch_ref, .. } => *branch_ref,
-                            _ => unreachable!(),
-                        };
-                        let ext_rlp = encode_extension_rlp_vec(
-                            &branch_path.slice(child_depth, branch_path.len()).to_nibble_path(),
-                            sub_branch_ref,
-                        );
-                        if ext_rlp.len() >= 32 {
-                            out.push(ext_rlp);
-                        }
-                    }
-                }
-            }
-            SubtreeSummary::Empty => {}
-        }
-    } else {
-        emit_split_chain_proof(split_chain, 0, 3, target, leaf_entries, false, out);
+    if cur_depth >= 2 {
+        return emit_split_chain_proof(split_chain, 0, 3, target, leaf_entries, false, None, out);
     }
+    let branch_path = match child {
+        SubtreeSummary::BranchAt { branch_path, .. }
+        | SubtreeSummary::SplitBranchAt { branch_path, .. }
+        | SubtreeSummary::CoLocatedSplitBranchAt { branch_path, .. }
+        | SubtreeSummary::SplitBranch16 { branch_path, .. } => branch_path,
+        SubtreeSummary::Empty
+        | SubtreeSummary::SingleLeaf { .. }
+        | SubtreeSummary::HashedSingleLeaf { .. } => {
+            return emit_last_node(child, child_depth, false, out);
+        }
+    };
+    if branch_path.len() == child_depth {
+        return emit_upper_proof(
+            level1,
+            level2,
+            level3,
+            cur_depth + 1,
+            next_idx,
+            b1,
+            b2,
+            b3,
+            split_chain,
+            target,
+            leaf_entries,
+            false,
+            shared,
+            out,
+        );
+    }
+    let bp_np = branch_path.to_nibble_path();
+    if branch_path.len() >= 3 && bucket_index_from_path(&bp_np, 3) == b3 {
+        return emit_split_chain_proof(
+            split_chain,
+            0,
+            child_depth,
+            target,
+            leaf_entries,
+            false,
+            None,
+            out,
+        );
+    }
+    emit_last_node(child, child_depth, false, out)?;
+    let target_matches_ext =
+        (child_depth..branch_path.len()).all(|i| target.get(i) == branch_path.get(i));
+    if branch_path.len() < 3 && target_matches_ext {
+        return emit_upper_proof(
+            level1,
+            level2,
+            level3,
+            2,
+            bucket_index_from_path(&bp_np, 2),
+            b1,
+            b2,
+            b3,
+            split_chain,
+            target,
+            leaf_entries,
+            false,
+            shared,
+            out,
+        );
+    }
+    Ok(())
 }
 
 /// Independent Ethereum Yellow Paper MPT proof verifier.
@@ -7839,138 +8107,164 @@ pub fn verify_mpt_proof(
     key_64_nibbles: &NibblePath,
     proof: &[Vec<u8>],
 ) -> Result<Option<Vec<u8>>, ProofError> {
+    let walk = walk_mpt_proof(expected_root, key_64_nibbles, |step| {
+        Some((proof.get(step)?.as_slice(), None))
+    })?;
+    Ok(walk.value.map(<[u8]>::to_vec))
+}
+
+/// What a proof establishes about its key.
+struct ProofWalk<'a> {
+    /// The value's RLP, or `None` for a proven absence.
+    value: Option<&'a [u8]>,
+    /// Leading proof nodes the walk went through. Any others prove nothing.
+    nodes_used: usize,
+}
+
+/// [`verify_mpt_proof`] without copies. `node(i)` is the proof's node `i`, with its hash if the
+/// caller computed it from these bytes. A node without one is hashed here.
+fn walk_mpt_proof<'a>(
+    expected_root: H256,
+    key_64_nibbles: &NibblePath,
+    node: impl Fn(usize) -> Option<(&'a [u8], Option<H256>)>,
+) -> Result<ProofWalk<'a>, ProofError> {
     if expected_root == EMPTY_TRIE_HASH {
-        return Ok(None);
+        return Ok(ProofWalk {
+            value: None,
+            nodes_used: 0,
+        });
     }
-    if proof.is_empty() {
+    if node(0).is_none() {
         return Err(ProofError::EmptyProof(expected_root));
     }
 
     let mut step = 0usize;
     let mut key_pos = 0usize;
-    let mut expected_hash = Some(expected_root);
-    let mut inline_node: Option<Vec<u8>> = None;
+    let mut expected_hash = expected_root;
+    let mut inline_node: Option<&[u8]> = None;
 
     loop {
-        let node_rlp: &[u8] = if let Some(ref inl) = inline_node {
-            inl.as_slice()
+        let node_rlp: &[u8] = if let Some(inline) = inline_node {
+            inline
         } else {
-            let Some(raw) = proof.get(step) else {
+            let Some((raw, hash)) = node(step) else {
                 return Err(ProofError::TruncatedProof { step });
             };
-            if let Some(exp) = expected_hash {
-                let actual = keccak256(raw);
-                if actual != exp {
-                    return Err(ProofError::HashMismatch {
-                        step,
-                        expected: exp,
-                        actual,
-                    });
-                }
+            let actual = hash.unwrap_or_else(|| keccak256(raw));
+            if actual != expected_hash {
+                return Err(ProofError::HashMismatch {
+                    step,
+                    expected: expected_hash,
+                    actual,
+                });
             }
             step += 1;
-            raw.as_slice()
+            raw
+        };
+        let malformed = |msg: String| ProofError::MalformedRlp { step, msg };
+        let decoded = |value| ProofWalk {
+            value,
+            nodes_used: step,
         };
 
-        let items = rlp_decode_list(node_rlp).map_err(|e| ProofError::MalformedRlp {
-            step,
-            msg: e.to_string(),
-        })?;
-
-        match items.len() {
+        let (items, arity) = rlp_node_items(node_rlp).map_err(|e| malformed(e.to_string()))?;
+        let child = match arity {
             17 => {
                 if key_pos >= key_64_nibbles.len() {
-                    let val = rlp_decode_bytes(items[16]).map_err(|e| ProofError::MalformedRlp {
-                        step,
-                        msg: e.to_string(),
-                    })?;
-                    return Ok(if val.is_empty() { None } else { Some(val.to_vec()) });
+                    let val = rlp_decode_bytes(items[16]).map_err(|e| malformed(e.to_string()))?;
+                    return Ok(decoded((!val.is_empty()).then_some(val)));
                 }
-                let nib = key_64_nibbles.get(key_pos) as usize;
+                let child = items[key_64_nibbles.get(key_pos) as usize];
                 key_pos += 1;
-                let child = items[nib];
                 if child == [0x80] {
-                    return Ok(None);
+                    return Ok(decoded(None));
                 }
-                if child.len() == 33 && child[0] == 0xa0 {
-                    let mut h = [0u8; 32];
-                    h.copy_from_slice(&child[1..33]);
-                    expected_hash = Some(H256(h));
-                    inline_node = None;
-                } else {
-                    expected_hash = None;
-                    inline_node = Some(child.to_vec());
-                }
+                child
             }
             2 => {
-                let hp = rlp_decode_bytes(items[0]).map_err(|e| ProofError::MalformedRlp {
-                    step,
-                    msg: e.to_string(),
-                })?;
-                if hp.is_empty() {
-                    return Err(ProofError::MalformedRlp {
-                        step,
-                        msg: "empty HP path".into(),
-                    });
-                }
-                let flag = hp[0] >> 4;
+                let hp = rlp_decode_bytes(items[0]).map_err(|e| malformed(e.to_string()))?;
+                let Some((&first, packed)) = hp.split_first() else {
+                    return Err(malformed("empty HP path".into()));
+                };
+                let flag = first >> 4;
                 let is_leaf = matches!(flag, 2 | 3);
                 let is_odd = matches!(flag, 1 | 3);
                 if flag > 3 {
-                    return Err(ProofError::MalformedRlp {
-                        step,
-                        msg: "invalid HP flag".into(),
-                    });
+                    return Err(malformed("invalid HP flag".into()));
                 }
-                let mut path_nibs = Vec::with_capacity(hp.len() * 2);
-                if is_odd {
-                    path_nibs.push(hp[0] & 0x0f);
-                }
-                for &b in &hp[1..] {
-                    path_nibs.push(b >> 4);
-                    path_nibs.push(b & 0x0f);
-                }
-
-                let matches = key_pos + path_nibs.len() <= key_64_nibbles.len()
+                let path_len = usize::from(is_odd) + packed.len() * 2;
+                let path_nibs = is_odd
+                    .then_some(first & 0x0f)
+                    .into_iter()
+                    .chain(packed.iter().flat_map(|&b| [b >> 4, b & 0x0f]));
+                let matches = key_pos + path_len <= key_64_nibbles.len()
                     && path_nibs
-                        .iter()
                         .enumerate()
-                        .all(|(i, &n)| key_64_nibbles.get(key_pos + i) == n);
+                        .all(|(i, n)| key_64_nibbles.get(key_pos + i) == n);
 
                 if is_leaf {
-                    if matches && key_pos + path_nibs.len() == key_64_nibbles.len() {
+                    if matches && key_pos + path_len == key_64_nibbles.len() {
                         let val =
-                            rlp_decode_bytes(items[1]).map_err(|e| ProofError::MalformedRlp {
-                                step,
-                                msg: e.to_string(),
-                            })?;
-                        return Ok(Some(val.to_vec()));
+                            rlp_decode_bytes(items[1]).map_err(|e| malformed(e.to_string()))?;
+                        return Ok(decoded(Some(val)));
                     }
-                    return Ok(None);
+                    return Ok(decoded(None));
                 }
 
                 if !matches {
-                    return Ok(None);
+                    return Ok(decoded(None));
                 }
-                key_pos += path_nibs.len();
-                let child = items[1];
-                if child.len() == 33 && child[0] == 0xa0 {
-                    let mut h = [0u8; 32];
-                    h.copy_from_slice(&child[1..33]);
-                    expected_hash = Some(H256(h));
-                    inline_node = None;
-                } else {
-                    expected_hash = None;
-                    inline_node = Some(child.to_vec());
-                }
+                key_pos += path_len;
+                items[1]
             }
-            _ => {
-                return Err(ProofError::MalformedRlp {
-                    step,
-                    msg: format!("invalid MPT node arity {}", items.len()),
-                });
+            _ => return Err(malformed(format!("invalid MPT node arity {arity}"))),
+        };
+        // A 32-byte child is the hash of the next proof node. A shorter one is that node itself.
+        inline_node = match child {
+            [0xa0, hash @ ..] if hash.len() == 32 => {
+                expected_hash = H256(hash.try_into().expect("32 bytes"));
+                None
             }
+            _ => Some(child),
+        };
+    }
+}
+
+/// Items of an RLP list, each with its header, and how many it has. Only the first 17 are kept,
+/// the most a trie node can have.
+fn rlp_node_items(node: &[u8]) -> Result<([&[u8]; 17], usize), CodecError> {
+    let mut rest = parse_rlp_list_payload(node)?;
+    let mut items = [&[][..]; 17];
+    let mut count = 0usize;
+    while !rest.is_empty() {
+        let (item, after) = rlp_split_item(rest)?;
+        if let Some(slot) = items.get_mut(count) {
+            *slot = item;
         }
+        count += 1;
+        rest = after;
+    }
+    Ok((items, count))
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves each of the 273 upper branch nodes has its own slot in `shared`: every index is in
+    /// range, and two nodes share one only if they are the same node.
+    #[kani::proof]
+    fn kani_upper_branch_index_in_range_and_injective() {
+        let node = || {
+            let depth: usize = kani::any();
+            let idx: usize = kani::any();
+            kani::assume(depth <= 2 && idx < 1usize << (4 * depth));
+            (depth, idx)
+        };
+        let (a, b) = (node(), node());
+        let (slot_a, slot_b) = (upper_branch_index(a.0, a.1), upper_branch_index(b.0, b.1));
+        assert!(slot_a < UPPER_BRANCHES && slot_b < UPPER_BRANCHES);
+        assert_eq!(slot_a == slot_b, a == b);
     }
 }
 
@@ -7980,6 +8274,247 @@ mod tests {
     use crate::cache::FastBuildHasher;
     use crate::page::PageRef;
     use crate::{AccountHash, AccountState, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, U256, keccak256};
+
+    /// Keys with chosen leading nibbles, so tries can collapse at any upper level.
+    fn key_with_nibbles(seed: u64, nibbles: &[u8]) -> H256 {
+        let mut h = keccak256(&seed.to_be_bytes());
+        for (i, &n) in nibbles.iter().enumerate() {
+            let b = &mut h.0[i / 2];
+            *b = if i % 2 == 0 {
+                (n << 4) | (*b & 0x0f)
+            } else {
+                (*b & 0xf0) | n
+            };
+        }
+        h
+    }
+
+    #[test]
+    fn upper_state_trie_matches_per_call_builder_and_flat_proofs() {
+        let random = |n: u64, salt: u64| -> Vec<H256> {
+            (0..n)
+                .map(|i| keccak256(&(salt << 32 | i).to_be_bytes()))
+                .collect()
+        };
+        let shapes: Vec<Vec<H256>> = vec![
+            vec![],
+            vec![key_with_nibbles(1, &[])],
+            vec![
+                key_with_nibbles(1, &[1, 2, 3, 4]),
+                key_with_nibbles(2, &[1, 2, 3, 5]),
+            ],
+            vec![key_with_nibbles(1, &[1]), key_with_nibbles(2, &[9])],
+            vec![key_with_nibbles(1, &[4, 1]), key_with_nibbles(2, &[4, 2])],
+            vec![
+                key_with_nibbles(1, &[4, 1, 7]),
+                key_with_nibbles(2, &[4, 1, 8]),
+            ],
+            vec![
+                key_with_nibbles(1, &[4, 1, 7]),
+                key_with_nibbles(2, &[4, 1, 8]),
+                key_with_nibbles(3, &[4, 2]),
+            ],
+            (0..30)
+                .map(|i| key_with_nibbles(i, &[0xa, 0xb, 0xc]))
+                .collect(),
+            (0..30).map(|i| key_with_nibbles(i, &[0xa, 0xb])).collect(),
+            random(3, 1),
+            random(60, 2),
+            random(5000, 3),
+        ];
+        for keys in shapes {
+            let mut accounts: Vec<(NibblePath, AccountState)> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let state = AccountState {
+                        nonce: i as u64 + 1,
+                        ..Default::default()
+                    };
+                    (NibblePath::from_h256(k), state)
+                })
+                .collect();
+            accounts.sort_by_key(|(p, _)| *p);
+            accounts.dedup_by_key(|(p, _)| *p);
+            let mut level3 = vec![SubtreeSummary::Empty; 4096];
+            for bucket in accounts
+                .chunk_by(|a, b| bucket_index_from_path(&a.0, 3) == bucket_index_from_path(&b.0, 3))
+            {
+                level3[bucket_index_from_path(&bucket[0].0, 3)] =
+                    compute_summary_from_sorted_accounts(bucket);
+            }
+            let flat: Vec<(NibblePath, Vec<u8>)> =
+                accounts.iter().map(|(p, s)| (*p, s.encode_rlp())).collect();
+            let root = compute_root_from_sorted_flat(&flat);
+
+            let mut targets: Vec<H256> = keys.iter().take(200).copied().collect();
+            targets.extend(random(20, 99));
+            for (i, k) in keys.iter().take(20).enumerate() {
+                for depth in 0..5 {
+                    let mut nibbles: Vec<u8> = (0..depth)
+                        .map(|d| NibblePath::from_h256(k).get(d))
+                        .collect();
+                    nibbles.push((NibblePath::from_h256(k).get(depth) + 1) % 16);
+                    targets.push(key_with_nibbles(1000 + i as u64, &nibbles));
+                }
+            }
+
+            let upper = UpperStateTrie::new(level3.clone()).unwrap();
+            assert_eq!(upper.root_hash(), root);
+            let sharing = UpperStateTrie::new(level3.clone()).unwrap().sharing_nodes();
+            // Repeated proofs reuse the branch nodes the earlier ones encoded.
+            for _ in 0..2 {
+                for t in &targets {
+                    let target = NibblePath::from_h256(t);
+                    let b3 = bucket_index_from_path(&target, 3);
+                    let bucket: Vec<(NibblePath, Vec<u8>)> = flat
+                        .iter()
+                        .filter(|(p, _)| bucket_index_from_path(p, 3) == b3)
+                        .cloned()
+                        .collect();
+                    let expected =
+                        build_mpt_proof_with_level3_and_split_chain(&level3, &[], &target, &bucket);
+                    let value = flat
+                        .binary_search_by_key(&target, |(p, _)| *p)
+                        .ok()
+                        .map(|i| flat[i].1.clone());
+                    for upper in [&upper, &sharing] {
+                        let prove = || upper.prove(&[], &target, &bucket).unwrap();
+                        assert_eq!(
+                            prove().check(root, &target, value.as_deref()).unwrap(),
+                            expected
+                        );
+                        // The same nodes under another root, or with another value, are refused.
+                        let elsewhere = H256([0x44; 32]);
+                        assert_eq!(
+                            prove().check(elsewhere, &target, value.as_deref()),
+                            Err(ProofFault::Root(root))
+                        );
+                        let other = if value.is_some() {
+                            None
+                        } else {
+                            Some(&[1u8][..])
+                        };
+                        assert!(matches!(
+                            prove().check(root, &target, other),
+                            Err(ProofFault::Inconsistent(_))
+                        ));
+                    }
+                    assert_eq!(build_mpt_proof_from_sorted_flat(&flat, &target), expected);
+                    assert_eq!(verify_mpt_proof(root, &target, &expected).unwrap(), value);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn anchors_that_do_not_form_a_trie_yield_no_proof() {
+        let key = |nibbles: &[u8]| NibblePath::from_h256(&key_with_nibbles(7, nibbles));
+        let leaf_key = CompactPath::from_mpt_path(key(&[5]));
+        let leaf = SubtreeSummary::SingleLeaf {
+            key: leaf_key,
+            value_rlp: SmallRlp::from_vec(vec![1]),
+        };
+        let hashed = SubtreeSummary::HashedSingleLeaf {
+            key: leaf_key,
+            leaf_hash: H256([7; 32]),
+            child_depth: 1,
+        };
+        let chain_of = |child: SubtreeSummary| {
+            let mut children = SplitChildren16::empty();
+            children.set_slot(5, child);
+            vec![(0usize, Arc::new(children))]
+        };
+        let rows = [(key(&[5]), vec![1u8])];
+        for (what, child) in [
+            ("no child", SubtreeSummary::Empty),
+            ("one leaf", leaf),
+            ("one hashed leaf", hashed),
+        ] {
+            let chain = chain_of(child);
+            for target in [key(&[5]), key(&[6])] {
+                for rows in [&rows[..], &[]] {
+                    assert!(
+                        prove_through_split_chain(&chain, &target, rows, None).is_err(),
+                        "{what}"
+                    );
+                    assert!(build_mpt_proof_with_split_chain(&chain, &target, rows).is_empty());
+                }
+            }
+        }
+
+        // An anchor over keys whose rows are missing.
+        let flat: Vec<(NibblePath, Vec<u8>)> = (0..4u8).map(|i| (key(&[5, i]), vec![1])).collect();
+        let lcp = SubtreeSummary::BranchAt {
+            branch_path: CompactPath::from_mpt_path(flat[0].0.slice(0, 1)),
+            branch_ref: MptChildRef::Hash(H256([9; 32])),
+        };
+        let chain = chain_of(lcp);
+        assert!(prove_through_split_chain(&chain, &flat[0].0, &flat, None).is_ok());
+        assert!(prove_through_split_chain(&chain, &flat[0].0, &[], None).is_err());
+    }
+
+    #[test]
+    fn upper_state_trie_needs_every_bucket() {
+        for len in [0, 1, 4095, 4097] {
+            assert!(UpperStateTrie::new(vec![SubtreeSummary::Empty; len]).is_err());
+        }
+        let empty = UpperStateTrie::new(vec![SubtreeSummary::Empty; 4096]).unwrap();
+        assert_eq!(empty.root_hash(), EMPTY_TRIE_HASH);
+        let target = NibblePath::from_h256(&H256([3; 32]));
+        let proof = || empty.prove(&[], &target, &[]).unwrap();
+        assert_eq!(proof().check(EMPTY_TRIE_HASH, &target, None), Ok(vec![]));
+        assert_eq!(
+            proof().check(H256([1; 32]), &target, None),
+            Err(ProofFault::Root(EMPTY_TRIE_HASH))
+        );
+    }
+
+    #[test]
+    fn a_built_proof_is_checked_node_by_node() {
+        let flat: Vec<(NibblePath, Vec<u8>)> = {
+            let mut keys: Vec<NibblePath> = (0..300u64)
+                .map(|i| NibblePath::from_h256(&keccak256(&i.to_be_bytes())))
+                .collect();
+            keys.sort();
+            keys.into_iter()
+                .map(|k| (k, vec![0x85, 1, 2, 3, 4, 5]))
+                .collect()
+        };
+        let root = compute_root_from_sorted_flat(&flat);
+        let (target, value) = (&flat[150].0, Some(&flat[150].1[..]));
+        let built = || prove_in_sorted_flat(&flat, target).0;
+        let depth = built().len();
+        assert!(depth >= 3);
+        assert!(UncheckedProof(built()).check(root, target, value).is_ok());
+        for at in 0..depth {
+            // Encoding a changed node again gives it a consistent hash, but not its parent's.
+            let mut nodes = built();
+            let mut rlp = nodes[at].rlp.clone();
+            *rlp.last_mut().unwrap() ^= 1;
+            nodes[at] = EncodedNode::new(rlp);
+            let fault = UncheckedProof(nodes)
+                .check(root, target, value)
+                .unwrap_err();
+            assert_eq!(matches!(fault, ProofFault::Root(_)), at == 0, "node {at}");
+
+            let mut nodes = built();
+            nodes.remove(at);
+            assert!(UncheckedProof(nodes).check(root, target, value).is_err());
+
+            // A node that proves nothing is not passed on, wherever it sits.
+            let mut nodes = built();
+            nodes.insert(at + 1, nodes[at].clone());
+            assert!(UncheckedProof(nodes).check(root, target, value).is_err());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "level3 must hold one summary per depth-three bucket")]
+    fn proof_builder_rejects_a_short_level3() {
+        let target = NibblePath::from_h256(&H256([0xff; 32]));
+        build_mpt_proof_with_level3_anchors(&[SubtreeSummary::Empty], &target, &[]);
+    }
 
     #[test]
     fn sparse_branch_batches_match_individual_hashes_across_lane_boundaries() {

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Verify 100% TLA+ <-> Rust synchronization across ALL 8 specs / 10 TLC configs:
-# 1. Run Drift Guards (root 14/14 + S0 5/5), Live Refinement Traces (8/8 + 3/3), and Rust BFS (7/7 + 3/3 M58).
+# 1. Run Drift Guards (root 15/15 + S0 5/5), Live Refinement Traces (9/9 + 3/3), and Rust BFS (8/8 + 3/3 M58).
 # 2. Run real Java TLA+ TLC across all 8 specs / 10 .cfg files with isolated `-metadir` and exact
 #    parsed state-count verification (NO `-cleanup`!). Fails closed unless `ALLOW_SKIP_TLC=1`.
 
@@ -62,7 +62,7 @@ expected_tlc_counts() {
         CompactionAndTailTruncate)     echo "1301 349" ;;
         FormatV4DualTreeCommit)        echo "48641 8968" ;;
         StorageFilterAndWipeCoherence) echo "318833 93752" ;;
-        CodeSlabCrashRecovery)         echo "1973 306" ;;
+        CodeSlabCrashRecovery)         echo "24622 1667" ;;
         LeafDirAndHotBucketCoherence)  echo "2620226 376546" ;;
         M58BaseDeltaReorg)             echo "8138326 1576341" ;;
         M58BaseDeltaReorgAutoSeal)     echo "5094150 1072325" ;;
@@ -108,7 +108,7 @@ if [[ -n "$JAVA_EXE" && -x "$JAVA_EXE" && -n "$TLA_JAR" && -f "$TLA_JAR" ]]; the
         TOTAL_GEN=$((TOTAL_GEN + got_gen))
         TOTAL_DIST=$((TOTAL_DIST + got_dist))
     done
-    if [[ "$CFG_COUNT" -ne 10 || "$TOTAL_GEN" -ne 23274552 || "$TOTAL_DIST" -ne 4495528 ]]; then
+    if [[ "$CFG_COUNT" -ne 10 || "$TOTAL_GEN" -ne 23297201 || "$TOTAL_DIST" -ne 4496889 ]]; then
         echo "ERROR: TLC aggregate mismatch: cfgs=$CFG_COUNT gen=$TOTAL_GEN dist=$TOTAL_DIST" >&2
         exit 1
     fi

@@ -1,7 +1,8 @@
 //! Private, authenticated continuations of a pinned canonical snapshot.
 use super::{
-    At, BlockId, Database, DbError, FlatBlockUpdate, H256, OverlayBloom, Published, ReadSnapshot,
-    SubtreeSummary, build_v2_inline_merkle_overlay,
+    At, BlockId, CachedTipL3, CommitOverlay, Database, DbError, DiffError, FlatBlockUpdate, H256,
+    L3BaseIndex, L3Delta, L3Overrides, OverlayBloom, ReadSnapshot, UpperLevels,
+    build_v2_inline_merkle_overlay, collect_l3_overrides, merge_l3_delta,
 };
 use crate::page::{FORMAT_MAJOR_V2, FORMAT_MINOR, PageError};
 use std::sync::Arc;
@@ -45,18 +46,47 @@ pub enum BranchError {
 #[must_use]
 pub struct StateBranch(Arc<BranchState>);
 
+#[derive(Clone)]
 struct BranchState {
     snapshot: ReadSnapshot,
-    level2: Option<Arc<[SubtreeSummary; 256]>>,
+    /// Levels above `D = 3`. Their root is the state root of `snapshot`.
+    upper: UpperLevels,
+    /// Canonical `D = 3` overrides at the branch point. `None` if an index could not be packed, in
+    /// which case each delta scans the overlays.
+    l3_base: Option<Arc<L3BaseIndex>>,
+    /// `D = 3` overrides written by this branch, on top of `l3_base`.
+    l3_delta: L3Delta,
     limits: BranchLimits,
     depth: usize,
     overlay_bytes: usize,
 }
 
+/// The snapshot, its upper levels, and its index of `D = 3` overrides unless that index could not
+/// be packed.
+type BranchBase = (ReadSnapshot, UpperLevels, Option<Arc<L3BaseIndex>>);
+
 impl Database {
     /// Pin the selected canonical state and prepare its Merkle anchors once.
     /// The initial anchor load can perform I/O. Subsequent forks share it.
+    ///
+    /// Fails with [`DiffError::StateRootMismatch`] when the anchors do not commit to the state root
+    /// of that block, for example after [`Self::commit_block`], which publishes no anchors.
     pub fn begin_branch(&self, at: At, limits: BranchLimits) -> super::Result<StateBranch> {
+        let (snapshot, upper, l3_base) = self.pin_branch_base(at)?;
+        Ok(StateBranch(Arc::new(BranchState {
+            snapshot,
+            upper,
+            l3_base,
+            l3_delta: L3Delta::default(),
+            limits,
+            depth: 0,
+            overlay_bytes: 0,
+        })))
+    }
+
+    /// Pin a snapshot with its anchors loaded, its levels above `D = 3` and its index of overrides at
+    /// `D = 3`. The anchors have to commit to the state root of the snapshot.
+    pub(super) fn pin_branch_base(&self, at: At) -> super::Result<BranchBase> {
         let mut snapshot = self.begin_read(at)?;
         if snapshot.format_major < FORMAT_MAJOR_V2 {
             return Err(PageError::UnsupportedVersion {
@@ -72,20 +102,72 @@ impl Database {
                     .get_or_load_v2_anchors(disk, snapshot.jump_table.as_deref())?,
             );
         }
-        let level2 = self
+        let upper = self
             .inner
             .tip_l2_cache
             .load_full()
             .filter(|tip| tip.block == snapshot.block() && tip.physical_root == disk.physical_root)
-            .map(|tip| Arc::clone(&tip.level2));
-        Ok(StateBranch(Arc::new(BranchState {
-            snapshot,
-            level2,
-            limits,
-            depth: 0,
-            overlay_bytes: 0,
-        })))
+            .map(|tip| tip.upper.clone());
+        let l3_base = self.l3_base_index(&snapshot);
+        let upper = match upper {
+            Some(upper) => upper,
+            None => base_upper_levels(&snapshot, l3_base.as_ref())?,
+        };
+        if upper.root != snapshot.state_root() {
+            return Err(DiffError::StateRootMismatch {
+                expected: snapshot.state_root(),
+                actual: upper.root,
+            }
+            .into());
+        }
+        Ok((snapshot, upper, l3_base))
     }
+
+    /// Index the canonical `D = 3` overrides visible to `snapshot`. Branches from the canonical tip
+    /// share one cached index. Historical snapshots build their own.
+    fn l3_base_index(&self, snapshot: &ReadSnapshot) -> Option<Arc<L3BaseIndex>> {
+        if snapshot.overlay_end != snapshot.published.tip {
+            return L3BaseIndex::build(snapshot).map(Arc::new);
+        }
+        let block = snapshot.block();
+        let physical_root = snapshot.published.disk.physical_root;
+        let overlay_end = snapshot.overlay_end;
+        let incarnation = snapshot.incarnation();
+        if let Some(tip) = self.inner.tip_l3_cache.load_full()
+            && tip.block == block
+            && tip.physical_root == physical_root
+            && tip.overlay_end == overlay_end
+            && tip.incarnation == incarnation
+        {
+            return Some(Arc::clone(&tip.index));
+        }
+        let index = Arc::new(L3BaseIndex::build(snapshot)?);
+        self.inner.tip_l3_cache.store(Some(Arc::new(CachedTipL3 {
+            block,
+            physical_root,
+            overlay_end,
+            incarnation,
+            index: Arc::clone(&index),
+        })));
+        Some(index)
+    }
+}
+
+/// Combine the anchors of `snapshot` and the `D = 3` overrides of its overlays, which are scanned if
+/// there is no index of them.
+fn base_upper_levels(
+    snapshot: &ReadSnapshot,
+    l3_base: Option<&Arc<L3BaseIndex>>,
+) -> super::Result<UpperLevels> {
+    let anchors = snapshot
+        .v2_anchors
+        .as_deref()
+        .ok_or(DbError::StateUnavailable)?;
+    let l3 = match l3_base {
+        Some(base) => L3Overrides::for_branch(base, &L3Delta::default()),
+        None => collect_l3_overrides(snapshot),
+    };
+    Ok(anchors.compute_upper_levels(|| l3.iter(), |bucket| l3.get(&bucket), &[], None))
 }
 
 impl StateBranch {
@@ -124,8 +206,47 @@ impl StateBranch {
     /// Each call computes a root. Batch transaction changes into meaningful
     /// checkpoints. No page writes, ring appends or canonical tip updates occur.
     pub fn apply(&self, update: &FlatBlockUpdate) -> Result<Self, BranchError> {
-        let state = &self.0;
-        let parent = self.block();
+        self.apply_with(update, true)
+    }
+
+    /// `demand_only` lets a small delta resolve Merkle anchors on demand. The result is the same.
+    fn apply_with(&self, update: &FlatBlockUpdate, demand_only: bool) -> Result<Self, BranchError> {
+        let delta = self.0.build(update, demand_only)?;
+        let mut state = BranchState::clone(&self.0);
+        state.push(delta);
+        Ok(Self(Arc::new(state)))
+    }
+
+    /// Advance this branch in place, with the same rules and result as [`Self::apply`]. An error
+    /// leaves the branch unchanged. Forks and cloned snapshots keep their own state.
+    ///
+    /// Prefer this for a linear chain of blocks. The first delta copies the filters shared with the
+    /// canonical head, and later ones reuse those copies while no fork or snapshot holds them.
+    pub fn apply_mut(&mut self, update: &FlatBlockUpdate) -> Result<(), BranchError> {
+        let delta = self.0.build(update, true)?;
+        Arc::make_mut(&mut self.0).push(delta);
+        Ok(())
+    }
+}
+
+/// A validated child block that no branch contains yet.
+struct BuiltDelta {
+    overlay: CommitOverlay,
+    upper: UpperLevels,
+    /// Overlay estimate of the whole path including this block.
+    overlay_bytes: usize,
+}
+
+impl BranchState {
+    /// Validate `update` as the next delta and compute its overlay. This is the only step that can
+    /// fail, and it changes nothing here.
+    fn build(
+        &self,
+        update: &FlatBlockUpdate,
+        demand_only: bool,
+    ) -> Result<BuiltDelta, BranchError> {
+        let snap = &self.snapshot;
+        let parent = snap.block();
         if update.parent != parent {
             return Err(DbError::ParentMismatch {
                 expected: Box::new(parent),
@@ -133,19 +254,18 @@ impl StateBranch {
             }
             .into());
         }
-        let continuation = state.depth != 0 && update.block_number == parent.number;
+        let continuation = self.depth != 0 && update.block_number == parent.number;
         if !continuation && parent.number.checked_add(1) != Some(update.block_number) {
             return Err(BranchError::InvalidHeight {
                 parent: parent.number,
                 number: update.block_number,
             });
         }
-        if state.depth >= state.limits.max_depth {
+        if self.depth >= self.limits.max_depth {
             return Err(BranchError::DepthLimit {
-                limit: state.limits.max_depth,
+                limit: self.limits.max_depth,
             });
         }
-        let snap = &state.snapshot;
         let anchors = snap
             .v2_anchors
             .as_deref()
@@ -153,92 +273,90 @@ impl StateBranch {
         // Candidate parallelism is caller-controlled. Do not enqueue work on
         // the canonical writer's worker pool, reuse its speculative session,
         // or read/update canonical warm-streak heuristics.
-        let (overlay, _, _, _, level2, _) = build_v2_inline_merkle_overlay(
+        let l3 = self
+            .l3_base
+            .as_ref()
+            .map(|base| L3Overrides::for_branch(base, &self.l3_delta));
+        let (overlay, _, _, _, upper, _) = build_v2_inline_merkle_overlay(
             update,
             snap,
             anchors,
-            None,
-            state.level2.as_ref().map(|l2| (parent.state_root, l2)),
+            l3.as_ref(),
+            Some(&self.upper),
             None,
             None,
             None,
             (0, 0),
+            demand_only,
         )?;
-        let limit = state.limits.max_overlay_bytes;
-        let overlay_bytes = state
+        let limit = self.limits.max_overlay_bytes;
+        let overlay_bytes = self
             .overlay_bytes
             .checked_add(overlay.approx_bytes)
             .filter(|&bytes| bytes <= limit)
             .ok_or(BranchError::OverlayLimit { limit })?;
-
-        // A historical snapshot may share a descriptor with later canonical
-        // overlays. Include exactly the selected prefix, even after rollback.
-        let mut layers = Vec::with_capacity(snap.overlay_end + 1);
-        layers.extend_from_slice(snap.overlays());
-        let mut bloom = snap.cumulative_bloom().cloned().unwrap_or_else(|| {
-            let mut prefix = OverlayBloom::default();
-            for layer in &layers {
-                prefix.or_assign(&layer.bloom);
-            }
-            prefix
-        });
-        bloom.or_assign(&overlay.bloom);
-        let mut wide_flat_bloom = if snap.overlay_end == snap.published.tip {
-            snap.published
-                .wide_flat_bloom
-                .as_deref()
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            let mut prefix = crate::ring::WideFlatOverlayBloom::default();
-            for layer in &layers {
-                prefix.add_overlay(layer);
-            }
-            prefix
-        };
-        wide_flat_bloom.add_overlay(&overlay);
-        let (tip_index, tip_index_base_len, tip_tail_bloom) =
-            if snap.overlay_end == snap.published.tip && snap.published.tip_index.is_some() {
-                let mut tb = snap
-                    .published
-                    .tip_tail_bloom
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_default();
-                tb.or_assign(&overlay.bloom);
-                (
-                    snap.published.tip_index.clone(),
-                    snap.published.tip_index_base_len,
-                    Some(Arc::new(tb)),
-                )
-            } else {
-                (None, 0, None)
-            };
-        layers.push(Arc::new(overlay));
-        let tip = layers.len();
-        let published = Published {
-            disk: Arc::clone(&snap.published.disk),
-            bloom: Some(Arc::new(bloom)),
-            wide_flat_bloom: Some(Arc::new(wide_flat_bloom)),
-            tip_index,
-            tip_index_base_len,
-            tip_tail_bloom,
-            overlays: layers.into(),
-            tip,
-            rollback_floor: 0,
-            lidx: snap.published.lidx.clone(),
-            disk_incarnation: snap.published.disk_incarnation,
-            overlay_incarnations: vec![0; tip].into(),
-        };
-        let mut snapshot = snap.clone();
-        snapshot.published = Arc::new(published);
-        snapshot.overlay_end = tip;
-        Ok(Self(Arc::new(BranchState {
-            snapshot,
-            level2: Some(level2),
-            limits: state.limits,
-            depth: state.depth + 1,
+        Ok(BuiltDelta {
+            overlay,
+            upper,
             overlay_bytes,
-        })))
+        })
+    }
+
+    /// Append a delta built on this exact state. Whatever another handle still shares is copied
+    /// before it is written, and the rest is updated in place.
+    fn push(&mut self, delta: BuiltDelta) {
+        let overlay = delta.overlay;
+        if !merge_l3_delta(&mut self.l3_delta, &overlay.state_anchors_l3) {
+            self.l3_base = None;
+            self.l3_delta = L3Delta::default();
+        }
+        let snap = &mut self.snapshot;
+        let end = snap.overlay_end;
+        let published = Arc::make_mut(&mut snap.published);
+        if end != published.tip {
+            // A historical descriptor also covers later canonical overlays. Its filters and index
+            // do not describe the selected prefix.
+            published.bloom = None;
+            published.wide_flat_bloom = None;
+            published.wide_flat_bloom_len = 0;
+            published.tip_index = None;
+            published.tip_index_base_len = 0;
+            published.tip_tail_bloom = None;
+        }
+        if published.bloom.is_none() {
+            published.bloom = OverlayBloom::from_overlays(&published.overlays[..end]);
+        }
+        Arc::make_mut(published.bloom.get_or_insert_default()).or_assign(&overlay.bloom);
+        if published.tip_index.is_some() {
+            Arc::make_mut(published.tip_tail_bloom.get_or_insert_default())
+                .or_assign(&overlay.bloom);
+        }
+        // The canonical wide Bloom stays as it is. Lookups scan the private layers beyond its
+        // length first.
+        push_overlay(&mut published.overlays, end, Arc::new(overlay));
+        published.tip = published.overlays.len();
+        published.rollback_floor = 0;
+        published.overlay_incarnations = vec![0; published.tip].into();
+        snap.overlay_end = published.tip;
+        self.upper = delta.upper;
+        self.depth += 1;
+        self.overlay_bytes = delta.overlay_bytes;
     }
 }
+
+/// Replace `overlays` with its first `end` handles plus `overlay`. The handles of an unshared list
+/// are moved, so the reference counts of the overlays that all branches share stay untouched.
+fn push_overlay(overlays: &mut Arc<[Arc<CommitOverlay>]>, end: usize, overlay: Arc<CommitOverlay>) {
+    let last = std::iter::once(Arc::clone(&overlay));
+    *overlays = match Arc::get_mut(overlays) {
+        Some(owned) => owned[..end]
+            .iter_mut()
+            .map(|slot| std::mem::replace(slot, Arc::clone(&overlay)))
+            .chain(last)
+            .collect(),
+        None => overlays[..end].iter().cloned().chain(last).collect(),
+    };
+}
+
+#[cfg(test)]
+mod tests;

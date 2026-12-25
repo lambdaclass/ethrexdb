@@ -481,6 +481,31 @@ impl EthrexStateView {
         self.snapshot.multi_get_storage_with_stats(keys)
     }
 
+    /// [`ReadSnapshot::get_accounts_batch`] for pre-hashed accounts.
+    #[inline]
+    pub fn get_accounts_batch(
+        &self,
+        accounts: &[AccountHash],
+    ) -> Result<Vec<Option<AccountState>>> {
+        self.snapshot.get_accounts_batch(accounts)
+    }
+
+    /// [`ReadSnapshot::get_storage_batch`] for pre-hashed `(account, slot)` pairs.
+    #[inline]
+    pub fn get_storage_batch(&self, keys: &[(AccountHash, SlotHash)]) -> Result<Vec<Option<U256>>> {
+        self.snapshot.get_storage_batch(keys)
+    }
+
+    /// [`ReadSnapshot::get_storage_for_account_batch`] for pre-hashed slots of one account.
+    #[inline]
+    pub fn get_storage_for_account_batch(
+        &self,
+        account: AccountHash,
+        slots: &[SlotHash],
+    ) -> Result<Vec<Option<U256>>> {
+        self.snapshot.get_storage_for_account_batch(account, slots)
+    }
+
     /// Mirrors `ethrex_storage::StateView::storage_values_batch(&[(hashed_address, storage_root, raw_slot)])`:
     /// short-circuits `storage_root == EMPTY_TRIE_HASH` without disk I/O and hashes each raw slot
     /// once before issuing a single batched traversal for all non-empty storage roots.

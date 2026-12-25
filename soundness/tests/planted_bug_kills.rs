@@ -14,10 +14,11 @@
 //! - **Gates 4A–4C (Exhaustive Reverse `CodeSlab` Oracle):** Proves isolated clean fixtures
 //!   catch missing overlay-only code (ZERO candidate hint!), missing durable code, and single-bit
 //!   on-disk bytecode corruption (`CodeCompletenessViolation::ScrubError`)!
-//! - **Gates 6A–6M (Source mutations of `CodeSlab`, its store and the proof path):** Removes or
+//! - **Gates 6A–6O (Source mutations of `CodeSlab`, its store and the proof path):** Removes or
 //!   reorders the syncs, taint latches, failure records, shard locks, recovery rules, flushes,
 //!   anchor and proof checks the drift guard locks, and compiles `upper_branch_index`,
-//!   `dedup_slots` and `validate_cidx_binding` with a planted bug against checks of their behavior.
+//!   `dedup_slots`, `strictly_ascending`, `comes_after` and `validate_cidx_binding` with a planted
+//!   bug against checks of their behavior.
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -41,11 +42,12 @@ use ethrexdb_soundness::drift_guard_core::{
     check_checkpoint_two_barrier_and_taint, check_code_slab_durability,
     check_code_slab_store_flush, check_internal_uncounted_reads, check_m58_config_matches_cfg,
     check_m58_delta_prune_and_lookup, check_m58_trace_projector_anchors, check_proof_anchor_guards,
-    check_rebase_lidx_identity_guard, check_reorg_parent_linkage_and_rollback_floor,
-    check_soundness_tla_inventory, check_tla_basic_spec, check_tla_exact_def,
-    check_tla_exact_param_def, check_tla_fair_spec, check_tla_nontrivial_def,
-    check_tla_spec_parity, check_tla_vars_tuple_complete, extract_fn_body, find_anchor,
-    find_unsafe_keyword_tokens, parse_cfg_all_constants, strip_rust_comments_keep_strings,
+    check_proof_row_order, check_rebase_lidx_identity_guard,
+    check_reorg_parent_linkage_and_rollback_floor, check_soundness_tla_inventory,
+    check_tla_basic_spec, check_tla_exact_def, check_tla_exact_param_def, check_tla_fair_spec,
+    check_tla_nontrivial_def, check_tla_spec_parity, check_tla_vars_tuple_complete,
+    check_upper_proof_cache, extract_fn_body, find_anchor, find_unsafe_keyword_tokens,
+    parse_cfg_all_constants, strip_rust_comments_keep_strings,
 };
 use ethrexdb_soundness::m58_trace::{
     PrecomputedLidxMeta, ProjectedM58State, check_invariants, check_next_step,
@@ -4175,6 +4177,9 @@ fn planted_bug_6_code_slab_and_proof_source_mutations() {
     let taint_src = read("src/code_slab/taint.rs");
     check_code_slab_durability(&code_src, &taint_src).unwrap();
     check_proof_anchor_guards(&db_src, &proofs_src, &merkle_src).unwrap();
+    let cache_src = read("src/db/upper_cache.rs");
+    check_upper_proof_cache(&db_src, &cache_src).unwrap();
+    check_proof_row_order(&db_src, &merkle_src).unwrap();
 
     let sync = "pub fn sync_and_save_index(";
     let load = "pub fn bulk_load<";
@@ -4596,7 +4601,7 @@ fn planted_bug_6_code_slab_and_proof_source_mutations() {
             "6E get_proof_v2",
             "pub fn get_proof_v2(",
             "self.upper_state_trie_v2()?",
-            "UpperStateTrie::new(self.state_level3_anchors_v2()?)?",
+            "Arc::new(UpperStateTrie::new(self.state_level3_anchors_v2()?)?)",
         ),
         (
             "6E state anchor",
@@ -4625,7 +4630,7 @@ fn planted_bug_6_code_slab_and_proof_source_mutations() {
     }
     let unchecked = proofs_src.replacen(
         "snapshot.upper_state_trie_v2()?",
-        "UpperStateTrie::new(snapshot.state_level3_anchors_v2()?)?",
+        "Arc::new(UpperStateTrie::new(snapshot.state_level3_anchors_v2()?)?)",
         1,
     );
     assert!(
@@ -4695,6 +4700,18 @@ fn planted_bug_6_code_slab_and_proof_source_mutations() {
             "MptChildRef::Empty",
         ),
         (
+            "6K batch skips a node that has a hash",
+            "fn batch(",
+            ".filter(|rlp| rlp.len() >= 32)",
+            ".filter(|rlp| rlp.len() > 32)",
+        ),
+        (
+            "6K batch hands out hashes of other nodes",
+            "fn batch(",
+            "(rlp.len() >= 32).then(|| hashes.next()).flatten()",
+            "hashes.next()",
+        ),
+        (
             "6K unchecked nodes let out",
             "impl UncheckedProof {",
             "fn into_rlps(",
@@ -4708,8 +4725,193 @@ fn planted_bug_6_code_slab_and_proof_source_mutations() {
         );
     }
 
-    // 6F, 6G and the second half of 6I compile the production function on its own, as it is and with a bug planted,
-    // and run it against every input in a small domain.
+    // 6N: a cached upper state trie is served for another state, shared between private branches,
+    // kept without bound, or left behind after its keys died.
+    for (gate, in_cache, function, old, new) in [
+        (
+            "6N private branches share a key",
+            true,
+            "fn upper_trie_key(",
+            "self.overlay_end > 0 && incarnation == 0",
+            "false",
+        ),
+        (
+            "6N incarnation ignored",
+            true,
+            "fn upper_trie_key(",
+            "            incarnation,",
+            "            incarnation: 1,",
+        ),
+        (
+            "6N overlay count ignored",
+            true,
+            "fn upper_trie_key(",
+            "overlay_end: self.overlay_end",
+            "overlay_end: 0",
+        ),
+        (
+            "6N any tip served",
+            true,
+            "fn get(",
+            "&& tip.key == *key",
+            "",
+        ),
+        (
+            "6N recent looked up by root",
+            true,
+            "fn get_recent(",
+            "entry.key == *key",
+            "entry.key.state_root == key.state_root",
+        ),
+        (
+            "6N unbounded",
+            true,
+            "fn insert(",
+            "recent.len() > Self::RECENT",
+            "false",
+        ),
+        (
+            "6N levels of another root",
+            false,
+            upper,
+            "&& tip.upper.root == self.state_root()",
+            "",
+        ),
+        (
+            "6N levels off the tip",
+            false,
+            upper,
+            "&& at_tip\n",
+            "\n",
+        ),
+        (
+            "6N kept after rollback",
+            false,
+            "pub fn rollback(",
+            "self.inner.upper_proofs.clear_tip();",
+            "",
+        ),
+        (
+            "6N kept after rollback_to_block",
+            false,
+            "pub fn rollback_to_block(",
+            "self.inner.upper_proofs.clear_tip();",
+            "",
+        ),
+        (
+            "6N kept after rollback_if_head",
+            false,
+            "pub fn rollback_if_head(",
+            "self.inner.upper_proofs.clear_tip();",
+            "",
+        ),
+        (
+            "6N kept after a commit without anchors",
+            false,
+            "fn commit_block_inner(",
+            "self.inner.upper_proofs.clear_tip();",
+            "",
+        ),
+        (
+            "6N kept after a checkpoint",
+            false,
+            "fn run_durable_checkpoint_locked(",
+            "self.upper_proofs.clear();",
+            "",
+        ),
+    ] {
+        let source = if in_cache { &cache_src } else { &db_src };
+        let mutated = mutate_in_fn(source, function, old, 0, new);
+        let (db, cache) = if in_cache {
+            (&db_src, &mutated)
+        } else {
+            (&mutated, &cache_src)
+        };
+        assert!(
+            check_upper_proof_cache(db, cache).is_err(),
+            "PLANTED BUG {gate} SURVIVED!"
+        );
+    }
+
+    // 6O: rows reach the proof builder without a check of their order, or after one that misses a
+    // repeated key or the step from one page to the next.
+    let new_leaves = "impl<'a, V: AsRef<[u8]>> ProofLeaves<'a, V> {";
+    let storage_scan = "fn scan_durable_storage_prefix(";
+    let state_scan = "fn scan_state_bucket_sorted_v2(";
+    let out_of_order = "decode_err = Some(ROWS_OUT_OF_ORDER.into());";
+    for (gate, in_merkle, function, old, new) in [
+        (
+            "6O leaves in any order",
+            true,
+            new_leaves,
+            "!strictly_ascending(entries)",
+            "false",
+        ),
+        (
+            "6O leaves hashed before the check",
+            true,
+            new_leaves,
+            "if !strictly_ascending(entries) {",
+            "let _ = precompute_flat_leaf_refs_simd(entries);\n        if !strictly_ascending(entries) {",
+        ),
+        (
+            "6O repeated leaves",
+            true,
+            "fn strictly_ascending<",
+            "pair[0].0 < pair[1].0",
+            "pair[0].0 <= pair[1].0",
+        ),
+        (
+            "6O storage rows in any order",
+            false,
+            storage_scan,
+            "!comes_after(&mut last_key, key)",
+            "false",
+        ),
+        (
+            "6O storage rows out of order skipped",
+            false,
+            storage_scan,
+            out_of_order,
+            "",
+        ),
+        (
+            "6O accounts in any order",
+            false,
+            state_scan,
+            "!comes_after(&mut last_key, key)",
+            "false",
+        ),
+        (
+            "6O accounts out of order skipped",
+            false,
+            state_scan,
+            out_of_order,
+            "",
+        ),
+        (
+            "6O repeated rows",
+            false,
+            "fn comes_after<",
+            "*last < key",
+            "*last <= key",
+        ),
+    ] {
+        let source = if in_merkle { &merkle_src } else { &db_src };
+        let mutated = mutate_in_fn(source, function, old, 0, new);
+        let (db, merkle) = if in_merkle {
+            (&db_src, &mutated)
+        } else {
+            (&mutated, &merkle_src)
+        };
+        assert!(
+            check_proof_row_order(db, merkle).is_err(),
+            "PLANTED BUG {gate} SURVIVED!"
+        );
+    }
+
+    // 6F, 6G, the second half of 6I and that of 6O compile the production function on its own, as it
+    // is and with a bug planted, and run it against every input in a small domain.
     let survives = |gate: &str, program: String| {
         run_program(&program).unwrap_or_else(|e| panic!("{gate} does not compile: {e}"))
     };
@@ -4742,6 +4944,52 @@ fn main() {{
         assert!(
             !survives("6F", program),
             "PLANTED BUG 6F (`{old}` -> `{new}`) SURVIVED!"
+        );
+    }
+
+    // Four keys out of three cover every way to ascend, repeat and go back.
+    let order_program = |leaves: &str, scan: &str| {
+        format!(
+            r#"{leaves}
+{scan}
+fn main() {{
+    for len in 0..=4u32 {{
+        for code in 0..3u32.pow(len) {{
+            let keys: Vec<u32> = (0..len).map(|i| code / 3u32.pow(i) % 3).collect();
+            let expected = (1..keys.len()).all(|i| keys[..i].iter().all(|k| *k < keys[i]));
+            let rows: Vec<(u32, ())> = keys.iter().map(|&k| (k, ())).collect();
+            assert_eq!(strictly_ascending(&rows), expected, "{{keys:?}}");
+            let mut last = None;
+            let refused = keys.iter().any(|&k| !comes_after(&mut last, k));
+            assert_eq!(refused, !expected, "{{keys:?}}");
+        }}
+    }}
+}}"#
+        )
+    };
+    let leaves_fn = fn_source(&merkle_src, "fn strictly_ascending<");
+    let scan_fn = fn_source(&db_src, "fn comes_after<");
+    assert!(survives("6O baseline", order_program(leaves_fn, scan_fn)));
+    for (function, old, new) in [
+        (leaves_fn, "pair[0].0 < pair[1].0", "pair[0].0 <= pair[1].0"),
+        (leaves_fn, "pair[0].0 < pair[1].0", "pair[0].0 != pair[1].0"),
+        (leaves_fn, ".all(", ".any("),
+        (leaves_fn, "windows(2)", "chunks_exact(2)"),
+        (scan_fn, "*last < key", "*last <= key"),
+        (scan_fn, "*last < key", "*last != key"),
+        (scan_fn, "*last = Some(key);", "last.get_or_insert(key);"),
+        (scan_fn, "is_none_or", "is_some_and"),
+    ] {
+        assert!(function.contains(old), "`{old}` not found");
+        let mutated = function.replacen(old, new, 1);
+        let program = if function == leaves_fn {
+            order_program(&mutated, scan_fn)
+        } else {
+            order_program(leaves_fn, &mutated)
+        };
+        assert!(
+            !survives("6O", program),
+            "PLANTED BUG 6O (`{old}` -> `{new}`) SURVIVED!"
         );
     }
 

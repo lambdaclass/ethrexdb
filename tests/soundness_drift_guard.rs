@@ -2013,10 +2013,12 @@ fn protocol_anchor_proofs_require_anchors_for_the_state_root() {
     let steps = [
         "self.format_major < FORMAT_MAJOR_V2",
         "PageError::UnsupportedVersion",
-        "UpperStateTrie::new(self.state_level3_anchors_v2()?)?",
+        "self.upper_proofs.get(key, at_tip)",
+        "let level3 = self.state_level3_anchors_v2()?",
+        "UpperStateTrie::new(level3)?",
         "upper.root_hash() != self.state_root()",
         "DiffError::StateRootMismatch",
-        "Ok(upper)",
+        "self.upper_proofs.insert(key, at_tip, upper)",
     ];
     for pair in steps.windows(2) {
         assert_ordered(&upper, pair[0], pair[1], proto, hint);
@@ -2049,6 +2051,16 @@ fn protocol_anchor_proofs_require_anchors_for_the_state_root() {
         let body = extract_fn_body(&db_src, builder, "src/db.rs");
         find_anchor(&body, "checked_storage_proof(", builder, hint);
     }
+    // Private branches have no key, so they never share a cached trie.
+    let cache_src = read("src/db/upper_cache.rs");
+    let key = extract_fn_body(&cache_src, "fn upper_trie_key(", "src/db/upper_cache.rs");
+    assert_ordered(
+        &key,
+        "if self.overlay_end > 0 && incarnation == 0",
+        "return None",
+        "ReadSnapshot::upper_trie_key",
+        hint,
+    );
     let prepared = extract_fn_body(&proofs_src, "fn new(", "src/db/proofs.rs");
     find_anchor(
         &prepared,

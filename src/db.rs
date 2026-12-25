@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod account_storage;
+use account_storage::AccountStorage;
 mod branch;
 mod filter_build;
 #[cfg(test)]
@@ -15,6 +17,8 @@ use filter_build::{FilterBuild, FilterDelta};
 #[cfg(feature = "soundness-test-hooks")]
 mod soundness;
 mod storage_plan;
+mod upper_cache;
+use upper_cache::UpperProofCache;
 mod verify;
 pub use branch::{BranchError, BranchLimits, StateBranch};
 pub use sim_arena::{
@@ -72,8 +76,9 @@ use crate::leaf_dir::{
 };
 use crate::merkle_v2::{
     ADAPTIVE_STATE_SPLIT_THRESHOLD, ADAPTIVE_STORAGE_SPLIT_THRESHOLD, AccountProofV2,
-    DEFAULT_STATE_ANCHOR_DEPTH, InlineChild, MAX_ADAPTIVE_DEPTH, ProofFault, SharedSplitNodes,
-    SmallRlp, SplitChildren16, StorageBucketAuth, StorageProofV2, SubtreeSummary, UncheckedProof,
+    DEFAULT_STATE_ANCHOR_DEPTH, InlineChild, MAX_ADAPTIVE_DEPTH, ProofFault, ProofLeaves,
+    SharedSplitNodes, SmallRlp, SplitChildren16, StorageBucketAuth, StorageProofV2, SubtreeSummary,
+    UncheckedProof,
     UpperLevels, UpperStateTrie, V2DeepAnchorStats, V2StateAnchorCache, V6_STATE_MAX_ADAPTIVE_DEPTH,
     V6_STATE_SPLIT_THRESHOLD, V6_STORAGE_MAX_ADAPTIVE_DEPTH, V6_STORAGE_SPLIT_THRESHOLD,
     bucket_index_from_path, combine_auth_with_dirty_children, combine_bucket_summaries_to_root,
@@ -82,8 +87,8 @@ use crate::merkle_v2::{
     combine_split_children16_v6_colocated_batch, combine_state_auth_with_dirty_children,
     compute_root_from_sorted_slots, compute_state_bucket_auth, compute_storage_bucket_auth,
     compute_summaries_from_sorted_accounts_batch, compute_summary_from_sorted_accounts,
-    compute_summary_from_sorted_slots, prefix_from_bucket_index, prove_in_sorted_flat,
-    prove_through_split_chain,
+    compute_summary_from_sorted_slots, prefix_from_bucket_index, prehash_split_chain_branches,
+    prove_in_sorted_flat, prove_through_split_chain,
 };
 use crate::page::{
     AlignedPage, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3, FORMAT_MAJOR_V4, FORMAT_MAJOR_V5,
@@ -2056,7 +2061,9 @@ struct DbInner {
     /// cache (~20 KiB) so linear blocks only re-hash `D = 2` buckets modified by THIS block's
     /// `state_anchors_l3` (~55 vs ~250 Keccaks on Core 0 = 4.5× fewer!), with zero per-overlay
     /// memory overhead and automatic invalidation on reorgs, rollbacks, checkpoints, & legacy commits!
-    tip_l2_cache: arc_swap::ArcSwapOption<CachedTipL2>,
+    tip_l2_cache: Arc<arc_swap::ArcSwapOption<CachedTipL2>>,
+    /// Upper state tries of recent snapshots, for proofs. Reuses the levels in `tip_l2_cache`.
+    upper_proofs: Arc<UpperProofCache>,
     /// `D = 3` override index of the canonical tip, shared by every branch that starts there. Only
     /// `begin_branch` fills it. The key identifies one exact overlay slice, and dropping the entry
     /// on rollback and checkpoint keeps it from pinning overlays that left the ring.
@@ -3176,6 +3183,7 @@ impl DbInner {
             self.caller_cvar.notify_all();
             changed
         };
+        self.upper_proofs.clear();
         if lidx_changed {
             self.cache.apply_lidx_policy();
         }
@@ -3604,6 +3612,7 @@ impl DbInner {
             self.ring.replace_disk_version(Arc::clone(&new_disk));
             self.cache.set_lidx_desired(false)
         };
+        self.upper_proofs.clear();
         if lidx_changed {
             self.cache.apply_lidx_policy();
         }
@@ -3764,6 +3773,7 @@ impl Database {
             };
         let db_uuid = ckpt.db_uuid;
         let genesis_hash = ckpt.genesis_hash;
+        let tip_l2_cache = Arc::new(arc_swap::ArcSwapOption::empty());
         let inner = Arc::new(DbInner {
             store,
             cache,
@@ -3780,7 +3790,8 @@ impl Database {
             merkle_jump_table: ArcSwap::from_pointee((initial_merkle_jump, None)),
             v2_anchor_cache: ArcSwap::from_pointee((None, None)),
             v2_anchor_write_lock: Mutex::new(()),
-            tip_l2_cache: arc_swap::ArcSwapOption::empty(),
+            upper_proofs: Arc::new(UpperProofCache::new(Arc::clone(&tip_l2_cache))),
+            tip_l2_cache,
             tip_l3_cache: arc_swap::ArcSwapOption::empty(),
             v2_pool,
             v2_session_shards: v2_session_shards.clone(),
@@ -7075,6 +7086,7 @@ impl Database {
             jump_table,
             merkle_jump_table,
             v2_anchors,
+            upper_proofs: Arc::clone(&self.inner.upper_proofs),
             v2_pool: self.inner.v2_pool.as_ref().map(Arc::downgrade),
             format_major: self.inner.format_major,
             _lease: Arc::clone(&self.inner.lease),
@@ -7961,6 +7973,7 @@ impl Database {
                                 .append_overlay(overlay, Some(pre_wide.clone()))?;
                         self.inner.tip_l2_cache.store(None);
                         self.inner.tip_l3_cache.store(None);
+                        self.inner.upper_proofs.clear_tip();
                         self.inner.reset_warm_streak();
                         coord.last_committed = Some((diff.parent, diff.block));
 
@@ -8011,6 +8024,7 @@ impl Database {
                         jump_table,
                         merkle_jump_table,
                         v2_anchors,
+                        upper_proofs: Arc::clone(&self.inner.upper_proofs),
                         v2_pool: self.inner.v2_pool.as_ref().map(Arc::downgrade),
                         format_major: self.inner.format_major,
                         _lease: Arc::clone(&self.inner.lease),
@@ -8469,6 +8483,7 @@ impl Database {
                         jump_table,
                         merkle_jump_table,
                         v2_anchors,
+                        upper_proofs: Arc::clone(&self.inner.upper_proofs),
                         v2_pool: self.inner.v2_pool.as_ref().map(Arc::downgrade),
                         format_major: self.inner.format_major,
                         _lease: Arc::clone(&self.inner.lease),
@@ -9248,6 +9263,7 @@ impl Database {
         if depth > 0 {
             self.inner.tip_l2_cache.store(None);
             self.inner.tip_l3_cache.store(None);
+            self.inner.upper_proofs.clear_tip();
             self.inner.reset_warm_streak();
             let cur = self.inner.ring.load();
             coord.last_committed = if cur.tip > 0 {
@@ -9314,6 +9330,7 @@ impl Database {
         if depth > 0 {
             self.inner.tip_l2_cache.store(None);
             self.inner.tip_l3_cache.store(None);
+            self.inner.upper_proofs.clear_tip();
             self.inner.reset_warm_streak();
             let updated = self.inner.ring.load();
             coord.last_committed = if updated.tip > 0 {
@@ -9356,6 +9373,7 @@ impl Database {
         self.inner.ring.rollback(1)?;
         self.inner.tip_l2_cache.store(None);
         self.inner.tip_l3_cache.store(None);
+        self.inner.upper_proofs.clear_tip();
         self.inner.reset_warm_streak();
         let updated = self.inner.ring.load();
         coord.last_committed = if updated.tip > 0 {
@@ -11813,6 +11831,7 @@ impl Database {
             self.inner.v2_anchor_cache.store(Arc::new((None, None)));
         }
         self.inner.tip_l3_cache.store(None);
+        self.inner.upper_proofs.clear();
     }
 
     /// Rebuild the lock-free O(1) upper-prefix jump table for the current durable disk root.
@@ -12022,6 +12041,7 @@ pub struct ReadSnapshot {
     jump_table: Option<Arc<PrefixJumpTable>>,
     merkle_jump_table: Option<Arc<PrefixJumpTable>>,
     v2_anchors: Option<Arc<V2StateAnchorCache>>,
+    upper_proofs: Arc<UpperProofCache>,
     /// Weak reference to `V2WorkerPool` (prevents background prefetch jobs capturing a
     /// `ReadSnapshot` from ever dropping the last `Arc<V2WorkerPool>` and self-joining!).
     v2_pool: Option<Weak<V2WorkerPool>>,
@@ -12652,7 +12672,8 @@ impl ReadSnapshot {
     /// this fails with [`DiffError::StateRootMismatch`], [`DiffError::StorageRootMismatch`] or a
     /// codec error.
     pub fn get_proof_v2(&self, account: AccountHash, slots: &[SlotHash]) -> Result<AccountProofV2> {
-        self.prove_v2(&self.upper_state_trie_v2()?, account, slots)
+        let upper = self.upper_state_trie_v2()?;
+        self.prove_v2(&upper, account, slots)
     }
 
     /// Resolve this snapshot's depth-three state anchors once for many proofs. See
@@ -12662,7 +12683,9 @@ impl ReadSnapshot {
     }
 
     /// The state trie above this snapshot's depth-three anchors, checked against its state root.
-    fn upper_state_trie_v2(&self) -> Result<UpperStateTrie> {
+    /// Snapshots of the same canonical state share one, and with it the branch nodes that their
+    /// proofs encode.
+    fn upper_state_trie_v2(&self) -> Result<Arc<UpperStateTrie>> {
         if self.format_major < FORMAT_MAJOR_V2 {
             return Err(PageError::UnsupportedVersion {
                 major: self.format_major,
@@ -12670,7 +12693,31 @@ impl ReadSnapshot {
             }
             .into());
         }
-        let upper = UpperStateTrie::new(self.state_level3_anchors_v2()?)?;
+        let key = self.upper_trie_key();
+        let at_tip = self.overlay_end == self.published.tip;
+        if let Some(key) = &key
+            && let Some(upper) = self.upper_proofs.get(key, at_tip)
+        {
+            return Ok(upper);
+        }
+        let level3 = self.state_level3_anchors_v2()?;
+        // The commit of the tip combined these levels already, so nothing has to be hashed again.
+        let combined = self.upper_proofs.tip_levels.load_full().filter(|tip| {
+            key.is_some()
+                && at_tip
+                && tip.block == self.block()
+                && tip.physical_root == self.published.disk.physical_root
+                && tip.upper.root == self.state_root()
+        });
+        let upper = match combined {
+            Some(tip) => UpperStateTrie::from_precomputed_levels(
+                level3,
+                tip.upper.level2.to_vec(),
+                (*tip.upper.level1).clone(),
+                tip.upper.root,
+            )?,
+            None => UpperStateTrie::new(level3)?,
+        };
         if upper.root_hash() != self.state_root() {
             return Err(DiffError::StateRootMismatch {
                 expected: self.state_root(),
@@ -12678,7 +12725,11 @@ impl ReadSnapshot {
             }
             .into());
         }
-        Ok(upper)
+        let upper = Arc::new(upper.sharing_nodes());
+        Ok(match key {
+            Some(key) => self.upper_proofs.insert(key, at_tip, upper),
+            None => upper,
+        })
     }
 
     /// The 4,096 depth-three state anchors visible at this snapshot.
@@ -12795,48 +12846,20 @@ impl ReadSnapshot {
                     .collect());
             }
         };
+        let storage = AccountStorage::new(self, account, row.storage_generation);
+        let root = NibblePath::empty();
         let root_storage_anchor = if self.is_format_v6() {
             match acct_loc {
                 StorageAnchorLoc::Inline => None,
-                StorageAnchorLoc::CoLocated => lookup_storage_anchor_v2_routed(
-                    self,
-                    account,
-                    row.storage_generation,
-                    NibblePath::empty(),
-                    true,
-                    None,
-                )?,
-                StorageAnchorLoc::MerkleTree => lookup_storage_anchor_v2_routed(
-                    self,
-                    account,
-                    row.storage_generation,
-                    NibblePath::empty(),
-                    false,
-                    None,
-                )?,
-                StorageAnchorLoc::Unknown => {
-                    match lookup_storage_anchor_v2_routed(
-                        self,
-                        account,
-                        row.storage_generation,
-                        NibblePath::empty(),
-                        true,
-                        None,
-                    )? {
-                        Some(a) => Some(a),
-                        None => lookup_storage_anchor_v2_routed(
-                            self,
-                            account,
-                            row.storage_generation,
-                            NibblePath::empty(),
-                            false,
-                            None,
-                        )?,
-                    }
-                }
+                StorageAnchorLoc::CoLocated => storage.anchor(root, true)?,
+                StorageAnchorLoc::MerkleTree => storage.anchor(root, false)?,
+                StorageAnchorLoc::Unknown => match storage.anchor(root, true)? {
+                    Some(a) => Some(a),
+                    None => storage.anchor(root, false)?,
+                },
             }
         } else {
-            lookup_storage_anchor_v2(self, account, row.storage_generation, NibblePath::empty())?
+            storage.anchor(root, false)?
         };
 
         let (unique, positions) = dedup_slots(slots);
@@ -12851,20 +12874,16 @@ impl ReadSnapshot {
                 }
                 .into());
             }
-            self.split_storage_proofs_v2(account, &row, &root_anchor, &unique)?
+            self.split_storage_proofs_v2(&storage, &row, &root_anchor, &unique)?
         } else {
-            let live_slots = scan_account_storage_prefix_sorted_v2(
-                self,
-                account,
-                row.storage_generation,
-                NibblePath::empty(),
-            )?;
+            let live_slots = storage.scan(root)?;
             let sorted_storage = encode_slot_entries(&live_slots);
+            let leaves = ProofLeaves::new(&sorted_storage)?;
             unique
                 .iter()
                 .map(|&slot| {
                     let sp = NibblePath::from_h256(&slot.0);
-                    let proof = prove_in_sorted_flat(&sorted_storage, &sp);
+                    let proof = prove_in_sorted_flat(&leaves, &sp);
                     checked_storage_proof(account, &row, slot, slot_value(&live_slots, &sp), proof)
                 })
                 .collect::<Result<Vec<_>>>()?
@@ -12879,54 +12898,47 @@ impl ReadSnapshot {
     ///
     /// Walks recursive anchors (`D = 0..=6`) so each slot scans at most ONE leaf sub-bucket even
     /// on 10M-slot mega-contracts. Slots sharing a prefix share its anchor lookups, its leaf
-    /// bucket scan and its encoded branch nodes. Leaf buckets are scanned one at a time and
-    /// dropped once their slots are proven, so one decoded bucket is in memory at a time. The
-    /// anchors and shared branch nodes of the whole request, and its proofs, stay until it ends.
+    /// bucket scan and its encoded branch nodes, which are all hashed in one batch. Leaf buckets
+    /// are scanned one at a time and dropped once their slots are proven, so one decoded bucket is
+    /// in memory at a time. The anchors and shared branch nodes of the whole request, and its
+    /// proofs, stay until it ends.
     fn split_storage_proofs_v2(
         &self,
-        account: AccountHash,
+        storage: &AccountStorage<'_>,
         row: &FlatAccountRow,
         root_anchor: &SubtreeSummary,
         slots: &[SlotHash],
     ) -> Result<Vec<StorageProofV2>> {
-        let lookup = |prefix, colocated| {
-            lookup_storage_anchor_v2_routed(
-                self,
-                account,
-                row.storage_generation,
-                prefix,
-                colocated,
-                None,
-            )
-        };
         let scan = |walk: &SplitWalk| match walk.scan {
-            Some(prefix) => {
-                scan_account_storage_prefix_sorted_v2(self, account, row.storage_generation, prefix)
-            }
+            Some(prefix) => storage.scan(prefix),
             None => Ok(Vec::new()),
         };
         let prove = |slot: SlotHash,
                      walk: &SplitWalk,
                      live_slots: &[(NibblePath, U256)],
-                     leaf_entries: &[(NibblePath, Vec<u8>)],
-                     shared: Option<&mut SharedSplitNodes>|
+                     leaves: &ProofLeaves<'_, SmallRlp>,
+                     shared: Option<&SharedSplitNodes>|
          -> Result<StorageProofV2> {
             let sp = NibblePath::from_h256(&slot.0);
             let value = if walk.leaf_key == Some(sp) {
-                self.storage(account, slot)?.unwrap_or(U256::ZERO)
+                storage.slot(slot)?.unwrap_or(U256::ZERO)
             } else {
                 slot_value(live_slots, &sp)
             };
-            let proof = prove_through_split_chain(&walk.chain, &sp, leaf_entries, shared)?;
-            checked_storage_proof(account, row, slot, value, proof)
+            let proof = prove_through_split_chain(&walk.chain, &sp, leaves, shared)?;
+            checked_storage_proof(storage.account(), row, slot, value, proof)
         };
 
         if let &[slot] = slots {
             let sp = NibblePath::from_h256(&slot.0);
-            let walk = SplitWalk::descend(root_anchor, NibblePath::empty(), &sp, lookup)?;
+            let walk =
+                SplitWalk::descend(root_anchor, NibblePath::empty(), &sp, |prefix, colocated| {
+                    storage.anchor(prefix, colocated)
+                })?;
             let live_slots = scan(&walk)?;
             let leaf_entries = encode_slot_entries(&live_slots);
-            return Ok(vec![prove(slot, &walk, &live_slots, &leaf_entries, None)?]);
+            let leaves = ProofLeaves::new(&leaf_entries)?;
+            return Ok(vec![prove(slot, &walk, &live_slots, &leaves, None)?]);
         }
 
         let mut anchors: HashMap<NibblePath, Option<SubtreeSummary>, FastBuildHasher> =
@@ -12942,28 +12954,28 @@ impl ReadSnapshot {
                     if let Some(known) = anchors.get(&prefix) {
                         return Ok(known.clone());
                     }
-                    let found = lookup(prefix, colocated)?;
+                    let found = storage.anchor(prefix, colocated)?;
                     anchors.insert(prefix, found.clone());
                     Ok(found)
                 },
             )?);
         }
+        let shared = prehash_split_chain_branches(
+            slots
+                .iter()
+                .zip(&walks)
+                .map(|(slot, walk)| (NibblePath::from_h256(&slot.0), walk.chain.as_slice())),
+        );
 
         let mut by_bucket: Vec<usize> = (0..slots.len()).collect();
         by_bucket.sort_unstable_by_key(|&i| walks[i].scan);
-        let mut shared = SharedSplitNodes::with_hasher(FastBuildHasher);
         let mut proofs = Vec::with_capacity(slots.len());
         for bucket in by_bucket.chunk_by(|&a, &b| walks[a].scan == walks[b].scan) {
             let live_slots = scan(&walks[bucket[0]])?;
             let leaf_entries = encode_slot_entries(&live_slots);
+            let leaves = ProofLeaves::new(&leaf_entries)?;
             for &i in bucket {
-                let proof = prove(
-                    slots[i],
-                    &walks[i],
-                    &live_slots,
-                    &leaf_entries,
-                    Some(&mut shared),
-                )?;
+                let proof = prove(slots[i], &walks[i], &live_slots, &leaves, Some(&shared))?;
                 proofs.push((i, proof));
             }
         }
@@ -13150,41 +13162,7 @@ impl ReadSnapshot {
                     let Some(owner_gen) = og_opt else {
                         return Ok(None);
                     };
-                    if row_cache_on
-                        && let Some(hit) = self.row_cache.get_storage(disk_gen, a, owner_gen, s)
-                    {
-                        if hit.is_none() && self.storage_filter.is_none() {
-                            self.empty_sload_tracker.record_empty_miss(a);
-                        }
-                        return Ok(hit);
-                    }
-                    let key = DbKey::flat_storage(a, s);
-                    let row = tree::point_get_with_jump_and_lidx(
-                        self.published.disk.physical_root,
-                        self.published.disk.next_id,
-                        &key,
-                        self.store.as_ref(),
-                        &self.cache,
-                        self.jump_table.as_deref(),
-                        self.published.lidx.as_deref(),
-                        |opt| match opt {
-                            Some(bytes) => FlatStorageRow::decode(bytes)
-                                .map(Some)
-                                .map_err(DbError::from),
-                            None => Ok(None),
-                        },
-                    )
-                    .map_err(DbError::Tree)??;
-                    let val =
-                        row.and_then(|r| (r.storage_generation == owner_gen).then_some(r.value));
-                    if row_cache_on {
-                        self.row_cache
-                            .insert_storage(disk_gen, a, owner_gen, s, val);
-                    }
-                    if val.is_none() && self.storage_filter.is_none() {
-                        self.empty_sload_tracker.record_empty_miss(a);
-                    }
-                    return Ok(val);
+                    return self.durable_storage(a, owner_gen, s);
                 }
 
                 // Cold OwnerGen miss: coalesce `[FlatAccount(a), FlatStorage(a, s)]` via stack-only
@@ -13237,6 +13215,47 @@ impl ReadSnapshot {
                 Ok(val)
             }
         }
+    }
+
+    /// The durable value of a slot whose owner has storage generation `owner_gen`, from the row
+    /// cache or its page. The overlays and the empty-slot filter have been asked before.
+    fn durable_storage(&self, a: AccountHash, owner_gen: u64, s: SlotHash) -> Result<Option<U256>> {
+        let disk_gen = self.published.disk.generation;
+        let row_cache_on = self.row_cache.is_enabled();
+        if row_cache_on
+            && let Some(hit) = self.row_cache.get_storage(disk_gen, a, owner_gen, s)
+        {
+            if hit.is_none() && self.storage_filter.is_none() {
+                self.empty_sload_tracker.record_empty_miss(a);
+            }
+            return Ok(hit);
+        }
+        let key = DbKey::flat_storage(a, s);
+        let row = tree::point_get_with_jump_and_lidx(
+            self.published.disk.physical_root,
+            self.published.disk.next_id,
+            &key,
+            self.store.as_ref(),
+            &self.cache,
+            self.jump_table.as_deref(),
+            self.published.lidx.as_deref(),
+            |opt| match opt {
+                Some(bytes) => FlatStorageRow::decode(bytes)
+                    .map(Some)
+                    .map_err(DbError::from),
+                None => Ok(None),
+            },
+        )
+        .map_err(DbError::Tree)??;
+        let val = row.and_then(|r| (r.storage_generation == owner_gen).then_some(r.value));
+        if row_cache_on {
+            self.row_cache
+                .insert_storage(disk_gen, a, owner_gen, s, val);
+        }
+        if val.is_none() && self.storage_filter.is_none() {
+            self.empty_sload_tracker.record_empty_miss(a);
+        }
+        Ok(val)
     }
 
     /// Zero-copy, zero-allocation single raw MPT node RLP lookup invoking `f(Option<&[u8]>)`
@@ -18162,33 +18181,26 @@ fn mask_overlays(mask: [u64; 4]) -> impl Iterator<Item = usize> {
     })
 }
 
-/// Collect the newest live overlay row of every slot under `(acct, prefix)` into `rows`.
+/// Visit, oldest first, the overlays that can hold storage rows of `acct` under `prefix`, and return
+/// whether one of them wiped the owner.
 ///
-/// If an overlay wiped the owner, `base` is cleared and only the last wiping overlay and newer ones
-/// contribute. That overlay may hold slots recreated after its wipe, so it always counts.
-fn collect_storage_overlay_rows(
-    snap: &ReadSnapshot,
+/// After a wipe only the last wiping overlay and newer ones are visited, and durable rows do not
+/// count. That overlay may hold slots recreated after its wipe, so it is always visited. Overlays
+/// without such rows can be visited too.
+fn for_each_owner_overlay<'a>(
+    snap: &'a ReadSnapshot,
     acct: AccountHash,
-    expected_gen: u64,
     prefix: &NibblePath,
-    base: &mut Vec<(NibblePath, U256)>,
-    rows: &mut HashMap<NibblePath, Option<U256>, FastBuildHasher>,
-) {
-    rows.clear();
+    mut visit: impl FnMut(&'a CommitOverlay),
+) -> bool {
     let overlays = snap.overlays();
     if overlays.is_empty()
         || snap
             .cumulative_bloom()
             .is_some_and(|b| !b.might_contain_storage_owner(acct))
     {
-        return;
+        return false;
     }
-    let mut add = |layer: &CommitOverlay| {
-        for &(sp, row_opt) in layer.storage_in_prefix(acct, prefix) {
-            let live = row_opt.filter(|r| r.storage_generation == expected_gen);
-            rows.insert(sp, live.map(|r| r.value));
-        }
-    };
     let (indexed, tail_start, tail_bloom) = match snap.tip_index_parts() {
         Some((tip_idx, base_len, tail_bloom)) => (Some(tip_idx), base_len, tail_bloom),
         None => (None, 0, None),
@@ -18204,21 +18216,41 @@ fn collect_storage_overlay_rows(
         .rposition(|layer| layer_wipes_owner(layer, acct))
         .map(|i| tail_start + i)
         .or_else(|| indexed?.wiped_overlay_idx(acct));
-    if last_wipe.is_some() {
-        base.clear();
-    }
     let first = last_wipe.unwrap_or(0);
-    if first < tail_start
-        && let Some(mask) = indexed.and_then(|idx| idx.storage_owner_prefix_mask(acct, prefix))
-    {
-        for i in mask_overlays(mask).filter(|&i| i >= first) {
-            add(&overlays[i]);
+    if first < tail_start {
+        let mask = indexed.and_then(|idx| idx.storage_owner_prefix_mask(acct, prefix));
+        let newer = mask_overlays(mask.unwrap_or_default()).filter(|&i| Some(i) > last_wipe);
+        for i in last_wipe.into_iter().chain(newer) {
+            visit(&overlays[i]);
         }
     }
     for layer in &tail[first.saturating_sub(tail_start).min(tail.len())..] {
         if layer.bloom.might_contain_storage_owner(acct) {
-            add(layer);
+            visit(layer);
         }
+    }
+    last_wipe.is_some()
+}
+
+/// Collect the newest live overlay row of every slot under `(acct, prefix)` into `rows`, and clear
+/// `base` if an overlay wiped the owner.
+fn collect_storage_overlay_rows(
+    snap: &ReadSnapshot,
+    acct: AccountHash,
+    expected_gen: u64,
+    prefix: &NibblePath,
+    base: &mut Vec<(NibblePath, U256)>,
+    rows: &mut HashMap<NibblePath, Option<U256>, FastBuildHasher>,
+) {
+    rows.clear();
+    let wiped = for_each_owner_overlay(snap, acct, prefix, |layer| {
+        for &(sp, row_opt) in layer.storage_in_prefix(acct, prefix) {
+            let live = row_opt.filter(|r| r.storage_generation == expected_gen);
+            rows.insert(sp, live.map(|r| r.value));
+        }
+    });
+    if wiped {
+        base.clear();
     }
 }
 
@@ -20378,14 +20410,13 @@ fn checked_storage_proof(
     Ok(StorageProofV2 { slot, value, proof })
 }
 
-/// `(path, value_rlp)` leaf entries for sorted storage slots.
-fn encode_slot_entries(live_slots: &[(NibblePath, U256)]) -> Vec<(NibblePath, Vec<u8>)> {
+/// `(path, value_rlp)` leaf entries for sorted storage slots. The RLP of a slot value fits inline.
+fn encode_slot_entries(live_slots: &[(NibblePath, U256)]) -> Vec<(NibblePath, SmallRlp)> {
     live_slots
         .iter()
         .map(|(p, v)| {
             let mut buf = [0u8; 33];
-            let rlp = rlp_encode_u256_stack(v, &mut buf);
-            (*p, rlp.to_vec())
+            (*p, SmallRlp::from_slice(rlp_encode_u256_stack(v, &mut buf)))
         })
         .collect()
 }
@@ -20396,9 +20427,43 @@ fn scan_account_storage_prefix_sorted_v2(
     expected_gen: u64,
     prefix: NibblePath,
 ) -> Result<Vec<(NibblePath, U256)>> {
+    let mut base = scan_durable_storage_prefix(snap, acct, expected_gen, prefix)?;
+    let mut ov_map: HashMap<NibblePath, Option<U256>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+    collect_storage_overlay_rows(snap, acct, expected_gen, &prefix, &mut base, &mut ov_map);
+    if ov_map.is_empty() {
+        return Ok(base);
+    }
+    let mut ov_muts: Vec<(NibblePath, Option<U256>)> = ov_map.into_iter().collect();
+    ov_muts.sort_unstable_by_key(|(p, _)| *p);
+    Ok(merge_sorted_kv(base, &ov_muts))
+}
+
+/// Whether `key` comes after every key seen before it, which `last` keeps track of.
+///
+/// A leaf page is only checked against itself. A corrupt one with a valid checksum can repeat rows
+/// of the leaf before it or go back behind them.
+fn comes_after<K: Ord>(last: &mut Option<K>, key: K) -> bool {
+    let ascends = last.as_ref().is_none_or(|last| *last < key);
+    *last = Some(key);
+    ascends
+}
+
+const ROWS_OUT_OF_ORDER: CodecError =
+    CodecError::MalformedRlp("durable rows are not in key order across pages");
+
+/// The durable slots of `acct` under `prefix` with storage generation `expected_gen`, sorted.
+/// Fails if the pages do not hold them in that order.
+fn scan_durable_storage_prefix(
+    snap: &ReadSnapshot,
+    acct: AccountHash,
+    expected_gen: u64,
+    prefix: NibblePath,
+) -> Result<Vec<(NibblePath, U256)>> {
     let mut base: Vec<(NibblePath, U256)> = Vec::new();
     let (lo, hi) = storage_prefix_bounds(acct, prefix);
     let mut decode_err: Option<DbError> = None;
+    let mut last_key = None;
 
     tree::scan_range_with_jump_and_lidx(
         snap.published.disk.physical_root,
@@ -20410,7 +20475,14 @@ fn scan_account_storage_prefix_sorted_v2(
         snap.jump_table.as_deref(),
         snap.published.lidx.as_deref(),
         |key, val| {
-            if decode_err.is_some() || key.tag != KeyTag::FlatStorage {
+            if decode_err.is_some() {
+                return;
+            }
+            if !comes_after(&mut last_key, key) {
+                decode_err = Some(ROWS_OUT_OF_ORDER.into());
+                return;
+            }
+            if key.tag != KeyTag::FlatStorage {
                 return;
             }
             match FlatStorageRow::decode(val) {
@@ -20423,21 +20495,13 @@ fn scan_account_storage_prefix_sorted_v2(
             }
         },
     )?;
-    if let Some(e) = decode_err {
-        return Err(e);
+    match decode_err {
+        Some(e) => Err(e),
+        None => Ok(base),
     }
-
-    let mut ov_map: HashMap<NibblePath, Option<U256>, FastBuildHasher> =
-        HashMap::with_hasher(FastBuildHasher);
-    collect_storage_overlay_rows(snap, acct, expected_gen, &prefix, &mut base, &mut ov_map);
-    if ov_map.is_empty() {
-        return Ok(base);
-    }
-    let mut ov_muts: Vec<(NibblePath, Option<U256>)> = ov_map.into_iter().collect();
-    ov_muts.sort_unstable_by_key(|(p, _)| *p);
-    Ok(merge_sorted_kv(base, &ov_muts))
 }
 
+/// The live accounts under `prefix`, sorted. Fails if the pages do not hold them in that order.
 fn scan_state_bucket_sorted_v2(
     snap: &ReadSnapshot,
     prefix: NibblePath,
@@ -20445,6 +20509,7 @@ fn scan_state_bucket_sorted_v2(
     let mut base: Vec<(NibblePath, AccountState)> = Vec::new();
     let (lo, hi) = bucket_account_bounds(prefix);
     let mut decode_err: Option<DbError> = None;
+    let mut last_key = None;
 
     tree::scan_accounts_in_range_with_lidx(
         snap.published.disk.physical_root,
@@ -20457,6 +20522,10 @@ fn scan_state_bucket_sorted_v2(
         snap.published.lidx.as_deref(),
         |key, val| {
             if decode_err.is_some() {
+                return;
+            }
+            if !comes_after(&mut last_key, key) {
+                decode_err = Some(ROWS_OUT_OF_ORDER.into());
                 return;
             }
             match FlatAccountRow::decode_for_format(val, snap.is_format_v6()) {
@@ -20561,6 +20630,18 @@ fn lookup_storage_anchor_v2_routed(
             OverlayHit::Fallthrough => {}
         }
     }
+    durable_storage_anchor(snap, acct, expected_gen, prefix, cp, colocated)
+}
+
+/// [`lookup_storage_anchor_v2_routed`] below the overlays. `cp` is `prefix` in compact form.
+fn durable_storage_anchor(
+    snap: &ReadSnapshot,
+    acct: AccountHash,
+    expected_gen: u64,
+    prefix: NibblePath,
+    cp: CompactAnchorPrefix,
+    colocated: bool,
+) -> Result<Option<SubtreeSummary>> {
     let deep = (prefix.len() < MAX_ADAPTIVE_DEPTH)
         .then(|| snap_deep_cache(snap))
         .flatten()

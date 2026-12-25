@@ -9,11 +9,11 @@ use ethrexdb::codec::{FlatAccountRow, FlatStorageRow, rlp_encode_u256};
 use ethrexdb::merkle_v2::{MptChildRef, SmallRlp, SplitChildren16, SubtreeSummary};
 use ethrexdb::page::{KvPageView, encode_data_page_for_format, encode_data_v6_page};
 use ethrexdb::{
-    AccountHash, AccountProofV2, AccountState, AlignedPage, At, BlockId, BranchLimits, CompactPath,
-    Config, Database, DbError, DbKey, DiffError, EMPTY_TRIE_HASH, EthrexStateStore,
-    FaultInjectingMemoryStore, FlatBlockUpdate, H256, KeyTag, NibblePath, PageError, PageStore,
-    PathUpdate, PreparedProofsV2, ReadSnapshot, SlotHash, StateDiff, U256, WritePage, keccak256,
-    verify_mpt_proof,
+    AccountHash, AccountProofV2, AccountState, AlignedPage, At, BlockId, BranchLimits, CodecError,
+    CompactPath, Config, Database, DbError, DbKey, DiffError, EMPTY_TRIE_HASH, EthrexStateStore,
+    FaultInjectingMemoryStore, FlatBlockUpdate, H256, KeyTag, NibblePath, PageError, PageRef,
+    PageStore, PathUpdate, PreparedProofsV2, ReadSnapshot, SlotHash, StateDiff, U256, WritePage,
+    keccak256, verify_mpt_proof,
 };
 
 type Writes = Vec<(SlotHash, Option<U256>)>;
@@ -1115,6 +1115,19 @@ fn with_edited_anchors(
     })
 }
 
+/// A leaf page with a valid checksum, or `None` if `entries` do not fit.
+fn encode_leaf(
+    format: Format,
+    own_ref: PageRef,
+    entries: &[(DbKey, &[u8])],
+) -> Option<AlignedPage> {
+    match format {
+        Format::V6 => encode_data_v6_page(own_ref, entries),
+        _ => encode_data_page_for_format(format == Format::V5, own_ref, entries),
+    }
+    .ok()
+}
+
 /// New value for a leaf entry, or `None` to keep it.
 type EditEntry<'a> = &'a mut dyn FnMut(&DbKey, &[u8]) -> Option<Vec<u8>>;
 
@@ -1151,12 +1164,7 @@ fn with_edited_entries(
             for (i, bytes) in edits {
                 refs[*i].1 = bytes;
             }
-            let own_ref = view.header.own_ref;
-            match format {
-                Format::V6 => encode_data_v6_page(own_ref, &refs),
-                _ => encode_data_page_for_format(format == Format::V5, own_ref, &refs),
-            }
-            .ok()
+            encode_leaf(format, view.header.own_ref, &refs)
         };
         // An edited entry can be larger. If a page cannot hold them all, keep one that fits.
         let forged = std::iter::once(&edits[..])
@@ -1257,7 +1265,14 @@ fn count_refused(
     intact: &[AccountProofV2],
     context: &str,
 ) -> usize {
-    let proofs = all_proofs(store, world);
+    count_refused_proofs(all_proofs(store, world), intact, context)
+}
+
+fn count_refused_proofs(
+    proofs: Vec<Result<AccountProofV2, DbError>>,
+    intact: &[AccountProofV2],
+    context: &str,
+) -> usize {
     assert_eq!(proofs.len(), intact.len());
     proofs
         .into_iter()
@@ -1563,6 +1578,210 @@ fn rows_changed_under_intact_anchors_are_refused() {
                 assert!(changed > 0, "{context}: no row was changed");
                 let refused = count_refused(store, &world, &intact, &context);
                 assert!(refused > 0, "{context}: every proof was returned");
+            }
+        }
+    });
+}
+
+/// How two neighbouring leaves end up with the rows of one bucket out of order. The keys of each
+/// leaf still ascend, which is all that decoding a page can check.
+#[derive(Clone, Copy, Debug)]
+enum OutOfOrder {
+    /// The last row in the left leaf and the first one in the right leaf trade places.
+    Traded,
+    /// The first row in the right leaf also ends the left one.
+    Repeated,
+    /// Both leaves hold every row, like a page written over its neighbour.
+    Doubled,
+}
+
+/// Rows in the buckets of [`unsplit_store`] that a damaged one is chosen from.
+const CROWDED: usize = 14;
+
+/// Contracts and depth-three state buckets that are just small enough not to be split, so that a
+/// proof scans all their rows, and enough of them that some lie across two leaves. Their keys
+/// come in pairs, each under a nibble of its own.
+fn unsplit_store(format: Format) -> Arc<FaultInjectingMemoryStore> {
+    let mut b = Builder::new(format);
+    let pairs = |count: u8| (0..count).flat_map(|n| [[n, 0], [n, 1]]);
+    let in_bucket = if format == Format::V6 { 7 } else { 9 };
+    let mut accounts = Vec::new();
+    for bucket in 0..24u8 {
+        // A smaller bucket keeps the others from ending exactly where a leaf does.
+        let pairs = pairs(if bucket % 16 == 0 { 2 } else { in_bucket });
+        accounts.extend(pairs.map(|[n, k]| {
+            let at = [3, bucket / 16, bucket % 16, n, k];
+            (acct_at(&at, "crowd", 0), Some(state(u64::from(bucket) + 1)))
+        }));
+    }
+    let slots: Vec<SlotHash> = pairs(9).map(|at| slot_at(&at, "crowded", 0)).collect();
+    // Format v3 and later start a leaf for every first byte, so the owners share theirs.
+    let owners: Vec<AccountHash> = (0..40)
+        .map(|i| acct_at(&[5, 5], "crowded-owner", i))
+        .collect();
+    accounts.extend(owners.iter().map(|&a| (a, Some(state(9)))));
+    let storage = owners.iter().map(|&a| (a, writes(&slots, 0))).collect();
+    let head = b.commit(accounts, storage, vec![]);
+    b.checkpoint(head);
+    b.db.shutdown().unwrap();
+    b.store
+}
+
+/// A copy of `store` with the `tag` rows of one bucket out of order across two leaves, and the
+/// intact world to compare its proofs with.
+fn with_rows_out_of_order(
+    store: &Arc<FaultInjectingMemoryStore>,
+    format: Format,
+    tag: KeyTag,
+    how: OutOfOrder,
+) -> Option<(Arc<FaultInjectingMemoryStore>, DamagedWorld)> {
+    let copy = Arc::new(store.crash_drop_all_unsynced());
+    let mut leaves = Vec::new();
+    for id in 2..copy.stable_page_count() {
+        let Some(bytes) = copy.copy_stable_page(id) else {
+            continue;
+        };
+        let mut page = AlignedPage::zeroed();
+        page.0.copy_from_slice(&bytes);
+        if let Ok(view) = KvPageView::decode(&page, None, None, None)
+            && view.is_data()
+        {
+            let entries = view.to_data_entries();
+            if entries.iter().any(|(key, _)| key.tag == tag) {
+                leaves.push((id, view.header.own_ref, entries));
+            }
+        }
+    }
+    leaves.sort_by_key(|(_, _, entries)| entries[0].0);
+
+    let bucket_depth = if tag == KeyTag::FlatStorage { 64 } else { 3 };
+    for pair in leaves.windows(2) {
+        let [(left_id, left_ref, left), (right_id, right_ref, right)] = pair else {
+            unreachable!()
+        };
+        let mut left_rows = left.iter().filter(|(key, _)| key.tag == tag);
+        let last = left_rows.next_back().unwrap();
+        let first = right.iter().find(|(key, _)| key.tag == tag).unwrap();
+        let bucket = last.0.path.slice(0, bucket_depth);
+        if first.0.path.slice(0, bucket_depth) != bucket {
+            continue;
+        }
+        let in_bucket = |key: &DbKey| key.path.slice(0, bucket_depth) == bucket;
+        let is_row = |(key, _): &&(DbKey, Vec<u8>)| key.tag == tag && in_bucket(key);
+        let rows: Vec<H256> = left
+            .iter()
+            .chain(right)
+            .filter(is_row)
+            .map(|(key, _)| key.path.slice(key.path.len() - 64, key.path.len()))
+            .map(|path| path.prefix_h256().unwrap())
+            .collect();
+        if rows.len() < CROWDED {
+            continue;
+        }
+        let (mut new_left, mut new_right) = (left.clone(), right.clone());
+        match how {
+            OutOfOrder::Traded => {
+                new_left.retain(|(key, _)| *key != last.0);
+                new_left.push(first.clone());
+                new_right.retain(|(key, _)| *key != first.0);
+                new_right.push(last.clone());
+            }
+            OutOfOrder::Repeated => new_left.push(first.clone()),
+            OutOfOrder::Doubled => {
+                new_left.extend(right.iter().filter(is_row).cloned());
+                new_right.extend(left.iter().filter(is_row).cloned());
+            }
+        }
+        // Rows of other buckets make room, those furthest from the shared bucket first.
+        let forge = |mut entries: Vec<(DbKey, Vec<u8>)>, own_ref: PageRef, from_front: bool| {
+            entries.sort_by_key(|(key, _)| *key);
+            loop {
+                let refs: Vec<_> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+                if let Some(page) = encode_leaf(format, own_ref, &refs) {
+                    return Some(page);
+                }
+                let other = |(key, _): &(DbKey, Vec<u8>)| {
+                    matches!(key.tag, KeyTag::FlatAccount | KeyTag::FlatStorage) && !in_bucket(key)
+                };
+                let at = if from_front {
+                    entries.iter().position(other)
+                } else {
+                    entries.iter().rposition(other)
+                };
+                entries.remove(at?);
+            }
+        };
+        let (Some(new_left), Some(new_right)) = (
+            forge(new_left, *left_ref, true),
+            forge(new_right, *right_ref, false),
+        ) else {
+            continue;
+        };
+        for (id, data) in [(left_id, &new_left), (right_id, &new_right)] {
+            copy.write_pages(&[WritePage { id: *id, data }]).unwrap();
+        }
+        copy.sync_data().unwrap();
+
+        // Also ask for a key that is not there, under a nibble that no row starts with.
+        let world = if tag == KeyTag::FlatStorage {
+            let owner = AccountHash(bucket.prefix_h256().unwrap());
+            let absent = slot_at(&[0xf], "crowded-absent", 0);
+            DamagedWorld {
+                store: store.clone(),
+                owner,
+                slots: rows.into_iter().map(SlotHash).chain([absent]).collect(),
+                dense: vec![owner],
+            }
+        } else {
+            let mut absent = rows[0];
+            absent.0[1] |= 0x0f;
+            DamagedWorld {
+                store: store.clone(),
+                owner: AccountHash(rows[0]),
+                slots: vec![],
+                dense: rows.into_iter().chain([absent]).map(AccountHash).collect(),
+            }
+        };
+        return Some((copy, world));
+    }
+    None
+}
+
+/// A checksum covers one page and says nothing about its neighbours. Rows that repeat or go
+/// backwards from one leaf to the next must end a proof with an error, in the scan that reads them.
+#[test]
+fn rows_out_of_order_across_leaves_are_refused_without_panicking() {
+    for_each_format(&FORMATS, |format| {
+        let store = unsplit_store(format);
+        for tag in [KeyTag::FlatStorage, KeyTag::FlatAccount] {
+            for how in [
+                OutOfOrder::Traded,
+                OutOfOrder::Repeated,
+                OutOfOrder::Doubled,
+            ] {
+                let context = format!("{format:?}: {how:?} {tag:?} rows");
+                let (damaged, world) = with_rows_out_of_order(&store, format, tag, how)
+                    .unwrap_or_else(|| panic!("{context}: no bucket spans two leaves"));
+                let intact = intact_proofs(&world);
+                let proofs = all_proofs(damaged, &world);
+                let by_scan = proofs
+                    .iter()
+                    .filter(|proof| match proof {
+                        Err(DbError::Codec(CodecError::MalformedRlp(why))) => {
+                            *why == "durable rows are not in key order across pages"
+                        }
+                        _ => false,
+                    })
+                    .count();
+                // Every proof that scans the bucket is refused there: one per slot and one for all
+                // slots together, or one per account.
+                let expected = if tag == KeyTag::FlatStorage {
+                    world.slots.len() + 1
+                } else {
+                    world.dense.len()
+                };
+                assert!(by_scan >= expected, "{context}: {by_scan} of {expected}");
+                assert!(count_refused_proofs(proofs, &intact, &context) >= by_scan);
             }
         }
     });

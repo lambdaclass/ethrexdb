@@ -9,7 +9,7 @@
 //!    non-trivial `INVARIANT`s, `PROPERTY` definitions, `FairSpec` weak-fairness clauses, all 12
 //!    `Next` actions, ALL 9 `.cfg` constants (including actual reader string identities!), and
 //!    active un-ignored un-`#[cfg]`'d `#[test]` BFS & refinement functions.
-//! 2. Non-trivial `INVARIANT` definitions across ALL 8 `.tla` specs / 10 `.cfg` configs.
+//! 2. Non-trivial `INVARIANT` definitions across ALL 9 `.tla` specs / 11 `.cfg` configs.
 //! 3. Production protocol ordering anchors in `src/db.rs`, `src/ring.rs` (including the
 //!    `Arc::ptr_eq` stale-`.lidx` publication guard!), and `src/leaf_dir.rs`.
 //! 4. Comment- and string-stripped Rust token `unsafe` audit across every `.rs` file in `src/`
@@ -22,15 +22,15 @@ use std::path::{Path, PathBuf};
 
 use ethrexdb_soundness::drift_guard_core::{
     M58_AUTO_SEAL_CFG, M58_MAIN_CFG, M58_RETIRE_CAP_CFG, check_active_unignored_test,
-    check_checkpoint_two_barrier_and_taint, check_code_slab_durability,
-    check_code_slab_store_flush, check_internal_uncounted_reads, check_m58_config_matches_cfg,
-    check_m58_delta_prune_and_lookup, check_m58_trace_projector_anchors, check_proof_anchor_guards,
-    check_proof_row_order, check_rebase_lidx_identity_guard,
-    check_reorg_parent_linkage_and_rollback_floor, check_soundness_tla_inventory,
-    check_tla_basic_spec, check_tla_exact_def, check_tla_exact_param_def, check_tla_fair_spec,
-    check_tla_nontrivial_def, check_tla_spec_parity, check_tla_vars_tuple_complete,
-    check_upper_proof_cache, find_unsafe_keyword_tokens, parse_cfg_all_constants,
-    parse_cfg_clauses, sanitize_rust_code,
+    check_block_journal_protocol_anchors, check_checkpoint_two_barrier_and_taint,
+    check_code_slab_durability, check_code_slab_store_flush, check_internal_uncounted_reads,
+    check_m58_config_matches_cfg, check_m58_delta_prune_and_lookup,
+    check_m58_trace_projector_anchors, check_proof_anchor_guards, check_proof_row_order,
+    check_rebase_lidx_identity_guard, check_reorg_parent_linkage_and_rollback_floor,
+    check_soundness_tla_inventory, check_tla_basic_spec, check_tla_exact_def,
+    check_tla_exact_param_def, check_tla_fair_spec, check_tla_nontrivial_def,
+    check_tla_spec_parity, check_tla_vars_tuple_complete, check_upper_proof_cache,
+    find_unsafe_keyword_tokens, parse_cfg_all_constants, parse_cfg_clauses, sanitize_rust_code,
 };
 
 fn repo_root() -> PathBuf {
@@ -571,17 +571,17 @@ fn s0_all_specs_nontrivial_invariants_lock() {
         }
     }
     assert_eq!(
-        cfg_count, 10,
-        "expected exactly 10 TLC .cfg files across 8 specs"
+        cfg_count, 11,
+        "expected exactly 11 TLC .cfg files across 9 specs"
     );
     assert_eq!(
-        total_invs, 42,
-        "expected exactly 42 non-trivial safety invariant entries across 10 .cfg files"
+        total_invs, 48,
+        "expected exactly 48 non-trivial safety invariant entries across 11 .cfg files"
     );
 
-    // Exact layout-preserving locks for ALL 32 invariants & temporal properties across ALL 7
+    // Exact layout-preserving locks for ALL 38 invariants & temporal properties across ALL 8
     // legacy `specs/*.tla` modules (closing unused-LET / vacuous-tautology weakenings across
-    // 100% of all 8/8 TLA+ specs in the entire repository!).
+    // 100% of all 9/9 TLA+ specs in the entire repository!).
     let legacy_locks: &[(&str, &[(&str, &str)])] = &[
         (
             "AsyncCheckpointAndReorg",
@@ -597,6 +597,82 @@ fn s0_all_specs_nontrivial_invariants_lock() {
                 (
                     "CleanShutdownNoStrandedWork",
                     "stoppedClean => rollbackFloor = 0",
+                ),
+            ],
+        ),
+        (
+            "BlockJournalCrashAndReorg",
+            &[
+                (
+                    "PreconfirmedBlocksNeverLost",
+                    r#"
+    LET safeLen == IF pendingOp = "Rollback" THEN Len(ackChain) - pendingVal ELSE Len(ackChain)
+        rec == dbDurable \o SubSeq(journalEntries, Len(dbDurable) - journalBase + 1, Len(journalEntries))
+    IN /\ journalBase <= Len(dbDurable)
+       /\ Len(dbDurable) <= journalBase + Len(journalEntries)
+       /\ Len(rec) >= safeLen
+       /\ (\A i \in 1..safeLen : rec[i] = ackChain[i])
+       /\ (ambiguousCommit > 0 =>
+             /\ Len(rec) = Len(ackChain) + 1
+             /\ rec[Len(rec)] = ambiguousCommit)
+       /\ ((~crashed /\ pendingOp = "None" /\ ambiguousCommit = 0) =>
+             /\ journalBase + Len(journalEntries) = Len(ackChain)
+             /\ (\A i \in 1..Len(journalEntries) : journalEntries[i] = ackChain[journalBase + i]))
+"#,
+                ),
+                (
+                    "DurableJournalOverlapExact",
+                    r#"
+    /\ journalBase <= Len(dbDurable)
+    /\ Len(dbDurable) <= journalBase + Len(journalEntries)
+    /\ (\A i \in 1..(Len(dbDurable) - journalBase) : journalEntries[i] = dbDurable[journalBase + i])
+"#,
+                ),
+                (
+                    "VisibleStateMatchesAckChain",
+                    r#"
+    (~crashed /\ pendingOp = "None") =>
+        /\ ~tornTail
+        /\ corruptIdx = 0
+        /\ Len(dbVisible) <= Len(ackChain)
+        /\ (\A i \in 1..Len(dbVisible) : dbVisible[i] = ackChain[i])
+        /\ ((Len(dbVisible) = journalBase + Len(journalEntries)) =>
+              /\ dbVisible = ackChain
+              /\ ambiguousCommit = 0)
+"#,
+                ),
+                (
+                    "PruneNeverDropsUncheckpointedBlocks",
+                    r#"
+    /\ journalBase <= Len(dbDurable)
+    /\ (pendingSbBase >= 0 => (pendingSbBase > journalBase /\ pendingSbBase <= Len(dbDurable)))
+"#,
+                ),
+                (
+                    "MidFileBitRotFailsClosed",
+                    r#"
+    corruptIdx > 0 =>
+        /\ crashed
+        /\ corruptIdx < Len(journalEntries)
+        /\ journalBase + Len(journalEntries) = Len(ackChain) + (IF ambiguousCommit > 0 THEN 1 ELSE 0)
+"#,
+                ),
+                (
+                    "RingNeverOverwritesLiveEntries",
+                    r#"
+    /\ headSlot \in 0..(RingSlots - 1)
+    /\ writeSlot \in 0..(RingSlots - 1)
+    /\ (~ringWrapped => headSlot <= writeSlot)
+    /\ (ringWrapped => writeSlot < headSlot)
+    /\ Len(entrySlots) = Len(journalEntries)
+    /\ (\A i \in 1..Len(entrySlots) :
+          /\ entrySlots[i] \in 0..(RingSlots - 1)
+          /\ IF ~ringWrapped
+             THEN entrySlots[i] >= headSlot /\ entrySlots[i] < writeSlot
+             ELSE (entrySlots[i] >= headSlot \/ entrySlots[i] < writeSlot))
+    /\ (\A i, j \in 1..Len(entrySlots) :
+          i < j => entrySlots[i] # entrySlots[j])
+"#,
                 ),
             ],
         ),
@@ -1012,12 +1088,14 @@ fn s0_production_protocol_anchors_lock() {
     let ring_src = std::fs::read_to_string(root.join("src/ring.rs")).unwrap();
     let leaf_src = std::fs::read_to_string(root.join("src/leaf_dir.rs")).unwrap();
     let adapter_src = std::fs::read_to_string(root.join("src/ethrex_adapter.rs")).unwrap();
+    let bj_src = std::fs::read_to_string(root.join("src/block_journal.rs")).unwrap();
 
     check_checkpoint_two_barrier_and_taint(&db_src).unwrap();
     check_reorg_parent_linkage_and_rollback_floor(&db_src, &ring_src).unwrap();
     check_m58_delta_prune_and_lookup(&leaf_src).unwrap();
     check_rebase_lidx_identity_guard(&ring_src).unwrap();
     check_internal_uncounted_reads(&db_src, &adapter_src).unwrap();
+    check_block_journal_protocol_anchors(&bj_src, &adapter_src).unwrap();
     let code_src = std::fs::read_to_string(root.join("src/code_slab.rs")).unwrap();
     let taint_src = std::fs::read_to_string(root.join("src/code_slab/taint.rs")).unwrap();
     check_code_slab_durability(&code_src, &taint_src).unwrap();
@@ -1131,6 +1209,7 @@ fn s0_workspace_lockfile_and_roadmap_sync_guard() {
     for token in [
         "DoubleRootAndEpochAlloc",
         "AsyncCheckpointAndReorg",
+        "BlockJournalCrashAndReorg",
         "CompactionAndTailTruncate",
         "FormatV4DualTreeCommit",
         "StorageFilterAndWipeCoherence",
@@ -1145,8 +1224,8 @@ fn s0_workspace_lockfile_and_roadmap_sync_guard() {
         "1,072,325",
         "7,048,358",
         "1,366,229",
-        "23,297,201",
-        "4,496,889",
+        "23,329,380",
+        "4,505,350",
     ] {
         assert!(
             soundness_readme.contains(token),
@@ -1161,8 +1240,8 @@ fn s0_workspace_lockfile_and_roadmap_sync_guard() {
         "S3",
         "S4",
         "S5",
-        "23,297,201",
-        "4,496,889",
+        "23,329,380",
+        "4,505,350",
     ] {
         assert!(
             soundness_roadmap.contains(token) && docs_roadmap.contains(token),

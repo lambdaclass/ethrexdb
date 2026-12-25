@@ -14,6 +14,10 @@
 //! - **Gates 4A–4C (Exhaustive Reverse `CodeSlab` Oracle):** Proves isolated clean fixtures
 //!   catch missing overlay-only code (ZERO candidate hint!), missing durable code, and single-bit
 //!   on-disk bytecode corruption (`CodeCompletenessViolation::ScrubError`)!
+//! - **Gates 6A–6L (L2 `BlockJournal` Protocol, TLA+ Spec, & Live Runtime Oracles):** Proves real
+//!   shared `BlockJournal` drift-guard anchors, TLA+ spec parity/non-triviality, mid-file bit-rot
+//!   fail-closed recovery, divergent replay `state_root` rejection, L1 rollback guard, and
+//!   dual-`RootPage` fallback lineage enforcement actively kill every injected regression!
 //! - **Gates 6A–6O (Source mutations of `CodeSlab`, its store and the proof path):** Removes or
 //!   reorders the syncs, taint latches, failure records, shard locks, recovery rules, flushes,
 //!   anchor and proof checks the drift guard locks, and compiles `upper_branch_index`,
@@ -29,25 +33,27 @@ use ethrexdb::alloc::EpochAllocator;
 use ethrexdb::codec::FlatAccountRow;
 use ethrexdb::page::{AlignedPage, KvPageView, PAGE_SIZE, PageKind, PageRef, RootPage, page_crc32c};
 use ethrexdb::{
-    AccountHash, AccountState, At, BlockId, Config, Database, DbError, DiffError,
-    EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, EthrexStateStore, FaultInjectingMemoryStore,
-    FlatBlockUpdate, KeyTag, MAX_RETIRED_LEAVES, NibblePath, PageStore, PosixFileStore, ProofError,
-    RingError, SlotHash, U256, WritePage, keccak256, verify_mpt_proof,
+    AccountHash, AccountState, At, BlockId, BlockJournal, Config, Database, DbError, DiffError,
+    EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, EthrexAccountUpdate, EthrexStateStore,
+    FaultInjectingMemoryStore, FlatBlockUpdate, JOURNAL_HEADER_LEN, JournalError, JournalIdentity,
+    KeyTag, MAX_RETIRED_LEAVES, NibblePath, PageStore, PosixFileStore, ProofError, RingError,
+    SlotHash, U256, WritePage, default_journal_path, keccak256, verify_mpt_proof,
 };
 use ethrexdb_soundness::codeslab_oracle::{
     CodeCompletenessViolation, verify_reachable_codeslab_completeness,
 };
 use ethrexdb_soundness::drift_guard_core::{
     CfgConstValue, CfgSetElem, M58_MAIN_CFG, check_active_unignored_test,
-    check_checkpoint_two_barrier_and_taint, check_code_slab_durability,
-    check_code_slab_store_flush, check_internal_uncounted_reads, check_m58_config_matches_cfg,
-    check_m58_delta_prune_and_lookup, check_m58_trace_projector_anchors, check_proof_anchor_guards,
-    check_proof_row_order, check_rebase_lidx_identity_guard,
-    check_reorg_parent_linkage_and_rollback_floor, check_soundness_tla_inventory,
-    check_tla_basic_spec, check_tla_exact_def, check_tla_exact_param_def, check_tla_fair_spec,
-    check_tla_nontrivial_def, check_tla_spec_parity, check_tla_vars_tuple_complete,
-    check_upper_proof_cache, extract_fn_body, find_anchor, find_unsafe_keyword_tokens,
-    parse_cfg_all_constants, strip_rust_comments_keep_strings,
+    check_block_journal_protocol_anchors, check_checkpoint_two_barrier_and_taint,
+    check_code_slab_durability, check_code_slab_store_flush, check_internal_uncounted_reads,
+    check_m58_config_matches_cfg, check_m58_delta_prune_and_lookup,
+    check_m58_trace_projector_anchors, check_proof_anchor_guards, check_proof_row_order,
+    check_rebase_lidx_identity_guard, check_reorg_parent_linkage_and_rollback_floor,
+    check_soundness_tla_inventory, check_tla_basic_spec, check_tla_exact_def,
+    check_tla_exact_param_def, check_tla_fair_spec, check_tla_nontrivial_def,
+    check_tla_spec_parity, check_tla_vars_tuple_complete, check_upper_proof_cache,
+    extract_fn_body, find_anchor, find_unsafe_keyword_tokens, parse_cfg_all_constants,
+    strip_rust_comments_keep_strings,
 };
 use ethrexdb_soundness::m58_trace::{
     PrecomputedLidxMeta, ProjectedM58State, check_invariants, check_next_step,
@@ -4108,6 +4114,338 @@ fn planted_bug_4_codeslab_reachability_oracle_catches_missing_and_bitrot() {
             "PLANTED BUG 4C: expected CodeCompletenessViolation::ScrubError(CRC32C), got {err_4c:?}"
         );
         drop(slab);
+        store.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn planted_bug_5_block_journal_protocol_spec_and_runtime_kills() {
+    let root = repo_root();
+    let bj_src = std::fs::read_to_string(root.join("src/block_journal.rs")).unwrap();
+    let adapter_src = std::fs::read_to_string(root.join("src/ethrex_adapter.rs")).unwrap();
+    let bj_tla =
+        std::fs::read_to_string(root.join("specs/BlockJournalCrashAndReorg.tla")).unwrap();
+    let bj_cfg =
+        std::fs::read_to_string(root.join("specs/BlockJournalCrashAndReorg.cfg")).unwrap();
+
+    let expected_invs = [
+        "PreconfirmedBlocksNeverLost",
+        "DurableJournalOverlapExact",
+        "VisibleStateMatchesAckChain",
+        "PruneNeverDropsUncheckpointedBlocks",
+        "MidFileBitRotFailsClosed",
+        "RingNeverOverwritesLiveEntries",
+    ];
+    let expected_actions = [
+        "BeginCommitL2",
+        "FinishCommitL2",
+        "AbortCommitL2CleanWriteFault",
+        "AbortCommitL2SyncFault",
+        "BeginRollbackL2",
+        "FinishRollbackL2",
+        "AbortRollbackL2SyncFault",
+        "AsyncCheckpoint",
+        "StagePruneSuperblock",
+        "SyncPruneSuperblock",
+        "FailPruneSuperblockSync",
+        "GrowRing",
+        "FailGrowPostRenameDirSync",
+        "InjectMidFileBitRot",
+        "PowerCut",
+        "Attach",
+        "ReplayOne",
+        "RollbackUnreplayed",
+        "OperatorRestore",
+    ];
+
+    // Confirm REAL baselines PASS through the shared Drift Guard core!
+    check_block_journal_protocol_anchors(&bj_src, &adapter_src).unwrap();
+    check_tla_spec_parity(
+        "BlockJournalCrashAndReorg",
+        &bj_tla,
+        &bj_cfg,
+        &expected_invs,
+        &[],
+        &expected_actions,
+    )
+    .unwrap();
+
+    // Gate 6A: Delete `journal.verify_lineage(parent)` in `commit_l2_block_inner` (M1 regression).
+    let mut mut_6a = adapter_src.clone();
+    let pos_6a = mut_6a.find("fn commit_l2_block_inner(").unwrap();
+    let rel_6a = mut_6a[pos_6a..].find("journal.verify_lineage(parent)").unwrap();
+    mut_6a.replace_range(
+        pos_6a + rel_6a..pos_6a + rel_6a + "journal.verify_lineage(parent)".len(),
+        "Ok(())",
+    );
+    assert!(
+        check_block_journal_protocol_anchors(&bj_src, &mut_6a).is_err(),
+        "PLANTED BUG 6A SURVIVED: deleted verify_lineage(parent) in commit_l2_block_inner!"
+    );
+
+    // Gate 6B: Delete `UnsafeCheckpointLag` guard in `attach_block_journal` (H4 regression).
+    let mut mut_6b = adapter_src.clone();
+    let pos_6b = mut_6b.find("pub fn attach_block_journal(").unwrap();
+    let rel_6b = mut_6b[pos_6b..].find("UnsafeCheckpointLag").unwrap();
+    mut_6b.replace_range(
+        pos_6b + rel_6b..pos_6b + rel_6b + "UnsafeCheckpointLag".len(),
+        "RemovedLagGuard",
+    );
+    assert!(
+        check_block_journal_protocol_anchors(&bj_src, &mut_6b).is_err(),
+        "PLANTED BUG 6B SURVIVED: deleted UnsafeCheckpointLag guard in attach_block_journal!"
+    );
+
+    // Gate 6C: Remove `check_lineage(base_number, base_hash, &entries, block)` before `redirty_circular_arc(`.
+    let mut mut_6c = bj_src.clone();
+    let pos_6c = mut_6c.find("fn open_writable_inner(").unwrap();
+    let target_6c = "check_lineage(base_number, base_hash, &entries, block)";
+    let rel_6c = mut_6c[pos_6c..].find(target_6c).unwrap();
+    mut_6c.replace_range(pos_6c + rel_6c..pos_6c + rel_6c + target_6c.len(), "Ok(())");
+    assert!(
+        check_block_journal_protocol_anchors(&mut_6c, &adapter_src).is_err(),
+        "PLANTED BUG 6C SURVIVED: bypassed check_lineage before reopen durability sync!"
+    );
+
+    // Gate 6D: Delete `tmp_file.sync_all()` before `rename` in `write_fresh_ring_file`.
+    let mut mut_6d = bj_src.clone();
+    let pos_6d = mut_6d.find("fn write_fresh_ring_file(").unwrap();
+    let rel_6d = mut_6d[pos_6d..].find("tmp_file.sync_all()").unwrap();
+    mut_6d.replace_range(
+        pos_6d + rel_6d..pos_6d + rel_6d + "tmp_file.sync_all()".len(),
+        "Ok(())",
+    );
+    assert!(
+        check_block_journal_protocol_anchors(&mut_6d, &adapter_src).is_err(),
+        "PLANTED BUG 6D SURVIVED: deleted tmp_file.sync_all() before rename!"
+    );
+
+    // Gate 6D2: Remove `self.ensure_ring_space(&mut st, rec_len)?` before `write_aligned_record_at` in `append_block_inner`.
+    let mut mut_6d2 = bj_src.clone();
+    let pos_6d2 = mut_6d2.find("fn append_block_inner(").unwrap();
+    let target_6d2 = "self.ensure_ring_space(&mut st, rec_len)?;";
+    let rel_6d2 = mut_6d2[pos_6d2..].find(target_6d2).unwrap();
+    mut_6d2.replace_range(pos_6d2 + rel_6d2..pos_6d2 + rel_6d2 + target_6d2.len(), "// space guard removed");
+    assert!(
+        check_block_journal_protocol_anchors(&mut_6d2, &adapter_src).is_err(),
+        "PLANTED BUG 6D2 SURVIVED: deleted ensure_ring_space guard before record write!"
+    );
+
+    // Gate 6E: Delete post-`sync_data()` tainting inside `append_block_inner`.
+    let mut mut_6e = bj_src.clone();
+    let pos_6e = mut_6e.find("fn append_block_inner(").unwrap();
+    let sync_rel = mut_6e[pos_6e..].find("st.file.sync_data()").unwrap();
+    let taint_rel = mut_6e[pos_6e + sync_rel..]
+        .find("self.tainted.store(true, Ordering::Release)")
+        .unwrap();
+    let start_6e = pos_6e + sync_rel + taint_rel;
+    mut_6e.replace_range(
+        start_6e..start_6e + "self.tainted.store(true, Ordering::Release)".len(),
+        "// taint removed",
+    );
+    assert!(
+        check_block_journal_protocol_anchors(&mut_6e, &adapter_src).is_err(),
+        "PLANTED BUG 6E SURVIVED: deleted fail-closed taint on sync_data() failure!"
+    );
+
+    // Gate 6F: Remove `l2_op_lock.lock()` before `self.db.shutdown()?` in `EthrexStateStore::shutdown`.
+    let mut mut_6f = adapter_src.clone();
+    let pos_6f = mut_6f.find("pub fn shutdown(").unwrap();
+    let rel_6f = mut_6f[pos_6f..].find("self.l2_op_lock.lock()").unwrap();
+    mut_6f.replace_range(
+        pos_6f + rel_6f..pos_6f + rel_6f + "self.l2_op_lock.lock()".len(),
+        "Ok::<_, ()>(())",
+    );
+    assert!(
+        check_block_journal_protocol_anchors(&bj_src, &mut_6f).is_err(),
+        "PLANTED BUG 6F SURVIVED: deleted l2_op_lock fence before db.shutdown()!"
+    );
+
+    // Gate 6G: Weaken `PreconfirmedBlocksNeverLost` in `BlockJournalCrashAndReorg.tla` to `TRUE`.
+    let mut mut_6g = bj_tla.clone();
+    let inv_pos = mut_6g.find("PreconfirmedBlocksNeverLost ==").unwrap();
+    let next_inv = mut_6g[inv_pos..].find("DurableJournalOverlapExact ==").unwrap();
+    mut_6g.replace_range(
+        inv_pos..inv_pos + next_inv,
+        "PreconfirmedBlocksNeverLost == TRUE\n\n",
+    );
+    assert!(
+        check_tla_nontrivial_def(&mut_6g, "PreconfirmedBlocksNeverLost").is_err(),
+        "PLANTED BUG 6G SURVIVED: vacuous PreconfirmedBlocksNeverLost == TRUE!"
+    );
+
+    // Gate 6H: Drop `DurableJournalOverlapExact` from `BlockJournalCrashAndReorg.cfg`.
+    let mut_6h = bj_cfg.replace("INVARIANT DurableJournalOverlapExact\n", "");
+    assert!(
+        check_tla_spec_parity(
+            "BlockJournalCrashAndReorg",
+            &bj_tla,
+            &mut_6h,
+            &expected_invs,
+            &[],
+            &expected_actions,
+        )
+        .is_err(),
+        "PLANTED BUG 6H SURVIVED: dropped DurableJournalOverlapExact from .cfg!"
+    );
+
+    // Gate 6I: Drop `AbortRollbackL2SyncFault` from `Next` in `BlockJournalCrashAndReorg.tla`.
+    let mut_6i = bj_tla.replace("    \\/ AbortRollbackL2SyncFault\n", "");
+    assert!(
+        check_tla_spec_parity(
+            "BlockJournalCrashAndReorg",
+            &mut_6i,
+            &bj_cfg,
+            &expected_invs,
+            &[],
+            &expected_actions,
+        )
+        .is_err(),
+        "PLANTED BUG 6I SURVIVED: dropped AbortRollbackL2SyncFault from TLA+ Next!"
+    );
+
+    // Gates 6J–6L: Live runtime mutation kills on real `EthrexStateStore` + `BlockJournal`.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("planted_bj.dat");
+    let jpath = default_journal_path(&db_path);
+    let genesis = BlockId {
+        number: 0,
+        hash: keccak256(b"planted-bj-genesis"),
+        state_root: EMPTY_TRIE_HASH,
+    };
+    let cfg = Config::recommended_l2(4 * 1024 * 1024)
+        .checkpoint_lag(16)
+        .auto_checkpoint(false);
+
+    let make_updates = |nonce: u64| -> Vec<EthrexAccountUpdate> {
+        let mut addr = [0u8; 20];
+        addr[19] = 0x77;
+        let mut u = EthrexAccountUpdate::new(addr);
+        u.info = Some(AccountState {
+            nonce,
+            balance: U256::from_u64(nonce * 10 + 1),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        });
+        vec![u]
+    };
+
+    let (identity, b1, b2) = {
+        let s = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+        let db = Arc::new(Database::create_v6(s, cfg, genesis).unwrap());
+        let id = JournalIdentity {
+            db_uuid: db.db_uuid(),
+            genesis_hash: db.genesis_hash(),
+        };
+        let store = EthrexStateStore::new(db);
+        store.attach_block_journal(&jpath).unwrap();
+
+        let r1 = store
+            .commit_l2_account_updates(
+                genesis,
+                1,
+                keccak256(b"pbj-b1"),
+                &make_updates(1),
+                b"blk-1",
+            )
+            .unwrap();
+        let r2 = store
+            .commit_l2_account_updates(
+                r1.visible.block,
+                2,
+                keccak256(b"pbj-b2"),
+                &make_updates(2),
+                b"blk-2",
+            )
+            .unwrap();
+
+        // Gate 6L (part 1): L1 rollback while writable journal is attached MUST be killed!
+        assert!(
+            matches!(
+                store.rollback(1).unwrap_err(),
+                DbError::BlockJournal(JournalError::RollbackBypassesJournal)
+            ),
+            "PLANTED BUG 6L SURVIVED: L1 rollback bypassed attached BlockJournal!"
+        );
+
+        // Save crash copy at durable=0 with journal [b1, b2].
+        std::fs::copy(&db_path, dir.path().join("crash.dat")).unwrap();
+        std::fs::copy(&jpath, dir.path().join("crash.dat.journal")).unwrap();
+        store.shutdown().unwrap();
+        (id, r1.visible.block, r2.visible.block)
+    };
+
+    // Gate 6J: Single-bit mid-file bit-rot in record #1 (with synced record #2 behind it) MUST fail closed!
+    let rot_j = dir.path().join("rot.journal");
+    std::fs::copy(dir.path().join("crash.dat.journal"), &rot_j).unwrap();
+    let orig_len = std::fs::metadata(&rot_j).unwrap().len();
+    {
+        let mut raw = std::fs::read(&rot_j).unwrap();
+        raw[JOURNAL_HEADER_LEN + 128 + 1] ^= 0x01;
+        std::fs::write(&rot_j, &raw).unwrap();
+    }
+    let err_6j = BlockJournal::open_existing(&rot_j, identity)
+        .err()
+        .expect("PLANTED BUG 6J SURVIVED: mid-file bit-rot opened without failing closed!");
+    assert!(matches!(
+        err_6j,
+        DbError::BlockJournal(JournalError::CorruptRecord { .. })
+    ));
+    assert_eq!(std::fs::metadata(&rot_j).unwrap().len(), orig_len);
+
+    // Gate 6K: Divergent replay `state_root` MUST be killed on the very next `commit_l2_*`!
+    {
+        let crash_db = dir.path().join("crash.dat");
+        let crash_j = dir.path().join("crash.dat.journal");
+        let s = Arc::new(PosixFileStore::open(&crash_db).unwrap());
+        let db = Arc::new(Database::open(s, cfg).unwrap());
+        let store = EthrexStateStore::new(db);
+        store.attach_existing_block_journal(&crash_j).unwrap();
+        // Replay b1 correctly, then replay b2 with WRONG state (nonce 999 instead of 2)!
+        let rep1 = store
+            .apply_account_updates_v2(genesis, 1, b1.hash, &make_updates(1))
+            .unwrap();
+        assert_eq!(rep1.visible.block, b1);
+        let rep2_bad = store
+            .apply_account_updates_v2(b1, 2, b2.hash, &make_updates(999))
+            .unwrap();
+        assert_ne!(rep2_bad.visible.block.state_root, b2.state_root);
+
+        let err_6k = store
+            .commit_l2_account_updates(
+                rep2_bad.visible.block,
+                3,
+                keccak256(b"pbj-b3"),
+                &make_updates(3),
+                b"blk-3",
+            )
+            .expect_err("PLANTED BUG 6K SURVIVED: commit succeeded on diverged replay state_root!");
+        assert!(matches!(
+            err_6k,
+            DbError::BlockJournal(JournalError::ForkMismatch { block_number: 2, .. })
+        ));
+        assert_eq!(store.database().head_block(), rep2_bad.visible.block);
+        store.shutdown().unwrap();
+    }
+
+    // Gate 6L (part 2): Journal whose base exceeds durable head MUST fail closed with `BaseAheadOfDurable`!
+    {
+        let ahead_j = dir.path().join("ahead.journal");
+        drop(BlockJournal::open_or_create_at_base(&ahead_j, identity, b2).unwrap());
+        let crash_db = dir.path().join("crash.dat");
+        let s = Arc::new(PosixFileStore::open(&crash_db).unwrap());
+        let db = Arc::new(Database::open(s, cfg).unwrap());
+        let store = EthrexStateStore::new(db);
+        let err_6l = store
+            .attach_existing_block_journal(&ahead_j)
+            .expect_err("PLANTED BUG 6L SURVIVED: attached journal with base ahead of durable!");
+        assert!(matches!(
+            err_6l,
+            DbError::BlockJournal(JournalError::BaseAheadOfDurable {
+                base: 2,
+                durable: 0
+            })
+        ));
         store.shutdown().unwrap();
     }
 }

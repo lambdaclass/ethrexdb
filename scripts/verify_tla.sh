@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Verify 100% TLA+ <-> Rust synchronization across ALL 8 specs / 10 TLC configs:
-# 1. Run Drift Guards (root 15/15 + S0 5/5), Live Refinement Traces (9/9 + 3/3), and Rust BFS (8/8 + 3/3 M58).
-# 2. Run real Java TLA+ TLC across all 8 specs / 10 .cfg files with isolated `-metadir` and exact
+# Verify 100% TLA+ <-> Rust synchronization across ALL 9 specs / 11 TLC configs:
+# 1. Run Drift Guards (root 15/15 + S0 5/5), Live Refinement Traces (10/10 + 3/3), and Rust BFS (9/9 + 3/3 M58).
+# 2. Run real Java TLA+ TLC across all 9 specs / 11 .cfg files with isolated `-metadir` and exact
 #    parsed state-count verification (NO `-cleanup`!). Fails closed unless `ALLOW_SKIP_TLC=1`.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -64,6 +64,7 @@ expected_tlc_counts() {
         StorageFilterAndWipeCoherence) echo "318833 93752" ;;
         CodeSlabCrashRecovery)         echo "24622 1667" ;;
         LeafDirAndHotBucketCoherence)  echo "2620226 376546" ;;
+        BlockJournalCrashAndReorg)     echo "32179 8461" ;;
         M58BaseDeltaReorg)             echo "8138326 1576341" ;;
         M58BaseDeltaReorgAutoSeal)     echo "5094150 1072325" ;;
         M58BaseDeltaReorgRetireCap)    echo "7048358 1366229" ;;
@@ -84,7 +85,7 @@ if [[ -z "$TLA_JAR" && -f /tmp/tla2tools.jar ]]; then
 fi
 
 if [[ -n "$JAVA_EXE" && -x "$JAVA_EXE" && -n "$TLA_JAR" && -f "$TLA_JAR" ]]; then
-    echo "=== [2/2] Running real TLA+ TLC across all 8 specs / 10 .cfg files (exact state counts) ==="
+    echo "=== [2/2] Running real TLA+ TLC across all 9 specs / 11 .cfg files (exact state counts) ==="
     TLC_TMP="$(mktemp -d)"
     trap 'rm -rf "$TLC_TMP"' EXIT
     CFG_COUNT=0
@@ -96,7 +97,7 @@ if [[ -n "$JAVA_EXE" && -x "$JAVA_EXE" && -n "$TLA_JAR" && -f "$TLA_JAR" ]]; the
         read -r exp_gen exp_dist <<<"$(expected_tlc_counts "$stem")"
         CFG_COUNT=$((CFG_COUNT + 1))
         log_file="$TLC_TMP/${stem}.log"
-        echo "--- TLC [$CFG_COUNT/10]: $spec ($cfg) ---"
+        echo "--- TLC [$CFG_COUNT/11]: $spec ($cfg) ---"
         "$JAVA_EXE" -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC \
             -workers auto -metadir "$TLC_TMP/$stem" -config "$cfg" "$spec" | tee "$log_file"
         grep -q "Model checking completed. No error has been found." "$log_file"
@@ -108,11 +109,11 @@ if [[ -n "$JAVA_EXE" && -x "$JAVA_EXE" && -n "$TLA_JAR" && -f "$TLA_JAR" ]]; the
         TOTAL_GEN=$((TOTAL_GEN + got_gen))
         TOTAL_DIST=$((TOTAL_DIST + got_dist))
     done
-    if [[ "$CFG_COUNT" -ne 10 || "$TOTAL_GEN" -ne 23297201 || "$TOTAL_DIST" -ne 4496889 ]]; then
+    if [[ "$CFG_COUNT" -ne 11 || "$TOTAL_GEN" -ne 23329380 || "$TOTAL_DIST" -ne 4505350 ]]; then
         echo "ERROR: TLC aggregate mismatch: cfgs=$CFG_COUNT gen=$TOTAL_GEN dist=$TOTAL_DIST" >&2
         exit 1
     fi
-    echo "ALL 8/8 TLA+ TLC SPECS (10/10 .cfg RUNS: $TOTAL_GEN gen / $TOTAL_DIST distinct) PASSED!"
+    echo "ALL 9/9 TLA+ TLC SPECS (11/11 .cfg RUNS: $TOTAL_GEN gen / $TOTAL_DIST distinct) PASSED!"
 elif [[ "${ALLOW_SKIP_TLC:-0}" == "1" ]]; then
     echo "=== [2/2] PARTIAL: Skipped Java TLC (ALLOW_SKIP_TLC=1) ==="
 else

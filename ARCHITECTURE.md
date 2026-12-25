@@ -76,7 +76,7 @@
 
 ## 4. Formal Verification & Un-Bypassable Model–Code Drift Guard
 
-- **7 Formal TLA+ Specifications (`specs/*.tla` — `2.99M` generated / `480,633` distinct states in CI):**
+- **8 Formal TLA+ Specifications (`specs/*.tla` — `2.997M` generated / `481,386` distinct states in CI):**
   1. `DoubleRootAndEpochAlloc.tla`
   2. `AsyncCheckpointAndReorg.tla`
   3. `CompactionAndTailTruncate.tla`
@@ -84,5 +84,6 @@
   5. `StorageFilterAndWipeCoherence.tla`
   6. `CodeSlabCrashRecovery.tla`
   7. `LeafDirAndHotBucketCoherence.tla`
-- **Model–Implementation Drift Guard (`tests/soundness_drift_guard.rs`, `15/15`):** Zero-runtime-overhead compile-time exhaustive enum/struct/fingerprint locks, bidirectional `.tla` ↔ `.cfg` ↔ Rust BFS ↔ 7/7 live refinement trace registry lock, and comment-stripped protocol-ordering anchors. Any protocol edit fails CI until the TLA+ spec and soundness tests are updated together.
+  8. `BlockJournalCrashAndReorg.tla`
+- **Model–Implementation Drift Guard (`tests/soundness_drift_guard.rs`, `15/15`):** Zero-runtime-overhead compile-time exhaustive enum/struct/fingerprint locks, bidirectional `.tla` ↔ `.cfg` ↔ Rust BFS ↔ 8/8 live refinement trace registry lock, and comment-stripped protocol-ordering anchors. Any protocol edit fails CI until the TLA+ spec and soundness tests are updated together.
 - **Deterministic Swarm VOPR (`ethrexdb-sim`) & `SIGKILL` Fortress (`tests/soundness_fortress.rs`):** Multi-format (`v1..v6`) randomized fault-injection simulator + real OS `kill -9` crash cycles + adversarial page/sidecar corruption fail-closed suites.

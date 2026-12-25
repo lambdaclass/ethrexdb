@@ -8,9 +8,9 @@ set -euo pipefail
 #   1. Clippy (-D warnings across root crate + --locked soundness/ crate)
 #   2. Strict AST-token `unsafe` boundary audit (0 unsafe outside src/io/uring.rs)
 #   3. Un-Bypassable Model-Implementation Drift Guard (root 15/15 + S0 5/5) + Yellow Paper KAT (1/1)
-#   4. Real Java TLA+ TLC Model Checking (8/8 specs, 10/10 .cfg runs, parsed exact state counts!)
-#   5. Rust Exhaustive BFS (8/8 + 3/3 M58) & Live Refinement Traces (9/9 + 3/3 M58)
-#   6. S0 CodeSlab Oracle (2/2), EL Reorg Glue (3/3) & Planted-Bug Kill Suite (5 Rust + 9 TLC)
+#   4. Real Java TLA+ TLC Model Checking (9/9 specs, 11/11 .cfg runs, parsed exact state counts!)
+#   5. Rust Exhaustive BFS (9/9 + 3/3 M58) & Live Refinement Traces (10/10 + 3/3 M58)
+#   6. S0 CodeSlab Oracle (2/2), EL Reorg Glue (3/3) & Planted-Bug Kill Suite (6 Rust + 14 TLC)
 #   7. Phase 3 Soundness Fortress (4/4: SIGKILL, DataV5/.lidx corruption, MVCC isolation)
 #   8. Async Swarm VOPR Soak (340 DISJOINT runs: --format all 40x80 + --format v6 100x80 offset)
 #
@@ -89,6 +89,7 @@ expected_tlc_counts() {
         StorageFilterAndWipeCoherence) echo "318833 93752" ;;
         CodeSlabCrashRecovery)         echo "24622 1667" ;;
         LeafDirAndHotBucketCoherence)  echo "2620226 376546" ;;
+        BlockJournalCrashAndReorg)     echo "32179 8461" ;;
         M58BaseDeltaReorg)             echo "8138326 1576341" ;;
         M58BaseDeltaReorgAutoSeal)     echo "5094150 1072325" ;;
         M58BaseDeltaReorgRetireCap)    echo "7048358 1366229" ;;
@@ -121,7 +122,7 @@ assert_min_passed "root_drift_guard" 15 cargo test --release --test soundness_dr
 assert_min_passed "s0_drift_guard" 5 cargo test --locked --manifest-path soundness/Cargo.toml --release --test s0_drift_guard
 assert_min_passed "yellow_paper_kat" 1 cargo test --locked --manifest-path soundness/Cargo.toml --release --lib
 
-echo "=== [4/8] Real Java TLA+ TLC Model Checking (8/8 Specs, 10/10 .cfg Runs, Parsed Exact Counts) ==="
+echo "=== [4/8] Real Java TLA+ TLC Model Checking (9/9 Specs, 11/11 .cfg Runs, Parsed Exact Counts) ==="
 if [[ "${SKIP_TLC:-0}" == "1" ]]; then
     echo "SKIPPED (SKIP_TLC=1)"
     SKIPPED+=("TLC")
@@ -137,7 +138,7 @@ elif [[ -n "$JAVA_EXE" && -x "$JAVA_EXE" && -n "$TLA_JAR" && -f "$TLA_JAR" ]]; t
         read -r exp_gen exp_dist <<<"$(expected_tlc_counts "$stem")"
         CFG_COUNT=$((CFG_COUNT + 1))
         log_file="$TLC_TMP/${stem}.log"
-        echo "--- TLC [$CFG_COUNT/10]: $spec ($cfg) ---"
+        echo "--- TLC [$CFG_COUNT/11]: $spec ($cfg) ---"
         "$JAVA_EXE" -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC \
             -workers auto -metadir "$TLC_TMP/$stem" -config "$cfg" "$spec" | tee "$log_file"
         grep -q "Model checking completed. No error has been found." "$log_file"
@@ -149,13 +150,13 @@ elif [[ -n "$JAVA_EXE" && -x "$JAVA_EXE" && -n "$TLA_JAR" && -f "$TLA_JAR" ]]; t
         TOTAL_GEN=$((TOTAL_GEN + got_gen))
         TOTAL_DIST=$((TOTAL_DIST + got_dist))
     done
-    if [[ "$CFG_COUNT" -ne 10 || "$TOTAL_GEN" -ne 23297201 || "$TOTAL_DIST" -ne 4496889 ]]; then
+    if [[ "$CFG_COUNT" -ne 11 || "$TOTAL_GEN" -ne 23329380 || "$TOTAL_DIST" -ne 4505350 ]]; then
         echo "ERROR: TLC aggregate mismatch: cfgs=$CFG_COUNT gen=$TOTAL_GEN dist=$TOTAL_DIST" >&2
         exit 1
     fi
     rm -rf "$TLC_TMP"
     trap - EXIT
-    echo "PASS: 8/8 TLA+ TLC specs (10/10 .cfg runs: $TOTAL_GEN gen / $TOTAL_DIST distinct) verified with 0 violations!"
+    echo "PASS: 9/9 TLA+ TLC specs (11/11 .cfg runs: $TOTAL_GEN gen / $TOTAL_DIST distinct) verified with 0 violations!"
 else
     echo "ERROR: Java or tla2tools.jar not found (set JAVA_BIN/TLA2TOOLS_JAR or SKIP_TLC=1)" >&2
     exit 1

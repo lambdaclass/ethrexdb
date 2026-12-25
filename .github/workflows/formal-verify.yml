@@ -104,7 +104,7 @@ jobs:
           grep -q "VOPR PASS: 100 runs (80 steps/seed, async_ckpt=true, format=v6)" "$VOPR_LOG"
 
   tla-tlc-model-check:
-    name: TLA+ TLC Formal Model Checking (All 8 Specs / 10 Configs + Exact State Counts + 9 TLC Planted Kills)
+    name: TLA+ TLC Formal Model Checking (All 9 Specs / 11 Configs + Exact State Counts + 13 TLC Planted Kills)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -117,7 +117,7 @@ jobs:
           curl -fsSL -o /tmp/tla2tools.jar \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
           echo "${TLA2TOOLS_SHA256}  /tmp/tla2tools.jar" | sha256sum -c -
-      - name: Run TLC on all 8 specs / 10 .cfg files with isolated -metadir and exact state-count assertions
+      - name: Run TLC on all 9 specs / 11 .cfg files with isolated -metadir and exact state-count assertions
         run: |
           set -euo pipefail
           expected_tlc_counts() {
@@ -129,6 +129,7 @@ jobs:
               StorageFilterAndWipeCoherence) echo "318833 93752" ;;
               CodeSlabCrashRecovery)         echo "24622 1667" ;;
               LeafDirAndHotBucketCoherence)  echo "2620226 376546" ;;
+              BlockJournalCrashAndReorg)     echo "32179 8461" ;;
               M58BaseDeltaReorg)             echo "8138326 1576341" ;;
               M58BaseDeltaReorgAutoSeal)     echo "5094150 1072325" ;;
               M58BaseDeltaReorgRetireCap)    echo "7048358 1366229" ;;
@@ -153,7 +154,7 @@ jobs:
             read -r exp_gen exp_dist <<<"$(expected_tlc_counts "$stem")"
             CFG_COUNT=$((CFG_COUNT + 1))
             log_file="$TLC_TMP/${stem}.log"
-            echo "=== TLC [$CFG_COUNT/10]: $spec ($cfg) ==="
+            echo "=== TLC [$CFG_COUNT/11]: $spec ($cfg) ==="
             java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
               -workers auto -metadir "$TLC_TMP/$stem" -config "$cfg" "$spec" | tee "$log_file"
             grep -q "Model checking completed. No error has been found." "$log_file"
@@ -165,9 +166,9 @@ jobs:
             TOTAL_GEN=$((TOTAL_GEN + got_gen))
             TOTAL_DIST=$((TOTAL_DIST + got_dist))
           done
-          test "$CFG_COUNT" -eq 10
-          test "$TOTAL_GEN" -eq 23297201
-          test "$TOTAL_DIST" -eq 4496889
-      - name: Run Real Java TLC Planted-Bug Mutation Kills (Clean Baseline + 5A–5I)
+          test "$CFG_COUNT" -eq 11
+          test "$TOTAL_GEN" -eq 23329380
+          test "$TOTAL_DIST" -eq 4505350
+      - name: Run Real Java TLC Planted-Bug Mutation Kills (Clean Baselines + 5A–5N)
         run: |
           TLA2TOOLS_JAR=/tmp/tla2tools.jar ./soundness/planted/run_planted_kills.sh --tlc-only

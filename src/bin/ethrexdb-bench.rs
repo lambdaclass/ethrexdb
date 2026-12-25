@@ -308,6 +308,9 @@ fn populate_database(path: &Path, args: &Args) -> Database {
         async_checkpoint: args.async_checkpoint,
         checkpoint_lag: Some(args.checkpoint_lag),
         max_pending_sealed: args.max_pending_sealed,
+        checkpoint_batch_blocks: 1,
+        checkpoint_max_dirty_bytes: None,
+        checkpoint_max_interval_ms: None,
         exec_spec_worker_cap: None,
     };
 
@@ -513,6 +516,9 @@ fn main() {
             async_checkpoint: args.async_checkpoint,
             checkpoint_lag: Some(args.checkpoint_lag),
             max_pending_sealed: args.max_pending_sealed,
+            checkpoint_batch_blocks: 1,
+            checkpoint_max_dirty_bytes: None,
+            checkpoint_max_interval_ms: None,
             exec_spec_worker_cap: None,
         };
         Database::open(store, cfg).expect("open existing db")
@@ -1228,6 +1234,9 @@ fn run_merkle_v2(db_path: &Path, args: &Args) {
         async_checkpoint: args.async_checkpoint,
         checkpoint_lag: Some(args.checkpoint_lag),
         max_pending_sealed: args.max_pending_sealed,
+        checkpoint_batch_blocks: 1,
+        checkpoint_max_dirty_bytes: None,
+        checkpoint_max_interval_ms: None,
         exec_spec_worker_cap: None,
     };
     let bulk_cfg = BulkConfig {
@@ -1412,6 +1421,9 @@ fn run_gigagas_v2(db_path: &Path, args: &Args) {
         async_checkpoint: args.async_checkpoint,
         checkpoint_lag: Some(args.checkpoint_lag),
         max_pending_sealed: args.max_pending_sealed,
+        checkpoint_batch_blocks: 1,
+        checkpoint_max_dirty_bytes: None,
+        checkpoint_max_interval_ms: None,
         exec_spec_worker_cap: None,
     };
     let bulk_cfg = BulkConfig {
@@ -1618,6 +1630,9 @@ fn run_session_v2(db_path: &Path, args: &Args) {
         async_checkpoint: args.async_checkpoint,
         checkpoint_lag: Some(args.checkpoint_lag),
         max_pending_sealed: args.max_pending_sealed,
+        checkpoint_batch_blocks: 1,
+        checkpoint_max_dirty_bytes: None,
+        checkpoint_max_interval_ms: None,
         exec_spec_worker_cap: None,
     };
 
@@ -2618,6 +2633,9 @@ fn run_m14(db_path: &Path, args: &Args) {
         async_checkpoint: false,
         checkpoint_lag: Some(16),
         max_pending_sealed: 16,
+        checkpoint_batch_blocks: 1,
+        checkpoint_max_dirty_bytes: None,
+        checkpoint_max_interval_ms: None,
         exec_spec_worker_cap: None,
     };
     let store = open_store(args.backend, db_path, true, args.queue_depth, args.workers);

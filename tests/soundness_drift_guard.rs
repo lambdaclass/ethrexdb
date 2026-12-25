@@ -625,6 +625,41 @@ const TLA_SPEC_REGISTRY: &[SpecRegistryEntry] = &[
         ],
     },
     SpecRegistryEntry {
+        module: "BlockJournalCrashAndReorg",
+        bfs_test_fn: "fn tla_exhaustive_bfs_block_journal_crash_and_reorg()",
+        refinement_test_fn: "fn refinement_trace_block_journal_crash_and_reorg_matches_tla_spec()",
+        invariants: &[
+            "PreconfirmedBlocksNeverLost",
+            "DurableJournalOverlapExact",
+            "VisibleStateMatchesAckChain",
+            "PruneNeverDropsUncheckpointedBlocks",
+            "MidFileBitRotFailsClosed",
+            "RingNeverOverwritesLiveEntries",
+        ],
+        properties: &[],
+        next_actions: &[
+            "BeginCommitL2",
+            "FinishCommitL2",
+            "AbortCommitL2CleanWriteFault",
+            "AbortCommitL2SyncFault",
+            "BeginRollbackL2",
+            "FinishRollbackL2",
+            "AbortRollbackL2SyncFault",
+            "AsyncCheckpoint",
+            "StagePruneSuperblock",
+            "SyncPruneSuperblock",
+            "FailPruneSuperblockSync",
+            "GrowRing",
+            "FailGrowPostRenameDirSync",
+            "InjectMidFileBitRot",
+            "PowerCut",
+            "Attach",
+            "ReplayOne",
+            "RollbackUnreplayed",
+            "OperatorRestore",
+        ],
+    },
+    SpecRegistryEntry {
         module: "CodeSlabCrashRecovery",
         bfs_test_fn: "fn tla_exhaustive_bfs_code_slab_crash_recovery()",
         refinement_test_fn: "fn refinement_trace_code_slab_crash_recovery_matches_tla_spec()",
@@ -2301,4 +2336,327 @@ fn protocol_anchor_m58_delta_leaf_overlay_and_lidx_policy_lock_ordering() {
             "M58-C3 lock-order invariant (set_lidx_desired under pub_lock, apply_lidx_policy after unlock)",
         );
     }
+}
+
+#[test]
+fn protocol_anchor_block_journal_lock_taint_and_prune_ordering() {
+    let root = workspace_root();
+    let bj_src = sanitize_rust_code(
+        &std::fs::read_to_string(root.join("src/block_journal.rs")).unwrap(),
+    );
+    let adapter_src = sanitize_rust_code(
+        &std::fs::read_to_string(root.join("src/ethrex_adapter.rs")).unwrap(),
+    );
+    let spec = "BlockJournalCrashAndReorg.tla (PreconfirmedBlocksNeverLost + PruneNeverDropsUncheckpointedBlocks + MidFileBitRotFailsClosed)";
+
+    // 1. open_writable_inner MUST acquire exclusive flock and verify inode BEFORE deleting `.tmp`,
+    //    checking lineage, re-dirtying active ring pages, and syncing superblocks.
+    let open_body = extract_fn_body(
+        &bj_src,
+        "fn open_writable_inner(",
+        "src/block_journal.rs",
+    );
+    assert_ordered(
+        &open_body,
+        "lock_exclusive(&old_file)",
+        "verify_locked_inode_matches_path(&old_file, path)",
+        "BlockJournal::open_writable_inner",
+        spec,
+    );
+    assert_ordered(
+        &open_body,
+        "verify_locked_inode_matches_path(&old_file, path)",
+        "remove_file(&tmp_path)",
+        "BlockJournal::open_writable_inner",
+        spec,
+    );
+    assert_ordered(
+        &open_body,
+        "remove_file(&tmp_path)",
+        "check_lineage(base_number, base_hash, &entries, block)",
+        "BlockJournal::open_writable_inner",
+        spec,
+    );
+    assert_ordered(
+        &open_body,
+        "check_lineage(base_number, base_hash, &entries, block)",
+        "redirty_circular_arc(",
+        "BlockJournal::open_writable_inner",
+        spec,
+    );
+    assert_ordered(
+        &open_body,
+        "redirty_circular_arc(",
+        "write_superblock_slot(&old_file",
+        "BlockJournal::open_writable_inner",
+        spec,
+    );
+
+    // 2. write_fresh_ring_file MUST use symlink-safe create_new(true) + O_NOFOLLOW + lock `.tmp`
+    //    BEFORE `sync_all()` BEFORE `rename()` BEFORE `sync_parent_dir()`.
+    let fresh_body = extract_fn_body(
+        &bj_src,
+        "fn write_fresh_ring_file(",
+        "src/block_journal.rs",
+    );
+    assert_ordered(
+        &fresh_body,
+        ".create_new(true)",
+        "lock_exclusive(&tmp_file)",
+        "block_journal::write_fresh_ring_file",
+        spec,
+    );
+    assert_ordered(
+        &fresh_body,
+        "lock_exclusive(&tmp_file)",
+        "tmp_file.sync_all()",
+        "block_journal::write_fresh_ring_file",
+        spec,
+    );
+    assert_ordered(
+        &fresh_body,
+        "tmp_file.sync_all()",
+        "std::fs::rename(",
+        "block_journal::write_fresh_ring_file",
+        spec,
+    );
+    assert_ordered(
+        &fresh_body,
+        "std::fs::rename(",
+        "sync_parent_dir(",
+        "block_journal::write_fresh_ring_file",
+        spec,
+    );
+
+    // 2b. prune_through MUST verify lineage BEFORE flipping the alternating superblock + sync_data().
+    let prune_body = extract_fn_body(&bj_src, "pub fn prune_through(", "src/block_journal.rs");
+    assert_ordered(
+        &prune_body,
+        "verify_lineage_inner(&st, durable)",
+        "write_superblock_slot(&st.file",
+        "BlockJournal::prune_through",
+        spec,
+    );
+    assert_ordered(
+        &prune_body,
+        "write_superblock_slot(&st.file",
+        "st.file.sync_data()",
+        "BlockJournal::prune_through",
+        spec,
+    );
+
+    // 3. Per-record CRC32C and 64-bit Keccak header MAC MUST be keyed with `identity.db_uuid`.
+    let crc_body = extract_fn_body(&bj_src, "fn record_crc32c(", "src/block_journal.rs");
+    find_anchor(&crc_body, "identity.db_uuid", "block_journal::record_crc32c", spec);
+    let mac_body = extract_fn_body(&bj_src, "fn record_header_mac(", "src/block_journal.rs");
+    find_anchor(
+        &mac_body,
+        "identity.db_uuid",
+        "block_journal::record_header_mac",
+        spec,
+    );
+    find_anchor(
+        &mac_body,
+        "identity.genesis_hash",
+        "block_journal::record_header_mac",
+        spec,
+    );
+
+    // 4. commit_l2_block_inner & finish_l2_block_session_inner MUST pre-validate journal continuity
+    //    AND parent state_root lineage BEFORE mutating Database and append AFTER.
+    let commit_body = extract_fn_body(
+        &adapter_src,
+        "fn commit_l2_block_inner(",
+        "src/ethrex_adapter.rs",
+    );
+    assert_ordered(
+        &commit_body,
+        "journal.validate_next_block(",
+        "journal.verify_lineage(parent)",
+        "EthrexStateStore::commit_l2_block_inner",
+        spec,
+    );
+    assert_ordered(
+        &commit_body,
+        "journal.verify_lineage(parent)",
+        "self.db.commit_flat_v2(",
+        "EthrexStateStore::commit_l2_block_inner",
+        spec,
+    );
+    assert_ordered(
+        &commit_body,
+        "self.db.commit_flat_v2(",
+        "journal.append_block(",
+        "EthrexStateStore::commit_l2_block_inner",
+        spec,
+    );
+
+    let session_body = extract_fn_body(
+        &adapter_src,
+        "fn finish_l2_block_session_inner(",
+        "src/ethrex_adapter.rs",
+    );
+    assert_ordered(
+        &session_body,
+        "journal.validate_next_block(",
+        "journal.verify_lineage(parent)",
+        "EthrexStateStore::finish_l2_block_session_inner",
+        spec,
+    );
+    assert_ordered(
+        &session_body,
+        "journal.verify_lineage(parent)",
+        "session.finish(",
+        "EthrexStateStore::finish_l2_block_session_inner",
+        spec,
+    );
+    assert_ordered(
+        &session_body,
+        "session.finish(",
+        "journal.append_block(",
+        "EthrexStateStore::finish_l2_block_session_inner",
+        spec,
+    );
+
+    // 4b. append_block_inner & record_rollback MUST guard ring space BEFORE writing and taint fail-closed on sync_data() failure.
+    let append_body = extract_fn_body(&bj_src, "fn append_block_inner(", "src/block_journal.rs");
+    assert_ordered(
+        &append_body,
+        "self.ensure_ring_space(&mut st, rec_len)?",
+        "write_aligned_record_at(&st.file",
+        "BlockJournal::append_block_inner",
+        spec,
+    );
+    assert_ordered(
+        &append_body,
+        "write_aligned_record_at(&st.file",
+        "st.file.sync_data()",
+        "BlockJournal::append_block_inner",
+        spec,
+    );
+    let append_sync_tail = &append_body[find_anchor(
+        &append_body,
+        "st.file.sync_data()",
+        "BlockJournal::append_block_inner",
+        spec,
+    )..];
+    find_anchor(
+        append_sync_tail,
+        "self.tainted.store(true, Ordering::Release)",
+        "BlockJournal::append_block_inner (post-sync_data taint)",
+        spec,
+    );
+    let rec_rb_body = extract_fn_body(&bj_src, "pub fn record_rollback(", "src/block_journal.rs");
+    let rb_sync_tail = &rec_rb_body[find_anchor(
+        &rec_rb_body,
+        "st.file.sync_data()",
+        "BlockJournal::record_rollback",
+        spec,
+    )..];
+    find_anchor(
+        rb_sync_tail,
+        "self.tainted.store(true, Ordering::Release)",
+        "BlockJournal::record_rollback (post-sync_data taint)",
+        spec,
+    );
+
+    // 5. rollback_l2 and rollback_l2_to_block MUST pre-validate journal rollback target AND
+    //    durably persist `journal.record_rollback` BEFORE mutating `Database` overlays so a
+    //    journal I/O fault can never leave DB rolled back while old blocks stay alive in the journal.
+    let rb_depth_body = extract_fn_body(&adapter_src, "pub fn rollback_l2(", "src/ethrex_adapter.rs");
+    assert_ordered(
+        &rb_depth_body,
+        "ReplayIncomplete",
+        "journal.validate_rollback_target(",
+        "EthrexStateStore::rollback_l2",
+        spec,
+    );
+    assert_ordered(
+        &rb_depth_body,
+        "journal.validate_rollback_target(",
+        "journal.record_rollback(",
+        "EthrexStateStore::rollback_l2",
+        spec,
+    );
+    assert_ordered(
+        &rb_depth_body,
+        "journal.record_rollback(",
+        "self.db.rollback(depth)",
+        "EthrexStateStore::rollback_l2",
+        spec,
+    );
+
+    let rb_body = extract_fn_body(
+        &adapter_src,
+        "pub fn rollback_l2_to_block(",
+        "src/ethrex_adapter.rs",
+    );
+    assert_ordered(
+        &rb_body,
+        "journal.validate_rollback_target(",
+        "journal.record_rollback(",
+        "EthrexStateStore::rollback_l2_to_block",
+        spec,
+    );
+    assert_ordered(
+        &rb_body,
+        "journal.record_rollback(",
+        "self.db.rollback_to_block(",
+        "EthrexStateStore::rollback_l2_to_block",
+        spec,
+    );
+
+    // 6. attach_block_journal MUST reject checkpoint_lag == 0 and verify lineage BEFORE rewriting/publishing handle.
+    let attach_body = extract_fn_body(
+        &adapter_src,
+        "pub fn attach_block_journal(",
+        "src/ethrex_adapter.rs",
+    );
+    assert_ordered(
+        &attach_body,
+        "UnsafeCheckpointLag",
+        "BlockJournal::open_or_create_at_base_verified(",
+        "EthrexStateStore::attach_block_journal",
+        spec,
+    );
+    assert_ordered(
+        &attach_body,
+        "BlockJournal::open_or_create_at_base_verified(",
+        "self.block_journal.store(Some(journal))",
+        "EthrexStateStore::attach_block_journal",
+        spec,
+    );
+
+    // 7. prune_block_journal (dual-RootPage safe) and checkpoint_through MUST serialize under `l2_op_lock`.
+    let prune_adapter_body = extract_fn_body(
+        &adapter_src,
+        "pub fn prune_block_journal(",
+        "src/ethrex_adapter.rs",
+    );
+    assert_ordered(
+        &prune_adapter_body,
+        "self.l2_op_lock.lock()",
+        "journal.verify_lineage(durable)",
+        "EthrexStateStore::prune_block_journal",
+        spec,
+    );
+    assert_ordered(
+        &prune_adapter_body,
+        "journal.verify_lineage(durable)",
+        "journal.prune_through(fallback)",
+        "EthrexStateStore::prune_block_journal",
+        spec,
+    );
+    let ckpt_adapter_body = extract_fn_body(
+        &adapter_src,
+        "pub fn checkpoint_through(",
+        "src/ethrex_adapter.rs",
+    );
+    assert_ordered(
+        &ckpt_adapter_body,
+        "self.l2_op_lock.lock()",
+        "self.db.seal_if_present(",
+        "EthrexStateStore::checkpoint_through",
+        spec,
+    );
 }

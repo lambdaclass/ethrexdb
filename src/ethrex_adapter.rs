@@ -18,12 +18,16 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 
+use crate::block_journal::{
+    BlockJournal, BlockJournalStats, JournalEntry, JournalError, JournalIdentity,
+    JournalScrubReport,
+};
 use crate::bulk::{BulkConfig, BulkError, BulkLoadStats};
 use crate::code_slab::{CodeScrubReport, CodeSlab, CodeSlabStats};
 use crate::codec::{AccountState, rlp_decode_u256};
@@ -716,12 +720,17 @@ impl EthrexSessionPrefetchHandle {
     }
 }
 
-/// Live-state store facade wrapping `Arc<Database>` with `ethrex`-shaped read/write entry points
-/// and an optional content-addressed `ethrexdb.code` immutable bytecode sidecar.
+/// Live-state store facade wrapping `Arc<Database>` with `ethrex`-shaped read/write entry points,
+/// an optional content-addressed `ethrexdb.code` immutable bytecode sidecar, and an optional
+/// zero-L1-overhead L2 [`BlockJournal`] logical WAL sidecar.
 #[derive(Clone)]
 pub struct EthrexStateStore {
     db: Arc<Database>,
     code_slab: Arc<ArcSwapOption<CodeSlab>>,
+    block_journal: Arc<ArcSwapOption<BlockJournal>>,
+    /// Serializes L2 `commit_l2_*` / `rollback_l2*` sequences across cloned store handles so
+    /// `validate -> db mutate -> journal append/rollback` never interleaves. Never acquired by L1.
+    l2_op_lock: Arc<Mutex<()>>,
 }
 
 impl EthrexStateStore {
@@ -730,6 +739,8 @@ impl EthrexStateStore {
         Self {
             db,
             code_slab: Arc::new(ArcSwapOption::empty()),
+            block_journal: Arc::new(ArcSwapOption::empty()),
+            l2_op_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -740,6 +751,8 @@ impl EthrexStateStore {
         Self {
             db,
             code_slab: Arc::new(ArcSwapOption::new(code_slab)),
+            block_journal: Arc::new(ArcSwapOption::empty()),
+            l2_op_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -796,6 +809,201 @@ impl EthrexStateStore {
     #[inline]
     pub fn code_slab(&self) -> Option<Arc<CodeSlab>> {
         self.code_slab.load_full()
+    }
+
+    /// Attach (or create) an optional L2 logical [`BlockJournal`] sidecar (`ethrexdb.journal`)
+    /// bound strictly to this database's `(db_uuid, genesis_hash)`.
+    ///
+    /// Fails closed if:
+    /// - The backing database was opened read-only ([`JournalError::ReadOnly`]),
+    /// - The database has `checkpoint_lag == 0` ([`JournalError::UnsafeCheckpointLag`]),
+    /// - Creating a brand-new journal while unsealed overlays exist (`head != durable`),
+    /// - The existing journal's lineage disagrees with `durable_head()` or `head_block()`
+    ///   ([`JournalError::BaseAheadOfDurable`], [`JournalError::JournalBehindDatabase`], or
+    ///   [`JournalError::ForkMismatch`]).
+    ///
+    /// On sequencer restarts where a journal must already exist, prefer
+    /// [`Self::attach_existing_block_journal`] so a misconfigured path or unmounted volume fails
+    /// closed instead of creating an empty journal.
+    pub fn attach_block_journal(&self, path: &Path) -> Result<BlockJournalStats> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.db.is_read_only() {
+            return Err(JournalError::ReadOnly.into());
+        }
+        if self.db.checkpoint_lag_window() == 0 {
+            return Err(JournalError::UnsafeCheckpointLag.into());
+        }
+        let identity = JournalIdentity {
+            db_uuid: self.db.db_uuid(),
+            genesis_hash: self.db.genesis_hash(),
+        };
+        let durable = self.db.durable_head().block;
+        let fallback = self.db.durable_fallback_head();
+        let head = self.db.head_block();
+        // Verify lineage against `[durable, head]` BEFORE any atomic rewrite or header creation so
+        // a rejected attach never mutates a mismatched journal or turns a 0-byte file into an
+        // empty valid journal. Also stream/compact payloads `<= fallback` during reopen to bound
+        // restart RAM while preserving dual-RootPage fallback redundancy!
+        let journal = Arc::new(BlockJournal::open_or_create_at_base_verified(
+            path,
+            identity,
+            durable,
+            &[durable, head],
+            Some(fallback),
+        )?);
+        let stats = journal.stats();
+        self.block_journal.store(Some(journal));
+        Ok(stats)
+    }
+
+    /// Attach an **existing** non-empty L2 logical [`BlockJournal`] sidecar (`ethrexdb.journal`).
+    ///
+    /// Recommended for sequencer restarts: fails closed if the file is missing or 0 bytes, or if
+    /// its lineage disagrees with `durable_head()` / `head_block()` (without modifying disk).
+    pub fn attach_existing_block_journal(&self, path: &Path) -> Result<BlockJournalStats> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.db.is_read_only() {
+            return Err(JournalError::ReadOnly.into());
+        }
+        if self.db.checkpoint_lag_window() == 0 {
+            return Err(JournalError::UnsafeCheckpointLag.into());
+        }
+        let identity = JournalIdentity {
+            db_uuid: self.db.db_uuid(),
+            genesis_hash: self.db.genesis_hash(),
+        };
+        let durable = self.db.durable_head().block;
+        let fallback = self.db.durable_fallback_head();
+        let head = self.db.head_block();
+        let journal = Arc::new(BlockJournal::open_existing_verified(
+            path,
+            identity,
+            &[durable, head],
+            Some(fallback),
+        )?);
+        let stats = journal.stats();
+        self.block_journal.store(Some(journal));
+        Ok(stats)
+    }
+
+    /// Attach an existing L2 [`BlockJournal`] sidecar strictly read-only (`O_RDONLY | O_NOFOLLOW`,
+    /// `flock(LOCK_SH | LOCK_NB)`), verifying `(db_uuid, genesis_hash)` and lineage against
+    /// `durable_head()` without mutating disk.
+    pub fn attach_block_journal_read_only(&self, path: &Path) -> Result<BlockJournalStats> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let identity = JournalIdentity {
+            db_uuid: self.db.db_uuid(),
+            genesis_hash: self.db.genesis_hash(),
+        };
+        let durable = self.db.durable_head().block;
+        let journal = Arc::new(BlockJournal::open_read_only(path, identity)?);
+        journal.verify_lineage(durable)?;
+        let stats = journal.stats();
+        self.block_journal.store(Some(journal));
+        Ok(stats)
+    }
+
+    /// Detach the currently attached L2 [`BlockJournal`] (if any), syncing pending writes if
+    /// writable and untainted.
+    pub fn detach_block_journal(&self) -> Result<()> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(journal) = self.block_journal.swap(None)
+            && !journal.is_read_only()
+            && !journal.is_tainted()
+        {
+            journal.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Return a cloned handle to the currently attached [`BlockJournal`], if any.
+    #[inline]
+    pub fn block_journal(&self) -> Option<Arc<BlockJournal>> {
+        self.block_journal.load_full()
+    }
+
+    /// Return live telemetry for the attached [`BlockJournal`], if any.
+    #[inline]
+    pub fn block_journal_stats(&self) -> Option<BlockJournalStats> {
+        self.block_journal.load().as_deref().map(|j| j.stats())
+    }
+
+    /// Return the exact ordered list of journaled blocks newer than `Database::head_block()`
+    /// (verifying lineage against both `durable_head()` and `head_block()`) that must be replayed
+    /// on startup after an unclean shutdown / `SIGKILL` — or after an in-process reattach — to
+    /// recover 100% of preconfirmed L2 blocks with zero data loss.
+    ///
+    /// Serializes with `prune_block_journal()` under `l2_op_lock` so a concurrent prune cannot
+    /// cause a spurious `BaseAheadOfDurable` error.
+    pub fn pending_journal_blocks(&self) -> Result<Vec<JournalEntry>> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(journal) = self.block_journal.load_full() else {
+            return Err(JournalError::NotAttached.into());
+        };
+        let durable = self.db.durable_head().block;
+        let head = self.db.head_block();
+        journal.verify_lineage(durable)?;
+        journal.pending_replay_after(head)
+    }
+
+    /// Atomically compact the attached [`BlockJournal`] by discarding entries already covered by
+    /// **both** double-buffered `RootPage` slots (`Database::durable_fallback_head()`).
+    ///
+    /// Keeping entries between `durable_fallback_head()` and `durable_head()` preserves local
+    /// zero-data-loss recovery even if the newest 4 KiB `RootPage` slot suffers single-page
+    /// corruption and `Database::open` falls back to the alternate slot. Use
+    /// [`Self::prune_block_journal_to_durable_head`] only if you explicitly wish to trade that
+    /// dual-slot fallback window for immediate compaction through `durable_head()`.
+    ///
+    /// Note: Holds `l2_op_lock` across the atomic rewrite and `sync_all`, which stalls concurrent
+    /// `commit_l2_*` calls until compaction completes; schedule periodically (e.g. between blocks
+    /// or after L1 batch submission) and ensure free disk space at least equal to the live journal
+    /// size.
+    pub fn prune_block_journal(&self) -> Result<usize> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(journal) = self.block_journal.load_full() else {
+            return Err(JournalError::NotAttached.into());
+        };
+        if journal.is_read_only() {
+            return Err(JournalError::ReadOnly.into());
+        }
+        if journal.is_tainted() {
+            return Err(JournalError::Tainted.into());
+        }
+        // Load `durable_fallback_head()` BEFORE `durable_head()` so a concurrent async checkpoint
+        // advancing both slots can never yield `fallback > durable`.
+        let fallback = self.db.durable_fallback_head();
+        let durable = self.db.durable_head().block;
+        journal.verify_lineage(durable)?;
+        if fallback.number < journal.base_block_number() {
+            // Dual-slot fallback still points to a pre-journal root (e.g. journal attached to an
+            // already-synced DB); wait for the next checkpoint before advancing the base.
+            return Ok(0);
+        }
+        journal.prune_through(fallback)
+    }
+
+    /// Atomically compact the attached [`BlockJournal`] through the newest `Database::durable_head()`
+    /// (aggressively reclaiming entries between the two `RootPage` slots).
+    ///
+    /// Warning: If the newest 4 KiB `RootPage` slot later suffers single-page corruption and
+    /// `Database::open` falls back to the older slot, blocks between the two slots will no longer
+    /// be present locally in the journal (attach will fail closed with `BaseAheadOfDurable`).
+    pub fn prune_block_journal_to_durable_head(&self) -> Result<usize> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(journal) = self.block_journal.load_full() else {
+            return Err(JournalError::NotAttached.into());
+        };
+        let durable = self.db.durable_head().block;
+        journal.prune_through(durable)
+    }
+
+    /// Deep CRC32C integrity scrub of the attached [`BlockJournal`] directly from disk.
+    pub fn scrub_block_journal(&self) -> Result<Option<JournalScrubReport>> {
+        let Some(journal) = self.block_journal() else {
+            return Ok(None);
+        };
+        journal.scrub().map(Some)
     }
 
     /// Append one immutable contract bytecode to the attached `ethrexdb.code` sidecar (verifies
@@ -1217,6 +1425,28 @@ impl EthrexStateStore {
     /// [`Self::bulk_load_codes`], whose source must not call this.
     #[inline]
     pub fn checkpoint_through(&self, block_hash: H256) -> Result<Durable> {
+        let _guard = if self.block_journal.load().is_some() {
+            // When an L2 BlockJournal is attached, fail closed if the journal is tainted and
+            // serialize sealing with `commit_l2_*` under `l2_op_lock` so an in-flight commit can
+            // never be checkpointed into `ethrexdb.dat` before its payload is synced in the
+            // journal. Release `l2_op_lock` before CoW checkpoint I/O if `seal_if_present` sealed
+            // the target so subsequent L2 commits are not stalled during the flush.
+            let guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(j) = self.block_journal.load().as_deref()
+                && !j.is_read_only()
+                && j.is_tainted()
+            {
+                return Err(JournalError::Tainted.into());
+            }
+            if self.db.seal_if_present(block_hash)? {
+                drop(guard);
+                None
+            } else {
+                Some(guard)
+            }
+        } else {
+            None
+        };
         self.flush_code_slab()?;
         self.db.checkpoint_through(block_hash)
     }
@@ -1241,16 +1471,31 @@ impl EthrexStateStore {
 
     #[inline]
     pub fn rollback(&self, depth: usize) -> Result<BlockId> {
+        if let Some(j) = self.block_journal.load().as_deref()
+            && !j.is_read_only()
+        {
+            return Err(JournalError::RollbackBypassesJournal.into());
+        }
         self.db.rollback(depth)
     }
 
     #[inline]
     pub fn rollback_to_block(&self, expected_parent: BlockId) -> Result<BlockId> {
+        if let Some(j) = self.block_journal.load().as_deref()
+            && !j.is_read_only()
+        {
+            return Err(JournalError::RollbackBypassesJournal.into());
+        }
         self.db.rollback_to_block(expected_parent)
     }
 
     #[inline]
     pub fn rollback_if_head(&self, expected_head: BlockId) -> Result<bool> {
+        if let Some(j) = self.block_journal.load().as_deref()
+            && !j.is_read_only()
+        {
+            return Err(JournalError::RollbackBypassesJournal.into());
+        }
         self.db.rollback_if_head(expected_head)
     }
 
@@ -1274,9 +1519,38 @@ impl EthrexStateStore {
     /// one of the flush.
     #[inline]
     pub fn shutdown(&self) -> Result<()> {
+        // Hold `l2_op_lock` across CodeSlab flush, `db.shutdown()`, and final journal prune/sync
+        // (strict lock order `l2_op_lock -> pub_lock -> coord_lock`) so no in-flight `commit_l2_*`
+        // or `attach_block_journal` can race shutdown. Fail closed before persisting DB state if
+        // an attached writable journal is tainted.
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let journal = self.block_journal.load_full();
+        if let Some(ref j) = journal
+            && !j.is_read_only()
+            && j.is_tainted()
+        {
+            return Err(JournalError::Tainted.into());
+        }
         let code_res = self.flush_code_slab();
         let db_res = self.db.shutdown();
-        db_res.and(code_res)
+        db_res.and(code_res)?;
+        if let Some(journal) = journal
+            && !journal.is_read_only()
+        {
+            let fallback = self.db.durable_fallback_head();
+            let durable = self.db.durable_head().block;
+            journal.verify_lineage(durable)?;
+            let pruned = if fallback.number >= journal.base_block_number() {
+                journal.prune_through(fallback)?
+            } else {
+                0
+            };
+            // Ensure any `append_block_nosync` entries are synced even when no rewrite ran.
+            if pruned == 0 {
+                journal.sync()?;
+            }
+        }
+        Ok(())
     }
 
     /// Return the on-disk format major version (`1..=5`).
@@ -1939,6 +2213,335 @@ impl EthrexStateStore {
         self.db.commit_flat_v2(flat)
     }
 
+    /// L2 sequencer commit: pre-validates journal writability, size, and strict chain continuity
+    /// *before* mutating `Database`, applies `update` via Format v2–v6 Inline-Merkle (computing
+    /// canonical `state_root` and making the block `Visible` in the async `ReorgRing`), and
+    /// durably appends `raw_block_payload` to the attached [`BlockJournal`] with `fdatasync`.
+    ///
+    /// Note: The block becomes visible to `At::Head` readers briefly before `fdatasync` finishes;
+    /// L2 RPC / preconfirmation responders MUST wait for `commit_l2_*` to return `Ok(receipt)`
+    /// before acknowledging soft confirmations. The checkpoint fence is per `EthrexStateStore`
+    /// facade (and its clones): do not bypass it by calling `store.database().checkpoint_through()`
+    /// directly, creating a second `EthrexStateStore::new(db)` on the same `Arc<Database>`, or
+    /// mixing un-journaled L1 commits while a journal is attached.
+    ///
+    /// Fail-closed: if a synchronous auto-checkpoint or journaling fails after the overlay is
+    /// published, rolls back the in-RAM overlay (or taints and returns
+    /// [`JournalError::CommitDiverged`] if the overlay could no longer be rolled back).
+    pub fn commit_l2_block(
+        &self,
+        update: FlatBlockUpdate,
+        raw_block_payload: &[u8],
+    ) -> Result<V2CommitReceipt> {
+        self.commit_l2_block_inner(update, raw_block_payload, None)
+    }
+
+    /// Zero-copy [`Bytes`] variant of [`Self::commit_l2_block`]: avoids copying the payload into
+    /// the journal's in-memory cache under `l2_op_lock`.
+    pub fn commit_l2_block_bytes(
+        &self,
+        update: FlatBlockUpdate,
+        raw_block_payload: bytes::Bytes,
+    ) -> Result<V2CommitReceipt> {
+        let slice_ref = raw_block_payload.clone();
+        self.commit_l2_block_inner(update, &slice_ref, Some(raw_block_payload))
+    }
+
+    fn commit_l2_block_inner(
+        &self,
+        update: FlatBlockUpdate,
+        raw_block_payload: &[u8],
+        owned_payload: Option<bytes::Bytes>,
+    ) -> Result<V2CommitReceipt> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(journal) = self.block_journal.load_full() else {
+            return Err(JournalError::NotAttached.into());
+        };
+        let parent = update.parent;
+        let parent_hash = parent.hash;
+        let block_number = update.block_number;
+        let block_hash = update.block_hash;
+        // Pre-validate journal writability, taint, payload size, strict chain continuity, AND
+        // exact parent `state_root` lineage BEFORE mutating `Database` so a diverged replay or
+        // desynced call never leaks an uncommitted block to readers!
+        journal.validate_next_block(block_number, parent_hash, raw_block_payload.len())?;
+        journal.verify_lineage(parent)?;
+
+        let receipt = match self.db.commit_flat_v2(update) {
+            Ok(r) => r,
+            Err(err @ DbError::ParentMismatch { .. }) => return Err(err),
+            Err(err) => {
+                let head = self.db.head_block();
+                if head.number == block_number && head.hash == block_hash {
+                    return match self.db.rollback_if_head(head) {
+                        Ok(true) => Err(err),
+                        Ok(false) | Err(_) => {
+                            journal.mark_tainted();
+                            Err(JournalError::CommitDiverged {
+                                block_number,
+                                reason: err.to_string(),
+                            }
+                            .into())
+                        }
+                    };
+                }
+                return Err(err);
+            }
+        };
+        let append_res = match owned_payload {
+            Some(b) => journal.append_block_bytes(receipt.visible.block, parent_hash, b),
+            None => journal.append_block(receipt.visible.block, parent_hash, raw_block_payload),
+        };
+        if let Err(err) = append_res {
+            return match self.db.rollback_if_head(receipt.visible.block) {
+                Ok(true) => Err(err),
+                Ok(false) | Err(_) => {
+                    journal.mark_tainted();
+                    Err(JournalError::CommitDiverged {
+                        block_number: receipt.visible.block.number,
+                        reason: err.to_string(),
+                    }
+                    .into())
+                }
+            };
+        }
+        Ok(receipt)
+    }
+
+    /// L2 sequencer streaming-session commit: pre-validates journal continuity and parent
+    /// `state_root` lineage *before* finishing an active [`V2BlockCommitSession`] (getting full
+    /// exec/Merkle overlap) and durably appends `raw_block_payload` to the attached
+    /// [`BlockJournal`] with `fdatasync`, rolling back fail-closed if a sync checkpoint or
+    /// journaling fails.
+    pub fn finish_l2_block_session(
+        &self,
+        session: V2BlockCommitSession<'_>,
+        update: FlatBlockUpdate,
+        raw_block_payload: &[u8],
+    ) -> Result<V2CommitReceipt> {
+        self.finish_l2_block_session_inner(session, update, raw_block_payload, None)
+    }
+
+    /// Zero-copy [`Bytes`] variant of [`Self::finish_l2_block_session`].
+    pub fn finish_l2_block_session_bytes(
+        &self,
+        session: V2BlockCommitSession<'_>,
+        update: FlatBlockUpdate,
+        raw_block_payload: bytes::Bytes,
+    ) -> Result<V2CommitReceipt> {
+        let slice_ref = raw_block_payload.clone();
+        self.finish_l2_block_session_inner(session, update, &slice_ref, Some(raw_block_payload))
+    }
+
+    fn finish_l2_block_session_inner(
+        &self,
+        session: V2BlockCommitSession<'_>,
+        update: FlatBlockUpdate,
+        raw_block_payload: &[u8],
+        owned_payload: Option<bytes::Bytes>,
+    ) -> Result<V2CommitReceipt> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(journal) = self.block_journal.load_full() else {
+            return Err(JournalError::NotAttached.into());
+        };
+        let parent = update.parent;
+        let parent_hash = parent.hash;
+        let block_number = update.block_number;
+        let block_hash = update.block_hash;
+        journal.validate_next_block(block_number, parent_hash, raw_block_payload.len())?;
+        journal.verify_lineage(parent)?;
+
+        let receipt = match session.finish(update) {
+            Ok(r) => r,
+            Err(err @ DbError::ParentMismatch { .. }) => return Err(err),
+            Err(err) => {
+                let head = self.db.head_block();
+                if head.number == block_number && head.hash == block_hash {
+                    return match self.db.rollback_if_head(head) {
+                        Ok(true) => Err(err),
+                        Ok(false) | Err(_) => {
+                            journal.mark_tainted();
+                            Err(JournalError::CommitDiverged {
+                                block_number,
+                                reason: err.to_string(),
+                            }
+                            .into())
+                        }
+                    };
+                }
+                return Err(err);
+            }
+        };
+        let append_res = match owned_payload {
+            Some(b) => journal.append_block_bytes(receipt.visible.block, parent_hash, b),
+            None => journal.append_block(receipt.visible.block, parent_hash, raw_block_payload),
+        };
+        if let Err(err) = append_res {
+            return match self.db.rollback_if_head(receipt.visible.block) {
+                Ok(true) => Err(err),
+                Ok(false) | Err(_) => {
+                    journal.mark_tainted();
+                    Err(JournalError::CommitDiverged {
+                        block_number: receipt.visible.block.number,
+                        reason: err.to_string(),
+                    }
+                    .into())
+                }
+            };
+        }
+        Ok(receipt)
+    }
+
+    /// L2 convenience wrapper matching [`EthrexStateStore::apply_account_updates_v2`] that also
+    /// durably persists `raw_block_payload` in the attached [`BlockJournal`] before returning.
+    pub fn commit_l2_account_updates(
+        &self,
+        parent: BlockId,
+        block_number: u64,
+        block_hash: H256,
+        updates: &[EthrexAccountUpdate],
+        raw_block_payload: &[u8],
+    ) -> Result<V2CommitReceipt> {
+        let flat = build_flat_block_update_from_account_updates(
+            parent,
+            block_number,
+            block_hash,
+            updates,
+        );
+        self.commit_l2_block(flat, raw_block_payload)
+    }
+
+    /// Roll back `depth` uncheckpointed overlays in the database AND persist a synced rollback
+    /// marker to the attached [`BlockJournal`] so rolled-back blocks never resurrect on crash.
+    ///
+    /// Pre-validates the rollback target against the journal *before* mutating `Database` so a
+    /// rejected rollback never leaves `Database` and `BlockJournal` diverged. Refuses to run
+    /// while unreplayed journal blocks exist ahead of `db.head_block()`
+    /// ([`JournalError::ReplayIncomplete`]); use [`Self::rollback_l2_to_block`] to explicitly
+    /// discard unreplayed blocks to a named target.
+    pub fn rollback_l2(&self, depth: usize) -> Result<BlockId> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(journal) = self.block_journal.load_full() else {
+            return Err(JournalError::NotAttached.into());
+        };
+        let snap = self.db.begin_read_inner(At::Head, false)?;
+        let head = snap.block();
+        let (_, durable, _, _, _, chain, floor) = snap.ring_snapshot_info();
+        drop(snap);
+
+        let journal_head = journal.head_number();
+        if journal_head > head.number {
+            return Err(JournalError::ReplayIncomplete {
+                db_head: head.number,
+                journal_head,
+            }
+            .into());
+        }
+
+        if depth == 0 {
+            let _ = journal.validate_rollback_target(head)?;
+            return self.db.rollback(0);
+        }
+        let available = chain.len().saturating_sub(floor);
+        if depth > available {
+            // Ensure journal writability/taint and DB writability/shutdown are checked even when
+            // rejecting with `BeyondRollbackFloor`.
+            if journal.is_read_only() {
+                return Err(JournalError::ReadOnly.into());
+            }
+            if journal.is_tainted() {
+                return Err(JournalError::Tainted.into());
+            }
+            let _ = self.db.rollback(0)?;
+            return Err(DbError::Ring(crate::ring::RingError::BeyondRollbackFloor {
+                depth,
+                available,
+            }));
+        }
+
+        let target_head = if depth == chain.len() {
+            durable
+        } else {
+            chain[chain.len() - depth - 1].1
+        };
+        let _ = journal.validate_rollback_target(target_head)?;
+        // Verify DB is writable and not closing BEFORE persisting the rollback marker.
+        let _ = self.db.rollback(0)?;
+        // Journal-first rollback: durably persist & sync the rollback marker BEFORE rolling back
+        // `Database` RAM overlays so a partial-write or sync failure in the journal never leaves
+        // DB rolled back while the old blocks remain alive in the journal (preventing silent
+        // resurrection on restart).
+        journal.record_rollback(target_head)?;
+        match self.db.rollback(depth) {
+            Ok(new_head) => Ok(new_head),
+            Err(err) => {
+                journal.mark_tainted();
+                Err(JournalError::CommitDiverged {
+                    block_number: target_head.number,
+                    reason: err.to_string(),
+                }
+                .into())
+            }
+        }
+    }
+
+    /// Roll back uncheckpointed overlays to `expected_parent` AND persist a synced rollback marker
+    /// to the attached [`BlockJournal`].
+    ///
+    /// Pre-validates `expected_parent` against both the journal and `Database`, persists and syncs
+    /// `journal.record_rollback(expected_parent)` (idempotent no-op if already at tip) BEFORE
+    /// mutating `Database`, and then rolls back `Database` RAM overlays so unreplayed or
+    /// post-sync-fault journal entries beyond `db.head_block()` are durably truncated and can
+    /// never resurrect.
+    pub fn rollback_l2_to_block(&self, expected_parent: BlockId) -> Result<BlockId> {
+        let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(journal) = self.block_journal.load_full() else {
+            return Err(JournalError::NotAttached.into());
+        };
+        let _ = journal.validate_rollback_target(expected_parent)?;
+        // Pre-validate DB writability, shutdown state, and rollback-window eligibility BEFORE
+        // writing a rollback marker to the journal.
+        let _ = self.db.rollback(0)?;
+        let snap = self.db.begin_read_inner(At::Head, false)?;
+        let current_head = snap.block();
+        let (_, durable, _, _, _, chain, floor) = snap.ring_snapshot_info();
+        drop(snap);
+
+        if current_head != expected_parent {
+            let target_tip = chain
+                .iter()
+                .rposition(|(_, b)| *b == expected_parent)
+                .map(|pos| pos + 1)
+                .or_else(|| (durable == expected_parent).then_some(0));
+            let Some(target_tip) = target_tip else {
+                return Err(DbError::ParentMismatch {
+                    expected: Box::new(current_head),
+                    got: Box::new(expected_parent),
+                });
+            };
+            let depth = chain.len().saturating_sub(target_tip);
+            if target_tip < floor {
+                return Err(DbError::Ring(crate::ring::RingError::BeyondRollbackFloor {
+                    depth,
+                    available: chain.len().saturating_sub(floor),
+                }));
+            }
+        }
+
+        journal.record_rollback(expected_parent)?;
+        match self.db.rollback_to_block(expected_parent) {
+            Ok(new_head) => Ok(new_head),
+            Err(err) => {
+                journal.mark_tainted();
+                Err(JournalError::CommitDiverged {
+                    block_number: expected_parent.number,
+                    reason: err.to_string(),
+                }
+                .into())
+            }
+        }
+    }
+
     /// Translate an ordered slice of `EthrexAccountUpdate`s (plus optional merkleizer MPT nodes /
     /// terminated flat leaves) into a normalized `StateDiff` and publish it atomically into the
     /// reorg ring.
@@ -2355,4 +2958,190 @@ pub fn encode_ethrex_storage_node_key(account: AccountHash, path: &NibblePath) -
     out.push(17);
     out.extend_from_slice(&path.to_nibbles());
     out
+}
+
+#[cfg(test)]
+mod l2_fault_tests {
+    use super::*;
+    use crate::block_journal::fault_hooks::{self, JournalFault};
+    use crate::block_journal::default_journal_path;
+    use crate::db::Config;
+    use crate::PosixFileStore;
+    use crate::key::{EMPTY_TRIE_HASH, keccak256};
+
+    #[test]
+    fn commit_l2_fault_injection_rolls_back_ram_and_triggers_commit_diverged() {
+        // Regression for M2 at the `EthrexStateStore` boundary:
+        // 1. `FailWritePartial` rolls back RAM overlay cleanly without tainting journal.
+        // 2. `FailSyncAppend` rolls back RAM overlay AND taints journal fail-closed.
+        // 3. `FailSyncRollback` in `rollback_l2_to_block` taints journal fail-closed.
+        // 4. When `rollback_if_head` fails after `FailSyncAppend` (e.g. DB already sealed/closed),
+        //    `commit_l2_block` returns `JournalError::CommitDiverged` and taints journal.
+        fault_hooks::clear_fault();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("adapter_faults.dat");
+        let jpath = default_journal_path(&db_path);
+        let genesis = BlockId {
+            number: 0,
+            hash: keccak256(b"adapter-fault-genesis"),
+            state_root: EMPTY_TRIE_HASH,
+        };
+        let cfg = Config::recommended_l2(4 * 1024 * 1024)
+            .checkpoint_lag(16)
+            .auto_checkpoint(false);
+        let s = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+        let db = Arc::new(Database::create_v6(s, cfg, genesis).unwrap());
+        let store = EthrexStateStore::new(db);
+        store.attach_block_journal(&jpath).unwrap();
+
+        let b1_hash = keccak256(b"af-b1");
+        let b2_hash = keccak256(b"af-b2");
+        let b3_hash = keccak256(b"af-b3");
+
+        // 1. Clean partial write fault: DB rolls back to genesis, journal stays untainted!
+        fault_hooks::arm_fault(JournalFault::FailWritePartial);
+        let err = store
+            .commit_l2_account_updates(genesis, 1, b1_hash, &[], b"b1-fail")
+            .expect_err("partial write fault must fail commit_l2_account_updates");
+        assert!(matches!(err, DbError::Io(_)));
+        assert_eq!(store.database().head_block(), genesis);
+        assert!(!store.block_journal().unwrap().is_tainted());
+
+        // Retry b1 succeeds cleanly!
+        let r1 = store
+            .commit_l2_account_updates(genesis, 1, b1_hash, &[], b"b1-ok")
+            .unwrap();
+        assert_eq!(store.database().head_block(), r1.visible.block);
+
+        // 2. `FailSyncAppend`: DB rolls back b2 cleanly AND journal becomes tainted!
+        fault_hooks::arm_fault(JournalFault::FailSyncAppend);
+        let err = store
+            .commit_l2_account_updates(r1.visible.block, 2, b2_hash, &[], b"b2-sync-fail")
+            .expect_err("sync fault must fail commit");
+        assert!(matches!(err, DbError::Io(_)));
+        assert_eq!(
+            store.database().head_block(),
+            r1.visible.block,
+            "DB overlay must be rolled back on append sync fault"
+        );
+        assert!(store.block_journal().unwrap().is_tainted());
+        assert!(matches!(
+            store
+                .commit_l2_account_updates(r1.visible.block, 2, b2_hash, &[], b"blocked")
+                .unwrap_err(),
+            DbError::BlockJournal(JournalError::Tainted)
+        ));
+
+        // Reattach in-process: b2 was written to OS file before sync failed, so journal has [1, 2]
+        // while DB head is at 1 -> `rollback_l2_to_block(b1)` can test `FailSyncRollback`!
+        store.detach_block_journal().unwrap();
+        store.attach_existing_block_journal(&jpath).unwrap();
+        assert_eq!(store.pending_journal_blocks().unwrap().len(), 1);
+        fault_hooks::arm_fault(JournalFault::FailSyncRollback);
+        let rb_err = store
+            .rollback_l2_to_block(r1.visible.block)
+            .expect_err("sync fault in rollback_l2_to_block must fail");
+        assert!(matches!(rb_err, DbError::Io(_)));
+        assert!(store.block_journal().unwrap().is_tainted());
+
+        // Detach + reattach cleanly (rollback marker persisted -> journal tip is b1).
+        store.detach_block_journal().unwrap();
+        store.attach_existing_block_journal(&jpath).unwrap();
+        assert!(store.pending_journal_blocks().unwrap().is_empty());
+
+        // 3. Deterministic `CommitDiverged`: seal b3 out-of-band right before `sync_data()` fails
+        //    so `rollback_if_head(b3)` deterministically returns `BeyondRollbackFloor` and
+        //    `commit_l2_block` MUST return `JournalError::CommitDiverged` and taint the journal!
+        let r2 = store
+            .commit_l2_account_updates(r1.visible.block, 2, b2_hash, &[], b"b2-ok")
+            .unwrap();
+        let db_clone = Arc::clone(&store.db);
+        fault_hooks::arm_before_sync_callback(move || {
+            assert!(db_clone.seal_if_present(b3_hash).unwrap());
+        });
+        fault_hooks::arm_fault(JournalFault::FailSyncAppend);
+        let err3 = store
+            .commit_l2_account_updates(r2.visible.block, 3, b3_hash, &[], b"b3-diverged")
+            .expect_err("sealed overlay + append sync fault MUST return CommitDiverged");
+        assert!(
+            matches!(
+                err3,
+                DbError::BlockJournal(JournalError::CommitDiverged { block_number: 3, .. })
+            ),
+            "expected CommitDiverged, got: {err3:?}"
+        );
+        assert!(store.block_journal().unwrap().is_tainted());
+        // Tainted journal MUST fail closed on both `checkpoint_through` and `shutdown` so diverged
+        // in-RAM state is never silently persisted into `ethrexdb.dat`.
+        assert!(matches!(
+            store.checkpoint_through(b3_hash).unwrap_err(),
+            DbError::BlockJournal(JournalError::Tainted)
+        ));
+        assert!(matches!(
+            store.shutdown().unwrap_err(),
+            DbError::BlockJournal(JournalError::Tainted)
+        ));
+
+        fault_hooks::clear_fault();
+        store.detach_block_journal().unwrap();
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn rollback_l2_fault_preserves_db_head_and_blocks_tainted_prune() {
+        // Regression: `rollback_l2` and `rollback_l2_to_block` must persist and sync the journal
+        // rollback marker BEFORE mutating `Database` overlays so a rollback I/O fault never leaves
+        // DB rolled back while the old block stays alive in the journal (preventing resurrection
+        // on restart), and `prune_block_journal()` must fail closed on a tainted journal even when
+        // `fallback.number < base_block_number`.
+        fault_hooks::clear_fault();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rollback_first.dat");
+        let jpath = default_journal_path(&db_path);
+        let genesis = BlockId {
+            number: 0,
+            hash: keccak256(b"rb-first-genesis"),
+            state_root: EMPTY_TRIE_HASH,
+        };
+        let cfg = Config::recommended_l2(4 * 1024 * 1024)
+            .checkpoint_lag(16)
+            .auto_checkpoint(false);
+        let s = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+        let db = Arc::new(Database::create_v6(s, cfg, genesis).unwrap());
+        let store = EthrexStateStore::new(db);
+        store.attach_block_journal(&jpath).unwrap();
+
+        let r1 = store
+            .commit_l2_account_updates(genesis, 1, keccak256(b"rb-b1"), &[], b"b1")
+            .unwrap();
+        let r2 = store
+            .commit_l2_account_updates(r1.visible.block, 2, keccak256(b"rb-b2"), &[], b"b2")
+            .unwrap();
+
+        // 1. `FailSyncRollback` in `rollback_l2(1)`: DB head MUST remain at b2 (no DB/journal
+        //    split-brain), journal is tainted, and `prune_block_journal` + `shutdown` fail closed!
+        fault_hooks::arm_fault(JournalFault::FailSyncRollback);
+        let err = store
+            .rollback_l2(1)
+            .expect_err("rollback_l2 must propagate journal sync failure");
+        assert!(matches!(err, DbError::Io(_)));
+        assert_eq!(
+            store.database().head_block(),
+            r2.visible.block,
+            "DB head must not roll back when journal rollback marker fails to sync"
+        );
+        assert!(store.block_journal().unwrap().is_tainted());
+        assert!(matches!(
+            store.prune_block_journal().unwrap_err(),
+            DbError::BlockJournal(JournalError::Tainted)
+        ));
+        assert!(matches!(
+            store.shutdown().unwrap_err(),
+            DbError::BlockJournal(JournalError::Tainted)
+        ));
+
+        fault_hooks::clear_fault();
+        store.detach_block_journal().unwrap();
+        store.shutdown().unwrap();
+    }
 }

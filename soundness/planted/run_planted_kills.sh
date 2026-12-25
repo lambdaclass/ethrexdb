@@ -11,14 +11,12 @@ set -euo pipefail
 # Proves our soundness oracles actively CATCH injected bugs and never silently pass:
 #   1. Rust oracle planted-bug suite in `soundness/tests/planted_bug_kills.rs` (5 suites covering
 #      real shared Drift Guard core 1A-1K, decoded-field forged-CRC Merkle/proof 2A-2C, Reorg DB
-#      + strict executable TLA+ trace 3A-3U, isolated reverse CodeSlab oracle 4A-4C, source
-#      mutations of the CodeSlab write path, its store and the proof path 6A-6O).
-#   2. Real Java TLC clean baseline + 9 planted-bug kills (5A floor, 5B stale delta, 5C corrupt
-#      checkpoint value, 5D reversed checkpoint fold order, 5E reversed overlay lookup order,
-#      5F wrong-fork durableHash promotion, 5G rollback mutating sealed prefix fork, 5H promotion
-#      zeroing remaining rollbackFloor, 5I ExplicitSeal mutating newly sealed fork) on ephemeral
-#      copies in `mktemp -d` with isolated `-metadir` (zero tracked edits, zero `./states`
-#      cleanup hazards!).
+#      + strict executable TLA+ trace 3A-3U, isolated reverse CodeSlab oracle 4A-4C, L2
+#      BlockJournal protocol/spec/runtime kills 6A-6L, and source mutations of the CodeSlab write
+#      path, its store and the proof path 6A-6O).
+#   2. Real Java TLC clean baselines + 14 planted-bug kills (5A-5I on M58BaseDeltaReorg + 5J-5N
+#      on BlockJournalCrashAndReorg) on ephemeral copies in `mktemp -d` with isolated `-metadir`
+#      (zero tracked edits, zero `./states` cleanup hazards!).
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
@@ -40,17 +38,17 @@ if [[ "$MODE" != "tlc-only" ]]; then
     trap 'rm -f "$OUT_FILE"' EXIT
     cargo test --locked --manifest-path soundness/Cargo.toml --release --test planted_bug_kills -- --nocapture | tee "$OUT_FILE"
     PASSED="$(grep -oE '[0-9]+ passed' "$OUT_FILE" | tail -n 1 | awk '{print $1}')"
-    if [[ "${PASSED:-0}" -lt 5 ]]; then
-        echo "ERROR: Expected at least 5 executed planted-bug Rust tests, saw '${PASSED:-0}'!" >&2
+    if [[ "${PASSED:-0}" -lt 6 ]]; then
+        echo "ERROR: Expected at least 6 executed planted-bug Rust tests, saw '${PASSED:-0}'!" >&2
         exit 1
     fi
-    echo "  [VERIFIED] Rust planted-bug suites executed & passed: $PASSED/5 (100% kill rate)"
+    echo "  [VERIFIED] Rust planted-bug suites executed & passed: $PASSED/6 (100% kill rate)"
     rm -f "$OUT_FILE"
     trap - EXIT
 fi
 
 if [[ "$MODE" == "rust-only" ]]; then
-    echo "ALL RUST PLANTED-BUG MUTATION GATES KILLED ($PASSED/5 Rust suites = 100% KILL RATE)!"
+    echo "ALL RUST PLANTED-BUG MUTATION GATES KILLED ($PASSED/6 Rust suites = 100% KILL RATE)!"
     exit 0
 fi
 
@@ -92,7 +90,7 @@ if [[ -z "$JAVA_EXE" || ! -x "$JAVA_EXE" || -z "$TLA_JAR" || ! -f "$TLA_JAR" ]];
     exit 1
 fi
 
-echo "=== [Planted TLC] Running Clean TLC Baseline + 9 Real Java TLC Planted-Bug Kills ==="
+echo "=== [Planted TLC] Running Clean TLC Baselines + 13 Real Java TLC Planted-Bug Kills ==="
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -336,8 +334,119 @@ run_tlc_expect_kill \
     "$M5I_DIR/M58BaseDeltaReorg.cfg" \
     "Action property SealedPrefixImmutable is violated"
 
+# Clean BlockJournalCrashAndReorg baseline before 5J-5M mutants!
+BJ_BASE_META="$TMP_DIR/meta_bj_baseline"
+BJ_BASE_LOG="$TMP_DIR/bj_baseline.log"
+"$JAVA_EXE" -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC \
+    -workers auto -metadir "$BJ_BASE_META" \
+    -config specs/BlockJournalCrashAndReorg.cfg \
+    specs/BlockJournalCrashAndReorg.tla >"$BJ_BASE_LOG" 2>&1
+if ! grep -q "Model checking completed. No error has been found." "$BJ_BASE_LOG"; then
+    echo "ERROR: Clean BlockJournalCrashAndReorg TLC baseline did NOT pass cleanly!" >&2
+    cat "$BJ_BASE_LOG" >&2
+    exit 1
+fi
+echo "  [BASELINE PASS] Clean BlockJournalCrashAndReorg.tla -> $(grep 'states generated' "$BJ_BASE_LOG" | tail -n 1)"
+
+# Mutation 5J: Drop `checkpoint_lag >= 1` guard in `AsyncCheckpoint`, allowing an in-flight
+# un-journaled tip block to become durable before `FinishCommitL2` syncs the journal (H4)!
+M5J_DIR="$TMP_DIR/m5j"
+mkdir -p "$M5J_DIR"
+cp specs/BlockJournalCrashAndReorg.cfg "$M5J_DIR/BlockJournalCrashAndReorg.cfg"
+python3 - <<'PY' specs/BlockJournalCrashAndReorg.tla "$M5J_DIR/BlockJournalCrashAndReorg.tla"
+import sys
+src = open(sys.argv[1]).read()
+old = '    /\\ ((pendingOp = "Commit" /\\ ~tainted) => Len(dbDurable) + 1 < Len(dbVisible))\n'
+assert old in src, "mutation target 5J not found"
+open(sys.argv[2], "w").write(src.replace(old, "", 1))
+PY
+run_tlc_expect_kill \
+    "5J_bj_checkpoint_un_journaled_tip" \
+    "$M5J_DIR/BlockJournalCrashAndReorg.tla" \
+    "$M5J_DIR/BlockJournalCrashAndReorg.cfg" \
+    "Invariant (PreconfirmedBlocksNeverLost|DurableJournalOverlapExact) is violated"
+
+# Mutation 5K: Stage alternating superblock prune target past `Len(dbDurable)`!
+M5K_DIR="$TMP_DIR/m5k"
+mkdir -p "$M5K_DIR"
+cp specs/BlockJournalCrashAndReorg.cfg "$M5K_DIR/BlockJournalCrashAndReorg.cfg"
+python3 - <<'PY' specs/BlockJournalCrashAndReorg.tla "$M5K_DIR/BlockJournalCrashAndReorg.tla"
+import sys
+src = open(sys.argv[1]).read()
+old = "    /\\ pendingSbBase' = Len(dbDurable)"
+new = "    /\\ pendingSbBase' = Len(dbDurable) + 1"
+assert old in src, "mutation target 5K not found"
+open(sys.argv[2], "w").write(src.replace(old, new, 1))
+PY
+run_tlc_expect_kill \
+    "5K_bj_prune_past_durable" \
+    "$M5K_DIR/BlockJournalCrashAndReorg.tla" \
+    "$M5K_DIR/BlockJournalCrashAndReorg.cfg" \
+    "Invariant PruneNeverDropsUncheckpointedBlocks is violated"
+
+# Mutation 5L: Allow `Attach` to reopen silently when `corruptIdx > 0` (mid-file bit-rot)!
+M5L_DIR="$TMP_DIR/m5l"
+mkdir -p "$M5L_DIR"
+cp specs/BlockJournalCrashAndReorg.cfg "$M5L_DIR/BlockJournalCrashAndReorg.cfg"
+python3 - <<'PY' specs/BlockJournalCrashAndReorg.tla "$M5L_DIR/BlockJournalCrashAndReorg.tla"
+import sys
+src = open(sys.argv[1]).read()
+old = """Attach ==
+    /\\ crashed
+    /\\ corruptIdx = 0"""
+new = """Attach ==
+    /\\ crashed"""
+assert old in src, "mutation target 5L not found"
+open(sys.argv[2], "w").write(src.replace(old, new, 1))
+PY
+run_tlc_expect_kill \
+    "5L_bj_attach_ignores_midfile_bitrot" \
+    "$M5L_DIR/BlockJournalCrashAndReorg.tla" \
+    "$M5L_DIR/BlockJournalCrashAndReorg.cfg" \
+    "Invariant (VisibleStateMatchesAckChain|MidFileBitRotFailsClosed) is violated"
+
+# Mutation 5M: Corrupt the replayed block's fork during `ReplayOne` (`3 - nextBlk`)!
+M5M_DIR="$TMP_DIR/m5m"
+mkdir -p "$M5M_DIR"
+cp specs/BlockJournalCrashAndReorg.cfg "$M5M_DIR/BlockJournalCrashAndReorg.cfg"
+python3 - <<'PY' specs/BlockJournalCrashAndReorg.tla "$M5M_DIR/BlockJournalCrashAndReorg.tla"
+import sys
+src = open(sys.argv[1]).read()
+old = "IN /\\ dbVisible' = Append(dbVisible, nextBlk)"
+new = "IN /\\ dbVisible' = Append(dbVisible, 3 - nextBlk)"
+assert old in src, "mutation target 5M not found"
+open(sys.argv[2], "w").write(src.replace(old, new, 1))
+PY
+run_tlc_expect_kill \
+    "5M_bj_replay_corrupts_fork" \
+    "$M5M_DIR/BlockJournalCrashAndReorg.tla" \
+    "$M5M_DIR/BlockJournalCrashAndReorg.cfg" \
+    "Invariant VisibleStateMatchesAckChain is violated"
+
+# Mutation 5N: Drop guard-page check in `RingHasSpace`, allowing circular wrap to collide with
+# live entries at `headSlot`!
+M5N_DIR="$TMP_DIR/m5n"
+mkdir -p "$M5N_DIR"
+cp specs/BlockJournalCrashAndReorg.cfg "$M5N_DIR/BlockJournalCrashAndReorg.cfg"
+python3 - <<'PY' specs/BlockJournalCrashAndReorg.tla "$M5N_DIR/BlockJournalCrashAndReorg.tla"
+import sys
+src = open(sys.argv[1]).read()
+old = """RingHasSpace ==
+    IF ~ringWrapped
+    THEN IF writeSlot + 1 < RingSlots THEN TRUE ELSE (headSlot > 0)
+    ELSE (writeSlot + 1 < headSlot)"""
+new = "RingHasSpace == TRUE"
+assert old in src, "mutation target 5N not found"
+open(sys.argv[2], "w").write(src.replace(old, new, 1))
+PY
+run_tlc_expect_kill \
+    "5N_bj_ring_overwrites_live_slot" \
+    "$M5N_DIR/BlockJournalCrashAndReorg.tla" \
+    "$M5N_DIR/BlockJournalCrashAndReorg.cfg" \
+    "Invariant RingNeverOverwritesLiveEntries is violated"
+
 if [[ "$MODE" == "tlc-only" ]]; then
-    echo "ALL TLC PLANTED-BUG MUTATION GATES KILLED (Clean Baseline + 9/9 TLC Mutants 5A-5I = 100% KILL RATE)!"
+    echo "ALL TLC PLANTED-BUG MUTATION GATES KILLED (Clean Baselines + 14/14 TLC Mutants 5A-5N = 100% KILL RATE)!"
 else
-    echo "ALL PLANTED-BUG MUTATION GATES KILLED (5/5 Rust Suites + Clean Baseline + 9/9 TLC Mutants 5A-5I = 100% KILL RATE)!"
+    echo "ALL PLANTED-BUG MUTATION GATES KILLED (6/6 Rust Suites + Clean Baselines + 14/14 TLC Mutants 5A-5N = 100% KILL RATE)!"
 fi

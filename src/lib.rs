@@ -40,10 +40,10 @@ pub use codec::{AccountState, CodecError, NodeKind, NodeValue, StorageAnchorLoc}
 pub use db::{
     AccountStorageDelta, At, Batch, BranchError, BranchLimits, BulkFlatAccount, Config, Database,
     DbError, Durable, FlatBlockUpdate, MAX_HOT_PAGES_HINT_ENTRIES, MigrateReport, Mithril,
-    MithrilBlock, MithrilStats, PreparedProofsV2, PrewarmStats, ReadSnapshot, Result,
-    SaveHintsOutcome, ScrubRangeReport, ScrubReport, SnapshotReport, StateBranch,
-    V2BlockCommitSession, V2CommitReceipt, V2SessionPrefetchHandle, V2SessionTelemetry,
-    V6ShardedBulkSession, Visible, WarmBatchReport, WarmStats, default_hot_pages_path,
+    MithrilBlock, MithrilStats, PrewarmStats, ReadSnapshot, Result, SaveHintsOutcome,
+    ScrubRangeReport, ScrubReport, SnapshotReport, StateBranch, V2BlockCommitSession,
+    V2CommitReceipt, V2SessionPrefetchHandle, V2SessionTelemetry, V6ShardedBulkSession, Visible,
+    WarmBatchReport, WarmStats, default_hot_pages_path,
 };
 pub use diff::{DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key};
 pub use ethrex_adapter::{

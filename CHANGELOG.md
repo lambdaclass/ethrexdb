@@ -8,8 +8,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- `ReadSnapshot::prepare_proofs_v2` and `EthrexStateView::prepare_proofs_v2` return a `PreparedProofsV2` for witnesses and multi-account `eth_getProof`. It resolves the snapshot's depth-three state anchors once and shares the state trie above them, so each proof only descends into its own account bucket. It owns its snapshot, is `Send + Sync`, and returns the same bytes as `get_proof_v2`.
-- `Database::overlay_bytes_used`, `overlay_budget_bytes` and `unsealed_overlay_count`, also on `EthrexStateStore`, report the overlay memory that commits check against the budget, so callers can checkpoint before a commit fails with `OverlayBudgetExceeded`.
 - [Paired slot benchmarks](./docs/live-reads.md#benchmark-slot-reads-and-writes). Storage update telemetry now separates input writes, distinct slots and owners. Merkle prefetch borrows overlay anchors for presence checks.
 - [Mithril storage prefetch](./docs/mithril.md) is available as an opt-in experiment with bounded history, per-block admission limits and a synthetic replay example.
 - [Filter persistence](./docs/live-reads.md#saving-while-checkpoints-continue) releases the checkpoint lock before encoding and syncing the sidecar. Both storage filter formats remain compatible. `EthrexStateStore` now exposes the snapshot builder.
@@ -23,8 +21,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- `CodeSlab::sync_and_save_index` returns without rewriting `.cidx` when nothing was appended since the last save and the index file exists. Appends mark the slab dirty before writing, a failed `bulk_load` leaves it dirty, and opening after a recovery scan syncs the data file before saving the index. `CodeSlabStats` adds `index_saves`; code that constructs the struct needs to include it or use `..`.
-- `get_proof_v2` proves each distinct storage slot once and restores request order and duplicates. Slots under the same prefix of a split storage trie share anchor lookups, the leaf bucket scan and encoded branch nodes. Proof bytes are unchanged.
 - [Merkle replay](./docs/merkle-drain.md) compares the updated commit path with `8b5fddc` and RocksDB. Buffered sessions use read latency to skip redundant leaf prefetch and fetch v6 trie summaries on demand. Sessions index pinned summaries, sort references to slot writes and batch independent parent hashes in bounded scratch space.
 - A 1 GiB automatic cache budget now includes 48 MiB for storage buckets and 16 MiB for account buckets. The total configured budget stays the same.
 - Full verification schedules larger partitions first. Up to 24 workers scan disjoint account subtrees and four additional workers can hash one large contract when CPUs are available. Small storage groups and account prefixes use bounded batches, with an ordered streaming fallback for oversized inputs. Roots that can split a contract across subtrees retain ordered verification.

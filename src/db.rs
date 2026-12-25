@@ -4,8 +4,6 @@ mod branch;
 mod filter_build;
 mod mithril;
 pub use mithril::{Mithril, MithrilBlock, MithrilStats};
-mod proofs;
-pub use proofs::PreparedProofsV2;
 #[cfg(feature = "storage-read-trace")]
 pub(crate) mod read_trace;
 use filter_build::{FilterBuild, FilterDelta};
@@ -65,12 +63,11 @@ use crate::leaf_dir::{
 };
 use crate::merkle_v2::{
     ADAPTIVE_STATE_SPLIT_THRESHOLD, ADAPTIVE_STORAGE_SPLIT_THRESHOLD, AccountProofV2,
-    DEFAULT_STATE_ANCHOR_DEPTH, InlineChild, MAX_ADAPTIVE_DEPTH, SmallRlp, SplitBranchRlps,
-    SplitChildren16, StorageBucketAuth, StorageProofV2, SubtreeSummary, UpperStateTrie,
-    V2DeepAnchorStats, V2StateAnchorCache, V6_STATE_MAX_ADAPTIVE_DEPTH, V6_STATE_SPLIT_THRESHOLD,
-    V6_STORAGE_MAX_ADAPTIVE_DEPTH, V6_STORAGE_SPLIT_THRESHOLD, bucket_index_from_path,
-    build_mpt_proof_from_sorted_flat, build_mpt_proof_with_level3_and_split_chain,
-    build_mpt_proof_with_split_chain_shared,
+    DEFAULT_STATE_ANCHOR_DEPTH, InlineChild, MAX_ADAPTIVE_DEPTH, SmallRlp, SplitChildren16,
+    StorageBucketAuth, StorageProofV2, SubtreeSummary, V2DeepAnchorStats, V2StateAnchorCache,
+    V6_STATE_MAX_ADAPTIVE_DEPTH, V6_STATE_SPLIT_THRESHOLD, V6_STORAGE_MAX_ADAPTIVE_DEPTH,
+    V6_STORAGE_SPLIT_THRESHOLD, bucket_index_from_path, build_mpt_proof_from_sorted_flat,
+    build_mpt_proof_with_level3_and_split_chain, build_mpt_proof_with_split_chain,
     combine_auth_with_dirty_children, combine_bucket_summaries_to_root, combine_children,
     combine_children_v6_colocated, combine_split_children16, combine_split_children16_batch,
     combine_split_children16_v6_colocated, combine_split_children16_v6_colocated_batch,
@@ -11868,28 +11865,6 @@ impl Database {
         self.inner.ring.load().tip
     }
 
-    /// Overlays committed but not yet sealed for checkpointing.
-    pub fn unsealed_overlay_count(&self) -> usize {
-        let published = self.inner.ring.load();
-        published.tip.saturating_sub(published.rollback_floor)
-    }
-
-    /// Approximate bytes held by in-memory overlays, sealed and unsealed, that are not yet
-    /// durable: the sum commit admission checks against [`Self::overlay_budget_bytes`].
-    /// A block whose own overlay exceeds the budget fails with
-    /// `RingError::OverlayBudgetExceeded` reporting that overlay's size. When this sum plus the
-    /// new overlay would exceed the budget, a commit with both `async_checkpoint` and
-    /// `auto_checkpoint` enabled and sealed overlays pending waits for a checkpoint to free
-    /// memory and retries; otherwise it fails with the same error reporting the projected total.
-    pub fn overlay_bytes_used(&self) -> usize {
-        self.inner.ring.load().active_overlay_bytes()
-    }
-
-    /// Overlay memory budget checked on every commit; `0` means unlimited.
-    pub fn overlay_budget_bytes(&self) -> usize {
-        self.inner.ring.overlay_budget_bytes()
-    }
-
     /// Observe live `(ckpt_in_flight_overlay_count, active_external_reader_snapshots)` directly
     /// from runtime state (compiled ONLY under opt-in `soundness-test-hooks` feature).
     #[cfg(feature = "soundness-test-hooks")]
@@ -12608,71 +12583,29 @@ impl ReadSnapshot {
         account: AccountHash,
         slots: &[SlotHash],
     ) -> Result<AccountProofV2> {
-        let level3 = self.state_level3_anchors_v2()?;
-        self.prove_v2(&level3, None, account, slots)
-    }
-
-    /// Resolve this snapshot's depth-three state anchors once for many proofs. See
-    /// [`PreparedProofsV2`].
-    pub fn prepare_proofs_v2(&self) -> Result<PreparedProofsV2> {
-        PreparedProofsV2::new(self)
-    }
-
-    /// The 4,096 depth-three state anchors visible at this snapshot.
-    fn state_level3_anchors_v2(&self) -> Result<Vec<SubtreeSummary>> {
-        let Some(ref cached) = self.v2_anchors else {
-            return load_state_bucket_anchors_v2(self, DEFAULT_STATE_ANCHOR_DEPTH);
-        };
-        if cached.physical_root != self.published.disk.physical_root {
-            return load_state_bucket_anchors_v2(self, DEFAULT_STATE_ANCHOR_DEPTH);
-        }
-        let mut l3 = cached.level3.clone();
-        for layer in self.overlays() {
-            if !layer.state_anchors_l3.is_empty() {
-                for (b_idx, summary) in &layer.state_anchors_l3 {
-                    l3[*b_idx] = summary.clone();
-                }
-            } else {
-                for (&prefix, val_opt) in &layer.state_anchors {
-                    if prefix.len() == DEFAULT_STATE_ANCHOR_DEPTH {
-                        let b_idx = prefix.bucket_index();
-                        l3[b_idx] = val_opt.clone().unwrap_or(SubtreeSummary::Empty);
+        let mut level3 = if let Some(ref cached) = self.v2_anchors
+            && cached.physical_root == self.published.disk.physical_root
+        {
+            let mut l3 = cached.level3.clone();
+            for layer in self.overlays() {
+                if !layer.state_anchors_l3.is_empty() {
+                    for (b_idx, summary) in &layer.state_anchors_l3 {
+                        l3[*b_idx] = summary.clone();
+                    }
+                } else {
+                    for (&prefix, val_opt) in &layer.state_anchors {
+                        if prefix.len() == DEFAULT_STATE_ANCHOR_DEPTH {
+                            let b_idx = prefix.bucket_index();
+                            l3[b_idx] = val_opt.clone().unwrap_or(SubtreeSummary::Empty);
+                        }
                     }
                 }
             }
-        }
-        Ok(l3)
-    }
+            l3
+        } else {
+            load_state_bucket_anchors_v2(self, DEFAULT_STATE_ANCHOR_DEPTH)?
+        };
 
-    /// Account and storage proofs against `level3`. `upper`, when given, was built from the
-    /// same `level3` and shares the levels above it across calls.
-    fn prove_v2(
-        &self,
-        level3: &[SubtreeSummary],
-        upper: Option<&UpperStateTrie>,
-        account: AccountHash,
-        slots: &[SlotHash],
-    ) -> Result<AccountProofV2> {
-        let account_proof = self.account_proof_v2(level3, upper, account)?;
-        let acct_row_loc = self.account_row_with_loc(account)?;
-        let acct_row = acct_row_loc.map(|(r, _)| r);
-        let acct_loc = acct_row_loc.map_or(StorageAnchorLoc::Unknown, |(_, l)| l);
-        let storage_proofs = self.storage_proofs_v2(account, acct_row, acct_loc, slots)?;
-        Ok(AccountProofV2 {
-            account,
-            state: acct_row.map(|r| r.account),
-            account_proof,
-            storage_proofs,
-        })
-    }
-
-    fn account_proof_v2(
-        &self,
-        level3: &[SubtreeSummary],
-        upper: Option<&UpperStateTrie>,
-        account: AccountHash,
-    ) -> Result<Vec<Vec<u8>>> {
-        debug_assert!(upper.is_none_or(|u| std::ptr::eq(u.level3(), level3)));
         let acct_path = NibblePath::from_account(account);
         let b3_idx = bucket_index_from_path(&acct_path, DEFAULT_STATE_ANCHOR_DEPTH);
         let b3_prefix = prefix_from_bucket_index(b3_idx, DEFAULT_STATE_ANCHOR_DEPTH);
@@ -12717,245 +12650,210 @@ impl ReadSnapshot {
 
         let bucket_entries: Vec<(NibblePath, Vec<u8>)> = if need_state_scan {
             let sorted_accts = scan_state_bucket_sorted_v2(self, scan_prefix)?;
-            let entries: Vec<(NibblePath, Vec<u8>)> = sorted_accts
-                .iter()
-                .map(|(p, st)| (*p, st.encode_rlp()))
-                .collect();
             // Keep `level3[b3_idx]` consistent even if called on an empty/freshly created DB.
-            // The levels above it change too, so shared upper levels cannot be used.
             if state_split_chain.is_empty()
                 && matches!(level3[b3_idx], SubtreeSummary::Empty)
                 && !sorted_accts.is_empty()
             {
-                let mut patched = level3.to_vec();
-                patched[b3_idx] = compute_summary_from_sorted_accounts(&sorted_accts);
-                return Ok(build_mpt_proof_with_level3_and_split_chain(
-                    &patched,
-                    &state_split_chain,
-                    &acct_path,
-                    &entries,
-                ));
+                level3[b3_idx] = compute_summary_from_sorted_accounts(&sorted_accts);
             }
-            entries
+            sorted_accts
+                .iter()
+                .map(|(p, st)| (*p, st.encode_rlp()))
+                .collect()
         } else {
             Vec::new()
         };
 
-        Ok(match upper {
-            Some(upper) => upper.prove(&state_split_chain, &acct_path, &bucket_entries),
-            None => build_mpt_proof_with_level3_and_split_chain(
-                level3,
-                &state_split_chain,
-                &acct_path,
-                &bucket_entries,
-            ),
-        })
-    }
+        let account_proof = build_mpt_proof_with_level3_and_split_chain(
+            &level3,
+            &state_split_chain,
+            &acct_path,
+            &bucket_entries,
+        );
 
-    /// Storage proofs for `slots`, in request order. Each distinct slot is proven once, and
-    /// anchor lookups, leaf bucket scans and split-chain branch nodes are shared by every slot
-    /// that passes through them.
-    fn storage_proofs_v2(
-        &self,
-        account: AccountHash,
-        acct_row: Option<FlatAccountRow>,
-        acct_loc: StorageAnchorLoc,
-        slots: &[SlotHash],
-    ) -> Result<Vec<StorageProofV2>> {
-        let row = match acct_row {
-            Some(row) if !slots.is_empty() && row.account.storage_root != EMPTY_TRIE_HASH => row,
-            _ => {
-                return Ok(slots
-                    .iter()
-                    .map(|&slot| StorageProofV2 {
-                        slot,
-                        value: U256::ZERO,
-                        proof: Vec::new(),
-                    })
-                    .collect());
-            }
-        };
-        let root_storage_anchor = if self.is_format_v6() {
-            match acct_loc {
-                StorageAnchorLoc::Inline => None,
-                StorageAnchorLoc::CoLocated => lookup_storage_anchor_v2_routed(
-                    self,
-                    account,
-                    row.storage_generation,
-                    NibblePath::empty(),
-                    true,
-                    None,
-                )?,
-                StorageAnchorLoc::MerkleTree => lookup_storage_anchor_v2_routed(
-                    self,
-                    account,
-                    row.storage_generation,
-                    NibblePath::empty(),
-                    false,
-                    None,
-                )?,
-                StorageAnchorLoc::Unknown => {
-                    match lookup_storage_anchor_v2_routed(
-                        self,
-                        account,
-                        row.storage_generation,
-                        NibblePath::empty(),
-                        true,
-                        None,
-                    )? {
-                        Some(a) => Some(a),
-                        None => lookup_storage_anchor_v2_routed(
+        let acct_row_loc = self.account_row_with_loc(account)?;
+        let acct_row = acct_row_loc.map(|(r, _)| r);
+        let acct_loc = acct_row_loc.map_or(StorageAnchorLoc::Unknown, |(_, l)| l);
+        let state = acct_row.map(|r| r.account);
+
+        let mut storage_proofs = Vec::with_capacity(slots.len());
+        if !slots.is_empty() {
+            match acct_row {
+                Some(row) if row.account.storage_root != EMPTY_TRIE_HASH => {
+                    let root_storage_anchor = if self.is_format_v6() {
+                        match acct_loc {
+                            StorageAnchorLoc::Inline => None,
+                            StorageAnchorLoc::CoLocated => lookup_storage_anchor_v2_routed(
+                                self,
+                                account,
+                                row.storage_generation,
+                                NibblePath::empty(),
+                                true,
+                                None,
+                            )?,
+                            StorageAnchorLoc::MerkleTree => lookup_storage_anchor_v2_routed(
+                                self,
+                                account,
+                                row.storage_generation,
+                                NibblePath::empty(),
+                                false,
+                                None,
+                            )?,
+                            StorageAnchorLoc::Unknown => {
+                                match lookup_storage_anchor_v2_routed(
+                                    self,
+                                    account,
+                                    row.storage_generation,
+                                    NibblePath::empty(),
+                                    true,
+                                    None,
+                                )? {
+                                    Some(a) => Some(a),
+                                    None => lookup_storage_anchor_v2_routed(
+                                        self,
+                                        account,
+                                        row.storage_generation,
+                                        NibblePath::empty(),
+                                        false,
+                                        None,
+                                    )?,
+                                }
+                            }
+                        }
+                    } else {
+                        lookup_storage_anchor_v2(
                             self,
                             account,
                             row.storage_generation,
                             NibblePath::empty(),
-                            false,
-                            None,
-                        )?,
-                    }
-                }
-            }
-        } else {
-            lookup_storage_anchor_v2(self, account, row.storage_generation, NibblePath::empty())?
-        };
+                        )?
+                    };
+                    if let Some(root_anchor) = root_storage_anchor
+                        && root_anchor.inline_children_arc().is_some()
+                    {
+                        // O(1) recursive `SplitBranch16` storage proof walk (`D = 0..=6`) scanning
+                        // at most ONE leaf sub-bucket even on 10M-slot mega-contracts!
+                        for &slot in slots {
+                            let sp = NibblePath::from_h256(&slot.0);
+                            let mut st_chain: Vec<(usize, Arc<SplitChildren16>)> = Vec::new();
+                            let mut cur_s = root_anchor.clone();
+                            let mut s_prefix = NibblePath::empty();
+                            let mut need_slot_scan = true;
+                            let mut value = U256::ZERO;
 
-        let (unique, positions) = dedup_slots(slots);
-        let proofs = if let Some(root_anchor) = root_storage_anchor
-            && root_anchor.inline_children_arc().is_some()
-        {
-            self.split_storage_proofs_v2(account, row.storage_generation, root_anchor, &unique)?
-        } else {
-            let live_slots = scan_account_storage_prefix_sorted_v2(
-                self,
-                account,
-                row.storage_generation,
-                NibblePath::empty(),
-            )?;
-            let sorted_storage = encode_slot_entries(&live_slots);
-            unique
-                .iter()
-                .map(|&slot| {
-                    let sp = NibblePath::from_h256(&slot.0);
-                    let value = live_slots
-                        .binary_search_by_key(&sp, |(p, _)| *p)
-                        .map(|idx| live_slots[idx].1)
-                        .unwrap_or(U256::ZERO);
-                    let proof = build_mpt_proof_from_sorted_flat(&sorted_storage, &sp);
-                    StorageProofV2 { slot, value, proof }
-                })
-                .collect()
-        };
-        Ok(match positions {
-            None => proofs,
-            Some(positions) => positions.iter().map(|&i| proofs[i].clone()).collect(),
-        })
-    }
+                            while let Some(ch_arc) = cur_s.inline_children_arc() {
+                                let d = s_prefix.len();
+                                st_chain.push((d, Arc::clone(&ch_arc)));
+                                let nib = sp.get(d) as usize;
+                                let child = &ch_arc[nib];
+                                s_prefix = push_nibble(s_prefix, nib as u8);
+                                match child {
+                                    InlineChild::Empty => {
+                                        need_slot_scan = false;
+                                        break;
+                                    }
+                                    InlineChild::SingleLeafInline { key, .. }
+                                    | InlineChild::SingleLeafHeap { key } => {
+                                        need_slot_scan = false;
+                                        if key.to_nibble_path() == sp {
+                                            value = self.storage(account, slot)?.unwrap_or(U256::ZERO);
+                                        }
+                                        break;
+                                    }
+                                    c if c.is_split() => {
+                                        if let Some(next) = lookup_storage_anchor_v2_routed(
+                                            self,
+                                            account,
+                                            row.storage_generation,
+                                            s_prefix,
+                                            c.is_colocated_split(),
+                                            None,
+                                        )? && next.inline_children_arc().is_some()
+                                        {
+                                            cur_s = next;
+                                            continue;
+                                        }
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
 
-    /// Proofs for distinct `slots` of a split storage trie (`SplitBranch16` root anchor).
-    ///
-    /// Walks recursive anchors (`D = 0..=6`) so each slot scans at most ONE leaf sub-bucket even
-    /// on 10M-slot mega-contracts. Slots sharing a prefix share its anchor lookups, its leaf
-    /// bucket scan and its encoded branch nodes.
-    fn split_storage_proofs_v2(
-        &self,
-        account: AccountHash,
-        storage_generation: u64,
-        root_anchor: SubtreeSummary,
-        slots: &[SlotHash],
-    ) -> Result<Vec<StorageProofV2>> {
-        use std::collections::hash_map::Entry;
-        type LeafBucket = (Vec<(NibblePath, U256)>, Vec<(NibblePath, Vec<u8>)>);
-        let mut anchors: HashMap<NibblePath, Option<SubtreeSummary>, FastBuildHasher> =
-            HashMap::with_hasher(FastBuildHasher);
-        let mut buckets: HashMap<NibblePath, LeafBucket, FastBuildHasher> =
-            HashMap::with_hasher(FastBuildHasher);
-        let mut branch_rlps = SplitBranchRlps::with_hasher(FastBuildHasher);
-        let mut proofs = Vec::with_capacity(slots.len());
-        for &slot in slots {
-            let sp = NibblePath::from_h256(&slot.0);
-            let mut st_chain: Vec<(usize, Arc<SplitChildren16>)> = Vec::new();
-            let mut cur_s = root_anchor.clone();
-            let mut s_prefix = NibblePath::empty();
-            let mut need_slot_scan = true;
-            let mut value = U256::ZERO;
-
-            while let Some(ch_arc) = cur_s.inline_children_arc() {
-                let d = s_prefix.len();
-                st_chain.push((d, Arc::clone(&ch_arc)));
-                let nib = sp.get(d) as usize;
-                let child = &ch_arc[nib];
-                s_prefix = push_nibble(s_prefix, nib as u8);
-                match child {
-                    InlineChild::Empty => {
-                        need_slot_scan = false;
-                        break;
-                    }
-                    InlineChild::SingleLeafInline { key, .. }
-                    | InlineChild::SingleLeafHeap { key } => {
-                        need_slot_scan = false;
-                        if key.to_nibble_path() == sp {
-                            value = self.storage(account, slot)?.unwrap_or(U256::ZERO);
-                        }
-                        break;
-                    }
-                    c if c.is_split() => {
-                        let next = match anchors.entry(s_prefix) {
-                            Entry::Occupied(e) => e.get().clone(),
-                            Entry::Vacant(e) => e
-                                .insert(lookup_storage_anchor_v2_routed(
+                            let leaf_entries: Vec<(NibblePath, Vec<u8>)> = if need_slot_scan {
+                                let live_slots = scan_account_storage_prefix_sorted_v2(
                                     self,
                                     account,
-                                    storage_generation,
+                                    row.storage_generation,
                                     s_prefix,
-                                    c.is_colocated_split(),
-                                    None,
-                                )?)
-                                .clone(),
-                        };
-                        if let Some(next) = next
-                            && next.inline_children_arc().is_some()
-                        {
-                            cur_s = next;
-                            continue;
-                        }
-                        break;
-                    }
-                    _ => break,
-                }
-            }
+                                )?;
+                                value = live_slots
+                                    .binary_search_by_key(&sp, |(p, _)| *p)
+                                    .map(|idx| live_slots[idx].1)
+                                    .unwrap_or(U256::ZERO);
+                                live_slots
+                                    .iter()
+                                    .map(|(p, v)| {
+                                        let mut buf = [0u8; 33];
+                                        let rlp = rlp_encode_u256_stack(v, &mut buf);
+                                        (*p, rlp.to_vec())
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
 
-            let leaf_entries: &[(NibblePath, Vec<u8>)] = if need_slot_scan {
-                let (live_slots, entries) = match buckets.entry(s_prefix) {
-                    Entry::Occupied(e) => e.into_mut(),
-                    Entry::Vacant(e) => {
+                            let proof = build_mpt_proof_with_split_chain(
+                                &st_chain,
+                                &sp,
+                                &leaf_entries,
+                            );
+                            storage_proofs.push(StorageProofV2 { slot, value, proof });
+                        }
+                    } else {
                         let live_slots = scan_account_storage_prefix_sorted_v2(
                             self,
                             account,
-                            storage_generation,
-                            s_prefix,
+                            row.storage_generation,
+                            NibblePath::empty(),
                         )?;
-                        let entries = encode_slot_entries(&live_slots);
-                        e.insert((live_slots, entries))
+                        let sorted_storage: Vec<(NibblePath, Vec<u8>)> = live_slots
+                            .iter()
+                            .map(|(p, v)| {
+                                let mut buf = [0u8; 33];
+                                let rlp = rlp_encode_u256_stack(v, &mut buf);
+                                (*p, rlp.to_vec())
+                            })
+                            .collect();
+                        for &slot in slots {
+                            let sp = NibblePath::from_h256(&slot.0);
+                            let value = live_slots
+                                .binary_search_by_key(&sp, |(p, _)| *p)
+                                .map(|idx| live_slots[idx].1)
+                                .unwrap_or(U256::ZERO);
+                            let proof = build_mpt_proof_from_sorted_flat(&sorted_storage, &sp);
+                            storage_proofs.push(StorageProofV2 { slot, value, proof });
+                        }
                     }
-                };
-                value = live_slots
-                    .binary_search_by_key(&sp, |(p, _)| *p)
-                    .map(|idx| live_slots[idx].1)
-                    .unwrap_or(U256::ZERO);
-                entries
-            } else {
-                &[]
-            };
-
-            let proof = build_mpt_proof_with_split_chain_shared(
-                &st_chain,
-                &sp,
-                leaf_entries,
-                &mut branch_rlps,
-            );
-            proofs.push(StorageProofV2 { slot, value, proof });
+                }
+                _ => {
+                    for &slot in slots {
+                        storage_proofs.push(StorageProofV2 {
+                            slot,
+                            value: U256::ZERO,
+                            proof: Vec::new(),
+                        });
+                    }
+                }
+            }
         }
-        Ok(proofs)
+
+        Ok(AccountProofV2 {
+            account,
+            state,
+            account_proof,
+            storage_proofs,
+        })
     }
 
     fn account_row(&self, a: AccountHash) -> Result<Option<FlatAccountRow>> {
@@ -20157,40 +20055,6 @@ fn update_unsplit_state_bucket_adaptive(
             run(&mut local)
         }
     })
-}
-
-/// Distinct `slots` in first-seen order and, when `slots` repeats any, each request's index into
-/// them.
-fn dedup_slots(slots: &[SlotHash]) -> (Vec<SlotHash>, Option<Vec<usize>>) {
-    if slots.len() < 2 {
-        return (slots.to_vec(), None);
-    }
-    let mut index: HashMap<SlotHash, usize, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(slots.len(), FastBuildHasher);
-    let mut unique = Vec::with_capacity(slots.len());
-    let positions: Vec<usize> = slots
-        .iter()
-        .map(|&slot| {
-            *index.entry(slot).or_insert_with(|| {
-                unique.push(slot);
-                unique.len() - 1
-            })
-        })
-        .collect();
-    let repeats = unique.len() < slots.len();
-    (unique, repeats.then_some(positions))
-}
-
-/// `(path, value_rlp)` leaf entries for sorted storage slots.
-fn encode_slot_entries(live_slots: &[(NibblePath, U256)]) -> Vec<(NibblePath, Vec<u8>)> {
-    live_slots
-        .iter()
-        .map(|(p, v)| {
-            let mut buf = [0u8; 33];
-            let rlp = rlp_encode_u256_stack(v, &mut buf);
-            (*p, rlp.to_vec())
-        })
-        .collect()
 }
 
 fn scan_account_storage_prefix_sorted_v2(

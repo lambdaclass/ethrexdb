@@ -13,9 +13,10 @@
 //!    distinct bytecode,
 //! 4. Durable checkpoint + `.lidx` + M58 `DeltaLeafOverlay` + real online compaction,
 //! 5. Torn/corrupted `.cidx` sidecar contents AND torn tail bytes on `.code`,
-//! 6. Abrupt power-loss window for unflushed `.code` append before `flush_code_slab()` (proving
-//!    the oracle actively detects the missing bytecode when `.code` tail is lost, and passes when
-//!    `flush_code_slab()` precedes `checkpoint_through`),
+//! 6. Abrupt power-loss window for a `.code` append that was not flushed before a checkpoint of
+//!    the `Database` itself, as its automatic checkpoints are (proving the oracle actively detects
+//!    the missing bytecode when the `.code` tail is lost, and passes when `flush_code_slab()`
+//!    comes first, as in `EthrexStateStore::checkpoint_through`),
 //! 7. Structurally valid (valid CRC32C) but **STALE** `.cidx` (`data_file_len < .code len`)
 //!    triggering clean sequential recovery scan with `truncated_tail_bytes == 0`.
 
@@ -365,9 +366,8 @@ fn codeslab_unflushed_power_loss_window_and_stale_valid_cidx_recovery() {
     let store = EthrexStateStore::new(db);
     store.attach_code_slab(&code_path, 0).unwrap();
 
-    // Block 1: put_code + flush_code_slab BEFORE checkpoint_through (durable baseline!).
+    // Block 1: put_code, flushed by the store's checkpoint_through (durable baseline!).
     store.put_code(h1, &code1).unwrap();
-    store.flush_code_slab().unwrap();
     let r1 = store
         .database()
         .commit_flat_v2(FlatBlockUpdate {
@@ -394,7 +394,8 @@ fn codeslab_unflushed_power_loss_window_and_stale_valid_cidx_recovery() {
     let stale_valid_cidx = std::fs::read(&cidx_path).unwrap();
     assert!(synced_len_l1 > 0 && stale_valid_cidx.len() >= 36);
 
-    // Block 2: append `code2` WITHOUT calling `flush_code_slab()`, then checkpoint DB!
+    // Block 2: append `code2` WITHOUT calling `flush_code_slab()`, then checkpoint the `Database`
+    // directly, which does not know about the slab!
     store.put_code(h2, &code2).unwrap();
     let r2 = store
         .database()
@@ -415,7 +416,11 @@ fn codeslab_unflushed_power_loss_window_and_stale_valid_cidx_recovery() {
             wiped_storages: Vec::new(),
         })
         .unwrap();
-    store.checkpoint_through(r2.visible.block.hash).unwrap();
+    store
+        .database()
+        .checkpoint_through(r2.visible.block.hash)
+        .unwrap();
+    assert_eq!(std::fs::read(&cidx_path).unwrap(), stale_valid_cidx);
 
     // Case A (Unflushed-code durability window): simulate power loss losing unsynced `.code`
     // bytes beyond `synced_len_l1` (NO `shutdown()`!) -> oracle MUST detect `MissingCode` for `c2`!

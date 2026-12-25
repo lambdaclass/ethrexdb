@@ -2432,6 +2432,102 @@ fn s10_bitrot_format_v6_internal_branch_leaf_merkle_and_freelist_pages() {
     );
 }
 
+/// Power cuts around a failed `CodeSlab` bulk load and the short append that follows it.
+///
+/// Rollback cuts the failed load off the data file and syncs that cut, so the file as it stands
+/// after rollback is what a power cut can at worst return to. Every image between it and the
+/// finished append must open with all synced bytecode. The control image shows what the sync
+/// rules out: the cut undone under the new append leaves intact records of the failed load
+/// behind a torn one. Recovery refuses that image without a valid `.cidx`. With one, it cuts
+/// everything past the synced records.
+#[test]
+fn s8_code_slab_failed_bulk_load_then_short_append_power_cuts() {
+    let small = |i: u8| {
+        let bytes = vec![i; 200 + i as usize];
+        (keccak256(&bytes), bytes)
+    };
+    let big = |i: u8| {
+        let bytes = vec![i; 700 * 1024];
+        (keccak256(&bytes), bytes)
+    };
+    let (synced, appended) = (small(1), small(2));
+
+    for source_panics in [false, true] {
+        let dir = tempdir().expect("tempdir");
+        let code_path = dir.path().join("ethrexdb.code");
+        let slab = CodeSlab::open_or_create(&code_path, 0).expect("create");
+        slab.put(synced.0, &synced.1).expect("put");
+        slab.sync_and_save_index().expect("sync");
+        let cidx = std::fs::read(slab.index_path()).expect("read .cidx");
+        let clean = std::fs::read(&code_path).expect("read data");
+
+        let mut failed_load_image = Vec::new();
+        let items = (3..6u8).map(|i| Ok(big(i))).chain(std::iter::from_fn(|| {
+            // What reached the file before the source failed.
+            failed_load_image = std::fs::read(&code_path).expect("read data mid-load");
+            if source_panics {
+                panic!("bytecode source failed");
+            }
+            Some(Err(ethrexdb::DbError::StateUnavailable))
+        }));
+        let load = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slab.bulk_load(items)));
+        assert!(!matches!(load, Ok(Ok(_))), "the load must fail");
+        assert!(failed_load_image.len() > clean.len() + 1024 * 1024);
+        let durable = std::fs::read(&code_path).expect("read data after rollback");
+        assert_eq!(durable, clean, "rollback restores the synced file");
+
+        slab.put(appended.0, &appended.1).expect("short append");
+        let finished = std::fs::read(&code_path).expect("read data after append");
+        drop(slab);
+
+        let open_image_with = |image: &[u8], cidx: Option<&[u8]>| {
+            let sub = tempdir().expect("image dir");
+            let path = sub.path().join("ethrexdb.code");
+            std::fs::write(&path, image).unwrap();
+            if let Some(cidx) = cidx {
+                std::fs::write(CodeSlab::index_path_for(&path), cidx).unwrap();
+            }
+            CodeSlab::open_or_create(&path, 0).map(|slab| (sub, slab))
+        };
+        let open_image = |image: &[u8]| open_image_with(image, Some(&cidx));
+        // Every cut through the 40-byte record header, then a sample of the payload.
+        let payload_at = durable.len() + 40;
+        let cuts = (durable.len()..payload_at)
+            .chain((payload_at..finished.len()).step_by(16))
+            .chain([finished.len() - 1, finished.len()]);
+        for len in cuts {
+            // The length can reach the disk before the bytes do.
+            let mut unwritten = finished[..len].to_vec();
+            unwritten[durable.len()..].fill(0);
+            for (kind, image) in [("torn", &finished[..len]), ("zeroed", &unwritten[..])] {
+                let (_sub, slab) = open_image(image).unwrap_or_else(|e| {
+                    panic!("panic={source_panics} {kind} append of {len} bytes: {e}")
+                });
+                assert_eq!(
+                    slab.get(synced.0).expect("synced code").as_deref(),
+                    Some(synced.1.as_slice())
+                );
+                let complete = kind == "torn" && len == finished.len();
+                assert_eq!(slab.contains(appended.0), complete, "{kind} at {len}");
+                slab.scrub_all().expect("scrub");
+            }
+        }
+
+        let mut cut_undone = failed_load_image.clone();
+        let torn_at = finished.len() - 1;
+        cut_undone[durable.len()..torn_at].copy_from_slice(&finished[durable.len()..torn_at]);
+        assert!(
+            open_image_with(&cut_undone, None).is_err(),
+            "without the synced cut this image could follow the append"
+        );
+        let (_sub, slab) = open_image(&cut_undone).expect("cut at the watermark");
+        assert_eq!(slab.stats().num_codes, 1);
+        assert_eq!(slab.stats().data_bytes, durable.len() as u64);
+        assert!(slab.contains(synced.0) && !slab.contains(appended.0));
+        slab.scrub_all().expect("scrub");
+    }
+}
+
 #[test]
 fn s10_bitrot_codeslab_cidx_and_interior_recovery_safety() {
     let dir = tempdir().expect("tempdir");
@@ -2573,11 +2669,10 @@ fn s10_bitrot_codeslab_cidx_and_interior_recovery_safety() {
         }
     }
 
-    // 4. Interior 1-bit bit-rot with MISSING `.cidx` (hash, payload, CRC, in-bounds `len`, and
-    //    `len > MAX_BYTECODE_LEN`), STALE VALID `.cidx` before watermark, AND STALE VALID `.cidx`
-    //    where corruption occurs AFTER the watermark (proving resync protection independently!) —
-    //    MUST fail closed (`Err`) on BOTH `open_or_create` AND `open_read_only` AND preserve exact
-    //    bit-identical file contents!
+    // 4a. Interior 1-bit bit-rot with MISSING `.cidx` (hash, payload, CRC, in-bounds `len`, and
+    //     `len > MAX_BYTECODE_LEN`) AND STALE VALID `.cidx` before watermark — MUST fail closed
+    //     (`Err`) on BOTH `open_or_create` AND `open_read_only` AND preserve exact bit-identical
+    //     file contents!
     for (case_label, cidx_opt, flip_off, flip_bit) in [
         ("missing-cidx-hash-flip", None, 64usize, 3u8),
         ("missing-cidx-payload-flip", None, 105usize, 3u8),
@@ -2596,19 +2691,9 @@ fn s10_bitrot_codeslab_cidx_and_interior_recovery_safety() {
             96usize,
             3u8,
         ),
-        // Record 1 starts at 109 (beyond `stale_r0_cidx` watermark 109), followed by intact record 2!
-        (
-            "stale-cidx-beyond-wm-rec1-payload",
-            Some(&stale_r0_cidx),
-            155usize,
-            2u8,
-        ),
-        (
-            "stale-cidx-beyond-wm-rec1-len",
-            Some(&stale_r0_cidx),
-            141usize,
-            4u8,
-        ),
+        // Record 1 starts at 109 and is followed by intact record 2.
+        ("missing-cidx-rec1-payload", None, 155usize, 2u8),
+        ("missing-cidx-rec1-len", None, 141usize, 4u8),
     ] {
         let sub = tempdir().expect("sub tempdir");
         let cp = sub.path().join("ethrexdb.code");
@@ -2639,6 +2724,49 @@ fn s10_bitrot_codeslab_cidx_and_interior_recovery_safety() {
                 "{case_label}: .cidx bytes MUST remain bit-identical after rejected open"
             );
         }
+    }
+
+    // 4b. The same damage to record 1 under a STALE VALID `.cidx` whose watermark is 109: no sync
+    //     was ever acknowledged for records 1 and 2, so BOTH opens MUST recover record 0 alone, and
+    //     `open_or_create` MUST cut the file at the watermark.
+    let watermark = 64 + (40 + 5);
+    assert_eq!(stale_r0_cidx[16..24], (watermark as u64).to_le_bytes());
+    for (case_label, flip_off, flip_bit) in [
+        ("stale-cidx-beyond-wm-rec1-payload", 155usize, 2u8),
+        ("stale-cidx-beyond-wm-rec1-len", 141usize, 4u8),
+    ] {
+        let sub = tempdir().expect("sub tempdir");
+        let cp = sub.path().join("ethrexdb.code");
+        let ip = cp.with_extension("code.cidx");
+        let mut bad_code = clean_code.clone();
+        bad_code[flip_off] ^= 1u8 << flip_bit;
+        std::fs::write(&cp, &bad_code).unwrap();
+        std::fs::write(&ip, &stale_r0_cidx).unwrap();
+        let check = |slab: &CodeSlab| {
+            let stats = slab.stats();
+            assert!(stats.recovered_from_scan, "{case_label}");
+            assert_eq!(
+                stats.truncated_tail_bytes,
+                (clean_code.len() - watermark) as u64,
+                "{case_label}"
+            );
+            assert_eq!(stats.num_codes, 1, "{case_label}");
+            assert_eq!(
+                slab.get(hashes[0]).expect("record 0").as_deref(),
+                Some(bytecodes[0].as_slice()),
+                "{case_label}"
+            );
+        };
+        check(&CodeSlab::open_read_only(&cp, 0).expect(case_label));
+        assert_eq!(std::fs::read(&cp).unwrap(), bad_code, "{case_label}");
+        let slab = CodeSlab::open_or_create(&cp, 0).expect(case_label);
+        check(&slab);
+        assert_eq!(
+            std::fs::read(&cp).unwrap(),
+            &clean_code[..watermark],
+            "{case_label}"
+        );
+        slab.scrub_all().expect(case_label);
     }
 
     // 5. Truncation of `ethrexdb.code` below a CRC32C-valid `.cidx` committed watermark — testing

@@ -114,6 +114,50 @@ fn prepared_hits_and_absences_survive_offline_but_misses_propagate_errors() {
 }
 
 #[test]
+fn batches_answer_like_single_reads_and_fail_instead_of_reporting_absence() {
+    let (db, store) = setup();
+    let absent = hash_address(&[8; 20]);
+    let accounts = [absent, owner(), absent, owner()];
+    let slots = [slot(2), slot(1), slot(3), slot(1)];
+    let keys: Vec<_> = accounts.into_iter().zip(slots).collect();
+    let check = |view: &EthrexStateView| {
+        let single = accounts.map(|a| view.get_account_direct(a).unwrap());
+        assert_eq!(view.get_accounts_batch(&accounts).unwrap(), single);
+        assert_eq!(single.map(|a| a.is_some()), [false, true, false, true]);
+        for keys in [&keys[..], &keys[1..2], &[]] {
+            let single = keys.iter().map(|&(a, s)| view.storage_at_hashed(a, s).unwrap());
+            assert!(view.get_storage_batch(keys).unwrap().into_iter().eq(single));
+        }
+        for account in [absent, owner()] {
+            let single = slots.map(|s| view.storage_at_hashed(account, s).unwrap());
+            assert_eq!(
+                view.get_storage_for_account_batch(account, &slots).unwrap(),
+                single
+            );
+        }
+    };
+    let durable = head(&db);
+    check(&durable);
+    // The second block only holds one of the slots, and the third wipes both.
+    db.commit_flat_v2(update(db.head_block(), 2, false)).unwrap();
+    check(&head(&db));
+    db.commit_flat_v2(update(db.head_block(), 3, true)).unwrap();
+    let wiped = head(&db);
+    check(&wiped);
+
+    store.set_offline(true);
+    assert!(durable.get_accounts_batch(&accounts).is_err());
+    assert!(durable.get_storage_batch(&keys).is_err());
+    assert!(durable.get_storage_for_account_batch(owner(), &slots).is_err());
+    // After the wipe the overlays answer every slot, and no durable row could change that.
+    let expected = [None, None, Some(U256::from_u64(3)), None];
+    assert_eq!(
+        wiped.get_storage_for_account_batch(owner(), &slots).unwrap(),
+        expected
+    );
+}
+
+#[test]
 fn cancellation_and_over_budget_decline_before_io() {
     let (db, store) = setup();
     let view = head(&db);

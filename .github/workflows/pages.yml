@@ -350,8 +350,8 @@ jobs:
           assert isinstance(se, dict)
           pos_int(se.get("tlc_generated_states"), "suite_e.tlc_generated_states")
           pos_int(se.get("tlc_distinct_states"), "suite_e.tlc_distinct_states")
-          assert se["tlc_generated_states"] == 23274552
-          assert se["tlc_distinct_states"] == 4495528
+          assert se["tlc_generated_states"] == 23297201
+          assert se["tlc_distinct_states"] == 4496889
           assert isinstance(se.get("matrix"), list) and len(se["matrix"]) >= 6
           for item in se["matrix"]:
               assert isinstance(item, dict)

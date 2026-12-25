@@ -112,11 +112,11 @@ pub struct CommitOverlay {
 pub fn estimate_state_anchor_map_bytes(
     map: &HashMap<CompactAnchorPrefix, Option<SubtreeSummary>, FastBuildHasher>,
 ) -> usize {
-    let mut total = map.len() * 96;
-    for s in map.values().flatten() {
-        total += s.heap_bytes();
-    }
-    total
+    sum_overlay_bytes(
+        [map.len().saturating_mul(96)]
+            .into_iter()
+            .chain(map.values().flatten().map(SubtreeSummary::heap_bytes)),
+    )
 }
 
 /// Milestone 50 + 51: O(1)-per-entry zero-deref RAM weight for a `storage_anchors` /
@@ -131,24 +131,26 @@ pub fn estimate_storage_anchor_map_bytes(
         FastBuildHasher,
     >,
 ) -> usize {
-    let mut total = map.len() * 136;
-    for (_, s) in map.values().flatten() {
-        total += s.heap_bytes();
-    }
-    total
+    sum_overlay_bytes(
+        [map.len().saturating_mul(136)]
+            .into_iter()
+            .chain(map.values().flatten().map(|(_, s)| s.heap_bytes())),
+    )
 }
 
 #[inline]
 fn estimate_state_l3_extra_bytes(l3: &[(usize, SubtreeSummary)]) -> usize {
     // `SplitBranch16` entries share their `Arc<[SubtreeSummary; 16]>` with `state_anchors`;
     // top-level `SingleLeaf` clones own an independent `SmallRlp::Heap` box.
-    let mut total = l3.len() * 88;
-    for (_, s) in l3 {
-        if let SubtreeSummary::SingleLeaf { value_rlp, .. } = s {
-            total += value_rlp.heap_bytes();
-        }
-    }
-    total
+    let leaf_heap_bytes = l3.iter().map(|(_, s)| match s {
+        SubtreeSummary::SingleLeaf { value_rlp, .. } => value_rlp.heap_bytes(),
+        _ => 0,
+    });
+    sum_overlay_bytes(
+        [l3.len().saturating_mul(88)]
+            .into_iter()
+            .chain(leaf_heap_bytes),
+    )
 }
 
 /// Threshold above which `CommitOverlay` allocates its 1,028-byte `D = 2` jump table.
@@ -480,36 +482,58 @@ impl CommitOverlay {
 
     #[inline]
     fn estimate_non_anchor_bytes(&self) -> usize {
-        let mut total = std::mem::size_of::<Self>();
-        total += self.accounts.len() * 128;
-        total += self.accounts_sorted.len() * 160;
-        total += self.accounts_prefix_u64.len() * 8;
-        if self.accounts_d2_offsets.is_some() {
-            total += std::mem::size_of::<[u32; 257]>();
-        }
-        total += self.wiped_owners.len() * 48;
-        total += self.storage_slots.len() * 160;
-        if !self.storage_by_account.is_empty() {
-            total += self.storage_by_account.len() * 96 + self.storage_slots.len() * 128;
-        }
-        for (p, v) in &self.state_nodes {
-            total += p.packed_len() + 64 + v.as_ref().map_or(0, |n| n.rlp.len() + 48);
-        }
-        for ((_, p), v) in &self.storage_nodes {
-            total += 32 + p.packed_len() + 64 + v.as_ref().map_or(0, |n| n.node.rlp.len() + 56);
-        }
-        total += estimate_state_l3_extra_bytes(&self.state_anchors_l3);
-        total += self.account_anchor_locs.len() * 40;
-        total
+        let indexed_slots = if self.storage_by_account.is_empty() {
+            0
+        } else {
+            self.storage_slots.len()
+        };
+        // `(entries, bytes per entry)` of each index.
+        let tables = [
+            (1, std::mem::size_of::<Self>()),
+            (self.accounts.len(), 128),
+            (self.accounts_sorted.len(), 160),
+            (self.accounts_prefix_u64.len(), 8),
+            (
+                usize::from(self.accounts_d2_offsets.is_some()),
+                std::mem::size_of::<[u32; 257]>(),
+            ),
+            (self.wiped_owners.len(), 48),
+            (self.storage_slots.len(), 160),
+            (self.storage_by_account.len(), 96),
+            (indexed_slots, 128),
+            (self.account_anchor_locs.len(), 40),
+        ];
+        let state_nodes = self.state_nodes.iter().map(|(p, v)| {
+            let node = v.as_ref().map_or(0, |n| n.rlp.len().saturating_add(48));
+            node.saturating_add(p.packed_len() + 64)
+        });
+        let storage_nodes = self.storage_nodes.iter().map(|((_, p), v)| {
+            let node = v
+                .as_ref()
+                .map_or(0, |n| n.node.rlp.len().saturating_add(56));
+            node.saturating_add(32 + p.packed_len() + 64)
+        });
+        sum_overlay_bytes(
+            tables
+                .into_iter()
+                .map(|(entries, bytes)| entries.saturating_mul(bytes))
+                .chain(state_nodes)
+                .chain(storage_nodes)
+                .chain([estimate_state_l3_extra_bytes(&self.state_anchors_l3)]),
+        )
     }
 
     pub fn estimate_bytes(&self) -> usize {
-        let mut total = self.estimate_non_anchor_bytes();
-        total += estimate_state_anchor_map_bytes(&self.state_anchors);
-        total += estimate_state_anchor_map_bytes(&self.state_anchors_colocated);
-        total += estimate_storage_anchor_map_bytes(&self.storage_anchors);
-        total += estimate_storage_anchor_map_bytes(&self.storage_anchors_colocated);
-        total
+        sum_overlay_bytes(
+            [
+                self.estimate_non_anchor_bytes(),
+                estimate_state_anchor_map_bytes(&self.state_anchors),
+                estimate_state_anchor_map_bytes(&self.state_anchors_colocated),
+                estimate_storage_anchor_map_bytes(&self.storage_anchors),
+                estimate_storage_anchor_map_bytes(&self.storage_anchors_colocated),
+            ]
+            .into_iter(),
+        )
     }
 
     /// Milestone 49 + 50: Identical to [`Self::estimate_bytes`], reusing exact state/storage anchor
@@ -520,7 +544,10 @@ impl CommitOverlay {
         state_anchor_bytes: usize,
         storage_anchor_bytes: usize,
     ) -> usize {
-        let total = self.estimate_non_anchor_bytes() + state_anchor_bytes + storage_anchor_bytes;
+        let total = self
+            .estimate_non_anchor_bytes()
+            .saturating_add(state_anchor_bytes)
+            .saturating_add(storage_anchor_bytes);
         debug_assert_eq!(total, self.estimate_bytes());
         total
     }
@@ -672,14 +699,17 @@ pub const TIP_INDEX_MAX_OVERLAYS: usize = 256;
 /// Eliminates `O(N_overlays)` reverse scans across 64–255 overlays for:
 /// - `state_anchors` / `state_anchors_colocated` (`CompactAnchorPrefix -> latest overlay_idx`)
 /// - `storage_anchors` / `storage_anchors_colocated` (`(AccountHash, CompactAnchorPrefix) -> latest overlay_idx`)
-/// - `collect_eff_acct_muts` & `lookup_account_fast` (`state_b3_bits[b3]`: exact 256-bit overlay mask)
-/// - `collect_eff_muts_no_wipe` & `lookup_storage_slot_fast` (`storage_owner_bits`,
+/// - Account lookups and state prefix merges (`state_b3_bits[b3]`, `state_b4_bits[b4]`: exact
+///   256-bit overlay masks at `D=3` and `D=4`)
+/// - Slot lookups and storage prefix merges (`storage_owner_bits`,
 ///   `storage_owner_nib0_bits`, `storage_owner_nib01_bits`, `storage_owner_nib012_bits`:
 ///   exact 256-bit overlay masks at `D=0..=3`)
 /// - Wipe/delete barriers (`wiped_owners`: latest overlay index where an owner was wiped or deleted).
 #[derive(Clone, Debug)]
 pub struct OverlayTipIndex {
     pub(crate) state_b3_bits: Box<[[u64; 4]; 4096]>,
+    /// 2 MiB. Only the background refresh and the checkpoint worker build or clone it.
+    pub(crate) state_b4_bits: Box<[[u64; 4]; 65536]>,
     pub(crate) storage_owner_bits: HashMap<AccountHash, [u64; 4], FastBuildHasher>,
     pub(crate) storage_owner_nib0_bits: HashMap<(AccountHash, u8), [u64; 4], FastBuildHasher>,
     pub(crate) storage_owner_nib01_bits: HashMap<(AccountHash, u8), [u64; 4], FastBuildHasher>,
@@ -699,6 +729,10 @@ impl Default for OverlayTipIndex {
                 .into_boxed_slice()
                 .try_into()
                 .expect("4096 state b3 buckets"),
+            state_b4_bits: vec![[0u64; 4]; 65536]
+                .into_boxed_slice()
+                .try_into()
+                .expect("65536 state b4 buckets"),
             storage_owner_bits: HashMap::with_hasher(FastBuildHasher),
             storage_owner_nib0_bits: HashMap::with_hasher(FastBuildHasher),
             storage_owner_nib01_bits: HashMap::with_hasher(FastBuildHasher),
@@ -724,6 +758,12 @@ pub(crate) fn account_b3_index(a: AccountHash) -> usize {
     ((b[0] as usize) << 4) | ((b[1] as usize) >> 4)
 }
 
+#[inline]
+pub(crate) fn account_b4_index(a: AccountHash) -> usize {
+    let b = a.0.as_bytes();
+    ((b[0] as usize) << 8) | (b[1] as usize)
+}
+
 impl OverlayTipIndex {
     /// Fold a single overlay at exact ring position `idx < TIP_INDEX_MAX_OVERLAYS` into this index.
     pub fn add_overlay(&mut self, idx: usize, overlay: &CommitOverlay) {
@@ -737,6 +777,7 @@ impl OverlayTipIndex {
         for (&acct, row_opt) in &overlay.accounts {
             let b3 = account_b3_index(acct);
             self.state_b3_bits[b3][word] |= bit;
+            self.state_b4_bits[account_b4_index(acct)][word] |= bit;
             if row_opt.is_none() {
                 self.wiped_owners.insert(acct, idx_u16);
             }
@@ -845,6 +886,11 @@ impl OverlayTipIndex {
     #[inline]
     pub fn state_b3_mask(&self, b3: usize) -> [u64; 4] {
         self.state_b3_bits[b3]
+    }
+
+    #[inline]
+    pub fn state_b4_mask(&self, b4: usize) -> [u64; 4] {
+        self.state_b4_bits[b4]
     }
 
     #[inline]
@@ -1388,9 +1434,13 @@ pub struct Published {
     pub rollback_floor: usize,
     /// L1-resident cumulative Bloom filter covering `overlays[..tip]` (~1.5 ns negative check!).
     pub bloom: Option<Arc<OverlayBloom>>,
-    /// Wide cumulative flat-state Bloom covering `overlays[..tip]` (`160 KiB` per retained
-    /// publication or private branch) preventing saturation across 16–255 overlays.
+    /// Wide cumulative flat-state Bloom covering `overlays[..wide_flat_bloom_len]` (`160 KiB` per
+    /// retained publication) preventing saturation across 16–255 overlays.
     pub wide_flat_bloom: Option<Arc<WideFlatOverlayBloom>>,
+    /// Overlay prefix covered by `wide_flat_bloom`, or `0` without one. Canonical publications
+    /// cover `tip`. Private branches share the Bloom of their canonical prefix, so readers must
+    /// resolve `overlays[wide_flat_bloom_len..tip]` before trusting a negative.
+    pub wide_flat_bloom_len: usize,
     /// O(1) cumulative overlay tip index covering `overlays[..tip_index_base_len]` (rebuilt
     /// incrementally outside `pub_lock` every [`TIP_INDEX_STRIDE`] blocks and on checkpoint rebase).
     pub tip_index: Option<Arc<OverlayTipIndex>>,
@@ -1443,11 +1493,42 @@ impl Published {
 
     #[inline]
     pub fn active_overlay_bytes(&self) -> usize {
-        self.overlays[..self.tip]
-            .iter()
-            .map(|o| o.approx_bytes)
-            .sum()
+        sum_overlay_bytes(self.active_overlays().iter().map(|o| o.approx_bytes))
     }
+
+    /// [`Self::active_overlay_bytes`] once an overlay of `added` bytes joins: what commit
+    /// admission checks against the budget.
+    #[inline]
+    pub(crate) fn projected_overlay_bytes(&self, added: usize) -> usize {
+        self.active_overlay_bytes().saturating_add(added)
+    }
+}
+
+/// Sum of byte sizes. Saturates, so [`exceeds_budget`] can tell a sum that does not fit from a
+/// small one.
+#[inline]
+fn sum_overlay_bytes(sizes: impl Iterator<Item = usize>) -> usize {
+    sizes.fold(0, usize::saturating_add)
+}
+
+/// Whether overlays of `projected` bytes together are too many for `budget`, where `0` means
+/// unlimited. A saturated sum exceeds every budget, `usize::MAX` included.
+#[inline]
+pub(crate) fn exceeds_budget(projected: usize, budget: usize) -> bool {
+    budget > 0 && (projected > budget || projected == usize::MAX)
+}
+
+/// Sealed prefix length once the ring grows to `new_tip`: overlays beyond `max_window` are
+/// sealed for checkpointing.
+#[inline]
+fn floor_after_append(floor: usize, new_tip: usize, max_window: usize) -> usize {
+    floor.min(new_tip).max(new_tip.saturating_sub(max_window))
+}
+
+/// `(tip, rollback_floor)` once the oldest `sealed` overlays are durable and leave the ring.
+#[inline]
+fn window_after_checkpoint(tip: usize, floor: usize, sealed: usize) -> (usize, usize) {
+    (tip.saturating_sub(sealed), floor.saturating_sub(sealed))
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -1494,6 +1575,7 @@ impl ReorgRing {
             rollback_floor: 0,
             bloom: None,
             wide_flat_bloom: None,
+            wide_flat_bloom_len: 0,
             tip_index: None,
             tip_index_base_len: 0,
             tip_tail_bloom: None,
@@ -1575,8 +1657,8 @@ impl ReorgRing {
         precomputed_wide: Option<(u64, Arc<WideFlatOverlayBloom>)>,
     ) -> Result<(BlockId, Option<H256>), RingError> {
         let cur = self.published.load_full();
-        let projected_bytes = cur.active_overlay_bytes() + overlay.approx_bytes;
-        if self.overlay_budget_bytes > 0 && projected_bytes > self.overlay_budget_bytes {
+        let projected_bytes = cur.projected_overlay_bytes(overlay.approx_bytes);
+        if exceeds_budget(projected_bytes, self.overlay_budget_bytes) {
             return Err(RingError::OverlayBudgetExceeded {
                 used: projected_bytes,
                 budget: self.overlay_budget_bytes,
@@ -1626,15 +1708,16 @@ impl ReorgRing {
         let mut new_floor = cur.rollback_floor.min(new_tip);
         let mut overflow_seal_hash = None;
         if new_tip > self.max_window {
-            let need_seal = new_tip - self.max_window;
+            let need_seal = floor_after_append(new_floor, new_tip, self.max_window);
             if need_seal > new_floor {
                 let unsealed_eligible = need_seal - new_floor;
                 let mut should_seal = unsealed_eligible >= self.checkpoint_batch_blocks;
                 if !should_seal && self.checkpoint_max_dirty_bytes > 0 {
-                    let unsealed_eligible_bytes: usize = next_vec[new_floor..need_seal]
-                        .iter()
-                        .map(|o| o.approx_bytes)
-                        .sum();
+                    let unsealed_eligible_bytes = sum_overlay_bytes(
+                        next_vec[new_floor..need_seal]
+                            .iter()
+                            .map(|o| o.approx_bytes),
+                    );
                     should_seal = unsealed_eligible_bytes >= self.checkpoint_max_dirty_bytes;
                 }
                 if !should_seal && self.overlay_budget_bytes > 0 {
@@ -1677,6 +1760,7 @@ impl ReorgRing {
             rollback_floor: new_floor,
             bloom: Some(Arc::new(next_bloom)),
             wide_flat_bloom: Some(next_wide_bloom),
+            wide_flat_bloom_len: new_tip,
             tip_index: next_tip_index,
             tip_index_base_len: next_tip_base_len,
             tip_tail_bloom: next_tip_tail_bloom,
@@ -1716,6 +1800,7 @@ impl ReorgRing {
             rollback_floor: cur.rollback_floor,
             bloom: cur.bloom.clone(),
             wide_flat_bloom: cur.wide_flat_bloom.clone(),
+            wide_flat_bloom_len: cur.wide_flat_bloom_len,
             tip_index: Some(next_tip),
             tip_index_base_len: target_len,
             tip_tail_bloom: tail_bloom,
@@ -1756,6 +1841,7 @@ impl ReorgRing {
             tip: new_tip,
             rollback_floor: cur.rollback_floor,
             bloom: OverlayBloom::from_overlays(&cur.overlays[..new_tip]),
+            wide_flat_bloom_len: wide_flat_bloom.as_ref().map_or(0, |_| new_tip),
             wide_flat_bloom,
             tip_index,
             tip_index_base_len,
@@ -1813,6 +1899,7 @@ impl ReorgRing {
                 rollback_floor: new_floor,
                 bloom: cur.bloom.clone(),
                 wide_flat_bloom: cur.wide_flat_bloom.clone(),
+                wide_flat_bloom_len: cur.wide_flat_bloom_len,
                 tip_index: cur.tip_index.clone(),
                 tip_index_base_len: cur.tip_index_base_len,
                 tip_tail_bloom: cur.tip_tail_bloom.clone(),
@@ -1863,8 +1950,8 @@ impl ReorgRing {
         debug_assert!(sealed_count <= cur.rollback_floor);
         debug_assert!(sealed_count <= cur.tip);
 
-        let remaining_tip = cur.tip.saturating_sub(sealed_count);
-        let remaining_floor = cur.rollback_floor.saturating_sub(sealed_count);
+        let (remaining_tip, remaining_floor) =
+            window_after_checkpoint(cur.tip, cur.rollback_floor, sealed_count);
         let remaining_overlays: Vec<Arc<CommitOverlay>> =
             cur.overlays[sealed_count..cur.tip].to_vec();
         let next_disk_incarnation = if sealed_count > 0 {
@@ -1924,6 +2011,7 @@ impl ReorgRing {
         let next = Published {
             disk: new_disk,
             bloom: OverlayBloom::from_overlays(&remaining_overlays),
+            wide_flat_bloom_len: wide_flat_bloom.as_ref().map_or(0, |_| remaining_tip),
             wide_flat_bloom,
             tip_index,
             tip_index_base_len,
@@ -1955,6 +2043,7 @@ impl ReorgRing {
             rollback_floor: cur.rollback_floor,
             bloom: cur.bloom.clone(),
             wide_flat_bloom: cur.wide_flat_bloom.clone(),
+            wide_flat_bloom_len: cur.wide_flat_bloom_len,
             tip_index: cur.tip_index.clone(),
             tip_index_base_len: cur.tip_index_base_len,
             tip_tail_bloom: cur.tip_tail_bloom.clone(),
@@ -1975,6 +2064,7 @@ impl ReorgRing {
             rollback_floor: cur.rollback_floor,
             bloom: cur.bloom.clone(),
             wide_flat_bloom: cur.wide_flat_bloom.clone(),
+            wide_flat_bloom_len: cur.wide_flat_bloom_len,
             tip_index: cur.tip_index.clone(),
             tip_index_base_len: cur.tip_index_base_len,
             tip_tail_bloom: cur.tip_tail_bloom.clone(),
@@ -2603,6 +2693,68 @@ pub fn fold_overlays_for_checkpoint_v6(overlays: &[Arc<CommitOverlay>]) -> DualC
     )
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves the overlay byte sum is exact until it no longer fits and then stays at the
+    /// maximum, and that overlays are only admitted when their exact sum fits the budget, also
+    /// for a budget of `usize::MAX`.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_overlay_byte_sums_never_wrap() {
+        let sizes: [usize; 4] = kani::any();
+        let added: usize = kani::any();
+        let projected = sum_overlay_bytes(sizes.into_iter()).saturating_add(added);
+        let exact = sizes.iter().map(|&s| s as u128).sum::<u128>() + added as u128;
+        assert_eq!(projected as u128, exact.min(usize::MAX as u128));
+
+        let budget: usize = kani::any();
+        if budget > 0 && !exceeds_budget(projected, budget) {
+            assert!(exact <= budget as u128);
+        }
+        assert!(!exceeds_budget(projected, 0));
+    }
+
+    /// Proves the sealed prefix stays inside the ring over any three appends, rollbacks and
+    /// checkpoints, with no arithmetic overflow or underflow, and that only a checkpoint
+    /// shrinks it.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_ring_window_keeps_floor_within_tip() {
+        let max_window: usize = kani::any();
+        let mut tip: usize = kani::any();
+        let mut floor: usize = kani::any();
+        kani::assume(tip <= usize::MAX - 3 && floor <= tip);
+        for _ in 0..3 {
+            let (old_tip, old_floor) = (tip, floor);
+            match kani::any::<u8>() % 3 {
+                0 => {
+                    tip += 1;
+                    floor = floor_after_append(floor, tip, max_window);
+                    assert!(floor >= old_floor);
+                    assert!(tip - floor <= max_window);
+                }
+                1 => {
+                    // The guard of `ReorgRing::rollback`.
+                    let depth: usize = kani::any();
+                    kani::assume(depth <= tip.saturating_sub(floor));
+                    tip -= depth;
+                    assert!(floor == old_floor);
+                }
+                _ => {
+                    // Only sealed overlays are checkpointed.
+                    let sealed: usize = kani::any();
+                    kani::assume(sealed <= floor);
+                    (tip, floor) = window_after_checkpoint(tip, floor, sealed);
+                    assert!(old_tip - tip == sealed && old_floor - floor == sealed);
+                }
+            }
+            assert!(floor <= tip);
+        }
+    }
+}
+
 #[cfg(test)]
 mod prefix_index_tests {
     use super::*;
@@ -2756,6 +2908,61 @@ mod prefix_index_tests {
             ov.estimate_bytes_with_precomputed(state_b, stor_b),
             ov.estimate_bytes()
         );
+    }
+
+    #[test]
+    fn overlay_byte_sums_saturate_instead_of_wrapping_under_the_budget() {
+        assert_eq!(sum_overlay_bytes([].into_iter()), 0);
+        assert_eq!(
+            sum_overlay_bytes([usize::MAX, 1, 7].into_iter()),
+            usize::MAX
+        );
+
+        let ring = ReorgRing::new(
+            Arc::new(DiskVersion {
+                generation: 0,
+                block: BlockId::default(),
+                physical_root: crate::page::PageRef::NULL,
+                merkle_root: crate::page::PageRef::NULL,
+                free_list_head: crate::page::PageRef::NULL,
+                next_id: 2,
+            }),
+            8,
+            1_000,
+        );
+        let sized = |approx_bytes| {
+            Arc::new(CommitOverlay {
+                approx_bytes,
+                ..empty_overlay()
+            })
+        };
+        ring.append_overlay(sized(600), None).unwrap();
+        // 600 + this wraps to 599, which would fit.
+        assert_eq!(
+            ring.append_overlay(sized(usize::MAX), None).unwrap_err(),
+            RingError::OverlayBudgetExceeded {
+                used: usize::MAX,
+                budget: 1_000,
+            }
+        );
+        assert_eq!(ring.load().active_overlay_bytes(), 600);
+        ring.append_overlay(sized(400), None).unwrap();
+        assert_eq!(ring.load().active_overlay_bytes(), 1_000);
+
+        // The largest budget still refuses a sum that does not fit, and no budget refuses none.
+        assert!(exceeds_budget(usize::MAX, usize::MAX));
+        assert!(!exceeds_budget(usize::MAX - 1, usize::MAX));
+        assert!(!exceeds_budget(usize::MAX, 0));
+        assert!(exceeds_budget(11, 10) && !exceeds_budget(10, 10));
+    }
+
+    #[test]
+    fn ring_window_keeps_the_sealed_prefix_inside_the_tip() {
+        assert_eq!(floor_after_append(0, 1, 3), 0);
+        assert_eq!(floor_after_append(0, 4, 3), 1);
+        assert_eq!(floor_after_append(2, 4, 3), 2);
+        assert_eq!(window_after_checkpoint(5, 3, 2), (3, 1));
+        assert_eq!(window_after_checkpoint(5, 3, 5), (0, 0));
     }
 
     #[test]

@@ -11,7 +11,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  TLA2TOOLS_SHA256: b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
+  TLA2TOOLS_SHA256: 9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1
 
 jobs:
   checkpoint-proof:
@@ -72,7 +72,7 @@ jobs:
           assert_min_passed "s0_codeslab_completeness" 2 cargo test --locked --manifest-path soundness/Cargo.toml --release --test codeslab_completeness
           assert_min_passed "s0_el_reorg_glue" 3 cargo test --locked --manifest-path soundness/Cargo.toml --release --test el_reorg_glue_contract
           assert_min_passed "soundness_fortress" 4 cargo test --release --test soundness_fortress
-          assert_min_passed "s9_loom_concurrency" 16 cargo test --release --test loom_concurrency
+          assert_min_passed "s9_loom_concurrency" 23 cargo test --release --test loom_concurrency
           ./soundness/planted/run_planted_kills.sh --rust-only
 
       - uses: actions/setup-java@v4
@@ -127,7 +127,7 @@ jobs:
               CompactionAndTailTruncate)     echo "1301 349" ;;
               FormatV4DualTreeCommit)        echo "48641 8968" ;;
               StorageFilterAndWipeCoherence) echo "318833 93752" ;;
-              CodeSlabCrashRecovery)         echo "1973 306" ;;
+              CodeSlabCrashRecovery)         echo "24622 1667" ;;
               LeafDirAndHotBucketCoherence)  echo "2620226 376546" ;;
               BlockJournalCrashAndReorg)     echo "32179 8461" ;;
               M58BaseDeltaReorg)             echo "8138326 1576341" ;;
@@ -167,8 +167,8 @@ jobs:
             TOTAL_DIST=$((TOTAL_DIST + got_dist))
           done
           test "$CFG_COUNT" -eq 11
-          test "$TOTAL_GEN" -eq 23306731
-          test "$TOTAL_DIST" -eq 4503989
+          test "$TOTAL_GEN" -eq 23329380
+          test "$TOTAL_DIST" -eq 4505350
       - name: Run Real Java TLC Planted-Bug Mutation Kills (Clean Baselines + 5A–5N)
         run: |
           TLA2TOOLS_JAR=/tmp/tla2tools.jar ./soundness/planted/run_planted_kills.sh --tlc-only

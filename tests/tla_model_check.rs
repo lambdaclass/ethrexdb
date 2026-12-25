@@ -1502,12 +1502,58 @@ struct CodeSlabState {
     cidx_bound_count: u8,
     tmp_cidx_count: i8, // -1 = none
     synced_watermark: u8,
+    dirty: bool,
+    synced_since_open: bool,
+    tainted: bool,
     crashed: bool,
+    taint_marked: bool,
+    pages_lost: bool,
+    open_refused: bool,
 }
 
+/// A bug planted in the transition relation, to show that the invariants catch it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodeSlabBug {
+    None,
+    /// An append leaves the writer looking clean.
+    AppendKeepsClean,
+    /// A failed append is rolled back without marking the writer dirty or syncing the cut.
+    RollbackKeepsClean,
+    /// The first clean sync after open acknowledges data it never synced.
+    CleanSkipWithoutFirstSync,
+    /// A sync that is about to save the index does not sync the data.
+    SaveWithoutDataSync,
+    /// The writer counts as clean once `.cidx.tmp` is written, before the rename.
+    CleanBeforeRename,
+    /// A failed index save clears the dirty flag.
+    FailedSaveClears,
+    /// A tainted writer keeps syncing and saving.
+    TaintIgnored,
+    /// A failed data sync taints the open slab but leaves no record for the next open.
+    SyncFailureUnrecorded,
+    /// So does a failed cut of an append.
+    FailedCutUnrecorded,
+    /// The data sync of a recovery scan fails and leaves no record.
+    OpenSyncFailureUnrecorded,
+    /// An open recovers from the page cache although a writeback failure is on record.
+    OpensDespiteRecord,
+    /// The failure is acknowledged while the cached pages are still there.
+    AcknowledgedTooEarly,
+    /// An open rebuilds `.cidx` over fewer records than it covered.
+    OpensBelowWatermark,
+    /// An open is refused although nothing is wrong.
+    RefusesWithoutCause,
+}
+
+/// Every reachable state with its successors.
+type CodeSlabEdges = Vec<(CodeSlabState, Vec<CodeSlabState>)>;
+
 impl CodeSlabState {
-    fn init() -> Self {
-        Self {
+    const MAX_CODES: u8 = 4;
+
+    /// A new slab, and the files of a build that could save `.cidx` before syncing the data.
+    fn initial_states() -> Vec<Self> {
+        let fresh = Self {
             durable_count: 0,
             pending_count: 0,
             torn_tail: false,
@@ -1515,131 +1561,388 @@ impl CodeSlabState {
             cidx_bound_count: 0,
             tmp_cidx_count: -1,
             synced_watermark: 0,
+            dirty: false,
+            synced_since_open: true,
+            tainted: false,
             crashed: false,
+            taint_marked: false,
+            pages_lost: false,
+            open_refused: false,
+        };
+        let mut out = vec![fresh];
+        for durable_count in 0..=Self::MAX_CODES {
+            for pending_count in 0..=Self::MAX_CODES - durable_count {
+                out.push(Self {
+                    durable_count,
+                    pending_count,
+                    cidx_bound_count: durable_count + pending_count,
+                    synced_since_open: false,
+                    crashed: true,
+                    ..fresh
+                });
+            }
         }
+        out
     }
 
-    fn check_invariants(&self) {
-        const MAX_CODES: u8 = 4;
-        // 1. SyncedCodesNeverLost
-        assert!(
-            self.durable_count >= self.synced_watermark,
-            "CodeSlab SyncedCodesNeverLost violated: {self:?}"
-        );
-        // 2. CidxBindingSoundness
-        if self.cidx_valid
-            && !self.torn_tail
-            && self.cidx_bound_count == self.durable_count + self.pending_count
+    fn total(&self) -> u8 {
+        self.durable_count + self.pending_count
+    }
+
+    fn cidx_current(&self) -> bool {
+        self.cidx_valid && self.cidx_bound_count == self.total()
+    }
+
+    fn watermark_ahead(&self) -> bool {
+        self.cidx_valid && self.cidx_bound_count > self.total()
+    }
+
+    fn violated_invariant(&self) -> Option<&'static str> {
+        if self.durable_count < self.synced_watermark {
+            return Some("SyncedCodesNeverLost");
+        }
+        if self.pages_lost && !(self.taint_marked && (self.crashed || self.tainted)) {
+            return Some("LostPagesStayClosed");
+        }
+        if self.open_refused
+            && !(self.crashed
+                && (self.taint_marked
+                    || (self.cidx_valid && self.cidx_bound_count > self.durable_count)))
         {
-            assert!(
-                self.cidx_bound_count >= self.synced_watermark
-                    && self.cidx_bound_count <= MAX_CODES,
-                "CodeSlab CidxBindingSoundness violated: {self:?}"
-            );
+            return Some("RefusalIsExplained");
         }
-        // 3. RecoveryPrefixLinearizable
-        if !self.crashed {
-            assert!(!self.torn_tail, "uncrashed state has torn tail: {self:?}");
-            assert!(self.durable_count >= self.synced_watermark);
+        if self.cidx_current()
+            && !self.torn_tail
+            && (self.cidx_bound_count < self.synced_watermark
+                || self.cidx_bound_count > Self::MAX_CODES)
+        {
+            return Some("CidxBindingSoundness");
         }
+        if !self.crashed && (self.torn_tail || self.durable_count < self.synced_watermark) {
+            return Some("RecoveryPrefixLinearizable");
+        }
+        if !self.crashed
+            && !self.tainted
+            && !self.dirty
+            && (self.cidx_bound_count != self.total()
+                || (self.synced_since_open && self.pending_count != 0))
+        {
+            return Some("CleanSkipOnlyWhenSyncedAndClean");
+        }
+        if self.tainted
+            && (self.tmp_cidx_count != -1
+                || (self.synced_since_open && self.cidx_bound_count > self.durable_count))
+        {
+            return Some("TaintedNeverPublishesCidx");
+        }
+        None
     }
 
-    fn successors(&self) -> Vec<Self> {
-        const MAX_CODES: u8 = 4;
+    /// The action property, checked on every edge.
+    fn violated_property(&self, next: &Self) -> Option<&'static str> {
+        (self.crashed && !next.crashed && self.watermark_ahead())
+            .then_some("OpenNeverBelowWatermark")
+    }
+
+    /// A failed data sync or cut: this slab stops writing and the failure goes on record.
+    fn fail_writeback(&mut self, recorded: bool) {
+        self.taint_marked |= recorded;
+        self.pages_lost = self.pending_count > 0;
+    }
+
+    fn successors(&self, bug: CodeSlabBug) -> Vec<Self> {
         let mut out = Vec::new();
         if self.crashed {
-            let mut n = *self;
-            if self.cidx_valid && !self.torn_tail && self.cidx_bound_count == self.durable_count {
-                n.crashed = false;
-            } else {
-                n.torn_tail = false;
-                n.cidx_valid = true;
-                n.cidx_bound_count = self.durable_count;
-                n.crashed = false;
-            }
-            out.push(n);
-            return out;
+            self.closed_successors(bug, &mut out);
+        } else {
+            self.open_successors(bug, &mut out);
         }
-
-        // AppendCode
-        if self.durable_count + self.pending_count < MAX_CODES {
-            let mut n = *self;
-            n.pending_count += 1;
-            out.push(n);
-        }
-        // SyncData
-        if self.pending_count > 0 {
-            let mut n = *self;
-            n.durable_count += n.pending_count;
-            n.pending_count = 0;
-            out.push(n);
-        }
-        // WriteAndSyncTmpCidx
-        if self.pending_count == 0 {
-            let mut n = *self;
-            n.tmp_cidx_count = self.durable_count as i8;
-            out.push(n);
-        }
-        // AtomicRenameCidx
-        if self.tmp_cidx_count >= 0 {
-            let mut n = *self;
-            let c = self.tmp_cidx_count as u8;
-            n.cidx_valid = true;
-            n.cidx_bound_count = c;
-            n.tmp_cidx_count = -1;
-            n.synced_watermark = self.synced_watermark.max(c);
-            out.push(n);
-        }
-        // Crash with arbitrary persisted pending subset, torn tail, and `.cidx` corruption!
+        // PowerCut with arbitrary persisted pending subset, torn tail, `.cidx` corruption, and a
+        // lost `.taint` file!
         for kp in 0..=self.pending_count {
             for inject_tear in [false, true] {
                 for corrupt_cidx in [false, true] {
-                    let mut n = *self;
-                    n.durable_count += kp;
-                    n.pending_count = 0;
-                    n.torn_tail = inject_tear
-                        && (kp < self.pending_count || self.durable_count + kp < MAX_CODES);
-                    if corrupt_cidx {
-                        n.cidx_valid = false;
+                    for lose_mark in [false, true]
+                        .into_iter()
+                        .take(1 + usize::from(self.taint_marked))
+                    {
+                        let durable_count = self.durable_count + kp;
+                        out.push(Self {
+                            durable_count,
+                            pending_count: 0,
+                            torn_tail: inject_tear
+                                && (kp < self.pending_count || durable_count < Self::MAX_CODES),
+                            cidx_valid: self.cidx_valid && !corrupt_cidx,
+                            tmp_cidx_count: -1,
+                            dirty: false,
+                            synced_since_open: false,
+                            tainted: false,
+                            crashed: true,
+                            taint_marked: self.taint_marked && !lose_mark,
+                            pages_lost: false,
+                            open_refused: false,
+                            ..*self
+                        });
                     }
-                    n.tmp_cidx_count = -1;
-                    n.crashed = true;
-                    out.push(n);
                 }
             }
         }
         out
     }
+
+    /// `open_or_create` and `acknowledge_writeback_recovery`.
+    fn closed_successors(&self, bug: CodeSlabBug, out: &mut Vec<Self>) {
+        let marked = self.taint_marked && bug != CodeSlabBug::OpensDespiteRecord;
+        let below = self.watermark_ahead() && bug != CodeSlabBug::OpensBelowWatermark;
+        let loads = self.cidx_current() && !self.torn_tail;
+        if !marked && !below {
+            // Recover
+            let mut n = *self;
+            n.crashed = false;
+            n.open_refused = false;
+            if !loads {
+                n.durable_count = self.total();
+                n.pending_count = 0;
+                n.torn_tail = false;
+                n.cidx_valid = true;
+                n.cidx_bound_count = self.total();
+                n.synced_since_open = true;
+                if self.pages_lost {
+                    // Only with a bug planted: the sync succeeds without writing these records.
+                    n.durable_count = self.durable_count;
+                    n.pending_count = self.pending_count;
+                }
+            }
+            out.push(n);
+            // RecoverSyncFails
+            if !loads {
+                let mut n = *self;
+                n.fail_writeback(bug != CodeSlabBug::OpenSyncFailureUnrecorded);
+                out.push(n);
+            }
+        }
+        // RefuseOpen
+        if marked || below || bug == CodeSlabBug::RefusesWithoutCause {
+            let mut n = *self;
+            n.open_refused = true;
+            out.push(n);
+        }
+        // AcknowledgeRecovery
+        if self.taint_marked && (!self.pages_lost || bug == CodeSlabBug::AcknowledgedTooEarly) {
+            let mut n = *self;
+            n.taint_marked = false;
+            n.open_refused = false;
+            out.push(n);
+        }
+    }
+
+    fn open_successors(&self, bug: CodeSlabBug, out: &mut Vec<Self>) {
+        let refused = self.tainted && bug != CodeSlabBug::TaintIgnored;
+        let writable = !refused && self.tmp_cidx_count == -1;
+        if writable && self.total() < Self::MAX_CODES {
+            // AppendCode
+            let mut n = *self;
+            n.pending_count += 1;
+            n.dirty = self.dirty || bug != CodeSlabBug::AppendKeepsClean;
+            out.push(n);
+            // FailedAppendRollback
+            let mut n = *self;
+            if bug == CodeSlabBug::RollbackKeepsClean {
+                n.pending_count += 1;
+            } else {
+                n.durable_count = self.total();
+                n.pending_count = 0;
+                n.dirty = true;
+            }
+            out.push(n);
+            // FailedAppendTaint
+            let mut n = *self;
+            n.dirty = true;
+            n.tainted = true;
+            n.fail_writeback(bug != CodeSlabBug::FailedCutUnrecorded);
+            out.push(n);
+        }
+        // SyncAndSaveClean
+        if writable && !self.dirty && self.cidx_current() {
+            let mut n = *self;
+            if !self.synced_since_open && bug != CodeSlabBug::CleanSkipWithoutFirstSync {
+                n.durable_count = self.total();
+                n.pending_count = 0;
+            }
+            n.synced_since_open = true;
+            n.synced_watermark = self.synced_watermark.max(self.total());
+            out.push(n);
+        }
+        // SyncData
+        if writable && (self.dirty || !self.cidx_current()) {
+            let mut n = *self;
+            if bug != CodeSlabBug::SaveWithoutDataSync {
+                n.durable_count = self.total();
+                n.pending_count = 0;
+            }
+            n.dirty = true;
+            n.synced_since_open = true;
+            out.push(n);
+        }
+        // SyncDataFails
+        if writable && (self.dirty || !self.cidx_current() || !self.synced_since_open) {
+            let mut n = *self;
+            n.tainted = true;
+            n.fail_writeback(bug != CodeSlabBug::SyncFailureUnrecorded);
+            out.push(n);
+        }
+        // WriteAndSyncTmpCidx
+        let data_synced = self.pending_count == 0 || bug == CodeSlabBug::SaveWithoutDataSync;
+        if writable && self.dirty && self.synced_since_open && data_synced {
+            let mut n = *self;
+            n.tmp_cidx_count = self.total() as i8;
+            n.dirty = bug != CodeSlabBug::CleanBeforeRename;
+            out.push(n);
+        }
+        if self.tmp_cidx_count >= 0 {
+            let staged = self.tmp_cidx_count as u8;
+            // AtomicRenameCidx
+            let mut n = *self;
+            n.cidx_valid = true;
+            n.cidx_bound_count = staged;
+            n.tmp_cidx_count = -1;
+            n.synced_watermark = self.synced_watermark.max(staged);
+            n.dirty = false;
+            out.push(n);
+            // IndexSaveFails
+            for renamed in [false, true] {
+                let mut n = *self;
+                if renamed {
+                    n.cidx_valid = true;
+                    n.cidx_bound_count = staged;
+                }
+                n.tmp_cidx_count = -1;
+                n.dirty = self.dirty && bug != CodeSlabBug::FailedSaveClears;
+                out.push(n);
+            }
+        }
+        // DamageCidx
+        if self.cidx_valid {
+            let mut n = *self;
+            n.cidx_valid = false;
+            out.push(n);
+        }
+        // ProcessRestart, or ProcessRestartAfterTaint with and without leftover bytes.
+        for leftover in [false, true]
+            .into_iter()
+            .take(1 + usize::from(self.tainted))
+        {
+            let mut n = *self;
+            n.tmp_cidx_count = -1;
+            n.dirty = false;
+            n.synced_since_open = false;
+            n.tainted = false;
+            n.crashed = true;
+            if self.tainted {
+                n.torn_tail = leftover && self.total() < Self::MAX_CODES;
+            }
+            out.push(n);
+        }
+    }
+
+    /// Every edge reachable with `bug` planted, or the first violated invariant or property.
+    fn explore(bug: CodeSlabBug) -> Result<CodeSlabEdges, (&'static str, Self)> {
+        let mut visited: HashSet<Self> = HashSet::new();
+        let mut queue: VecDeque<Self> = VecDeque::new();
+        for init in Self::initial_states() {
+            assert!(visited.insert(init), "duplicate initial state {init:?}");
+            queue.push_back(init);
+        }
+        let mut edges = Vec::new();
+        while let Some(st) = queue.pop_front() {
+            if let Some(invariant) = st.violated_invariant() {
+                return Err((invariant, st));
+            }
+            let nexts = st.successors(bug);
+            assert!(!nexts.is_empty(), "deadlock in CodeSlabState: {st:?}");
+            for &nxt in &nexts {
+                if let Some(property) = st.violated_property(&nxt) {
+                    return Err((property, st));
+                }
+                if visited.insert(nxt) {
+                    queue.push_back(nxt);
+                }
+            }
+            edges.push((st, nexts));
+        }
+        Ok(edges)
+    }
 }
 
 #[test]
 fn tla_exhaustive_bfs_code_slab_crash_recovery() {
-    let init = CodeSlabState::init();
-    let mut visited: HashSet<CodeSlabState> = HashSet::new();
-    let mut queue: VecDeque<CodeSlabState> = VecDeque::new();
-    let mut edges: Vec<(CodeSlabState, Vec<CodeSlabState>)> = Vec::new();
-    visited.insert(init);
-    queue.push_back(init);
-
-    let mut torn_recoveries = 0usize;
-    while let Some(st) = queue.pop_front() {
-        st.check_invariants();
-        if st.crashed && st.torn_tail {
-            torn_recoveries += 1;
-        }
-        let nexts = st.successors();
-        assert!(!nexts.is_empty(), "deadlock in CodeSlabState: {st:?}");
-        for &nxt in &nexts {
-            if visited.insert(nxt) {
-                queue.push_back(nxt);
-            }
-        }
-        edges.push((st, nexts));
-    }
-
+    let edges = CodeSlabState::explore(CodeSlabBug::None)
+        .unwrap_or_else(|(violated, st)| panic!("CodeSlab {violated} violated: {st:?}"));
     assert_always_eventually_good(&edges, |s| !s.crashed, "CodeSlabCrashRecovery");
-    assert!(visited.len() >= 100, "explored {} states", visited.len());
-    assert!(torn_recoveries >= 20);
+
+    // Same bounds and transitions as the TLC run, so the counts match it exactly.
+    let generated: usize = CodeSlabState::initial_states().len()
+        + edges.iter().map(|(_, nexts)| nexts.len()).sum::<usize>();
+    assert_eq!((generated, edges.len()), (24_622, 1_667));
+
+    let count = |f: fn(&CodeSlabState) -> bool| edges.iter().filter(|(s, _)| f(s)).count();
+    assert!(count(|s| s.crashed && s.torn_tail) >= 20);
+    assert!(count(|s| s.tainted) >= 100);
+    assert!(count(|s| !s.crashed && !s.synced_since_open && s.pending_count > 0) >= 10);
+    // Both causes of a refusal are reached, each on its own.
+    assert!(count(|s| s.open_refused && s.taint_marked && !s.watermark_ahead()) >= 50);
+    assert!(count(|s| s.open_refused && !s.taint_marked && s.watermark_ahead()) >= 10);
+    // So is a restart that finds lost records still in the page cache.
+    assert!(count(|s| s.crashed && s.pages_lost) >= 50);
+    // It opens only after a power cut or an acknowledgement, never directly.
+    for (st, nexts) in &edges {
+        if st.pages_lost {
+            assert!(nexts.iter().all(|n| n.crashed || !st.crashed), "{st:?}");
+        }
+    }
+}
+
+#[test]
+fn code_slab_model_invariants_catch_planted_bugs() {
+    for (bug, expected) in [
+        (
+            CodeSlabBug::AppendKeepsClean,
+            "CleanSkipOnlyWhenSyncedAndClean",
+        ),
+        (
+            CodeSlabBug::RollbackKeepsClean,
+            "CleanSkipOnlyWhenSyncedAndClean",
+        ),
+        (
+            CodeSlabBug::CleanSkipWithoutFirstSync,
+            "SyncedCodesNeverLost",
+        ),
+        (CodeSlabBug::SaveWithoutDataSync, "SyncedCodesNeverLost"),
+        (
+            CodeSlabBug::CleanBeforeRename,
+            "CleanSkipOnlyWhenSyncedAndClean",
+        ),
+        (
+            CodeSlabBug::FailedSaveClears,
+            "CleanSkipOnlyWhenSyncedAndClean",
+        ),
+        (CodeSlabBug::TaintIgnored, "TaintedNeverPublishesCidx"),
+        (CodeSlabBug::SyncFailureUnrecorded, "LostPagesStayClosed"),
+        (CodeSlabBug::FailedCutUnrecorded, "LostPagesStayClosed"),
+        (
+            CodeSlabBug::OpenSyncFailureUnrecorded,
+            "LostPagesStayClosed",
+        ),
+        (CodeSlabBug::OpensDespiteRecord, "LostPagesStayClosed"),
+        (CodeSlabBug::AcknowledgedTooEarly, "LostPagesStayClosed"),
+        (CodeSlabBug::OpensBelowWatermark, "OpenNeverBelowWatermark"),
+        (CodeSlabBug::RefusesWithoutCause, "RefusalIsExplained"),
+    ] {
+        match CodeSlabState::explore(bug) {
+            Err((violated, _)) => assert_eq!(violated, expected, "{bug:?}"),
+            Ok(edges) => panic!("{bug:?} survived {} states", edges.len()),
+        }
+    }
 }
 
 // ============================================================================

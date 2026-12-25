@@ -485,6 +485,31 @@ impl EthrexStateView {
         self.snapshot.multi_get_storage_with_stats(keys)
     }
 
+    /// [`ReadSnapshot::get_accounts_batch`] for pre-hashed accounts.
+    #[inline]
+    pub fn get_accounts_batch(
+        &self,
+        accounts: &[AccountHash],
+    ) -> Result<Vec<Option<AccountState>>> {
+        self.snapshot.get_accounts_batch(accounts)
+    }
+
+    /// [`ReadSnapshot::get_storage_batch`] for pre-hashed `(account, slot)` pairs.
+    #[inline]
+    pub fn get_storage_batch(&self, keys: &[(AccountHash, SlotHash)]) -> Result<Vec<Option<U256>>> {
+        self.snapshot.get_storage_batch(keys)
+    }
+
+    /// [`ReadSnapshot::get_storage_for_account_batch`] for pre-hashed slots of one account.
+    #[inline]
+    pub fn get_storage_for_account_batch(
+        &self,
+        account: AccountHash,
+        slots: &[SlotHash],
+    ) -> Result<Vec<Option<U256>>> {
+        self.snapshot.get_storage_for_account_batch(account, slots)
+    }
+
     /// Mirrors `ethrex_storage::StateView::storage_values_batch(&[(hashed_address, storage_root, raw_slot)])`:
     /// short-circuits `storage_root == EMPTY_TRIE_HASH` without disk I/O and hashes each raw slot
     /// once before issuing a single batched traversal for all non-empty storage roots.
@@ -743,6 +768,15 @@ impl EthrexStateStore {
 
     /// Attach (or create) an optional content-addressed `ethrexdb.code` bytecode sidecar so
     /// `ethrex` can drop its cold RocksDB `CODE` CF without touching `ethrexdb.dat`.
+    ///
+    /// # Durability order
+    ///
+    /// Bytecode must be durable before a checkpoint persists state that refers to it.
+    /// [`Self::checkpoint_through`] and [`Self::shutdown`] flush the attached slab first. The
+    /// automatic checkpoints of [`Database`] ([`crate::Config::auto_checkpoint`]), and calls made
+    /// on [`Self::database`] directly, do not know about the slab. With those, call
+    /// [`Self::flush_code_slab`] after storing new bytecode and **before** committing the block
+    /// that refers to it. Otherwise a power cut can leave durable accounts without their code.
     pub fn attach_code_slab(&self, path: &Path, cache_bytes: usize) -> Result<CodeSlabStats> {
         let slab = Arc::new(CodeSlab::open_or_create(path, cache_bytes)?);
         let stats = slab.stats();
@@ -930,8 +964,16 @@ impl EthrexStateStore {
         let Some(journal) = self.block_journal.load_full() else {
             return Err(JournalError::NotAttached.into());
         };
-        let durable = self.db.durable_head().block;
+        if journal.is_read_only() {
+            return Err(JournalError::ReadOnly.into());
+        }
+        if journal.is_tainted() {
+            return Err(JournalError::Tainted.into());
+        }
+        // Load `durable_fallback_head()` BEFORE `durable_head()` so a concurrent async checkpoint
+        // advancing both slots can never yield `fallback > durable`.
         let fallback = self.db.durable_fallback_head();
+        let durable = self.db.durable_head().block;
         journal.verify_lineage(durable)?;
         if fallback.number < journal.base_block_number() {
             // Dual-slot fallback still points to a pre-journal root (e.g. journal attached to an
@@ -966,6 +1008,10 @@ impl EthrexStateStore {
 
     /// Append one immutable contract bytecode to the attached `ethrexdb.code` sidecar (verifies
     /// `keccak256(bytecode) == code_hash` and deduplicates in O(1)).
+    ///
+    /// The bytecode is not durable yet. With automatic checkpoints, call
+    /// [`Self::flush_code_slab`] before committing a block that refers to it (see
+    /// [`Self::attach_code_slab`]).
     pub fn put_code(&self, code_hash: H256, bytecode: &[u8]) -> Result<bool> {
         let guard = self.code_slab.load();
         let Some(slab) = guard.as_deref() else {
@@ -977,6 +1023,9 @@ impl EthrexStateStore {
     }
 
     /// Append a batch of immutable contract bytecodes to the attached `ethrexdb.code` sidecar.
+    ///
+    /// They are not durable yet. With automatic checkpoints, call [`Self::flush_code_slab`] before
+    /// committing a block that refers to them (see [`Self::attach_code_slab`]).
     pub fn put_codes_batch(&self, items: &[(H256, &[u8])]) -> Result<usize> {
         let guard = self.code_slab.load();
         let Some(slab) = guard.as_deref() else {
@@ -1367,23 +1416,38 @@ impl EthrexStateStore {
         self.db.leaf_directory_stats()
     }
 
+    /// Flush the attached [`CodeSlab`], then checkpoint through `block_hash` as
+    /// [`Database::checkpoint_through`] does, so that durable state never refers to bytecode that
+    /// was not synced. If the flush fails, nothing is checkpointed.
+    ///
+    /// Automatic checkpoints skip the flush: with them enabled, call [`Self::flush_code_slab`]
+    /// before committing a block that refers to new bytecode. The flush waits for a running
+    /// [`Self::bulk_load_codes`], whose source must not call this.
     #[inline]
     pub fn checkpoint_through(&self, block_hash: H256) -> Result<Durable> {
-        if self.block_journal.load().is_none() {
-            return self.db.checkpoint_through(block_hash);
-        }
-        // When an L2 BlockJournal is attached, serialize sealing with `commit_l2_*` under
-        // `l2_op_lock` so an in-flight commit can never be checkpointed into `ethrexdb.dat` before
-        // its payload is synced in the journal. Release `l2_op_lock` before CoW checkpoint I/O so
-        // subsequent L2 commits are not stalled during the flush.
-        let guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let sealed = self.db.seal_if_present(block_hash)?;
-        let _guard = if sealed {
-            drop(guard);
-            None
+        let _guard = if self.block_journal.load().is_some() {
+            // When an L2 BlockJournal is attached, fail closed if the journal is tainted and
+            // serialize sealing with `commit_l2_*` under `l2_op_lock` so an in-flight commit can
+            // never be checkpointed into `ethrexdb.dat` before its payload is synced in the
+            // journal. Release `l2_op_lock` before CoW checkpoint I/O if `seal_if_present` sealed
+            // the target so subsequent L2 commits are not stalled during the flush.
+            let guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(j) = self.block_journal.load().as_deref()
+                && !j.is_read_only()
+                && j.is_tainted()
+            {
+                return Err(JournalError::Tainted.into());
+            }
+            if self.db.seal_if_present(block_hash)? {
+                drop(guard);
+                None
+            } else {
+                Some(guard)
+            }
         } else {
-            Some(guard)
+            None
         };
+        self.flush_code_slab()?;
         self.db.checkpoint_through(block_hash)
     }
 
@@ -1450,22 +1514,31 @@ impl EthrexStateStore {
         self.db.wait_idle()
     }
 
+    /// Flush the attached [`CodeSlab`] and shut the database down as [`Database::shutdown`] does.
+    /// The database is shut down even if the flush fails, and its error is returned before the
+    /// one of the flush.
     #[inline]
     pub fn shutdown(&self) -> Result<()> {
-        let _ = self.flush_code_slab();
-        if self.block_journal.load().is_none() {
-            return self.db.shutdown();
-        }
-        // Hold `l2_op_lock` across `db.shutdown()` and final journal prune/sync (strict lock order
-        // `l2_op_lock -> pub_lock -> coord_lock`) so no in-flight `commit_l2_*` can race shutdown.
+        // Hold `l2_op_lock` across CodeSlab flush, `db.shutdown()`, and final journal prune/sync
+        // (strict lock order `l2_op_lock -> pub_lock -> coord_lock`) so no in-flight `commit_l2_*`
+        // or `attach_block_journal` can race shutdown. Fail closed before persisting DB state if
+        // an attached writable journal is tainted.
         let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.db.shutdown()?;
-        if let Some(journal) = self.block_journal.load_full()
-            && !journal.is_read_only()
-            && !journal.is_tainted()
+        let journal = self.block_journal.load_full();
+        if let Some(ref j) = journal
+            && !j.is_read_only()
+            && j.is_tainted()
         {
-            let durable = self.db.durable_head().block;
+            return Err(JournalError::Tainted.into());
+        }
+        let code_res = self.flush_code_slab();
+        let db_res = self.db.shutdown();
+        db_res.and(code_res)?;
+        if let Some(journal) = journal
+            && !journal.is_read_only()
+        {
             let fallback = self.db.durable_fallback_head();
+            let durable = self.db.durable_head().block;
             journal.verify_lineage(durable)?;
             let pruned = if fallback.number >= journal.base_block_number() {
                 journal.prune_through(fallback)?
@@ -2367,54 +2440,106 @@ impl EthrexStateStore {
 
         if depth == 0 {
             let _ = journal.validate_rollback_target(head)?;
-            return Ok(head);
+            return self.db.rollback(0);
         }
         let available = chain.len().saturating_sub(floor);
-        if depth <= available {
-            let target_head = if depth == chain.len() {
-                durable
-            } else {
-                chain[chain.len() - depth - 1].1
-            };
-            let _ = journal.validate_rollback_target(target_head)?;
-        } else {
-            // Ensure journal writability/taint is checked even when `db.rollback` will reject
-            // with `BeyondRollbackFloor`.
+        if depth > available {
+            // Ensure journal writability/taint and DB writability/shutdown are checked even when
+            // rejecting with `BeyondRollbackFloor`.
             if journal.is_read_only() {
                 return Err(JournalError::ReadOnly.into());
             }
             if journal.is_tainted() {
                 return Err(JournalError::Tainted.into());
             }
+            let _ = self.db.rollback(0)?;
+            return Err(DbError::Ring(crate::ring::RingError::BeyondRollbackFloor {
+                depth,
+                available,
+            }));
         }
 
-        let new_head = self.db.rollback(depth)?;
-        if let Err(err) = journal.record_rollback(new_head) {
-            journal.mark_tainted();
-            return Err(err);
+        let target_head = if depth == chain.len() {
+            durable
+        } else {
+            chain[chain.len() - depth - 1].1
+        };
+        let _ = journal.validate_rollback_target(target_head)?;
+        // Verify DB is writable and not closing BEFORE persisting the rollback marker.
+        let _ = self.db.rollback(0)?;
+        // Journal-first rollback: durably persist & sync the rollback marker BEFORE rolling back
+        // `Database` RAM overlays so a partial-write or sync failure in the journal never leaves
+        // DB rolled back while the old blocks remain alive in the journal (preventing silent
+        // resurrection on restart).
+        journal.record_rollback(target_head)?;
+        match self.db.rollback(depth) {
+            Ok(new_head) => Ok(new_head),
+            Err(err) => {
+                journal.mark_tainted();
+                Err(JournalError::CommitDiverged {
+                    block_number: target_head.number,
+                    reason: err.to_string(),
+                }
+                .into())
+            }
         }
-        Ok(new_head)
     }
 
     /// Roll back uncheckpointed overlays to `expected_parent` AND persist a synced rollback marker
     /// to the attached [`BlockJournal`].
     ///
-    /// Pre-validates `expected_parent` against the journal *before* mutating `Database`, and
-    /// unconditionally calls `journal.record_rollback(new_head)` (idempotent no-op if already at
-    /// tip) so unreplayed or post-sync-fault journal entries beyond `db.head_block()` are durably
-    /// truncated and can never resurrect.
+    /// Pre-validates `expected_parent` against both the journal and `Database`, persists and syncs
+    /// `journal.record_rollback(expected_parent)` (idempotent no-op if already at tip) BEFORE
+    /// mutating `Database`, and then rolls back `Database` RAM overlays so unreplayed or
+    /// post-sync-fault journal entries beyond `db.head_block()` are durably truncated and can
+    /// never resurrect.
     pub fn rollback_l2_to_block(&self, expected_parent: BlockId) -> Result<BlockId> {
         let _l2_guard = self.l2_op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(journal) = self.block_journal.load_full() else {
             return Err(JournalError::NotAttached.into());
         };
         let _ = journal.validate_rollback_target(expected_parent)?;
-        let new_head = self.db.rollback_to_block(expected_parent)?;
-        if let Err(err) = journal.record_rollback(new_head) {
-            journal.mark_tainted();
-            return Err(err);
+        // Pre-validate DB writability, shutdown state, and rollback-window eligibility BEFORE
+        // writing a rollback marker to the journal.
+        let _ = self.db.rollback(0)?;
+        let snap = self.db.begin_read_inner(At::Head, false)?;
+        let current_head = snap.block();
+        let (_, durable, _, _, _, chain, floor) = snap.ring_snapshot_info();
+        drop(snap);
+
+        if current_head != expected_parent {
+            let target_tip = chain
+                .iter()
+                .rposition(|(_, b)| *b == expected_parent)
+                .map(|pos| pos + 1)
+                .or_else(|| (durable == expected_parent).then_some(0));
+            let Some(target_tip) = target_tip else {
+                return Err(DbError::ParentMismatch {
+                    expected: Box::new(current_head),
+                    got: Box::new(expected_parent),
+                });
+            };
+            let depth = chain.len().saturating_sub(target_tip);
+            if target_tip < floor {
+                return Err(DbError::Ring(crate::ring::RingError::BeyondRollbackFloor {
+                    depth,
+                    available: chain.len().saturating_sub(floor),
+                }));
+            }
         }
-        Ok(new_head)
+
+        journal.record_rollback(expected_parent)?;
+        match self.db.rollback_to_block(expected_parent) {
+            Ok(new_head) => Ok(new_head),
+            Err(err) => {
+                journal.mark_tainted();
+                Err(JournalError::CommitDiverged {
+                    block_number: expected_parent.number,
+                    reason: err.to_string(),
+                }
+                .into())
+            }
+        }
     }
 
     /// Translate an ordered slice of `EthrexAccountUpdate`s (plus optional merkleizer MPT nodes /
@@ -2946,8 +3071,77 @@ mod l2_fault_tests {
             "expected CommitDiverged, got: {err3:?}"
         );
         assert!(store.block_journal().unwrap().is_tainted());
+        // Tainted journal MUST fail closed on both `checkpoint_through` and `shutdown` so diverged
+        // in-RAM state is never silently persisted into `ethrexdb.dat`.
+        assert!(matches!(
+            store.checkpoint_through(b3_hash).unwrap_err(),
+            DbError::BlockJournal(JournalError::Tainted)
+        ));
+        assert!(matches!(
+            store.shutdown().unwrap_err(),
+            DbError::BlockJournal(JournalError::Tainted)
+        ));
 
         fault_hooks::clear_fault();
+        store.detach_block_journal().unwrap();
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn rollback_l2_fault_preserves_db_head_and_blocks_tainted_prune() {
+        // Regression: `rollback_l2` and `rollback_l2_to_block` must persist and sync the journal
+        // rollback marker BEFORE mutating `Database` overlays so a rollback I/O fault never leaves
+        // DB rolled back while the old block stays alive in the journal (preventing resurrection
+        // on restart), and `prune_block_journal()` must fail closed on a tainted journal even when
+        // `fallback.number < base_block_number`.
+        fault_hooks::clear_fault();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rollback_first.dat");
+        let jpath = default_journal_path(&db_path);
+        let genesis = BlockId {
+            number: 0,
+            hash: keccak256(b"rb-first-genesis"),
+            state_root: EMPTY_TRIE_HASH,
+        };
+        let cfg = Config::recommended_l2(4 * 1024 * 1024)
+            .checkpoint_lag(16)
+            .auto_checkpoint(false);
+        let s = Arc::new(PosixFileStore::create_new(&db_path).unwrap());
+        let db = Arc::new(Database::create_v6(s, cfg, genesis).unwrap());
+        let store = EthrexStateStore::new(db);
+        store.attach_block_journal(&jpath).unwrap();
+
+        let r1 = store
+            .commit_l2_account_updates(genesis, 1, keccak256(b"rb-b1"), &[], b"b1")
+            .unwrap();
+        let r2 = store
+            .commit_l2_account_updates(r1.visible.block, 2, keccak256(b"rb-b2"), &[], b"b2")
+            .unwrap();
+
+        // 1. `FailSyncRollback` in `rollback_l2(1)`: DB head MUST remain at b2 (no DB/journal
+        //    split-brain), journal is tainted, and `prune_block_journal` + `shutdown` fail closed!
+        fault_hooks::arm_fault(JournalFault::FailSyncRollback);
+        let err = store
+            .rollback_l2(1)
+            .expect_err("rollback_l2 must propagate journal sync failure");
+        assert!(matches!(err, DbError::Io(_)));
+        assert_eq!(
+            store.database().head_block(),
+            r2.visible.block,
+            "DB head must not roll back when journal rollback marker fails to sync"
+        );
+        assert!(store.block_journal().unwrap().is_tainted());
+        assert!(matches!(
+            store.prune_block_journal().unwrap_err(),
+            DbError::BlockJournal(JournalError::Tainted)
+        ));
+        assert!(matches!(
+            store.shutdown().unwrap_err(),
+            DbError::BlockJournal(JournalError::Tainted)
+        ));
+
+        fault_hooks::clear_fault();
+        store.detach_block_journal().unwrap();
         store.shutdown().unwrap();
     }
 }

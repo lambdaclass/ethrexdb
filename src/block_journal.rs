@@ -669,20 +669,26 @@ impl BlockJournal {
         }
 
         // Defeat Linux clean-page-cache writeback hazards (H3) with strict two-barrier ordering:
-        // 1. Re-dirty active records in `[head_offset .. write_offset)`, zero any torn tail page
-        //    and any unsynced out-of-order orphans, ensure `write_offset` holds a clean zero
-        //    terminator sentinel, and re-dirty the SELECTED superblock `sb` IN PLACE + `sync_all()`
-        //    so `sb` and all active records are guaranteed durable on media BEFORE touching the
-        //    alternate superblock slot!
-        // 2. Write `new_sb` (`generation = sb.generation + 1`) to the alternate slot + `sync_all()`
-        //    to repair any degraded slot and persist any `prune_floor` compaction.
+        // 1. Re-dirty ALL active records reachable from the on-disk selected superblock `sb`
+        //    (`[sb.head_offset .. scan.write_offset)` — including any entries in
+        //    `[sb.head_offset .. head_offset)` that `prune_floor` is about to drop, because on-disk
+        //    `sb` still points to `sb.head_offset` until Barrier 2 completes!), zero any torn tail
+        //    page (strictly respecting `sb.head_offset`) and any unsynced out-of-order orphans,
+        //    ensure `scan.write_offset` holds a clean zero terminator sentinel, and `sync_all()`.
+        //    NEVER overwrite the active on-disk superblock `sb` in place before Barrier 2, because
+        //    when `alt_corrupt == true` (or when the alternate slot's `head_offset` was recycled
+        //    after wraparound) a power cut tearing that 4 KiB write would destroy the sole valid
+        //    superblock.
+        // 2. Write `new_sb` (`generation = sb.generation + 1`) to the ALTERNATE superblock slot +
+        //    `sync_all()` to repair any degraded slot and atomically persist any `prune_floor`
+        //    compaction without ever risking the active slot.
         let ring_end = JOURNAL_DATA_OFFSET + sb.ring_capacity;
-        if scan.next_seq > head_seq {
+        if scan.next_seq > sb.head_seq {
             redirty_circular_arc(
                 &old_file,
-                head_offset,
+                sb.head_offset,
                 scan.write_offset,
-                head_epoch,
+                sb.head_epoch,
                 scan.cur_epoch,
                 ring_end,
             )?;
@@ -691,8 +697,8 @@ impl BlockJournal {
             zero_torn_tail_in_ring(
                 &old_file,
                 scan.write_offset,
-                head_offset,
-                scan.next_seq == head_seq,
+                sb.head_offset,
+                scan.next_seq == sb.head_seq,
                 ring_end,
                 scan.truncated_tail_bytes,
             )?;
@@ -708,8 +714,8 @@ impl BlockJournal {
                 .write_all_at(&ZERO_PAGE, orphan_off)
                 .map_err(|e| DbError::Io(IoError::Os(e)))?;
         }
-        // Barrier 1: Re-dirty the selected superblock slot in place + `sync_all()`.
-        write_superblock_slot(&old_file, identity, sb)?;
+        // Barrier 1: Flush all re-dirtied records, torn-tail zeros, and orphan scrubs BEFORE
+        // advancing the alternating superblock slot.
         old_file
             .sync_all()
             .map_err(|e| DbError::Io(IoError::Os(e)))?;
@@ -1205,6 +1211,22 @@ impl BlockJournal {
         }
     }
 
+    /// Ensure all earlier unsynced records (`< rec_seq`) are flushed to media and recorded in
+    /// `st.synced_seq` before writing a synced record at `rec_seq`, so the new record's header
+    /// `synced_seq` watermark accurately protects prior durably-synced batches from being
+    /// misclassified as unsynced orphans on future bit-rot.
+    fn sync_prior_unsynced(&self, st: &mut JournalState, rec_seq: u64) -> Result<()> {
+        let prev_seq = rec_seq.saturating_sub(1);
+        if st.synced_seq < prev_seq {
+            if let Err(err) = st.file.sync_data() {
+                self.tainted.store(true, Ordering::Release);
+                return Err(DbError::Io(IoError::Os(err)));
+            }
+            st.synced_seq = prev_seq;
+        }
+        Ok(())
+    }
+
     fn append_block_inner(
         &self,
         block: BlockId,
@@ -1254,6 +1276,9 @@ impl BlockJournal {
         let ring_end = st.ring_end();
         let rec_epoch = st.cur_epoch;
         let rec_seq = st.next_seq;
+        if sync {
+            self.sync_prior_unsynced(&mut st, rec_seq)?;
+        }
         let hdr = encode_block_header(
             self.identity,
             rec_epoch,
@@ -1393,6 +1418,7 @@ impl BlockJournal {
         let ring_end = st.ring_end();
         let rec_epoch = st.cur_epoch;
         let rec_seq = st.next_seq;
+        self.sync_prior_unsynced(&mut st, rec_seq)?;
         let hdr = encode_rollback_record(self.identity, rec_epoch, rec_seq, st.synced_seq, target_head);
 
         if let Err(err) = write_aligned_record_at(&st.file, start_off, ring_end, &hdr, &[], None) {
@@ -1568,6 +1594,7 @@ impl BlockJournal {
         st.head_offset = new_head_offset;
         st.head_epoch = new_head_epoch;
         st.head_seq = new_head_seq;
+        st.synced_seq = st.next_seq.saturating_sub(1);
         drop(st);
 
         self.prunes.fetch_add(1, Ordering::Relaxed);
@@ -1624,7 +1651,7 @@ impl BlockJournal {
     /// Note: Because `pread(2)` reads through the OS page cache, operators scheduling periodic
     /// cold-media scrubs should drop page cache or verify a separate read-only handle on raw media.
     pub fn scrub(&self) -> Result<JournalScrubReport> {
-        const MAX_SCRUB_RETRIES: usize = 4;
+        const MAX_SCRUB_RETRIES: usize = 8;
         for attempt in 0..MAX_SCRUB_RETRIES {
             let (cloned_file, file_len, snap_sb_gen, snap_head_seq, snap_next_seq) = {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1641,8 +1668,36 @@ impl BlockJournal {
             };
 
             let stop_at_seq = (!self.read_only).then_some(snap_next_seq);
-            let res = validate_superblocks(&cloned_file, file_len, self.identity, true)
-                .and_then(|(sb, _)| {
+            let sb_res = validate_superblocks(&cloned_file, file_len, self.identity, true);
+            let res = match sb_res {
+                Ok((sb, _)) => {
+                    if !self.read_only
+                        && (sb.generation != snap_sb_gen || sb.head_seq != snap_head_seq)
+                    {
+                        // Concurrent `prune_through` advanced the superblock after our snapshot
+                        // (so `sb.head_seq` could even exceed `snap_next_seq`, which would make
+                        // `scan_ring_records` exit after 0 iterations!). Retry if `self.state`
+                        // genuinely moved; otherwise fail closed on on-disk superblock tampering.
+                        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let state_moved = st.sb_generation != snap_sb_gen
+                            || st.head_seq != snap_head_seq
+                            || (JOURNAL_DATA_OFFSET + st.ring_capacity) != file_len;
+                        drop(st);
+                        if state_moved {
+                            if attempt + 1 < MAX_SCRUB_RETRIES {
+                                continue;
+                            }
+                            return Err(DbError::Io(IoError::Os(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "block journal ring mutated concurrently during scrub",
+                            ))));
+                        }
+                        return Err(JournalError::CorruptHeader(format!(
+                            "on-disk superblock (gen {}, head_seq {}) diverged from live state (gen {}, head_seq {})",
+                            sb.generation, sb.head_seq, snap_sb_gen, snap_head_seq
+                        ))
+                        .into());
+                    }
                     scan_ring_records(
                         &cloned_file,
                         self.identity,
@@ -1652,25 +1707,27 @@ impl BlockJournal {
                         None,
                         stop_at_seq,
                     )
-                })
-                .and_then(|scan| {
-                    if self.read_only && scan.next_seq < snap_next_seq {
-                        return Err(JournalError::CorruptRecord {
-                            offset: scan.write_offset,
-                            reason: format!(
-                                "missing committed record seq {} (expected through {})",
-                                scan.next_seq, snap_next_seq
-                            ),
+                    .and_then(|scan| {
+                        if self.read_only && scan.next_seq < snap_next_seq {
+                            return Err(JournalError::CorruptRecord {
+                                offset: scan.write_offset,
+                                reason: format!(
+                                    "missing committed record seq {} (expected through {})",
+                                    scan.next_seq, snap_next_seq
+                                ),
+                            }
+                            .into());
                         }
-                        .into());
-                    }
-                    Ok(JournalScrubReport {
-                        records_verified: scan.records_seen,
-                        active_entries: scan.entries.len(),
-                        bytes_verified: scan.bytes_verified,
-                        file_len,
+                        Ok(JournalScrubReport {
+                            records_verified: scan.records_seen,
+                            active_entries: scan.entries.len(),
+                            bytes_verified: scan.bytes_verified,
+                            file_len,
+                        })
                     })
-                });
+                }
+                Err(err) => Err(err),
+            };
 
             match res {
                 Ok(report) => return Ok(report),
@@ -1802,7 +1859,9 @@ fn write_fresh_ring_file(
                 seq: next_seq,
             });
             cursor += rec_len;
-            next_seq += 1;
+            next_seq = next_seq
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::other("journal sequence overflow"))?;
         }
         // Pre-zero the remaining ring bytes with REAL writes so Linux `ext4` allocates initialized
         // extents (avoiding unwritten-extent `jbd2` stalls on every subsequent `fdatasync`).
@@ -2817,10 +2876,19 @@ fn scan_ring_records<R: PositionedRead>(
 
         let payload_len = payload_len_u32 as usize;
         let rec_len = aligned_record_len(payload_len);
+        // Enforce Invariant R2 (at least one 4 KiB guard page between the active tail and
+        // `sb.head_offset`) so `scan.write_offset` can never equal `sb.head_offset` on a
+        // non-empty ring and `open_writable_inner` can never zero `sb.head_offset`.
         let max_contiguous = if exp_epoch == sb.head_epoch {
-            ring_end - offset
+            if sb.head_offset > JOURNAL_DATA_OFFSET {
+                ring_end - offset
+            } else {
+                (ring_end - offset).saturating_sub(JOURNAL_ALIGN as u64)
+            }
         } else {
-            sb.head_offset.saturating_sub(offset)
+            sb.head_offset
+                .saturating_sub(offset)
+                .saturating_sub(JOURNAL_ALIGN as u64)
         };
         if rec_len > max_contiguous {
             return Err(JournalError::CorruptRecord {
@@ -2930,7 +2998,12 @@ fn scan_ring_records<R: PositionedRead>(
                 let next_off = offset + rec_len;
                 if next_off == ring_end {
                     offset = JOURNAL_DATA_OFFSET;
-                    exp_epoch += 1;
+                    exp_epoch = exp_epoch.checked_add(1).ok_or_else(|| {
+                        JournalError::CorruptRecord {
+                            offset,
+                            reason: "journal epoch overflow".into(),
+                        }
+                    })?;
                 } else {
                     offset = next_off;
                 }
@@ -2951,7 +3024,12 @@ fn scan_ring_records<R: PositionedRead>(
                 let next_off = offset + rec_len;
                 if next_off == ring_end {
                     offset = JOURNAL_DATA_OFFSET;
-                    exp_epoch += 1;
+                    exp_epoch = exp_epoch.checked_add(1).ok_or_else(|| {
+                        JournalError::CorruptRecord {
+                            offset,
+                            reason: "journal epoch overflow".into(),
+                        }
+                    })?;
                 } else {
                     offset = next_off;
                 }
@@ -2965,12 +3043,22 @@ fn scan_ring_records<R: PositionedRead>(
                     .into());
                 }
                 offset = JOURNAL_DATA_OFFSET;
-                exp_epoch += 1;
+                exp_epoch = exp_epoch.checked_add(1).ok_or_else(|| {
+                    JournalError::CorruptRecord {
+                        offset,
+                        reason: "journal epoch overflow".into(),
+                    }
+                })?;
             }
             _ => unreachable!("kind validated above"),
         }
 
-        exp_seq += 1;
+        exp_seq = exp_seq.checked_add(1).ok_or_else(|| {
+            JournalError::CorruptRecord {
+                offset,
+                reason: "journal sequence overflow".into(),
+            }
+        })?;
         records_seen += 1;
         bytes_verified += rec_len;
     }
@@ -3603,6 +3691,169 @@ mod tests {
             .expect_err("scrub must fail closed when last committed record is zeroed");
         assert!(matches!(
             err,
+            DbError::BlockJournal(JournalError::CorruptRecord { .. })
+        ));
+    }
+
+    #[test]
+    fn nosync_then_synced_append_and_prune_advance_synced_seq_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let genesis = BlockId {
+            number: 0,
+            hash: H256([0x61; 32]),
+            state_root: H256::ZERO,
+        };
+        let id = JournalIdentity {
+            db_uuid: [0x62; 16],
+            genesis_hash: genesis.hash,
+        };
+        let b1 = BlockId {
+            number: 1,
+            hash: H256([0x71; 32]),
+            state_root: H256::ZERO,
+        };
+        let b2 = BlockId {
+            number: 2,
+            hash: H256([0x72; 32]),
+            state_root: H256::ZERO,
+        };
+        let b3 = BlockId {
+            number: 3,
+            hash: H256([0x73; 32]),
+            state_root: H256::ZERO,
+        };
+
+        // 1. `nosync` b1 + `nosync` b2 followed by synced `append_block(b3)`: b3's header MUST
+        //    encode `synced_seq >= 2` so corrupting b2 fails closed instead of silently truncating!
+        let p1 = dir.path().join("nosync_then_sync.journal");
+        {
+            let j = BlockJournal::open_or_create_at_base_with_capacity(
+                &p1,
+                id,
+                genesis,
+                MIN_JOURNAL_RING_CAPACITY,
+            )
+            .unwrap();
+            j.append_block_nosync(b1, genesis.hash, b"b1").unwrap();
+            j.append_block_nosync(b2, b1.hash, b"b2").unwrap();
+            j.append_block(b3, b2.hash, b"b3").unwrap();
+        }
+        {
+            let f = OpenOptions::new().read(true).write(true).open(&p1).unwrap();
+            f.write_all_at(&ZERO_PAGE, JOURNAL_DATA_OFFSET + JOURNAL_ALIGN as u64)
+                .unwrap();
+            f.sync_all().unwrap();
+        }
+        let err = BlockJournal::open_existing(&p1, id)
+            .err()
+            .expect("bit-rot in synced batch predecessor b2 MUST fail closed");
+        assert!(matches!(
+            err,
+            DbError::BlockJournal(JournalError::CorruptRecord { .. })
+        ));
+
+        // 2. `prune_through(b1)` calls `sync_data()` and MUST advance `synced_seq` through b2 so
+        //    subsequent `append_block_nosync(b3)` encodes `synced_seq >= 2`.
+        let p2 = dir.path().join("prune_synced_seq.journal");
+        {
+            let j = BlockJournal::open_or_create_at_base_with_capacity(
+                &p2,
+                id,
+                genesis,
+                MIN_JOURNAL_RING_CAPACITY,
+            )
+            .unwrap();
+            j.append_block(b1, genesis.hash, b"b1").unwrap();
+            j.append_block_nosync(b2, b1.hash, b"b2").unwrap();
+            assert_eq!(j.prune_through(b1).unwrap(), 1);
+            j.append_block_nosync(b3, b2.hash, b"b3").unwrap();
+        }
+        {
+            let f = OpenOptions::new().read(true).write(true).open(&p2).unwrap();
+            f.write_all_at(&ZERO_PAGE, JOURNAL_DATA_OFFSET + JOURNAL_ALIGN as u64)
+                .unwrap();
+            f.sync_all().unwrap();
+        }
+        let err2 = BlockJournal::open_existing(&p2, id)
+            .err()
+            .expect("bit-rot in b2 synced by prune_through MUST fail closed");
+        assert!(matches!(
+            err2,
+            DbError::BlockJournal(JournalError::CorruptRecord { .. })
+        ));
+    }
+
+    #[test]
+    fn scan_ring_enforces_guard_page_and_checked_seq_overflow() {
+        let genesis = H256([0x81; 32]);
+        let id = JournalIdentity {
+            db_uuid: [0x82; 16],
+            genesis_hash: genesis,
+        };
+        let cap = MIN_JOURNAL_RING_CAPACITY;
+
+        // 1. Sequence overflow (`head_seq = u64::MAX`) MUST return `CorruptRecord`, never panic.
+        let mut raw = vec![0u8; (JOURNAL_DATA_OFFSET + cap) as usize];
+        let sb_overflow = Superblock {
+            generation: 1,
+            ring_capacity: cap,
+            base_block_number: 0,
+            base_block_hash: genesis,
+            head_offset: JOURNAL_DATA_OFFSET,
+            head_epoch: 1,
+            head_seq: u64::MAX,
+        };
+        let b1 = BlockId {
+            number: 1,
+            hash: H256([0x83; 32]),
+            state_root: H256::ZERO,
+        };
+        let hdr = encode_block_header(id, 1, u64::MAX, u64::MAX - 1, b1, genesis, b"x");
+        let off = JOURNAL_DATA_OFFSET as usize;
+        raw[off..off + RECORD_HEADER_LEN].copy_from_slice(&hdr);
+        raw[off + RECORD_HEADER_LEN] = b'x';
+        let reader = FaultyMemReader {
+            data: raw,
+            fail_at_offset: u64::MAX,
+        };
+        let err = scan_ring_records(&reader, id, sb_overflow, false, true, None, None)
+            .err()
+            .expect("head_seq == u64::MAX must fail closed with CorruptRecord");
+        assert!(matches!(
+            err,
+            DbError::BlockJournal(JournalError::CorruptRecord { .. })
+        ));
+
+        // 2. Wrapped ring without 4 KiB guard page (`offset + rec_len == sb.head_offset`) MUST
+        //    fail closed with `CorruptRecord` so `write_offset` can never collide with `head_offset`.
+        let mut raw2 = vec![0u8; (JOURNAL_DATA_OFFSET + cap) as usize];
+        let sb_wrap = Superblock {
+            generation: 2,
+            ring_capacity: cap,
+            base_block_number: 0,
+            base_block_hash: genesis,
+            head_offset: JOURNAL_DATA_OFFSET + JOURNAL_ALIGN as u64,
+            head_epoch: 1,
+            head_seq: 1,
+        };
+        // Put a WRAP record at `head_offset` (epoch 1, seq 1) -> jumps to `JOURNAL_DATA_OFFSET`
+        // with `exp_epoch = 2`, then put a 4 KiB block record at `JOURNAL_DATA_OFFSET` whose end
+        // equals `sb.head_offset` (zero guard page!).
+        let wrap_hdr = encode_wrap_record(id, 1, 1, 0);
+        let w_off = sb_wrap.head_offset as usize;
+        raw2[w_off..w_off + RECORD_HEADER_LEN].copy_from_slice(&wrap_hdr);
+        let b_hdr = encode_block_header(id, 2, 2, 1, b1, genesis, b"y");
+        raw2[off..off + RECORD_HEADER_LEN].copy_from_slice(&b_hdr);
+        raw2[off + RECORD_HEADER_LEN] = b'y';
+        let reader2 = FaultyMemReader {
+            data: raw2,
+            fail_at_offset: u64::MAX,
+        };
+        let err2 = scan_ring_records(&reader2, id, sb_wrap, false, true, None, None)
+            .err()
+            .expect("wrapped record violating 4 KiB guard page must fail closed");
+        assert!(matches!(
+            err2,
             DbError::BlockJournal(JournalError::CorruptRecord { .. })
         ));
     }

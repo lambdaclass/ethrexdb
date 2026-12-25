@@ -18,6 +18,11 @@
 //!   shared `BlockJournal` drift-guard anchors, TLA+ spec parity/non-triviality, mid-file bit-rot
 //!   fail-closed recovery, divergent replay `state_root` rejection, L1 rollback guard, and
 //!   dual-`RootPage` fallback lineage enforcement actively kill every injected regression!
+//! - **Gates 6A–6O (Source mutations of `CodeSlab`, its store and the proof path):** Removes or
+//!   reorders the syncs, taint latches, failure records, shard locks, recovery rules, flushes,
+//!   anchor and proof checks the drift guard locks, and compiles `upper_branch_index`,
+//!   `dedup_slots`, `strictly_ascending`, `comes_after` and `validate_cidx_binding` with a planted
+//!   bug against checks of their behavior.
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -40,13 +45,15 @@ use ethrexdb_soundness::codeslab_oracle::{
 use ethrexdb_soundness::drift_guard_core::{
     CfgConstValue, CfgSetElem, M58_MAIN_CFG, check_active_unignored_test,
     check_block_journal_protocol_anchors, check_checkpoint_two_barrier_and_taint,
-    check_internal_uncounted_reads, check_m58_config_matches_cfg,
-    check_m58_delta_prune_and_lookup, check_m58_trace_projector_anchors,
+    check_code_slab_durability, check_code_slab_store_flush, check_internal_uncounted_reads,
+    check_m58_config_matches_cfg, check_m58_delta_prune_and_lookup,
+    check_m58_trace_projector_anchors, check_proof_anchor_guards, check_proof_row_order,
     check_rebase_lidx_identity_guard, check_reorg_parent_linkage_and_rollback_floor,
     check_soundness_tla_inventory, check_tla_basic_spec, check_tla_exact_def,
     check_tla_exact_param_def, check_tla_fair_spec, check_tla_nontrivial_def,
-    check_tla_spec_parity, check_tla_vars_tuple_complete, extract_fn_body, find_anchor,
-    find_unsafe_keyword_tokens, parse_cfg_all_constants, strip_rust_comments_keep_strings,
+    check_tla_spec_parity, check_tla_vars_tuple_complete, check_upper_proof_cache,
+    extract_fn_body, find_anchor, find_unsafe_keyword_tokens, parse_cfg_all_constants,
+    strip_rust_comments_keep_strings,
 };
 use ethrexdb_soundness::m58_trace::{
     PrecomputedLidxMeta, ProjectedM58State, check_invariants, check_next_step,
@@ -4440,5 +4447,1107 @@ fn planted_bug_5_block_journal_protocol_spec_and_runtime_kills() {
             })
         ));
         store.shutdown().unwrap();
+    }
+}
+
+/// `src` with the `nth` occurrence of `old` inside the function starting at `marker` replaced.
+fn mutate_in_fn(src: &str, marker: &str, old: &str, nth: usize, new: &str) -> String {
+    let start = src.find(marker).unwrap_or_else(|| panic!("no `{marker}`"));
+    let len = fn_source(src, marker).len();
+    let (at, _) = src[start..start + len]
+        .match_indices(old)
+        .nth(nth)
+        .unwrap_or_else(|| panic!("occurrence {nth} of `{old}` not found in `{marker}`"));
+    let at = start + at;
+    format!("{}{new}{}", &src[..at], &src[at + old.len()..])
+}
+
+/// Source text of the function starting at `marker`, up to its closing brace.
+fn fn_source<'a>(src: &'a str, marker: &str) -> &'a str {
+    let start = src.find(marker).unwrap_or_else(|| panic!("no `{marker}`"));
+    let mut depth = 0usize;
+    for (i, c) in src[start..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &src[start..=start + i];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unbalanced braces after `{marker}`");
+}
+
+/// Compile `program` on its own and run it. `Ok` holds whether its assertions passed.
+fn run_program(program: &str) -> Result<bool, String> {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("main.rs");
+    let binary = dir.path().join("main");
+    std::fs::write(&source, program).unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let build = std::process::Command::new(rustc)
+        .args(["--edition", "2024", "-O", "-A", "warnings", "-o"])
+        .arg(&binary)
+        .arg(&source)
+        .output()
+        .map_err(|e| format!("cannot run rustc: {e}"))?;
+    if !build.status.success() {
+        return Err(String::from_utf8_lossy(&build.stderr).into_owned());
+    }
+    let run = std::process::Command::new(&binary)
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    Ok(run.status.success())
+}
+
+#[test]
+fn planted_bug_6_code_slab_and_proof_source_mutations() {
+    let root = repo_root();
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+    let code_src = read("src/code_slab.rs");
+    let db_src = read("src/db.rs");
+    let proofs_src = read("src/db/proofs.rs");
+    let merkle_src = read("src/merkle_v2.rs");
+    let taint_src = read("src/code_slab/taint.rs");
+    check_code_slab_durability(&code_src, &taint_src).unwrap();
+    check_proof_anchor_guards(&db_src, &proofs_src, &merkle_src).unwrap();
+    let cache_src = read("src/db/upper_cache.rs");
+    check_upper_proof_cache(&db_src, &cache_src).unwrap();
+    check_proof_row_order(&db_src, &merkle_src).unwrap();
+
+    let sync = "pub fn sync_and_save_index(";
+    let load = "pub fn bulk_load<";
+    let trim = "fn trim_to_write_offset(";
+    let open = "pub fn open_or_create(";
+    let ok = "Ok::<(), std::io::Error>(())";
+    let clear = "ws.dirty_since_index_save = false;";
+    let save =
+        "let saved = save_index_file_sharded(&self.index_path, ws.write_offset, &shard_refs)?;";
+    let cleared_first = format!("{clear}\n        {save}");
+    let sync_step =
+        "self.run_step(&mut ws, WriteState::sync_data)\n            .map_err(os_error)?;";
+    let clean_sync_step =
+        "self.run_step(&mut ws, WriteState::sync_data)\n                    .map_err(os_error)?;";
+    let guards = "let mut guards = self.index_write_guards(touched_mask);";
+    let one_by_one =
+        "for (shard, new) in self.index.iter().zip(staged) { shard.write().unwrap().extend(new); }";
+    // (gate, function, text, occurrence, replacement)
+    let slab_mutations: &[(&str, &str, &str, usize, &str)] = &[
+        // 6A: each data sync in `sync_and_save_index`, the clean path's and the dirty path's.
+        ("6A clean-path sync", sync, clean_sync_step, 0, ""),
+        ("6A dirty-path sync", sync, sync_step, 0, ""),
+        (
+            "6A sync does nothing",
+            "fn sync_data(",
+            "self.file.sync_all()",
+            0,
+            ok,
+        ),
+        // 6B: the writer counts as clean before its index is saved, or is never marked dirty.
+        ("6B cleared before the save", sync, save, 0, &cleared_first),
+        (
+            "6B not marked dirty",
+            sync,
+            "ws.dirty_since_index_save = true;",
+            0,
+            "",
+        ),
+        (
+            "6B append not marked dirty",
+            "fn append(&mut self",
+            "self.dirty_since_index_save = true;",
+            0,
+            "",
+        ),
+        (
+            "6B clean path trusts any index",
+            sync,
+            "&& self.index_is_current(&ws)?",
+            0,
+            "&& self.index_path.exists()",
+        ),
+        // 6C: a failed sync or rollback no longer stops later writes.
+        (
+            "6C sync failure",
+            "fn sync_data(",
+            "self.data_tainted = true;",
+            0,
+            "",
+        ),
+        (
+            "6C step failure not passed on",
+            "fn run_step<",
+            "self.mark_tainted(ws);",
+            0,
+            "",
+        ),
+        (
+            "6C lock-free flag not set",
+            "fn mark_tainted(",
+            "self.data_tainted.swap(true, Ordering::Release)",
+            0,
+            "ws.data_tainted",
+        ),
+        (
+            "6C duplicate put of a tainted slab",
+            "pub fn put(",
+            "self.refuse_if_tainted()?;",
+            0,
+            "",
+        ),
+        (
+            "6C scrub of a short file",
+            "pub fn scrub_all(",
+            "self.mark_tainted(&mut ws);",
+            0,
+            "",
+        ),
+        (
+            "6C sync ignores the taint",
+            sync,
+            "ws.ensure_untainted()?;",
+            0,
+            "",
+        ),
+        (
+            "6C put ignores the taint",
+            "pub fn put(",
+            "ws.ensure_untainted()?;",
+            0,
+            "",
+        ),
+        (
+            "6C put_batch ignores the taint",
+            "pub fn put_batch(",
+            "ws.ensure_untainted()?;",
+            0,
+            "",
+        ),
+        (
+            "6C bulk_load ignores the taint",
+            load,
+            "ws.ensure_untainted()?;",
+            0,
+            "",
+        ),
+        (
+            "6C rollback outside a step",
+            "fn drop(&mut self) {\n        if self.armed",
+            "self.slab.run_step(self.ws, WriteState::roll_back_append)",
+            0,
+            "self.ws.roll_back_append()",
+        ),
+        ("6C short file", trim, "self.data_tainted = true;", 0, ""),
+        ("6C failed cut", trim, "self.data_tainted = true;", 1, ""),
+        (
+            "6C failed rollback",
+            "fn roll_back_append(",
+            "self.data_tainted = true;",
+            0,
+            "",
+        ),
+        // 6D: bytes or records become visible before they are durable.
+        ("6D unsynced cut", trim, "self.file.sync_all()", 0, ok),
+        (
+            "6D unsynced bulk load",
+            load,
+            "self.run_step(rollback.ws, WriteState::sync_data)",
+            0,
+            ok,
+        ),
+        (
+            "6D rollback disarmed early",
+            load,
+            "bw.flush()",
+            0,
+            "rollback.armed = false; bw.flush()",
+        ),
+        (
+            "6D append without a trim",
+            "fn append(&mut self",
+            "self.trim_to_write_offset()?;",
+            0,
+            "",
+        ),
+        // 6H: a load becomes visible one shard at a time.
+        ("6H shard by shard", load, guards, 0, one_by_one),
+        (
+            "6H one shard locked",
+            "fn index_write_guards(",
+            "touched & (1u16 << s) != 0",
+            0,
+            "touched.trailing_zeros() as usize == s",
+        ),
+        // 6I: the clean path keeps a `.cidx` it did not write.
+        (
+            "6I identity not compared",
+            "fn validate_cidx_binding(",
+            "&& CidxIdentity::new(u32::from_le_bytes(trailer), &meta) == *expected",
+            0,
+            "",
+        ),
+        (
+            "6I inode not recorded",
+            "fn new(crc32c: u32",
+            "(meta.dev(), meta.ino())",
+            0,
+            "(0, 0)",
+        ),
+        (
+            "6I old identity kept",
+            sync,
+            "ws.expected_cidx = Some(saved);",
+            0,
+            "",
+        ),
+        (
+            "6I old identity kept by bulk_load",
+            load,
+            "ws.expected_cidx = Some(saved);",
+            0,
+            "",
+        ),
+        // 6J: a failure is forgotten once its slab is closed, or an open does not look for it.
+        (
+            "6J not recorded",
+            "fn mark_tainted(",
+            "taint::mark(&self.data_path);",
+            0,
+            "",
+        ),
+        (
+            "6J open ignores the record",
+            open,
+            "taint::ensure_unmarked(&data_path)?;",
+            0,
+            "",
+        ),
+        (
+            "6J read-only open ignores the record",
+            "pub fn open_read_only(",
+            "taint::ensure_unmarked(&data_path)?;",
+            0,
+            "",
+        ),
+        (
+            "6J recovery sync failure not recorded",
+            open,
+            "sync_opened_data(&file, &data_path)?;",
+            1,
+            "file.sync_all().map_err(os_error)?;",
+        ),
+        (
+            "6J acknowledged under an open slab",
+            "pub fn acknowledge_writeback_recovery(",
+            "lock_exclusive(file).map_err(DbError::Io)?;",
+            0,
+            "",
+        ),
+        (
+            "6J open depends on fadvise",
+            "fn scan_and_recover_data_file_sharded(",
+            "let _ = rustix::fs::fadvise(&*file, 0, None, rustix::fs::Advice::DontNeed);",
+            0,
+            "rustix::fs::fadvise(&*file, 0, None, rustix::fs::Advice::DontNeed).unwrap();",
+        ),
+        // 6L: a crash tail past the watermark blocks recovery, corruption without one is cut off,
+        // a second name of the file misses the watermark, or a scrub reads another file.
+        (
+            "6L tail past the watermark searched",
+            "fn scan_and_recover_data_file_sharded(",
+            "&& !past_watermark",
+            0,
+            "",
+        ),
+        (
+            "6L tail without a watermark not searched",
+            "fn scan_and_recover_data_file_sharded(",
+            "min_committed_end.is_some_and(",
+            0,
+            "min_committed_end.is_none_or(",
+        ),
+        (
+            "6L intact record after the corrupt one ignored",
+            "fn scan_and_recover_data_file_sharded(",
+            "ResyncOutcome::NoSubsequentRecord => {}\n            ResyncOutcome::FoundIntactRecord => {",
+            0,
+            "ResyncOutcome::NoSubsequentRecord | ResyncOutcome::FoundIntactRecord => {}\n            _ if false => {",
+        ),
+        (
+            "6L index next to the link",
+            open,
+            "Self::index_path_for(&data_path)",
+            0,
+            "Self::index_path_for(path)",
+        ),
+        (
+            "6L read-only index next to the link",
+            "pub fn open_read_only(",
+            "Self::index_path_for(&data_path)",
+            0,
+            "Self::index_path_for(path)",
+        ),
+        (
+            "6L directory of the link synced",
+            open,
+            "sync_parent_dir(&data_path)",
+            0,
+            "sync_parent_dir(path)",
+        ),
+        (
+            "6L length of the file at the path",
+            "pub fn scrub_all(",
+            "self\n            .read_file\n            .metadata()",
+            0,
+            "std::fs::metadata(&self.path)",
+        ),
+        (
+            "6L scrub of the file at the path",
+            "pub fn scrub_all(",
+            "file: &self.read_file,",
+            0,
+            "file: Box::leak(Box::new(File::open(&self.path).unwrap())),",
+        ),
+    ];
+    for &(gate, function, old, nth, new) in slab_mutations {
+        // 6D disarms twice, which only the count of anchors in order can miss, so drop the original.
+        let mut mutated = mutate_in_fn(&code_src, function, old, nth, new);
+        if gate == "6D rollback disarmed early" {
+            mutated = mutate_in_fn(&mutated, load, "rollback.armed = false;", 1, "");
+        }
+        assert!(
+            check_code_slab_durability(&mutated, &taint_src).is_err(),
+            "PLANTED BUG {gate} SURVIVED!"
+        );
+    }
+    for (gate, function, old, new) in [
+        (
+            "6J marker ignored",
+            "fn ensure_unmarked(",
+            "Ok(_) => Err(DbError::WriterTainted)",
+            "Ok(_) => Ok(())",
+        ),
+        (
+            "6J memory ignored",
+            "fn ensure_unmarked(",
+            "return Err(DbError::WriterTainted);",
+            "",
+        ),
+        (
+            "6J marker that cannot be checked",
+            "fn ensure_unmarked(",
+            "Err(e) => Err(os_error(e))",
+            "Err(_) => Ok(())",
+        ),
+        (
+            "6J marker not synced",
+            "fn mark(",
+            "sync_parent_dir(&marker)",
+            "Ok::<(), std::io::Error>(())",
+        ),
+        (
+            "6J lost marker not reported",
+            "fn mark(",
+            "report_marker_error(&marker, &e);",
+            "",
+        ),
+        (
+            "6J lost marker not counted",
+            "fn report_marker_error(",
+            "TAINT_MARKER_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);",
+            "",
+        ),
+    ] {
+        let mutated = mutate_in_fn(&taint_src, function, old, 0, new);
+        assert!(
+            check_code_slab_durability(&code_src, &mutated).is_err(),
+            "PLANTED BUG {gate} SURVIVED!"
+        );
+    }
+    let saved_twice = mutate_in_fn(&code_src, sync, save, 0, &cleared_first);
+    let cleared_once = mutate_in_fn(&saved_twice, sync, clear, 1, "");
+    assert!(
+        check_code_slab_durability(&cleared_once, &taint_src).is_err(),
+        "PLANTED BUG 6B (dirty flag cleared only before the save) SURVIVED!"
+    );
+
+    // 6M: a checkpoint through the store runs before the slab is flushed or after that failed, or
+    // a shutdown hides the failure or leaves the database running.
+    let adapter_src = read("src/ethrex_adapter.rs");
+    check_code_slab_store_flush(&adapter_src).unwrap();
+    let (checkpoint, shutdown) = ("pub fn checkpoint_through(", "pub fn shutdown(");
+    for (gate, function, old, new) in [
+        (
+            "6M checkpoint without a flush",
+            checkpoint,
+            "self.flush_code_slab()?;",
+            "",
+        ),
+        (
+            "6M checkpoint after a failed flush",
+            checkpoint,
+            "self.flush_code_slab()?;",
+            "let _ = self.flush_code_slab();",
+        ),
+        (
+            "6M checkpoint before the flush",
+            checkpoint,
+            "self.flush_code_slab()?;\n        self.db.checkpoint_through(block_hash)",
+            "let durable = self.db.checkpoint_through(block_hash)?;\n        self.flush_code_slab()?;\n        Ok(durable)",
+        ),
+        (
+            "6M failed flush hidden by shutdown",
+            shutdown,
+            "db_res.and(code_res)",
+            "db_res",
+        ),
+        (
+            "6M database left running",
+            shutdown,
+            "self.flush_code_slab();",
+            "self.flush_code_slab()?;",
+        ),
+    ] {
+        let mutated = mutate_in_fn(&adapter_src, function, old, 0, new);
+        assert!(
+            check_code_slab_store_flush(&mutated).is_err(),
+            "PLANTED BUG {gate} SURVIVED!"
+        );
+    }
+
+    // 6E: a proof over a format without anchors, over anchors of another state, or over an
+    // anchor that was never validated.
+    let upper = "fn upper_state_trie_v2(";
+    for (gate, function, old, new) in [
+        (
+            "6E format",
+            upper,
+            "self.format_major < FORMAT_MAJOR_V2",
+            "false",
+        ),
+        (
+            "6E state root",
+            upper,
+            "upper.root_hash() != self.state_root()",
+            "false",
+        ),
+        (
+            "6E get_proof_v2",
+            "pub fn get_proof_v2(",
+            "self.upper_state_trie_v2()?",
+            "Arc::new(UpperStateTrie::new(self.state_level3_anchors_v2()?)?)",
+        ),
+        (
+            "6E state anchor",
+            "fn decode_state_anchor(",
+            "anchor.validate_for_anchor(&key.path)?;",
+            "",
+        ),
+        (
+            "6E storage anchor",
+            "fn decode_storage_anchor(",
+            "anchor.validate_for_anchor(&key.path.slice(64, key.path.len()))?;",
+            "",
+        ),
+        (
+            "6E raw decode",
+            "fn lookup_state_anchor_v2_routed(",
+            "decode_state_anchor(&key, bytes)",
+            "SubtreeSummary::decode(bytes).map_err(DbError::from)",
+        ),
+    ] {
+        let mutated = mutate_in_fn(&db_src, function, old, 0, new);
+        assert!(
+            check_proof_anchor_guards(&mutated, &proofs_src, &merkle_src).is_err(),
+            "PLANTED BUG {gate} SURVIVED!"
+        );
+    }
+    let unchecked = proofs_src.replacen(
+        "snapshot.upper_state_trie_v2()?",
+        "Arc::new(UpperStateTrie::new(snapshot.state_level3_anchors_v2()?)?)",
+        1,
+    );
+    assert!(
+        check_proof_anchor_guards(&db_src, &unchecked, &merkle_src).is_err(),
+        "PLANTED BUG 6E (PreparedProofsV2::new) SURVIVED!"
+    );
+
+    // 6K: a proof is returned without checking it, or after a check that lets something through.
+    let prove = "fn prove_v2(";
+    let checked = "fn checked_storage_proof(";
+    let stored = "acct_row.map(|r| r.account.encode_rlp_stack(&mut rlp))";
+    for (gate, function, old, new) in [
+        (
+            "6K account row not compared",
+            prove,
+            stored,
+            "account_proof.value()",
+        ),
+        (
+            "6K account checked against another root",
+            prove,
+            "self.state_root(),",
+            "upper.root_hash(),",
+        ),
+        (
+            "6K slot value not compared",
+            checked,
+            "(!value.is_zero()).then(|| rlp_encode_u256_stack(&value, &mut rlp))",
+            "proof.value()",
+        ),
+        (
+            "6K storage proof built unchecked",
+            "fn storage_proofs_v2(",
+            "checked_storage_proof(account, &row, slot, slot_value(&live_slots, &sp), proof)",
+            "Ok(StorageProofV2 { slot, value: slot_value(&live_slots, &sp), proof })",
+        ),
+    ] {
+        let mutated = mutate_in_fn(&db_src, function, old, 0, new);
+        assert!(
+            check_proof_anchor_guards(&mutated, &proofs_src, &merkle_src).is_err(),
+            "PLANTED BUG {gate} SURVIVED!"
+        );
+    }
+    for (gate, function, old, new) in [
+        (
+            "6K value ignored",
+            "pub(crate) fn check(",
+            "walk.value != expected",
+            "false",
+        ),
+        (
+            "6K trailing nodes ignored",
+            "pub(crate) fn check(",
+            "walk.nodes_used != nodes.len()",
+            "false",
+        ),
+        (
+            "6K hash links ignored",
+            "fn walk_mpt_proof<",
+            "actual != expected_hash",
+            "false",
+        ),
+        (
+            "6K hash of other bytes",
+            "impl EncodedNode {",
+            "MptChildRef::from_node_rlp(&rlp)",
+            "MptChildRef::Empty",
+        ),
+        (
+            "6K batch skips a node that has a hash",
+            "fn batch(",
+            ".filter(|rlp| rlp.len() >= 32)",
+            ".filter(|rlp| rlp.len() > 32)",
+        ),
+        (
+            "6K batch hands out hashes of other nodes",
+            "fn batch(",
+            "(rlp.len() >= 32).then(|| hashes.next()).flatten()",
+            "hashes.next()",
+        ),
+        (
+            "6K unchecked nodes let out",
+            "impl UncheckedProof {",
+            "fn into_rlps(",
+            "pub(crate) fn into_rlps(",
+        ),
+    ] {
+        let mutated = mutate_in_fn(&merkle_src, function, old, 0, new);
+        assert!(
+            check_proof_anchor_guards(&db_src, &proofs_src, &mutated).is_err(),
+            "PLANTED BUG {gate} SURVIVED!"
+        );
+    }
+
+    // 6N: a cached upper state trie is served for another state, shared between private branches,
+    // kept without bound, or left behind after its keys died.
+    for (gate, in_cache, function, old, new) in [
+        (
+            "6N private branches share a key",
+            true,
+            "fn upper_trie_key(",
+            "self.overlay_end > 0 && incarnation == 0",
+            "false",
+        ),
+        (
+            "6N incarnation ignored",
+            true,
+            "fn upper_trie_key(",
+            "            incarnation,",
+            "            incarnation: 1,",
+        ),
+        (
+            "6N overlay count ignored",
+            true,
+            "fn upper_trie_key(",
+            "overlay_end: self.overlay_end",
+            "overlay_end: 0",
+        ),
+        (
+            "6N any tip served",
+            true,
+            "fn get(",
+            "&& tip.key == *key",
+            "",
+        ),
+        (
+            "6N recent looked up by root",
+            true,
+            "fn get_recent(",
+            "entry.key == *key",
+            "entry.key.state_root == key.state_root",
+        ),
+        (
+            "6N unbounded",
+            true,
+            "fn insert(",
+            "recent.len() > Self::RECENT",
+            "false",
+        ),
+        (
+            "6N levels of another root",
+            false,
+            upper,
+            "&& tip.upper.root == self.state_root()",
+            "",
+        ),
+        (
+            "6N levels off the tip",
+            false,
+            upper,
+            "&& at_tip\n",
+            "\n",
+        ),
+        (
+            "6N kept after rollback",
+            false,
+            "pub fn rollback(",
+            "self.inner.upper_proofs.clear_tip();",
+            "",
+        ),
+        (
+            "6N kept after rollback_to_block",
+            false,
+            "pub fn rollback_to_block(",
+            "self.inner.upper_proofs.clear_tip();",
+            "",
+        ),
+        (
+            "6N kept after rollback_if_head",
+            false,
+            "pub fn rollback_if_head(",
+            "self.inner.upper_proofs.clear_tip();",
+            "",
+        ),
+        (
+            "6N kept after a commit without anchors",
+            false,
+            "fn commit_block_inner(",
+            "self.inner.upper_proofs.clear_tip();",
+            "",
+        ),
+        (
+            "6N kept after a checkpoint",
+            false,
+            "fn run_durable_checkpoint_locked(",
+            "self.upper_proofs.clear();",
+            "",
+        ),
+    ] {
+        let source = if in_cache { &cache_src } else { &db_src };
+        let mutated = mutate_in_fn(source, function, old, 0, new);
+        let (db, cache) = if in_cache {
+            (&db_src, &mutated)
+        } else {
+            (&mutated, &cache_src)
+        };
+        assert!(
+            check_upper_proof_cache(db, cache).is_err(),
+            "PLANTED BUG {gate} SURVIVED!"
+        );
+    }
+
+    // 6O: rows reach the proof builder without a check of their order, or after one that misses a
+    // repeated key or the step from one page to the next.
+    let new_leaves = "impl<'a, V: AsRef<[u8]>> ProofLeaves<'a, V> {";
+    let storage_scan = "fn scan_durable_storage_prefix(";
+    let state_scan = "fn scan_state_bucket_sorted_v2(";
+    let out_of_order = "decode_err = Some(ROWS_OUT_OF_ORDER.into());";
+    for (gate, in_merkle, function, old, new) in [
+        (
+            "6O leaves in any order",
+            true,
+            new_leaves,
+            "!strictly_ascending(entries)",
+            "false",
+        ),
+        (
+            "6O leaves hashed before the check",
+            true,
+            new_leaves,
+            "if !strictly_ascending(entries) {",
+            "let _ = precompute_flat_leaf_refs_simd(entries);\n        if !strictly_ascending(entries) {",
+        ),
+        (
+            "6O repeated leaves",
+            true,
+            "fn strictly_ascending<",
+            "pair[0].0 < pair[1].0",
+            "pair[0].0 <= pair[1].0",
+        ),
+        (
+            "6O storage rows in any order",
+            false,
+            storage_scan,
+            "!comes_after(&mut last_key, key)",
+            "false",
+        ),
+        (
+            "6O storage rows out of order skipped",
+            false,
+            storage_scan,
+            out_of_order,
+            "",
+        ),
+        (
+            "6O accounts in any order",
+            false,
+            state_scan,
+            "!comes_after(&mut last_key, key)",
+            "false",
+        ),
+        (
+            "6O accounts out of order skipped",
+            false,
+            state_scan,
+            out_of_order,
+            "",
+        ),
+        (
+            "6O repeated rows",
+            false,
+            "fn comes_after<",
+            "*last < key",
+            "*last <= key",
+        ),
+    ] {
+        let source = if in_merkle { &merkle_src } else { &db_src };
+        let mutated = mutate_in_fn(source, function, old, 0, new);
+        let (db, merkle) = if in_merkle {
+            (&db_src, &mutated)
+        } else {
+            (&mutated, &merkle_src)
+        };
+        assert!(
+            check_proof_row_order(db, merkle).is_err(),
+            "PLANTED BUG {gate} SURVIVED!"
+        );
+    }
+
+    // 6F, 6G, the second half of 6I and that of 6O compile the production function on its own, as it
+    // is and with a bug planted, and run it against every input in a small domain.
+    let survives = |gate: &str, program: String| {
+        run_program(&program).unwrap_or_else(|e| panic!("{gate} does not compile: {e}"))
+    };
+    let index_fn = fn_source(&merkle_src, "fn upper_branch_index(");
+    let index_program = |function: &str| {
+        format!(
+            r#"{function}
+fn main() {{
+    let mut used = [false; 273];
+    for depth in 0..3usize {{
+        for idx in 0..16usize.pow(depth as u32) {{
+            let slot = upper_branch_index(depth, idx);
+            assert!(!std::mem::replace(&mut used[slot], true), "slot {{slot}} is shared");
+        }}
+    }}
+    assert!(used.iter().all(|&u| u));
+}}"#
+        )
+    };
+    assert!(survives("6F baseline", index_program(index_fn)));
+    for (old, new) in [
+        ("1 + idx", "idx"),
+        ("17 + idx", "16 + idx"),
+        ("17 + idx", "18 + idx"),
+        ("17 + idx", "17 + idx / 2"),
+        ("0 => 0", "0 => 1"),
+    ] {
+        assert!(index_fn.contains(old));
+        let program = index_program(&index_fn.replacen(old, new, 1));
+        assert!(
+            !survives("6F", program),
+            "PLANTED BUG 6F (`{old}` -> `{new}`) SURVIVED!"
+        );
+    }
+
+    // Four keys out of three cover every way to ascend, repeat and go back.
+    let order_program = |leaves: &str, scan: &str| {
+        format!(
+            r#"{leaves}
+{scan}
+fn main() {{
+    for len in 0..=4u32 {{
+        for code in 0..3u32.pow(len) {{
+            let keys: Vec<u32> = (0..len).map(|i| code / 3u32.pow(i) % 3).collect();
+            let expected = (1..keys.len()).all(|i| keys[..i].iter().all(|k| *k < keys[i]));
+            let rows: Vec<(u32, ())> = keys.iter().map(|&k| (k, ())).collect();
+            assert_eq!(strictly_ascending(&rows), expected, "{{keys:?}}");
+            let mut last = None;
+            let refused = keys.iter().any(|&k| !comes_after(&mut last, k));
+            assert_eq!(refused, !expected, "{{keys:?}}");
+        }}
+    }}
+}}"#
+        )
+    };
+    let leaves_fn = fn_source(&merkle_src, "fn strictly_ascending<");
+    let scan_fn = fn_source(&db_src, "fn comes_after<");
+    assert!(survives("6O baseline", order_program(leaves_fn, scan_fn)));
+    for (function, old, new) in [
+        (leaves_fn, "pair[0].0 < pair[1].0", "pair[0].0 <= pair[1].0"),
+        (leaves_fn, "pair[0].0 < pair[1].0", "pair[0].0 != pair[1].0"),
+        (leaves_fn, ".all(", ".any("),
+        (leaves_fn, "windows(2)", "chunks_exact(2)"),
+        (scan_fn, "*last < key", "*last <= key"),
+        (scan_fn, "*last < key", "*last != key"),
+        (scan_fn, "*last = Some(key);", "last.get_or_insert(key);"),
+        (scan_fn, "is_none_or", "is_some_and"),
+    ] {
+        assert!(function.contains(old), "`{old}` not found");
+        let mutated = function.replacen(old, new, 1);
+        let program = if function == leaves_fn {
+            order_program(&mutated, scan_fn)
+        } else {
+            order_program(leaves_fn, &mutated)
+        };
+        assert!(
+            !survives("6O", program),
+            "PLANTED BUG 6O (`{old}` -> `{new}`) SURVIVED!"
+        );
+    }
+
+    let dedup_fns = format!(
+        "{}\n{}",
+        fn_source(&db_src, "fn distinct_positions<"),
+        fn_source(&db_src, "fn dedup_slots(")
+    );
+    let limit = db_src
+        .lines()
+        .find(|line| line.starts_with("const DEDUP_BY_SCAN_MAX: usize"))
+        .expect("DEDUP_BY_SCAN_MAX");
+    let dedup_program = |function: &str| {
+        format!(
+            r#"use std::borrow::Cow;
+use std::collections::{{HashMap, HashSet}};
+use std::hash::{{BuildHasher, DefaultHasher}};
+type SlotHash = u8;
+#[derive(Clone, Copy)]
+struct FastBuildHasher;
+impl BuildHasher for FastBuildHasher {{
+    type Hasher = DefaultHasher;
+    fn build_hasher(&self) -> DefaultHasher {{ DefaultHasher::new() }}
+}}
+{limit}
+{function}
+fn check(slots: &[u8]) {{
+    let mut first_seen: Vec<u8> = Vec::new();
+    for s in slots {{
+        if !first_seen.contains(s) {{ first_seen.push(*s); }}
+    }}
+    let (unique, positions) = dedup_slots(slots);
+    assert_eq!(&*unique, &first_seen[..]);
+    match positions {{
+        None => assert_eq!(first_seen.len(), slots.len()),
+        Some(positions) => {{
+            assert!(first_seen.len() < slots.len());
+            assert_eq!(positions.len(), slots.len());
+            for (p, s) in positions.iter().zip(slots) {{ assert_eq!(unique[*p], *s); }}
+        }}
+    }}
+}}
+fn main() {{
+    // Every list of up to six slots over four values.
+    for len in 0..=6u32 {{
+        for code in 0..4usize.pow(len) {{
+            let slots: Vec<u8> = (0..len).map(|i| (code >> (2 * i) & 3) as u8).collect();
+            check(&slots);
+        }}
+    }}
+    // Lists on both sides of the pairwise-comparison limit, with repeats at every distance.
+    for len in 14..=40usize {{
+        for values in 1..=len {{
+            for step in 1..5 {{
+                check(&(0..len).map(|i| (i * step % values) as u8).collect::<Vec<u8>>());
+            }}
+        }}
+        // One repeat, with new slots after it.
+        for repeat in 1..len {{
+            let slot = |i| if i == repeat {{ i / 2 }} else {{ i }};
+            check(&(0..len).map(|i| slot(i) as u8).collect::<Vec<u8>>());
+        }}
+    }}
+}}"#
+        )
+    };
+    assert!(survives("6G baseline", dedup_program(&dedup_fns)));
+    for (old, nth, new) in [
+        // Pairwise path.
+        (
+            "Some(earlier) => positions[earlier]",
+            0,
+            "Some(earlier) => earlier",
+        ),
+        (
+            "slots[..i].iter()",
+            0,
+            "slots[..i.saturating_sub(1)].iter()",
+        ),
+        ("distinct - 1", 0, "i"),
+        (
+            "if distinct == slots.len()",
+            0,
+            "if distinct + 1 >= slots.len()",
+        ),
+        (
+            "if position == unique.len()",
+            0,
+            "if position <= unique.len()",
+        ),
+        // Hash map path.
+        ("unique.len() - 1", 0, "unique.len()"),
+        (
+            "(0..first_repeat).collect()",
+            0,
+            "(0..first_repeat).rev().collect()",
+        ),
+        (
+            "in &slots[first_repeat..]",
+            0,
+            "in &slots[first_repeat + 1..]",
+        ),
+        (
+            "*index.entry(slot).or_insert(i) != i",
+            0,
+            "*index.entry(slot).or_insert(i) == i",
+        ),
+    ] {
+        let (at, _) = dedup_fns
+            .match_indices(old)
+            .nth(nth)
+            .unwrap_or_else(|| panic!("6G: occurrence {nth} of `{old}` not found"));
+        let mutated = format!("{}{new}{}", &dedup_fns[..at], &dedup_fns[at + old.len()..]);
+        assert!(
+            !survives("6G", dedup_program(&mutated)),
+            "PLANTED BUG 6G (`{old}` #{nth} -> `{new}`) SURVIVED!"
+        );
+    }
+
+    // 6I against real files: `.cidx` as saved, and everything that can take its place.
+    let consts: String = code_src
+        .lines()
+        .filter(|line| {
+            [
+                "DATA_HEADER_LEN",
+                "IDX_MAGIC",
+                "IDX_VERSION",
+                "IDX_HEADER_LEN",
+                "IDX_ENTRY_LEN",
+            ]
+            .iter()
+            .any(|name| line.starts_with(&format!("const {name}:")))
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let binding_fns = [
+        "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nstruct CidxIdentity {",
+        "impl CidxIdentity {",
+        "fn validate_index_header_bytes(",
+        "fn validate_cidx_binding(",
+    ]
+    .map(|marker| fn_source(&code_src, marker))
+    .join("\n");
+    let binding_program = |functions: &str| {
+        format!(
+            r#"use std::fs::File;
+use std::io::{{Read, Seek, SeekFrom}};
+use std::path::Path;
+{consts}
+{functions}
+/// A well-formed index over `entries` records of 164 data bytes, told apart by `fill`.
+fn index(fill: u8, entries: u64) -> Vec<u8> {{
+    let mut bytes = vec![0u8; 32];
+    bytes[..8].copy_from_slice(IDX_MAGIC);
+    bytes[8..12].copy_from_slice(&IDX_VERSION.to_le_bytes());
+    bytes[16..24].copy_from_slice(&164u64.to_le_bytes());
+    bytes[24..32].copy_from_slice(&entries.to_le_bytes());
+    bytes.resize(32 + 44 * entries as usize + 4, fill);
+    bytes
+}}
+fn main() {{
+    let dir = Path::new(&std::env::args().nth(1).unwrap()).to_path_buf();
+    let path = dir.join("ethrexdb.code.cidx");
+    let own = index(1, 3);
+    let restore = || {{
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&path);
+        std::fs::write(&path, &own).unwrap();
+        CidxIdentity::new(0x01010101, &std::fs::metadata(&path).unwrap())
+    }};
+    let expected = restore();
+    let valid = |expected: &CidxIdentity| validate_cidx_binding(&path, 164, 3, expected);
+    assert!(valid(&expected), "its own index");
+    assert!(!validate_cidx_binding(&path, 165, 3, &expected), "another data length");
+    assert!(!validate_cidx_binding(&path, 164, 2, &expected), "another record count");
+
+    // Same length and header, other records: written in place, then renamed into place.
+    std::fs::write(&path, index(2, 3)).unwrap();
+    assert!(!valid(&expected), "foreign index, same inode");
+    let expected = restore();
+    std::fs::write(dir.join("foreign"), &own).unwrap();
+    std::fs::rename(dir.join("foreign"), &path).unwrap();
+    assert!(!valid(&expected), "copy with another inode");
+
+    let expected = restore();
+    std::fs::rename(&path, dir.join("moved")).unwrap();
+    std::os::unix::fs::symlink(dir.join("moved"), &path).unwrap();
+    assert!(!valid(&expected), "symlink to its own index");
+
+    let expected = restore();
+    std::fs::write(&path, &own[..own.len() - 1]).unwrap();
+    assert!(!valid(&expected), "truncated");
+    let expected = restore();
+    std::fs::remove_file(&path).unwrap();
+    assert!(!valid(&expected), "missing");
+    std::fs::create_dir(&path).unwrap();
+    assert!(!valid(&expected), "directory");
+}}"#
+        )
+    };
+    assert!(survives("6I baseline", binding_program(&binding_fns)));
+    for (old, new) in [
+        (
+            "&& CidxIdentity::new(u32::from_le_bytes(trailer), &meta) == *expected",
+            "",
+        ),
+        ("(meta.dev(), meta.ino())", "(meta.dev(), 0)"),
+        ("            crc32c,\n", "            crc32c: crc32c & 0,\n"),
+        (".is_ok_and(|m| m.is_file())", ".is_ok()"),
+        (
+            ".is_some_and(|count| count as u64 == entries)",
+            ".is_some()",
+        ),
+        ("|| data_len != expected_data_len", ""),
+    ] {
+        assert_eq!(binding_fns.matches(old).count(), 1, "6I: `{old}`");
+        let program = binding_program(&binding_fns.replacen(old, new, 1));
+        assert!(
+            !survives("6I", program),
+            "PLANTED BUG 6I (`{old}` -> `{new}`) SURVIVED!"
+        );
     }
 }

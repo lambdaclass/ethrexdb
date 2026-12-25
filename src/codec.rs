@@ -794,7 +794,7 @@ fn read_be_len(input: &[u8], start: usize, len_of_len: usize) -> Result<usize, C
     Ok(val)
 }
 
-fn parse_rlp_list_payload(input: &[u8]) -> Result<&[u8], CodecError> {
+pub(crate) fn parse_rlp_list_payload(input: &[u8]) -> Result<&[u8], CodecError> {
     if input.is_empty() {
         return Err(CodecError::MalformedRlp("empty RLP list"));
     }

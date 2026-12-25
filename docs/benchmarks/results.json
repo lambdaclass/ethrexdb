@@ -1182,8 +1182,8 @@
     }
   },
   "suite_e": {
-    "tlc_generated_states": 23274552,
-    "tlc_distinct_states": 4495528,
+    "tlc_generated_states": 23297201,
+    "tlc_distinct_states": 4496889,
     "matrix": [
       {
         "title": "Lean 4 CoW Recovery Proof",
@@ -1192,13 +1192,13 @@
       },
       {
         "title": "TLA+ TLC Exhaustive Model Checking",
-        "stat": "23,274,552 States",
-        "detail": "8 TLA+ specs / 10 CI-enforced configs (4,495,528 distinct states, 0 violations) covering double-root allocator, async checkpoints, .lidx, .sflt, CodeSlab, and M58 base-delta reorgs."
+        "stat": "23,297,201 States",
+        "detail": "8 TLA+ specs / 10 CI-enforced configs (4,496,889 distinct states, 0 violations) covering double-root allocator, async checkpoints, .lidx, .sflt, CodeSlab, and M58 base-delta reorgs."
       },
       {
         "title": "Kani Rust MIR Bounded Proofs",
-        "stat": "32/32 Harnesses \u00b7 11,789 Checks",
-        "detail": "CI-enforced Kani 0.68.0 / CBMC 6.11.0 proofs (.github/workflows/kani.yml) directly over compiled Rust MIR for RootPage & 4 KiB page framing, CRC32C single-bit flips, RLP/SlimAccount/HP codecs, .lidx gallop search, CodeSlab, and epoch allocator — 2/2 planted kills (S7-A/S7-B) and 2 real production overflow/underflow bugs caught & fixed."
+        "stat": "39/39 Harnesses \u00b7 13,403 Checks",
+        "detail": "CI-enforced Kani 0.68.0 / CBMC 6.11.0 proofs (.github/workflows/kani.yml) directly over compiled Rust MIR for RootPage & 4 KiB page framing, CRC32C single-bit flips, RLP/SlimAccount/HP codecs, .lidx gallop search, CodeSlab, prepared proofs, overlay accounting, and epoch allocator — 2/2 planted kills (S7-A/S7-B) and 2 real production overflow/underflow bugs caught & fixed."
       },
       {
         "title": "CrashMonkey Power-Cut & 1-Bit Bit-Rot Chaos",
@@ -1207,8 +1207,8 @@
       },
       {
         "title": "Planted-Bug Mutation Kills",
-        "stat": "15 / 15 Killed",
-        "detail": "9 real Java TLC mutation kills (5A\u20135I), 4 Rust planted-bug kills, plus 2 Kani CBMC overflow kills (S7-A & S7-B) executed in CI to verify invariants are never vacuous."
+        "stat": "16 / 16 Killed",
+        "detail": "9 real Java TLC mutation kills (5A\u20135I), 5 Rust planted-bug suites, plus 2 Kani CBMC overflow kills (S7-A & S7-B) executed in CI to verify invariants are never vacuous."
       },
       {
         "title": "Async Swarm VOPR Soak",

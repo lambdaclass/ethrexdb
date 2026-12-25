@@ -23,13 +23,14 @@ use std::path::{Path, PathBuf};
 use ethrexdb_soundness::drift_guard_core::{
     M58_AUTO_SEAL_CFG, M58_MAIN_CFG, M58_RETIRE_CAP_CFG, check_active_unignored_test,
     check_block_journal_protocol_anchors, check_checkpoint_two_barrier_and_taint,
-    check_internal_uncounted_reads, check_m58_config_matches_cfg,
-    check_m58_delta_prune_and_lookup, check_m58_trace_projector_anchors,
+    check_code_slab_durability, check_code_slab_store_flush, check_internal_uncounted_reads,
+    check_m58_config_matches_cfg, check_m58_delta_prune_and_lookup,
+    check_m58_trace_projector_anchors, check_proof_anchor_guards, check_proof_row_order,
     check_rebase_lidx_identity_guard, check_reorg_parent_linkage_and_rollback_floor,
     check_soundness_tla_inventory, check_tla_basic_spec, check_tla_exact_def,
     check_tla_exact_param_def, check_tla_fair_spec, check_tla_nontrivial_def,
-    check_tla_spec_parity, check_tla_vars_tuple_complete, find_unsafe_keyword_tokens,
-    parse_cfg_all_constants, parse_cfg_clauses, sanitize_rust_code,
+    check_tla_spec_parity, check_tla_vars_tuple_complete, check_upper_proof_cache,
+    find_unsafe_keyword_tokens, parse_cfg_all_constants, parse_cfg_clauses, sanitize_rust_code,
 };
 
 fn repo_root() -> PathBuf {
@@ -574,11 +575,11 @@ fn s0_all_specs_nontrivial_invariants_lock() {
         "expected exactly 11 TLC .cfg files across 9 specs"
     );
     assert_eq!(
-        total_invs, 44,
-        "expected exactly 44 non-trivial safety invariant entries across 11 .cfg files"
+        total_invs, 48,
+        "expected exactly 48 non-trivial safety invariant entries across 11 .cfg files"
     );
 
-    // Exact layout-preserving locks for ALL 32 invariants & temporal properties across ALL 8
+    // Exact layout-preserving locks for ALL 38 invariants & temporal properties across ALL 8
     // legacy `specs/*.tla` modules (closing unused-LET / vacuous-tautology weakenings across
     // 100% of all 9/9 TLA+ specs in the entire repository!).
     let legacy_locks: &[(&str, &[(&str, &str)])] = &[
@@ -689,6 +690,44 @@ fn s0_all_specs_nontrivial_invariants_lock() {
                 (
                     "RecoveryPrefixLinearizable",
                     "~crashed => (~tornTail /\\ durableCount >= syncedWatermark)",
+                ),
+                (
+                    "CleanSkipOnlyWhenSyncedAndClean",
+                    r#"
+    (~crashed /\ ~tainted /\ ~dirty) =>
+        /\ cidxBoundCount = durableCount + pendingCount
+        /\ (syncedSinceOpen => pendingCount = 0)
+"#,
+                ),
+                (
+                    "TaintedNeverPublishesCidx",
+                    r#"
+    tainted =>
+        /\ tmpCidxCount = -1
+        /\ (syncedSinceOpen => cidxBoundCount <= durableCount)
+"#,
+                ),
+                (
+                    "LostPagesStayClosed",
+                    r#"
+    pagesLost =>
+        /\ taintMarked
+        /\ (~crashed => tainted)
+"#,
+                ),
+                (
+                    "RefusalIsExplained",
+                    r#"
+    openRefused =>
+        /\ crashed
+        /\ (taintMarked \/ (cidxValid /\ cidxBoundCount > durableCount))
+"#,
+                ),
+                (
+                    "OpenNeverBelowWatermark",
+                    r#"
+    [][(crashed /\ ~crashed') => ~(cidxValid /\ cidxBoundCount > durableCount + pendingCount)]_vars
+"#,
                 ),
             ],
         ),
@@ -1057,6 +1096,16 @@ fn s0_production_protocol_anchors_lock() {
     check_rebase_lidx_identity_guard(&ring_src).unwrap();
     check_internal_uncounted_reads(&db_src, &adapter_src).unwrap();
     check_block_journal_protocol_anchors(&bj_src, &adapter_src).unwrap();
+    let code_src = std::fs::read_to_string(root.join("src/code_slab.rs")).unwrap();
+    let taint_src = std::fs::read_to_string(root.join("src/code_slab/taint.rs")).unwrap();
+    check_code_slab_durability(&code_src, &taint_src).unwrap();
+    check_code_slab_store_flush(&adapter_src).unwrap();
+    let proofs_src = std::fs::read_to_string(root.join("src/db/proofs.rs")).unwrap();
+    let merkle_src = std::fs::read_to_string(root.join("src/merkle_v2.rs")).unwrap();
+    check_proof_anchor_guards(&db_src, &proofs_src, &merkle_src).unwrap();
+    let cache_src = std::fs::read_to_string(root.join("src/db/upper_cache.rs")).unwrap();
+    check_upper_proof_cache(&db_src, &cache_src).unwrap();
+    check_proof_row_order(&db_src, &merkle_src).unwrap();
 }
 
 #[test]
@@ -1175,8 +1224,8 @@ fn s0_workspace_lockfile_and_roadmap_sync_guard() {
         "1,072,325",
         "7,048,358",
         "1,366,229",
-        "23,306,731",
-        "4,503,989",
+        "23,329,380",
+        "4,505,350",
     ] {
         assert!(
             soundness_readme.contains(token),
@@ -1191,8 +1240,8 @@ fn s0_workspace_lockfile_and_roadmap_sync_guard() {
         "S3",
         "S4",
         "S5",
-        "23,306,731",
-        "4,503,989",
+        "23,329,380",
+        "4,505,350",
     ] {
         assert!(
             soundness_roadmap.contains(token) && docs_roadmap.contains(token),

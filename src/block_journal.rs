@@ -2291,7 +2291,7 @@ fn parse_superblock_fields(
     if expected_mac != buf[152..160] {
         return Err(SlotReject::MacMismatch);
     }
-    if buf[SUPERBLOCK_USED_LEN..].iter().any(|&b| b != 0) {
+    if !crate::page::is_all_zero_fast(&buf[SUPERBLOCK_USED_LEN..]) {
         return Err(SlotReject::NonZeroPadding);
     }
 

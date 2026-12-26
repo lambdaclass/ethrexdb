@@ -361,7 +361,7 @@ pub enum PageError {
 /// Uses an OR-accumulator over 32-byte (`4 x u64`) chunks so LLVM auto-vectorizes the scan
 /// without per-word conditional branches on valid zero-filled pages.
 #[inline]
-fn is_all_zero_fast(bytes: &[u8]) -> bool {
+pub(crate) fn is_all_zero_fast(bytes: &[u8]) -> bool {
     let (chunks32, rem32) = bytes.as_chunks::<32>();
     let mut acc = 0u64;
     for c in chunks32 {

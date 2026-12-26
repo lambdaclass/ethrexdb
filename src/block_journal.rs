@@ -2240,21 +2240,42 @@ enum SlotDecode {
     Corrupt(String),
 }
 
-fn decode_superblock_slot(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotReject {
+    InvalidMagic,
+    CrcMismatch { stored: u32, computed: u32 },
+    IdentityMismatch,
+    MacMismatch,
+    NonZeroPadding,
+    UnsupportedVersion(u32),
+    UnsupportedFlags(u32),
+    NonZeroReserved,
+    MisplacedGeneration(u64),
+    InvalidRingCapacity(u64),
+    FileLenMismatch(u64),
+    BaseZeroHashMismatch,
+    InvalidHeadOffset(u64),
+    ZeroEpochOrSeq { epoch: u64, seq: u64 },
+}
+
+/// Zero-allocation structural + cryptographic superblock slot validator shared between runtime
+/// recovery (`decode_superblock_slot`) and Kani Rust MIR proofs.
+fn parse_superblock_fields(
     slot_idx: u64,
     buf: &[u8; SUPERBLOCK_LEN],
     file_len: u64,
     expected: JournalIdentity,
-) -> SlotDecode {
+) -> std::result::Result<Superblock, SlotReject> {
     if &buf[0..8] != JOURNAL_MAGIC_V1 {
-        return SlotDecode::Corrupt(format!("slot {slot_idx}: invalid journal magic"));
+        return Err(SlotReject::InvalidMagic);
     }
     let stored_crc = u32::from_le_bytes(buf[148..152].try_into().unwrap());
     let computed_crc = crc32c::crc32c(&buf[..148]);
     if stored_crc != computed_crc {
-        return SlotDecode::Corrupt(format!(
-            "slot {slot_idx}: superblock CRC32C mismatch: stored 0x{stored_crc:08x}, computed 0x{computed_crc:08x}"
-        ));
+        return Err(SlotReject::CrcMismatch {
+            stored: stored_crc,
+            computed: computed_crc,
+        });
     }
 
     let mut db_uuid = [0u8; 16];
@@ -2263,59 +2284,44 @@ fn decode_superblock_slot(
     genesis_bytes.copy_from_slice(&buf[32..64]);
     let genesis_hash = H256(genesis_bytes);
     if db_uuid != expected.db_uuid || genesis_hash != expected.genesis_hash {
-        return SlotDecode::IdentityMismatch;
+        return Err(SlotReject::IdentityMismatch);
     }
 
     let expected_mac = superblock_mac(expected, &buf[..152]);
     if expected_mac != buf[152..160] {
-        return SlotDecode::Corrupt(format!("slot {slot_idx}: superblock MAC mismatch"));
+        return Err(SlotReject::MacMismatch);
     }
     if buf[SUPERBLOCK_USED_LEN..].iter().any(|&b| b != 0) {
-        return SlotDecode::Corrupt(format!(
-            "slot {slot_idx}: non-zero superblock padding bytes"
-        ));
+        return Err(SlotReject::NonZeroPadding);
     }
 
     // Slot is both CRC32C- and keyed-MAC-authenticated: any version, flag, reserved, or geometry
     // violation is structural incompatibility (not a torn write) and MUST fail closed!
     let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
     if version != JOURNAL_VERSION_V1 {
-        return SlotDecode::Incompatible(format!(
-            "slot {slot_idx}: unsupported journal version {version}"
-        ));
+        return Err(SlotReject::UnsupportedVersion(version));
     }
     let flags = u32::from_le_bytes(buf[12..16].try_into().unwrap());
     if flags != 0 {
-        return SlotDecode::Incompatible(format!(
-            "slot {slot_idx}: unsupported journal flags 0x{flags:08x}"
-        ));
+        return Err(SlotReject::UnsupportedFlags(flags));
     }
     let reserved = u32::from_le_bytes(buf[144..148].try_into().unwrap());
     if reserved != 0 {
-        return SlotDecode::Incompatible(format!(
-            "slot {slot_idx}: non-zero reserved superblock bytes"
-        ));
+        return Err(SlotReject::NonZeroReserved);
     }
 
     let generation = u64::from_le_bytes(buf[64..72].try_into().unwrap());
     if (generation & 1) != slot_idx {
-        return SlotDecode::Incompatible(format!(
-            "slot {slot_idx}: misplaced superblock generation {generation}"
-        ));
+        return Err(SlotReject::MisplacedGeneration(generation));
     }
     let ring_capacity = u64::from_le_bytes(buf[72..80].try_into().unwrap());
     if !(MIN_JOURNAL_RING_CAPACITY..=MAX_JOURNAL_RING_CAPACITY).contains(&ring_capacity)
         || ring_capacity % JOURNAL_ALIGN as u64 != 0
     {
-        return SlotDecode::Incompatible(format!(
-            "slot {slot_idx}: invalid ring_capacity {ring_capacity}"
-        ));
+        return Err(SlotReject::InvalidRingCapacity(ring_capacity));
     }
     if JOURNAL_DATA_OFFSET.checked_add(ring_capacity) != Some(file_len) {
-        return SlotDecode::Incompatible(format!(
-            "slot {slot_idx}: file length {file_len} != header + ring_capacity ({})",
-            JOURNAL_DATA_OFFSET + ring_capacity
-        ));
+        return Err(SlotReject::FileLenMismatch(ring_capacity));
     }
 
     let base_block_number = u64::from_le_bytes(buf[80..88].try_into().unwrap());
@@ -2323,9 +2329,7 @@ fn decode_superblock_slot(
     base_hash_bytes.copy_from_slice(&buf[88..120]);
     let base_block_hash = H256(base_hash_bytes);
     if base_block_number == 0 && base_block_hash != expected.genesis_hash {
-        return SlotDecode::Incompatible(format!(
-            "slot {slot_idx}: base block 0 hash does not match genesis_hash"
-        ));
+        return Err(SlotReject::BaseZeroHashMismatch);
     }
 
     let head_offset = u64::from_le_bytes(buf[120..128].try_into().unwrap());
@@ -2334,20 +2338,19 @@ fn decode_superblock_slot(
         || head_offset >= ring_end
         || head_offset % JOURNAL_ALIGN as u64 != 0
     {
-        return SlotDecode::Incompatible(format!(
-            "slot {slot_idx}: invalid head_offset {head_offset} for ring [{JOURNAL_DATA_OFFSET}..{ring_end})"
-        ));
+        return Err(SlotReject::InvalidHeadOffset(head_offset));
     }
 
     let head_epoch = u64::from_le_bytes(buf[128..136].try_into().unwrap());
     let head_seq = u64::from_le_bytes(buf[136..144].try_into().unwrap());
     if head_epoch == 0 || head_seq == 0 {
-        return SlotDecode::Incompatible(format!(
-            "slot {slot_idx}: head_epoch ({head_epoch}) and head_seq ({head_seq}) must be >= 1"
-        ));
+        return Err(SlotReject::ZeroEpochOrSeq {
+            epoch: head_epoch,
+            seq: head_seq,
+        });
     }
 
-    SlotDecode::Valid(Superblock {
+    Ok(Superblock {
         generation,
         ring_capacity,
         base_block_number,
@@ -2356,6 +2359,83 @@ fn decode_superblock_slot(
         head_epoch,
         head_seq,
     })
+}
+
+/// Maximum contiguous aligned bytes available at `offset` while strictly preserving Invariant R2
+/// (at least one 4 KiB guard page between the active tail and `head_offset`).
+#[inline]
+const fn ring_max_contiguous_r2(
+    head_offset: u64,
+    head_epoch: u64,
+    ring_end: u64,
+    offset: u64,
+    exp_epoch: u64,
+) -> u64 {
+    if exp_epoch == head_epoch {
+        if head_offset > JOURNAL_DATA_OFFSET {
+            ring_end.saturating_sub(offset)
+        } else {
+            ring_end
+                .saturating_sub(offset)
+                .saturating_sub(JOURNAL_ALIGN as u64)
+        }
+    } else {
+        head_offset
+            .saturating_sub(offset)
+            .saturating_sub(JOURNAL_ALIGN as u64)
+    }
+}
+
+fn decode_superblock_slot(
+    slot_idx: u64,
+    buf: &[u8; SUPERBLOCK_LEN],
+    file_len: u64,
+    expected: JournalIdentity,
+) -> SlotDecode {
+    match parse_superblock_fields(slot_idx, buf, file_len, expected) {
+        Ok(sb) => SlotDecode::Valid(sb),
+        Err(SlotReject::InvalidMagic) => {
+            SlotDecode::Corrupt(format!("slot {slot_idx}: invalid journal magic"))
+        }
+        Err(SlotReject::CrcMismatch { stored, computed }) => SlotDecode::Corrupt(format!(
+            "slot {slot_idx}: superblock CRC32C mismatch: stored 0x{stored:08x}, computed 0x{computed:08x}"
+        )),
+        Err(SlotReject::IdentityMismatch) => SlotDecode::IdentityMismatch,
+        Err(SlotReject::MacMismatch) => {
+            SlotDecode::Corrupt(format!("slot {slot_idx}: superblock MAC mismatch"))
+        }
+        Err(SlotReject::NonZeroPadding) => {
+            SlotDecode::Corrupt(format!("slot {slot_idx}: non-zero superblock padding bytes"))
+        }
+        Err(SlotReject::UnsupportedVersion(version)) => SlotDecode::Incompatible(format!(
+            "slot {slot_idx}: unsupported journal version {version}"
+        )),
+        Err(SlotReject::UnsupportedFlags(flags)) => SlotDecode::Incompatible(format!(
+            "slot {slot_idx}: unsupported journal flags 0x{flags:08x}"
+        )),
+        Err(SlotReject::NonZeroReserved) => SlotDecode::Incompatible(format!(
+            "slot {slot_idx}: non-zero reserved superblock bytes"
+        )),
+        Err(SlotReject::MisplacedGeneration(generation)) => SlotDecode::Incompatible(format!(
+            "slot {slot_idx}: misplaced superblock generation {generation}"
+        )),
+        Err(SlotReject::InvalidRingCapacity(ring_capacity)) => SlotDecode::Incompatible(format!(
+            "slot {slot_idx}: invalid ring_capacity {ring_capacity}"
+        )),
+        Err(SlotReject::FileLenMismatch(ring_capacity)) => SlotDecode::Incompatible(format!(
+            "slot {slot_idx}: file length {file_len} != header + ring_capacity ({})",
+            JOURNAL_DATA_OFFSET + ring_capacity
+        )),
+        Err(SlotReject::BaseZeroHashMismatch) => SlotDecode::Incompatible(format!(
+            "slot {slot_idx}: base block 0 hash does not match genesis_hash"
+        )),
+        Err(SlotReject::InvalidHeadOffset(head_offset)) => SlotDecode::Incompatible(format!(
+            "slot {slot_idx}: invalid head_offset {head_offset} for ring [{JOURNAL_DATA_OFFSET}..{file_len})"
+        )),
+        Err(SlotReject::ZeroEpochOrSeq { epoch, seq }) => SlotDecode::Incompatible(format!(
+            "slot {slot_idx}: head_epoch ({epoch}) and head_seq ({seq}) must be >= 1"
+        )),
+    }
 }
 
 /// Validate the two alternating 4 KiB superblocks. Propagates EVERY OS I/O error fail-closed.
@@ -2879,17 +2959,8 @@ fn scan_ring_records<R: PositionedRead>(
         // Enforce Invariant R2 (at least one 4 KiB guard page between the active tail and
         // `sb.head_offset`) so `scan.write_offset` can never equal `sb.head_offset` on a
         // non-empty ring and `open_writable_inner` can never zero `sb.head_offset`.
-        let max_contiguous = if exp_epoch == sb.head_epoch {
-            if sb.head_offset > JOURNAL_DATA_OFFSET {
-                ring_end - offset
-            } else {
-                (ring_end - offset).saturating_sub(JOURNAL_ALIGN as u64)
-            }
-        } else {
-            sb.head_offset
-                .saturating_sub(offset)
-                .saturating_sub(JOURNAL_ALIGN as u64)
-        };
+        let max_contiguous =
+            ring_max_contiguous_r2(sb.head_offset, sb.head_epoch, ring_end, offset, exp_epoch);
         if rec_len > max_contiguous {
             return Err(JournalError::CorruptRecord {
                 offset,
@@ -3086,6 +3157,169 @@ fn scan_ring_records<R: PositionedRead>(
         truncated_tail_bytes,
         unsynced_orphan_offsets,
     })
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn superblock_mac_det_stub(_id: JournalIdentity, _prefix: &[u8]) -> [u8; 8] {
+        [0x5A; 8]
+    }
+
+    fn superblock_mac_nondet_stub(_id: JournalIdentity, _prefix: &[u8]) -> [u8; 8] {
+        kani::any()
+    }
+
+    /// Proves 4 KiB alignment and `aligned_record_len` never overflow, always return a 4 KiB
+    /// multiple >= header + payload, and never waste >= 4 KiB of excess padding.
+    #[kani::proof]
+    fn kani_block_journal_aligned_record_len_and_4k_align_no_overflow() {
+        let payload_len: usize = kani::any();
+        kani::assume(payload_len <= MAX_JOURNAL_PAYLOAD_LEN);
+        let rec_len = aligned_record_len(payload_len);
+        let raw_len = (RECORD_HEADER_LEN as u64) + (payload_len as u64);
+        assert!(rec_len % (JOURNAL_ALIGN as u64) == 0);
+        assert!(rec_len >= raw_len);
+        assert!(rec_len - raw_len < JOURNAL_ALIGN as u64);
+
+        let x: u64 = kani::any();
+        kani::assume(x <= u64::MAX - (JOURNAL_ALIGN as u64 - 1));
+        let aligned = align_up_4k_u64(x);
+        assert!(aligned % (JOURNAL_ALIGN as u64) == 0);
+        assert!(aligned >= x);
+        assert!(aligned - x < JOURNAL_ALIGN as u64);
+    }
+
+    /// Proves every valid `Superblock` round-trips bit-identically through `encode_superblock`
+    /// -> `parse_superblock_fields` across all 64-bit generations, ring capacities, offsets,
+    /// epochs, sequences, and block identities.
+    #[kani::proof]
+    #[kani::stub(crc32c::crc32c, crate::page::crc32c_det_stub)]
+    #[kani::stub(superblock_mac, superblock_mac_det_stub)]
+    fn kani_block_journal_superblock_roundtrip() {
+        let id = JournalIdentity {
+            db_uuid: kani::any(),
+            genesis_hash: H256(kani::any()),
+        };
+        let generation: u64 = kani::any();
+        let cap_pages: u64 = kani::any();
+        kani::assume(
+            cap_pages >= MIN_JOURNAL_RING_CAPACITY / (JOURNAL_ALIGN as u64)
+                && cap_pages <= MAX_JOURNAL_RING_CAPACITY / (JOURNAL_ALIGN as u64),
+        );
+        let ring_capacity = cap_pages * (JOURNAL_ALIGN as u64);
+        let head_slot: u64 = kani::any();
+        kani::assume(head_slot < cap_pages);
+        let head_offset = JOURNAL_DATA_OFFSET + head_slot * (JOURNAL_ALIGN as u64);
+        let head_epoch: u64 = kani::any();
+        let head_seq: u64 = kani::any();
+        kani::assume(head_epoch >= 1 && head_seq >= 1);
+        let base_block_number: u64 = kani::any();
+        let base_block_hash = if base_block_number == 0 {
+            id.genesis_hash
+        } else {
+            H256(kani::any())
+        };
+        let sb = Superblock {
+            generation,
+            ring_capacity,
+            base_block_number,
+            base_block_hash,
+            head_offset,
+            head_epoch,
+            head_seq,
+        };
+        let encoded = encode_superblock(id, sb);
+        let file_len = JOURNAL_DATA_OFFSET + ring_capacity;
+        let decoded = parse_superblock_fields(generation & 1, &encoded, file_len, id)
+            .expect("valid encoded superblock must decode cleanly");
+        assert_eq!(decoded, sb);
+    }
+
+    /// Proves `parse_superblock_fields` never panics or integer-overflows on arbitrary symbolic
+    /// headers and enforces every structural invariant on any accepted `Superblock`.
+    #[kani::proof]
+    #[kani::stub(crc32c::crc32c, crate::page::crc32c_nondet_stub)]
+    #[kani::stub(superblock_mac, superblock_mac_nondet_stub)]
+    fn kani_block_journal_superblock_malformed_never_panics() {
+        let mut buf = [0u8; SUPERBLOCK_LEN];
+        let hdr: [u8; SUPERBLOCK_USED_LEN] = kani::any();
+        buf[..SUPERBLOCK_USED_LEN].copy_from_slice(&hdr);
+        buf[SUPERBLOCK_USED_LEN] = kani::any();
+
+        let slot_idx: u64 = kani::any();
+        let file_len: u64 = kani::any();
+        let expected = JournalIdentity {
+            db_uuid: kani::any(),
+            genesis_hash: H256(kani::any()),
+        };
+
+        if let Ok(sb) = parse_superblock_fields(slot_idx, &buf, file_len, expected) {
+            assert_eq!(sb.generation & 1, slot_idx);
+            assert!(
+                (MIN_JOURNAL_RING_CAPACITY..=MAX_JOURNAL_RING_CAPACITY)
+                    .contains(&sb.ring_capacity)
+            );
+            assert_eq!(sb.ring_capacity % (JOURNAL_ALIGN as u64), 0);
+            assert_eq!(
+                JOURNAL_DATA_OFFSET.checked_add(sb.ring_capacity),
+                Some(file_len)
+            );
+            assert!(sb.head_offset >= JOURNAL_DATA_OFFSET && sb.head_offset < file_len);
+            assert_eq!(sb.head_offset % (JOURNAL_ALIGN as u64), 0);
+            assert!(sb.head_epoch >= 1 && sb.head_seq >= 1);
+            assert!(sb.base_block_number != 0 || sb.base_block_hash == expected.genesis_hash);
+        }
+    }
+
+    /// Proves Invariant R2 (4 KiB guard page) in `ring_max_contiguous_r2`: any record length
+    /// accepted by the scanner leaves at least one 4 KiB guard page before `head_offset` so the
+    /// resulting `write_offset` can NEVER collide with `head_offset` on a non-empty ring!
+    #[kani::proof]
+    fn kani_block_journal_ring_r2_guard_and_wrap_geometry() {
+        let cap_pages: u64 = kani::any();
+        kani::assume(cap_pages >= 2 && cap_pages <= 1024);
+        let ring_capacity = cap_pages * (JOURNAL_ALIGN as u64);
+        let ring_end = JOURNAL_DATA_OFFSET + ring_capacity;
+
+        let head_slot: u64 = kani::any();
+        kani::assume(head_slot < cap_pages);
+        let head_offset = JOURNAL_DATA_OFFSET + head_slot * (JOURNAL_ALIGN as u64);
+
+        let cur_slot: u64 = kani::any();
+        kani::assume(cur_slot < cap_pages);
+        let offset = JOURNAL_DATA_OFFSET + cur_slot * (JOURNAL_ALIGN as u64);
+
+        let wrapped: bool = kani::any();
+        let head_epoch: u64 = 1;
+        let exp_epoch: u64 = if wrapped { 2 } else { 1 };
+        if wrapped {
+            kani::assume(offset < head_offset);
+        } else {
+            kani::assume(offset >= head_offset);
+        }
+
+        let rec_pages: u64 = kani::any();
+        kani::assume(rec_pages >= 1 && rec_pages <= cap_pages);
+        let rec_len = rec_pages * (JOURNAL_ALIGN as u64);
+
+        let max_c = ring_max_contiguous_r2(head_offset, head_epoch, ring_end, offset, exp_epoch);
+        if rec_len <= max_c {
+            let next_raw = offset + rec_len;
+            assert!(next_raw <= ring_end);
+            let next_off = if next_raw == ring_end {
+                JOURNAL_DATA_OFFSET
+            } else {
+                next_raw
+            };
+            // Invariant R2: after advancing by `rec_len`, `next_off` NEVER equals `head_offset`!
+            assert_ne!(next_off, head_offset);
+            if wrapped {
+                assert!(next_off + (JOURNAL_ALIGN as u64) <= head_offset);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

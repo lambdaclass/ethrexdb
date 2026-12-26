@@ -54,11 +54,11 @@ The progress test generates 12 seeded workloads and replays each under three con
 Code-level bounded model checking via [Kani](https://model-checking.github.io/kani/) (`kani-verifier 0.68.0`, CBMC `6.11.0`, CaDiCaL SAT solver) directly verifies compiled Rust MIR across EthrexDB's bit-level framing, parsing, binary-search, and allocator modules under `#[cfg(kani)]` (zero runtime overhead, zero new dependencies, zero `unsafe`).
 
 ```sh
-./scripts/verify_kani.sh                  # All 39 harnesses (enforces >= 39 PASS, 0 FAIL)
+./scripts/verify_kani.sh                  # All 43 harnesses (enforces >= 43 PASS, 0 FAIL)
 ./scripts/verify_kani.sh --planted-check  # Negative check: kills 2 planted overflow bugs
 ```
 
-### Verified harness coverage (39 harnesses)
+### Verified harness coverage (43 harnesses)
 
 - **RootPage, 4 KiB page framing, CRC32C & validators ([`src/page.rs`](../src/page.rs), 11 harnesses):**
   - `kani_crc32c_sw_single_bit_flip`: exact GF(2) Castagnoli CRC32C (`crc32c_sw`, cross-checked against hardware `crc32c::crc32c` on 8 sample lengths `0..=4096 B` by unit test `kani_crc32c_sw_matches_hardware_crc32c_bit_for_bit`) detects every single-bit flip across all $2^{64}$ 8-byte messages and all 64 bit positions.
@@ -73,6 +73,7 @@ Code-level bounded model checking via [Kani](https://model-checking.github.io/ka
 - **Overlay accounting ([`src/ring.rs`](../src/ring.rs), 2 harnesses):** `kani_overlay_byte_sums_never_wrap` (four overlays and one more of any size, against exact `u128` sums and any budget, `usize::MAX` included) and `kani_ring_window_keeps_floor_within_tip` (any three appends, rollbacks and checkpoints from any window).
 - **RLP, `SlimAccount`, `NodeValue`, & HP compact codecs ([`src/codec.rs`](../src/codec.rs), 9 harnesses):** `kani_rlp_u64_roundtrip` (all $2^{64}$ `u64`s), `kani_rlp_u256_stack_roundtrip` (all $2^{256}$ `U256`s), `kani_account_state_encode_rlp_stack_framing` (4 RLP length regimes + symbolic 64-byte hashes), `kani_rlp_decode_primitives_malformed_never_panics` (`0..=10 B` malformed inputs across all 6 RLP primitive decoders), `kani_account_state_slim_v6_flags_and_decode_invariants` (including explicit `EMPTY_TRIE_HASH` & `EMPTY_KECCAK_HASH` rejection), `kani_account_state_slim_malformed_never_panics`, `kani_node_value_decode_rlp_fast_malformed_never_panics`, `kani_hp_compact_roundtrip` (`0..=3` nibbles), and `kani_hp_compact_malformed_never_panics` (`0..=6 B`).
 - **Epoch allocator & key encodings ([`src/alloc.rs`](../src/alloc.rs), [`src/key.rs`](../src/key.rs), 3 harnesses):** `kani_epoch_allocator_quarantine_and_page_conservation` (2 bounded free extents), `kani_compact_anchor_prefix_bijection`, and `kani_nibble_path_packed_and_slice_equivalence`.
+- **L2 `BlockJournal` superblock & ring R2 geometry ([`src/block_journal.rs`](../src/block_journal.rs), 4 harnesses):** `kani_block_journal_aligned_record_len_and_4k_align_no_overflow`, `kani_block_journal_superblock_roundtrip`, `kani_block_journal_superblock_malformed_never_panics`, and `kani_block_journal_ring_r2_guard_and_wrap_geometry`.
 
 ### Real bugs caught during S7 verification
 

@@ -182,6 +182,16 @@ assert_min_passed "s0_codeslab_completeness" 2 \
     cargo test --locked --manifest-path soundness/Cargo.toml --release --test codeslab_completeness
 assert_min_passed "s0_el_reorg_glue" 3 \
     cargo test --locked --manifest-path soundness/Cargo.toml --release --test el_reorg_glue_contract
+assert_min_passed "p0_vopr_liveness" 3 \
+    cargo test --locked --manifest-path soundness/Cargo.toml --release --test vopr_liveness
+assert_min_passed "p0_pebble_metamorphic" 2 \
+    cargo test --locked --manifest-path soundness/Cargo.toml --release --test pebble_metamorphic
+assert_min_passed "p0_jepsen_v6_linearizability" 2 \
+    cargo test --locked --manifest-path soundness/Cargo.toml --release --test jepsen_v6_linearizability
+assert_min_passed "s8_block_journal_crashmonkey" 3 \
+    cargo test --locked --manifest-path soundness/Cargo.toml --release --test block_journal_crashmonkey
+assert_min_passed "s10_gas_bomb_skew" 3 \
+    cargo test --locked --manifest-path soundness/Cargo.toml --release --test s10_gas_bomb_skew
 if [[ "${SKIP_TLC:-0}" == "1" ]]; then
     ./soundness/planted/run_planted_kills.sh --rust-only
     SKIPPED+=("TLC_PLANTED_KILLS")

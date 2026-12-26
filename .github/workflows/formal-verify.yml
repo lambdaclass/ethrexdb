@@ -71,6 +71,11 @@ jobs:
           assert_min_passed "checkpoint_power" 5 cargo test --locked --manifest-path soundness/Cargo.toml --release --test checkpoint_power
           assert_min_passed "s0_codeslab_completeness" 2 cargo test --locked --manifest-path soundness/Cargo.toml --release --test codeslab_completeness
           assert_min_passed "s0_el_reorg_glue" 3 cargo test --locked --manifest-path soundness/Cargo.toml --release --test el_reorg_glue_contract
+          assert_min_passed "p0_vopr_liveness" 3 cargo test --locked --manifest-path soundness/Cargo.toml --release --test vopr_liveness
+          assert_min_passed "p0_pebble_metamorphic" 2 cargo test --locked --manifest-path soundness/Cargo.toml --release --test pebble_metamorphic
+          assert_min_passed "p0_jepsen_v6_linearizability" 2 cargo test --locked --manifest-path soundness/Cargo.toml --release --test jepsen_v6_linearizability
+          assert_min_passed "s8_block_journal_crashmonkey" 3 cargo test --locked --manifest-path soundness/Cargo.toml --release --test block_journal_crashmonkey
+          assert_min_passed "s10_gas_bomb_skew" 3 cargo test --locked --manifest-path soundness/Cargo.toml --release --test s10_gas_bomb_skew
           assert_min_passed "soundness_fortress" 4 cargo test --release --test soundness_fortress
           assert_min_passed "s9_loom_concurrency" 23 cargo test --release --test loom_concurrency
           ./soundness/planted/run_planted_kills.sh --rust-only

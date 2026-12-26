@@ -1455,11 +1455,87 @@ fn run_vopr_seed_inline_merkle(
         }
     }
 
-    // Final clean checkpoint, full verification, bit-rot probe, and clean actor shutdown!
+    // TigerBeetle Liveness Recovery Phase: stop all fault injection, retry/drain any in-flight
+    // async checkpoint work, require the sealed prefix to drop to 0, commit a fresh post-fault
+    // liveness block and make it durable, then verify invariants, bit-rot detection, and clean shutdown.
+    store.set_offline(false);
+    store.clear_faults();
+    let pre_liveness_target = history.last().unwrap().block.hash;
+    db.checkpoint_through(pre_liveness_target)
+        .map_err(|e| format!("SEED=0x{seed:016x}: liveness drain checkpoint failed: {e}"))?;
+    db.wait_idle()
+        .map_err(|e| format!("SEED=0x{seed:016x}: liveness wait_idle failed: {e}"))?;
+    if db.pending_sealed_count() != 0 {
+        return Err(format!(
+            "SEED=0x{seed:016x}: liveness drain left {} pending sealed overlays",
+            db.pending_sealed_count()
+        ));
+    }
+
+    // Commit one deterministic liveness probe block after faults stop and require it to become
+    // durable (proving the writer is not wedged after offline/ENOSPC/power-cut faults).
+    {
+        let parent_world = history.last().unwrap().clone();
+        let next_num = parent_world.block.number + 1;
+        salt_counter += 1;
+        let next_hash = make_block_hash(seed ^ 0x11FE_0001, next_num, salt_counter);
+        let probe_acct = universe_accounts[0];
+        let probe_slot = universe_slots[0];
+        let mut next_accounts = parent_world.accounts.clone();
+        let mut next_storages = parent_world.storages.clone();
+        let prev_nonce = next_accounts.get(&probe_acct).map_or(0, |s| s.nonce);
+        let st = AccountState {
+            nonce: prev_nonce + 1,
+            balance: U256::from_u64(next_num.saturating_mul(17) + 1),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let slot_val = U256::from_u64(next_num.saturating_mul(31) + 7);
+        next_accounts.insert(probe_acct, st);
+        next_storages
+            .entry(probe_acct)
+            .or_default()
+            .insert(probe_slot, slot_val);
+        let exp_root = oracle_state_root(&next_accounts, &next_storages);
+        let update = FlatBlockUpdate {
+            parent: parent_world.block,
+            block_number: next_num,
+            block_hash: next_hash,
+            accounts: vec![(probe_acct, Some(st))],
+            storage: vec![(probe_acct, vec![(probe_slot, Some(slot_val))])],
+            wiped_storages: Vec::new(),
+        };
+        let receipt = db
+            .commit_flat_v2(update)
+            .map_err(|e| format!("SEED=0x{seed:016x}: liveness probe commit failed: {e}"))?;
+        if receipt.visible.block.state_root != exp_root {
+            return Err(format!(
+                "SEED=0x{seed:016x}: liveness probe state_root mismatch: got {:?}, expected {:?}",
+                receipt.visible.block.state_root, exp_root
+            ));
+        }
+        let world = WorldState {
+            block: receipt.visible.block,
+            accounts: next_accounts,
+            storages: next_storages,
+        };
+        history.push(world.clone());
+        durable_by_hash.insert(world.block.hash, world);
+        stats.commits += 1;
+    }
+
     let final_target = history.last().unwrap().block.hash;
     let final_dur = db
         .checkpoint_through(final_target)
         .map_err(|e| format!("SEED=0x{seed:016x}: final checkpoint failed: {e}"))?;
+    db.wait_idle()
+        .map_err(|e| format!("SEED=0x{seed:016x}: final wait_idle failed: {e}"))?;
+    if db.pending_sealed_count() != 0 {
+        return Err(format!(
+            "SEED=0x{seed:016x}: final liveness drain left {} pending sealed overlays",
+            db.pending_sealed_count()
+        ));
+    }
     stats.checkpoints += 1;
     stats.final_block = final_dur.block.number;
     stats.final_generation = final_dur.generation;

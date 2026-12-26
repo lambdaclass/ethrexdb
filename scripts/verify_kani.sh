@@ -9,7 +9,7 @@ set -euo pipefail
 #   ./scripts/verify_kani.sh --all            # Run full proof suite + planted-bug negative verification
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MIN_HARNESSES=39
+MIN_HARNESSES=43
 MIN_COVER_PROPERTIES=8
 KANI_JOBS="${KANI_JOBS:-4}"
 KANI_HARNESS_TIMEOUT="${KANI_HARNESS_TIMEOUT:-300s}"

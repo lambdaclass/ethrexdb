@@ -1,0 +1,120 @@
+//! Compressed `ethrexdb.code` files: same answers as plain ones, less space, same recovery.
+
+use std::path::Path;
+
+use ethrexdb::code_slab::CodeSlab;
+use ethrexdb::db::DbError;
+use ethrexdb::key::{H256, keccak256};
+
+/// Contracts that share code as real ones do, one that does not compress, and tiny ones.
+fn codes() -> Vec<(H256, Vec<u8>)> {
+    let block = |seed: u32, n: u32| -> Vec<u8> {
+        (0..n).flat_map(|i| keccak256(&[seed.to_le_bytes(), i.to_le_bytes()].concat()).0).collect()
+    };
+    let shared = block(0, 60);
+    let mut codes: Vec<Vec<u8>> = (1..400u32)
+        .map(|i| [&[0x60, 0x80, 0x60, 0x40, 0x52], &shared[..], &shared, &block(i, 2)].concat())
+        .collect();
+    codes.push(block(7777, 768));
+    codes.extend((0..50u8).map(|i| vec![0x60, i]));
+    codes.into_iter().map(|code| (keccak256(&code), code)).collect()
+}
+
+fn check(slab: &CodeSlab, codes: &[(H256, Vec<u8>)]) {
+    let hashes: Vec<H256> = codes.iter().map(|(h, _)| *h).collect();
+    for ((h, code), batched) in codes.iter().zip(slab.get_batch(&hashes)) {
+        assert_eq!(slab.get_len(*h), Some(code.len() as u32));
+        assert_eq!(slab.get(*h).unwrap().unwrap(), code[..]);
+        assert_eq!(batched.unwrap().unwrap(), code[..]);
+    }
+}
+
+fn fill(path: &Path, codes: &[(H256, Vec<u8>)], compressed: bool) -> u64 {
+    let slab = if compressed {
+        CodeSlab::open_or_create_compressed(path, 0)
+    } else {
+        CodeSlab::open_or_create(path, 0)
+    }
+    .unwrap();
+    assert_eq!(slab.is_compressed(), compressed);
+    let (bulk, rest) = codes.split_at(codes.len() / 2);
+    let (batch, single) = rest.split_at(rest.len() / 2);
+    let twice = bulk.iter().chain(bulk).map(|(h, c)| Ok::<_, DbError>((*h, c)));
+    assert_eq!(slab.bulk_load(twice).unwrap().num_codes, bulk.len() as u64);
+    let items: Vec<_> = batch.iter().chain(bulk).map(|(h, c)| (*h, &c[..])).collect();
+    assert_eq!(slab.put_batch(&items).unwrap(), batch.len());
+    for (h, code) in single {
+        assert!(slab.put(*h, code).unwrap());
+        assert!(!slab.put(*h, code).unwrap());
+    }
+    slab.sync_and_save_index().unwrap();
+    check(&slab, codes);
+    assert_eq!(slab.scrub_all().unwrap().records_verified, codes.len() as u64);
+    std::fs::metadata(path).unwrap().len()
+}
+
+#[test]
+fn compressed_file_answers_like_a_plain_one_and_is_smaller() {
+    let dir = tempfile::tempdir().unwrap();
+    let codes = codes();
+    let plain = fill(&dir.path().join("plain"), &codes, false);
+    let small = fill(&dir.path().join("small"), &codes, true);
+    assert!(small * 10 < plain * 7, "{small} of {plain}");
+
+    for name in ["plain", "small"] {
+        let path = dir.path().join(name);
+        // Either call opens either kind, from the index and from a scan, and appends to it.
+        for (i, open) in [CodeSlab::open_or_create, CodeSlab::open_or_create_compressed].iter().enumerate() {
+            for index in [true, false] {
+                if !index {
+                    std::fs::remove_file(CodeSlab::index_path_for(&path)).unwrap();
+                }
+                let slab = open(&path, 1 << 20).unwrap();
+                assert_eq!(slab.is_compressed(), name == "small");
+                assert_eq!(slab.stats().recovered_from_scan, !index);
+                check(&slab, &codes);
+                let new = vec![0x61, i as u8, u8::from(index)];
+                assert!(slab.put(keccak256(&new), &new).unwrap());
+                slab.sync_and_save_index().unwrap();
+                assert_eq!(slab.get(keccak256(&new)).unwrap().unwrap(), new[..]);
+            }
+        }
+        let slab = CodeSlab::open_read_only(&path, 0).unwrap();
+        check(&slab, &codes);
+        slab.scrub_all().unwrap();
+    }
+}
+
+#[test]
+fn a_torn_tail_is_cut_and_damage_before_it_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ethrexdb.code");
+    let codes = codes();
+    fill(&path, &codes, true);
+    let whole = std::fs::read(&path).unwrap();
+    let index = std::fs::read(CodeSlab::index_path_for(&path)).unwrap();
+
+    let extra = [0x60, 0x80, 0x60, 0x40].repeat(500);
+    let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+    slab.put(keccak256(&extra), &extra).unwrap();
+    drop(slab);
+    let longer = std::fs::read(&path).unwrap();
+    for cut in whole.len() + 1..longer.len() {
+        std::fs::write(&path, &longer[..cut]).unwrap();
+        std::fs::write(CodeSlab::index_path_for(&path), &index).unwrap();
+        let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+        assert_eq!(slab.stats().num_codes, codes.len() as u64, "cut at {cut}");
+        assert_eq!(slab.get(keccak256(&extra)).unwrap(), None);
+    }
+
+    for at in (64..whole.len()).step_by(whole.len() / 40) {
+        let mut damaged = whole.clone();
+        damaged[at] ^= 0x10;
+        std::fs::write(&path, &damaged).unwrap();
+        std::fs::write(CodeSlab::index_path_for(&path), &index).unwrap();
+        let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+        assert!(slab.scrub_all().is_err(), "byte {at}");
+        let bad = codes.iter().filter(|(h, _)| slab.get(*h).is_err()).count();
+        assert_eq!(bad, 1, "byte {at}");
+    }
+}

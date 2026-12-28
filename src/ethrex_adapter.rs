@@ -777,8 +777,10 @@ impl EthrexStateStore {
     /// on [`Self::database`] directly, do not know about the slab. With those, call
     /// [`Self::flush_code_slab`] after storing new bytecode and **before** committing the block
     /// that refers to it. Otherwise a power cut can leave durable accounts without their code.
+    ///
+    /// A new file stores its bytecode compressed. See [`CodeSlab::open_or_create_compressed`].
     pub fn attach_code_slab(&self, path: &Path, cache_bytes: usize) -> Result<CodeSlabStats> {
-        let slab = Arc::new(CodeSlab::open_or_create(path, cache_bytes)?);
+        let slab = Arc::new(CodeSlab::open_or_create_compressed(path, cache_bytes)?);
         let stats = slab.stats();
         self.code_slab.store(Some(slab));
         Ok(stats)

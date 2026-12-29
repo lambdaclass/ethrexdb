@@ -9918,11 +9918,18 @@ impl Database {
                 disk.generation
             ))));
         }
-        let alternate_root_valid = outcomes
+        let alternate_root = outcomes
             .next()
             .and_then(|r| r.ok())
-            .and_then(|raw| RootPage::decode_with_major(&raw, alt_slot).ok())
-            .is_some();
+            .filter(|raw| RootPage::decode_with_major(raw, alt_slot).is_ok());
+        let alternate_root_valid = alternate_root.is_some();
+        if alternate_root
+            .is_some_and(|raw| RootPage::anchor_density(&raw) != self.inner.anchor_density)
+        {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "scrub root slot {alt_slot} has another density of Merkle anchors"
+            ))));
+        }
 
         // 2. Full uncached `[2, next_id)` tree + merkle_root + freelist partition audit.
         let audit = audit_partition(self.inner.store.as_ref(), &on_disk_root)?;

@@ -381,7 +381,7 @@ fn only_sparse_files_have_the_feature_bit() {
 }
 
 /// A root page whose bit was changed, with a valid checksum, is noticed as long as the other one is
-/// there, and by a scrub while the file is open.
+/// there, whichever of the two it is, and by a scrub while the file is open.
 #[test]
 fn a_root_page_with_another_density_is_refused() {
     for density in DENSITIES {
@@ -402,23 +402,26 @@ fn a_root_page_with_another_density_is_refused() {
         db.checkpoint_through(db.head_block().hash).unwrap();
         db.scrub_all_pages().unwrap();
         let other = DENSITIES.into_iter().find(|other| *other != density).unwrap();
-        let newest = db.durable_head().block.number % 2;
-        let page = store.read_pages(&[newest]).unwrap().outcomes.remove(0).unwrap();
-        let mut changed = (*page).clone();
-        RootPage::set_anchor_density(&mut changed, other);
-        let write = |data: &AlignedPage| {
-            store.write_pages(&[WritePage { id: newest, data }]).unwrap();
-            store.sync_data().unwrap();
-        };
-        write(&changed);
-        assert!(db.scrub_all_pages().is_err());
-        db.shutdown().unwrap();
-        drop(db);
-        assert!(Database::open(store.clone(), config()).is_err());
-        assert!(Database::open_read_only(store.clone(), config()).is_err());
-        write(&page);
-        let db = Database::open(store.clone(), config()).unwrap();
-        check(&db, &world, "restored");
+        let mut db = db;
+        for slot in [0, 1] {
+            let page = store.read_pages(&[slot]).unwrap().outcomes.remove(0).unwrap();
+            let mut changed = (*page).clone();
+            RootPage::set_anchor_density(&mut changed, other);
+            let write = |data: &AlignedPage| {
+                store.write_pages(&[WritePage { id: slot, data }]).unwrap();
+                store.sync_data().unwrap();
+            };
+            write(&changed);
+            assert!(db.scrub_all_pages().is_err(), "{density:?}, slot {slot}");
+            db.shutdown().unwrap();
+            drop(db);
+            assert!(Database::open(store.clone(), config()).is_err());
+            assert!(Database::open_read_only(store.clone(), config()).is_err());
+            write(&page);
+            db = Database::open(store.clone(), config()).unwrap();
+            db.scrub_all_pages().unwrap();
+            check(&db, &world, "restored");
+        }
     }
 }
 

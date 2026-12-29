@@ -4,6 +4,7 @@
 //! good, and are refused by builds that do not know it.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use ethrexdb::codec::rlp_encode_u256;
@@ -76,12 +77,12 @@ impl World {
         count: u64,
         rng: &mut SimRng,
     ) {
-        if !self.accounts.contains_key(&owner) {
+        if let Entry::Vacant(entry) = self.accounts.entry(owner) {
             let state = AccountState {
                 nonce: 1,
                 ..Default::default()
             };
-            self.accounts.insert(owner, state);
+            entry.insert(state);
             update.accounts.push((owner, Some(state)));
         }
         let slots = self.storage.entry(owner).or_default();

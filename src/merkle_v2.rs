@@ -65,11 +65,11 @@ pub const V6_STORAGE_MAX_ADAPTIVE_DEPTH: usize = 7;
 
 /// Format v6 state leaf-split threshold (buckets with `> 6` accounts get a `SplitBranch16` anchor;
 /// bottom leaf-splits co-locate right inside `physical_root` `DataV5` leaf pages!).
-pub const V6_STATE_SPLIT_THRESHOLD: usize = 16;
+pub const V6_STATE_SPLIT_THRESHOLD: usize = 64;
 
 /// Format v6 storage leaf-split threshold (contracts/prefixes with `> 8` slots get a
 /// `SplitBranch16` anchor; bottom leaf-splits co-locate right inside `physical_root` `DataV5`!).
-pub const V6_STORAGE_SPLIT_THRESHOLD: usize = 20;
+pub const V6_STORAGE_SPLIT_THRESHOLD: usize = 64;
 
 /// Format v6 `DataV5` page-local 35-byte singleton reference child tag inside `wire tag 5`
 /// (`SplitBranch16`): `[ctag = 5u8 (1 B)][target_slot_idx: u16 LE (2 B)][leaf_hash: [u8; 32] (32 B)]`.

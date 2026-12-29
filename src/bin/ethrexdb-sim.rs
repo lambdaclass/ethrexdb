@@ -160,10 +160,10 @@ fn main() -> ExitCode {
         let do_v2 = format == "v2" || format == "both" || format == "all";
         let do_v1 = format == "v1" || format == "both" || format == "all";
         if do_v6 {
-            let run = if v6_sparse {
-                run_vopr_seed_v6_sparse
+            let (v6, run): (_, fn(_, _) -> _) = if v6_sparse {
+                ("v6-sparse", run_vopr_seed_v6_sparse)
             } else {
-                run_vopr_seed_v6
+                ("v6", run_vopr_seed_v6)
             };
             match run(seed, vcfg) {
                 Ok(st) => {
@@ -183,7 +183,7 @@ fn main() -> ExitCode {
                     totals.sflt_checks += st.sflt_checks;
                     if !quiet {
                         println!(
-                            "PASS [v6] SEED=0x{seed:016x} commits={} sess={} aborts={} reorgs={} ckpts={} compact={} offline={} faults={} crashes={} bitrot={} proofs={}",
+                            "PASS [{v6}] SEED=0x{seed:016x} commits={} sess={} aborts={} reorgs={} ckpts={} compact={} offline={} faults={} crashes={} bitrot={} proofs={}",
                             st.commits,
                             st.session_commits,
                             st.session_aborts,
@@ -199,7 +199,7 @@ fn main() -> ExitCode {
                     }
                 }
                 Err(err) => {
-                    eprintln!("FAIL [v6] {err}");
+                    eprintln!("FAIL [{v6}] {err}");
                     return ExitCode::FAILURE;
                 }
             }

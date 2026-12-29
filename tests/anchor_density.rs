@@ -8,6 +8,7 @@ use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use ethrexdb::codec::rlp_encode_u256;
+use ethrexdb::io::WritePage;
 use ethrexdb::io::posix::PosixFileStore;
 use ethrexdb::page::{
     FORMAT_MAJOR_V5, FORMAT_MAJOR_V6, ROOT_FEATURE_V6_SPARSE_ANCHORS, ROOT_FEATURES_V6_ALL,
@@ -15,7 +16,7 @@ use ethrexdb::page::{
 };
 use ethrexdb::sim::{SimRng, VoprConfig, oracle_state_root, run_vopr_seed_v6_sparse};
 use ethrexdb::{
-    AccountHash, AccountState, AnchorDensity, At, BlockId, BulkConfig, BulkError, Config, Database,
+    AccountHash, AccountState, AlignedPage, AnchorDensity, At, BlockId, BulkConfig, BulkError, Config, Database,
     FaultInjectingMemoryStore, FlatBlockUpdate, NibblePath, PageError, PageStore, SlotHash, U256,
     V6ShardedBulkSession, keccak256, verify_mpt_proof,
 };
@@ -376,6 +377,48 @@ fn only_sparse_files_have_the_feature_bit() {
                 Err(PageError::UnsupportedFeatures(ROOT_FEATURE_V6_SPARSE_ANCHORS))
             );
         }
+    }
+}
+
+/// A root page whose bit was changed, with a valid checksum, is noticed as long as the other one is
+/// there, and by a scrub while the file is open.
+#[test]
+fn a_root_page_with_another_density_is_refused() {
+    for density in DENSITIES {
+        let store = Arc::new(FaultInjectingMemoryStore::new());
+        let create = Database::create_v6_with_anchor_density;
+        let db = create(store.clone(), config(), BlockId::default(), density).unwrap();
+        let mut world = World::default();
+        let mut update = FlatBlockUpdate {
+            parent: db.head_block(),
+            block_number: 1,
+            block_hash: keccak256(b"1"),
+            accounts: Vec::new(),
+            storage: Vec::new(),
+            wiped_storages: Vec::new(),
+        };
+        world.resize_storage(&mut update, owner(), 40, &mut SimRng::new(3));
+        db.commit_flat_v2(update).unwrap();
+        db.checkpoint_through(db.head_block().hash).unwrap();
+        db.scrub_all_pages().unwrap();
+        let other = DENSITIES.into_iter().find(|other| *other != density).unwrap();
+        let newest = db.durable_head().block.number % 2;
+        let page = store.read_pages(&[newest]).unwrap().outcomes.remove(0).unwrap();
+        let mut changed = (*page).clone();
+        RootPage::set_anchor_density(&mut changed, other);
+        let write = |data: &AlignedPage| {
+            store.write_pages(&[WritePage { id: newest, data }]).unwrap();
+            store.sync_data().unwrap();
+        };
+        write(&changed);
+        assert!(db.scrub_all_pages().is_err());
+        db.shutdown().unwrap();
+        drop(db);
+        assert!(Database::open(store.clone(), config()).is_err());
+        assert!(Database::open_read_only(store.clone(), config()).is_err());
+        write(&page);
+        let db = Database::open(store.clone(), config()).unwrap();
+        check(&db, &world, "restored");
     }
 }
 

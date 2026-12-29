@@ -865,6 +865,24 @@ impl Config {
 #[cfg(feature = "soundness-test-hooks")]
 type LidxCaptureHook = Arc<dyn Fn((u64, u64, PageRef, u64, usize, usize)) + Send + Sync>;
 
+/// The density that the valid root pages of a file agree on. The tree was built with one, so a file
+/// whose roots name two is not one that this engine wrote.
+fn anchor_density_of_roots(
+    slots: &[Option<(RootPage, u16, Arc<AlignedPage>)>; 2],
+) -> Result<AnchorDensity> {
+    let mut found = slots
+        .iter()
+        .flatten()
+        .map(|(.., page)| RootPage::anchor_density(page));
+    let density = found.next().unwrap_or_default();
+    if found.any(|other| other != density) {
+        return Err(DbError::Io(IoError::Injected(
+            "the two root pages disagree about the density of Merkle anchors".into(),
+        )));
+    }
+    Ok(density)
+}
+
 struct CheckpointState {
     db_uuid: [u8; 16],
     genesis_hash: H256,
@@ -6777,13 +6795,7 @@ impl Database {
             }
         }
 
-        let newest = decoded_slots
-            .iter()
-            .flatten()
-            .max_by_key(|(root, ..)| root.generation);
-        let anchor_density = newest.map_or(AnchorDensity::Dense, |(.., page)| {
-            RootPage::anchor_density(page)
-        });
+        let anchor_density = anchor_density_of_roots(&decoded_slots)?;
 
         let root_block = |r: &RootPage| BlockId {
             number: r.block_number,
@@ -7030,13 +7042,7 @@ impl Database {
             }
         }
 
-        let newest = decoded_slots
-            .iter()
-            .flatten()
-            .max_by_key(|(root, ..)| root.generation);
-        let anchor_density = newest.map_or(AnchorDensity::Dense, |(.., page)| {
-            RootPage::anchor_density(page)
-        });
+        let anchor_density = anchor_density_of_roots(&decoded_slots)?;
 
         let root_block = |r: &RootPage| BlockId {
             number: r.block_number,
@@ -9905,6 +9911,7 @@ impl Database {
             || on_disk_root.physical_root != disk.physical_root
             || on_disk_root.merkle_root != disk.merkle_root
             || on_disk_root.next_id != disk.next_id
+            || RootPage::anchor_density(&active_raw) != self.inner.anchor_density
         {
             return Err(DbError::Io(IoError::Injected(format!(
                 "scrub active root slot {active_slot} mismatch with durable head (gen {})",

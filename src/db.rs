@@ -7529,6 +7529,14 @@ impl Database {
             .map(|f| f.stats())
     }
 
+    /// The contracts the active filter covers, in no particular order. `None` without a filter, or
+    /// with one that covers all storage.
+    pub fn storage_filter_contracts(&self) -> Option<Vec<AccountHash>> {
+        (**self.inner.storage_filter.load())
+            .as_ref()
+            .and_then(|filter| filter.covered_contracts())
+    }
+
     /// Milestone 57: Build and atomically attach a compact 1-hop `.lidx` [`LeafDirectory`] from
     /// the current durable `physical_root`'s `L1` branches (ZERO `L0` leaf reads!).
     pub fn build_leaf_directory(&self) -> Result<LeafDirStats> {
@@ -7797,10 +7805,23 @@ impl Database {
         max_budget_bytes: usize,
         fingerprint_bits: u8,
     ) -> Result<StorageFilterStats> {
+        self.build_storage_filter_l3_hot_for(max_budget_bytes, fingerprint_bits, &[])
+    }
+
+    /// [`Self::build_storage_filter_l3_hot`] that also counts `contracts` as observed. A database
+    /// that has executed nothing yet knows no hot contracts and would cover the largest ones,
+    /// which are few and seldom the ones that matter. A copy of a database can pass the
+    /// [`Self::storage_filter_contracts`] of the original.
+    pub fn build_storage_filter_l3_hot_for(
+        &self,
+        max_budget_bytes: usize,
+        fingerprint_bits: u8,
+        contracts: &[AccountHash],
+    ) -> Result<StorageFilterStats> {
         let ckpt = self.inner.checkpoint_lock.lock().unwrap();
         let disk = Arc::clone(&self.inner.ring.load().disk);
         let filter = self.build_hot_ribbon(
-            &disk, max_budget_bytes, fingerprint_bits, FilterBuild::OFFLINE,
+            &disk, max_budget_bytes, fingerprint_bits, contracts, FilterBuild::OFFLINE,
         )?;
         let stats = filter.stats();
         self.inner
@@ -7815,6 +7836,7 @@ impl Database {
         disk: &DiskVersion,
         max_budget_bytes: usize,
         fingerprint_bits: u8,
+        also_hot: &[AccountHash],
         control: FilterBuild<'_>,
     ) -> Result<StorageSlotFilter> {
         control.check()?;
@@ -7829,8 +7851,11 @@ impl Database {
         let max_slots = (((cap_bytes as u128) * 8) as f64 / est_bpk).floor() as u64;
 
         let hot_misses_vec = self.inner.empty_sload_tracker.snapshot();
-        let hot_misses_map: HashMap<AccountHash, u64, FastBuildHasher> =
+        let mut hot_misses_map: HashMap<AccountHash, u64, FastBuildHasher> =
             hot_misses_vec.into_iter().collect();
+        for contract in also_hot {
+            hot_misses_map.entry(*contract).or_insert(1);
+        }
 
         let (total_slots, hot_slot_counts, fallback_candidates) =
             collect_storage_owners_l3_hot_parallel(

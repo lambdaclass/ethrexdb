@@ -4797,6 +4797,27 @@ fn planted_bug_6_code_slab_and_proof_source_mutations() {
             "self.read_file.sync_all().map_err(os_error)?;\n        self.put_batch_with(",
         ),
         (
+            "6J data sync before an encoded batch",
+            "pub fn put_encoded(",
+            "self.put_batch_with(",
+            0,
+            "self.read_file.sync_data().map_err(os_error)?;\n        self.put_batch_with(",
+        ),
+        (
+            "6J sync by path before an encoded batch",
+            "pub fn put_encoded(",
+            "self.put_batch_with(",
+            0,
+            "File::sync_all(&self.read_file).map_err(os_error)?;\n        self.put_batch_with(",
+        ),
+        (
+            "6J encoded batch of other bytecode",
+            "pub fn put_encoded(",
+            "|| !items.iter().zip(&encoded).all(belongs)",
+            0,
+            "",
+        ),
+        (
             "6J read-only open ignores the record",
             "pub fn open_read_only(",
             "taint::ensure_unmarked(&data_path)?;",

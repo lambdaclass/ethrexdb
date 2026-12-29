@@ -1900,17 +1900,23 @@ pub mod drift_guard_core {
                 return Err(format!("CodeSlab::{wrapper} must only call `{call}`"));
             }
         }
-        if body("pub fn put_encoded(")?.contains("sync_all()") {
-            return Err("CodeSlab::put_encoded must leave the sync to put_batch_with".into());
+        // This one checks its arguments first. All of it is compared: naming the calls it must not
+        // make would miss some way to write them.
+        let put_encoded = r#"{
+        let belongs = |(&(hash, _), code): (&(H256, &[u8]), &Option<EncodedCode>)| {
+            code.as_ref()
+                .is_none_or(|code| code.code_hash == hash && code.encoding == self.encoding)
+        };
+        if items.len() != encoded.len() || !items.iter().zip(&encoded).all(belongs) {
+            return Err(DbError::Io(IoError::Injected(
+                "encoded bytecode does not belong to the batch".into(),
+            )));
         }
-        check(
-            "pub fn put_encoded(",
-            &[
-                "items.len() != encoded.len()",
-                "return Err(",
-                "self.put_batch_with(items, Some(encoded))",
-            ],
-        )?;
+        self.put_batch_with(items, Some(encoded))
+    }"#;
+        if body("pub fn put_encoded(")? != compact_rust_tokens(&sanitize_rust_code(put_encoded)) {
+            return Err("CodeSlab::put_encoded changed: check it, then update its copy here".into());
+        }
         for marker in ["pub fn put(", "fn put_batch_with("] {
             check(
                 marker,

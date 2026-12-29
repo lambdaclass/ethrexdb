@@ -12,7 +12,7 @@ use crate::key::{
     CompactPath, DbKey, H256, KeyError, KeyTag, MAX_NIBBLES, NibblePath, U256,
 };
 use crate::merkle_v2::{
-    SPLIT16_CTAG_LOCAL_SINGLETON, SPLIT16_CTAG_STAGING_SINGLETON, SubtreeSummary,
+    AnchorDensity, SPLIT16_CTAG_LOCAL_SINGLETON, SPLIT16_CTAG_STAGING_SINGLETON, SubtreeSummary,
     encode_leaf_rlp_from_packed_key, leaf_rlp_encoded_len,
 };
 
@@ -54,9 +54,13 @@ pub const ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS: u32 = 1 << 0;
 /// header, followed by a contiguous fixed-stride sorted key-suffix array and compact value column
 /// (fixed-stride `0 B/entry` metadata or variable-stride `1 B/entry` + 32-entry `u16` checkpoints).
 pub const ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF: u32 = 1 << 1;
-/// All Format v6 `RootPage` `required_features` bits supported and emitted by this build.
+/// The Format v6 `RootPage` `required_features` bits that this build sets in every file.
 pub const ROOT_FEATURES_V6_ALL: u32 =
     ROOT_FEATURE_V6_LOCAL_SINGLETON_REFS | ROOT_FEATURE_V6_COLUMNAR_STORAGE_LEAF;
+/// Format v6 `RootPage` `required_features` bit 3: the file has [`AnchorDensity::Sparse`]. Older
+/// binaries would look for anchors that are not there, so they fail closed at open. Only files made
+/// that way have the bit, and bit 2 is not assigned.
+pub const ROOT_FEATURE_V6_SPARSE_ANCHORS: u32 = 1 << 3;
 /// Exhaustive canonical list of supported on-disk format major versions.
 pub const SUPPORTED_FORMAT_MAJORS: &[u16] = &[
     FORMAT_MAJOR,
@@ -485,6 +489,27 @@ impl RootPage {
         Ok(page)
     }
 
+    /// The density that a decoded root page records.
+    pub fn anchor_density(page: &AlignedPage) -> AnchorDensity {
+        let [a, b, c, d] = [20, 21, 22, 23].map(|at| page.0[at]);
+        if u32::from_le_bytes([a, b, c, d]) & ROOT_FEATURE_V6_SPARSE_ANCHORS != 0 {
+            AnchorDensity::Sparse
+        } else {
+            AnchorDensity::Dense
+        }
+    }
+
+    /// Record `density` in an encoded Format v6 root page.
+    pub fn set_anchor_density(page: &mut AlignedPage, density: AnchorDensity) {
+        if Self::anchor_density(page) == density {
+            return;
+        }
+        // The bit is in the lowest of the four bytes.
+        page.0[20] ^= ROOT_FEATURE_V6_SPARSE_ANCHORS as u8;
+        let crc = page_crc32c(&page.0, 16);
+        page.0[16..20].copy_from_slice(&crc.to_le_bytes());
+    }
+
     pub fn decode(page: &AlignedPage, expected_slot: u64) -> Result<Self, PageError> {
         Self::decode_with_major(page, expected_slot).map(|(root, _)| root)
     }
@@ -520,7 +545,7 @@ impl RootPage {
         // looking like a corrupt fallback slot.
         let req_features = u32::from_le_bytes(b[20..24].try_into().unwrap());
         let supported_features = if major >= FORMAT_MAJOR_V6 {
-            ROOT_FEATURES_V6_ALL
+            ROOT_FEATURES_V6_ALL | ROOT_FEATURE_V6_SPARSE_ANCHORS
         } else {
             0
         };

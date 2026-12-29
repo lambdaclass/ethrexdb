@@ -74,13 +74,16 @@ use crate::key::{
 use crate::leaf_dir::{
     LeafDirError, LeafDirIdentity, LeafDirStats, LeafDirectory, PublishedLeafDir, default_lidx_path,
 };
+#[cfg(test)]
+use crate::merkle_v2::V6_STORAGE_SPLIT_THRESHOLD;
 use crate::merkle_v2::{
     ADAPTIVE_STATE_SPLIT_THRESHOLD, ADAPTIVE_STORAGE_SPLIT_THRESHOLD, AccountProofV2,
+    AnchorDensity,
     DEFAULT_STATE_ANCHOR_DEPTH, InlineChild, MAX_ADAPTIVE_DEPTH, ProofFault, ProofLeaves,
     SharedSplitNodes, SmallRlp, SplitChildren16, StorageBucketAuth, StorageProofV2, SubtreeSummary,
     UncheckedProof,
     UpperLevels, UpperStateTrie, V2DeepAnchorStats, V2StateAnchorCache, V6_STATE_MAX_ADAPTIVE_DEPTH,
-    V6_STATE_SPLIT_THRESHOLD, V6_STORAGE_MAX_ADAPTIVE_DEPTH, V6_STORAGE_SPLIT_THRESHOLD,
+    V6_STORAGE_MAX_ADAPTIVE_DEPTH,
     bucket_index_from_path, combine_auth_with_dirty_children, combine_bucket_summaries_to_root,
     combine_children, combine_children_v6_colocated, combine_split_children16,
     combine_split_children16_batch, combine_split_children16_v6_colocated,
@@ -874,6 +877,8 @@ struct CheckpointState {
     tainted: bool,
     last_metrics: MutationMetrics,
     total_checkpoints: u64,
+    /// Of the file, the same from its creation on.
+    anchor_density: AnchorDensity,
 }
 
 impl CheckpointState {
@@ -2172,6 +2177,7 @@ struct DbInner {
     auto_compact_max_merges: AtomicUsize,
     /// On-disk format major version (`FORMAT_MAJOR` = 1, `FORMAT_MAJOR_V2` = 2 inline-Merkle).
     format_major: u16,
+    anchor_density: AnchorDensity,
     read_only: bool,
     /// Immutable database UUID & genesis block hash (allows lock-free `snapshot_to_file` without
     /// taking `checkpoint_lock`).
@@ -2952,7 +2958,8 @@ impl DbInner {
             next_id: new_next_id,
             merkle_root: new_merkle_root,
         };
-        let encoded_root = root_page.encode_with_major(self.format_major)?;
+        let mut encoded_root = root_page.encode_with_major(self.format_major)?;
+        RootPage::set_anchor_density(&mut encoded_root, self.anchor_density);
         if let Err(err) = self.store.write_pages(&[WritePage {
             id: root_slot,
             data: &encoded_root,
@@ -3607,7 +3614,8 @@ impl DbInner {
             next_id: new_next_id,
             merkle_root: new_merkle_root,
         };
-        let encoded_root = root_page.encode_with_major(self.format_major)?;
+        let mut encoded_root = root_page.encode_with_major(self.format_major)?;
+        RootPage::set_anchor_density(&mut encoded_root, self.anchor_density);
         if let Err(err) = self.store.write_pages(&[WritePage {
             id: root_slot,
             data: &encoded_root,
@@ -3770,6 +3778,7 @@ impl Database {
     ) -> Result<Self> {
         // Codex Astra P2 #6: Normalize public `max_pending_sealed == 0` so async auto-checkpoint
         // backpressure can never spin indefinitely when callers construct `Config` via struct literal.
+        let anchor_density = ckpt.anchor_density;
         config.max_pending_sealed = config.max_pending_sealed.max(1);
         config.checkpoint_batch_blocks = config.checkpoint_batch_blocks.max(1);
         store.attach_frame_pool(cache.frame_pool());
@@ -3900,6 +3909,7 @@ impl Database {
             auto_compact_min_fill_pct: AtomicU8::new(0),
             auto_compact_max_merges: AtomicUsize::new(256),
             format_major,
+            anchor_density,
             read_only,
             db_uuid,
             genesis_hash,
@@ -4224,6 +4234,7 @@ impl Database {
             tainted: false,
             last_metrics: built.metrics,
             total_checkpoints: 0,
+            anchor_density: AnchorDensity::Dense,
         };
 
         Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR)
@@ -4317,6 +4328,7 @@ impl Database {
             tainted: false,
             last_metrics: built.metrics,
             total_checkpoints: 0,
+            anchor_density: AnchorDensity::Dense,
         };
 
         Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V2)
@@ -4411,6 +4423,7 @@ impl Database {
             tainted: false,
             last_metrics: built.metrics,
             total_checkpoints: 0,
+            anchor_density: AnchorDensity::Dense,
         };
 
         Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V3)
@@ -4426,7 +4439,13 @@ impl Database {
         config: Config,
         genesis: BlockId,
     ) -> Result<Self> {
-        Self::create_dual_tree_with_major(store, config, genesis, FORMAT_MAJOR_V4)
+        Self::create_dual_tree_with_major(
+            store,
+            config,
+            genesis,
+            FORMAT_MAJOR_V4,
+            AnchorDensity::Dense,
+        )
     }
 
     /// Create an empty Format v5 (`FORMAT_MAJOR_V5 = 5`) database: combines Format v4's dual-tree
@@ -4438,7 +4457,13 @@ impl Database {
         config: Config,
         genesis: BlockId,
     ) -> Result<Self> {
-        Self::create_dual_tree_with_major(store, config, genesis, FORMAT_MAJOR_V5)
+        Self::create_dual_tree_with_major(
+            store,
+            config,
+            genesis,
+            FORMAT_MAJOR_V5,
+            AnchorDensity::Dense,
+        )
     }
 
     /// Create an empty Format v6 (`FORMAT_MAJOR_V6 = 6`) database: True Co-Located Leaf-Merkle
@@ -4450,7 +4475,17 @@ impl Database {
         config: Config,
         genesis: BlockId,
     ) -> Result<Self> {
-        Self::create_dual_tree_with_major(store, config, genesis, FORMAT_MAJOR_V6)
+        Self::create_v6_with_anchor_density(store, config, genesis, AnchorDensity::Dense)
+    }
+
+    /// Like [`Self::create_v6`], for a file that keeps `anchor_density` for good.
+    pub fn create_v6_with_anchor_density(
+        store: Arc<dyn PageStore>,
+        config: Config,
+        genesis: BlockId,
+        anchor_density: AnchorDensity,
+    ) -> Result<Self> {
+        Self::create_dual_tree_with_major(store, config, genesis, FORMAT_MAJOR_V6, anchor_density)
     }
 
     fn create_dual_tree_with_major(
@@ -4458,6 +4493,7 @@ impl Database {
         config: Config,
         mut genesis: BlockId,
         format_major: u16,
+        anchor_density: AnchorDensity,
     ) -> Result<Self> {
         genesis.state_root = EMPTY_TRIE_HASH;
         let lease = StoreLease::try_acquire(store.instance_id())?;
@@ -4506,7 +4542,8 @@ impl Database {
             next_id,
             merkle_root: built_merkle.new_root,
         };
-        let encoded_root = root_page.encode_with_major(format_major)?;
+        let mut encoded_root = root_page.encode_with_major(format_major)?;
+        RootPage::set_anchor_density(&mut encoded_root, anchor_density);
         store.write_pages(&[WritePage {
             id: 0,
             data: &encoded_root,
@@ -4547,6 +4584,7 @@ impl Database {
                 ..MutationMetrics::default()
             },
             total_checkpoints: 0,
+            anchor_density,
         };
 
         Self::from_parts(store, cache, ring, config, ckpt, lease, format_major)
@@ -4722,6 +4760,7 @@ impl Database {
             std::rc::Rc::clone(&shared_level3),
             anchor_mem_budget,
             bucket_acct_mem_budget,
+            bulk_config.anchor_density,
         );
         let built = bulk_load_v6_dual_into_store::<_, BulkError>(
             store.as_ref(),
@@ -4752,6 +4791,7 @@ impl Database {
             built,
             level3,
             FORMAT_MAJOR_V6,
+            bulk_config.anchor_density,
         )
     }
 
@@ -4917,6 +4957,7 @@ impl Database {
                                 b_lo,
                                 b_hi,
                                 Some(&abort),
+                                worker_bulk_config.anchor_density,
                             );
                             let Some(out) = bulk_load_v6_shard_into_store::<_, BulkError>(
                                 store_ref,
@@ -5013,6 +5054,7 @@ impl Database {
             built,
             level3,
             FORMAT_MAJOR_V6,
+            bulk_config.anchor_density,
         )
     }
 }
@@ -5291,6 +5333,7 @@ impl V6ShardedBulkSession {
             b_lo,
             b_hi,
             Some(&never_abort),
+            self.worker_bulk_config.anchor_density,
         );
         let out = bulk_load_v6_shard_into_store_tracked::<_, BulkError>(
             self.store.as_ref(),
@@ -5446,6 +5489,7 @@ impl V6ShardedBulkSession {
             built,
             level3,
             FORMAT_MAJOR_V6,
+            self.worker_bulk_config.anchor_density,
             allocator,
             free_list_head,
         )
@@ -5986,6 +6030,7 @@ impl Database {
             let stream = V6BulkRecordStream::new(
                 sorted_accounts.into_iter(),
                 std::rc::Rc::clone(&shared_level3),
+                bulk_config.anchor_density,
             );
             bulk_load_v6_dual_into_store::<_, BulkError>(
                 store.as_ref(),
@@ -6031,6 +6076,11 @@ impl Database {
             built,
             level3,
             format_major,
+            if format_major >= FORMAT_MAJOR_V6 {
+                bulk_config.anchor_density
+            } else {
+                AnchorDensity::Dense
+            },
         )
     }
 
@@ -6045,6 +6095,7 @@ impl Database {
         built: crate::bulk::BulkBuildOutputV4,
         level3: Vec<SubtreeSummary>,
         format_major: u16,
+        anchor_density: AnchorDensity,
     ) -> Result<(Self, BulkLoadStats, H256)> {
         let allocator = EpochAllocator::new(built.next_id);
         Self::finalize_dual_bulk_load_with_allocator(
@@ -6057,6 +6108,7 @@ impl Database {
             built,
             level3,
             format_major,
+            anchor_density,
             allocator,
             PageRef::NULL,
         )
@@ -6073,6 +6125,7 @@ impl Database {
         built: crate::bulk::BulkBuildOutputV4,
         level3: Vec<SubtreeSummary>,
         format_major: u16,
+        anchor_density: AnchorDensity,
         allocator: EpochAllocator,
         free_list_head: PageRef,
     ) -> Result<(Self, BulkLoadStats, H256)> {
@@ -6111,7 +6164,8 @@ impl Database {
             next_id,
             merkle_root: built.merkle_root,
         };
-        let encoded_root = root_page.encode_with_major(format_major)?;
+        let mut encoded_root = root_page.encode_with_major(format_major)?;
+        RootPage::set_anchor_density(&mut encoded_root, anchor_density);
         store.write_pages(&[WritePage {
             id: 0,
             data: &encoded_root,
@@ -6158,6 +6212,7 @@ impl Database {
                 ..MutationMetrics::default()
             },
             total_checkpoints: 0,
+            anchor_density,
         };
 
         let db = Self::from_parts(store, cache, ring, config, ckpt, lease, format_major)?;
@@ -6354,6 +6409,7 @@ impl Database {
                 ..MutationMetrics::default()
             },
             total_checkpoints: 0,
+            anchor_density: AnchorDensity::Dense,
         };
 
         let db = Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V3)?;
@@ -6518,6 +6574,7 @@ impl Database {
                 ..MutationMetrics::default()
             },
             total_checkpoints: 0,
+            anchor_density: AnchorDensity::Dense,
         };
 
         let db = Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR_V2)?;
@@ -6657,6 +6714,7 @@ impl Database {
                 ..MutationMetrics::default()
             },
             total_checkpoints: 0,
+            anchor_density: AnchorDensity::Dense,
         };
 
         let db = Self::from_parts(store, cache, ring, config, ckpt, lease, FORMAT_MAJOR)?;
@@ -6718,6 +6776,14 @@ impl Database {
                 }
             }
         }
+
+        let newest = decoded_slots
+            .iter()
+            .flatten()
+            .max_by_key(|(root, ..)| root.generation);
+        let anchor_density = newest.map_or(AnchorDensity::Dense, |(.., page)| {
+            RootPage::anchor_density(page)
+        });
 
         let root_block = |r: &RootPage| BlockId {
             number: r.block_number,
@@ -6916,6 +6982,7 @@ impl Database {
             tainted: false,
             last_metrics: MutationMetrics::default(),
             total_checkpoints: 0,
+            anchor_density,
         };
 
         Self::from_parts(store, cache, ring, config, ckpt, lease, format_major)
@@ -6962,6 +7029,14 @@ impl Database {
                 Err(_) => {}
             }
         }
+
+        let newest = decoded_slots
+            .iter()
+            .flatten()
+            .max_by_key(|(root, ..)| root.generation);
+        let anchor_density = newest.map_or(AnchorDensity::Dense, |(.., page)| {
+            RootPage::anchor_density(page)
+        });
 
         let root_block = |r: &RootPage| BlockId {
             number: r.block_number,
@@ -7122,9 +7197,15 @@ impl Database {
             tainted: false,
             last_metrics: MutationMetrics::default(),
             total_checkpoints: 0,
+            anchor_density,
         };
 
         Self::from_parts_with_mode(store, cache, ring, config, ckpt, lease, format_major, true)
+    }
+
+    /// How many rows the file keeps under one Merkle anchor.
+    pub fn anchor_density(&self) -> AnchorDensity {
+        self.inner.anchor_density
     }
 
     #[inline]
@@ -7272,6 +7353,7 @@ impl Database {
             upper_proofs: Arc::clone(&self.inner.upper_proofs),
             v2_pool: self.inner.v2_pool.as_ref().map(Arc::downgrade),
             format_major: self.inner.format_major,
+            anchor_density: self.inner.anchor_density,
             _lease: Arc::clone(&self.inner.lease),
             #[cfg(feature = "soundness-test-hooks")]
             _soundness_reader_guard: if count_external_reader {
@@ -8267,6 +8349,7 @@ impl Database {
                         upper_proofs: Arc::clone(&self.inner.upper_proofs),
                         v2_pool: self.inner.v2_pool.as_ref().map(Arc::downgrade),
                         format_major: self.inner.format_major,
+                        anchor_density: self.inner.anchor_density,
                         _lease: Arc::clone(&self.inner.lease),
                         #[cfg(feature = "soundness-test-hooks")]
                         _soundness_reader_guard: None,
@@ -8758,6 +8841,7 @@ impl Database {
                         upper_proofs: Arc::clone(&self.inner.upper_proofs),
                         v2_pool: self.inner.v2_pool.as_ref().map(Arc::downgrade),
                         format_major: self.inner.format_major,
+                        anchor_density: self.inner.anchor_density,
                         _lease: Arc::clone(&self.inner.lease),
                         #[cfg(feature = "soundness-test-hooks")]
                         _soundness_reader_guard: None,
@@ -10242,9 +10326,10 @@ impl Database {
             merkle_root: pinned_disk.merkle_root,
         };
         let active_slot = pinned_disk.generation & 1;
-        let active_root_page = root
+        let mut active_root_page = root
             .encode_with_major(self.inner.format_major)
             .map_err(|e| DbError::Io(IoError::CorruptPage(e)))?;
+        RootPage::set_anchor_density(&mut active_root_page, self.inner.anchor_density);
         let zero_page = AlignedPage::zeroed();
 
         let parent = dst_path
@@ -12367,6 +12452,7 @@ pub struct ReadSnapshot {
     /// `ReadSnapshot` from ever dropping the last `Arc<V2WorkerPool>` and self-joining!).
     v2_pool: Option<Weak<V2WorkerPool>>,
     format_major: u16,
+    anchor_density: AnchorDensity,
     _lease: Arc<StoreLease>,
     #[cfg(feature = "soundness-test-hooks")]
     _soundness_reader_guard: Option<SoundnessReaderGuard>,
@@ -12391,7 +12477,7 @@ impl ReadSnapshot {
     #[inline]
     fn state_split_threshold(&self) -> usize {
         if self.is_format_v6() {
-            V6_STATE_SPLIT_THRESHOLD
+            self.anchor_density.state_split_threshold()
         } else {
             ADAPTIVE_STATE_SPLIT_THRESHOLD
         }
@@ -12400,7 +12486,7 @@ impl ReadSnapshot {
     #[inline]
     fn storage_split_threshold(&self) -> usize {
         if self.is_format_v6() {
-            V6_STORAGE_SPLIT_THRESHOLD
+            self.anchor_density.storage_split_threshold()
         } else {
             ADAPTIVE_STORAGE_SPLIT_THRESHOLD
         }
@@ -15855,6 +15941,7 @@ where
     pending_records: std::vec::IntoIter<(DbKey, Vec<u8>, bool)>,
     prev_acct: Option<AccountHash>,
     done: bool,
+    anchor_density: AnchorDensity,
 }
 
 impl<I, E> V6BulkRecordStream<I, E>
@@ -15865,6 +15952,7 @@ where
     fn new(
         source: I,
         shared_level3: std::rc::Rc<std::cell::RefCell<Vec<SubtreeSummary>>>,
+        anchor_density: AnchorDensity,
     ) -> Self {
         Self {
             source: source.peekable(),
@@ -15872,6 +15960,7 @@ where
             pending_records: Vec::new().into_iter(),
             prev_acct: None,
             done: false,
+            anchor_density,
         }
     }
 
@@ -15939,12 +16028,13 @@ where
             let anchor_loc = if sorted_slots.is_empty() {
                 state.storage_root = EMPTY_TRIE_HASH;
                 StorageAnchorLoc::Unknown
-            } else if sorted_slots.len() > V6_STORAGE_SPLIT_THRESHOLD {
+            } else if sorted_slots.len() > self.anchor_density.storage_split_threshold() {
                 let mut storage_anchors: Vec<(NibblePath, Vec<u8>, bool)> = Vec::new();
                 let root_summary = emit_adaptive_storage_anchors_bulk_v6(
                     1,
                     NibblePath::empty(),
                     &sorted_slots,
+                    self.anchor_density.storage_split_threshold(),
                     &mut storage_anchors,
                 );
                 state.storage_root = root_summary.to_root_hash();
@@ -15988,6 +16078,7 @@ where
         let b3_summary = emit_adaptive_state_anchors_bulk_v6(
             b3_prefix,
             &sorted_acct_states,
+            self.anchor_density.state_split_threshold(),
             &mut state_anchors,
         );
         self.shared_level3.borrow_mut()[cur_bucket] = b3_summary;
@@ -16822,9 +16913,15 @@ struct StreamingStorageAdaptiveBuilder {
     prev_slot: Option<SlotHash>,
     total_count: u64,
     anchor_buf: AnchorSpillBuffer,
+    anchor_density: AnchorDensity,
 }
 
 impl StreamingStorageAdaptiveBuilder {
+    fn with_anchor_density(mut self, density: AnchorDensity) -> Self {
+        self.anchor_density = density;
+        self
+    }
+
     fn new(account: AccountHash, storage_gen: u64, emit_anchors: bool) -> Self {
         Self::with_anchor_budget(
             account,
@@ -16855,6 +16952,7 @@ impl StreamingStorageAdaptiveBuilder {
                 AnchorSpillTarget::Storage(account),
                 anchor_mem_budget,
             ),
+            anchor_density: AnchorDensity::Dense,
         }
     }
 
@@ -16926,7 +17024,7 @@ impl StreamingStorageAdaptiveBuilder {
             let combined = combine_children(frame.prefix, &frame.children);
             let summary = if self.build_splits
                 && d < V6_STORAGE_MAX_ADAPTIVE_DEPTH
-                && frame.count > V6_STORAGE_SPLIT_THRESHOLD as u64
+                && frame.count > self.anchor_density.storage_split_threshold() as u64
             {
                 let split16 = combined.into_split16_v6_owned(frame.children);
                 if self.emit_anchors {
@@ -16994,10 +17092,15 @@ struct StreamingStateAdaptiveBuilder {
     left_lcp: usize,
     total_count: u64,
     anchor_buf: AnchorSpillBuffer,
+    anchor_density: AnchorDensity,
 }
 
 impl StreamingStateAdaptiveBuilder {
-    fn new(b3_prefix: NibblePath, anchor_mem_budget: usize) -> Self {
+    fn new(
+        b3_prefix: NibblePath,
+        anchor_mem_budget: usize,
+        anchor_density: AnchorDensity,
+    ) -> Self {
         debug_assert_eq!(b3_prefix.len(), DEFAULT_STATE_ANCHOR_DEPTH);
         Self {
             b3_prefix,
@@ -17007,6 +17110,7 @@ impl StreamingStateAdaptiveBuilder {
             left_lcp: 0,
             total_count: 0,
             anchor_buf: AnchorSpillBuffer::new(AnchorSpillTarget::State, anchor_mem_budget),
+            anchor_density,
         }
     }
 
@@ -17064,7 +17168,7 @@ impl StreamingStateAdaptiveBuilder {
             };
             let combined = combine_children(frame.prefix, &frame.children);
             let summary = if (DEFAULT_STATE_ANCHOR_DEPTH..V6_STATE_MAX_ADAPTIVE_DEPTH).contains(&d)
-                && frame.count > V6_STATE_SPLIT_THRESHOLD as u64
+                && frame.count > self.anchor_density.state_split_threshold() as u64
             {
                 let split16 = combined.into_split16_v6_owned(frame.children);
                 let colocated = d > DEFAULT_STATE_ANCHOR_DEPTH && split16.is_leaf_split();
@@ -17479,6 +17583,7 @@ where
     pending_account: Option<BoundedBucketAccount>,
     active_storage: Option<ActiveContractStorage<S>>,
     done: bool,
+    anchor_density: AnchorDensity,
 }
 
 impl<'a, I, F, S, E> V6BoundedBulkRecordStream<'a, I, F, S, E>
@@ -17494,6 +17599,7 @@ where
         shared_level3: std::rc::Rc<std::cell::RefCell<Vec<SubtreeSummary>>>,
         anchor_mem_budget: usize,
         bucket_acct_mem_budget: usize,
+        anchor_density: AnchorDensity,
     ) -> Self {
         Self::new_for_shard(
             source,
@@ -17504,6 +17610,7 @@ where
             0x00,
             0xff,
             None,
+            anchor_density,
         )
     }
 
@@ -17517,6 +17624,7 @@ where
         bucket_lo: u8,
         bucket_hi: u8,
         abort: Option<&'a AtomicBool>,
+        anchor_density: AnchorDensity,
     ) -> Self {
         Self {
             source: source.peekable(),
@@ -17536,6 +17644,7 @@ where
             pending_account: None,
             active_storage: None,
             done: false,
+            anchor_density,
         }
     }
 
@@ -17614,7 +17723,8 @@ where
             if small_slots.len() < small_cap {
                 small_slots.push((slot, val));
             } else {
-                let mut builder = StreamingStorageAdaptiveBuilder::new(acct, 1, false);
+                let mut builder = StreamingStorageAdaptiveBuilder::new(acct, 1, false)
+                    .with_anchor_density(self.anchor_density);
                 for (s, v) in small_slots.drain(..) {
                     builder.push_slot(s, v)?;
                 }
@@ -17628,7 +17738,7 @@ where
             let anchor_loc = if count == 0 {
                 state.storage_root = EMPTY_TRIE_HASH;
                 StorageAnchorLoc::Unknown
-            } else if count > V6_STORAGE_SPLIT_THRESHOLD as u64 {
+            } else if count > self.anchor_density.storage_split_threshold() as u64 {
                 state.storage_root = root_summary.to_root_hash();
                 storage_anchor_loc_for_root(&root_summary)
             } else {
@@ -17647,8 +17757,9 @@ where
             let anchor_loc = if small_slots.is_empty() {
                 state.storage_root = EMPTY_TRIE_HASH;
                 StorageAnchorLoc::Unknown
-            } else if small_slots.len() > V6_STORAGE_SPLIT_THRESHOLD {
-                let mut builder = StreamingStorageAdaptiveBuilder::new(acct, 1, false);
+            } else if small_slots.len() > self.anchor_density.storage_split_threshold() {
+                let mut builder = StreamingStorageAdaptiveBuilder::new(acct, 1, false)
+                    .with_anchor_density(self.anchor_density);
                 for &(s, v) in &small_slots {
                     builder.push_slot(s, v)?;
                 }
@@ -17705,7 +17816,7 @@ where
         );
         let b3_prefix = prefix_from_bucket_index(cur_bucket, DEFAULT_STATE_ANCHOR_DEPTH);
         let mut state_builder =
-            StreamingStateAdaptiveBuilder::new(b3_prefix, self.anchor_mem_budget);
+            StreamingStateAdaptiveBuilder::new(b3_prefix, self.anchor_mem_budget, self.anchor_density);
         let mut acct_buf = BucketAccountBuffer::new(self.bucket_acct_mem_budget);
         let mut bucket_cached_slots = 0usize;
 
@@ -17784,13 +17895,14 @@ where
         }
         let (anchors, slot_source, expected_non_zero, pass2b_verifier) =
             if let Some(slots) = cached_slots {
-                let anchor_stream = if slots.len() > V6_STORAGE_SPLIT_THRESHOLD {
+                let anchor_stream = if slots.len() > self.anchor_density.storage_split_threshold() {
                     let mut builder = StreamingStorageAdaptiveBuilder::with_anchor_budget(
                         acct,
                         1,
                         true,
                         self.anchor_mem_budget,
-                    );
+                    )
+                    .with_anchor_density(self.anchor_density);
                     for &(s, v) in &slots {
                         builder.push_slot(s, v)?;
                     }
@@ -17812,7 +17924,8 @@ where
                     1,
                     true,
                     self.anchor_mem_budget,
-                );
+                )
+                    .with_anchor_density(self.anchor_density);
                 let mut seen_slots: u64 = 0;
                 for item in (self.open_slots)(acct).map_err(BulkError::from)? {
                     seen_slots += 1;
@@ -17961,10 +18074,11 @@ fn emit_adaptive_storage_anchors_bulk_v6(
     storage_gen: u64,
     prefix: NibblePath,
     sorted_slots: &[(NibblePath, U256)],
+    thresh: usize,
     out: &mut Vec<(NibblePath, Vec<u8>, bool)>,
 ) -> SubtreeSummary {
     let depth = prefix.len();
-    if sorted_slots.len() > V6_STORAGE_SPLIT_THRESHOLD && depth < V6_STORAGE_MAX_ADAPTIVE_DEPTH {
+    if sorted_slots.len() > thresh && depth < V6_STORAGE_MAX_ADAPTIVE_DEPTH {
         let mut child_summaries: [SubtreeSummary; 16] =
             std::array::from_fn(|_| SubtreeSummary::Empty);
         let mut cursor = 0usize;
@@ -17980,6 +18094,7 @@ fn emit_adaptive_storage_anchors_bulk_v6(
                     storage_gen,
                     child_prefix,
                     &sorted_slots[start..cursor],
+                    thresh,
                     out,
                 );
             }
@@ -17996,10 +18111,11 @@ fn emit_adaptive_storage_anchors_bulk_v6(
 fn emit_adaptive_state_anchors_bulk_v6(
     prefix: NibblePath,
     sorted_accts: &[(NibblePath, AccountState)],
+    thresh: usize,
     out: &mut Vec<(NibblePath, Vec<u8>, bool)>,
 ) -> SubtreeSummary {
     let depth = prefix.len();
-    if sorted_accts.len() > V6_STATE_SPLIT_THRESHOLD && depth < V6_STATE_MAX_ADAPTIVE_DEPTH {
+    if sorted_accts.len() > thresh && depth < V6_STATE_MAX_ADAPTIVE_DEPTH {
         let mut child_summaries: [SubtreeSummary; 16] =
             std::array::from_fn(|_| SubtreeSummary::Empty);
         let mut cursor = 0usize;
@@ -18014,6 +18130,7 @@ fn emit_adaptive_state_anchors_bulk_v6(
                 *child_slot = emit_adaptive_state_anchors_bulk_v6(
                     child_prefix,
                     &sorted_accts[start..cursor],
+                    thresh,
                     out,
                 );
             }
@@ -18132,10 +18249,11 @@ fn emit_adaptive_state_anchors_bulk(
 fn emit_adaptive_storage_anchors_deltas_v6(
     prefix: NibblePath,
     sorted_slots: &[(NibblePath, U256)],
+    thresh: usize,
     out: &mut AnchorDeltaVec,
 ) -> SubtreeSummary {
     let depth = prefix.len();
-    if sorted_slots.len() > V6_STORAGE_SPLIT_THRESHOLD && depth < V6_STORAGE_MAX_ADAPTIVE_DEPTH {
+    if sorted_slots.len() > thresh && depth < V6_STORAGE_MAX_ADAPTIVE_DEPTH {
         let mut child_summaries: [SubtreeSummary; 16] =
             std::array::from_fn(|_| SubtreeSummary::Empty);
         let mut cursor = 0usize;
@@ -18150,6 +18268,7 @@ fn emit_adaptive_storage_anchors_deltas_v6(
                 *child_slot = emit_adaptive_storage_anchors_deltas_v6(
                     child_prefix,
                     &sorted_slots[start..cursor],
+                    thresh,
                     out,
                 );
             }
@@ -18172,10 +18291,11 @@ fn emit_adaptive_storage_anchors_deltas_v6(
 fn emit_adaptive_state_anchors_deltas_v6(
     prefix: NibblePath,
     sorted_accts: &[(NibblePath, AccountState)],
+    thresh: usize,
     out: &mut AnchorDeltaVec,
 ) -> SubtreeSummary {
     let depth = prefix.len();
-    if sorted_accts.len() > V6_STATE_SPLIT_THRESHOLD && depth < V6_STATE_MAX_ADAPTIVE_DEPTH {
+    if sorted_accts.len() > thresh && depth < V6_STATE_MAX_ADAPTIVE_DEPTH {
         let mut child_summaries: [SubtreeSummary; 16] =
             std::array::from_fn(|_| SubtreeSummary::Empty);
         let mut cursor = 0usize;
@@ -18190,6 +18310,7 @@ fn emit_adaptive_state_anchors_deltas_v6(
                 *child_slot = emit_adaptive_state_anchors_deltas_v6(
                     child_prefix,
                     &sorted_accts[start..cursor],
+                    thresh,
                     out,
                 );
             }
@@ -19534,7 +19655,7 @@ fn merge_preloaded_storage_prefix_with_auth(
         sorted_muts,
         |sorted_slots| {
             if sorted_slots.len() > thresh && child_depth < max_d {
-                emit_adaptive_storage_anchors_deltas_v6(child_prefix, sorted_slots, out_anchors)
+                emit_adaptive_storage_anchors_deltas_v6(child_prefix, sorted_slots, thresh, out_anchors)
             } else {
                 compute_summary_from_sorted_slots(sorted_slots)
             }
@@ -19569,7 +19690,7 @@ fn update_unsplit_storage_bucket_adaptive(
      -> SubtreeSummary {
         if sorted_slots.len() > thresh && depth < max_d {
             if snap.is_format_v6() {
-                emit_adaptive_storage_anchors_deltas_v6(prefix, sorted_slots, out_anchors)
+                emit_adaptive_storage_anchors_deltas_v6(prefix, sorted_slots, thresh, out_anchors)
             } else {
                 emit_adaptive_storage_anchors_deltas(prefix, sorted_slots, out_anchors)
             }
@@ -20196,7 +20317,7 @@ fn merge_preloaded_state_prefix_with_auth(
         sorted_muts,
         |sorted_accts| {
             if sorted_accts.len() > thresh && child_depth < max_d {
-                emit_adaptive_state_anchors_deltas_v6(child_prefix, sorted_accts, out_anchors)
+                emit_adaptive_state_anchors_deltas_v6(child_prefix, sorted_accts, thresh, out_anchors)
             } else {
                 compute_summary_from_sorted_accounts(sorted_accts)
             }
@@ -20306,6 +20427,7 @@ fn merge_preloaded_state_prefix_with_auth_deferred(
                 Ok(emit_adaptive_state_anchors_deltas_v6(
                     child_prefix,
                     sorted_accts,
+                    thresh,
                     out_anchors,
                 ))
             } else if (2..=64).contains(&sorted_accts.len()) {
@@ -20344,7 +20466,7 @@ fn update_unsplit_state_bucket_adaptive(
      -> SubtreeSummary {
         if sorted_accts.len() > thresh && depth < max_d {
             if snap.is_format_v6() {
-                emit_adaptive_state_anchors_deltas_v6(prefix, sorted_accts, out_anchors)
+                emit_adaptive_state_anchors_deltas_v6(prefix, sorted_accts, thresh, out_anchors)
             } else {
                 emit_adaptive_state_anchors_deltas(prefix, sorted_accts, out_anchors)
             }
@@ -25195,6 +25317,7 @@ fn update_storage_prefix_adaptive_scalar(
                     return Ok(emit_adaptive_storage_anchors_deltas_v6(
                         prefix,
                         live,
+                        thresh,
                         out_anchors,
                     ));
                 }
@@ -25216,6 +25339,7 @@ fn update_storage_prefix_adaptive_scalar(
                 return Ok(emit_adaptive_storage_anchors_deltas_v6(
                     prefix,
                     &live,
+                    thresh,
                     out_anchors,
                 ));
             }
@@ -25664,6 +25788,7 @@ fn update_state_prefix_adaptive(
                 return Ok(emit_adaptive_state_anchors_deltas_v6(
                     prefix,
                     &live,
+                    thresh,
                     out_anchors,
                 ));
             }
@@ -26103,7 +26228,7 @@ fn update_state_prefixes_v6_batched(
                         &sorted_muts[start..end],
                         thresh,
                         max_d,
-                        &mut state.req_anchors[req_idx],
+                    &mut state.req_anchors[req_idx],
                     ) {
                         Ok(summary) => {
                             state.install_summary(req_idx, Some((depth, my_idx, nib)), summary);
@@ -26149,6 +26274,7 @@ fn update_state_prefixes_v6_batched(
                 let sum = emit_adaptive_state_anchors_deltas_v6(
                     prefix,
                     &live,
+                    thresh,
                     &mut state.req_anchors[req_idx],
                 );
                 state.install_summary(req_idx, parent, sum);
@@ -32378,6 +32504,7 @@ fn run_speculative_storage_job(
                 let split16 = emit_adaptive_storage_anchors_deltas_v6(
                     NibblePath::empty(),
                     &live,
+                    thresh,
                     &mut local_anchors,
                 );
                 let loc = storage_anchor_loc_for_root(&split16);
@@ -33176,6 +33303,7 @@ fn execute_storage_work_item(
                 let split16 = emit_adaptive_storage_anchors_deltas_v6(
                     NibblePath::empty(),
                     &live_slots,
+                    thresh,
                     &mut local_anchors,
                 );
                 let loc = storage_anchor_loc_for_root(&split16);

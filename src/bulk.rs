@@ -18,6 +18,7 @@ use thiserror::Error;
 use crate::codec::{AccountState, CodecError, FlatAccountRow, FlatStorageRow, NodeValue, StorageNodeRow};
 use crate::io::{IoError, PageStore, WritePage};
 use crate::key::{AccountHash, DbKey, EMPTY_TRIE_HASH, H256, KeyError, KeyTag, NibblePath, SlotHash, U256};
+use crate::merkle_v2::AnchorDensity;
 use crate::page::{
     AlignedPage, BRANCH_V3_SLOT_BYTES, DATA_V5_SLOT_BYTES, DIR_SLOT_BYTES, FANOUT_USED_BYTES,
     FanOutPage, FreeExtent, ORDINARY_HEADER_LEN, PAGE_REF_48_BYTES, PAGE_SIZE, PageError, PageId,
@@ -142,6 +143,8 @@ pub struct BulkConfig {
     pub write_batch_pages: usize,
     /// Maximum worker threads for sharded parallel bulk loading (clamped to `1..=64`, default `16`).
     pub workers: usize,
+    /// How many rows the new file keeps under one Merkle anchor (Format v6 only, default dense).
+    pub anchor_density: AnchorDensity,
 }
 
 impl Default for BulkConfig {
@@ -151,6 +154,7 @@ impl Default for BulkConfig {
             target_branch_fill: DEFAULT_BULK_BRANCH_FILL,
             write_batch_pages: DEFAULT_BULK_WRITE_BATCH_PAGES,
             workers: DEFAULT_BULK_WORKERS,
+            anchor_density: AnchorDensity::Dense,
         }
     }
 }
@@ -167,11 +171,17 @@ impl BulkConfig {
             target_branch_fill: branch_fill,
             write_batch_pages: DEFAULT_BULK_WRITE_BATCH_PAGES,
             workers: DEFAULT_BULK_WORKERS,
+            anchor_density: AnchorDensity::Dense,
         }
     }
 
     pub fn with_workers(mut self, workers: usize) -> Self {
         self.workers = workers;
+        self
+    }
+
+    pub fn with_anchor_density(mut self, density: AnchorDensity) -> Self {
+        self.anchor_density = density;
         self
     }
 

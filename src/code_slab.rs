@@ -607,6 +607,21 @@ impl Drop for BulkLoadRollback<'_> {
     }
 }
 
+/// Bytecode as one [`CodeSlab`] will store it. See [`CodeSlab::encode_missing`].
+#[derive(Debug)]
+pub struct EncodedCode {
+    code_hash: H256,
+    encoding: Encoding,
+    payload: Vec<u8>,
+}
+
+impl EncodedCode {
+    /// Of the record's payload, as in its header.
+    pub fn payload_len(&self) -> usize {
+        self.payload.len()
+    }
+}
+
 /// Crash-safe, content-addressed append-only immutable bytecode sidecar (`ethrexdb.code`).
 pub struct CodeSlab {
     path: PathBuf,
@@ -746,7 +761,7 @@ impl CodeSlab {
             std::array::from_fn(|_| HashMap::with_hasher(FastBuildHasher));
 
         if file_len == 0 {
-            if let Some(committed) = try_read_valid_cidx_data_len(&index_path)? {
+            if let Some((_, committed)) = try_read_valid_cidx_data_len(&index_path)? {
                 return Err(DbError::Io(IoError::Injected(format!(
                     "code slab truncated to 0 bytes below committed index watermark {committed}"
                 ))));
@@ -772,7 +787,7 @@ impl CodeSlab {
                 data_synced_since_open = false;
             } else {
                 recovered_from_scan = true;
-                let min_committed_end = try_read_valid_cidx_data_len(&index_path)?;
+                let min_committed_end = committed_watermark(&index_path, encoding)?;
                 if let Some(committed) = min_committed_end
                     && committed > file_len
                 {
@@ -859,7 +874,7 @@ impl CodeSlab {
         let mut truncated_tail_bytes = 0u64;
         let mut encoding = Encoding::Raw;
         let index_shards = if file_len == 0 {
-            if let Some(committed) = try_read_valid_cidx_data_len(&index_path)? {
+            if let Some((_, committed)) = try_read_valid_cidx_data_len(&index_path)? {
                 return Err(DbError::Io(IoError::Injected(format!(
                     "code slab truncated to 0 bytes below committed index watermark {committed}"
                 ))));
@@ -873,7 +888,7 @@ impl CodeSlab {
                 loaded
             } else {
                 recovered_from_scan = true;
-                let min_committed_end = try_read_valid_cidx_data_len(&index_path)?;
+                let min_committed_end = committed_watermark(&index_path, encoding)?;
                 if let Some(committed) = min_committed_end
                     && committed > file_len
                 {
@@ -1305,6 +1320,45 @@ impl CodeSlab {
     /// Append a batch of `(code_hash, bytecode)` pairs in one buffered write, deduplicating
     /// already-stored hashes and verifying every `keccak256`. Returns count of newly written codes.
     pub fn put_batch(&self, items: &[(H256, &[u8])]) -> Result<usize> {
+        self.put_batch_with(items, None)
+    }
+
+    /// The payloads [`Self::put_encoded`] would write for `items`, `None` for bytecode that is
+    /// already stored. For callers that record what they are about to write.
+    pub fn encode_missing(&self, items: &[(H256, &[u8])]) -> Result<Vec<Option<EncodedCode>>> {
+        map_in_parallel(items, |&(code_hash, code)| {
+            Ok((!self.contains(code_hash)).then(|| EncodedCode {
+                code_hash,
+                encoding: self.encoding,
+                payload: self.encoding.encode(code).into_owned(),
+            }))
+        })
+    }
+
+    /// [`Self::put_batch`] with the payloads from [`Self::encode_missing`] for the same `items`.
+    /// What it writes for them is exactly those.
+    pub fn put_encoded(
+        &self,
+        items: &[(H256, &[u8])],
+        encoded: Vec<Option<EncodedCode>>,
+    ) -> Result<usize> {
+        let belongs = |(&(hash, _), code): (&(H256, &[u8]), &Option<EncodedCode>)| {
+            code.as_ref()
+                .is_none_or(|code| code.code_hash == hash && code.encoding == self.encoding)
+        };
+        if items.len() != encoded.len() || !items.iter().zip(&encoded).all(belongs) {
+            return Err(DbError::Io(IoError::Injected(
+                "encoded bytecode does not belong to the batch".into(),
+            )));
+        }
+        self.put_batch_with(items, Some(encoded))
+    }
+
+    fn put_batch_with(
+        &self,
+        items: &[(H256, &[u8])],
+        encoded: Option<Vec<Option<EncodedCode>>>,
+    ) -> Result<usize> {
         if self.read_only {
             return Err(DbError::Io(IoError::Os(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -1316,8 +1370,12 @@ impl CodeSlab {
             return Ok(0);
         }
         // Validate hashes outside the writer lock!
-        let mut validated: Vec<(H256, &[u8])> = Vec::with_capacity(items.len());
-        for &(h, code) in items {
+        let encoded = match encoded {
+            Some(encoded) => encoded,
+            None => self.encode_missing(items)?,
+        };
+        let mut validated = Vec::with_capacity(items.len());
+        for (&(h, code), encoded) in items.iter().zip(encoded) {
             if code.len() > MAX_BYTECODE_LEN {
                 return Err(DbError::Io(IoError::Injected(format!(
                     "bytecode len {} exceeds MAX_BYTECODE_LEN ({MAX_BYTECODE_LEN})",
@@ -1334,16 +1392,11 @@ impl CodeSlab {
                 self.dedup_skips.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            validated.push((h, code));
+            validated.push((h, code, encoded));
         }
         if validated.is_empty() {
             return Ok(0);
         }
-
-        // Compressed before taking the writer lock, unless already stored.
-        let payloads = map_in_parallel(&validated, |&(h, code)| {
-            Ok((!self.contains(h)).then(|| self.encoding.encode(code)))
-        })?;
 
         let mut newly_added: Vec<(H256, CodeLoc, Bytes)> = Vec::new();
         {
@@ -1355,7 +1408,7 @@ impl CodeSlab {
             {
                 let mut seen_in_batch: HashMap<H256, (), FastBuildHasher> =
                     HashMap::with_hasher(FastBuildHasher);
-                for ((h, code), payload) in validated.into_iter().zip(payloads) {
+                for (h, code, encoded) in validated {
                     let already_indexed = self.index[Self::shard_idx(h)]
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1365,7 +1418,10 @@ impl CodeSlab {
                         continue;
                     }
                     // Bytecode is never removed, so it was missing above too.
-                    let payload = payload.unwrap_or_else(|| self.encoding.encode(code));
+                    let payload = match encoded {
+                        Some(encoded) => encoded.payload,
+                        None => self.encoding.encode(code).into_owned(),
+                    };
                     let loc = CodeLoc {
                         offset: cur_off,
                         len: payload.len() as u32,
@@ -1949,6 +2005,10 @@ fn validate_index_header_bytes(
         return None;
     }
     let count_u64 = u64::from_le_bytes(hdr[24..32].try_into().ok()?);
+    // Checked before anything is allocated for the entries.
+    if count_u64 > (data_len - DATA_HEADER_LEN as u64) / RECORD_HEADER_LEN as u64 {
+        return None;
+    }
     let expected_idx_len = count_u64
         .checked_mul(encoding.idx_entry_len() as u64)?
         .checked_add((IDX_HEADER_LEN + 4) as u64)?;
@@ -2451,7 +2511,7 @@ fn read_exact_or_eof(br: &mut BufReader<File>, buf: &mut [u8]) -> Result<bool> {
 /// Missing, truncated, or structurally/CRC-invalid `.cidx` files return `Ok(None)`; real OS I/O
 /// errors (e.g., `EIO`, `EACCES`) are propagated as `Err` so media failures can never silently
 /// disable watermark protection.
-fn try_read_valid_cidx_data_len(index_path: &Path) -> Result<Option<u64>> {
+fn try_read_valid_cidx_data_len(index_path: &Path) -> Result<Option<(Encoding, u64)>> {
     let file = match File::open(index_path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -2511,7 +2571,21 @@ fn try_read_valid_cidx_data_len(index_path: &Path) -> Result<Option<u64>> {
     if u32::from_le_bytes(footer) != crc {
         return Ok(None);
     }
-    Ok(Some(data_len))
+    Ok(Some((encoding, data_len)))
+}
+
+/// The length a valid `.cidx` of a data file with this `encoding` covers. Recovery cuts off damage
+/// past it, so one that cannot belong to the file is an error and not a watermark.
+fn committed_watermark(index_path: &Path, encoding: Encoding) -> Result<Option<u64>> {
+    match try_read_valid_cidx_data_len(index_path)? {
+        Some((found, _)) if found != encoding => Err(DbError::Io(IoError::Injected(format!(
+            "code slab index {} has version {}, its data file has version {}",
+            index_path.display(),
+            found.version(),
+            encoding.version()
+        )))),
+        found => Ok(found.map(|(_, committed)| committed)),
+    }
 }
 
 fn try_load_index_file_sharded(

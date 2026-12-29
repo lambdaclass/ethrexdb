@@ -118,3 +118,55 @@ fn a_torn_tail_is_cut_and_damage_before_it_is_refused() {
         assert_eq!(bad, 1, "byte {at}");
     }
 }
+
+/// An index of the other version must not pass for a watermark: recovery cuts the file past one.
+#[test]
+fn an_index_of_another_version_does_not_authorize_a_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = |name: &str, compressed: bool| {
+        let path = dir.path().join(name);
+        let slab = if compressed {
+            CodeSlab::open_or_create_compressed(&path, 0)
+        } else {
+            CodeSlab::open_or_create(&path, 0)
+        };
+        let index = slab.unwrap().index_path().to_owned();
+        (path, index)
+    };
+    for compressed in [true, false] {
+        let (path, index) = empty(if compressed { "a" } else { "b" }, compressed);
+        let (_, other) = empty(if compressed { "c" } else { "d" }, !compressed);
+        let codes = codes();
+        let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+        let two: Vec<_> = codes[..2].iter().map(|(h, c)| (*h, &c[..])).collect();
+        slab.put_batch(&two).unwrap();
+        slab.sync_and_save_index().unwrap();
+        drop(slab);
+        let mut data = std::fs::read(&path).unwrap();
+        data[64 + 40 + 10] ^= 1;
+        std::fs::write(&path, &data).unwrap();
+        std::fs::copy(&other, &index).unwrap();
+        assert!(CodeSlab::open_or_create(&path, 0).is_err());
+        assert!(CodeSlab::open_read_only(&path, 0).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), data, "nothing is cut");
+    }
+}
+
+#[test]
+fn encoded_batches_write_exactly_what_was_announced() {
+    let dir = tempfile::tempdir().unwrap();
+    let slab = CodeSlab::open_or_create_compressed(&dir.path().join("ethrexdb.code"), 0).unwrap();
+    let codes = codes();
+    let items: Vec<_> = codes.iter().map(|(h, c)| (*h, &c[..])).collect();
+    slab.put(items[0].0, items[0].1).unwrap();
+    let before = slab.stats().data_bytes;
+    let encoded = slab.encode_missing(&items).unwrap();
+    assert!(encoded[0].is_none());
+    let announced: usize = encoded.iter().flatten().map(|code| 40 + code.payload_len()).sum();
+    assert_eq!(slab.put_encoded(&items, encoded).unwrap(), items.len() - 1);
+    assert_eq!(slab.stats().data_bytes, before + announced as u64);
+    check(&slab, &codes);
+
+    let encoded = slab.encode_missing(&[(H256([1; 32]), &[0x60])]).unwrap();
+    assert!(slab.put_encoded(&items[..1], encoded).is_err());
+}

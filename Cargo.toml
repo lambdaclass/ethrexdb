@@ -62,9 +62,5 @@ path = "src/bin/ethrexdb-migrate.rs"
 name = "ethrexdb-lidx"
 path = "src/bin/ethrexdb-lidx.rs"
 
-[[bin]]
-name = "ethrexdb-repack"
-path = "src/bin/ethrexdb-repack.rs"
-
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

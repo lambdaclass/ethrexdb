@@ -9,8 +9,7 @@
 //! before it could train one. A better one needs a new data version.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use zstd::bulk::{Compressor, Decompressor};
 use zstd::dict::{DecoderDictionary, EncoderDictionary};
@@ -72,9 +71,13 @@ impl Encoding {
     pub fn code_len(self, payload: &[u8]) -> Option<u32> {
         match self {
             Self::Raw => u32::try_from(payload.len()).ok(),
+            // No empty bytecode is ever stored, and uncompressed bytecode is all of the rest.
             Self::Tagged => {
-                let tag = u32::from_le_bytes(*payload.first_chunk()?);
-                Some(tag & !COMPRESSED)
+                let (tag, body) = payload.split_first_chunk::<TAG_LEN>()?;
+                let tag = u32::from_le_bytes(*tag);
+                let len = tag & !COMPRESSED;
+                let whole = tag & COMPRESSED != 0 || body.len() == len as usize;
+                (len > 0 && whole).then_some(len)
             }
         }
         .filter(|&len| len as usize <= MAX_BYTECODE_LEN)
@@ -88,7 +91,7 @@ impl Encoding {
         }
         let (tag, body) = payload.split_first_chunk::<TAG_LEN>()?;
         if u32::from_le_bytes(*tag) & COMPRESSED == 0 {
-            return (body.len() == len).then_some(Cow::Borrowed(body));
+            return Some(Cow::Borrowed(body));
         }
         decompress(body, len).map(Cow::Owned)
     }
@@ -105,37 +108,62 @@ impl Encoding {
     }
 }
 
+/// Contexts kept between calls. Batches run on short-lived threads, so these are not per thread.
+struct Pool<T>(Mutex<Vec<T>>);
+
+/// More than work at once.
+const MAX_POOLED: usize = 32;
+
+impl<T> Pool<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    /// `f` with a context from the pool or a new one, which goes back unless `f` fails with it.
+    fn with<R>(
+        &self,
+        new: impl FnOnce() -> Option<T>,
+        f: impl FnOnce(&mut T) -> Option<R>,
+    ) -> Option<R> {
+        let pooled = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let mut context = match pooled {
+            Some(context) => context,
+            None => new()?,
+        };
+        let out = f(&mut context)?;
+        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < MAX_POOLED {
+            pool.push(context);
+        }
+        Some(out)
+    }
+}
+
 /// `None` leaves the bytecode uncompressed, which is always valid.
 fn compress(code: &[u8]) -> Option<Vec<u8>> {
     static PREPARED: OnceLock<EncoderDictionary<'static>> = OnceLock::new();
-    thread_local! {
-        static CONTEXT: RefCell<Option<Compressor<'static>>> = const { RefCell::new(None) };
-    }
-    let dictionary = PREPARED.get_or_init(|| EncoderDictionary::copy(DICTIONARY, LEVEL));
-    CONTEXT.with_borrow_mut(|context| {
-        if context.is_none() {
-            let mut new = Compressor::with_prepared_dictionary(dictionary).ok()?;
-            // The tag holds the length, the record the checksum, the file version the dictionary.
-            new.include_contentsize(false).ok()?;
-            new.include_checksum(false).ok()?;
-            new.include_dictid(false).ok()?;
-            *context = Some(new);
-        }
-        context.as_mut()?.compress(code).ok()
-    })
+    static CONTEXTS: Pool<Compressor<'static>> = Pool::new();
+    let new = || {
+        let dictionary = PREPARED.get_or_init(|| EncoderDictionary::copy(DICTIONARY, LEVEL));
+        let mut context = Compressor::with_prepared_dictionary(dictionary).ok()?;
+        // The tag holds the length, the record the checksum, the file version the dictionary.
+        context.include_contentsize(false).ok()?;
+        context.include_checksum(false).ok()?;
+        context.include_dictid(false).ok()?;
+        Some(context)
+    };
+    CONTEXTS.with(new, |context| context.compress(code).ok())
 }
 
 fn decompress(frame: &[u8], len: usize) -> Option<Vec<u8>> {
     static PREPARED: OnceLock<DecoderDictionary<'static>> = OnceLock::new();
-    thread_local! {
-        static CONTEXT: RefCell<Option<Decompressor<'static>>> = const { RefCell::new(None) };
-    }
-    let dictionary = PREPARED.get_or_init(|| DecoderDictionary::copy(DICTIONARY));
-    CONTEXT.with_borrow_mut(|context| {
-        if context.is_none() {
-            *context = Some(Decompressor::with_prepared_dictionary(dictionary).ok()?);
-        }
-        let code = context.as_mut()?.decompress(frame, len).ok()?;
+    static CONTEXTS: Pool<Decompressor<'static>> = Pool::new();
+    let new = || {
+        let dictionary = PREPARED.get_or_init(|| DecoderDictionary::copy(DICTIONARY));
+        Decompressor::with_prepared_dictionary(dictionary).ok()
+    };
+    CONTEXTS.with(new, |context| {
+        let code = context.decompress(frame, len).ok()?;
         (code.len() == len).then_some(code)
     })
 }
@@ -178,6 +206,15 @@ mod tests {
             wrong[..4].copy_from_slice(&(len | COMPRESSED).to_le_bytes());
             assert_eq!(Encoding::Tagged.decode(&wrong), None, "{len}");
         }
+    }
+
+    #[test]
+    fn empty_and_mislabeled_payloads_are_refused() {
+        for payload in [&[0u8, 0, 0, 0][..], &[0, 0, 0, 0x80], &[2, 0, 0, 0, 0x60], &[1, 0, 0, 0, 0x60, 0x60], &[]] {
+            assert_eq!(Encoding::Tagged.code_len(payload), None, "{payload:?}");
+            assert_eq!(Encoding::Tagged.decode(payload), None, "{payload:?}");
+        }
+        assert_eq!(Encoding::Tagged.decode(&[1, 0, 0, 0, 0x60]).as_deref(), Some(&[0x60][..]));
     }
 
     /// Changing the dictionary would make existing files unreadable.

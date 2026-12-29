@@ -1883,7 +1883,7 @@ fn protocol_anchor_allocator_floor_and_code_slab_atomic_recovery() {
         spec_code,
     );
     assert!(find_anchor(&trim_body, "self.file.sync_all()", trim_proto, spec_code) < failed_cut);
-    for writer in ["pub fn put(", "pub fn put_batch(", "pub fn bulk_load<"] {
+    for writer in ["pub fn put(", "fn put_batch_with(", "pub fn bulk_load<"] {
         let body = extract_fn_body(&code_src, writer, "src/code_slab.rs");
         find_anchor(&body, "ws.ensure_untainted()?", writer, spec_code);
     }

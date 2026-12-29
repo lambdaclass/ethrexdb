@@ -203,3 +203,64 @@ fn a_bulk_load_ends_at_the_first_none() {
         assert_eq!(slab.bulk_load(source).unwrap().num_codes, 1);
     }
 }
+
+/// Codes that fill many of the batches that a scrub hands to its threads.
+fn many_batches(path: &Path) -> Vec<(H256, u64)> {
+    let codes: Vec<(H256, Vec<u8>)> = (0..4_000u32)
+        .map(|i| {
+            let code: Vec<u8> =
+                (0..750u32).flat_map(|j| keccak256(&[i.to_le_bytes(), j.to_le_bytes()].concat()).0).collect();
+            (keccak256(&code), code)
+        })
+        .collect();
+    let slab = CodeSlab::open_or_create(path, 0).unwrap();
+    slab.bulk_load(codes.iter().map(|(h, c)| Ok::<_, DbError>((*h, c)))).unwrap();
+    slab.sync_and_save_index().unwrap();
+    let report = slab.scrub_all().unwrap();
+    assert_eq!(report.records_verified, codes.len() as u64);
+    assert_eq!(report.bytes_verified, std::fs::metadata(path).unwrap().len());
+    // 64 bytes of file header, then 40 bytes of record header before each code.
+    let mut offset = 64;
+    codes
+        .iter()
+        .map(|(h, code)| {
+            let at = offset;
+            offset += 40 + code.len() as u64;
+            (*h, at)
+        })
+        .collect()
+}
+
+/// Flips a bit in the code of each record given by its index, below the open slab.
+fn damage(path: &Path, records: &[(H256, u64)], which: &[usize]) {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    for &i in which {
+        let at = records[i].1 + 40 + 11;
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, at).unwrap();
+        file.write_all_at(&[byte[0] ^ 1], at).unwrap();
+    }
+}
+
+/// A scrub SHALL report the first fault of the file, whichever thread finds one first, and it SHALL end
+/// also if every thread finds one.
+#[test]
+fn a_scrub_of_many_batches_reports_the_first_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ethrexdb.code");
+    let records = many_batches(&path);
+    let last = records.len() - 1;
+    let all: Vec<usize> = (0..records.len()).step_by(20).collect();
+    let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+    for which in [vec![last], vec![2_000, 2_001, 3_900], vec![170, 350, 520, 700], all] {
+        damage(&path, &records, &which);
+        for _ in 0..5 {
+            let error = slab.scrub_all().unwrap_err().to_string();
+            let first = format!("at offset {}:", records[which[0]].1);
+            assert!(error.contains(&first), "{which:?}: {error}");
+        }
+        damage(&path, &records, &which);
+        slab.scrub_all().unwrap();
+    }
+}

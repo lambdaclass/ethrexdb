@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use ethrexdb::sim::{
     VoprConfig, VoprStats, run_vopr_seed_v1, run_vopr_seed_v2, run_vopr_seed_v3, run_vopr_seed_v4,
-    run_vopr_seed_v5, run_vopr_seed_v6,
+    run_vopr_seed_v5, run_vopr_seed_v6, run_vopr_seed_v6_sparse,
 };
 
 fn parse_u64_hex_or_dec(s: &str) -> Result<u64, String> {
@@ -106,7 +106,7 @@ fn main() -> ExitCode {
                        --base-seed <U64>   Starting seed (hex 0x... or decimal)\n\
                        --seed <U64>        Run one exact seed (overrides --seeds)\n\
                        --steps <N>         Chaos operations per seed (default: 60)\n\
-                       --format <v6|v5|v4|v3|v2|v1|both|all> Format mode to simulate (default: v2)\n\
+                       --format <v6|v6-sparse|v5|v4|v3|v2|v1|both|all> Format mode to simulate (default: v2)\n\
                        --async-ckpt        Enable concurrent spawned CheckpointActor during chaos\n\
                        --quiet             Print only final summary"
                 );
@@ -152,14 +152,20 @@ fn main() -> ExitCode {
         };
         seed_idx += 1;
 
-        let do_v6 = format == "v6" || format == "all";
+        let v6_sparse = format == "v6-sparse";
+        let do_v6 = format == "v6" || format == "all" || v6_sparse;
         let do_v5 = format == "v5" || format == "all";
         let do_v4 = format == "v4" || format == "all";
         let do_v3 = format == "v3" || format == "all";
         let do_v2 = format == "v2" || format == "both" || format == "all";
         let do_v1 = format == "v1" || format == "both" || format == "all";
         if do_v6 {
-            match run_vopr_seed_v6(seed, vcfg) {
+            let (v6, run): (_, fn(_, _) -> _) = if v6_sparse {
+                ("v6-sparse", run_vopr_seed_v6_sparse)
+            } else {
+                ("v6", run_vopr_seed_v6)
+            };
+            match run(seed, vcfg) {
                 Ok(st) => {
                     runs += 1;
                     totals.commits += st.commits;
@@ -177,7 +183,7 @@ fn main() -> ExitCode {
                     totals.sflt_checks += st.sflt_checks;
                     if !quiet {
                         println!(
-                            "PASS [v6] SEED=0x{seed:016x} commits={} sess={} aborts={} reorgs={} ckpts={} compact={} offline={} faults={} crashes={} bitrot={} proofs={}",
+                            "PASS [{v6}] SEED=0x{seed:016x} commits={} sess={} aborts={} reorgs={} ckpts={} compact={} offline={} faults={} crashes={} bitrot={} proofs={}",
                             st.commits,
                             st.session_commits,
                             st.session_aborts,
@@ -193,7 +199,7 @@ fn main() -> ExitCode {
                     }
                 }
                 Err(err) => {
-                    eprintln!("FAIL [v6] {err}");
+                    eprintln!("FAIL [{v6}] {err}");
                     return ExitCode::FAILURE;
                 }
             }

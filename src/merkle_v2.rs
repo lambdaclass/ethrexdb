@@ -71,6 +71,40 @@ pub const V6_STATE_SPLIT_THRESHOLD: usize = 16;
 /// `SplitBranch16` anchor; bottom leaf-splits co-locate right inside `physical_root` `DataV5`!).
 pub const V6_STORAGE_SPLIT_THRESHOLD: usize = 20;
 
+/// Both thresholds of a Format v6 file with [`AnchorDensity::Sparse`].
+pub const V6_SPARSE_SPLIT_THRESHOLD: usize = 64;
+
+/// How many rows a Format v6 file keeps under one Merkle anchor.
+///
+/// It is a property of the file, chosen when it is made and recorded in its root pages
+/// ([`crate::page::ROOT_FEATURE_V6_SPARSE_ANCHORS`]). Every commit has to use the same one, as the
+/// row count of a prefix tells whether it has an anchor. State roots and proofs do not depend on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AnchorDensity {
+    /// Up to [`V6_STATE_SPLIT_THRESHOLD`] accounts and [`V6_STORAGE_SPLIT_THRESHOLD`] slots.
+    #[default]
+    Dense,
+    /// Up to [`V6_SPARSE_SPLIT_THRESHOLD`] of either. The file is smaller, but a change to a small
+    /// group of rows hashes more of them.
+    Sparse,
+}
+
+impl AnchorDensity {
+    pub fn state_split_threshold(self) -> usize {
+        match self {
+            Self::Dense => V6_STATE_SPLIT_THRESHOLD,
+            Self::Sparse => V6_SPARSE_SPLIT_THRESHOLD,
+        }
+    }
+
+    pub fn storage_split_threshold(self) -> usize {
+        match self {
+            Self::Dense => V6_STORAGE_SPLIT_THRESHOLD,
+            Self::Sparse => V6_SPARSE_SPLIT_THRESHOLD,
+        }
+    }
+}
+
 /// Format v6 `DataV5` page-local 35-byte singleton reference child tag inside `wire tag 5`
 /// (`SplitBranch16`): `[ctag = 5u8 (1 B)][target_slot_idx: u16 LE (2 B)][leaf_hash: [u8; 32] (32 B)]`.
 /// Only valid on `DataV5` `StateMerkleAnchor` cells carrying `DATA_V5_FLAG_ANCHOR_LOCAL_REFS`.

@@ -21,6 +21,7 @@
 //! - **Zero-lock concurrent `pread` reads**: misses read `[40 + len]` bytes in ONE `read_exact_at`
 //!   syscall and verify CRC32C on every disk read to catch silent storage bit-rot.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -1323,11 +1324,21 @@ impl CodeSlab {
         self.put_batch_with(items, None)
     }
 
-    /// The payloads [`Self::put_encoded`] would write for `items`, `None` for bytecode that is
-    /// already stored. For callers that record what they are about to write.
+    /// The payloads [`Self::put_encoded`] would write for `items`, for callers that record what they
+    /// are about to write. `None` for what it would skip: empty bytecode, bytecode that is already
+    /// stored, and all but the first of equal ones. Fails if a hash or length is wrong.
     pub fn encode_missing(&self, items: &[(H256, &[u8])]) -> Result<Vec<Option<EncodedCode>>> {
-        map_in_parallel(items, |&(code_hash, code)| {
-            Ok((!self.contains(code_hash)).then(|| EncodedCode {
+        let mut seen: HashMap<H256, (), FastBuildHasher> = HashMap::with_hasher(FastBuildHasher);
+        let to_encode: Vec<(H256, &[u8], bool)> = items
+            .iter()
+            .map(|&(h, code)| {
+                let skip = h == EMPTY_KECCAK_HASH || self.contains(h);
+                (h, code, !skip && seen.insert(h, ()).is_none())
+            })
+            .collect();
+        map_in_parallel(&to_encode, |&(code_hash, code, is_new)| {
+            check_bytecode(code_hash, code)?;
+            Ok(is_new.then(|| EncodedCode {
                 code_hash,
                 encoding: self.encoding,
                 payload: self.encoding.encode(code).into_owned(),
@@ -1370,24 +1381,17 @@ impl CodeSlab {
             return Ok(0);
         }
         // Validate hashes outside the writer lock!
-        let encoded = match encoded {
+        let mut encoded = match encoded {
             Some(encoded) => encoded,
-            None => self.encode_missing(items)?,
-        };
+            // Compressing is worth threads and an own buffer. Plain bytecode is copied once, below.
+            None if self.is_compressed() => self.encode_missing(items)?,
+            None => Vec::new(),
+        }
+        .into_iter();
         let mut validated = Vec::with_capacity(items.len());
-        for (&(h, code), encoded) in items.iter().zip(encoded) {
-            if code.len() > MAX_BYTECODE_LEN {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "bytecode len {} exceeds MAX_BYTECODE_LEN ({MAX_BYTECODE_LEN})",
-                    code.len()
-                ))));
-            }
-            let actual = keccak256(code);
-            if actual != h {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "bytecode hash mismatch: expected {h:?}, got {actual:?}"
-                ))));
-            }
+        for &(h, code) in items {
+            let encoded = encoded.next().flatten();
+            check_bytecode(h, code)?;
             if h == EMPTY_KECCAK_HASH {
                 self.dedup_skips.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -1419,8 +1423,8 @@ impl CodeSlab {
                     }
                     // Bytecode is never removed, so it was missing above too.
                     let payload = match encoded {
-                        Some(encoded) => encoded.payload,
-                        None => self.encoding.encode(code).into_owned(),
+                        Some(encoded) => Cow::Owned(encoded.payload),
+                        None => self.encoding.encode(code),
                     };
                     let loc = CodeLoc {
                         offset: cur_off,
@@ -1514,7 +1518,8 @@ impl CodeSlab {
             let mut cur_off = start_off;
             let mut bw = BufWriter::with_capacity(1024 * 1024, file);
             let mut rec_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
-            let mut iter = iter.into_iter();
+            // It is asked again after a last, partial batch.
+            let mut iter = iter.into_iter().fuse();
             let mut batch: Vec<(H256, Vec<u8>)> = Vec::new();
             // Only compression is worth threads. Plain records are written one by one.
             let batch_limit = if self.is_compressed() { BULK_BATCH_BYTES } else { 1 };
@@ -2113,6 +2118,23 @@ fn map_in_parallel<'a, T: Sync, R: Send>(
             .collect::<Result<_>>()
     })?;
     Ok(parts.into_iter().flatten().collect())
+}
+
+/// Whether `code` can be stored under `code_hash`.
+fn check_bytecode(code_hash: H256, code: &[u8]) -> Result<()> {
+    if code.len() > MAX_BYTECODE_LEN {
+        return Err(DbError::Io(IoError::Injected(format!(
+            "bytecode len {} exceeds MAX_BYTECODE_LEN ({MAX_BYTECODE_LEN})",
+            code.len()
+        ))));
+    }
+    let actual = keccak256(code);
+    if actual != code_hash {
+        return Err(DbError::Io(IoError::Injected(format!(
+            "bytecode hash mismatch: expected {code_hash:?}, got {actual:?}"
+        ))));
+    }
+    Ok(())
 }
 
 fn encode_record(code_hash: H256, payload: &[u8]) -> Vec<u8> {

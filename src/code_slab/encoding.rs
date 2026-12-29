@@ -71,16 +71,17 @@ impl Encoding {
     pub fn code_len(self, payload: &[u8]) -> Option<u32> {
         match self {
             Self::Raw => u32::try_from(payload.len()).ok(),
-            // No empty bytecode is ever stored, and uncompressed bytecode is all of the rest.
+            // Uncompressed bytecode is all of the rest.
             Self::Tagged => {
                 let (tag, body) = payload.split_first_chunk::<TAG_LEN>()?;
                 let tag = u32::from_le_bytes(*tag);
                 let len = tag & !COMPRESSED;
                 let whole = tag & COMPRESSED != 0 || body.len() == len as usize;
-                (len > 0 && whole).then_some(len)
+                whole.then_some(len)
             }
         }
-        .filter(|&len| len as usize <= MAX_BYTECODE_LEN)
+        // No empty bytecode is ever stored.
+        .filter(|&len| len > 0 && len as usize <= MAX_BYTECODE_LEN)
     }
 
     /// The bytecode in `payload`, or `None` if it is not one [`Self::encode`] can produce.
@@ -214,6 +215,7 @@ mod tests {
             assert_eq!(Encoding::Tagged.code_len(payload), None, "{payload:?}");
             assert_eq!(Encoding::Tagged.decode(payload), None, "{payload:?}");
         }
+        assert_eq!(Encoding::Raw.decode(&[]), None);
         assert_eq!(Encoding::Tagged.decode(&[1, 0, 0, 0, 0x60]).as_deref(), Some(&[0x60][..]));
     }
 

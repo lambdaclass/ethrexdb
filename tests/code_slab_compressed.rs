@@ -167,6 +167,39 @@ fn encoded_batches_write_exactly_what_was_announced() {
     assert_eq!(slab.stats().data_bytes, before + announced as u64);
     check(&slab, &codes);
 
-    let encoded = slab.encode_missing(&[(H256([1; 32]), &[0x60])]).unwrap();
-    assert!(slab.put_encoded(&items[..1], encoded).is_err());
+    // Bytecode under a wrong hash is refused before it becomes an encoded one.
+    let one = keccak256(&[1]);
+    assert!(slab.encode_missing(&[(one, &[2])]).is_err());
+    let other = slab.encode_missing(&[(one, &[1])]).unwrap();
+    let two = keccak256(&[2]);
+    assert!(slab.put_encoded(&[(two, &[2])], other).is_err());
+    let encoded = slab.encode_missing(&[(one, &[1])]).unwrap();
+    assert!(slab.put_encoded(&[(one, &[2])], encoded).is_err());
+    assert!(!slab.contains(one) && !slab.contains(two));
+
+    // Only the first of equal ones is encoded, and nothing for empty bytecode.
+    let batch: [(H256, &[u8]); 4] = [(one, &[1]), (keccak256(&[]), &[]), (one, &[1]), (two, &[2])];
+    let encoded = slab.encode_missing(&batch).unwrap();
+    let some: Vec<bool> = encoded.iter().map(Option::is_some).collect();
+    assert_eq!(some, [true, false, false, true]);
+    assert_eq!(slab.put_encoded(&batch, encoded).unwrap(), 2);
+    slab.scrub_all().unwrap();
+}
+
+#[test]
+fn a_bulk_load_ends_at_the_first_none() {
+    for compressed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ethrexdb.code");
+        let slab = if compressed {
+            CodeSlab::open_or_create_compressed(&path, 0)
+        } else {
+            CodeSlab::open_or_create(&path, 0)
+        }
+        .unwrap();
+        // `map_while` goes on after its first `None` if asked.
+        let codes = [Some(vec![1u8]), None, Some(vec![2u8])];
+        let source = codes.iter().map_while(|c| c.as_ref()).map(|c| Ok::<_, DbError>((keccak256(c), c)));
+        assert_eq!(slab.bulk_load(source).unwrap().num_codes, 1);
+    }
 }

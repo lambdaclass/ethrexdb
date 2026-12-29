@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `CodeSlab::open_or_create_compressed` and `EthrexStateStore::attach_code_slab_compressed` create an `ethrexdb.code` that stores bytecode as zstd frames with a built-in dictionary. Mainnet's 18.5 GB take 7.0 GB, and the median contract decompresses in 2 µs. This is opt-in: `open_or_create` and `attach_code_slab` create the same files as before. Every function opens both kinds, and a file keeps its kind. A compressed file has data version 2, which builds from before this change refuse with "unsupported code slab version 2". The state file format is unchanged.
+- `CodeSlab::encode_missing` and `put_encoded` let a caller that records what it is about to write encode bytecode once.
+- `Database::build_storage_filter_l3_hot_for` and `storage_filter_contracts` give a copied database an empty-slot filter for the contracts that the original had found to matter.
+- The engine now depends on the `zstd` crate, which builds the C library.
 - `Database::begin_sim_arena` returns a `SimulationMerkleArena`, which computes the state and storage roots of a simulated chain of blocks without building overlays. `apply_chain` can store each block's parent hash for EIP-2935. See [simulation arenas](./docs/state-branches.md#simulation-arenas).
 - `StateBranch::apply_mut` advances a branch in place with the same result as `apply`. It avoids copying the overlay filters and the branch state on every block of a linear chain, and leaves forks and cloned snapshots unchanged.
 - `ReadSnapshot::get_accounts_batch`, `get_storage_batch` and `get_storage_for_account_batch`, also on `EthrexStateView`, return values in request order, read each distinct key once in key order, and fail as a whole on the first failed read. Slots of one account share its storage generation and the overlays that touch it. `multi_get_accounts` and `multi_get_storage` remain the choice for cold batches: they join page reads and report errors per key.

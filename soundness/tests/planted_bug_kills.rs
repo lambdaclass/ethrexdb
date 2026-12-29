@@ -4522,11 +4522,10 @@ fn planted_bug_6_code_slab_and_proof_source_mutations() {
     let sync = "pub fn sync_and_save_index(";
     let load = "pub fn bulk_load<";
     let trim = "fn trim_to_write_offset(";
-    let open = "pub fn open_or_create(";
+    let open = "fn open_or_create_with(";
     let ok = "Ok::<(), std::io::Error>(())";
     let clear = "ws.dirty_since_index_save = false;";
-    let save =
-        "let saved = save_index_file_sharded(&self.index_path, ws.write_offset, &shard_refs)?;";
+    let save = "let saved = save_index_file_sharded(\n                &self.index_path,\n                ws.write_offset,\n                self.encoding,\n                &shard_refs,\n            )?;";
     let cleared_first = format!("{clear}\n        {save}");
     let sync_step =
         "self.run_step(&mut ws, WriteState::sync_data)\n            .map_err(os_error)?;";
@@ -4622,10 +4621,31 @@ fn planted_bug_6_code_slab_and_proof_source_mutations() {
         ),
         (
             "6C put_batch ignores the taint",
-            "pub fn put_batch(",
+            "fn put_batch_with(",
             "ws.ensure_untainted()?;",
             0,
             "",
+        ),
+        (
+            "6C duplicate batch put of a tainted slab",
+            "fn put_batch_with(",
+            "self.refuse_if_tainted()?;",
+            0,
+            "",
+        ),
+        (
+            "6C put_batch goes its own way",
+            "pub fn put_batch(",
+            "self.put_batch_with(items, None)",
+            0,
+            "Ok(items.len())",
+        ),
+        (
+            "6C put_encoded goes its own way",
+            "pub fn put_encoded(",
+            "self.put_batch_with(items, Some(encoded))",
+            0,
+            "Ok(items.len())",
         ),
         (
             "6C bulk_load ignores the taint",
@@ -4672,6 +4692,13 @@ fn planted_bug_6_code_slab_and_proof_source_mutations() {
             "self.trim_to_write_offset()?;",
             0,
             "",
+        ),
+        (
+            "6D bulk load without a hash check",
+            load,
+            "if actual != *h",
+            0,
+            "if false",
         ),
         // 6H: a load becomes visible one shard at a time.
         ("6H shard by shard", load, guards, 0, one_by_one),
@@ -4725,6 +4752,20 @@ fn planted_bug_6_code_slab_and_proof_source_mutations() {
             "taint::ensure_unmarked(&data_path)?;",
             0,
             "",
+        ),
+        (
+            "6J open goes its own way",
+            "pub fn open_or_create(",
+            "Self::open_or_create_with(path, cache_bytes, Encoding::Raw)",
+            0,
+            "Self::open_read_only(path, cache_bytes)",
+        ),
+        (
+            "6J compressed open goes its own way",
+            "pub fn open_or_create_compressed(",
+            "Self::open_or_create_with(path, cache_bytes, Encoding::Tagged)",
+            0,
+            "Self::open_read_only(path, cache_bytes)",
         ),
         (
             "6J read-only open ignores the record",
@@ -5453,10 +5494,11 @@ fn main() {{
         .filter(|line| {
             [
                 "DATA_HEADER_LEN",
+                "RECORD_HEADER_LEN",
                 "IDX_MAGIC",
-                "IDX_VERSION",
                 "IDX_HEADER_LEN",
-                "IDX_ENTRY_LEN",
+                "IDX_ENTRY_LEN_V1",
+                "IDX_ENTRY_LEN_V2",
             ]
             .iter()
             .any(|name| line.starts_with(&format!("const {name}:")))
@@ -5471,25 +5513,40 @@ fn main() {{
     ]
     .map(|marker| fn_source(&code_src, marker))
     .join("\n");
+    let encoding_src = read("src/code_slab/encoding.rs");
+    let encoding = format!(
+        "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n{}\nimpl Encoding {{\n{}\n{}\n{}\n}}\n",
+        fn_source(&encoding_src, "pub enum Encoding {"),
+        fn_source(&encoding_src, "pub const fn from_version("),
+        fn_source(&encoding_src, "pub const fn version("),
+        fn_source(&code_src, "const fn idx_entry_len("),
+    );
     let binding_program = |functions: &str| {
         format!(
             r#"use std::fs::File;
 use std::io::{{Read, Seek, SeekFrom}};
 use std::path::Path;
 {consts}
+{encoding}
 {functions}
-/// A well-formed index over `entries` records of 164 data bytes, told apart by `fill`.
-fn index(fill: u8, entries: u64) -> Vec<u8> {{
+/// A well-formed index over `entries` records of 264 data bytes, told apart by `fill`.
+fn index(encoding: Encoding, fill: u8, entries: u64) -> Vec<u8> {{
     let mut bytes = vec![0u8; 32];
     bytes[..8].copy_from_slice(IDX_MAGIC);
-    bytes[8..12].copy_from_slice(&IDX_VERSION.to_le_bytes());
-    bytes[16..24].copy_from_slice(&164u64.to_le_bytes());
+    bytes[8..12].copy_from_slice(&encoding.version().to_le_bytes());
+    bytes[16..24].copy_from_slice(&264u64.to_le_bytes());
     bytes[24..32].copy_from_slice(&entries.to_le_bytes());
-    bytes.resize(32 + 44 * entries as usize + 4, fill);
+    let entry_len = match encoding {{ Encoding::Raw => 44, Encoding::Tagged => 48 }};
+    bytes.resize(32 + entry_len * entries as usize + 4, fill);
     bytes
 }}
 fn main() {{
     let dir = Path::new(&std::env::args().nth(1).unwrap()).to_path_buf();
+    check(&dir, Encoding::Raw, Encoding::Tagged);
+    check(&dir, Encoding::Tagged, Encoding::Raw);
+}}
+fn check(dir: &Path, encoding: Encoding, other: Encoding) {{
+    let index = |fill, entries| index(encoding, fill, entries);
     let path = dir.join("ethrexdb.code.cidx");
     let own = index(1, 3);
     let restore = || {{
@@ -5499,11 +5556,26 @@ fn main() {{
         CidxIdentity::new(0x01010101, &std::fs::metadata(&path).unwrap())
     }};
     let expected = restore();
-    let valid = |expected: &CidxIdentity| validate_cidx_binding(&path, 164, 3, expected);
+    let valid = |expected: &CidxIdentity| validate_cidx_binding(&path, 264, 3, encoding, expected);
     assert!(valid(&expected), "its own index");
-    assert!(!validate_cidx_binding(&path, 165, 3, &expected), "another data length");
-    assert!(!validate_cidx_binding(&path, 164, 2, &expected), "another record count");
+    assert!(!validate_cidx_binding(&path, 265, 3, encoding, &expected), "another data length");
+    assert!(!validate_cidx_binding(&path, 264, 2, encoding, &expected), "another record count");
+    assert!(!validate_cidx_binding(&path, 264, 3, other, &expected), "another encoding");
 
+    // The same file with one field of its header changed, which its identity does not show.
+    let with = |at: usize, value: u8| {{
+        let mut bytes = own.clone();
+        bytes[at] = value;
+        std::fs::write(&path, &bytes).unwrap();
+    }};
+    with(8, other.version() as u8);
+    assert!(!valid(&expected), "version of the other encoding");
+    with(24, 200);
+    assert!(
+        !validate_cidx_binding(&path, 264, 200, encoding, &expected),
+        "more records than the data can hold"
+    );
+    let expected = restore();
     // Same length and header, other records: written in place, then renamed into place.
     std::fs::write(&path, index(2, 3)).unwrap();
     assert!(!valid(&expected), "foreign index, same inode");
@@ -5542,6 +5614,7 @@ fn main() {{
             ".is_some()",
         ),
         ("|| data_len != expected_data_len", ""),
+        ("!= encoding.version()", "== 0"),
     ] {
         assert_eq!(binding_fns.matches(old).count(), 1, "6I: `{old}`");
         let program = binding_program(&binding_fns.replacen(old, new, 1));

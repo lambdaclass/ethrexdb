@@ -1883,8 +1883,26 @@ pub mod drift_guard_core {
             "fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>",
             &["self.file.read_at(buf, self.pos)?", "self.pos += n as u64"],
         )?;
-        // Both ways to put a batch go through the one function that is checked below.
-        check("pub fn put_batch(", &["self.put_batch_with(items, None)"])?;
+        // These do nothing but call the function that is checked below. Whatever else they did, such
+        // as a sync whose failure nobody records, would be outside of every check.
+        for (wrapper, call) in [
+            ("pub fn put_batch(", "self.put_batch_with(items, None)"),
+            (
+                "pub fn open_or_create(",
+                "Self::open_or_create_with(path, cache_bytes, Encoding::Raw)",
+            ),
+            (
+                "pub fn open_or_create_compressed(",
+                "Self::open_or_create_with(path, cache_bytes, Encoding::Tagged)",
+            ),
+        ] {
+            if body(wrapper)? != compact_rust_tokens(&format!("{{ {call} }}")) {
+                return Err(format!("CodeSlab::{wrapper} must only call `{call}`"));
+            }
+        }
+        if body("pub fn put_encoded(")?.contains("sync_all()") {
+            return Err("CodeSlab::put_encoded must leave the sync to put_batch_with".into());
+        }
         check(
             "pub fn put_encoded(",
             &[
@@ -1961,11 +1979,6 @@ pub mod drift_guard_core {
         )?;
 
         // The record of a failure, from the sync that failed to the open it refuses.
-        check("pub fn open_or_create(", &["Self::open_or_create_with("])?;
-        check(
-            "pub fn open_or_create_compressed(",
-            &["Self::open_or_create_with("],
-        )?;
         let open = body("fn open_or_create_with(")?;
         check_sequence(
             &open,

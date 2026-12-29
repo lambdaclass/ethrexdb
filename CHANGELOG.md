@@ -83,6 +83,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Closing or dropping a `Database` inside an async task no longer spins forever when the task has used up its Tokio budget.
 - Bound staged imports to the expected parent, protected publication with a lock and propagated spill cleanup errors. Extended the reader-accounting check for shared block sessions.
 - Added OS-seeded internal hashing, persisted storage-filter seeds, full state-root binding and a bounded Ribbon solver. Legacy unkeyed `.sflt` files are ignored. Rebuild them to restore acceleration.
 - Fixed a seed-dependent test failure by selecting 24 definite Bloom filter negatives before asserting zero page reads. The test also checks that the live filter rejected every selected key.

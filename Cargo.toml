@@ -31,7 +31,10 @@ libc = "0.2"
 loom = "0.7"
 proptest = "1"
 rand = "0.8"
+# As in ethrex, where the channels of the actors are the ones of Tokio.
+spawned-concurrency = "0.9"
 tempfile = "3"
+tokio = { version = "1", features = ["rt"] }
 
 [[bin]]
 name = "ethrexdb-bench"

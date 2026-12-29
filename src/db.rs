@@ -3738,6 +3738,21 @@ pub struct Database {
     v2_prefetch_actor: Mutex<Option<ActorRef<V2PrefetchActor>>>,
 }
 
+/// Run a wait for the thread of an actor on a thread of its own.
+///
+/// `ActorRef::join` polls a Tokio channel. In an async task that has used up its cooperative
+/// budget such a poll wakes itself and is never ready, and the task cannot yield to get a new
+/// budget while it is in here. So a database that is closed there would spin forever. A new
+/// thread has no such budget.
+fn outside_async_task(wait: impl Fn() + Sync) {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().name("ethrexdb-close".into());
+        if thread.spawn_scoped(scope, &wait).is_err() {
+            wait();
+        }
+    });
+}
+
 impl Drop for Database {
     fn drop(&mut self) {
         let _ = self.shutdown_inner(true);
@@ -4039,7 +4054,7 @@ impl Database {
             .take();
         let worker_panicked = if let Some(actor) = ckpt_handle {
             let _ = actor.send(StopCheckpoint);
-            actor.join();
+            outside_async_task(|| actor.join());
             matches!(actor.exit_reason(), Some(ExitReason::Panic(_)))
         } else {
             false
@@ -4052,7 +4067,7 @@ impl Database {
             .take()
         {
             let _ = pref_actor.send(StopV2Session);
-            pref_actor.join();
+            outside_async_task(|| pref_actor.join());
         }
         if let Some(shards) = self
             .v2_session_shards
@@ -4063,9 +4078,11 @@ impl Database {
             for actor in &shards {
                 let _ = actor.send(StopV2Session);
             }
-            for actor in shards {
-                actor.join();
-            }
+            outside_async_task(|| {
+                for actor in &shards {
+                    actor.join();
+                }
+            });
         }
 
         let mut coord = self

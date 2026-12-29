@@ -4767,6 +4767,35 @@ fn planted_bug_6_code_slab_and_proof_source_mutations() {
             0,
             "Self::open_read_only(path, cache_bytes)",
         ),
+        // A sync in a wrapper takes the error from the kernel, and nothing records it.
+        (
+            "6J sync before the open",
+            "pub fn open_or_create(",
+            "Self::open_or_create_with(",
+            0,
+            "if path.exists() { File::open(path).and_then(|f| f.sync_all()).map_err(os_error)?; }\n        Self::open_or_create_with(",
+        ),
+        (
+            "6J sync before the compressed open",
+            "pub fn open_or_create_compressed(",
+            "Self::open_or_create_with(",
+            0,
+            "if path.exists() { File::open(path).and_then(|f| f.sync_all()).map_err(os_error)?; }\n        Self::open_or_create_with(",
+        ),
+        (
+            "6J sync before a batch",
+            "pub fn put_batch(",
+            "self.put_batch_with(",
+            0,
+            "self.read_file.sync_all().map_err(os_error)?;\n        self.put_batch_with(",
+        ),
+        (
+            "6J sync before an encoded batch",
+            "pub fn put_encoded(",
+            "self.put_batch_with(",
+            0,
+            "self.read_file.sync_all().map_err(os_error)?;\n        self.put_batch_with(",
+        ),
         (
             "6J read-only open ignores the record",
             "pub fn open_read_only(",

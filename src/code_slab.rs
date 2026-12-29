@@ -29,7 +29,7 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use bytes::Bytes;
 
@@ -1616,7 +1616,7 @@ impl CodeSlab {
         Ok(self.stats())
     }
 
-    fn index_read_guards(&self) -> Vec<std::sync::RwLockReadGuard<'_, IndexShardMap>> {
+    fn index_read_guards(&self) -> Vec<IndexReadGuard<'_>> {
         self.index
             .iter()
             .map(|sh| sh.read().unwrap_or_else(|e| e.into_inner()))
@@ -1737,68 +1737,80 @@ impl CodeSlab {
 
         let idx_guards = self.index_read_guards();
         let total_indexed: u64 = idx_guards.iter().map(|g| g.len() as u64).sum();
-        let mut offset = DATA_HEADER_LEN as u64;
-        let mut rec_hdr = [0u8; RECORD_HEADER_LEN];
-        let mut payload = Vec::new();
-        let mut records_verified = 0u64;
-        let mut bytes_verified = DATA_HEADER_LEN as u64;
+        let index = idx_guards.as_slice();
 
-        while offset < expected_len {
-            let remaining = expected_len - offset;
-            if remaining < RECORD_HEADER_LEN as u64 {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "code slab scrub found truncated record header at offset {offset}"
-                ))));
+        // This thread reads the file and splits it into records. Others check what is in them.
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_SCRUB_WORKERS);
+        let (sender, batches) = std::sync::mpsc::sync_channel::<ScrubBatch>(workers);
+        // Owned by the workers alone, so that sending fails instead of waiting once all of them are gone.
+        let batches = Arc::new(Mutex::new(batches));
+        let failed = AtomicBool::new(false);
+        let failed_ref = &failed;
+        let check_batches = move |batches: Arc<Mutex<std::sync::mpsc::Receiver<ScrubBatch>>>| {
+            let mut verified = 0u64;
+            loop {
+                let next = batches.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok(batch) = next else {
+                    return Ok(verified);
+                };
+                verified += batch.check(encoding, index).inspect_err(|_| {
+                    failed_ref.store(true, Ordering::Relaxed);
+                })?;
             }
-            br.read_exact(&mut rec_hdr)
-                .map_err(|e| DbError::Io(IoError::Os(e)))?;
-            let code_hash = H256(rec_hdr[0..32].try_into().unwrap());
-            let len = u32::from_le_bytes(rec_hdr[32..36].try_into().unwrap());
-            let stored_crc = u32::from_le_bytes(rec_hdr[36..40].try_into().unwrap());
-            let len_usize = len as usize;
-            if len_usize > MAX_PAYLOAD_LEN || (RECORD_HEADER_LEN as u64 + len as u64) > remaining {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "code slab scrub found corrupt record length {len} at offset {offset}"
-                ))));
+        };
+        let (read, checked) = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for i in 0..workers {
+                let batches = Arc::clone(&batches);
+                let spawned = std::thread::Builder::new()
+                    .name(format!("code-scrub-{i}"))
+                    .spawn_scoped(scope, move || check_batches(batches));
+                match spawned {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => break,
+                }
             }
-            payload.resize(len_usize, 0);
-            br.read_exact(&mut payload)
-                .map_err(|e| DbError::Io(IoError::Os(e)))?;
-            let computed_crc = compute_record_crc(code_hash, len, &payload);
-            if computed_crc != stored_crc {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "code slab scrub CRC32C mismatch at offset {offset}: stored {stored_crc:#010x} != computed {computed_crc:#010x}"
-                ))));
-            }
-            let Some(code) = encoding.decode(&payload) else {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "code slab scrub cannot decode the record at offset {offset}"
-                ))));
+            drop(batches);
+            let read = if handles.is_empty() {
+                read_scrub_batches(&mut br, expected_len, |batch| {
+                    batch.check(encoding, index).map(Some)
+                })
+            } else {
+                read_scrub_batches(&mut br, expected_len, |batch| {
+                    let go_on = !failed.load(Ordering::Relaxed) && sender.send(batch).is_ok();
+                    Ok(go_on.then_some(0))
+                })
             };
-            let actual_hash = keccak256(&code);
-            if actual_hash != code_hash {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "code slab scrub keccak256 mismatch at offset {offset}: header {code_hash:?} != actual {actual_hash:?}"
-                ))));
+            drop(sender);
+            let checked: Vec<_> = handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        let panicked = "code slab scrub worker panicked".into();
+                        Err((0, DbError::Io(IoError::Injected(panicked))))
+                    })
+                })
+                .collect();
+            (read, checked)
+        });
+        // Report the first fault of the file, whichever thread came to it first. Batches are taken in the
+        // order of the file, so all before a faulty one were checked as well.
+        let mut records_verified = 0u64;
+        let mut first_fault: Option<(u64, DbError)> = None;
+        for result in checked.into_iter().chain([read]) {
+            match result {
+                Ok(verified) => records_verified += verified,
+                Err(fault) => {
+                    if first_fault.as_ref().is_none_or(|first| fault.0 < first.0) {
+                        first_fault = Some(fault);
+                    }
+                }
             }
-            let Some(&loc) = idx_guards[Self::shard_idx(code_hash)].get(&code_hash) else {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "code slab scrub found unindexed record {code_hash:?} at offset {offset}"
-                ))));
-            };
-            if loc.len != len || loc.code_len as usize != code.len() {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "code slab scrub index mismatch for {code_hash:?}: index=({},{}) disk=({offset},{len})",
-                    loc.offset, loc.len
-                ))));
-            }
-            // Each offset is visited once, so this counts every indexed bytecode at most once.
-            if loc.offset == offset {
-                records_verified += 1;
-            }
-            let rec_bytes = RECORD_HEADER_LEN as u64 + len as u64;
-            offset += rec_bytes;
-            bytes_verified += rec_bytes;
+        }
+        if let Some((_, err)) = first_fault {
+            return Err(err);
         }
         if records_verified != total_indexed {
             return Err(DbError::Io(IoError::Injected(format!(
@@ -1807,7 +1819,7 @@ impl CodeSlab {
         }
         Ok(CodeScrubReport {
             records_verified,
-            bytes_verified,
+            bytes_verified: expected_len,
             data_file_len: expected_len,
         })
     }
@@ -1894,6 +1906,170 @@ impl CodeSlab {
         let code = self.encoding.decode(payload).ok_or_else(|| undecodable(loc.offset))?;
         Ok(Bytes::from(code.into_owned()))
     }
+}
+
+/// Threads that check bytecodes in [`CodeSlab::scrub_all`], beside the one that reads the file.
+const MAX_SCRUB_WORKERS: usize = 8;
+/// A batch of records is passed on once it has this many bytes.
+const SCRUB_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+type IndexReadGuard<'a> = RwLockReadGuard<'a, IndexShardMap>;
+
+/// What a scrub found wrong, and the offset of the record.
+type ScrubFault = (u64, DbError);
+
+struct ScrubRecord {
+    offset: u64,
+    code_hash: H256,
+    len: u32,
+    stored_crc: u32,
+    /// Where the payload starts in [`ScrubBatch::payloads`].
+    at: usize,
+}
+
+/// Consecutive records as they are in the file.
+#[derive(Default)]
+struct ScrubBatch {
+    records: Vec<ScrubRecord>,
+    payloads: Vec<u8>,
+}
+
+impl ScrubBatch {
+    /// Checks every record against its checksum, its hash and the index. Returns how many of them the
+    /// index points to.
+    fn check(
+        &self,
+        encoding: Encoding,
+        index: &[IndexReadGuard<'_>],
+    ) -> std::result::Result<u64, ScrubFault> {
+        let mut verified = 0;
+        for record in &self.records {
+            verified += u64::from(
+                self.check_record(record, encoding, index)
+                    .map_err(|err| (record.offset, err))?,
+            );
+        }
+        Ok(verified)
+    }
+
+    fn check_record(
+        &self,
+        record: &ScrubRecord,
+        encoding: Encoding,
+        index: &[IndexReadGuard<'_>],
+    ) -> Result<bool> {
+        let &ScrubRecord {
+            offset,
+            code_hash,
+            len,
+            stored_crc,
+            at,
+        } = record;
+        let payload = &self.payloads[at..at + len as usize];
+        let computed_crc = compute_record_crc(code_hash, len, payload);
+        if computed_crc != stored_crc {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "code slab scrub CRC32C mismatch at offset {offset}: stored {stored_crc:#010x} != computed {computed_crc:#010x}"
+            ))));
+        }
+        let Some(code) = encoding.decode(payload) else {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "code slab scrub cannot decode the record at offset {offset}"
+            ))));
+        };
+        let actual_hash = keccak256(&code);
+        if actual_hash != code_hash {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "code slab scrub keccak256 mismatch at offset {offset}: header {code_hash:?} != actual {actual_hash:?}"
+            ))));
+        }
+        let Some(&loc) = index[CodeSlab::shard_idx(code_hash)].get(&code_hash) else {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "code slab scrub found unindexed record {code_hash:?} at offset {offset}"
+            ))));
+        };
+        if loc.len != len || loc.code_len as usize != code.len() {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "code slab scrub index mismatch for {code_hash:?}: index=({},{}) disk=({offset},{len})",
+                loc.offset, loc.len
+            ))));
+        }
+        // Each offset is visited once, so this counts every indexed bytecode at most once.
+        Ok(loc.offset == offset)
+    }
+}
+
+/// Reads the records of a data file from behind its header up to `end`, and passes them on in batches.
+/// Stops early if `pass_on` returns `None`. Returns the sum of what it returned.
+fn read_scrub_batches<R: Read>(
+    reader: &mut R,
+    end: u64,
+    mut pass_on: impl FnMut(ScrubBatch) -> std::result::Result<Option<u64>, ScrubFault>,
+) -> std::result::Result<u64, ScrubFault> {
+    let mut offset = DATA_HEADER_LEN as u64;
+    let mut rec_hdr = [0u8; RECORD_HEADER_LEN];
+    let mut batch = ScrubBatch::default();
+    let mut total = 0;
+    let mut fault = None;
+    while offset < end {
+        match read_scrub_record(reader, offset, end, &mut rec_hdr, &mut batch) {
+            Ok(len) => offset += len,
+            Err(err) => {
+                fault = Some((offset, err));
+                break;
+            }
+        }
+        if batch.payloads.len() >= SCRUB_BATCH_BYTES {
+            match pass_on(std::mem::take(&mut batch))? {
+                Some(verified) => total += verified,
+                None => return Ok(total),
+            }
+        }
+    }
+    // Also when the rest is unreadable: an earlier fault comes first.
+    total += pass_on(batch)?.unwrap_or(0);
+    fault.map_or(Ok(total), Err)
+}
+
+/// Appends the record at `offset` to `batch` and returns its length in the file.
+fn read_scrub_record<R: Read>(
+    reader: &mut R,
+    offset: u64,
+    end: u64,
+    rec_hdr: &mut [u8; RECORD_HEADER_LEN],
+    batch: &mut ScrubBatch,
+) -> Result<u64> {
+    let remaining = end - offset;
+    if remaining < RECORD_HEADER_LEN as u64 {
+        return Err(DbError::Io(IoError::Injected(format!(
+            "code slab scrub found truncated record header at offset {offset}"
+        ))));
+    }
+    reader
+        .read_exact(rec_hdr)
+        .map_err(|e| DbError::Io(IoError::Os(e)))?;
+    let code_hash = H256(rec_hdr[0..32].try_into().unwrap());
+    let len = u32::from_le_bytes(rec_hdr[32..36].try_into().unwrap());
+    let stored_crc = u32::from_le_bytes(rec_hdr[36..40].try_into().unwrap());
+    let rec_bytes = RECORD_HEADER_LEN as u64 + u64::from(len);
+    if len as usize > MAX_PAYLOAD_LEN || rec_bytes > remaining {
+        return Err(DbError::Io(IoError::Injected(format!(
+            "code slab scrub found corrupt record length {len} at offset {offset}"
+        ))));
+    }
+    let at = batch.payloads.len();
+    batch.payloads.resize(at + len as usize, 0);
+    reader
+        .read_exact(&mut batch.payloads[at..])
+        .map_err(|e| DbError::Io(IoError::Os(e)))?;
+    batch.records.push(ScrubRecord {
+        offset,
+        code_hash,
+        len,
+        stored_crc,
+        at,
+    });
+    Ok(rec_bytes)
 }
 
 fn undecodable(offset: u64) -> DbError {

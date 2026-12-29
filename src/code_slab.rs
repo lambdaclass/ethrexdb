@@ -1789,7 +1789,8 @@ impl CodeSlab {
                 .map(|handle| {
                     handle.join().unwrap_or_else(|_| {
                         let panicked = "code slab scrub worker panicked".into();
-                        Err((0, DbError::Io(IoError::Injected(panicked))))
+                        // Where it was is not known, so any fault that has an offset comes first.
+                        Err((u64::MAX, DbError::Io(IoError::Injected(panicked))))
                     })
                 })
                 .collect();
@@ -1910,7 +1911,7 @@ impl CodeSlab {
 
 /// Threads that check bytecodes in [`CodeSlab::scrub_all`], beside the one that reads the file.
 const MAX_SCRUB_WORKERS: usize = 8;
-/// A batch of records is passed on once it has this many bytes.
+/// A batch of records is passed on once it takes this much memory, however small they are.
 const SCRUB_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 type IndexReadGuard<'a> = RwLockReadGuard<'a, IndexShardMap>;
@@ -1935,6 +1936,10 @@ struct ScrubBatch {
 }
 
 impl ScrubBatch {
+    fn bytes(&self) -> usize {
+        self.payloads.len() + self.records.len() * size_of::<ScrubRecord>()
+    }
+
     /// Checks every record against its checksum, its hash and the index. Returns how many of them the
     /// index points to.
     fn check(
@@ -2019,7 +2024,7 @@ fn read_scrub_batches<R: Read>(
                 break;
             }
         }
-        if batch.payloads.len() >= SCRUB_BATCH_BYTES {
+        if batch.bytes() >= SCRUB_BATCH_BYTES {
             match pass_on(std::mem::take(&mut batch))? {
                 Some(verified) => total += verified,
                 None => return Ok(total),
@@ -3659,5 +3664,72 @@ mod tests {
         slab.sync_and_save_index().unwrap();
         assert!(slab.writer.lock().unwrap().data_synced_since_open);
         assert_eq!(slab.index_saves(), 0);
+    }
+}
+
+#[cfg(test)]
+mod scrub_batch_tests {
+    use super::*;
+
+    fn record(code: &[u8]) -> Vec<u8> {
+        let hash = keccak256(code);
+        let len = code.len() as u32;
+        let crc = compute_record_crc(hash, len, code);
+        [&hash.0[..], &len.to_le_bytes(), &crc.to_le_bytes(), code].concat()
+    }
+
+    /// A damaged file can claim any number of empty records. They SHALL NOT pile up in memory.
+    #[test]
+    fn empty_records_do_not_pile_up() {
+        const RECORDS: u64 = 1_000_000;
+        let end = DATA_HEADER_LEN as u64 + RECORDS * RECORD_HEADER_LEN as u64;
+        let mut seen = 0;
+        read_scrub_batches(&mut std::io::repeat(0), end, |batch| {
+            assert!(batch.bytes() < SCRUB_BATCH_BYTES + 1024, "{}", batch.bytes());
+            seen += batch.records.len() as u64;
+            Ok(Some(0))
+        })
+        .unwrap();
+        assert_eq!(seen, RECORDS);
+
+        // And the first of them fails the check, without the rest being read.
+        let mut batches = 0;
+        let fault = read_scrub_batches(&mut std::io::repeat(0), end, |batch| {
+            batches += 1;
+            batch.check(Encoding::from_version(1).unwrap(), &[]).map(Some)
+        });
+        assert_eq!((fault.unwrap_err().0, batches), (DATA_HEADER_LEN as u64, 1));
+    }
+
+    /// A record that cannot be read SHALL NOT hide a fault before it, and is reported if there is none.
+    #[test]
+    fn an_unreadable_record_comes_after_the_faults_before_it() {
+        let good = record(&[0x60, 0x80]);
+        let mut bad = record(&[0x60, 0x40]);
+        *bad.last_mut().unwrap() ^= 1;
+        let start = DATA_HEADER_LEN as u64;
+        let second = start + good.len() as u64;
+        for (file, end_of_file, first) in [
+            ([&good[..], &bad, &good].concat(), 7, second),
+            ([&good[..], &good, &good].concat(), 7, start + 2 * good.len() as u64),
+        ] {
+            let end = start + file.len() as u64;
+            let cut = &file[..file.len() - end_of_file];
+            // The file is shorter than its records say, so the last one cannot be read.
+            let mut seen = Vec::new();
+            let fault = read_scrub_batches(&mut &cut[..], end, |batch| {
+                for record in &batch.records {
+                    let payload = &batch.payloads[record.at..][..record.len as usize];
+                    seen.push(record.offset);
+                    if compute_record_crc(record.code_hash, record.len, payload) != record.stored_crc {
+                        return Err((record.offset, undecodable(record.offset)));
+                    }
+                }
+                Ok(Some(0))
+            })
+            .unwrap_err();
+            assert_eq!(fault.0, first);
+            assert_eq!(seen, [start, second]);
+        }
     }
 }

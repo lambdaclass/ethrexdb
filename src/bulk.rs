@@ -388,7 +388,7 @@ impl AnchorStreamDigest {
 }
 
 /// Output of a single disjoint first-byte shard worker in Format v6 parallel bulk loading.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct BulkShardOutputV6 {
     pub bucket_lo: u8,
     pub bucket_hi: u8,
@@ -950,7 +950,29 @@ impl BranchLevel {
 enum PageIdAllocator<'a> {
     Local(Rc<Cell<PageId>>),
     Atomic(&'a AtomicU64),
-    AtomicTracked(&'a AtomicU64, Rc<RefCell<Vec<FreeExtent>>>),
+    /// Takes pages that are free again from the function, if it has enough in a row, before new ones.
+    AtomicTracked(
+        &'a AtomicU64,
+        &'a dyn Fn(u64) -> Option<PageId>,
+        Rc<RefCell<Vec<FreeExtent>>>,
+    ),
+}
+
+/// Cuts `count` pages in a row off the smallest free extent that has as many.
+pub(crate) fn take_free_run(free: &mut Vec<FreeExtent>, count: u64) -> Option<PageId> {
+    let (idx, _) = free
+        .iter()
+        .enumerate()
+        .filter(|(_, extent)| extent.page_count >= count)
+        .min_by_key(|(_, extent)| extent.page_count)?;
+    let extent = &mut free[idx];
+    let first = extent.first_id;
+    extent.first_id += count;
+    extent.page_count -= count;
+    if extent.page_count == 0 {
+        free.swap_remove(idx);
+    }
+    Some(first)
 }
 
 impl PageIdAllocator<'_> {
@@ -963,8 +985,9 @@ impl PageIdAllocator<'_> {
                 base
             }
             Self::Atomic(atom) => atom.fetch_add(count, Ordering::Relaxed),
-            Self::AtomicTracked(atom, log) => {
-                let base = atom.fetch_add(count, Ordering::Relaxed);
+            Self::AtomicTracked(atom, reuse, log) => {
+                let base =
+                    reuse(count).unwrap_or_else(|| atom.fetch_add(count, Ordering::Relaxed));
                 if count > 0 {
                     let mut guard = log.borrow_mut();
                     if let Some(last) = guard.last_mut()
@@ -993,7 +1016,7 @@ impl PageIdAllocator<'_> {
     fn current(&self) -> PageId {
         match self {
             Self::Local(cell) => cell.get(),
-            Self::Atomic(atom) | Self::AtomicTracked(atom, _) => atom.load(Ordering::Acquire),
+            Self::Atomic(atom) | Self::AtomicTracked(atom, ..) => atom.load(Ordering::Acquire),
         }
     }
 }
@@ -2099,6 +2122,7 @@ pub(crate) fn bulk_load_v6_shard_into_store_tracked<I, E>(
     store: &dyn PageStore,
     generation: u64,
     shared_next_id: &AtomicU64,
+    reuse: &dyn Fn(u64) -> Option<PageId>,
     allocated_log: Rc<RefCell<Vec<FreeExtent>>>,
     config: BulkConfig,
     bucket_lo: u8,
@@ -2113,8 +2137,8 @@ where
     bulk_load_v6_shard_into_store_with_allocator(
         store,
         generation,
-        PageIdAllocator::AtomicTracked(shared_next_id, Rc::clone(&allocated_log)),
-        PageIdAllocator::AtomicTracked(shared_next_id, allocated_log),
+        PageIdAllocator::AtomicTracked(shared_next_id, reuse, Rc::clone(&allocated_log)),
+        PageIdAllocator::AtomicTracked(shared_next_id, reuse, allocated_log),
         config,
         bucket_lo,
         bucket_hi,

@@ -3,6 +3,7 @@
 mod account_storage;
 use account_storage::AccountStorage;
 mod branch;
+mod durable_bulk;
 mod filter_build;
 #[cfg(test)]
 mod fixture;
@@ -50,7 +51,7 @@ use crate::bulk::{
     AnchorStreamDigest, BulkConfig, BulkError, BulkLoadStats, BulkRecord, BulkShardOutputV6,
     bulk_load_into_store, bulk_load_v3_into_store, bulk_load_v4_dual_into_store,
     bulk_load_v5_dual_into_store, bulk_load_v6_dual_into_store, bulk_load_v6_shard_into_store,
-    bulk_load_v6_shard_into_store_tracked, stitch_v6_sharded_fanouts, validate_shard_ranges,
+    bulk_load_v6_shard_into_store_tracked, take_free_run, stitch_v6_sharded_fanouts, validate_shard_ranges,
 };
 use crate::cache::{CacheKey, CacheStats, FastBuildHasher, PageFramePoolStats, S3FifoPageCache};
 use crate::codec::{
@@ -5094,6 +5095,8 @@ impl Database {
     }
 }
 
+pub use durable_bulk::{BuiltShardReader, BuiltShardSlots};
+
 /// Completed, on-disk-verified state for one shard inside [`V6ShardedBulkSession`].
 struct CompletedV6Shard {
     output: BulkShardOutputV6,
@@ -5179,10 +5182,11 @@ pub struct V6ShardedBulkSession {
     /// allowing completely uncontended parallel execution across distinct shards.
     shard_locks: Vec<Mutex<()>>,
     /// Completed, on-disk-verified shard outputs indexed by `shard_idx`.
-    shards: Mutex<Vec<Option<CompletedV6Shard>>>,
-    /// Extents allocated by superseded (rebuilt) or failed shard attempts, persisted into the
-    /// durable free-list chain on [`Self::finish`] so `[2, next_id)` has zero leaked pages.
-    reclaimed_extents: Mutex<Vec<FreeExtent>>,
+    shards: Mutex<Vec<Option<Arc<CompletedV6Shard>>>>,
+    /// Pages of superseded (rebuilt) shards and failed attempts. Later builds use them again when it
+    /// is safe, and [`Self::finish`] persists the rest into the durable free-list chain, so
+    /// `[2, next_id)` has zero leaked pages.
+    unused: Mutex<durable_bulk::UnusedPages>,
 }
 
 const _: fn() = || {
@@ -5222,7 +5226,26 @@ impl V6ShardedBulkSession {
         if store.len_bytes()? > 0 {
             return Err(DbError::AlreadyInitialized);
         }
+        Self::with_lease(
+            store,
+            lease,
+            config,
+            bulk_config,
+            shard_ranges,
+            anchor_mem_budget,
+            bucket_acct_mem_budget,
+        )
+    }
 
+    fn with_lease(
+        store: Arc<dyn PageStore>,
+        lease: Arc<StoreLease>,
+        config: Config,
+        bulk_config: BulkConfig,
+        shard_ranges: &[(u8, u8)],
+        anchor_mem_budget: usize,
+        bucket_acct_mem_budget: usize,
+    ) -> Result<Self> {
         bulk_config.validate()?;
         validate_shard_ranges(shard_ranges)?;
 
@@ -5256,7 +5279,7 @@ impl V6ShardedBulkSession {
             worker_slots: WorkerSlots::new(num_workers),
             shard_locks: (0..num_shards).map(|_| Mutex::new(())).collect(),
             shards: Mutex::new((0..num_shards).map(|_| None).collect()),
-            reclaimed_extents: Mutex::new(Vec::new()),
+            unused: Mutex::default(),
         })
     }
 
@@ -5332,7 +5355,7 @@ impl V6ShardedBulkSession {
 
         struct ReclaimOnDrop<'a> {
             log: std::rc::Rc<std::cell::RefCell<Vec<FreeExtent>>>,
-            target: &'a Mutex<Vec<FreeExtent>>,
+            target: &'a Mutex<durable_bulk::UnusedPages>,
             armed: bool,
         }
         impl Drop for ReclaimOnDrop<'_> {
@@ -5340,8 +5363,8 @@ impl V6ShardedBulkSession {
                 if self.armed {
                     let mut log = self.log.borrow_mut();
                     if !log.is_empty() {
-                        let mut reclaimed = self.target.lock().unwrap_or_else(|e| e.into_inner());
-                        reclaimed.append(&mut log);
+                        let mut unused = self.target.lock().unwrap_or_else(|e| e.into_inner());
+                        unused.reusable.append(&mut log);
                     }
                 }
             }
@@ -5349,8 +5372,17 @@ impl V6ShardedBulkSession {
 
         let mut reclaim_guard = ReclaimOnDrop {
             log: std::rc::Rc::clone(&allocated_log),
-            target: &self.reclaimed_extents,
+            target: &self.unused,
             armed: true,
+        };
+
+        self.unused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .collect_released();
+        let reuse = |count| {
+            let mut unused = self.unused.lock().unwrap_or_else(|e| e.into_inner());
+            take_free_run(&mut unused.reusable, count)
         };
 
         let l3_len = (((b_hi as usize) - (b_lo as usize)) + 1) << 4;
@@ -5374,6 +5406,7 @@ impl V6ShardedBulkSession {
             self.store.as_ref(),
             0,
             &self.shared_next_id,
+            &reuse,
             std::rc::Rc::clone(&allocated_log),
             self.worker_bulk_config,
             b_lo,
@@ -5413,19 +5446,17 @@ impl V6ShardedBulkSession {
         let allocated_extents = std::mem::take(&mut *allocated_log.borrow_mut());
         let old = {
             let mut guard = self.shards.lock().unwrap_or_else(|e| e.into_inner());
-            guard[shard_idx].replace(CompletedV6Shard {
+            guard[shard_idx].replace(Arc::new(CompletedV6Shard {
                 output: out,
                 verified_l3: stream_l3,
                 allocated_extents,
-            })
+            }))
         };
-        if let Some(mut prev) = old
-            && !prev.allocated_extents.is_empty()
-        {
-            self.reclaimed_extents
+        if let Some(prev) = old {
+            self.unused
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .append(&mut prev.allocated_extents);
+                .supersede(shard_idx, prev);
         }
         Ok(())
     }
@@ -5458,10 +5489,10 @@ impl V6ShardedBulkSession {
             let expected_len =
                 (((shard.output.bucket_hi as usize) - (shard.output.bucket_lo as usize)) + 1) << 4;
             debug_assert_eq!(shard.verified_l3.len(), expected_len);
-            for (offset, summary) in shard.verified_l3.into_iter().enumerate() {
-                level3[l3_lo + offset] = summary;
+            for (offset, summary) in shard.verified_l3.iter().enumerate() {
+                level3[l3_lo + offset] = summary.clone();
             }
-            shard_outputs.push(shard.output);
+            shard_outputs.push(shard.output.clone());
         }
 
         let state_root = combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &level3);
@@ -5494,9 +5525,10 @@ impl V6ShardedBulkSession {
         )?;
 
         let reclaimed = self
-            .reclaimed_extents
+            .unused
             .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(|e| e.into_inner())
+            .into_extents();
         let mut allocator = EpochAllocator::new(built.next_id);
         let free_list_head = if reclaimed.is_empty() {
             PageRef::NULL

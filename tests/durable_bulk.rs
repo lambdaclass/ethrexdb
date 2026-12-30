@@ -296,7 +296,6 @@ fn recorded_shards_survive_a_power_cut_at_any_point() {
             }
         }
         assert!(cuts > 5);
-        assert_eq!(session.state_root().is_some(), built.len() == 16);
         for idx in 0..16 {
             built.entry(idx).or_insert_with(|| {
                 let shard = random_shard(rng, idx);
@@ -311,7 +310,6 @@ fn recorded_shards_survive_a_power_cut_at_any_point() {
         }
         let hash = keccak256(b"block");
         let (fresh, _, root) = fresh.finish(7, hash, None).unwrap();
-        assert_eq!(session.state_root(), Some(root));
         let (db, _, same_root) = session.finish(7, hash, Some(root)).unwrap();
         assert_eq!(root, same_root);
         assert_eq!(db.verify_inline_merkle_v2().unwrap(), root);

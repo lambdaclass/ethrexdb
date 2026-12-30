@@ -374,18 +374,6 @@ impl V6ShardedBulkSession {
         unused.collect_released();
     }
 
-    /// The state root of all shards as they are now. `None` if some are not built.
-    pub fn state_root(&self) -> Option<H256> {
-        let shards = self.shards.lock().unwrap_or_else(|e| e.into_inner());
-        let mut level3 = vec![SubtreeSummary::Empty; 1 << (DEFAULT_STATE_ANCHOR_DEPTH * 4)];
-        for shard in shards.iter() {
-            let shard = shard.as_ref()?;
-            let low = usize::from(shard.output.bucket_lo) << 4;
-            level3[low..low + shard.verified_l3.len()].clone_from_slice(&shard.verified_l3);
-        }
-        Some(combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &level3))
-    }
-
     /// Reads the slots of a finished shard. A later build of the shard does not change what it reads.
     pub fn shard_reader(&self, shard_idx: usize) -> Option<BuiltShardReader> {
         Some(BuiltShardReader {

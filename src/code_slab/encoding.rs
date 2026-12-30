@@ -23,8 +23,6 @@ const DICTIONARY: &[u8] = include_bytes!("evm-v1.dict");
 const LEVEL: i32 = 6;
 const TAG_LEN: usize = 4;
 const COMPRESSED: u32 = 1 << 31;
-/// Largest payload of a valid record: a tag and incompressible bytecode.
-pub const MAX_PAYLOAD_LEN: usize = MAX_BYTECODE_LEN + TAG_LEN;
 
 /// How a data file stores bytecode. It is the same for all records of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +48,14 @@ impl Encoding {
         match self {
             Self::Raw => 1,
             Self::Tagged => 2,
+        }
+    }
+
+    /// Largest payload of a valid record: the longest bytecode, uncompressed, and its tag if any.
+    pub const fn max_payload_len(self) -> usize {
+        match self {
+            Self::Raw => MAX_BYTECODE_LEN,
+            Self::Tagged => MAX_BYTECODE_LEN + TAG_LEN,
         }
     }
 

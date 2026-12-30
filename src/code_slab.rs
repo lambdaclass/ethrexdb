@@ -42,7 +42,7 @@ use crate::key::{EMPTY_KECCAK_HASH, H256, keccak256};
 mod encoding;
 mod taint;
 
-pub use encoding::{Encoding, MAX_PAYLOAD_LEN};
+pub use encoding::Encoding;
 
 const DATA_MAGIC: &[u8; 8] = b"EDBCODE1";
 const DATA_HEADER_LEN: usize = 64;
@@ -1774,11 +1774,11 @@ impl CodeSlab {
             }
             drop(batches);
             let read = if handles.is_empty() {
-                read_scrub_batches(&mut br, expected_len, |batch| {
+                read_scrub_batches(&mut br, expected_len, encoding, |batch| {
                     batch.check(encoding, index).map(Some)
                 })
             } else {
-                read_scrub_batches(&mut br, expected_len, |batch| {
+                read_scrub_batches(&mut br, expected_len, encoding, |batch| {
                     let go_on = !failed.load(Ordering::Relaxed) && sender.send(batch).is_ok();
                     Ok(go_on.then_some(0))
                 })
@@ -2009,6 +2009,7 @@ impl ScrubBatch {
 fn read_scrub_batches<R: Read>(
     reader: &mut R,
     end: u64,
+    encoding: Encoding,
     mut pass_on: impl FnMut(ScrubBatch) -> std::result::Result<Option<u64>, ScrubFault>,
 ) -> std::result::Result<u64, ScrubFault> {
     let mut offset = DATA_HEADER_LEN as u64;
@@ -2017,7 +2018,7 @@ fn read_scrub_batches<R: Read>(
     let mut total = 0;
     let mut fault = None;
     while offset < end {
-        match read_scrub_record(reader, offset, end, &mut rec_hdr, &mut batch) {
+        match read_scrub_record(reader, offset, end, encoding, &mut rec_hdr, &mut batch) {
             Ok(len) => offset += len,
             Err(err) => {
                 fault = Some((offset, err));
@@ -2041,6 +2042,7 @@ fn read_scrub_record<R: Read>(
     reader: &mut R,
     offset: u64,
     end: u64,
+    encoding: Encoding,
     rec_hdr: &mut [u8; RECORD_HEADER_LEN],
     batch: &mut ScrubBatch,
 ) -> Result<u64> {
@@ -2057,7 +2059,7 @@ fn read_scrub_record<R: Read>(
     let len = u32::from_le_bytes(rec_hdr[32..36].try_into().unwrap());
     let stored_crc = u32::from_le_bytes(rec_hdr[36..40].try_into().unwrap());
     let rec_bytes = RECORD_HEADER_LEN as u64 + u64::from(len);
-    if len as usize > MAX_PAYLOAD_LEN || rec_bytes > remaining {
+    if len as usize > encoding.max_payload_len() || rec_bytes > remaining {
         return Err(DbError::Io(IoError::Injected(format!(
             "code slab scrub found corrupt record length {len} at offset {offset}"
         ))));
@@ -2160,11 +2162,12 @@ fn validate_data_header<R: Read>(reader: &mut R) -> Result<Encoding> {
 fn parse_record_header_bytes(
     rec_hdr: &[u8; RECORD_HEADER_LEN],
     remaining: u64,
+    encoding: Encoding,
 ) -> Option<(H256, u32, u32)> {
     let code_hash = H256(rec_hdr[0..32].try_into().unwrap());
     let len = u32::from_le_bytes(rec_hdr[32..36].try_into().unwrap());
     let stored_crc = u32::from_le_bytes(rec_hdr[36..40].try_into().unwrap());
-    if (len as usize) > MAX_PAYLOAD_LEN || (RECORD_HEADER_LEN as u64 + len as u64) > remaining {
+    if (len as usize) > encoding.max_payload_len() || (RECORD_HEADER_LEN as u64 + len as u64) > remaining {
         return None;
     }
     Some((code_hash, len, stored_crc))
@@ -2250,7 +2253,7 @@ fn parse_index_entry_bytes(
         Encoding::Tagged => u32::from_le_bytes(entry[44..48].try_into().ok()?),
     };
     if (code_len as usize) > MAX_BYTECODE_LEN
-        || (len as usize) > MAX_PAYLOAD_LEN
+        || (len as usize) > encoding.max_payload_len()
         || offset < DATA_HEADER_LEN as u64 {
         return None;
     }
@@ -2375,7 +2378,7 @@ fn verify_record_at(file: &mut File, pos: u64, file_len: u64, encoding: Encoding
     let len = u32::from_le_bytes(hdr[32..36].try_into().unwrap());
     let stored_crc = u32::from_le_bytes(hdr[36..40].try_into().unwrap());
     let len_usize = len as usize;
-    if len_usize > MAX_PAYLOAD_LEN || (RECORD_HEADER_LEN as u64 + len as u64) > avail {
+    if len_usize > encoding.max_payload_len() || (RECORD_HEADER_LEN as u64 + len as u64) > avail {
         return Ok(false);
     }
     let mut payload = vec![0u8; len_usize];
@@ -2407,7 +2410,7 @@ fn check_subsequent_records(
     encoding: Encoding,
 ) -> Result<ResyncOutcome> {
     if let Some(rlen) = corrupt_rec_len
-        && (rlen as usize) <= MAX_PAYLOAD_LEN
+        && (rlen as usize) <= encoding.max_payload_len()
         && let Some(direct_next) = corrupt_offset
             .checked_add(RECORD_HEADER_LEN as u64)
             .and_then(|o| o.checked_add(rlen as u64))
@@ -2441,7 +2444,7 @@ fn check_subsequent_records(
     for pos in 0..=max_start {
         let len = u32::from_le_bytes(buf[pos + 32..pos + 36].try_into().unwrap());
         let len_usize = len as usize;
-        if len_usize > MAX_PAYLOAD_LEN {
+        if len_usize > encoding.max_payload_len() {
             continue;
         }
         let rec_end = pos + RECORD_HEADER_LEN + len_usize;
@@ -2563,7 +2566,7 @@ fn scan_records<R: Read>(
             }
             break;
         }
-        let Some((code_hash, len, stored_crc)) = parse_record_header_bytes(&rec_hdr, remaining)
+        let Some((code_hash, len, stored_crc)) = parse_record_header_bytes(&rec_hdr, remaining, encoding)
         else {
             if let Some(committed) = min_committed_end
                 && offset < committed
@@ -3038,13 +3041,18 @@ mod kani_proofs {
 
     /// Proves `.code` 40-byte record header parsing never overflows length/remaining arithmetic
     /// and rejects oversized or truncated records fail-closed for all symbolic inputs.
+    /// The length bound is that of the encoding: raw records get no room for a tag.
     #[kani::proof]
     fn kani_code_slab_record_header_bounds() {
         let rec_hdr: [u8; RECORD_HEADER_LEN] = kani::any();
         let remaining: u64 = kani::any();
+        let encoding = any_encoding();
 
-        if let Some((_hash, len, _crc)) = parse_record_header_bytes(&rec_hdr, remaining) {
-            assert!((len as usize) <= MAX_PAYLOAD_LEN);
+        if let Some((_hash, len, _crc)) = parse_record_header_bytes(&rec_hdr, remaining, encoding) {
+            assert!((len as usize) <= encoding.max_payload_len());
+            if encoding == Encoding::Raw {
+                assert!((len as usize) <= MAX_BYTECODE_LEN);
+            }
             assert!(
                 (RECORD_HEADER_LEN as u128) + (len as u128) <= (remaining as u128),
                 "accepted record must fit within remaining file bytes without overflow"
@@ -3073,7 +3081,10 @@ mod kani_proofs {
         let entry: [u8; IDX_ENTRY_LEN_V2] = kani::any();
         if let Some((_hash, loc)) = parse_index_entry_bytes(&entry, expected_data_len, encoding) {
             assert!(loc.offset >= DATA_HEADER_LEN as u64);
-            assert!((loc.len as usize) <= MAX_PAYLOAD_LEN);
+            assert!((loc.len as usize) <= encoding.max_payload_len());
+            if encoding == Encoding::Raw {
+                assert!((loc.len as usize) <= MAX_BYTECODE_LEN);
+            }
             assert!((loc.code_len as usize) <= MAX_BYTECODE_LEN);
             let rec_end =
                 (loc.offset as u128) + (RECORD_HEADER_LEN as u128) + (loc.len as u128);
@@ -3134,6 +3145,33 @@ mod tests {
                     assert_eq!(e.kind(), std::io::ErrorKind::Other, "cut {cut}")
                 }
                 other => panic!("cut {cut}: expected the read error, got {other:?}"),
+            }
+        }
+    }
+
+    /// Every reader of record lengths refuses one byte more than the encoding can store.
+    #[test]
+    fn record_lengths_are_bounded_by_the_encoding() {
+        for (encoding, max) in [(Encoding::Raw, 16 << 20), (Encoding::Tagged, (16 << 20) + 4)] {
+            for (len, fits) in [(max, true), (max + 1, false)] {
+                let case = format!("{encoding:?} {len}");
+                let mut hdr = [0u8; RECORD_HEADER_LEN];
+                hdr[32..36].copy_from_slice(&u32::to_le_bytes(len));
+                let parsed = parse_record_header_bytes(&hdr, u64::MAX, encoding);
+                assert_eq!(parsed.is_some(), fits, "{case}");
+
+                let mut entry = [0u8; IDX_ENTRY_LEN_V2];
+                entry[32..40].copy_from_slice(&(DATA_HEADER_LEN as u64).to_le_bytes());
+                entry[40..44].copy_from_slice(&u32::to_le_bytes(len));
+                entry[44..48].copy_from_slice(&1u32.to_le_bytes());
+                let parsed = parse_index_entry_bytes(&entry, u64::MAX, encoding);
+                assert_eq!(parsed.is_some(), fits, "{case}");
+
+                let file = hdr.as_slice().chain(std::io::repeat(0));
+                let mut batch = ScrubBatch::default();
+                let mut rec_hdr = [0u8; RECORD_HEADER_LEN];
+                let read = read_scrub_record(&mut { file }, 0, u64::MAX, encoding, &mut rec_hdr, &mut batch);
+                assert_eq!(read.is_ok(), fits, "{case}");
             }
         }
     }
@@ -3684,7 +3722,7 @@ mod scrub_batch_tests {
         const RECORDS: u64 = 1_000_000;
         let end = DATA_HEADER_LEN as u64 + RECORDS * RECORD_HEADER_LEN as u64;
         let mut seen = 0;
-        read_scrub_batches(&mut std::io::repeat(0), end, |batch| {
+        read_scrub_batches(&mut std::io::repeat(0), end, Encoding::Raw, |batch| {
             assert!(batch.bytes() < SCRUB_BATCH_BYTES + 1024, "{}", batch.bytes());
             seen += batch.records.len() as u64;
             Ok(Some(0))
@@ -3694,7 +3732,7 @@ mod scrub_batch_tests {
 
         // And the first of them fails the check, without the rest being read.
         let mut batches = 0;
-        let fault = read_scrub_batches(&mut std::io::repeat(0), end, |batch| {
+        let fault = read_scrub_batches(&mut std::io::repeat(0), end, Encoding::Raw, |batch| {
             batches += 1;
             batch.check(Encoding::from_version(1).unwrap(), &[]).map(Some)
         });
@@ -3717,7 +3755,7 @@ mod scrub_batch_tests {
             let cut = &file[..file.len() - end_of_file];
             // The file is shorter than its records say, so the last one cannot be read.
             let mut seen = Vec::new();
-            let fault = read_scrub_batches(&mut &cut[..], end, |batch| {
+            let fault = read_scrub_batches(&mut &cut[..], end, Encoding::Raw, |batch| {
                 for record in &batch.records {
                     let payload = &batch.payloads[record.at..][..record.len as usize];
                     seen.push(record.offset);

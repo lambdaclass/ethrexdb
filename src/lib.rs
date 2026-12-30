@@ -51,7 +51,7 @@ pub use db::{
     SaveHintsOutcome, ScrubRangeReport, ScrubReport, SimArenaLimits, SimChainError, SimChainStep,
     SimStepRoots, SimulationMerkleArena, SnapshotReport, StateBranch,
     V2BlockCommitSession, V2CommitReceipt, V2SessionPrefetchHandle, V2SessionTelemetry,
-    BuiltShardAccounts, BuiltShardReader, BuiltShardRows, BuiltShardSlots, V6ShardedBulkSession, Visible, WarmBatchReport, WarmStats, default_hot_pages_path,
+    is_damage, unused_pages_of_records, BuiltShardAccounts, BuiltShardReader, BuiltShardRows, BuiltShardSlots, V6ShardedBulkSession, Visible, WarmBatchReport, WarmStats, default_hot_pages_path,
 };
 pub use diff::{DiffError, NodeKey, PathUpdate, StateDiff, TranslatedEthrexKey, translate_ethrex_key};
 pub use ethrex_adapter::{

@@ -4,7 +4,7 @@
 //! after that, a power cut included, the shard must still be there, with the same rows.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ethrexdb::{
@@ -24,6 +24,7 @@ struct PowerCutStore {
     synced: Mutex<HashMap<PageId, Arc<AlignedPage>>>,
     written: Mutex<HashMap<PageId, Arc<AlignedPage>>>,
     pages: AtomicU64,
+    fail_next_sync: AtomicBool,
 }
 
 impl PowerCutStore {
@@ -34,6 +35,7 @@ impl PowerCutStore {
             pages: AtomicU64::new(pages.keys().max().map_or(0, |last| last + 1)),
             synced: Mutex::new(pages),
             written: Mutex::default(),
+            fail_next_sync: AtomicBool::new(false),
         })
     }
 
@@ -77,6 +79,9 @@ impl PageStore for PowerCutStore {
     }
 
     fn sync_data(&self) -> Result<(), IoError> {
+        if self.fail_next_sync.swap(false, Ordering::Relaxed) {
+            return Err(IoError::Injected("write back".to_string()));
+        }
         let written = std::mem::take(&mut *self.written.lock().unwrap());
         self.synced.lock().unwrap().extend(written);
         Ok(())
@@ -403,4 +408,76 @@ fn damaged_or_foreign_sessions_are_refused() {
         damaged.insert(id, Arc::new(page));
         refused(&damaged, density, &records);
     }
+}
+
+/// A failed write is reported to one caller only, but concerns the shards of all.
+#[test]
+fn no_sync_succeeds_after_one_has_failed() {
+    let rng = &mut StdRng::seed_from_u64(3);
+    let store = PowerCutStore::new(HashMap::new());
+    let session = open(store.clone(), AnchorDensity::Sparse, &[]).unwrap();
+    for idx in 0..16 {
+        build(&session, idx, &random_shard(rng, idx));
+    }
+    session.sync().unwrap();
+    store.fail_next_sync.store(true, Ordering::Relaxed);
+    let failed: usize = std::thread::scope(|scope| {
+        let syncs: Vec<_> = (0..8).map(|_| scope.spawn(|| session.sync().is_err())).collect();
+        syncs.into_iter().map(|sync| usize::from(sync.join().unwrap())).sum()
+    });
+    // Those before the failure are fine, and all after it have to fail.
+    assert!(failed >= 1);
+    assert!(session.sync().is_err());
+    let err = session.finish(1, keccak256(b"block"), None).err().expect("not durable");
+    assert!(!ethrexdb::is_damage(&err));
+}
+
+/// A database writes to the pages that a reader of the session would still read.
+#[test]
+fn a_reader_keeps_the_session_from_being_finished_or_opened_again() {
+    let rng = &mut StdRng::seed_from_u64(4);
+    for replaced in [false, true] {
+        let store = PowerCutStore::new(HashMap::new());
+        let session = open(store.clone(), AnchorDensity::Dense, &[]).unwrap();
+        for idx in 0..16 {
+            build(&session, idx, &random_shard(rng, idx));
+        }
+        let reader = session.shard_reader(5).unwrap();
+        if replaced {
+            build(&session, 5, &random_shard(rng, 5));
+            session.release_superseded(5);
+        }
+        assert!(session.finish(1, keccak256(b"block"), None).is_err());
+        let err = open(store.clone(), AnchorDensity::Dense, &[]).err().expect("in use");
+        assert!(!ethrexdb::is_damage(&err), "{err}");
+        drop(reader);
+        open(store, AnchorDensity::Dense, &[]).unwrap();
+    }
+}
+
+#[test]
+fn pages_that_no_record_has_can_be_given_back() {
+    let rng = &mut StdRng::seed_from_u64(5);
+    let store = PowerCutStore::new(HashMap::new());
+    let session = open(store.clone(), AnchorDensity::Sparse, &[]).unwrap();
+    let shards: Vec<Shard> = (0..16).map(|idx| random_shard(rng, idx)).collect();
+    let mut records = Vec::new();
+    for (idx, shard) in shards.iter().enumerate() {
+        build(&session, idx, shard);
+        if idx % 3 == 1 {
+            records.push(session.shard_record(idx).unwrap().unwrap());
+        }
+    }
+    session.sync().unwrap();
+    drop(session);
+    let mut pages = store.synced.lock().unwrap().clone();
+    let before = pages.len();
+    let (unused, end) = ethrexdb::unused_pages_of_records(&records).unwrap();
+    pages.retain(|id, _| *id < end && !unused.iter().any(|(first, n)| (*first..first + n).contains(id)));
+    assert!(pages.len() < before / 2);
+    let session = open(PowerCutStore::new(pages), AnchorDensity::Sparse, &records).unwrap();
+    for idx in (0..16).filter(|idx| idx % 3 == 1) {
+        assert_shard(&session, idx, &shards[idx], rng);
+    }
+    assert_eq!(ethrexdb::unused_pages_of_records(&[]).unwrap(), (Vec::new(), 2));
 }

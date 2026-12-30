@@ -57,15 +57,53 @@ impl UnusedPages {
         }
     }
 
-    /// Everything, for the free list of the finished database.
-    pub(super) fn into_extents(self) -> Vec<FreeExtent> {
+    /// Everything, for the free list of the finished database. Fails if something still reads a replaced
+    /// shard, as the database would write to its pages.
+    pub(super) fn into_extents(self) -> Result<Vec<FreeExtent>> {
         let mut extents = self.reusable;
         let replaced = self.superseded.into_iter().map(|(_, shard)| shard);
         for shard in replaced.chain(self.released) {
-            extents.extend_from_slice(&shard.allocated_extents);
+            extents.append(&mut without_readers(shard)?.allocated_extents);
         }
-        extents
+        Ok(extents)
     }
+}
+
+/// A finished database changes its pages, so nothing may read the shards any more.
+pub(super) fn without_readers(shard: Arc<CompletedV6Shard>) -> Result<CompletedV6Shard> {
+    Arc::try_unwrap(shard).map_err(|_| {
+        DbError::Bulk(BulkError::InvalidShardLayout(
+            "a shard of the session is still being read".to_string(),
+        ))
+    })
+}
+
+/// Whether `err` shows that a file or a record is damaged, and not only that it could not be read now.
+pub fn is_damage(err: &DbError) -> bool {
+    let io = |err: &IoError| matches!(err, IoError::UnexpectedEof { .. });
+    match err {
+        DbError::Io(err)
+        | DbError::Tree(TreeError::Io(err))
+        | DbError::Bulk(BulkError::Io(err)) => io(err),
+        DbError::Page(_)
+        | DbError::Codec(_)
+        | DbError::Diff(_)
+        | DbError::Alloc(_)
+        | DbError::Tree(_)
+        | DbError::Bulk(_) => true,
+        _ => false,
+    }
+}
+
+/// The pages that no shard of `records` uses: runs in between, and the number of pages before the rest.
+pub fn unused_pages_of_records(records: &[Vec<u8>]) -> Result<(Vec<(PageId, u64)>, PageId)> {
+    let shards = records
+        .iter()
+        .map(|record| Ok(Some(Arc::new(decode_record(record)?.2))))
+        .collect::<Result<Vec<_>>>()?;
+    let (unused, end) = unused_pages(&shards)?;
+    let unused = unused.iter().map(|run| (run.first_id, run.page_count));
+    Ok((unused.collect(), end))
 }
 
 fn malformed(what: &str) -> DbError {
@@ -343,8 +381,20 @@ impl V6ShardedBulkSession {
     }
 
     /// Makes the pages of all shards built so far durable.
+    ///
+    /// The system reports a failed write only once, to whoever syncs next, and that may have been for
+    /// the pages of another shard. So after a failure no later call succeeds.
     pub fn sync(&self) -> Result<()> {
-        Ok(self.store.sync_data()?)
+        let mut failed = self.sync_failed.lock().unwrap_or_else(|e| e.into_inner());
+        if !*failed {
+            *failed = true;
+            self.store.sync_data()?;
+            *failed = false;
+            return Ok(());
+        }
+        Err(DbError::Io(IoError::Injected(
+            "an earlier sync of the bulk session failed".to_string(),
+        )))
     }
 
     fn completed(&self, shard_idx: usize) -> Option<Arc<CompletedV6Shard>> {
@@ -375,9 +425,11 @@ impl V6ShardedBulkSession {
     }
 
     /// Reads the slots of a finished shard. A later build of the shard does not change what it reads.
+    /// [`Self::finish`] fails while there is a reader.
     pub fn shard_reader(&self, shard_idx: usize) -> Option<BuiltShardReader> {
         Some(BuiltShardReader {
             store: Arc::clone(&self.store),
+            _lease: Arc::clone(&self.lease),
             shard: self.completed(shard_idx)?,
             next_id_bound: self.shared_next_id.load(Ordering::Acquire),
         })
@@ -388,6 +440,8 @@ impl V6ShardedBulkSession {
 #[derive(Clone)]
 pub struct BuiltShardReader {
     store: Arc<dyn PageStore>,
+    /// Nobody else may open the store to write to it.
+    _lease: Arc<StoreLease>,
     shard: Arc<CompletedV6Shard>,
     next_id_bound: PageId,
 }

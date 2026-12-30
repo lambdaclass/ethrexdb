@@ -5095,7 +5095,7 @@ impl Database {
     }
 }
 
-pub use durable_bulk::{BuiltShardAccounts, BuiltShardReader, BuiltShardRows, BuiltShardSlots};
+pub use durable_bulk::{is_damage, unused_pages_of_records, BuiltShardAccounts, BuiltShardReader, BuiltShardRows, BuiltShardSlots};
 
 /// Completed, on-disk-verified state for one shard inside [`V6ShardedBulkSession`].
 struct CompletedV6Shard {
@@ -5187,6 +5187,8 @@ pub struct V6ShardedBulkSession {
     /// is safe, and [`Self::finish`] persists the rest into the durable free-list chain, so
     /// `[2, next_id)` has zero leaked pages.
     unused: Mutex<durable_bulk::UnusedPages>,
+    /// See [`Self::sync`].
+    sync_failed: Mutex<bool>,
 }
 
 const _: fn() = || {
@@ -5280,6 +5282,7 @@ impl V6ShardedBulkSession {
             shard_locks: (0..num_shards).map(|_| Mutex::new(())).collect(),
             shards: Mutex::new((0..num_shards).map(|_| None).collect()),
             unused: Mutex::default(),
+            sync_failed: Mutex::default(),
         })
     }
 
@@ -5472,6 +5475,10 @@ impl V6ShardedBulkSession {
         block_hash: H256,
         expected_state_root: Option<H256>,
     ) -> Result<(Database, BulkLoadStats, H256)> {
+        // The pages written since then are synced below, but an error that was reported already is not.
+        if *self.sync_failed.lock().unwrap_or_else(|e| e.into_inner()) {
+            self.sync()?;
+        }
         let num_shards = self.shard_ranges.len();
         let completed = self.shards.into_inner().unwrap_or_else(|e| e.into_inner());
         let num_buckets = 1usize << (DEFAULT_STATE_ANCHOR_DEPTH * 4);
@@ -5485,14 +5492,15 @@ impl V6ShardedBulkSession {
                     "shard {s} [0x{b_lo:02x}..=0x{b_hi:02x}] was not built before finish()"
                 )))
             })?;
+            let shard = durable_bulk::without_readers(shard)?;
             let l3_lo = (shard.output.bucket_lo as usize) << 4;
             let expected_len =
                 (((shard.output.bucket_hi as usize) - (shard.output.bucket_lo as usize)) + 1) << 4;
             debug_assert_eq!(shard.verified_l3.len(), expected_len);
-            for (offset, summary) in shard.verified_l3.iter().enumerate() {
-                level3[l3_lo + offset] = summary.clone();
+            for (offset, summary) in shard.verified_l3.into_iter().enumerate() {
+                level3[l3_lo + offset] = summary;
             }
-            shard_outputs.push(shard.output.clone());
+            shard_outputs.push(shard.output);
         }
 
         let state_root = combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &level3);
@@ -5528,7 +5536,7 @@ impl V6ShardedBulkSession {
             .unused
             .into_inner()
             .unwrap_or_else(|e| e.into_inner())
-            .into_extents();
+            .into_extents()?;
         let mut allocator = EpochAllocator::new(built.next_id);
         let free_list_head = if reclaimed.is_empty() {
             PageRef::NULL

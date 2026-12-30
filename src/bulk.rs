@@ -388,7 +388,7 @@ impl AnchorStreamDigest {
 }
 
 /// Output of a single disjoint first-byte shard worker in Format v6 parallel bulk loading.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct BulkShardOutputV6 {
     pub bucket_lo: u8,
     pub bucket_hi: u8,

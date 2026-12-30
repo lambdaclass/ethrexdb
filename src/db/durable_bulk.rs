@@ -374,6 +374,18 @@ impl V6ShardedBulkSession {
         unused.collect_released();
     }
 
+    /// The state root of all shards as they are now. `None` if some are not built.
+    pub fn state_root(&self) -> Option<H256> {
+        let shards = self.shards.lock().unwrap_or_else(|e| e.into_inner());
+        let mut level3 = vec![SubtreeSummary::Empty; 1 << (DEFAULT_STATE_ANCHOR_DEPTH * 4)];
+        for shard in shards.iter() {
+            let shard = shard.as_ref()?;
+            let low = usize::from(shard.output.bucket_lo) << 4;
+            level3[low..low + shard.verified_l3.len()].clone_from_slice(&shard.verified_l3);
+        }
+        Some(combine_bucket_summaries_to_root(DEFAULT_STATE_ANCHOR_DEPTH, &level3))
+    }
+
     /// Reads the slots of a finished shard. A later build of the shard does not change what it reads.
     pub fn shard_reader(&self, shard_idx: usize) -> Option<BuiltShardReader> {
         Some(BuiltShardReader {
@@ -384,7 +396,7 @@ impl V6ShardedBulkSession {
     }
 }
 
-/// The slots of one version of a finished shard, see [`V6ShardedBulkSession::shard_reader`].
+/// One version of a finished shard, see [`V6ShardedBulkSession::shard_reader`].
 #[derive(Clone)]
 pub struct BuiltShardReader {
     store: Arc<dyn PageStore>,
@@ -400,16 +412,46 @@ impl BuiltShardReader {
 
     /// All slots from `(account, slot)` on, in the order of the keys.
     pub fn slots_from(&self, account: AccountHash, slot: SlotHash) -> BuiltShardSlots {
-        let start = DbKey::flat_storage(account, slot);
-        let bucket = account.0.0[0];
+        self.rows_from(DbKey::flat_storage(account, slot), |key, value| {
+            if key.tag != KeyTag::FlatStorage {
+                return Ok(None);
+            }
+            let (Some(account), Some(slot)) = (key.path.prefix_h256(), key.path.suffix_h256())
+            else {
+                return Err(DbError::Page(PageError::InvalidPrefixLen(key.path.len() as u8)));
+            };
+            let row = FlatStorageRow::decode(value)?;
+            Ok(Some((AccountHash(account), SlotHash(slot), row.value)))
+        })
+    }
+
+    /// All accounts of the shard, in the order of their hashes, with the storage roots that belong to its
+    /// slots.
+    pub fn accounts(&self) -> BuiltShardAccounts {
+        let start = DbKey::flat_account(AccountHash(H256([0; 32])));
+        self.rows_from(start, |key, value| {
+            if key.tag != KeyTag::FlatAccount {
+                return Ok(None);
+            }
+            let Some(account) = key.path.prefix_h256() else {
+                return Err(DbError::Page(PageError::InvalidPrefixLen(key.path.len() as u8)));
+            };
+            let (row, _) = FlatAccountRow::decode_for_format(value, true)?;
+            Ok(Some((AccountHash(account), row.account)))
+        })
+    }
+
+    fn rows_from<T>(&self, start: DbKey, decode: DecodeRow<T>) -> BuiltShardRows<T> {
+        let bucket = start.path.packed_bytes()[0];
         let subtrees = self.shard.output.flat_subtrees.iter();
         let roots: Vec<(PageRef, u8)> = subtrees
             .clone()
             .filter(|(b, ..)| *b >= bucket)
             .map(|&(_, root, level)| (root, level))
             .collect();
-        BuiltShardSlots {
+        BuiltShardRows {
             reader: self.clone(),
+            decode,
             // Only the first subtree can have smaller keys.
             start: Some(start),
             pending: vec![(roots, 0)],
@@ -420,19 +462,27 @@ impl BuiltShardReader {
     }
 }
 
+/// `None` for rows of another kind.
+type DecodeRow<T> = fn(&DbKey, &[u8]) -> Result<Option<T>>;
 /// See [`BuiltShardReader::slots_from`].
-pub struct BuiltShardSlots {
+pub type BuiltShardSlots = BuiltShardRows<(AccountHash, SlotHash, U256)>;
+/// See [`BuiltShardReader::accounts`].
+pub type BuiltShardAccounts = BuiltShardRows<(AccountHash, AccountState)>;
+
+/// The rows of one kind in a finished shard. Ends after the first error.
+pub struct BuiltShardRows<T> {
+    decode: DecodeRow<T>,
     reader: BuiltShardReader,
     /// Until the first leaf is reached.
     start: Option<DbKey>,
     /// From the root down: the children of a branch page, and how many of them are done.
     pending: Vec<(Vec<(PageRef, u8)>, usize)>,
-    rows: std::vec::IntoIter<(AccountHash, SlotHash, U256)>,
+    rows: std::vec::IntoIter<T>,
     read_ahead: usize,
     failed: bool,
 }
 
-impl BuiltShardSlots {
+impl<T> BuiltShardRows<T> {
     fn read(&self, refs: &[PageRef]) -> Result<Vec<Arc<AlignedPage>>> {
         let ids: Vec<PageId> = refs.iter().map(|r| r.id).collect();
         let outcomes = self.reader.store.read_pages(&ids)?.outcomes;
@@ -514,15 +564,9 @@ impl BuiltShardSlots {
             }
             for i in 0..view.len() {
                 let key = view.key_at(i);
-                if key.tag != KeyTag::FlatStorage || self.start.is_some_and(|start| key < start) {
-                    continue;
+                if self.start.is_none_or(|start| key >= start) {
+                    rows.extend(view.with_value_at(i, |value| (self.decode)(&key, value))?);
                 }
-                let (Some(account), Some(slot)) = (key.path.prefix_h256(), key.path.suffix_h256())
-                else {
-                    return Err(DbError::Page(PageError::InvalidPrefixLen(key.path.len() as u8)));
-                };
-                let row = view.with_value_at(i, FlatStorageRow::decode)?;
-                rows.push((AccountHash(account), SlotHash(slot), row.value));
             }
         }
         self.start = None;
@@ -531,8 +575,8 @@ impl BuiltShardSlots {
     }
 }
 
-impl Iterator for BuiltShardSlots {
-    type Item = Result<(AccountHash, SlotHash, U256)>;
+impl<T> Iterator for BuiltShardRows<T> {
+    type Item = Result<T>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {

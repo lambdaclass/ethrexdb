@@ -192,6 +192,13 @@ fn assert_shard(session: &V6ShardedBulkSession, idx: usize, shard: &Shard, rng: 
         reader.slots_from(account, slot).collect::<Result<_, _>>().expect("read")
     };
     assert_eq!(read(AccountHash(start), SlotHash(H256([0; 32]))), rows);
+    let accounts: Vec<_> = reader.accounts().collect::<Result<_, _>>().expect("accounts");
+    assert_eq!(accounts.len(), shard.len());
+    for ((account, state), (expected, (built, slots))) in accounts.iter().zip(shard) {
+        assert_eq!(account, expected);
+        assert_eq!((state.nonce, state.balance), (built.nonce, built.balance));
+        assert_eq!(state.storage_root == EMPTY_TRIE_HASH, slots.is_empty());
+    }
     for _ in 0..5 {
         let (account, slot) = if rows.is_empty() || rng.gen_bool(0.3) {
             (AccountHash(random_hash(rng, first.0[0])), SlotHash(random_hash(rng, 0x80)))
@@ -289,6 +296,7 @@ fn recorded_shards_survive_a_power_cut_at_any_point() {
             }
         }
         assert!(cuts > 5);
+        assert_eq!(session.state_root().is_some(), built.len() == 16);
         for idx in 0..16 {
             built.entry(idx).or_insert_with(|| {
                 let shard = random_shard(rng, idx);
@@ -303,6 +311,7 @@ fn recorded_shards_survive_a_power_cut_at_any_point() {
         }
         let hash = keccak256(b"block");
         let (fresh, _, root) = fresh.finish(7, hash, None).unwrap();
+        assert_eq!(session.state_root(), Some(root));
         let (db, _, same_root) = session.finish(7, hash, Some(root)).unwrap();
         assert_eq!(root, same_root);
         assert_eq!(db.verify_inline_merkle_v2().unwrap(), root);

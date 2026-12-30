@@ -5095,7 +5095,7 @@ impl Database {
     }
 }
 
-pub use durable_bulk::{BuiltShardReader, BuiltShardSlots};
+pub use durable_bulk::{BuiltShardAccounts, BuiltShardReader, BuiltShardRows, BuiltShardSlots};
 
 /// Completed, on-disk-verified state for one shard inside [`V6ShardedBulkSession`].
 struct CompletedV6Shard {

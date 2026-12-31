@@ -6,7 +6,7 @@
 //! without touching Format v1–v4 `ethrexdb.dat`:
 //! - **Append-only CRC32C data slab (`ethrexdb.code`)**: 64-byte CRC32C header followed by
 //!   self-describing `[code_hash: 32 B][len: u32][crc32c: u32][payload: len B]` records. The payload
-//!   is the bytecode, or in files of version 2 a tag and usually its zstd frame.
+//!   is the bytecode, or in files of version 3 a tag and usually its LZ4 block.
 //!   Torn tails from mid-append power loss are automatically detected and truncated cleanly on open.
 //! - **Compact atomic sidecar index (`ethrexdb.code.cidx`)**: 44 bytes/entry bound to
 //!   `(data_file_len, record_count, crc32c)` and atomically replaced via `.cidx.tmp` + `sync_all` +
@@ -50,7 +50,7 @@ const RECORD_HEADER_LEN: usize = 40;
 
 const IDX_MAGIC: &[u8; 8] = b"EDBCIDX1";
 const IDX_HEADER_LEN: usize = 32;
-/// `[code_hash][record offset: u64][payload length: u32]`, and from version 2 on
+/// `[code_hash][record offset: u64][payload length: u32]`, and in version 3 also
 /// `[bytecode length: u32]`.
 const IDX_ENTRY_LEN_V1: usize = 44;
 const IDX_ENTRY_LEN_V2: usize = 48;
@@ -703,8 +703,8 @@ impl CodeSlab {
         Self::open_or_create_with(path, cache_bytes, Encoding::Raw)
     }
 
-    /// [`Self::open_or_create`], except that a new file stores its bytecode compressed, in about a
-    /// third of the space. An existing file keeps the encoding it was created with, and both
+    /// [`Self::open_or_create`], except that a new file stores its bytecode compressed, in less
+    /// than half the space. An existing file keeps the encoding it was created with, and both
     /// functions open both kinds. Builds from before this encoding refuse a compressed file.
     pub fn open_or_create_compressed(path: &Path, cache_bytes: usize) -> Result<Self> {
         Self::open_or_create_with(path, cache_bytes, Encoding::Tagged)

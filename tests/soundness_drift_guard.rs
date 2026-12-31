@@ -578,7 +578,7 @@ fn compile_time_format_versions_constants_and_private_fingerprints_lock() {
     );
     assert_eq!(
         CodeSlab::soundness_layout_fingerprint(),
-        fnv1a_64(&[1, 2, 64, 40, 32, 44, 48, 16 * 1024 * 1024, 16]),
+        fnv1a_64(&[1, 3, 64, 40, 32, 44, 48, 16 * 1024 * 1024, 16]),
         "DRIFT DETECTED: CodeSlab (.code/.cidx) format constants changed! Update CodeSlabCrashRecovery.tla."
     );
     assert_eq!(

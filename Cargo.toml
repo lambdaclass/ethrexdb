@@ -16,13 +16,13 @@ soundness-test-hooks = []
 arc-swap = "1"
 bytes = "1"
 crc32c = "0.6"
+lzzzz = "2"
 pulp = { version = "0.22", features = ["x86-v4"] }
 rustix = { version = "1", features = ["fs"] }
 spawned-concurrency = { version = "0.9", default-features = false, features = ["threads"] }
 thiserror = "2"
 tiny-keccak = { version = "2", features = ["keccak"] }
 uuid = { version = "1", features = ["v4"] }
-zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7"

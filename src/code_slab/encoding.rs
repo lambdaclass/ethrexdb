@@ -1,26 +1,29 @@
 //! How a record's payload holds its bytecode.
 //!
-//! Data files of version 1 store bytecode as it is. In version 2 every payload starts with a tag,
-//! `bytecode length | COMPRESSED`, followed by the bytecode or by a zstd frame made with the
+//! Data files of version 1 store bytecode as it is. In version 3 every payload starts with a tag,
+//! `bytecode length | COMPRESSED`, followed by the bytecode or by an LZ4 block made with the
 //! dictionary below. Framing, checksum and recovery work on payloads and are the same for both.
+//!
+//! Version 2 had zstd frames instead and was in no release. They were a tenth smaller, but took more
+//! than twice as long to decompress, which a block waits for when it calls a contract that is not
+//! cached.
 //!
 //! The dictionary is part of the format: files written with it cannot be read without it. It is
 //! built in, rather than trained per database, because a snap sync writes three million contracts
 //! before it could train one. A better one needs a new data version.
 
 use std::borrow::Cow;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
-use zstd::bulk::{Compressor, Decompressor};
-use zstd::dict::{DecoderDictionary, EncoderDictionary};
+use lzzzz::lz4_hc::Compressor;
 
 use super::MAX_BYTECODE_LEN;
 
-/// Trained on 7,478 Mainnet contracts, 112 KiB.
-const DICTIONARY: &[u8] = include_bytes!("evm-v1.dict");
-/// Held-out contracts shrink to 35%. Level 3 gives 37% at three times the speed, level 19 gives
-/// 34% at a tenth of it. Decompression takes 2 µs for the median contract at any level.
-const LEVEL: i32 = 6;
+/// Common pieces of 7,478 Mainnet contracts, 64 KiB: as far as LZ4 can refer back.
+const DICTIONARY: &[u8] = include_bytes!("evm-v3.dict");
+/// Mainnet's contracts shrink to 43%. Level 12 takes longer and gains 0.1%. Decompression takes about
+/// as long at any level.
+const LEVEL: i32 = 9;
 const TAG_LEN: usize = 4;
 const COMPRESSED: u32 = 1 << 31;
 
@@ -29,7 +32,7 @@ const COMPRESSED: u32 = 1 << 31;
 pub enum Encoding {
     /// Data version 1.
     Raw,
-    /// Data version 2.
+    /// Data version 3.
     Tagged,
 }
 
@@ -38,7 +41,7 @@ impl Encoding {
     pub const fn from_version(version: u32) -> Option<Self> {
         match version {
             1 => Some(Self::Raw),
-            2 => Some(Self::Tagged),
+            3 => Some(Self::Tagged),
             _ => None,
         }
     }
@@ -47,7 +50,7 @@ impl Encoding {
     pub const fn version(self) -> u32 {
         match self {
             Self::Raw => 1,
-            Self::Tagged => 2,
+            Self::Tagged => 3,
         }
     }
 
@@ -148,31 +151,23 @@ impl<T> Pool<T> {
 
 /// `None` leaves the bytecode uncompressed, which is always valid.
 fn compress(code: &[u8]) -> Option<Vec<u8>> {
-    static PREPARED: OnceLock<EncoderDictionary<'static>> = OnceLock::new();
-    static CONTEXTS: Pool<Compressor<'static>> = Pool::new();
-    let new = || {
-        let dictionary = PREPARED.get_or_init(|| EncoderDictionary::copy(DICTIONARY, LEVEL));
-        let mut context = Compressor::with_prepared_dictionary(dictionary).ok()?;
-        // The tag holds the length, the record the checksum, the file version the dictionary.
-        context.include_contentsize(false).ok()?;
-        context.include_checksum(false).ok()?;
-        context.include_dictid(false).ok()?;
-        Some(context)
-    };
-    CONTEXTS.with(new, |context| context.compress(code).ok())
+    // The first one only holds the dictionary, which takes longer to load than most bytecode to compress.
+    static CONTEXTS: Pool<[Compressor<'static>; 2]> = Pool::new();
+    let new = || Some([Compressor::with_dict(DICTIONARY, LEVEL).ok()?, Compressor::new().ok()?]);
+    CONTEXTS.with(new, |[dictionary, context]| {
+        // Forget the bytecode from before.
+        context.attach_dict(None, LEVEL);
+        context.attach_dict(Some(dictionary), LEVEL);
+        let mut block = Vec::new();
+        context.next_to_vec(code, &mut block).ok()?;
+        Some(block)
+    })
 }
 
-fn decompress(frame: &[u8], len: usize) -> Option<Vec<u8>> {
-    static PREPARED: OnceLock<DecoderDictionary<'static>> = OnceLock::new();
-    static CONTEXTS: Pool<Decompressor<'static>> = Pool::new();
-    let new = || {
-        let dictionary = PREPARED.get_or_init(|| DecoderDictionary::copy(DICTIONARY));
-        Decompressor::with_prepared_dictionary(dictionary).ok()
-    };
-    CONTEXTS.with(new, |context| {
-        let code = context.decompress(frame, len).ok()?;
-        (code.len() == len).then_some(code)
-    })
+fn decompress(block: &[u8], len: usize) -> Option<Vec<u8>> {
+    let mut code = vec![0; len];
+    let written = lzzzz::lz4::decompress_with_dict(block, &mut code, DICTIONARY).ok()?;
+    (written == len).then_some(code)
 }
 
 #[cfg(test)]
@@ -202,6 +197,43 @@ mod tests {
     }
 
     #[test]
+    fn a_payload_does_not_depend_on_the_ones_before() {
+        let code = |i: u32| -> Vec<u8> {
+            let part = (i as usize * 977) % (DICTIONARY.len() - 3_000);
+            let own = (0..i * 5).flat_map(|n| (n / 7 * (i % 3)).to_be_bytes());
+            DICTIONARY[part..part + 3_000].iter().copied().chain(own).collect()
+        };
+        let one_after_another: Vec<_> = (0..300).map(|i| compress(&code(i)).unwrap()).collect();
+        for (i, block) in one_after_another.iter().enumerate().rev() {
+            let code = code(i as u32);
+            assert!(block.len() < 200 + code.len() / 2, "{i}: the dictionary is not used");
+            assert_eq!(compress(&code).as_ref(), Some(block), "{i}");
+            assert_eq!(decompress(block, code.len()).as_ref(), Some(&code), "{i}");
+        }
+    }
+
+    /// Under a valid checksum there is no damage. Without one, an answer may be wrong, but has the length.
+    #[test]
+    fn any_block_can_be_decompressed() {
+        let good = compress(&DICTIONARY[1_000..9_000]).unwrap();
+        for i in 0..20_000u32 {
+            let noise = crate::key::keccak256(&i.to_le_bytes()).0;
+            let mut block = if i % 2 == 0 { good.clone() } else { noise.repeat(3) };
+            let at = u16::from_le_bytes([noise[0], noise[1]]) as usize % block.len();
+            block[at] = noise[2];
+            let len = 1 + u16::from_le_bytes([noise[3], noise[4]]) as usize;
+            for len in [len, 8_000] {
+                assert!(decompress(&block, len).is_none_or(|code| code.len() == len));
+            }
+        }
+    }
+
+    #[test]
+    fn version_2_is_refused() {
+        assert_eq!(Encoding::from_version(2), None);
+    }
+
+    #[test]
     fn damaged_payloads_are_refused() {
         let code = [0x60, 0x80, 0x60, 0x40, 0x52].repeat(300);
         let payload = Encoding::Tagged.encode(&code).into_owned();
@@ -227,9 +259,9 @@ mod tests {
 
     /// Changing the dictionary would make existing files unreadable.
     #[test]
-    fn the_dictionary_of_version_2_never_changes() {
-        assert_eq!(DICTIONARY.len(), 114_688);
+    fn the_dictionary_of_version_3_never_changes() {
+        assert_eq!(DICTIONARY.len(), 64 * 1024);
         assert_eq!(crc32c::crc32c(DICTIONARY), DICTIONARY_CRC);
     }
-    const DICTIONARY_CRC: u32 = 0x6ba3c38c;
+    const DICTIONARY_CRC: u32 = 0x1f0784cb;
 }

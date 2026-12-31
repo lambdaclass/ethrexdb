@@ -1,9 +1,8 @@
 //! Many storage reads of one account at one snapshot.
 
-use super::range_reads::{LeafOrder, merge, within};
 use super::{
-    AccountHash, AccountState, CodecError, CommitOverlay, CompactAnchorPrefix, DbKey,
-    FastBuildHasher, FlatStorageRow, KeyTag, NibblePath, OverlayHit, ReadSnapshot, Result, SlotHash, SubtreeSummary, U256,
+    AccountHash, AccountState, CodecError, CommitOverlay, CompactAnchorPrefix, FastBuildHasher,
+    FlatStorageRow, NibblePath, OverlayHit, ReadSnapshot, Result, SlotHash, SubtreeSummary, U256,
     collect_storage_overlay_rows, durable_storage_anchor, for_each_owner_overlay, merge_sorted_kv,
     scan_durable_storage_prefix,
 };
@@ -164,45 +163,19 @@ impl<'a> AccountStorage<'a> {
         Ok(merge_sorted_kv(durable, &newest))
     }
 
-    /// The live slots from `lo` to `hi`, both inclusive, sorted, or `None` if they lie in too many
-    /// pages to read at once.
-    pub(super) fn in_window(
+    /// Whether an overlay wiped this storage. Durable rows do not count then.
+    pub(super) fn is_wiped(&self) -> bool {
+        self.wiped
+    }
+
+    /// The slot rows of each overlay that touches this storage, sorted by path, oldest overlay
+    /// first.
+    pub(super) fn sorted_rows(
         &self,
-        lo: SlotHash,
-        hi: SlotHash,
-        leaves: &mut LeafOrder,
-    ) -> Result<Option<Vec<(NibblePath, U256)>>> {
-        let mut durable = Vec::new();
-        if !self.wiped {
-            let (first, last) = (
-                DbKey::flat_storage(self.account, lo),
-                DbKey::flat_storage(self.account, hi),
-            );
-            let fits = leaves.scan::<false>(self.snap, first, last, |key, value| {
-                if key.tag == KeyTag::FlatStorage {
-                    let row = FlatStorageRow::decode(value)?;
-                    if row.storage_generation == self.generation {
-                        durable.push((key.path.slice(64, 128), row.value));
-                    }
-                }
-                Ok(())
-            })?;
-            if !fits {
-                return Ok(None);
-            }
-        }
-        let (lo, hi) = (NibblePath::from_h256(&lo.0), NibblePath::from_h256(&hi.0));
-        let mut newest: HashMap<_, _, FastBuildHasher> = HashMap::default();
-        for layer in &self.layers {
-            let Some(rows) = layer.storage_by_account.get(&self.account) else {
-                continue;
-            };
-            for &(path, row) in within(rows.in_prefix(&NibblePath::empty()), &lo, &hi) {
-                let live = row.filter(|row| row.storage_generation == self.generation);
-                newest.insert(path, live.map(|row| row.value));
-            }
-        }
-        Ok(Some(merge(durable, newest)))
+    ) -> impl Iterator<Item = &'a [(NibblePath, Option<FlatStorageRow>)]> {
+        let rows = |layer: &&'a CommitOverlay| layer.storage_by_account.get(&self.account);
+        let rows = self.layers.iter().filter_map(rows);
+        rows.map(|rows| rows.in_prefix(&NibblePath::empty()))
     }
 
     /// Counterpart of [`ReadSnapshot::storage`].

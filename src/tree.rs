@@ -90,7 +90,7 @@ impl TraversalStats {
 
 /// Zero-overhead `Copy` read context shared across all B+ tree traversal cores.
 #[derive(Clone, Copy)]
-pub(crate) struct TreeReadCtx<'a> {
+struct TreeReadCtx<'a> {
     physical_root: PageRef,
     max_next_id: PageId,
     instance_id: u64,
@@ -102,7 +102,7 @@ pub(crate) struct TreeReadCtx<'a> {
 
 impl<'a> TreeReadCtx<'a> {
     #[inline(always)]
-    pub(crate) fn new(
+    fn new(
         physical_root: PageRef,
         max_next_id: PageId,
         store: &'a dyn PageStore,
@@ -8980,37 +8980,98 @@ where
     scan_range_leaf_views_core::<false, true, _>(ctx, lo, hi, max_leaves, cancel, on_leaf)
 }
 
-/// What [`scan_rows_bounded`] gives its visitor, in key order.
-pub(crate) enum ScannedRow<'a> {
-    /// A leaf was opened. Its first and last key, which may lie outside the range.
-    Leaf(DbKey, DbKey),
-    /// A row of that leaf inside the range.
-    Row(DbKey, &'a [u8]),
-}
-
-/// Visits the rows from `lo` to `hi`, both inclusive, if they lie in at most `max_leaves` leaves.
-/// Otherwise returns `false` without reading a leaf or calling `visit`. With `ACCOUNT_ONLY`,
-/// leaves and rows without accounts are left out.
+/// Gives `on_leaf` the leaf that `key` is routed to, if there is one, and returns the bounds of
+/// its keys. The leaf that follows it is the one the second bound is routed to.
 ///
-/// The leaves are reported with all their keys' extent, so that a caller scanning adjacent ranges
-/// can check the order across leaves, which the rows inside one range may not show.
-/// `visit` must not use the page cache. See [`scan_range_leaf_views_with_jump_and_lidx`].
-pub(crate) fn scan_rows_bounded<const ACCOUNT_ONLY: bool>(
-    ctx: &TreeReadCtx<'_>,
-    lo: DbKey,
-    hi: DbKey,
-    max_leaves: usize,
-    mut visit: impl FnMut(ScannedRow<'_>),
-) -> Result<bool, TreeError> {
-    scan_range_leaf_views_core::<ACCOUNT_ONLY, true, _>(ctx, lo, hi, max_leaves, None, |view| {
-        if view.is_empty() {
-            return;
+/// Reads one page of each level at most. The keys of the leaf are checked against its bounds,
+/// which decoding a page cannot do: a row that is in the wrong leaf is an error.
+/// `on_leaf` must not use the page cache. See [`scan_range_leaf_views_with_jump_and_lidx`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn visit_leaf_at(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    key: &DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    mut on_leaf: impl FnMut(&KvPageView<'_>),
+) -> Result<crate::page::KeyBounds, TreeError> {
+    enum Step {
+        Leaf,
+        Child(PageRef, u8, crate::page::KeyBounds),
+        NoChild(crate::page::KeyBounds),
+    }
+    let ctx = &TreeReadCtx::new(physical_root, max_next_id, store, cache, None, None);
+    let upper_guard = cache.load_upper_pin_snapshot();
+    let upper_snap = upper_guard.as_deref();
+    let (mut page_ref, mut level) = (physical_root, None);
+    let mut bounds: crate::page::KeyBounds = (None, None);
+    loop {
+        let on_fanout = |view: &FanOutPageView<'_>, _: u8, (): ()| {
+            Ok(match view.child_with_bounds(key) {
+                (Some((child, level)), bounds) => Step::Child(child, level, bounds),
+                (None, bounds) => Step::NoChild(bounds),
+            })
+        };
+        let mut on_kv = |view: &KvPageView<'_>, level: u8, (): ()| match view.header.kind {
+            PageKind::Data | PageKind::DataV5 => {
+                let len = view.len();
+                let too_low = |lo: &DbKey| len > 0 && view.key_at(0) < *lo;
+                let too_high = |hi: &DbKey| len > 0 && view.key_at(len - 1) >= *hi;
+                if bounds.0.as_ref().is_some_and(too_low) || bounds.1.as_ref().is_some_and(too_high)
+                {
+                    return Err(TreeError::Page(PageError::KeysOutOfOrder(0)));
+                }
+                on_leaf(view);
+                Ok(Step::Leaf)
+            }
+            PageKind::Branch | PageKind::BranchV3 => {
+                let (child, bounds) = view.child_with_bounds(key, bounds);
+                Ok(Step::Child(child, level - 1, bounds))
+            }
+            actual => Err(TreeError::Page(PageError::UnexpectedKind {
+                expected: PageKind::Data,
+                actual,
+            })),
+        };
+        let cached = probe_upper_or_cache(
+            cache,
+            upper_snap,
+            ctx.ckey(page_ref),
+            level,
+            |page, parsed| match parsed {
+                Some(branch) => {
+                    check_parsed_branch(branch, page_ref, level)?;
+                    let (child, bounds) = branch.child_with_bounds(page, key, bounds);
+                    Ok(Step::Child(child, branch.tree_level - 1, bounds))
+                }
+                None => {
+                    with_decoded_page::<true, _, _, _, _>(
+                        page, page_ref, level, 0, (), on_fanout, &mut on_kv,
+                    )
+                    .map(|(step, _)| step)
+                }
+            },
+        );
+        let step = match cached {
+            Some(step) => step?,
+            None => {
+                let mut batch = store.read_pages(&[page_ref.id]).map_err(TreeError::Io)?;
+                let page = batch.outcomes.pop().unwrap().map_err(TreeError::Io)?;
+                let (step, page_level) = with_decoded_page::<false, _, _, _, _>(
+                    &page, page_ref, level, max_next_id, (), on_fanout, &mut on_kv,
+                )?;
+                cache.insert_arc(ctx.ckey(page_ref), page, page_level);
+                step
+            }
+        };
+        match step {
+            Step::Leaf => return Ok(bounds),
+            Step::NoChild(bounds) => return Ok(bounds),
+            Step::Child(child, child_level, child_bounds) => {
+                (page_ref, level, bounds) = (child, Some(child_level), child_bounds);
+            }
         }
-        visit(ScannedRow::Leaf(view.key_at(0), view.key_at(view.len() - 1)));
-        visit_leaf_view_range::<ACCOUNT_ONLY, _>(view, &lo, &hi, &mut |key, value| {
-            visit(ScannedRow::Row(key, value))
-        });
-    })
+    }
 }
 
 /// Level-by-level ordered leaf collector for a SINGLE `(lo, hi)` range scan starting from an

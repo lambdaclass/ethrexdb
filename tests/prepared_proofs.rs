@@ -1811,57 +1811,101 @@ fn keys_from(
     Ok(keys)
 }
 
-/// A range read goes window by window, and each window only returns keys of its own. If two leaves
-/// traded rows and a window ends between them, neither window has a row out of order, but both
-/// miss one. No read may return such a range as if it were whole. The first windows are 2^232
-/// keys wide, so reads that start that far before a row have a window end right before it.
+/// Every pair of neighbouring leaves in turn trades the rows where they meet, or one becomes a
+/// copy of the other, all with valid checksums. Wherever a range read starts, it returns what the
+/// intact database does or an error, and never a range that lacks or repeats a row. The proofs of
+/// the first and the last key would not show that, as they do not read what is between them.
 #[test]
-fn range_reads_over_rows_out_of_order_are_refused_wherever_a_window_ends() {
-    fn a_window_before(key: H256) -> H256 {
-        let mut start = key.0;
-        for byte in start[..3].iter_mut().rev() {
-            let (next, borrow) = byte.overflowing_sub(1);
-            *byte = next;
-            if !borrow {
-                break;
-            }
-        }
-        H256(start)
-    }
+fn range_reads_refuse_leaves_with_rows_of_their_neighbours() {
+    type Leaf = (ethrexdb::PageId, PageRef, Vec<(DbKey, Vec<u8>)>);
     for_each_format(&FORMATS, |format| {
         let store = unsplit_store(format);
-        for tag in [KeyTag::FlatStorage, KeyTag::FlatAccount] {
-            for how in [
-                OutOfOrder::Traded,
-                OutOfOrder::Repeated,
-                OutOfOrder::Doubled,
-            ] {
-                let context = format!("{format:?}: {how:?} {tag:?} rows");
-                let (damaged, world) = with_rows_out_of_order(&store, format, tag, how)
-                    .unwrap_or_else(|| panic!("{context}: no bucket spans two leaves"));
-                let (owner, rows): (_, Vec<H256>) = if tag == KeyTag::FlatStorage {
-                    let slots = world.slots.iter().map(|slot| slot.0);
-                    (Some(world.owner), slots.collect())
-                } else {
-                    (None, world.dense.iter().map(|account| account.0).collect())
-                };
-                let intact = Database::open(world.store.clone(), config()).unwrap();
-                let intact = intact.begin_read(At::Head).unwrap();
-                let damaged = Database::open(damaged, config()).unwrap();
-                let damaged = damaged.begin_read(At::Head).unwrap();
-                let first = *rows.iter().min().unwrap();
-                let mut refused = 0;
-                for start in rows.iter().map(|&row| a_window_before(row)) {
-                    assert!(keys_from(&intact, owner, start).is_ok(), "{context}");
-                    if start >= first {
-                        continue;
-                    }
-                    assert!(keys_from(&damaged, owner, start).is_err(), "{context}: {start:?}");
-                    refused += 1;
-                }
-                assert!(refused > 0, "{context}: no read crossed the damaged rows");
+        let mut leaves: Vec<Leaf> = Vec::new();
+        for id in 2..store.stable_page_count() {
+            let Some(bytes) = store.copy_stable_page(id) else {
+                continue;
+            };
+            let mut page = AlignedPage::zeroed();
+            page.0.copy_from_slice(&bytes);
+            if let Ok(view) = KvPageView::decode(&page, None, None, None)
+                && view.is_data()
+                && let entries = view.to_data_entries()
+                && entries.iter().any(|(key, _)| {
+                    matches!(key.tag, KeyTag::FlatAccount | KeyTag::FlatStorage)
+                })
+            {
+                leaves.push((id, view.header.own_ref, entries));
             }
         }
+        leaves.sort_by_key(|(_, _, entries)| entries[0].0);
+        let intact = Database::open(store.clone(), config()).unwrap();
+        let intact = intact.begin_read(At::Head).unwrap();
+
+        let (mut damages, mut refused) = (0, 0);
+        for pair in leaves.windows(2) {
+            let [(left_id, left_ref, left), (right_id, right_ref, right)] = pair else {
+                unreachable!()
+            };
+            let (mut to_left, mut to_right) = (left.clone(), right.clone());
+            let (last, first) = (to_left.pop().unwrap(), to_right.remove(0));
+            to_left.push(first);
+            to_right.insert(0, last);
+            to_left.sort_by_key(|(key, _)| *key);
+            to_right.sort_by_key(|(key, _)| *key);
+            for (what, new_left, new_right) in [
+                ("traded", &to_left, &to_right),
+                ("left twice", left, left),
+                ("right twice", right, right),
+            ] {
+                let context = format!("{format:?}: {what}, pages {left_id} and {right_id}");
+                let encode = |own_ref: PageRef, entries: &[(DbKey, Vec<u8>)]| {
+                    let entries: Vec<_> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+                    encode_leaf(format, own_ref, &entries)
+                };
+                let (Some(new_left), Some(new_right)) =
+                    (encode(*left_ref, new_left), encode(*right_ref, new_right))
+                else {
+                    continue;
+                };
+                let copy = Arc::new(store.crash_drop_all_unsynced());
+                for (id, data) in [(left_id, &new_left), (right_id, &new_right)] {
+                    copy.write_pages(&[WritePage { id: *id, data }]).unwrap();
+                }
+                copy.sync_data().unwrap();
+                let damaged = Database::open(copy, config()).unwrap();
+                let damaged = damaged.begin_read(At::Head).unwrap();
+
+                // From the start, and from every row in the two leaves.
+                let mut reads = vec![(None, H256([0; 32]))];
+                for (key, _) in left.iter().chain(right) {
+                    if !matches!(key.tag, KeyTag::FlatAccount | KeyTag::FlatStorage) {
+                        continue;
+                    }
+                    let account = AccountHash(key.path.prefix_h256().unwrap());
+                    if key.tag == KeyTag::FlatAccount {
+                        reads.push((None, account.0));
+                    } else if key.tag == KeyTag::FlatStorage {
+                        let slot = key.path.slice(64, 128).prefix_h256().unwrap();
+                        reads.extend([(Some(account), H256([0; 32])), (Some(account), slot)]);
+                    }
+                }
+                let mut errors = 0;
+                for (owner, first) in reads {
+                    match keys_from(&damaged, owner, first) {
+                        Ok(keys) => {
+                            let expected = keys_from(&intact, owner, first).unwrap();
+                            assert!(keys == expected, "{context}: {owner:?} from {first:?}");
+                        }
+                        Err(_) => errors += 1,
+                    }
+                }
+                assert!(errors > 0, "{context}: no read noticed");
+                damages += 1;
+                refused += errors;
+            }
+        }
+        assert!(damages >= 20, "{format:?}: {damages} damaged databases");
+        assert!(refused > damages, "{format:?}");
     });
 }
 

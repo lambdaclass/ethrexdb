@@ -1,7 +1,6 @@
 //! Ordered range reads against single reads and a plain in-memory state.
 use super::super::fixture::*;
 use super::super::*;
-use super::{FIRST_WINDOW_BITS, LeafOrder, MANY_ROWS, Windows, window_end};
 use crate::{FaultInjectingMemoryStore, keccak256};
 
 const FIRST: H256 = H256::ZERO;
@@ -146,10 +145,10 @@ fn a_format_without_sorted_overlays_is_refused() {
     }
 }
 
-/// 60,000 slots under one 24-bit prefix, far more than the first window is made for, and more
-/// pages than one window may read.
+/// 60,000 slots under one prefix of 24 bits, in the overlay and then in pages, are read as far as
+/// the visitor wants them and no further.
 #[test]
-fn a_crowded_prefix_is_read_in_bounded_windows() {
+fn a_walk_that_stops_early_reads_little_of_a_crowded_storage() {
     let db = database(Database::create_v6, config());
     let owner = acct(0);
     let slot = |i: u32| {
@@ -168,27 +167,30 @@ fn a_crowded_prefix_is_read_in_bounded_windows() {
         wiped_storages: vec![],
     };
     let head = db.commit_flat_v2(update).unwrap().visible.block;
-    db.checkpoint_through(head.hash).unwrap();
-    let snap = db.begin_read(At::Head).unwrap();
-
-    let mut leaves = LeafOrder::default();
-    let (lo, hi) = (
-        DbKey::flat_storage(owner, SlotHash(FIRST)),
-        DbKey::flat_storage(owner, SlotHash(LAST)),
-    );
-    let fits = leaves.scan::<false>(&snap, lo, hi, |_, _| {
-        panic!("a row of a window that is too wide")
-    });
-    assert!(!fits.unwrap());
-
-    assert_eq!(slots(&snap, owner, FIRST, LAST), rows);
-    let mut seen = 0;
-    snap.visit_storage_in_range(owner, SlotHash(FIRST), SlotHash(LAST), |_, _| {
-        seen += 1;
-        seen < 3
-    })
-    .unwrap();
-    assert_eq!(seen, 3);
+    for sealed in [false, true] {
+        if sealed {
+            db.checkpoint_through(head.hash).unwrap();
+        }
+        let snap = db.begin_read(At::Head).unwrap();
+        assert_eq!(slots(&snap, owner, FIRST, LAST), rows);
+        db.clear_cache();
+        db.reset_io_stats();
+        let mut seen = 0;
+        snap.visit_storage_in_range(owner, SlotHash(FIRST), SlotHash(LAST), |_, _| {
+            seen += 1;
+            seen < 3
+        })
+        .unwrap();
+        assert_eq!(seen, 3);
+        let pages = db.io_stats().read_pages_requested;
+        assert!(pages <= 8, "{pages} pages read for three slots");
+        // The account walk steps over the storage instead of through it.
+        db.clear_cache();
+        db.reset_io_stats();
+        assert_eq!(accounts(&snap, FIRST, LAST).len(), 1);
+        let pages = db.io_stats().read_pages_requested;
+        assert!(pages <= 16, "{pages} pages read for one account");
+    }
 }
 
 #[test]
@@ -213,57 +215,4 @@ fn a_failed_page_read_is_an_error() {
     snap.cache = Arc::new(S3FifoPageCache::new(0));
     let visited = snap.visit_accounts_in_range(AccountHash(FIRST), AccountHash(LAST), |_, _| true);
     assert!(visited.is_err());
-}
-
-/// The windows of a range, each reported to have held `rows` rows.
-fn windows(first: H256, last: H256, rows: usize, most: usize) -> Vec<([u8; 32], [u8; 32])> {
-    let mut windows = Windows::new(first, last);
-    let mut taken = Vec::new();
-    while let Some(window) = windows.take() {
-        taken.push(window);
-        if taken.len() == most {
-            break;
-        }
-        windows.adapt(rows);
-    }
-    taken
-}
-
-#[test]
-fn windows_cover_a_range_without_gaps_or_overlaps() {
-    let some = keccak256(b"some");
-    for (first, last) in [
-        (FIRST, LAST),
-        (some, LAST),
-        (FIRST, some),
-        (some, some),
-        (LAST, LAST),
-    ] {
-        let taken = windows(first, last, 0, usize::MAX);
-        assert!(
-            taken.len() < 16,
-            "{} windows for an empty range",
-            taken.len()
-        );
-        assert_eq!((taken[0].0, taken.last().unwrap().1), (first.0, last.0));
-        for pair in taken.windows(2) {
-            assert_eq!(H256(pair[0].1), before(H256(pair[1].0)));
-        }
-    }
-    assert!(windows(LAST, FIRST, 0, usize::MAX).is_empty());
-}
-
-#[test]
-fn windows_shrink_while_they_hold_many_rows() {
-    let mut windows = Windows::new(FIRST, LAST);
-    windows.adapt(MANY_ROWS + 1);
-    assert_eq!(windows.bits, FIRST_WINDOW_BITS - 1);
-    windows.adapt(MANY_ROWS * 64);
-    assert_eq!(windows.bits, FIRST_WINDOW_BITS - 7);
-    windows.bits = 0;
-    windows.adapt(usize::MAX);
-    // One key is the narrowest window, and it still advances.
-    assert_eq!(windows.take(), Some(([0; 32], [0; 32])));
-    assert_ne!(windows.take().unwrap().0, [0; 32]);
-    assert_eq!(window_end([0xff; 32], 9), [0xff; 32]);
 }

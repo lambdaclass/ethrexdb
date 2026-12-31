@@ -806,6 +806,10 @@ fn pack_first_u64_be(bytes: &[u8]) -> u64 {
 
 const BRANCH_HINT_COUNT: usize = 16;
 
+/// The keys a page is routed: from the first one, up to but not including the second. `None` is
+/// the end of the tree.
+pub(crate) type KeyBounds = (Option<DbKey>, Option<DbKey>);
+
 /// Compact L1-cache-resident routing index materialized when a `BranchPage` enters
 /// `S3FifoPageCache`, combining LeanStore-style 16-entry inline L1 hints (VLDB '23 *"B-Trees Are
 /// Back"*) with dense 64-bit normalized key heads so upper-tree search narrows `~140` separators
@@ -1111,6 +1115,23 @@ impl ParsedBranch {
             }
         }
         out
+    }
+
+    /// The child that `key` is routed to, with the bounds of its keys: from the first one, up to but
+    /// not including the second. `parent` holds those of this page.
+    pub(crate) fn child_with_bounds(
+        &self,
+        page: &AlignedPage,
+        key: &DbKey,
+        parent: KeyBounds,
+    ) -> (PageRef, KeyBounds) {
+        let idx = self.child_index(page, key);
+        let (child, lo) = match idx.checked_sub(1) {
+            Some(sep) => (self.children[sep], Some(self.sep_key(page, sep))),
+            None => (self.leftmost, parent.0),
+        };
+        let hi = (idx < self.children.len()).then(|| self.sep_key(page, idx));
+        (child, (lo, hi.or(parent.1)))
     }
 
     /// Decode a single separator `DbKey` at slot `sep_idx` directly from `page`.
@@ -7158,6 +7179,21 @@ impl<'a> KvPageView<'a> {
         KeyTag::try_from(tag_byte).expect("validated page tag")
     }
 
+    /// Counterpart of [`ParsedBranch::child_with_bounds`].
+    pub(crate) fn child_with_bounds(
+        &self,
+        key: &DbKey,
+        parent: KeyBounds,
+    ) -> (PageRef, KeyBounds) {
+        let idx = self.child_index(key);
+        let (child, lo) = match idx.checked_sub(1) {
+            Some(sep) => (self.child_ref_at(sep), Some(self.entry(sep).0)),
+            None => (self.header.aux_ref, parent.0),
+        };
+        let hi = (idx < self.len()).then(|| self.entry(idx).0);
+        (child, (lo, hi.or(parent.1)))
+    }
+
     /// Return all child `PageRef`s of a `BranchPage` whose key interval overlaps `[lo, hi]` using
     /// O(log n) packed-byte binary search.
     pub fn overlapping_children(&self, lo: &DbKey, hi: &DbKey) -> Vec<PageRef> {
@@ -7876,6 +7912,25 @@ impl<'a> FanOutPageView<'a> {
         } else {
             Some((child, self.page.0[FANOUT_LEVELS_OFFSET + idx]))
         }
+    }
+
+    /// The child of the bucket of `key`, if it has one, with the bounds of the bucket's keys as
+    /// [`ParsedBranch::child_with_bounds`] gives them.
+    pub(crate) fn child_with_bounds(
+        &self,
+        key: &DbKey,
+    ) -> (Option<(PageRef, u8)>, KeyBounds) {
+        let byte = fanout_bucket_bounds(key, key).0;
+        // A path of one nibble is in the bucket that the nibble and a zero make.
+        let starts_at = |byte: u8| {
+            let nibbles = if byte.is_multiple_of(16) { 1 } else { 2 };
+            DbKey {
+                path: NibblePath::from_packed_checked(&[byte], nibbles).expect("one byte"),
+                tag: KeyTag::StateNode,
+            }
+        };
+        let lo = (byte > 0).then(|| starts_at(byte));
+        (self.child(byte), (lo, byte.checked_add(1).map(starts_at)))
     }
 
     /// Iterate all non-null `(bucket_byte, child_ref, child_tree_level)` entries in ascending order.

@@ -1,7 +1,7 @@
 //! Ordered range reads against single reads and a plain in-memory state.
 use super::super::fixture::*;
 use super::super::*;
-use super::{FIRST_WINDOW_BITS, MANY_ROWS, Windows, window_end};
+use super::{FIRST_WINDOW_BITS, LeafOrder, MANY_ROWS, Windows, window_end};
 use crate::{FaultInjectingMemoryStore, keccak256};
 
 const FIRST: H256 = H256::ZERO;
@@ -126,6 +126,80 @@ fn an_empty_state_has_empty_ranges() {
     let db = database(Database::create_v6, config());
     let snap = db.begin_read(At::Head).unwrap();
     assert!(accounts(&snap, FIRST, LAST).is_empty());
+}
+
+/// Overlays of format v1 have no sorted rows, so a walk would miss what they changed.
+#[test]
+fn a_format_without_sorted_overlays_is_refused() {
+    let store = Arc::new(FaultInjectingMemoryStore::new());
+    let db = Database::create(store, config(), BlockId::default(), None).unwrap();
+    let snap = db.begin_read(At::Head).unwrap();
+    let (first, last) = (AccountHash(FIRST), AccountHash(LAST));
+    let accounts = snap.visit_accounts_in_range(first, last, |_, _| true);
+    let (from, to) = (SlotHash(FIRST), SlotHash(LAST));
+    let slots = snap.visit_storage_in_range(first, from, to, |_, _| true);
+    for result in [accounts, slots.map(|_| ())] {
+        assert!(matches!(
+            result,
+            Err(DbError::Page(PageError::UnsupportedVersion { .. }))
+        ));
+    }
+}
+
+/// 60,000 slots under one 24-bit prefix, far more than the first window is made for, and more
+/// pages than one window may read.
+#[test]
+fn a_crowded_prefix_is_read_in_bounded_windows() {
+    let db = database(Database::create_v6, config());
+    let owner = acct(0);
+    let slot = |i: u32| {
+        let mut hash = keccak256(&i.to_be_bytes()).0;
+        hash[..3].copy_from_slice(&[0x12, 0x34, 0x56]);
+        (SlotHash(H256(hash)), U256(keccak256(&hash).0))
+    };
+    let mut rows: Vec<_> = (0..60_000).map(slot).collect();
+    rows.sort_unstable();
+    let update = FlatBlockUpdate {
+        parent: db.head_block(),
+        block_number: 1,
+        block_hash: keccak256(b"crowded"),
+        accounts: vec![(owner, Some(AccountState::default()))],
+        storage: vec![(owner, rows.iter().map(|&(s, v)| (s, Some(v))).collect())],
+        wiped_storages: vec![],
+    };
+    let head = db.commit_flat_v2(update).unwrap().visible.block;
+    db.checkpoint_through(head.hash).unwrap();
+    let snap = db.begin_read(At::Head).unwrap();
+
+    let mut leaves = LeafOrder::default();
+    let (lo, hi) = (
+        DbKey::flat_storage(owner, SlotHash(FIRST)),
+        DbKey::flat_storage(owner, SlotHash(LAST)),
+    );
+    let fits = leaves.scan::<false>(&snap, lo, hi, |_, _| {
+        panic!("a row of a window that is too wide")
+    });
+    assert!(!fits.unwrap());
+
+    assert_eq!(slots(&snap, owner, FIRST, LAST), rows);
+    let mut seen = 0;
+    snap.visit_storage_in_range(owner, SlotHash(FIRST), SlotHash(LAST), |_, _| {
+        seen += 1;
+        seen < 3
+    })
+    .unwrap();
+    assert_eq!(seen, 3);
+}
+
+#[test]
+fn a_private_branch_is_read_like_a_block() {
+    let (db, blocks) = layered(config());
+    let mut model = blocks.last().unwrap().1.clone();
+    let mut branch = db.begin_branch(At::Head, BranchLimits::default()).unwrap();
+    for ops in private_blocks() {
+        branch = branch.apply(&model.step(branch.block(), 0, &ops)).unwrap();
+        check(branch.snapshot(), &model);
+    }
 }
 
 #[test]

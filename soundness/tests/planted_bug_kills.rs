@@ -5174,8 +5174,8 @@ fn planted_bug_6_code_slab_and_proof_source_mutations() {
     // 6O: rows reach the proof builder without a check of their order, or after one that misses a
     // repeated key or the step from one page to the next.
     let new_leaves = "impl<'a, V: AsRef<[u8]>> ProofLeaves<'a, V> {";
-    let storage_scan = "fn scan_durable_storage(";
-    let state_scan = "fn scan_durable_accounts(";
+    let storage_scan = "fn scan_durable_storage_prefix(";
+    let state_scan = "fn scan_state_bucket_sorted_v2(";
     let out_of_order = "decode_err = Some(ROWS_OUT_OF_ORDER.into());";
     for (gate, in_merkle, function, old, new) in [
         (

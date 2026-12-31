@@ -1787,6 +1787,84 @@ fn rows_out_of_order_across_leaves_are_refused_without_panicking() {
     });
 }
 
+/// The keys a range read visits from `first` on: slots of `owner`, or accounts without one.
+fn keys_from(
+    snap: &ReadSnapshot,
+    owner: Option<AccountHash>,
+    first: H256,
+) -> Result<Vec<H256>, DbError> {
+    let (last, mut keys) = (H256([0xff; 32]), Vec::new());
+    match owner {
+        Some(owner) => {
+            snap.visit_storage_in_range(owner, SlotHash(first), SlotHash(last), |slot, _| {
+                keys.push(slot.0);
+                true
+            })?;
+        }
+        None => {
+            snap.visit_accounts_in_range(AccountHash(first), AccountHash(last), |account, _| {
+                keys.push(account.0);
+                true
+            })?;
+        }
+    }
+    Ok(keys)
+}
+
+/// A range read goes window by window, and each window only returns keys of its own. If two leaves
+/// traded rows and a window ends between them, neither window has a row out of order, but both
+/// miss one. No read may return such a range as if it were whole. The first windows are 2^232
+/// keys wide, so reads that start that far before a row have a window end right before it.
+#[test]
+fn range_reads_over_rows_out_of_order_are_refused_wherever_a_window_ends() {
+    fn a_window_before(key: H256) -> H256 {
+        let mut start = key.0;
+        for byte in start[..3].iter_mut().rev() {
+            let (next, borrow) = byte.overflowing_sub(1);
+            *byte = next;
+            if !borrow {
+                break;
+            }
+        }
+        H256(start)
+    }
+    for_each_format(&FORMATS, |format| {
+        let store = unsplit_store(format);
+        for tag in [KeyTag::FlatStorage, KeyTag::FlatAccount] {
+            for how in [
+                OutOfOrder::Traded,
+                OutOfOrder::Repeated,
+                OutOfOrder::Doubled,
+            ] {
+                let context = format!("{format:?}: {how:?} {tag:?} rows");
+                let (damaged, world) = with_rows_out_of_order(&store, format, tag, how)
+                    .unwrap_or_else(|| panic!("{context}: no bucket spans two leaves"));
+                let (owner, rows): (_, Vec<H256>) = if tag == KeyTag::FlatStorage {
+                    let slots = world.slots.iter().map(|slot| slot.0);
+                    (Some(world.owner), slots.collect())
+                } else {
+                    (None, world.dense.iter().map(|account| account.0).collect())
+                };
+                let intact = Database::open(world.store.clone(), config()).unwrap();
+                let intact = intact.begin_read(At::Head).unwrap();
+                let damaged = Database::open(damaged, config()).unwrap();
+                let damaged = damaged.begin_read(At::Head).unwrap();
+                let first = *rows.iter().min().unwrap();
+                let mut refused = 0;
+                for start in rows.iter().map(|&row| a_window_before(row)) {
+                    assert!(keys_from(&intact, owner, start).is_ok(), "{context}");
+                    if start >= first {
+                        continue;
+                    }
+                    assert!(keys_from(&damaged, owner, start).is_err(), "{context}: {start:?}");
+                    refused += 1;
+                }
+                assert!(refused > 0, "{context}: no read crossed the damaged rows");
+            }
+        }
+    });
+}
+
 /// `commit_block` can publish rows without trie nodes under a state root it repeats from its
 /// parent, so the root alone does not show that rows and anchors disagree.
 #[test]

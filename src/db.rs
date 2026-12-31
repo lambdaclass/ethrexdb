@@ -20774,18 +20774,8 @@ fn scan_durable_storage_prefix(
     expected_gen: u64,
     prefix: NibblePath,
 ) -> Result<Vec<(NibblePath, U256)>> {
-    let (lo, hi) = storage_prefix_bounds(acct, prefix);
-    scan_durable_storage(snap, expected_gen, lo, hi)
-}
-
-/// [`scan_durable_storage_prefix`] from the slot key `lo` to `hi` of one account, both inclusive.
-fn scan_durable_storage(
-    snap: &ReadSnapshot,
-    expected_gen: u64,
-    lo: DbKey,
-    hi: DbKey,
-) -> Result<Vec<(NibblePath, U256)>> {
     let mut base: Vec<(NibblePath, U256)> = Vec::new();
+    let (lo, hi) = storage_prefix_bounds(acct, prefix);
     let mut decode_err: Option<DbError> = None;
     let mut last_key = None;
 
@@ -20830,27 +20820,8 @@ fn scan_state_bucket_sorted_v2(
     snap: &ReadSnapshot,
     prefix: NibblePath,
 ) -> Result<Vec<(NibblePath, AccountState)>> {
-    let (lo, hi) = bucket_account_bounds(prefix);
-    let base = scan_durable_accounts(snap, lo, hi)?;
-    let mut ov_map: HashMap<NibblePath, Option<AccountState>, FastBuildHasher> =
-        HashMap::with_hasher(FastBuildHasher);
-    collect_state_overlay_rows(snap, &prefix, &mut ov_map);
-    if ov_map.is_empty() {
-        return Ok(base);
-    }
-    let mut ov_muts: Vec<(NibblePath, Option<AccountState>)> = ov_map.into_iter().collect();
-    ov_muts.sort_unstable_by_key(|(p, _)| *p);
-    Ok(merge_sorted_kv(base, &ov_muts))
-}
-
-/// The durable accounts from the key `lo` to `hi`, both inclusive, sorted. Fails if the pages do not
-/// hold them in that order.
-fn scan_durable_accounts(
-    snap: &ReadSnapshot,
-    lo: DbKey,
-    hi: DbKey,
-) -> Result<Vec<(NibblePath, AccountState)>> {
     let mut base: Vec<(NibblePath, AccountState)> = Vec::new();
+    let (lo, hi) = bucket_account_bounds(prefix);
     let mut decode_err: Option<DbError> = None;
     let mut last_key = None;
 
@@ -20879,10 +20850,19 @@ fn scan_durable_accounts(
             }
         },
     )?;
-    match decode_err {
-        Some(e) => Err(e),
-        None => Ok(base),
+    if let Some(e) = decode_err {
+        return Err(e);
     }
+
+    let mut ov_map: HashMap<NibblePath, Option<AccountState>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+    collect_state_overlay_rows(snap, &prefix, &mut ov_map);
+    if ov_map.is_empty() {
+        return Ok(base);
+    }
+    let mut ov_muts: Vec<(NibblePath, Option<AccountState>)> = ov_map.into_iter().collect();
+    ov_muts.sort_unstable_by_key(|(p, _)| *p);
+    Ok(merge_sorted_kv(base, &ov_muts))
 }
 
 type PrefetchedStateAnchors = HashMap<CompactAnchorPrefix, Option<SubtreeSummary>, FastBuildHasher>;

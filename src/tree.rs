@@ -90,7 +90,7 @@ impl TraversalStats {
 
 /// Zero-overhead `Copy` read context shared across all B+ tree traversal cores.
 #[derive(Clone, Copy)]
-struct TreeReadCtx<'a> {
+pub(crate) struct TreeReadCtx<'a> {
     physical_root: PageRef,
     max_next_id: PageId,
     instance_id: u64,
@@ -102,7 +102,7 @@ struct TreeReadCtx<'a> {
 
 impl<'a> TreeReadCtx<'a> {
     #[inline(always)]
-    fn new(
+    pub(crate) fn new(
         physical_root: PageRef,
         max_next_id: PageId,
         store: &'a dyn PageStore,
@@ -8978,6 +8978,39 @@ where
 {
     let ctx = &TreeReadCtx::new(physical_root, max_next_id, store, cache, jump_table, lidx);
     scan_range_leaf_views_core::<false, true, _>(ctx, lo, hi, max_leaves, cancel, on_leaf)
+}
+
+/// What [`scan_rows_bounded`] gives its visitor, in key order.
+pub(crate) enum ScannedRow<'a> {
+    /// A leaf was opened. Its first and last key, which may lie outside the range.
+    Leaf(DbKey, DbKey),
+    /// A row of that leaf inside the range.
+    Row(DbKey, &'a [u8]),
+}
+
+/// Visits the rows from `lo` to `hi`, both inclusive, if they lie in at most `max_leaves` leaves.
+/// Otherwise returns `false` without reading a leaf or calling `visit`. With `ACCOUNT_ONLY`,
+/// leaves and rows without accounts are left out.
+///
+/// The leaves are reported with all their keys' extent, so that a caller scanning adjacent ranges
+/// can check the order across leaves, which the rows inside one range may not show.
+/// `visit` must not use the page cache. See [`scan_range_leaf_views_with_jump_and_lidx`].
+pub(crate) fn scan_rows_bounded<const ACCOUNT_ONLY: bool>(
+    ctx: &TreeReadCtx<'_>,
+    lo: DbKey,
+    hi: DbKey,
+    max_leaves: usize,
+    mut visit: impl FnMut(ScannedRow<'_>),
+) -> Result<bool, TreeError> {
+    scan_range_leaf_views_core::<ACCOUNT_ONLY, true, _>(ctx, lo, hi, max_leaves, None, |view| {
+        if view.is_empty() {
+            return;
+        }
+        visit(ScannedRow::Leaf(view.key_at(0), view.key_at(view.len() - 1)));
+        visit_leaf_view_range::<ACCOUNT_ONLY, _>(view, &lo, &hi, &mut |key, value| {
+            visit(ScannedRow::Row(key, value))
+        });
+    })
 }
 
 /// Level-by-level ordered leaf collector for a SINGLE `(lo, hi)` range scan starting from an

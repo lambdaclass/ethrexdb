@@ -8983,8 +8983,8 @@ where
 /// Gives `on_leaf` the leaf that `key` is routed to, if there is one, and returns the bounds of
 /// its keys. The leaf that follows it is the one the second bound is routed to.
 ///
-/// Reads one page of each level at most. The keys of the leaf are checked against its bounds,
-/// which decoding a page cannot do: a row that is in the wrong leaf is an error.
+/// Reads one page of each level at most. The separators of each branch and the keys of the leaf
+/// are checked against the bounds from the pages above, which decoding a page cannot do.
 /// `on_leaf` must not use the page cache. See [`scan_range_leaf_views_with_jump_and_lidx`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn visit_leaf_at(
@@ -9007,6 +9007,13 @@ pub(crate) fn visit_leaf_at(
     let mut bounds: crate::page::KeyBounds = (None, None);
     loop {
         let on_fanout = |view: &FanOutPageView<'_>, _: u8, (): ()| {
+            // Only the root is one. Further down its buckets would replace the bounds so far.
+            if level.is_some() {
+                return Err(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Branch,
+                    actual: PageKind::FanOut,
+                }));
+            }
             Ok(match view.child_with_bounds(key) {
                 (Some((child, level)), bounds) => Step::Child(child, level, bounds),
                 (None, bounds) => Step::NoChild(bounds),
@@ -9025,7 +9032,7 @@ pub(crate) fn visit_leaf_at(
                 Ok(Step::Leaf)
             }
             PageKind::Branch | PageKind::BranchV3 => {
-                let (child, bounds) = view.child_with_bounds(key, bounds);
+                let (child, bounds) = view.child_with_bounds(key, bounds)?;
                 Ok(Step::Child(child, level - 1, bounds))
             }
             actual => Err(TreeError::Page(PageError::UnexpectedKind {
@@ -9041,7 +9048,7 @@ pub(crate) fn visit_leaf_at(
             |page, parsed| match parsed {
                 Some(branch) => {
                     check_parsed_branch(branch, page_ref, level)?;
-                    let (child, bounds) = branch.child_with_bounds(page, key, bounds);
+                    let (child, bounds) = branch.child_with_bounds(page, key, bounds)?;
                     Ok(Step::Child(child, branch.tree_level - 1, bounds))
                 }
                 None => {
@@ -9055,8 +9062,8 @@ pub(crate) fn visit_leaf_at(
         let step = match cached {
             Some(step) => step?,
             None => {
-                let mut batch = store.read_pages(&[page_ref.id]).map_err(TreeError::Io)?;
-                let page = batch.outcomes.pop().unwrap().map_err(TreeError::Io)?;
+                let batch = store.read_pages(&[page_ref.id]).map_err(TreeError::Io)?;
+                let page = take_single_outcome(batch, page_ref.id)?;
                 let (step, page_level) = with_decoded_page::<false, _, _, _, _>(
                     &page, page_ref, level, max_next_id, (), on_fanout, &mut on_kv,
                 )?;

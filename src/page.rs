@@ -810,6 +810,15 @@ const BRANCH_HINT_COUNT: usize = 16;
 /// the end of the tree.
 pub(crate) type KeyBounds = (Option<DbKey>, Option<DbKey>);
 
+/// Checks the first and the last separator of a branch, which are in order, against the bounds
+/// that its parent gives it. One outside them would send a search past the pages next to this one.
+fn check_separators(first: DbKey, last: DbKey, parent: &KeyBounds) -> Result<(), PageError> {
+    if parent.0.is_some_and(|lo| first < lo) || parent.1.is_some_and(|hi| last >= hi) {
+        return Err(PageError::KeysOutOfOrder(0));
+    }
+    Ok(())
+}
+
 /// Compact L1-cache-resident routing index materialized when a `BranchPage` enters
 /// `S3FifoPageCache`, combining LeanStore-style 16-entry inline L1 hints (VLDB '23 *"B-Trees Are
 /// Back"*) with dense 64-bit normalized key heads so upper-tree search narrows `~140` separators
@@ -1118,20 +1127,24 @@ impl ParsedBranch {
     }
 
     /// The child that `key` is routed to, with the bounds of its keys: from the first one, up to but
-    /// not including the second. `parent` holds those of this page.
+    /// not including the second. `parent` holds those of this page. Fails if a separator is
+    /// outside of them.
     pub(crate) fn child_with_bounds(
         &self,
         page: &AlignedPage,
         key: &DbKey,
         parent: KeyBounds,
-    ) -> (PageRef, KeyBounds) {
+    ) -> Result<(PageRef, KeyBounds), PageError> {
+        if let Some(last) = self.children.len().checked_sub(1) {
+            check_separators(self.sep_key(page, 0), self.sep_key(page, last), &parent)?;
+        }
         let idx = self.child_index(page, key);
         let (child, lo) = match idx.checked_sub(1) {
             Some(sep) => (self.children[sep], Some(self.sep_key(page, sep))),
             None => (self.leftmost, parent.0),
         };
         let hi = (idx < self.children.len()).then(|| self.sep_key(page, idx));
-        (child, (lo, hi.or(parent.1)))
+        Ok((child, (lo, hi.or(parent.1))))
     }
 
     /// Decode a single separator `DbKey` at slot `sep_idx` directly from `page`.
@@ -7184,14 +7197,17 @@ impl<'a> KvPageView<'a> {
         &self,
         key: &DbKey,
         parent: KeyBounds,
-    ) -> (PageRef, KeyBounds) {
+    ) -> Result<(PageRef, KeyBounds), PageError> {
+        if let Some(last) = self.len().checked_sub(1) {
+            check_separators(self.entry(0).0, self.entry(last).0, &parent)?;
+        }
         let idx = self.child_index(key);
         let (child, lo) = match idx.checked_sub(1) {
             Some(sep) => (self.child_ref_at(sep), Some(self.entry(sep).0)),
             None => (self.header.aux_ref, parent.0),
         };
         let hi = (idx < self.len()).then(|| self.entry(idx).0);
-        (child, (lo, hi.or(parent.1)))
+        Ok((child, (lo, hi.or(parent.1))))
     }
 
     /// Return all child `PageRef`s of a `BranchPage` whose key interval overlaps `[lo, hi]` using

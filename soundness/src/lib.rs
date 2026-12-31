@@ -2292,6 +2292,10 @@ pub mod drift_guard_core {
                         decode_err = Some(ROWS_OUT_OF_ORDER.into()); return; }";
         check_db(
             "fn scan_durable_storage_prefix(",
+            &["scan_durable_storage(snap, expected_gen, lo, hi)"],
+        )?;
+        check_db(
+            "fn scan_durable_storage(",
             &[
                 in_order,
                 "if key.tag != KeyTag::FlatStorage",
@@ -2301,11 +2305,11 @@ pub mod drift_guard_core {
         )?;
         check_db(
             "fn scan_state_bucket_sorted_v2(",
-            &[
-                in_order,
-                "base.push(",
-                "if let Some(e) = decode_err { return Err(e); }",
-            ],
+            &["let base = scan_durable_accounts(snap, lo, hi)?;"],
+        )?;
+        check_db(
+            "fn scan_durable_accounts(",
+            &[in_order, "base.push(", "Some(e) => Err(e)"],
         )?;
         check_db(
             "fn comes_after<",

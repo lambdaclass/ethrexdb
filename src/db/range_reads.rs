@@ -2,7 +2,8 @@
 
 use super::{
     AccountHash, AccountState, AccountStorage, DbKey, FORMAT_MAJOR_V2, FlatAccountRow,
-    FlatStorageRow, H256, KeyTag, NibblePath, PageError, ReadSnapshot, Result, SlotHash, U256,
+    FlatStorageRow, H256, KeyTag, NibblePath, OverlayHit, PageError, ReadSnapshot, Result,
+    SlotHash, U256,
 };
 use crate::tree;
 use std::cmp::Reverse;
@@ -187,6 +188,28 @@ impl ReadSnapshot {
         Ok(())
     }
 
+    /// The storage generation of `account`, read like the rows that are compared with it. A point
+    /// read may take the leaf from the leaf directory or the answer from a cache of such reads, so
+    /// one damaged leaf could hide the storage of an account that is in another.
+    fn owner_storage_gen_checked(&self, account: AccountHash) -> Result<Option<u64>> {
+        if let OverlayHit::Resolved(row) = self.lookup_account_fast(account) {
+            return Ok(row.map(|row| row.storage_generation));
+        }
+        let (key, is_v6, mut generation) =
+            (DbKey::flat_account(account), self.is_format_v6(), None);
+        self.visit_durable_rows(
+            key,
+            key,
+            |_, value| Ok(Some(FlatAccountRow::decode_for_format(value, is_v6)?.0)),
+            |_| None,
+            |row| {
+                generation = Some(row.storage_generation);
+                false
+            },
+        )?;
+        Ok(generation)
+    }
+
     /// Gives `visit` the live accounts from `first` to `last`, both inclusive, in the order of
     /// their hashes, until it returns `false`.
     ///
@@ -194,8 +217,14 @@ impl ReadSnapshot {
     /// walk gets to them, through the page cache, and one page of rows is held in memory, whatever
     /// the range holds.
     ///
-    /// Fails with [`PageError::UnsupportedVersion`] on format v1, and with
-    /// [`PageError::KeysOutOfOrder`] on a page with a row that belongs in another one.
+    /// Fails with [`PageError::UnsupportedVersion`] on format v1. Each page the walk reads must fit
+    /// the ones above it: a branch that points outside its part of the tree, or a leaf whose rows
+    /// belong in another one, is an error such as [`PageError::KeysOutOfOrder`]. A checksum does
+    /// not show that.
+    ///
+    /// This does not prove that the range is complete. Rows that are gone from a page that is
+    /// otherwise in order leave no trace here, nor in a point read. Only the Merkle proof of the
+    /// range shows that, which whoever receives the rows checks.
     pub fn visit_accounts_in_range(
         &self,
         first: AccountHash,
@@ -246,9 +275,7 @@ impl ReadSnapshot {
         mut visit: impl FnMut(SlotHash, U256) -> bool,
     ) -> Result<bool> {
         self.check_range_reads()?;
-        let Some(generation) = self.owner_storage_gen(account)? else {
-            // A point read does not notice that the account's row is in the wrong page.
-            self.visit_accounts_in_range(account, account, |_, _| false)?;
+        let Some(generation) = self.owner_storage_gen_checked(account)? else {
             return Ok(false);
         };
         // Rows of another storage generation are not live.

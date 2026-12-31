@@ -152,6 +152,37 @@ fn an_index_of_another_version_does_not_authorize_a_cut() {
     }
 }
 
+/// As version 2 was, or a later one will be.
+#[test]
+fn files_of_an_unknown_version_are_refused_and_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ethrexdb.code");
+    fill(&path, &codes(), true);
+    let index = CodeSlab::index_path_for(&path);
+    for file in [&path, &index] {
+        let mut bytes = std::fs::read(file).unwrap();
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        std::fs::write(file, bytes).unwrap();
+    }
+    let all = || -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let files = std::fs::read_dir(dir.path()).unwrap().map(|file| file.unwrap().path());
+        let mut files: Vec<_> = files.map(|p| (p.clone(), std::fs::read(p).unwrap())).collect();
+        files.sort();
+        files
+    };
+    let refused = |what: &str| {
+        let before = all();
+        for open in [CodeSlab::open_or_create, CodeSlab::open_or_create_compressed, CodeSlab::open_read_only] {
+            let error = open(&path, 0).err().expect(what).to_string();
+            assert!(what.is_empty() || error.contains(what), "{error}");
+        }
+        assert!(all() == before, "{what}: a file changed");
+    };
+    refused("unsupported code slab version 2");
+    std::fs::write(&path, []).unwrap();
+    refused("");
+}
+
 #[test]
 fn encoded_batches_write_exactly_what_was_announced() {
     let dir = tempfile::tempdir().unwrap();

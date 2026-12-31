@@ -40,6 +40,7 @@ use crate::io::posix::{lock_exclusive, lock_shared, sync_parent_dir};
 use crate::key::{EMPTY_KECCAK_HASH, H256, keccak256};
 
 mod encoding;
+mod lz4;
 mod taint;
 
 pub use encoding::Encoding;
@@ -762,6 +763,7 @@ impl CodeSlab {
             std::array::from_fn(|_| HashMap::with_hasher(FastBuildHasher));
 
         if file_len == 0 {
+            refuse_index_of_unknown_version(&index_path)?;
             if let Some((_, committed)) = try_read_valid_cidx_data_len(&index_path)? {
                 return Err(DbError::Io(IoError::Injected(format!(
                     "code slab truncated to 0 bytes below committed index watermark {committed}"
@@ -875,6 +877,7 @@ impl CodeSlab {
         let mut truncated_tail_bytes = 0u64;
         let mut encoding = Encoding::Raw;
         let index_shards = if file_len == 0 {
+            refuse_index_of_unknown_version(&index_path)?;
             if let Some((_, committed)) = try_read_valid_cidx_data_len(&index_path)? {
                 return Err(DbError::Io(IoError::Injected(format!(
                     "code slab truncated to 0 bytes below committed index watermark {committed}"
@@ -2706,6 +2709,30 @@ fn read_exact_or_eof(br: &mut BufReader<File>, buf: &mut [u8]) -> Result<bool> {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
         Err(err) => Err(DbError::Io(IoError::Os(err))),
+    }
+}
+
+/// Next to an empty data file an index of a version that this build does not know stands for records
+/// that are gone. How many is not known, but a new file must not take their place.
+fn refuse_index_of_unknown_version(index_path: &Path) -> Result<()> {
+    let file = match File::open(index_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(DbError::Io(IoError::Os(err))),
+    };
+    if file.metadata().map_err(|e| DbError::Io(IoError::Os(e)))?.is_dir() {
+        return Err(index_path_is_directory());
+    }
+    let mut start = [0u8; 12];
+    if !read_exact_or_eof(&mut BufReader::new(file), &mut start)? || &start[..8] != IDX_MAGIC {
+        return Ok(());
+    }
+    let version = u32::from_le_bytes(start[8..].try_into().unwrap());
+    match Encoding::from_version(version) {
+        Some(_) => Ok(()),
+        None => Err(DbError::Io(IoError::Injected(format!(
+            "code slab is empty, but its index has the unsupported version {version}"
+        )))),
     }
 }
 

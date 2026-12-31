@@ -1,10 +1,11 @@
 //! Many storage reads of one account at one snapshot.
 
+use super::range_reads::{merge, within};
 use super::{
-    AccountHash, AccountState, CodecError, CommitOverlay, CompactAnchorPrefix, FastBuildHasher,
-    FlatStorageRow, NibblePath, OverlayHit, ReadSnapshot, Result, SlotHash, SubtreeSummary, U256,
+    AccountHash, AccountState, CodecError, CommitOverlay, CompactAnchorPrefix, DbKey,
+    FastBuildHasher, FlatStorageRow, NibblePath, OverlayHit, ReadSnapshot, Result, SlotHash, SubtreeSummary, U256,
     collect_storage_overlay_rows, durable_storage_anchor, for_each_owner_overlay, merge_sorted_kv,
-    scan_durable_storage_prefix,
+    scan_durable_storage, scan_durable_storage_prefix,
 };
 use crate::ring::{AccountStorageSorted, TIP_INDEX_STRIDE};
 use std::collections::HashMap;
@@ -161,6 +162,32 @@ impl<'a> AccountStorage<'a> {
         let mut newest: Vec<_> = newest.into_iter().collect();
         newest.sort_unstable_by_key(|&(path, _)| path);
         Ok(merge_sorted_kv(durable, &newest))
+    }
+
+    /// The live slots from `lo` to `hi`, both inclusive, sorted.
+    pub(super) fn in_window(&self, lo: SlotHash, hi: SlotHash) -> Result<Vec<(NibblePath, U256)>> {
+        let durable = if self.wiped {
+            Vec::new()
+        } else {
+            scan_durable_storage(
+                self.snap,
+                self.generation,
+                DbKey::flat_storage(self.account, lo),
+                DbKey::flat_storage(self.account, hi),
+            )?
+        };
+        let (lo, hi) = (NibblePath::from_h256(&lo.0), NibblePath::from_h256(&hi.0));
+        let mut newest: HashMap<_, _, FastBuildHasher> = HashMap::default();
+        for layer in &self.layers {
+            let Some(rows) = layer.storage_by_account.get(&self.account) else {
+                continue;
+            };
+            for &(path, row) in within(rows.in_prefix(&NibblePath::empty()), &lo, &hi) {
+                let live = row.filter(|row| row.storage_generation == self.generation);
+                newest.insert(path, live.map(|row| row.value));
+            }
+        }
+        Ok(merge(durable, newest))
     }
 
     /// Counterpart of [`ReadSnapshot::storage`].

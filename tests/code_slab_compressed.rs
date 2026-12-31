@@ -152,35 +152,62 @@ fn an_index_of_another_version_does_not_authorize_a_cut() {
     }
 }
 
-/// As version 2 was, or a later one will be.
+/// The same file with another version in its header, and a valid checksum.
+fn set_version(file: &Path, version: u32) {
+    let mut bytes = std::fs::read(file).unwrap();
+    bytes[8..12].copy_from_slice(&version.to_le_bytes());
+    let end = if file.extension().unwrap() == "cidx" { bytes.len() - 4 } else { 60 };
+    let crc = crc32c::crc32c(&bytes[..end]);
+    bytes[end..end + 4].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(file, bytes).unwrap();
+}
+
+/// As version 2 was, or a later one will be. Also if only one of the two files has it: without the index
+/// nothing says that damage at the end of the data file is not a write that a crash interrupted.
 #[test]
 fn files_of_an_unknown_version_are_refused_and_stay() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("ethrexdb.code");
-    fill(&path, &codes(), true);
-    let index = CodeSlab::index_path_for(&path);
-    for file in [&path, &index] {
-        let mut bytes = std::fs::read(file).unwrap();
-        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
-        std::fs::write(file, bytes).unwrap();
-    }
-    let all = || -> Vec<(std::path::PathBuf, Vec<u8>)> {
-        let files = std::fs::read_dir(dir.path()).unwrap().map(|file| file.unwrap().path());
-        let mut files: Vec<_> = files.map(|p| (p.clone(), std::fs::read(p).unwrap())).collect();
-        files.sort();
-        files
-    };
-    let refused = |what: &str| {
-        let before = all();
-        for open in [CodeSlab::open_or_create, CodeSlab::open_or_create_compressed, CodeSlab::open_read_only] {
-            let error = open(&path, 0).err().expect(what).to_string();
-            assert!(what.is_empty() || error.contains(what), "{error}");
+    for compressed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ethrexdb.code");
+        fill(&path, &codes(), compressed);
+        let index = CodeSlab::index_path_for(&path);
+        let (whole, whole_index) = (std::fs::read(&path).unwrap(), std::fs::read(&index).unwrap());
+        let all = || -> Vec<(std::path::PathBuf, Vec<u8>)> {
+            let files = std::fs::read_dir(dir.path()).unwrap().map(|file| file.unwrap().path());
+            let mut files: Vec<_> = files.map(|p| (p.clone(), std::fs::read(p).unwrap())).collect();
+            files.sort();
+            files
+        };
+        let refused = |what: &str| {
+            let before = all();
+            for open in [CodeSlab::open_or_create, CodeSlab::open_or_create_compressed, CodeSlab::open_read_only] {
+                let error = open(&path, 0).err().expect(what).to_string();
+                assert!(error.contains(what), "{error}");
+            }
+            assert!(all() == before, "{what}: a file changed");
+        };
+        for version in [2, 4] {
+            set_version(&path, version);
+            refused(&format!("unsupported code slab version {version}"));
+            set_version(&index, version);
+            refused(&format!("unsupported code slab version {version}"));
+
+            let index_only = format!("has the unsupported version {version}");
+            let mut damaged = whole.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            for data in [&whole[..], &damaged, &whole[..whole.len() - 1], &whole[..64], &[]] {
+                std::fs::write(&path, data).unwrap();
+                refused(&index_only);
+            }
+            std::fs::write(&path, &whole).unwrap();
+            std::fs::write(&index, &whole_index).unwrap();
         }
-        assert!(all() == before, "{what}: a file changed");
-    };
-    refused("unsupported code slab version 2");
-    std::fs::write(&path, []).unwrap();
-    refused("");
+        // A damaged index says nothing, whatever its version, and can be made again.
+        let mut damaged = whole_index.clone();
+        damaged[8] = 2;
+        std::fs::write(&index, damaged).unwrap();
+        check(&CodeSlab::open_or_create(&path, 0).unwrap(), &codes());
+    }
 }
 
 #[test]

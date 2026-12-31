@@ -8,7 +8,7 @@
 //!   self-describing `[code_hash: 32 B][len: u32][crc32c: u32][payload: len B]` records. The payload
 //!   is the bytecode, or in files of version 3 a tag and usually its LZ4 block.
 //!   Torn tails from mid-append power loss are automatically detected and truncated cleanly on open.
-//! - **Compact atomic sidecar index (`ethrexdb.code.cidx`)**: 44 bytes/entry bound to
+//! - **Compact atomic sidecar index (`ethrexdb.code.cidx`)**: 44 bytes/entry, or 48 in version 3, bound to
 //!   `(data_file_len, record_count, crc32c)` and atomically replaced via `.cidx.tmp` + `sync_all` +
 //!   `rename`. Missing, stale, or corrupt `.cidx` files automatically trigger a sequential recovery
 //!   scan of `ethrexdb.code`.
@@ -763,7 +763,6 @@ impl CodeSlab {
             std::array::from_fn(|_| HashMap::with_hasher(FastBuildHasher));
 
         if file_len == 0 {
-            refuse_index_of_unknown_version(&index_path)?;
             if let Some((_, committed)) = try_read_valid_cidx_data_len(&index_path)? {
                 return Err(DbError::Io(IoError::Injected(format!(
                     "code slab truncated to 0 bytes below committed index watermark {committed}"
@@ -877,7 +876,6 @@ impl CodeSlab {
         let mut truncated_tail_bytes = 0u64;
         let mut encoding = Encoding::Raw;
         let index_shards = if file_len == 0 {
-            refuse_index_of_unknown_version(&index_path)?;
             if let Some((_, committed)) = try_read_valid_cidx_data_len(&index_path)? {
                 return Err(DbError::Io(IoError::Injected(format!(
                     "code slab truncated to 0 bytes below committed index watermark {committed}"
@@ -2712,28 +2710,21 @@ fn read_exact_or_eof(br: &mut BufReader<File>, buf: &mut [u8]) -> Result<bool> {
     }
 }
 
-/// Next to an empty data file an index of a version that this build does not know stands for records
-/// that are gone. How many is not known, but a new file must not take their place.
-fn refuse_index_of_unknown_version(index_path: &Path) -> Result<()> {
-    let file = match File::open(index_path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(DbError::Io(IoError::Os(err))),
-    };
-    if file.metadata().map_err(|e| DbError::Io(IoError::Os(e)))?.is_dir() {
-        return Err(index_path_is_directory());
+/// Whether an index ends with the checksum of all before it, as in every version. `crc` is that of the
+/// header, which `br` has read.
+fn has_valid_footer(br: &mut BufReader<File>, mut crc: u32, file_len: u64) -> Result<bool> {
+    let mut left = file_len - (IDX_HEADER_LEN + 4) as u64;
+    let mut piece = vec![0; 64 * 1024];
+    while left > 0 {
+        let len = left.min(piece.len() as u64) as usize;
+        if !read_exact_or_eof(br, &mut piece[..len])? {
+            return Ok(false);
+        }
+        crc = crc32c::crc32c_append(crc, &piece[..len]);
+        left -= len as u64;
     }
-    let mut start = [0u8; 12];
-    if !read_exact_or_eof(&mut BufReader::new(file), &mut start)? || &start[..8] != IDX_MAGIC {
-        return Ok(());
-    }
-    let version = u32::from_le_bytes(start[8..].try_into().unwrap());
-    match Encoding::from_version(version) {
-        Some(_) => Ok(()),
-        None => Err(DbError::Io(IoError::Injected(format!(
-            "code slab is empty, but its index has the unsupported version {version}"
-        )))),
-    }
+    let mut footer = [0u8; 4];
+    Ok(read_exact_or_eof(br, &mut footer)? && u32::from_le_bytes(footer) == crc)
 }
 
 /// If a CRC32C-valid `.cidx` file exists at `index_path` (even if stale because new records were
@@ -2743,7 +2734,8 @@ fn refuse_index_of_unknown_version(index_path: &Path) -> Result<()> {
 ///
 /// Missing, truncated, or structurally/CRC-invalid `.cidx` files return `Ok(None)`; real OS I/O
 /// errors (e.g., `EIO`, `EACCES`) are propagated as `Err` so media failures can never silently
-/// disable watermark protection.
+/// disable watermark protection. So is a CRC-valid one of a version that this build does not know: it
+/// stands for records that were committed, and how many cannot be told.
 fn try_read_valid_cidx_data_len(index_path: &Path) -> Result<Option<(Encoding, u64)>> {
     let file = match File::open(index_path) {
         Ok(f) => f,
@@ -2768,7 +2760,13 @@ fn try_read_valid_cidx_data_len(index_path: &Path) -> Result<Option<(Encoding, u
     }
     let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
     let Some(encoding) = Encoding::from_version(version) else {
-        return Ok(None);
+        return match has_valid_footer(&mut br, crc32c::crc32c(&hdr), idx_file_len)? {
+            true => Err(DbError::Io(IoError::Injected(format!(
+                "code slab index {} has the unsupported version {version}",
+                index_path.display()
+            )))),
+            false => Ok(None),
+        };
     };
     let entry_len = encoding.idx_entry_len();
     let data_len = u64::from_le_bytes(hdr[16..24].try_into().unwrap());

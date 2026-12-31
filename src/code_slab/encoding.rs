@@ -88,7 +88,8 @@ impl Encoding {
         .filter(|&len| len > 0 && len as usize <= MAX_BYTECODE_LEN)
     }
 
-    /// The bytecode in `payload`, or `None` if it is not one [`Self::encode`] can produce.
+    /// The bytecode in `payload`, or `None` if it cannot be one. Damage can also give other bytes of the
+    /// right length: the checksum of the record tells.
     pub fn decode(self, payload: &[u8]) -> Option<Cow<'_, [u8]>> {
         let len = self.code_len(payload)? as usize;
         if self == Self::Raw {

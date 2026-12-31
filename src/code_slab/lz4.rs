@@ -142,8 +142,8 @@ fn extra_bytes(len: usize) -> u32 {
     len.checked_sub(15).map_or(0, |more| 1 + (more / 255) as u32)
 }
 
-/// The length of the match to use at each place, 0 for none, such that the block is as short as these
-/// matches allow. Goes backwards, so that the rest is known.
+/// The length of the match to use at each place, 0 for none. Goes backwards, so that the rest is known, and
+/// takes what makes the block shortest. Only a long match is never shortened, which can cost a byte.
 fn cheapest(input: &[u8], found: &[Match]) -> Vec<u32> {
     let mut cost = vec![0u32; input.len() + 1];
     let mut take = vec![0u32; input.len()];
@@ -202,6 +202,10 @@ impl Dictionary {
     /// The `len` bytes that `block` holds. `None` if it holds more or less, or is damaged. A damaged one
     /// may also give other bytes.
     pub(super) fn decompress(&self, block: &[u8], len: usize) -> Option<Vec<u8>> {
+        // No byte of a block stands for more, so do not make room for what cannot come.
+        if len > block.len().saturating_mul(255) {
+            return None;
+        }
         let mut out = vec![0; len];
         let written = lz4_flex::block::decompress_into_with_dict(block, &mut out, self.bytes);
         (written.ok()? == len).then_some(out)

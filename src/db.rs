@@ -31219,6 +31219,13 @@ pub struct V2BlockCommitSession<'a> {
     finished: bool,
 }
 
+/// A block's final writes together with the index the commit needs of them, from
+/// [`V2BlockCommitSession::prepare`]. Holding both keeps the index with the writes it was made of.
+pub struct PreparedBlockUpdate {
+    update: FlatBlockUpdate,
+    index: Option<PreIndexedBlockUpdate>,
+}
+
 impl Drop for V2BlockCommitSession<'_> {
     fn drop(&mut self) {
         if !self.finished {
@@ -31660,13 +31667,37 @@ impl<'a> V2BlockCommitSession<'a> {
         );
     }
 
+    /// Index a block's final writes ahead of [`Self::finish_prepared`], while the caller still
+    /// checks the block. Reads the parent snapshot of this session and memory only: nothing is
+    /// published or changed, and dropping the result leaves no trace.
+    pub fn prepare(&self, update: FlatBlockUpdate) -> PreparedBlockUpdate {
+        let index = (update.parent == self.parent && Self::index_is_small(&update)).then(|| {
+            PreIndexedBlockUpdate::build_with_snap_and_pool(&update, Some(&self.snap), None)
+        });
+        PreparedBlockUpdate { update, index }
+    }
+
+    /// Whether the block's writes are indexed before the commit, not in it.
+    fn index_is_small(update: &FlatBlockUpdate) -> bool {
+        const EAGER_PREINDEX_MAX_ITEMS: usize = 8192;
+        let slots: usize = update.storage.iter().map(|(_, s)| s.len()).sum();
+        let accounts = update.accounts.len().saturating_add(update.wiped_storages.len());
+        accounts <= EAGER_PREINDEX_MAX_ITEMS && slots <= EAGER_PREINDEX_MAX_ITEMS
+    }
+
+    /// [`Self::finish_prepared`] of writes that were not prepared.
+    pub fn finish(self, update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
+        self.finish_prepared(PreparedBlockUpdate { update, index: None })
+    }
+
     /// Finalize the block post-exec: aborts `V2PrefetchActor`, cancels unstarted tail jobs
     /// immediately, drains all four shards with a shared worker deadline
     /// selected by pool size and promotion count, reuses every exact matching pre-computed `storage_root`, per-`D=1`
     /// storage nibble, pre-combined `D=3` `SplitBranch16` anchor, and parent account row in O(1),
     /// completes any remaining delta in parallel across all `V2WorkerPool` workers, and publishes
     /// atomically!
-    pub fn finish(mut self, update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
+    pub fn finish_prepared(mut self, prepared: PreparedBlockUpdate) -> Result<V2CommitReceipt> {
+        let PreparedBlockUpdate { update, index } = prepared;
         self.finished = true;
         let finish_start = std::time::Instant::now();
 
@@ -31781,7 +31812,6 @@ impl<'a> V2BlockCommitSession<'a> {
                 .map_err(|_| DbError::Shutdown)?;
         }
 
-        const EAGER_PREINDEX_MAX_ITEMS: usize = 8192;
         const PARALLEL_PREINDEX_IDLE_MIN_ITEMS: usize = 512;
         let async_auto = self.db.inner.config.auto_checkpoint
             && self.db.inner.config.async_checkpoint;
@@ -31794,9 +31824,7 @@ impl<'a> V2BlockCommitSession<'a> {
             .len()
             .saturating_add(update.wiped_storages.len());
         let work_items = total_slot_writes.saturating_add(acct_and_wipe_items);
-        let can_eager_preindex = !backpressured
-            && acct_and_wipe_items <= EAGER_PREINDEX_MAX_ITEMS
-            && total_slot_writes <= EAGER_PREINDEX_MAX_ITEMS;
+        let can_eager_preindex = !backpressured && Self::index_is_small(&update);
 
         let v2_pool = self.db.inner.v2_pool.as_deref();
         // When no speculative workers are running on this session (`!any_running`) and the block
@@ -31809,8 +31837,14 @@ impl<'a> V2BlockCommitSession<'a> {
             None
         };
         let t_idx = trace.then(std::time::Instant::now);
-        let preindexed = can_eager_preindex.then(|| {
-            PreIndexedBlockUpdate::build_with_snap_and_pool(&update, Some(&self.snap), preindex_pool)
+        let preindexed = index.or_else(|| {
+            can_eager_preindex.then(|| {
+                PreIndexedBlockUpdate::build_with_snap_and_pool(
+                    &update,
+                    Some(&self.snap),
+                    preindex_pool,
+                )
+            })
         });
         let dispatch_index_us = t_idx.map_or(0, |t| t.elapsed().as_micros() as u64);
 

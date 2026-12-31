@@ -84,7 +84,7 @@ pub use leaf_dir::{
     default_lidx_path,
 };
 pub use merkle_v2::{
-    AccountProofV2, ProofError, StorageProofV2, V2DeepAnchorStats, verify_mpt_proof,
+    AccountProofV2, AnchorDensity, ProofError, StorageProofV2, V2DeepAnchorStats, verify_mpt_proof,
 };
 pub use page::{
     AlignedPage, DATA_V5_SLOT_BYTES, FORMAT_MAJOR, FORMAT_MAJOR_V2, FORMAT_MAJOR_V3,

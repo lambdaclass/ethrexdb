@@ -112,6 +112,13 @@ fn ranges_hold_what_single_reads_return() {
 }
 
 #[test]
+fn ranges_hold_what_single_reads_return_with_sparse_anchors() {
+    check_format(|store, config, genesis| {
+        Database::create_v6_with_anchor_density(store, config, genesis, AnchorDensity::Sparse)
+    });
+}
+
+#[test]
 fn ranges_hold_what_single_reads_return_in_older_formats() {
     std::thread::scope(|scope| {
         for create in [Database::create_v2, Database::create_v5] {

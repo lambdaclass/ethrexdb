@@ -34,7 +34,7 @@ use crate::key::{
     AccountHash, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, H256, KeyTag, NibblePath, SlotHash, U256,
     keccak256,
 };
-use crate::merkle_v2::verify_mpt_proof;
+use crate::merkle_v2::{AnchorDensity, verify_mpt_proof};
 use crate::page::{PAGE_SIZE, RootPage};
 use crate::ring::BlockId;
 use crate::AccountState;
@@ -915,37 +915,43 @@ fn probe_silent_bitrot_v2(
 /// `V2SessionActor`, and `CheckpointActor`), returning detailed statistics or a reproducible error
 /// string containing `SEED=0x...` and the failing step.
 pub fn run_vopr_seed_v2(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String> {
-    run_vopr_seed_inline_merkle(seed, vcfg, 2)
+    run_vopr_seed_inline_merkle(seed, vcfg, 2, AnchorDensity::Dense)
 }
 
 /// Run one deterministic VOPR simulation seed against **Format v3** (Paprika 256-way `FanOutPage`
 /// root + compact `BranchV3` + Inline-Merkle + `V2SessionActor` + `CheckpointActor`).
 pub fn run_vopr_seed_v3(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String> {
-    run_vopr_seed_inline_merkle(seed, vcfg, 3)
+    run_vopr_seed_inline_merkle(seed, vcfg, 3, AnchorDensity::Dense)
 }
 
 /// Run one deterministic VOPR simulation seed against **Format v4** (dual-tree pure flat
 /// `physical_root` + pure compact Merkle `merkle_root` + single-wave anchor fetch + `CheckpointActor`).
 pub fn run_vopr_seed_v4(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String> {
-    run_vopr_seed_inline_merkle(seed, vcfg, 4)
+    run_vopr_seed_inline_merkle(seed, vcfg, 4, AnchorDensity::Dense)
 }
 
 /// Run one deterministic VOPR simulation seed against **Format v5** (dual-tree v4 architecture +
 /// `PageKind::DataV5` per-page key prefix & row compression + `CheckpointActor`).
 pub fn run_vopr_seed_v5(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String> {
-    run_vopr_seed_inline_merkle(seed, vcfg, 5)
+    run_vopr_seed_inline_merkle(seed, vcfg, 5, AnchorDensity::Dense)
 }
 
 /// Run one deterministic VOPR simulation seed against **Format v6** (true co-located leaf-Merkle
 /// `physical_root` + compact upper `merkle_root` + `DataV5` + `CheckpointActor`).
 pub fn run_vopr_seed_v6(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String> {
-    run_vopr_seed_inline_merkle(seed, vcfg, 6)
+    run_vopr_seed_inline_merkle(seed, vcfg, 6, AnchorDensity::Dense)
+}
+
+/// [`run_vopr_seed_v6`] with a file that has [`AnchorDensity::Sparse`].
+pub fn run_vopr_seed_v6_sparse(seed: u64, vcfg: VoprConfig) -> Result<VoprStats, String> {
+    run_vopr_seed_inline_merkle(seed, vcfg, 6, AnchorDensity::Sparse)
 }
 
 fn run_vopr_seed_inline_merkle(
     seed: u64,
     vcfg: VoprConfig,
     format_major: u16,
+    density: AnchorDensity,
 ) -> Result<VoprStats, String> {
     let mut rng = SimRng::new(seed);
     let mut stats = VoprStats {
@@ -960,7 +966,12 @@ fn run_vopr_seed_inline_merkle(
 
     let init_cfg = build_vopr_db_cfg(vcfg, &mut rng, false);
     let mut db = match format_major {
-        6 => Database::create_v6(store.clone(), init_cfg, genesis.block),
+        6 => Database::create_v6_with_anchor_density(
+            store.clone(),
+            init_cfg,
+            genesis.block,
+            density,
+        ),
         5 => Database::create_v5(store.clone(), init_cfg, genesis.block),
         4 => Database::create_v4(store.clone(), init_cfg, genesis.block),
         3 => Database::create_v3(store.clone(), init_cfg, genesis.block),

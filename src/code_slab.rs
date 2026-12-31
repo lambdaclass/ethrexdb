@@ -5,7 +5,8 @@
 //! Designed so `ethrex` can drop its remaining `~10.9 GiB` cold RocksDB `CODE` Column Family
 //! without touching Format v1–v4 `ethrexdb.dat`:
 //! - **Append-only CRC32C data slab (`ethrexdb.code`)**: 64-byte CRC32C header followed by
-//!   self-describing `[code_hash: 32 B][len: u32][crc32c: u32][bytecode: len B]` records.
+//!   self-describing `[code_hash: 32 B][len: u32][crc32c: u32][payload: len B]` records. The payload
+//!   is the bytecode, or in files of version 2 a tag and usually its zstd frame.
 //!   Torn tails from mid-append power loss are automatically detected and truncated cleanly on open.
 //! - **Compact atomic sidecar index (`ethrexdb.code.cidx`)**: 44 bytes/entry bound to
 //!   `(data_file_len, record_count, crc32c)` and atomically replaced via `.cidx.tmp` + `sync_all` +
@@ -20,6 +21,7 @@
 //! - **Zero-lock concurrent `pread` reads**: misses read `[40 + len]` bytes in ONE `read_exact_at`
 //!   syscall and verify CRC32C on every disk read to catch silent storage bit-rot.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -27,7 +29,7 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use bytes::Bytes;
 
@@ -37,17 +39,47 @@ use crate::io::IoError;
 use crate::io::posix::{lock_exclusive, lock_shared, sync_parent_dir};
 use crate::key::{EMPTY_KECCAK_HASH, H256, keccak256};
 
+mod encoding;
 mod taint;
 
+pub use encoding::Encoding;
+
 const DATA_MAGIC: &[u8; 8] = b"EDBCODE1";
-const DATA_VERSION: u32 = 1;
 const DATA_HEADER_LEN: usize = 64;
 const RECORD_HEADER_LEN: usize = 40;
 
 const IDX_MAGIC: &[u8; 8] = b"EDBCIDX1";
-const IDX_VERSION: u32 = 1;
 const IDX_HEADER_LEN: usize = 32;
-const IDX_ENTRY_LEN: usize = 44;
+/// `[code_hash][record offset: u64][payload length: u32]`, and from version 2 on
+/// `[bytecode length: u32]`.
+const IDX_ENTRY_LEN_V1: usize = 44;
+const IDX_ENTRY_LEN_V2: usize = 48;
+
+impl Encoding {
+    const fn idx_entry_len(self) -> usize {
+        match self {
+            Self::Raw => IDX_ENTRY_LEN_V1,
+            Self::Tagged => IDX_ENTRY_LEN_V2,
+        }
+    }
+
+    /// Append the `.cidx` entry of a record to `out`.
+    pub fn push_index_entry(
+        self,
+        out: &mut Vec<u8>,
+        code_hash: H256,
+        record_offset: u64,
+        payload_len: u32,
+        code_len: u32,
+    ) {
+        out.extend_from_slice(code_hash.as_bytes());
+        out.extend_from_slice(&record_offset.to_le_bytes());
+        out.extend_from_slice(&payload_len.to_le_bytes());
+        if self == Self::Tagged {
+            out.extend_from_slice(&code_len.to_le_bytes());
+        }
+    }
+}
 
 /// Maximum accepted single bytecode size (`16 MiB` — 680× above EIP-170's 24 KiB limit while
 /// guarding against OOM on corrupted length headers).
@@ -87,7 +119,9 @@ pub struct CodeScrubReport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CodeLoc {
     offset: u64,
+    /// Of the payload on disk.
     len: u32,
+    code_len: u32,
 }
 
 struct SieveNode {
@@ -574,6 +608,21 @@ impl Drop for BulkLoadRollback<'_> {
     }
 }
 
+/// Bytecode as one [`CodeSlab`] will store it. See [`CodeSlab::encode_missing`].
+#[derive(Debug)]
+pub struct EncodedCode {
+    code_hash: H256,
+    encoding: Encoding,
+    payload: Vec<u8>,
+}
+
+impl EncodedCode {
+    /// Of the record's payload, as in its header.
+    pub fn payload_len(&self) -> usize {
+        self.payload.len()
+    }
+}
+
 /// Crash-safe, content-addressed append-only immutable bytecode sidecar (`ethrexdb.code`).
 pub struct CodeSlab {
     path: PathBuf,
@@ -581,6 +630,7 @@ pub struct CodeSlab {
     data_path: PathBuf,
     index_path: PathBuf,
     read_file: File,
+    encoding: Encoding,
     read_only: bool,
     writer: Mutex<WriteState>,
     /// [`WriteState::data_tainted`], readable without the writer lock.
@@ -604,12 +654,13 @@ impl CodeSlab {
     pub const fn soundness_layout_fingerprint() -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let vals = [
-            DATA_VERSION as u64,
+            Encoding::Raw.version() as u64,
+            Encoding::Tagged.version() as u64,
             DATA_HEADER_LEN as u64,
             RECORD_HEADER_LEN as u64,
-            IDX_VERSION as u64,
             IDX_HEADER_LEN as u64,
-            IDX_ENTRY_LEN as u64,
+            IDX_ENTRY_LEN_V1 as u64,
+            IDX_ENTRY_LEN_V2 as u64,
             MAX_BYTECODE_LEN as u64,
             CACHE_SHARDS as u64,
         ];
@@ -646,7 +697,40 @@ impl CodeSlab {
     /// Fails with [`DbError::WriterTainted`] after a writeback failure on this file, whichever
     /// slab or process saw it: the page cache can still hold records the disk lost, and a scan
     /// would index them. See [`Self::acknowledge_writeback_recovery`].
+    ///
+    /// A new file stores bytecode as it is. See [`Self::open_or_create_compressed`].
     pub fn open_or_create(path: &Path, cache_bytes: usize) -> Result<Self> {
+        Self::open_or_create_with(path, cache_bytes, Encoding::Raw)
+    }
+
+    /// [`Self::open_or_create`], except that a new file stores its bytecode compressed, in about a
+    /// third of the space. An existing file keeps the encoding it was created with, and both
+    /// functions open both kinds. Builds from before this encoding refuse a compressed file.
+    pub fn open_or_create_compressed(path: &Path, cache_bytes: usize) -> Result<Self> {
+        Self::open_or_create_with(path, cache_bytes, Encoding::Tagged)
+    }
+
+    /// How this file stores its bytecode.
+    pub fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
+    /// Whether this file stores its bytecode compressed.
+    pub fn is_compressed(&self) -> bool {
+        self.encoding == Encoding::Tagged
+    }
+
+    /// Every stored code hash, in the order of the records in the file.
+    pub fn hashes_in_file_order(&self) -> Vec<H256> {
+        let mut found: Vec<(u64, H256)> = Vec::new();
+        for shard in self.index_read_guards() {
+            found.extend(shard.iter().map(|(h, loc)| (loc.offset, *h)));
+        }
+        found.sort_unstable_by_key(|(offset, _)| *offset);
+        found.into_iter().map(|(_, h)| h).collect()
+    }
+
+    fn open_or_create_with(path: &Path, cache_bytes: usize, new_file: Encoding) -> Result<Self> {
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -673,16 +757,18 @@ impl CodeSlab {
         let mut truncated_tail_bytes = 0u64;
         let mut index_saves = 0u64;
         let cidx;
+        let encoding;
         let mut index_shards: [HashMap<H256, CodeLoc, FastBuildHasher>; CACHE_SHARDS] =
             std::array::from_fn(|_| HashMap::with_hasher(FastBuildHasher));
 
         if file_len == 0 {
-            if let Some(committed) = try_read_valid_cidx_data_len(&index_path)? {
+            if let Some((_, committed)) = try_read_valid_cidx_data_len(&index_path)? {
                 return Err(DbError::Io(IoError::Injected(format!(
                     "code slab truncated to 0 bytes below committed index watermark {committed}"
                 ))));
             }
-            let hdr = encode_data_header();
+            encoding = new_file;
+            let hdr = encode_data_header(encoding);
             file.write_all(&hdr)
                 .map_err(|e| DbError::Io(IoError::Os(e)))?;
             sync_opened_data(&file, &data_path)?;
@@ -690,17 +776,19 @@ impl CodeSlab {
             file_len = DATA_HEADER_LEN as u64;
             let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
                 index_shards.iter().collect();
-            cidx = save_index_file_sharded(&index_path, file_len, &shard_refs)?;
+            cidx = save_index_file_sharded(&index_path, file_len, encoding, &shard_refs)?;
             index_saves += 1;
         } else {
-            validate_data_header(&mut file)?;
-            if let Some((loaded, identity)) = try_load_index_file_sharded(&index_path, file_len)? {
+            encoding = validate_data_header(&mut file)?;
+            if let Some((loaded, identity)) =
+                try_load_index_file_sharded(&index_path, file_len, encoding)?
+            {
                 index_shards = loaded;
                 cidx = identity;
                 data_synced_since_open = false;
             } else {
                 recovered_from_scan = true;
-                let min_committed_end = try_read_valid_cidx_data_len(&index_path)?;
+                let min_committed_end = committed_watermark(&index_path, encoding)?;
                 if let Some(committed) = min_committed_end
                     && committed > file_len
                 {
@@ -709,7 +797,7 @@ impl CodeSlab {
                     ))));
                 }
                 let (scanned, valid_end) =
-                    scan_and_recover_data_file_sharded(&mut file, file_len, min_committed_end)?;
+                    scan_and_recover_data_file_sharded(&mut file, file_len, encoding, min_committed_end)?;
                 if valid_end < file_len {
                     truncated_tail_bytes = file_len - valid_end;
                     file.set_len(valid_end)
@@ -723,7 +811,7 @@ impl CodeSlab {
                 index_shards = scanned;
                 let shard_refs: Vec<&HashMap<H256, CodeLoc, FastBuildHasher>> =
                     index_shards.iter().collect();
-                cidx = save_index_file_sharded(&index_path, file_len, &shard_refs)?;
+                cidx = save_index_file_sharded(&index_path, file_len, encoding, &shard_refs)?;
                 index_saves += 1;
             }
         }
@@ -738,6 +826,7 @@ impl CodeSlab {
             data_path,
             index_path,
             read_file,
+            encoding,
             read_only: false,
             writer: Mutex::new(WriteState {
                 file: DataFile::new(file),
@@ -784,20 +873,23 @@ impl CodeSlab {
 
         let mut recovered_from_scan = false;
         let mut truncated_tail_bytes = 0u64;
+        let mut encoding = Encoding::Raw;
         let index_shards = if file_len == 0 {
-            if let Some(committed) = try_read_valid_cidx_data_len(&index_path)? {
+            if let Some((_, committed)) = try_read_valid_cidx_data_len(&index_path)? {
                 return Err(DbError::Io(IoError::Injected(format!(
                     "code slab truncated to 0 bytes below committed index watermark {committed}"
                 ))));
             }
             std::array::from_fn(|_| HashMap::with_hasher(FastBuildHasher))
         } else {
-            validate_data_header(&mut file)?;
-            if let Some((loaded, _)) = try_load_index_file_sharded(&index_path, file_len)? {
+            encoding = validate_data_header(&mut file)?;
+            if let Some((loaded, _)) =
+                try_load_index_file_sharded(&index_path, file_len, encoding)?
+            {
                 loaded
             } else {
                 recovered_from_scan = true;
-                let min_committed_end = try_read_valid_cidx_data_len(&index_path)?;
+                let min_committed_end = committed_watermark(&index_path, encoding)?;
                 if let Some(committed) = min_committed_end
                     && committed > file_len
                 {
@@ -806,7 +898,7 @@ impl CodeSlab {
                     ))));
                 }
                 let (scanned, valid_end) =
-                    scan_and_recover_data_file_sharded(&mut file, file_len, min_committed_end)?;
+                    scan_and_recover_data_file_sharded(&mut file, file_len, encoding, min_committed_end)?;
                 truncated_tail_bytes = file_len.saturating_sub(valid_end);
                 scanned
             }
@@ -822,6 +914,7 @@ impl CodeSlab {
             data_path,
             index_path,
             read_file,
+            encoding,
             read_only: true,
             writer: Mutex::new(WriteState {
                 file: DataFile::new(file),
@@ -978,7 +1071,7 @@ impl CodeSlab {
         let idx = self.index[Self::shard_idx(code_hash)]
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        idx.get(&code_hash).map(|loc| loc.len)
+        idx.get(&code_hash).map(|loc| loc.code_len)
     }
 
     /// Concurrent, zero-copy bytecode lookup:
@@ -1190,8 +1283,8 @@ impl CodeSlab {
             }
         }
 
-        let len_u32 = bytecode.len() as u32;
-        let rec_bytes = encode_record(code_hash, bytecode);
+        let payload = self.encoding.encode(bytecode);
+        let rec_bytes = encode_record(code_hash, &payload);
 
         {
             let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -1208,7 +1301,8 @@ impl CodeSlab {
             self.run_step(&mut ws, |ws| ws.append(&rec_bytes))?;
             let loc = CodeLoc {
                 offset,
-                len: len_u32,
+                len: payload.len() as u32,
+                code_len: bytecode.len() as u32,
             };
             let mut idx = self.index[s_idx].write().unwrap_or_else(|e| e.into_inner());
             idx.insert(code_hash, loc);
@@ -1227,6 +1321,55 @@ impl CodeSlab {
     /// Append a batch of `(code_hash, bytecode)` pairs in one buffered write, deduplicating
     /// already-stored hashes and verifying every `keccak256`. Returns count of newly written codes.
     pub fn put_batch(&self, items: &[(H256, &[u8])]) -> Result<usize> {
+        self.put_batch_with(items, None)
+    }
+
+    /// The payloads [`Self::put_encoded`] would write for `items`, for callers that record what they
+    /// are about to write. `None` for what it would skip: empty bytecode, bytecode that is already
+    /// stored, and all but the first of equal ones. Fails if a hash or length is wrong.
+    pub fn encode_missing(&self, items: &[(H256, &[u8])]) -> Result<Vec<Option<EncodedCode>>> {
+        let mut seen: HashMap<H256, (), FastBuildHasher> = HashMap::with_hasher(FastBuildHasher);
+        let to_encode: Vec<(H256, &[u8], bool)> = items
+            .iter()
+            .map(|&(h, code)| {
+                let skip = h == EMPTY_KECCAK_HASH || self.contains(h);
+                (h, code, !skip && seen.insert(h, ()).is_none())
+            })
+            .collect();
+        map_in_parallel(&to_encode, |&(code_hash, code, is_new)| {
+            check_bytecode(code_hash, code)?;
+            Ok(is_new.then(|| EncodedCode {
+                code_hash,
+                encoding: self.encoding,
+                payload: self.encoding.encode(code).into_owned(),
+            }))
+        })
+    }
+
+    /// [`Self::put_batch`] with the payloads from [`Self::encode_missing`] for the same `items`.
+    /// What it writes for them is exactly those.
+    pub fn put_encoded(
+        &self,
+        items: &[(H256, &[u8])],
+        encoded: Vec<Option<EncodedCode>>,
+    ) -> Result<usize> {
+        let belongs = |(&(hash, _), code): (&(H256, &[u8]), &Option<EncodedCode>)| {
+            code.as_ref()
+                .is_none_or(|code| code.code_hash == hash && code.encoding == self.encoding)
+        };
+        if items.len() != encoded.len() || !items.iter().zip(&encoded).all(belongs) {
+            return Err(DbError::Io(IoError::Injected(
+                "encoded bytecode does not belong to the batch".into(),
+            )));
+        }
+        self.put_batch_with(items, Some(encoded))
+    }
+
+    fn put_batch_with(
+        &self,
+        items: &[(H256, &[u8])],
+        encoded: Option<Vec<Option<EncodedCode>>>,
+    ) -> Result<usize> {
         if self.read_only {
             return Err(DbError::Io(IoError::Os(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -1238,25 +1381,22 @@ impl CodeSlab {
             return Ok(0);
         }
         // Validate hashes outside the writer lock!
-        let mut validated: Vec<(H256, &[u8])> = Vec::with_capacity(items.len());
+        let mut encoded = match encoded {
+            Some(encoded) => encoded,
+            // Compressing is worth threads and an own buffer. Plain bytecode is copied once, below.
+            None if self.is_compressed() => self.encode_missing(items)?,
+            None => Vec::new(),
+        }
+        .into_iter();
+        let mut validated = Vec::with_capacity(items.len());
         for &(h, code) in items {
-            if code.len() > MAX_BYTECODE_LEN {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "bytecode len {} exceeds MAX_BYTECODE_LEN ({MAX_BYTECODE_LEN})",
-                    code.len()
-                ))));
-            }
-            let actual = keccak256(code);
-            if actual != h {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "bytecode hash mismatch: expected {h:?}, got {actual:?}"
-                ))));
-            }
+            let encoded = encoded.next().flatten();
+            check_bytecode(h, code)?;
             if h == EMPTY_KECCAK_HASH {
                 self.dedup_skips.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            validated.push((h, code));
+            validated.push((h, code, encoded));
         }
         if validated.is_empty() {
             return Ok(0);
@@ -1272,7 +1412,7 @@ impl CodeSlab {
             {
                 let mut seen_in_batch: HashMap<H256, (), FastBuildHasher> =
                     HashMap::with_hasher(FastBuildHasher);
-                for (h, code) in validated {
+                for (h, code, encoded) in validated {
                     let already_indexed = self.index[Self::shard_idx(h)]
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1281,12 +1421,18 @@ impl CodeSlab {
                         self.dedup_skips.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
+                    // Bytecode is never removed, so it was missing above too.
+                    let payload = match encoded {
+                        Some(encoded) => Cow::Owned(encoded.payload),
+                        None => self.encoding.encode(code),
+                    };
                     let loc = CodeLoc {
                         offset: cur_off,
-                        len: code.len() as u32,
+                        len: payload.len() as u32,
+                        code_len: code.len() as u32,
                     };
-                    append_encoded_record(&mut staging, h, code);
-                    cur_off = checked_data_end(cur_off, RECORD_HEADER_LEN + code.len())?;
+                    append_encoded_record(&mut staging, h, &payload);
+                    cur_off = checked_data_end(cur_off, RECORD_HEADER_LEN + payload.len())?;
                     new_entries.push((h, loc));
                     if self.cache_budget_bytes > 0 {
                         newly_added.push((h, loc, Bytes::copy_from_slice(code)));
@@ -1372,41 +1518,60 @@ impl CodeSlab {
             let mut cur_off = start_off;
             let mut bw = BufWriter::with_capacity(1024 * 1024, file);
             let mut rec_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
-            for item in iter {
-                let (h, code_ref) = item?;
-                let code = code_ref.as_ref();
-                if code.len() > MAX_BYTECODE_LEN {
-                    return Err(DbError::Io(IoError::Injected(format!(
-                        "bytecode len {} exceeds MAX_BYTECODE_LEN ({MAX_BYTECODE_LEN})",
-                        code.len()
-                    ))));
+            // It is asked again after a last, partial batch.
+            let mut iter = iter.into_iter().fuse();
+            let mut batch: Vec<(H256, Vec<u8>)> = Vec::new();
+            // Only compression is worth threads. Plain records are written one by one.
+            let batch_limit = if self.is_compressed() { BULK_BATCH_BYTES } else { 1 };
+            loop {
+                batch.clear();
+                let mut batch_bytes = 0;
+                while batch_bytes < batch_limit {
+                    let Some(item) = iter.next() else { break };
+                    let (h, code_ref) = item?;
+                    let code = code_ref.as_ref();
+                    if code.len() > MAX_BYTECODE_LEN {
+                        return Err(DbError::Io(IoError::Injected(format!(
+                            "bytecode len {} exceeds MAX_BYTECODE_LEN ({MAX_BYTECODE_LEN})",
+                            code.len()
+                        ))));
+                    }
+                    batch_bytes += RECORD_HEADER_LEN + code.len();
+                    batch.push((h, code.to_vec()));
                 }
-                let actual = keccak256(code);
-                if actual != h {
-                    return Err(DbError::Io(IoError::Injected(format!(
-                        "bytecode hash mismatch during bulk_load: expected {h:?}, got {actual:?}"
-                    ))));
+                if batch.is_empty() {
+                    break;
                 }
-                let s_idx = Self::shard_idx(h);
-                // Only holders of the writer lock insert, so a miss here stays a miss.
-                let already_indexed = self.index[s_idx]
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&h);
-                if h == EMPTY_KECCAK_HASH || already_indexed || staged[s_idx].contains_key(&h) {
-                    dedup_skips += 1;
-                    continue;
+                // `None` for bytecode that is empty or already stored.
+                let payloads = map_in_parallel(&batch, |(h, code)| {
+                    let actual = keccak256(code);
+                    if actual != *h {
+                        return Err(DbError::Io(IoError::Injected(format!(
+                            "bytecode hash mismatch during bulk_load: expected {h:?}, got {actual:?}"
+                        ))));
+                    }
+                    let skip = *h == EMPTY_KECCAK_HASH || self.contains(*h);
+                    Ok((!skip).then(|| self.encoding.encode(code)))
+                })?;
+                for ((h, code), payload) in batch.iter().zip(payloads) {
+                    let s_idx = Self::shard_idx(*h);
+                    // Only holders of the writer lock insert, so a miss stays a miss.
+                    let Some(payload) = payload.filter(|_| !staged[s_idx].contains_key(h)) else {
+                        dedup_skips += 1;
+                        continue;
+                    };
+                    rec_buf.clear();
+                    append_encoded_record(&mut rec_buf, *h, &payload);
+                    let next_off = checked_data_end(cur_off, rec_buf.len())?;
+                    bw.write_all(&rec_buf).map_err(os_error)?;
+                    let loc = CodeLoc {
+                        offset: cur_off,
+                        len: payload.len() as u32,
+                        code_len: code.len() as u32,
+                    };
+                    cur_off = next_off;
+                    staged[s_idx].insert(*h, loc);
                 }
-                rec_buf.clear();
-                append_encoded_record(&mut rec_buf, h, code);
-                let next_off = checked_data_end(cur_off, rec_buf.len())?;
-                bw.write_all(&rec_buf).map_err(os_error)?;
-                let loc = CodeLoc {
-                    offset: cur_off,
-                    len: code.len() as u32,
-                };
-                cur_off = next_off;
-                staged[s_idx].insert(h, loc);
             }
             bw.flush().map_err(os_error)?;
             Ok(cur_off)
@@ -1437,7 +1602,12 @@ impl CodeSlab {
         {
             let idx_guards = self.index_read_guards();
             let shard_refs: Vec<&IndexShardMap> = idx_guards.iter().map(|g| &**g).collect();
-            let saved = save_index_file_sharded(&self.index_path, ws.write_offset, &shard_refs)?;
+            let saved = save_index_file_sharded(
+                &self.index_path,
+                ws.write_offset,
+                self.encoding,
+                &shard_refs,
+            )?;
             ws.expected_cidx = Some(saved);
         }
         self.index_saves.fetch_add(1, Ordering::Relaxed);
@@ -1446,7 +1616,7 @@ impl CodeSlab {
         Ok(self.stats())
     }
 
-    fn index_read_guards(&self) -> Vec<std::sync::RwLockReadGuard<'_, IndexShardMap>> {
+    fn index_read_guards(&self) -> Vec<IndexReadGuard<'_>> {
         self.index
             .iter()
             .map(|sh| sh.read().unwrap_or_else(|e| e.into_inner()))
@@ -1493,7 +1663,12 @@ impl CodeSlab {
         ws.data_synced_since_open = true;
         let idx_guards = self.index_read_guards();
         let shard_refs: Vec<&IndexShardMap> = idx_guards.iter().map(|g| &**g).collect();
-        let saved = save_index_file_sharded(&self.index_path, ws.write_offset, &shard_refs)?;
+        let saved = save_index_file_sharded(
+                &self.index_path,
+                ws.write_offset,
+                self.encoding,
+                &shard_refs,
+            )?;
         ws.expected_cidx = Some(saved);
         self.index_saves.fetch_add(1, Ordering::Relaxed);
         ws.dirty_since_index_save = false;
@@ -1518,6 +1693,7 @@ impl CodeSlab {
             &self.index_path,
             ws.write_offset,
             entries,
+            self.encoding,
             expected,
         ))
     }
@@ -1557,67 +1733,85 @@ impl CodeSlab {
                 pos: 0,
             },
         );
-        validate_data_header(&mut br)?;
+        let encoding = validate_data_header(&mut br)?;
 
         let idx_guards = self.index_read_guards();
         let total_indexed: u64 = idx_guards.iter().map(|g| g.len() as u64).sum();
-        let mut offset = DATA_HEADER_LEN as u64;
-        let mut rec_hdr = [0u8; RECORD_HEADER_LEN];
-        let mut payload = Vec::new();
-        let mut records_verified = 0u64;
-        let mut bytes_verified = DATA_HEADER_LEN as u64;
+        let index = idx_guards.as_slice();
 
-        while offset < expected_len {
-            let remaining = expected_len - offset;
-            if remaining < RECORD_HEADER_LEN as u64 {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "code slab scrub found truncated record header at offset {offset}"
-                ))));
+        // This thread reads the file and splits it into records. Others check what is in them.
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_SCRUB_WORKERS);
+        let (sender, batches) = std::sync::mpsc::sync_channel::<ScrubBatch>(workers);
+        // Owned by the workers alone, so that sending fails instead of waiting once all of them are gone.
+        let batches = Arc::new(Mutex::new(batches));
+        let failed = AtomicBool::new(false);
+        let failed_ref = &failed;
+        let check_batches = move |batches: Arc<Mutex<std::sync::mpsc::Receiver<ScrubBatch>>>| {
+            let mut verified = 0u64;
+            loop {
+                let next = batches.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok(batch) = next else {
+                    return Ok(verified);
+                };
+                verified += batch.check(encoding, index).inspect_err(|_| {
+                    failed_ref.store(true, Ordering::Relaxed);
+                })?;
             }
-            br.read_exact(&mut rec_hdr)
-                .map_err(|e| DbError::Io(IoError::Os(e)))?;
-            let code_hash = H256(rec_hdr[0..32].try_into().unwrap());
-            let len = u32::from_le_bytes(rec_hdr[32..36].try_into().unwrap());
-            let stored_crc = u32::from_le_bytes(rec_hdr[36..40].try_into().unwrap());
-            let len_usize = len as usize;
-            if len_usize > MAX_BYTECODE_LEN || (RECORD_HEADER_LEN as u64 + len as u64) > remaining {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "code slab scrub found corrupt record length {len} at offset {offset}"
-                ))));
+        };
+        let (read, checked) = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for i in 0..workers {
+                let batches = Arc::clone(&batches);
+                let spawned = std::thread::Builder::new()
+                    .name(format!("code-scrub-{i}"))
+                    .spawn_scoped(scope, move || check_batches(batches));
+                match spawned {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => break,
+                }
             }
-            payload.resize(len_usize, 0);
-            br.read_exact(&mut payload)
-                .map_err(|e| DbError::Io(IoError::Os(e)))?;
-            let computed_crc = compute_record_crc(code_hash, len, &payload);
-            if computed_crc != stored_crc {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "code slab scrub CRC32C mismatch at offset {offset}: stored {stored_crc:#010x} != computed {computed_crc:#010x}"
-                ))));
-            }
-            let actual_hash = keccak256(&payload);
-            if actual_hash != code_hash {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "code slab scrub keccak256 mismatch at offset {offset}: header {code_hash:?} != actual {actual_hash:?}"
-                ))));
-            }
-            let Some(&loc) = idx_guards[Self::shard_idx(code_hash)].get(&code_hash) else {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "code slab scrub found unindexed record {code_hash:?} at offset {offset}"
-                ))));
+            drop(batches);
+            let read = if handles.is_empty() {
+                read_scrub_batches(&mut br, expected_len, encoding, |batch| {
+                    batch.check(encoding, index).map(Some)
+                })
+            } else {
+                read_scrub_batches(&mut br, expected_len, encoding, |batch| {
+                    let go_on = !failed.load(Ordering::Relaxed) && sender.send(batch).is_ok();
+                    Ok(go_on.then_some(0))
+                })
             };
-            if loc.len != len {
-                return Err(DbError::Io(IoError::Injected(format!(
-                    "code slab scrub index mismatch for {code_hash:?}: index=({},{}) disk=({offset},{len})",
-                    loc.offset, loc.len
-                ))));
+            drop(sender);
+            let checked: Vec<_> = handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        let panicked = "code slab scrub worker panicked".into();
+                        // Where it was is not known, so any fault that has an offset comes first.
+                        Err((u64::MAX, DbError::Io(IoError::Injected(panicked))))
+                    })
+                })
+                .collect();
+            (read, checked)
+        });
+        // Report the first fault of the file, whichever thread came to it first. Batches are taken in the
+        // order of the file, so all before a faulty one were checked as well.
+        let mut records_verified = 0u64;
+        let mut first_fault: Option<(u64, DbError)> = None;
+        for result in checked.into_iter().chain([read]) {
+            match result {
+                Ok(verified) => records_verified += verified,
+                Err(fault) => {
+                    if first_fault.as_ref().is_none_or(|first| fault.0 < first.0) {
+                        first_fault = Some(fault);
+                    }
+                }
             }
-            // Each offset is visited once, so this counts every indexed bytecode at most once.
-            if loc.offset == offset {
-                records_verified += 1;
-            }
-            let rec_bytes = RECORD_HEADER_LEN as u64 + len as u64;
-            offset += rec_bytes;
-            bytes_verified += rec_bytes;
+        }
+        if let Some((_, err)) = first_fault {
+            return Err(err);
         }
         if records_verified != total_indexed {
             return Err(DbError::Io(IoError::Injected(format!(
@@ -1626,7 +1820,7 @@ impl CodeSlab {
         }
         Ok(CodeScrubReport {
             records_verified,
-            bytes_verified,
+            bytes_verified: expected_len,
             data_file_len: expected_len,
         })
     }
@@ -1703,15 +1897,198 @@ impl CodeSlab {
                 loc.offset
             ))));
         }
-        // Zero-copy slice directly out of `buf` (eliminates 2nd allocation & full 24 KiB memcpy!).
-        Ok(Bytes::from(buf).slice(RECORD_HEADER_LEN..))
+        if self.encoding.code_len(payload) != Some(loc.code_len) {
+            return Err(undecodable(loc.offset));
+        }
+        // Bytecode stored as it is needs no copy.
+        if let Some(at) = self.encoding.plain_offset(payload) {
+            return Ok(Bytes::from(buf).slice(RECORD_HEADER_LEN + at..));
+        }
+        let code = self.encoding.decode(payload).ok_or_else(|| undecodable(loc.offset))?;
+        Ok(Bytes::from(code.into_owned()))
     }
 }
 
-fn encode_data_header() -> [u8; DATA_HEADER_LEN] {
+/// Threads that check bytecodes in [`CodeSlab::scrub_all`], beside the one that reads the file.
+const MAX_SCRUB_WORKERS: usize = 8;
+/// A batch of records is passed on once it takes this much memory, however small they are.
+const SCRUB_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+type IndexReadGuard<'a> = RwLockReadGuard<'a, IndexShardMap>;
+
+/// What a scrub found wrong, and the offset of the record.
+type ScrubFault = (u64, DbError);
+
+struct ScrubRecord {
+    offset: u64,
+    code_hash: H256,
+    len: u32,
+    stored_crc: u32,
+    /// Where the payload starts in [`ScrubBatch::payloads`].
+    at: usize,
+}
+
+/// Consecutive records as they are in the file.
+#[derive(Default)]
+struct ScrubBatch {
+    records: Vec<ScrubRecord>,
+    payloads: Vec<u8>,
+}
+
+impl ScrubBatch {
+    fn bytes(&self) -> usize {
+        self.payloads.len() + self.records.len() * size_of::<ScrubRecord>()
+    }
+
+    /// Checks every record against its checksum, its hash and the index. Returns how many of them the
+    /// index points to.
+    fn check(
+        &self,
+        encoding: Encoding,
+        index: &[IndexReadGuard<'_>],
+    ) -> std::result::Result<u64, ScrubFault> {
+        let mut verified = 0;
+        for record in &self.records {
+            verified += u64::from(
+                self.check_record(record, encoding, index)
+                    .map_err(|err| (record.offset, err))?,
+            );
+        }
+        Ok(verified)
+    }
+
+    fn check_record(
+        &self,
+        record: &ScrubRecord,
+        encoding: Encoding,
+        index: &[IndexReadGuard<'_>],
+    ) -> Result<bool> {
+        let &ScrubRecord {
+            offset,
+            code_hash,
+            len,
+            stored_crc,
+            at,
+        } = record;
+        let payload = &self.payloads[at..at + len as usize];
+        let computed_crc = compute_record_crc(code_hash, len, payload);
+        if computed_crc != stored_crc {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "code slab scrub CRC32C mismatch at offset {offset}: stored {stored_crc:#010x} != computed {computed_crc:#010x}"
+            ))));
+        }
+        let Some(code) = encoding.decode(payload) else {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "code slab scrub cannot decode the record at offset {offset}"
+            ))));
+        };
+        let actual_hash = keccak256(&code);
+        if actual_hash != code_hash {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "code slab scrub keccak256 mismatch at offset {offset}: header {code_hash:?} != actual {actual_hash:?}"
+            ))));
+        }
+        let Some(&loc) = index[CodeSlab::shard_idx(code_hash)].get(&code_hash) else {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "code slab scrub found unindexed record {code_hash:?} at offset {offset}"
+            ))));
+        };
+        if loc.len != len || loc.code_len as usize != code.len() {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "code slab scrub index mismatch for {code_hash:?}: index=({},{}) disk=({offset},{len})",
+                loc.offset, loc.len
+            ))));
+        }
+        // Each offset is visited once, so this counts every indexed bytecode at most once.
+        Ok(loc.offset == offset)
+    }
+}
+
+/// Reads the records of a data file from behind its header up to `end`, and passes them on in batches.
+/// Stops early if `pass_on` returns `None`. Returns the sum of what it returned.
+fn read_scrub_batches<R: Read>(
+    reader: &mut R,
+    end: u64,
+    encoding: Encoding,
+    mut pass_on: impl FnMut(ScrubBatch) -> std::result::Result<Option<u64>, ScrubFault>,
+) -> std::result::Result<u64, ScrubFault> {
+    let mut offset = DATA_HEADER_LEN as u64;
+    let mut rec_hdr = [0u8; RECORD_HEADER_LEN];
+    let mut batch = ScrubBatch::default();
+    let mut total = 0;
+    let mut fault = None;
+    while offset < end {
+        match read_scrub_record(reader, offset, end, encoding, &mut rec_hdr, &mut batch) {
+            Ok(len) => offset += len,
+            Err(err) => {
+                fault = Some((offset, err));
+                break;
+            }
+        }
+        if batch.bytes() >= SCRUB_BATCH_BYTES {
+            match pass_on(std::mem::take(&mut batch))? {
+                Some(verified) => total += verified,
+                None => return Ok(total),
+            }
+        }
+    }
+    // Also when the rest is unreadable: an earlier fault comes first.
+    total += pass_on(batch)?.unwrap_or(0);
+    fault.map_or(Ok(total), Err)
+}
+
+/// Appends the record at `offset` to `batch` and returns its length in the file.
+fn read_scrub_record<R: Read>(
+    reader: &mut R,
+    offset: u64,
+    end: u64,
+    encoding: Encoding,
+    rec_hdr: &mut [u8; RECORD_HEADER_LEN],
+    batch: &mut ScrubBatch,
+) -> Result<u64> {
+    let remaining = end - offset;
+    if remaining < RECORD_HEADER_LEN as u64 {
+        return Err(DbError::Io(IoError::Injected(format!(
+            "code slab scrub found truncated record header at offset {offset}"
+        ))));
+    }
+    reader
+        .read_exact(rec_hdr)
+        .map_err(|e| DbError::Io(IoError::Os(e)))?;
+    let code_hash = H256(rec_hdr[0..32].try_into().unwrap());
+    let len = u32::from_le_bytes(rec_hdr[32..36].try_into().unwrap());
+    let stored_crc = u32::from_le_bytes(rec_hdr[36..40].try_into().unwrap());
+    let rec_bytes = RECORD_HEADER_LEN as u64 + u64::from(len);
+    if len as usize > encoding.max_payload_len() || rec_bytes > remaining {
+        return Err(DbError::Io(IoError::Injected(format!(
+            "code slab scrub found corrupt record length {len} at offset {offset}"
+        ))));
+    }
+    let at = batch.payloads.len();
+    batch.payloads.resize(at + len as usize, 0);
+    reader
+        .read_exact(&mut batch.payloads[at..])
+        .map_err(|e| DbError::Io(IoError::Os(e)))?;
+    batch.records.push(ScrubRecord {
+        offset,
+        code_hash,
+        len,
+        stored_crc,
+        at,
+    });
+    Ok(rec_bytes)
+}
+
+fn undecodable(offset: u64) -> DbError {
+    DbError::Io(IoError::Injected(format!(
+        "code slab record at offset {offset} does not decode to its bytecode"
+    )))
+}
+
+fn encode_data_header(encoding: Encoding) -> [u8; DATA_HEADER_LEN] {
     let mut hdr = [0u8; DATA_HEADER_LEN];
     hdr[0..8].copy_from_slice(DATA_MAGIC);
-    hdr[8..12].copy_from_slice(&DATA_VERSION.to_le_bytes());
+    hdr[8..12].copy_from_slice(&encoding.version().to_le_bytes());
     let crc = crc32c::crc32c(&hdr[0..60]);
     hdr[60..64].copy_from_slice(&crc.to_le_bytes());
     hdr
@@ -1726,14 +2103,12 @@ enum DataHeaderError {
 
 fn validate_data_header_bytes(
     hdr: &[u8; DATA_HEADER_LEN],
-) -> std::result::Result<(), DataHeaderError> {
+) -> std::result::Result<Encoding, DataHeaderError> {
     if &hdr[0..8] != DATA_MAGIC {
         return Err(DataHeaderError::MagicMismatch);
     }
     let ver = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-    if ver != DATA_VERSION {
-        return Err(DataHeaderError::UnsupportedVersion(ver));
-    }
+    let encoding = Encoding::from_version(ver).ok_or(DataHeaderError::UnsupportedVersion(ver))?;
     let stored_crc = u32::from_le_bytes(hdr[60..64].try_into().unwrap());
     let computed_crc = crc32c::crc32c(&hdr[0..60]);
     if stored_crc != computed_crc {
@@ -1742,7 +2117,7 @@ fn validate_data_header_bytes(
             computed: computed_crc,
         });
     }
-    Ok(())
+    Ok(encoding)
 }
 
 /// Reads `file` from `pos` on, leaving alone the offset it shares with the writer's handle.
@@ -1760,7 +2135,7 @@ impl Read for FileAtReader<'_> {
 }
 
 /// Check the data header at the start of `reader`, leaving it at the first record.
-fn validate_data_header<R: Read>(reader: &mut R) -> Result<()> {
+fn validate_data_header<R: Read>(reader: &mut R) -> Result<Encoding> {
     let mut hdr = [0u8; DATA_HEADER_LEN];
     if let Err(err) = reader.read_exact(&mut hdr) {
         if err.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -1787,11 +2162,12 @@ fn validate_data_header<R: Read>(reader: &mut R) -> Result<()> {
 fn parse_record_header_bytes(
     rec_hdr: &[u8; RECORD_HEADER_LEN],
     remaining: u64,
+    encoding: Encoding,
 ) -> Option<(H256, u32, u32)> {
     let code_hash = H256(rec_hdr[0..32].try_into().unwrap());
     let len = u32::from_le_bytes(rec_hdr[32..36].try_into().unwrap());
     let stored_crc = u32::from_le_bytes(rec_hdr[36..40].try_into().unwrap());
-    if (len as usize) > MAX_BYTECODE_LEN || (RECORD_HEADER_LEN as u64 + len as u64) > remaining {
+    if (len as usize) > encoding.max_payload_len() || (RECORD_HEADER_LEN as u64 + len as u64) > remaining {
         return None;
     }
     Some((code_hash, len, stored_crc))
@@ -1802,6 +2178,7 @@ fn validate_index_header_bytes(
     hdr: &[u8; IDX_HEADER_LEN],
     idx_file_len: u64,
     expected_data_len: u64,
+    encoding: Encoding,
 ) -> Option<usize> {
     if idx_file_len < (IDX_HEADER_LEN + 4) as u64 {
         return None;
@@ -1809,7 +2186,7 @@ fn validate_index_header_bytes(
     if &hdr[0..8] != IDX_MAGIC {
         return None;
     }
-    if u32::from_le_bytes(hdr[8..12].try_into().ok()?) != IDX_VERSION {
+    if u32::from_le_bytes(hdr[8..12].try_into().ok()?) != encoding.version() {
         return None;
     }
     let data_len = u64::from_le_bytes(hdr[16..24].try_into().ok()?);
@@ -1817,8 +2194,12 @@ fn validate_index_header_bytes(
         return None;
     }
     let count_u64 = u64::from_le_bytes(hdr[24..32].try_into().ok()?);
+    // Checked before anything is allocated for the entries.
+    if count_u64 > (data_len - DATA_HEADER_LEN as u64) / RECORD_HEADER_LEN as u64 {
+        return None;
+    }
     let expected_idx_len = count_u64
-        .checked_mul(IDX_ENTRY_LEN as u64)?
+        .checked_mul(encoding.idx_entry_len() as u64)?
         .checked_add((IDX_HEADER_LEN + 4) as u64)?;
     if idx_file_len != expected_idx_len {
         return None;
@@ -1833,6 +2214,7 @@ fn validate_cidx_binding(
     index_path: &Path,
     data_len: u64,
     entries: u64,
+    encoding: Encoding,
     expected: &CidxIdentity,
 ) -> bool {
     if !std::fs::symlink_metadata(index_path).is_ok_and(|m| m.is_file()) {
@@ -1852,19 +2234,27 @@ fn validate_cidx_binding(
         .and_then(|_| file.read_exact(&mut trailer));
     read.is_ok()
         && CidxIdentity::new(u32::from_le_bytes(trailer), &meta) == *expected
-        && validate_index_header_bytes(&hdr, meta.len(), data_len)
+        && validate_index_header_bytes(&hdr, meta.len(), data_len, encoding)
             .is_some_and(|count| count as u64 == entries)
 }
 
+/// `entry` holds [`Encoding::idx_entry_len`] bytes of the file.
 #[inline]
 fn parse_index_entry_bytes(
-    entry: &[u8; IDX_ENTRY_LEN],
+    entry: &[u8; IDX_ENTRY_LEN_V2],
     expected_data_len: u64,
+    encoding: Encoding,
 ) -> Option<(H256, CodeLoc)> {
     let h = H256(entry[0..32].try_into().unwrap());
     let offset = u64::from_le_bytes(entry[32..40].try_into().ok()?);
     let len = u32::from_le_bytes(entry[40..44].try_into().ok()?);
-    if (len as usize) > MAX_BYTECODE_LEN || offset < DATA_HEADER_LEN as u64 {
+    let code_len = match encoding {
+        Encoding::Raw => len,
+        Encoding::Tagged => u32::from_le_bytes(entry[44..48].try_into().ok()?),
+    };
+    if (code_len as usize) > MAX_BYTECODE_LEN
+        || (len as usize) > encoding.max_payload_len()
+        || offset < DATA_HEADER_LEN as u64 {
         return None;
     }
     let rec_end = offset
@@ -1873,7 +2263,12 @@ fn parse_index_entry_bytes(
     if rec_end > expected_data_len {
         return None;
     }
-    Some((h, CodeLoc { offset, len }))
+    Some((h, CodeLoc { offset, len, code_len }))
+}
+
+/// Whether `payload` stores the bytecode with this hash.
+fn holds_code(encoding: Encoding, payload: &[u8], code_hash: H256) -> bool {
+    encoding.decode(payload).is_some_and(|code| keccak256(&code) == code_hash)
 }
 
 #[inline]
@@ -1881,6 +2276,49 @@ fn compute_record_crc(code_hash: H256, len: u32, payload: &[u8]) -> u32 {
     let c1 = crc32c::crc32c(code_hash.as_bytes());
     let c2 = crc32c::crc32c_append(c1, &len.to_le_bytes());
     crc32c::crc32c_append(c2, payload)
+}
+
+/// Bytecode [`CodeSlab::bulk_load`] hashes and compresses at a time.
+const BULK_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// `f` of every item in order, or the first error, on up to eight threads if there are many items.
+fn map_in_parallel<'a, T: Sync, R: Send>(
+    items: &'a [T],
+    f: impl Fn(&'a T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(8);
+    let chunks = items.chunks(items.len().div_ceil(workers).max(16));
+    if chunks.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let f = &f;
+    let parts: Vec<Vec<R>> = std::thread::scope(|scope| {
+        let running: Vec<_> = chunks
+            .map(|chunk| scope.spawn(move || chunk.iter().map(f).collect::<Result<_>>()))
+            .collect();
+        running
+            .into_iter()
+            .map(|worker| worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect::<Result<_>>()
+    })?;
+    Ok(parts.into_iter().flatten().collect())
+}
+
+/// Whether `code` can be stored under `code_hash`.
+fn check_bytecode(code_hash: H256, code: &[u8]) -> Result<()> {
+    if code.len() > MAX_BYTECODE_LEN {
+        return Err(DbError::Io(IoError::Injected(format!(
+            "bytecode len {} exceeds MAX_BYTECODE_LEN ({MAX_BYTECODE_LEN})",
+            code.len()
+        ))));
+    }
+    let actual = keccak256(code);
+    if actual != code_hash {
+        return Err(DbError::Io(IoError::Injected(format!(
+            "bytecode hash mismatch: expected {code_hash:?}, got {actual:?}"
+        ))));
+    }
+    Ok(())
 }
 
 fn encode_record(code_hash: H256, payload: &[u8]) -> Vec<u8> {
@@ -1919,7 +2357,7 @@ enum ResyncOutcome {
 }
 
 /// Verify whether a complete, CRC32C- and Keccak256-valid record starts at exact byte `pos`.
-fn verify_record_at(file: &mut File, pos: u64, file_len: u64) -> Result<bool> {
+fn verify_record_at(file: &mut File, pos: u64, file_len: u64, encoding: Encoding) -> Result<bool> {
     let avail = file_len.saturating_sub(pos);
     if avail < RECORD_HEADER_LEN as u64 {
         return Ok(false);
@@ -1940,7 +2378,7 @@ fn verify_record_at(file: &mut File, pos: u64, file_len: u64) -> Result<bool> {
     let len = u32::from_le_bytes(hdr[32..36].try_into().unwrap());
     let stored_crc = u32::from_le_bytes(hdr[36..40].try_into().unwrap());
     let len_usize = len as usize;
-    if len_usize > MAX_BYTECODE_LEN || (RECORD_HEADER_LEN as u64 + len as u64) > avail {
+    if len_usize > encoding.max_payload_len() || (RECORD_HEADER_LEN as u64 + len as u64) > avail {
         return Ok(false);
     }
     let mut payload = vec![0u8; len_usize];
@@ -1951,7 +2389,7 @@ fn verify_record_at(file: &mut File, pos: u64, file_len: u64) -> Result<bool> {
         return Err(DbError::Io(IoError::Os(err)));
     }
     Ok(compute_record_crc(code_hash, len, &payload) == stored_crc
-        && keccak256(&payload) == code_hash)
+        && holds_code(encoding, &payload, code_hash))
 }
 
 /// Determine whether an intact, CRC32C- and Keccak256-verified record exists after `corrupt_offset`.
@@ -1969,14 +2407,15 @@ fn check_subsequent_records(
     corrupt_offset: u64,
     corrupt_rec_len: Option<u32>,
     file_len: u64,
+    encoding: Encoding,
 ) -> Result<ResyncOutcome> {
     if let Some(rlen) = corrupt_rec_len
-        && (rlen as usize) <= MAX_BYTECODE_LEN
+        && (rlen as usize) <= encoding.max_payload_len()
         && let Some(direct_next) = corrupt_offset
             .checked_add(RECORD_HEADER_LEN as u64)
             .and_then(|o| o.checked_add(rlen as u64))
         && direct_next < file_len
-        && verify_record_at(file, direct_next, file_len)?
+        && verify_record_at(file, direct_next, file_len, encoding)?
     {
         return Ok(ResyncOutcome::FoundIntactRecord);
     }
@@ -2005,7 +2444,7 @@ fn check_subsequent_records(
     for pos in 0..=max_start {
         let len = u32::from_le_bytes(buf[pos + 32..pos + 36].try_into().unwrap());
         let len_usize = len as usize;
-        if len_usize > MAX_BYTECODE_LEN {
+        if len_usize > encoding.max_payload_len() {
             continue;
         }
         let rec_end = pos + RECORD_HEADER_LEN + len_usize;
@@ -2025,7 +2464,7 @@ fn check_subsequent_records(
         let payload = &buf[pos + RECORD_HEADER_LEN..rec_end];
         // Fast CRC32C pre-filter before cryptographic Keccak256 confirmation.
         if compute_record_crc(code_hash, len, payload) == stored_crc
-            && keccak256(payload) == code_hash
+            && holds_code(encoding, payload, code_hash)
         {
             return Ok(ResyncOutcome::FoundIntactRecord);
         }
@@ -2036,6 +2475,7 @@ fn check_subsequent_records(
 fn scan_and_recover_data_file_sharded(
     file: &mut File,
     file_len: u64,
+    encoding: Encoding,
     min_committed_end: Option<u64>,
 ) -> Result<(ShardedIndex, u64)> {
     // Ask for the scan to read the disk, which finds bit-rot that cached pages hide. This is a
@@ -2048,6 +2488,7 @@ fn scan_and_recover_data_file_sharded(
     let (shards, offset, corrupt_stop) = scan_records(
         BufReader::with_capacity(1024 * 1024, &mut *file),
         file_len,
+        encoding,
         min_committed_end,
     )?;
     // `scan_records` verified every record below a `.cidx` watermark. If that `.cidx` is the last
@@ -2059,7 +2500,7 @@ fn scan_and_recover_data_file_sharded(
     if let Some(corrupt_rec_len) = corrupt_stop
         && !past_watermark
     {
-        match check_subsequent_records(file, offset, corrupt_rec_len, file_len)? {
+        match check_subsequent_records(file, offset, corrupt_rec_len, file_len, encoding)? {
             ResyncOutcome::NoSubsequentRecord => {}
             ResyncOutcome::FoundIntactRecord => {
                 return Err(DbError::Io(IoError::Injected(format!(
@@ -2093,6 +2534,7 @@ fn read_record_part<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool> {
 fn scan_records<R: Read>(
     mut br: R,
     file_len: u64,
+    encoding: Encoding,
     min_committed_end: Option<u64>,
 ) -> Result<(ShardedIndex, u64, Option<Option<u32>>)> {
     let mut shards: [HashMap<H256, CodeLoc, FastBuildHasher>; CACHE_SHARDS] =
@@ -2124,7 +2566,7 @@ fn scan_records<R: Read>(
             }
             break;
         }
-        let Some((code_hash, len, stored_crc)) = parse_record_header_bytes(&rec_hdr, remaining)
+        let Some((code_hash, len, stored_crc)) = parse_record_header_bytes(&rec_hdr, remaining, encoding)
         else {
             if let Some(committed) = min_committed_end
                 && offset < committed
@@ -2148,8 +2590,11 @@ fn scan_records<R: Read>(
             }
             break;
         }
-        let computed_crc = compute_record_crc(code_hash, len, &payload);
-        if computed_crc != stored_crc || keccak256(&payload) != code_hash {
+        let code_len = encoding.code_len(&payload).filter(|_| {
+            compute_record_crc(code_hash, len, &payload) == stored_crc
+                && holds_code(encoding, &payload, code_hash)
+        });
+        let Some(code_len) = code_len else {
             if let Some(committed) = min_committed_end
                 && offset < committed
             {
@@ -2159,10 +2604,10 @@ fn scan_records<R: Read>(
             }
             corrupt_stop = Some(Some(len));
             break;
-        }
+        };
         shards[CodeSlab::shard_idx(code_hash)]
             .entry(code_hash)
-            .or_insert(CodeLoc { offset, len });
+            .or_insert(CodeLoc { offset, len, code_len });
         offset += RECORD_HEADER_LEN as u64 + len as u64;
     }
     Ok((shards, offset, corrupt_stop))
@@ -2196,6 +2641,7 @@ fn sync_opened_data(file: &File, data_path: &Path) -> Result<()> {
 fn save_index_file_sharded(
     index_path: &Path,
     data_file_len: u64,
+    encoding: Encoding,
     shards: &[&HashMap<H256, CodeLoc, FastBuildHasher>],
 ) -> Result<CidxIdentity> {
     // No slab puts a directory here, so it is left alone and reported, as on open.
@@ -2216,7 +2662,7 @@ fn save_index_file_sharded(
     let total_entries: u64 = shards.iter().map(|s| s.len() as u64).sum();
     let mut hdr = [0u8; IDX_HEADER_LEN];
     hdr[0..8].copy_from_slice(IDX_MAGIC);
-    hdr[8..12].copy_from_slice(&IDX_VERSION.to_le_bytes());
+    hdr[8..12].copy_from_slice(&encoding.version().to_le_bytes());
     hdr[16..24].copy_from_slice(&data_file_len.to_le_bytes());
     hdr[24..32].copy_from_slice(&total_entries.to_le_bytes());
 
@@ -2225,12 +2671,11 @@ fn save_index_file_sharded(
         let mut bw = BufWriter::with_capacity(512 * 1024, &tmp_file);
         bw.write_all(&hdr)
             .map_err(|e| DbError::Io(IoError::Os(e)))?;
-        let mut entry = [0u8; IDX_ENTRY_LEN];
+        let mut entry = Vec::with_capacity(IDX_ENTRY_LEN_V2);
         for shard in shards {
             for (h, loc) in *shard {
-                entry[0..32].copy_from_slice(h.as_bytes());
-                entry[32..40].copy_from_slice(&loc.offset.to_le_bytes());
-                entry[40..44].copy_from_slice(&loc.len.to_le_bytes());
+                entry.clear();
+                encoding.push_index_entry(&mut entry, *h, loc.offset, loc.len, loc.code_len);
                 crc = crc32c::crc32c_append(crc, &entry);
                 bw.write_all(&entry)
                     .map_err(|e| DbError::Io(IoError::Os(e)))?;
@@ -2272,7 +2717,7 @@ fn read_exact_or_eof(br: &mut BufReader<File>, buf: &mut [u8]) -> Result<bool> {
 /// Missing, truncated, or structurally/CRC-invalid `.cidx` files return `Ok(None)`; real OS I/O
 /// errors (e.g., `EIO`, `EACCES`) are propagated as `Err` so media failures can never silently
 /// disable watermark protection.
-fn try_read_valid_cidx_data_len(index_path: &Path) -> Result<Option<u64>> {
+fn try_read_valid_cidx_data_len(index_path: &Path) -> Result<Option<(Encoding, u64)>> {
     let file = match File::open(index_path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -2294,16 +2739,18 @@ fn try_read_valid_cidx_data_len(index_path: &Path) -> Result<Option<u64>> {
     if &hdr[0..8] != IDX_MAGIC {
         return Ok(None);
     }
-    if u32::from_le_bytes(hdr[8..12].try_into().unwrap()) != IDX_VERSION {
+    let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    let Some(encoding) = Encoding::from_version(version) else {
         return Ok(None);
-    }
+    };
+    let entry_len = encoding.idx_entry_len();
     let data_len = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
     if data_len < DATA_HEADER_LEN as u64 {
         return Ok(None);
     }
     let count_u64 = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
     let Some(expected_idx_len) = count_u64
-        .checked_mul(IDX_ENTRY_LEN as u64)
+        .checked_mul(entry_len as u64)
         .and_then(|n| n.checked_add((IDX_HEADER_LEN + 4) as u64))
     else {
         return Ok(None);
@@ -2316,12 +2763,12 @@ fn try_read_valid_cidx_data_len(index_path: &Path) -> Result<Option<u64>> {
     };
 
     let mut crc = crc32c::crc32c(&hdr);
-    let mut entry = [0u8; IDX_ENTRY_LEN];
+    let mut entry = [0u8; IDX_ENTRY_LEN_V2];
     for _ in 0..count {
-        if !read_exact_or_eof(&mut br, &mut entry)? {
+        if !read_exact_or_eof(&mut br, &mut entry[..entry_len])? {
             return Ok(None);
         }
-        crc = crc32c::crc32c_append(crc, &entry);
+        crc = crc32c::crc32c_append(crc, &entry[..entry_len]);
     }
     let mut footer = [0u8; 4];
     if !read_exact_or_eof(&mut br, &mut footer)? {
@@ -2330,12 +2777,27 @@ fn try_read_valid_cidx_data_len(index_path: &Path) -> Result<Option<u64>> {
     if u32::from_le_bytes(footer) != crc {
         return Ok(None);
     }
-    Ok(Some(data_len))
+    Ok(Some((encoding, data_len)))
+}
+
+/// The length a valid `.cidx` of a data file with this `encoding` covers. Recovery cuts off damage
+/// past it, so one that cannot belong to the file is an error and not a watermark.
+fn committed_watermark(index_path: &Path, encoding: Encoding) -> Result<Option<u64>> {
+    match try_read_valid_cidx_data_len(index_path)? {
+        Some((found, _)) if found != encoding => Err(DbError::Io(IoError::Injected(format!(
+            "code slab index {} has version {}, its data file has version {}",
+            index_path.display(),
+            found.version(),
+            encoding.version()
+        )))),
+        found => Ok(found.map(|(_, committed)| committed)),
+    }
 }
 
 fn try_load_index_file_sharded(
     index_path: &Path,
     expected_data_len: u64,
+    encoding: Encoding,
 ) -> Result<Option<(ShardedIndex, CidxIdentity)>> {
     let file = match File::open(index_path) {
         Ok(f) => f,
@@ -2355,21 +2817,24 @@ fn try_load_index_file_sharded(
     if !read_exact_or_eof(&mut br, &mut hdr)? {
         return Ok(None);
     }
-    let Some(count) = validate_index_header_bytes(&hdr, idx_file_len, expected_data_len) else {
+    let Some(count) = validate_index_header_bytes(&hdr, idx_file_len, expected_data_len, encoding)
+    else {
         return Ok(None);
     };
 
     let mut crc = crc32c::crc32c(&hdr);
+    let entry_len = encoding.idx_entry_len();
     let per_shard_cap = count.div_ceil(CACHE_SHARDS);
     let mut shards: [HashMap<H256, CodeLoc, FastBuildHasher>; CACHE_SHARDS] =
         std::array::from_fn(|_| HashMap::with_capacity_and_hasher(per_shard_cap, FastBuildHasher));
-    let mut entry = [0u8; IDX_ENTRY_LEN];
+    let mut entry = [0u8; IDX_ENTRY_LEN_V2];
     for _ in 0..count {
-        if !read_exact_or_eof(&mut br, &mut entry)? {
+        if !read_exact_or_eof(&mut br, &mut entry[..entry_len])? {
             return Ok(None);
         }
-        crc = crc32c::crc32c_append(crc, &entry);
-        let Some((h, loc)) = parse_index_entry_bytes(&entry, expected_data_len) else {
+        crc = crc32c::crc32c_append(crc, &entry[..entry_len]);
+        let Some((h, loc)) = parse_index_entry_bytes(&entry, expected_data_len, encoding)
+        else {
             return Ok(None);
         };
         shards[CodeSlab::shard_idx(h)].insert(h, loc);
@@ -2420,6 +2885,10 @@ mod code_slab_len_tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
+
+    fn any_encoding() -> Encoding {
+        if kani::any() { Encoding::Raw } else { Encoding::Tagged }
+    }
 
     // Building and dropping error values is slow to encode and not under proof.
     fn plain_os_error(e: std::io::Error) -> DbError {
@@ -2548,8 +3017,9 @@ mod kani_proofs {
     #[kani::stub(crc32c::crc32c, crate::page::crc32c_sw)]
     #[kani::stub(crc32c::crc32c_append, crate::page::crc32c_append_sw)]
     fn kani_code_slab_data_header_roundtrip_and_bitflip() {
-        let valid = encode_data_header();
-        assert!(validate_data_header_bytes(&valid).is_ok());
+        let encoding = any_encoding();
+        let valid = encode_data_header(encoding);
+        assert!(validate_data_header_bytes(&valid).is_ok_and(|got| got == encoding));
 
         // Single-bit corruption anywhere in the 64-byte header must be rejected fail-closed.
         let byte_idx: usize = kani::any();
@@ -2571,13 +3041,18 @@ mod kani_proofs {
 
     /// Proves `.code` 40-byte record header parsing never overflows length/remaining arithmetic
     /// and rejects oversized or truncated records fail-closed for all symbolic inputs.
+    /// The length bound is that of the encoding: raw records get no room for a tag.
     #[kani::proof]
     fn kani_code_slab_record_header_bounds() {
         let rec_hdr: [u8; RECORD_HEADER_LEN] = kani::any();
         let remaining: u64 = kani::any();
+        let encoding = any_encoding();
 
-        if let Some((_hash, len, _crc)) = parse_record_header_bytes(&rec_hdr, remaining) {
-            assert!((len as usize) <= MAX_BYTECODE_LEN);
+        if let Some((_hash, len, _crc)) = parse_record_header_bytes(&rec_hdr, remaining, encoding) {
+            assert!((len as usize) <= encoding.max_payload_len());
+            if encoding == Encoding::Raw {
+                assert!((len as usize) <= MAX_BYTECODE_LEN);
+            }
             assert!(
                 (RECORD_HEADER_LEN as u128) + (len as u128) <= (remaining as u128),
                 "accepted record must fit within remaining file bytes without overflow"
@@ -2592,18 +3067,25 @@ mod kani_proofs {
         let hdr: [u8; IDX_HEADER_LEN] = kani::any();
         let idx_file_len: u64 = kani::any();
         let expected_data_len: u64 = kani::any();
+        let encoding = any_encoding();
 
-        if let Some(count) = validate_index_header_bytes(&hdr, idx_file_len, expected_data_len) {
+        if let Some(count) =
+            validate_index_header_bytes(&hdr, idx_file_len, expected_data_len, encoding)
+        {
             assert!(expected_data_len >= DATA_HEADER_LEN as u64);
-            let exact_len = (count as u128) * (IDX_ENTRY_LEN as u128)
+            let exact_len = (count as u128) * (encoding.idx_entry_len() as u128)
                 + ((IDX_HEADER_LEN + 4) as u128);
             assert_eq!(exact_len, idx_file_len as u128);
         }
 
-        let entry: [u8; IDX_ENTRY_LEN] = kani::any();
-        if let Some((_hash, loc)) = parse_index_entry_bytes(&entry, expected_data_len) {
+        let entry: [u8; IDX_ENTRY_LEN_V2] = kani::any();
+        if let Some((_hash, loc)) = parse_index_entry_bytes(&entry, expected_data_len, encoding) {
             assert!(loc.offset >= DATA_HEADER_LEN as u64);
-            assert!((loc.len as usize) <= MAX_BYTECODE_LEN);
+            assert!((loc.len as usize) <= encoding.max_payload_len());
+            if encoding == Encoding::Raw {
+                assert!((loc.len as usize) <= MAX_BYTECODE_LEN);
+            }
+            assert!((loc.code_len as usize) <= MAX_BYTECODE_LEN);
             let rec_end =
                 (loc.offset as u128) + (RECORD_HEADER_LEN as u128) + (loc.len as u128);
             assert!(rec_end <= expected_data_len as u128);
@@ -2652,17 +3134,44 @@ mod tests {
         // Cut inside the header and inside the payload of the third record.
         for cut in [0, 20, RECORD_HEADER_LEN + 10] {
             let torn = whole.as_slice().chain(&third[..cut]);
-            let (shards, end, corrupt_stop) = scan_records(torn, file_len, None).unwrap();
+            let (shards, end, corrupt_stop) = scan_records(torn, file_len, Encoding::Raw, None).unwrap();
             assert_eq!(end, valid_end, "cut {cut}");
             assert_eq!(corrupt_stop, None, "cut {cut}");
             assert_eq!(shards.iter().map(HashMap::len).sum::<usize>(), 2);
 
             let failing = whole.as_slice().chain(&third[..cut]).chain(FailingDevice);
-            match scan_records(failing, file_len, None) {
+            match scan_records(failing, file_len, Encoding::Raw, None) {
                 Err(DbError::Io(IoError::Os(e))) => {
                     assert_eq!(e.kind(), std::io::ErrorKind::Other, "cut {cut}")
                 }
                 other => panic!("cut {cut}: expected the read error, got {other:?}"),
+            }
+        }
+    }
+
+    /// Every reader of record lengths refuses one byte more than the encoding can store.
+    #[test]
+    fn record_lengths_are_bounded_by_the_encoding() {
+        for (encoding, max) in [(Encoding::Raw, 16 << 20), (Encoding::Tagged, (16 << 20) + 4)] {
+            for (len, fits) in [(max, true), (max + 1, false)] {
+                let case = format!("{encoding:?} {len}");
+                let mut hdr = [0u8; RECORD_HEADER_LEN];
+                hdr[32..36].copy_from_slice(&u32::to_le_bytes(len));
+                let parsed = parse_record_header_bytes(&hdr, u64::MAX, encoding);
+                assert_eq!(parsed.is_some(), fits, "{case}");
+
+                let mut entry = [0u8; IDX_ENTRY_LEN_V2];
+                entry[32..40].copy_from_slice(&(DATA_HEADER_LEN as u64).to_le_bytes());
+                entry[40..44].copy_from_slice(&u32::to_le_bytes(len));
+                entry[44..48].copy_from_slice(&1u32.to_le_bytes());
+                let parsed = parse_index_entry_bytes(&entry, u64::MAX, encoding);
+                assert_eq!(parsed.is_some(), fits, "{case}");
+
+                let file = hdr.as_slice().chain(std::io::repeat(0));
+                let mut batch = ScrubBatch::default();
+                let mut rec_hdr = [0u8; RECORD_HEADER_LEN];
+                let read = read_scrub_record(&mut { file }, 0, u64::MAX, encoding, &mut rec_hdr, &mut batch);
+                assert_eq!(read.is_ok(), fits, "{case}");
             }
         }
     }
@@ -3193,5 +3702,72 @@ mod tests {
         slab.sync_and_save_index().unwrap();
         assert!(slab.writer.lock().unwrap().data_synced_since_open);
         assert_eq!(slab.index_saves(), 0);
+    }
+}
+
+#[cfg(test)]
+mod scrub_batch_tests {
+    use super::*;
+
+    fn record(code: &[u8]) -> Vec<u8> {
+        let hash = keccak256(code);
+        let len = code.len() as u32;
+        let crc = compute_record_crc(hash, len, code);
+        [&hash.0[..], &len.to_le_bytes(), &crc.to_le_bytes(), code].concat()
+    }
+
+    /// A damaged file can claim any number of empty records. They SHALL NOT pile up in memory.
+    #[test]
+    fn empty_records_do_not_pile_up() {
+        const RECORDS: u64 = 1_000_000;
+        let end = DATA_HEADER_LEN as u64 + RECORDS * RECORD_HEADER_LEN as u64;
+        let mut seen = 0;
+        read_scrub_batches(&mut std::io::repeat(0), end, Encoding::Raw, |batch| {
+            assert!(batch.bytes() < SCRUB_BATCH_BYTES + 1024, "{}", batch.bytes());
+            seen += batch.records.len() as u64;
+            Ok(Some(0))
+        })
+        .unwrap();
+        assert_eq!(seen, RECORDS);
+
+        // And the first of them fails the check, without the rest being read.
+        let mut batches = 0;
+        let fault = read_scrub_batches(&mut std::io::repeat(0), end, Encoding::Raw, |batch| {
+            batches += 1;
+            batch.check(Encoding::from_version(1).unwrap(), &[]).map(Some)
+        });
+        assert_eq!((fault.unwrap_err().0, batches), (DATA_HEADER_LEN as u64, 1));
+    }
+
+    /// A record that cannot be read SHALL NOT hide a fault before it, and is reported if there is none.
+    #[test]
+    fn an_unreadable_record_comes_after_the_faults_before_it() {
+        let good = record(&[0x60, 0x80]);
+        let mut bad = record(&[0x60, 0x40]);
+        *bad.last_mut().unwrap() ^= 1;
+        let start = DATA_HEADER_LEN as u64;
+        let second = start + good.len() as u64;
+        for (file, end_of_file, first) in [
+            ([&good[..], &bad, &good].concat(), 7, second),
+            ([&good[..], &good, &good].concat(), 7, start + 2 * good.len() as u64),
+        ] {
+            let end = start + file.len() as u64;
+            let cut = &file[..file.len() - end_of_file];
+            // The file is shorter than its records say, so the last one cannot be read.
+            let mut seen = Vec::new();
+            let fault = read_scrub_batches(&mut &cut[..], end, Encoding::Raw, |batch| {
+                for record in &batch.records {
+                    let payload = &batch.payloads[record.at..][..record.len as usize];
+                    seen.push(record.offset);
+                    if compute_record_crc(record.code_hash, record.len, payload) != record.stored_crc {
+                        return Err((record.offset, undecodable(record.offset)));
+                    }
+                }
+                Ok(Some(0))
+            })
+            .unwrap_err();
+            assert_eq!(fault.0, first);
+            assert_eq!(seen, [start, second]);
+        }
     }
 }

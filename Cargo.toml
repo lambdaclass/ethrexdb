@@ -22,6 +22,7 @@ spawned-concurrency = { version = "0.9", default-features = false, features = ["
 thiserror = "2"
 tiny-keccak = { version = "2", features = ["keccak"] }
 uuid = { version = "1", features = ["v4"] }
+zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7"

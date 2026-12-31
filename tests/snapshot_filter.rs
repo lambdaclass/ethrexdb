@@ -194,3 +194,63 @@ fn snapshot_filter_cancellation_failure_and_concurrent_clear_never_publish() {
     }
     assert!(build().unwrap().is_ribbon);
 }
+
+/// A copy of a database has executed nothing, but can cover the contracts of the original's filter.
+#[test]
+fn a_filter_can_be_built_for_named_contracts() {
+    use ethrexdb::bulk::BulkError;
+    use ethrexdb::codec::AccountState;
+    use ethrexdb::key::{AccountHash, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, SlotHash, U256, keccak256};
+    use ethrexdb::{BulkConfig, Config, EthrexStateStore};
+
+    let account = |i: u64| AccountHash(keccak256(&i.to_be_bytes()));
+    let slot = |i: u64, s: u64| SlotHash(keccak256(&[i.to_be_bytes(), s.to_be_bytes()].concat()));
+    // Two big contracts, of which the smallest filter holds one, and fifty small ones.
+    let slots = |i: u64| match i {
+        0 => 4_000,
+        1 => 3_800,
+        _ => 30,
+    };
+    let mut rows: Vec<_> = (0..52u64)
+        .map(|i| {
+            let mut storage: Vec<_> = (0..slots(i)).map(|s| (slot(i, s), U256::from_u64(s + 1))).collect();
+            storage.sort_by_key(|(slot, _)| *slot);
+            let state = AccountState {
+                nonce: 1,
+                balance: U256::from_u64(i),
+                storage_root: EMPTY_TRIE_HASH,
+                code_hash: EMPTY_KECCAK_HASH,
+            };
+            (account(i), state, storage)
+        })
+        .collect();
+    rows.sort_by_key(|(account, ..)| *account);
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ..) = EthrexStateStore::bulk_load_v6_streaming_path(
+        &dir.path().join("state.dat"),
+        Config::default().cache_bytes(8 << 20).auto_checkpoint(false).async_checkpoint(false),
+        1,
+        keccak256(b"block"),
+        BulkConfig::default(),
+        rows.into_iter().map(Ok::<_, BulkError>),
+    )
+    .unwrap();
+    let db = store.database();
+
+    assert!(db.storage_filter_contracts().is_none());
+    db.build_storage_filter_l3_hot(8 * 1024, 7).unwrap();
+    let largest = db.storage_filter_contracts().unwrap();
+    assert!(largest.contains(&account(0)));
+    let wanted: Vec<_> = (2..52).map(account).collect();
+    let stats = db.build_storage_filter_l3_hot_for(8 * 1024, 7, &wanted).unwrap();
+    let covered = db.storage_filter_contracts().unwrap();
+    assert_eq!(covered.len(), stats.covered_contracts);
+    assert!(wanted.iter().all(|contract| covered.contains(contract)));
+    let snapshot = db.begin_read(ethrexdb::At::Head).unwrap();
+    for i in 0..52 {
+        assert_eq!(snapshot.storage(account(i), slot(i, 3)).unwrap(), Some(U256::from_u64(4)));
+        assert_eq!(snapshot.storage(account(i), slot(i, 9_999)).unwrap(), None);
+    }
+    drop(snapshot);
+    store.shutdown().unwrap();
+}

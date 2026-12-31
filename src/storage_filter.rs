@@ -1142,6 +1142,12 @@ impl StorageSlotFilter {
         }
     }
 
+    /// `None` if the filter covers all storage.
+    pub fn covered_contracts(&self) -> Option<Vec<AccountHash>> {
+        let owners = self.covered_owners.as_ref()?;
+        Some(owners.iter().copied().collect())
+    }
+
     pub fn stats(&self) -> StorageFilterStats {
         let (num_blocks, is_ribbon, fingerprint_bits, ribbon_rows, ribbon_shards) =
             match &self.backend {

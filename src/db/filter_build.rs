@@ -136,7 +136,7 @@ impl Database {
                 .spawn_scoped(scope, || {
                     crate::io::uring::lower_background_thread_priority_and_yield_core0();
                     crate::io::posix::use_inline_reads_for_background_worker();
-                    self.build_hot_ribbon(&disk, max_budget_bytes, fingerprint_bits, control)
+                    self.build_hot_ribbon(&disk, max_budget_bytes, fingerprint_bits, &[], control)
                 })
                 .map_err(IoError::Os)?;
             worker

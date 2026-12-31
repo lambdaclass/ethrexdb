@@ -1883,7 +1883,41 @@ pub mod drift_guard_core {
             "fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>",
             &["self.file.read_at(buf, self.pos)?", "self.pos += n as u64"],
         )?;
-        for marker in ["pub fn put(", "pub fn put_batch("] {
+        // These do nothing but call the function that is checked below. Whatever else they did, such
+        // as a sync whose failure nobody records, would be outside of every check.
+        for (wrapper, call) in [
+            ("pub fn put_batch(", "self.put_batch_with(items, None)"),
+            (
+                "pub fn open_or_create(",
+                "Self::open_or_create_with(path, cache_bytes, Encoding::Raw)",
+            ),
+            (
+                "pub fn open_or_create_compressed(",
+                "Self::open_or_create_with(path, cache_bytes, Encoding::Tagged)",
+            ),
+        ] {
+            if body(wrapper)? != compact_rust_tokens(&format!("{{ {call} }}")) {
+                return Err(format!("CodeSlab::{wrapper} must only call `{call}`"));
+            }
+        }
+        // This one checks its arguments first. All of it is compared: naming the calls it must not
+        // make would miss some way to write them.
+        let put_encoded = r#"{
+        let belongs = |(&(hash, _), code): (&(H256, &[u8]), &Option<EncodedCode>)| {
+            code.as_ref()
+                .is_none_or(|code| code.code_hash == hash && code.encoding == self.encoding)
+        };
+        if items.len() != encoded.len() || !items.iter().zip(&encoded).all(belongs) {
+            return Err(DbError::Io(IoError::Injected(
+                "encoded bytecode does not belong to the batch".into(),
+            )));
+        }
+        self.put_batch_with(items, Some(encoded))
+    }"#;
+        if body("pub fn put_encoded(")? != compact_rust_tokens(&sanitize_rust_code(put_encoded)) {
+            return Err("CodeSlab::put_encoded changed: check it, then update its copy here".into());
+        }
+        for marker in ["pub fn put(", "fn put_batch_with("] {
             check(
                 marker,
                 &[
@@ -1895,7 +1929,7 @@ pub mod drift_guard_core {
                 ],
             )
             .or_else(|e| {
-                // `put_batch` takes the writer lock before it looks anything up.
+                // `put_batch_with` takes the writer lock before it looks anything up.
                 check(
                     marker,
                     &[
@@ -1920,7 +1954,9 @@ pub mod drift_guard_core {
                 "ws.dirty_since_index_save = true",
                 "self.run_step(&mut ws, WriteState::trim_to_write_offset)?",
                 "BulkLoadRollback {",
-                "for item in iter",
+                "let Some(item) = iter.next()",
+                "if actual != *h",
+                "bw.write_all(&rec_buf)",
                 "bw.flush()",
                 "self.run_step(rollback.ws, WriteState::sync_data).map_err(os_error)?",
                 "rollback.ws.write_offset = cur_off",
@@ -1949,7 +1985,7 @@ pub mod drift_guard_core {
         )?;
 
         // The record of a failure, from the sync that failed to the open it refuses.
-        let open = body("pub fn open_or_create(")?;
+        let open = body("fn open_or_create_with(")?;
         check_sequence(
             &open,
             &[

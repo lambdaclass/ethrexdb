@@ -4,7 +4,7 @@ The Rust checks live in the standalone soundness crate. Only the optional `sound
 
 ## Reproduce
 
-Run from the repository root. The replay uses Java 21 and the same TLC v1.8.0 jar as CI. Set `JAVA_BIN` and `TLA2TOOLS_JAR` if the tools are outside the default locations. The separate proof job uses Lean 4.32.1 with no packages. Set `LEAN_BIN` to point at that binary if needed.
+Run from the repository root. The replay uses Java 21 and the same TLC v1.7.4 jar as CI. Set `JAVA_BIN` and `TLA2TOOLS_JAR` if the tools are outside the default locations. The separate proof job uses Lean 4.32.1 with no packages. Set `LEAN_BIN` to point at that binary if needed.
 
 ```sh
 cargo test --release --locked --manifest-path soundness/Cargo.toml \

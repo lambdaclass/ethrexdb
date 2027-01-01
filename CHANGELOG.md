@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `ReadSnapshot::visit_accounts_in_range` and `visit_storage_in_range` give the live accounts, or the slots of one account, from one hash to another in order, until the caller has enough. A node that serves snap sync answers range requests with them. They read one page at a time as the caller gets to it, and refuse a page with rows that belong in another one. Format v1 is refused.
 - `CodeSlab::open_or_create_compressed` and `EthrexStateStore::attach_code_slab_compressed` create an `ethrexdb.code` that stores bytecode as LZ4 blocks with a built-in dictionary. Mainnet's 18.4 GB take about 8 GB, and a contract decompresses in 2 µs on average. This is opt-in: `open_or_create` and `attach_code_slab` create the same files as before. Every function opens both kinds, and a file keeps its kind. A compressed file has data version 3, which builds from before this change refuse with "unsupported code slab version 3". Version 2, with zstd frames, was in no release and is refused too: decompressing took more than twice as long. The state file format is unchanged.
 - `CodeSlab::encode_missing` and `put_encoded` let a caller that records what it is about to write encode bytecode once.
 - `Database::build_storage_filter_l3_hot_for` and `storage_filter_contracts` give a copied database an empty-slot filter for the contracts that the original had found to matter.

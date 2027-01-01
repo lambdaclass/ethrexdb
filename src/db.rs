@@ -12,6 +12,7 @@ mod proofs;
 pub use proofs::PreparedProofsV2;
 #[cfg(feature = "storage-read-trace")]
 pub(crate) mod read_trace;
+mod range_reads;
 mod sim_arena;
 use filter_build::{FilterBuild, FilterDelta};
 #[cfg(feature = "soundness-test-hooks")]

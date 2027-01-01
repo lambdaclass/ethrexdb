@@ -194,3 +194,67 @@ fn snapshot_filter_cancellation_failure_and_concurrent_clear_never_publish() {
     }
     assert!(build().unwrap().is_ribbon);
 }
+
+#[test]
+fn writes_to_known_slots_do_not_wear_the_filter_and_new_slots_stay_visible() {
+    let (db, _) = setup();
+    let write = |n: u64, slots: &[u64]| {
+        let hash = keccak256(&n.to_be_bytes());
+        let mut rows: Vec<_> = slots
+            .iter()
+            .map(|&s| (slot(s), Some(U256::from_u64(n))))
+            .collect();
+        rows.sort_unstable_by_key(|(s, _)| *s);
+        db.commit_flat_v2(FlatBlockUpdate {
+            parent: db.head_block(),
+            block_number: n,
+            block_hash: hash,
+            accounts: vec![],
+            storage: vec![(account(), rows)],
+            wiped_storages: vec![],
+        })
+        .unwrap();
+        db.checkpoint_through(hash).unwrap();
+    };
+    let old: Vec<u64> = (1_000..3_000).collect();
+    write(2, &old);
+    assert_eq!(db.storage_filter_wear(), None);
+    db.build_storage_filter_l3_hot_from_snapshot(1 << 20, 7, 1, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(db.storage_filter_wear(), Some(0.0));
+
+    // Slots of the build: nothing to record.
+    write(3, &old);
+    assert_eq!(db.storage_filter_stats().unwrap().live_inserts, 0);
+    assert_eq!(db.storage_filter_wear(), Some(0.0));
+
+    // New slots: the wear grows, and every one of them is read back, before and after a reload.
+    let new: Vec<u64> = (10_000..14_000).collect();
+    write(4, &new);
+    let live = db.storage_filter_stats().unwrap().live_inserts;
+    assert!((3_800..=4_000).contains(&live), "{live}");
+    let wear = db.storage_filter_wear().unwrap();
+    assert!(wear > 0.5 && wear <= 1.0, "{wear}");
+    // Again the same slots: known by now only to the delta, whose bits they set again.
+    write(5, &new);
+    assert_eq!(db.storage_filter_wear(), Some(wear));
+
+    let check = |db: &Database| {
+        let snap = db.begin_read(At::Head).unwrap();
+        for (slots, value) in [(&old, 3), (&new, 5)] {
+            for &s in slots {
+                let got = snap.storage(account(), slot(s)).unwrap();
+                assert_eq!(got, Some(U256::from_u64(value)), "slot {s}");
+            }
+        }
+        assert_eq!(snap.storage(account(), slot(99_999)).unwrap(), None);
+    };
+    check(&db);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.sflt");
+    assert!(db.save_storage_filter(&path).unwrap());
+    db.clear_storage_filter();
+    assert!(db.load_storage_filter(&path).unwrap().is_some());
+    assert_eq!(db.storage_filter_wear(), Some(wear));
+    check(&db);
+}

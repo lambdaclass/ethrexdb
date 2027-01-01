@@ -7539,6 +7539,13 @@ impl Database {
         self.inner.storage_filter.store(Arc::new(None));
     }
 
+    /// [`StorageSlotFilter::wear`] of the active filter (`None` without one).
+    pub fn storage_filter_wear(&self) -> Option<f64> {
+        (**self.inner.storage_filter.load())
+            .as_ref()
+            .map(|f| f.wear())
+    }
+
     /// Telemetry snapshot for the active `StorageSlotFilter` (`None` if disabled).
     pub fn storage_filter_stats(&self) -> Option<StorageFilterStats> {
         (**self.inner.storage_filter.load())

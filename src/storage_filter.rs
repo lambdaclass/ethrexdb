@@ -861,13 +861,13 @@ impl StorageSlotFilter {
         }
     }
 
-    /// Recommended compact live-delta size for a Ribbon filter (`4 KiB` .. `512 KiB`, keeping
-    /// live checkpoint updates lock-free with negligible RAM overhead).
+    /// Recommended live-delta size for a Ribbon filter (`4 KiB` .. `2 MiB`): about 1/45th of the
+    /// covered slots at 10 bits per slot. The delta takes every new slot until the next build, so
+    /// its size decides how long the filter stays useful (see [`Self::wear`]).
     #[inline]
     pub fn recommended_ribbon_delta_bytes(covered_slots: u64) -> usize {
-        // ~1/500th of covered slots at 10 bpk, clamped to [4 KiB, 512 KiB].
-        let est = ((covered_slots / 500).saturating_mul(10) / 8) as usize;
-        let clamped = est.clamp(4 * 1024, 512 * 1024);
+        let est = (covered_slots / 36) as usize;
+        let clamped = est.clamp(4 * 1024, 2 * 1024 * 1024);
         clamped.div_ceil(BYTES_PER_BLOCK) * BYTES_PER_BLOCK
     }
 
@@ -1008,10 +1008,13 @@ impl StorageSlotFilter {
                 Self::bloom_set(words, *num_blocks, acct, slot, self.hash_seed);
             }
             FilterBackend::Ribbon {
+                base,
                 delta_num_blocks,
                 delta_words,
-                ..
             } => {
+                if base.may_contain(acct, slot) {
+                    return false;
+                }
                 Self::bloom_set(delta_words, *delta_num_blocks, acct, slot, self.hash_seed);
                 self.live_inserts.fetch_add(1, Ordering::Release);
             }
@@ -1055,10 +1058,16 @@ impl StorageSlotFilter {
                     Self::bloom_set(words, *num_blocks, acct, slot, self.hash_seed);
                 }
                 FilterBackend::Ribbon {
+                    base,
                     delta_num_blocks,
                     delta_words,
-                    ..
                 } => {
+                    // The base never changes and is always asked first, so a slot it already lets
+                    // through needs no bit here. Most writes change a slot that existed at the
+                    // build, and each bit they don't take keeps the filter useful for longer.
+                    if base.may_contain(acct, slot) {
+                        continue;
+                    }
                     Self::bloom_set(delta_words, *delta_num_blocks, acct, slot, self.hash_seed);
                 }
             }
@@ -1132,6 +1141,28 @@ impl StorageSlotFilter {
             self.rejects.inc();
             false
         }
+    }
+
+    /// How worn the filter is: the share (`0.0..=1.0`) of reads of absent slots that the bits set by
+    /// writes let through to the disk. It only grows, because bits are never cleared; a new build is
+    /// the only way back. Reads all of the words, so ask now and then, not per block.
+    pub fn wear(&self) -> f64 {
+        let words = match &self.backend {
+            FilterBackend::Bloom { words, .. } => words,
+            FilterBackend::Ribbon { delta_words, .. } => delta_words,
+        };
+        // A probe takes one block and one bit in each of its words.
+        let blocks = words.chunks_exact(WORDS_PER_BLOCK);
+        let count = blocks.len().max(1) as f64;
+        let passes: f64 = blocks
+            .map(|block| {
+                block
+                    .iter()
+                    .map(|w| f64::from(w.load(Ordering::Relaxed).count_ones()) / 64.0)
+                    .product::<f64>()
+            })
+            .sum();
+        passes / count
     }
 
     /// Return the per-shard Ribbon row counts (`Some(vec)` for Ribbon filters, `None` for Bloom).

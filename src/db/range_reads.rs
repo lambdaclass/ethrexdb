@@ -218,13 +218,15 @@ impl ReadSnapshot {
     /// the range holds.
     ///
     /// Fails with [`PageError::UnsupportedVersion`] on format v1. Each page the walk reads must fit
-    /// the ones above it: a branch that points outside its part of the tree, or a leaf whose rows
-    /// belong in another one, is an error such as [`PageError::KeysOutOfOrder`]. A checksum does
-    /// not show that.
+    /// the ones above it: a branch that points outside its part of the tree or to one page twice,
+    /// or a leaf whose rows belong in another one, is an error such as
+    /// [`PageError::KeysOutOfOrder`]. A checksum does not show that.
     ///
     /// This does not prove that the range is complete. Rows that are gone from a page that is
-    /// otherwise in order leave no trace here, nor in a point read. Only the Merkle proof of the
-    /// range shows that, which whoever receives the rows checks.
+    /// otherwise in order leave no trace here, nor in a point read. If a separator moved within
+    /// its bounds, a point read can still find a row through a leaf directory from before the
+    /// damage, and this walk not. Only the Merkle proof of the range shows that it is complete,
+    /// which whoever receives the rows checks.
     pub fn visit_accounts_in_range(
         &self,
         first: AccountHash,

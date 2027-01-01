@@ -2,7 +2,9 @@
 use super::super::fixture::*;
 use super::super::*;
 use super::hash_of;
-use crate::page::{FanOutPage, encode_branch_v3_page, encode_data_page_for_format};
+use crate::page::{
+    FanOutPage, encode_branch_page, encode_branch_v3_page, encode_data_page_for_format,
+};
 use crate::{FaultInjectingMemoryStore, keccak256};
 
 const FIRST: H256 = H256::ZERO;
@@ -376,5 +378,58 @@ fn a_branch_in_the_place_of_its_neighbour_is_refused() {
             data: &twice,
         }])
         .unwrap();
-    assert!(walk(&store, root, &S3FifoPageCache::new(0)).is_err());
+    for cache in [S3FifoPageCache::new(0), S3FifoPageCache::new(1 << 20)] {
+        for _ in 0..2 {
+            assert!(walk(&store, root, &cache).is_err());
+        }
+    }
+}
+
+/// A leaf that is a child of one branch twice, on both sides of another: the prefix index gives a
+/// point read the leaf for every key, while the separators route all accounts to the other one.
+#[test]
+fn a_leaf_twice_in_a_branch_is_refused() {
+    let page_ref = |id| PageRef::new(id, 1);
+    let account = |byte| DbKey::flat_account(AccountHash(H256([byte; 32])));
+    let row = FlatAccountRow {
+        account: AccountState::default(),
+        storage_generation: 1,
+    };
+    let row = row.encode();
+    let last_storage = DbKey::flat_storage(AccountHash(LAST), SlotHash(FIRST));
+    let branch = |children: [u64; 3]| {
+        let [left, middle, right] = children.map(page_ref);
+        let separators = [(account(0), middle), (last_storage, right)];
+        encode_branch_page(1, page_ref(2), left, &separators).unwrap()
+    };
+    let leaf = |id, byte| {
+        encode_data_page_for_format(false, page_ref(id), &[(account(byte), &row)]).unwrap()
+    };
+    let store = FaultInjectingMemoryStore::new();
+    for (id, page) in [
+        (2, branch([3, 4, 3])),
+        (3, leaf(3, 0x50)),
+        (4, leaf(4, 0x90)),
+    ] {
+        store.write_pages(&[WritePage { id, data: &page }]).unwrap();
+    }
+
+    for cache in [S3FifoPageCache::new(0), S3FifoPageCache::new(1 << 20)] {
+        let index = tree::build_prefix_jump_table(page_ref(2), 100, &store, &cache);
+        let point = |byte| {
+            let (key, index) = (account(byte), index.as_ref());
+            tree::point_get_with_jump(page_ref(2), 100, &key, &store, &cache, index, |row| {
+                row.is_some()
+            })
+        };
+        assert_eq!(index.is_some(), cache.capacity_frames() > 0);
+        if index.is_some() {
+            assert!(point(0x50).unwrap(), "the index leads to the leaf");
+        }
+        // The second time, the cache has the branch.
+        for _ in 0..2 {
+            let read = tree::visit_leaf_at(page_ref(2), 100, &account(0), &store, &cache, |_| {});
+            assert!(read.is_err());
+        }
+    }
 }

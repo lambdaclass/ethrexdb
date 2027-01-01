@@ -844,6 +844,26 @@ fn check_separators(first: DbKey, last: DbKey, parent: &KeyBounds) -> Result<(),
     Ok(())
 }
 
+/// Whether a page is a child of the same branch twice. The index of prefixes takes a page that it
+/// finds at both ends of a range of keys for the whole range, so a point read would find the rows
+/// of a page that the separators route elsewhere, and a walk would pass over them.
+fn repeats_child(children: impl Iterator<Item = PageRef>) -> bool {
+    // A page has room for fewer than half as many children. No page has the number 0.
+    const SLOTS: usize = PAGE_SIZE / 8;
+    let mut seen = [0u64; SLOTS];
+    for child in children {
+        let mut slot = (child.id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize % SLOTS;
+        while seen[slot] != 0 {
+            if seen[slot] == child.id {
+                return true;
+            }
+            slot = (slot + 1) % SLOTS;
+        }
+        seen[slot] = child.id;
+    }
+    false
+}
+
 /// Compact L1-cache-resident routing index materialized when a `BranchPage` enters
 /// `S3FifoPageCache`, combining LeanStore-style 16-entry inline L1 hints (VLDB '23 *"B-Trees Are
 /// Back"*) with dense 64-bit normalized key heads so upper-tree search narrows `~140` separators
@@ -861,6 +881,8 @@ pub struct ParsedBranch {
     hint_idx: [u16; BRANCH_HINT_COUNT],
     fast_keys: Box<[u64]>,
     children: Box<[PageRef]>,
+    /// Found once, when the page enters the cache. See [`repeats_child`].
+    repeats_child: bool,
 }
 
 impl ParsedBranch {
@@ -1153,7 +1175,7 @@ impl ParsedBranch {
 
     /// The child that `key` is routed to, with the bounds of its keys: from the first one, up to but
     /// not including the second. `parent` holds those of this page. Fails if a separator is
-    /// outside of them.
+    /// outside of them, or if a child is there twice.
     pub(crate) fn child_with_bounds(
         &self,
         page: &AlignedPage,
@@ -1162,6 +1184,9 @@ impl ParsedBranch {
     ) -> Result<(PageRef, KeyBounds), PageError> {
         if let Some(last) = self.children.len().checked_sub(1) {
             check_separators(self.sep_key(page, 0), self.sep_key(page, last), &parent)?;
+        }
+        if self.repeats_child {
+            return Err(PageError::InvalidPageRef(self.own_ref));
         }
         let idx = self.child_index(page, key);
         let (child, lo) = match idx.checked_sub(1) {
@@ -7226,6 +7251,10 @@ impl<'a> KvPageView<'a> {
         if let Some(last) = self.len().checked_sub(1) {
             check_separators(self.entry(0).0, self.entry(last).0, &parent)?;
         }
+        let children = (0..self.len()).map(|sep| self.child_ref_at(sep));
+        if repeats_child(children.chain([self.header.aux_ref])) {
+            return Err(PageError::InvalidPageRef(self.header.own_ref));
+        }
         let idx = self.child_index(key);
         let (child, lo) = match idx.checked_sub(1) {
             Some(sep) => (self.child_ref_at(sep), Some(self.entry(sep).0)),
@@ -7369,10 +7398,12 @@ impl<'a> KvPageView<'a> {
                 hints[i] = fast_keys[pos];
             }
         }
+        let leftmost = self.header.aux_ref;
+        let repeats_child = repeats_child(children.iter().copied().chain([leftmost]));
         Some(ParsedBranch {
             own_ref: self.header.own_ref,
             tree_level: self.header.tree_level,
-            leftmost: self.header.aux_ref,
+            leftmost,
             prefix: self.prefix,
             dir_start: self.dir_start,
             compact_v3,
@@ -7381,6 +7412,7 @@ impl<'a> KvPageView<'a> {
             hint_idx,
             fast_keys: fast_keys.into_boxed_slice(),
             children: children.into_boxed_slice(),
+            repeats_child,
         })
     }
 

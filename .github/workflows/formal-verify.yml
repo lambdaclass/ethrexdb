@@ -11,7 +11,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  TLA2TOOLS_SHA256: 9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1
+  # v1.7.4 is the newest release that upstream does not rebuild: the v1.8.0 files change with their master branch.
+  TLA2TOOLS_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 
 jobs:
   checkpoint-proof:
@@ -87,7 +88,7 @@ jobs:
       - name: Replay live Rust observations against M58 with TLC
         run: |
           curl -fsSL -o /tmp/tla2tools.jar \
-            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
           echo "${TLA2TOOLS_SHA256}  /tmp/tla2tools.jar" | sha256sum -c -
           ./soundness/tla_refinement/replay.sh
 
@@ -117,10 +118,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Download pinned tla2tools.jar (v1.8.0)
+      - name: Download pinned tla2tools.jar (v1.7.4)
         run: |
           curl -fsSL -o /tmp/tla2tools.jar \
-            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
           echo "${TLA2TOOLS_SHA256}  /tmp/tla2tools.jar" | sha256sum -c -
       - name: Run TLC on all 9 specs / 11 .cfg files with isolated -metadir and exact state-count assertions
         run: |

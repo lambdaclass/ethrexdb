@@ -1152,7 +1152,7 @@ impl StorageSlotFilter {
             FilterBackend::Ribbon { delta_words, .. } => delta_words,
         };
         // A probe takes one block and one bit in each of its words.
-        let blocks = words.chunks_exact(WORDS_PER_BLOCK);
+        let blocks = words.as_chunks::<WORDS_PER_BLOCK>().0.iter();
         let count = blocks.len().max(1) as f64;
         let passes: f64 = blocks
             .map(|block| {
@@ -1171,6 +1171,12 @@ impl StorageSlotFilter {
             FilterBackend::Bloom { .. } => None,
             FilterBackend::Ribbon { base, .. } => Some(base.shard_row_counts()),
         }
+    }
+
+    /// `None` if the filter covers all storage.
+    pub fn covered_contracts(&self) -> Option<Vec<AccountHash>> {
+        let owners = self.covered_owners.as_ref()?;
+        Some(owners.iter().copied().collect())
     }
 
     pub fn stats(&self) -> StorageFilterStats {

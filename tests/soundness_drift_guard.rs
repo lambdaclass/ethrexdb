@@ -578,7 +578,7 @@ fn compile_time_format_versions_constants_and_private_fingerprints_lock() {
     );
     assert_eq!(
         CodeSlab::soundness_layout_fingerprint(),
-        fnv1a_64(&[1, 64, 40, 1, 32, 44, 16 * 1024 * 1024, 16]),
+        fnv1a_64(&[1, 2, 64, 40, 32, 44, 48, 16 * 1024 * 1024, 16]),
         "DRIFT DETECTED: CodeSlab (.code/.cidx) format constants changed! Update CodeSlabCrashRecovery.tla."
     );
     assert_eq!(
@@ -1883,7 +1883,7 @@ fn protocol_anchor_allocator_floor_and_code_slab_atomic_recovery() {
         spec_code,
     );
     assert!(find_anchor(&trim_body, "self.file.sync_all()", trim_proto, spec_code) < failed_cut);
-    for writer in ["pub fn put(", "pub fn put_batch(", "pub fn bulk_load<"] {
+    for writer in ["pub fn put(", "fn put_batch_with(", "pub fn bulk_load<"] {
         let body = extract_fn_body(&code_src, writer, "src/code_slab.rs");
         find_anchor(&body, "ws.ensure_untainted()?", writer, spec_code);
     }
@@ -1913,7 +1913,7 @@ fn protocol_anchor_allocator_floor_and_code_slab_atomic_recovery() {
         ),
         // Every name of a data file leads to the same `.cidx`.
         (
-            "pub fn open_or_create(",
+            "fn open_or_create_with(",
             "let data_path = taint::resolve(path)?",
             "let index_path = Self::index_path_for(&data_path)",
         ),
@@ -1934,12 +1934,12 @@ fn protocol_anchor_allocator_floor_and_code_slab_atomic_recovery() {
             "check_subsequent_records(",
         ),
         (
-            "pub fn open_or_create(",
+            "fn open_or_create_with(",
             "lock_exclusive(&file)",
             "taint::ensure_unmarked(&data_path)?",
         ),
         (
-            "pub fn open_or_create(",
+            "fn open_or_create_with(",
             "taint::ensure_unmarked(&data_path)?",
             "scan_and_recover_data_file_sharded(",
         ),

@@ -163,6 +163,21 @@ impl<'a> AccountStorage<'a> {
         Ok(merge_sorted_kv(durable, &newest))
     }
 
+    /// Whether an overlay wiped this storage. Durable rows do not count then.
+    pub(super) fn is_wiped(&self) -> bool {
+        self.wiped
+    }
+
+    /// The slot rows of each overlay that touches this storage, sorted by path, oldest overlay
+    /// first.
+    pub(super) fn sorted_rows(
+        &self,
+    ) -> impl Iterator<Item = &'a [(NibblePath, Option<FlatStorageRow>)]> {
+        let rows = |layer: &&'a CommitOverlay| layer.storage_by_account.get(&self.account);
+        let rows = self.layers.iter().filter_map(rows);
+        rows.map(|rows| rows.in_prefix(&NibblePath::empty()))
+    }
+
     /// Counterpart of [`ReadSnapshot::storage`].
     pub(super) fn slot(&self, slot: SlotHash) -> Result<Option<U256>> {
         match self.overlay_slot(slot) {

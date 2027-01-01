@@ -940,6 +940,86 @@ impl CodeSlab {
         })
     }
 
+    /// Makes the `.cidx` of a data file that is complete, in one pass. The data file is only read.
+    ///
+    /// Unlike [`Self::open_or_create`], which recovers what a crash has left, this refuses a file that
+    /// is not in order from its first byte to its last one: each record needs a right length, CRC32C and
+    /// `keccak256(bytecode) == code_hash`, and the last one has to end where the file does. Nothing is
+    /// cut off, and without a valid file there is no new `.cidx`. Of several copies of a bytecode the
+    /// first one is indexed, as by the recovery scan.
+    ///
+    /// Nobody else may have the file open meanwhile. An existing `.cidx` is replaced, unless it covers
+    /// more than the file has.
+    pub fn build_index(path: &Path) -> Result<CodeScrubReport> {
+        let file = File::open(path).map_err(os_error)?;
+        lock_exclusive(&file).map_err(DbError::Io)?;
+        let data_path = taint::resolve(path)?;
+        taint::ensure_unmarked(&data_path)?;
+        let index_path = Self::index_path_for(&data_path);
+        let file_len = file.metadata().map_err(os_error)?.len();
+        let mut reader = BufReader::with_capacity(1024 * 1024, FileAtReader { file: &file, pos: 0 });
+        let encoding = validate_data_header(&mut reader)?;
+        if let Some(committed) = committed_watermark(&index_path, encoding)?
+            && committed > file_len
+        {
+            return Err(DbError::Io(IoError::Injected(format!(
+                "code slab truncated below committed index watermark: file_len {file_len} < committed {committed}"
+            ))));
+        }
+        let found = Mutex::new(Vec::new());
+        check_records(&mut reader, file_len, encoding, |batch| {
+            let mut entries = Vec::with_capacity(batch.records.len());
+            for record in &batch.records {
+                let code_len = batch
+                    .check_contents(record, encoding)
+                    .map_err(|err| (record.offset, err))?;
+                let loc = CodeLoc {
+                    offset: record.offset,
+                    len: record.len,
+                    code_len,
+                };
+                entries.push((record.code_hash, loc));
+            }
+            let count = entries.len() as u64;
+            found
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(entries);
+            Ok(count)
+        })?;
+        let mut shards: ShardedIndex =
+            std::array::from_fn(|_| HashMap::with_hasher(FastBuildHasher));
+        for (code_hash, loc) in found
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .into_iter()
+            .flatten()
+        {
+            shards[Self::shard_idx(code_hash)]
+                .entry(code_hash)
+                .and_modify(|first| {
+                    if loc.offset < first.offset {
+                        *first = loc;
+                    }
+                })
+                .or_insert(loc);
+        }
+        if file.metadata().map_err(os_error)?.len() != file_len {
+            return Err(DbError::Io(IoError::Injected(
+                "code slab changed while its index was made".into(),
+            )));
+        }
+        // The `.cidx` may only speak of records that the disk has.
+        sync_opened_data(&file, &data_path)?;
+        let shard_refs: Vec<&IndexShardMap> = shards.iter().collect();
+        save_index_file_sharded(&index_path, file_len, encoding, &shard_refs)?;
+        Ok(CodeScrubReport {
+            records_verified: shards.iter().map(|shard| shard.len() as u64).sum(),
+            bytes_verified: file_len,
+            data_file_len: file_len,
+        })
+    }
+
     /// Marker file recording a writeback failure on `data_path` (`ethrexdb.code.taint`). A slab
     /// opened through a symlink keeps it next to the file the symlink leads to.
     pub fn taint_path_for(data_path: &Path) -> PathBuf {
@@ -1739,80 +1819,7 @@ impl CodeSlab {
         let total_indexed: u64 = idx_guards.iter().map(|g| g.len() as u64).sum();
         let index = idx_guards.as_slice();
 
-        // This thread reads the file and splits it into records. Others check what is in them.
-        let workers = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(MAX_SCRUB_WORKERS);
-        let (sender, batches) = std::sync::mpsc::sync_channel::<ScrubBatch>(workers);
-        // Owned by the workers alone, so that sending fails instead of waiting once all of them are gone.
-        let batches = Arc::new(Mutex::new(batches));
-        let failed = AtomicBool::new(false);
-        let failed_ref = &failed;
-        let check_batches = move |batches: Arc<Mutex<std::sync::mpsc::Receiver<ScrubBatch>>>| {
-            let mut verified = 0u64;
-            loop {
-                let next = batches.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                let Ok(batch) = next else {
-                    return Ok(verified);
-                };
-                verified += batch.check(encoding, index).inspect_err(|_| {
-                    failed_ref.store(true, Ordering::Relaxed);
-                })?;
-            }
-        };
-        let (read, checked) = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for i in 0..workers {
-                let batches = Arc::clone(&batches);
-                let spawned = std::thread::Builder::new()
-                    .name(format!("code-scrub-{i}"))
-                    .spawn_scoped(scope, move || check_batches(batches));
-                match spawned {
-                    Ok(handle) => handles.push(handle),
-                    Err(_) => break,
-                }
-            }
-            drop(batches);
-            let read = if handles.is_empty() {
-                read_scrub_batches(&mut br, expected_len, encoding, |batch| {
-                    batch.check(encoding, index).map(Some)
-                })
-            } else {
-                read_scrub_batches(&mut br, expected_len, encoding, |batch| {
-                    let go_on = !failed.load(Ordering::Relaxed) && sender.send(batch).is_ok();
-                    Ok(go_on.then_some(0))
-                })
-            };
-            drop(sender);
-            let checked: Vec<_> = handles
-                .into_iter()
-                .map(|handle| {
-                    handle.join().unwrap_or_else(|_| {
-                        let panicked = "code slab scrub worker panicked".into();
-                        // Where it was is not known, so any fault that has an offset comes first.
-                        Err((u64::MAX, DbError::Io(IoError::Injected(panicked))))
-                    })
-                })
-                .collect();
-            (read, checked)
-        });
-        // Report the first fault of the file, whichever thread came to it first. Batches are taken in the
-        // order of the file, so all before a faulty one were checked as well.
-        let mut records_verified = 0u64;
-        let mut first_fault: Option<(u64, DbError)> = None;
-        for result in checked.into_iter().chain([read]) {
-            match result {
-                Ok(verified) => records_verified += verified,
-                Err(fault) => {
-                    if first_fault.as_ref().is_none_or(|first| fault.0 < first.0) {
-                        first_fault = Some(fault);
-                    }
-                }
-            }
-        }
-        if let Some((_, err)) = first_fault {
-            return Err(err);
-        }
+        let records_verified = check_records(&mut br, expected_len, encoding, |batch| batch.check(encoding, index))?;
         if records_verified != total_indexed {
             return Err(DbError::Io(IoError::Injected(format!(
                 "code slab scrub index mismatch: {total_indexed} indexed bytecodes, {records_verified} at their indexed offset"
@@ -1957,12 +1964,8 @@ impl ScrubBatch {
         Ok(verified)
     }
 
-    fn check_record(
-        &self,
-        record: &ScrubRecord,
-        encoding: Encoding,
-        index: &[IndexReadGuard<'_>],
-    ) -> Result<bool> {
+    /// Checks a record against its own checksum and hash. Returns the length of its bytecode.
+    fn check_contents(&self, record: &ScrubRecord, encoding: Encoding) -> Result<u32> {
         let &ScrubRecord {
             offset,
             code_hash,
@@ -1988,12 +1991,25 @@ impl ScrubBatch {
                 "code slab scrub keccak256 mismatch at offset {offset}: header {code_hash:?} != actual {actual_hash:?}"
             ))));
         }
+        u32::try_from(code.len()).map_err(|_| undecodable(offset))
+    }
+
+    fn check_record(
+        &self,
+        record: &ScrubRecord,
+        encoding: Encoding,
+        index: &[IndexReadGuard<'_>],
+    ) -> Result<bool> {
+        let &ScrubRecord {
+            offset, code_hash, len, ..
+        } = record;
+        let code_len = self.check_contents(record, encoding)?;
         let Some(&loc) = index[CodeSlab::shard_idx(code_hash)].get(&code_hash) else {
             return Err(DbError::Io(IoError::Injected(format!(
                 "code slab scrub found unindexed record {code_hash:?} at offset {offset}"
             ))));
         };
-        if loc.len != len || loc.code_len as usize != code.len() {
+        if loc.len != len || loc.code_len != code_len {
             return Err(DbError::Io(IoError::Injected(format!(
                 "code slab scrub index mismatch for {code_hash:?}: index=({},{}) disk=({offset},{len})",
                 loc.offset, loc.len
@@ -2002,6 +2018,92 @@ impl ScrubBatch {
         // Each offset is visited once, so this counts every indexed bytecode at most once.
         Ok(loc.offset == offset)
     }
+}
+
+/// Runs `check` on all records of a data file, from behind its header up to `end`, in several threads.
+/// Returns the sum of its results, or the first fault in the order of the file.
+fn check_records<R: Read>(
+    reader: &mut R,
+    end: u64,
+    encoding: Encoding,
+    check: impl Fn(&ScrubBatch) -> std::result::Result<u64, ScrubFault> + Sync,
+) -> Result<u64> {
+    let check = &check;
+    // This thread reads the file and splits it into records. Others check what is in them.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_SCRUB_WORKERS);
+    let (sender, batches) = std::sync::mpsc::sync_channel::<ScrubBatch>(workers);
+    // Owned by the workers alone, so that sending fails instead of waiting once all of them are gone.
+    let batches = Arc::new(Mutex::new(batches));
+    let failed = AtomicBool::new(false);
+    let failed_ref = &failed;
+    let check_batches = move |batches: Arc<Mutex<std::sync::mpsc::Receiver<ScrubBatch>>>| {
+        let mut verified = 0u64;
+        loop {
+            let next = batches.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            let Ok(batch) = next else {
+                return Ok(verified);
+            };
+            verified += check(&batch).inspect_err(|_| {
+                failed_ref.store(true, Ordering::Relaxed);
+            })?;
+        }
+    };
+    let (read, checked) = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for i in 0..workers {
+            let batches = Arc::clone(&batches);
+            let spawned = std::thread::Builder::new()
+                .name(format!("code-scrub-{i}"))
+                .spawn_scoped(scope, move || check_batches(batches));
+            match spawned {
+                Ok(handle) => handles.push(handle),
+                Err(_) => break,
+            }
+        }
+        drop(batches);
+        let read = if handles.is_empty() {
+            read_scrub_batches(reader, end, encoding, |batch| {
+                check(&batch).map(Some)
+            })
+        } else {
+            read_scrub_batches(reader, end, encoding, |batch| {
+                let go_on = !failed.load(Ordering::Relaxed) && sender.send(batch).is_ok();
+                Ok(go_on.then_some(0))
+            })
+        };
+        drop(sender);
+        let checked: Vec<_> = handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap_or_else(|_| {
+                    let panicked = "code slab check panicked".into();
+                    // Where it was is not known, so any fault that has an offset comes first.
+                    Err((u64::MAX, DbError::Io(IoError::Injected(panicked))))
+                })
+            })
+            .collect();
+        (read, checked)
+    });
+    // Report the first fault of the file, whichever thread came to it first. Batches are taken in the
+    // order of the file, so all before a faulty one were checked as well.
+    let mut records_verified = 0u64;
+    let mut first_fault: Option<(u64, DbError)> = None;
+    for result in checked.into_iter().chain([read]) {
+        match result {
+            Ok(verified) => records_verified += verified,
+            Err(fault) => {
+                if first_fault.as_ref().is_none_or(|first| fault.0 < first.0) {
+                    first_fault = Some(fault);
+                }
+            }
+        }
+    }
+    if let Some((_, err)) = first_fault {
+        return Err(err);
+    }
+    Ok(records_verified)
 }
 
 /// Reads the records of a data file from behind its header up to `end`, and passes them on in batches.

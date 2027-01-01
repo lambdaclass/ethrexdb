@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ops::{Deref, DerefMut};
+use std::sync::OnceLock;
 
 use thiserror::Error;
 
@@ -831,6 +832,48 @@ fn pack_first_u64_be(bytes: &[u8]) -> u64 {
 
 const BRANCH_HINT_COUNT: usize = 16;
 
+/// The keys a page is routed: from the first one, up to but not including the second. `None` is
+/// the end of the tree.
+pub(crate) type KeyBounds = (Option<DbKey>, Option<DbKey>);
+
+/// Checks the first and the last separator of a branch, which are in order, against the bounds
+/// that its parent gives it. One outside them would send a search past the pages next to this one.
+fn check_separators(first: DbKey, last: DbKey, parent: &KeyBounds) -> Result<(), PageError> {
+    if parent.0.is_some_and(|lo| first < lo) || parent.1.is_some_and(|hi| last >= hi) {
+        return Err(PageError::KeysOutOfOrder(0));
+    }
+    Ok(())
+}
+
+const CHILD_SLOTS: usize = PAGE_SIZE / 8;
+
+/// Where [`repeats_child`] looks for a page first. The number is mixed twice: pages are often
+/// allocated at a regular distance from each other, which one multiplication can map to few slots.
+fn child_slot(id: PageId) -> usize {
+    let mixed = (id ^ (id >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+    let mixed = (mixed ^ (mixed >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+    (mixed >> 32) as usize % CHILD_SLOTS
+}
+
+/// Whether a page is a child of the same branch twice. The index of prefixes takes a page that it
+/// finds at both ends of a range of keys for the whole range, so a point read would find the rows
+/// of a page that the separators route elsewhere, and a walk would pass over them.
+fn repeats_child(children: impl Iterator<Item = PageRef>) -> bool {
+    // No page has the number 0, and a branch has fewer than half as many children as slots.
+    let mut seen = [0u64; CHILD_SLOTS];
+    for child in children {
+        let mut slot = child_slot(child.id);
+        while seen[slot] != 0 {
+            if seen[slot] == child.id {
+                return true;
+            }
+            slot = (slot + 1) % CHILD_SLOTS;
+        }
+        seen[slot] = child.id;
+    }
+    false
+}
+
 /// Compact L1-cache-resident routing index materialized when a `BranchPage` enters
 /// `S3FifoPageCache`, combining LeanStore-style 16-entry inline L1 hints (VLDB '23 *"B-Trees Are
 /// Back"*) with dense 64-bit normalized key heads so upper-tree search narrows `~140` separators
@@ -848,6 +891,9 @@ pub struct ParsedBranch {
     hint_idx: [u16; BRANCH_HINT_COUNT],
     fast_keys: Box<[u64]>,
     children: Box<[PageRef]>,
+    /// See [`repeats_child`]. Found by the first range read that passes here, so that others who
+    /// load the page do not pay for it.
+    repeats_child: OnceLock<bool>,
 }
 
 impl ParsedBranch {
@@ -1136,6 +1182,33 @@ impl ParsedBranch {
             }
         }
         out
+    }
+
+    /// The child that `key` is routed to, with the bounds of its keys: from the first one, up to but
+    /// not including the second. `parent` holds those of this page. Fails if a separator is
+    /// outside of them, or if a child is there twice.
+    pub(crate) fn child_with_bounds(
+        &self,
+        page: &AlignedPage,
+        key: &DbKey,
+        parent: KeyBounds,
+    ) -> Result<(PageRef, KeyBounds), PageError> {
+        if let Some(last) = self.children.len().checked_sub(1) {
+            check_separators(self.sep_key(page, 0), self.sep_key(page, last), &parent)?;
+        }
+        let repeats_child = self.repeats_child.get_or_init(|| {
+            repeats_child(self.children.iter().copied().chain([self.leftmost]))
+        });
+        if *repeats_child {
+            return Err(PageError::InvalidPageRef(self.own_ref));
+        }
+        let idx = self.child_index(page, key);
+        let (child, lo) = match idx.checked_sub(1) {
+            Some(sep) => (self.children[sep], Some(self.sep_key(page, sep))),
+            None => (self.leftmost, parent.0),
+        };
+        let hi = (idx < self.children.len()).then(|| self.sep_key(page, idx));
+        Ok((child, (lo, hi.or(parent.1))))
     }
 
     /// Decode a single separator `DbKey` at slot `sep_idx` directly from `page`.
@@ -7183,6 +7256,28 @@ impl<'a> KvPageView<'a> {
         KeyTag::try_from(tag_byte).expect("validated page tag")
     }
 
+    /// Counterpart of [`ParsedBranch::child_with_bounds`].
+    pub(crate) fn child_with_bounds(
+        &self,
+        key: &DbKey,
+        parent: KeyBounds,
+    ) -> Result<(PageRef, KeyBounds), PageError> {
+        if let Some(last) = self.len().checked_sub(1) {
+            check_separators(self.entry(0).0, self.entry(last).0, &parent)?;
+        }
+        let children = (0..self.len()).map(|sep| self.child_ref_at(sep));
+        if repeats_child(children.chain([self.header.aux_ref])) {
+            return Err(PageError::InvalidPageRef(self.header.own_ref));
+        }
+        let idx = self.child_index(key);
+        let (child, lo) = match idx.checked_sub(1) {
+            Some(sep) => (self.child_ref_at(sep), Some(self.entry(sep).0)),
+            None => (self.header.aux_ref, parent.0),
+        };
+        let hi = (idx < self.len()).then(|| self.entry(idx).0);
+        Ok((child, (lo, hi.or(parent.1))))
+    }
+
     /// Return all child `PageRef`s of a `BranchPage` whose key interval overlaps `[lo, hi]` using
     /// O(log n) packed-byte binary search.
     pub fn overlapping_children(&self, lo: &DbKey, hi: &DbKey) -> Vec<PageRef> {
@@ -7329,6 +7424,7 @@ impl<'a> KvPageView<'a> {
             hint_idx,
             fast_keys: fast_keys.into_boxed_slice(),
             children: children.into_boxed_slice(),
+            repeats_child: OnceLock::new(),
         })
     }
 
@@ -7903,6 +7999,25 @@ impl<'a> FanOutPageView<'a> {
         }
     }
 
+    /// The child of the bucket of `key`, if it has one, with the bounds of the bucket's keys as
+    /// [`ParsedBranch::child_with_bounds`] gives them.
+    pub(crate) fn child_with_bounds(
+        &self,
+        key: &DbKey,
+    ) -> (Option<(PageRef, u8)>, KeyBounds) {
+        let byte = fanout_bucket_bounds(key, key).0;
+        // A path of one nibble is in the bucket that the nibble and a zero make.
+        let starts_at = |byte: u8| {
+            let nibbles = if byte.is_multiple_of(16) { 1 } else { 2 };
+            DbKey {
+                path: NibblePath::from_packed_checked(&[byte], nibbles).expect("one byte"),
+                tag: KeyTag::StateNode,
+            }
+        };
+        let lo = (byte > 0).then(|| starts_at(byte));
+        (self.child(byte), (lo, byte.checked_add(1).map(starts_at)))
+    }
+
     /// Iterate all non-null `(bucket_byte, child_ref, child_tree_level)` entries in ascending order.
     pub fn iter_non_null(&self) -> impl Iterator<Item = (u8, PageRef, u8)> + '_ {
         (0..FANOUT_CHILDREN).filter_map(|i| {
@@ -7954,6 +8069,37 @@ pub(crate) fn crc32c_append_sw(crc: u32, data: &[u8]) -> u32 {
 #[inline]
 pub(crate) fn crc32c_sw(data: &[u8]) -> u32 {
     crc32c_append_sw(0, data)
+}
+
+#[cfg(test)]
+mod repeated_child_tests {
+    use super::*;
+
+    /// Pages at any regular distance SHALL spread over the slots, and only a repeated page SHALL
+    /// be found.
+    #[test]
+    fn regular_page_numbers_spread_and_only_a_repeated_one_is_found() {
+        let count = 200u64;
+        for (first, distance) in (1..=4096)
+            .map(|distance| (10, distance))
+            .chain((0..40).map(|bit| (1 << 20, 1u64 << bit)))
+        {
+            let pages = (0..count).map(|i| PageRef::new(first + i * distance, 1));
+            // How many pages are looked at to place all of them.
+            let (mut taken, mut steps) = ([false; CHILD_SLOTS], 0);
+            for page in pages.clone() {
+                let mut slot = child_slot(page.id);
+                while std::mem::replace(&mut taken[slot], true) {
+                    slot = (slot + 1) % CHILD_SLOTS;
+                    steps += 1;
+                }
+            }
+            assert!(steps < 4 * count, "distance {distance}: {steps} steps");
+            assert!(!repeats_child(pages.clone()), "distance {distance}");
+            let again = PageRef::new(first + (count / 2) * distance, 1);
+            assert!(repeats_child(pages.chain([again])), "distance {distance}");
+        }
+    }
 }
 
 #[cfg(test)]

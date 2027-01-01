@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `ReadSnapshot::visit_accounts_in_range` and `visit_storage_in_range` give the live accounts, or the slots of one account, from one hash to another in order, until the caller has enough. A node that serves snap sync answers range requests with them. They read one page at a time as the caller gets to it, and refuse a page with rows that belong in another one. Format v1 is refused.
 - `CodeSlab::open_or_create_compressed` and `EthrexStateStore::attach_code_slab_compressed` create an `ethrexdb.code` that stores bytecode as zstd frames with a built-in dictionary. Mainnet's 18.5 GB take 7.0 GB, and the median contract decompresses in 2 µs. This is opt-in: `open_or_create` and `attach_code_slab` create the same files as before. Every function opens both kinds, and a file keeps its kind. A compressed file has data version 2, which builds from before this change refuse with "unsupported code slab version 2". The state file format is unchanged.
 - `CodeSlab::encode_missing` and `put_encoded` let a caller that records what it is about to write encode bytecode once.
 - `Database::build_storage_filter_l3_hot_for` and `storage_filter_contracts` give a copied database an empty-slot filter for the contracts that the original had found to matter.
@@ -85,6 +86,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Closing or dropping a `Database` inside an async task no longer spins forever when the task has used up its Tokio budget.
 - Bound staged imports to the expected parent, protected publication with a lock and propagated spill cleanup errors. Extended the reader-accounting check for shared block sessions.
 - Added OS-seeded internal hashing, persisted storage-filter seeds, full state-root binding and a bounded Ribbon solver. Legacy unkeyed `.sflt` files are ignored. Rebuild them to restore acceleration.
 - Fixed a seed-dependent test failure by selecting 24 definite Bloom filter negatives before asserting zero page reads. The test also checks that the live filter rejected every selected key.

@@ -8980,6 +8980,107 @@ where
     scan_range_leaf_views_core::<false, true, _>(ctx, lo, hi, max_leaves, cancel, on_leaf)
 }
 
+/// Gives `on_leaf` the leaf that `key` is routed to, if there is one, and returns the bounds of
+/// its keys. The leaf that follows it is the one the second bound is routed to.
+///
+/// Reads one page of each level at most. The separators of each branch and the keys of the leaf
+/// are checked against the bounds from the pages above, which decoding a page cannot do.
+/// `on_leaf` must not use the page cache. See [`scan_range_leaf_views_with_jump_and_lidx`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn visit_leaf_at(
+    physical_root: PageRef,
+    max_next_id: PageId,
+    key: &DbKey,
+    store: &dyn PageStore,
+    cache: &S3FifoPageCache,
+    mut on_leaf: impl FnMut(&KvPageView<'_>),
+) -> Result<crate::page::KeyBounds, TreeError> {
+    enum Step {
+        Leaf,
+        Child(PageRef, u8, crate::page::KeyBounds),
+        NoChild(crate::page::KeyBounds),
+    }
+    let ctx = &TreeReadCtx::new(physical_root, max_next_id, store, cache, None, None);
+    let upper_guard = cache.load_upper_pin_snapshot();
+    let upper_snap = upper_guard.as_deref();
+    let (mut page_ref, mut level) = (physical_root, None);
+    let mut bounds: crate::page::KeyBounds = (None, None);
+    loop {
+        let on_fanout = |view: &FanOutPageView<'_>, _: u8, (): ()| {
+            // Only the root is one. Further down its buckets would replace the bounds so far.
+            if level.is_some() {
+                return Err(TreeError::Page(PageError::UnexpectedKind {
+                    expected: PageKind::Branch,
+                    actual: PageKind::FanOut,
+                }));
+            }
+            Ok(match view.child_with_bounds(key) {
+                (Some((child, level)), bounds) => Step::Child(child, level, bounds),
+                (None, bounds) => Step::NoChild(bounds),
+            })
+        };
+        let mut on_kv = |view: &KvPageView<'_>, level: u8, (): ()| match view.header.kind {
+            PageKind::Data | PageKind::DataV5 => {
+                let len = view.len();
+                let too_low = |lo: &DbKey| len > 0 && view.key_at(0) < *lo;
+                let too_high = |hi: &DbKey| len > 0 && view.key_at(len - 1) >= *hi;
+                if bounds.0.as_ref().is_some_and(too_low) || bounds.1.as_ref().is_some_and(too_high)
+                {
+                    return Err(TreeError::Page(PageError::KeysOutOfOrder(0)));
+                }
+                on_leaf(view);
+                Ok(Step::Leaf)
+            }
+            PageKind::Branch | PageKind::BranchV3 => {
+                let (child, bounds) = view.child_with_bounds(key, bounds)?;
+                Ok(Step::Child(child, level - 1, bounds))
+            }
+            actual => Err(TreeError::Page(PageError::UnexpectedKind {
+                expected: PageKind::Data,
+                actual,
+            })),
+        };
+        let cached = probe_upper_or_cache(
+            cache,
+            upper_snap,
+            ctx.ckey(page_ref),
+            level,
+            |page, parsed| match parsed {
+                Some(branch) => {
+                    check_parsed_branch(branch, page_ref, level)?;
+                    let (child, bounds) = branch.child_with_bounds(page, key, bounds)?;
+                    Ok(Step::Child(child, branch.tree_level - 1, bounds))
+                }
+                None => {
+                    with_decoded_page::<true, _, _, _, _>(
+                        page, page_ref, level, 0, (), on_fanout, &mut on_kv,
+                    )
+                    .map(|(step, _)| step)
+                }
+            },
+        );
+        let step = match cached {
+            Some(step) => step?,
+            None => {
+                let batch = store.read_pages(&[page_ref.id]).map_err(TreeError::Io)?;
+                let page = take_single_outcome(batch, page_ref.id)?;
+                let (step, page_level) = with_decoded_page::<false, _, _, _, _>(
+                    &page, page_ref, level, max_next_id, (), on_fanout, &mut on_kv,
+                )?;
+                cache.insert_arc(ctx.ckey(page_ref), page, page_level);
+                step
+            }
+        };
+        match step {
+            Step::Leaf => return Ok(bounds),
+            Step::NoChild(bounds) => return Ok(bounds),
+            Step::Child(child, child_level, child_bounds) => {
+                (page_ref, level, bounds) = (child, Some(child_level), child_bounds);
+            }
+        }
+    }
+}
+
 /// Level-by-level ordered leaf collector for a SINGLE `(lo, hi)` range scan starting from an
 /// already-initialized `cur_level` frontier: preserves strict left-to-right key order while
 /// probing lock-free [`UpperTreePinSnapshot`] for `level >= 2` and batch-reading ALL cold branches

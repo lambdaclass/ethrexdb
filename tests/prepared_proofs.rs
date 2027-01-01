@@ -1787,6 +1787,128 @@ fn rows_out_of_order_across_leaves_are_refused_without_panicking() {
     });
 }
 
+/// The keys a range read visits from `first` on: slots of `owner`, or accounts without one.
+fn keys_from(
+    snap: &ReadSnapshot,
+    owner: Option<AccountHash>,
+    first: H256,
+) -> Result<Vec<H256>, DbError> {
+    let (last, mut keys) = (H256([0xff; 32]), Vec::new());
+    match owner {
+        Some(owner) => {
+            snap.visit_storage_in_range(owner, SlotHash(first), SlotHash(last), |slot, _| {
+                keys.push(slot.0);
+                true
+            })?;
+        }
+        None => {
+            snap.visit_accounts_in_range(AccountHash(first), AccountHash(last), |account, _| {
+                keys.push(account.0);
+                true
+            })?;
+        }
+    }
+    Ok(keys)
+}
+
+/// Every pair of neighbouring leaves in turn trades the rows where they meet, or one becomes a
+/// copy of the other, all with valid checksums. Wherever a range read starts, it returns what the
+/// intact database does or an error, and never a range that lacks or repeats a row. The proofs of
+/// the first and the last key would not show that, as they do not read what is between them.
+#[test]
+fn range_reads_refuse_leaves_with_rows_of_their_neighbours() {
+    type Leaf = (ethrexdb::PageId, PageRef, Vec<(DbKey, Vec<u8>)>);
+    for_each_format(&FORMATS, |format| {
+        let store = unsplit_store(format);
+        let mut leaves: Vec<Leaf> = Vec::new();
+        for id in 2..store.stable_page_count() {
+            let Some(bytes) = store.copy_stable_page(id) else {
+                continue;
+            };
+            let mut page = AlignedPage::zeroed();
+            page.0.copy_from_slice(&bytes);
+            if let Ok(view) = KvPageView::decode(&page, None, None, None)
+                && view.is_data()
+                && let entries = view.to_data_entries()
+                && entries.iter().any(|(key, _)| {
+                    matches!(key.tag, KeyTag::FlatAccount | KeyTag::FlatStorage)
+                })
+            {
+                leaves.push((id, view.header.own_ref, entries));
+            }
+        }
+        leaves.sort_by_key(|(_, _, entries)| entries[0].0);
+        let intact = Database::open(store.clone(), config()).unwrap();
+        let intact = intact.begin_read(At::Head).unwrap();
+
+        let (mut damages, mut refused) = (0, 0);
+        for pair in leaves.windows(2) {
+            let [(left_id, left_ref, left), (right_id, right_ref, right)] = pair else {
+                unreachable!()
+            };
+            let (mut to_left, mut to_right) = (left.clone(), right.clone());
+            let (last, first) = (to_left.pop().unwrap(), to_right.remove(0));
+            to_left.push(first);
+            to_right.insert(0, last);
+            to_left.sort_by_key(|(key, _)| *key);
+            to_right.sort_by_key(|(key, _)| *key);
+            for (what, new_left, new_right) in [
+                ("traded", &to_left, &to_right),
+                ("left twice", left, left),
+                ("right twice", right, right),
+            ] {
+                let context = format!("{format:?}: {what}, pages {left_id} and {right_id}");
+                let encode = |own_ref: PageRef, entries: &[(DbKey, Vec<u8>)]| {
+                    let entries: Vec<_> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+                    encode_leaf(format, own_ref, &entries)
+                };
+                let (Some(new_left), Some(new_right)) =
+                    (encode(*left_ref, new_left), encode(*right_ref, new_right))
+                else {
+                    continue;
+                };
+                let copy = Arc::new(store.crash_drop_all_unsynced());
+                for (id, data) in [(left_id, &new_left), (right_id, &new_right)] {
+                    copy.write_pages(&[WritePage { id: *id, data }]).unwrap();
+                }
+                copy.sync_data().unwrap();
+                let damaged = Database::open(copy, config()).unwrap();
+                let damaged = damaged.begin_read(At::Head).unwrap();
+
+                // From the start, and from every row in the two leaves.
+                let mut reads = vec![(None, H256([0; 32]))];
+                for (key, _) in left.iter().chain(right) {
+                    if !matches!(key.tag, KeyTag::FlatAccount | KeyTag::FlatStorage) {
+                        continue;
+                    }
+                    let account = AccountHash(key.path.prefix_h256().unwrap());
+                    if key.tag == KeyTag::FlatAccount {
+                        reads.push((None, account.0));
+                    } else if key.tag == KeyTag::FlatStorage {
+                        let slot = key.path.slice(64, 128).prefix_h256().unwrap();
+                        reads.extend([(Some(account), H256([0; 32])), (Some(account), slot)]);
+                    }
+                }
+                let mut errors = 0;
+                for (owner, first) in reads {
+                    match keys_from(&damaged, owner, first) {
+                        Ok(keys) => {
+                            let expected = keys_from(&intact, owner, first).unwrap();
+                            assert!(keys == expected, "{context}: {owner:?} from {first:?}");
+                        }
+                        Err(_) => errors += 1,
+                    }
+                }
+                assert!(errors > 0, "{context}: no read noticed");
+                damages += 1;
+                refused += errors;
+            }
+        }
+        assert!(damages >= 20, "{format:?}: {damages} damaged databases");
+        assert!(refused > damages, "{format:?}");
+    });
+}
+
 /// `commit_block` can publish rows without trie nodes under a state root it repeats from its
 /// parent, so the root alone does not show that rows and anchors disagree.
 #[test]

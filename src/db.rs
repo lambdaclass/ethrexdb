@@ -8566,13 +8566,23 @@ impl Database {
                         budget,
                     }));
                 }
-                let mut next_wide = b_snap
-                    .published
-                    .wide_flat_bloom
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_default();
-                next_wide.add_overlay(&overlay);
+                let next_wide = match bundle.wide_bloom.take() {
+                    Some((inc, wide)) if inc == b_inc => {
+                        // A key it lacks would hide this block's write from every read.
+                        debug_assert!(wide.covers(&overlay));
+                        wide
+                    }
+                    _ => {
+                        let mut wide = b_snap
+                            .published
+                            .wide_flat_bloom
+                            .as_deref()
+                            .cloned()
+                            .unwrap_or_default();
+                        wide.add_overlay(&overlay);
+                        wide
+                    }
+                };
                 cached_build = Some((
                     update.parent,
                     b_inc,
@@ -26766,6 +26776,7 @@ struct SpeculativeBundle {
     spec_promoted: u64,
     spec_superseded: u64,
     cvar_us: u64,
+    wide_bloom: Option<PreparedWideBloom>,
 }
 
 impl SpeculativeBundle {
@@ -31224,7 +31235,12 @@ pub struct V2BlockCommitSession<'a> {
 pub struct PreparedBlockUpdate {
     update: FlatBlockUpdate,
     index: Option<PreIndexedBlockUpdate>,
+    wide_bloom: Option<PreparedWideBloom>,
 }
+
+/// The cumulative Bloom filter of a block's parent with the keys of the block added, for the head
+/// incarnation that it was made from.
+type PreparedWideBloom = (u64, crate::ring::WideFlatOverlayBloom);
 
 impl Drop for V2BlockCommitSession<'_> {
     fn drop(&mut self) {
@@ -31674,7 +31690,14 @@ impl<'a> V2BlockCommitSession<'a> {
         let index = (update.parent == self.parent && Self::index_is_small(&update)).then(|| {
             PreIndexedBlockUpdate::build_with_snap_and_pool(&update, Some(&self.snap), None)
         });
-        PreparedBlockUpdate { update, index }
+        let wide_bloom = index
+            .as_ref()
+            .map(|index| (self.snap.incarnation(), index.wide_bloom_over(&self.snap)));
+        PreparedBlockUpdate {
+            update,
+            index,
+            wide_bloom,
+        }
     }
 
     /// Whether the block's writes are indexed before the commit, not in it.
@@ -31687,7 +31710,11 @@ impl<'a> V2BlockCommitSession<'a> {
 
     /// [`Self::finish_prepared`] of writes that were not prepared.
     pub fn finish(self, update: FlatBlockUpdate) -> Result<V2CommitReceipt> {
-        self.finish_prepared(PreparedBlockUpdate { update, index: None })
+        self.finish_prepared(PreparedBlockUpdate {
+            update,
+            index: None,
+            wide_bloom: None,
+        })
     }
 
     /// Finalize the block post-exec: aborts `V2PrefetchActor`, cancels unstarted tail jobs
@@ -31697,7 +31724,11 @@ impl<'a> V2BlockCommitSession<'a> {
     /// completes any remaining delta in parallel across all `V2WorkerPool` workers, and publishes
     /// atomically!
     pub fn finish_prepared(mut self, prepared: PreparedBlockUpdate) -> Result<V2CommitReceipt> {
-        let PreparedBlockUpdate { update, index } = prepared;
+        let PreparedBlockUpdate {
+            update,
+            index,
+            wide_bloom,
+        } = prepared;
         self.finished = true;
         let finish_start = std::time::Instant::now();
 
@@ -31894,6 +31925,7 @@ impl<'a> V2BlockCommitSession<'a> {
             spec_promoted,
             spec_superseded,
             cvar_us,
+            wide_bloom,
         });
 
         self.db
@@ -33724,6 +33756,22 @@ struct PreIndexedBlockUpdate {
 }
 
 impl PreIndexedBlockUpdate {
+    /// The cumulative filter of `snap` with every account and slot that an overlay built from this
+    /// index can hold. It may have more than the overlay, which a Bloom filter allows.
+    fn wide_bloom_over(&self, snap: &ReadSnapshot) -> crate::ring::WideFlatOverlayBloom {
+        let parent = snap.published.wide_flat_bloom.as_deref();
+        let mut wide = parent.cloned().unwrap_or_default();
+        for &account in &self.all_touched_vec {
+            wide.insert_account(account);
+        }
+        for (&account, (_, slots, _, _)) in &self.sorted_storage {
+            for &slot in slots {
+                wide.insert_slot(account, slot);
+            }
+        }
+        wide
+    }
+
     #[cfg(any(test, feature = "soundness-test-hooks"))]
     fn build(update: &FlatBlockUpdate) -> Self {
         Self::build_with_snap_and_pool(update, None, None)
@@ -39902,6 +39950,7 @@ mod pr2_audit_regression_tests {
             spec_promoted: 0,
             spec_superseded: 0,
             cvar_us: 0,
+            wide_bloom: None,
         };
 
         let receipt = db

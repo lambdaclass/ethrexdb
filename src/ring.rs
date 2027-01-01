@@ -652,6 +652,12 @@ impl WideFlatOverlayBloom {
         }
     }
 
+    /// Whether no read of a key of `overlay` is turned away.
+    pub(crate) fn covers(&self, overlay: &CommitOverlay) -> bool {
+        overlay.accounts.keys().all(|&a| self.might_contain_account(a))
+            && overlay.storage_slots.keys().all(|&(a, s)| self.might_contain_slot(a, s))
+    }
+
     pub fn from_overlays(overlays: &[Arc<CommitOverlay>]) -> Option<Arc<Self>> {
         if overlays.is_empty() {
             return None;

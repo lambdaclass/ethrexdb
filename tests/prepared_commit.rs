@@ -94,6 +94,16 @@ fn a_prepared_commit_is_the_plain_commit() {
         );
         assert_ne!(a.state_root, parent.state_root);
         parent = a.visible.block;
+        // Every read of a new row asks the filter that was made ahead.
+        let head = ahead.begin_read(At::Head).unwrap();
+        for (account, state) in &update.accounts {
+            assert_eq!(head.account(*account).unwrap().is_some(), state.is_some());
+        }
+        for (account, slots) in &update.storage {
+            for (slot, value) in slots {
+                assert_eq!(head.get_storage_direct(*account, *slot).unwrap().is_some(), value.is_some());
+            }
+        }
     }
     let (a, b) = (
         plain.begin_read(At::Head).unwrap(),

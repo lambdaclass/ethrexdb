@@ -234,7 +234,8 @@ fn writes_to_known_slots_do_not_wear_the_filter_and_new_slots_stay_visible() {
     let live = db.storage_filter_stats().unwrap().live_inserts;
     assert!((3_800..=4_000).contains(&live), "{live}");
     let wear = db.storage_filter_wear().unwrap();
-    assert!(wear > 0.5 && wear <= 1.0, "{wear}");
+    // 4,000 slots in the smallest delta: about 62 per block of 512 bits, (1 - e^-0.98)^8.
+    assert!((0.01..0.04).contains(&wear), "{wear}");
     // Again the same slots: known by now only to the delta, whose bits they set again.
     write(5, &new);
     assert_eq!(db.storage_filter_wear(), Some(wear));

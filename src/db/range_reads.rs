@@ -225,8 +225,8 @@ impl ReadSnapshot {
     /// This does not prove that the range is complete. Rows that are gone from a page that is
     /// otherwise in order leave no trace here, nor in a point read. If a separator moved within
     /// its bounds, a point read can still find a row through a leaf directory from before the
-    /// damage, and this walk not. Only the Merkle proof of the range shows that it is complete,
-    /// which whoever receives the rows checks.
+    /// damage, and this walk not. Only the Merkle proof of the range shows that it is complete.
+    /// Snap clients check one for every range.
     pub fn visit_accounts_in_range(
         &self,
         first: AccountHash,

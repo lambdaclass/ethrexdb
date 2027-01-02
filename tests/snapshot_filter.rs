@@ -3,7 +3,7 @@
 use ethrexdb::{
     AccountHash, AccountState, At, BlockId, Config, Database, DbError, EMPTY_KECCAK_HASH,
     EMPTY_TRIE_HASH, FaultInjectingMemoryStore, FlatBlockUpdate, IoError, IoStatsSnapshot, PageId,
-    PageStore, ReadBatch, SlotHash, U256, WritePage, keccak256,
+    PageStore, ReadBatch, SlotHash, StorageSlotFilter, U256, WritePage, keccak256,
 };
 use std::sync::{
     Arc, Mutex,
@@ -257,6 +257,52 @@ fn writes_to_known_slots_do_not_wear_the_filter_and_new_slots_stay_visible() {
     assert!(db.load_storage_filter(&path).unwrap().is_some());
     assert_eq!(db.storage_filter_wear(), Some(wear));
     check(&db);
+}
+
+/// A contract that fills the budget before its entry in the list of contracts is counted does not fit.
+/// It must not take the place of a smaller one that does.
+#[test]
+fn a_contract_that_just_misses_the_budget_does_not_displace_a_smaller_one() {
+    const BUDGET: usize = 8 * 1024;
+    let size = |n: u64| {
+        (n as f64 * StorageSlotFilter::estimated_ribbon_bpk(7) / 8.0).ceil() as usize
+            + StorageSlotFilter::recommended_ribbon_delta_bytes(n)
+    };
+    let large = (1..).take_while(|&n| size(n) <= BUDGET).last().unwrap();
+    assert!(size(large) + 48 > BUDGET);
+    let (db, _) = setup();
+    let mut contracts = [(b"large", large), (b"small", 3_000)]
+        .map(|(name, n)| (AccountHash(keccak256(name)), n));
+    contracts.sort_unstable_by_key(|(account, _)| *account);
+    let hash = keccak256(b"two contracts");
+    db.commit_flat_v2(FlatBlockUpdate {
+        parent: db.head_block(),
+        block_number: 2,
+        block_hash: hash,
+        accounts: vec![],
+        storage: contracts
+            .iter()
+            .map(|&(account, n)| {
+                let mut rows: Vec<_> = (0..n).map(|s| (slot(s), Some(U256::from_u64(1)))).collect();
+                rows.sort_unstable_by_key(|(s, _)| *s);
+                (account, rows)
+            })
+            .collect(),
+        wiped_storages: vec![],
+    })
+    .unwrap();
+    db.checkpoint_through(hash).unwrap();
+    for hot in [false, true] {
+        let stats = if hot {
+            db.build_storage_filter_l3_hot_from_snapshot(BUDGET, 7, 1, &AtomicBool::new(false))
+        } else {
+            db.build_storage_filter_ribbon(BUDGET, 7)
+        }
+        .unwrap();
+        assert!(!stats.all_storage_mode);
+        assert!(stats.covered_slots >= 3_000, "hot {hot}: {stats:?}");
+        db.clear_storage_filter();
+    }
 }
 
 /// A copy of a database has executed nothing, but can cover the contracts of the original's filter.

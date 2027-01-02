@@ -114,7 +114,8 @@ use crate::row_cache::{HotRowCache, RowCacheStats};
 use crate::storage_filter::{
     EmptySloadTracker, RIBBON_SHARDS_256, RIBBON_SHARDS_4096, RIBBON_SHARDS_16384, RibbonBase,
     RibbonShard, RibbonShardScheme, RibbonSolverScratch, StorageFilterStats, StorageSlotFilter,
-    choose_ribbon_shard_count, hash_storage_pair, ribbon_shard_idx, try_os_random_seed_pair,
+    choose_ribbon_shard_count, hash_storage_pair, largest_contract_slots, ribbon_shard_idx,
+    try_os_random_seed_pair,
 };
 use crate::tree::{
     self, CompactionReport, MutationMetrics, PrefixJumpTable, TraversalStats, TreeError, TreeStats,
@@ -6037,6 +6038,10 @@ fn verify_stitched_fanouts_on_disk(
     Ok(())
 }
 
+/// What one covered contract takes of a filter's budget. A contract that alone fills the budget
+/// without it does not fit, and must not displace the ones that do.
+const OWNER_ENTRY_BYTES: usize = 48;
+
 impl Database {
 
     fn bulk_load_dual_streaming_with_major<I, E>(
@@ -7799,7 +7804,8 @@ impl Database {
     ///   (`~8.40 bpk`, `~0.39%` FPR, `-18%` RAM vs Bloom); values outside `7..=8` clamp to `7..=8`.
     /// - Automatically uses `AllStorage` Ribbon if 100% of durable slots fit within
     ///   `max_budget_bytes`, otherwise greedily packs the largest top-K contracts into
-    ///   `max_budget_bytes` without ever saturating! The size is an estimate, and shards are rounded up, so the base can be a few percent larger.
+    ///   `max_budget_bytes` without ever saturating! The size is an estimate: shards
+    ///   are rounded up, which adds a few percent to a large filter and more to a small one.
     /// - Zero false negatives across live commits, async checkpoints, reorgs, `SELFDESTRUCT`
     ///   wipes, and MVCC snapshots (post-build durable writes go into the lock-free Live Delta).
     pub fn build_storage_filter_ribbon(
@@ -7817,22 +7823,24 @@ impl Database {
         let r = fingerprint_bits.clamp(7, 8);
         let cap_bytes = max_budget_bytes.max(8 * 1024);
         let max_slots = StorageSlotFilter::max_ribbon_slots(cap_bytes, r);
+        let max_selected = StorageSlotFilter::max_ribbon_slots(cap_bytes - OWNER_ENTRY_BYTES, r);
 
         let (total_slots, candidates) = collect_storage_owners_top_k_parallel(
             &subtrees,
             is_fanout,
             disk.next_id,
             store,
-            max_slots,
+            max_selected,
         )?;
 
         let mut expected_slots = total_slots;
         let mut max_contract_slots = candidates.first().map_or(0, |&(cnt, _)| cnt);
         let covered_owners: Option<HashSet<AccountHash, FastBuildHasher>> =
             if total_slots <= max_slots {
+                max_contract_slots =
+                    largest_contract_slots(total_slots, max_selected, max_contract_slots);
                 None
             } else {
-                const OWNER_ENTRY_BYTES: usize = 48;
                 let mut set: HashSet<AccountHash, FastBuildHasher> =
                     HashSet::with_hasher(FastBuildHasher);
                 let mut selected_slots: u64 = 0;
@@ -7953,6 +7961,7 @@ impl Database {
         let r = fingerprint_bits.clamp(7, 8);
         let cap_bytes = max_budget_bytes.max(8 * 1024);
         let max_slots = StorageSlotFilter::max_ribbon_slots(cap_bytes, r);
+        let max_selected = StorageSlotFilter::max_ribbon_slots(cap_bytes - OWNER_ENTRY_BYTES, r);
 
         let hot_misses_vec = self.inner.empty_sload_tracker.snapshot();
         let mut hot_misses_map: HashMap<AccountHash, u64, FastBuildHasher> =
@@ -7967,7 +7976,7 @@ impl Database {
                 is_fanout,
                 disk.next_id,
                 store,
-                max_slots,
+                max_selected,
                 &hot_misses_map,
                 control,
             )?;
@@ -7981,9 +7990,10 @@ impl Database {
             .max(fallback_candidates.first().map_or(0, |&(cnt, _)| cnt));
         let covered_owners: Option<HashSet<AccountHash, FastBuildHasher>> =
             if total_slots <= max_slots {
+                max_contract_slots =
+                    largest_contract_slots(total_slots, max_selected, max_contract_slots);
                 None
             } else {
-                const OWNER_ENTRY_BYTES: usize = 48;
                 let mut set: HashSet<AccountHash, FastBuildHasher> =
                     HashSet::with_hasher(FastBuildHasher);
                 let mut selected_slots: u64 = 0;

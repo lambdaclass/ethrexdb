@@ -191,6 +191,21 @@ pub(crate) fn choose_ribbon_shard_count(expected_slots: u64, max_contract_slots:
     }
 }
 
+/// The slots of the largest contract, for [`choose_ribbon_shard_count`] when all storage is covered.
+/// `largest_candidate` leaves out a contract of more than `max_selected` slots. If there is one, all
+/// others together have fewer slots than `total_slots - max_selected`.
+pub(crate) fn largest_contract_slots(
+    total_slots: u64,
+    max_selected: u64,
+    largest_candidate: u64,
+) -> u64 {
+    if largest_candidate < total_slots.saturating_sub(max_selected) {
+        total_slots
+    } else {
+        largest_candidate
+    }
+}
+
 /// Compute the Ribbon shard index for `(acct, slot)` under `(scheme, shard_count)`.
 #[inline]
 pub(crate) fn ribbon_shard_idx(
@@ -871,8 +886,8 @@ impl StorageSlotFilter {
         clamped.div_ceil(BYTES_PER_BLOCK) * BYTES_PER_BLOCK
     }
 
-    /// Estimated bytes of a Ribbon base for `slots` and its live delta. The base can be a few percent
-    /// larger, because each of its shards is rounded up.
+    /// Estimated bytes of a Ribbon base for `slots` and its live delta. The base can be larger,
+    /// because each of its shards is rounded up: a few percent for large filters, more for small ones.
     pub(crate) fn estimated_ribbon_bytes(slots: u64, fingerprint_bits: u8) -> usize {
         let base = (slots as f64 * Self::estimated_ribbon_bpk(fingerprint_bits) / 8.0).ceil();
         (base as usize).saturating_add(Self::recommended_ribbon_delta_bytes(slots))
@@ -1938,6 +1953,17 @@ mod tests {
             assert_ne!(base_h.0, hs.0, "slot word {word_idx} must affect h1");
             assert_ne!(base_h.1, hs.1, "slot word {word_idx} must affect h2");
         }
+    }
+
+    #[test]
+    fn a_contract_too_large_to_be_a_candidate_still_counts_as_the_largest() {
+        // Below the limit for candidates, the largest candidate is the largest contract.
+        assert_eq!(largest_contract_slots(900, 1_000, 300), 300);
+        // 1,020 of 1,030 slots in one contract, which is no candidate.
+        assert_eq!(largest_contract_slots(1_030, 1_000, 10), 1_030);
+        assert_eq!(largest_contract_slots(1_030, 1_000, 0), 1_030);
+        // The same total without such a contract.
+        assert_eq!(largest_contract_slots(1_030, 1_000, 600), 600);
     }
 
     #[test]

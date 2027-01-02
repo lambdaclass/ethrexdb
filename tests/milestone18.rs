@@ -639,9 +639,10 @@ fn milestone18_ribbon_filter_zero_fn_compact_bpk_live_delta_and_v2_sidecar() {
     db.checkpoint_through(rec2.visible.block.hash).unwrap();
 
     let st_post_delta = db.storage_filter_stats().unwrap();
+    // The base lets about 1% of new slots through by chance, and those take no room in the delta.
     assert!(
-        st_post_delta.live_inserts >= 500,
-        "expected >= 500 live_inserts into Ribbon delta, got {}",
+        (460..=500).contains(&st_post_delta.live_inserts),
+        "expected about 500 live_inserts into Ribbon delta, got {}",
         st_post_delta.live_inserts
     );
 
@@ -658,7 +659,7 @@ fn milestone18_ribbon_filter_zero_fn_compact_bpk_live_delta_and_v2_sidecar() {
         .expect("EDBSFLT2 Ribbon sidecar must load & CRC-verify cleanly");
     assert!(loaded.is_ribbon);
     assert_eq!(loaded.fingerprint_bits, 7);
-    assert!(loaded.live_inserts >= 500);
+    assert_eq!(loaded.live_inserts, st_post_delta.live_inserts);
 
     // Verify 0% FN on BOTH base Ribbon slots AND persisted Live Delta slots!
     let snap2 = db2.begin_read(At::Head).unwrap();

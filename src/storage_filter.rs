@@ -191,6 +191,21 @@ pub(crate) fn choose_ribbon_shard_count(expected_slots: u64, max_contract_slots:
     }
 }
 
+/// The slots of the largest contract, for [`choose_ribbon_shard_count`] when all storage is covered.
+/// `largest_candidate` leaves out a contract of more than `max_selected` slots. If there is one, all
+/// others together have fewer slots than `total_slots - max_selected`.
+pub(crate) fn largest_contract_slots(
+    total_slots: u64,
+    max_selected: u64,
+    largest_candidate: u64,
+) -> u64 {
+    if largest_candidate < total_slots.saturating_sub(max_selected) {
+        total_slots
+    } else {
+        largest_candidate
+    }
+}
+
 /// Compute the Ribbon shard index for `(acct, slot)` under `(scheme, shard_count)`.
 #[inline]
 pub(crate) fn ribbon_shard_idx(
@@ -861,14 +876,36 @@ impl StorageSlotFilter {
         }
     }
 
-    /// Recommended compact live-delta size for a Ribbon filter (`4 KiB` .. `512 KiB`, keeping
-    /// live checkpoint updates lock-free with negligible RAM overhead).
+    /// Recommended live-delta size for a Ribbon filter (`4 KiB` .. `2 MiB`): about 1/45th of the
+    /// covered slots at 10 bits per slot. The delta takes every new slot until the next build, so
+    /// its size decides how long the filter stays useful (see [`Self::wear`]).
     #[inline]
     pub fn recommended_ribbon_delta_bytes(covered_slots: u64) -> usize {
-        // ~1/500th of covered slots at 10 bpk, clamped to [4 KiB, 512 KiB].
-        let est = ((covered_slots / 500).saturating_mul(10) / 8) as usize;
-        let clamped = est.clamp(4 * 1024, 512 * 1024);
+        let est = (covered_slots / 36) as usize;
+        let clamped = est.clamp(4 * 1024, 2 * 1024 * 1024);
         clamped.div_ceil(BYTES_PER_BLOCK) * BYTES_PER_BLOCK
+    }
+
+    /// Estimated bytes of a Ribbon base for `slots` and its live delta. The base can be larger,
+    /// because each of its shards is rounded up: a few percent for large filters, more for small ones.
+    pub(crate) fn estimated_ribbon_bytes(slots: u64, fingerprint_bits: u8) -> usize {
+        let base = (slots as f64 * Self::estimated_ribbon_bpk(fingerprint_bits) / 8.0).ceil();
+        (base as usize).saturating_add(Self::recommended_ribbon_delta_bytes(slots))
+    }
+
+    /// The most slots whose [`Self::estimated_ribbon_bytes`] fit in `budget_bytes`.
+    pub(crate) fn max_ribbon_slots(budget_bytes: usize, fingerprint_bits: u8) -> u64 {
+        // The estimate grows with the slots, and every slot takes more than a bit.
+        let (mut fits, mut too_many) = (0, (budget_bytes as u64).saturating_mul(8));
+        while too_many - fits > 1 {
+            let slots = fits + (too_many - fits) / 2;
+            if Self::estimated_ribbon_bytes(slots, fingerprint_bits) <= budget_bytes {
+                fits = slots;
+            } else {
+                too_many = slots;
+            }
+        }
+        fits
     }
 
     /// Estimated Ribbon bits-per-key for `fingerprint_bits` (`7` => `~7.45 bpk`, `8` => `~8.50 bpk`).
@@ -1008,10 +1045,13 @@ impl StorageSlotFilter {
                 Self::bloom_set(words, *num_blocks, acct, slot, self.hash_seed);
             }
             FilterBackend::Ribbon {
+                base,
                 delta_num_blocks,
                 delta_words,
-                ..
             } => {
+                if base.may_contain(acct, slot) {
+                    return false;
+                }
                 Self::bloom_set(delta_words, *delta_num_blocks, acct, slot, self.hash_seed);
                 self.live_inserts.fetch_add(1, Ordering::Release);
             }
@@ -1055,10 +1095,16 @@ impl StorageSlotFilter {
                     Self::bloom_set(words, *num_blocks, acct, slot, self.hash_seed);
                 }
                 FilterBackend::Ribbon {
+                    base,
                     delta_num_blocks,
                     delta_words,
-                    ..
                 } => {
+                    // The base never changes and is always asked first, so a slot it already lets
+                    // through needs no bit here. Most writes change a slot that existed at the
+                    // build, and each bit they don't take keeps the filter useful for longer.
+                    if base.may_contain(acct, slot) {
+                        continue;
+                    }
                     Self::bloom_set(delta_words, *delta_num_blocks, acct, slot, self.hash_seed);
                 }
             }
@@ -1132,6 +1178,30 @@ impl StorageSlotFilter {
             self.rejects.inc();
             false
         }
+    }
+
+    /// How worn the filter is: an estimate (`0.0..=1.0`) of the share of absent slots that the bits
+    /// set by writes let through, if every absent slot of the covered contracts is equally likely to
+    /// be read. Leaves out what the Ribbon base lets through by chance and contracts that the filter
+    /// does not cover. It only grows, because bits are never cleared; a new build is the only way
+    /// back. Reads all of the words, so ask now and then, not per block.
+    pub fn wear(&self) -> f64 {
+        let words = match &self.backend {
+            FilterBackend::Bloom { words, .. } => words,
+            FilterBackend::Ribbon { delta_words, .. } => delta_words,
+        };
+        // A probe takes one block and one bit in each of its words.
+        let blocks = words.as_chunks::<WORDS_PER_BLOCK>().0.iter();
+        let count = blocks.len().max(1) as f64;
+        let passes: f64 = blocks
+            .map(|block| {
+                block
+                    .iter()
+                    .map(|w| f64::from(w.load(Ordering::Relaxed).count_ones()) / 64.0)
+                    .product::<f64>()
+            })
+            .sum();
+        passes / count
     }
 
     /// Return the per-shard Ribbon row counts (`Some(vec)` for Ribbon filters, `None` for Bloom).
@@ -1882,6 +1952,29 @@ mod tests {
             let hs = hash_storage_pair(base_acct, SlotHash(H256(s_mod)), s1);
             assert_ne!(base_h.0, hs.0, "slot word {word_idx} must affect h1");
             assert_ne!(base_h.1, hs.1, "slot word {word_idx} must affect h2");
+        }
+    }
+
+    #[test]
+    fn a_contract_too_large_to_be_a_candidate_still_counts_as_the_largest() {
+        // Below the limit for candidates, the largest candidate is the largest contract.
+        assert_eq!(largest_contract_slots(900, 1_000, 300), 300);
+        // 1,020 of 1,030 slots in one contract, which is no candidate.
+        assert_eq!(largest_contract_slots(1_030, 1_000, 10), 1_030);
+        assert_eq!(largest_contract_slots(1_030, 1_000, 0), 1_030);
+        // The same total without such a contract.
+        assert_eq!(largest_contract_slots(1_030, 1_000, 600), 600);
+    }
+
+    #[test]
+    fn a_ribbon_base_leaves_room_for_its_delta() {
+        for budget in [8 << 10, 100_000, 1 << 20, 16 << 20, 64 << 20, 256 << 20] {
+            for bits in [7, 8] {
+                let size = |slots| StorageSlotFilter::estimated_ribbon_bytes(slots, bits);
+                let slots = StorageSlotFilter::max_ribbon_slots(budget, bits);
+                assert!(size(slots) <= budget, "{budget} {bits} {slots}");
+                assert!(size(slots + 1) > budget, "{budget} {bits} {slots}");
+            }
         }
     }
 

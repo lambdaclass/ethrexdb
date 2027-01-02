@@ -114,7 +114,8 @@ use crate::row_cache::{HotRowCache, RowCacheStats};
 use crate::storage_filter::{
     EmptySloadTracker, RIBBON_SHARDS_256, RIBBON_SHARDS_4096, RIBBON_SHARDS_16384, RibbonBase,
     RibbonShard, RibbonShardScheme, RibbonSolverScratch, StorageFilterStats, StorageSlotFilter,
-    choose_ribbon_shard_count, hash_storage_pair, ribbon_shard_idx, try_os_random_seed_pair,
+    choose_ribbon_shard_count, hash_storage_pair, largest_contract_slots, ribbon_shard_idx,
+    try_os_random_seed_pair,
 };
 use crate::tree::{
     self, CompactionReport, MutationMetrics, PrefixJumpTable, TraversalStats, TreeError, TreeStats,
@@ -6037,6 +6038,10 @@ fn verify_stitched_fanouts_on_disk(
     Ok(())
 }
 
+/// What one covered contract takes of a filter's budget. A contract that alone fills the budget
+/// without it does not fit, and must not displace the ones that do.
+const OWNER_ENTRY_BYTES: usize = 48;
+
 impl Database {
 
     fn bulk_load_dual_streaming_with_major<I, E>(
@@ -7628,6 +7633,13 @@ impl Database {
         self.inner.storage_filter.store(Arc::new(None));
     }
 
+    /// [`StorageSlotFilter::wear`] of the active filter (`None` without one).
+    pub fn storage_filter_wear(&self) -> Option<f64> {
+        (**self.inner.storage_filter.load())
+            .as_ref()
+            .map(|f| f.wear())
+    }
+
     /// Telemetry snapshot for the active `StorageSlotFilter` (`None` if disabled).
     pub fn storage_filter_stats(&self) -> Option<StorageFilterStats> {
         (**self.inner.storage_filter.load())
@@ -7792,7 +7804,8 @@ impl Database {
     ///   (`~8.40 bpk`, `~0.39%` FPR, `-18%` RAM vs Bloom); values outside `7..=8` clamp to `7..=8`.
     /// - Automatically uses `AllStorage` Ribbon if 100% of durable slots fit within
     ///   `max_budget_bytes`, otherwise greedily packs the largest top-K contracts into
-    ///   `max_budget_bytes` without ever saturating!
+    ///   `max_budget_bytes` without ever saturating! The size is an estimate: shards
+    ///   are rounded up, which adds a few percent to a large filter and more to a small one.
     /// - Zero false negatives across live commits, async checkpoints, reorgs, `SELFDESTRUCT`
     ///   wipes, and MVCC snapshots (post-build durable writes go into the lock-free Live Delta).
     pub fn build_storage_filter_ribbon(
@@ -7808,25 +7821,26 @@ impl Database {
             tree::collect_root_subtrees(disk.physical_root, disk.next_id, store)?;
 
         let r = fingerprint_bits.clamp(7, 8);
-        let est_bpk = StorageSlotFilter::estimated_ribbon_bpk(r);
         let cap_bytes = max_budget_bytes.max(8 * 1024);
-        let max_slots = (((cap_bytes as u128) * 8) as f64 / est_bpk).floor() as u64;
+        let max_slots = StorageSlotFilter::max_ribbon_slots(cap_bytes, r);
+        let max_selected = StorageSlotFilter::max_ribbon_slots(cap_bytes - OWNER_ENTRY_BYTES, r);
 
         let (total_slots, candidates) = collect_storage_owners_top_k_parallel(
             &subtrees,
             is_fanout,
             disk.next_id,
             store,
-            max_slots,
+            max_selected,
         )?;
 
         let mut expected_slots = total_slots;
         let mut max_contract_slots = candidates.first().map_or(0, |&(cnt, _)| cnt);
         let covered_owners: Option<HashSet<AccountHash, FastBuildHasher>> =
             if total_slots <= max_slots {
+                max_contract_slots =
+                    largest_contract_slots(total_slots, max_selected, max_contract_slots);
                 None
             } else {
-                const OWNER_ENTRY_BYTES: usize = 48;
                 let mut set: HashSet<AccountHash, FastBuildHasher> =
                     HashSet::with_hasher(FastBuildHasher);
                 let mut selected_slots: u64 = 0;
@@ -7838,15 +7852,8 @@ impl Database {
                     let next_slots = selected_slots.saturating_add(cnt);
                     let next_owners = set.len() + 1;
                     let owners_mem = next_owners.saturating_mul(OWNER_ENTRY_BYTES);
-                    let delta_est = StorageSlotFilter::recommended_ribbon_delta_bytes(next_slots);
-                    let ribbon_bytes =
-                        (((next_slots as f64 * est_bpk) / 8.0).ceil() as u128).min(usize::MAX as u128)
-                            as usize;
-                    if owners_mem
-                        .saturating_add(delta_est)
-                        .saturating_add(ribbon_bytes)
-                        <= cap_bytes
-                    {
+                    let filter_est = StorageSlotFilter::estimated_ribbon_bytes(next_slots, r);
+                    if owners_mem.saturating_add(filter_est) <= cap_bytes {
                         set.insert(acct);
                         selected_slots = next_slots;
                         selected_max = selected_max.max(cnt);
@@ -7952,9 +7959,9 @@ impl Database {
             tree::collect_root_subtrees(disk.physical_root, disk.next_id, store)?;
 
         let r = fingerprint_bits.clamp(7, 8);
-        let est_bpk = StorageSlotFilter::estimated_ribbon_bpk(r);
         let cap_bytes = max_budget_bytes.max(8 * 1024);
-        let max_slots = (((cap_bytes as u128) * 8) as f64 / est_bpk).floor() as u64;
+        let max_slots = StorageSlotFilter::max_ribbon_slots(cap_bytes, r);
+        let max_selected = StorageSlotFilter::max_ribbon_slots(cap_bytes - OWNER_ENTRY_BYTES, r);
 
         let hot_misses_vec = self.inner.empty_sload_tracker.snapshot();
         let mut hot_misses_map: HashMap<AccountHash, u64, FastBuildHasher> =
@@ -7969,7 +7976,7 @@ impl Database {
                 is_fanout,
                 disk.next_id,
                 store,
-                max_slots,
+                max_selected,
                 &hot_misses_map,
                 control,
             )?;
@@ -7983,9 +7990,10 @@ impl Database {
             .max(fallback_candidates.first().map_or(0, |&(cnt, _)| cnt));
         let covered_owners: Option<HashSet<AccountHash, FastBuildHasher>> =
             if total_slots <= max_slots {
+                max_contract_slots =
+                    largest_contract_slots(total_slots, max_selected, max_contract_slots);
                 None
             } else {
-                const OWNER_ENTRY_BYTES: usize = 48;
                 let mut set: HashSet<AccountHash, FastBuildHasher> =
                     HashSet::with_hasher(FastBuildHasher);
                 let mut selected_slots: u64 = 0;
@@ -8021,15 +8029,8 @@ impl Database {
                     let next_slots = selected_slots.saturating_add(cnt);
                     let next_owners = set.len() + 1;
                     let owners_mem = next_owners.saturating_mul(OWNER_ENTRY_BYTES);
-                    let delta_est = StorageSlotFilter::recommended_ribbon_delta_bytes(next_slots);
-                    let ribbon_bytes = (((next_slots as f64 * est_bpk) / 8.0).ceil() as u128)
-                        .min(usize::MAX as u128)
-                        as usize;
-                    if owners_mem
-                        .saturating_add(delta_est)
-                        .saturating_add(ribbon_bytes)
-                        <= cap_bytes
-                    {
+                    let filter_est = StorageSlotFilter::estimated_ribbon_bytes(next_slots, r);
+                    if owners_mem.saturating_add(filter_est) <= cap_bytes {
                         set.insert(acct);
                         *selected_slots = next_slots;
                         *selected_max = (*selected_max).max(cnt);

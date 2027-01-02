@@ -7799,7 +7799,7 @@ impl Database {
     ///   (`~8.40 bpk`, `~0.39%` FPR, `-18%` RAM vs Bloom); values outside `7..=8` clamp to `7..=8`.
     /// - Automatically uses `AllStorage` Ribbon if 100% of durable slots fit within
     ///   `max_budget_bytes`, otherwise greedily packs the largest top-K contracts into
-    ///   `max_budget_bytes` without ever saturating!
+    ///   `max_budget_bytes` without ever saturating! The size is an estimate, and shards are rounded up, so the base can be a few percent larger.
     /// - Zero false negatives across live commits, async checkpoints, reorgs, `SELFDESTRUCT`
     ///   wipes, and MVCC snapshots (post-build durable writes go into the lock-free Live Delta).
     pub fn build_storage_filter_ribbon(
@@ -7815,7 +7815,6 @@ impl Database {
             tree::collect_root_subtrees(disk.physical_root, disk.next_id, store)?;
 
         let r = fingerprint_bits.clamp(7, 8);
-        let est_bpk = StorageSlotFilter::estimated_ribbon_bpk(r);
         let cap_bytes = max_budget_bytes.max(8 * 1024);
         let max_slots = StorageSlotFilter::max_ribbon_slots(cap_bytes, r);
 
@@ -7845,15 +7844,8 @@ impl Database {
                     let next_slots = selected_slots.saturating_add(cnt);
                     let next_owners = set.len() + 1;
                     let owners_mem = next_owners.saturating_mul(OWNER_ENTRY_BYTES);
-                    let delta_est = StorageSlotFilter::recommended_ribbon_delta_bytes(next_slots);
-                    let ribbon_bytes =
-                        (((next_slots as f64 * est_bpk) / 8.0).ceil() as u128).min(usize::MAX as u128)
-                            as usize;
-                    if owners_mem
-                        .saturating_add(delta_est)
-                        .saturating_add(ribbon_bytes)
-                        <= cap_bytes
-                    {
+                    let filter_est = StorageSlotFilter::estimated_ribbon_bytes(next_slots, r);
+                    if owners_mem.saturating_add(filter_est) <= cap_bytes {
                         set.insert(acct);
                         selected_slots = next_slots;
                         selected_max = selected_max.max(cnt);
@@ -7959,7 +7951,6 @@ impl Database {
             tree::collect_root_subtrees(disk.physical_root, disk.next_id, store)?;
 
         let r = fingerprint_bits.clamp(7, 8);
-        let est_bpk = StorageSlotFilter::estimated_ribbon_bpk(r);
         let cap_bytes = max_budget_bytes.max(8 * 1024);
         let max_slots = StorageSlotFilter::max_ribbon_slots(cap_bytes, r);
 
@@ -8028,15 +8019,8 @@ impl Database {
                     let next_slots = selected_slots.saturating_add(cnt);
                     let next_owners = set.len() + 1;
                     let owners_mem = next_owners.saturating_mul(OWNER_ENTRY_BYTES);
-                    let delta_est = StorageSlotFilter::recommended_ribbon_delta_bytes(next_slots);
-                    let ribbon_bytes = (((next_slots as f64 * est_bpk) / 8.0).ceil() as u128)
-                        .min(usize::MAX as u128)
-                        as usize;
-                    if owners_mem
-                        .saturating_add(delta_est)
-                        .saturating_add(ribbon_bytes)
-                        <= cap_bytes
-                    {
+                    let filter_est = StorageSlotFilter::estimated_ribbon_bytes(next_slots, r);
+                    if owners_mem.saturating_add(filter_est) <= cap_bytes {
                         set.insert(acct);
                         *selected_slots = next_slots;
                         *selected_max = (*selected_max).max(cnt);

@@ -871,14 +871,26 @@ impl StorageSlotFilter {
         clamped.div_ceil(BYTES_PER_BLOCK) * BYTES_PER_BLOCK
     }
 
-    /// The most slots whose Ribbon base fits in `budget_bytes` together with its live delta.
+    /// Estimated bytes of a Ribbon base for `slots` and its live delta. The base can be a few percent
+    /// larger, because each of its shards is rounded up.
+    pub(crate) fn estimated_ribbon_bytes(slots: u64, fingerprint_bits: u8) -> usize {
+        let base = (slots as f64 * Self::estimated_ribbon_bpk(fingerprint_bits) / 8.0).ceil();
+        (base as usize).saturating_add(Self::recommended_ribbon_delta_bytes(slots))
+    }
+
+    /// The most slots whose [`Self::estimated_ribbon_bytes`] fit in `budget_bytes`.
     pub(crate) fn max_ribbon_slots(budget_bytes: usize, fingerprint_bits: u8) -> u64 {
-        let fit = |bytes: usize| {
-            ((bytes as f64) * 8.0 / Self::estimated_ribbon_bpk(fingerprint_bits)).floor() as u64
-        };
-        // A base that leaves room for the delta of more slots also leaves room for its own.
-        let delta = Self::recommended_ribbon_delta_bytes(fit(budget_bytes));
-        fit(budget_bytes.saturating_sub(delta))
+        // The estimate grows with the slots, and every slot takes more than a bit.
+        let (mut fits, mut too_many) = (0, (budget_bytes as u64).saturating_mul(8));
+        while too_many - fits > 1 {
+            let slots = fits + (too_many - fits) / 2;
+            if Self::estimated_ribbon_bytes(slots, fingerprint_bits) <= budget_bytes {
+                fits = slots;
+            } else {
+                too_many = slots;
+            }
+        }
+        fits
     }
 
     /// Estimated Ribbon bits-per-key for `fingerprint_bits` (`7` => `~7.45 bpk`, `8` => `~8.50 bpk`).
@@ -1932,15 +1944,10 @@ mod tests {
     fn a_ribbon_base_leaves_room_for_its_delta() {
         for budget in [8 << 10, 100_000, 1 << 20, 16 << 20, 64 << 20, 256 << 20] {
             for bits in [7, 8] {
-                let bpk = StorageSlotFilter::estimated_ribbon_bpk(bits);
-                let size = |slots: u64| {
-                    (slots as f64 * bpk / 8.0).ceil() as usize
-                        + StorageSlotFilter::recommended_ribbon_delta_bytes(slots)
-                };
+                let size = |slots| StorageSlotFilter::estimated_ribbon_bytes(slots, bits);
                 let slots = StorageSlotFilter::max_ribbon_slots(budget, bits);
                 assert!(size(slots) <= budget, "{budget} {bits} {slots}");
-                // And little is left unused.
-                assert!(size(slots + slots / 50 + 100) > budget, "{budget} {bits} {slots}");
+                assert!(size(slots + 1) > budget, "{budget} {bits} {slots}");
             }
         }
     }

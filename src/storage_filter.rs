@@ -871,6 +871,16 @@ impl StorageSlotFilter {
         clamped.div_ceil(BYTES_PER_BLOCK) * BYTES_PER_BLOCK
     }
 
+    /// The most slots whose Ribbon base fits in `budget_bytes` together with its live delta.
+    pub(crate) fn max_ribbon_slots(budget_bytes: usize, fingerprint_bits: u8) -> u64 {
+        let fit = |bytes: usize| {
+            ((bytes as f64) * 8.0 / Self::estimated_ribbon_bpk(fingerprint_bits)).floor() as u64
+        };
+        // A base that leaves room for the delta of more slots also leaves room for its own.
+        let delta = Self::recommended_ribbon_delta_bytes(fit(budget_bytes));
+        fit(budget_bytes.saturating_sub(delta))
+    }
+
     /// Estimated Ribbon bits-per-key for `fingerprint_bits` (`7` => `~7.45 bpk`, `8` => `~8.50 bpk`).
     #[inline]
     pub fn estimated_ribbon_bpk(fingerprint_bits: u8) -> f64 {
@@ -1143,9 +1153,11 @@ impl StorageSlotFilter {
         }
     }
 
-    /// How worn the filter is: the share (`0.0..=1.0`) of reads of absent slots that the bits set by
-    /// writes let through to the disk. It only grows, because bits are never cleared; a new build is
-    /// the only way back. Reads all of the words, so ask now and then, not per block.
+    /// How worn the filter is: an estimate (`0.0..=1.0`) of the share of absent slots that the bits
+    /// set by writes let through, if every absent slot of the covered contracts is equally likely to
+    /// be read. Leaves out what the Ribbon base lets through by chance and contracts that the filter
+    /// does not cover. It only grows, because bits are never cleared; a new build is the only way
+    /// back. Reads all of the words, so ask now and then, not per block.
     pub fn wear(&self) -> f64 {
         let words = match &self.backend {
             FilterBackend::Bloom { words, .. } => words,
@@ -1913,6 +1925,23 @@ mod tests {
             let hs = hash_storage_pair(base_acct, SlotHash(H256(s_mod)), s1);
             assert_ne!(base_h.0, hs.0, "slot word {word_idx} must affect h1");
             assert_ne!(base_h.1, hs.1, "slot word {word_idx} must affect h2");
+        }
+    }
+
+    #[test]
+    fn a_ribbon_base_leaves_room_for_its_delta() {
+        for budget in [8 << 10, 100_000, 1 << 20, 16 << 20, 64 << 20, 256 << 20] {
+            for bits in [7, 8] {
+                let bpk = StorageSlotFilter::estimated_ribbon_bpk(bits);
+                let size = |slots: u64| {
+                    (slots as f64 * bpk / 8.0).ceil() as usize
+                        + StorageSlotFilter::recommended_ribbon_delta_bytes(slots)
+                };
+                let slots = StorageSlotFilter::max_ribbon_slots(budget, bits);
+                assert!(size(slots) <= budget, "{budget} {bits} {slots}");
+                // And little is left unused.
+                assert!(size(slots + slots / 50 + 100) > budget, "{budget} {bits} {slots}");
+            }
         }
     }
 

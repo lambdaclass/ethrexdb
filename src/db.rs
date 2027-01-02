@@ -7817,7 +7817,7 @@ impl Database {
         let r = fingerprint_bits.clamp(7, 8);
         let est_bpk = StorageSlotFilter::estimated_ribbon_bpk(r);
         let cap_bytes = max_budget_bytes.max(8 * 1024);
-        let max_slots = (((cap_bytes as u128) * 8) as f64 / est_bpk).floor() as u64;
+        let max_slots = StorageSlotFilter::max_ribbon_slots(cap_bytes, r);
 
         let (total_slots, candidates) = collect_storage_owners_top_k_parallel(
             &subtrees,
@@ -7961,7 +7961,7 @@ impl Database {
         let r = fingerprint_bits.clamp(7, 8);
         let est_bpk = StorageSlotFilter::estimated_ribbon_bpk(r);
         let cap_bytes = max_budget_bytes.max(8 * 1024);
-        let max_slots = (((cap_bytes as u128) * 8) as f64 / est_bpk).floor() as u64;
+        let max_slots = StorageSlotFilter::max_ribbon_slots(cap_bytes, r);
 
         let hot_misses_vec = self.inner.empty_sload_tracker.snapshot();
         let mut hot_misses_map: HashMap<AccountHash, u64, FastBuildHasher> =

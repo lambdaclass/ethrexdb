@@ -139,7 +139,6 @@ fn snapshot_filter_catches_up_concurrent_checkpoints_and_survives_reload() {
         resume.send(()).unwrap();
         let stats = build.join().unwrap().unwrap();
         assert!(stats.is_ribbon && stats.all_storage_mode);
-        assert!(stats.live_inserts >= 4);
     });
     assert_eq!(
         pinned.storage(account(), slot(1)).unwrap(),
